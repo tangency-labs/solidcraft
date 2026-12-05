@@ -5,8 +5,8 @@
 //! arcs and points (free-form curves as polylines); the flat pattern's drawing, with ELLIPSE and SPLINE, is
 //! [`crate::write_dxf_file`].
 
-use solidcore_record::{MAX_BEZIER_DEGREE, Vec2};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{MAX_BEZIER_DEGREE, Vec2};
 use solidcraft_kernel::dxf::import::{scale_point, scale_value};
 
 use crate::sketch2d::{Geom2, MAX_DRAWING_BYTES, MAX_ENTITIES, bulge_arc};
@@ -3985,6 +3985,22 @@ mod tests {
                 Geom2::Point(Vec2::new(8.0, 9.0))
             ]
         );
+    }
+
+    #[test]
+    fn source_polyline_projection_charges_even_coincident_segments() {
+        for closed in [false, true] {
+            let text = format!(
+                "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n3\n70\n{}\n10\n0\n20\n0\n10\n0\n20\n0\n10\n0\n20\n0\n0\nENDSEC\n0\nEOF\n",
+                usize::from(closed)
+            );
+            let mut file = read_dxf_file_with_profile(&text, DxfReadProfile::SketchImport).unwrap();
+            let cost = 1 + if closed { 3 } else { 2 };
+            file.set_source_work(MAX_WORK - cost);
+            assert!(file.sketch_geometry().unwrap().is_empty());
+            file.set_source_work(MAX_WORK - cost + 1);
+            assert!(file.sketch_geometry().unwrap_err().to_string().contains("too complex"));
+        }
     }
 
     #[test]

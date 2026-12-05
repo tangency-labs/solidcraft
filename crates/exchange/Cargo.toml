@@ -10,7 +10,6 @@ workspace = true
 
 [dependencies]
 solidcraft-geom = { workspace = true }
-solidcore-record = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-io = { workspace = true }

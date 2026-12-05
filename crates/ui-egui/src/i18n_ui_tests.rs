@@ -372,7 +372,8 @@ fn continuity_gap_and_sheet_metal_gap_are_separate_messages() {
 }
 
 /// The reference labels of the cataloguing fix: a label passed as text (`Cylindrical face`) and an
-/// id (`thread.iso_metric`).
+/// id (`thread.series.iso_metric_coarse`, the Series row's choice, which took the place of the
+/// form's `thread.iso_metric`).
 #[test]
 fn newly_catalogued_dialog_labels_show_in_german() {
     let mut h = Harness::new();
@@ -381,8 +382,8 @@ fn newly_catalogued_dialog_labels_show_in_german() {
     h.call("ui.start", json!({"command":"solid.thread"}));
     h.frames(3);
     assert!(h.widget("Zylindrische Fläche").is_some(), "the Cylindrical face row must be translated");
-    assert!(h.widget("ISO metrisch").is_some(), "the thread.iso_metric label must be translated");
-    assert!(h.widget("ISO metric").is_none(), "the label must not fall back to English");
+    assert!(h.widget("ISO metrisch, Regelgewinde (M)").is_some(), "the thread.series.iso_metric_coarse label must be translated");
+    assert!(h.widget("ISO metric coarse (M)").is_none(), "the label must not fall back to English");
 }
 
 /// The kit's widgets in SolidCraft's languages: they translate labels once, show options in the

@@ -5,9 +5,12 @@ pub use craft_plugin::ui;
 pub use craft_plugin::{
     API, DesignToken, Effect, Entry, EntryKind, ExportOutput, FileGrant, HostError, HostLimits, Limits, LossItem, LossReport, LossSeverity,
     MAX_APPROVED_FUEL, MAX_COMPONENT_BYTES, MAX_JSON_BYTES, MAX_MANIFEST_BYTES, MAX_MEMORY_MIB, Manifest, RibbonGroup, RuntimeManifest, UiSlot,
-    check_input, conditions, dialog, directory_read_fields, images, shader, swatches, theme, valid_icon_path, valid_id,
+    check_input, conditions, dialog, directory_read_fields, images, screen, shader, swatches, theme, valid_icon_path, valid_id,
 };
 use craft_plugin::{CommandSchema, PluginHost};
+/// A live screen's runtime (`screen@0.1`), for the app's worker thread.
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub use craft_plugin_wasm::{RuntimeOptions, ScreenSession, screen_thread_stack_bytes};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -476,6 +479,15 @@ fn changed_by(live: &Session, computed: &Session) -> bool {
         || live.visibility != computed.visibility
 }
 
+/// The first feature of `after` that fails and did not fail the same way in `before`, or that the
+/// run added or changed: a plugin run may not leave one behind.
+fn newly_failing<'a>(before: &Session, after: &'a Session) -> Option<&'a solidcraft_doc::FeatureResult> {
+    after.model.results.iter().find(|r| {
+        r.error.is_some()
+            && (before.model.result(r.id).map(|was| &was.error) != Some(&r.error) || before.doc.feature(r.id) != after.doc.feature(r.id))
+    })
+}
+
 /// Publish a successful plugin transaction. Selection-only runs need a redraw and keep the live model.
 fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
     live.plugin_state.panels.clone_from(&computed.plugin_state.panels);
@@ -573,6 +585,35 @@ pub fn read_package(path: &str) -> Result<Package> {
     let requested_limits = serde_json::from_slice::<Value>(&bytes).ok().and_then(|value| value.pointer("/runtime/limits").cloned());
     let approval = resolved_package_hash(&bytes, &component, &manifest);
     Ok(Package { requested_limits, manifest, approval, component })
+}
+
+/// A live-screen plugin (`screen@0.1`) ready to start, checked as a run is: the package at `path`
+/// still has the approved hash, is enabled, and asks for no more than the app allows. Its code
+/// runs only when the app starts the screen ([`craft_plugin_wasm::ScreenSession`]).
+pub fn open_screen(session: &Session, path: &str, approval: &str) -> Result<Package> {
+    let package = with_installed(session, path, || read_package(path))?;
+    if package.approval != approval {
+        return Err(
+            HostError::PermissionDenied { permission: "the package changed since it was reviewed; install and review it again".into() }.into()
+        );
+    }
+    if session.disabled_plugins.contains(&package.manifest.id) {
+        return Err(error("plugin is disabled"));
+    }
+    if let Some(grants) = session.plugin_state.grants.get(&package.manifest.id)
+        && grants.package_hash.as_deref() != Some(package.approval.as_str())
+    {
+        return Err(HostError::PermissionDenied {
+            permission: "stored plugin grants need re-approval for this manifest and component; install and review again".into(),
+        }
+        .into());
+    }
+    let rt = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
+    if rt.screen.is_none() {
+        return Err(error("this plugin has no screen"));
+    }
+    host_limits_for(session, &package.manifest.id, &package.approval).check(&rt.limits)?;
+    Ok(package)
 }
 
 /// Whether `folder` is an installed package in the app's own plugins folder (`{plugins}/<id>`).
@@ -723,6 +764,7 @@ fn update_dialog_with_schema(
             forms: Vec::new(),
             form_source: None,
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
         let (_, result) = craft_plugin_wasm::dialog_fields(
@@ -828,6 +870,7 @@ pub fn run_workspace_hook(
                     view: None,
                     param_warnings: vec![],
                     messages: vec![],
+                    usage: None,
                 },
                 PanelUpdates { plugin, approval, ..Default::default() },
             ));
@@ -865,7 +908,7 @@ pub fn run_workspace_hook(
         result.view = None;
         Ok((result, updates))
     })();
-    result.map_err(messages::named_with_limits(&name, None, false, requested_limits))
+    result.map_err(messages::named_fixed_budget(&name, requested_limits))
 }
 
 /// Apply the panel changes a workspace hook made, to the live session. Only the plugin's own
@@ -885,9 +928,13 @@ pub fn adopt_panel_updates(session: &mut Session, updates: PanelUpdates) {
     }
 }
 
+/// The most fuel a design listener or workspace hook runs on, whatever it asks for or Max plugin
+/// fuel allows.
+pub(crate) const FIXED_ENTRY_FUEL: u64 = 1_000_000;
+
 fn workspace_hook_limits(requested: &Limits, ceilings: HostLimits) -> Limits {
     Limits {
-        fuel: requested.fuel.min(1_000_000).min(ceilings.max_fuel),
+        fuel: requested.fuel.min(FIXED_ENTRY_FUEL).min(ceilings.max_fuel),
         memory_mib: requested.memory_mib.min(32).min(ceilings.max_memory_mib),
         deadline_ms: requested.deadline_ms.min(ui::WORKSPACE_HOOK_DEADLINE_MS),
         host_calls: requested.host_calls.min(ceilings.max_host_calls),
@@ -969,6 +1016,7 @@ fn run_package(
             forms: Vec::new(),
             form_source: Some((package.manifest.id.clone(), rt.entries.clone())),
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
         let approved = host.granted_folders();
@@ -991,6 +1039,7 @@ fn run_package(
             view: host.view,
             param_warnings: vec![],
             messages: host.messages,
+            usage: host.usage,
         })
     }
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
@@ -1056,6 +1105,8 @@ pub struct SolidCraftHost {
     forms: Vec<crate::schema::plugin::FormRequest>,
     form_source: Option<(String, Vec<Entry>)>,
     messages: Vec<crate::schema::plugin::PluginMessage>,
+    /// What the finished entry used of its budgets, for the run's reply.
+    usage: Option<craft_plugin::RunUsage>,
     /// User settings staged for this call; never copied into a document or undo snapshot.
     user_data: Option<user_storage::Pending>,
 }
@@ -1254,7 +1305,6 @@ impl PluginHost for SolidCraftHost {
         let finish_sequence = s.sketch_finish_sequence;
         let camera_before = s.camera;
         let before = s.doc.clone();
-        let previous: BTreeMap<_, _> = s.model.results.iter().map(|r| (r.id, r.error.clone())).collect();
         // Even implicit font and linked-design reads have no authority from a command grant.
         let ui_caller = s.plugin_state.ui_caller.clone();
         let link_scope = scope.clone();
@@ -1272,14 +1322,6 @@ impl PluginHost for SolidCraftHost {
                     remember_link_scope(&link.path, link_scope.clone());
                 }
             }
-        }
-        if let Some(failed) = s
-            .model
-            .results
-            .iter()
-            .find(|r| r.error.is_some() && (previous.get(&r.id) != Some(&r.error) || before.feature(r.id) != s.doc.feature(r.id)))
-        {
-            return Err(HostError::CommandFailed { command: name.into(), reason: failed.error.clone().unwrap_or_default() });
         }
         let camera_after = s.camera;
         for event in s.sketch_finish_events.iter().filter(|event| event.sequence > finish_sequence && event.domain == crate::SketchDomain::Model) {
@@ -1300,8 +1342,14 @@ impl PluginHost for SolidCraftHost {
         Ok(())
     }
     fn commit_transaction(&mut self) -> craft_plugin::Result<()> {
-        if self.transaction.is_none() {
+        let Some(computed) = &self.transaction else {
             return Err(HostError::InvalidInput { field: "transaction".into(), reason: "not active".into() });
+        };
+        // A feature that fails is in the command's reply, as from a script, so the plugin can
+        // delete or change it (#24815); the run may not leave one behind.
+        if let Some(failed) = newly_failing(&self.session, computed) {
+            let reason = format!("feature `{}` fails: {}", failed.name, failed.error.as_deref().unwrap_or_default());
+            return Err(HostError::CommandFailed { command: "plugin.run".into(), reason });
         }
         // What the outer session had staged before this run; anything the transaction holds beyond
         // it was staged by a nested import (`doc.open`) and must survive the commit.
@@ -1422,6 +1470,9 @@ impl PluginHost for SolidCraftHost {
             });
         }
         grant_covers(&self.input_folders, path, false)
+    }
+    fn run_usage(&mut self, usage: craft_plugin::RunUsage) {
+        self.usage = Some(usage);
     }
     fn log(&mut self, message: &str) {
         self.log_level(craft_plugin::LogLevel::Info, message);

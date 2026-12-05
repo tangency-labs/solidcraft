@@ -12,8 +12,8 @@
 //! to its source.
 use super::{Certificate, H, MAX_OFFSET_WORK, MAX_PIECES, OFFSET_TOLERANCE, Result, bad, certify, normal_point};
 use crate::{CurveKind, Sketch, fit_beziers_mode};
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 /// Samples of the plain offset used to find its crossings (whole chain).
 const MAX_SAMPLES: usize = 32_768;
@@ -1012,7 +1012,8 @@ impl Sketch {
     /// Offset a free-form curve. A curve whose plain offset is smooth and simple gets a
     /// linked offset ([`Sketch::add_freeform_offset`]). Where the plain offset folds over
     /// a bend tighter than the distance, or crosses itself, its loops are trimmed away and
-    /// the result is open splines meeting at sharp corners, not linked to the source.
+    /// the result is open splines meeting at sharp corners, not linked to the source. A curve
+    /// with a corner of its own is offset the same way, its outer corners rounded.
     pub fn offset_freeform(&mut self, source: usize, forward: bool, distance: f64) -> Result<FreeformOffsetOutput> {
         let plain = match self.add_freeform_offset(source, forward, distance) {
             Ok(output) => return Ok(FreeformOffsetOutput::Linked(output)),
@@ -1022,7 +1023,10 @@ impl Sketch {
             return Err(plain);
         };
         let us = samples(&raw);
-        match self.add_trimmed_offset(&raw, &us, true) {
+        // A corner of the curve itself (a closed spline's seam, #26196, or an interior kink) has no
+        // linked offset on either side: like a chain's corner, it is rounded where it is outer.
+        let cornered = raw.pieces.iter().any(|p| matches!(p, Src::Corner { .. }));
+        match self.add_trimmed_offset(&raw, &us, !cornered) {
             Ok(curves) => Ok(FreeformOffsetOutput::Unlinked(curves)),
             Err(Trim::NothingToTrim) => Err(explain(&raw, &us, distance, plain)),
             Err(Trim::Failed(error)) => Err(explain(&raw, &us, distance, error)),
@@ -1315,6 +1319,31 @@ mod tests {
         // distance from the source.
         let CurveKind::Spline { pts, .. } = &sk.curves[curves[0]].kind else { panic!("spline output") };
         assert!((source_distance(&exact, sk.points[pts[0]].pos) - 1.26).abs() < 1e-6);
+    }
+
+    /// #26196: a closed clamped spline whose first and last control point coincide has a
+    /// corner at its seam. Its offset is the trimmed boundary on both sides: rounded where
+    /// the corner is outer, trimmed where it is inner.
+    #[test]
+    fn closed_spline_with_a_corner_at_its_seam_offsets_both_ways() {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<_> = [(0., 0.), (10., -15.), (30., -20.), (45., 0.), (30., 20.), (10., 15.)]
+            .into_iter()
+            .map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap())
+            .collect();
+        pts.push(pts[0]);
+        let nurbs = crate::Nurbs { knots: vec![0., 0., 0., 0., 0.25, 0.5, 0.75, 1., 1., 1., 1.], weights: Vec::new() };
+        let source = sk
+            .add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs), handles: Vec::new() }, None)
+            .unwrap();
+        let exact = sk.exact_segs(source).unwrap();
+        for distance in [2.0, -2.0] {
+            let mut sk = sk.clone();
+            let FreeformOffsetOutput::Unlinked(curves) = sk.offset_freeform(source, true, distance).unwrap() else {
+                panic!("a seam corner leaves no smooth linked offset ({distance})");
+            };
+            check_offset(&sk, &exact, &curves, 2.0, true);
+        }
     }
 
     #[test]

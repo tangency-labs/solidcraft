@@ -251,7 +251,12 @@ Moore's test [9, 10]: if K(X) ⊆ X, X holds a root; if K(X) lies in the interio
 `blend::fillet_section::certificate::gn_enclose_over` runs this on the four foot parameters for
 every s in the span at once: the box starts from the hull of the guesses at the span's ends, the
 Jacobian is enclosed over the box, Y is the inverse of its midpoint (`inverse4`), and q is the row
-norm of I − Y F′(X) rounded up. When K(X) is strictly inside X and q < 1 the box is proved and
+norm of I − Y F′(X) rounded up; where that is not below 1, q is the same norm with each unknown
+weighed by its own scale (the reciprocal of its column's largest entry in the midpoint Jacobian,
+`geom::krawczyk::contraction_in`), where that is smaller. The unknowns can be on scales thousands
+apart (a torus's parameter a whole turn per unit beside a plane's in millimetres), and the plain
+row sums then add unlike units and stay over 1 however short the span. The theorem holds in any
+norm [9, 10], and the feet's coefficients are bounded in the norm q was taken in. When K(X) is strictly inside X and q < 1 the box is proved and
 intersected with K(X). When q < 1 but K(X) is not inside, the next box is sized from the
 contraction (radii (I − |C|)⁻¹ d, padded by half). When q ≥ 1 the span is too long for one
 preconditioner and nothing is proved. At most 8 Krawczyk steps run; there is no recursion.
@@ -293,6 +298,8 @@ written as the operations it counts:
 | `teeth::fit` (private `certificate`) | `nurbs::crv_deviation::certified_distance` between the spline and the source as the spline of degree 1 through its points, each point at its own parameter of the spline (its foot; the parameters never go back, a run of equal ones spread apart); a chord the spline bends on (2 · du²/8 · max \|S″\| from `span_bend` over a quarter of the allowance) is first cut at points of the chord itself, each such point 6 γ_4 m off the chord, added to the bound; the sum rounded up | a fitted spline off the points of its source and the chords between them (Hausdorff) |
 | `nurbs::b_spline_surface::closure` (`boundary_gap_bound`) | γ_2 \|x\| + `MIN_POSITIVE` on each Euclidean point whose weight is not 1 (a reciprocal and a product; none for weight 1), each length × (1 + γ_8) (a length whose largest component is below 2^−500 taken as twice that component), the spread as (ρ_max/ρ_min) × (1 + γ_6) − 1 (exactly 0 for weights equal pair by pair), the sum × (1 + γ_4); each factor leaves about 3u spare, which covers the `− 1` after the ratio and the arithmetic inside each length | the gap between a net's two boundary curves in a direction clamped with exactly degree + 1 end knots (the other direction too): max \|b_j − a_j\| + (ρ_max/ρ_min − 1) max \|a_j − a_0\|, ρ_j the lines' weight ratios; 0 for a pair of bit-equal homogeneous points; every weight of the net must be a positive normal number with a normal reciprocal and every ratio normal, and an overflow certifies nothing; `move_seam` closes a direction where it is within the face's tolerance and the boundary weights are equal (`closes_within`) |
 | `surface::implicit::off_surface_bound` | γ_(8L+16) A, A = max \|H\|∞ + \|O\|∞ W_max of the source net (the net the patch was cut from), slack 2γA (1/W₀ + (1 + γ) W_max / (W₀ (W₀ − γ W_max))) | a Bézier patch's points after extraction and decomposition: L ≤ L_u + L_v knot-insertion levels, L_u = 2p + p(p − 1)/2 (the extraction's p − mul and p − mur, and the decomposition's chain through the points saved at up to p − 1 earlier knots, Σ_{i=1}^{p−1} i; derived loop by loop in the fn's docs and checked against the loops for degrees 1 to 10 by `the_rounding_count_covers_the_insertion_chains`), L_v alike in q; γ_8 a level (the ratio's two subtractions and division, its complement, `CPoint::combine2`'s two products and sum), 1 for the size's feedback, 8 more for the coefficients' scale |
+| `surface::implicit::cone_radius_floor` (with `radius_at_height_ends`) | each control point's height along the unit axis widened by 64u (\|X − O\|∞ + \|O\|∞) for its own rounding and by `off_surface_bound`'s slack 2γA (1/W₀ + (1 + γ) W_max / (W₀ (W₀ − γ W_max))), γ = γ_(8L+16), × (1 + 8u); R = r + t \|a\| s at the least and largest height in rounded interval arithmetic | a cone's radius function over a net cut from a source net (linear in the height, the net in its points' hull), the least of its two ends |
+| `surface::cone::Cone::moved_parameter_gap` | 4ε of the largest \|D_i\| for its norm and 64ε S, S the largest coordinate of the four Cartesian row ends (`fl(H / w)`) and the shift; about 30u S a coordinate of each D_i | a cone moved along its axis against the cone at the same parameters, both NURBs with bit-for-bit equal sweep knots, degree and weights and a linear generator (degree 1): both are `Σ c_i(u) X_i(t)` with the same non-negative `c_i = N_i w_i / Σ N_j w_j` summing to 1, so the gap is a convex combination of the rows' differences, each affine in `t` and largest at an end (the proof is in the fn's docs) |
 | `eval::pcurve` (`knot_shift_bound`, `boundary_gap_of`) | δ = γ₇ (max(\|t₀\|, \|t₁\|) + (t₁ − t₀)) + 4·2⁻¹⁰⁷⁴ a knot of the affine map onto an edge's interval (the underflow of the map taken as four subnormal steps); the curve's shift is the largest over t of Σ of the legs whose window holds t, each \|ΔP_i\| min(1, p δ / g_i), a leg with g_i = 0 (zero-width) counting its whole \|ΔP_i\|; each \|ΔP_i\| is `norm_up` of the coordinate differences, scaled so its squares cannot underflow and rounded up (γ₈, the subtractions included), the share and weight γ₄, so a weight is within γ₁₂ ≤ γ₁₆; the prefix sums' allowance 2 γ_(n+2) · total (total the sum of every leg's weight) and × (1 + γ₁₆), plus 4·2⁻¹⁰⁷⁴ a leg for a weight that underflows; the sum of three terms (the formed curve's `moved`, the certified distance, the shift; the extraction is a copy, 0) × (1 + γ₈) | a boundary iso-curve's control row on the edge's knots, mapped, against its exact image (the proof is in the fns' docs: the cumulative sums of the B-spline basis are the CDFs of the Curry–Schoenberg densities, which two knot vectors within δ couple within δ) |
 | `eval::pcurve` (`edge_form`) | 2 γ₄ S (1 + 2 max \|t\|) + 4·2⁻¹⁰⁷⁴, S the line's largest coordinate; 0 where both interval ends are 0 or 1 (the line's own ends); a B-spline edge, rational or not, is its own, 0 | a line edge formed as the degree-1 spline through its points at the interval's ends (the proof is in the fn's docs: three roundings a coordinate, the norm of three √3 of one) |
 | `eval::pcurve` (`rational_gap_of`) | the largest `norm_up` of the differences of the Cartesian control points (each a quotient `fl(x / w)`) of a rational edge and a rational boundary iso-curve on bit-for-bit equal knots (the iso's mapped onto the edge's interval), degree and weights, plus 8 γ₂ S (S the largest coordinate of either set), × (1 + γ₈) | the distance of two rational curves on one knot vector and one set of positive weights `w_i`: both are `Σ R_i(t) X_i` with the same non-negative `R_i = N_i w_i / Σ N_j w_j` summing to 1, so their difference is a convex combination of the `X_i` differences (the proof is in the fn's docs); any other pair of rational curves is not bounded and goes to the kernel |
@@ -329,7 +336,11 @@ before its faces are operands. A kernel remembers each re-certification it finis
 (`Kernel::recertify_memo`, on with `memoize_curve_caches`), keyed on every bit of the blend's
 record and on the kernel's tolerances and fixes: a record read again on that kernel, its blend
 unchanged, gets the answer the proof gave, which is the answer running it again gives. Only a
-finished proof is kept, never a refusal or a cancel.
+finished proof is kept, never a refusal or a cancel. Writing a body to its record keeps its faces'
+certificates there too (`face_definition`): every blend face of a body is certified (§7 inv. 1) and
+its record rebuilds bit for bit (inv. 9), so a record a kernel wrote is read back without proving
+its blends again. An exact round and an offset sheet's net are kept the same way, the offset's bound
+proved once for its writer and its reader.
 
 ### 4.6 Worked example: a patch on a sphere
 
@@ -363,6 +374,41 @@ and radius R, on its control points alone.
 `eval/sphere.rs` (`a_great_circle_arc_is_on_its_sphere_near_and_far`,
 `hostile_numbers_are_refused`) and `tests/wr697_ball_patch.rs`.
 
+### 4.7 Certify geometry off
+
+`Kernel::certify_geometry` (on by default) is a caller's choice per call. Off
+(`Kernel::uncertified`), the constructions that refine an approximation until a proof holds decide
+it by sampling the definition instead, and nothing they build is refused for want of a proof:
+
+- **A blend's net** (`section.rs`, private `certify`): the stations are placed as before (knot
+  lines, the solver's stations), and each span is halved while its sampled error is over the
+  target (a tenth of the tolerance). The error is the largest distance, at a quarter, half and
+  three quarters of the span, between the span's Hermite rows and the section solved there,
+  compared as rational sections at nine points across, and between the feet's uv Hermite curves
+  and the feet, on the forms the station solve evaluates; times two (`SAMPLED_SAFETY`). It is
+  stored as the bound and the blend is marked (`ProceduralBlend::is_uncertified`). The mark is
+  the kernel's own, in memory: a record carries no mark, and a caller that kept which faces it
+  built so says so when it reads the record again (`adopt_unchecked_definitions`,
+  `solidcore_convert::brep::to_kernel_unchecked`), and the blend is marked again. Over the benchmark designs and the fillet rig the net's largest distance from
+  its definition on a 33 × 33 grid was at most half the bound so stored.
+- **A Coons corner patch** (`face_sided_patch`): the seam check's readings at its stations stand
+  for the proved lower bounds, and a candidate the readings take is not proved too.
+- **An offset sheet** keeps the bound its construction proved (`certified_offset`), not proved
+  again on the sheet (`sheet_bound`).
+- **Reading a record:** a stated bound is taken as it is (`ProceduralBlend::recertify`, an exact
+  round's in `definition_surface`, an offset sheet's), and no proof is remembered
+  (`Kernel::recertify_memo` holds only proofs).
+- **An exact round is proved where it is built, as with the setting on** (`ExactRound::recertify`):
+  it keeps its definition only where its net is on the class's surface, an identity on the
+  net's control points that costs little. Taken unproved, a net off that surface was kept with
+  a bound of 0 and no mark, and the first reader that certifies refused the body (T-4533).
+
+A marked blend is never refused, whatever the reader's setting: its bound is taken as stated until
+something asks for the proof (`ProceduralBlend::prove`): within its stated bound, else within
+`UNCERTIFIED_CEILING` times it (the bound then the one proved, as `rebound` bounds an edited net),
+else not proved, and the caller decides what that means (an export warns). `prove_in_place` keeps
+what it proved and clears the mark. A certified blend reads as before.
+
 ## 5. Exactness classes
 
 Every face is in one of three classes:
@@ -375,15 +421,17 @@ Every face is in one of three classes:
 
 One kind is not in a class yet: a foot blend's section face (a weld bead's on curved faces,
 `blend::foot_blend`). Its feet are proved between its stations (Krawczyk on the foot
-equations over each piece, `generic-blend.md` §2.5), each on the branch of its support's
-section that leaves the root along the face: a chain of Krawczyk boxes over the leg, `t` over
-the piece and the distance `ρ` from the root over each step (the first to an eighth of the leg,
-each further one a quarter longer than its start's distance from the root), from the root (in
-`(S − e)/ρ` near it, from 64 times the bound on the root's own gap from the support) to the
-toe, two boxes joined by the branch's point where they meet (proved to rounding, strictly
-inside both boxes' regions, each of which holds one root only), the last joined to the foot's
-own box the same way (`FootBlend::prove_chain`); and the corner's rise `(n₁ × n₂)·e′` keeps one sign over every
-piece, so the corner read at the stations stays an inside corner between them. The chord's net (sagitta 0) is proved: on
+equations over each piece, `generic-blend.md` §2.5; at a tapered or rounded end only where the legs
+are at least a quarter of the full ones), each on the branch of its support's section that leaves
+the root along the face where the leg holds over the piece (not in a shaped end's zone): a chain
+of Krawczyk boxes over the leg, `t` over the piece and the distance `ρ` from the root over each
+step (the first to an eighth of the leg, each further one a quarter longer than its start's
+distance from the root), from the root (in `(S − e)/ρ` near it, from 64 times the bound on the
+root's own gap from the support) to the toe, two boxes joined by the branch's point where they
+meet (proved to rounding, strictly inside both boxes' regions, each of which holds one root
+only), the last joined to the foot's own box the same way (`FootBlend::prove_chain`); and the
+corner's rise `(n₁ × n₂)·e′` keeps one sign over every piece of the joint (its own pieces,
+`FootBlend::prove_rise`), so the corner read at the stations stays an inside corner between them. The chord's net (sagitta 0) is proved: on
 each span between two stations it is the cubic Hermite through the feet and their rates, and its
 distance from the section is bounded by the Hermite remainder `h⁴/16 · max |a_4|` from the feet's
 Taylor series enclosed over the span (`FootBlend::feet_series`, solved order by order from the
@@ -394,7 +442,8 @@ in their algebraic form (apex `m + h (e′ × c)/|e′ × c|`, corners the apex 
 weight `1/√(1 + 4h²/L²)`) as series from the feet's, its bound `(E_p + |S − c₀| E_w) / W`
 over the rows' point and weight bounds and their least weight (`FootBlend::arc_net`). Where a
 span's series are not enclosed (a support with no NURBS form, a foot's box across a knot line
-of a free-form support) the net is still checked at samples, 0.01 mm at the midpoints between
+of a free-form support), and in a tapered or rounded end's zone (its legs and sagitta change
+along it), the net is still checked at samples, 0.01 mm at the midpoints between
 its stations, and is not certified.
 
 There is no fourth class. A face that is none of these (a bare NURBS a blend made) is a defect, and
@@ -457,6 +506,10 @@ most 1e-6 d. `Extended::extension` is the extension's own certified bound agains
 An extension that cannot be made exactly is refused with `SolidError::ExtendRefused` and an
 `ExtendRefusal`, naming a distance that works: `WeightVanishes` (a weight would not be positive),
 `PastPole`, `PastApex`, `OverATurn`, `NotExact` (the length could not be measured to the stop).
+`OverATurn` holds on the B-spline route too: Natural keeps a row on its last span's conic, and where
+a side's edge row is proved one ellipse's arc (each piece on it to the rounding of the affine map
+that takes it to the unit circle), the extension stops at the turn that row leaves open, naming the
+length across there. A row not proved so goes on as before.
 A curve's proportional extension (§6.7) refuses with `LengthNotMet`, naming no distance: the
 growth asked was not bracketed or found, or its certified enclosure is not within 1e-7 d of d.
 
@@ -478,6 +531,8 @@ growth asked was not bracketed or found, or its certified enclosure is not withi
 box the sides before it left, and reports a `SideExtension` per side: a closed direction, a
 collapsed side (a pole or apex), an unbounded plane side or a revolution's side round its axis is
 left and said so.
+A B-spline side whose edge row is proved one ellipse's arc is extended Natural up to a quarter of
+the turn the source leaves open there, as an analytic's round its axis, and said so (`UpToLimit`).
 A side refused as `NotExact` with no distance named (it stands far out on the sides before it) is
 refused naming the longest of d/2ⁱ at which every side extends.
 
@@ -567,7 +622,8 @@ A reviewer checks each of these on a change that touches a definition, a net or 
    `corner_rebuild` make the definition exactly and certify the net again before it is an operand
    (or take the proof the kernel already finished for the same record, §4.5).
    A weld bead's foot blend is a record of its own kind (`FootBlendRecord`: supports, sides,
-   leader and piece, legs, sagitta, spans, ends, tolerance, motions, net); `foot_blend_rebuild`
+   leader and piece, legs, sagitta, spans, ends, a shaped end's leg law, tolerance, motions,
+   net); `foot_blend_rebuild`
    makes it and compares the net with its rebuild, to rounding (invariant 9 does not hold for it
    yet: its feet are solved again, and its arcs' weights come from trigonometric functions).
 9. **A record rebuilds bit for bit.** Written, read back and rebuilt, a definition evaluates as the

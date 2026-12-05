@@ -1,6 +1,6 @@
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind, Picture, Scene};
+use solidcraft_kernel::api::record::{Loop2, Region2, Seg2, Vec2};
 
 use super::*;
 
@@ -246,4 +246,102 @@ fn border_and_title_block_lines_keep_their_layer_in_every_line_group() {
             assert_eq!(on, ["VISIBLE", "THIN"], "{kind:?} in line group {wide}: {entities:?}");
         }
     }
+}
+
+/// A quarter ellipse is one piece of the scene but 129 units of the DXF writer's extent work: 8,000
+/// of them (16,001 records, far inside the scene's 100,000) are 1,032,000 units, past the
+/// 1,000,000 a DXF built from other input may have. The sheet's DXF is written all the same, one
+/// ELLIPSE each, because its budget is the scene's; the same shapes in a file of their own are
+/// still refused.
+#[test]
+fn a_sheet_of_dense_ellipses_within_the_scene_budget_is_written() {
+    const COUNT: u32 = 8_000;
+    let quarter = |i: u32| {
+        let (x, y) = (10.0 + 4.0 * f64::from(i % 100), 10.0 + 3.0 * f64::from(i / 100));
+        Seg2::Conic { a: p(x + 2.0, y), apex: p(x + 2.0, y + 1.0), b: p(x, y + 1.0), w: std::f64::consts::FRAC_1_SQRT_2 }
+    };
+    let items = (0..COUNT).map(|i| Item::Stroke { path: vec![quarter(i)], closed: false, width_mm: 0.5, pattern: None }).collect();
+    let scene = Scene::new(p(431.8, 279.4), vec![Group { object: 1, kind: ObjectKind::View, items }]);
+    assert_eq!(scene.groups.iter().map(Group::records).sum::<usize>(), 16_001);
+    let (text, _) = paper_dxf(&scene.prepare().unwrap(), &|_| 0.5).unwrap();
+    let (written, _) = read(&text);
+    assert_eq!(written.len(), COUNT as usize);
+    assert!(written.iter().all(|(kind, layer, _)| kind == "ELLIPSE" && layer == "VISIBLE"));
+
+    let mut file: DxfFile<DxfShape> = DxfFile::new().unwrap();
+    let layer = file.declare_layer("VISIBLE", 7, DxfLinetype::Continuous, None).unwrap();
+    for i in 0..COUNT {
+        for shape in path_shapes(DxfPath::Open(&[quarter(i)]), DxfPathStyle::Polyline).unwrap() {
+            file.push(layer, shape, None).unwrap();
+        }
+    }
+    let refused = crate::write_dxf_file(&file).unwrap_err().to_string();
+    assert!(refused.contains("geometry payload exceeds the supported limit"), "{refused}");
+    assert!(write_scene_dxf_file(&file, COUNT as usize).is_ok());
+}
+
+/// Text is where a drawing meets this first: a placed glyph is two records of the scene (glyph and
+/// cluster) but each piece of its outline is a SPLINE of 12 units. 12,000 ring glyphs of 8 cubics
+/// each (24,121 records, the font table aside) are 1,152,000 units; the sheet's DXF is written with every
+/// piece, as its PDF would be.
+#[test]
+fn a_sheet_of_dense_text_within_the_scene_budget_is_written() {
+    use solidcraft_geom::paper::text::{Cluster, Embed, Font, FontFlags, FontGlyph, FontMetrics, PlacedGlyph, TextRun};
+
+    // A ring: two circles of four cubic quarters each, the inner one reversed.
+    let circle = |r: f64, turn: f64| {
+        let (c, k) = (p(300.0, 350.0), 0.552_284_749_830_793_6 * r);
+        let at = |a: f64| c + Vec2::new(a.cos(), a.sin() * turn) * r;
+        let tangent = |a: f64| Vec2::new(-a.sin(), a.cos() * turn) * k;
+        Loop2 {
+            segs: (0..4)
+                .map(|i| {
+                    let (a0, a1) = (f64::from(i) * std::f64::consts::FRAC_PI_2, f64::from(i + 1) * std::f64::consts::FRAC_PI_2);
+                    Seg2::Cubic { p0: at(a0), p1: at(a0) + tangent(a0), p2: at(a1) - tangent(a1), p3: at(a1) }
+                })
+                .collect(),
+        }
+    };
+    let metrics = FontMetrics {
+        ascent: 900,
+        descent: -200,
+        cap_height: 700,
+        bbox: [0, 0, 600, 700],
+        italic_angle: 0.0,
+        flags: FontFlags::default(),
+        stem_v: 80,
+    };
+    let font = Font {
+        id: [1; 32],
+        bytes: std::sync::Arc::from(vec![1u8]),
+        face: 0,
+        postscript_name: "MadeUp".into(),
+        family: "Made Up".into(),
+        embed: Embed::Subset,
+        num_glyphs: 2,
+        units_per_em: 1000,
+        metrics,
+        glyphs: [(1, FontGlyph { advance: 600, outline: vec![circle(300.0, 1.0), circle(150.0, -1.0)] })].into(),
+    };
+    const RUNS: u32 = 120;
+    const PER_RUN: u32 = 100;
+    let run = |row: u32| TextRun {
+        font: [1; 32],
+        scale: 0.003,
+        origin: p(10.0, 10.0 + 2.2 * f64::from(row)),
+        angle: 0.0,
+        slant: 0.0,
+        glyphs: (0..PER_RUN).map(|i| PlacedGlyph { id: 1, x: 1.9 * f64::from(i), rise: 0.0, advance: 1.8 }).collect(),
+        text: "O".repeat(PER_RUN as usize),
+        clusters: (0..PER_RUN).map(|i| Cluster { glyphs: i..i + 1, text: i..i + 1 }).collect(),
+        rtl: false,
+    };
+    let items = (0..RUNS).map(|row| Item::Text(run(row))).collect();
+    let mut scene = Scene::new(p(431.8, 279.4), vec![Group { object: 1, kind: ObjectKind::Note, items }]);
+    scene.fonts.push(font);
+    assert_eq!(scene.groups.iter().map(Group::records).sum::<usize>(), 24_121);
+    let (text, _) = paper_dxf(&scene.prepare().unwrap(), &|_| 0.5).unwrap();
+    let (written, _) = read(&text);
+    assert_eq!(written.len(), (RUNS * PER_RUN * 8) as usize);
+    assert!(written.iter().all(|(kind, layer, _)| kind == "SPLINE" && layer == "TEXT"));
 }

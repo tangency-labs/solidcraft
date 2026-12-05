@@ -3,7 +3,8 @@
 
 use std::f64::consts::TAU;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -114,7 +115,7 @@ fn ball_joint_reports_preserve_negative_pitch_and_whole_turn_branches() {
 #[test]
 fn ball_reporting_refuses_degrees_that_would_overflow() {
     let (s, joint) = joint_at("ball", &[0.0; 3]);
-    let (model, mut map) = super::model_of(&s, solidcore_record::Vec3::ZERO).unwrap();
+    let (model, mut map) = super::model_of(&s, solidcraft_kernel::api::record::Vec3::ZERO).unwrap();
     let trajectory = solidcraft_dynamics::simulate(&model, &solidcraft_dynamics::Settings::rk4(0.001, 0.001, 0.001)).unwrap();
     let first = &trajectory.samples[0];
     // The reusable inverse can return finite radians whose degree representation overflows.
@@ -305,10 +306,11 @@ fn geared_bars_keep_their_ratio() {
 }
 
 #[test]
-fn a_geared_follower_at_its_stop_holds_the_mechanism_still() {
-    // The gear asks the right bar past a narrow limit, and the design clamps it there. In the
-    // run the stop pins the follower while the link pins the driver to it, so the bars stay
-    // where they are, and the reply says so.
+fn a_geared_follower_rides_its_stop_and_the_link_gives_way() {
+    // The gear asks the right bar past a narrow limit, and the design clamps it there. The
+    // run starts with the follower at its limit (`at_stop`, and a warning names the link);
+    // the left bar falls and the follower follows the gear back inside its range until the
+    // gear asks past the other end, where the link gives way and the left bar swings on.
     let mut s = Session::default();
     frame(&mut s);
     bar(&mut s, "Left", 0.0);
@@ -319,14 +321,31 @@ fn a_geared_follower_at_its_stop_holds_the_mechanism_still() {
     let r = run(&mut s, "motion.simulate", json!({"duration": 0.5, "output_interval": 0.05}));
     assert_eq!(r["links"], json!([0]));
     let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
-    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("hold the mechanism still"))), "{warnings:?}");
-    for smp in r["samples"].as_array().unwrap() {
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("sits at a stop"))), "{warnings:?}");
+    let samples = r["samples"].as_array().unwrap();
+    let first = samples.first().unwrap();
+    assert!((joint_value(first, 1) + 17.0).abs() < 1e-6, "{}", first["joints"]);
+    assert!(first["joints"][1]["at_stop"][0] == json!(true), "{}", first["joints"]);
+    let mut gave_way = false;
+    let mut driver_at_contact = 0.0;
+    for smp in samples {
         let (a, b) = (joint_value(smp, 0), joint_value(smp, 1));
-        assert!((a - 90.0).abs() < 1e-6 && (b + 17.0).abs() < 1e-6, "{smp}");
-        assert!(smp["joints"][1]["at_stop"][0] == json!(true), "{smp}");
+        assert!((-17.0 - 1e-6..=17.0 + 1e-6).contains(&b), "t={}: {b}", smp["time"]);
+        if b >= 17.0 - 1e-6 {
+            if !gave_way {
+                driver_at_contact = a;
+            }
+            gave_way = true;
+        } else if !gave_way {
+            // The gear holds: b = −0.5·a + 28°, until the follower reaches its other limit.
+            assert!((b + 0.5 * a - 28.0).abs() < 1e-4, "t={}: {a} and {b}", smp["time"]);
+        }
     }
+    assert!(gave_way, "the gear never asked past the other end");
+    // The left bar swings on past the contact; nothing locks.
+    let last = samples.last().unwrap();
+    assert!((joint_value(last, 0) - driver_at_contact).abs() > 1.0, "the driver froze at the contact: {}", last["joints"]);
 }
-
 #[test]
 fn unsupported_joints_are_named() {
     let mut s = Session::default();

@@ -1,8 +1,8 @@
 //! Planar Form walls assembled from the exact native sheet and its boundary curves.
 use crate::kernel::history::{BodyHistory, Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use crate::{DocError, Result, kernel};
-use solidcore_record::Vec3;
-use solidcore_record::brep::{Curve, Shell};
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::brep::{Curve, Shell};
 use std::collections::BTreeSet;
 
 const MAX_EDGES: usize = 4096;
@@ -71,7 +71,7 @@ pub(crate) fn build(body: &kernel::Body, thickness: f64, symmetric: bool) -> Res
     let wall = kernel::stitch(&parts, tolerance)?;
     if wall.is_surface()
         || wall.shell_count() != 1
-        || wall.record().material_regions().len() != 1
+        || wall.material_region_count() != 1
         || wall.face_count() != parts.iter().map(|part| part.face_count()).sum::<usize>()
         || !kernel::validity(&wall).ok()
     {

@@ -16,6 +16,7 @@ pub(crate) mod detail;
 pub(crate) mod dimension;
 pub(crate) mod export;
 mod first_sheet;
+pub(crate) mod gdt;
 pub(crate) mod note;
 mod panels;
 pub(crate) mod placement;
@@ -33,6 +34,7 @@ pub struct State {
     options: Option<Tool>,
     placement: Option<placement::Placement>,
     note: Option<note::Draft>,
+    gdt: Option<gdt::Draft>,
     view_edit: Option<panels::ViewEdit>,
     detail: Option<detail::Draft>,
     export: Option<export::ExportForm>,
@@ -100,6 +102,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.options = None;
         app.drawing_workspace.placement = None;
         app.drawing_workspace.note = None;
+        app.drawing_workspace.gdt = None;
         app.drawing_workspace.view_edit = None;
         app.drawing_workspace.detail = None;
         app.drawing_workspace.dimension = None;
@@ -315,6 +318,16 @@ pub(crate) fn placing_note(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Note(None))
 }
 
+/// Whether a GD&T tool or editor is open: it takes the sheet's clicks while it picks or places.
+pub(crate) fn gdt_takes_clicks(app: &SolveApp) -> bool {
+    matches!(app.drawing_workspace.options, Some(Tool::Gdt(_) | Tool::Datum(_))) && gdt::takes_clicks(app)
+}
+
+/// Whether a GD&T tool or editor is open.
+pub(crate) fn gdt_open(app: &SolveApp) -> bool {
+    matches!(app.drawing_workspace.options, Some(Tool::Gdt(_) | Tool::Datum(_)))
+}
+
 pub(crate) fn placing_dimension(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Dimension(None))
 }
@@ -400,6 +413,10 @@ pub(crate) fn follow_selection(app: &mut SolveApp) {
             Some("dimension")
         } else if drawing.notes.by_id(object).is_some() {
             Some("note")
+        } else if drawing.feature_frame(object).is_some() {
+            Some("feature_frame")
+        } else if drawing.datum_feature(object).is_some() {
+            Some("datum_feature")
         } else {
             None
         }
@@ -441,6 +458,9 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         print::start(app);
         return true;
     }
+    // The File menu's current-view DXF entry exports the sheet when a drawing is open.
+    let sheet_dxf = id == "file.export_view_dxf" && app.session.open_drawing.is_some();
+    let id = if sheet_dxf { "drawing.export" } else { id };
     if !active(app) || !can_open_options(id) {
         return false;
     }
@@ -449,6 +469,8 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         "drawing.view.projected.planned" => "drawing.view.projected",
         "drawing.dimension" => "drawing.dimension.add",
         "drawing.note" => "drawing.note.add",
+        "drawing.gdt" => "drawing.gdt.frame.add",
+        "drawing.datum" => "drawing.gdt.datum.add",
         "drawing.parts_list" => "drawing.table.add",
         command => command,
     };
@@ -463,7 +485,18 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
             app.drawing_workspace.placement = placement::Placement::new(app);
             app.drawing_workspace.options = Some(Tool::Base);
         }
+        "drawing.gdt" => {
+            gdt::start(app, gdt::Kind::Frame, None);
+            app.drawing_workspace.options = Tool::for_command(id);
+        }
+        "drawing.datum" => {
+            gdt::start(app, gdt::Kind::Datum, None);
+            app.drawing_workspace.options = Tool::for_command(id);
+        }
         _ => app.drawing_workspace.options = Tool::for_command(id),
+    }
+    if sheet_dxf {
+        app.drawing_workspace.export.get_or_insert_default().format = export::DXF_FORMAT;
     }
     true
 }
@@ -608,6 +641,8 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "dimension" => ("drawing.dimension.edit", "dimension"),
         "note" => ("drawing.note.edit", "note"),
         "parts_list" => ("drawing.table.edit", "table"),
+        "feature_frame" => ("drawing.gdt.frame.edit", "frame"),
+        "datum_feature" => ("drawing.gdt.datum.edit", "datum"),
         _ => return,
     };
     let Ok(drawing) = app.session.drawing(command) else { return };
@@ -616,6 +651,8 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "dimension" => drawing.dimension(object).is_some(),
         "note" => drawing.notes.by_id(object).is_some(),
         "parts_list" => drawing.tables.by_id(object).is_some(),
+        "feature_frame" => drawing.feature_frame(object).is_some(),
+        "datum_feature" => drawing.datum_feature(object).is_some(),
         _ => false,
     };
     if !exists {
@@ -633,9 +670,16 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "dimension" => Tool::Dimension(Some(object)),
         "note" => Tool::Note(Some(object)),
         "parts_list" => Tool::PartsList(Some(object)),
+        "feature_frame" => Tool::Gdt(Some(object)),
+        "datum_feature" => Tool::Datum(Some(object)),
         _ => return,
     };
     close_panel(app);
+    match tool {
+        Tool::Gdt(_) => gdt::start(app, gdt::Kind::Frame, Some(object)),
+        Tool::Datum(_) => gdt::start(app, gdt::Kind::Datum, Some(object)),
+        _ => {}
+    }
     app.drawing_workspace.options = Some(tool);
 }
 
@@ -1345,6 +1389,8 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     } else if let Some(Tool::Note(selected)) = app.drawing_workspace.options {
         note::editor(app, ui, selected);
+    } else if let Some(Tool::Gdt(_) | Tool::Datum(_)) = app.drawing_workspace.options {
+        gdt::panel(app, ui);
     } else if let Some(Tool::Edit(view)) = app.drawing_workspace.options {
         if panels::view_editor(app, ui, view) {
             close_panel(app);
@@ -1364,7 +1410,12 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
             close_panel(app);
         }
     } else if let Some(tool) = app.drawing_workspace.options {
-        panels::tool_body(app, ui, tool);
+        if let Some((command, params)) = panels::tool_body(app, ui, tool) {
+            // A refused change leaves the list as it was, and says why; the box reads the record again next frame.
+            if let Err(error) = app.session.execute(command, &params) {
+                app.set_status(error.to_string(), true);
+            }
+        }
         if panels::footer(ui, tool) {
             close_panel(app);
         }
@@ -1518,6 +1569,38 @@ mod tests {
         h.app.run("drawing.create", serde_json::json!({})).unwrap();
         h.app.run("drawing.view.base", serde_json::json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
         h.app.session.open_drawing
+    }
+
+    /// A placed dimension that reads the view's foreshortened length can be switched to the
+    /// model's true length, and back, from its options (#23014).
+    #[test]
+    fn a_placed_dimension_switches_between_projected_and_true_readings() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        drawing_with_a_view(&mut h).unwrap();
+        let view =
+            h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","view":"iso","scale":"1:1","position_mm":[300,150]})).unwrap()["view"].clone();
+        h.app.run("drawing.dimension.add", json!({"view":view,"kind":{"length":{"edge":[20,0,3]}}})).unwrap();
+        let id = h.app.session.drawing("test").unwrap().dimensions[0].id;
+        let value = |h: &mut Harness| {
+            let dimension = solidcraft_engine::doc::ids::encode(id);
+            h.app.run("drawing.dimension.inspect", json!({"dimension": dimension})).unwrap()["value"].as_f64().unwrap()
+        };
+        let projected = value(&mut h);
+        assert!(projected < 39.0, "the isometric view foreshortens the 40 mm edge: {projected}");
+        edit_object(&mut h.app, "dimension", id);
+        h.frames(4);
+        for (option, expected) in [("True model", 40.0), ("Projected", projected)] {
+            crate::test_support::click(&mut h, "dialog:Value");
+            crate::test_support::click(&mut h, &format!("dialog:Value:{option}"));
+            crate::test_support::click(&mut h, "dialog:button::Apply");
+            assert!((value(&mut h) - expected).abs() < 1e-6, "{option}: {}", value(&mut h));
+        }
+        // Each Apply is one undo step.
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!((value(&mut h) - 40.0).abs() < 1e-6, "undone: {}", value(&mut h));
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert!((value(&mut h) - projected).abs() < 1e-6, "redone: {}", value(&mut h));
     }
 
     /// A design saved with a drawing and opened again shows that drawing when Drawing is entered,
@@ -1814,6 +1897,97 @@ mod tests {
         assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
     }
 
+    /// A view of an assembly with an exploded view offers it in the view's panel: picking it and OK
+    /// saves the view drawing that exploded view, and picking Assembled puts it back. A projected
+    /// view also offers Same as parent, which it shows until it picks its own. A design with no
+    /// exploded views has no such row.
+    #[test]
+    fn a_views_panel_picks_an_exploded_view() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing_view::Exploded;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("component.create", json!({"name": "Base", "grounded": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": "Arm", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 10]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1"})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        assert!(crate::scenario::handle_at("drawing:edit:exploded").is_none(), "no exploded views, no choice");
+        close_panel(&mut h.app);
+
+        h.app.run("explode.create", json!({"name": "Apart", "moves": [{"occurrence": "Arm:1", "translate": [0, 0, 30]}]})).unwrap();
+        let apart = h.app.session.doc.assembly.exploded.iter().find(|v| v.name == "Apart").unwrap().id;
+        h.frames(4);
+        let made = h.app.run("drawing.view.projected", json!({"parent": made["view"], "side": "right"})).unwrap();
+        let right = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        let drawn = |h: &Harness, id: u64| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            (drawing.resolve_view(id).unwrap().exploded.value, drawing.view(id).unwrap().settings.exploded)
+        };
+        // The base view picks Apart, then Assembled; the projected view follows it, then sets its
+        // own and goes back to following.
+        for (id, pick, expected, own) in [
+            (view, "Apart", Exploded::View(apart), Some(Exploded::View(apart))),
+            (right, "Assembled", Exploded::Assembled, Some(Exploded::Assembled)),
+            (right, "Same as parent", Exploded::View(apart), None),
+            (view, "Assembled", Exploded::Assembled, Some(Exploded::Assembled)),
+        ] {
+            edit(&mut h.app, id, egui::pos2(400.0, 300.0));
+            h.frames(4);
+            h.step(&json!({"click": {"handle": "drawing:edit:exploded"}})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": pick})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": "OK"})).unwrap();
+            h.frames(2);
+            assert_eq!(drawn(&h, id), (expected, own), "{pick}");
+            assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
+        }
+        assert_eq!(drawn(&h, right), (Exploded::Assembled, None), "the projected view follows its parent");
+    }
+
+    /// A view of a folded sheet metal part lists its press-in hardware holes in its panel, as a flat pattern
+    /// view does: a click adds the callout on the hole's edge, as one undo step.
+    #[test]
+    fn a_model_views_panel_adds_a_hardware_callout() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+        h.app.run("sheet.manage_rules", rule).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sheet.flange", json!({"sketch": "Base", "body_name": "Plate"})).unwrap();
+        h.app.run("sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20})).unwrap();
+        h.app.run("sheet.hardware", json!({"kind": "flush_nut", "thread": "M5", "position": [20, 30, 2]})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front"})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "FLUSH NUT M5"})).unwrap();
+        h.frames(2);
+        let notes = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().notes.len();
+        assert_eq!(notes(&h), 1, "the click added the callout");
+        h.step(&json!({"key":"Z", "cmd": true})).unwrap();
+        h.settle();
+        assert_eq!(notes(&h), 0, "one undo step takes it away");
+    }
+
     /// A blank sheet's ribbon offers every tool that has a working panel: a click opens it.
     #[test]
     fn a_blank_sheets_working_tools_open_from_the_ribbon() {
@@ -1828,6 +2002,8 @@ mod tests {
             ("DRAWING LAYOUT", "drawing.view.base.planned", Tool::Base),
             ("DRAWING ANNOTATE", "drawing.dimension", Tool::Dimension(None)),
             ("DRAWING ANNOTATE", "drawing.note", Tool::Note(None)),
+            ("DRAWING ANNOTATE", "drawing.gdt", Tool::Gdt(None)),
+            ("DRAWING ANNOTATE", "drawing.datum", Tool::Datum(None)),
             ("DRAWING PARTS", "drawing.parts_list", Tool::PartsList(None)),
             ("DRAWING REVIEW", "drawing.export", Tool::Export),
         ] {

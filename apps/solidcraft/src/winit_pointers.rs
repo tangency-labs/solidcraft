@@ -1,0 +1,193 @@
+//! The window's pointer events from winit, source and all, for the app's raw input stream
+//! (`solidcraft_ui_egui::input_sources`, docs/input-sources.md). egui-winit still makes egui's own
+//! events from the same window events; this keeps what they drop: which device it was, each
+//! touch's force and the pen's angle where the platform gives one.
+//!
+//! What winit 0.30 does not give (for a later native-pen change): it has no pen events. On
+//! Windows a pen's `WM_POINTER` messages arrive as touches (with its pressure as the force), on
+//! macOS and X11 a tablet pen moves the mouse, and Wayland's tablet protocol is not read. Tilt,
+//! twist, barrel buttons, the eraser and hover are therefore missing on the desktop, and on
+//! Windows a pen is reported as a touch.
+
+use std::time::Instant;
+
+use egui::Pos2;
+use solidcraft_ui_egui::input_sources::{MAX_CONTACTS, Phase, PointerEvent, PointerFrame, Source, Tilt};
+use winit::event::{ElementState, Force, MouseButton, TouchPhase, WindowEvent};
+
+/// The mouse's id in the stream; touches use winit's own ids.
+const MOUSE: i64 = -1;
+
+/// The window's pointer events since the last frame.
+pub struct WinitPointers {
+    frame: PointerFrame,
+    start: Instant,
+    /// Where the mouse cursor is, in points.
+    cursor: Option<Pos2>,
+    /// The mouse buttons held, as a web `buttons` bitmask.
+    buttons: u16,
+    /// The touches down now, first first: the first is the primary one.
+    touches: Vec<u64>,
+}
+
+impl Default for WinitPointers {
+    fn default() -> Self {
+        Self { frame: PointerFrame::default(), start: Instant::now(), cursor: None, buttons: 0, touches: Vec::new() }
+    }
+}
+
+/// A mouse button's bit in a web `buttons` bitmask and its web `button` number; `None` for a
+/// further button, which has neither.
+fn button_bits(button: MouseButton) -> Option<(u16, u8)> {
+    Some(match button {
+        MouseButton::Left => (1, 0),
+        MouseButton::Right => (2, 2),
+        MouseButton::Middle => (4, 1),
+        MouseButton::Back => (8, 3),
+        MouseButton::Forward => (16, 4),
+        MouseButton::Other(_) => return None,
+    })
+}
+
+/// Physical pixels to points; `None` for a scale or position that is not a usable number.
+fn points(x: f64, y: f64, pixels_per_point: f32) -> Option<Pos2> {
+    let pos = egui::pos2(x as f32, y as f32) / pixels_per_point;
+    (pixels_per_point.is_finite() && pixels_per_point > 0.0 && pos.is_finite()).then_some(pos)
+}
+
+impl WinitPointers {
+    /// Note one window event of the main window.
+    pub fn note(&mut self, event: &WindowEvent, pixels_per_point: f32) {
+        let time = self.start.elapsed().as_secs_f64();
+        let mouse = |phase, pos, buttons, button| PointerEvent { buttons, button, ..PointerEvent::new(Source::Mouse, MOUSE, phase, pos, time) };
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let Some(pos) = points(position.x, position.y, pixels_per_point) else { return };
+                self.cursor = Some(pos);
+                self.frame.push(mouse(Phase::Move, pos, self.buttons, None));
+            }
+            WindowEvent::CursorEntered { .. } => {
+                if let Some(pos) = self.cursor {
+                    self.frame.push(mouse(Phase::Enter, pos, self.buttons, None));
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if let Some(pos) = self.cursor {
+                    self.frame.push(mouse(Phase::Leave, pos, self.buttons, None));
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let bits = button_bits(*button);
+                let pressed = *state == ElementState::Pressed;
+                if let Some((bit, _)) = bits {
+                    if pressed {
+                        self.buttons |= bit;
+                    } else {
+                        self.buttons &= !bit;
+                    }
+                }
+                let Some(pos) = self.cursor else { return };
+                let phase = if pressed { Phase::Down } else { Phase::Up };
+                self.frame.push(mouse(phase, pos, self.buttons, bits.map(|(_, number)| number)));
+            }
+            WindowEvent::Touch(touch) => {
+                let Some(pos) = points(touch.location.x, touch.location.y, pixels_per_point) else { return };
+                let phase = match touch.phase {
+                    TouchPhase::Started => Phase::Down,
+                    TouchPhase::Moved => Phase::Move,
+                    TouchPhase::Ended => Phase::Up,
+                    TouchPhase::Cancelled => Phase::Cancel,
+                };
+                if phase == Phase::Down && !self.touches.contains(&touch.id) && self.touches.len() < MAX_CONTACTS {
+                    self.touches.push(touch.id);
+                }
+                let is_primary = self.touches.first() == Some(&touch.id);
+                if matches!(phase, Phase::Up | Phase::Cancel) {
+                    self.touches.retain(|t| *t != touch.id);
+                }
+                // The same bits, so every winit id stays its own (ids past i64::MAX turn negative).
+                let id = i64::from_ne_bytes(touch.id.to_ne_bytes());
+                let mut e = PointerEvent::new(Source::Touch, id, phase, pos, time);
+                e.is_primary = is_primary;
+                e.buttons = u16::from(matches!(phase, Phase::Down | Phase::Move));
+                e.button = matches!(phase, Phase::Down | Phase::Up).then_some(0);
+                e.sample.pressure = touch.force.map(|f| f.normalized() as f32);
+                if let Some(Force::Calibrated { altitude_angle: Some(altitude), .. }) = touch.force {
+                    e.sample.tilt = Tilt { altitude: Some(altitude as f32), ..Tilt::default() };
+                }
+                self.frame.push(e);
+            }
+            WindowEvent::Focused(false) => {
+                self.buttons = 0;
+                self.touches.clear();
+                self.frame.lost = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// The events since the last frame, once.
+    pub fn take(&mut self) -> PointerFrame {
+        std::mem::take(&mut self.frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, Touch};
+
+    fn touch(id: u64, phase: TouchPhase, x: f64, force: Option<Force>) -> WindowEvent {
+        WindowEvent::Touch(Touch { device_id: DeviceId::dummy(), phase, location: PhysicalPosition::new(x, 40.0), force, id })
+    }
+
+    /// Mouse motion and buttons come through as the mouse, in points, with the held buttons.
+    #[test]
+    fn the_mouse_stays_the_mouse() {
+        let mut p = WinitPointers::default();
+        p.note(&WindowEvent::CursorMoved { device_id: DeviceId::dummy(), position: PhysicalPosition::new(200.0, 100.0) }, 2.0);
+        p.note(&WindowEvent::MouseInput { device_id: DeviceId::dummy(), state: ElementState::Pressed, button: MouseButton::Right }, 2.0);
+        p.note(&WindowEvent::MouseInput { device_id: DeviceId::dummy(), state: ElementState::Released, button: MouseButton::Right }, 2.0);
+        let f = p.take();
+        assert_eq!(f.events.len(), 3);
+        assert!(f.events.iter().all(|e| e.source == Source::Mouse && e.sample.pos == egui::pos2(100.0, 50.0)));
+        assert_eq!((f.events[1].phase, f.events[1].buttons, f.events[1].button), (Phase::Down, 2, Some(2)));
+        assert_eq!((f.events[2].phase, f.events[2].buttons), (Phase::Up, 0));
+        assert!(p.take().is_empty(), "taken once");
+    }
+
+    /// Touches keep their own ids, the first one down is primary, and the force is kept (with the
+    /// pen's altitude where iOS gives it).
+    #[test]
+    fn touches_keep_force_and_order() {
+        let mut p = WinitPointers::default();
+        p.note(&touch(5, TouchPhase::Started, 10.0, Some(Force::Normalized(0.25))), 1.0);
+        let calibrated = Force::Calibrated { force: 2.0, max_possible_force: 4.0, altitude_angle: Some(std::f64::consts::FRAC_PI_2) };
+        p.note(&touch(6, TouchPhase::Started, 20.0, Some(calibrated)), 1.0);
+        p.note(&touch(5, TouchPhase::Ended, 10.0, None), 1.0);
+        let f = p.take();
+        assert_eq!(f.events.len(), 3);
+        assert!(f.events.iter().all(|e| e.source == Source::Touch));
+        assert_eq!((f.events[0].id, f.events[0].is_primary, f.events[0].sample.pressure), (5, true, Some(0.25)));
+        assert_eq!((f.events[1].id, f.events[1].is_primary, f.events[1].sample.pressure), (6, false, Some(0.5)));
+        assert_eq!(f.events[1].sample.tilt.altitude, Some(std::f32::consts::FRAC_PI_2));
+        assert_eq!((f.events[2].phase, f.events[2].buttons), (Phase::Up, 0));
+    }
+
+    /// Unusable scales and positions are dropped; losing the focus loses every contact.
+    #[test]
+    fn hostile_values_and_lost_focus() {
+        let mut p = WinitPointers::default();
+        p.note(&WindowEvent::CursorMoved { device_id: DeviceId::dummy(), position: PhysicalPosition::new(f64::NAN, 1.0) }, 1.0);
+        p.note(&WindowEvent::CursorMoved { device_id: DeviceId::dummy(), position: PhysicalPosition::new(1.0, 1.0) }, 0.0);
+        p.note(&touch(1, TouchPhase::Started, f64::INFINITY, None), 1.0);
+        p.note(&touch(u64::MAX, TouchPhase::Started, 1.0, Some(Force::Normalized(f64::NAN))), 1.0);
+        p.note(&WindowEvent::Focused(false), 1.0);
+        let f = p.take();
+        assert_eq!(f.events.len(), 1);
+        assert_eq!(f.events[0].id, -1, "the id keeps its bits");
+        assert_eq!(f.events[0].sample.pressure, None);
+        assert!(f.lost);
+    }
+}

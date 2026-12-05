@@ -142,6 +142,8 @@ pub struct Harness {
     pub opened: Vec<String>,
     /// The last frame's painted shapes.
     pub shapes: Vec<egui::epaint::ClippedShape>,
+    /// The last frame's `raw.events` as seen inside the pass before `end_pass` clears them.
+    pub last_raw_events: Vec<egui::Event>,
     /// Files the scenario saves and opens live here; file pickers answer from it.
     pub dir: PathBuf,
     /// The file the next Open picker returns (a `choose_file` step).
@@ -195,6 +197,7 @@ impl Harness {
             output: Default::default(),
             opened: Vec::new(),
             shapes: Vec::new(),
+            last_raw_events: Vec::new(),
             dir: scratch_dir(),
             next_file: Rc::new(RefCell::new(None)),
             queue: None,
@@ -275,15 +278,31 @@ impl Harness {
         self.frame_with_taps(events, crate::pencil::PlatformTaps { pen_release, ..Default::default() });
     }
 
+    /// One frame with the platform's raw pointer events beside egui's (`input_sources`), as the
+    /// web app hands them over.
+    pub fn frame_with_input(&mut self, events: Vec<egui::Event>, input: crate::input_sources::PointerFrame) {
+        let mut raw = self.input(events);
+        self.app.raw_input_hook_with_input(&self.ctx, &mut raw, input);
+        self.run_raw(raw);
+    }
+
     /// One frame with what the platform says about its taps (a pen tip lifted, a finger down).
     pub fn frame_with_taps(&mut self, events: Vec<egui::Event>, taps: crate::pencil::PlatformTaps) {
         let mut raw = self.input(events);
         self.app.raw_input_hook_with_taps(&self.ctx, &mut raw, taps);
+        self.run_raw(raw);
+    }
+
+    /// Run one frame of prepared input.
+    fn run_raw(&mut self, raw: egui::RawInput) {
         let app = &mut self.app;
+        let mut last_raw_events = Vec::new();
         let mut out = self.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
+            last_raw_events = ui.ctx().input(|i| i.raw.events.clone());
         });
+        self.last_raw_events = last_raw_events;
         // Nothing is painted: drop the frame's texture changes.
         out.textures_delta.clear();
         self.opened.extend(out.platform_output.commands.iter().filter_map(|c| match c {
@@ -392,6 +411,7 @@ impl Harness {
             || crate::open_meshing::active(&self.app)
             || self.app.stand_up_later.is_some()
             || self.app.op_check.busy()
+            || crate::pattern_skip::busy(&self.app)
             || !crate::drawing_jobs::idle(&self.app))
             && began.elapsed() < std::time::Duration::from_secs(120)
         {
@@ -462,7 +482,14 @@ impl Harness {
     fn reveal_widget(&mut self, text: &str, near: Option<&str>) -> Result<[f64; 2], String> {
         let find = |h: &Self| match near {
             Some(label) => h.widget_near(text, label),
-            None => h.widget(text),
+            // A window with Apply calls its OK button Done: a step that says OK finds it too.
+            None => h.widget(text).or_else(|| (text == "OK").then(|| h.widget("Done")).flatten()).or_else(|| {
+                // A clipped tool editor can have bounds before its accessibility node is visible.
+                let rect = rect_of(&format!("dialog:widget:{text}"))?;
+                h.app.dialog.as_ref()?;
+                let point = rect.center();
+                Some([f64::from(point.x), f64::from(point.y)])
+            }),
         };
         for _ in 0..32 {
             let point = find(self).ok_or_else(|| format!("no widget `{text}` on screen"))?;

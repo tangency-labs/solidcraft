@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     Bom, BomParams, ComponentMetadataParams, ComponentMetadataResult, ComponentMetadataSetParams, ComponentMetadataSetResult,
@@ -27,6 +28,7 @@ fn schemas_and_the_key_check_agree() {
             "material",
             "name_split",
             "part_number",
+            "part_number_expression",
             "properties",
             "revision",
             "values",

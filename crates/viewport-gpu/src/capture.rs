@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_viewport::hatch::Hatch;
 use solidcraft_viewport::surface::OpaqueSurface;
 use solidcraft_viewport::{AnalysisMode, Camera, Rgb, SECTION_CAP, Scene, SceneMesh, UpAxis};
@@ -63,6 +63,8 @@ struct State {
     /// The last picture's scene key and accessibility map version (each picture uploads anew).
     key: u64,
     access_version: u64,
+    /// Keys of live [`CaptureSequence`] instances whose uploaded scene buffers must be retained.
+    active_sequences: Vec<u64>,
     /// The resolve textures cleared before their first resolve (tests count them).
     #[cfg(test)]
     resolve_clears: u32,
@@ -110,6 +112,7 @@ impl Capturer {
                 gpu: Some(Gpu { device, queue, renderer, background }),
                 key: 0,
                 access_version: 0,
+                active_sequences: Vec::new(),
                 #[cfg(test)]
                 resolve_clears: 0,
             }),
@@ -262,28 +265,54 @@ impl Capturer {
         frame.hl_slot = Arc::new(Mutex::new(Some(highlight.unwrap_or_default())));
         let result = self.picture(state, &frame, scene.background.unwrap_or(BACKGROUND), scene.background_middle, scene.transparent, [width, height]);
         // Each capture uploads its own scene. Release the picture's buffers after readback or
-        // error so a long-lived capturer keeps its pipelines without holding the last mesh.
+        // error so a long-lived capturer keeps its pipelines without holding the last mesh,
+        // while keeping any active capture sequence's scene alive.
         if let Some(gpu) = &mut state.gpu {
-            gpu.renderer.retain_views(&[]);
+            gpu.renderer.retain_views(&state.active_sequences);
         }
         result
     }
 
-    /// `frame` drawn over the `background` gradient (through `middle` halfway when given, #9230;
-    /// none when `transparent`: the parts library's cards), read back as straight RGBA, and what
-    /// it drew (read while the caller holds `state`).
-    fn picture(
-        &self,
-        state: &mut State,
-        frame: &Frame,
-        (top, bottom): (Rgb, Rgb),
-        middle: Option<Rgb>,
-        transparent: bool,
-        [width, height]: [u32; 2],
-    ) -> Result<(Vec<u8>, DrawStats)> {
-        let Gpu { device, queue, renderer, background: background_pipeline } = state.gpu.as_mut().ok_or_else(closed)?;
-        let (device, queue) = (&*device, &*queue);
-        let scopes = error_scopes(device);
+    /// Begin a multi-frame capture sequence on an `Arc<Capturer>`: builds and retains the GPU
+    /// scene, offscreen targets, and readback buffer once so each [`CaptureSequence::render`]
+    /// call only updates the camera and rigid motion slots.
+    pub fn begin_sequence(self: &Arc<Self>, scene: &Scene, width: u32, height: u32) -> Result<CaptureSequence> {
+        self.begin_sequence_with(CapturerRef::Shared(Arc::clone(self)), scene, width, height)
+    }
+
+    /// [`Capturer::begin_sequence`] for a `'static` shared capturer.
+    pub fn begin_sequence_static(&'static self, scene: &Scene, width: u32, height: u32) -> Result<CaptureSequence> {
+        self.begin_sequence_with(CapturerRef::Static(self), scene, width, height)
+    }
+
+    fn begin_sequence_with(&self, capturer: CapturerRef, scene: &Scene, width: u32, height: u32) -> Result<CaptureSequence> {
+        if !(1..=self.max_side).contains(&width) || !(1..=self.max_side).contains(&height) {
+            return Err(GpuError::Render(format!("a picture is 1 to {} pixels a side, not {width} × {height}", self.max_side)));
+        }
+        let slot = Arc::new(Mutex::new(Some(scene_geometry(scene))));
+        let mut state = self.state.lock().map_err(|_| GpuError::Render("an earlier picture failed on this device".into()))?;
+        let state = &mut *state;
+        let gpu = state.gpu.as_ref().ok_or_else(closed)?;
+        if self.probe_lost(gpu) {
+            return Err(GpuError::DeviceLost);
+        }
+        state.key = state.key.wrapping_add(1).max(1);
+        let seq_key = state.key;
+        let targets = {
+            let scopes = error_scopes(&gpu.device);
+            let res = self.create_targets(gpu, scene.background.unwrap_or(BACKGROUND), scene.background_middle, [width, height]);
+            if let Some(e) = caught(scopes) {
+                return Err(GpuError::Render(e));
+            }
+            res?
+        };
+        state.active_sequences.push(seq_key);
+        let template = frame_with_slot(scene, &Camera::default(), [width, height], seq_key, slot, None);
+        Ok(CaptureSequence { capturer, seq_key, radius: scene.radius, transparent: scene.transparent, width, height, template, targets })
+    }
+
+    fn create_targets(&self, gpu: &Gpu, (top, bottom): (Rgb, Rgb), middle: Option<Rgb>, [width, height]: [u32; 2]) -> Result<SequenceTargets> {
+        let device = &gpu.device;
         let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
         let texture = |label: &str, format: wgpu::TextureFormat, samples: u32, usage: wgpu::TextureUsages| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -302,31 +331,85 @@ impl Capturer {
         let depth = texture("sc_capture_depth", self.depth, self.samples, wgpu::TextureUsages::RENDER_ATTACHMENT);
         let (resolved_view, depth_view) = (resolved.create_view(&Default::default()), depth.create_view(&Default::default()));
         let multisampled_view = multisampled.as_ref().map(|t| t.create_view(&Default::default()));
-        let (background, background_count) = match background_vertices(device, top, middle, bottom) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = caught(scopes);
-                return Err(e);
+        let (background, background_count) = background_vertices(device, top, middle, bottom)?;
+        let row = width * 4;
+        let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sc_capture_read"),
+            size: u64::from(padded) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Ok(SequenceTargets {
+            resolved,
+            resolved_view,
+            multisampled,
+            multisampled_view,
+            depth,
+            depth_view,
+            background,
+            background_count,
+            read,
+            row,
+            padded,
+            size,
+        })
+    }
+
+    /// `frame` drawn over the `background` gradient (through `middle` halfway when given, #9230;
+    /// none when `transparent`: the parts library's cards), read back as straight RGBA, and what
+    /// it drew (read while the caller holds `state`).
+    fn picture(
+        &self,
+        state: &mut State,
+        frame: &Frame,
+        bg: (Rgb, Rgb),
+        middle: Option<Rgb>,
+        transparent: bool,
+        [width, height]: [u32; 2],
+    ) -> Result<(Vec<u8>, DrawStats)> {
+        let targets = {
+            let gpu = state.gpu.as_ref().ok_or_else(closed)?;
+            let scopes = error_scopes(&gpu.device);
+            let res = self.create_targets(gpu, bg, middle, [width, height]);
+            if let Some(e) = caught(scopes) {
+                return Err(GpuError::Render(e));
             }
+            res?
         };
+        self.draw_into_targets(state, &targets, frame, transparent, [width, height], 0)
+    }
+
+    fn draw_into_targets(
+        &self,
+        state: &mut State,
+        targets: &SequenceTargets,
+        frame: &Frame,
+        transparent: bool,
+        [width, height]: [u32; 2],
+        slot: u64,
+    ) -> Result<(Vec<u8>, DrawStats)> {
+        let Gpu { device, queue, renderer, background: background_pipeline } = state.gpu.as_mut().ok_or_else(closed)?;
+        let (device, queue) = (&*device, &*queue);
+        let scopes = error_scopes(device);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sc_capture") });
         // Multisampled, the picture's texture is written only by the resolve: cleared first, or
         // some AMD Radeon Direct3D 12 drivers read it back black or as garbage (#10140), as the
         // viewport's resolve targets showed nothing until they were cleared (#6828).
-        let _cleared = crate::view::clear_resolve_targets(&mut encoder, multisampled_view.is_some().then_some(&resolved_view));
+        let _cleared = crate::view::clear_resolve_targets(&mut encoder, targets.multisampled_view.is_some().then_some(&targets.resolved_view));
         #[cfg(test)]
         {
             state.resolve_clears += _cleared;
         }
-        renderer.prepare(device, queue, &mut encoder, frame);
+        renderer.prepare_slot(slot, device, queue, &mut encoder, frame);
         if let Some(reason) = renderer.take_refused_upload() {
             let _ = caught(scopes);
             return Err(GpuError::Render(reason));
         }
         {
-            let (view, resolve_target, store) = match &multisampled_view {
-                Some(ms) => (ms, Some(&resolved_view), wgpu::StoreOp::Discard),
-                None => (&resolved_view, None, wgpu::StoreOp::Store),
+            let (view, resolve_target, store) = match &targets.multisampled_view {
+                Some(ms) => (ms, Some(&targets.resolved_view), wgpu::StoreOp::Discard),
+                None => (&targets.resolved_view, None, wgpu::StoreOp::Store),
             };
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -338,7 +421,7 @@ impl Capturer {
                         ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
+                        view: &targets.depth_view,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(crate::view::far_depth(crate::view::reversed_depth(Some(self.depth)))),
                             store: wgpu::StoreOp::Discard,
@@ -354,50 +437,52 @@ impl Capturer {
             // transparent picture: the pass cleared to transparent black).
             if !transparent {
                 pass.set_pipeline(background_pipeline);
-                pass.set_vertex_buffer(0, background.slice(..));
-                pass.draw(0..background_count, 0..1);
+                pass.set_vertex_buffer(0, targets.background.slice(..));
+                pass.draw(0..targets.background_count, 0..1);
             }
-            renderer.paint(frame, &mut pass, [0.0, 0.0, width as f32, height as f32]);
+            renderer.paint_view(slot, frame, &mut pass, [0.0, 0.0, width as f32, height as f32]);
         }
-        let row = width * 4;
-        let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let read = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sc_capture_read"),
-            size: u64::from(padded) * u64::from(height),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         encoder.copy_texture_to_buffer(
-            resolved.as_image_copy(),
+            targets.resolved.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
-                buffer: &read,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(height) },
+                buffer: &targets.read,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(targets.padded), rows_per_image: Some(height) },
             },
-            size,
+            targets.size,
         );
         let submission = queue.submit([encoder.finish()]);
         // Waiting on a device the submission found lost would panic inside wgpu.
         if self.is_lost() {
+            let _ = caught(scopes);
             return Err(GpuError::DeviceLost);
         }
         if let Some(e) = caught(scopes) {
             return Err(GpuError::Render(e));
         }
-        let slice = read.slice(..);
+        struct UnmapGuard<'a>(&'a wgpu::Buffer);
+        impl Drop for UnmapGuard<'_> {
+            fn drop(&mut self) {
+                self.0.unmap();
+            }
+        }
+        let slice = targets.read.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
+        let unmap_guard = UnmapGuard(&targets.read);
         device
             .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(TIMEOUT) })
             .map_err(|e| GpuError::Render(format!("waiting for the picture: {e}")))?;
         read_back(&rx)?;
         let data = slice.get_mapped_range().map_err(|e| GpuError::Render(format!("reading the picture back: {e}")))?;
-        let mut rgba = Vec::with_capacity((row as usize) * (height as usize));
-        for r in data.chunks(padded as usize).take(height as usize) {
-            rgba.extend_from_slice(r.get(..row as usize).unwrap_or_default());
+        let mut rgba = Vec::with_capacity((targets.row as usize) * (height as usize));
+        for r in data.chunks(targets.padded as usize).take(height as usize) {
+            rgba.extend_from_slice(r.get(..targets.row as usize).unwrap_or_default());
         }
-        if rgba.len() != (row as usize) * (height as usize) {
+        drop(data);
+        drop(unmap_guard);
+        if rgba.len() != (targets.row as usize) * (height as usize) {
             return Err(GpuError::Render("the picture read back short".into()));
         }
         let stats = renderer.stats().lock().map(|s| *s).unwrap_or_default();
@@ -408,6 +493,91 @@ impl Capturer {
     pub fn png(&self, scene: &Scene, cam: &Camera, width: u32, height: u32) -> Result<Vec<u8>> {
         let rgba = self.rgba(scene, cam, width, height)?;
         solidcraft_viewport::png(width as usize, height as usize, rgba).ok_or_else(|| GpuError::Render("PNG encoding failed".into()))
+    }
+}
+
+enum CapturerRef {
+    Shared(Arc<Capturer>),
+    Static(&'static Capturer),
+}
+
+impl std::ops::Deref for CapturerRef {
+    type Target = Capturer;
+    fn deref(&self) -> &Capturer {
+        match self {
+            CapturerRef::Shared(c) => c,
+            CapturerRef::Static(c) => c,
+        }
+    }
+}
+
+struct SequenceTargets {
+    resolved: wgpu::Texture,
+    resolved_view: wgpu::TextureView,
+    multisampled: Option<wgpu::Texture>,
+    multisampled_view: Option<wgpu::TextureView>,
+    depth: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    background: wgpu::Buffer,
+    background_count: u32,
+    read: wgpu::Buffer,
+    row: u32,
+    padded: u32,
+    size: wgpu::Extent3d,
+}
+
+/// An active multi-frame GPU capture sequence sharing uploaded geometry, offscreen targets, and
+/// staging readback buffers across frames.
+pub struct CaptureSequence {
+    capturer: CapturerRef,
+    seq_key: u64,
+    radius: f64,
+    transparent: bool,
+    width: u32,
+    height: u32,
+    template: Frame,
+    targets: SequenceTargets,
+}
+
+impl CaptureSequence {
+    /// What a picture's reply names as its renderer (`gpu` or `gpu-software`).
+    pub fn renderer(&self) -> &'static str {
+        self.capturer.renderer()
+    }
+
+    /// Whether the sequence renders against a transparent background rather than an opaque backdrop.
+    pub fn is_transparent(&self) -> bool {
+        self.transparent
+    }
+
+    /// Render one frame of the sequence at camera `cam` with the given rigid motion slots.
+    pub fn render(&mut self, cam: &Camera, motions: &[(u32, crate::view::MotionRows)]) -> Result<Vec<u8>> {
+        let mut state = self.capturer.state.lock().map_err(|_| GpuError::Render("an earlier picture failed on this device".into()))?;
+        if self.capturer.probe_lost(state.gpu.as_ref().ok_or_else(closed)?) {
+            return Err(GpuError::DeviceLost);
+        }
+        let eye = cam.eye().to_f32();
+        self.template.view_proj = cam.view_proj(f64::from(self.width) / f64::from(self.height.max(1)), self.radius.max(1.0)).to_f32();
+        self.template.back = cam.back().to_f32();
+        self.template.eye = [eye[0], eye[1], eye[2], if cam.fov > 0.0 { 1.0 } else { 0.0 }];
+        self.template.sky = sky_uniform(cam.up);
+        self.template.motions = crate::view::Motions::new(motions.iter().copied());
+        let _keep_alive = (&self.targets.resolved, &self.targets.multisampled, &self.targets.depth);
+        self.capturer
+            .draw_into_targets(&mut state, &self.targets, &self.template, self.transparent, [self.width, self.height], self.seq_key)
+            .map(|(rgba, _)| rgba)
+    }
+}
+
+impl Drop for CaptureSequence {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.capturer.state.lock() {
+            state.active_sequences.retain(|&k| k != self.seq_key);
+            let active = state.active_sequences.clone();
+            if let Some(gpu) = &mut state.gpu {
+                gpu.renderer.retain_views(&active);
+            }
+        }
     }
 }
 
@@ -479,6 +649,14 @@ impl Headless {
             }
         }
     }
+
+    /// Start a multi-frame GPU capture sequence, or `None` when using the CPU rasterizer.
+    pub fn begin_sequence(&self, scene: &Scene, width: u32, height: u32) -> std::result::Result<Option<CaptureSequence>, String> {
+        match self {
+            Headless::Gpu(c) => c.begin_sequence_static(scene, width, height).map(Some).map_err(|e| e.to_string()),
+            Headless::Cpu => Ok(None),
+        }
+    }
 }
 
 /// `scene` drawn by [`headless`] under `policy` ([`Headless::rgba`]).
@@ -516,6 +694,17 @@ fn slots(m: &SceneMesh) -> Vec<([u8; 4], Option<&OpaqueSurface>)> {
 /// The frame parameters of a picture: the scene's own geometry as the model scene (key `key`),
 /// the camera, the section, the analysis, and the silhouette outlines of the default visual style.
 fn frame(scene: &Scene, cam: &Camera, [width, height]: [u32; 2], key: u64, access: Option<AccessMap>) -> Frame {
+    frame_with_slot(scene, cam, [width, height], key, Arc::new(Mutex::new(Some(scene_geometry(scene)))), access)
+}
+
+fn frame_with_slot(
+    scene: &Scene,
+    cam: &Camera,
+    [width, height]: [u32; 2],
+    key: u64,
+    slot: crate::view::SceneSlot,
+    access: Option<AccessMap>,
+) -> Frame {
     let empty = || Arc::new(Mutex::new(None));
     let eye = cam.eye().to_f32();
     let cap = scene.cap.unwrap_or(SECTION_CAP);
@@ -525,11 +714,11 @@ fn frame(scene: &Scene, cam: &Camera, [width, height]: [u32; 2], key: u64, acces
         product: false,
         upload_error: None,
         key,
-        slot: Arc::new(Mutex::new(Some(scene_geometry(scene)))),
+        slot,
         sketch_key: 0,
         sketch_slot: empty(),
-        hl_key: 0,
-        hl_slot: empty(),
+        hl_key: key,
+        hl_slot: Arc::new(Mutex::new(Some(Default::default()))),
         pv_key: 0,
         pv_slot: empty(),
         pv_hide: false,
@@ -582,23 +771,25 @@ fn frame(scene: &Scene, cam: &Camera, [width, height]: [u32; 2], key: u64, acces
 /// written.
 pub fn scene_geometry(scene: &Scene) -> GpuScene {
     let by_part = scene.part_hatch.is_some() && !scene.clip.is_empty();
+    let slot_of = |slot: u32| if slot < crate::view::MAX_MOTIONS { slot } else { crate::view::UNMOVED_SLOT };
     // Per body, its colours' stable entries (by part), and the stable palette they make.
-    let mut own: Vec<HashMap<([u8; 4], Option<FinishKey>), PaletteIndex>> = Vec::new();
+    let mut own: Vec<HashMap<([u8; 4], Option<FinishKey>, u32), PaletteIndex>> = Vec::new();
     let mut stable: Vec<[u8; 4]> = Vec::new();
-    let mut hatches: Vec<(PaletteIndex, Hatch)> = Vec::new();
+    let mut hatches: Vec<(PaletteIndex, Hatch, u32)> = Vec::new();
     // The finishes the stable entries carry.
     let mut finishes: Vec<(PaletteIndex, &OpaqueSurface)> = Vec::new();
     if by_part {
         for m in &scene.meshes {
+            let slot = slot_of(m.motion_slot);
             let mut map = HashMap::new();
             for (rgba, finish) in slots(m) {
-                let key = (rgba, finish.map(finish_key));
+                let key = (rgba, finish.map(finish_key), slot);
                 if map.contains_key(&key) {
                     continue;
                 }
                 let i = PaletteIndex(u32::try_from(stable.len()).unwrap_or(0));
                 stable.push(rgba);
-                hatches.push((i, m.hatch));
+                hatches.push((i, m.hatch, slot));
                 if let Some(surface) = finish {
                     finishes.push((i, surface));
                 }
@@ -608,16 +799,20 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         }
     }
     let mut palette = Palette::with_stable(stable);
-    for (i, h) in hatches {
+    for (i, h, slot) in hatches {
         palette.set_hatch(i, h);
+        if slot != crate::view::UNMOVED_SLOT {
+            palette.set_motion(i, slot);
+        }
     }
     for (i, surface) in finishes {
         palette.set_material(i, Material::of(surface));
     }
     let mut sc = GpuScene::with_palette(palette);
     // The entries the colours with a finish take: the same colour and finish share one.
-    let mut finished: HashMap<([u8; 4], Option<FinishKey>), PaletteIndex> = HashMap::new();
+    let mut finished: HashMap<([u8; 4], Option<FinishKey>, u32), PaletteIndex> = HashMap::new();
     for (mi, m) in scene.meshes.iter().enumerate() {
+        let slot = slot_of(m.motion_slot);
         // Each face with a look of its own: its colour and its finish (a face without one takes
         // the body's).
         let faces: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
@@ -625,10 +820,11 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         for (ti, t) in mesh.triangles.iter().enumerate() {
             let (colour, finish) = mesh.tri_face.get(ti).copied().and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
             let rgba = palette_colour(m, colour);
-            let key = (rgba, finish.map(finish_key));
+            let key = (rgba, finish.map(finish_key), slot);
             let col = match own.get(mi).and_then(|o| o.get(&key)) {
                 Some(i) => *i,
                 None => match finish {
+                    None if slot != crate::view::UNMOVED_SLOT => Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot),
                     None => sc.color(rgba),
                     Some(surface) => match finished.get(&key) {
                         Some(i) => *i,
@@ -638,12 +834,16 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
                             match i {
                                 Some(i) => {
                                     palette.set_material(i, Material::of(surface));
+                                    if slot != crate::view::UNMOVED_SLOT {
+                                        palette.set_motion(i, slot);
+                                    }
                                     finished.insert(key, i);
                                     i
                                 }
                                 // The palette is full: the face is drawn with the entry its
                                 // colour already has, as `intern` does, and no other entry's
                                 // finish is written.
+                                None if slot != crate::view::UNMOVED_SLOT => palette.intern_moved(rgba, slot),
                                 None => sc.color(rgba),
                             }
                         }
@@ -652,10 +852,16 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             };
             let [Some(a), Some(b), Some(c)] = t.map(|k| mesh.positions.get(k as usize).copied()) else { continue };
             let flat = (b - a).cross(c - a).normalized().unwrap_or(Vec3::Z);
-            for (k, p) in t.iter().zip([a, b, c]) {
+            // A mesh with values gives each vertex its own ([`SceneMesh::values`]), a triangle
+            // only when all three corners have a finite one: a corner without (a point not
+            // measured) would spread into the others'.
+            let values = m.values.as_ref().and_then(|v| match t.map(|k| v.get(k as usize).copied().filter(|x| x.is_finite())) {
+                [Some(x), Some(y), Some(z)] => Some([x, y, z]),
+                _ => None,
+            });
+            for ((k, p), value) in t.iter().zip([a, b, c]).zip(values.map_or([None; 3], |v| v.map(Some))) {
                 let n = mesh.normals.get(*k as usize).copied().filter(|n| n.is_finite() && n.len() > 0.5).unwrap_or(flat);
-                // A mesh with values gives each vertex its own ([`SceneMesh::values`]).
-                match m.values.as_ref().and_then(|v| v.get(*k as usize)).copied() {
+                match value {
                     Some(value) if m.glass() => sc.glass_tri_value(p.to_f32(), n.to_f32(), col, value),
                     Some(value) if m.closed => sc.tri_value(p.to_f32(), n.to_f32(), col, value),
                     Some(value) => sc.open_tri_value(p.to_f32(), n.to_f32(), col, value),
@@ -674,7 +880,9 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         }
     }
     for l in &scene.lines {
-        let col = sc.color([l.color.0, l.color.1, l.color.2, alpha(l.alpha)]);
+        let slot = slot_of(l.motion_slot);
+        let rgba = [l.color.0, l.color.1, l.color.2, alpha(l.alpha)];
+        let col = if slot != crate::view::UNMOVED_SLOT { Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot) } else { sc.color(rgba) };
         for w in l.points.windows(2) {
             sc.line(w[0].to_f32(), w[1].to_f32(), col, l.width as f32, l.on_top);
         }
@@ -842,6 +1050,7 @@ mod tests {
             closed: true,
             hatch: Default::default(),
             values: None,
+            motion_slot: 0,
         };
         let geometry = |opacity: f32| scene_geometry(&Scene { meshes: vec![mesh(opacity)], ..Default::default() });
 
@@ -905,6 +1114,101 @@ mod tests {
         let state = capturer.state.lock().unwrap();
         let renderer = &state.gpu.as_ref().unwrap().renderer;
         assert_eq!(renderer.uploads().geometry, 0, "the renderer released the model scene after readback");
+    }
+
+    #[test]
+    fn overhang_colors_only_the_part_above_the_plate_and_past_the_limit() {
+        use solidcraft_viewport::{SceneAnalysis, StandardView};
+
+        let capturer = match Capturer::headless_single_sample(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error @ GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("{error}"),
+        };
+        const SIDE: u32 = 192;
+        const RADIUS: f64 = 4.0;
+        // A nominal 45° limit and the 0.05° tolerance supplied by the analysis.
+        const EFFECTIVE_LIMIT: f64 = 45.05;
+        let picture = |mesh, cam: &Camera, level| {
+            let scene = Scene {
+                meshes: vec![SceneMesh::sheet(Arc::new(mesh), Rgb(45, 85, 180))],
+                radius: RADIUS,
+                analysis: Some(SceneAnalysis {
+                    mode: AnalysisMode::Overhang { direction: Vec3::Z, angle: EFFECTIVE_LIMIT, plate_level: Some(level) },
+                    colors: solidcraft_color::AnalysisColors::DEFAULT,
+                }),
+                ..Default::default()
+            };
+            capturer.rgba(&scene, cam, SIDE, SIDE).unwrap()
+        };
+        let sample = |rgba: &[u8], cam: &Camera, point| {
+            let (x, y, _) = cam.to_screen(point, f64::from(SIDE), f64::from(SIDE), RADIUS).unwrap();
+            let i = ((y.floor() as u32 * SIDE + x.floor() as u32) * 4) as usize;
+            <[u8; 4]>::try_from(&rgba[i..i + 4]).unwrap()
+        };
+        let warning = |[r, g, _, _]: [u8; 4]| r > g.saturating_add(45);
+        let unchanged = |[r, _, b, _]: [u8; 4]| b > r.saturating_add(45);
+
+        // Planar seats around the effective limit, beside an underside that curves from 0° to 80°.
+        let seats: [(f64, f64, bool); 4] = [(-2.75, 45.0, false), (-2.20, 45.01, false), (-1.65, 45.05, false), (-1.10, 45.06, true)];
+        let underside = |angle: f64| {
+            let (sine, cosine) = angle.to_radians().sin_cos();
+            Vec3::new(0.0, -cosine, -sine)
+        };
+        let mut mesh = Mesh::default();
+        for (face, (x, angle, _)) in seats.into_iter().enumerate() {
+            let [left, right] = [x - 0.22, x + 0.22];
+            let slope = angle.to_radians().tan();
+            let at = mesh.positions.len() as u32;
+            mesh.positions.extend([
+                Vec3::new(left, slope, -1.0),
+                Vec3::new(right, slope, -1.0),
+                Vec3::new(right, -slope, 1.0),
+                Vec3::new(left, -slope, 1.0),
+            ]);
+            mesh.normals.extend([underside(angle); 4]);
+            mesh.triangles.extend([[at, at + 1, at + 2], [at, at + 2, at + 3]]);
+            mesh.tri_face.extend([face as u32; 2]);
+        }
+        for angle in (0..=80_u32).step_by(2) {
+            let normal = underside(f64::from(angle));
+            let at = mesh.positions.len() as u32;
+            mesh.positions.extend([normal + Vec3::X, normal + Vec3::new(3.0, 0.0, 0.0)]);
+            mesh.normals.extend([normal; 2]);
+            if angle > 0 {
+                mesh.triangles.extend([[at - 2, at, at + 1], [at - 2, at + 1, at - 1]]);
+                mesh.tri_face.extend([seats.len() as u32; 2]);
+            }
+        }
+        let mut cam = Camera { distance: 11.0, ..Default::default() };
+        cam.set_view(StandardView::Front);
+        let rgba = picture(mesh, &cam, -1.0);
+        for (x, angle, should_warn) in seats {
+            let seat = sample(&rgba, &cam, Vec3::new(x, 0.0, 0.0));
+            assert!(if should_warn { warning(seat) } else { unchanged(seat) }, "seat at {angle}°: {seat:?}");
+        }
+        let curve_at = |angle| sample(&rgba, &cam, underside(angle) + Vec3::new(2.0, 0.0, 0.0));
+        let (shallower, steeper) = (curve_at(30.0), curve_at(59.0));
+        assert!(unchanged(shallower), "the 30° part of the curve: {shallower:?}");
+        assert!(warning(steeper), "the 59° part of the same curve: {steeper:?}");
+
+        // Look up at the same downward face on the bed and lifted above it. At a large
+        // offset, position and plate level both round to f32 for display.
+        cam.set_view(StandardView::Bottom);
+        for level in [0.0, 100_000.003] {
+            cam.target.z = level;
+            let face = Mesh {
+                positions: vec![Vec3::new(-1.0, -1.0, level), Vec3::new(-1.0, 1.0, level), Vec3::new(1.0, 1.0, level), Vec3::new(1.0, -1.0, level)],
+                normals: vec![-Vec3::Z; 4],
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+                tri_face: vec![0, 0],
+                ..Default::default()
+            };
+            let resting = sample(&picture(face.clone(), &cam, level), &cam, cam.target);
+            let lifted = sample(&picture(face, &cam, level - 0.25), &cam, cam.target);
+            assert!(unchanged(resting), "the face at bed height {level}: {resting:?}");
+            assert!(warning(lifted), "the face 0.25 mm above bed height {level}: {lifted:?}");
+        }
     }
 
     /// A closed capturer has dropped its device and everything it drew with, and a picture asked
@@ -1286,9 +1590,73 @@ mod tests {
             closed: true,
             hatch: Default::default(),
             values: None,
+            motion_slot: 0,
         };
         let sc = scene_geometry(&Scene { meshes: vec![mesh], ..Default::default() });
         assert_eq!(sc.tris.len(), 0);
         assert_eq!(color(&sc, &sc.glass), Some([0, 255, 0, 128]), "the face's own colour at the body's alpha");
+    }
+
+    #[test]
+    fn a_capture_sequence_reuses_scene_and_moves_slotted_bodies() {
+        let capturer = match Capturer::headless_single_sample(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let capturer = Arc::new(capturer);
+        let wide = Arc::new(Mesh {
+            positions: vec![Vec3::new(-1.0, 0.0, -0.5), Vec3::new(0.2, 0.0, -0.5), Vec3::new(-0.4, 0.0, 0.6)],
+            ..(*sheet()).clone()
+        });
+        let shift = Vec3::new(0.6, 0.0, 0.3);
+        let shifted = Arc::new(Mesh { positions: wide.positions.iter().map(|p| *p + shift).collect(), ..(*wide).clone() });
+        let cam = Camera { distance: 6.0, ..Camera::default() };
+        let expected =
+            capturer.rgba(&Scene { meshes: vec![SceneMesh::solid(shifted, Rgb(200, 30, 30))], ..Default::default() }, &cam, 64, 64).unwrap();
+        let mut base_mesh = SceneMesh::solid(wide, Rgb(200, 30, 30));
+        base_mesh.motion_slot = 1;
+        let base_scene = Scene { meshes: vec![base_mesh], ..Default::default() };
+        let mut seq = capturer.begin_sequence(&base_scene, 64, 64).unwrap();
+        let frame0 = seq.render(&cam, &[]).unwrap();
+        let rows: crate::view::MotionRows = [[1.0, 0.0, 0.0, shift.x as f32], [0.0, 1.0, 0.0, shift.y as f32], [0.0, 0.0, 1.0, shift.z as f32]];
+        let frame1 = seq.render(&cam, &[(1, rows)]).unwrap();
+        assert_ne!(frame0, frame1);
+        let differ = expected.chunks(4).zip(frame1.chunks(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 8)).count();
+        assert!(differ <= 4, "{differ} pixels differ from single-frame shifted mesh");
+        drop(seq);
+        let state = capturer.state.lock().unwrap();
+        assert!(state.active_sequences.is_empty());
+        assert_eq!(state.gpu.as_ref().unwrap().renderer.uploads().geometry, 0);
+    }
+
+    #[test]
+    fn sequence_views_survive_interleaved_still_and_second_sequence() {
+        let capturer = match Capturer::headless_single_sample(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let capturer = Arc::new(capturer);
+        let cam = Camera { distance: 6.0, ..Camera::default() };
+        let scene_a = Scene { meshes: vec![SceneMesh::solid(sheet(), Rgb(220, 30, 30))], ..Default::default() };
+        let shifted = Arc::new(Mesh { positions: sheet().positions.iter().map(|p| *p + Vec3::new(0.8, 0.0, 0.0)).collect(), ..(*sheet()).clone() });
+        let scene_b = Scene { meshes: vec![SceneMesh::solid(shifted, Rgb(30, 220, 30))], ..Default::default() };
+        let empty = Scene::default();
+
+        let mut seq_a = capturer.begin_sequence(&scene_a, 64, 64).unwrap();
+        let a_first = seq_a.render(&cam, &[]).unwrap();
+        // A still picture in between must not evict seq_a's retained view.
+        let still = capturer.rgba(&empty, &cam, 64, 64).unwrap();
+        assert_ne!(a_first, still);
+        let a_after_still = seq_a.render(&cam, &[]).unwrap();
+        assert_eq!(a_first, a_after_still);
+
+        // Interleaving a second sequence B must keep A's and B's retained models distinct.
+        let mut seq_b = capturer.begin_sequence(&scene_b, 64, 64).unwrap();
+        let b_frame = seq_b.render(&cam, &[]).unwrap();
+        assert_ne!(a_first, b_frame);
+        let a_after_b = seq_a.render(&cam, &[]).unwrap();
+        assert_eq!(a_first, a_after_b);
     }
 }

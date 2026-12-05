@@ -1,7 +1,8 @@
 //! Regression tests: freshly drawn rectangles take every ordinary edit without being reported
 //! over-constrained (dragging, dimensioning, pinning the centre, making them square).
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
@@ -39,6 +40,199 @@ fn healthy(s: &mut Session, what: &str) -> i64 {
 }
 
 const KINDS: [&str; 3] = ["center", "two", "three"];
+
+/// Equal is part of creation: the initial coordinates and the persistent relation agree, and
+/// dimensioning just one side subsequently drives both sides.
+#[test]
+fn equal_rectangles_start_square_and_keep_one_size() {
+    for (command, params, area, freedom) in [
+        ("two_point", json!({"p0": [1, 1], "p1": [21, 15]}), 400.0, 3),
+        ("center", json!({"center": [3, 2], "corner": [13, 9]}), 400.0, 3),
+        ("three_point", json!({"p0": [1, 2], "p1": [4, 6], "p2": [-1, 6]}), 25.0, 4),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let mut params = params;
+        params["equal"] = json!(true);
+        params["connect"] = json!(false);
+        let r = run(&mut s, &format!("sketch.rectangle.{command}"), params);
+        let l = ids(&r["curves"]);
+        let sk = active(&s);
+        let a = sk.curve_index(&l[0]).unwrap();
+        let b = sk.curve_index(&l[1]).unwrap();
+        assert!(
+            sk.constraints
+                .iter()
+                .any(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::Equal { a: x, b: y } if (x == a && y == b) || (x == b && y == a)))
+        );
+        let (count, actual, ok) = profile(&s);
+        assert!(ok && count == 1 && near(actual, area), "{command}: {actual}, expected {area}");
+        assert_eq!(healthy(&mut s, command), freedom);
+        run(&mut s, "sketch.dimension", json!({"entities": [l[0]], "value": 16}));
+        let (count, actual, ok) = profile(&s);
+        assert!(ok && count == 1 && near(actual, 256.0), "{command}: {actual}");
+        assert_eq!(healthy(&mut s, command), freedom - 1);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(active(&s).curves.is_empty(), "{command}: creation is one undo step");
+    }
+}
+
+/// A square has x, y and side length free while its bottom stays horizontal. Removing the
+/// rotatable mode's one horizontal adds only its angle; Equal must survive sizing and turning.
+#[test]
+fn equal_rectangles_keep_their_size_when_the_rotatable_mode_releases_the_angle() {
+    for (cmd, params) in [
+        ("sketch.rectangle.two_point", json!({"p0": [1, 1], "p1": [21, 15]})),
+        ("sketch.rectangle.center", json!({"center": [3, 2], "corner": [13, 9]})),
+    ] {
+        for rotatable in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            let mut params = params.clone();
+            params["equal"] = json!(true);
+            params["rotatable"] = json!(rotatable);
+            params["connect"] = json!(false);
+            let r = run(&mut s, cmd, params);
+            let l = ids(&r["curves"]);
+            assert_eq!(healthy(&mut s, cmd), 3, "{cmd}/{rotatable}: x, y and side length");
+            assert_eq!(constraints_of(&mut s, "equal").len(), 1, "{cmd}/{rotatable}");
+            let (count, area, ok) = profile(&s);
+            assert!(ok && count == 1 && near(area, 400.0), "{cmd}/{rotatable}: {area}");
+            if rotatable {
+                let horizontal = constraints_of(&mut s, "horizontal");
+                assert_eq!(horizontal.len(), 1, "{cmd}: only one orientation constraint");
+                run(&mut s, "sketch.delete", json!({"entities": horizontal}));
+                assert_eq!(healthy(&mut s, cmd), 4, "{cmd}: x, y, side length and angle");
+            } else {
+                assert_eq!(constraints_of(&mut s, "horizontal").len(), 2, "{cmd}: the fixed mode is retained");
+                assert_eq!(constraints_of(&mut s, "vertical").len(), 2, "{cmd}: the fixed mode is retained");
+            }
+            run(&mut s, "sketch.dimension", json!({"entities": [l[0]], "value": 16}));
+            assert_eq!(healthy(&mut s, cmd), if rotatable { 3 } else { 2 }, "{cmd}/{rotatable}: one size drives both sides");
+            let (count, area, ok) = profile(&s);
+            assert!(ok && count == 1 && near(area, 256.0), "{cmd}/{rotatable}: {area}");
+            run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.start", l[0]), "b": "origin"}));
+            assert_eq!(healthy(&mut s, cmd), i64::from(rotatable), "{cmd}/{rotatable}: pinning removes the two translations");
+            if rotatable {
+                // A 16 mm square turned 45 degrees has opposite corner (0, 16 sqrt(2)).
+                run(&mut s, "sketch.move_point", json!({"point": format!("{}.end", l[1]), "to": [0.0, 16.0 * std::f64::consts::SQRT_2]}));
+                assert_eq!(healthy(&mut s, cmd), 1, "{cmd}: only the angle remains free");
+                let sk = active(&s);
+                let side = |id: &str| {
+                    let points = sk.curves[sk.curve_index(id).unwrap()].kind.point_ids();
+                    sk.point(points[1]).unwrap() - sk.point(points[0]).unwrap()
+                };
+                let (bottom, right) = (side(&l[0]), side(&l[1]));
+                assert!(bottom.y.abs() > 1.0, "{cmd}: the square turned");
+                assert!(near(bottom.len(), 16.0) && near(right.len(), 16.0), "{cmd}: both sides keep the one size");
+                assert!(bottom.dot(right).abs() < 1e-6, "{cmd}: the square keeps its right angle");
+                let (count, area, ok) = profile(&s);
+                assert!(ok && count == 1 && near(area, 256.0), "{cmd}: turning keeps the square's area: {area}");
+            }
+        }
+    }
+}
+
+#[test]
+fn equal_three_point_rectangles_preserve_the_first_edge_and_the_side() {
+    for (cursor, opposite) in [([-1, 6], [0.0, 9.0]), ([7, 1], [8.0, 3.0])] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let r = run(&mut s, "sketch.rectangle.three_point", json!({"p0": [1, 2], "p1": [4, 6], "p2": cursor, "equal": true, "connect": false}));
+        let sk = active(&s);
+        let l = ids(&r["curves"]);
+        let at = |curve: &str, end: usize| {
+            let c = &sk.curves[sk.curve_index(curve).unwrap()];
+            sk.point(c.kind.point_ids()[end]).unwrap()
+        };
+        for (point, want) in [(at(&l[0], 0), [1.0, 2.0]), (at(&l[0], 1), [4.0, 6.0]), (at(&l[1], 1), opposite)] {
+            assert!(near(point.x, want[0]) && near(point.y, want[1]), "{cursor:?}: {point:?}, expected {want:?}");
+        }
+    }
+}
+
+#[test]
+fn equal_rectangles_can_start_from_an_axis_aligned_cursor() {
+    for (command, params, want) in [
+        ("two_point", json!({"p0": [0, 0], "p1": [0, 5]}), 25.0),
+        ("center", json!({"center": [0, 0], "corner": [0, -5]}), 100.0),
+        ("three_point", json!({"p0": [1, 2], "p1": [4, 6], "p2": [4, 6]}), 25.0),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let mut params = params;
+        params["equal"] = json!(true);
+        params["connect"] = json!(false);
+        run(&mut s, &format!("sketch.rectangle.{command}"), params);
+        let (count, area, ok) = profile(&s);
+        assert!(ok && count == 1 && near(area, want), "{command}: {area}");
+    }
+}
+
+#[test]
+fn equal_rectangles_preserve_parameter_corners_and_refuse_conflicting_ones_atomically() {
+    for command in ["two_point", "center"] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "parameters.add", json!({"name": "W", "expression": "20 mm"}));
+        let params = if command == "center" {
+            json!({"center": ["-W / 2", "-W / 2"], "corner": ["W / 2", "W / 2"], "equal": true, "connect": false})
+        } else {
+            json!({"p0": ["-W / 2", "-W / 2"], "p1": ["W / 2", "W / 2"], "equal": true, "connect": false})
+        };
+        run(&mut s, &format!("sketch.rectangle.{command}"), params.clone());
+        run(&mut s, "parameters.change", json!({"name": "W", "expression": "30 mm"}));
+        let (_, area, ok) = profile(&s);
+        // A centre-to-corner span is half a side, an opposite-corner span the full side.
+        let want = if command == "center" { 3600.0 } else { 900.0 };
+        assert!(ok && near(area, want), "{command}: {area}");
+        let mut refused = Session::default();
+        run(&mut refused, "sketch.create", json!({"plane": "XY"}));
+        run(&mut refused, "parameters.add", json!({"name": "W", "expression": "20 mm"}));
+        let mut conflicting = params;
+        conflicting[if command == "center" { "corner" } else { "p1" }] = json!(["W / 2", "W"]);
+        let before = refused.doc.clone();
+        let undo = refused.undo.len();
+        assert!(refused.execute(&format!("sketch.rectangle.{command}"), &conflicting).is_err());
+        assert_eq!(refused.doc, before, "{command}: a conflicting square changed the design");
+        assert_eq!(refused.undo.len(), undo);
+    }
+}
+
+#[test]
+fn dimensioned_equal_rectangles_need_only_one_typed_size() {
+    for (command, params) in [
+        ("two_point", json!({"p0": [1, 1], "p1": [21, 15]})),
+        ("center", json!({"center": [3, 2], "corner": [13, 9]})),
+        ("three_point", json!({"p0": [1, 2], "p1": [4, 6], "p2": [-1, 6]})),
+        ("rounded", json!({"p0": [1, 1], "p1": [21, 15], "radius": 2})),
+    ] {
+        for role in ["width", "height"] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            let mut params = params.clone();
+            params["equal"] = json!(true);
+            params["connect"] = json!(false);
+            let r = run(
+                &mut s,
+                "sketch.draw.dimensioned",
+                json!({
+                    "command": format!("sketch.rectangle.{command}"), "params": params,
+                    "dimensions": {(role): 20}, "as_drawn": true,
+                }),
+            );
+            assert!(r["dimensions"][role].is_object(), "{command}/{role}: {r}");
+            assert_eq!(r["dimensions"].as_object().unwrap().len(), 1, "Equal already fixes the other size: {r}");
+            let (count, area, ok) = profile(&s);
+            let want = 400.0 - if command == "rounded" { (4.0 - std::f64::consts::PI) * 4.0 } else { 0.0 };
+            assert!(ok && count == 1 && near(area, want), "{command}/{role}: {area}");
+            assert_eq!(healthy(&mut s, command), if command == "three_point" { 3 } else { 2 });
+            run(&mut s, "edit.undo", json!({}));
+            assert!(active(&s).curves.is_empty(), "{command}/{role}: creation and dimension undo together");
+        }
+    }
+}
 
 #[test]
 fn fresh_rectangles_have_the_expected_freedom() {

@@ -3,7 +3,7 @@
 //! records, then made into bodies from those records alone. Records from a file are hostile: a
 //! broken one fails its import with the reason, never a panic.
 
-use super::super::{IDENTITY, StepNode, step_import};
+use super::super::{IDENTITY, StepMetadata, StepNode, step_import};
 use super::{ImportRecords, RecordBody, RecordMesh, SharedRecords, records_import, records_noted, records_text};
 use crate::measure;
 use solidcore_record::brep::{self, Brep};
@@ -34,6 +34,7 @@ fn kept(text: &str) -> ImportRecords {
     let tree = vec![StepNode {
         name: "part".into(),
         transform: IDENTITY,
+        metadata: StepMetadata::default(),
         bodies: (0..bodies.len()).collect(),
         items: Vec::new(),
         left_out: Vec::new(),
@@ -508,7 +509,7 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
     records.system = "FreeCAD".into();
 
     let text = records_text(&records).unwrap();
-    let (want_hash, want_len) = super::super::text_key(&text);
+    let (want_hash, want_len, _) = super::super::text_key(&text, None);
     let want_sha = format!("{:x}", Sha256::digest(text.as_bytes()));
 
     let first = records.digest().unwrap();
@@ -522,7 +523,7 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
     cloned.warnings.push("clone note".into());
     let cloned_text = records_text(&cloned).unwrap();
     let cloned_digest = cloned.digest().unwrap();
-    assert_eq!((cloned_digest.hash, cloned_digest.bytes), super::super::text_key(&cloned_text));
+    assert_eq!((cloned_digest.hash, cloned_digest.bytes, None), super::super::text_key(&cloned_text, None));
     assert_eq!(cloned_digest.sha256, format!("{:x}", Sha256::digest(cloned_text.as_bytes())));
     assert_ne!(cloned_digest.sha256, want_sha);
 
@@ -531,7 +532,7 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
     records.invalidate_digest();
     let mutated_text = records_text(&records).unwrap();
     let mutated_digest = records.digest().unwrap();
-    assert_eq!((mutated_digest.hash, mutated_digest.bytes), super::super::text_key(&mutated_text));
+    assert_eq!((mutated_digest.hash, mutated_digest.bytes, None), super::super::text_key(&mutated_text, None));
     assert_eq!(mutated_digest.sha256, format!("{:x}", Sha256::digest(mutated_text.as_bytes())));
 }
 
@@ -591,6 +592,7 @@ fn parallel_records_import_preserves_order_geometry_copies_and_placements() {
     let tree = vec![StepNode {
         name: "Asm".into(),
         transform: IDENTITY,
+        metadata: StepMetadata::default(),
         bodies: (0..8).collect(),
         items: Vec::new(),
         left_out: Vec::new(),
@@ -759,6 +761,7 @@ fn parallel_records_import_matches_serial_and_respects_cancellation() {
     combined.tree.push(StepNode {
         name: "assembly".into(),
         transform: IDENTITY,
+        metadata: StepMetadata::default(),
         bodies: indices,
         items: Vec::new(),
         left_out: Vec::new(),

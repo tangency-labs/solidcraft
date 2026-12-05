@@ -318,6 +318,45 @@ fn a_part_already_open_is_reused_and_stays_open() {
 }
 
 #[test]
+fn finish_edit_waits_for_the_browser_to_save_an_already_open_part() {
+    let mut f = assembly("browser-finish");
+    f.app.preferences.update_changed_links = false;
+    let mut opened = Session::default();
+    opened.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+    crate::documents::open_tab(&mut f.app, opened).unwrap();
+    crate::documents::switch(&mut f.app, 0);
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert!(!context(&f.app).opened);
+    f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+
+    let (started, writes) = std::sync::mpsc::channel();
+    f.app.services.persist_design = Some(Box::new(move |path, bytes| {
+        let (done, result) = std::sync::mpsc::channel();
+        started.send((path, bytes, done)).unwrap();
+        result
+    }));
+
+    finish(&mut f.app);
+    let (path, bytes, done) = writes.try_recv().unwrap();
+    assert_eq!(std::path::Path::new(&path), f.plate_file);
+    tick(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file) && f.app.session.is_dirty());
+    assert!(f.app.edit_in_place.finish_after_save.is_some(), "Finish Edit must wait for the browser's write");
+
+    std::fs::write(&path, bytes).unwrap();
+    done.send(Ok(())).unwrap();
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.folder.join("case.solidcraft")));
+    assert!(f.app.edit_in_place.active.is_none());
+    assert_eq!(f.app.docs.count(), 2, "the already-open part's tab stays");
+    assert!((volume(&f.app) - 8000.0).abs() < 1e-6);
+    let saved = crate::documents::session_at(&f.app, &path).unwrap();
+    assert!(!saved.is_dirty());
+    assert!((volume_of(saved, "") - 7000.0).abs() < 1e-6);
+}
+
+#[test]
 fn a_turned_placement_draws_the_assembly_turned_the_other_way() {
     let mut f = assembly("turned");
     // A quarter turn about Z through the plate's origin

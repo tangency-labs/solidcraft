@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep;
 
 use super::parallel::{Part, placed, record_part, workers};
-use super::{ImportIssue, ImportReport, ImportedBody, IssueKind, LeftOut, M4, StepImport, StepNode};
+use super::{ImportIssue, ImportReport, ImportedBody, IssueKind, LeftOut, M4, StepImport, StepMetadata, StepNode};
 use crate::{Body, KernelError, Result};
 
 /// Cached hash, serialised byte length and SHA-256 digest of [`ImportRecords`], computed once by
@@ -468,6 +468,13 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
         system: records.system.clone(),
         preprocessor: String::new(),
         description: String::new(),
+        author: String::new(),
+        organization: String::new(),
+        authors: Vec::new(),
+        organizations: Vec::new(),
+        file_name: String::new(),
+        time_stamp: String::new(),
+        authorization: String::new(),
     })
 }
 
@@ -500,7 +507,15 @@ fn renumbered(nodes: &[StepNode], kept: &[Option<usize>], made: &[ImportedBody])
                 at = at.saturating_add(1);
             }
             left_out.sort_by_key(|l| l.at);
-            StepNode { name: n.name.clone(), transform: n.transform, bodies, items, left_out, children: renumbered(&n.children, kept, made) }
+            StepNode {
+                name: n.name.clone(),
+                transform: n.transform,
+                metadata: n.metadata.clone(),
+                bodies,
+                items,
+                left_out,
+                children: renumbered(&n.children, kept, made),
+            }
         })
         .collect()
 }
@@ -515,7 +530,7 @@ pub fn records_import_shared(records: &ImportRecords) -> Result<Arc<StepImport>>
 /// parallelism when multiple independent imports decode concurrently.
 pub fn records_import_shared_with_workers(records: &ImportRecords, workers: usize) -> Result<Arc<StepImport>> {
     let digest = records.digest()?;
-    let key = (digest.hash, digest.bytes);
+    let key = (digest.hash, digest.bytes, None);
     // Records are made into bodies as they are, whatever the heal preference
     // ([`crate::heals_tolerance_defects`]): never healed, so cached as a read that does not heal.
     if let Some(imp) = super::recent(key, false) {
@@ -594,6 +609,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     let tree = vec![StepNode {
         name: product_name.to_string(),
         transform: super::IDENTITY,
+        metadata: StepMetadata::default(),
         bodies: (0..imported_bodies.len()).collect(),
         items: (0..imported_bodies.len()).map(|k| k as u64).collect(),
         left_out: Vec::new(),
@@ -609,7 +625,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         digest: OnceLock::new(),
     });
     let digest = records.digest()?;
-    let key = (digest.hash, digest.bytes);
+    let key = (digest.hash, digest.bytes, None);
     let imp = Arc::new(StepImport {
         tree,
         bodies: imported_bodies,
@@ -619,6 +635,13 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         system: String::new(),
         preprocessor: String::new(),
         description: String::new(),
+        author: String::new(),
+        organization: String::new(),
+        authors: Vec::new(),
+        organizations: Vec::new(),
+        file_name: String::new(),
+        time_stamp: String::new(),
+        authorization: String::new(),
     });
     super::remember(key, false, &imp, digest.bytes <= super::KEEP_SMALL_BYTES);
     Ok((records, imp))
@@ -654,7 +677,7 @@ pub fn records_noted(mut records: ImportRecords, imp: &StepImport, notes: Vec<St
     records.invalidate_digest();
     let digest = records.digest()?;
     let noted = Arc::new(noted);
-    super::remember((digest.hash, digest.bytes), false, &noted, digest.bytes <= super::KEEP_SMALL_BYTES);
+    super::remember((digest.hash, digest.bytes, None), false, &noted, digest.bytes <= super::KEEP_SMALL_BYTES);
     Ok((records, noted))
 }
 

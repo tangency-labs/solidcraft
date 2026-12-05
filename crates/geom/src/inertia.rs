@@ -2,6 +2,7 @@
 //! taken about another point (parallel axes), and their principal moments and axes.
 
 use crate::MassProperties;
+use crate::mesh_distance::apply_point;
 use crate::prelude::*;
 use solidcore_record::Vec3;
 
@@ -10,6 +11,50 @@ pub type Tensor3 = [[f64; 3]; 3];
 
 /// Jacobi sweeps before [`principal`] gives up; a 3 × 3 tensor settles in well under ten.
 const MAX_SWEEPS: usize = 50;
+
+/// A body's mass (kg), its centre of mass (mm) and its inertia about it (kg mm²), in its
+/// component's frame.
+pub type BodyMass = (f64, Vec3, Tensor3);
+
+/// Mass (kg), centre of mass (mm, link frame) and inertia about it (kg m², link axes).
+#[derive(Clone, Copy, Debug)]
+pub struct Inertial {
+    pub mass: f64,
+    pub com: Vec3,
+    pub inertia: Tensor3,
+}
+
+/// Bodies' masses (component frame) combined in the link frame (`to_link`: component to link, column-major).
+pub fn combine(masses: &[BodyMass], to_link: &[[f64; 4]; 4]) -> Option<Inertial> {
+    let mass: f64 = masses.iter().map(|m| m.0).sum();
+    if !(mass > 0.0) {
+        return None;
+    }
+    let com = masses.iter().fold(Vec3::ZERO, |acc, m| acc + apply_point(to_link, m.1) * m.0) * (1.0 / mass);
+    let r = |i: usize, j: usize| to_link.get(j).and_then(|c| c.get(i)).copied().unwrap_or(0.0);
+    let mut total = [[0.0f64; 3]; 3];
+    for (m, c, inertia) in masses {
+        // R I Rᵀ, then the parallel-axis term about the link's centre of mass.
+        let d = apply_point(to_link, *c) - com;
+        let dv = [d.x, d.y, d.z];
+        let d2 = d.dot(d);
+        for (i, (row_out, di)) in total.iter_mut().zip(dv).enumerate() {
+            for (j, (cell, dj)) in row_out.iter_mut().zip(dv).enumerate() {
+                let mut v = 0.0;
+                for (a, row) in inertia.iter().enumerate() {
+                    for (b, x) in row.iter().enumerate() {
+                        v += r(i, a) * x * r(j, b);
+                    }
+                }
+                *cell += v + m * (if i == j { d2 } else { 0.0 } - di * dj);
+            }
+        }
+    }
+    // kg mm² to kg m².
+    let inertia = total.map(|row| row.map(|x| x * 1e-6));
+    let finite = mass.is_finite() && [com.x, com.y, com.z].iter().all(|x| x.is_finite()) && inertia.iter().flatten().all(|x| x.is_finite());
+    finite.then_some(Inertial { mass, com, inertia })
+}
 
 const IDENTITY3: Tensor3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 

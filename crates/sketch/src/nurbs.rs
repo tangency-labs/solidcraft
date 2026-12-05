@@ -3,8 +3,8 @@
 //! control spline without them is the clamped uniform B-spline over its points.
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_geom::bspline::{self, HPoint};
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 use crate::model::{Result, SketchError};
 
@@ -92,7 +92,7 @@ impl Nurbs {
 
     /// A weighted spline with no exact `Seg2` form, as a rational curve over [0, 1].
     /// A common weight scale preserves the shape and keeps the homogeneous coordinates finite.
-    pub fn rational_record(&self, points: &[Vec2], degree: u8) -> Option<solidcore_record::brep::Curve> {
+    pub fn rational_record(&self, points: &[Vec2], degree: u8) -> Option<solidcraft_kernel::api::record::brep::Curve> {
         if degree == 2 || !self.weights.windows(2).any(|pair| pair[0] != pair[1]) {
             return None;
         }
@@ -108,7 +108,7 @@ impl Nurbs {
                 [p.x * w, p.y * w, 0.0, w]
             })
             .collect();
-        Some(solidcore_record::brep::Curve::RationalSpline { knots, homogeneous })
+        Some(solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, homogeneous })
     }
 
     /// The control points with a common homogeneous weight normalization.

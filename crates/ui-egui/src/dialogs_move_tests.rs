@@ -265,7 +265,58 @@ fn point_to_point_takes_the_origin_point() {
     let d = h.app.dialog.clone().unwrap();
     assert_eq!(d.inputs[2].items, vec![Sel::Vertex { body: String::new(), point: Vec3::ZERO }], "the origin is the To point");
     let p = params(&h.app, &d).unwrap();
-    assert_eq!(p["translate"], json!([mm(-hi.x), mm(-hi.y), mm(-hi.z)]), "the corner goes onto the origin");
+    let translate: [String; 3] = serde_json::from_value(p["translate"].clone()).unwrap();
+    assert_eq!(Vec3::from(translate.map(|distance| len(&h.app, &distance).unwrap())), -hi, "the corner goes onto the origin");
+}
+
+#[test]
+fn point_placement_picks_planar_spatial_and_construction_points() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 3})).unwrap();
+    h.app.run("sketch.point", json!({"point": [42.123456789, 7], "id": "target"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    h.app.run("sketch.point3d", json!({"point": [55, 18, 12]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("construct.point.vertex", json!({"point": {"point": [32, 25, 8]}, "name": "Datum"})).unwrap();
+    h.call("ui.set", json!({"showSketches": true}));
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.camera", json!({"target": [25, 12, 0], "distance": 130}));
+    h.settle();
+
+    let planar = [42.123456789, 7.0, 3.0];
+    let spatial = [55.0, 18.0, 12.0];
+    let datum = [32.0, 25.0, 8.0];
+    for (mode, from, to, expected) in [
+        (POINT_TO_POINT, [0.0, 0.0, 10.0], Some(planar), [planar[0], 7.0, -7.0]),
+        (POINT_TO_POINT, planar, Some(spatial), [55.0 - planar[0], 11.0, 9.0]),
+        (POINT_TO_POINT, spatial, Some(datum), [-23.0, 7.0, -4.0]),
+        (POINT_TO_POSITION, datum, None, [-32.0, -25.0, -8.0]),
+        (POINT_TO_POSITION, spatial, None, [-55.0, -18.0, -12.0]),
+    ] {
+        h.app.start("solid.move");
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.kind = kind(mode, &h.app.session.doc);
+            d.inputs = inputs(mode);
+            d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+            d.active = 1;
+        }
+        h.step(&json!({"click": {"world": from}})).unwrap();
+        if let Some(to) = to {
+            h.app.dialog.as_mut().unwrap().active = 2;
+            h.step(&json!({"click": {"world": to}})).unwrap();
+        }
+        let d = h.app.dialog.as_ref().unwrap();
+        let p = params(&h.app, d).unwrap();
+        let translate: [String; 3] = serde_json::from_value(p["translate"].clone()).unwrap();
+        let translate = translate.map(|distance| len(&h.app, &distance).unwrap());
+        assert!(Vec3::from(translate).dist(Vec3::from(expected)) < 1e-9, "{p}");
+        h.step(&json!({"widget": "Cancel"})).unwrap();
+    }
 }
 
 /// #4776: the box shows the value of the handle dragged: the distance along the Y arrow after
@@ -1860,15 +1911,15 @@ fn box_and_sketch_line(point: Option<[f64; 2]>) -> crate::scenario::Harness {
     h
 }
 
-/// Move's points don't take a sketch point: one beside a line's woken middle no longer hides
-/// the middle, which a click there picks.
+/// Free Move's Pivot doesn't take a sketch point (Point to Point's From and To do, #14473): one
+/// beside a line's woken middle no longer hides the middle, which a click there picks.
 #[test]
 fn a_point_the_input_doesnt_take_leaves_the_woken_middle() {
     let mut h = box_and_sketch_line(Some([70.3, 0.0]));
     h.app.start("solid.move");
     let d = h.app.dialog.as_mut().unwrap();
-    d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
-    d.inputs = inputs(POINT_TO_POINT);
+    d.kind = kind(FREE, &h.app.session.doc);
+    d.inputs = inputs(FREE);
     d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
     d.active = 1;
     h.step(&json!({ "move": { "world": [65, 0, 0] } })).unwrap();
@@ -3190,4 +3241,90 @@ fn point_to_point_copies_to_each_to_point() {
     one.inputs[2].items.truncate(1);
     one.extra.remove("copy");
     assert!(!several_destinations(&one));
+}
+
+/// #24384: three clicks on one face are three To points, and the list shows each as its own row,
+/// told apart by where it is; taking one row out leaves the other two.
+#[test]
+fn the_to_list_shows_each_point_picked_on_one_face() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.start("solid.move");
+    let mut d = app.dialog.clone().unwrap();
+    d.kind = kind(POINT_TO_POINT, &app.session.doc);
+    d.inputs = inputs(POINT_TO_POINT);
+    let on_face = |x: f64, y: f64| Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(x, y, 20.0) };
+    for (x, y) in [(5.0, 5.0), (10.0, 5.0), (15.0, 15.0)] {
+        d.inputs[2].toggle(vec![on_face(x, y)]);
+    }
+    let rows = d.listed_items(&app.session, 2);
+    assert_eq!(rows, vec![on_face(5.0, 5.0), on_face(10.0, 5.0), on_face(15.0, 15.0)], "a row for each point, not one for the face");
+    let names = app.preferences.origin_plane_names;
+    let labels: Vec<String> = rows.iter().map(|r| crate::dialogs::selection_label(&app.session, names, &d, &d.inputs[2], r)).collect();
+    assert_eq!(labels[1], "Body1 · face 0 · (10.00, 5.00, 20.00) mm", "a row says where its point is");
+    assert!(labels[0] != labels[1] && labels[1] != labels[2], "the rows can be told apart: {labels:?}");
+    d.remove_listed(&app.session, 2, 1, &rows[1]);
+    assert_eq!(d.inputs[2].items, vec![on_face(5.0, 5.0), on_face(15.0, 15.0)], "only that row's point goes");
+}
+
+/// #24375: Esc on point to point with To places picked empties the places and keeps the
+/// dialog open; the next Esc closes it. The places the user just picked are cancellable
+/// instead of the press cancelling something older.
+#[test]
+fn escape_empties_pending_to_points_before_closing() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.start("solid.move");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+        d.inputs = inputs(POINT_TO_POINT);
+        d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+        d.inputs[1].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(0.0, 0.0, 0.0) }];
+        let on_face = |x: f64, y: f64| Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(x, y, 0.0) };
+        d.inputs[2].toggle(vec![on_face(30.0, 0.0)]);
+        d.inputs[2].toggle(vec![on_face(0.0, 40.0)]);
+    }
+    h.step(&json!({"key": "Escape"})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[2].items, [], "the first Esc empties the To places");
+    assert_eq!(d.inputs[0].items.body_names(), ["Body1"], "what was picked before stays");
+    assert_eq!(d.inputs[1].items.len(), 1, "the From point stays");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(h.app.dialog.is_none(), "the second Esc closes the dialog");
+    assert_eq!(h.app.session.model.state().bodies.len(), 1, "nothing was applied");
+}
+
+/// #24375 with #14205: while an apply is computing, Esc still cancels the operation, not the
+/// places: clearing the lists must not swallow the press that ends the running job.
+#[test]
+fn escape_while_move_computes_cancels_the_operation_not_the_places() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.start("solid.move");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+        d.inputs = inputs(POINT_TO_POINT);
+        d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+        d.inputs[1].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(0.0, 0.0, 0.0) }];
+        let on_face = |x: f64, y: f64| Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(x, y, 0.0) };
+        d.inputs[2].toggle(vec![on_face(30.0, 0.0)]);
+        d.inputs[2].toggle(vec![on_face(0.0, 40.0)]);
+    }
+    let (_finish, done) = std::sync::mpsc::channel();
+    h.app.applying = Some(crate::dialogs::Applying {
+        done,
+        ready: None,
+        seen: true,
+        started: crate::now_ms(),
+        cmds: Vec::new(),
+        progress: Default::default(),
+        quality: Default::default(),
+    });
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(h.app.applying.is_none(), "Esc cancels the operation that was computing");
+    assert!(h.app.dialog.is_none(), "and closes the dialog, as before");
+    assert_eq!(h.app.session.model.state().bodies.len(), 1, "nothing was applied");
 }
