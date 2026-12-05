@@ -174,8 +174,7 @@ fn test_runs_the_packages_cases_on_the_real_host() {
     let path = package(&scratch.0, &command_manifest(), &command_component("call $box"), &[("one-box", one_box.clone())]);
     let out = scratch.0.join("out");
     let output = cli(&["plugin", "test", &path, "--json", "--out", &out.to_string_lossy()]);
-    assert!(output.status.success(), "{}
-{}{}", output.status, text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "{}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!((report["passed"].as_u64(), report["failed"].as_u64(), report["skipped"].as_u64()), (Some(1), Some(0), Some(0)), "{report}");
     assert_eq!(report["cases"][0]["name"], "one-box");
