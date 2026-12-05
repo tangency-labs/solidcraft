@@ -4388,6 +4388,49 @@ fn a_closed_loft_cut_along_its_sections_joints_thickens_as_the_uncut_one() {
     assert!(rel(parts, uncut) < 2e-8, "{parts} vs {uncut}");
 }
 
+/// [`dome`] cut by the plane x = 0 into its three faces (the two cuts and the seam).
+fn cut_dome(whole: &Body) -> Body {
+    let o = order(whole);
+    let x0 = crate::split::Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [0.0, 0.0, 0.0],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-10.0, 250.0], [-120.0, 120.0]],
+    };
+    let (cut, made) = crate::split::split_faces(whole, &o, &[0], &[x0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(made, [2]);
+    cut
+}
+
+/// The largest edge tolerance of `body`.
+fn largest_edge_tolerance(body: &Body) -> f64 {
+    let record = body.to_record().unwrap().0;
+    record.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max)
+}
+
+/// #23139: a sheet cut along a smooth line of its one surface thickens as exactly as the uncut
+/// sheet. The cut adds edges but no error: both sides of a cut edge move by the one distance
+/// along the one normal, so the cut's offset ends at the offset of its end vertex, also where
+/// that vertex lies on the sheet's free edge. Before, the cuts ended where their two curves met
+/// in the parameter plane, up to 2e-4 mm along from that point, and every edge there took a
+/// tolerance of up to 4e-4 mm (the uncut dome's edges: 2e-5 mm), each raise proved by thousands
+/// of bisection pieces.
+#[test]
+fn a_cut_loft_thickens_with_the_uncut_ones_edge_tolerances() {
+    all_fixes();
+    let whole = dome();
+    let cut = cut_dome(&whole);
+    thicken(&whole, -3.2, false).unwrap();
+    thicken(&cut, -3.2, false).unwrap();
+    assert!(cut.check(crate::CheckLevel::All).unwrap().is_valid());
+    let (uncut, split) = (largest_edge_tolerance(&whole), largest_edge_tolerance(&cut));
+    assert!(split <= uncut, "cut {split:e} mm, uncut {uncut:e} mm");
+}
+
 /// The offset statuses as the operations' errors: walls that touch, a wall that folds (with
 /// the largest that works), a vertex moved past an edge's other end; others as the kernel's.
 #[test]

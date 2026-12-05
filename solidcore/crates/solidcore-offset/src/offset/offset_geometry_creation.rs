@@ -82,6 +82,7 @@
 //!   fork commit.
 //! - **A smooth vertex, at its image.** `trim_extended_edge` takes the vertex's image as an
 //!   end candidate, as for a lamina edge, at a vertex where every edge is a tangent sector
+//!   or a sheet's free edge
 //!   and every face moves by the one distance (no local operation, no face the shell keeps
 //!   unmoved: `smooth_vertex`): every face's offset passes through that one image, and a
 //!   neighbour's offset meets the curve there tangentially, so its crossing is only found
@@ -5214,7 +5215,9 @@ impl OffsetGeometryCreation {
             // offset meets the curve there tangentially: the crossing is found only to about
             // the square root of the residual along the curve (3e-5 mm at a 2 mm wall on an
             // R10 round), and an end placed there leaves the faces' trims a sliver past
-            // their corner, which the validity check refuses as a cusp.
+            // their corner, which the validity check refuses as a cusp. A sheet's free edges
+            // at the vertex change none of this (#23139: a cut of a lofted sheet that ends on
+            // the sheet's border): they bound one face each and end at the image themselves.
             let vertex_image = !tan_eus.is_empty()
                 && (brep.edge_is_lamina(base_edge)?
                     || Self::runs_on_between_planes(
@@ -6294,9 +6297,11 @@ impl OffsetGeometryCreation {
     }
 
     /// Not upstream: whether `vertex` is smooth and every face at it moves by the one
-    /// distance to the one point: it has edges, none lamina, it joins two faces or more
+    /// distance to the one point: it has edges, it joins two faces or more
     /// (a vertex of one face only, a sphere's pole or a seam's end, has no neighbour's offset
-    /// to graze), every use of each is a tangent sector within `tol_deg`, the operation is no local operation (whose faces move by
+    /// to graze), every use of each edge that is no sheet's free (lamina) edge is a tangent
+    /// sector within `tol_deg` (a free edge bounds one face, so a cut of a sheet that ends on
+    /// the sheet's border is smooth there too, #23139), the operation is no local operation (whose faces move by
     /// their own distances, or not at all), no face at it is one the shell keeps unmoved,
     /// and every face's own image of it, `V + d n(V)` with that face's normal
     /// ([`Self::offset_vertex_image`]), lies within the body's tolerance at the vertex of
@@ -6325,14 +6330,14 @@ impl OffsetGeometryCreation {
         let shell_faces = executive.shell_faces();
         let mut uses = Vec::new();
         for edge in edges {
-            if brep.edge_is_lamina(edge)? {
-                return Ok(false);
-            }
+            // a sheet's free edge bounds one face and has no sector to be tangent; its own
+            // offset ends at the vertex's image as it is
+            let lamina = brep.edge_is_lamina(edge)?;
             for eu in brep.edge_edgeuses(edge)? {
                 let unmoved = brep
                     .edgeuse_face(eu)?
                     .is_some_and(|face| contains(&shell_faces, &face));
-                if unmoved || !brep.edgeuse_is_tangent_sector(k, eu, tol_deg)? {
+                if unmoved || !(lamina || brep.edgeuse_is_tangent_sector(k, eu, tol_deg)?) {
                     return Ok(false);
                 }
                 // the uses the offset carries (a face's other use, below it, has the image
