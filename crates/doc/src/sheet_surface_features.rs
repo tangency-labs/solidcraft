@@ -4021,6 +4021,12 @@ pub(crate) fn close_corners_on(
         if !(mw.dot(on_w.dir.perp() * side_w) > 1e-9) {
             continue;
         }
+        // Flanges whose planes meet on a line that runs almost along a bend (a 90 degree flange
+        // beside one 3 degrees off the plane) would each be run out along it, `height / tan(angle)`
+        // past the panel: a wedge far longer than either flange. Such a corner stays open.
+        if [(mf, &on_f), (mw, &on_w)].into_iter().any(|(m, an)| m.normalized().is_none_or(|m| m.cross(an.dir).abs() < MITRE_MIN_SIN)) {
+            continue;
+        }
         // Across a bend, on its outside: the line leans back past the new flange's end, away from
         // its bend, so the flanges part as they rise. Closed, each would grow past its end into
         // the V over the bend; and each, running to the bend's sharp, already lies past the bend's
@@ -4217,6 +4223,10 @@ pub(crate) fn close_corners_on(
     }
     Ok((left_open, origins))
 }
+
+/// The least sine of the angle a mitre line may make with a flange's bend, 15 degrees: leaner, and
+/// the mitre would run the flange's end out `height / tan(angle)`, more than 3.7 times its height.
+const MITRE_MIN_SIN: f64 = 0.258_819_045_102_520_74;
 
 /// What a Flange says of a corner [`close_corners_on`] leaves open on the outside of a bend.
 pub const OUTSIDE_BEND_OPEN: &str = "are left open: closed, the flanges would overlap in the flat pattern";
