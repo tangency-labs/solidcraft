@@ -54,7 +54,7 @@ use solidcore::EntityRef;
 use solidcore::{Brep, SolidError};
 
 use crate::body::Body;
-use crate::error::status;
+use crate::error::{is_no_answer, status};
 use crate::{Error, ErrorClass, FailureCode, Result};
 
 /// The kernels waiting between calls, the one given back last at the end.
@@ -966,28 +966,22 @@ fn written(
 }
 
 /// A call the kernel answers with a status, any status but success standing for no answer: an
-/// error that is exactly a kernel status ([`SolidError::sm_status`]) is `None`. Every other
+/// operation failure that gave no answer on its input ([`is_no_answer`]) is `None`. Every other
 /// error (unported code, invalid input to an adapter, a missing record...) fails the call
-/// instead of hiding as a skipped entity. So does a status error whose cause chain
-/// ([`SolidError::cause`]) holds a solidcore-side failure ([`SolidError::is_port_failure`]) or a
+/// instead of hiding as a skipped entity. So does a failure whose cause chain
+/// ([`SolidError::cause`]) holds a solidcore-side failure ([`SolidError::is_port_failure`]), a
 /// cancellation, or a blend certificate that spent its work budget
 /// ([`SolidError::is_not_certified`]): a stage that failed because a call was unported, because
 /// the caller cancelled or because the work was given up, is no answer of the operation on its
 /// input.
 ///
 /// # Errors
-/// The kernel's error when it stands for no status, or when its cause chain holds a port
+/// The kernel's error when it is no operation failure, or when its cause chain holds a port
 /// failure, a cancellation or a certificate past its budget.
 pub(crate) fn answer<T>(r: solidcore::Result<T>) -> solidcore::Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e)
-            if e.is_status_answer()
-                && !std::iter::successors(Some(&e), |e| e.cause())
-                    .any(SolidError::is_not_certified) =>
-        {
-            Ok(None)
-        }
+        Err(e) if is_no_answer(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }

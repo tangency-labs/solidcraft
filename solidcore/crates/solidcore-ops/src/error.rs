@@ -602,6 +602,15 @@ impl Error {
         }
     }
 
+    /// True for a kernel failure that has no type in ops yet and passes on as its status
+    /// ([`Error::Status`]): a generic kernel failure. A caller that treats every such failure
+    /// alike (for example as one a thinner wall may cure) asks this rather than matching the
+    /// variant, so it stays correct when the status leaves the error (RFC 0024 §7.2, §7.4).
+    #[must_use]
+    pub const fn is_generic_kernel_failure(&self) -> bool {
+        matches!(self, Error::Status(_))
+    }
+
     /// The variant's name (`"TooLarge"`, `"Status"`, ...): a stable static string with nothing
     /// of the failure's values in it. A variant keeps its name once released.
     #[must_use]
@@ -1663,6 +1672,26 @@ fn typed(e: SolidError) -> Error {
     }
 }
 
+/// True when the kernel error `e` means the call gave no answer on its input, so a caller
+/// that skips an entity when a call fails may skip it (`session::answer`, and SolidCraft's
+/// calls that the C API checked for success): `e` is an operation failure
+/// ([`SolidError::is_operation_failure`]: a typed failure, a status not typed yet or a
+/// refused blend), and nothing in its cause chain ([`SolidError::cause`]) is a solidcore-side
+/// failure ([`SolidError::is_port_failure`]), a stop the caller asked for
+/// ([`SolidError::is_cancelled`]) or a blend certificate that spent its work budget
+/// ([`SolidError::is_not_certified`]). Such a stage failed because a call was unported, the
+/// caller stopped it or the work was given up, which is no answer of the operation on its input.
+///
+/// It names the error's variants and never reads its status number (RFC 0024 §7.3, step A),
+/// and answers as `is_status_answer()` with no certificate past its budget in the chain did.
+#[must_use]
+pub fn is_no_answer(e: &SolidError) -> bool {
+    e.is_operation_failure()
+        && !e.is_port_failure()
+        && !std::iter::successors(Some(e), |e| e.cause())
+            .any(|c| c.is_cancelled() || c.is_not_certified())
+}
+
 /// The kernel-to-ops typing of `compute_point_parameters`' ambiguous point solve: the typed
 /// refusal carries its count and keeps its status; the `union_all` retry in SolidCraft fires on
 /// it and on nothing else.
@@ -1719,5 +1748,268 @@ mod datum_tests {
                 why: DevelopFailure::NotExactClass,
             })
         );
+    }
+}
+
+/// [`is_no_answer`] and [`Error::is_generic_kernel_failure`] name variants, never a status
+/// number (RFC 0024 §7.2, §7.3 step A).
+#[cfg(test)]
+mod no_answer_tests {
+    use super::{is_no_answer, status, Error};
+    use solidcore::blend::round_room::RoundRefusal;
+    use solidcore::error::blend::{BlendFailure, BlendRefusal, FitKind, FitSize, NoRoomReason};
+    use solidcore::error::{
+        boolean::BooleanFailure, curve::CurveFailure, datum::DatumFailure,
+        defeature::DefeatureFailure, fill::FillFailure, geom::GeomFailure, heal::HealFailure,
+        intersect::IntersectFailure, mass::MassFailure, nurbs::NurbsFailure, offset::OffsetFailure,
+        primitive::PrimitiveFailure, query::QueryFailure, surface::SurfaceFailure,
+        sweep::SweepFailure, teeth::TeethFailure, threads::ThreadFailure,
+        topology::TopologyFailure, Failure, Reason, SM_ERR, SM_ERR_INVALID_INPUT,
+    };
+    use solidcore::surface::extend::ExtendRefusal;
+    use solidcore::topology::{EdgeId, FaceId, RegionId};
+    use solidcore::{EntityRef, SolidError};
+
+    const OP: &str = "op";
+
+    /// The rule `session::answer` applied before [`is_no_answer`]: an error that stands for a
+    /// status ([`SolidError::is_status_answer`]) with no certificate past its budget in its
+    /// cause chain.
+    fn by_status(e: &SolidError) -> bool {
+        e.is_status_answer()
+            && !std::iter::successors(Some(e), |e| e.cause()).any(SolidError::is_not_certified)
+    }
+
+    /// One error of every [`SolidError`] variant.
+    fn one_per_variant() -> Vec<SolidError> {
+        let (edge, face) = (EdgeId::from_index(3), FaceId::from_index(4));
+        vec![
+            SolidError::invalid_input(OP, "x"),
+            SolidError::NotFound {
+                operation: OP,
+                entity: EntityRef::Face(face),
+            },
+            SolidError::Degenerate {
+                operation: OP,
+                entity: None,
+            },
+            SolidError::NotConverged {
+                operation: OP,
+                iterations: 9,
+            },
+            SolidError::UnsureRegion {
+                operation: OP,
+                region: RegionId::from_index(1),
+            },
+            SolidError::Unsupported {
+                operation: OP,
+                reason: "x",
+            },
+            SolidError::FaceTrimsUnavailable {
+                operation: OP,
+                entity: EntityRef::Face(face),
+            },
+            SolidError::Upstream {
+                operation: OP,
+                code: SM_ERR,
+                entity: None,
+            },
+            SolidError::port_invariant(OP, "owner"),
+            SolidError::PreparationRequired { operation: OP },
+            SolidError::cancelled(OP),
+            SolidError::OutOfFuel {
+                operation: OP,
+                spent: 11,
+                limit: 10,
+            },
+            SolidError::FilletRefused {
+                operation: OP,
+                code: SM_ERR,
+                entity: Some(EntityRef::Edge(edge)),
+                reason: Some(NoRoomReason::RailLeavesFace),
+                fit: FitSize {
+                    size: 3.0,
+                    edge: Some(edge),
+                    kind: FitKind::Radius,
+                },
+            },
+            Failure::new(OP, Reason::Failed("x")).into_error(),
+            BlendRefusal::RoundTooSmall {
+                edge,
+                turn: 0.1,
+                tolerance: 1e-6,
+                smallest_radius: 1e-5,
+            }
+            .error(OP, SM_ERR_INVALID_INPUT),
+            SolidError::RoundRefused {
+                operation: OP,
+                code: SM_ERR,
+                refusal: RoundRefusal::LawRadiusUnusable {
+                    at: 2.0,
+                    radius: f64::INFINITY,
+                },
+            },
+            SolidError::ExtendRefused {
+                operation: OP,
+                refusal: ExtendRefusal::WeightVanishes,
+                distance: Some(1.0),
+            },
+            SolidError::DefinitionNotCertified {
+                operation: OP,
+                face: EntityRef::Face(face),
+                eps: 1e-9,
+            },
+            SolidError::unported("X::y", "geom.x"),
+            SolidError::MeshTopology {
+                open: 1,
+                nonmanifold: 0,
+                inconsistent: 0,
+                start: [0.0; 3],
+                end: [1.0, 0.0, 0.0],
+            },
+        ]
+    }
+
+    /// One typed failure of every failure area ([`Reason`]), and the certificate past its
+    /// budget.
+    fn one_per_area() -> Vec<SolidError> {
+        let typed = |reason: Reason| Failure::new(OP, reason).into_error();
+        vec![
+            typed(Reason::Failed("x")),
+            typed(Reason::Offset(OffsetFailure::LaminaEdgeOtherSide)),
+            typed(Reason::Nurbs(NurbsFailure::Knots)),
+            typed(Reason::Boolean(BooleanFailure::CoincidenceUnresolved)),
+            typed(Reason::Defeature(DefeatureFailure::LoopNotPlanar)),
+            typed(Reason::Intersect(IntersectFailure::NotOneFoot { found: 2 })),
+            typed(Reason::Primitive(PrimitiveFailure::AxisInsideFace)),
+            typed(Reason::Sweep(SweepFailure::BaseCurveEndsCoincide)),
+            typed(Reason::Mass(MassFailure::MeshVolumeSignUncertain)),
+            typed(Reason::Heal(HealFailure::ChangesStillTracked)),
+            typed(Reason::Geom(GeomFailure::BoxNotSetUp)),
+            typed(Reason::Curve(CurveFailure::AuxiliaryVectorZero)),
+            typed(Reason::Datum(DatumFailure::ParallelPlanes)),
+            typed(Reason::Develop(
+                solidcore::develop::DevelopFailure::NotExactClass,
+            )),
+            typed(Reason::Query(QueryFailure::BoundOverflows)),
+            typed(Reason::Topology(TopologyFailure::AllocationFailed)),
+            typed(Reason::Surface(SurfaceFailure::AngleNotMeasured)),
+            typed(Reason::Blend(BlendFailure::BevelVertexNotFilleted)),
+            typed(Reason::Blend(BlendFailure::NotCertified {
+                halvings: 4,
+                stations: 64,
+            })),
+            typed(Reason::Fill(FillFailure::NoTouchingLine)),
+            typed(Reason::Teeth(TeethFailure::OutOfRange {
+                what: "x",
+                value: 0.0,
+                above: 0.0,
+                up_to: 1.0,
+            })),
+            typed(Reason::Threads(ThreadFailure::NotFinite { what: "x" })),
+            typed(Reason::FootPastDomainEnd {
+                support: 0,
+                s: [0.0, 1.0],
+                uv: [[0.0, 2.0], [0.0, 1.0]],
+                domain: [[0.0, 1.0], [0.0, 1.0]],
+            }),
+            typed(Reason::EdgeOffItsFaces {
+                gap: 1e-3,
+                bound: 1e-4,
+                tolerance: 1e-5,
+            }),
+            // an invalid input built as a typed failure carries a status, unlike
+            // `SolidError::InvalidInput`
+            Failure::new(OP, Reason::Failed("x"))
+                .with_status(SM_ERR_INVALID_INPUT)
+                .into_error(),
+        ]
+    }
+
+    /// Each error of [`one_per_variant`] and [`one_per_area`] as the cause of a typed stage
+    /// failure, one and two stages down: what the chain holds decides, not the outer error.
+    fn chained(errors: &[SolidError]) -> Vec<SolidError> {
+        let stage = |cause: SolidError| {
+            Failure::new("stage", Reason::Failed("the stage failed"))
+                .caused_by(cause)
+                .into_error()
+        };
+        errors
+            .iter()
+            .flat_map(|e| [stage(e.clone()), stage(stage(e.clone()))])
+            .collect()
+    }
+
+    #[test]
+    fn no_answer_names_the_variants_and_answers_as_the_status_rule() {
+        let mut errors = one_per_variant();
+        errors.extend(one_per_area());
+        errors.extend(chained(&errors.clone()));
+        let (mut answers, mut not) = (0, 0);
+        for e in &errors {
+            assert_eq!(is_no_answer(e), by_status(e), "{e:?}");
+            if is_no_answer(e) {
+                answers += 1;
+            } else {
+                not += 1;
+            }
+        }
+        // both sides are reached, so the equality is not a vacuous one
+        assert!(answers > 0 && not > 0, "{answers} no-answers, {not} others");
+    }
+
+    #[test]
+    fn a_stop_an_unported_call_or_a_spent_certificate_is_not_a_missing_answer() {
+        let stage = |cause: SolidError| {
+            Failure::new("stage", Reason::Failed("the stage failed"))
+                .caused_by(cause)
+                .into_error()
+        };
+        assert!(is_no_answer(&stage(SolidError::invalid_input(OP, "x"))));
+        for cause in [
+            SolidError::cancelled(OP),
+            SolidError::OutOfFuel {
+                operation: OP,
+                spent: 2,
+                limit: 1,
+            },
+            SolidError::unported("X::y", "geom.x"),
+            SolidError::port_invariant(OP, "owner"),
+            SolidError::blend(
+                OP,
+                BlendFailure::NotCertified {
+                    halvings: 4,
+                    stations: 64,
+                },
+            ),
+        ] {
+            assert!(!is_no_answer(&stage(cause.clone())), "{cause:?}");
+        }
+    }
+
+    #[test]
+    fn a_generic_kernel_failure_is_the_status_variant_and_nothing_else() {
+        assert!(Error::Status(SM_ERR).is_generic_kernel_failure());
+        assert!(Error::Status(SM_ERR_INVALID_INPUT).is_generic_kernel_failure());
+        for e in [
+            Error::Argument,
+            Error::NoRoom,
+            Error::Empty,
+            Error::Cancelled,
+            Error::Refused {
+                operation: OP,
+                reason: "x",
+            },
+        ] {
+            assert!(!e.is_generic_kernel_failure(), "{e:?}");
+        }
+        // a status not typed yet passes through ops as one; input the kernel refuses does not
+        let upstream = SolidError::Upstream {
+            operation: OP,
+            code: SM_ERR,
+            entity: None,
+        };
+        assert!(status(upstream).is_generic_kernel_failure());
+        assert!(!status(SolidError::invalid_input(OP, "x")).is_generic_kernel_failure());
     }
 }
