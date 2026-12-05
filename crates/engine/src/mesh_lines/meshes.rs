@@ -125,6 +125,8 @@ pub(crate) struct Placed<'a> {
 pub(crate) struct KeptMeshes {
     kept: Vec<KeptMesh>,
     bytes: usize,
+    /// What finds the lines of the last scene's meshes, kept for the next scene that holds them.
+    pub index: super::scene::KeptIndex,
 }
 
 struct KeptMesh {

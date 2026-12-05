@@ -36,7 +36,9 @@ pub(crate) use projection::clip;
 pub(crate) use scene::Index;
 pub(crate) use scene::drawing;
 pub(crate) use scene::drawing_from;
+#[cfg(test)]
 pub(crate) use scene::index;
+pub(crate) use scene::index_kept;
 
 /// Why a view's lines weren't made, as what happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

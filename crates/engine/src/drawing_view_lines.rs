@@ -247,7 +247,7 @@ fn meshed(
         let placed = mesh_lines::placed(s, &shown.state, |b| names.contains(b.name.as_str()), cmd)?;
         let ask = Ask { tangent_edges, sources: true, tangent_joins: true };
         let scene = mesh_lines::prepare_placed_kept(&placed, cmd, model_chord_mm, ask, refused, kept)?;
-        let index = mesh_lines::index(&scene, &[]).map_err(|e| bad(cmd, refused(e)))?;
+        let index = mesh_lines::index_kept(&scene, &[], &mut kept.index).map_err(|e| bad(cmd, refused(e)))?;
         Ok((scene, index))
     })?;
     let prepare_ms = started.elapsed().as_secs_f64() * 1000.;

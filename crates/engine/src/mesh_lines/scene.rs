@@ -428,7 +428,7 @@ impl<'a> Budget<'a> {
 }
 
 struct Query<'a, 'b> {
-    shared: &'a [Shared],
+    shared: &'a [Arc<Shared>],
     scene: &'a Scene,
     projected: &'a [Projected],
     instances: &'a Bvh,
@@ -517,7 +517,39 @@ fn is_reference(scene: &Scene, owner: Owner) -> bool {
 /// its triangles' tree and its edges' triangles. Views of one scene share it ([`drawing_from`]).
 pub(crate) struct Index {
     eps: f64,
-    shared: Vec<Shared>,
+    shared: Vec<Arc<Shared>>,
+}
+
+/// What the last [`index_kept`] made of each mesh, at its merge tolerance: the next index of a scene
+/// holding a mesh with the same contents at the same tolerance takes it as it is, so after a design
+/// change only the meshes it changed are welded and sorted again. Meshes are matched by their
+/// contents, compared whole ([`same_mesh`]). Kept only while the scene's meshes hold at most
+/// [`KEPT_INDEX_BYTES`].
+#[derive(Default)]
+pub(crate) struct KeptIndex {
+    kept: Vec<(u64, Arc<Shared>)>,
+}
+
+/// The mesh buffers an index is kept for at most ([`KeptIndex`]).
+const KEPT_INDEX_BYTES: usize = 256 << 20;
+
+/// Whether `a` and `b` hold the same mesh: every buffer an index reads, or a scene's lines do.
+fn same_mesh(a: &Mesh, b: &Mesh) -> bool {
+    a.positions.len() == b.positions.len()
+        && a.triangles.len() == b.triangles.len()
+        && a.triangles == b.triangles
+        && a.positions == b.positions
+        && a.normals == b.normals
+        && a.tri_face == b.tri_face
+        && a.edges == b.edges
+        && a.edge_faces == b.edge_faces
+}
+
+impl KeptIndex {
+    /// What was made of a mesh the same as `mesh` at `eps`.
+    fn find(&self, mesh: &Mesh, eps: f64) -> Option<Arc<Shared>> {
+        self.kept.iter().find(|(at, kept)| *at == eps.to_bits() && same_mesh(&kept.mesh, mesh)).map(|(_, kept)| kept.clone())
+    }
 }
 
 /// The lines of `scene`'s placed meshes and of the `sketch` runs, seen from `view`.
@@ -532,6 +564,12 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
 
 /// The [`Index`] of `scene` drawn with the `sketch` runs.
 pub(crate) fn index(scene: &Scene, sketch: &[Part]) -> Result<Index, Refused> {
+    index_kept(scene, sketch, &mut KeptIndex::default())
+}
+
+/// [`index`], taking what `kept` holds of a mesh the same as one of the scene's, and keeping what it
+/// made there in place of the rest.
+pub(crate) fn index_kept(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex) -> Result<Index, Refused> {
     let scale = scene
         .placements
         .iter()
@@ -551,9 +589,13 @@ pub(crate) fn index(scene: &Scene, sketch: &[Part]) -> Result<Index, Refused> {
         return Err(Refused::MeshTriangles(MAX_SHARED_TRIANGLES));
     }
     let progress = Stage::new("dxf_index", scene.meshes.len());
+    let found: &KeptIndex = kept;
     let shared = parallel(&scene.meshes, |m| {
         progress.check()?;
-        let shared = Shared::new(m, eps, &progress)?;
+        let shared = match found.find(m, eps) {
+            Some(shared) => shared,
+            None => Arc::new(Shared::new(m, eps, &progress)?),
+        };
         progress.advance(1)?;
         Ok(shared)
     })?;
@@ -561,6 +603,8 @@ pub(crate) fn index(scene: &Scene, sketch: &[Part]) -> Result<Index, Refused> {
     if count.is_none_or(|n| n > MAX_VIEW_NODES) {
         return Err(Refused::ViewNodes(VIEW_NODES_MIB));
     }
+    let bytes = scene.meshes.iter().map(|m| super::meshes::buffer_bytes(m)).fold(0usize, usize::saturating_add);
+    kept.kept = if bytes <= KEPT_INDEX_BYTES { shared.iter().map(|s| (eps.to_bits(), s.clone())).collect() } else { Vec::new() };
     Ok(Index { eps, shared })
 }
 
@@ -875,6 +919,47 @@ mod tests {
                 assert_eq!(canonical(visible.lines), expected, "yaw={yaw}, pitch={pitch}, fov={fov}");
             }
         }
+    }
+
+    /// A scene's index takes what the last one made of a mesh with the same contents (a copy, not
+    /// the same buffers) at the same merge tolerance, and draws the same lines from it; a mesh that
+    /// changed is indexed again, and so is every mesh once the scene's size, and so its merge
+    /// tolerance, changes.
+    #[test]
+    fn an_index_takes_what_was_made_of_the_same_mesh() {
+        let placement = |x: f64| Placement {
+            mesh: 0,
+            transform: solidcraft_doc::rigid(Vec3::new(x, 0., 0.), Vec3::ZERO, Vec3::Z, 0.),
+            edge_clips: Default::default(),
+            silhouette_clips: Vec::new(),
+            visibility: vec![true; 12],
+            tangent: Vec::new(),
+            joins: Vec::new(),
+            reference: false,
+        };
+        let scene = |mesh: Mesh, far: f64| Scene {
+            meshes: vec![Arc::new(mesh)],
+            placements: vec![placement(0.), placement(far)],
+            triangles: 24,
+            bytes: 0,
+            sources: false,
+            reference_hides_model: true,
+        };
+        let view = View::from_camera(&Camera { target: Vec3::new(4., 3., 1.), yaw: 0.7, pitch: 0.4, distance: 100., ..Default::default() });
+        let mut kept = KeptIndex::default();
+        let first = scene(box_mesh(), 5.);
+        let made = index_kept(&first, &[], &mut kept).unwrap();
+        let again = scene(box_mesh(), 5.);
+        let taken = index_kept(&again, &[], &mut kept).unwrap();
+        assert!(Arc::ptr_eq(&made.shared[0], &taken.shared[0]));
+        let lines = |scene: &Scene, index: &Index| canonical(drawing_from(scene, index, &[], &view, true).unwrap().lines);
+        assert_eq!(lines(&again, &taken), lines(&again, &index(&again, &[]).unwrap()));
+        let mut moved = box_mesh();
+        moved.positions[6].z += 0.5;
+        let changed = index_kept(&scene(moved, 5.), &[], &mut kept).unwrap();
+        assert!(!Arc::ptr_eq(&taken.shared[0], &changed.shared[0]));
+        let wider = index_kept(&scene(box_mesh(), 50.), &[], &mut kept).unwrap();
+        assert!(!Arc::ptr_eq(&made.shared[0], &wider.shared[0]) && wider.eps != made.eps);
     }
 
     #[test]
