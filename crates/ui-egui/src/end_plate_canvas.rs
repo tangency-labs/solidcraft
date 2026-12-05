@@ -92,8 +92,9 @@ struct Drag {
 struct Sketch {
     /// The camera, for the shared navigation; none until the sketch is fitted.
     cam: Option<Camera>,
-    /// Its own navigation drag, apart from the model view's.
-    nav: crate::navigation::ViewDrag,
+    /// Its own navigation drag, apart from the model view's (boxed: it would make the dialog
+    /// state much larger than the other dialogs').
+    nav: Box<crate::navigation::ViewDrag>,
     drag: Option<Drag>,
     /// The dimension being typed: its key, its hole (a hole's), its text and whether its box has
     /// had the keyboard.
