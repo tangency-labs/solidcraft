@@ -7369,7 +7369,7 @@ fn bounds_of(app: &SolveApp, items: impl Iterator<Item = Sel>) -> Option<solidcr
 /// The section as the shader's clip plane (normal, d), zero when there is none.
 /// The surface analysis for the shader (see `gpu::Frame::analysis`).
 fn analysis_uniform(app: &SolveApp) -> [f32; 8] {
-    solidcraft_viewport_gpu::view::analysis_uniform(app.session.analysis.map(|a| a.mode()), crate::access::map(app).as_ref())
+    solidcraft_viewport_gpu::view::analysis_uniform(app.session.analysis_mode(), crate::access::map(app).as_ref())
 }
 
 /// Why the model cannot be placed, across the bottom of the viewport, while it cannot: the
@@ -7386,13 +7386,13 @@ fn placement_note(app: &SolveApp, painter: &egui::Painter, rect: Rect) {
     painter.text(pos2(rect.center().x, rect.bottom() - 24.0), Align2::CENTER_BOTTOM, text, FontId::proportional(t.font_button), t.error);
 }
 
-/// While Draft, Accessibility, Curvature Map or Thickness analysis is on, what each of its colours means and
+/// While a surface analysis has a colour key, what each of its colours means and
 /// the values it stands for, at the bottom left of the viewport (#973). The colours alone don't
 /// say, and with colour vision loss they can be hard to tell apart.
 pub(crate) type AnalysisLegend = (&'static str, Option<String>, Vec<(Color32, String, bool)>);
 
 pub(crate) fn analysis_legend_data(app: &SolveApp) -> Option<AnalysisLegend> {
-    use solidcraft_engine::SurfaceAnalysis as A;
+    use solidcraft_viewport::AnalysisMode as A;
     let t = Tokens::get();
     let tr = solidcraft_ui_text::tr_label;
     let col = |c: [f32; 3]| {
@@ -7401,8 +7401,24 @@ pub(crate) fn analysis_legend_data(app: &SolveApp) -> Option<AnalysisLegend> {
     };
     let dir = |v: Vec3| format!("({:.2}, {:.2}, {:.2})", v.x, v.y, v.z);
     let a = &t.analysis;
+    // Thickness is read from the engine's analysis: its view mode carries the thickness negated
+    // (`SurfaceAnalysis::mode`), the thinnest at the curvature ramp's tight end, the thickest at
+    // its flat end.
+    if let Some(solidcraft_engine::SurfaceAnalysis::Thickness { min, max }) = app.session.analysis {
+        let far = solidcraft_engine::thickness_far(min, max);
+        let mm = |v: f64| crate::prefs::show_mm(app, v, 1);
+        return Some((
+            solidcraft_ui_text::tr_command("inspect.thickness", "Thickness Analysis"),
+            None,
+            vec![
+                (col(a.curvature[2]), format!("≤ {}", mm(min)), false),
+                (col(a.curvature[1]), mm(0.5 * (min + far)), false),
+                (col(a.curvature[0]), format!("≥ {}", mm(far)), false),
+            ],
+        ));
+    }
     // (title, the direction it measures along, rows of colour, text, hatched).
-    let (title, along, rows) = match app.session.analysis {
+    let (title, along, rows) = match app.session.analysis.map(solidcraft_engine::SurfaceAnalysis::mode) {
         Some(A::Draft { pull, angle }) => (
             tr("Draft Analysis"),
             Some(format!("{} {}", tr("Pull direction"), dir(pull))),
@@ -7411,6 +7427,11 @@ pub(crate) fn analysis_legend_data(app: &SolveApp) -> Option<AnalysisLegend> {
                 (col(a.draft[1]), format!("−{angle:.1}° … {angle:.1}°"), false),
                 (col(a.draft[2]), format!("≤ −{angle:.1}°"), a.hatch),
             ],
+        ),
+        Some(A::Overhang { direction, angle, .. }) => (
+            tr!("cmd.inspect_overhang"),
+            Some(tr!("ui.overhang_legend_direction", direction = &dir(direction))),
+            vec![(col(a.draft[2]), tr!("ui.overhang_legend_limit", angle = &format!("{angle}")), a.hatch)],
         ),
         Some(A::Access { dir: d }) => (
             tr("Accessibility Analysis"),
@@ -7427,21 +7448,6 @@ pub(crate) fn analysis_legend_data(app: &SolveApp) -> Option<AnalysisLegend> {
                 (col(a.curvature[2]), format!("{} ≤ {}", tr("Radius"), crate::prefs::show_mm(app, radius, 1)), false),
             ],
         ),
-        // The values are the thickness negated (`SurfaceAnalysis::mode`): the thinnest reads as
-        // the curvature ramp's tight end, the thickest as its flat end.
-        Some(A::Thickness { min, max }) => {
-            let far = solidcraft_engine::thickness_far(min, max);
-            let mm = |v: f64| crate::prefs::show_mm(app, v, 1);
-            (
-                solidcraft_ui_text::tr_command("inspect.thickness", "Thickness Analysis"),
-                None,
-                vec![
-                    (col(a.curvature[2]), format!("≤ {}", mm(min)), false),
-                    (col(a.curvature[1]), mm(0.5 * (min + far)), false),
-                    (col(a.curvature[0]), format!("≥ {}", mm(far)), false),
-                ],
-            )
-        }
         _ => return None,
     };
     Some((title, along, rows))
