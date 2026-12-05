@@ -166,6 +166,33 @@ fn make_anchor(s: &Session, given: &RouteAnchorParam, cmd: &str) -> Result<Route
     Ok(RouteAnchor { occurrence: path, component, point: local, radius: given.radius, round: given.round, sources })
 }
 
+impl Session {
+    /// The saved routes the view draws, at the pose the world shows: each healthy route's
+    /// centreline — its marked corners' arcs where they construct and fit at that pose,
+    /// else its anchors' own polyline — while a route with a broken anchor is left out
+    /// until it is repaired. The anchors ride the placements the view shows, as the
+    /// component origins do.
+    pub fn shown_routes(&self) -> Vec<(String, Vec<Vec3>)> {
+        const STEPS: usize = 16;
+        let mut out = Vec::with_capacity(self.doc.assembly.routes.len());
+        for route in &self.doc.assembly.routes {
+            // Every anchor resolves, or the route draws nothing: a partial line would stand
+            // for a part of the route the design no longer has.
+            let points: Option<Vec<Vec3>> = route.anchors.iter().map(|anchor| anchor_at(self, anchor, true).ok()).collect();
+            let Some(points) = points else { continue };
+            let corners: Vec<(usize, f64)> = route
+                .anchors
+                .iter()
+                .enumerate()
+                .filter_map(|(i, anchor)| anchor.round.then_some(anchor.radius).flatten().map(|radius| (i, radius)))
+                .collect();
+            let line = solidcraft_feature_route::centreline(&points, &corners, STEPS).unwrap_or(points);
+            out.push((route.name.clone(), line));
+        }
+        out
+    }
+}
+
 pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.create";
     let params: RouteCreateParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;

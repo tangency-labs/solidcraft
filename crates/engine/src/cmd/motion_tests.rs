@@ -3964,3 +3964,44 @@ fn a_resourced_link_breaks_the_routes_anchor() {
         s
     }
 }
+
+/// What the view draws of a saved route: the centreline at the pose the world shows — its
+/// marked corner's arc where the bend fits there, the anchors' own polyline where none is
+/// marked — while a route with a broken anchor is left out entirely, for a partial line
+/// would stand for a part of the route the design no longer has.
+#[test]
+fn shown_routes_draw_the_rounded_centreline_of_the_pose() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "A", "point": [0, 0, 0]},
+            {"occurrence": "A", "point": [10, 0, 0], "round": true, "radius": 5},
+            {"occurrence": "A", "point": [10, 10, 0]}
+        ]}),
+    );
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Plain", "anchors": [{"occurrence": "A", "point": [0, 0, 0]}, {"occurrence": "B", "point": [0, 20, 0]}]}),
+    );
+    let shown = s.shown_routes();
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    // The rounded route: the anchor, where the arc leaves the span, its 16 points, the far
+    // anchor — 19 in all, the arc's middle at the R5 quarter circle's halfway.
+    let (name, line) = &shown[0];
+    assert_eq!(name, "Route1", "{shown:?}");
+    assert_eq!(line.len(), 19, "{line:?}");
+    assert_eq!(line[1], Vec3::new(5.0, 0.0, 0.0), "{line:?}");
+    let middle = line[9];
+    assert!((middle.x - (5.0 + 5.0 / std::f64::consts::SQRT_2)).abs() < 1e-9, "{line:?}");
+    assert!((middle.y - (5.0 - 5.0 / std::f64::consts::SQRT_2)).abs() < 1e-9, "{line:?}");
+    // The plain route: just its two anchors.
+    assert_eq!(shown[1].0, "Plain", "{shown:?}");
+    assert_eq!(shown[1].1, vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 20.0, 0.0)], "{shown:?}");
+    // A broken anchor keeps the route out of the view until it is repaired.
+    run(&mut s, "component.delete", json!({"component": "B"}));
+    assert_eq!(s.shown_routes().len(), 1, "{:?}", s.shown_routes());
+    assert_eq!(s.shown_routes()[0].0, "Route1");
+}

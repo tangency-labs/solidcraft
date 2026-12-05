@@ -13582,6 +13582,17 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.rect_filled(Rect::from_center_size(sp, vec2(4.0, 4.0)), 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
         }
     }
+    // The saved cable routes' centrelines follow the joints as the view shows them (#3719):
+    // rounded where their marked bends fit at the pose, plain where they do not, and nothing
+    // while an anchor is broken. Before the sketch's early return: a route is drawn whatever
+    // is being edited.
+    for (_, line) in app.session.shown_routes() {
+        for points in line.windows(2) {
+            if let (Some(a), Some(b)) = (proj.to_screen(points[0]), proj.to_screen(points[1])) {
+                painter.line_segment([a, b], Stroke::new(1.5, t.sketch_construction));
+            }
+        }
+    }
     let Some(sid) = crate::sketch_view::active_sketch(app) else { return };
     // While a dimension's value is typed, its points where that value puts them.
     let st = crate::dim_view::preview_world(app).unwrap_or(st);
