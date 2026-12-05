@@ -125,6 +125,50 @@ fn f2_on_a_clicked_browser_group_renames_the_group() {
     }
 }
 
+/// #15331: F2 renames the saved view whose row under Named Views was clicked last, and the
+/// view's menu shows F2. A click on another row drops the view.
+#[test]
+fn f2_on_a_clicked_saved_view_renames_the_view() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"One"})).unwrap();
+    let new_view = crate::context_menu::items(&h.app, &crate::context_menu::Target::NamedViews)
+        .into_iter()
+        .find(|i| i.label == "New Named View")
+        .expect("Named Views offers New Named View");
+    crate::context_menu::run_item(&mut h.app, &new_view, pos2(0.0, 0.0));
+    let name = h.app.session.doc.named_views.first().map(|v| v.name.clone()).expect("a saved view");
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::NamedView { name: name.clone() });
+    assert_eq!(items.iter().find(|i| i.label == "Rename").map(|i| i.shortcut.as_str()), Some("F2"));
+    h.app.tree.expanded.insert("namedviews".into());
+    h.app.preferences.browser_bodies_folders = crate::prefs::BodiesFolders::Always;
+    h.settle();
+
+    h.step(&json!({"click":{"handle":format!("row:{name}")}})).unwrap();
+    h.step(&json!({"key":"F2"})).unwrap();
+    h.frames(2);
+    let what = h.app.menu.rename.as_ref().map(|r| (r.what.clone(), r.text.clone()));
+    assert_eq!(what, Some((crate::context_menu::RenameWhat::View(name.clone()), name.clone())), "F2 renames the clicked view");
+    h.step(&json!({"text":"Front detail"})).unwrap();
+    h.frames(1);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    let names: Vec<&str> = h.app.session.doc.named_views.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, ["Front detail"]);
+    // The pick follows the new name, so F2 again renames the same view.
+    h.step(&json!({"key":"F2"})).unwrap();
+    h.frames(2);
+    let what = h.app.menu.rename.as_ref().map(|r| r.what.clone());
+    assert_eq!(what, Some(crate::context_menu::RenameWhat::View("Front detail".into())), "a second F2 renames the renamed view");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+
+    // A click on a body row picks the body instead: F2 renames the body, not the view.
+    h.step(&json!({"click":{"handle":"row:One"}})).unwrap();
+    h.step(&json!({"key":"F2"})).unwrap();
+    h.frames(2);
+    assert!(matches!(h.app.menu.rename.as_ref().map(|r| &r.what), Some(crate::context_menu::RenameWhat::Body(b)) if b == "One"));
+}
+
 /// #10654: a refused inline rename keeps the editor open and says why, instead of closing
 /// silently and leaving the old name; the name can then be corrected without a click.
 #[test]
@@ -1034,6 +1078,30 @@ fn alt_click_group_eye_shows_or_hides_everything_in_the_group() {
     let item = group_items(&h.app, outer, "c0").into_iter().find(|i| i.id == "ui.groupContentsVisible").unwrap();
     crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
     assert!(!h.app.session.folder_hidden(&outer_key) && h.app.body_visible("One") && h.app.body_visible("Two"));
+}
+
+/// In a placed copy of a component, Alt-click on a group's eye goes by that copy's bodies
+/// (`KB (K:2)`): with the copy's body hidden, the first click shows it, even while the first
+/// placement's body shows; the first placement's body keeps its state.
+#[test]
+fn group_contents_in_a_placed_copy_go_by_that_copys_bodies() {
+    let mut h = Harness::new();
+    let made = h.app.run("component.create", json!({"name":"K"})).unwrap();
+    let (k, first) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    h.app.run("solid.box", json!({"body_name":"KB","length":10,"width":10,"height":10})).unwrap();
+    let second = h.app.run("occurrence.copy", json!({"occurrence":first})).unwrap()["occurrence"].as_u64().unwrap();
+    let group = h.app.run("browser.group", json!({"component":k,"folder":"bodies","items":["KB"]})).unwrap()["group"].as_u64().unwrap();
+    let copy = h.app.session.doc.world_body_name(&h.app.session.model.state(), "KB", k, &[second]);
+    h.app.run("browser.visibility", json!({"items":[copy.clone()],"visible":false})).unwrap();
+    h.settle();
+    let (first_scope, copy_scope) = (format!("o:{first}"), format!("o:{second}"));
+    assert!(group_contents_shown(&h.app, group, &first_scope), "the first placement's body shows");
+    assert!(!group_contents_shown(&h.app, group, &copy_scope), "the copy's body is hidden");
+
+    crate::browser::toggle_group_contents(&mut h.app, group, &copy_scope);
+    assert!(h.app.body_visible(&copy) && h.app.body_visible("KB"), "{:?}", h.app.session.visibility.hidden_bodies);
+    crate::browser::toggle_group_contents(&mut h.app, group, &copy_scope);
+    assert!(!h.app.body_visible(&copy) && h.app.body_visible("KB"), "{:?}", h.app.session.visibility.hidden_bodies);
 }
 
 /// #9680: a press on an eye that drags over other eyes sets each eye it passes to the first eye's

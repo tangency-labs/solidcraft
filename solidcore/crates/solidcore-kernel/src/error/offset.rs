@@ -32,7 +32,7 @@
 //! | [`OffsetFailure::ExtendedCurveOffDomain`] | `SM_ERR` (#21743, solidcore-native)    |
 //! | [`OffsetFailure::Missing`]             | `SM_ERR_NULL_POINTER`                     |
 //! | [`OffsetFailure::PastSide`]            | `SM_ERR` (#18564, solidcore-native)       |
-//! | [`OffsetFailure::PeriodicBranchAmbiguous`] | `SM_ERR` (solidcore-native)            |
+//! | [`OffsetFailure::PeriodicBranchAmbiguous`], [`OffsetFailure::PeriodicSeamIncidence`] | `SM_ERR` (solidcore-native)            |
 //! | [`OffsetFailure::ReachUncertified`]    | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::SeamOpened`]          | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::SideMissesFace`]      | `SM_ERR` (#18252, solidcore-native)       |
@@ -518,6 +518,21 @@ pub enum OffsetFailure {
     /// More than one surface-surface intersection branch claims the same periodic
     /// boundary event, so the branch through that event is ambiguous.
     PeriodicBranchAmbiguous,
+    /// Not upstream (solidcraft#22792): the offset of `face` loses its periodic chart seam
+    /// (`seam`, an edge of the operation's input), and the seam meets the face's boundary at
+    /// `ends` boundary ends on `rims` rims. The boundary is rebuilt only where the seam meets
+    /// one closed rim at two ends (`offset_executive::periodic_boundary`); any other incidence
+    /// is not built.
+    PeriodicSeamIncidence {
+        /// The face whose offset loses its seam, of the operation's input.
+        face: FaceId,
+        /// The seam, an edge of the operation's input.
+        seam: EdgeId,
+        /// The boundary ends the seam meets.
+        ends: usize,
+        /// The rims those ends lie on.
+        rims: usize,
+    },
     /// The two rails of an edge's cap run over different parameter intervals (`first`,
     /// `second`, each `[min, max]`), within `SM_EFF_ZERO` at neither end or one: the cap
     /// between them is made on one interval.
@@ -960,6 +975,7 @@ impl OffsetFailure {
             | Self::TangentEndOffCurve
             | Self::TangentBranchUncertified
             | Self::PeriodicBranchAmbiguous
+            | Self::PeriodicSeamIncidence { .. }
             | Self::DistanceUnresolved { .. }
             | Self::ToleranceUnresolved { .. }
             | Self::Failed(_)
@@ -1127,6 +1143,7 @@ impl OffsetFailure {
             | Self::PastSide { .. }
             | Self::SideMissesFace { .. }
             | Self::PeriodicBranchAmbiguous
+            | Self::PeriodicSeamIncidence { .. }
             | Self::RailIntervalsDiffer { .. }
             | Self::ReachUncertified { .. }
             | Self::SeamOpened { .. }
@@ -1228,6 +1245,7 @@ impl OffsetFailure {
             | Self::PastSide { .. }
             | Self::SideMissesFace { .. }
             | Self::PeriodicBranchAmbiguous
+            | Self::PeriodicSeamIncidence { .. }
             | Self::RailIntervalsDiffer { .. }
             | Self::ReachUncertified { .. }
             | Self::SeamOpened { .. }
@@ -1322,6 +1340,7 @@ impl OffsetFailure {
             | Self::PastSide { .. }
             | Self::SideMissesFace { .. }
             | Self::PeriodicBranchAmbiguous
+            | Self::PeriodicSeamIncidence { .. }
             | Self::RailIntervalsDiffer { .. }
             | Self::ReachUncertified { .. }
             | Self::SeamOpened { .. }
@@ -1385,6 +1404,7 @@ impl OffsetFailure {
             | Self::PastSide { .. }
             | Self::SideMissesFace { .. }
             | Self::PeriodicBranchAmbiguous
+            | Self::PeriodicSeamIncidence { .. }
             | Self::RailIntervalsDiffer { .. }
             | Self::ReachUncertified { .. }
             | Self::SeamOpened { .. }
@@ -1775,6 +1795,30 @@ impl core::fmt::Display for OffsetFailure {
                 "more than one surface-surface intersection branch claims the same periodic \
                  boundary event, so the branch through that event is ambiguous",
             ),
+            Self::PeriodicSeamIncidence {
+                face,
+                seam,
+                ends,
+                rims,
+            } => {
+                let plural = |n: usize, one: &'static str, many: &'static str| {
+                    if n == 1 {
+                        one
+                    } else {
+                        many
+                    }
+                };
+                write!(
+                    f,
+                    "the offset of face {} loses its seam (edge {}), which meets the face's \
+                     boundary at {ends} {} on {rims} {}: the boundary is rebuilt only where the \
+                     seam meets one closed rim at two ends",
+                    face.index(),
+                    seam.index(),
+                    plural(ends, "end", "ends"),
+                    plural(rims, "rim", "rims")
+                )
+            }
             Self::ExtendedCurveOffDomain { edge, outside } => write!(
                 f,
                 "the UV curve extended along the offset of {} has its midpoint {outside:e} \
@@ -2742,6 +2786,18 @@ mod tests {
                 false,
             ),
             (
+                O::PeriodicSeamIncidence {
+                    face: FaceId::from_index(1),
+                    seam: EdgeId::from_index(2),
+                    ends: 4,
+                    rims: 1,
+                },
+                ErrorKind::Unsupported,
+                false,
+                false,
+                false,
+            ),
+            (
                 O::RailIntervalsDiffer {
                     first: [0.0, 1.0],
                     second: [0.0, 2.0],
@@ -3062,6 +3118,7 @@ mod tests {
                 O::OffsetBaseKindUnsupported { .. } => "OffsetBaseKindUnsupported",
                 O::PastSide { .. } => "PastSide",
                 O::PeriodicBranchAmbiguous => "PeriodicBranchAmbiguous",
+                O::PeriodicSeamIncidence { .. } => "PeriodicSeamIncidence",
                 O::RailIntervalsDiffer { .. } => "RailIntervalsDiffer",
                 O::ReachUncertified { .. } => "ReachUncertified",
                 O::SeamOpened { .. } => "SeamOpened",

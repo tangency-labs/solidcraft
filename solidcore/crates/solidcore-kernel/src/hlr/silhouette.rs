@@ -54,6 +54,13 @@ pub struct SilhouetteClip {
 }
 
 impl SilhouetteClip {
+    /// An estimate of the heap the clip holds, itself included.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        size_of::<SilhouetteClip>() + self.heights.capacity() * size_of::<[f64; 2]>()
+    }
+}
+
+impl SilhouetteClip {
     /// The strip spans from `start` to `end` along its base, and across sorted disjoint
     /// `heights` along `up`. The two directions must be perpendicular.
     #[must_use]
