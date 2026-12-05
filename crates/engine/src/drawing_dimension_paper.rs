@@ -26,10 +26,16 @@ use solidcraft_sketch::{DimFrame, DimSizes, DimText, Outcome, PaperFonts, TextSt
 const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: 10.0, above: true };
 /// A filled arrowhead, its line stopped at its base by [`stop_at_base`]: a note's leader ends in it too.
 pub(crate) const ARROW: Terminator = Terminator::Arrow { shape: ArrowShape::Filled, length_mm: SIZES.arrow, angle: PI / 9.0 };
+/// [`ARROW`]'s length from tip to base, in paper millimetres.
+pub(crate) const ARROW_LEN_MM: f64 = SIZES.arrow;
 /// The gap between a text and the line beside it: a dimension's, a note's leader's and a balloon's circle's.
 pub(crate) const GAP_MM: f64 = SIZES.gap;
 /// The height of a dimension's capitals, and a note's unless it sets its own.
 pub(crate) const TEXT_MM: f64 = 3.5;
+/// The room one row of dimensions takes beside what it measures, on paper: its offset, and its text above its line.
+pub(crate) const ROW_MM: f64 = SIZES.offset + GAP_MM + TEXT_MM;
+/// The room two rows of dimensions take: one row and the second row's stack.
+pub(crate) const BAND_MM: f64 = ROW_MM + STACK_MM;
 /// How close two points of a layout are when they are one point.
 const SAME_POINT_MM: f64 = 1e-6;
 /// How far apart a baseline set's dimension lines stand on paper: room for a 3.5 mm text and its

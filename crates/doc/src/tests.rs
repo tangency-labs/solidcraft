@@ -6763,6 +6763,7 @@ fn shared_records_in_feature_import_wire_format_digest_and_ptr_eq() {
         }),
         copy_of: None,
         sheet: false,
+        unchecked_faces: Vec::new(),
     };
     let raw = solidcraft_kernel::ImportRecords::new(vec![body.clone()], Vec::new(), vec!["note".into()], "FreeCAD".into());
     let shared = SharedRecords::new(raw.clone());
@@ -7110,6 +7111,79 @@ fn driven_dimension_parameter_rejects_self_and_forward_references_and_edits() {
     assert!(ext_err.contains("forward reference"), "{ext_err}");
 }
 
+/// #23774 follow-up: two lines whose lengths each take what a driven dimension measures on the
+/// other depend on each other: refused as a circular reference, whatever their stored lengths.
+#[test]
+fn dimensions_that_depend_on_each_other_through_driven_dimensions_are_refused() {
+    let mut doc = Document::new("loop");
+    let mut sk = Sketch::new();
+    let line = |sk: &mut Sketch, y: f64, len: f64| {
+        let a = sk.add_point(Vec2::new(0.0, y), None).unwrap();
+        let b = sk.add_point(Vec2::new(len, y), None).unwrap();
+        let l = sk.add_line_pts(a, b, None).unwrap();
+        let c = sk.add_constraint(ConstraintKind::Distance { p: a, q: b, value: len }, None).unwrap();
+        if let Some(c) = sk.constraints.iter_mut().find(|k| k.id == c) {
+            c.driven = true;
+        }
+        (l, c)
+    };
+    let (la, ca) = line(&mut sk, 0.0, 20.0);
+    let (lb, cb) = line(&mut sk, 10.0, 20.0);
+    let s = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    doc.set_driven_dimension_param(s, &ca, Some("ma")).unwrap();
+    doc.set_driven_dimension_param(s, &cb, Some("mb")).unwrap();
+    // One way is fine: `a` takes what `b` measures.
+    let pa = doc.new_model_param("mb", "mm").unwrap();
+    doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l: la, value: 20.0 }, Some(pa.clone())).unwrap();
+    doc.check_driven_timeline().unwrap();
+    // Both ways is a loop: refused, naming both.
+    let pb = doc.new_model_param("ma", "mm").unwrap();
+    doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l: lb, value: 20.0 }, Some(pb.clone())).unwrap();
+    let e = doc.check_driven_timeline().unwrap_err().to_string();
+    assert!(e.contains("circular reference") && e.contains(&pa) && e.contains(&pb), "{e}");
+    // A saved file that does it fails cleanly, also when the stored lengths differ.
+    if let Some(c) = doc.sketch_mut(s).unwrap().constraints.iter_mut().find(|c| c.param.as_deref() == Some(pb.as_str())) {
+        c.kind.set_value(35.0);
+    }
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    let e = m.result(s).and_then(|r| r.error.as_deref()).unwrap_or_default();
+    assert!(e.contains("circular reference"), "{e}");
+}
+
+/// #23774 follow-up: an expression that fails with what a driven dimension of its own sketch
+/// measures now is the sketch's error; the sketch never keeps the value from before.
+#[test]
+fn a_dimension_whose_expression_fails_as_its_sketch_settles_reports_it() {
+    let (mut doc, s) = plate_doc();
+    let (cid, slot) = {
+        let sk = doc.sketch_mut(s).unwrap();
+        let (p0, p2) = match (&sk.curves[0].kind, &sk.curves[1].kind) {
+            (solidcraft_sketch::CurveKind::Line { a, .. }, solidcraft_sketch::CurveKind::Line { b, .. }) => (*a, *b),
+            _ => panic!("expected the rectangle's lines"),
+        };
+        let cid = sk.add_constraint(ConstraintKind::Distance { p: p0, q: p2, value: 50.0 }, None).unwrap();
+        if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == cid) {
+            c.driven = true;
+        }
+        let a = sk.add_point(Vec2::new(60.0, 0.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(70.0, 0.0), None).unwrap();
+        (cid, sk.add_line_pts(a, b, None).unwrap())
+    };
+    doc.set_driven_dimension_param(s, &cid, Some("diag")).unwrap();
+    // Valid while the diagonal is under 60: 50 gives 33.17.
+    let p = doc.new_model_param("sqrt(3600 - (diag / (1 mm))^2) * 1 mm", "mm").unwrap();
+    doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l: slot, value: 30.0 }, Some(p)).unwrap();
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    // A 60 wide plate: the diagonal is 67.08, the square root of a negative number.
+    doc.set_param("width", "60 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    let e = m.result(s).and_then(|r| r.error.as_deref()).unwrap_or_default();
+    assert!(e.contains("diag") || e.contains("sqrt") || e.contains("negative"), "the sketch reports the failed value: {e:?}");
+}
+
 /// #11138, #9913: a dimension of the sketch that defines a driven dimension may use it, when it
 /// doesn't move what the driven dimension measures: the sketch settles on the value measured in
 /// the same rebuild. One that moves it would depend on itself: refused as a circular reference.
@@ -7183,9 +7257,9 @@ fn driven_dimension_parameter_drives_another_dimension_of_its_own_sketch() {
     assert!(e.contains("circular reference"), "{e}");
 }
 
-/// #18815: a design with a failing feature still keeps a partial model cache for all valid
-/// upstream and independent features; reopening adopts those cached states, re-evaluates only
-/// the failing feature (`last_recomputed == 1`), and reproduces the exact error and final state.
+/// #18815: a design with a failing feature still keeps a model cache for all valid upstream and
+/// independent features. The failing feature is kept with its error and the state it left:
+/// reopening evaluates nothing (`last_recomputed == 0`) and shows the exact error and final state.
 #[test]
 fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() {
     // Case 1: valid upstream -> failing middle feature -> valid independent downstream feature.
@@ -7217,7 +7291,8 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     let saved = model.saved(&doc).expect("valid features keep a partial model cache");
     let features = saved.records["features"].as_array().unwrap();
     assert!(features[0].get("state").is_some() && features[0].get("errored").is_none());
-    assert!(features[1].get("state").is_none() && features[1].get("errored") == Some(&serde_json::json!(true)));
+    assert!(features[1].get("state").is_some() && features[1].get("errored") == Some(&serde_json::json!(true)));
+    assert_eq!(features[1].get("error").and_then(|e| e.as_str()), model.result(broken).unwrap().error.as_deref());
     assert!(features[2].get("state").is_some() && features[2].get("errored").is_none());
     assert_eq!(saved.final_state().unwrap().bodies.len(), 2);
 
@@ -7227,11 +7302,24 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     assert_eq!(thinned.final_state().unwrap().bodies.len(), 2);
 
     let adopted = Model::adopt(&doc, &saved).expect("partial cache adopts cleanly");
-    assert_eq!(adopted.last_recomputed, 1, "only the failing feature is re-evaluated on open");
+    assert_eq!(adopted.last_recomputed, 0, "the failing feature is taken as it failed, not run again");
     assert_eq!(adopted.result(upstream).unwrap().ms, model.result(upstream).unwrap().ms);
     assert_eq!(adopted.result(downstream).unwrap().ms, model.result(downstream).unwrap().ms);
     assert_eq!(adopted.result(broken).unwrap().error, model.result(broken).unwrap().error);
     same_as_opened(&adopted, &doc, "partial cache around a failing middle feature");
+    // A thinned cache that left the failing feature's state out evaluates it again, as before.
+    let thin_adopted = Model::adopt(&doc, &thinned).expect("a thinned cache adopts cleanly");
+    assert_eq!(thin_adopted.result(broken).unwrap().error, model.result(broken).unwrap().error);
+    same_as_opened(&thin_adopted, &doc, "thinned cache around a failing middle feature");
+    // Its inputs changed: the feature taken as it failed is evaluated again, and now succeeds.
+    let mut fixed = doc.clone();
+    if let Some(FeatureKind::Box { length, .. }) = fixed.feature_mut(broken).map(|f| &mut f.kind) {
+        *length = Expr::new("10");
+    }
+    let mut adopted = adopted;
+    adopted.evaluate(&fixed);
+    assert!(adopted.result(broken).unwrap().error.is_none(), "{:?}", adopted.result(broken));
+    same_as_opened(&adopted, &fixed, "a failing feature taken from the cache, then fixed");
 
     // Case 2: failing feature is the last feature in the timeline.
     let mut tail_doc = Document::new("Tail error");
@@ -7258,7 +7346,7 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     let (tail_thin, _, _) = tail_saved.thinned(&tail_pieces, 0).expect("thinning a tail-error partial cache succeeds");
     assert_eq!(tail_thin.final_state().unwrap().bodies.len(), 1);
     let tail_adopted = Model::adopt(&tail_doc, &tail_saved).expect("tail-error partial cache adopts cleanly");
-    assert_eq!(tail_adopted.last_recomputed, 1, "only the failing tail feature is re-evaluated");
+    assert_eq!(tail_adopted.last_recomputed, 0, "the failing tail feature is taken as it failed");
     assert_eq!(tail_adopted.result(base).unwrap().ms, tail_model.result(base).unwrap().ms);
     assert_eq!(tail_adopted.result(tail_broken).unwrap().error, tail_model.result(tail_broken).unwrap().error);
     same_as_opened(&tail_adopted, &tail_doc, "partial cache before a failing tail feature");

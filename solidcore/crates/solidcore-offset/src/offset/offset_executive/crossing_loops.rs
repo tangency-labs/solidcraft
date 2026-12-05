@@ -3171,7 +3171,9 @@ impl OffsetExecutive {
     /// rule: inside the body, and on the cavity side of every other offset face whose
     /// wall it lies within (its foot on that face is inside the face, less than the wall
     /// from it). A face's cavity side is opposite the body's outward normal at the face
-    /// it was offset from ([`Self::outward_of_body`]).
+    /// it was offset from ([`Self::outward_of_body`]). (not in the fork, solidcraft#18252)
+    /// In a local operation a face that keeps its surface has no wall
+    /// ([`Self::offset_face_keeps_surface`]) and is not asked.
     fn floor_is_cavity(
         &self,
         kernel: &Kernel,
@@ -3234,6 +3236,14 @@ impl OffsetExecutive {
         }
         for other in bp1::faces(b, None)? {
             if other == f {
+                continue;
+            }
+            // (not in the fork, solidcraft#18252) in a local operation a face that keeps its
+            // surface is offset by nothing: it has no wall for the point to lie within, and
+            // which side of it the point is on says nothing about the cavity (two pins whose
+            // feet the drafted side now runs inside: each pin's underside is cavity, though
+            // the point under it is outside the other pin's wall, nearer than `wall`)
+            if self.offset_face_keeps_surface(original, other)? {
                 continue;
             }
             let (other_surface, other_domain) = {

@@ -1389,6 +1389,7 @@ fn editor_with(
     let completed = completion && expressions(ui.ctx()).is_some_and(|e| e.complete(ui, &response, value));
     if completion {
         super::note_numeric_edit(ui, &response, Some(value), response.changed(), completed);
+        super::note_value_focus(ui.ctx(), &response);
     }
     (!completed && response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)), response.changed(), response)
 }
@@ -2821,7 +2822,17 @@ pub fn number_fields<T: egui::emath::Numeric>(
 /// as a sum of numbers (`relative_number`).
 /// Tokens: scope control/font tokens. Values are caller data.
 pub fn track_number(ui: &mut Ui, value: &mut f64, speed: f64, decimals: usize) -> Response {
-    let now = *value;
+    // The field reads its text at every key and once more on the frame after Enter, so a sign
+    // ("+30") counts from the value the edit began with, kept while the field has the keyboard,
+    // not from the value an earlier reading already moved it to.
+    let id = ui.next_auto_id();
+    let start = id.with("track_number_start");
+    let now = ui.data(|d| d.get_temp::<f64>(start)).unwrap_or(*value);
+    if ui.memory(|m| m.has_focus(id)) {
+        ui.data_mut(|d| d.insert_temp(start, now));
+    } else {
+        ui.data_mut(|d| d.remove_temp::<f64>(start));
+    }
     let response = super::add_plain_number(ui, egui::DragValue::new(value).speed(speed).fixed_decimals(decimals), move |s| relative_number(s, now));
     Tokens::get().input_bevel(ui, &response);
     super::layout::publish_geometry(ui, &response);
@@ -2907,6 +2918,7 @@ pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_ta
     let mut response = ui.add(edit);
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
     t.input_bevel(ui, &response);
+    super::note_value_focus(ui.ctx(), &response);
     let pass = ui.ctx().cumulative_pass_nr();
     let field = (response.id, value.chars().count());
     ui.ctx().data_mut(|data| {

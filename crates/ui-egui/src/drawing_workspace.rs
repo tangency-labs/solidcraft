@@ -1916,6 +1916,66 @@ mod tests {
         assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
     }
 
+    /// A view's panel has a Tangent edges tick (#26524). It shows the view's value, which a projected
+    /// view takes from its parent; OK saves only that setting, as one undo step, and the views that
+    /// follow the view draw it too. An undo after Apply reads the tick again.
+    #[test]
+    fn a_views_panel_shows_tangent_edges() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing_view::TangentEdges::{Hide, Show};
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1"})).unwrap();
+        let base = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let made = h.app.run("drawing.view.projected", json!({"parent": made["view"], "side": "right"})).unwrap();
+        let right = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        // (what the view draws, what it sets itself, whether it sets its own visual style)
+        let tangent = |h: &Harness, id: u64| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            let own = &drawing.view(id).unwrap().settings;
+            (drawing.resolve_view(id).unwrap().tangent_edges.value, own.tangent_edges, own.visual_style.is_some())
+        };
+        let tick_and_ok = |h: &mut Harness, id: u64| {
+            edit(&mut h.app, id, egui::pos2(400.0, 300.0));
+            h.frames(4);
+            h.step(&json!({"widget": "Tangent edges"})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": "OK"})).unwrap();
+            h.frames(2);
+            assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
+        };
+        tick_and_ok(&mut h, base);
+        assert_eq!(tangent(&h, base), (Show, Some(Show), false), "the tick shows them, and nothing else is set");
+        assert_eq!(tangent(&h, right), (Show, None, false), "the projected view follows");
+        // The projected view's tick reads its parent's Show: a click unticks it.
+        tick_and_ok(&mut h, right);
+        assert_eq!(tangent(&h, right), (Hide, Some(Hide), false));
+        assert_eq!(tangent(&h, base), (Show, Some(Show), false), "its parent keeps its own");
+        h.step(&json!({"key":"Z", "cmd": true})).unwrap();
+        h.settle();
+        assert_eq!(tangent(&h, right), (Show, None, false), "one undo step: it follows again");
+        // An undo after Apply reads the tick again, so OK doesn't write the undone value back.
+        let steps = h.app.session.undo.len();
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "Tangent edges"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Apply"})).unwrap();
+        h.frames(2);
+        assert_eq!(tangent(&h, base), (Hide, Some(Hide), false), "Apply unticks it");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(tangent(&h, base), (Show, Some(Show), false), "OK keeps what the undo put back");
+        assert_eq!(h.app.session.undo.len(), steps, "and adds no undo step");
+    }
+
     /// A view of an assembly with an exploded view offers it in the view's panel: picking it and OK
     /// saves the view drawing that exploded view, and picking Assembled puts it back. A projected
     /// view also offers Same as parent, which it shows until it picks its own. A design with no

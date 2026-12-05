@@ -723,6 +723,106 @@ fn edit_joint_limits_opens_the_limits_and_has_its_own_id() {
     }
 }
 
+/// #15331: a joint in the History renames in its row on a slower second click, as its browser
+/// row does, and from its menu's Rename (the joint menu the History shares with the timeline).
+#[test]
+fn a_history_joint_renames_in_its_row_by_a_slow_click_or_its_menu() {
+    let mut h = harness();
+    h.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+    h.frames(3);
+    let hinge = id(&h, "Hinge");
+
+    click(&mut h, "timeline-joint:Hinge");
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    assert!(h.app.menu.rename.is_none(), "the first click only picks the joint");
+    h.frames(30);
+    click(&mut h, "timeline-joint:Hinge");
+    h.frames(30);
+    assert!(matches!(
+        h.app.menu.rename.as_ref(),
+        Some(context_menu::Rename { what: context_menu::RenameWhat::Joint(j), inline: true, .. }) if *j == hinge
+    ));
+    assert!(crate::scenario::handle_at("history-joint-rename:Hinge").is_some(), "the name is edited in the History row");
+    h.step(&json!({"text": "Pivot"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.app.menu.rename.is_none());
+    assert_eq!(id(&h, "Pivot"), hinge);
+    assert_eq!(h.app.tree.picked_joints, [hinge], "the renamed joint stays picked");
+
+    // The shared joint menu has Rename, with F2 beside it, and it edits the name in the row.
+    let kind = h.app.session.doc.assembly.joints.iter().find(|j| j.id == hinge).unwrap().kind;
+    let items = crate::dialogs_assembly::joint_menu_items(&h.app, (hinge, kind, false));
+    let rename = items.iter().find(|i| i.id == crate::dialogs_assembly::JOINT_MENU_RENAME).expect("the joint menu has Rename");
+    assert_eq!(rename.shortcut, "F2");
+    h.step(&json!({"click": {"handle": "timeline-joint:Pivot"}, "button": "right"})).unwrap();
+    h.frames(3);
+    for entry in ["Edit Joint", "Rename", "Suppress", "Delete"] {
+        assert!(h.widget(entry).is_some(), "the History joint menu offers {entry}");
+    }
+    h.step(&json!({"widget": "Rename"})).unwrap();
+    h.frames(3);
+    assert!(matches!(
+        h.app.menu.rename.as_ref(),
+        Some(context_menu::Rename { what: context_menu::RenameWhat::Joint(j), inline: true, .. }) if *j == hinge
+    ));
+    assert!(crate::scenario::handle_at("history-joint-rename:Pivot").is_some(), "the menu's Rename edits the History row");
+    h.step(&json!({"text": "Swivel"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.app.menu.rename.is_none());
+    assert_eq!(id(&h, "Swivel"), hinge);
+}
+
+/// #15331: a joint in a placement's own Joints folder renames in its row on a slower second
+/// click, as in the root's Joints folder.
+#[test]
+fn a_joint_in_a_placements_folder_renames_on_a_slow_second_click() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let b = h.app.session.doc.occurrences.iter().find(|o| o.name == "B:1").unwrap().id;
+    // Only B's folder lists Hinge besides the root's, and `row:Hinge` is B's row (drawn last).
+    h.app.tree.expanded.insert(format!("o:{b}/joints"));
+    h.frames(3);
+
+    click(&mut h, "row:Hinge");
+    assert!(h.app.menu.rename.is_none(), "the first click only picks the joint");
+    h.frames(30);
+    click(&mut h, "row:Hinge");
+    h.frames(30);
+    assert!(matches!(
+        h.app.menu.rename.as_ref(),
+        Some(context_menu::Rename { what: context_menu::RenameWhat::Joint(j), inline: true, .. }) if *j == hinge
+    ));
+    assert!(crate::scenario::handle_at("rename:Hinge").is_some(), "the name is edited in B's row");
+    h.step(&json!({"text": "Pivot"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(id(&h, "Pivot"), hinge);
+}
+
+/// #15331: F2 renames the one joint picked in the browser, and the joint's menu shows F2.
+#[test]
+fn f2_renames_a_picked_joint() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let items = context_menu::items(&h.app, &Target::Joint { id: hinge });
+    let rename = items.iter().find(|i| i.label == "Rename").unwrap_or_else(|| panic!("no Rename in {items:?}"));
+    assert_eq!(rename.shortcut, "F2");
+
+    click(&mut h, "row:Hinge");
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    h.step(&json!({"key": "F2"})).unwrap();
+    h.frames(2);
+    let what = h.app.menu.rename.as_ref().map(|r| (r.what.clone(), r.text.clone()));
+    assert_eq!(what, Some((context_menu::RenameWhat::Joint(hinge), "Hinge".to_string())));
+    h.step(&json!({"text": "Pivot"})).unwrap();
+    h.frames(1);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    assert_eq!(id(&h, "Pivot"), hinge);
+}
+
 // Constraints in the browser (#6061): a joint made as a constraint shows its rule, not its kind,
 // and opens Constrain on it, not Edit Joint.
 

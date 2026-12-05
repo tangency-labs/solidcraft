@@ -522,6 +522,40 @@ fn an_inch_length_shows_the_decimals_it_asks_for() {
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 1), "38.1");
 }
 
+/// Fractional inches change a length only where the unit is the inch. The decimal format, and
+/// every other unit and an angle under the fractional one, read exactly as `reading_label` does.
+#[test]
+fn fractional_inches_apply_to_inch_lengths_only() {
+    use crate::drawing::length_format::LengthFormat::{Decimal, FractionalInch};
+    let sixteenths = FractionalInch { denominator: 16 };
+    let inch_and_three_eighths = 34.925;
+    assert_eq!(reading_label_in(LabelKind::Length, inch_and_three_eighths, "in", 3, sixteenths), "1 3/8");
+    assert_eq!(reading_label_in(LabelKind::Length, inch_and_three_eighths, "inch", 0, sixteenths), "1 3/8", "the decimals are not used");
+    assert_eq!(reading_label_in(LabelKind::Diameter, 12.7, "in", 2, sixteenths), "Ø1/2");
+    assert_eq!(reading_label_in(LabelKind::Radius, 25.4, "in", 2, sixteenths), "R1");
+    assert_eq!(reading_label_in(LabelKind::SphericalDiameter, 19.05, "in", 2, FractionalInch { denominator: 4 }), "SØ3/4");
+    // Everything else is the decimal it was.
+    for (kind, value, units, decimals) in [
+        (LabelKind::Length, inch_and_three_eighths, "mm", 2),
+        (LabelKind::Length, inch_and_three_eighths, "cm", 1),
+        (LabelKind::Length, inch_and_three_eighths, "ft", 4),
+        (LabelKind::Length, inch_and_three_eighths, "in", 3),
+        (LabelKind::Diameter, 20.0, "mm", 0),
+        (LabelKind::Angle, 0.5, "in", 2),
+    ] {
+        assert_eq!(reading_label_in(kind, value, units, decimals, Decimal), reading_label(kind, value, units, decimals), "{kind:?} {units}");
+        if units != "in" {
+            assert_eq!(reading_label_in(kind, value, units, decimals, sixteenths), reading_label(kind, value, units, decimals), "{kind:?} {units}");
+        }
+    }
+    assert_eq!(reading_label_in(LabelKind::Angle, 0.5, "in", 2, sixteenths), reading_label(LabelKind::Angle, 0.5, "in", 2), "an angle");
+    assert_eq!(
+        reading_label_in(LabelKind::Length, f64::NAN, "in", 2, sixteenths),
+        reading_label(LabelKind::Length, f64::NAN, "in", 2),
+        "not a number"
+    );
+}
+
 /// A sphere's size reads SØ or SR, the diameter sign as a diameter's (ISO 129-1).
 #[test]
 fn a_spheres_label_is_sr_or_s_diameter() {
