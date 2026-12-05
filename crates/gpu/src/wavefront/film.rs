@@ -14,10 +14,7 @@ pub struct CurvedContactPair {
 }
 
 impl CurvedContactPair {
-    fn certify(
-        &self, scene: &ProductScene, geometry: &[Triangle], glass: &mut [OpticalVolume],
-        origin: Vec3, cancel: &CancelToken,
-    ) -> Result<(usize, usize)> {
+    fn resolve(&self, scene: &ProductScene) -> Result<(usize, usize)> {
         let find = |name: &str| {
             let mut candidates = scene.meshes.iter().enumerate().filter(|(_, b)| b.name == name);
             let found = candidates.next().ok_or_else(|| scene_error("Penumbra curved contact target is missing"))?;
@@ -26,8 +23,29 @@ impl CurvedContactPair {
             }
             Ok(found)
         };
-        let (owner, _) = find(&self.glass_name)?;
-        let (support, body) = find(&self.support_name)?;
+        Ok((find(&self.glass_name)?.0, find(&self.support_name)?.0))
+    }
+
+    fn validate_finish_scope(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<()> {
+        let (owner, support) = self.resolve(scene)?;
+        if options.metal_energy_compensation || request.textures.as_ref().is_some_and(|maps| {
+            maps.bindings().iter().any(|binding| [owner,support].contains(&binding.body_index))
+        }) || options.aging.iter().any(|layer| {
+            layer.active() && layer.target.is_none_or(|target| {
+                [owner,support].contains(&(target.body_index as usize))
+            })
+        }) {
+            return Err(invalid("Penumbra curved contact requires an unmapped homogeneous bulk finish on the nominated pair"));
+        }
+        Ok(())
+    }
+
+    fn certify(
+        &self, scene: &ProductScene, geometry: &[Triangle], glass: &mut [OpticalVolume],
+        origin: Vec3, cancel: &CancelToken,
+    ) -> Result<(usize, usize)> {
+        let (owner, support) = self.resolve(scene)?;
+        let body = &scene.meshes[support];
         if owner == support || body.transmission.is_some() || !body.faces.is_empty() {
             return Err(scene_error("Penumbra curved contact needs a distinct support with one homogeneous bulk finish"));
         }
@@ -646,9 +664,8 @@ impl ImageExecutor for TiledExecutor {
         {
             return Err(invalid("Penumbra layered-metallic qualification is opaque-only and does not combine textures, aging or metal compensation"));
         }
-        if self.optics.contact().is_some() && (request.textures.is_some() || options.aging.active()
-            || options.metal_energy_compensation) {
-            return Err(invalid("Penumbra curved contact qualification requires an unmapped homogeneous bulk finish"));
+        if let Some(contact) = self.optics.contact() {
+            contact.validate_finish_scope(scene, request, options)?;
         }
         let mut a = self
             .base

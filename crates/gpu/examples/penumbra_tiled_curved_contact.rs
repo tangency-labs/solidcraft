@@ -272,7 +272,8 @@ fn main() -> R<()> {
                   serial,
                   name: &str,
                   s,
-                  r: &ImageRequest|
+                  r: &ImageRequest,
+                  opt: JobOptions|
      -> R<Vec<u8>> {
         let ready = h.prepare_submission(s, r.clone(), opt, None, CancelToken::default())?;
         let job = h.submit_prepared(
@@ -300,9 +301,9 @@ fn main() -> R<()> {
     if let Ok(height) = std::env::var("PEN_CONTACT_FIXTURE_HEIGHT") {
         r.height = height.parse()?;
     }
-    let exact = render(&test, 1, "contact", scene(false), &r)?;
-    let reverse = render(&test, 2, "reversed", scene(true), &r)?;
-    let control = render(&different, 3, "index-control", scene(false), &r)?;
+    let exact = render(&test, 1, "contact", scene(false), &r, opt)?;
+    let reverse = render(&test, 2, "reversed", scene(true), &r, opt)?;
+    let control = render(&different, 3, "index-control", scene(false), &r, opt)?;
     assert_eq!(
         exact, reverse,
         "body order changed the curved contact result"
@@ -311,6 +312,112 @@ fn main() -> R<()> {
         exact, control,
         "the camera saw no curved conductor interaction"
     );
+    if args.len() == 1 {
+        use solidcraft_render::job::aging::{AgingKind, AgingLayer, BodyName, BodyTarget};
+        let separate = body(
+            "Unrelated aged box",
+            box_faces()
+                .into_iter()
+                .map(|t| t.map(|p| p + Vec3::new(36., 0., 0.)))
+                .collect(),
+            bulk,
+            false,
+        )?;
+        let mut with_separate = scene(false);
+        with_separate.bounds = with_separate.bounds.union(&separate.mesh.bounds());
+        with_separate.meshes.push(separate);
+        let mut layer = AgingLayer::preset(AgingKind::Patina);
+        layer.strength = 1.;
+        layer.coverage = 1.;
+        layer.target = Some(BodyTarget {
+            body_index: 2,
+            body_name: BodyName::new("Unrelated aged box")?,
+        });
+        let mut aged = opt;
+        aged.aging.push(layer)?;
+        let plain = render(&test, 4, "plain-separate", with_separate.clone(), &r, opt)?;
+        let aged_image = render(&test, 5, "aged-separate", with_separate.clone(), &r, aged)?;
+        assert_ne!(
+            plain, aged_image,
+            "independent aging never affected an image pixel"
+        );
+        for target in [
+            None,
+            Some(BodyTarget {
+                body_index: 1,
+                body_name: BodyName::new(&m.name)?,
+            }),
+        ] {
+            aged.aging.get_mut(0).ok_or("lost test aging")?.target = target;
+            let refusal = test
+                .prepare_submission(
+                    with_separate.clone(),
+                    r.clone(),
+                    aged,
+                    None,
+                    CancelToken::default(),
+                )
+                .err()
+                .ok_or("the support material changed without a contact model")?;
+            assert!(refusal.message.contains("nominated pair"), "{refusal}");
+        }
+        println!(
+            "SCOPED_AGING_PASS unrelated_target_rendered=true support_and_global_refused=true"
+        );
+        use solidcraft_render::{
+            job::textures::{
+                BaseColorMode, PlanarFrame, RuntimeTextures, TextureBinding, TextureMap,
+            },
+            texture_input::MapRole,
+        };
+        // A 4x4 opaque red RGBA PNG; no external texture dependency.
+        const RED_PNG: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 4,
+            8, 6, 0, 0, 0, 169, 241, 158, 126, 0, 0, 0, 18, 73, 68, 65, 84, 120, 156, 99, 248, 170,
+            44, 244, 31, 25, 51, 144, 46, 0, 0, 151, 56, 34, 145, 37, 191, 117, 83, 0, 0, 0, 0, 73,
+            69, 78, 68, 174, 66, 96, 130,
+        ];
+        let red = TextureMap::new(RED_PNG.to_vec(), MapRole::BaseColor)?;
+        let bind = |index, name: &str| -> R<Arc<RuntimeTextures>> {
+            Ok(Arc::new(RuntimeTextures::new(vec![TextureBinding {
+                body_index: index,
+                body_name: name.into(),
+                frame: PlanarFrame {
+                    origin: [0.; 3],
+                    u: [30., 0., 0.],
+                    v: [0., 30., 0.],
+                },
+                normal_strength: 1.,
+                base_color: Some(red.clone()),
+                normal: None,
+                roughness: None,
+                metallic: None,
+                base_color_mode: BaseColorMode::Replace,
+                flip_v: false,
+            }])?))
+        };
+        let mut mapped = r.clone();
+        mapped.textures = Some(bind(2, "Unrelated aged box")?);
+        let textured = render(
+            &test,
+            6,
+            "mapped-separate",
+            with_separate.clone(),
+            &mapped,
+            opt,
+        )?;
+        assert_ne!(
+            plain, textured,
+            "the unrelated map never affected an image pixel"
+        );
+        mapped.textures = Some(bind(1, &m.name)?);
+        let refusal = test
+            .prepare_submission(with_separate, mapped, opt, None, CancelToken::default())
+            .err()
+            .ok_or("mapped support was admitted without a contact material")?;
+        assert!(refusal.message.contains("nominated pair"), "{refusal}");
+        println!("SCOPED_MAPS_PASS unrelated_target_rendered=true support_refused=true");
+    }
     println!(
         "TILED_CURVED_CONTACT_PASS {}x{} at {samples} spp, {} B of EXR",
         r.width,
