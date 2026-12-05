@@ -1789,6 +1789,9 @@ fn build_scene(
     // it shows of what it does, so they always show.
     let cut_tint = c.cut_tint || combine.is_some() || (motion && c.ghost);
     let mut replaced = Vec::new();
+    // Bodies a feature took material off: drawn with their cut faces red (or, for a fillet or
+    // chamfer, as they are), never with a ghost of the old shape.
+    let mut shrunk = Vec::new();
     let mut outlines = Vec::new();
     let mut points = Vec::new();
     for construct in &after.construct {
@@ -1829,11 +1832,11 @@ fn build_scene(
         // shows its tools instead, as ghosts that bodies in front of them hide.
         // Not for a body only resized (Scale): smaller is not cut material, and the tint would
         // colour the whole result.
-        let cut = !moved
-            && c.cut_tint
-            && c.replaced_ghost
-            && combine.is_none()
-            && old.as_ref().is_some_and(|bm| am.measure().volume < bm.measure().volume - 1e-6);
+        let lost = !moved && combine.is_none() && old.as_ref().is_some_and(|bm| am.measure().volume < bm.measure().volume - 1e-6);
+        if lost {
+            shrunk.push(a.name.clone());
+        }
+        let cut = lost && c.cut_tint && c.replaced_ghost;
         // Which of the body's faces the feature made, asked only when something is drawn from
         // the answer: the cut above, and the tint the preference offers. A changed body is
         // otherwise drawn as itself, so a preview looks like the model and nothing has to be
@@ -1942,12 +1945,12 @@ fn build_scene(
             outlines.push((b.name.clone(), m.clone()));
         }
         // What a combine takes away: a cut, its tools whole; an intersect, its tools' material
-        // outside what remains; a join, nothing. Its target's old shape is not ghosted. A body a
-        // feature changes is not ghosted either (its cut faces are drawn red instead, above);
-        // a body it removes, and a moved part's old pose, are.
+        // outside what remains; a join, nothing. Its target's old shape is not ghosted. Nor is
+        // the old shape of a body a feature took material off (its cut faces are drawn red
+        // instead, above); a body it removes or moves, and a part's old pose, are.
         let fill = match combine {
-            None if motion || gone => Some(c.removed),
-            None => None,
+            None if !motion && shrunk.contains(&b.name) => None,
+            None => Some(c.removed),
             Some(k) => match (k.op.as_str(), tool) {
                 ("cut", true) => Some(c.removed),
                 ("intersect", true) => Some(c.lost),
@@ -1959,9 +1962,14 @@ fn build_scene(
             && let Some(colour) = fill
         {
             let fill = sc.color(colour);
+            // A changed body's surface it keeps is not removed material: drawn as ghost there it
+            // lies on the new body's face, and where that face is curved and meshed anew (its
+            // boundary moved) the two triangulations cross by up to their chord error, far past the
+            // ghost's depth bias, so the ghost showed through the new face in slivers.
+            let own = if motion || gone || combine.is_some() { None } else { after.body(&b.name).and_then(|a| SurfaceIndex::new(&a.mesh())) };
             for t in &m.triangles {
                 let Some(corners) = m.tri(t) else { continue };
-                if result.iter().any(|k| on_surface(k, corners)) {
+                if own.iter().chain(&result).any(|k| on_surface(k, corners)) {
                     continue;
                 }
                 for k in t {
