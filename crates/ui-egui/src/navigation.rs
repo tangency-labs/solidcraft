@@ -975,6 +975,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         });
     }
     let sources = TouchSources { ignore: &ignore, promote: &app.viewport.fingers.promote_now, holding: crate::select_other::holding(app) };
+    // Keep the pivot through lift, before the contact tracker resets its twist.
+    let touch_twisting = app.preferences.touch_twist_turns && app.viewport.touch.owned && app.viewport.touch.twist.turning;
     let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, sources);
 
     // ---- navigation ----
@@ -1094,7 +1096,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // That is checked before this frame's rotation: an idle window draws no frames in between, so
     // the first rotation of a new twist must not turn about the last twist's point.
     let (twist, now, pressed) = ui.input(|i| (twist_radians(i), i.time, i.pointer.any_pressed()));
-    if pressed || app.viewport.twist_last.is_none_or(|last| now - last > TWIST_PAUSE) {
+    // Touchscreen contacts end on lift, so their pivot survives a pause.
+    if pressed || !touch_twisting && app.viewport.twist_last.is_none_or(|last| now - last > TWIST_PAUSE) {
         app.viewport.twist_pivot = None;
         app.viewport.twist_last = None;
     }
@@ -2201,16 +2204,24 @@ struct TouchTwist {
 
 impl TouchTwist {
     fn motion(&mut self, before: [Pos2; 2], after: [Pos2; 2]) -> f64 {
-        let vector = |points: [Pos2; 2]| (f64::from(points[1].x) - f64::from(points[0].x), f64::from(points[1].y) - f64::from(points[0].y));
-        let (ax, ay) = vector(before);
-        let (bx, by) = vector(after);
-        // Nearly coincident contacts do not define a useful angle.
-        if ax.hypot(ay) < 10.0 || bx.hypot(by) < 10.0 {
+        let direction = |points: [Pos2; 2]| {
+            let from = [f64::from(points[0].x), f64::from(points[0].y)];
+            let to = [f64::from(points[1].x), f64::from(points[1].y)];
+            let [x, y] = point_displacement(from, to).ok()?;
+            if point_distance([0.0; 3], [x, y, 0.0]).ok()?.value < 10.0 {
+                return None;
+            }
+            solidcraft_kernel::affine::directed_unit([x, y, 0.0])
+        };
+        let Some((start, end)) = direction(before).zip(direction(after)) else {
             *self = Self::default();
             return 0.0;
-        }
+        };
         // Screen Y points down; the shared twist path counts counter-clockwise.
-        let delta = (ay * bx - ax * by).atan2(ax * bx + ay * by);
+        let Ok(delta) = solidcraft_kernel::affine::signed_unit_angle([0.0, 0.0, -1.0], start, end) else {
+            *self = Self::default();
+            return 0.0;
+        };
         if self.turning {
             return delta;
         }
@@ -5692,6 +5703,45 @@ mod tests {
             touchscreen_frame(&mut app, &ctx, vec![finger(2, lift, b.0, b.1)], &mut time, true);
             assert!((app.settled_cam().roll + settled.to_radians()).abs() < 1e-6, "lift: {snap:?}/{degrees}");
             assert_eq!(app.cam_anim.is_some(), snap != TouchTwistSnap::Off && lift == End);
+        }
+    }
+
+    #[test]
+    fn touchscreen_twist_keeps_its_cursor_pivot_after_a_pause_before_lift() {
+        use crate::prefs::{OrbitAround, TouchTwistSnap};
+        use egui::TouchPhase::{End, Move, Start};
+        for both in [false, true] {
+            let ctx = crate::fonts::test_context();
+            let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+            app.run("solid.box", serde_json::json!({"length": 1000, "width": 20, "height": 1000, "corner": [-500, -10, -500]})).unwrap();
+            app.cam_anim = None;
+            app.cam.set_view(solidcraft_viewport::StandardView::Front);
+            app.cam.target = super::Vec3::ZERO;
+            app.cam.distance = 200.0;
+            app.preferences.touchscreen_navigation = true;
+            app.preferences.touch_twist_turns = true;
+            app.preferences.touch_twist_snap = TouchTwistSnap::Ninety;
+            app.preferences.orbit_around = OrbitAround::Cursor;
+            let mut time = 0.0;
+            touchscreen_frame(&mut app, &ctx, pointer(300.0, 250.0, None), &mut time, true);
+            let mut events = pointer(300.0, 250.0, Some(true));
+            events.extend([finger(1, Start, 200.0, 250.0), finger(2, Start, 400.0, 250.0)]);
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+            let (sin, cos) = 50.0_f64.to_radians().sin_cos();
+            let a = (300.0 - 100.0 * cos as f32, 250.0 + 100.0 * sin as f32);
+            let b = (300.0 + 100.0 * cos as f32, 250.0 - 100.0 * sin as f32);
+            touchscreen_frame(&mut app, &ctx, vec![finger(1, Move, a.0, a.1), finger(2, Move, b.0, b.1)], &mut time, true);
+            let pivot = app.viewport.twist_pivot.expect("the live twist picked its cursor pivot");
+            let coords = app.cam.frame_coords(pivot);
+            time += super::TWIST_PAUSE * 2.0;
+            touchscreen_frame(&mut app, &ctx, Vec::new(), &mut time, true);
+            let mut events = vec![finger(2, End, b.0, b.1)];
+            if both {
+                events.push(finger(1, End, a.0, a.1));
+            }
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+            assert!((app.settled_cam().roll + std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+            assert!(app.settled_cam().frame_coords(pivot).dist(coords) < 1e-8, "a paused touch twist keeps its live pivot through settling");
         }
     }
 
