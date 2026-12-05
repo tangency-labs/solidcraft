@@ -233,7 +233,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             steps,
             percent,
             cancelling: saving.progress.is_cancelled(),
-            cancel: Some(Cancel::Save),
+            cancel: (!saving.progress.is_committing()).then_some(Cancel::Save),
             ..Row::new(format!("save:{command}"), command_name(command))
         });
     }
@@ -458,6 +458,9 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         Cancel::Save => {
             if let Some(saving) = &app.saving {
                 saving.progress.cancel();
+                if saving.progress.is_committing() {
+                    return Err(tr!("operations.cannot_cancel", name = &row.label));
+                }
             }
             return Ok(());
         }
