@@ -4,7 +4,7 @@ mod closed_mesh;
 mod bonded_support;
 mod bond_probe;
 #[doc(hidden)]
-pub use bond_probe::{BondProbe, probe_bonded_native_hits};
+pub use bond_probe::{BondProbe, BondOpticsProbe, probe_bonded_native_hits, probe_bonded_brass_reference};
 #[doc(hidden)]
 pub use bonded_support::{BondHit, BondedSupport, certify_bonded_support};
 mod optical_components;

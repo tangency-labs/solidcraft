@@ -436,6 +436,7 @@ pub(super) struct BondDiagnosticHit {
     pub(super) ordinal:usize,
     pub(super) point:V3,
     pub(super) bond_ordinal:Option<usize>,
+    pub(super) optical:[f32;8],
 }
 
 pub(super) struct Device {
@@ -523,7 +524,7 @@ impl Device {
     }
     // Diagnostic-only dispatch through the same packed geometry, BVH and trace
     // function as the image executor. Does not dispatch shade or make a film.
-    pub(super) fn capture_bond_diagnostic(&self,camera:&[u8],geometry:Vec<Triangle>,rays:&[(V3,V3)],support:[f32;12]) -> Result<Vec<BondDiagnosticHit>> {
+    pub(super) fn capture_bond_diagnostic(&self,camera:&[u8],geometry:Vec<Triangle>,rays:&[(V3,V3)],support:[f32;24]) -> Result<Vec<BondDiagnosticHit>> {
         self.ensure_available()?;
         use wgpu::BufferUsages as B;
         if rays.is_empty() || rays.len()>8192 {return Err("invalid bonded diagnostic ray count".into());}
@@ -531,7 +532,7 @@ impl Device {
         let mut input=Vec::new();
         input.try_reserve_exact(rays.len()*32)?;
         for &(o,d) in rays {vec4(&mut input,o,0.);vec4(&mut input,d,0.);}
-        let bytes=rays.len() as u64*32;
+        let bytes=rays.len() as u64*64;
         let device=&self.device;
         let guard=device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -549,7 +550,7 @@ impl Device {
         let g=init("geometry",&geometry,B::STORAGE);
         let n=init("nodes",&nodes,B::STORAGE);
         let query=init("rays",&input,B::STORAGE);
-        let mut support_bytes=Vec::with_capacity(48);
+        let mut support_bytes=Vec::with_capacity(96);
         words(&mut support_bytes,support);
         let witness=init("bond footprint",&support_bytes,B::UNIFORM);
         let out=empty("receipt",B::STORAGE|B::COPY_SRC);
@@ -574,15 +575,16 @@ impl Device {
         let mapped=slice.get_mapped_range()?;
         let mut result=Vec::new();
         result.try_reserve_exact(rays.len())?;
-        for p in mapped.as_chunks::<32>().0 {
+        for p in mapped.as_chunks::<64>().0 {
             let word=|i:usize| u32::from_le_bytes(p[i*4..(i+1)*4].try_into().unwrap());
             let point=[0,1,2].map(|i| f32::from_bits(word(i)));
             let ordinal=word(5);
-            if word(6)!=0 || ordinal==0 || point.into_iter().any(|v|!v.is_finite()) {
+            let optical=std::array::from_fn(|i| f32::from_bits(word(8+i)));
+            if word(6)!=0 || ordinal==0 || point.into_iter().chain(optical).any(|v|!v.is_finite()) {
                 return Err("unqualified native traversal in bonded hit receipt".into());
             }
             result.push(BondDiagnosticHit{occurrence:word(4),ordinal:(ordinal-1) as usize,point,
-                bond_ordinal:word(7).checked_sub(1).map(|i|i as usize)});
+                bond_ordinal:word(7).checked_sub(1).map(|i|i as usize),optical});
         }
         Ok(result)
     }

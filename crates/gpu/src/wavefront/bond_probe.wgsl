@@ -1,8 +1,8 @@
 // Diagnostic geometry dispatch; not enabled for image paths.
 struct BondProbeRay { origin:vec4<f32>, direction:vec4<f32> };
-struct BondProbeResult { point:vec4<f32>, tag:vec4<u32> };
+struct BondProbeResult { point:vec4<f32>, tag:vec4<u32>, reflected:vec4<f32>, rgb:vec4<f32> };
 // xy and zw contain the successive CCW corners of the F32 footprint.
-struct BondProbeSupport { header:vec4<f32>, first:vec4<f32>, last:vec4<f32> };
+struct BondProbeSupport { header:vec4<f32>, first:vec4<f32>, last:vec4<f32>, index_n:vec4<f32>, index_k:vec4<f32>, sigma:vec4<f32> };
 @group(0) @binding(8) var<storage,read> bond_probe_rays:array<BondProbeRay>;
 @group(0) @binding(9) var<storage,read_write> bond_probe_hits:array<BondProbeResult>;
 @group(0) @binding(10) var<uniform> bond_probe_support:BondProbeSupport;
@@ -90,12 +90,29 @@ fn bond_probe(@builtin(global_invocation_id) id:vec3<u32>){
     let q=bond_probe_rays[i];
     let h=trace(q.origin.xyz,q.direction.xyz,FAR,false,1.0,MISS,vec3(0.0));
     if h.index>=arrayLength(&triangles) {
-        bond_probe_hits[i]=BondProbeResult(vec4(0.0),vec4(0u,0u,h.error|1u,0u));
+        bond_probe_hits[i]=BondProbeResult(vec4(0.0),vec4(0u,0u,h.error|1u,0u),vec4(0.0),vec4(0.0));
         return;
     }
     let primitive=triangles[h.index];
     let p=q.origin.xyz+q.direction.xyz*h.distance;
     let event=bond_event(q,h);
+    var reflected=vec4(0.0);
+    var rgb=vec4(0.0);
+    if event!=0u && bond_probe_support.header.w==1.0 {
+        let axis=u32(bond_probe_support.header.x);
+        let outward=bond_probe_support.header.z;
+        var normal=vec3(0.0);
+        normal[axis]=-outward;
+        // Exact represented support plane, not the rounded intersection point.
+        let segment=(bond_probe_support.header.y-q.origin[axis])/q.direction[axis];
+        let index_n=bond_probe_support.index_n;
+        let index_k=bond_probe_support.index_k;
+        var seed=i+60361u;
+        let uv=vec2(random(&seed),random(&seed));
+        let draw=rough_conductor_draw(normal,-q.direction.xyz,index_k.w,index_n.w,index_n.xyz,index_k.xyz,uv);
+        reflected=vec4(draw.direction,segment);
+        rgb=vec4(draw.weight*homogeneous_attenuation(bond_probe_support.sigma.xyz,segment),0.0);
+    }
     bond_probe_hits[i]=BondProbeResult(vec4(p,h.distance),
-        vec4(u32(primitive.a.w),u32(primitive.na.x),h.error,event));
+        vec4(u32(primitive.a.w),u32(primitive.na.x),h.error,event),reflected,rgb);
 }

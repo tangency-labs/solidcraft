@@ -1,5 +1,7 @@
 //! Native Wavefront geometry-only proof for a retained glass support patch.
-use solidcraft_gpu::wavefront::{BondHit, certify_bonded_support, probe_bonded_native_hits};
+use solidcraft_gpu::wavefront::{
+    BondHit, certify_bonded_support, probe_bonded_brass_reference, probe_bonded_native_hits,
+};
 use solidcraft_render::job::CancelToken;
 use std::{error::Error, fs, path::Path};
 
@@ -71,13 +73,14 @@ fn load(path: &Path) -> Result<Vec<Face>, Box<dyn Error>> {
 }
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let gpu = args.first().is_some_and(|s| s == "--gpu");
+    let brass = args.first().is_some_and(|s| s == "--brass-reference");
+    let gpu = brass || args.first().is_some_and(|s| s == "--gpu");
     let (a, b) = match if gpu { &args[1..] } else { args.as_slice() } {
         [op] if op == "--synthetic" => geometry(0., 0.),
         [a, b] => (load(Path::new(a))?, load(Path::new(b))?),
         _ => {
             return Err(
-                "usage: penumbra_bonded_support --synthetic | CLOSED_GLASS EXTRUDED_CARRIER".into(),
+                "usage: penumbra_bonded_support [--gpu|--brass-reference] (--synthetic | CLOSED_GLASS EXTRUDED_CARRIER)".into(),
             );
         }
     };
@@ -106,9 +109,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                 })
                 .collect()
         };
+        let probe = if brass {
+            probe_bonded_brass_reference
+        } else {
+            probe_bonded_native_hits
+        };
         println!(
             "native_bond_hit_receipt: {:?}",
-            probe_bonded_native_hits(&packed(&a)?, &packed(&b)?, &CancelToken::default())?
+            probe(&packed(&a)?, &packed(&b)?, &CancelToken::default())?
         );
     }
     assert_eq!(bond.classify_hit(usize::MAX, [0.; 3]), BondHit::Outside);

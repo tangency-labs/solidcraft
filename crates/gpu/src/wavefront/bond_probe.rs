@@ -1,8 +1,8 @@
 //! Native Wavefront retained-hit witness, not optical material admission.
 use super::bonded_support::{BondHit, certify_bonded_support};
 use super::{
-    Device, ImageRequest, JobOptions, OpticalVolume, Studio, Triangle, V3, camera, device_error,
-    scene_error,
+    Device, ImageRequest, JobOptions, OpticalVolume, RoughBondConductor, Studio, Triangle, V3,
+    camera, device_error, scene_error,
 };
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel_api::Vec3;
@@ -24,7 +24,109 @@ pub struct BondProbe {
     pub gpu_nonbond_controls_per_order: usize,
     pub angled_patch_hits_per_order: [usize; 3],
     pub nearer_blocker_refusals_per_order: usize,
+    pub optics: Option<BondOpticsProbe>,
 }
+/// Report for an explicitly selected reference material; never an authored
+/// material assignment or authority to admit the whole scene.
+#[derive(Debug, Default)]
+pub struct BondOpticsProbe {
+    pub checked_samples: usize,
+    pub zero_weight_samples: usize,
+    pub max_linear_rgb_error: f64,
+    pub max_segment_mm_error: f64,
+}
+
+#[derive(Clone, Copy)]
+struct ReferenceOptics {
+    conductor: RoughBondConductor,
+    ior: f32,
+    sigma: V3,
+}
+
+impl ReferenceOptics {
+    fn verify(
+        self,
+        ray: (V3, V3),
+        value: [f32; 8],
+        axis: usize,
+        plane: f64,
+        outward: f32,
+        result: &mut BondOpticsProbe,
+    ) -> Result<()> {
+        let ((origin, incoming), [x, y, z, segment, r, g, b, _]) = (ray, value);
+        let distance = (plane - f64::from(origin[axis])) / f64::from(incoming[axis]);
+        let segment_error = (distance - f64::from(segment)).abs();
+        if segment_error > 1.0e-7 {
+            return Err(scene_error(
+                "Bond optics used an incorrect incident segment",
+            ));
+        }
+        let rgb = [r, g, b];
+        let l = [x, y, z];
+        result.checked_samples += 1;
+        result.max_segment_mm_error = result.max_segment_mm_error.max(segment_error);
+        if l == [0.; 3] && rgb == [0.; 3] {
+            result.zero_weight_samples += 1;
+            return Ok(());
+        }
+        let reflected = numeric(l);
+        let view = -numeric(incoming);
+        let Some(half) = (reflected + view).normalized() else {
+            return Err(scene_error("Malformed rough bond microfacet direction"));
+        };
+        let norm_error = (reflected.dot(reflected) - 1.).abs();
+        let nl = f64::from(-outward * l[axis]);
+        let vh = view.dot(half);
+        if norm_error > 2.0e-6
+            || nl <= 0.
+            || vh <= 0.
+            || rgb.into_iter().any(|x| !(x > 0. && x <= 1.))
+        {
+            return Err(scene_error(
+                "Non-passive or wrong-side rough bond reflection",
+            ));
+        }
+        let [n, k] = self.conductor.gpu_planes();
+        let alpha = f64::from(n[3]);
+        let smith = 2. * nl / (nl + (alpha * alpha + (1. - alpha * alpha) * nl * nl).sqrt());
+        for i in 0..3 {
+            let ior = f64::from(self.ior);
+            let f = fresnel_reference(
+                vh.clamp(0., 1.),
+                f64::from(n[i]) / ior,
+                f64::from(k[i]) / ior,
+            );
+            let expected = smith * f * (-f64::from(self.sigma[i]) * distance).exp();
+            let error = (expected - f64::from(rgb[i])).abs();
+            result.max_linear_rgb_error = result.max_linear_rgb_error.max(error);
+            if error > 6.0e-6 {
+                return Err(scene_error(
+                    "Rough bonded optical sample disagreed with the f64 Fresnel/Smith/Beer reference",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+// Direct s/p Fresnel with complex Snell cosine, written independently of
+// the shader's normal-component form. Principal root for passive n+i*k.
+fn fresnel_reference(c: f64, n: f64, k: f64) -> f64 {
+    let (a, b) = (n * n - k * k, 2. * n * k);
+    let s = 1. - c * c;
+    let (x, y) = (1. - s * a / (a * a + b * b), s * b / (a * a + b * b));
+    let magnitude = x.hypot(y);
+    let [u, v] = [
+        ((magnitude + x) * 0.5).sqrt(),
+        ((magnitude - x) * 0.5).sqrt(),
+    ];
+    let (mu, mv) = (n * u - k * v, n * v + k * u);
+    let ratio = |p: f64, q: f64, r: f64, t: f64| {
+        ((p - r).powi(2) + (q - t).powi(2)) / ((p + r).powi(2) + (q + t).powi(2))
+    };
+    0.5 * (ratio(c, 0., mu, mv) + ratio(n * c, k * c, u, v))
+}
+
 fn f64point(p: V3) -> [f64; 3] {
     p.map(f64::from)
 }
@@ -71,6 +173,40 @@ pub fn probe_bonded_native_hits(
     carrier: &[[V3; 3]],
     cancel: &CancelToken,
 ) -> Result<BondProbe> {
+    probe(glass, carrier, cancel, None)
+}
+
+/// Fixed Cu70Zn30 measured reference, with S2 medium and GGX parameters.
+/// These are not measured optical constants for the model's authored alloy.
+#[doc(hidden)]
+pub fn probe_bonded_brass_reference(
+    glass: &[[V3; 3]],
+    carrier: &[[V3; 3]],
+    cancel: &CancelToken,
+) -> Result<BondProbe> {
+    let conductor = RoughBondConductor::new(
+        [0.44462725, 0.46195056, 0.77245783],
+        [3.74706175, 3.134618, 2.10671373],
+        0.1024,
+    )?;
+    probe(
+        glass,
+        carrier,
+        cancel,
+        Some(ReferenceOptics {
+            conductor,
+            ior: 1.51,
+            sigma: [0.0004, 0.00025, 0.0001],
+        }),
+    )
+}
+
+fn probe(
+    glass: &[[V3; 3]],
+    carrier: &[[V3; 3]],
+    cancel: &CancelToken,
+    optical: Option<ReferenceOptics>,
+) -> Result<BondProbe> {
     if glass.len() > (1 << 24) || carrier.len() > (1 << 24) {
         return Err(scene_error(
             "Bonded probe primitive ordinals exceed exact Float32 storage",
@@ -79,7 +215,35 @@ pub fn probe_bonded_native_hits(
     let promote = |p: &[[V3; 3]]| p.iter().map(|p| p.map(f64point)).collect::<Vec<_>>();
     let certificate = certify_bonded_support(&promote(glass), &promote(carrier), cancel)?;
     let (axis, plane, high) = certificate.support_for_probe();
-    let mut support = [0.; 12];
+    let mut support = [0.; 24];
+    if let Some(o) = optical {
+        let [n, mut k] = o.conductor.gpu_planes();
+        k[3] = o.ior;
+        support[3] = 1.;
+        support[12..16].copy_from_slice(&n);
+        support[16..20].copy_from_slice(&k);
+        support[20..23].copy_from_slice(&o.sigma);
+    }
+    let mut optics = optical.map(|_| BondOpticsProbe::default());
+    let mut verify_optical = |h: &super::core::BondDiagnosticHit, ray| -> Result<()> {
+        if let (Some(material), Some(result), Some(_)) = (optical, optics.as_mut(), h.bond_ordinal)
+        {
+            material.verify(
+                ray,
+                h.optical,
+                axis,
+                plane,
+                if high { 1. } else { -1. },
+                result,
+            )
+        } else if h.optical != [0.; 8] {
+            Err(scene_error(
+                "Uncertified bond emitted a rough optical receipt",
+            ))
+        } else {
+            Ok(())
+        }
+    };
     support[..3].copy_from_slice(&[axis as f32, plane as f32, if high { 1. } else { -1. }]);
     for (out, v) in support[4..]
         .iter_mut()
@@ -234,7 +398,8 @@ pub fn probe_bonded_native_hits(
     let native = gpu
         .capture_bond_diagnostic(&params, geometry.clone(), &rays, support)
         .map_err(device_error)?;
-    for (hit, &(ordinal, kind)) in native.iter().zip(&expected) {
+    for ((hit, &(ordinal, kind)), &ray) in native.iter().zip(&expected).zip(&rays) {
+        verify_optical(hit, ray)?;
         if hit.occurrence != 1
             || hit.ordinal != ordinal
             || hit.bond_ordinal.is_some()
@@ -300,11 +465,12 @@ pub fn probe_bonded_native_hits(
         ));
     }
     let oblique_rays: Vec<_> = oblique.iter().map(|(ray, _)| *ray).collect();
-    let verify_oblique = |g: Vec<Triangle>| -> Result<()> {
+    let mut verify_oblique = |g: Vec<Triangle>| -> Result<Vec<[f32; 8]>> {
         let hits = gpu
             .capture_bond_diagnostic(&params, g, &oblique_rays, support)
             .map_err(device_error)?;
-        for (h, &(_, ordinal)) in hits.iter().zip(&oblique) {
+        for (h, &(ray, ordinal)) in hits.iter().zip(&oblique) {
+            verify_optical(h, ray)?;
             if h.bond_ordinal != Some(ordinal) {
                 return Err(scene_error(format!(
                     "Unexpected oblique bond identity: expected {ordinal}, got {:?}",
@@ -312,7 +478,7 @@ pub fn probe_bonded_native_hits(
                 )));
             }
         }
-        Ok(())
+        Ok(hits.iter().map(|h| h.optical).collect())
     };
     let blockers: Vec<_> = strict
         .iter()
@@ -334,7 +500,10 @@ pub fn probe_bonded_native_hits(
             .capture_bond_diagnostic(&params, g, rays, support)
             .map_err(device_error)?
         {
-            if hit.bond_ordinal.is_some() || (hit.occurrence == 3) != need_blocker {
+            if hit.optical != [0.; 8]
+                || hit.bond_ordinal.is_some()
+                || (hit.occurrence == 3) != need_blocker
+            {
                 return Err(scene_error(
                     "Unexpected bonded event in oblique or nearer-opaque witness",
                 ));
@@ -342,17 +511,24 @@ pub fn probe_bonded_native_hits(
         }
         Ok(())
     };
-    verify_oblique(geometry.clone())?;
+    let optical_order = verify_oblique(geometry.clone())?;
     geometry.reverse();
-    verify_oblique(geometry.clone())?;
+    if verify_oblique(geometry.clone())? != optical_order {
+        return Err(scene_error(
+            "Rough oblique optical receipt depends on traversal order",
+        ));
+    }
     geometry.extend(fill(&blockers, 3, None, None));
     reject(geometry.clone(), &strict, true)?;
     geometry.reverse();
     reject(geometry, &strict, true)?;
-    let reconcile = |hits: &[super::core::BondDiagnosticHit]| -> Result<(usize, usize)> {
+    let mut reconcile = |hits: &[super::core::BondDiagnosticHit]| -> Result<(usize, usize)> {
         let mut first_glass = 0;
         let mut first_carrier = 0;
-        for ((hit, baseline), &(ordinal, kind)) in hits.iter().zip(&native).zip(&expected) {
+        for (((hit, baseline), &(ordinal, kind)), &ray) in
+            hits.iter().zip(&native).zip(&expected).zip(&rays)
+        {
+            verify_optical(hit, ray)?;
             let expected_event = (kind == BondHit::Interior).then_some(ordinal);
             if hit.bond_ordinal != expected_event {
                 return Err(scene_error(format!(
@@ -382,6 +558,20 @@ pub fn probe_bonded_native_hits(
     };
     let (first_glass, first_carrier) = reconcile(&joint)?;
     reconcile(&rev)?;
+    if !joint.iter().zip(&rev).all(|(a, b)| a.optical == b.optical) {
+        return Err(scene_error(
+            "Rough normal optical receipt depends on traversal order",
+        ));
+    }
+    if let Some(result) = &optics {
+        let all_certified = 2 * (inside + angle_counts.into_iter().sum::<usize>());
+        if result.checked_samples != all_certified || result.zero_weight_samples > all_certified / 4
+        {
+            return Err(scene_error(
+                "Bond optics receipt lost or suppressed certified reflection samples",
+            ));
+        }
+    }
     Ok(BondProbe {
         certified_patch_primitives: certificate.bonded_glass_primitive_count(),
         owned_native_hits: inside,
@@ -393,6 +583,7 @@ pub fn probe_bonded_native_hits(
         gpu_nonbond_controls_per_order: outside,
         angled_patch_hits_per_order: angle_counts,
         nearer_blocker_refusals_per_order: strict.len(),
+        optics,
         reversed_input_first_kind_matches: joint
             .iter()
             .zip(rev)

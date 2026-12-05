@@ -899,3 +899,34 @@ shade the actual S2 bonded geometry or set a production material.
 cargo run -p solidcraft-gpu --example penumbra_rough_bonded_contact -- NEW_OUTPUT_DIRECTORY --brass-reference
 python tools/penumbra/checks/check_brass_reference_bond.py NEW_OUTPUT_DIRECTORY
 ```
+
+### Exact S2 shared-face event and measured-reference closure in one dispatch
+
+This diagnostic exercises the exact retained 6,728-triangle S2 plate and
+12-triangle carrier. It independently certifies the positive-area support
+and resolves the real primitive at the nearest GPU event before evaluating
+rough reflection, in the same dispatch. The closure uses explicit measured
+Cu70Zn30 optical constants, not inferred optical constants for the model's
+alloy. Its incident IOR, Beer coefficients and roughness are the S2
+parameters documented above. An f64 direct complex-Snell Fresnel/Smith/Beer
+calculation checks each nonzero sample against the returned direction and
+exact support-plane segment. A zero lobe sample is not redrawn. Loss of
+certified samples and a collapsed lobe are rejected.
+
+The RX 9070 XT and forced llvmpipe each checked 800 sample receipts (100
+primitives × four incident directions × two traversal orders); each
+recorded two zero-weight samples. Their maximum absolute linear RGB
+errors were respectively 1.851e-7 and 2.583e-7 and maximum incident travel
+error 1.363e-10 mm. Reversing input traversal preserved optical receipts
+exactly. In each order 32 nonpatch rays and 16 nearer blocker rays emitted
+no optical receipt; a glass-only scene also emitted none. Synthetic
+control and prior explicit material renders were retested separately.
+
+This completes a retained-geometry + closure microproof, not end-to-end
+transport. No reflected ray was advanced through a full scene, no
+material or project was changed, and the normal tiled renderer still
+refuses this bonded contact. Production must tie the event to live ray,
+material, queue and scene identity and retain the incident medium across
+subsequent bounces. The overlapped toroid and other unresolved contacts,
+finite-light curved refraction and the authored Opus full render remain
+independent acceptance gates.

@@ -290,12 +290,15 @@ fn contact_fresnel(cos_i:f32,eta:f32,k:f32)->f32 {
     let t=z*c+gamma;
     return clamp(0.5*(dot(v,v)/dot(w,w)+dot(u,u)/dot(t,t)),0.0,1.0);
 }
+fn conductor_reflectance(cos_i:f32,incident_ior:f32,absolute_n:vec3<f32>,absolute_k:vec3<f32>)->vec3<f32> {
+    let n=absolute_n/incident_ior;
+    let k=absolute_k/incident_ior;
+    return vec3(contact_fresnel(cos_i,n.x,k.x),contact_fresnel(cos_i,n.y,k.y),contact_fresnel(cos_i,n.z,k.z));
+}
 fn contact_reflectance(cos_i:f32,incident_ior:f32)->vec3<f32> {
     let a=camera.optical[0].planes[2].xyz;
     if camera.optical[0].planes[0].w==2.0 {return a;}
-    let n=a/incident_ior;
-    let k=camera.optical[0].planes[3].xyz/incident_ior;
-    return vec3(contact_fresnel(cos_i,n.x,k.x),contact_fresnel(cos_i,n.y,k.y),contact_fresnel(cos_i,n.z,k.z));
+    return conductor_reflectance(cos_i,incident_ior,a,camera.optical[0].planes[3].xyz);
 }
 // Convex slab clipping for an explicit, certified five-plane prism.
 fn prism_boundary(o:vec3<f32>,d:vec3<f32>,end:f32,inside:bool,slot:u32)->Hit {
@@ -631,16 +634,21 @@ fn ggx_half_normal(f:SurfaceFrame,v:vec3<f32>,uv:vec2<f32>)->vec3<f32> {
 // An outgoing direction below the macroscopic support is a zero-weight
 // sample; resampling it without renormalizing would bias the estimator.
 struct RoughContactDraw { direction:vec3<f32>, weight:vec3<f32> };
-fn rough_contact(n:vec3<f32>,v:vec3<f32>,incident_ior:f32,rng:ptr<function,u32>)->RoughContactDraw {
-    let a=camera.optical[0].planes[2].w;
+fn rough_conductor_draw(n:vec3<f32>,v:vec3<f32>,incident_ior:f32,a:f32,
+                        absolute_n:vec3<f32>,absolute_k:vec3<f32>,uv:vec2<f32>)->RoughContactDraw {
     let f=make_ggx_frame(n,a,vec4(0.0),vec3(0.0));
-    let h=ggx_half_normal(f,v,vec2(random(rng),random(rng)));
+    let h=ggx_half_normal(f,v,uv);
     let vh=dot(v,h);
     let direction=reflect(-v,h);
     let nl=dot(n,direction);
     if vh<=0.0 || nl<=0.0 {return RoughContactDraw(vec3(0.0),vec3(0.0));}
     let g1=2.0*nl/(nl+smith_root(nl,a));
-    return RoughContactDraw(direction,g1*contact_reflectance(vh,incident_ior));
+    return RoughContactDraw(direction,g1*conductor_reflectance(vh,incident_ior,absolute_n,absolute_k));
+}
+fn rough_contact(n:vec3<f32>,v:vec3<f32>,incident_ior:f32,rng:ptr<function,u32>)->RoughContactDraw {
+    let material=camera.optical[0].planes[2];
+    let uv=vec2(random(rng),random(rng));
+    return rough_conductor_draw(n,v,incident_ior,material.w,material.xyz,camera.optical[0].planes[3].xyz,uv);
 }
 
 // Compatibility opaque dielectric (not glass): Schlick GGX and a
