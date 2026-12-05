@@ -17,7 +17,6 @@
   "prefs.context_menu_ring": "Menu konteks · tahan untuk menu radial",
   "prefs.cpu": "CPU (perangkat lunak)",
   "prefs.curved_surfaces": "Permukaan melengkung",
-  "prefs.cut_preview_tint_help": "Pratinjau mengisi material yang dihilangkan sebuah fitur, dan bentuk yang digantikannya, dengan bayangan merah tembus pandang. Jika mati, isian itu sepenuhnya transparan dan hanya garis luarnya yang digambar.",
   "prefs.dark_parts_shading_help": "Melakukan pewarnaan tampilan dalam cahaya linear dengan cahaya pengisi langit yang lembut, sehingga muka yang gelap tetap memiliki gradasi dan tidak menjadi hitam",
   "prefs.dialog_buttons": "Tombol dialog",
   "prefs.dialogs": "Dialog",
