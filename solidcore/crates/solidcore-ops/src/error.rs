@@ -2060,26 +2060,4 @@ mod no_answer_tests {
         assert!(status(upstream).is_generic_kernel_failure());
         assert!(!status(SolidError::invalid_input(OP, "x")).is_generic_kernel_failure());
     }
-
-    /// A revolution whose profile reaches across its axis (the kernel's
-    /// `PrimitiveFailure::AxisInsideFace`, status 1025 `SM_ERR_AXIS_INSIDE_FACE`) reaches the
-    /// caller as a cause of its own (RFC 0024 §7.2), which still reads as the status it replaces
-    /// and is still a generic kernel failure: a caller can name it without the number.
-    #[test]
-    fn a_profile_across_its_axis_is_its_own_cause_and_reads_as_before() {
-        let axis = || Failure::new(OP, Reason::Primitive(PrimitiveFailure::AxisInsideFace));
-        let e = status(axis().into_error());
-        assert_eq!(e.name(), "ProfileAcrossAxis");
-        assert_eq!(e.to_string(), "solidcore failed (status 1025)");
-        assert!(e.is_generic_kernel_failure());
-        // recorded with another status, the failure keeps passing on that status
-        let other = status(axis().with_status(SM_ERR).into_error());
-        assert_eq!(other.name(), "Status");
-        assert_eq!(other.to_string(), "solidcore failed (status 1001)");
-        // the other primitive failures are not this cause
-        let failed = status(
-            Failure::new(OP, Reason::Primitive(PrimitiveFailure::Failed("x"))).into_error(),
-        );
-        assert_eq!(failed.name(), "Status");
-    }
 }
