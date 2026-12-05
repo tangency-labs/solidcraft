@@ -33,6 +33,7 @@ pub use solidcore_kernel::prism::read;
 pub use solidcore_kernel::prism::section;
 pub mod recognition;
 pub use solidcore_kernel::prism::sheet;
+pub use solidcore_kernel::prism::slices;
 pub mod transform;
 
 #[cfg(test)]

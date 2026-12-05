@@ -86,6 +86,67 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
     })
 }
 
+/// `body`'s sections by planes parallel to `plane` at the levels `levels` names (from the body's
+/// lowest level along the plane's normal for [`solidcore_ops::prism::Levels::Step`]), each
+/// measured exactly (area, perimeter, loops, islands), and the level where each island starts,
+/// placed within `level_tolerance`. solidcore's ([`solidcore_ops::prism::slices_along`]). A mesh
+/// body has no exact sections and is refused.
+pub fn slices_along(
+    body: &Body,
+    plane: &Plane,
+    levels: &solidcore_ops::prism::Levels,
+    tolerance: f64,
+    level_tolerance: f64,
+) -> Result<solidcore_ops::prism::Slices> {
+    let form = body.ops_body_result("sections along a direction", || KernelError::Invalid("sections along a direction need an exact body".into()))?;
+    let (ops, _) = &*form;
+    crate::guard("sections along a direction", || {
+        solidcore_ops::prism::slices_along(ops, plane, levels, tolerance, level_tolerance)
+            .map_err(|e| plane_read_error("sections along a direction", e))
+    })
+}
+
+/// The stretches of one section's boundary where the width on `side` (the material's, or the
+/// empty space's: a slot, a slit, a gap between islands) is under `limit`, read on the exact
+/// segments at samples about `step` apart. solidcore's ([`solidcore_ops::prism::narrow_stretches`]).
+pub fn narrow_stretches(
+    regions: &[Region2],
+    side: solidcore_ops::prism::Side,
+    limit: f64,
+    step: f64,
+    tolerance: f64,
+) -> Result<Vec<solidcore_ops::prism::Narrow>> {
+    crate::guard("narrow stretches of a section", || {
+        solidcore_ops::prism::narrow_stretches(regions, side, limit, step, tolerance)
+            .map_err(|e| plane_read_error("narrow stretches of a section", e))
+    })
+}
+
+/// The point `p` of `plane`'s coordinates, `level` along its normal, in the world: where a
+/// section measure's finding lies. solidcore's ([`solidcore_ops::prism::plane_point`]).
+#[must_use]
+pub fn plane_point(plane: &Plane, p: Vec2, level: f64) -> solidcore_record::Vec3 {
+    solidcore_ops::prism::plane_point(plane, p, level)
+}
+
+/// The corners of one section where the material's angle is under `below` radians. solidcore's
+/// ([`solidcore_ops::prism::sharp_corners`]).
+pub fn sharp_corners(regions: &[Region2], below: f64) -> Result<Vec<solidcore_ops::prism::Corner>> {
+    crate::guard("sharp corners of a section", || {
+        solidcore_ops::prism::sharp_corners(regions, below).map_err(|e| plane_read_error("sharp corners of a section", e))
+    })
+}
+
+/// The stretches of section `upper`'s boundary lying outside section `lower` (the one below it)
+/// farther than `min` from it, sampled about `step` apart. solidcore's
+/// ([`solidcore_ops::prism::reach_beyond`]).
+pub fn reach_beyond(upper: &[Region2], lower: &[Region2], min: f64, step: f64, tolerance: f64) -> Result<Vec<solidcore_ops::prism::Reach>> {
+    crate::guard("reach past the section below", || {
+        solidcore_ops::prism::reach_beyond(upper, lower, min, step, tolerance)
+            .map_err(|e| plane_read_error("reach past the section below", e))
+    })
+}
+
 /// Whether `a` and `b` share area, by `eps`; `None` where that is not decided. solidcore's
 /// ([`solidcore_ops::prism::regions_overlap`]).
 #[must_use]

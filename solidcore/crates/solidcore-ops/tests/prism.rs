@@ -17,10 +17,12 @@ use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::{
     extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_distance,
     loop_holds, planar_faces_on, planar_regions_boolean, plane_section_regions, prism_equivalent,
-    prism_section, region_area, region_place, regions_overlap, segment_crossings, Contour,
-    FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
+    prism_section, region_area, region_place, regions_overlap, segment_crossings, slices_along,
+    Contour, FillFailure, FillOptions, FillSide, Levels, PrismSection, RegionPlace, Slices,
 };
-use solidcore_ops::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
+use solidcore_ops::{
+    make_box, make_cylinder, make_sphere, session, Body, BooleanOp, CheckLevel, Error,
+};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 fn all_fixes() {
@@ -3469,4 +3471,154 @@ fn loop_distance_is_the_gap_between_loops_and_zero_where_they_touch() {
     assert!((gap - 2.0).abs() < 1e-9, "{gap}");
     assert_eq!(loop_distance(&square(0.0), &square(1.0), 1e-9), Some(0.0));
     assert_eq!(loop_distance(&square(0.0), &square(3.0), f64::NAN), None);
+}
+
+// ---- sections along a direction (slices_along) ----
+
+fn plane_along(normal: [f64; 3]) -> Plane {
+    // the frame's axes chosen so x × y is the normal
+    match normal {
+        [0.0, 0.0, 1.0] => Plane::XY,
+        [1.0, 0.0, 0.0] => Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(0.0, 1.0, 0.0),
+            y: Vec3::new(0.0, 0.0, 1.0),
+        },
+        _ => panic!("no frame for {normal:?}"),
+    }
+}
+
+fn layered(body: &Body, normal: [f64; 3], levels: &Levels) -> Slices {
+    slices_along(body, &plane_along(normal), levels, 1e-7, 1e-5).unwrap()
+}
+
+/// A 20 × 10 × 5 block in 0.2 layers: 25 sections, each the 200 mm² footprint with a 60 mm
+/// perimeter, one loop, one island, and the one island starting at the block's floor.
+#[test]
+fn a_block_in_layers_has_its_footprint_in_every_layer_and_starts_at_its_floor() {
+    all_fixes();
+    let body = make_box([0.0, 0.0, 0.0], [20.0, 10.0, 5.0]).unwrap();
+    let s = layered(&body, [0.0, 0.0, 1.0], &Levels::Step(0.2));
+    assert!((s.span[0]).abs() < 1e-9 && (s.span[1] - 5.0).abs() < 1e-9, "{:?}", s.span);
+    assert_eq!(s.slices.len(), 25);
+    for (i, c) in s.slices.iter().enumerate() {
+        let mid = 0.1 + 0.2 * i as f64;
+        assert!((c.level - mid).abs() < 1e-9, "{i}: {}", c.level);
+        assert!((c.area.value - 200.0).abs() <= c.area.bound + 1e-9, "{i}: {:?}", c.area);
+        assert!((c.perimeter.value - 60.0).abs() <= c.perimeter.bound + 1e-9);
+        assert_eq!((c.regions.len(), c.loops), (1, 1));
+    }
+    assert_eq!(s.starts.len(), 1);
+    let start = s.starts[0];
+    assert_eq!((start.slice, start.region), (0, 0));
+    assert!(start.level.value.abs() <= start.level.bound + 1e-12 && start.level.bound <= 1e-5);
+    assert!((start.point.x - 10.0).abs() < 1e-9 && (start.point.y - 5.0).abs() < 1e-9);
+}
+
+/// A block with a through hole of radius 2: each section is the footprint less the disc,
+/// 200 - 4π mm², its perimeter the rectangle's and the circle's, 60 + 4π, in two loops of one
+/// island.
+#[test]
+fn a_block_with_a_hole_has_two_loops_of_one_island() {
+    all_fixes();
+    let block = make_box([0.0, 0.0, 0.0], [20.0, 10.0, 5.0]).unwrap();
+    let drill = make_cylinder([10.0, 5.0, -1.0], 2.0, 7.0).unwrap();
+    let body = solidcore_ops::boolean::boolean(block, drill, BooleanOp::Subtract).unwrap().unwrap();
+    let s = layered(&body, [0.0, 0.0, 1.0], &Levels::Count(4));
+    assert_eq!(s.slices.len(), 4);
+    for c in &s.slices {
+        assert!((c.area.value - (200.0 - 4.0 * PI)).abs() <= c.area.bound + 1e-7, "{:?}", c.area);
+        assert!((c.perimeter.value - (60.0 + 4.0 * PI)).abs() <= c.perimeter.bound + 1e-7);
+        assert_eq!((c.regions.len(), c.loops), (1, 2));
+    }
+    assert_eq!(s.starts.len(), 1);
+}
+
+/// A cylinder of radius 5 and height 10 cut square to its axis is the 25π disc with a 10π
+/// perimeter; cut along X it is the rectangle 10 high and 2√(25 - x²) wide.
+#[test]
+fn a_cylinder_is_a_disc_across_its_axis_and_a_rectangle_along_it() {
+    all_fixes();
+    let body = make_cylinder([0.0, 0.0, 0.0], 5.0, 10.0).unwrap();
+    let up = layered(&body, [0.0, 0.0, 1.0], &Levels::Count(5));
+    for c in &up.slices {
+        assert!((c.area.value - 25.0 * PI).abs() <= c.area.bound + 1e-7, "{:?}", c.area);
+        assert!((c.perimeter.value - 10.0 * PI).abs() <= c.perimeter.bound + 1e-7);
+    }
+    let across = layered(&body, [1.0, 0.0, 0.0], &Levels::Count(8));
+    assert!((across.span[0] + 5.0).abs() < 1e-9 && (across.span[1] - 5.0).abs() < 1e-9);
+    for c in &across.slices {
+        let w = 2.0 * (25.0 - c.level * c.level).sqrt();
+        assert!((c.area.value - 10.0 * w).abs() <= c.area.bound + 1e-7, "{}: {:?}", c.level, c.area);
+        assert!((c.perimeter.value - 2.0 * (10.0 + w)).abs() <= c.perimeter.bound + 1e-7);
+        assert_eq!(c.regions.len(), 1);
+    }
+    // the cylinder's side line at x = -5 is where it starts along X
+    assert_eq!(across.starts.len(), 1);
+    assert!((across.starts[0].level.value + 5.0).abs() <= across.starts[0].level.bound + 1e-9);
+}
+
+/// A sphere of radius 10 at every level z has the disc π(100 - z²) with perimeter
+/// 2π√(100 - z²), and it starts at its south pole.
+#[test]
+fn a_spheres_sections_have_the_analytic_areas_and_it_starts_at_its_pole() {
+    all_fixes();
+    let body = make_sphere([0.0, 0.0, 0.0], 10.0).unwrap();
+    let s = layered(&body, [0.0, 0.0, 1.0], &Levels::Count(16));
+    assert!((s.span[0] + 10.0).abs() < 1e-7 && (s.span[1] - 10.0).abs() < 1e-7, "{:?}", s.span);
+    for c in &s.slices {
+        let r2 = 100.0 - c.level * c.level;
+        assert!((c.area.value - PI * r2).abs() <= c.area.bound + 1e-6, "{}: {:?}", c.level, c.area);
+        assert!((c.perimeter.value - TAU * r2.sqrt()).abs() <= c.perimeter.bound + 1e-6);
+        assert_eq!((c.regions.len(), c.loops), (1, 1));
+    }
+    assert_eq!(s.starts.len(), 1);
+    let pole = s.starts[0];
+    assert!((pole.level.value + 10.0).abs() <= pole.level.bound + 1e-7, "{pole:?}");
+    assert!(pole.point.x.abs() < 1e-3 && pole.point.y.abs() < 1e-3 && (pole.point.z + 10.0).abs() < 1e-3);
+}
+
+/// Two towers joined by a bridge at the top, the second tower's foot at z = 3.03 in the air: in
+/// 0.2 layers the first tower starts at z = 0 and the second at 3.03, where nothing below holds
+/// it; the bridge joins them into one island and starts nothing.
+#[test]
+fn two_towers_start_where_each_foot_is_and_the_bridge_starts_nothing() {
+    all_fixes();
+    let a = make_box([0.0, 0.0, 0.0], [5.0, 5.0, 10.0]).unwrap();
+    let b = make_box([10.0, 0.0, 3.03], [5.0, 5.0, 6.97]).unwrap();
+    let bridge = make_box([0.0, 0.0, 8.0], [15.0, 5.0, 2.0]).unwrap();
+    let body = solidcore_ops::boolean::boolean(solidcore_ops::boolean::boolean(a, b, BooleanOp::Union).unwrap().unwrap(), bridge, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let s = layered(&body, [0.0, 0.0, 1.0], &Levels::Step(0.2));
+    assert_eq!(s.slices.len(), 50);
+    let islands: Vec<usize> = s.slices.iter().map(|c| c.regions.len()).collect();
+    assert_eq!(islands[14], 1); // z = 2.9
+    assert_eq!(islands[15], 2); // z = 3.1
+    assert_eq!(islands[39], 2); // z = 7.9
+    assert_eq!(islands[40], 1); // z = 8.1, the bridge
+    assert!((s.slices[15].area.value - 50.0).abs() < 1e-7);
+    assert!((s.slices[40].area.value - 75.0).abs() < 1e-7);
+    assert_eq!(s.starts.len(), 2, "{:?}", s.starts);
+    let (first, second) = (s.starts[0], s.starts[1]);
+    assert_eq!(first.slice, 0);
+    assert!(first.level.value.abs() <= first.level.bound + 1e-12);
+    assert!((first.point.x - 2.5).abs() < 1e-9);
+    assert_eq!(second.slice, 15);
+    assert!((second.level.value - 3.03).abs() <= second.level.bound + 1e-12, "{second:?}");
+    assert!(second.level.bound <= 1e-3, "{second:?}");
+    assert!((second.point.x - 12.5).abs() < 1e-9 && (second.point.y - 2.5).abs() < 1e-9);
+}
+
+#[test]
+fn slices_refuse_hostile_tolerances_and_plans() {
+    all_fixes();
+    let body = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+    let p = Plane::XY;
+    assert!(matches!(slices_along(&body, &p, &Levels::Count(2), f64::NAN, 1e-5), Err(Error::Argument)));
+    assert!(matches!(slices_along(&body, &p, &Levels::Count(2), 1e-7, 0.0), Err(Error::Argument)));
+    assert!(slices_along(&body, &p, &Levels::Count(0), 1e-7, 1e-5).is_err());
+    assert!(slices_along(&body, &p, &Levels::Step(-1.0), 1e-7, 1e-5).is_err());
+    assert!(slices_along(&body, &p, &Levels::Step(1e-9), 1e-7, 1e-5).is_err());
+    assert!(slices_along(&body, &p, &Levels::At(vec![0.5, f64::INFINITY]), 1e-7, 1e-5).is_err());
 }

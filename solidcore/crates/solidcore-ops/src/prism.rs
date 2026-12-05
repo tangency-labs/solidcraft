@@ -1418,6 +1418,249 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
     })
 }
 
+pub use solidcore::prism::slices::{Bounded, Levels, MAX_LEVELS};
+
+/// One plane's section of [`slices_along`], measured, in the record's types.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slice {
+    /// The plane's level along the plane's normal, from the plane given.
+    pub level: f64,
+    /// The lower and upper level of the band the plane stands for.
+    pub band: [f64; 2],
+    /// The section's regions (islands) in the plane's coordinates.
+    pub regions: Vec<Region2>,
+    /// The section's area.
+    pub area: Bounded,
+    /// The section's perimeter, every loop's length summed.
+    pub perimeter: Bounded,
+    /// Each region's area.
+    pub region_areas: Vec<Bounded>,
+    /// Each region's perimeter.
+    pub region_perimeters: Vec<Bounded>,
+    /// How many loops the section has, outer loops and holes.
+    pub loops: usize,
+}
+
+/// Where an island of [`slices_along`] starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IslandStart {
+    /// The slice it is first seen in.
+    pub slice: usize,
+    /// Its region in that slice.
+    pub region: usize,
+    /// The level it starts at, within its bound.
+    pub level: Bounded,
+    /// The middle of its lowest section found, in the plane's coordinates.
+    pub at: Vec2,
+    /// That point at the start's level, in the world.
+    pub point: Vec3,
+}
+
+/// A body's sections along a plane's normal ([`slices_along`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slices {
+    /// The body's lowest and highest level along the normal, from the plane.
+    pub span: [f64; 2],
+    /// Each plane's section, lowest first.
+    pub slices: Vec<Slice>,
+    /// Each island's start, lowest first.
+    pub starts: Vec<IslandStart>,
+}
+
+impl Answer for Slices {}
+
+/// `body`'s sections by planes parallel to `plane` at the levels `levels` names, each measured
+/// (area, perimeter, loops, islands), and where each island starts: the kernel's
+/// [`solidcore::prism::slices::slices_along`] over the body's own span along the plane's normal
+/// ([`Body::levels_along`]). `tolerance` joins each section's loops; `level_tolerance` is how
+/// closely an island's start is placed.
+///
+/// # Errors
+///
+/// [`Error::Argument`] for a tolerance that is not positive and finite; the kernel's refusals
+/// (levels it does not plan, a section not read exactly, more than [`MAX_LEVELS`] planes); those
+/// of [`Body::levels_along`].
+pub fn slices_along(
+    body: &Body,
+    plane: &Plane,
+    levels: &Levels,
+    tolerance: f64,
+    level_tolerance: f64,
+) -> Result<Slices> {
+    if !(tolerance.is_finite() && tolerance > 0.0)
+        || !(level_tolerance.is_finite() && level_tolerance > 0.0)
+    {
+        return Err(Error::Argument);
+    }
+    let (o, x, y) = (plane.origin, plane.x, plane.y);
+    let span = body.levels_along([o.x, o.y, o.z], [x.x, x.y, x.z], [y.x, y.y, y.z])?;
+    let frame = convert::plane(plane);
+    read_body("slices_along", body, |k, b| {
+        let s = solidcore::prism::slices::slices_along(
+            k,
+            b,
+            &frame,
+            span,
+            levels,
+            tolerance,
+            level_tolerance,
+        )?;
+        Ok(Slices {
+            span: s.span,
+            slices: s
+                .slices
+                .into_iter()
+                .map(|c| Slice {
+                    level: c.level,
+                    band: c.band,
+                    regions: c.regions.iter().map(convert::record_region2).collect(),
+                    area: c.area,
+                    perimeter: c.perimeter,
+                    region_areas: c.region_areas,
+                    region_perimeters: c.region_perimeters,
+                    loops: c.loops,
+                })
+                .collect(),
+            starts: s
+                .starts
+                .into_iter()
+                .map(|t| IslandStart {
+                    slice: t.slice,
+                    region: t.region,
+                    level: t.level,
+                    at: convert::record_vec2(t.at),
+                    point: convert::record_vec3(t.point),
+                })
+                .collect(),
+        })
+    })
+}
+
+pub use solidcore::prism::slices::Side;
+
+/// The point `p` of `plane`'s coordinates, `level` along its normal, in the world: the kernel's
+/// [`kp::to_world`]. For placing what [`slices_along`] and the section measures find, which are
+/// in the plane's coordinates.
+#[must_use]
+pub fn plane_point(plane: &Plane, p: Vec2, level: f64) -> Vec3 {
+    convert::record_vec3(kp::to_world(&convert::plane(plane), convert::vec2(p), level))
+}
+
+/// A stretch of a section's boundary narrower than a limit ([`narrow_stretches`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Narrow {
+    /// The region of the section.
+    pub region: usize,
+    /// Its loop: 0 the outer loop, `1 + i` hole `i`.
+    pub loop_index: usize,
+    /// The least width along the stretch.
+    pub min_width: f64,
+    /// The greatest width along it (under the limit).
+    pub max_width: f64,
+    /// The middle of the narrowest place.
+    pub at: Vec2,
+    /// Where the narrowest place touches the boundary.
+    pub foot: Vec2,
+    /// The stretch's length along the boundary.
+    pub length: f64,
+}
+
+/// A corner of a section sharper than a limit ([`sharp_corners`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Corner {
+    /// The region.
+    pub region: usize,
+    /// Its loop: 0 the outer loop, `1 + i` hole `i`.
+    pub loop_index: usize,
+    /// The corner.
+    pub at: Vec2,
+    /// The material's angle there, radians.
+    pub angle: f64,
+}
+
+/// A stretch of a section reaching past the section below ([`reach_beyond`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reach {
+    /// The region of the upper section.
+    pub region: usize,
+    /// Its loop: 0 the outer loop, `1 + i` hole `i`.
+    pub loop_index: usize,
+    /// The greatest distance from the section below.
+    pub distance: f64,
+    /// Where, on the upper section's boundary.
+    pub at: Vec2,
+    /// The stretch's length.
+    pub length: f64,
+}
+
+/// The stretches of a section's boundary where the width on `side` (the material's, or the empty
+/// space's) is under `limit`, sampled about `step` apart: the kernel's
+/// [`solidcore::prism::slices::narrow_stretches`].
+///
+/// # Errors
+///
+/// The kernel's refusal as [`Error::Status`].
+pub fn narrow_stretches(regions: &[Region2], side: Side, limit: f64, step: f64, tolerance: f64) -> Result<Vec<Narrow>> {
+    let rs: Vec<kp::Region2> = regions.iter().map(convert::region2).collect();
+    let found = solidcore::prism::slices::narrow_stretches(&rs, side, limit, step, tolerance)
+        .map_err(crate::error::status)?;
+    Ok(found
+        .into_iter()
+        .map(|n| Narrow {
+            region: n.region,
+            loop_index: n.loop_index,
+            min_width: n.min_width,
+            max_width: n.max_width,
+            at: convert::record_vec2(n.at),
+            foot: convert::record_vec2(n.foot),
+            length: n.length,
+        })
+        .collect())
+}
+
+/// The corners of a section where the material's angle is under `below` radians: the kernel's
+/// [`solidcore::prism::slices::sharp_corners`].
+///
+/// # Errors
+///
+/// The kernel's refusal as [`Error::Status`].
+pub fn sharp_corners(regions: &[Region2], below: f64) -> Result<Vec<Corner>> {
+    let rs: Vec<kp::Region2> = regions.iter().map(convert::region2).collect();
+    let found = solidcore::prism::slices::sharp_corners(&rs, below).map_err(crate::error::status)?;
+    Ok(found
+        .into_iter()
+        .map(|c| Corner {
+            region: c.region,
+            loop_index: c.loop_index,
+            at: convert::record_vec2(c.at),
+            angle: c.angle,
+        })
+        .collect())
+}
+
+/// The stretches of `upper`'s boundary outside `lower` farther than `min` from it: the kernel's
+/// [`solidcore::prism::slices::reach_beyond`].
+///
+/// # Errors
+///
+/// The kernel's refusal as [`Error::Status`].
+pub fn reach_beyond(upper: &[Region2], lower: &[Region2], min: f64, step: f64, tolerance: f64) -> Result<Vec<Reach>> {
+    let up: Vec<kp::Region2> = upper.iter().map(convert::region2).collect();
+    let lo: Vec<kp::Region2> = lower.iter().map(convert::region2).collect();
+    let found = solidcore::prism::slices::reach_beyond(&up, &lo, min, step, tolerance)
+        .map_err(crate::error::status)?;
+    Ok(found
+        .into_iter()
+        .map(|r| Reach {
+            region: r.region,
+            loop_index: r.loop_index,
+            distance: r.distance,
+            at: convert::record_vec2(r.at),
+            length: r.length,
+        })
+        .collect())
+}
+
 /// Whether `a` and `b` share area, by `eps` ([`kp::regions_overlap`]); `None` where that is not
 /// decided.
 #[must_use]
