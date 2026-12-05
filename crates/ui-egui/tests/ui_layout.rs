@@ -198,3 +198,140 @@ fn finish_sketch_stays_at_the_right_when_groups_collapse() {
         assert!(h.app.session.active_sketch.is_none());
     }
 }
+
+#[test]
+fn sheet_border_margins_apply_in_sheet_settings_at_both_window_sizes() {
+    use solidcraft_engine::geom::drawing_sheet::{DrawingBorderProfile, FILING_MARGIN_MM, Margins};
+    use solidcraft_ui_egui::{fonts, workspace};
+
+    fn click(h: &mut Harness, name: &str) {
+        h.step(&json!({"click": {"handle": name}})).unwrap();
+        h.frames(3);
+    }
+
+    fn open_editor(h: &mut Harness) {
+        for _ in 0..20 {
+            let at = rect_of("drawing:margins:edit").unwrap().center();
+            let viewport = rect_of("drawing:margins:viewport").unwrap().shrink(4.0);
+            if viewport.contains(at) {
+                click(h, "drawing:margins:edit");
+                assert!(rect_of("drawing:margins:left").is_some(), "the sheet's editor opens");
+                return;
+            }
+            let delta = if at.y < viewport.top() { 100 } else { -100 };
+            h.call("ui.scroll", json!({"x":viewport.center().x,"y":viewport.center().y,"delta":delta}));
+            for _ in 0..120 {
+                h.frame();
+                if !h.ctx.input(|input| input.is_scrolling()) {
+                    break;
+                }
+            }
+        }
+        panic!("the border margin editor cannot be reached in Sheet Settings");
+    }
+
+    fn fill(h: &mut Harness, name: &str, value: &str) {
+        click(h, name);
+        h.step(&json!({"key":"A", "cmd":true})).unwrap();
+        h.step(&json!({"text":value})).unwrap();
+        h.frames(2);
+    }
+
+    fn border(h: &Harness) -> DrawingBorderProfile {
+        h.app.session.drawing("drawing.inspect").unwrap().sheets[0].border.unwrap()
+    }
+
+    fn screenshot(h: &mut Harness, size: egui::Vec2) -> image::RgbaImage {
+        // The rasteriser receives the font atlas along with the first frame's textures.
+        h.ctx = egui::Context::default();
+        fonts::setup_fonts(&h.ctx);
+        solidcraft_theme::apply(&h.ctx);
+        let mut textures = std::collections::HashMap::new();
+        for _ in 0..6 {
+            crate::raster::paint_at(h, &mut textures, vec![], size);
+        }
+        let output = crate::raster::paint_at(h, &mut textures, vec![], size);
+        let capture = crate::raster::raster(h, &textures, output);
+        h.ctx = egui::Context::default();
+        fonts::setup_fonts(&h.ctx);
+        h.ctx.enable_accesskit();
+        solidcraft_theme::apply(&h.ctx);
+        h.frames(4);
+        capture
+    }
+
+    for (width, height) in [(1280, 720), (960, 640)] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.drawing_sheets_visibility = "multiple".into();
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        h.app.run("solid.box", json!({"length":100,"width":80,"height":20,"body_name":"Plate"})).unwrap();
+        h.app.run("drawing.create", json!({"name":"Mounting plate","standard_views":true})).unwrap();
+        workspace::enter(&mut h.app, "drawing").unwrap();
+        h.frames(4);
+        h.settle();
+        h.step(&json!({"start":"drawing.sheet.set"})).unwrap();
+        h.frames(4);
+        open_editor(&mut h);
+        let size = egui::vec2(width as f32, height as f32);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        for name in ["left", "right", "top", "bottom", "filing", "apply", "ok", "cancel"] {
+            assert!(screen.contains_rect(rect_of(&format!("drawing:margins:{name}")).unwrap()), "{name} must fit at {size:?}");
+        }
+        let capture_dir = std::env::var_os("SOLIDCRAFT_SHEET_MARGIN_CAPTURE").map(std::path::PathBuf::from);
+        let before = capture_dir.as_ref().map(|_| screenshot(&mut h, size));
+        let initial = border(&h);
+        fill(&mut h, "drawing:margins:left", "36.75");
+        fill(&mut h, "drawing:margins:right", "25");
+        fill(&mut h, "drawing:margins:bottom", "20");
+        assert_eq!(border(&h), initial, "typing does not change the sheet");
+        h.app.run("drawing.sheet.set", json!({"sheet":"Sheet 1","margins":{"top_mm":22.5},"dpi":144})).unwrap();
+        h.frames(3);
+        let steps = h.app.session.undo.len();
+        click(&mut h, "drawing:margins:apply");
+        let applied = DrawingBorderProfile { margins: Margins { left_mm: 36.75, right_mm: 25.0, top_mm: 22.5, bottom_mm: 20.0 }, ..initial };
+        assert_eq!(border(&h), applied, "Apply keeps the external top margin, grid, labels, marks and line widths");
+        assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].dpi, 144.0);
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        if let (Some(dir), Some(before)) = (capture_dir, before) {
+            let after = screenshot(&mut h, size);
+            let mut pair = image::RgbaImage::new(before.width() + after.width(), before.height());
+            image::imageops::replace(&mut pair, &before, 0, 0);
+            image::imageops::replace(&mut pair, &after, i64::from(before.width()), 0);
+            std::fs::create_dir_all(&dir).unwrap();
+            pair.save(dir.join(format!("sheet-border-margins-{width}x{height}.png"))).unwrap();
+        }
+
+        fill(&mut h, "drawing:margins:top", "-5");
+        click(&mut h, "drawing:margins:apply");
+        assert_eq!(border(&h), applied, "an invalid margin cannot be applied");
+        fill(&mut h, "drawing:margins:top", "27");
+        fill(&mut h, "drawing:margins:left", "43.125");
+        click(&mut h, "drawing:margins:filing");
+        click(&mut h, "drawing:margins:ok");
+        let filed = border(&h);
+        assert!(filed.filing_margin);
+        assert_eq!(filed.margins.left_mm, 43.125, "the typed left margin is kept behind the filing override");
+        assert_eq!(filed.laid_out_margins().left_mm, FILING_MARGIN_MM);
+        assert_eq!(filed.margins.top_mm, 27.0);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(border(&h), applied);
+        h.app.run("edit.redo", json!({})).unwrap();
+        h.frames(4);
+        assert_eq!(border(&h), filed);
+        open_editor(&mut h);
+        click(&mut h, "drawing:margins:filing");
+        fill(&mut h, "drawing:margins:left", "72");
+        click(&mut h, "drawing:margins:cancel");
+        assert_eq!(border(&h), filed, "Cancel discards both edits");
+        h.app
+            .session
+            .edit_drawing("drawing.sheet.set", |drawing| {
+                std::sync::Arc::make_mut(&mut drawing.sheets[0]).border = None;
+                Ok(())
+            })
+            .unwrap();
+        h.frames(4);
+        assert!(rect_of("drawing:margins:edit").is_none(), "a borderless sheet has no margins to edit");
+    }
+}

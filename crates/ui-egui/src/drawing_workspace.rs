@@ -17,6 +17,7 @@ pub(crate) mod dimension;
 pub(crate) mod export;
 mod first_sheet;
 pub(crate) mod gdt;
+mod margins;
 pub(crate) mod note;
 mod panels;
 pub(crate) mod placement;
@@ -31,6 +32,7 @@ pub struct State {
     sheets_override: Option<((u64, u64), bool)>,
     pub settings_open: bool,
     sheet_notice: Option<panels::SheetNotice>,
+    margins: Option<margins::Editor>,
     options: Option<Tool>,
     placement: Option<placement::Placement>,
     note: Option<note::Draft>,
@@ -100,6 +102,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         swap_selection(app);
         sync_history(app);
         app.drawing_workspace.options = None;
+        app.drawing_workspace.margins = None;
         app.drawing_workspace.placement = None;
         app.drawing_workspace.note = None;
         app.drawing_workspace.gdt = None;
@@ -352,6 +355,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
         || app.drawing_workspace.add_sheet.is_some()
         || app.drawing_workspace.first_sheet.is_some();
     app.drawing_workspace.settings_open = false;
+    app.drawing_workspace.margins = None;
     app.drawing_workspace.sheet_menu = None;
     app.drawing_workspace.rename_sheet = None;
     app.drawing_workspace.options = None;
