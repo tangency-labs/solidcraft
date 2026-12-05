@@ -27452,7 +27452,8 @@ fn eval_feature_kind(
             if source.body.is_mesh() {
                 return Err(DocError::Invalid("an image relief needs a face of a solid, not of a mesh body".into()));
             }
-            let index = crate::appearance::face_index_at(source, face.0).ok_or_else(|| DocError::Invalid("the image relief's face is not on the body".into()))?;
+            let index = crate::appearance::face_index_at(source, face.0)
+                .ok_or_else(|| DocError::Invalid("the image relief's face is not on the body".into()))?;
             if image.data.is_empty() {
                 return Err(DocError::Invalid("the image relief has no image".into()));
             }
@@ -27473,8 +27474,7 @@ fn eval_feature_kind(
                 resolution,
                 max_triangles: solidcraft_feature_image_relief::DEFAULT_MAX_TRIANGLES,
             };
-            let made = solidcraft_feature_image_relief::relief(&source.body, &grey, &relief).map_err(|e| DocError::Invalid(e.to_string()))?;
-            let result = kernel::mesh_body(&made.positions, &made.triangles)?;
+            let result = solidcraft_feature_image_relief::relief_body(&source.body, &grey, &relief).map_err(|e| DocError::Invalid(e.to_string()))?;
             let source_offset = doc.model_body_offset(source).copied();
             let name = copy_body_name(st, f, 0, &format!("{body} Relief"));
             // As Reduce Mesh: a stored placement for the new body takes precedence; otherwise the

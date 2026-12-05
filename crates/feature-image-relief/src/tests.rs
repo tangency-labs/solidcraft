@@ -134,10 +134,7 @@ fn a_wrapped_image_keeps_its_width_round_a_cylinder_and_a_projected_one_does_not
     assert!(closed(&wrapped));
     // Angles about the anchor at π: measure them from the far side.
     let turn = |m: &ReliefMesh| {
-        let rotated = ReliefMesh {
-            positions: m.positions.iter().map(|p| v(-p.x, -p.y, p.z)).collect(),
-            ..m.clone()
-        };
+        let rotated = ReliefMesh { positions: m.positions.iter().map(|p| v(-p.x, -p.y, p.z)).collect(), ..m.clone() };
         raised_angles(&rotated, 10.0)
     };
     let (lo, hi) = turn(&wrapped);
@@ -238,6 +235,26 @@ fn detail_distance_measures_from_the_slopes() {
     assert_eq!(flat(5, 5, 1.0).detail_distance().unwrap()[0], 0.0);
 }
 
+/// Smoothed for triangles 8 pixels long, an image whose left half is light averages squares of 4
+/// pixels and softens them: away from its edges the light half stays light (dark past the image's
+/// own edge softens that edge too), and the step becomes a
+/// slope over a triangle or more each way (two or more of the new pixels), falling from left to
+/// right. An image whose pixels are longer than a triangle is kept as it is.
+#[test]
+fn smoothing_turns_a_step_sharper_than_a_triangle_into_a_slope() {
+    let values: Vec<f32> = (0..40 * 40).map(|i| if i % 40 < 20 { 1.0 } else { 0.0 }).collect();
+    let g = Grey::new(40, 40, values).unwrap();
+    let (s, side) = g.smoothed(8.0);
+    assert_eq!((s.width(), s.height(), side), (10, 10, 4));
+    let row: Vec<f64> = (0..10).map(|x| s.at(x as f64 + 0.5, 5.5)).collect();
+    assert!((row[2] - 1.0).abs() < 1e-6, "{row:?}");
+    assert!(row.windows(2).skip(2).all(|p| p[0] >= p[1] - 1e-9), "falls from left to right: {row:?}");
+    let between = row.iter().filter(|&&v| v > 0.05 && v < 0.95).count();
+    assert!(between >= 4, "a slope over two pixels or more each way: {row:?}");
+    let (kept, side) = g.smoothed(0.8);
+    assert!(matches!(kept, std::borrow::Cow::Borrowed(_)) && side == 1);
+    assert_eq!(g.smoothed(f64::NAN).1, 1);
+}
 
 /// A sphere has no flat that keeps lengths: Wrap lays its parameters out scaled at the centre,
 /// so the image stands where the centre is, at the height asked, and the mesh stays closed.
@@ -272,4 +289,24 @@ fn a_wrapped_image_on_a_sphere_stands_round_its_centre() {
         }
     }
     assert!((highest - 10.5).abs() < 1e-9, "{highest}");
+}
+
+/// The image's fine triangles stay on the picked face: a plate's bottom, right under an image on
+/// its top, keeps about the plate's own triangles (28 with no image; a hundred or so as its
+/// edges take the sides' nodes), where taking the image's 0.5 mm would be thousands; the sides
+/// are fine only along the top edge.
+#[test]
+fn the_fine_triangles_stay_on_the_picked_face() {
+    let body = box_solid(v(0.0, 0.0, 0.0), v(60.0, 40.0, 8.0)).unwrap();
+    let (w, h) = (64, 64);
+    let image = Grey::new(w, h, (0..w * h).map(|i| if i % w < w / 2 { 1.0 } else { 0.0 }).collect()).unwrap();
+    let r = Relief { face: face_at(&body, v(30.0, 20.0, 8.0)), anchor: v(30.0, 20.0, 8.0), width: 34.0, resolution: 0.5, ..top_relief() };
+    let m = relief(&body, &image, &r).unwrap();
+    let centre_z = |t: &[u32; 3]| t.iter().map(|&i| m.positions[i as usize].z).sum::<f64>() / 3.0;
+    let bottom = m.triangles.iter().filter(|t| centre_z(t) < 1e-9).count();
+    let sides = m.triangles.iter().filter(|t| (1e-9..8.0 - 1e-9).contains(&centre_z(t))).count();
+    let top = m.triangles.len() - bottom - sides;
+    assert!(bottom <= 200, "{bottom} triangles on the bottom");
+    assert!(sides <= 1000, "{sides} triangles on the sides");
+    assert!(top > 10 * (bottom + sides), "{top} on top");
 }

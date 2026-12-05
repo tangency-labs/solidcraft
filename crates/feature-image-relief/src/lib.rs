@@ -1,7 +1,10 @@
 //! Image relief: a grayscale image raised from a face of a solid, or sunk into it, as a mesh body.
 //!
-//! The body is meshed by the kernel's mesh path with a size field that asks for fine triangles only
-//! where the image has a slope ([`Grey::detail_distance`]), and coarser ones farther from it. Each
+//! The image is first smoothed to what triangles of the resolution can follow ([`Grey::smoothed`]):
+//! a step sharper than a triangle would otherwise come out as spikes wherever the triangles'
+//! corners fall. The body is meshed by the kernel's mesh path with a size field that asks for fine
+//! triangles only where the image has a slope ([`Grey::detail_distance`]), and coarser ones farther
+//! from it. Each
 //! point inside the face then moves along the face's normal there by the image's level under it;
 //! the face's border points stay, so the face still meets its neighbours and the mesh stays closed.
 //! A relief that would fold into itself (taller than a concave face's curvature allows) is
@@ -110,7 +113,10 @@ pub fn relief(body: &Body, image: &Grey, r: &Relief) -> Result<ReliefMesh, Relie
     let (iw, ih) = (r.width, r.width * h / w);
     // Image millimetres to pixels (x right, y down from the top-left corner).
     let to_pixels = |xy: [f64; 2]| [(xy[0] / iw + 0.5) * w, (0.5 - xy[1] / ih) * h];
-    let pixel_mm = iw / w;
+    // The image as the triangles can follow it, its pixels `side` of the image's on a side.
+    let (smooth, side) = image.smoothed(r.resolution * w / iw);
+    let (image, side) = (smooth.as_ref(), side as f64);
+    let pixel_mm = iw / w * side;
     let detail = image.detail_distance();
     let size_at = |p: Vec3| -> f64 {
         let Some(distances) = detail.as_ref() else {
@@ -120,25 +126,20 @@ pub fn relief(body: &Body, image: &Grey, r: &Relief) -> Result<ReliefMesh, Relie
             return f64::NAN;
         };
         let [px, py] = to_pixels(xy);
+        let (px, py) = (px / side, py / side);
+        let (sw, sh) = (image.width() as f64, image.height() as f64);
         // Past the image's edge: the distance to the edge, plus the nearest slope's from there.
-        let cx = px.clamp(0.0, w - 1e-9);
-        let cy = py.clamp(0.0, h - 1e-9);
+        let cx = px.clamp(0.0, sw - 1e-9);
+        let cy = py.clamp(0.0, sh - 1e-9);
         let outside = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
         let at = distances.get(cy as usize * image.width() + cx as usize).copied().map_or(f64::INFINITY, f64::from);
         r.resolution + GRADE * (outside + at) * pixel_mm
     };
-    let spec = MeshSpec {
-        chord: (r.resolution * 0.05).max(body.size() * 1e-6),
-        size: None,
-        min_angle: MESH_MIN_ANGLE,
-    };
+    let spec = MeshSpec { chord: (r.resolution * 0.05).max(body.size() * 1e-6), size: None, min_angle: MESH_MIN_ANGLE };
     let field: Option<&(dyn Fn(Vec3) -> f64 + Sync)> = if detail.is_some() { Some(&size_at) } else { None };
     let (mesh, _) = body.welded_mesh(&spec, field).map_err(|e| ReliefError::Kernel(e.to_string()))?;
     if mesh.triangles.len() > r.max_triangles {
-        return Err(ReliefError::TooManyTriangles {
-            count: mesh.triangles.len(),
-            cap: r.max_triangles,
-        });
+        return Err(ReliefError::TooManyTriangles { count: mesh.triangles.len(), cap: r.max_triangles });
     }
     // The points inside the face: on its triangles and on no other face's.
     let n = mesh.positions.len();
@@ -187,9 +188,9 @@ pub fn relief(body: &Body, image: &Grey, r: &Relief) -> Result<ReliefMesh, Relie
         let level = if !inside {
             0.0
         } else if r.invert {
-            1.0 - image.at(px, py)
+            1.0 - image.at(px / side, py / side)
         } else {
-            image.at(px, py)
+            image.at(px / side, py / side)
         };
         if level > 0.0 {
             *p += normal * (sign * r.height * level / len);
@@ -198,15 +199,18 @@ pub fn relief(body: &Body, image: &Grey, r: &Relief) -> Result<ReliefMesh, Relie
     }
     let fits = fold_limit(&mesh.positions, &positions, &mesh.triangles, &mesh.tri_face, r.face);
     if fits < 1.0 {
-        return Err(ReliefError::Folds {
-            max_height: r.height * fits * 0.99,
-        });
+        return Err(ReliefError::Folds { max_height: r.height * fits * 0.99 });
     }
-    Ok(ReliefMesh {
-        positions,
-        triangles: mesh.triangles,
-        moved,
-    })
+    Ok(ReliefMesh { positions, triangles: mesh.triangles, moved })
+}
+
+/// [`relief`] made into a mesh body (coincident points merged, a closed mesh wound outward).
+///
+/// # Errors
+/// As [`relief`], and [`ReliefError::Kernel`] for a mesh the kernel refuses as a body.
+pub fn relief_body(body: &Body, image: &Grey, r: &Relief) -> Result<Body, ReliefError> {
+    let made = relief(body, image, r)?;
+    solidcraft_kernel::mesh_body(&made.positions, &made.triangles).map_err(|e| ReliefError::Kernel(e.to_string()))
 }
 
 /// The largest share `t` in [0, 1] of the move from `from` to `to` for which no triangle of
@@ -218,7 +222,9 @@ fn fold_limit(from: &[Vec3], to: &[Vec3], triangles: &[[u32; 3]], tri_face: &[u3
         if f as usize != face {
             continue;
         }
-        let (Some(a), Some(b), Some(c), Some(a1), Some(b1), Some(c1)) = (get(from, t[0]), get(from, t[1]), get(from, t[2]), get(to, t[0]), get(to, t[1]), get(to, t[2])) else {
+        let (Some(a), Some(b), Some(c), Some(a1), Some(b1), Some(c1)) =
+            (get(from, t[0]), get(from, t[1]), get(from, t[2]), get(to, t[0]), get(to, t[1]), get(to, t[2]))
+        else {
             continue;
         };
         // Sides at share s: e(s) = e0 + s de; the normal (e1 × e2)(s) is quadratic in s, and so is

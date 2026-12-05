@@ -3827,6 +3827,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 | "frame.cope"
                 | "frame.plate"
                 | "component.capture_position"
+                | "mesh.image_relief"
         );
     if !constructor {
         return Err(bad(cmd, format!("`{cid}` does not make a feature")));
@@ -3947,6 +3948,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("stays_surface").or_insert_with(|| json!(stays));
+    }
+    // An Image Relief edit that picks no new file keeps the image saved in the feature.
+    if matches!(old.kind, FeatureKind::ImageRelief { .. })
+        && cid == "mesh.image_relief"
+        && let Some(parameters) = params.as_object_mut()
+        && parameters.get("path").and_then(Value::as_str).is_none_or(|path| path.trim().is_empty())
+        && parameters.get("image_from").is_none_or(Value::is_null)
+    {
+        parameters.remove("path");
+        parameters.insert("image_from".into(), json!(id));
     }
     // An edit keeps the stored `grow`.
     if let FeatureKind::DeleteFace { grow, .. } = &old.kind

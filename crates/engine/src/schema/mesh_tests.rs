@@ -189,7 +189,7 @@ fn convert_mesh_replies_with_feature_result() {
 fn image_relief_schema_keys() {
     assert_keys(
         input_schema_for::<MeshImageReliefParams>(),
-        &["angle", "body", "engrave", "face", "height", "invert", "mapping", "name", "participants", "path", "resolution", "width"],
+        &["angle", "body", "engrave", "face", "height", "image_from", "invert", "mapping", "name", "participants", "path", "resolution", "width"],
     );
 }
 

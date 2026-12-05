@@ -5387,6 +5387,59 @@ fn dome_desktop_panel_exposes_its_height_editor() {
     }
 }
 
+/// Image Relief (#26741): the dialog asks for a PNG before OK, takes one from Choose Image…, makes
+/// "<body> Relief" on the picked face, and an edit that picks no new file keeps the saved image.
+#[test]
+fn image_relief_dialog_chooses_its_image_and_an_edit_keeps_it() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Block"})).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(8, 8, image::Luma([255u8]))).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let path = crate::scenario::image_file(png.get_ref());
+    let asked: std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>> = Default::default();
+    let (log, answer) = (asked.clone(), path.clone());
+    h.app.services.pick_open = Some(Box::new(move |extensions| {
+        log.borrow_mut().push(extensions.iter().map(|e| e.to_string()).collect());
+        Box::pin(std::future::ready(Some(answer.clone())))
+    }));
+    h.app.start("mesh.image_relief");
+    h.frames(4);
+    let point = Vec3::new(10.0, 10.0, 10.0);
+    let index = crate::open_meshing::session_world(&h.app.session).body("Block").unwrap().body.face_at_point(point).unwrap().unwrap();
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Face { body: "Block".into(), index, point }];
+    let refused = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(refused.contains("PNG"), "{refused}");
+    h.step(&json!({"click":{"handle":"dialog:action:image_choose"}})).unwrap();
+    h.frames(3);
+    assert_eq!(*asked.borrow(), vec![vec!["png".to_string()]], "the picker asks for a PNG");
+    let [(command, params)]: [(String, Value); 1] = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().try_into().unwrap();
+    assert_eq!(command, "mesh.image_relief");
+    assert_eq!((&params["path"], &params["mapping"], &params["width"]), (&json!(path), &json!("wrap"), &json!("30 mm")));
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.frames(10);
+    assert!(h.app.dialog.is_none());
+    assert!(h.app.session.model.state().body("Block Relief").is_some_and(|b| b.body.is_mesh()));
+    let relief =
+        |h: &Harness| match h.app.session.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::ImageRelief { .. })).map(|f| (f.id, &f.kind)) {
+            Some((id, FeatureKind::ImageRelief { image, height, .. })) => (id, image.hash.clone(), height.to_string()),
+            _ => panic!("no Image Relief"),
+        };
+    let (id, hash, height) = relief(&h);
+    assert_eq!(height, "1 mm");
+    h.app.edit_feature(id);
+    h.frames(4);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(d.editing.is_some());
+    let Kind::ImageRelief { image, height, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    assert!(image.is_empty(), "an edit starts with the saved image");
+    *height = "2 mm".into();
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.frames(10);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(relief(&h), (id, hash, "2 mm".to_string()), "the edit keeps its image");
+}
+
 #[test]
 fn escape_cancels_blend_dialogs_while_typing_without_applying() {
     for (command, field) in [("solid.fillet", "Radius"), ("solid.chamfer", "Distance")] {

@@ -12,7 +12,9 @@ use super::{
     not_in_sketch,
 };
 use crate::schema::features::FeatureResult;
-use crate::schema::mesh::{MeshConvertParams, MeshImageReliefParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, SkippedSection};
+use crate::schema::mesh::{
+    MeshConvertParams, MeshImageReliefParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, SkippedSection,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
     EngineError, Result, Sel, Session,
@@ -41,7 +43,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&IMAGE_RELIEF_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .from_selection(super::model_selection::body_faces)
-        .params("face: [x,y,z] on a face of a solid (the image's centre), or a face name from model.faces; path: a PNG file (kept in the design; at most 4096 × 4096 pixels); width?: length expr (default 30 mm; the image's height follows its shape); angle?: angle expr (default 0, counter-clockwise seen from outside); height?: length expr (default 1 mm: how far white stands from black); resolution?: length expr (default 0.4 mm: the longest triangle side where the image has a slope); mapping?: wrap (default: along the face, keeping lengths) or project (along the normal at the centre, on the side facing it); engrave?: bool (sink instead of raise); invert?: bool (dark is high); body? (the face's body when the point alone does not say); name?. Adds a copy of the body as a mesh body, \"<body> Relief\", in the body's component, and keeps the body; refused when the relief would fold into itself (naming the height that fits) or need more than 400,000 triangles"),
+        .params("face: [x,y,z] on a face of a solid (the image's centre), or a face name from model.faces; path: a PNG file (kept in the design; at most 4096 × 4096 pixels), or image_from: an Image Relief feature whose image to take; width?: length expr (default 30 mm; the image's height follows its shape); angle?: angle expr (default 0, counter-clockwise seen from outside); height?: length expr (default 1 mm: how far white stands from black); resolution?: length expr (default 0.4 mm: the longest triangle side where the image has a slope); mapping?: wrap (default: along the face, keeping lengths) or project (along the normal at the centre, on the side facing it); engrave?: bool (sink instead of raise); invert?: bool (dark is high); body? (the face's body when the point alone does not say); name?. Adds a copy of the body as a mesh body, \"<body> Relief\", in the body's component, and keeps the body; refused when the relief would fold into itself (naming the height that fits) or need more than 400,000 triangles"),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
@@ -559,8 +561,7 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
         let name = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
         return Err(bad(cmd, format!("activate component '{name}' first")));
     }
-    let bytes = super::sketch_canvas::image_bytes(p, cmd)?;
-    let image = solidcraft_doc::ReliefImage::new(bytes).map_err(|e| bad(cmd, e.to_string()))?;
+    let image = relief_image(s, p, cmd)?;
     let length = |key: &str, default: &str| -> Result<solidcraft_doc::expr::Expr> {
         let e = expr(p, key).unwrap_or_else(|| default.into());
         check_expr(s, &e, Kind::Length, cmd, key)?;
@@ -592,6 +593,27 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
     result.map(|out| picked.warn(out))
+}
+
+/// The image an image relief is given: the PNG file at `path`, or the image of the Image Relief
+/// feature `image_from` names (an edit that picks no new file keeps the image it had).
+fn relief_image(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::ReliefImage> {
+    let path = str_(p, "path").filter(|x| !x.trim().is_empty());
+    match (path, p.get("image_from").filter(|v| !v.is_null())) {
+        (Some(_), Some(_)) => Err(bad(cmd, "give `path` or `image_from`, not both")),
+        (Some(_), None) => {
+            let bytes = super::sketch_canvas::image_bytes(p, cmd)?;
+            solidcraft_doc::ReliefImage::new(bytes).map_err(|e| bad(cmd, e.to_string()))
+        }
+        (None, Some(from)) => {
+            let id = super::edit::feature_id(s, Some(from), cmd)?;
+            match s.doc.feature(id).map(|f| &f.kind) {
+                Some(FeatureKind::ImageRelief { image, .. }) => Ok(image.clone()),
+                _ => Err(bad(cmd, "`image_from` must name an Image Relief feature")),
+            }
+        }
+        (None, None) => Err(bad(cmd, "give the image file as `path`")),
+    }
 }
 
 #[cfg(test)]

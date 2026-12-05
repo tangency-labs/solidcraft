@@ -5,7 +5,36 @@ use solidcraft_panel_layout::form::Quantity;
 
 pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
+    let editing = d.editing.is_some();
     Some(match &mut d.kind {
+        Kind::ImageRelief { image, choose, width, height, angle, project, engrave, invert, resolution } => {
+            let image: &String = image;
+            // The file's name; an edit that picks none keeps the image saved in the feature.
+            let file = match image.rsplit(['/', '\\']).next().filter(|name| !name.trim().is_empty()) {
+                Some(name) => name,
+                None if editing => tr!("ui.image_relief.saved_image"),
+                None => tr!("ui.image_relief.no_image"),
+            };
+            vec![
+                Field::value("image", "Image", file),
+                Field::action("image_choose", "ui.image_relief.choose", true, choose),
+                Field::positive("width", "Width", width, "").with_quantity(Quantity::Length),
+                Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
+                Field::expr("angle", "ui.angle", angle, "").with_quantity(Quantity::Angle),
+                Field::binary("mapping", "ui.image_relief.mapping", project, ["ui.image_relief.wrap", "ui.image_relief.project"]),
+                Field::section(
+                    "feature_options",
+                    "Options",
+                    true,
+                    vec![
+                        Field::toggle("engrave", "ui.image_relief.engrave", engrave),
+                        Field::toggle("invert", "Invert", invert),
+                        Field::positive("resolution", "ui.image_relief.resolution", resolution, "").with_quantity(Quantity::Length),
+                    ],
+                ),
+                Field::hint("image_relief_note", tr!("ui.image_relief.note")),
+            ]
+        }
         Kind::Dome { height, spherical, reverse } => vec![
             Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
             Field::binary("shape", "Shape", spherical, ["ui.dome_elliptical", "ui.dome_spherical"]),

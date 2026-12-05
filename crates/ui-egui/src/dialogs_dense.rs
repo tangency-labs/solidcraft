@@ -1562,6 +1562,17 @@ fn coil_section_rows(host: &mut impl ToolBody, extra: &mut serde_json::Map<Strin
     enter
 }
 
+/// Image Relief's Choose Image: the picked PNG becomes the open Image Relief dialog's image.
+fn choose_relief_image(app: &mut SolveApp) {
+    app.pick_open_for(&["png"], |app, path| {
+        if let Some(path) = path
+            && let Some(Dialog { kind: Kind::ImageRelief { image, .. }, .. }) = app.dialog.as_mut()
+        {
+            *image = path;
+        }
+    });
+}
+
 /// An angle text field stepped by `delta` arrows of `step_deg`: a plain number moves and keeps
 /// its unit, an expression is left as typed, and `max_deg` stops the step past it.
 pub(crate) fn angle_step(text: &str, delta: i64, step_deg: f64, max_deg: Option<f64>) -> Option<String> {
@@ -1592,6 +1603,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     let mut enter = false;
     if let Some(fields) = super::tool_definitions::fields(d) {
         let enter = render(host, fields);
+        if let Kind::ImageRelief { choose, .. } = &mut d.kind
+            && std::mem::take(choose)
+        {
+            choose_relief_image(app);
+        }
         // The faces a Delete Face pick takes with it where the healer refused it alone, said before OK.
         if matches!(d.kind, Kind::DeleteFaces { .. })
             && let Some(grown) = &app.preview.grown

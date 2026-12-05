@@ -24,9 +24,7 @@ pub struct Grey {
 /// [`ReliefError::Image`] for bytes that are not a PNG image, or an image of no pixels or more
 /// than [`MAX_PIXELS`].
 pub fn image_info(bytes: &[u8]) -> Result<(&'static str, u32, u32), ReliefError> {
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| ReliefError::Image(e.to_string()))?;
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| ReliefError::Image(e.to_string()))?;
     let format = match reader.format() {
         Some(image::ImageFormat::Png) => "png",
         _ => return Err(ReliefError::Image("not a PNG image".into())),
@@ -107,6 +105,52 @@ impl Grey {
         top * (1.0 - ty) + bottom * ty
     }
 
+    /// The image as triangles about `cell` pixels long can follow: averaged over squares of about
+    /// half a cell, then softened by a [1 2 1] tent each way (dark past the edge) until a step is
+    /// spread over about a cell on each side of it. A step sharper than that is cut by the
+    /// triangles wherever their corners happen to fall, and comes out as spikes; spread over two
+    /// triangles, it is a slope they follow. With the side of its pixels in this image's pixels;
+    /// this image itself, side 1, when a triangle is shorter than a pixel.
+    #[must_use]
+    pub fn smoothed(&self, cell: f64) -> (std::borrow::Cow<'_, Grey>, usize) {
+        if !(cell.is_finite() && cell >= 1.0) {
+            return (std::borrow::Cow::Borrowed(self), 1);
+        }
+        let (w, h) = (self.width, self.height);
+        let side = ((cell / 2.0).floor() as usize).clamp(1, w.max(h));
+        // Each tent spreads a step by one pixel of the smoothed image each way.
+        let passes = ((cell / side as f64).ceil() as usize).clamp(1, 8);
+        let (nw, nh) = (w.div_ceil(side), h.div_ceil(side));
+        let mut sums = vec![0.0f64; nw * nh];
+        let mut counts = vec![0u32; nw * nh];
+        for y in 0..h {
+            for x in 0..w {
+                let k = (y / side) * nw + x / side;
+                if let (Some(s), Some(c)) = (sums.get_mut(k), counts.get_mut(k)) {
+                    *s += f64::from(self.values.get(y * w + x).copied().unwrap_or(0.0));
+                    *c += 1;
+                }
+            }
+        }
+        let mut values: Vec<f32> = sums.iter().zip(&counts).map(|(s, &c)| if c > 0 { (s / f64::from(c)) as f32 } else { 0.0 }).collect();
+        for (step, len, lines) in std::iter::repeat_n([(1usize, nw, nh), (nw, nh, nw)], passes).flatten() {
+            let start = |line: usize| if step == 1 { line * nw } else { line };
+            let before = values.clone();
+            for line in 0..lines {
+                for i in 0..len {
+                    let at = |j: Option<usize>| j.filter(|&j| j < len).and_then(|j| before.get(start(line) + j * step)).copied().unwrap_or(0.0);
+                    if let Some(v) = values.get_mut(start(line) + i * step) {
+                        *v = (at(i.checked_sub(1)) + 2.0 * at(Some(i)) + at(Some(i + 1))) / 4.0;
+                    }
+                }
+            }
+        }
+        match Grey::new(nw, nh, values) {
+            Some(g) => (std::borrow::Cow::Owned(g), side),
+            None => (std::borrow::Cow::Borrowed(self), 1),
+        }
+    }
+
     /// Each pixel's distance (in pixels, row by row from the top) to the nearest pixel whose level
     /// differs from one of its four neighbours (dark past the edge): where the relief has a slope.
     /// `None` for an image of one level everywhere, dark included.
@@ -120,9 +164,7 @@ impl Grey {
             for x in 0..w {
                 let (xi, yi) = (x as i64, y as i64);
                 let v = self.pixel(xi, yi);
-                let differs = [(xi - 1, yi), (xi + 1, yi), (xi, yi - 1), (xi, yi + 1)]
-                    .iter()
-                    .any(|&(a, b)| (self.pixel(a, b) - v).abs() > SAME);
+                let differs = [(xi - 1, yi), (xi + 1, yi), (xi, yi - 1), (xi, yi + 1)].iter().any(|&(a, b)| (self.pixel(a, b) - v).abs() > SAME);
                 if differs {
                     if let Some(c) = d.get_mut(y * w + x) {
                         *c = 0.0;
@@ -144,11 +186,8 @@ impl Grey {
         };
         for y in 0..h as i64 {
             for x in 0..w as i64 {
-                let m = get(&d, x, y)
-                    .min(get(&d, x - 1, y) + a)
-                    .min(get(&d, x, y - 1) + a)
-                    .min(get(&d, x - 1, y - 1) + b)
-                    .min(get(&d, x + 1, y - 1) + b);
+                let m =
+                    get(&d, x, y).min(get(&d, x - 1, y) + a).min(get(&d, x, y - 1) + a).min(get(&d, x - 1, y - 1) + b).min(get(&d, x + 1, y - 1) + b);
                 if let Some(c) = d.get_mut(y as usize * w + x as usize) {
                     *c = m;
                 }
@@ -156,11 +195,8 @@ impl Grey {
         }
         for y in (0..h as i64).rev() {
             for x in (0..w as i64).rev() {
-                let m = get(&d, x, y)
-                    .min(get(&d, x + 1, y) + a)
-                    .min(get(&d, x, y + 1) + a)
-                    .min(get(&d, x + 1, y + 1) + b)
-                    .min(get(&d, x - 1, y + 1) + b);
+                let m =
+                    get(&d, x, y).min(get(&d, x + 1, y) + a).min(get(&d, x, y + 1) + a).min(get(&d, x + 1, y + 1) + b).min(get(&d, x - 1, y + 1) + b);
                 if let Some(c) = d.get_mut(y as usize * w + x as usize) {
                     *c = m;
                 }

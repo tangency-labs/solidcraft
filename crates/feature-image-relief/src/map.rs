@@ -90,7 +90,8 @@ impl<'a> FaceMap<'a> {
         let reach = (body.size() * 1e-2).max(1e-3);
         let uv0 = probe::surface_project(&eval, [anchor.x, anchor.y, anchor.z], reach)
             .ok_or_else(|| ReliefError::Input("the image's centre is not on the face".into()))?;
-        let (p0, su, sv) = probe::surface_derivs(&eval, uv0[0], uv0[1]).ok_or_else(|| ReliefError::Kernel(format!("face {face}'s surface does not evaluate at the centre")))?;
+        let (p0, su, sv) = probe::surface_derivs(&eval, uv0[0], uv0[1])
+            .ok_or_else(|| ReliefError::Kernel(format!("face {face}'s surface does not evaluate at the centre")))?;
         let (p0, su, sv) = (v3(p0), v3(su), v3(sv));
         let off = anchor - p0;
         if !(dot(off, off).sqrt() <= reach) {
@@ -112,7 +113,9 @@ impl<'a> FaceMap<'a> {
         let up = dot(cross(su, sv), normal);
         let (flat, origin, mirror) = match mapping {
             Mapping::Project => {
-                let x = unit(su - normal * dot(su, normal)).or_else(|| unit(cross(sv, normal))).ok_or_else(|| ReliefError::Kernel("no direction along the face at the centre".into()))?;
+                let x = unit(su - normal * dot(su, normal))
+                    .or_else(|| unit(cross(sv, normal)))
+                    .ok_or_else(|| ReliefError::Kernel("no direction along the face at the centre".into()))?;
                 let y = cross(normal, x);
                 let outward = if up < 0.0 { -1.0 } else { 1.0 };
                 (Flat::Project { origin: p0, x, y, normal, outward }, [0.0, 0.0], false)
@@ -131,7 +134,9 @@ impl<'a> FaceMap<'a> {
                     None => {
                         let (lu, lv) = (dot(su, su).sqrt(), dot(sv, sv).sqrt());
                         if !(lu > 1e-9 && lv > 1e-9) {
-                            return Err(ReliefError::Input("the image's centre is on a point of the face with no direction (a pole); move it".into()));
+                            return Err(ReliefError::Input(
+                                "the image's centre is on a point of the face with no direction (a pole); move it".into(),
+                            ));
                         }
                         (Flat::Scaled { su: lu, sv: lv }, [0.0, 0.0], up < 0.0)
                     }
@@ -140,18 +145,7 @@ impl<'a> FaceMap<'a> {
         };
         let s = if mirror { -1.0 } else { 1.0 };
         let (c, sn) = (angle.cos(), angle.sin());
-        Ok(FaceMap {
-            body,
-            face,
-            eval,
-            flat,
-            uv0,
-            periods,
-            origin,
-            ex: [s * c, sn],
-            ey: [-s * sn, c],
-            accept,
-        })
+        Ok(FaceMap { body, face, eval, flat, uv0, periods, origin, ex: [s * c, sn], ey: [-s * sn, c], accept })
     }
 
     pub(crate) fn body(&self) -> &'a Body {
@@ -167,10 +161,13 @@ impl<'a> FaceMap<'a> {
     /// has no point.
     pub(crate) fn image_xy(&self, p: Vec3) -> Option<[f64; 2]> {
         let uv = probe::surface_project(&self.eval, [p.x, p.y, p.z], self.accept)?;
-        let uv = [
-            self.uv0[0] + near(uv[0] - self.uv0[0], self.periods[0]),
-            self.uv0[1] + near(uv[1] - self.uv0[1], self.periods[1]),
-        ];
+        // The projection finds the nearest point of the surface however far off `p` is (the
+        // bottom of a plate under an image on its top): only a point on the surface is the face's.
+        let (q, _, _) = probe::surface_derivs(&self.eval, uv[0], uv[1])?;
+        if !(dot(p - v3(q), p - v3(q)).sqrt() <= self.accept) {
+            return None;
+        }
+        let uv = [self.uv0[0] + near(uv[0] - self.uv0[0], self.periods[0]), self.uv0[1] + near(uv[1] - self.uv0[1], self.periods[1])];
         let flat = match &self.flat {
             Flat::Chart => {
                 let f = self.body.record().faces.get(self.face)?;

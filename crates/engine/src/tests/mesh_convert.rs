@@ -1685,8 +1685,28 @@ fn an_image_relief_raises_a_face_follows_its_body_and_reopens() {
     let bytes = crate::io::write_design_container(&s.doc).unwrap();
     let reopened = Session::new(crate::io::read_design(&bytes).unwrap());
     check(&reopened, 24.0);
-    run(&mut s, "edit.undo", json!({}));
-    run(&mut s, "edit.undo", json!({}));
+    // An edit that picks no new file keeps the image saved in the feature; another relief can
+    // take that image too.
+    let id = reply["feature"].as_u64().unwrap();
+    let hash = |s: &Session, id: u64| match &s.doc.feature(id).unwrap().kind {
+        FeatureKind::ImageRelief { image, .. } => image.hash.clone(),
+        other => panic!("{other:?}"),
+    };
+    let saved = hash(&s, id);
+    let low = mesh_volume(&s, &name);
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": id, "command": "mesh.image_relief", "params": {"face": [10, 10, 10], "width": 30, "height": 2, "resolution": 0.5}}),
+    );
+    assert_eq!(hash(&s, id), saved);
+    let high = mesh_volume(&s, &name) - low;
+    assert!((high - 24.0 * 24.0).abs() < 4.0 * 24.0 * 0.75, "twice the height adds the top's area again: {high}");
+    let other = run(&mut s, "mesh.image_relief", json!({"face": [10, 0, 5], "body": "Block", "image_from": id, "width": 8, "resolution": 0.5}));
+    assert_eq!(hash(&s, other["feature"].as_u64().unwrap()), saved);
+    for _ in 0..4 {
+        run(&mut s, "edit.undo", json!({}));
+    }
     assert!(s.model.state().body(&name).is_none());
 }
 
@@ -1705,6 +1725,10 @@ fn an_image_relief_refuses_what_it_cannot_make() {
         json!({"face": [0, 0, 20], "path": crate::tests::image_file(b"not a png")}),
         json!({"face": [50, 50, 50], "path": white}),
         json!({"face": [0, 5, 20], "path": white, "mapping": "sideways"}),
+        json!({"face": [0, 5, 20]}),
+        json!({"face": [0, 5, 20], "image_from": 1}),
+        json!({"face": [0, 5, 20], "path": white, "image_from": 1}),
+        json!({"face": [0, 5, 20], "image_from": "No Such Feature"}),
     ] {
         assert!(s.execute("mesh.image_relief", &bad).is_err(), "{bad}");
     }

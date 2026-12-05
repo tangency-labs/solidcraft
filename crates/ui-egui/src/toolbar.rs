@@ -8636,7 +8636,7 @@ mod persistent_ribbon_tests {
         let (_, mesh, count) = lists.iter().find(|(p, _, _)| *p == "MESH").unwrap();
         assert_eq!(
             mesh.iter().map(|c| c.id).collect::<Vec<_>>(),
-            ["mesh.reduce", "mesh.convert", "mesh.section_stack", "file.insert_mesh", "file.save_mesh"]
+            ["mesh.reduce", "mesh.convert", "mesh.section_stack", "mesh.image_relief", "file.insert_mesh", "file.save_mesh"]
         );
         assert_eq!(
             crate::toolbar_custom::buttons(&h.app, "SURFACE", "MESH", mesh, *count).iter().map(|c| c.id).collect::<Vec<_>>(),
@@ -8656,7 +8656,10 @@ mod persistent_ribbon_tests {
         assert!(!create.iter().any(|c| c.id == "surface.thicken"));
         assert_eq!(*count, 4);
         let (_, convert, count) = lists.iter().find(|(p, _, _)| *p == "CONVERT").unwrap();
-        assert_eq!(convert.iter().map(|c| c.id).collect::<Vec<_>>(), ["surface.thicken", "mesh.convert", "mesh.reduce", "mesh.section_stack"]);
+        assert_eq!(
+            convert.iter().map(|c| c.id).collect::<Vec<_>>(),
+            ["surface.thicken", "mesh.convert", "mesh.reduce", "mesh.section_stack", "mesh.image_relief"]
+        );
         assert_eq!(*count, 2);
         assert!(scenario::handle_at("button:surface.thicken").is_some());
         assert!(scenario::handle_at("button:mesh.convert").is_some());

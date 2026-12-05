@@ -186,8 +186,12 @@ pub struct MeshImageReliefParams {
     /// The face: a point [x, y, z] on it, where the image's centre goes, or a face name from
     /// `model.faces`.
     pub face: super::types::FaceRef,
-    /// A PNG file. It is kept in the design.
-    pub path: String,
+    /// A PNG file. It is kept in the design. Give it or `image_from`.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// An Image Relief feature (its name or id) whose image to take instead of a file.
+    #[serde(default)]
+    pub image_from: Option<super::types::IdOrName>,
     /// The image's width on the face; its height follows the picture's shape. Default: 30 mm.
     #[serde(default)]
     pub width: Option<LengthExpr>,

@@ -141,6 +141,7 @@ pub const DOCUMENTED: &[&str] = &[
     "material.assign",
     "material.properties.validate",
     "mesh.convert",
+    "mesh.image_relief",
     "mesh.reduce",
     "mesh.section_stack",
     "motion.study",

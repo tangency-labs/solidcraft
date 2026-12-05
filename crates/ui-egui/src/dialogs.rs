@@ -216,6 +216,21 @@ crate::dialog_descriptor::dialog_descriptors! {
             spherical: bool = false => *shape == DomeShape::Spherical,
             reverse: bool = false => *reverse,
         } => json!({"height": height, "shape": if *spherical { "spherical" } else { "elliptical" }, "reverse": reverse});
+        // A grayscale image raised from a face of a solid as a mesh body (#26741). The image is a
+        // file picked in the dialog; an edit that picks none keeps the one saved in the feature.
+        ImageRelief("mesh.image_relief", "IMAGE RELIEF", [("Face", FACES, false)],
+            FeatureKind::ImageRelief { width, angle, height, resolution, mapping, engrave, invert, .. }) {
+            image: String = String::new() => String::new(),
+            choose: bool = false => false,
+            width: String = "30 mm".into() => shown_expr(width, ValueKind::Length),
+            height: String = "1 mm".into() => shown_expr(height, ValueKind::Length),
+            angle: String = "0 deg".into() => shown_expr(angle, ValueKind::Angle),
+            project: bool = false => !mapping.is_wrap(),
+            engrave: bool = false => *engrave,
+            invert: bool = false => *invert,
+            resolution: String = "0.4 mm".into() => shown_expr(resolution, ValueKind::Length),
+        } => json!({"width": width, "height": height, "angle": angle, "resolution": resolution,
+            "mapping": if *project { "project" } else { "wrap" }, "engrave": engrave, "invert": invert});
         Draft("solid.draft", "DRAFT", [("Faces", FACES, true), ("Neutral plane", PLANES | PLANAR_FACES, false)],
             FeatureKind::Draft { angle, .. }) {
             angle: String = "5 deg".into() => shown_expr(angle, ValueKind::Angle),
@@ -2168,6 +2183,8 @@ impl Dialog {
             // A spline of many teeth takes seconds too: its preview is for the desktop, where it is worked out
             // on a thread of its own.
             Kind::ShaftSpline(_) => return !cfg!(target_arch = "wasm32"),
+            // So can a relief of a large image.
+            Kind::ImageRelief { .. } => return !cfg!(target_arch = "wasm32"),
             _ => {}
         }
         matches!(
@@ -9370,6 +9387,18 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             let Some(point) = face_points(0).into_iter().next() else { return Err("pick one planar face".into()) };
             ("solid.dome", json!({"body": body, "face": point}))
         }
+        Kind::ImageRelief { image, .. } => {
+            need(0, "the face")?;
+            let [Sel::Face { body, .. }] = sels(d, 0) else { return Err("pick one face of a solid".into()) };
+            let Some(point) = face_points(0).into_iter().next() else { return Err("pick one face of a solid".into()) };
+            let mut p = json!({"body": body, "face": point});
+            if !image.trim().is_empty() {
+                p["path"] = json!(image);
+            } else if d.editing.is_none() {
+                return Err(tr!("ui.image_relief.choose_first").to_string());
+            }
+            ("mesh.image_relief", p)
+        }
         Kind::VertexChamfer { distance2, distance3, .. } => {
             let (mut body, mut vertices) = (None, Vec::new());
             for pick in sels(d, 0) {
@@ -12095,6 +12124,20 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
         }
         FeatureKind::Dome { face, .. } => {
             let mut d = start("solid.dome")?;
+            d.kind = Kind::simple_restore(&f.kind)?;
+            if let Some(inp) = d.inputs.get_mut(0) {
+                inp.items = f
+                    .face_names
+                    .first()
+                    .and_then(|name| named_refill(s, f.kind.face_body(), name, face.0, false))
+                    .or_else(|| face_sel(s, face.0))
+                    .into_iter()
+                    .collect();
+            }
+            d
+        }
+        FeatureKind::ImageRelief { face, .. } => {
+            let mut d = start("mesh.image_relief")?;
             d.kind = Kind::simple_restore(&f.kind)?;
             if let Some(inp) = d.inputs.get_mut(0) {
                 inp.items = f
