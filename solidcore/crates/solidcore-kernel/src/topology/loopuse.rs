@@ -194,7 +194,7 @@ fn prepared_trim(
     Ok(b.edgeuse(eu)?
         .drop_curve_fail
         .as_deref()
-        .is_none_or(|f| f.fail_status == crate::error::SM_SUCCESS))
+        .is_none_or(|f| f.outcome == crate::surface::surface::p2::DropOutcome::Dropped))
 }
 
 /// `SmLoopuse_TYPE` (`TOPO_BASE_TYPE + 4`).
@@ -2396,7 +2396,9 @@ mod tests {
         }
         b.edgeuse_mut(eu(0)).unwrap().drop_curve_fail =
             Some(Box::new(crate::surface::surface::p2::DropCurveFail {
-                fail_status: crate::error::SM_ERR,
+                outcome: crate::surface::surface::p2::DropOutcome::Stopped(
+                    crate::error::topology::DropStop::Step(crate::error::SM_ERR),
+                ),
                 ..crate::surface::surface::p2::DropCurveFail::default()
             }));
         // This use's recorded failure is observed; its mate uses the same trim
