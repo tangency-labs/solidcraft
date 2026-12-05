@@ -28,8 +28,8 @@ pub enum WeldGap {
     /// names the edge, the face and the toe.
     ConvexNotProved,
     /// A joint that is not a straight edge between two planes for the exact planar bead
-    /// (`solidcraft_features_weld::weld_bead::beads_apart`); the bead on any joint is the foot blend's
-    /// (`solidcraft_features_weld::weld_bead::bead_body`). The failure's site names the edge.
+    /// (`solidcore_blend::blend::weld_bead::beads_apart`); the bead on any joint is the foot blend's
+    /// (`solidcore_blend::blend::weld_bead::bead_body`). The failure's site names the edge.
     CurvedJoint,
     /// A convex bead (sagitta above 0), on a joint that is not a straight edge between two
     /// planes, where another face of the part stands over the bead beyond a toe: it crosses

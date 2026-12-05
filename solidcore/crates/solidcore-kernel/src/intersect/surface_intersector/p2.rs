@@ -70,7 +70,7 @@
 
 use core::cmp::Ordering;
 
-use crate::blend::fillet_standard_solver::p1::FilletLaw;
+use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
@@ -2209,7 +2209,7 @@ mod tests {
 
     #[test]
     fn a_law_point_with_no_delta_step_keeps_the_last_tries_failure() {
-        use crate::blend::fillet_standard_solver::p1::FilletLawKind;
+        use crate::blend::fillet_law::FilletLawKind;
         use crate::curve::line::Line;
         use crate::surface::offset_surface::OffsetSurface;
         let k = &Kernel::default();

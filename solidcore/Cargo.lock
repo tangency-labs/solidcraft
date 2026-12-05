@@ -198,8 +198,7 @@ dependencies = [
  "solidcore",
  "solidcore-record",
  "solidcore-ssi",
- "ssi",
- "step-export",
+ "solidcore-step-export",
 ]
 
 [[package]]
@@ -263,13 +262,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "nurbs-grid-mesh"
-version = "0.1.0"
-dependencies = [
- "solidcore",
 ]
 
 [[package]]
@@ -425,7 +417,19 @@ version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
+ "solidcore-blend",
  "solidcore-kernel",
+ "solidcore-offset",
+ "solidcore-sweep",
+]
+
+[[package]]
+name = "solidcore-blend"
+version = "1.0.1"
+dependencies = [
+ "serde_json",
+ "solidcore-kernel",
+ "solidcore-sweep",
 ]
 
 [[package]]
@@ -462,6 +466,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-offset"
+version = "1.0.1"
+dependencies = [
+ "serde_json",
+ "solidcore-blend",
+ "solidcore-kernel",
+ "solidcore-sweep",
+]
+
+[[package]]
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
@@ -489,7 +503,6 @@ name = "solidcore-ssi"
 version = "0.1.0"
 dependencies = [
  "solidcore",
- "ssi",
 ]
 
 [[package]]
@@ -500,6 +513,21 @@ dependencies = [
  "solidcore-convert",
  "solidcore-ops",
  "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-step-export"
+version = "0.1.0"
+dependencies = [
+ "solidcore",
+ "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-sweep"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
 ]
 
 [[package]]
@@ -528,21 +556,6 @@ dependencies = [
  "num-traits",
  "robust",
  "smallvec",
-]
-
-[[package]]
-name = "ssi"
-version = "0.1.0"
-dependencies = [
- "solidcore",
-]
-
-[[package]]
-name = "step-export"
-version = "0.1.0"
-dependencies = [
- "solidcore",
- "solidcore-record",
 ]
 
 [[package]]
@@ -597,6 +610,9 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "zlib-rs"

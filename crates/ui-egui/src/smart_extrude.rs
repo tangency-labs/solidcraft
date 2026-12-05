@@ -27,6 +27,8 @@ use solidcraft_kernel::api::record::Vec3;
 pub struct Smart {
     /// The picks the latch and the direction were decided for.
     pub picked: Vec<Sel>,
+    /// Curves selected when opening Extrude, available the first time Thin is enabled.
+    pub thin_preselection: Vec<Sel>,
     /// The direction was set by hand (or comes from a saved extrude): picks keep it.
     pub manual_dir: bool,
     /// The automatic operation (an index into the operations) and the side it was chosen for.

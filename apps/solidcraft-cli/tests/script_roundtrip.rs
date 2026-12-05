@@ -168,6 +168,38 @@ fn script_export_warns_about_omitted_print_faces_on_stderr() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// `script` refuses what it would otherwise leave out without a word: a second file, an option it
+/// doesn't take (`--oot` printed the script instead of writing it) and `--out` with no file.
+#[test]
+fn script_refuses_a_second_file_and_options_it_does_not_take() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-script-arguments-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let saved = dir.join("block.sc");
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5})).unwrap();
+    s.execute("file.save", &json!({"path": saved})).unwrap();
+    let written = dir.join("block.json");
+    for (extra, says) in [
+        (&["second.sc"][..], "script takes one design or script, and `second.sc` is a second one"),
+        (&["--oot", "block.json"][..], "script doesn't take --oot"),
+        (&["--out"][..], "script: --out needs a value"),
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+            .arg("script")
+            .arg(&saved)
+            .args(extra)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{extra:?}: {stderr}");
+        assert!(stderr.contains(says), "{extra:?}: {stderr}");
+        assert!(out.stdout.is_empty(), "{extra:?}: nothing is printed");
+        assert!(!written.exists(), "{extra:?}: nothing is written");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// #6562: a design holding an imported STEP part could not be written as a command script ("not
 /// supported yet: a command script of a design with components"). The report's four commands:
 /// a 10 x 20 x 5 box run and exported as STEP, the STEP opened into a design (a component with

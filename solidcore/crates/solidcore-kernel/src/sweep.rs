@@ -1,27 +1,10 @@
-//! Sweeps: extrusion, revolution, translational and rotational sweeps, skinning
-//! (lofting) of profiles into surfaces and solids.
-//!
-//! Upstream: `SmSweepGeometryCreation`, `SmTransSweepGeometry`,
-//! `SmRotationalSweepGeometry`, `SmTopologySweep` in `source/SMLib`, and the sweep
-//! entry points of `SM_API/SmApiBrep` and `SM_API/SmApiSurfaces`.
+//! What of sweeping the layers below it name: the topology sweep with the rotational and
+//! translational sweep geometry it builds with, the multi-section blend's surface and the skin with
+//! end tangents primitive creation lofts with. The sweeps themselves are `solidcore-sweep`'s.
 
 pub mod analytic_revolution;
-pub mod api_brep;
-pub mod api_surfaces;
-pub mod blended_revolve;
-pub mod cornered;
-pub mod directed;
-pub mod extrude;
-pub mod loft_rails;
-pub mod loft_sections;
-pub mod point_dome;
 pub mod rotational_sweep_geometry;
-pub mod screw;
 pub mod section_blend;
-pub mod segments;
 pub mod skin_ends;
-pub mod skin_flat_walls;
-pub mod skin_planar_g1;
-pub mod stations;
 pub mod topology_sweep;
 pub mod trans_sweep_geometry;

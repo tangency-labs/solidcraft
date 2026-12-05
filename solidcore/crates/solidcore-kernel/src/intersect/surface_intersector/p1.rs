@@ -118,7 +118,7 @@
 //!   `SM_DEBUG_CODE` blocks (graphics and jump statistics).
 //!
 
-use crate::blend::fillet_standard_solver::p1::FilletLaw;
+use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::p6::DropPointCaches;
 use crate::curve::curve::Curve;
@@ -660,6 +660,8 @@ pub struct SurfaceIntersector<'s> {
     /// repeat its UV, and the end-point and loop checks, which compare UV too, do not
     /// see it close. Off by default.
     pub extension_stops_on_closure: bool,
+    /// Not upstream (#17218): each surface's `[u, v]` period, for a through point a period away.
+    pub uv_periods: [[Option<f64>; 2]; 2],
     /// Not upstream (#2500): while an extension runs with
     /// [`Self::extension_stops_on_closure`], the traced curve's point it must not pass:
     /// the start for the extension after the end, the end for the one back from the
@@ -718,7 +720,7 @@ pub struct SurfaceIntersector<'s> {
     /// `m_pEndPoint`.
     pub end_point: Option<TsectId>,
     /// `m_vCurvePoints`.
-    pub(crate) curve_points: Vec<TsectId>,
+    pub curve_points: Vec<TsectId>,
     /// `m_vStartPoints`.
     pub(crate) start_points: Vec<TsectId>,
     /// `m_vThroughPoints`.
@@ -922,6 +924,7 @@ impl<'s> SurfaceIntersector<'s> {
             extension_distance: 0.0,
             doing_extension_clipping: false,
             extension_stops_on_closure: false,
+            uv_periods: [[None; 2]; 2],
             extension_closes_at: None,
             extension_left_closure: false,
             extension_closed: false,

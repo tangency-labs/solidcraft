@@ -4472,6 +4472,298 @@ pub fn frame_of(o: Vec3, z: Vec3, x: Option<Vec3>) -> Option<Mat> {
     frame(o, z, x)
 }
 
+/// How far two placements differ: (translation mm, rotation rad).
+pub fn transform_mismatch(a: &Mat, b: &Mat) -> (f64, f64) {
+    mismatch(a, b)
+}
+
+/// Placement parameters derived by [`keep_in_place_params`] so that an edited joint holds both
+/// occurrences in their current world poses.
+#[derive(Clone, Debug)]
+pub struct KeepInPlace {
+    pub flip: bool,
+    pub offset_xy: [f64; 2],
+    pub offset: f64,
+    pub angle: f64,
+    pub values: Vec<f64>,
+}
+
+fn mat3_transpose_mul(a: &Mat, b: &Mat) -> Mat {
+    let mut r = IDENTITY;
+    for (c, col) in r.iter_mut().enumerate().take(3) {
+        for (row, cell) in col.iter_mut().enumerate().take(3) {
+            *cell = (0..3).map(|k| a[row][k] * b[c][k]).sum();
+        }
+    }
+    r
+}
+
+fn mat3_mul_transpose(a: &Mat, b: &Mat) -> Mat {
+    let mut r = IDENTITY;
+    for (c, col) in r.iter_mut().enumerate().take(3) {
+        for (row, cell) in col.iter_mut().enumerate().take(3) {
+            *cell = (0..3).map(|k| a[k][row] * b[k][c]).sum();
+        }
+    }
+    r
+}
+
+/// Derive `flip`, `offset_xy`, `offset`, `angle` and `values` for candidate joint `j` (already
+/// carrying its target `kind`, `a`, `b`, `limits`, `constraint`, `exprs`, `flip`, `angle`) so that
+/// solving `j` preserves both occurrences' current world transforms in `doc` / `st`. Returns a
+/// clear error without mutating anything when the new origins and joint kind cannot geometrically
+/// hold the current poses.
+pub fn keep_in_place_params(
+    doc: &Document,
+    st: &ModelState,
+    j: &Joint,
+    q_cur: &[f64],
+    forbids_lateral: bool,
+) -> std::result::Result<KeepInPlace, String> {
+    const ANG_TOL: f64 = 1e-5;
+    const POS_TOL: f64 = CONFLICT_MM;
+    const MAX_JOINT_OFFSET: f64 = MAX_EXPR_VALUE;
+
+    let fa0 = resolve_origin(doc, st, &j.a).map_err(|e| format!("{}: its side a cannot be placed ({e})", j.name))?;
+    let fb = resolve_origin(doc, st, &j.b).map_err(|e| format!("{}: its side b cannot be placed ({e})", j.name))?;
+    let ta = if j.a.occurrence == 0 { IDENTITY } else { occurrence_world(doc, j.a.occurrence) };
+    let tb = if j.b.occurrence == 0 { IDENTITY } else { occurrence_world(doc, j.b.occurrence) };
+    let wa0 = mat_mul(&ta, &fa0);
+    let wb = mat_mul(&tb, &fb);
+    let inv_wa0 = mat_inverse(&wa0).ok_or_else(|| format!("{}: its side a frame is singular", j.name))?;
+    let rel = mat_mul(&inv_wa0, &wb);
+
+    let p = Vec3::new(rel[3][0], rel[3][1], rel[3][2]);
+    let bx = Vec3::new(rel[0][0], rel[0][1], rel[0][2]);
+    let bz = Vec3::new(rel[2][0], rel[2][1], rel[2][2]);
+    if !p.is_finite() || !bx.is_finite() || !bz.is_finite() {
+        return Err(format!("{}: non-finite joint frame", j.name));
+    }
+
+    let datums = matches!(j.a.snap, Snap::Plane { .. } | Snap::Axis { .. }) && matches!(j.b.snap, Snap::Plane { .. } | Snap::Axis { .. });
+    let snap_zero = |x: f64| if x.abs() < 1e-9 { 0.0 } else { x };
+    let wrap_pi = |a: f64| {
+        let r = (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+        if r.abs() < 1e-12 { 0.0 } else { r }
+    };
+    let parallel_err = f64::atan2(f64::hypot(bz.x, bz.y), bz.z.abs());
+    let require_parallel = |what: &str| -> std::result::Result<(), String> {
+        if parallel_err > ANG_TOL {
+            return Err(format!(
+                "{}: the new origins' {what} are not parallel (off by {:.3}°), so keep_in_place cannot hold the parts in place",
+                j.name,
+                parallel_err.to_degrees()
+            ));
+        }
+        Ok(())
+    };
+    let flip_mat = |flip: bool| -> Mat {
+        if datums == flip { [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]] } else { IDENTITY }
+    };
+    let zyz_from_rot = |r: &Mat| -> [f64; 3] {
+        let pitch = r[2][2].clamp(-1.0, 1.0).acos();
+        if pitch.sin().abs() > 1e-9 {
+            let yaw = f64::atan2(r[2][1], r[2][0]);
+            let roll = f64::atan2(r[1][2], -r[0][2]);
+            [snap_zero(wrap_pi(yaw)), snap_zero(pitch), snap_zero(wrap_pi(roll))]
+        } else if r[2][2] >= 0.0 {
+            let yaw = f64::atan2(r[0][1], r[0][0]);
+            [snap_zero(wrap_pi(yaw)), 0.0, 0.0]
+        } else {
+            let yaw = f64::atan2(-r[0][1], -r[0][0]);
+            [snap_zero(wrap_pi(yaw)), std::f64::consts::PI, 0.0]
+        }
+    };
+    let zyx_from_rot = |r: &Mat| -> [f64; 3] {
+        let pitch = (-r[0][2]).clamp(-1.0, 1.0).asin();
+        if pitch.cos().abs() > 1e-9 {
+            let yaw = f64::atan2(r[0][1], r[0][0]);
+            let roll = f64::atan2(r[1][2], r[2][2]);
+            [snap_zero(wrap_pi(yaw)), snap_zero(pitch), snap_zero(wrap_pi(roll))]
+        } else {
+            let yaw = f64::atan2(-r[1][0], r[1][1]);
+            [snap_zero(wrap_pi(yaw)), snap_zero(pitch), 0.0]
+        }
+    };
+
+    let aligned_flip = if bz.z >= 0.0 { !datums } else { datums };
+    let theta = f64::atan2(bx.y, bx.x);
+    let q = |i: usize| q_cur.get(i).copied().unwrap_or(0.0);
+
+    let (flip, offset_xy, offset, angle, values) = match j.kind {
+        JointKind::Rigid => {
+            require_parallel("axes")?;
+            (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z), snap_zero(theta), Vec::new())
+        }
+        JointKind::Revolute => {
+            require_parallel("axes")?;
+            let q0 = q(0);
+            (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z), snap_zero(wrap_pi(theta - q0)), vec![q0])
+        }
+        JointKind::Slider => {
+            require_parallel("axes")?;
+            let q0 = q(0);
+            (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z - q0), snap_zero(theta), vec![q0])
+        }
+        JointKind::Cylindrical => {
+            require_parallel("axes")?;
+            let (q0, q1) = (q(0), q(1));
+            (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z - q1), snap_zero(wrap_pi(theta - q0)), vec![q0, q1])
+        }
+        JointKind::PinSlot => {
+            require_parallel("axes")?;
+            let (q0, q1) = (q(0), q(1));
+            (aligned_flip, [snap_zero(p.x - q1), snap_zero(p.y)], snap_zero(p.z), snap_zero(wrap_pi(theta - q0)), vec![q0, q1])
+        }
+        JointKind::Planar => {
+            require_parallel("planes")?;
+            if forbids_lateral {
+                let keep_q2 = j.exprs.value(2).is_some();
+                let (q2, angle) = if keep_q2 {
+                    let q2 = q(2);
+                    (q2, snap_zero(wrap_pi(theta - q2)))
+                } else {
+                    (snap_zero(wrap_pi(theta)), 0.0)
+                };
+                (aligned_flip, [0.0, 0.0], snap_zero(p.z), angle, vec![snap_zero(p.x), snap_zero(p.y), q2])
+            } else {
+                let (q0, q1, q2) = (q(0), q(1), q(2));
+                (aligned_flip, [snap_zero(p.x - q0), snap_zero(p.y - q1)], snap_zero(p.z), snap_zero(wrap_pi(theta - q2)), vec![q0, q1, q2])
+            }
+        }
+        JointKind::Ball => {
+            let flip = j.flip;
+            let angle = j.angle;
+            let s = if datums == flip { -1.0 } else { 1.0 };
+            let (ox, oy, offset) = if p.z.abs() <= 1e-9 {
+                (snap_zero(p.x), snap_zero(p.y), 0.0)
+            } else if bz.z.abs() > ANG_TOL {
+                let s_offset = p.z / bz.z;
+                (snap_zero(p.x - s_offset * bz.x), snap_zero(p.y - s_offset * bz.y), snap_zero(s * s_offset))
+            } else {
+                return Err(format!("{}: the ball joint centers cannot match at these origins", j.name));
+            };
+            let tail_rot = mat_mul(&rot_z(angle), &flip_mat(flip));
+            let r_ball = mat3_mul_transpose(&rel, &tail_rot);
+            let [yaw, pitch, roll] = zyz_from_rot(&r_ball);
+            (flip, [ox, oy], offset, angle, vec![yaw, pitch, roll])
+        }
+        JointKind::Parallel => {
+            require_parallel("axes")?;
+            let keep_q3 = j.exprs.value(3).is_some();
+            let (q3, angle) = if keep_q3 {
+                let q3 = q(3);
+                (q3, snap_zero(wrap_pi(theta - q3)))
+            } else {
+                (snap_zero(wrap_pi(theta)), 0.0)
+            };
+            (aligned_flip, [0.0, 0.0], 0.0, angle, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), q3])
+        }
+        JointKind::Perpendicular => {
+            let perp_err = f64::atan2(bz.z.abs(), f64::hypot(bz.x, bz.y));
+            if perp_err > ANG_TOL {
+                return Err(format!(
+                    "{}: the new origins' axes are not perpendicular (off by {:.3}°), so keep_in_place cannot hold the parts in place",
+                    j.name,
+                    perp_err.to_degrees()
+                ));
+            }
+            let flip = j.flip;
+            let f_flip = flip_mat(flip);
+            let s_z = if datums == flip { -1.0 } else { 1.0 };
+            let turn = f64::atan2(s_z * bz.x, -s_z * bz.y);
+            let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_x(std::f64::consts::FRAC_PI_2));
+            let r_rem = mat3_transpose_mul(&prefix, &rel);
+            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
+            (flip, [0.0, 0.0], 0.0, j.angle, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
+        }
+        JointKind::Angle => {
+            let flip = j.flip;
+            let f_flip = flip_mat(flip);
+            let s_z = if datums == flip { -1.0 } else { 1.0 };
+            let tilt = snap_zero((s_z * bz.z).clamp(-1.0, 1.0).acos());
+            let turn = if tilt.sin().abs() > 1e-9 { f64::atan2(s_z * bz.x, -s_z * bz.y) } else { 0.0 };
+            let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_x(tilt));
+            let r_rem = mat3_transpose_mul(&prefix, &rel);
+            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
+            (flip, [0.0, 0.0], 0.0, tilt, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
+        }
+        JointKind::PointOnPlane => {
+            let flip = j.flip;
+            let angle = j.angle;
+            let base = mat_mul(&rot_z(angle), &flip_mat(flip));
+            let r_tail = mat3_transpose_mul(&base, &rel);
+            let [yaw, pitch, roll] = zyx_from_rot(&r_tail);
+            (flip, [0.0, 0.0], snap_zero(p.z), angle, vec![snap_zero(p.x), snap_zero(p.y), yaw, pitch, roll])
+        }
+        JointKind::PointOnLine => {
+            let flip = j.flip;
+            let angle = j.angle;
+            let offset_xy = if forbids_lateral {
+                let lat_err = f64::hypot(p.x, p.y);
+                if lat_err > POS_TOL {
+                    return Err(format!("{}: the point does not lie on the new axis (off by {:.4} mm)", j.name, lat_err));
+                }
+                [0.0, 0.0]
+            } else {
+                [snap_zero(p.x), snap_zero(p.y)]
+            };
+            let keep_slide = j.exprs.value(0).is_some();
+            let (slide, offset) = if keep_slide {
+                let s = q(0);
+                (s, snap_zero(p.z - s))
+            } else {
+                (snap_zero(p.z), 0.0)
+            };
+            let base = mat_mul(&rot_z(angle), &flip_mat(flip));
+            let r_tail = mat3_transpose_mul(&base, &rel);
+            let [yaw, pitch, roll] = zyx_from_rot(&r_tail);
+            (flip, offset_xy, offset, angle, vec![slide, yaw, pitch, roll])
+        }
+        JointKind::LineOnPlane => {
+            let plane_err = f64::atan2(bz.z.abs(), f64::hypot(bz.x, bz.y));
+            if plane_err > ANG_TOL {
+                return Err(format!(
+                    "{}: the new axis is not parallel to the plane (off by {:.3}°), so keep_in_place cannot hold the parts in place",
+                    j.name,
+                    plane_err.to_degrees()
+                ));
+            }
+            let flip = j.flip;
+            let f_flip = flip_mat(flip);
+            let turn = f64::atan2(bz.y, bz.x);
+            let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_y(std::f64::consts::FRAC_PI_2));
+            let r_rem = mat3_transpose_mul(&prefix, &rel);
+            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
+            (flip, [0.0, 0.0], snap_zero(p.z), 0.0, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
+        }
+    };
+
+    if !offset_xy[0].is_finite()
+        || !offset_xy[1].is_finite()
+        || !offset.is_finite()
+        || !angle.is_finite()
+        || offset_xy[0].abs() >= MAX_JOINT_OFFSET
+        || offset_xy[1].abs() >= MAX_JOINT_OFFSET
+        || offset.abs() >= MAX_JOINT_OFFSET
+        || values.iter().any(|v| !v.is_finite() || v.abs() >= MAX_JOINT_OFFSET)
+    {
+        return Err(format!("{}: keep_in_place puts an offset or value beyond {MAX_JOINT_OFFSET}", j.name));
+    }
+
+    let mut check = Joint { flip, offset_xy, offset, angle, values, ..j.clone() };
+    let mut clamped = check.values.clone();
+    clamp(&check, &mut clamped);
+    check.values = clamped;
+    let fa = check.offset_frame_a(fa0);
+    let got_tb = through(&check, &(fa, fb), &check.values, true, &ta).ok_or_else(|| format!("{}: its frames are singular", j.name))?;
+    let (dt, da) = mismatch(&got_tb, &tb);
+    if dt > CONFLICT_MM || da > CONFLICT_RAD {
+        return Err(format!("{}: the new origins and limits cannot hold the parts in place (off by {dt:.4} mm and {:.3}°)", j.name, da.to_degrees()));
+    }
+    Ok(KeepInPlace { flip, offset_xy, offset, angle, values: check.values })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4870,6 +5162,10 @@ mod tests {
                         dir2: None,
                         count2: None,
                         spacing2: None,
+                        reference1: None,
+                        reference2: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
                         alignment: Default::default(),
                         alignment2: Default::default(),
                         reversed: false,

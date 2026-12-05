@@ -26,7 +26,7 @@
 use crate::blend::fillet_section::certificate::no_part_of_the_box;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::{v_hull, MAX_K, V3, VZ};
-use crate::blend::fillet_section::station::{ders_basis_flat, knot, span, Nurbs, Partials};
+use crate::blend::fillet_section::station::{ders_basis_into, knot, span, Nurbs, Partials};
 use crate::error::blend::{BlendFailure, SectionProof};
 use crate::error::geom::GeomFailure;
 use crate::error::{Result, SolidError};
@@ -37,18 +37,18 @@ const OP: &str = "blend::fillet_section::certificate";
 
 /// `crPw[i]` (NaN outside).
 #[inline]
-pub(crate) fn pw_at(pw: &[f64], i: usize) -> f64 {
+pub fn pw_at(pw: &[f64], i: usize) -> f64 {
     pw.get(i).copied().unwrap_or(f64::NAN)
 }
 
 /// `v[i]` of a vector (0 outside).
 #[inline]
-pub(crate) fn at1<T: Copy>(v: &[T], i: usize, zero: T) -> T {
+pub fn at1<T: Copy>(v: &[T], i: usize, zero: T) -> T {
     v.get(i).copied().unwrap_or(zero)
 }
 
 /// The point interval 0.
-pub(crate) const IZ: Ivl = Ivl::new(0.0, 0.0);
+pub const IZ: Ivl = Ivl::new(0.0, 0.0);
 
 /// One piece's `Hm` table at a middle, as a [`MiddleMemo`] holds it.
 type MiddleTable = std::rc::Rc<Vec<[Ivl; 4]>>;
@@ -75,22 +75,181 @@ impl Clone for MiddleMemo {
 /// (a bicubic piece's table is about 1 KiB).
 const MIDDLE_MEMO_CAP: usize = 1 << 11;
 
+/// Exact zero interval check.
+#[inline]
+fn is_iz(x: Ivl) -> bool {
+    x.lo == 0.0 && x.hi == 0.0
+}
+
+/// Adds `b` to `a`, avoiding `1e-300` widening when either operand is exact zero.
+#[inline]
+fn add_nz(a: Ivl, b: Ivl) -> Ivl {
+    if is_iz(b) {
+        a
+    } else if is_iz(a) {
+        b
+    } else {
+        a + b
+    }
+}
+
+/// Whether span `(ku, kv)` is non-empty and all `(p+1)*(q+1)` control weights on it are
+/// identically `1.0` (so `W(u, v) == 1` identically as a polynomial on the piece).
+pub(crate) fn is_span_non_rational(cn: &Nurbs, ku: usize, kv: usize) -> bool {
+    if ku < cn.p
+        || ku >= cn.nu
+        || kv < cn.q
+        || kv >= cn.nv
+        || !(knot(&cn.u, ku as isize) < knot(&cn.u, ku as isize + 1)
+            && knot(&cn.v, kv as isize) < knot(&cn.v, kv as isize + 1))
+    {
+        return false;
+    }
+    for i in 0..=cn.p {
+        let row = (ku + i - cn.p) * cn.nv;
+        for j in 0..=cn.q {
+            let li = 4 * (row + (kv + j - cn.q));
+            if pw_at(&cn.pw, li + 3) != 1.0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Separable computation of `Hm[a][b]` (x, y, z, w) at `(um, vm)` into `hm` (length at least
+/// `(p + 1) * (q + 1)`), summing over `j` first and then `i`: `O(p^2 q + p q^2)` instead of
+/// `O(p^2 q^2)`. When `non_rational` is true, only `(x, y, z)` are computed and `hm[0][3] = 1`.
+/// Returns `true` when the zero-order basis functions are all finite (valid non-degenerate span).
+pub(crate) fn middle_derivatives_into(
+    cn: &Nurbs,
+    ku: usize,
+    kv: usize,
+    um: f64,
+    vm: f64,
+    non_rational: bool,
+    hm: &mut [[Ivl; 4]],
+) -> bool {
+    const STACK_DEG: usize = 8;
+    const MAX_DIM: usize = STACK_DEG + 1;
+    let (la, lb) = (cn.p, cn.q);
+    let nu_cols = la + 1;
+    let nv_cols = lb + 1;
+    let dims = if non_rational { 3 } else { 4 };
+    let total = nu_cols * nv_cols;
+    if let Some(s) = hm.get_mut(..total) {
+        s.fill([IZ; 4]);
+    } else {
+        hm.fill([IZ; 4]);
+    }
+
+    let mut nu_stack = [IZ; MAX_DIM * MAX_DIM];
+    let mut nv_stack = [IZ; MAX_DIM * MAX_DIM];
+    let mut tmp_stack = [[IZ; 4]; MAX_DIM * MAX_DIM];
+    let mut nu_heap = Vec::new();
+    let mut nv_heap = Vec::new();
+    let mut tmp_heap = Vec::new();
+
+    let (nu, nv, tmp): (&mut [Ivl], &mut [Ivl], &mut [[Ivl; 4]]) =
+        if la <= STACK_DEG && lb <= STACK_DEG {
+            let (Some(nu), Some(nv), Some(tmp)) = (
+                nu_stack.get_mut(..nu_cols * nu_cols),
+                nv_stack.get_mut(..nv_cols * nv_cols),
+                tmp_stack.get_mut(..total),
+            ) else {
+                return false;
+            };
+            (nu, nv, tmp)
+        } else {
+            nu_heap.resize(nu_cols * nu_cols, IZ);
+            nv_heap.resize(nv_cols * nv_cols, IZ);
+            tmp_heap.resize(total, [IZ; 4]);
+            (&mut nu_heap, &mut nv_heap, &mut tmp_heap)
+        };
+
+    ders_basis_into(&cn.u, ku, la, Ivl::from(um), la, nu);
+    ders_basis_into(&cn.v, kv, lb, Ivl::from(vm), lb, nv);
+    let basis_ok = nu
+        .get(..nu_cols)
+        .is_some_and(|r| r.iter().all(|x| x.is_finite()))
+        && nv
+            .get(..nv_cols)
+            .is_some_and(|r| r.iter().all(|x| x.is_finite()));
+
+    // Pass 1: sum over j for each (i, b): tmp[i][b] = sum_j nv[b, j] * pw[ku + i - p, kv + j - q]
+    for i in 0..=la {
+        let base_row = (ku + i - la) * cn.nv;
+        for b in 0..=lb {
+            let mut h = [IZ; 4];
+            let nv_row = b * nv_cols;
+            for j in 0..=lb {
+                let c = nv.get(nv_row + j).copied().unwrap_or(IZ);
+                if is_iz(c) {
+                    continue;
+                }
+                let li = 4 * (base_row + (kv + j - lb));
+                for (e, he) in h.iter_mut().enumerate().take(dims) {
+                    let v = pw_at(&cn.pw, li + e);
+                    *he = add_nz(*he, c.mul_f64(v));
+                }
+            }
+            if let Some(slot) = tmp.get_mut(i * nv_cols + b) {
+                *slot = h;
+            }
+        }
+    }
+
+    // Pass 2: sum over i for each (a, b): hm[a][b] = sum_i nu[a, i] * tmp[i][b]
+    for a in 0..=la {
+        let nu_row = a * nu_cols;
+        for b in 0..=lb {
+            let mut h = [IZ; 4];
+            for i in 0..=la {
+                let c = nu.get(nu_row + i).copied().unwrap_or(IZ);
+                if is_iz(c) {
+                    continue;
+                }
+                let tib = tmp.get(i * nv_cols + b).copied().unwrap_or([IZ; 4]);
+                for (he, &t) in h.iter_mut().zip(&tib).take(dims) {
+                    if !is_iz(t) {
+                        *he = add_nz(*he, c * t);
+                    }
+                }
+            }
+            if let Some(hab) = hm.get_mut(a * nv_cols + b) {
+                *hab = h;
+            }
+        }
+    }
+    if non_rational {
+        if let Some(h0) = hm.first_mut() {
+            h0[3] = Ivl::from(1.0);
+        }
+    }
+    basis_ok
+}
+
 /// `Hm[a][b]` (x, y, z, w) of [`partials_over_piece`]: the homogeneous point derivatives of
 /// the piece (spans `ku`, `kv`) at `(um, vm)`, `a <= p`, `b <= q`, row by row.
 fn middle_derivatives(cn: &Nurbs, ku: usize, kv: usize, um: f64, vm: f64) -> Vec<[Ivl; 4]> {
-    let nu = ders_basis_flat(&cn.u, ku, cn.p, Ivl::from(um), cn.p);
-    let nv = ders_basis_flat(&cn.v, kv, cn.q, Ivl::from(vm), cn.q);
     let (la, lb) = (cn.p, cn.q);
+    let nu_cols = la + 1;
+    let nv_cols = lb + 1;
+    let mut nu = vec![IZ; nu_cols * nu_cols];
+    let mut nv = vec![IZ; nv_cols * nv_cols];
+    ders_basis_into(&cn.u, ku, la, Ivl::from(um), la, &mut nu);
+    ders_basis_into(&cn.v, kv, lb, Ivl::from(vm), lb, &mut nv);
     let hm_cols = lb + 1;
     let mut hm = vec![[IZ; 4]; (la + 1) * hm_cols];
     for a in 0..=la {
         for b in 0..=lb {
             let mut h = [IZ; 4];
-            for i in 0..=cn.p {
-                for j in 0..=cn.q {
+            for i in 0..=la {
+                let nui = nu.get(a * nu_cols + i).copied().unwrap_or(IZ);
+                for j in 0..=lb {
                     // ku >= p and kv >= q (sm_Span)
-                    let li = 4 * ((ku + i - cn.p) * cn.nv + (kv + j - cn.q));
-                    let c = nu.at(a as isize, i as isize) * nv.at(b as isize, j as isize);
+                    let li = 4 * ((ku + i - la) * cn.nv + (kv + j - lb));
+                    let c = nui * nv.get(b * nv_cols + j).copied().unwrap_or(IZ);
                     for (e, he) in h.iter_mut().enumerate() {
                         *he = *he + c * Ivl::from(pw_at(&cn.pw, li + e));
                     }
@@ -157,7 +316,7 @@ pub fn nurbs_partials_over_piece_about(
 
 /// The point the rational quotient of [`partials_over_piece`] is taken about.
 #[derive(Clone, Copy)]
-pub(crate) enum Shift {
+pub enum Shift {
     /// The origin: the partials of `S`.
     None,
     /// `about`: the partials of `S − about` ([`nurbs_partials_over_piece_about`]).
@@ -170,7 +329,7 @@ pub(crate) enum Shift {
 /// [`nurbs_partials_over_piece`], the weight's enclosure cut to `weights` where given, the
 /// quotient taken about the point `shift` names.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn partials_over_piece(
+pub fn partials_over_piece(
     cn: &Nurbs,
     ku: usize,
     kv: usize,
@@ -328,8 +487,8 @@ pub(crate) fn partials_over_piece_memo(
     };
     let positive = w00.lo > 0.0;
     if !positive {
-        // "SmGnSectionFSG: a face's weights are not positive over a box" (status SM_ERR
-        // and this operation: `is_certificate_sm_err` subdivides a wide box on it)
+        // "SmGnSectionFSG: a face's weights are not positive over a box" (the UV lift's
+        // `is_weight_not_proved` subdivides a wide box on this cause)
         return Err(SolidError::blend(
             OP,
             BlendFailure::SectionNotProved(SectionProof::FaceWeightPositive),
@@ -392,7 +551,7 @@ pub(crate) fn partials_over_piece_memo(
 /// knots' range (the face or curve is not defined there). A point `lo = hi` on an inner
 /// knot lies in both spans' closed intervals: it is returned twice, once with each, so a
 /// hull over the parts holds both one-sided values there (#2570).
-pub(crate) fn knot_cuts(
+pub fn knot_cuts(
     knots: &[f64],
     p: usize,
     n: usize,
@@ -516,7 +675,7 @@ fn over_box_memo(
 }
 
 /// The hull of two enclosures of partials, `a + b <= lk`.
-pub(crate) fn partials_hull(mut h: Partials<Ivl>, p: &Partials<Ivl>, lk: usize) -> Partials<Ivl> {
+pub fn partials_hull(mut h: Partials<Ivl>, p: &Partials<Ivl>, lk: usize) -> Partials<Ivl> {
     for a in 0..=lk {
         for b in 0..=(lk - a) {
             h.set(a, b, v_hull(h.at(a, b), p.at(a, b)));
@@ -528,7 +687,7 @@ pub(crate) fn partials_hull(mut h: Partials<Ivl>, p: &Partials<Ivl>, lk: usize) 
 /// Whether the knot `x` of `knots` (degree `p`) is below `continuity` by count: degree minus
 /// its multiplicity. [`knot_cuts`] refuses a crossed line by it, and the cell path's
 /// trigger reads it, so the two cannot drift apart.
-pub(crate) fn below_continuity(knots: &[f64], p: usize, x: f64, continuity: usize) -> bool {
+pub fn below_continuity(knots: &[f64], p: usize, x: f64, continuity: usize) -> bool {
     let m = knots.iter().filter(|&&y| y == x).count();
     p.checked_sub(m).is_none_or(|c| c < continuity)
 }
