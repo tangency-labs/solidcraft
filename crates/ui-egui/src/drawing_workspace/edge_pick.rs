@@ -68,7 +68,10 @@ pub(crate) enum Shape {
 /// too when the kernel finds the ends of its lines on one circle, to a millionth of one more than
 /// the stroke's span, and none of the lines longer than the radius (`planar::lines_on_circle`): a few lines
 /// meeting at corners are no arc. The engine measures its radius when it bounds a cylinder the
-/// view looks along (`cylinder_edge_projection`), and says why not otherwise.
+/// view looks along (`cylinder_edge_projection`) or keeps to the circle its ends and end
+/// directions give (`end_tangent_circle_projection`), and says why not otherwise. A stroke that
+/// keeps to a circle only more loosely, such as a variable fillet's end (#26625), is no circle
+/// here: a click on it asks the engine (the Dimension tool's `measured_round`).
 pub(crate) fn shape_of(path: &[Seg2]) -> Shape {
     let mut ends: Vec<Vec2> = Vec::new();
     let mut centre = None;

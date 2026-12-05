@@ -1762,7 +1762,7 @@ pub(crate) fn kept_in(pos: Pos2, size: egui::Vec2, drawable: Option<egui::Rect>)
 /// press there drags rather than selects it. Returns this frame's move and whether the pointer
 /// is on it (the value field then keeps the keyboard).
 pub(crate) fn grip(ui: &egui::Ui, band: Rect) -> (egui::Vec2, bool) {
-    let response = ui.interact(band, ui.scope_id().with("sc_dim_grip"), egui::Sense::click_and_drag());
+    let response = crate::motion::handle(ui, band, ui.scope_id().with("sc_dim_grip"), egui::Sense::click_and_drag());
     let held = response.is_pointer_button_down_on() || response.clicked() || response.drag_stopped();
     if response.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -1802,7 +1802,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
         }
         return;
     };
-    if e.sheet.is_none() && window::on(app) {
+    if e.sheet.is_none() && window::shows_window(app, &e) {
         let (done, escaped) = window::show(app, ctx, &mut e, at);
         return settle(app, e, done, escaped);
     }

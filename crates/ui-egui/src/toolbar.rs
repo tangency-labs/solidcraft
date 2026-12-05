@@ -1504,15 +1504,11 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
     clicked
 }
 
-pub(crate) fn shell_layout(app: &SolveApp) -> crate::ui_kit::LayoutMode {
-    if crate::render_workspace::active(app) { crate::ui_kit::LayoutMode::Floating } else { app.ui.layout }
-}
-
 pub(crate) fn shell_cards(app: &SolveApp, available: Rect) -> crate::ui_kit::Cards {
     if crate::render_workspace::active(app) {
-        crate::ui_kit::StageBar::cards(available)
+        crate::ui_kit::StageBar::cards(available, app.ui.layout)
     } else {
-        crate::ui_kit::Cards::new(available, shell_layout(app), reserved_height(app), WORKSPACE_WIDTH)
+        crate::ui_kit::Cards::new(available, app.ui.layout, reserved_height(app), WORKSPACE_WIDTH)
     }
 }
 
@@ -1560,15 +1556,23 @@ pub(crate) fn pop_out_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, content: Rec
     }
     crate::workspace::sync_context(app);
     let t = Tokens::get();
-    let layout = shell_layout(app);
+    let layout = app.ui.layout;
     let floating = Container::for_layout(layout, Surface::Panel).floating();
-    let height = ribbon_height(app.preferences.ribbon_labels);
-    let margin = Container::for_layout(layout, Surface::Chrome).gap();
+    let render = crate::render_workspace::active(app);
+    let (height, margin) = if render {
+        (crate::ui_kit::StageBar::HEIGHT, crate::ui_kit::StageBar::gap(layout))
+    } else {
+        (ribbon_height(app.preferences.ribbon_labels), Container::for_layout(layout, Surface::Chrome).gap())
+    };
     let top = reveal_top.unwrap_or(content.top());
     let slide = (height + 2.0 * margin) * (1.0 - fraction);
     let available = Rect::from_min_max(egui::pos2(content.left(), top - slide), content.right_bottom());
-    let cards = crate::ui_kit::Cards::new(available, layout, height, WORKSPACE_WIDTH);
-    let r = if floating {
+    let cards = if render {
+        crate::ui_kit::StageBar::cards(available, layout)
+    } else {
+        crate::ui_kit::Cards::new(available, layout, height, WORKSPACE_WIDTH)
+    };
+    let r = if floating || render {
         Rect::from_min_max(cards.workspace.min, cards.ribbon.max)
     } else {
         Rect::from_min_size(available.min, vec2(content.width(), height))
@@ -1607,23 +1611,24 @@ pub(crate) fn pop_out_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, content: Rec
 pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     crate::workspace::sync_context(app);
-    let layout = shell_layout(app);
+    let layout = app.ui.layout;
     let floating = Container::for_layout(layout, Surface::Panel).floating();
+    let use_card_bounds = floating || crate::render_workspace::active(app);
     let folded = tabs_only(app);
     if !folded {
         app.ui.ribbon_open = false;
     }
     let available = ui.available_rect_before_wrap();
     let cards = shell_cards(app, available);
-    let height = if floating { cards.bottom - available.top() } else { reserved_height(app) };
+    let height = if use_card_bounds { cards.bottom - available.top() } else { reserved_height(app) };
     let fill = if floating { Color32::TRANSPARENT } else { t.toolbar };
     let host = Container::for_layout(layout, Surface::Chrome);
     let ribbon = host.edge("sc_toolbar", Edge::Top);
     let frame = host.edge_frame(fill);
     let mut tab_click = None;
     let chrome = host.show_edge(ui, ribbon.exact_size(height).show_separator_line(false), frame, |ui| {
-        let r = if floating { Rect::from_min_max(cards.workspace.min, cards.ribbon.max) } else { frame.outer_rect(ui.max_rect()) };
-        let ws = if floating { cards.workspace } else { Rect::from_min_size(r.left_top(), vec2(WORKSPACE_WIDTH, height - 1.0)) };
+        let r = if use_card_bounds { Rect::from_min_max(cards.workspace.min, cards.ribbon.max) } else { frame.outer_rect(ui.max_rect()) };
+        let ws = if use_card_bounds { cards.workspace } else { Rect::from_min_size(r.left_top(), vec2(WORKSPACE_WIDTH, height - 1.0)) };
         tab_click = ribbon_contents(app, ui, RibbonShape { floating, cards, r, ws, folded });
     });
     if floating {
@@ -1645,7 +1650,7 @@ pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// Escape is pressed or the open tab is clicked again (#10112).
 fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: Rect) {
     let t = Tokens::get();
-    let layout = shell_layout(app);
+    let layout = app.ui.layout;
     let floating = Container::for_layout(layout, Surface::Panel).floating();
     let full = ribbon_height(app.preferences.ribbon_labels);
     let cards = crate::ui_kit::Cards::new(available, layout, full, WORKSPACE_WIDTH);
@@ -2066,7 +2071,7 @@ type PanelList = (&'static str, Vec<&'static solidcraft_engine::CommandSpec>, Ve
 /// One pass of the ribbon in `shape`. Returns `Some(already shown)` when a tab was clicked.
 fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) -> Option<bool> {
     let t = Tokens::get();
-    let layout = shell_layout(app);
+    let layout = app.ui.layout;
     let host = Container::for_layout(layout, Surface::Chrome);
     let labels = app.preferences.ribbon_labels;
     let group_height = if labels { GROUP_HEIGHT } else { ICON_GROUP_HEIGHT };
@@ -8095,6 +8100,41 @@ mod fill_width_tests {
                         }
                     })
                     .drop_without_applying_deltas();
+            }
+        }
+    }
+
+    #[test]
+    fn pop_out_render_stage_bar_follows_layout_without_reserving_view_bounds() {
+        use crate::ui_kit::LayoutMode;
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        crate::workspace::enter(&mut h.app, "render").unwrap();
+        h.app.shell.cards.clear();
+        let view = Rect::from_min_size(pos2(0.0, 42.0), vec2(900.0, 650.0));
+        let screen = Rect::from_min_max(egui::Pos2::ZERO, view.max);
+        for (layout, gap) in [(LayoutMode::Docked, 0.0), (LayoutMode::Floating, 8.0)] {
+            h.app.ui.layout = layout;
+            for labels in [false, true] {
+                h.app.preferences.ribbon_labels = labels;
+                crate::scenario::clear_handles();
+                h.ctx
+                    .run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        pop_out_ribbon(&mut h.app, ui, view, 1.0, false, None);
+                    })
+                    .drop_without_applying_deltas();
+                let switcher = crate::scenario::rect_of("workspace_switcher").unwrap();
+                let bar = crate::scenario::rect_of("render:stage_bar").unwrap();
+                assert_eq!(switcher.size(), vec2(104.0, 88.0));
+                assert_eq!(switcher.min, view.min + vec2(gap, gap));
+                assert_eq!(bar.top(), switcher.top());
+                assert_eq!(bar.height(), switcher.height());
+                assert_eq!(bar.left(), switcher.right() + gap);
+                assert_eq!(bar.right(), view.right() - gap);
+                assert_eq!(h.app.shell.ribbon_overlay, Some(switcher.union(bar)));
+                assert!(crate::shell::covered(&h.app, bar.center()));
+                assert_eq!(crate::shell::panel_bounds(&h.app, view), view);
             }
         }
     }
