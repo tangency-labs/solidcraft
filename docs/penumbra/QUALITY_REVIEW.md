@@ -6,6 +6,35 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+
+## Current ten priorities: automatic work reuse and the authored-frame gate
+
+This pass compared the request history, delivery backlog, code paths,
+private qualification receipts (no source data published), and tests.
+The native witness is no longer manual-seed-only: bounded scouts find
+positive paths through the retained toroid in all five isolated lights
+(four full probe crops, the hardest partial); this does not promote any
+full-scene feature. "Done" below names the specific change or check,
+never the whole workstream.
+
+| Priority | Checked / completed | In progress or next gate |
+| --- | --- | --- |
+| 1. Automatic optimization and caching | Reuse only source-side triangle-pair nominations within a frozen native job; exact solve and three-leg visibility still run for each receiver. Supported adapters select a lazily built cache; the six-binding path keeps uncached scouts. | Tile-level conservative candidate shortlist and independent error/time validation before extending to more lights, arbitrary receivers or across animated frames. Never cache a verified endpoint-dependent path. |
+| 2. Curved contacts | The opt-in toroid lane verifies a named closed shell plus explicit rigid 12-triangle conductive support; 33 focused optical CPU tests passed at the audit base. | Other overlaps and bonded/shared interfaces, original conductor closure and generalized ownership/BSDF; do not broaden acceptance by skipping separation. |
+| 3. Mixed point/spot/rectangle lighting and caustics | Authored rectangle subset and a separate one-light curved witness run. A two-wedge independent reference proves that two stationary paths can reach one receiver and only the second can contribute to a spot. | The native witness still stops at the first geometrically valid branch; do not infer occlusion from black. Add a native two-root/cone test, then adapt bounded nomination and positive-root accounting before mixing preserved authored light intent. |
+| 4. Denoising and deliverable color | 65 offline EXR/hires/quality/sequence/JPEG checks passed. Raw EXR and optional derived output remain distinct; a separate 4K CAD benchmark is not an Opus result. | Keep denoising opt-in; use independent high-SPP references, protected edges and alpha, then native temporal stability under camera, light and joint motion. No qualified Opus V 4K/8K master yet. |
+| 5. Raw high-resolution and export | Native tiled film, linear EXR and 8K/2× synthetic trials establish capacity, not authored-scene acceptance. | The streaming/raw evaluator still uses the Existing optical profile. First qualify a modest faithful frame; then validate nine failed original-lattice regions, resource lifetimes, interrupted raw publication and full 8K on hardware. |
+| 6. Opus V identity and capacity | The reopened Story derivative contains 981 bodies and 1,204,191 triangles with all 511 original occurrences retained. Geometry alone fits a 256 MiB Radeon storage binding; it does not fit 128 MiB. | Still no whole-scene admission or combined 8K footprint proof for this derivative. Pin saved shot, ordered world facets, original finite rig and appearance identities; make capacity device-aware without dropping work. |
+| 7. Opus V mechanics and assets | The reopened Story route reports 3.85 mm static and 8.01 mm sampled vehicle clearance over 344 intervals; 46 Opus offline tests passed and one skipped. Separate native winding derivative passed all six checks. | Qualify the exact Story shot with the final vehicle/rotor native motion and visual material/scene consistency; static samples are not a full native animation or accurate tire simulation. |
+| 8. Render Workspace and migration | Opt-in ordinary Penumbra can render typed saved shots; six native finish paths verify PNG/EXR on Radeon and software, and the 93 combined Workspace/Animation contract tests passed. Curated studio/quality controls exist. | Connect native draft camera/lights to opt-in live Preview, then certify independent Studio/Workbench/Dark Studio and Quick/Standard/Final combinations, Final export and cold reopen in desktop. Tiled Final is not the shipped default; leave legacy and CAD viewport alone. |
+| 9. Animation Workspace and film | Native evaluation exists for joints, exploded pose, camera and finite lights. Two isolated staged CPU poses and the 1,440-frame plan are checked. | Bind real workspace scratch capture to two native EXRs, jointly moving camera, light and CAD occurrence, before a short Opus clip, native timeline and the final one-minute film. Viewport animations do not qualify as Penumbra renders. |
+| 10. PBR, HDRI and aging | 48 offline material/HDRI/aging checks passed. Archived native material-library reopen is exact on both adapters; seven ordered layers and matte/glossy HDRI response have isolated evidence. | Cold-reopen the full authored inventory (104 surface assignments, 74 role/digests, six coats, seven ordered active layers) with retained material identity. Combine these with optics/lighting through verified interfaces; photorealistic scanned wood and broad glossy HDRI MIS remain unqualified. |
+
+The next acceptance step is a small **faithful saved-shot crop**, not
+another long 8K attempt. Do not repair acceptance by removing lights,
+materials or aging, or by changing the default engine. Keep #26356 in
+draft and preserve the existing split review/merge order.
+
 ## Native tiled curved point/spot witness verifies every leg
 
 The [native witness](TOROID_CRADLE_NATIVE_TRACE.md#native-tiled-curved-delta-witness)

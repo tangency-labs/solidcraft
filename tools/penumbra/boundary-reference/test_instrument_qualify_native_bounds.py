@@ -18,13 +18,15 @@ class Instrument(unittest.TestCase):
         text=instrument(self.source,self.lane)
         self.assertIn("node_slot<arrayLength(&nodes)) {return Hit(FAR,MISS,1u);}\n        let node=nodes[node_slot]",text)
         self.assertIn("native_bounds_span(node.start,node.count,arrayLength(&triangles))",text)
-        self.assertEqual(text.count("if id.x>=native_incoming_count"),3)
-        self.assertEqual(text.count("native_bounds_pixels(camera.dims.x,camera.dims.y,arrayLength(&rays))"),3)
+        self.assertEqual(text.count("if id.x>=native_incoming_count"),4)
+        self.assertEqual(text.count("native_bounds_pixels(camera.dims.x,camera.dims.y,arrayLength(&rays))"),4)
         for idx in ("i","dominant","k","index","pick.index"):
             self.assertRegex(text,rf"NATIVE_BOUNDS_LIGHT_INDEX[^\n]*\n\s*let [^\n]*studio\.lights\[{idx}\]")
         self.assertEqual(text.count("native_bounds_studio_count(camera.back.w)"),3)
-        self.assertEqual(text.count("native_bounds_check(NATIVE_BOUNDS_SHADE_TRI,"),3)
+        self.assertEqual(text.count("native_bounds_check(NATIVE_BOUNDS_SHADE_TRI,"),4)
         self.assertEqual(text.count("native_bounds_check(NATIVE_BOUNDS_SHADOW_TRI,"),2)
+        self.assertRegex(text, r"NATIVE_BOUNDS_SHADE_TRI, receiver<arrayLength[^\n]*\n\s*if triangles\[receiver\]")
+        self.assertRegex(text, r"NATIVE_BOUNDS_LIGHT_COUNT, camera.back.w==1.0[^\n]*\n\s*let lamp=studio\.lights\[0\]")
         self.assertIn("cross_index==100u || h.index>=GLASS_SIDE_BASE",text)
         self.assertRegex(text,r"NATIVE_BOUNDS_SHADOW_TRI[^\n]*\n\s*let t=triangles\[h.index\]")
         self.assertEqual(text.count("let q=native_bounds_reserve_outgoing();"),5)
@@ -52,6 +54,8 @@ class Instrument(unittest.TestCase):
             self.source.replace("lights: array<Light,16>", "lights: array<Light,15>"),
             self.source+"\nfn bad_light_index(){ let q=studio.lights[0u]; }\n",
             self.source+"\nfn bad_triangle_index(){ let q=triangles[0u]; }\n",
+            self.source.replace("atomicStore(&outgoing.size,1u)", "atomicStore(&outgoing.size,0u)"),
+            self.source.replace("triangles[receiver].a.w", "triangles[receiver+1u].a.w"),
             self.source+"\nfn bad_size_reset(){atomicStore(&outgoing.size,0u); }\n",
             self.source.replace("array<OpticalVolume, 50>", "array<OpticalVolume, 49>"),
             self.source+"\nfn bad_optical_index(){ let q=camera.optical[0u]; }\n",

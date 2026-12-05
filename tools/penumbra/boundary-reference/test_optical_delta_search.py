@@ -70,6 +70,55 @@ class OpticalDiscoveryTests(unittest.TestCase):
         idx=OpticalFacetIndex(blocked,1)
         self.assertFalse(discover(blocked,idx,self.a,self.b,1.54,scouts=300).connections)
 
+    def test_two_roots_can_disagree_on_spotlight_acceptance(self):
+        # A symmetric pair of disjoint wedges in one diagnostic owner.
+        # Derive face tilts from the known vertical interior direction;
+        # use the exact search (not the angles) for root visibility.
+        receiver=np.asarray((0.,.17,-7.))
+        source=np.asarray((0.,.17,8.))
+        vertical=np.asarray((0.,0.,1.))
+        ior=1.54
+        faces=np.asarray([[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],
+                          [1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]])
+
+        def wedge(x):
+            first=np.asarray((x,.17,-2.))
+            last=np.asarray((x,.17,2.))
+            incoming=first-receiver
+            outgoing=source-last
+            normals=(incoming/np.linalg.norm(incoming)-ior*vertical,
+                     ior*vertical-outgoing/np.linalg.norm(outgoing))
+            vertices=[(xx,y,point[2]-normal[0]/normal[2]*(xx-x))
+                      for point,normal in zip((first,last),normals,strict=True)
+                      for xx,y in ((x-.39,-.43),(x+.39,-.43),(x+.39,.51),(x-.39,.51))]
+            return np.asarray(vertices,dtype=np.float32)[faces]
+
+        glass=np.concatenate((wedge(-1.),wedge(1.)))
+        opaque=np.asarray([[[16,16,5],[16,18,5],[18,16,5]]],dtype=np.float32)
+        orders=[]
+        for reverse in [False,True]:
+            layout=CertifiedBvh(*snapshot(glass,opaque,reverse,ior=ior))
+            result=discover(layout,OpticalFacetIndex(layout,1),receiver,source,ior,max_pairs=256,maximum=8)
+            self.assertFalse(result.budget_exhausted)
+            self.assertEqual(len(result.connections),2)
+            roots=[c.optics for c in result.connections]
+            self.assertAlmostEqual(abs(float(result.connections[0].exact_entry[0])),1.,places=6)
+            self.assertAlmostEqual(float(result.connections[0].exact_entry[0]+result.connections[1].exact_entry[0]),0.,places=10)
+            weights=[r.solid_angle_per_mm2*r.transmission*r.to_entry[2]*np.exp(-.012*r.chord_mm)
+                     for r in roots]
+            self.assertGreater(weights[0],0.)
+            self.assertAlmostEqual(weights[0],weights[1],places=12)
+            axis=-np.asarray(roots[1].to_source)
+            cosines=[float(axis@(-np.asarray(r.to_source))) for r in roots]
+            # The first verified geometric root has zero spot energy;
+            # the other root supplies the full spot contribution.
+            self.assertLess(cosines[0],.98)
+            self.assertGreater(cosines[1],.98)
+            self.assertGreater(sum(weight for weight,cosine in zip(weights,cosines,strict=True)
+                                   if cosine>.98),0.)
+            orders.append(roots)
+        self.assertEqual(*orders)
+
     def test_fixed_light_scouts_reuse_transport_not_receiver_scores(self):
         for reverse in [False,True]:
             idx=OpticalFacetIndex(fixture(reverse),1)

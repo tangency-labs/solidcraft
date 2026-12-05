@@ -15,8 +15,8 @@ def instrument(source, lane):
     # The scoped proof relies on exactly these evaluated source families.
     # A new raw address in one of them must be reviewed, not silently left
     # outside the instrumentation. Other buffer families remain unqualified.
-    for family,count in [(r"incoming\.ids",4),(r"outgoing\.ids",5),(r"nodes",2),
-                         (r"studio\.lights",6),(r"proxy",3),(r"triangles",13)]:
+    for family,count in [(r"incoming\.ids",5),(r"outgoing\.ids",5),(r"nodes",2),
+                         (r"studio\.lights",6),(r"proxy",3),(r"triangles",14)]:
         if len(re.findall(r"\b"+family+r"\s*\[",source))!=count:
             raise ValueError("unrecognized native bounds index family")
     # The rough conductor helper adds one fixed index-zero load. Treat
@@ -28,7 +28,8 @@ def instrument(source, lane):
     if (Counter(optical) != expected_optical or
             source.count("let material=camera.optical[0].planes[2];") != 1):
         raise ValueError("unrecognized native bounds optical index family")
-    if len(re.findall(r"\boutgoing\.size\b", source)) != 5:
+    scout_pending = "if ray.shadow.w==0.0 {atomicStore(&outgoing.size,1u);}"
+    if len(re.findall(r"\boutgoing\.size\b", source)) != 6 or source.count(scout_pending) != 1:
         raise ValueError("unrecognized outgoing queue counter use")
     for shape in (r"\boptical\s*:\s*array<OpticalVolume,\s*50>",
                   r"\bplanes\s*:\s*array<vec4<f32>,\s*5>"):
@@ -52,10 +53,6 @@ def instrument(source, lane):
          '''    let native_incoming_count=atomicLoad(&incoming.size);
     if !native_bounds_check(NATIVE_BOUNDS_INCOMING, native_incoming_count<=arrayLength(&incoming.ids)) {return;}
     if id.x>=native_incoming_count {return;}''', 3),
-        ('let i=incoming.ids[id.x];',
-         '''let i=incoming.ids[id.x];
-    if !native_bounds_check(NATIVE_BOUNDS_RAY, native_bounds_pixels(camera.dims.x,camera.dims.y,arrayLength(&rays))) {return;}
-    if !native_bounds_check(NATIVE_BOUNDS_RAY, i<camera.dims.x*camera.dims.y) {return;}''', 3),
         ('    let uniform=LightChoice(',
          '''    if !native_bounds_check(NATIVE_BOUNDS_LIGHT_COUNT, n>0u && n<=16u) {return LightChoice(16u,0.0);}
     let uniform=LightChoice(''', 1),
@@ -78,9 +75,25 @@ def instrument(source, lane):
         ('            let light=studio.lights[k];',
          '''            if !native_bounds_check(NATIVE_BOUNDS_LIGHT_INDEX, k<16u) {rays[i]=ray;return;}
             let light=studio.lights[k];''', 1),
-        ('        let lamp=studio.lights[k];',
-         '''        if !native_bounds_check(NATIVE_BOUNDS_LIGHT_INDEX,k<16u) {return total;}
-        let lamp=studio.lights[k];''',1),
+        ('''    if !DELTA_MESH_WITNESS || id.x>=atomicLoad(&incoming.size){return;}
+    let i=incoming.ids[id.x];''',
+         '''    if !DELTA_MESH_WITNESS {return;}
+    let native_incoming_count=atomicLoad(&incoming.size);
+    if !native_bounds_check(NATIVE_BOUNDS_INCOMING, native_incoming_count<=arrayLength(&incoming.ids)) {return;}
+    if id.x>=native_incoming_count {return;}
+    let i=incoming.ids[id.x];''', 1),
+        ('''    if ray.shadow.w==1.0 || ray.medium.w!=0.0 || ray.state.w!=0u
+        || receiver>=arrayLength(&triangles) || triangles[receiver].a.w!=f32(camera.optical_upper.w) {return;}''',
+         '''    if ray.shadow.w==1.0 || ray.medium.w!=0.0 || ray.state.w!=0u || receiver>=GLASS_SIDE_BASE {return;}
+    if !native_bounds_check(NATIVE_BOUNDS_SHADE_TRI, receiver<arrayLength(&triangles)) {return;}
+    if triangles[receiver].a.w!=f32(camera.optical_upper.w) {return;}''', 1),
+        ('    let lamp=studio.lights[0]; // the staged host admits exactly one punctual light',
+         '''    if !native_bounds_check(NATIVE_BOUNDS_LIGHT_COUNT, camera.back.w==1.0) {return;}
+    let lamp=studio.lights[0]; // the staged host admits exactly one punctual light''', 1),
+        ('let i=incoming.ids[id.x];',
+         '''let i=incoming.ids[id.x];
+    if !native_bounds_check(NATIVE_BOUNDS_RAY, native_bounds_pixels(camera.dims.x,camera.dims.y,arrayLength(&rays))) {return;}
+    if !native_bounds_check(NATIVE_BOUNDS_RAY, i<camera.dims.x*camera.dims.y) {return;}''', 4),
         ('    return triangles[index];',
          '''    if !native_bounds_check(NATIVE_BOUNDS_BVH_LEAF,index<arrayLength(&triangles)) {let z=vec4(0.0);return Triangle(z,z,z,z,z,z,z,z,z);}
     return triangles[index];''',1),
