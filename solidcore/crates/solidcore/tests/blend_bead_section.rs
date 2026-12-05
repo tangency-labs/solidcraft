@@ -6130,27 +6130,51 @@ mod among {
     /// its bead lies on by the part its sheet face is of.
     fn l_of_sheets(k: &mut Kernel) -> Vec<Brep> {
         let curves = [
-            Curve::from(create_line_segment(Point3::new(-25.0, 0.0, 0.0), Point3::new(0.0, 0.0, 0.0)).unwrap()),
-            Curve::from(create_line_segment(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 25.0, 0.0)).unwrap()),
+            Curve::from(
+                create_line_segment(Point3::new(-25.0, 0.0, 0.0), Point3::new(0.0, 0.0, 0.0))
+                    .unwrap(),
+            ),
+            Curve::from(
+                create_line_segment(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 25.0, 0.0))
+                    .unwrap(),
+            ),
         ];
         let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
         let sheet = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), 30.0, false).unwrap();
-        let mut turned = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), 30.0, false).unwrap();
+        let mut turned =
+            create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), 30.0, false).unwrap();
         turn_over_sheet(k, &mut turned).unwrap();
-        vec![block(k, [-40.0, -40.0, -6.0], [80.0, 80.0, 6.0]), sheet, turned]
+        vec![
+            block(k, [-40.0, -40.0, -6.0], [80.0, 80.0, 6.0]),
+            sheet,
+            turned,
+        ]
     }
 
     /// The four joints of the L welded on both sides, each ending at the L's corner `(0, 0, 0)`:
     /// on each sheet face, one on each side (part 1 and part 2, the sheet and its turned copy).
     fn l_joints(k: &Kernel, parts: &[Brep]) -> Vec<BeadJoint> {
-        let top = face_at(k, parts.get(PLATE).unwrap(), [0.0, -40.0, 0.0], [0.0, 40.0, 0.0]);
+        let top = face_at(
+            k,
+            parts.get(PLATE).unwrap(),
+            [0.0, -40.0, 0.0],
+            [0.0, 40.0, 0.0],
+        );
         let mut out = Vec::new();
         for side in [1, 2] {
             let sheet = parts.get(side).unwrap();
             let a = face_at(k, sheet, [-12.0, 0.0, 0.0], [-12.0, 0.0, 30.0]);
             let b = face_at(k, sheet, [0.0, 12.0, 0.0], [0.0, 12.0, 30.0]);
-            out.push(BeadJoint::Faces { bodies: [side, PLATE], faces: [a, top], joint: line([-25.0, 0.0, 0.0], [0.0, 0.0, 0.0]) });
-            out.push(BeadJoint::Faces { bodies: [side, PLATE], faces: [b, top], joint: line([0.0, 25.0, 0.0], [0.0, 0.0, 0.0]) });
+            out.push(BeadJoint::Faces {
+                bodies: [side, PLATE],
+                faces: [a, top],
+                joint: line([-25.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            });
+            out.push(BeadJoint::Faces {
+                bodies: [side, PLATE],
+                faces: [b, top],
+                joint: line([0.0, 25.0, 0.0], [0.0, 0.0, 0.0]),
+            });
         }
         out
     }
@@ -6174,10 +6198,15 @@ mod among {
             let joints = l_joints(&k, &parts);
             let sizes = vec![ChamferSize::Distances([L; 2]); joints.len()];
             let mut refs: Vec<&mut Brep> = parts.iter_mut().collect();
-            let mut body = beads_among(&mut k, &mut refs, &joints, &sizes, h, &[], SQUARE).unwrap_or_else(|e| panic!("h {h}: {e:?}"));
+            let mut body = beads_among(&mut k, &mut refs, &joints, &sizes, h, &[], SQUARE)
+                .unwrap_or_else(|e| panic!("h {h}: {e:?}"));
             let after: Vec<Vec<u8>> = parts.iter().map(|p| smb(&k, p)).collect();
             assert!(before == after, "h {h}: a part changed");
-            assert_sound(&mut k, &mut body, &format!("the L welded on both sides, h {h}"));
+            assert_sound(
+                &mut k,
+                &mut body,
+                &format!("the L welded on both sides, h {h}"),
+            );
             let recs = records(&k, &body);
             assert_eq!(recs.len(), 4, "h {h}: section faces with their definition");
             // T32: each record (a mitred bead's is its carried edge; the mitre is a trim) reads

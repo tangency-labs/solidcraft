@@ -924,7 +924,17 @@ pub fn bead_body(
             k, &mut parts, &joints, sizes, sagitta, spans, ends, &corners,
         );
     }
-    beads_together(k, &mut parts, &joints, sizes, sagitta, spans, ends, &[], &[])
+    beads_together(
+        k,
+        &mut parts,
+        &joints,
+        sizes,
+        sagitta,
+        spans,
+        ends,
+        &[],
+        &[],
+    )
 }
 
 /// Where one bead of [`beads_among`] lies.
@@ -1945,7 +1955,9 @@ fn against_back_of(a: &CornerEnd, ja: usize, wa: usize, b: &CornerEnd) -> Result
         n = -n;
     }
     let feet = [b.toward(0)?, b.toward(1)?];
-    let along = feet.iter().any(|f| f.cross(a.away).length() <= EFF_ZERO_RAD && f.dot(a.away) > 0.0);
+    let along = feet
+        .iter()
+        .any(|f| f.cross(a.away).length() <= EFF_ZERO_RAD && f.dot(a.away) > 0.0);
     Ok(along && b.away.dot(n) < -EFF_ZERO_RAD && feet.iter().all(|f| f.dot(n) <= EFF_ZERO_RAD))
 }
 
@@ -2215,7 +2227,8 @@ fn corner_beads(
             // floors' feet on either side of them, joined as they are; any other pair overlaps,
             // and is refused.
             if sine <= EFF_ZERO_RAD {
-                let one_wall = wa_dir.cross(wb_dir).length() <= EFF_ZERO_RAD && wa_dir.dot(wb_dir) > 0.0;
+                let one_wall =
+                    wa_dir.cross(wb_dir).length() <= EFF_ZERO_RAD && wa_dir.dot(wb_dir) > 0.0;
                 if one_wall && wa_dir.cross(ua).dot(wa_dir.cross(ub)) < 0.0 {
                     continue;
                 }
@@ -2350,7 +2363,9 @@ fn corner_beads(
                 let (Some(at_a), Some(at_b)) = ats else {
                     return Err(defect("a pair of a corner's beads had no end in the corner's list, though the pairs are built from it"));
                 };
-                for (me, at_start, mine, other, legs) in [(ia, at_a, ea, eb, legs_a), (ib, at_b, eb, ea, legs_b)] {
+                for (me, at_start, mine, other, legs) in
+                    [(ia, at_a, ea, eb, legs_a), (ib, at_b, eb, ea, legs_b)]
+                {
                     // a point of the section `lead` at most from the root, carried `s` past the
                     // vertex, is in the cell where `s (1 - cos) <= q . a_j`, and `q . a_j` is at
                     // most `lead sqrt(1 - cos^2)` (`q` square to `a_i`): carried twice that far,
