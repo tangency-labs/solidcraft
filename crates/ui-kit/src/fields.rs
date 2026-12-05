@@ -1345,6 +1345,11 @@ fn editor_reserving(ui: &mut Ui, value: &mut String, hint: &str, completion: boo
     editor_with(ui, value, hint, completion, reserve, |ui, edit| ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit))
 }
 
+/// The form editor with a caller-owned draft and widget identity.
+pub(crate) fn buffered_field(ui: &mut Ui, id: egui::Id, value: &mut String, expression: bool) -> Response {
+    editor_with(ui, value, "", expression, 0.0, |ui, edit| ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit.id(id))).2
+}
+
 fn editor_with(
     ui: &mut Ui,
     value: &mut String,
@@ -1354,7 +1359,7 @@ fn editor_with(
     show: impl FnOnce(&mut Ui, egui::TextEdit<'_>) -> Response,
 ) -> (bool, bool, Response) {
     let t = Tokens::get();
-    let font = egui::FontId::monospace(t.font_label);
+    let font = if completion { egui::FontId::monospace(t.font_label) } else { egui::FontId::proportional(t.font_label) };
     let mut edit = text_input(egui::TextEdit::singleline(value)).hint_text(hint).font(font).background_color(t.input_fill()).clip_text(true);
     if reserve > 0.0 {
         let inset = t.form_inset.round() as i8;
@@ -1444,7 +1449,7 @@ pub fn dropdown_icons(ui: &mut Ui, id: &str, selected: &mut usize, options: &[(&
     let row = label(ui).to_owned();
     let mut trigger = dropdown_menu_width(ui, id, text, Some(icon), false, egui::PopupCloseBehavior::CloseOnClick, |ui| {
         for (index, (text, icon)) in options.iter().enumerate() {
-            let response = ui.selectable_label(*selected == index, dropdown_icon_text(text));
+            let response = ui.selectable_label(*selected == index, leading_icon_text(text));
             paint_dropdown_icon(ui, response.rect, icon);
             solidcraft_ui_registry::publish_target(&format!("dialog:{row}:{text}"), response.rect);
             if response.clicked() {
@@ -1458,7 +1463,7 @@ pub fn dropdown_icons(ui: &mut Ui, id: &str, selected: &mut usize, options: &[(&
     trigger
 }
 
-fn dropdown_icon_text(text: &str) -> egui::text::LayoutJob {
+pub(super) fn leading_icon_text(text: &str) -> egui::text::LayoutJob {
     let t = Tokens::get();
     let mut job = egui::text::LayoutJob::default();
     job.append(
@@ -1469,13 +1474,14 @@ fn dropdown_icon_text(text: &str) -> egui::text::LayoutJob {
     job
 }
 
-fn paint_dropdown_icon(ui: &Ui, rect: egui::Rect, icon: &str) {
+pub(super) fn leading_icon_rect(ui: &Ui, rect: egui::Rect) -> egui::Rect {
     let t = Tokens::get();
-    let rect = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + ui.spacing().button_padding.x + t.space_8, rect.center().y),
-        vec2(t.space_16, t.space_16),
-    );
-    crate::icons::paint_ink(ui.painter(), rect, icon, t.form_ink);
+    egui::Rect::from_center_size(egui::pos2(rect.left() + ui.spacing().button_padding.x + t.space_8, rect.center().y), vec2(t.space_16, t.space_16))
+}
+
+fn paint_dropdown_icon(ui: &Ui, rect: egui::Rect, icon: &str) {
+    let rect = leading_icon_rect(ui, rect);
+    crate::icons::paint_ink(ui.painter(), rect, icon, Tokens::get().form_ink);
     solidcraft_ui_registry::publish_rect(&format!("dialog:dropdown_icon:{icon}"), rect);
 }
 
@@ -1657,7 +1663,7 @@ fn dropdown_menu_width(
     } else {
         dimension(ui.available_width())
     };
-    let selected_text = if leading_icon.is_some() { egui::WidgetText::from(dropdown_icon_text(current)) } else { current.into() };
+    let selected_text = if leading_icon.is_some() { egui::WidgetText::from(leading_icon_text(current)) } else { current.into() };
     let widget = ui.make_persistent_id(egui::IdSalt::new(&id));
     let combo = egui::ComboBox::from_id_salt(id)
         .width(width)
@@ -2365,6 +2371,17 @@ fn edits_text(event: &egui::Event) -> bool {
 /// Native input, keyboard routing, enabled state and accessibility; one token-painted track/thumb.
 /// Tokens: control_height, space_24/8/4/2, dialog_rule, control_fill, form_primary.
 pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, options: Slider) -> Response {
+    let edits_only = options.off_endpoint || options.logarithmic;
+    slider_with_clamping(ui, value, range, options, edits_only)
+}
+
+pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    options: Slider,
+    edits_only: bool,
+) -> Response {
     if super::settings_search::suppress_chrome(ui) {
         return super::settings_search::hidden_response(ui);
     }
@@ -2393,8 +2410,7 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
             .handle_shape(egui::style::HandleShape::Circle)
             .trailing_fill(false)
             .logarithmic(options.logarithmic);
-        if options.off_endpoint || options.logarithmic {
-            // View-dependent ranges and blur's step should only affect edited values.
+        if edits_only {
             widget = widget.clamping(egui::SliderClamping::Edits);
         }
         // The value box reads its text back when it loses the keyboard, and that text is the

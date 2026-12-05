@@ -1,0 +1,21 @@
+{
+  "en": {
+    "gallery.described.collections": "List, tree and table",
+    "gallery.described.command_section": "Action sets and menus",
+    "gallery.described.deferred": "Loading properties…",
+    "gallery.described.description": "Edit a sample part and inspect the intents sent by its desktop controls.",
+    "gallery.described.do": "Keep one PresentationState per host.",
+    "gallery.described.dont": "Avoid deriving control IDs from translated labels.",
+    "gallery.described.expression": "Expression",
+    "gallery.described.feedback": "Feed, progress and attention",
+    "gallery.described.fields": "Value fields",
+    "gallery.described.filters": "Selection filters",
+    "gallery.described.gallery": "Tool gallery",
+    "gallery.described.log": "Last 20 intents",
+    "gallery.described.navigation": "Tabs and steps",
+    "gallery.described.notice": "The preview is ready.",
+    "gallery.described.replay": "Replay highlight",
+    "gallery.described.surfaces": "Modal, disclosure and fallbacks",
+    "gallery.described.title": "Described UI"
+  }
+}

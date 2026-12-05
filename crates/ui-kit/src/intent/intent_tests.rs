@@ -1,0 +1,429 @@
+use super::intent::*;
+use super::*;
+use crate::test_support::{context, key, pointer, raw_frame, text_shapes};
+use serde_json::{Value, json};
+
+fn description(kind: Value) -> Described {
+    serde_json::from_value(json!({
+        "module":"test", "instance":{"module":"test","instance":17}, "role":"inspector",
+        "root":{"id":"test","kind":kind}
+    }))
+    .unwrap()
+}
+
+fn action() -> Value {
+    json!({"action":{"label":{"user":"Apply this change"},"action":{"command":{"id":"model.apply"}},"availability":"enabled","pressed":false}})
+}
+
+fn number(policy: &str) -> Value {
+    json!({"value":{"label":{"user":"Depth"},"ty":{"number":{"min":0,"max":100}},
+        "value":{"number":1},"revision":0,"availability":"enabled","commit":policy}})
+}
+
+struct Test {
+    ctx: egui::Context,
+    state: PresentationState,
+    queue: IntentQueue,
+    d: Described,
+}
+
+impl Test {
+    fn new(kind: Value) -> Self {
+        let ctx = context();
+        ctx.enable_accesskit();
+        Self { ctx, state: Default::default(), queue: Default::default(), d: description(kind) }
+    }
+    fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.frame_at_width(720.0, events)
+    }
+    fn frame_at_width(&mut self, width: f32, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            events,
+            focused: true,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0))),
+            ..Default::default()
+        };
+        let sink = self.queue.sink(HostInstance::default());
+        raw_frame(&self.ctx, input, |ui| present(ui, &self.d, &mut self.state, &sink))
+    }
+    fn intents(&mut self) -> Vec<Intent> {
+        self.queue.drain().into_iter().map(|s| s.intent).collect()
+    }
+    fn focus(&mut self) {
+        self.state
+            .apply_effects(&self.ctx, &[(self.d.module.clone(), Effect::FocusRequest { node: self.d.root.id.clone(), reason: FocusReason::Auto })]);
+        self.frame(vec![]);
+        self.frame(vec![]);
+    }
+    fn draft(&self) -> &str {
+        &self.state.modules[&self.d.module].edits[&self.d.root.id].buffer
+    }
+    fn text(&mut self, text: &str) {
+        self.frame(vec![egui::Event::Text(text.into())]);
+    }
+}
+
+#[test]
+fn action_set_row_rects_follow_button_order_and_spacing() {
+    let gap = solidcraft_theme::Tokens::get().space_4;
+    for purpose in ["plain", "exit"] {
+        for overflow in [false, true] {
+            let mut children = vec![json!({"id":"test/cancel","kind":action()}), json!({"id":"test/apply","kind":action()})];
+            if overflow {
+                children.push(json!({"id":"test/extra","kind":action(),"hints":{"priority":"overflow"}}));
+            }
+            let mut test = Test::new(json!({"action_set":{"purpose":purpose,"children":children}}));
+            for width in [720.0, 320.0, 144.0] {
+                test.frame_at_width(width, vec![]);
+                let rect = |handle| solidcraft_ui_registry::rect_of(handle).unwrap();
+                let mut buttons = vec![rect("intent:test/cancel"), rect("intent:test/apply")];
+                if overflow {
+                    buttons.push(rect("intent:test"));
+                }
+                for (i, button) in buttons.iter().enumerate() {
+                    assert!(button.is_positive() && button.left() >= 0.0 && button.right() <= width, "{purpose} at {width}: {buttons:?}");
+                    assert!(buttons[i + 1..].iter().all(|other| !button.intersects(*other)), "{purpose} at {width}: {buttons:?}");
+                }
+                for pair in buttons.windows(2) {
+                    if pair[0].y_range().intersects(pair[1].y_range()) {
+                        assert!((pair[1].left() - pair[0].right() - gap).abs() <= 1.0, "{purpose} at {width}: {buttons:?}");
+                    } else {
+                        assert!(pair[0].bottom() < pair[1].top(), "{purpose} at {width}: {buttons:?}");
+                    }
+                }
+                if purpose == "exit" {
+                    assert!((buttons.last().unwrap().right() - width).abs() <= 1.0, "{buttons:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sections_keep_their_left_edge_after_exit_actions_and_modal_contents_are_inset() {
+    let section = |id, title, children| json!({"id":id,"kind":{"group":{"purpose":"section","label":{"user":title},"children":children}}});
+    let exit = json!({"id":"test/exit","kind":{"action_set":{"purpose":"exit","children":[
+        {"id":"test/a","kind":action()},{"id":"test/b","kind":action()}]}}});
+    let modal = json!({"id":"test/modal","kind":{"modal":{"title":{"user":"Preview"},"children":[{"id":"test/body","kind":{"text":{"role":"body","text":{"user":"Bracket A"}}}}]}}});
+    let mut test = Test::new(json!({"group":{"purpose":"section","children":[
+        section("test/first", "Actions", vec![exit]), {"id":"test/divider","kind":"separator"},
+        section("test/second", "Fields", vec![modal])]}}));
+    test.frame(vec![]);
+    let heading = |name| solidcraft_ui_registry::rect_of(&format!("dialog:heading:{name}")).unwrap();
+    assert_eq!(heading("Actions").left(), heading("Fields").left());
+    let measured = &test.state.modules[&test.d.module].measured;
+    let frame = measured[&NodeId::new("test/modal").unwrap()];
+    let body = measured[&NodeId::new("test/body").unwrap()];
+    let title = heading("Preview");
+    let content = frame.shrink(solidcraft_theme::Tokens::get().space_12);
+    assert!(content.contains_rect(title) && content.contains_rect(body), "{frame:?}, {title:?}, {body:?}");
+}
+
+#[test]
+fn action_click_and_accessible_name() {
+    let mut test = Test::new(action());
+    test.frame(vec![]);
+    let output = test.frame(vec![]);
+    let tree = output.platform_output.accesskit_update.unwrap();
+    assert!(tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Apply this change")));
+    let center = solidcraft_ui_registry::rect_of("intent:test").unwrap().center();
+    test.frame(pointer(center, true));
+    test.frame(pointer(center, false));
+    let activated: Vec<_> = test.intents().into_iter().filter(|i| i.act == Act::Activate).collect();
+    assert_eq!(activated, vec![Intent { node: test.d.root.id.clone(), instance: test.d.instance.clone(), act: Act::Activate, phase: Phase::Commit }]);
+}
+
+#[test]
+fn translated_and_user_labels_share_one_stable_action_identity() {
+    let mut test = Test::new(action());
+    if let NodeKind::Action(a) = &mut test.d.root.kind {
+        a.label = Text::Msg { id: MessageId("ui.cancel".into()), args: Default::default() };
+    }
+    let name = |output: &egui::FullOutput, title: &str| {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(title))
+            .unwrap()
+            .0
+    };
+    let english = name(&test.frame(vec![]), "Cancel");
+    let _locale = solidcraft_ui_text::scope("de");
+    assert_eq!(name(&test.frame(vec![]), "Abbrechen"), english);
+    if let NodeKind::Action(a) = &mut test.d.root.kind {
+        a.label = Text::User("Cancel".into());
+    }
+    assert_eq!(name(&test.frame(vec![]), "Cancel"), english);
+}
+
+#[test]
+fn menu_rows_route_to_the_action_and_the_embedded_editor() {
+    let mut test = Test::new(json!({"menu":{"label":{"user":"Options"},"children":[
+        {"id":"test/apply","kind":action()},{"id":"test/depth","kind":number("on_change")}
+    ]}}));
+    test.frame(vec![]);
+    let trigger = solidcraft_ui_registry::rect_of("intent:test").unwrap().center();
+    test.frame(pointer(trigger, true));
+    test.frame(pointer(trigger, false));
+    for _ in 0..3 {
+        test.frame(vec![]);
+    }
+    let field = NodeId::new("test/depth").unwrap();
+    test.state.apply_effects(&test.ctx, &[(test.d.module.clone(), Effect::FocusRequest { node: field.clone(), reason: FocusReason::User })]);
+    test.frame(vec![]);
+    test.text("3");
+    assert!(test.intents().iter().any(|i| i.node == field && i.phase == Phase::Live));
+    let button = solidcraft_ui_registry::rect_of("intent:test/apply").unwrap().center();
+    test.frame(pointer(button, true));
+    test.frame(pointer(button, false));
+    assert!(test.intents().iter().any(|i| i.node.as_str() == "test/apply" && i.act == Act::Activate));
+}
+
+#[test]
+fn auto_focus_targets_the_requested_editor_and_reports_focus() {
+    let mut test =
+        Test::new(json!({"focus_scope":{"children":[{"id":"test/a","kind":number("on_change")},{"id":"test/b","kind":number("on_change")}]}}));
+    let id = NodeId::new("test/b").unwrap();
+    test.state.apply_effects(&test.ctx, &[(test.d.module.clone(), Effect::FocusRequest { node: id.clone(), reason: FocusReason::Auto })]);
+    test.frame(vec![]);
+    assert_eq!(test.ctx.memory(|m| m.focused()), Some(widget_id(&id)));
+    assert!(test.intents().iter().any(|i| i.node == id && i.act == Act::Focus));
+}
+
+#[test]
+fn number_edit_live_then_enter_commits() {
+    let mut test = Test::new(number("on_change"));
+    test.focus();
+    test.text("2");
+    let typed = test.draft().parse().unwrap();
+    let live = test.intents();
+    assert!(live.iter().any(|i| i.phase == Phase::Live && i.act == Act::Set(ValueData::Number(typed))));
+    test.frame(key(egui::Key::Enter));
+    assert!(test.intents().iter().any(|i| i.phase == Phase::Commit && i.act == Act::Set(ValueData::Number(typed))));
+}
+
+#[test]
+fn escape_cancels_the_edit_without_submitting() {
+    let mut test = Test::new(number("on_submit"));
+    test.focus();
+    test.text("4");
+    assert!(!test.intents().iter().any(|i| matches!(i.act, Act::Set(_))));
+    test.frame(key(egui::Key::Escape));
+    let sets: Vec<_> = test.intents().into_iter().filter(|i| matches!(i.act, Act::Set(_))).collect();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].phase, Phase::Cancel);
+    assert_eq!(test.draft(), "1");
+}
+
+#[test]
+fn revision_controls_focused_draft_replacement() {
+    let mut test = Test::new(number("on_change"));
+    test.focus();
+    test.text("2");
+    let buffer = test.draft().to_owned();
+    assert_ne!(buffer, "1");
+    if let NodeKind::Value(v) = &mut test.d.root.kind {
+        v.value = ValueData::Number(98.0);
+    }
+    test.frame(vec![]);
+    assert_eq!(test.draft(), buffer);
+    if let NodeKind::Value(v) = &mut test.d.root.kind {
+        v.revision += 1;
+    }
+    test.frame(vec![]);
+    assert_eq!(test.draft(), "98");
+    assert!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.root.id))));
+}
+
+#[test]
+fn hover_and_scroll_over_stepped_sliders_post_no_intents() {
+    let mut test = Test::new(number("on_change"));
+    test.d.root.hints.continuous = Some(Continuous(true));
+    for value in [0.6, 0.623] {
+        if let NodeKind::Value(v) = &mut test.d.root.kind {
+            v.ty = ValueType::Number { unit: None, min: Some(0.0), max: Some(1.0), step: Some(0.05) };
+            v.value = ValueData::Number(value);
+        }
+        let mut positions = Vec::new();
+        for delta in [0.0, -20.0, -10.0, 0.0, 10.0] {
+            let mut events = vec![egui::Event::PointerMoved(egui::pos2(230.0, 15.0))];
+            if delta != 0.0 {
+                events.push(egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Unknown,
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, delta),
+                    modifiers: Default::default(),
+                    phase: egui::TouchPhase::Move,
+                });
+            }
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 250.0))),
+                ..Default::default()
+            };
+            let sink = test.queue.sink(HostInstance::default());
+            raw_frame(&test.ctx, input, |ui| {
+                let area = egui::ScrollArea::vertical().show(ui, |ui| {
+                    present(ui, &test.d, &mut test.state, &sink);
+                    ui.add_space(600.0);
+                });
+                positions.push(area.state.clamped_offset().y);
+            });
+        }
+        assert!(positions.windows(2).any(|p| p[0] != p[1]), "the test must actually scroll");
+        assert!(test.intents().is_empty(), "idle slider changed {value}");
+    }
+}
+
+#[test]
+fn idle_angle_matches_the_kit_angle_field_and_keeps_exact_radians_on_blur() {
+    let mut kind = number("on_change");
+    kind["value"]["ty"] = json!("angle");
+    kind["value"]["value"] = json!({"angle":0.5});
+    let mut test = Test::new(kind);
+    let reference = raw_frame(&context(), Default::default(), |ui| {
+        let mut degrees = 0.5_f64.to_degrees();
+        crate::angle_field(ui, &mut degrees);
+    });
+    let expected = text_shapes(&reference).find(|s| s.galley.text().contains("28.")).unwrap().galley.text();
+    assert!(!expected.contains("28.64788975654116"));
+    let output = test.frame(vec![]);
+    assert!(text_shapes(&output).any(|s| s.galley.text() == expected));
+    let pos = solidcraft_ui_registry::rect_of("intent:test").unwrap().center();
+    test.frame(pointer(pos, true));
+    test.frame(pointer(pos, false));
+    test.frame(vec![]);
+    assert!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.root.id))));
+    test.frame(key(egui::Key::Enter));
+    assert!(test.intents().iter().any(|i| i.phase == Phase::Commit && i.act == Act::Set(ValueData::Angle(0.5))));
+}
+
+#[test]
+fn text_and_search_use_proportional_type_and_expressions_use_monospace() {
+    for (ty, family) in
+        [("text", egui::FontFamily::Proportional), ("search", egui::FontFamily::Proportional), ("expression", egui::FontFamily::Monospace)]
+    {
+        let mut kind = number("on_change");
+        kind["value"]["ty"] = json!(ty);
+        kind["value"]["value"] = json!({(ty):"Bracket A"});
+        let mut test = Test::new(kind);
+        let output = test.frame(vec![]);
+        let drawn = text_shapes(&output).find(|s| s.galley.text() == "Bracket A").unwrap();
+        assert_eq!(drawn.galley.job.sections[0].format.font_id.family, family, "{ty}");
+    }
+}
+
+#[test]
+fn notice_fills_the_form_width_and_insets_its_message() {
+    let mut test = Test::new(json!({"notice":{"severity":"info","text":{"user":"The preview is ready."},"actions":[],"lifetime":"persistent"}}));
+    let output = test.frame(vec![]);
+    let band = test.state.modules[&test.d.module].measured[&test.d.root.id];
+    let message = text_shapes(&output).find(|s| s.galley.text() == "The preview is ready.").unwrap().visual_bounding_rect();
+    assert!(band.width() >= 700.0 && band.contains_rect(message));
+    assert!(message.left() > band.left() && message.top() > band.top());
+}
+
+#[test]
+fn reference_picks_precede_clear_and_fit_in_the_control_row() {
+    let mut kind = number("on_change");
+    kind["value"]["ty"] = json!({"reference":{"filter":["face"],"multiplicity":"many"}});
+    kind["value"]["value"] = json!({"reference":["Face:2"]});
+    let mut test = Test::new(kind);
+    test.frame(vec![]);
+    let pick = solidcraft_ui_registry::rect_of("intent:test").unwrap();
+    let clear = solidcraft_ui_registry::rect_of("intent:test:clear").unwrap();
+    assert!(pick.is_positive() && clear.is_positive() && pick.right() <= clear.left() && clear.right() <= 720.0);
+    test.frame(pointer(clear.center(), true));
+    test.frame(pointer(clear.center(), false));
+    assert!(test.intents().iter().any(|i| i.act == Act::Set(ValueData::Reference(Vec::new()))));
+}
+
+#[test]
+fn slider_releases_the_last_live_value_even_without_a_snapshot_update() {
+    let mut test = Test::new(number("on_release"));
+    test.d.root.hints.continuous = Some(Continuous(true));
+    test.frame(vec![]);
+    let rect = solidcraft_ui_registry::rect_of("intent:test").unwrap();
+    let from = egui::pos2(rect.left() + rect.width() * 0.3, rect.center().y);
+    let to = egui::pos2(rect.left() + rect.width() * 0.7, rect.center().y);
+    test.frame(pointer(from, true));
+    test.frame(vec![egui::Event::PointerMoved(to)]);
+    let live = test.intents().into_iter().rfind(|i| i.phase == Phase::Live).unwrap().act;
+    test.frame(pointer(to, false));
+    let commits: Vec<_> = test.intents().into_iter().filter(|i| i.phase == Phase::Commit && matches!(i.act, Act::Set(_))).collect();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].act, live);
+}
+
+#[test]
+fn blur_submits_the_focused_field() {
+    let mut test =
+        Test::new(json!({"focus_scope":{"children":[{"id":"test/depth","kind":number("on_submit")},{"id":"test/apply","kind":action()}]}}));
+    let depth = NodeId::new("test/depth").unwrap();
+    test.state.apply_effects(&test.ctx, &[(test.d.module.clone(), Effect::FocusRequest { node: depth.clone(), reason: FocusReason::User })]);
+    test.frame(vec![]);
+    test.text("5");
+    let control = solidcraft_ui_registry::rect_of("intent:test/apply").unwrap().center();
+    test.frame(pointer(control, true));
+    test.frame(pointer(control, false));
+    test.frame(vec![]);
+    assert!(test.intents().iter().any(|i| i.node == depth && i.phase == Phase::Commit && matches!(i.act, Act::Set(ValueData::Number(_)))));
+}
+
+#[test]
+fn every_kind_presents_and_canvas_draws_its_fallback() {
+    let label = json!({"user":"Example"});
+    let kinds = [
+        json!({"group":{"purpose":"section","label":label,"children":[]}}),
+        json!({"focus_scope":{"children":[]}}),
+        json!({"modal":{"title":label,"children":[]}}),
+        json!({"text":{"role":"heading","text":label}}),
+        json!({"readout":{"label":label,"value":label}}),
+        action(),
+        json!({"action_set":{"purpose":"plain","children":[]}}),
+        json!({"menu":{"label":label,"children":[]}}),
+        json!("separator"),
+        number("on_change"),
+        json!({"collection":{"shape":"table","columns":[],"selection_actions":[],"window":{"start":0,"rows":[]},"total_rows":0}}),
+        json!({"feed":{"entries":[]}}),
+        json!({"notice":{"text":label,"severity":"warning","actions":[],"lifetime":"persistent"}}),
+        json!({"status_item":{"label":label,"value":label,"severity":"info"}}),
+        json!({"progress":{"label":label,"fraction":0.5}}),
+        json!({"attention":{"target":"test","kind":"pulse"}}),
+        json!({"deferred":{"key":"details","placeholder":label}}),
+        json!({"canvas":{"kind":"chart","data":{},"fallback":{"id":"test/fallback","kind":{"text":{"role":"body","text":{"user":"Chart summary"}}}}}}),
+    ];
+    assert_eq!(kinds.len(), NODE_KIND_COUNT);
+    for kind in kinds {
+        let mut test = Test::new(kind);
+        let output = test.frame(vec![]);
+        if matches!(test.d.root.kind, NodeKind::Canvas { .. }) {
+            assert!(text_shapes(&output).any(|s| s.galley.text() == "Chart summary"));
+        }
+    }
+}
+
+#[test]
+fn collection_measures_only_supplied_rows_and_reserves_the_full_height() {
+    let rows: Vec<_> = (250..280).map(|i| json!({"id":format!("test/row:{i}"),"depth":0,"label":{"user":i.to_string()},"selected":false,"availability":"enabled","badges":[],"cells":[]})).collect();
+    let mut test =
+        Test::new(json!({"collection":{"shape":"list","columns":[],"selection_actions":[],"total_rows":10000,"window":{"start":250,"rows":rows}}}));
+    let offset = 250.0 * crate::TREE_ROW_HEIGHT;
+    test.state.module(&test.d.module, 17).0.scroll.insert(test.d.root.id.clone(), offset);
+    test.frame(vec![]);
+    let output = test.frame(vec![]);
+    let access = output.platform_output.accesskit_update.unwrap();
+    assert_eq!(access.nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::ListItem).count(), 30);
+    let state = &test.state.modules[&test.d.module];
+    assert_eq!(state.measured.len(), 31);
+    assert!(state.measured.contains_key(&NodeId::new("test/row:279").unwrap()));
+    assert_eq!(state.scroll[&test.d.root.id], offset);
+    test.state.module(&test.d.module, 17).0.scroll.insert(test.d.root.id.clone(), 1_000_000.0);
+    test.frame(vec![]);
+    let end = test.state.modules[&test.d.module].scroll[&test.d.root.id];
+    assert!((10_000.0 * crate::TREE_ROW_HEIGHT - 1200.0..=10_000.0 * crate::TREE_ROW_HEIGHT).contains(&end), "{end}");
+}

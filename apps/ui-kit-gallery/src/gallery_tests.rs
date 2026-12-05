@@ -21,6 +21,51 @@ fn frame(ctx: &egui::Context, gallery: &mut Gallery, events: Vec<egui::Event>) -
 }
 
 #[test]
+fn described_ui_page_presents_the_gallery_snapshot() {
+    let snapshot: solidcraft_ui_intent::Described = serde_json::from_str(include_str!("pages/described.json")).unwrap();
+    solidcraft_ui_intent::validate(&snapshot.root).unwrap();
+    let ctx = context();
+    let mut gallery = Gallery::new(&ctx);
+    gallery.page = PAGES.iter().position(|page| page.id == "described-ui").unwrap();
+    assert_eq!(solidcraft_ui_text::tr_by_id(PAGES[gallery.page].title), "Described UI");
+    frame(&ctx, &mut gallery, vec![]);
+    let mut visible = std::collections::BTreeSet::new();
+    for i in 0..45 {
+        let mut events = vec![egui::Event::PointerMoved(pos2(1200.0, 400.0))];
+        if i > 0 {
+            events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -100.0),
+                modifiers: Default::default(),
+                source: egui::MouseWheelSource::Unknown,
+                phase: egui::TouchPhase::Move,
+            });
+        }
+        for shape in frame(&ctx, &mut gallery, events).shapes {
+            if let egui::Shape::Text(text) = shape.shape
+                && shape.clip_rect.intersects(text.visual_bounding_rect())
+            {
+                visible.insert(text.galley.text().trim().to_owned());
+            }
+        }
+    }
+    for label in [
+        "The preview is ready.",
+        "Replay highlight",
+        "TABS AND STEPS",
+        "More",
+        "Options",
+        "Tool gallery",
+        "Cancel",
+        "Al 7075",
+        "Loading properties…",
+        "LAST 20 INTENTS",
+    ] {
+        assert!(visible.contains(label), "{label} was not visible while scrolling the example: {visible:?}");
+    }
+}
+
+#[test]
 fn every_page_draws_in_light_and_dark_with_the_theme_panel_open() {
     let ctx = context();
     let mut gallery = Gallery::new(&ctx);
