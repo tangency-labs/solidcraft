@@ -425,6 +425,69 @@ pub fn preset(s: &Session, k: &mut Mo, p: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// What the study command's parameters were last made from: the dialog's inputs and the design.
+#[derive(PartialEq)]
+struct StudyInputs {
+    design: (craft_plugin::DesignToken, usize),
+    name: String,
+    study: Option<String>,
+    steps: String,
+    tracks: Vec<(u64, usize, Vec<(u32, String)>, Vec<solidcraft_engine::doc::motion::StudyEasing>, Vec<Option<String>>)>,
+    configs: Vec<solidcraft_engine::doc::motion::StudyConfigKey>,
+    model_params: Vec<solidcraft_engine::doc::motion::StudyParamKey>,
+}
+
+thread_local! {
+    /// The last parameters [`study_params_now`] made, with what they were made from and their generation.
+    static STUDY_PARAMS: std::cell::RefCell<Option<(StudyInputs, Result<Value, String>, u64)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`study_params`] for the open dialog, made again only when its inputs or the design change.
+/// The dialog asks at every frame, twice, and freezing the units of every key point costs a
+/// lexer pass each: on a study with many keys that took a quarter of a frame while it played.
+/// Also returns a generation that changes whenever the parameters may have.
+fn study_params_now(
+    s: &Session,
+    name: &str,
+    study: Option<&str>,
+    steps: &str,
+    tracks: &[Track],
+    configs: &[solidcraft_engine::doc::motion::StudyConfigKey],
+    model_params: &[solidcraft_engine::doc::motion::StudyParamKey],
+) -> (Result<Value, String>, u64) {
+    let design = (s.design_token(), Arc::as_ptr(&s.doc) as usize);
+    let same = |m: &StudyInputs, design: &(craft_plugin::DesignToken, usize)| {
+        m.design == *design
+            && m.name == name
+            && m.study.as_deref() == study
+            && m.steps == steps
+            && m.tracks.len() == tracks.len()
+            && m.tracks.iter().zip(tracks).all(|((j, i, p, e, c), t)| (*j, *i, p, e, c) == (t.joint, t.index, &t.points, &t.easings, &t.curves))
+            && m.configs == configs
+            && m.model_params == model_params
+    };
+    STUDY_PARAMS.with_borrow_mut(|memo| {
+        if let Some((inputs, out, generation)) = memo.as_ref()
+            && same(inputs, &design)
+        {
+            return (out.clone(), *generation);
+        }
+        let out = study_params(s, name, study, steps, tracks, configs, model_params);
+        let generation = memo.as_ref().map_or(0, |(_, _, g)| g + 1);
+        let inputs = StudyInputs {
+            design,
+            name: name.to_owned(),
+            study: study.map(str::to_owned),
+            steps: steps.to_owned(),
+            tracks: tracks.iter().map(|t| (t.joint, t.index, t.points.clone(), t.easings.clone(), t.curves.clone())).collect(),
+            configs: configs.to_vec(),
+            model_params: model_params.to_vec(),
+        };
+        *memo = Some((inputs, out.clone(), generation));
+        (out, generation)
+    })
+}
+
 /// The study command's parameters.
 pub fn study_params(
     s: &Session,
@@ -1008,7 +1071,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
         host.request_frame_after(std::time::Duration::ZERO);
     }
     // The chart and the collision check, by the timeline.
-    let study_now = study_params(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
+    let (study_now, _) = study_params_now(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
     plot::rows(app, host, analysis, &study_now, step, playing, total, inputs);
     // Each keyed joint value owns a track card and its strip of keyframes.
     let now = step.round() as u32;
@@ -1091,7 +1154,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
         });
     }
     // Show the pose at this step (again when the step, the keys, or the design change).
-    let params = study_params(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
+    let (params, generation) = study_params_now(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
     if export {
         match &params {
             Ok(p) => export_animation(app, p.clone(), name),
@@ -1102,7 +1165,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
         use std::hash::{Hash, Hasher};
         let token = app.session.design_token();
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{params:?}").hash(&mut h);
+        generation.hash(&mut h);
         token.document_id.hash(&mut h);
         token.revision.hash(&mut h);
         h.finish()
@@ -1894,6 +1957,43 @@ mod tests {
         assert_eq!(p["keys"][0]["points"], json!([[0, "0 deg"], [30, "90 deg"]]));
         assert!(study_params(&s, "S", None, "x", &tracks, &[], &[]).is_err());
         assert!(study_params(&s, "S", None, "10", &[], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn the_dialog_makes_the_study_parameters_again_only_when_they_may_change() {
+        let mut s = Session::default();
+        for (name, x) in [("A", 0), ("B", 30)] {
+            s.execute("component.activate", &json!({"component": "root"})).unwrap();
+            s.execute("component.create", &json!({ "name": name })).unwrap();
+            s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        s.execute(
+            "joint.create",
+            &json!({"type": "revolute", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "B:1", "face": [40, 10, 0]}}),
+        )
+        .unwrap();
+        let mut tracks = vec![Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
+            joint: s.doc.assembly.joints[0].id,
+            index: 0,
+            points: vec![(0, "0 deg".into()), (30, "90 deg".into())],
+            easings: Vec::new(),
+            curves: Vec::new(),
+        }];
+        let now = |s: &Session, tracks: &[Track]| study_params_now(s, "Study1", None, "60", tracks, &[], &[]);
+        let (first, g) = now(&s, &tracks);
+        assert_eq!(first, study_params(&s, "Study1", None, "60", &tracks, &[], &[]));
+        assert_eq!(now(&s, &tracks), (first.clone(), g), "the same inputs and design");
+
+        tracks[0].points[1].1 = "45 deg".into();
+        let (moved, g2) = now(&s, &tracks);
+        assert_ne!(g2, g, "a key changed");
+        assert_eq!(moved.unwrap()["keys"][0]["points"][1][1], "45 deg");
+
+        s.execute("parameters.add", &json!({"name": "turn", "expression": "30 deg"})).unwrap();
+        let (_, g3) = now(&s, &tracks);
+        assert_ne!(g3, g2, "the design changed");
     }
 
     #[test]
