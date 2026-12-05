@@ -26,9 +26,7 @@
 use crate::blend::fillet_section::certificate::no_part_of_the_box;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::{v_hull, MAX_K, V3, VZ};
-use crate::blend::fillet_section::station::{
-    ders_basis_flat, ders_basis_into, knot, span, Nurbs, Partials, MAX_STACK_DEG,
-};
+use crate::blend::fillet_section::station::{ders_basis_into, knot, span, Nurbs, Partials};
 use crate::error::blend::{BlendFailure, SectionProof};
 use crate::error::geom::GeomFailure;
 use crate::error::{Result, SolidError};
@@ -132,7 +130,8 @@ pub(crate) fn middle_derivatives_into(
     non_rational: bool,
     hm: &mut [[Ivl; 4]],
 ) -> bool {
-    const MAX_DIM: usize = MAX_STACK_DEG + 1;
+    const STACK_DEG: usize = 8;
+    const MAX_DIM: usize = STACK_DEG + 1;
     let (la, lb) = (cn.p, cn.q);
     let nu_cols = la + 1;
     let nv_cols = lb + 1;
@@ -152,7 +151,7 @@ pub(crate) fn middle_derivatives_into(
     let mut tmp_heap = Vec::new();
 
     let (nu, nv, tmp): (&mut [Ivl], &mut [Ivl], &mut [[Ivl; 4]]) =
-        if la <= MAX_STACK_DEG && lb <= MAX_STACK_DEG {
+        if la <= STACK_DEG && lb <= STACK_DEG {
             let (Some(nu), Some(nv), Some(tmp)) = (
                 nu_stack.get_mut(..nu_cols * nu_cols),
                 nv_stack.get_mut(..nv_cols * nv_cols),
@@ -233,19 +232,24 @@ pub(crate) fn middle_derivatives_into(
 /// `Hm[a][b]` (x, y, z, w) of [`partials_over_piece`]: the homogeneous point derivatives of
 /// the piece (spans `ku`, `kv`) at `(um, vm)`, `a <= p`, `b <= q`, row by row.
 fn middle_derivatives(cn: &Nurbs, ku: usize, kv: usize, um: f64, vm: f64) -> Vec<[Ivl; 4]> {
-    let nu = ders_basis_flat(&cn.u, ku, cn.p, Ivl::from(um), cn.p);
-    let nv = ders_basis_flat(&cn.v, kv, cn.q, Ivl::from(vm), cn.q);
     let (la, lb) = (cn.p, cn.q);
+    let nu_cols = la + 1;
+    let nv_cols = lb + 1;
+    let mut nu = vec![IZ; nu_cols * nu_cols];
+    let mut nv = vec![IZ; nv_cols * nv_cols];
+    ders_basis_into(&cn.u, ku, la, Ivl::from(um), la, &mut nu);
+    ders_basis_into(&cn.v, kv, lb, Ivl::from(vm), lb, &mut nv);
     let hm_cols = lb + 1;
     let mut hm = vec![[IZ; 4]; (la + 1) * hm_cols];
     for a in 0..=la {
         for b in 0..=lb {
             let mut h = [IZ; 4];
-            for i in 0..=cn.p {
-                for j in 0..=cn.q {
+            for i in 0..=la {
+                let nui = nu.get(a * nu_cols + i).copied().unwrap_or(IZ);
+                for j in 0..=lb {
                     // ku >= p and kv >= q (sm_Span)
-                    let li = 4 * ((ku + i - cn.p) * cn.nv + (kv + j - cn.q));
-                    let c = nu.at(a as isize, i as isize) * nv.at(b as isize, j as isize);
+                    let li = 4 * ((ku + i - la) * cn.nv + (kv + j - lb));
+                    let c = nui * nv.get(b * nv_cols + j).copied().unwrap_or(IZ);
                     for (e, he) in h.iter_mut().enumerate() {
                         *he = *he + c * Ivl::from(pw_at(&cn.pw, li + e));
                     }
