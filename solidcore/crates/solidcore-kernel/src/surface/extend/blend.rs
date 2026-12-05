@@ -444,7 +444,8 @@ struct Piece {
 
 /// The span an ask along the spine runs (`span`, [`span_of_definition`]'s), or `None` for an
 /// ask that does not work, as a weight not positive: a station that does not solve, a foot
-/// off its support (`feet`, [`feet_on`]) or a span not proved. Work given up (a
+/// off its support (`feet`, [`feet_on`]), a span not proved, or one an invalid input or a
+/// routine's failure ([`SolidError::is_failed_routine`]) left without. Work given up (a
 /// cancellation, or a certificate that spent its work budget:
 /// [`SolidError::is_unported_or_cancelled`]) is passed on, never another ask.
 pub(super) fn span_of_ask(
@@ -455,7 +456,7 @@ pub(super) fn span_of_ask(
         Ok(span) if span.certified.is_finite() && feet(&span)? => span,
         Ok(_) | Err(SolidError::InvalidInput { .. }) => return Ok(None),
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(e) if e.upstream_status().is_some() => return Ok(None),
+        Err(e) if e.is_failed_routine() => return Ok(None),
         Err(e) => return Err(e),
     }))
 }
