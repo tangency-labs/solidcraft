@@ -745,6 +745,18 @@ fn a_drawings_line_group_is_set_as_one_undo_step_and_saved() {
     assert_eq!(run(&mut design(), "drawing.create", json!({"line_group": "1.4"}))["line_group"], "1.4");
 }
 
+/// Picking ANSI B paper does not change the template's line group. An explicit group still wins.
+#[test]
+fn ansi_paper_keeps_the_template_line_group() {
+    let mut params = json!({
+        "template": "iso-a3-part",
+        "first_sheet_paper": {"size": {"standard": "ansi_b"}, "orientation": "landscape"},
+    });
+    assert_eq!(run(&mut design(), "drawing.create", params.clone())["line_group"], "0.5");
+    params["line_group"] = json!("0.7");
+    assert_eq!(run(&mut design(), "drawing.create", params)["line_group"], "0.7");
+}
+
 const LINE_GROUP_REFUSED: &str = "`line_group` must be one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2";
 
 /// A line group that isn't one of ISO 128's is refused in one wording, after its key, whether the
