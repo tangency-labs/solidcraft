@@ -123,9 +123,11 @@ trim. The original endpoint handles and ordinal face aliases are retired.
 
 In the Form editor, **Thicken** duplicates an open base cage and joins the two
 skins at their rims. **Thickness** sets how far each copied control point moves
-along its cage normal. With smooth rims, subdivision rounds the join, so the
-finished wall can be thinner than that distance. Select **Sharp rims** to crease
-the join. Use **Reverse** to move the copy to the other side.
+along its cage normal. With **Sharp rims** off, existing rim creases keep their
+sharpness on both skins. Subdivision rounds uncreased rim edges, so the
+finished wall can be thinner than the cage offset. Turn **Sharp rims** on to
+give every rim edge full sharpness on both skins. Use **Reverse** to move the
+copy to the other side.
 
 To offset the fitted CAD surface by a specified distance, finish the open Form
 and apply **Surface Thicken** to the fitted sheet. A negative thickness reverses the offset. The
