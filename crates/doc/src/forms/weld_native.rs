@@ -2,10 +2,11 @@
 use super::{Definition, EdgeCurve, FittedSource, RefinedWeldSeam, convert_source, edge_curve};
 use crate::kernel::history::{BodyHistory, EdgeOrigin, FaceOrigin};
 use crate::{DocError, Document, FeatureId, FeatureKind, Result, kernel};
-use solidcore_record::Vec3;
-use solidcore_record::brep::{Curve, Shell};
-use solidcraft_geom::bspline::{CurveN, rational_rim_gap, rational_rim_to_native_gap};
+use solidcraft_geom::bspline::CurveN;
 use solidcraft_geom::subdivision::hierarchy::FreeRimSide;
+use solidcraft_kernel::api::Vec3;
+use solidcraft_kernel::api::record::brep::{Curve, Shell};
+use solidcraft_kernel::curves::{rational_rim_gap, rational_rim_to_native_gap};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAP_TOLERANCE: f64 = 1e-8;

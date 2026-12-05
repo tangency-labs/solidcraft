@@ -3,7 +3,7 @@ use super::{Definition, FittedSource, convert_source, stitched_roots};
 use crate::{DocError, Result, kernel};
 use solidcraft_geom::Vec3Geom;
 use solidcraft_geom::subdivision::hierarchy::BoundaryCollapse;
-use solidcraft_kernel::api::record::{Vec3, brep::Surface};
+use solidcraft_kernel::api::{Vec3, record::brep::Surface};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Exact native preview and stable target/neighbor identities.

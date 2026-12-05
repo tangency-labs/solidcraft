@@ -2,7 +2,7 @@
 use super::{Element, context, live_cad};
 use crate::SolveApp;
 use solidcraft_engine::geom::brep::ray;
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::record::brep::Brep;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};

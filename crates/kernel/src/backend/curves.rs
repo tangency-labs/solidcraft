@@ -1,11 +1,12 @@
 //! solidcore's curves and fitting ([`Curves`]): each the solidcore-ops call this crate's callers
 //! made before the interface existed, its refusal's words kept whole.
 
-use solidcore_ops::{curve, curve_fit, fit_projection, pcurve, point_identity, spline};
+use solidcore_ops::{curve, curve_fit, fit_projection, pcurve, point_identity, rational_rim, spline};
 use solidcore_record::brep::{Curve, Curve2};
 use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
 use solidcore_record::projection::PlanarSpline;
 use solidcore_record::{Plane, Seg2, Vec2};
+use solidcraft_kernel_api::curves::{RationalCurveRef, RimError, RimPiece};
 use solidcraft_kernel_api::{CurveRefused, CurveSample, Curves};
 
 use super::Solidcore;
@@ -15,7 +16,49 @@ fn refused(e: solidcore_ops::Error) -> CurveRefused {
     CurveRefused(e.to_string())
 }
 
+fn rim_curve(source: RationalCurveRef<'_>) -> rational_rim::Curve<'_> {
+    rational_rim::Curve { degree: source.degree, knots: source.knots, ctrl: source.controls }
+}
+
+fn rim_pieces<'a>(source: impl ExactSizeIterator<Item = RimPiece<'a>>) -> Result<Vec<([f64; 2], rational_rim::Curve<'a>)>, RimError> {
+    // Limit the descriptor array before allocating. The kernel checks the knot and control data.
+    const MAX_PIECES: usize = 512;
+    if !(1..=MAX_PIECES).contains(&source.len()) {
+        return Err(RimError::Invalid("rational rim requires a bounded complete piece sequence".into()));
+    }
+    Ok(source.take(MAX_PIECES + 1).map(|(range, curve)| (range, rim_curve(curve))).collect())
+}
+
+fn rim_error(error: rational_rim::SplineError) -> RimError {
+    match error {
+        rational_rim::SplineError::Invalid(message) => RimError::Invalid(message),
+        rational_rim::SplineError::TooLarge(message) => RimError::TooLarge(message),
+    }
+}
+
 impl Curves for Solidcore {
+    fn rational_rim_gap(
+        &self,
+        first: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+        second: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+        reversed: [bool; 2],
+        tolerance: f64,
+        work: &mut usize,
+    ) -> Result<Option<f64>, RimError> {
+        rational_rim::rational_rim_gap(&rim_pieces(first)?, &rim_pieces(second)?, reversed, tolerance, work).map_err(rim_error)
+    }
+
+    fn rational_rim_to_native_gap(
+        &self,
+        fitted: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+        native: RationalCurveRef<'_>,
+        reversed: [bool; 2],
+        tolerance: f64,
+        work: &mut usize,
+    ) -> Result<Option<f64>, RimError> {
+        rational_rim::rational_rim_to_native_gap(&rim_pieces(fitted)?, &rim_curve(native), reversed, tolerance, work).map_err(rim_error)
+    }
+
     fn piece_plane_crossings(&self, pieces: &[(&Curve, [f64; 2])], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused> {
         curve::piece_plane_crossings(pieces, plane).map_err(refused)
     }
