@@ -28,6 +28,7 @@
 
 mod view_tools;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1143,6 +1144,12 @@ pub(crate) enum Mark {
         width_mm: f64,
         bounds: Aabb2,
     },
+    /// A patterned stroke keeps its octave-flattened source for the pixel-width cap floor.
+    Dashed {
+        stroke: DashedStroke,
+        width_mm: f64,
+        bounds: Aabb2,
+    },
     /// Triangles, and the outlines they fill, stroked a hair wide so their edges are smooth.
     Fill {
         triangles: Vec<[Vec2; 3]>,
@@ -1159,6 +1166,68 @@ pub(crate) enum Mark {
         clip: Option<Clip>,
         within: Aabb2,
     },
+}
+
+/// Each run keeps its cheap culling box, just as an ordinary line mark does.
+#[derive(Debug)]
+struct DashRun {
+    points: Vec<Vec2>,
+    bounds: Aabb2,
+}
+
+impl DashRun {
+    fn new(points: Vec<Vec2>) -> Self {
+        Self { bounds: bounds_of(&points), points }
+    }
+}
+
+#[derive(Debug)]
+struct ScaledDashes {
+    width_mm: f64,
+    runs: Vec<DashRun>,
+}
+
+/// Geometry stays cached per octave; only below-pixel dashes need an exact-width
+/// cache. Normal, highlighted, moving and preview paint all reuse these runs.
+#[derive(Debug)]
+pub(crate) struct DashedStroke {
+    points: Vec<Vec2>,
+    closed: bool,
+    pattern: Dashes,
+    ordinary: Vec<DashRun>,
+    scaled: RefCell<Option<ScaledDashes>>,
+}
+
+impl DashedStroke {
+    fn with_runs(&self, paper_width: f64, painted_width: f64, budget: &mut usize, mut draw: impl FnMut(&DashRun)) -> Result<(), Fault> {
+        if painted_width <= paper_width {
+            for run in &self.ordinary {
+                draw(run);
+            }
+            return Ok(());
+        }
+        let mut cache = self.scaled.try_borrow_mut().map_err(|_| Fault::Invalid("the sheet's dash cache is already in use".into()))?;
+        if cache.as_ref().is_none_or(|cached| cached.width_mm != painted_width) {
+            // Wider caps only shrink the original centreline intervals. Limit each
+            // cache to its prevalidated ordinary point count, so all cached runs
+            // together stay within the original aggregate MAX_POINTS budget.
+            let ordinary_count: usize = self.ordinary.iter().map(|run| run.points.len()).sum();
+            let allowed = (*budget).min(ordinary_count);
+            let mut left = allowed;
+            let runs = dashed(&self.points, self.closed, &self.pattern.under_round_caps(painted_width), &mut left)?;
+            *budget = budget.checked_sub(allowed - left).ok_or(Fault::TooMany)?;
+            *cache = Some(ScaledDashes { width_mm: painted_width, runs: runs.into_iter().map(DashRun::new).collect() });
+        } else if let Some(cached) = cache.as_ref() {
+            let count: usize = cached.runs.iter().map(|run| run.points.len()).sum();
+            *budget = budget.checked_sub(count).ok_or(Fault::TooMany)?;
+        }
+        if let Some(cached) = cache.as_ref() {
+            for run in &cached.runs {
+                draw(run);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Marks {
@@ -1244,6 +1313,7 @@ impl Marks {
     ) {
         let hair = 1.0 / ppp.max(0.1);
         let mut mesh = egui::Mesh::default();
+        let mut dash_budget = MAX_POINTS;
         for (index, mark) in self.marks.iter().enumerate() {
             if skip_callouts && self.on_parent.get(index).copied().unwrap_or(false) {
                 continue;
@@ -1261,6 +1331,28 @@ impl Marks {
                     let width = ((width_mm * at.scale) as f32).max(hair);
                     let points: Vec<Pos2> = points.iter().map(|p| at.screen(*p)).collect();
                     round_line(painter, &points, *closed, Stroke::new(width, ink));
+                }
+                Mark::Dashed { stroke, width_mm, bounds } => {
+                    let scaled_width = (*width_mm * at.scale) as f32;
+                    let width = scaled_width.max(hair);
+                    let cap_width = if scaled_width < hair { f64::from(hair) / at.scale } else { *width_mm };
+                    if !bounds.inflated(cap_width).meets(&visible) {
+                        continue;
+                    }
+                    // The dash intervals use the width actually painted, including the floor.
+                    // Flattened curves, glyphs and fills retain their octave cache.
+                    let mut draw = |run: &DashRun| {
+                        if !run.bounds.inflated(cap_width).meets(&visible) {
+                            return;
+                        }
+                        let points: Vec<Pos2> = run.points.iter().map(|p| at.screen(*p)).collect();
+                        round_line(painter, &points, false, Stroke::new(width, ink));
+                    };
+                    if stroke.with_runs(*width_mm, cap_width, &mut dash_budget, &mut draw).is_err() {
+                        // A busy or over-budget cache must not remove existing paint.
+                        // These ordinary runs were already checked when the marks were built.
+                        stroke.ordinary.iter().for_each(draw);
+                    }
                 }
                 Mark::Fill { triangles, outlines, bounds } => {
                     if !bounds.meets(&visible) {
@@ -1582,10 +1674,16 @@ fn marks_owned_detail(scene: &Scene, tol: f64, detail: bool) -> Result<(Vec<Mark
                     let points = flatten(path, tol, &mut budget)?;
                     match pattern {
                         Some(dashes) => {
-                            // Each dash's round caps lie within its length, as the writers draw it.
-                            for points in dashed(&points, *closed, &dashes.under_round_caps(*width_mm), &mut budget)? {
-                                out.push(line(points, false, *width_mm));
-                            }
+                            let ordinary = dashed(&points, *closed, &dashes.under_round_caps(*width_mm), &mut budget)?;
+                            let bounds = bounds_of(&points);
+                            let stroke = DashedStroke {
+                                points,
+                                closed: *closed,
+                                pattern: dashes.clone(),
+                                ordinary: ordinary.into_iter().map(DashRun::new).collect(),
+                                scaled: RefCell::new(None),
+                            };
+                            out.push(Mark::Dashed { stroke, width_mm: *width_mm, bounds });
                         }
                         None => out.push(line(points, *closed, *width_mm)),
                     }

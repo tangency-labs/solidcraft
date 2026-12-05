@@ -2583,6 +2583,15 @@ fn square(at: Vec2, side: f64) -> Loop2 {
     Loop2 { segs: (0..4).map(|i| Seg2::Line { a: p[i], b: p[(i + 1) % 4] }).collect() }
 }
 
+/// The same ordinary-width runs as before: a cached pattern stores its original
+/// runs together, while a solid mark stores one. Their geometric expectations stay unchanged.
+fn ordinary_line_runs(mark: &Mark) -> Box<dyn Iterator<Item = &Vec<Vec2>> + '_> {
+    match mark {
+        Mark::Line { points, .. } => Box::new(std::iter::once(points)),
+        Mark::Dashed { stroke, .. } => Box::new(stroke.ordinary.iter().map(|run| &run.points)),
+        _ => Box::new(std::iter::empty()),
+    }
+}
 /// A stroke, a dashed stroke, an arc and a fill with a hole each become what they are: the dashes
 /// at their lengths, the arc within the tolerance, the fill's triangles its area.
 #[test]
@@ -2611,7 +2620,7 @@ fn marks_draw_each_item_of_the_scene() {
     };
     let marks = Marks::of(&scene, 7, 0.01);
     assert!(marks.error.is_none(), "{:?}", marks.error);
-    let lines: Vec<&Vec<Vec2>> = marks.marks.iter().filter_map(|m| if let Mark::Line { points, .. } = m { Some(points) } else { None }).collect();
+    let lines: Vec<&Vec<Vec2>> = marks.marks.iter().flat_map(ordinary_line_runs).collect();
     assert_eq!(lines.len(), 1 + 3 + 1, "the line, three dashes, the arc");
     // Each 5 mm dash is drawn 0.35 mm shorter about its middle, so its round caps end it at 5 mm:
     // from 0.175 + 10k to 4.825 + 10k.
@@ -2684,11 +2693,8 @@ fn a_chain_line_keeps_its_dots_under_round_caps() {
     };
     let marks = Marks::of(&scene, 7, 0.01);
     assert!(marks.error.is_none(), "{:?}", marks.error);
-    let ends: Vec<(f64, f64)> = marks
-        .marks
-        .iter()
-        .filter_map(|m| if let Mark::Line { points, .. } = m { Some((points.first()?.x, points.last()?.x)) } else { None })
-        .collect();
+    let ends: Vec<(f64, f64)> =
+        marks.marks.iter().flat_map(ordinary_line_runs).filter_map(|points| Some((points.first()?.x, points.last()?.x))).collect();
     let expected = [(0.25, 11.75), (13.75, 13.75), (15.75, 27.25), (29.25, 29.25)];
     assert!(ends.len() == expected.len() && ends.iter().zip(expected).all(|(a, b)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9), "{ends:?}");
 }
@@ -2711,11 +2717,8 @@ fn a_dotted_line_starts_on_its_dot() {
     };
     let marks = Marks::of(&scene, 7, 0.01);
     assert!(marks.error.is_none(), "{:?}", marks.error);
-    let ends: Vec<(f64, f64)> = marks
-        .marks
-        .iter()
-        .filter_map(|m| if let Mark::Line { points, .. } = m { Some((points.first()?.x, points.last()?.x)) } else { None })
-        .collect();
+    let ends: Vec<(f64, f64)> =
+        marks.marks.iter().flat_map(ordinary_line_runs).filter_map(|points| Some((points.first()?.x, points.last()?.x))).collect();
     assert_eq!(ends, [(0.0, 0.0), (2.0, 2.0)]);
 }
 
@@ -2736,7 +2739,7 @@ fn the_plate_sheet_draws_its_lines_and_text() {
     let paper = Aabb2 { min: Vec2::ZERO, max: Vec2::new(420.0, 297.0) }.inflated(1.0);
     for m in &marks.marks {
         let b = match m {
-            Mark::Line { bounds, .. } | Mark::Fill { bounds, .. } => bounds,
+            Mark::Line { bounds, .. } | Mark::Dashed { bounds, .. } | Mark::Fill { bounds, .. } => bounds,
             Mark::Picture { rect, .. } => rect,
         };
         assert!(paper.contains(b.min) && paper.contains(b.max), "{b:?}");
@@ -3373,4 +3376,138 @@ fn edit_view_lists_the_bodies_and_a_tick_chooses_what_it_draws() {
     apply(&mut h);
     assert_eq!(shows(&h), solidcraft_engine::doc::drawing_view::Shows::All);
     assert_eq!(hidden_bodies(&h, view), Some(Vec::new()), "and leaves nothing out");
+}
+
+/// The ordinary [3,0.75] hidden pattern has a 4.5 px period at 1.2 physical px/mm.
+/// Its 0.9 px gap must remain 0.9 px after the 0.25 mm stroke is widened from 0.3 to
+/// one pixel. Compensating for only 0.25 mm leaves 0.2 px instead.
+#[test]
+fn pixel_floor_preserves_native_dash_gaps_within_an_octave_and_at_hidpi() {
+    fn caps(shape: &egui::Shape, out: &mut Vec<(Pos2, f32)>) {
+        match shape {
+            egui::Shape::Circle(circle) => out.push((circle.center, circle.radius)),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| caps(shape, out)),
+            _ => {}
+        }
+    }
+    let center = Vec2::new(40.0, 40.0);
+    let arc = Seg2::Arc { center, radius: 20.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 };
+    let points: Vec<_> = (0..=2912).map(|i| arc.point_at(f64::from(i) / 2912.0)).collect();
+    let chords: Vec<_> = points.windows(2).map(|pair| Seg2::Line { a: pair[0], b: pair[1] }).collect();
+    let paths = [vec![Seg2::Line { a: Vec2::new(10.0, 40.0), b: Vec2::new(50.0, 40.0) }], vec![arc], chords];
+    for path in paths {
+        let scene = Scene::new(
+            Vec2::new(100.0, 100.0),
+            vec![Group {
+                object: 1,
+                kind: ObjectKind::View,
+                items: vec![Item::Stroke {
+                    path,
+                    closed: false,
+                    width_mm: 0.25,
+                    pattern: Some(Dashes { lengths_mm: vec![3.0, 0.75], phase_mm: 0.0 }),
+                }],
+            }],
+        );
+        let marks = Marks::of(&scene, 1, 0.0001);
+        assert!(marks.error.is_none());
+        let Mark::Dashed { stroke, .. } = &marks.marks[0] else { panic!("expected a patterned mark") };
+        let original = stroke.points.as_ptr();
+        // 1.1 and 1.2 physical px/mm have the same flattening octave; switching
+        // only device scale must still update the exact cap-width cache.
+        assert_eq!((0.2_f64 / 1.1).log2().floor(), (0.2_f64 / 1.2).log2().floor());
+        for (scale, ppp) in [(1.2, 1.0_f32), (1.1, 1.0), (0.6, 2.0), (1.2, 2.0), (10.0, 1.0)] {
+            let at = OnScreen { centre: pos2(20.0, 900.0), target: Vec2::ZERO, scale };
+            let visible = Aabb2 { min: Vec2::ZERO, max: scene.size_mm };
+            let ctx = egui::Context::default();
+            let output = frame_on(
+                &ctx,
+                egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1200.0))), ..Default::default() },
+                |ui| {
+                    marks.paint(ui.painter(), &at, visible, Color32::BLACK, ppp, &PictureTextures::default());
+                },
+            );
+            let mut ends = Vec::new();
+            for shape in output.shapes {
+                caps(&shape.shape, &mut ends);
+            }
+            assert!(ends.len() >= 4);
+            let gap = (ends[1].0.distance(ends[2].0) - ends[1].1 - ends[2].1) * ppp;
+            let expected = 0.75 * scale * f64::from(ppp);
+            assert!((f64::from(gap) - expected).abs() < 0.02, "scale={scale}, ppp={ppp}, gap={gap}, expected={expected}");
+            let width = ends[0].1 * 2.0 * ppp;
+            assert!((f64::from(width) - (0.25 * scale * f64::from(ppp)).max(1.0)).abs() < 1e-5);
+            assert_eq!(stroke.points.as_ptr(), original, "zoom reuses the octave-flattened source");
+            if 0.25 * scale * f64::from(ppp) < 1.0 {
+                let cached = stroke.scaled.borrow().as_ref().unwrap().runs.as_ptr();
+                // Selected/hovered paint must reuse the same runs, too.
+                let _ = frame_on(&ctx, egui::RawInput::default(), |ui| {
+                    marks.paint_lit(ui.painter(), &at, visible, ppp, &PictureTextures::default(), &[1], Color32::RED);
+                });
+                assert_eq!(stroke.scaled.borrow().as_ref().unwrap().runs.as_ptr(), cached);
+            }
+        }
+    }
+}
+
+#[test]
+fn pixel_floor_dash_cache_keeps_short_dots_phase_and_point_limits() {
+    let pattern = Dashes { lengths_mm: vec![0.5, 1.5], phase_mm: 0.25 };
+    let points = vec![Vec2::ZERO, Vec2::new(4.0, 0.0)];
+    let mut budget = MAX_POINTS;
+    let ordinary = dashed(&points, false, &pattern.under_round_caps(0.5), &mut budget).unwrap();
+    let stroke =
+        DashedStroke { points, closed: false, pattern, ordinary: ordinary.into_iter().map(DashRun::new).collect(), scaled: RefCell::new(None) };
+    for width in [1.0, 2.0, 0.5] {
+        let mut budget = MAX_POINTS;
+        let mut dots = Vec::new();
+        stroke.with_runs(0.5, width, &mut budget, |run| dots.push(run.points.clone())).unwrap();
+        assert_eq!(dots, [vec![Vec2::ZERO, Vec2::ZERO], vec![Vec2::new(2.0, 0.0), Vec2::new(2.0, 0.0)]]);
+    }
+    let mut emitted = false;
+    assert!(matches!(stroke.with_runs(0.5, 1.0, &mut 0, |_| emitted = true), Err(Fault::TooMany)));
+    assert!(!emitted, "the point limit is checked before painting any cached runs");
+    assert_eq!(stroke.scaled.borrow().as_ref().unwrap().width_mm, 2.0, "an over-budget replacement is never cached");
+}
+
+#[test]
+fn pixel_floor_dash_cache_culls_each_run_and_keeps_ordinary_paint_on_failure() {
+    fn circle_count(shape: &egui::Shape) -> usize {
+        match shape {
+            egui::Shape::Circle(_) => 1,
+            egui::Shape::Vec(shapes) => shapes.iter().map(circle_count).sum(),
+            _ => 0,
+        }
+    }
+    let scene = Scene::new(
+        Vec2::new(1200.0, 100.0),
+        vec![Group {
+            object: 1,
+            kind: ObjectKind::View,
+            items: vec![Item::Stroke {
+                path: vec![Seg2::Line { a: Vec2::new(0.0, 10.0), b: Vec2::new(1000.0, 10.0) }],
+                closed: false,
+                width_mm: 0.25,
+                pattern: Some(Dashes { lengths_mm: vec![3.0, 0.75], phase_mm: 0.0 }),
+            }],
+        }],
+    );
+    let marks = Marks::of(&scene, 1, 0.01);
+    let Mark::Dashed { stroke, .. } = &marks.marks[0] else { panic!("expected a patterned mark") };
+    let ctx = egui::Context::default();
+    let at = OnScreen { centre: pos2(20.0, 100.0), target: Vec2::ZERO, scale: 1.2 };
+    let visible = Aabb2 { min: Vec2::new(0.0, 9.0), max: Vec2::new(3.0, 11.0) };
+    let paint = || {
+        frame_on(&ctx, egui::RawInput::default(), |ui| {
+            marks.paint(ui.painter(), &at, visible, Color32::BLACK, 1.0, &PictureTextures::default());
+        })
+        .shapes
+        .into_iter()
+        .map(|shape| circle_count(&shape.shape))
+        .sum::<usize>()
+    };
+    assert_eq!(paint(), 2, "only the first dash's two caps are submitted, not every offscreen dash");
+    let busy = stroke.scaled.borrow_mut();
+    assert_eq!(paint(), 2, "a cache failure falls back to the checked ordinary run instead of omitting it");
+    drop(busy);
 }
