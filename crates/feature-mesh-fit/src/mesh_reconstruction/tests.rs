@@ -1418,23 +1418,31 @@ fn cube_with(extra: &[Vec3], without: &[[u32; 3]], faces: &[[u32; 3]]) -> (Vec<V
     (positions, CUBE_SIDES.iter().filter(|t| !without.contains(t)).chain(faces).copied().collect())
 }
 
-/// A needle left over on sides the kept triangles already close is dropped, as it was before
-/// needles were kept: the cube converts. Each case failed while every leftover needle was kept.
-#[test]
-fn needles_on_closed_sides_are_dropped() {
+/// A source with a needle left over on sides the kept triangles already close, and that needle:
+/// a stray needle, a fin pair, a needle given twice and a stray needle on a split side. Each
+/// failed while every leftover needle was kept.
+type NeedleCase = (&'static str, Vec3, &'static [[u32; 3]], &'static [[u32; 3]], &'static [[u32; 3]]);
+
+fn needles_on_closed_sides() -> [NeedleCase; 4] {
     // P is 1e-7 off the top's diagonal 4-6; b is 7e-7 off it; M is 5e-7 above the top edge 4-5.
     let p = Vec3::new(5., 5. + 1e-7, 10.);
     let b = Vec3::new(5. - 5e-7, 5. + 5e-7, 10.);
     let m = Vec3::new(5., 0., 10. + 5e-7);
-    let cases: [(&str, Vec3, &[[u32; 3]], &[[u32; 3]]); 4] = [
-        ("a stray needle", p, &[], &[[4, 5, 6], [4, 6, 7], [4, 6, 8]]),
-        ("a fin pair of needles", p, &[], &[[4, 5, 6], [4, 6, 7], [4, 6, 8], [6, 4, 8]]),
+    [
+        ("a stray needle", p, &[], &[[4, 5, 6], [4, 6, 7], [4, 6, 8]], &[[4, 6, 8]]),
+        ("a fin pair of needles", p, &[], &[[4, 5, 6], [4, 6, 7], [4, 6, 8], [6, 4, 8]], &[[4, 6, 8], [6, 4, 8]]),
         // The first copy splits [4, 5, 6] on 4-6; the second finds no triangle left there.
-        ("a needle given twice", b, &[], &[[4, 5, 6], [4, 8, 7], [8, 6, 7], [4, 6, 8], [4, 6, 8]]),
+        ("a needle given twice", b, &[], &[[4, 5, 6], [4, 8, 7], [8, 6, 7], [4, 6, 8], [4, 6, 8]], &[[4, 6, 8]]),
         // The top and the front wall already run 4-5 through M.
-        ("a stray needle on a split side", m, &[[0, 5, 4]], &[[0, 5, 8], [0, 8, 4], [4, 8, 6], [8, 5, 6], [4, 6, 7], [4, 5, 8]]),
-    ];
-    for (name, point, without, faces) in cases {
+        ("a stray needle on a split side", m, &[[0, 5, 4]], &[[0, 5, 8], [0, 8, 4], [4, 8, 6], [8, 5, 6], [4, 6, 7], [4, 5, 8]], &[[4, 5, 8]]),
+    ]
+}
+
+/// A needle left over on sides the kept triangles already close is dropped, as it was before
+/// needles were kept: the cube converts.
+#[test]
+fn needles_on_closed_sides_are_dropped() {
+    for (name, point, without, faces, _) in needles_on_closed_sides() {
         let (positions, triangles) = cube_with(&[point], without, faces);
         let mut k = Kernel::default();
         let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1443,9 +1451,177 @@ fn needles_on_closed_sides_are_dropped() {
     }
 }
 
+/// Where the kept triangles close the mesh without the leftover needles, keeping needles changes
+/// nothing: the source welds to exactly the mesh it welds to without them, as before #26884.
+/// Every case here failed on #26884's code, which kept each leftover needle.
+#[test]
+fn leftover_needles_change_nothing_where_the_mesh_closes_without_them() {
+    for (name, point, without, faces, leftover) in needles_on_closed_sides() {
+        let (positions, triangles) = cube_with(&[point], without, faces);
+        let mut bare = triangles.clone();
+        for needle in leftover {
+            let i = bare.iter().rposition(|t| t == needle).unwrap_or_else(|| panic!("{name}: {needle:?}"));
+            bare.remove(i);
+        }
+        let with = weld(&positions, &triangles, 0.05).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let without = weld(&positions, &bare, 0.05).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(with.positions, without.positions, "{name}");
+        assert_eq!(with.triangles, without.triangles, "{name}");
+    }
+}
+
+/// A group of leftover needles is kept only when every side it touches had at most one kept
+/// triangle, ends with exactly two, and at least one side had one; otherwise the whole group is
+/// dropped. Each case fails one clause. Corners a b c d e are 0 to 4; the diamond's needles share
+/// a-c, and a kept triangle runs each of its four outer sides.
+#[test]
+fn a_needle_group_is_kept_only_where_it_closes_the_mesh() {
+    let (a, b, c, d, e) = (0, 1, 2, 3, 4);
+    let diamond = [[a, c, b], [a, d, c]];
+    let outer = [((a, b), 1), ((b, c), 1), ((a, d), 1), ((c, d), 1)];
+    let tetrahedron = [[a, b, c], [a, d, b], [b, d, c], [a, c, d]];
+    let cases: [(&str, &[((u32, u32), usize)], &[[u32; 3]], &[[u32; 3]]); 7] = [
+        ("the diamond closes its four outer sides", &outer, &diamond, &diamond),
+        ("one needle leaves its long side with one use", &outer, &diamond[..1], &[]),
+        // `resolve_slivers` never leaves this state (a needle waits only while its long side has
+        // 0 or 2+ users), but the rule must still hold for it.
+        ("a kept triangle on the long side makes three uses", &[((a, b), 1), ((b, c), 1), ((a, d), 1), ((c, d), 1), ((a, c), 1)], &diamond, &[]),
+        ("a side with two kept triangles is already closed", &[((a, b), 1), ((b, c), 2), ((a, d), 1), ((c, d), 1)], &diamond, &[]),
+        ("needles that close only each other touch no kept triangle", &[], &tetrahedron, &[]),
+        (
+            "a stray needle on the diamond's long side drops the whole group",
+            &[((a, b), 1), ((b, c), 1), ((a, d), 1), ((c, d), 1), ((a, e), 1), ((c, e), 1)],
+            &[[a, c, b], [a, d, c], [a, c, e]],
+            &[],
+        ),
+        (
+            "a group apart from the diamond is judged on its own",
+            &[((a, b), 1), ((b, c), 1), ((a, d), 1), ((c, d), 1), ((5, 6), 2), ((6, 7), 1), ((5, 7), 1)],
+            &[[a, c, b], [a, d, c], [5, 6, 7]],
+            &diamond,
+        ),
+    ];
+    for (name, before, needles, restored) in cases {
+        let mut users = BTreeMap::<(u32, u32), Vec<usize>>::new();
+        for &((u, v), n) in before {
+            users.insert((u.min(v), u.max(v)), (0..n).collect());
+        }
+        let mut kept = vec![[90, 91, 92]];
+        restore_closing_needles(&mut kept, &users, needles.to_vec());
+        let mut added = kept.split_off(1);
+        added.sort_unstable();
+        let mut expected = restored.to_vec();
+        expected.sort_unstable();
+        assert_eq!(added, expected, "{name}");
+    }
+}
+
+/// Each arrangement of `extras` among `base`: every order of the extras, put first, last, or
+/// spread through the base.
+fn placements(base: &[[u32; 3]], extras: &[[u32; 3]]) -> Vec<Vec<[u32; 3]>> {
+    fn orders(items: &[[u32; 3]]) -> Vec<Vec<[u32; 3]>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        (0..items.len())
+            .flat_map(|i| {
+                let mut rest = items.to_vec();
+                let first = rest.remove(i);
+                orders(&rest).into_iter().map(move |mut tail| {
+                    tail.insert(0, first);
+                    tail
+                })
+            })
+            .collect()
+    }
+    let mut result = Vec::new();
+    for order in orders(extras) {
+        result.push(order.iter().chain(base).copied().collect());
+        result.push(base.iter().chain(&order).copied().collect());
+        let mut spread = base.to_vec();
+        for (k, &t) in order.iter().enumerate().rev() {
+            spread.insert((k + 1) * base.len() / (order.len() + 1), t);
+        }
+        result.push(spread);
+    }
+    result
+}
+
+/// Each triangle order, and each corner each triangle starts on, converts alike: slivers wait for
+/// the triangle they split in whatever order they come.
+#[test]
+fn needle_cases_convert_in_any_order() {
+    let mut sources: Vec<(String, Vec<Vec3>, Vec<[u32; 3]>)> = needles_on_closed_sides()
+        .into_iter()
+        .map(|(name, point, without, faces, _)| {
+            let (positions, triangles) = cube_with(&[point], without, faces);
+            (name.to_string(), positions, triangles)
+        })
+        .collect();
+    for h in [1e-7, 1e-6] {
+        let (positions, triangles) = cube_with_needle_diamond(h);
+        sources.push((format!("the diamond at h {h}"), positions, triangles));
+    }
+    for (name, positions, triangles) in sources {
+        let n = triangles.len();
+        let mut orders: Vec<Vec<[u32; 3]>> = vec![triangles.iter().rev().copied().collect()];
+        for shift in [1, 3, 7, n - 1] {
+            let mut order = triangles.clone();
+            order.rotate_left(shift % n);
+            orders.push(order);
+        }
+        orders.push(triangles.iter().step_by(2).chain(triangles.iter().skip(1).step_by(2)).copied().collect());
+        for turn in 1..3 {
+            orders.push(
+                triangles
+                    .iter()
+                    .map(|t| {
+                        let mut t = *t;
+                        t.rotate_left(turn);
+                        t
+                    })
+                    .collect(),
+            );
+        }
+        for (o, order) in orders.iter().enumerate() {
+            let mut k = Kernel::default();
+            let result = reconstruct(&mut k, &positions, order, 0.05).unwrap_or_else(|e| panic!("{name}, order {o}: {e}"));
+            assert_eq!(result.body.face_list().len(), 6, "{name}, order {o}");
+            assert_volume(&mut k, &mut { result.body }, 1000., 1e-7);
+        }
+    }
+    // Three needles in a chain on a top split at a, b1, b2, c, d: no kept triangle runs a-c or
+    // a-b2, so all three wait and are kept as one group.
+    let h = 1e-6;
+    let chain = [Vec3::new(2., 5., 10.), Vec3::new(3.5, 5. + h, 10.), Vec3::new(5., 5. + h, 10.), Vec3::new(8., 5., 10.), Vec3::new(6., 5. - h, 10.)];
+    let (a, b1, b2, c, d) = (8, 9, 10, 11, 12);
+    let top = [[4, a, 7], [7, a, b1], [7, b1, b2], [7, b2, 6], [6, b2, c], [5, 6, c], [4, 5, d], [4, d, a], [5, c, d]];
+    let needles = [[a, d, c], [a, c, b2], [a, b2, b1]];
+    let (positions, base) = cube_with(&chain, &[], &top);
+    let welded = weld(&positions, &base.iter().chain(&needles).copied().collect::<Vec<_>>(), 0.05).unwrap();
+    assert_eq!(welded.triangles.len(), 22);
+    for (o, order) in placements(&base, &needles).iter().enumerate() {
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &positions, order, 0.05).unwrap_or_else(|e| panic!("the needle chain, order {o}: {e}"));
+        assert_eq!(result.body.face_list().len(), 6, "the needle chain, order {o}");
+        assert_volume(&mut k, &mut { result.body }, 1000., 1e-7);
+    }
+    // #25747's chained slivers, one waiting for the other's split, in every placement.
+    let positions = [Vec3::ZERO, Vec3::new(4., 0., 0.), Vec3::new(0., 4., 0.), Vec3::new(0., 0., 4.), Vec3::new(1., 0., 0.), Vec3::new(2., 0., 0.)];
+    let solid = [[0, 2, 1], [0, 3, 2], [1, 2, 3], [0, 4, 3], [4, 5, 3], [5, 1, 3]];
+    for (o, order) in placements(&solid, &[[0, 1, 5], [0, 5, 4]]).iter().enumerate() {
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &positions, order, 0.05).unwrap_or_else(|e| panic!("#25747, order {o}: {e}"));
+        assert_eq!(result.kind, ReconstructionKind::Faceted, "#25747, order {o}");
+        assert_eq!(result.body.face_list().len(), 4, "#25747, order {o}");
+        assert_volume(&mut k, &mut { result.body }, 64. / 6., 1e-7);
+    }
+}
+
 /// Two needles that share their long side leave no kept triangle on that side to split, so they
 /// stay as they are; dropping both opened the top with four free edges (#26804). Thicker, they
-/// were never needles.
+/// were never needles. The body takes a Boolean: a 2 mm by 2 mm by 1 mm deep cut across the
+/// diamond leaves 996 mm3.
 #[test]
 fn two_needles_on_one_long_side_keep_the_mesh_closed() {
     for h in [1e-7, 1e-6, 1e-3] {
@@ -1453,6 +1629,102 @@ fn two_needles_on_one_long_side_keep_the_mesh_closed() {
         let mut k = Kernel::default();
         let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap_or_else(|e| panic!("h {h}: {e}"));
         assert_eq!(result.body.face_list().len(), 6, "h {h}");
-        assert_volume(&mut k, &mut { result.body }, 1000., 1e-7);
+        let mut body = result.body;
+        assert_volume(&mut k, &mut body, 1000., 1e-7);
+        let (corners, sides) = cube_with(&[], &[], &[[4, 5, 6], [4, 6, 7]]);
+        let box_ = corners.iter().map(|p| *p * 0.2 + Vec3::new(3., 4., 9.)).collect::<Vec<_>>();
+        let cutter = reconstruct(&mut k, &box_, &sides, 0.05).unwrap().body;
+        let mut cut = native::difference(&mut k, body, cutter).unwrap().unwrap_or_else(|| panic!("h {h}: nothing left"));
+        assert_volume(&mut k, &mut cut, 996., 1e-6);
+    }
+}
+
+/// The diamond's two needles are kept to close the top, so the welded mesh is closed and
+/// `reconstruct` makes the analytic cube. Forced through the faceted path, needles flat in the top
+/// merge into its face and build; lifted out of it they make a strip too thin for the kernel, which
+/// refuses it rather than return it (CodeRabbit's Major on #26884). Lifted within the faceted
+/// coplanar tolerance (1e-7 mm) the needles join the top and its loop is refused; above it, up to
+/// about 1e-5 mm, the strip is refused as a coincident seam; from about 3e-5 mm it builds. Lifted
+/// 1 µm, the diamond is no needle and builds: the tilt alone is not what is refused.
+#[test]
+fn the_faceted_path_builds_flat_needles_and_refuses_lifted_ones() {
+    let loop_ = Some(("faceted solid failed topology validation", "Loop Orientation"));
+    let seam = Some(("faceted solid failed geometry validation", "Bad Surf Coincidence at Seam"));
+    for (h, lifted, refused) in [(1e-7, false, None), (1e-6, false, None), (5e-8, true, loop_), (1e-6, true, seam), (1e-3, true, None)] {
+        let (mut positions, triangles) = cube_with_needle_diamond(h);
+        if lifted {
+            positions[9] = Vec3::new(4., 5., 10. + h);
+            positions[11] = Vec3::new(6., 5., 10. - h);
+        }
+        let name = format!("h {h}{}", if lifted { ", lifted" } else { "" });
+        let welded = weld(&positions, &triangles, 0.05).unwrap();
+        let mut uses = BTreeMap::<(u32, u32), usize>::new();
+        for &[a, b, c] in &welded.triangles {
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                *uses.entry((u.min(v), u.max(v))).or_default() += 1;
+            }
+        }
+        assert!(uses.values().all(|&n| n == 2), "{name}: {uses:?}");
+        assert_eq!(welded.triangles.len(), triangles.len(), "{name}");
+        let mut k = Kernel::default();
+        match faceted::build(&mut k, &welded) {
+            Err(ReconstructionError::FacetedValidity { check, detail }) if refused.is_some() => {
+                let (stage, text) = refused.unwrap_or_default();
+                assert_eq!(check, stage, "{name}");
+                let detail = detail.unwrap_or_default();
+                assert!(detail.starts_with(text), "{name}: {detail}");
+            }
+            Ok(mut body) if refused.is_none() => assert_volume(&mut k, &mut body, 1000., 1e-6),
+            other => panic!("{name}: {other:?}"),
+        }
+        let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(result.kind, ReconstructionKind::Analytic, "{name}");
+        assert_eq!(result.body.face_list().len(), 6, "{name}");
+        assert_volume(&mut k, &mut { result.body }, 1000., 1e-6);
+    }
+}
+
+/// The faceted body built from the flat diamond's needles takes the B-rep Boolean: a 2 mm by 2 mm
+/// by 1 mm deep cut across the diamond leaves 996 mm3.
+#[test]
+fn the_faceted_flat_diamond_takes_a_boolean() {
+    for h in [1e-7, 1e-6] {
+        let (positions, triangles) = cube_with_needle_diamond(h);
+        let welded = weld(&positions, &triangles, 0.05).unwrap();
+        let mut k = Kernel::default();
+        let body = faceted::build(&mut k, &welded).unwrap_or_else(|e| panic!("h {h}: {e:?}"));
+        let (corners, sides) = cube_with(&[], &[], &[[4, 5, 6], [4, 6, 7]]);
+        let box_ = corners.iter().map(|p| *p * 0.2 + Vec3::new(3., 4., 9.)).collect::<Vec<_>>();
+        let cutter = reconstruct(&mut k, &box_, &sides, 0.05).unwrap().body;
+        let mut cut = native::difference(&mut k, body, cutter).unwrap().unwrap_or_else(|| panic!("h {h}: nothing left"));
+        assert_volume(&mut k, &mut cut, 996., 1e-6);
+    }
+}
+
+/// The diamond with d moved to b's side of a-c folds the top by half a nanometre. `reconstruct`
+/// still makes the analytic cube; the faceted path refuses the fold, whichever way the needle on d
+/// runs. Before #26884 both needles were dropped and the top was open.
+#[test]
+fn a_needle_folded_onto_its_neighbours_side_is_refused_as_facets() {
+    let h = 1e-6;
+    let (mut positions, triangles) = cube_with_needle_diamond(h);
+    positions[11] = Vec3::new(6., 5. + h / 2., 10.);
+    let (a, c, d) = (8, 10, 11);
+    let turned: Vec<_> = triangles.iter().map(|&t| if t == [a, d, c] { [a, c, d] } else { t }).collect();
+    for (name, triangles) in [("[a, d, c]", triangles), ("[a, c, d]", turned)] {
+        let mut k = Kernel::default();
+        let welded = weld(&positions, &triangles, 0.05).unwrap();
+        match faceted::build(&mut k, &welded) {
+            Err(ReconstructionError::FacetedValidity { check, detail }) => {
+                assert_eq!(check, "faceted solid failed topology validation", "{name}");
+                let detail = detail.unwrap_or_default();
+                assert!(detail.starts_with("Loop Orientation"), "{name}: {detail}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(result.kind, ReconstructionKind::Analytic, "{name}");
+        assert_eq!(result.body.face_list().len(), 6, "{name}");
+        assert_volume(&mut k, &mut { result.body }, 1000., 1e-6);
     }
 }
