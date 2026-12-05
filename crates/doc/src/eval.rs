@@ -2675,6 +2675,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if let Some(digest) = steps.heal_digest(f.id) {
         digest.hash(&mut h);
     }
+    // A Form a Shell or Thicken follows is fitted for the offset ([`crate::forms::star_fit`]): a
+    // later feature changes its result. Only then hashed, so other Forms keep their fingerprints.
+    if matches!(f.kind, FeatureKind::Form { .. }) && crate::forms::star_fit(doc, f.id) == crate::forms::StarFit::SharedTangentPlane {
+        "form-shared-star-tangents".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::FrameMember { .. }) {
         // Older cached member bodies do not have line provenance; rebuild them once.
         "frame-member-line".hash(&mut h);
@@ -15441,7 +15446,8 @@ fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &M
     if let Some(matching) = &definition.matching {
         resolved = std::borrow::Cow::Owned(matching.recompute(&resolved, &source, tolerance)?.0);
     }
-    let (body, report) = crate::forms::convert(&resolved, tolerance)?;
+    // Fitted for an offset only where a Shell or Thicken follows (#24961).
+    let (body, report) = crate::forms::convert_with(&resolved, tolerance, crate::forms::star_fit(doc, f.id))?;
     let hierarchy = resolved.hierarchy.as_ref();
     let roles = Some(
         report

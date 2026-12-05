@@ -23,6 +23,22 @@ fn fit_failure(detail: String, deviation: f64) -> super::SubdivisionError {
     super::SubdivisionError(format!("{detail}. Try a CAD fit tolerance of at least {retry:.6} mm"))
 }
 
+/// How a root fit treats the patches meeting at a smooth star point (an interior cage point
+/// where other than four uncreased edges meet). The limit surface has one tangent plane there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StarFit {
+    /// Each root fitted on its own: the patches meet at a star point in position, with normals
+    /// up to a few degrees apart (2.97° at the corners of the unedited Box). Finish fits so.
+    #[default]
+    Independent,
+    /// The patches share the star point's tangent plane: the boundary end tangents there are
+    /// filtered to one plane and prescribed (Hermite end conditions), with the roots sampled at
+    /// level 5 at least. Offsetting needs it (#24961): an inward offset of independent patches
+    /// leaves a gap at each star point that Shell and Surface Thicken refuse. It costs more
+    /// sampling and denser control nets, so only a Form an offset follows is fitted so.
+    SharedTangentPlane,
+}
+
 #[derive(Clone, Debug)]
 pub struct Fit {
     pub root_basis: Option<RootBasis>,
@@ -126,13 +142,10 @@ impl RootBasis {
         let parameters = self.parameters()?;
         let width = (1usize << self.level) + 1;
         let exact = regular::patches(cage)?;
-        let grids = cage.patch_grids(self.level)?;
-        let tangents = corner_tangents(&cage.star_rings()?, &grids, self.level, &self.indices, &parameters)?;
-        grids
+        cage.patch_grids(self.level)?
             .iter()
-            .zip(&tangents)
             .enumerate()
-            .map(|(root, (grid, tangents))| {
+            .map(|(root, grid)| {
                 if let Some(Some(patch)) = exact.get(root) {
                     return Ok(patch.clone());
                 }
@@ -142,7 +155,7 @@ impl RootBasis {
                         samples.push(*grid.get(i * width + j).ok_or_else(|| bad("invalid fixed root sample"))?);
                     }
                 }
-                fit_grid_parameters(&samples, &parameters, tangents)
+                fit_grid_parameters(&samples, &parameters, &NO_CORNER_TANGENTS)
             })
             .collect()
     }
@@ -327,13 +340,18 @@ impl Cage {
         Ok([grids, limit_grids(&cage, &tags, 2 * n, roots)?])
     }
 
+    /// The CAD fit Finish makes: each root fitted on its own ([`StarFit::Independent`]).
     pub fn fit_patches(&self, tolerance: f64) -> Result<Fit> {
+        self.fit_patches_with(tolerance, StarFit::Independent)
+    }
+    /// The CAD fit, with the roots at smooth star points fitted as `stars` says.
+    pub fn fit_patches_with(&self, tolerance: f64, stars: StarFit) -> Result<Fit> {
         if !tolerance.is_finite() || !(1e-6..=1.0).contains(&tolerance) {
             return Err(bad("CAD fit tolerance must be 0.000001..1 mm"));
         }
         if self.faces.iter().any(|f| f.len() != 4) {
             self.validate()?;
-            let mut fit = self.step()?.fit_patches(tolerance)?;
+            let mut fit = self.step()?.fit_patches_with(tolerance, stars)?;
             fit.root_basis = None;
             let roots: Vec<_> = self.faces.iter().enumerate().flat_map(|(i, f)| std::iter::repeat_n(i, f.len())).collect();
             for root in &mut fit.patch_roots {
@@ -344,7 +362,7 @@ impl Cage {
         }
         // Prefer a compact common root basis. Tiled fitting remains a bounded
         // fallback for cages whose interior detail needs more tensor controls.
-        if let Ok(fit) = self.fit_root_patches(tolerance) {
+        if let Ok(fit) = self.fit_root_patches_with(tolerance, 2, stars) {
             return Ok(fit);
         }
         let tiled = self.fit_tiled_patches(tolerance, 2..=6);
@@ -856,7 +874,7 @@ mod tests {
         let quadball = super::super::primitives::Parameters { kind: "quadball".into(), dimensions: [40.0; 3], ..Default::default() }.build().unwrap();
         let ridged = super::super::primitive("box", 40.0, 2).unwrap().extrude_faces(&[0], super::Vec3::Z * 8.0).unwrap();
         for (name, cage) in [("box", super::super::primitive("box", 40.0, 1).unwrap()), ("quadball", quadball), ("extruded box", ridged)] {
-            let fit = cage.fit_patches(0.02).unwrap();
+            let fit = cage.fit_patches_with(0.02, super::StarFit::SharedTangentPlane).unwrap();
             assert_eq!(fit.patches.len(), cage.faces.len());
             assert!(fit.sampled_deviation <= 0.02);
             let mut stars = 0;
@@ -902,6 +920,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn finish_fits_each_root_on_its_own_as_before_the_shared_tangent_planes() {
+        // #24961 review: the shared-tangent fit samples at level 5 and nets 19×19 controls, which
+        // Finish must not pay; it stays the fit it was. The Box fits at level 4 on the stations
+        // 0, 2, …, 16 and the extra 1 and 15 beside the ends (11 an axis), the 24-face Quadball
+        // at level 3 on all nine stations, with as many controls as stations (no Hermite knots),
+        // and the patches at a corner of the Box keep their own normals.
+        let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let normal = |patch: &crate::bspline::NurbsSurface, uv: [f64; 2]| {
+            let (_, du, dv) = patch.derivs(uv).unwrap();
+            solidcraft_kernel_services::form_curves::selection_normal(du, dv).unwrap()
+        };
+        let quadball = super::super::primitives::Parameters { kind: "quadball".into(), dimensions: [40.0; 3], ..Default::default() }.build().unwrap();
+        assert_eq!(quadball.faces.len(), 24);
+        let cases = [
+            ("box", super::super::primitive("box", 40.0, 1).unwrap(), 4, vec![0, 1, 2, 4, 6, 8, 10, 12, 14, 15, 16]),
+            ("quadball", quadball, 3, (0..=8).collect()),
+        ];
+        for (name, cage, level, stations) in cases {
+            let fit = cage.fit_patches(0.02).unwrap();
+            assert_eq!(fit.subdivision_level, level, "{name}");
+            assert_eq!(fit.root_basis, Some(super::RootBasis { level, indices: stations.clone() }), "{name}");
+            assert!(fit.patches.iter().all(|p| p.count() == [stations.len(); 2]), "{name}");
+            assert_eq!(fit.patches.len(), cage.faces.len(), "{name}");
+            // The same fit as asked for by name; the shared one is a finer one.
+            let independent = cage.fit_patches_with(0.02, super::StarFit::Independent).unwrap();
+            assert_eq!(independent.patches, fit.patches, "{name}");
+            assert_eq!(cage.fit_patches_with(0.02, super::StarFit::SharedTangentPlane).unwrap().subdivision_level, 5, "{name}");
+        }
+        let cube = super::super::primitive("box", 40.0, 1).unwrap();
+        let fit = cube.fit_patches(0.02).unwrap();
+        let v = cube.faces[0][0];
+        let normals: Vec<_> = cube
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(f, face)| face.iter().position(|&x| x == v).map(|c| normal(&fit.patches[f], corners[c])))
+            .collect();
+        assert_eq!(normals.len(), 3);
+        // 2.97° apart, measured (#24961): well over a degree.
+        assert!(normals.iter().any(|a| normals.iter().any(|b| a.dist(*b) > 1_f64.to_radians())));
     }
 
     #[test]
@@ -961,7 +1022,7 @@ mod tests {
         assert!(quads.star_rings().unwrap().is_empty());
         // The whole cube, stepped, has its eight corners as star points.
         assert_eq!(cube.step().unwrap().star_rings().unwrap().len(), 8);
-        let fit = cage.fit_patches(0.05).unwrap();
+        let fit = cage.fit_patches_with(0.05, super::StarFit::SharedTangentPlane).unwrap();
         assert_eq!(fit.subdivision_level, 3);
         assert!(fit.patches.iter().all(|p| p.count() == [5, 5]), "{:?}", fit.patches.iter().map(|p| p.count()).collect::<BTreeSet<_>>());
     }

@@ -9,6 +9,11 @@ impl Cage {
     }
     /// Keep at least the requested sampling level for derivative-sensitive fitting.
     pub fn fit_root_patches_at(&self, tolerance: f64, minimum_level: usize) -> Result<Fit> {
+        self.fit_root_patches_with(tolerance, minimum_level, StarFit::Independent)
+    }
+    /// [`Self::fit_root_patches_at`], with the roots at smooth star points fitted as `stars`
+    /// says. Without star points, or [`StarFit::Independent`], both fits are the same.
+    pub(in crate::subdivision) fn fit_root_patches_with(&self, tolerance: f64, minimum_level: usize, stars: StarFit) -> Result<Fit> {
         if !tolerance.is_finite() || !(1e-6..=1.0).contains(&tolerance) {
             return Err(bad("CAD fit tolerance must be 0.000001..1 mm"));
         }
@@ -20,7 +25,10 @@ impl Cage {
         }
         let mut last = f64::INFINITY;
         let exact = super::regular::patches(self)?;
-        let rings = self.star_rings()?;
+        let rings = match stars {
+            StarFit::Independent => Vec::new(),
+            StarFit::SharedTangentPlane => self.star_rings()?,
+        };
         let levels = |levels: std::ops::RangeInclusive<usize>, last: &mut f64| -> Result<Option<Fit>> {
             for level in levels {
                 let [grids, fine] = self.patch_grid_pair(level)?;

@@ -7009,7 +7009,24 @@ mod tests {
         let body = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0].clone();
         let outer = body(s);
         assert_eq!((outer["faces"].as_u64(), outer["edges"].as_u64(), outer["vertices"].as_u64()), (Some(6), Some(12), Some(8)));
+        // Finish fits each patch on its own, as it did before #24961 (and as fast); once a Shell
+        // follows, the Form is fitted again with one tangent plane at each star point.
+        let (form, definition) = s
+            .doc
+            .features
+            .iter()
+            .find_map(|f| match &f.kind {
+                crate::doc::FeatureKind::Form { definition, .. } => Some((f.id, definition.as_ref().clone())),
+                _ => None,
+            })
+            .unwrap();
+        let made = |s: &Session| s.model.result(form).unwrap().state.bodies.iter().find(|b| b.feature == form).unwrap().body.clone();
+        let independent = crate::doc::forms::convert(&definition, 0.02).unwrap().0;
+        let shared = crate::doc::forms::convert_with(&definition, 0.02, crate::doc::forms::StarFit::SharedTangentPlane).unwrap().0;
+        assert!(independent.record() != shared.record());
+        assert!(made(s).record() == independent.record(), "Finish: the independent fit");
         s.execute("solid.shell", &json!({"faces":[],"thickness":0.8,"body":"Body1"})).unwrap();
+        assert!(made(s).record() == shared.record(), "followed by a Shell: the shared tangent planes");
         let shelled = body(s);
         assert_eq!(shelled["closed"], true);
         // The outer patches and their six offsets, with a closed inner wall of the same 12 seams.
