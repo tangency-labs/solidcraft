@@ -586,7 +586,8 @@ fn edge_contact_round_on_a_wall_leaning_back_is_whole() {
 
 /// a shaft along x (radius 4 for x in [0, 6], radius 2 for x in [-8, 0]) with a flat
 /// cutting away everything below y = -d; the inside corner of the shoulder x = 0 is a circle of
-/// radius 2 cut in two unequal edges by the flat.
+/// radius 2 that the flat opens, and the seam of the radius 2 cylinder (at +z) splits what is
+/// left in two unequal pieces.
 fn flatted_shaft(d: Option<f64>) -> Session {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
@@ -629,14 +630,16 @@ fn the_default_round_on_a_circle_split_by_a_flat_matches_the_closed_form_table()
     }
 }
 
-/// without the tangent chain, the default round rounds the edge picked, not the other one.
+/// without the tangent chain, a pick on either piece of the circle rounds the whole circle: the
+/// cylinder's seam alone splits it, and the seam is no edge of the part (the d = 1.9 row of the
+/// closed-form table above).
 #[test]
-fn the_default_round_without_the_chain_rounds_the_picked_edge_of_a_split_circle() {
-    for (pick, want) in [([0.0, 2.0, 0.0], 339.002_321_5), ([0.0, -1.0, 1.732_050_8], 338.484_375_5)] {
+fn the_default_round_without_the_chain_rounds_the_whole_circle_that_the_seam_alone_splits() {
+    for pick in [[0.0, 2.0, 0.0], [0.0, -1.0, 1.732_050_8]] {
         let mut s = flatted_shaft(Some(1.9));
         run(&mut s, "solid.fillet", json!({"edges": [pick], "radius": 0.6, "tangent_chain": false}));
         let got = volume(&mut s);
-        assert!((got - want).abs() < 1e-6, "pick {pick:?}: {got} vs {want}");
+        assert!((got - 339.184_922_1).abs() < 1e-6, "pick {pick:?}: {got} vs 339.1849221");
     }
 }
 
