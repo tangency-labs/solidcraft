@@ -32,3 +32,14 @@ The archived Opus directional-beam holdout provides five actual RX 9070 XT sourc
 - Alpha and input digests were preserved in all five comparisons. No zero-alpha RGB leak was detected in these particular files.
 
 This is why a seemingly cleaner frame is not enough to enable a denoiser by default. See the [machine-readable archived holdout check](../../tools/penumbra/evidence/denoise-archived-holdout.json).
+
+### Declared camera cuts
+
+The sequence gate optionally accepts `camera_cuts`, a list of first
+frame indices of later shots. A declared hard cut is excluded from
+continuous-motion/flicker comparisons only; all participating EXRs still
+undergo the same file, windows, color metadata and alpha checks. Every
+shot must keep at least three frames, so a manifest cannot hide a bad
+single transition by isolating it between adjacent cuts. The render
+timeline will need to supply this declaration; it is not guessed from
+pixels and does not qualify motion blur or temporal denoising in Opus.

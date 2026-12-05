@@ -110,13 +110,26 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
     }
 
 
+def camera_cuts(value, frame_count):
+    # A true shot boundary is not a continuous-motion sample. Requiring at
+    # least two transitions per shot prevents exempting all difficult pairs.
+    if type(value) is not list or any(type(i) is not int for i in value):
+        raise ValueError("camera cuts must be an ordered list of frame indices")
+    boundaries = [0, *value, frame_count]
+    if any(b - a < 3 for a, b in zip(boundaries, boundaries[1:])):
+        raise ValueError("camera cuts must leave at least three frames in each shot")
+    return set(value)
+
+
 def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
     if not (0 <= static_floor < motion_floor < 1 and type(minimum) is int and minimum > 0):
         raise ValueError("invalid temporal thresholds")
     base = manifest.parent
-    frames = read_manifest(manifest).get("frames")
+    manifest_data = read_manifest(manifest)
+    frames = manifest_data.get("frames")
     if not (isinstance(frames, list) and 3 <= len(frames) <= MAX_FRAMES):
         raise ValueError("expected 3 to 240 ordered frames")
+    cuts = camera_cuts(manifest_data.get("camera_cuts", []), len(frames))
     history = []
     previous = None
     witnessed_motion = False
@@ -139,7 +152,7 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
                 raise ValueError("RGB leaks into zero coverage")
         if not np.array_equal(current[0][1], current[1][1]):
             raise ValueError("candidate altered alpha")
-        if previous is not None:
+        if previous is not None and i not in cuts:
             m = transition(previous, current, static_floor, motion_floor)
             m["frame"] = i
             m["static_pass"] = m["static_pixels"] >= minimum and (
@@ -161,7 +174,7 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
     return {"accepted": witnessed_motion and all(m["static_pass"] and
                 m["motion_pass"] is not False and m["coverage_edge_pass"] is not False
                 for m in history),
-            "motion_observed": witnessed_motion, "transitions": history}
+            "motion_observed": witnessed_motion, "declared_camera_cuts": sorted(cuts), "transitions": history}
 
 
 def main():

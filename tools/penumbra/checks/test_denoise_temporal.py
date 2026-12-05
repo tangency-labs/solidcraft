@@ -19,19 +19,25 @@ class TemporalTests(unittest.TestCase):
         self.alpha = np.ones((32, 48), dtype=np.float32)
         self.alpha[:, :2] = 0
 
-    def sequence(self, profile):
+    def sequence(self, profile, cuts=None):
         rng = np.random.default_rng(108)
         frames = []
         prev = None
-        for i in range(5):
+        for i in range(8 if profile == "cut" else 5):
             ref = np.full((32, 48, 3), .13, dtype=np.float32)
             x = 10 + (0 if profile == "static" else 3*i)
             ref[10:20, x:x+8] = [.4, .18, .9]
+            if profile == "cut" and i >= 4:
+                ref[:, 23:36] += .4
             noise = rng.normal(0, .03, ref.shape).astype(np.float32)
             raw = ref + noise
             filtered = ref + noise*.01
             if prev is not None and profile == "lagging":
                 filtered = prev + noise*.01
+            if profile == "cut" and i < 4:
+                # Small grade offset is constant within this shot. If the
+                # hard cut is scored as motion, it skews the changed region.
+                filtered[:, 23:36] -= .16
             if profile == "flicker":
                 filtered = filtered + (.12 if i % 2 else -.12)
             alpha = self.alpha.copy()
@@ -61,7 +67,10 @@ class TemporalTests(unittest.TestCase):
             frames.append(row)
             prev = ref
         manifest = self.root / "clip.json"
-        manifest.write_text(json.dumps({"frames": frames}))
+        sequence = {"frames": frames}
+        if cuts is not None:
+            sequence["camera_cuts"] = cuts
+        manifest.write_text(json.dumps(sequence))
         return manifest
 
     def test_motion_preserved_while_flicker_falls(self):
@@ -108,6 +117,20 @@ class TemporalTests(unittest.TestCase):
             self.assertGreater(x["reference_coverage_edge_pixels"], 16)
             self.assertEqual(x["coverage_edge_pixels"], 0)
             self.assertFalse(x["coverage_edge_pass"])
+
+    def test_camera_cut_is_not_scored_as_continuous_motion(self):
+        undeclared = gate(self.sequence("cut"))
+        self.assertFalse(undeclared["accepted"])
+        self.assertFalse(undeclared["transitions"][3]["motion_pass"])
+        declared = gate(self.sequence("cut", [4]))
+        self.assertTrue(declared["accepted"])
+        self.assertEqual(declared["declared_camera_cuts"], [4])
+        self.assertEqual([x["frame"] for x in declared["transitions"]], [1,2,3,5,6,7])
+
+    def test_cut_boundaries_cannot_hide_isolated_transitions(self):
+        for cuts in ([1], [4,5], [4,4], [6], [True], [4.]):
+            with self.subTest(cuts=cuts), self.assertRaisesRegex(ValueError, "camera cuts"):
+                gate(self.sequence("cut", cuts))
 
     def test_invalid_frame_receipts_fail_before_decoding(self):
         m = self.root / "malformed.json"
