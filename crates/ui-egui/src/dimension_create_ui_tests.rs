@@ -526,6 +526,41 @@ fn a_parameter_changed_in_the_dimension_window_changes_everywhere_it_is_used() {
     crate::dim_view::cancel();
 }
 
+/// #26735: With the preference still on In the view, a dimension whose value names a user
+/// parameter opens the window: in the box a typed number replaces `corner_r` and cuts the
+/// dimension's link to the parameter and to every other dimension using it, while the window's
+/// row changes the parameter everywhere. A plain-number dimension keeps the box.
+#[test]
+fn a_parameter_driven_dimension_opens_the_window_with_the_view_preference() {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.line", json!({"points":[[0,10],[15,10]]})).unwrap();
+    h.app.run("parameters.add", json!({"name":"corner_r","expression":"6 mm"})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":"corner_r","text_at":[10,-6]})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l2"],"value":"12","text_at":[8,16]})).unwrap();
+    h.settle();
+    h.frames(40);
+    h.step(&json!({"click":{"dimension":"d1"},"double":true})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::editing(), "double-clicking a parameter-driven dimension opens it");
+    assert!(crate::scenario::rect_of("dimwin").is_some(), "it opens the window with the view preference");
+    assert_eq!(parameter_rows(), ["corner_r"], "the window offers the parameter's row");
+    type_in_row(&mut h, "corner_r", "8");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    assert!(!crate::dim_view::editing());
+    assert_eq!(h.app.session.doc.param("corner_r").unwrap().expr, "8 mm", "the row changes the parameter");
+    assert_eq!(h.app.session.doc.param("d1").unwrap().expr, "corner_r", "the dimension keeps its link");
+    // A plain-number dimension keeps the box with the same preference.
+    crate::dim_view::cancel();
+    h.frames(5);
+    crate::dim_view::edit_param(&h.app, "d2");
+    h.frames(3);
+    assert!(crate::dim_view::editing(), "a plain number still edits");
+    assert!(crate::scenario::rect_of("dimwin").is_none(), "a plain number gets no window");
+    assert!(h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_dim_edit_area"))).is_some(), "it opens the box");
+    crate::dim_view::cancel();
+}
+
 /// A row's bare number is written in its parameter's own unit (a length's, an angle's), a
 /// unitless parameter's stays a number, and an explicit unit or an expression is kept as typed.
 #[test]
@@ -2656,6 +2691,37 @@ fn the_status_after_a_dimension_is_in_the_interface_language() {
     ] {
         assert_ne!(pl.text(id), en.text(id), "{id}: the Polish catalog translates it");
     }
+    crate::dim_view::cancel();
+}
+
+/// A dimension picked on a text's letters is added as a driven one, and the status says why and
+/// where the text is moved instead: Edit Text, whose position takes parameters (#22117).
+#[test]
+fn a_dimension_on_a_text_says_the_text_is_placed_in_edit_text() {
+    crate::i18n::install();
+    let en = solidcraft_ui_text::Locale::for_language("en");
+    let mut h = sketch_with(&[("sketch.text", json!({"text":"I","at":[0,0],"height":10}))], [0., 5.]);
+    // The longest straight edge of the letter, read from the solved sketch.
+    let inspect = h.app.run("sketch.inspect", json!({})).unwrap();
+    let xy = |p: &serde_json::Value| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()];
+    let (a, b) = inspect["curves"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["type"] == "line" && c["link"].is_string())
+        .map(|c| (xy(&c["start_at"]), xy(&c["end_at"])))
+        .max_by(|(a, b), (c, d)| (b[0] - a[0]).hypot(b[1] - a[1]).total_cmp(&(d[0] - c[0]).hypot(d[1] - c[1])))
+        .expect("the letter I has straight edges");
+    let mid = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+    h.step(&json!({"click":{"world":[mid[0],mid[1],0]}})).unwrap();
+    h.step(&json!({"move":{"world":[mid[0] - 6.,mid[1],0]}})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"world":[mid[0] - 6.,mid[1],0]}})).unwrap();
+    assert!(!crate::dim_view::editing(), "a driven dimension has no value to edit");
+    let sketch = h.app.session.active_sketch.unwrap();
+    let driven = h.app.session.doc.sketch(sketch).unwrap().constraints.iter().filter(|c| c.driven).count();
+    assert_eq!(driven, 1, "{:?}", h.app.status);
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), Some(en.text("sketch.dimension_added_driven_text").to_string()));
     crate::dim_view::cancel();
 }
 

@@ -681,7 +681,7 @@ pub fn read(s: &str) -> Result<Document> {
         let d: Document =
             stream::with_streaming_features(|| crate::json_budget::from_str_bounded_typed(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES))
                 .map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-        return finish_decode(d, drawings, Vec::new(), &[]);
+        return finish_decode(d, drawings, Vec::new(), &[], &[]);
     }
     let mut v = crate::json_budget::from_str_bounded(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
         .map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
@@ -887,9 +887,10 @@ pub(crate) fn decode(
     let legacy_wires = legacy_wire_spaces(&v, version);
     DESIGN.upgrade(&mut v, version, applied)?;
     let unit_words = solidcraft_format::take_names(&mut v, UNIT_WORD_PARAMS, "design")?.unwrap_or_default();
+    let recovered = solidcraft_format::take_names(&mut v, "recovered_unit_word_params", "design")?.unwrap_or_default();
     validate_design_value(&v)?;
     let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-    finish_decode(d, drawings, legacy_wires, &unit_words)
+    finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)
 }
 
 fn finish_decode(
@@ -897,6 +898,7 @@ fn finish_decode(
     drawings: Vec<crate::drawing::Drawing>,
     legacy_wires: Vec<(usize, usize)>,
     unit_words: &[String],
+    recovered: &[String],
 ) -> Result<Document> {
     check_typed_numbers(&d)?;
     settle_links(&mut d);
@@ -1150,6 +1152,7 @@ fn finish_decode(
     mint_plate_keys(&mut d)?;
     // Fill in what older designs (and hand-edited files) may lack; a no-op otherwise.
     normalise(&mut d, unit_words)?;
+    d.recover_unit_word_params(recovered)?;
     for drawing in &drawings {
         d.load_warnings.extend(drawing.load_warnings.iter().cloned());
     }
@@ -2207,6 +2210,38 @@ mod tests {
         assert_eq!(reopened.param_values().0["load"], crate::expr::Value::mass(50.0));
     }
 
+    /// A reader that saved an affected design with the units migration already stamped must
+    /// still recover its parameter. The existing `_param` name must not be overwritten.
+    #[test]
+    fn resaved_unit_word_parameters_remain_editable() {
+        let mut doc = Document::new("resaved legacy parameters");
+        doc.set_param("old_ml", "12 mm", None, None).unwrap();
+        doc.set_param("ml_param", "7 mm", None, None).unwrap();
+        doc.set_param("twice", "2 * ml", None, None).unwrap();
+        doc.set_param("capacity", "50 ml", None, None).unwrap();
+        // Format 70 already recognises these units but predates recovery. This fixture
+        // remains older than recovery after the pending change is folded.
+        let mut file: Value = serde_json::from_str(&doc.to_json().replace("old_ml", "ml")).unwrap();
+        file["format"] = Value::from("solidcraft/70");
+        file.as_object_mut().unwrap().remove("format_pending");
+        let mut opened = read(&file.to_string()).unwrap();
+        assert!(opened.param("ml").is_none());
+        assert_eq!(opened.param_values().0["ml_param"].v, 7.0);
+        assert_eq!(opened.param_values().0["ml_param2"].v, 12.0);
+        assert_eq!(opened.param_values().0["twice"], crate::expr::Value::of_kind(crate::expr::Kind::Volume, 2000.0));
+        assert_eq!(opened.param("capacity").unwrap().expr, "50 ml");
+        assert_eq!(opened.param_values().0["capacity"], doc.param_values().0["capacity"]);
+        opened.set_param("ml_param2", "20 mm", None, None).unwrap();
+        assert_eq!(opened.param_values().0["twice"], crate::expr::Value::of_kind(crate::expr::Kind::Volume, 2000.0));
+        opened.rename_param("ml_param2", "ml_len").unwrap();
+        opened.set_param("new_length", "ml_len", None, None).unwrap();
+        let (values, errors) = opened.param_values();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(values["new_length"].v, 20.0);
+        assert_eq!(values["twice"], crate::expr::Value::of_kind(crate::expr::Kind::Volume, 2000.0));
+        assert_eq!(read(&opened.to_json()).unwrap(), opened);
+    }
+
     #[test]
     fn opens_strokes_from_the_standalone_grease_pencil_patch() {
         use solidcore_record::Vec3;
@@ -2597,6 +2632,22 @@ mod tests {
         assert!(validate_design_value(&value).is_ok());
         let error = read(&value.to_string()).unwrap_err().to_string();
         assert!(error.contains("damaged design"), "{error}");
+    }
+
+    #[test]
+    fn large_extrude_cap_anchor_survives_upgrade_and_resave() {
+        let mut file: Value = serde_json::from_str(include_str!("old_cap_anchor_fixture.json")).unwrap();
+        file["name"] = Value::from("Plate");
+        file["format"] = Value::from("solidcraft/58"); // 0.44.1
+        let anchor = &mut file["features"][2]["plane"]["anchor"];
+        // An extrude-cap certificate can name up to 2,000 curves of up to 128 bytes each.
+        anchor["target"]["certificate"]["outer"] = serde_json::json!((0..2000).map(|i| format!("l{i:0127}")).collect::<Vec<_>>());
+        let expected = anchor.clone();
+
+        let upgraded = read(&file.to_string()).unwrap();
+        let reopened = read(&upgraded.to_json()).unwrap();
+        let saved = serde_json::to_value(reopened).unwrap();
+        assert_eq!(saved["features"][2]["plane"]["anchor"], expected);
     }
 
     #[test]

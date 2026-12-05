@@ -13,6 +13,7 @@
 //! | [`certified_hausdorff`]        | none     |
 //! | [`proved_farther_than`]        | none     |
 //! | [`tried_farther_than`]         | none     |
+//! | [`certified_rational_distance_by_span`] | none |
 //! | [`interpolation_bound`]        | none     |
 //!
 //! [`certified_distance_by_span`] gives one bound per common span of the two curves (the
@@ -68,10 +69,13 @@
 //! point, one rounding a coordinate, `γ_2` of `M` for each curve), so `M` is their size and
 //! not their distance from the origin; a norm whose squares overflow is at least its
 //! largest component, which then decides.
+//! [`certified_rational_distance_by_span`] is the span bound for two rational curves, formed
+//! from the bounds of their homogeneous points and of their weights (its docs).
 //!
 //! Deviations: none (no upstream counterpart). Non-rational 3D curves only, of degree 1 to
-//! [`MAX_DEGREE`]; their knot vectors clamped, on one domain for [`certified_distance`] and
-//! [`certified_distance_by_span`].
+//! [`MAX_DEGREE`], but for [`certified_rational_distance_by_span`] (rational 3D curves with
+//! positive weights); their knot vectors clamped, on one domain for [`certified_distance`],
+//! [`certified_distance_by_span`] and [`certified_rational_distance_by_span`].
 
 use crate::error::query::QueryFailure;
 use crate::error::{Result, SolidError};
@@ -95,6 +99,7 @@ const FARTHER_BOXES: usize = 4096;
 /// The parameters tried in each span of the first curve's breakpoints, as fractions of the
 /// span: inside it, where two curves that agree at the breakpoints are apart.
 const FARTHER_FRACTIONS: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
+const OP_RATIONAL: &str = "nurbs::crv_deviation::certified_rational_distance_by_span";
 
 /// A bound `d` with `|c(u_k) - q_k| <= d` for every point `q_k` of `points` and its
 /// parameter `u_k` of `params`, every rounding of computing it included (module docs): how
@@ -559,6 +564,155 @@ fn farther_than_every_piece(at: Vec3, pieces: &[Vec<CPoint>], p: usize, need: f6
         stack.push((right, halvings + 1));
     }
     Ok(true)
+}
+
+/// [`certified_distance_by_span`] for two rational curves: for each common span of the two
+/// curves (the union of their breakpoints), in order and without a gap, a bound `d` with
+/// `|a(t) - b(t)| <= d` at every parameter `t` of the span, the points being the curves' own (the
+/// homogeneous points divided by their weights), every rounding of computing it included.
+///
+/// With `X`, `W` the homogeneous point and the weight of each curve and `c` any point,
+/// `b - a = [(X_b - c W_b) - (X_a - c W_a) - (a - c) (W_b - W_a)] / W_b` (multiply out:
+/// `X_b - a W_b`, as `a W_a = X_a`). On a span:
+///
+/// - the first difference is two non-rational curves, the homogeneous points moved to `c`, and
+///   the third two curves of one coordinate, the weights: both are bounded as
+///   [`certified_distance_by_span`] bounds them;
+/// - `|a - c|` is at most the largest distance from `c` of `a`'s points over the span (its
+///   control points that are not zero there, divided by their weights): with positive weights a
+///   rational curve lies in their convex hull (The NURBS Book, 2nd ed., §4.2);
+/// - `W_b` is at least the least of `b`'s weights over the span, for the same reason.
+///
+/// `c` is `a`'s first point. Rounding: each moved coordinate `x - c_x w` is one product and one
+/// subtraction, `γ_2 (|x| + |c_x| w)`, so the moved curves' difference is off by at most twice the
+/// largest of those per coordinate and its length by `2 √3` of it (`4` taken); `c` is any point,
+/// so its own rounding is none. Each distance of a point from `c` is formed from the quotients
+/// `x / w` (one rounding, then the subtraction: `γ_2 (|x / w| + |c_x|)` per coordinate, twice that
+/// taken for the length). The last two sums, the product, the quotient and the product by the
+/// factor itself round by `γ_5`.
+///
+/// # Errors
+///
+/// `InvalidInput` for a curve that is not rational, is 2D, has a weight that is not positive or
+/// a number not finite, knots not clamped, or two curves on different domains;
+/// [`QueryFailure::BoundOverflows`] when a bound overflows the floating range; those of the
+/// refinement, the extraction and the elevation.
+pub fn certified_rational_distance_by_span(a: &Curve, b: &Curve) -> Result<Vec<SpanDistance>> {
+    const OP: &str = OP_RATIONAL;
+    for c in [a, b] {
+        if !shaped(c) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a degree of 0 or past the most, or knots that do not fit the points",
+            ));
+        }
+        if !finite(c) || !c.cpts().iter().all(|p| p.w.is_finite()) {
+            return Err(SolidError::invalid_input(OP, "numbers not finite"));
+        }
+        if c.cpts().iter().any(|p| p.w == NOW) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a curve that is not rational",
+            ));
+        }
+        if c.cpts().iter().any(|p| p.z == NOZ) {
+            return Err(SolidError::invalid_input(OP, "a 2D curve"));
+        }
+        if !c.cpts().iter().all(|p| p.w > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a weight that is not positive",
+            ));
+        }
+    }
+    let Some(&a0) = a.cpts().first() else {
+        return Err(SolidError::invalid_input(OP, "a curve without points"));
+    };
+    let c = [a0.x / a0.w, a0.y / a0.w, a0.z / a0.w];
+    if !c.iter().all(|v| v.is_finite()) {
+        return Err(SolidError::query(OP, QueryFailure::BoundOverflows));
+    }
+    let c_max = c.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let (xa, wa, sa) = moved_homogeneous(a, c, c_max)?;
+    let (xb, wb, sb) = moved_homogeneous(b, c, c_max)?;
+    let gx = by_span(&xa, &xb, OP)?;
+    let gw = by_span(&wa, &wb, OP)?;
+    if gx.len() != gw.len() {
+        return Err(SolidError::query(OP, QueryFailure::Defect { why: "the homogeneous points and the weights of each curve share its knots, so their common spans are the same" }));
+    }
+    let moved = 4.0 * gamma(2) * sa.max(sb);
+    let grow = 1.0 + gamma(5);
+    let mut spans = Vec::new();
+    for (x, w) in gx.iter().zip(&gw) {
+        if x.from != w.from || x.to != w.to {
+            return Err(SolidError::query(OP, QueryFailure::Defect { why: "the homogeneous points and the weights of each curve share its knots, so their common spans are the same" }));
+        }
+        let mut reach = 0.0_f64;
+        for q in span_points(a, x.from)? {
+            let (qx, qy, qz) = (q.x / q.w, q.y / q.w, q.z / q.w);
+            let d = norm_up(qx - c[0], qy - c[1], qz - c[2])
+                .ok_or_else(|| SolidError::query(OP, QueryFailure::BoundOverflows))?;
+            let size = qx.abs().max(qy.abs()).max(qz.abs()) + c_max;
+            reach = reach.max(d + 2.0 * gamma(2) * size);
+        }
+        let least = span_points(b, x.from)?
+            .iter()
+            .fold(f64::INFINITY, |m, q| m.min(q.w));
+        if least.is_nan() || least <= 0.0 {
+            return Err(SolidError::query(OP, QueryFailure::Defect { why: "every weight was checked positive, and a span has at least one control point" }));
+        }
+        let bound = ((x.bound + moved) + reach * w.bound) / least * grow;
+        if !bound.is_finite() {
+            return Err(SolidError::query(OP, QueryFailure::BoundOverflows));
+        }
+        spans.push(SpanDistance {
+            from: x.from,
+            to: x.to,
+            bound,
+        });
+    }
+    Ok(spans)
+}
+
+/// A rational curve's homogeneous points moved to `c` (`X - c W`) and its weights, each as a
+/// non-rational 3D curve on its knots (the weight as the first coordinate), and the largest
+/// `|x| + |c|_max w` over its points, which bounds each moved coordinate's rounding by `γ_2` of
+/// it ([`certified_rational_distance_by_span`]).
+fn moved_homogeneous(cv: &Curve, c: [f64; 3], c_max: f64) -> Result<(Curve, Curve, f64)> {
+    let mut xs = Vec::new();
+    let mut ws = Vec::new();
+    let mut size = 0.0_f64;
+    for p in cv.cpts() {
+        xs.push(CPoint::new(
+            p.x - c[0] * p.w,
+            p.y - c[1] * p.w,
+            p.z - c[2] * p.w,
+            NOW,
+        ));
+        ws.push(CPoint::new(p.w, 0.0, 0.0, NOW));
+        size = size.max(p.x.abs().max(p.y.abs()).max(p.z.abs()) + c_max * p.w);
+    }
+    Ok((
+        Curve::new(xs, cv.degree(), cv.knots().to_vec())?,
+        Curve::new(ws, cv.degree(), cv.knots().to_vec())?,
+        size,
+    ))
+}
+
+/// The control points of `cv` that are not zero over its knot span holding `from` (the span
+/// starting at the last knot at or before `from`): `degree + 1` of them. `from` lies in the curve's
+/// domain, before its last knot.
+fn span_points(cv: &Curve, from: f64) -> Result<&[CPoint]> {
+    let p = cv.degree();
+    let knots = cv.knots();
+    let last = cv.cpts().len().saturating_sub(1);
+    let j = knots
+        .partition_point(|&u| u <= from)
+        .saturating_sub(1)
+        .min(last);
+    j.checked_sub(p)
+        .and_then(|lo| cv.cpts().get(lo..=j))
+        .ok_or_else(|| SolidError::query(OP_RATIONAL, QueryFailure::Defect { why: "a common span starts inside the clamped domain, past the first degree + 1 knots, so its span has degree + 1 control points" }))
 }
 
 /// `a` and `b` in their own frame: both moved by minus `a`'s first control point, so the

@@ -135,7 +135,8 @@ enum Of {
 pub(crate) enum Shape {
     /// A line from one end to the other.
     Straight([Vec2; 2]),
-    /// A circle or an arc about its centre.
+    /// A circle or an arc about its centre: drawn as arcs, or as short lines that all lie on one
+    /// circle.
     Round(Vec2),
     /// Neither: a spline, or an ellipse a tilted circle makes.
     Other,
@@ -153,6 +154,16 @@ struct Preview {
 
 /// What a stroke drawn on paper is: one line (its pieces on one line, as hidden-line removal
 /// splits it), a circle or an arc, or something else.
+///
+/// An edge the kernel holds as a spline is drawn as short lines even where it lies on a circle on
+/// paper, such as where two fillets meet, seen along one fillet's axis (#25975). It is round here
+/// too when the kernel finds the ends of its lines on one circle, to a millionth of one more than
+/// the stroke's span, and none of the lines longer than the radius (`planar::lines_on_circle`): a few lines
+/// meeting at corners are no arc. The engine measures its radius when it bounds a cylinder the
+/// view looks along (`cylinder_edge_projection`) or keeps to the circle its ends and end
+/// directions give (`end_tangent_circle_projection`), and says why not otherwise. A stroke that
+/// keeps to a circle only more loosely, such as a variable fillet's end (#26625), is no circle
+/// here: a click on it asks the engine ([`measured_round`]).
 pub(crate) fn shape_of(path: &[Seg2]) -> Shape {
     let mut ends: Vec<Vec2> = Vec::new();
     let mut centre = None;
@@ -167,15 +178,42 @@ pub(crate) fn shape_of(path: &[Seg2]) -> Shape {
         return if ends.is_empty() { Shape::Round(centre) } else { Shape::Other };
     }
     let (Some(first), Some(last)) = (ends.first().copied(), ends.last().copied()) else { return Shape::Other };
-    let Some(dir) = (last - first).normalized() else { return Shape::Other };
     let len = first.dist(last);
-    if ends.iter().any(|p| (*p - first).cross(dir).abs() > 1e-6 * len.max(1.0)) {
-        return Shape::Other;
-    }
+    let straight = (last - first).normalized().filter(|dir| ends.iter().all(|p| (*p - first).cross(*dir).abs() <= 1e-6 * len.max(1.0)));
+    let Some(dir) = straight else {
+        let lines: Vec<[[f64; 2]; 2]> = ends.as_chunks::<2>().0.iter().map(|[a, b]| [(*a).into(), (*b).into()]).collect();
+        return solidcraft_kernel::planar::lines_on_circle(&lines, 1e-6).map_or(Shape::Other, |(centre, _)| Shape::Round(centre.into()));
+    };
     let along = |p: &Vec2| (*p - first).dot(dir);
     let lo = ends.iter().copied().min_by(|p, q| along(p).total_cmp(&along(q))).unwrap_or(first);
     let hi = ends.iter().copied().max_by(|p, q| along(p).total_cmp(&along(q))).unwrap_or(last);
     Shape::Straight([lo, hi])
+}
+
+/// A picked stroke [`shape_of`] finds neither straight nor round, as round when the engine measures
+/// its radius in `view` all the same: the end of a variable fillet (#26625) keeps to the circle its
+/// ends and end directions give only within the tolerance the engine reads that circle to, not the
+/// millionth a stroke is held to on paper. The radius is added on a copy of the session, as the
+/// preview is ([`preview`]), so nothing is added, and nothing the session counts or records (usage,
+/// the crash journal, an edit about to start) sees it. Its centre on paper is [`stroke_centre`]'s:
+/// it only tells which way a dimension between two centres runs.
+fn measured_round(app: &SolveApp, view: u64, picked: &Picked) -> Option<Shape> {
+    let params = json!({"view": ids::encode(view), "kind": {"radial": {"edge": picked.edge()}}});
+    app.session.scratch().execute(COMMAND, &params).ok()?;
+    stroke_centre(&picked.stroke).map(Shape::Round)
+}
+
+/// The centre on paper of the circle through a stroke's start, a point in its middle and its end,
+/// as the engine finds an edge's centre (`edge_circle`). The middle point is where the middle
+/// piece starts, a point the view drew on the curve, or the middle of a stroke drawn as one piece
+/// (a spline the view keeps as one Bézier). `None` for a stroke whose three points lie on one line.
+fn stroke_centre(stroke: &[Seg2]) -> Option<Vec2> {
+    let (first, last) = (stroke.first()?.point_at(0.0), stroke.last()?.point_at(1.0));
+    let middle = match stroke {
+        [only] => only.point_at(0.5),
+        _ => stroke.get(stroke.len() / 2)?.point_at(0.0),
+    };
+    solidcraft_kernel::planar::circumcentre(first.into(), middle.into(), last.into()).map(Into::into)
 }
 
 /// A linear dimension's direction as `drawing.dimension.add` takes it, square to a line running
@@ -232,6 +270,14 @@ impl Picked {
         json!({"centre": {"body": self.body, "index": self.index()}, "path": self.path})
     }
 
+    /// Whether the engine finds this edge's centre: it is a circle or an arc in the model. A curve
+    /// round only as the view sees it, such as where two fillets meet (#25975), has a radius the
+    /// engine measures but no centre to measure from.
+    fn has_centre(&self, app: &SolveApp) -> bool {
+        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
+    }
+
     fn is_outline(&self) -> bool {
         matches!(self.of, Of::Outline(_))
     }
@@ -262,7 +308,8 @@ impl Picked {
 /// The `kind` of `drawing.dimension.add` the picks make with the pointer at `at`, as the sketch's
 /// Dimension tool reads the same picks: one line its length, one circle or arc its size, two lines
 /// the angle between them or, parallel, the distance across them, a line and a circle from the line
-/// to the centre, two circles between their centres. A cylinder seen side on is measured by its
+/// to the centre, two circles between their centres. A curve round only on paper has no centre
+/// ([`Picked::has_centre`]), so it measures only alone. A cylinder seen side on is measured by its
 /// outline: one of its outline lines, or both, is its Ø. An outline with anything else measures nothing.
 pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Value> {
     if let Some(first) = picks.iter().find(|p| p.is_outline()) {
@@ -287,13 +334,13 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
                     json!({"linear": {"a": first.end(app)?, "b": second.end(app)?, "direction": across(dir)}})
                 }
             },
-            (Shape::Straight([p, q]), Shape::Round(_)) => {
+            (Shape::Straight([p, q]), Shape::Round(_)) if second.has_centre(app) => {
                 json!({"linear": {"a": second.centre(), "b": first.end(app)?, "direction": across((q - p).normalized()?)}})
             }
-            (Shape::Round(_), Shape::Straight([p, q])) => {
+            (Shape::Round(_), Shape::Straight([p, q])) if first.has_centre(app) => {
                 json!({"linear": {"a": first.centre(), "b": second.end(app)?, "direction": across((q - p).normalized()?)}})
             }
-            (Shape::Round(c), Shape::Round(d)) => {
+            (Shape::Round(c), Shape::Round(d)) if first.has_centre(app) && second.has_centre(app) => {
                 json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": axis_name(linear_axis(c, d, at))}})
             }
             _ => return None,
@@ -499,13 +546,17 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         } else {
             None
         };
-        // A curve that is neither a line nor a face-on circle on paper (a fillet junction, a
-        // tilted circle) has no dimension the engine measures: say so rather than pick it.
+        // A curve that is neither a line nor a circle on paper (a tilted circle, a spline) is
+        // picked as round when the engine measures its radius all the same ([`measured_round`]);
+        // otherwise the tool says it can't be dimensioned rather than pick it.
         let hit = match hit {
-            Some((_, picked)) if picked.shape == Shape::Other && !picked.is_outline() => {
-                app.set_status(tr!("ui.drawing_dimension_tool.curve"), true);
-                None
-            }
+            Some((view, picked)) if picked.shape == Shape::Other && !picked.is_outline() => match measured_round(app, view, &picked) {
+                Some(shape) => Some((view, Picked { shape, ..picked })),
+                None => {
+                    app.set_status(tr!("ui.drawing_dimension_tool.curve"), true);
+                    None
+                }
+            },
             hit => hit,
         };
         match (&mut draft, hit) {
@@ -764,5 +815,58 @@ mod tests {
         let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
         let value = added["value"].as_f64().unwrap();
         assert!((value - 18.0).abs() < 1e-6, "got {value}, expected 18.0: {added}");
+    }
+
+    /// A stroke of short lines along a circle, as a spline edge is drawn (#25975), is round about
+    /// the centre the kernel finds for it (`planar::lines_on_circle`, whose own tests cover the
+    /// fit): a quarter, and a whole circle, whose last end is its first. One along an ellipse is
+    /// not. The pieces of one line are still straight, from end to end.
+    #[test]
+    fn a_stroke_of_short_lines_on_one_circle_is_round() {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+        let centre = Vec2::new(127.0, 183.0);
+        let lines = |ry: f64, from: f64, to: f64, n: usize| -> Vec<Seg2> {
+            let at = |i: usize| {
+                let t = from + (to - from) * i as f64 / n as f64;
+                centre + Vec2::new(2.0 * t.cos(), ry * t.sin())
+            };
+            (0..n).map(|i| Seg2::Line { a: at(i), b: at(i + 1) }).collect()
+        };
+        let whole = lines(2.0, 0.0, TAU, 64);
+        let (Some(Seg2::Line { a: first, .. }), Some(Seg2::Line { b: last, .. })) = (whole.first(), whole.last()) else { panic!("{whole:?}") };
+        assert_eq!(first, last, "the whole circle closes");
+        for path in [lines(2.0, FRAC_PI_2, PI, 1000), whole] {
+            let shape = shape_of(&path);
+            assert!(matches!(shape, Shape::Round(c) if c.dist(centre) < 1e-6), "{shape:?}");
+        }
+        assert_eq!(shape_of(&lines(1.9, FRAC_PI_2, PI, 1000)), Shape::Other);
+        let piece = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let pieces = [piece((0.0, 0.0), (2.0, 0.0)), piece((5.0, 0.0), (10.0, 0.0))];
+        assert_eq!(shape_of(&pieces), Shape::Straight([Vec2::ZERO, Vec2::new(10.0, 0.0)]));
+    }
+
+    /// A stroke the engine reads as round has its centre on paper from its start, a point in its
+    /// middle and its end, however the view drew it (#26625): a quarter circle of radius 3 about
+    /// (123, 192) drawn as 7 short lines, as 8, and as one cubic (whose middle keeps to the circle
+    /// within 0.0008). One straight piece has none.
+    #[test]
+    fn a_strokes_centre_is_the_circles_through_its_start_middle_and_end() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let centre = Vec2::new(123.0, 192.0);
+        let at = |angle: f64| centre + Vec2::new(3.0 * angle.cos(), 3.0 * angle.sin());
+        let lines = |n: usize| -> Vec<Seg2> {
+            let angle = |i: usize| FRAC_PI_2 + FRAC_PI_2 * i as f64 / n as f64;
+            (0..n).map(|i| Seg2::Line { a: at(angle(i)), b: at(angle(i + 1)) }).collect()
+        };
+        for n in [7, 8] {
+            let found = stroke_centre(&lines(n));
+            assert!(found.is_some_and(|c| c.dist(centre) < 1e-9), "{n} lines: {found:?}");
+        }
+        let k = 3.0 * 0.552_284_749_8;
+        let (p0, p3) = (at(FRAC_PI_2), at(PI));
+        let cubic = [Seg2::Cubic { p0, p1: p0 + Vec2::new(-k, 0.0), p2: p3 + Vec2::new(0.0, k), p3 }];
+        let found = stroke_centre(&cubic);
+        assert!(found.is_some_and(|c| c.dist(centre) < 0.01), "one cubic: {found:?}");
+        assert_eq!(stroke_centre(&[Seg2::Line { a: Vec2::ZERO, b: Vec2::new(10.0, 0.0) }]), None);
     }
 }
