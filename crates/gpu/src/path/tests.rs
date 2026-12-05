@@ -6775,6 +6775,32 @@ fn fixed_gpu_previews_match_complete_prefixes_with_finishing_and_final_exr() {
 }
 
 #[test]
+fn a_headless_host_builds_the_glass_program_for_the_first_glass_job_and_renders_the_same_bytes() {
+    let Some(eager) = executor() else { return };
+    let Ok((_, device, queue)) = open_headless() else { return };
+    let lazy = Executor::build(device, queue, false).unwrap();
+    let program = |executor: &Executor| executor.context.scene_pipelines[0].get().is_some();
+    assert!(program(&eager) && !program(&lazy), "only the window's host builds the non-opaque program ahead");
+    let mut glass = sphere(OpaqueSurface::new(Vec3::ZERO, 0.0, 0.1, 1.5).unwrap());
+    glass.meshes[0].transmission = Some(clear_glass());
+    let options = JobOptions { samples: 2, max_depth: 4, seed: 5, ..Default::default() };
+    let render = |executor: &Executor, scene: &ProductScene| {
+        let mut work = executor.begin(scene.clone(), request(16), options, CancelToken::default()).unwrap();
+        for _ in 0..10_000 {
+            if let TaskPoll::Complete(png) = work.step(4096).unwrap() {
+                return png;
+            }
+        }
+        panic!("the job did not complete")
+    };
+    let opaque = sphere_grid(white(), 2, 4);
+    render(&lazy, &opaque);
+    assert!(!program(&lazy), "an opaque scene runs the specialised program and never builds it");
+    assert_eq!(render(&lazy, &glass), render(&eager, &glass));
+    assert!(program(&lazy), "the first glass job built it");
+}
+
+#[test]
 fn a_job_read_for_its_final_image_only_publishes_no_pass_and_keeps_every_final_byte() {
     let Some(executor) = executor() else { return };
     let scene = sphere_grid(white(), 8, 16);

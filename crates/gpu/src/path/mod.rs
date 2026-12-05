@@ -118,7 +118,8 @@ fn checked_creation<T>(device: &wgpu::Device, create: impl FnOnce() -> Result<T>
 pub fn host() -> Result<ImageHost> {
     let (adapter, device, queue) = open_headless()?;
     log::info!("gpu-path adapter: {} ({:?})", adapter.get_info().name, adapter.get_info().device_type);
-    ImageHost::with_executor(Arc::new(Executor::new(device, queue)?))
+    // A headless one-shot process pays for the program a job needs, not for every one it might.
+    ImageHost::with_executor(Arc::new(Executor::build(device, queue, false)?))
 }
 
 /// Open an independent job device on the viewport's selected adapter. In particular,
@@ -376,6 +377,14 @@ struct Executor {
 }
 impl Executor {
     fn new(device: wgpu::Device, queue: wgpu::Queue) -> Result<Self> {
+        Self::build(device, queue, true)
+    }
+    /// `with_glass_program`: also build the common non-opaque scene program before the host
+    /// advertises readiness (the interactive window does, so its first glass image does not wait
+    /// for a compile). Without it that program is built by the first job that needs it, exactly
+    /// as the mapped and clamped variants are; an opaque scene never needs it (it runs the
+    /// specialised program built here), and a cold driver cache makes it the larger compile.
+    fn build(device: wgpu::Device, queue: wgpu::Queue, with_glass_program: bool) -> Result<Self> {
         device_limits(device.limits())?;
         let healthy = Arc::new(AtomicBool::new(true));
         let scene_cache = Arc::new(std::sync::Mutex::new(scene::PreparedSceneCache::<PreparedScene>::default()));
@@ -464,7 +473,9 @@ impl Executor {
         });
         // The original host prepared glass before advertising readiness. Keep the
         // common unmapped program out of the first image job's work.
-        context.prepare_scene_pipeline(false, false, false, &CancelToken::default())?;
+        if with_glass_program {
+            context.prepare_scene_pipeline(false, false, false, &CancelToken::default())?;
+        }
         Ok(Self { context })
     }
 }
