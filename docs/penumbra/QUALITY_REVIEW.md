@@ -1003,3 +1003,37 @@ isolated native editor `cargo check --tests` passed in 2m 08s and
 typechecked the Preview/Final and authored-light corrections; it did
 not run the GUI tests. No render was launched in the world-capture
 pass and no private scene or receipt was published.
+
+## December 5, 20:30 UTC: native winding fixed at the vehicle source
+
+The mismatch came from the generator, not from stale motion or moved
+vertices. The document's mesh import passes embedded packed triangles
+to the kernel's `Body::from_packed_mesh`. Its standard winding pass
+joins matching edges and rewinds inconsistent neighbours. The vehicle
+generator had used the same corner walk for both road walls and mirrored
+rail faces, and had reversed the outward orientation on the shell caps.
+The generator now emits consistent, outward-facing triangles for those
+faces. The patch preserves original triangle slots, diagonal choices,
+and coordinates; no aperture, model path or material setting was changed.
+The kernel's general repair and Penumbra's optics gates are unchanged.
+
+Three regressions failed with the old generator and passed after the
+fix against the native packed-mesh importer. All six vehicle unit tests
+passed. In five native save/reopen runs of a newly generated perimeter
+route (107 vehicle/track bodies per pose), the old generator's 54
+orientation differences became zero. The before/after geometry witness
+compared every triangle in its original slot, allowing only interchange
+of the second and third corners; 3,544 faces had that interchange on each
+of these poses.
+
+Separately, a private derivative of the previously retained 701-body
+Opus V candidate was normalized with the exact native rewind operations
+on the vehicle feature's 54 bodies (2,664 faces in that historical
+candidate). It preserved the original archive bytes, the 90 authored
+features, the complete resolved shot, and all 799,032 ordered
+renderer-visible triangle identities. The strict archived-vs-native
+audit now matches 701/701 bodies for that derivative, with zero
+unresolved. Its packed source no longer depends on a hidden
+orientation correction on open. The private derivative and its receipts
+were not published. This qualifies the CAD geometry source, not GPU
+scene admission or an Opus image.

@@ -63,6 +63,11 @@ impl Part {
         self.tri([p[0], p[1], p[2]]);
         self.tri([p[0], p[2], p[3]]);
     }
+    // Reverse each triangle in place: keep the original diagonal and facet order.
+    fn quad_reversed(&mut self, p: [Vec3; 4]) {
+        self.tri([p[0], p[2], p[1]]);
+        self.tri([p[0], p[3], p[2]]);
+    }
     fn box_at(&mut self, p: Vec3, f: Basis, length: f64, width: f64, height: f64) {
         let t = [
             [-1., -1., -1.],
@@ -354,12 +359,35 @@ fn rubber_deposits(
     .collect()
 }
 
+fn road_panel(road: &mut Part, a: Road, b: Road, outer: f64) {
+    ribbon(road, a, b, -outer, outer, 0.);
+    ribbon(road, b, a, -outer, outer, -3.);
+    // The top runs in opposite directions along its two longitudinal edges.
+    let wall = |y| [at(a, y, 0.), at(b, y, 0.), at(b, y, -3.), at(a, y, -3.)];
+    road.quad_reversed(wall(-outer));
+    road.quad(wall(outer));
+}
 fn guard(m: &mut Part, a: Road, b: Road, sign: f64, width: f64) {
     let inside = sign * (width * 0.5 - 2.);
     let outside = sign * (width * 0.5 + 0.9);
-    ribbon(m, a, b, inside, outside, 5.);
-    for y in [inside, outside] {
-        m.quad([at(a, y, -1.7), at(b, y, -1.7), at(b, y, 5.), at(a, y, 5.)]);
+    let top = [
+        at(a, inside, 5.),
+        at(b, inside, 5.),
+        at(b, outside, 5.),
+        at(a, outside, 5.),
+    ];
+    if sign < 0. {
+        m.quad_reversed(top);
+    } else {
+        m.quad(top);
+    }
+    let wall = |y| [at(a, y, -1.7), at(b, y, -1.7), at(b, y, 5.), at(a, y, 5.)];
+    if sign < 0. {
+        m.quad_reversed(wall(inside));
+        m.quad(wall(outside));
+    } else {
+        m.quad(wall(inside));
+        m.quad_reversed(wall(outside));
     }
 }
 /// Optical wet-look preset over dry asphalt. The phase changes appearance,
@@ -466,11 +494,8 @@ fn track(v: &Value, support_floor: Option<f64>, drying: f64) -> R<(Vec<ProductMe
             continue;
         }
         let outer = width * 0.5;
-        ribbon(&mut road, a, b, -outer, outer, 0.);
-        ribbon(&mut road, b, a, -outer, outer, -3.);
+        road_panel(&mut road, a, b, outer);
         for s in [-1., 1.] {
-            let y = outer * s;
-            road.quad([at(a, y, 0.), at(b, y, 0.), at(b, y, -3.), at(a, y, -3.)]);
             guard(&mut rails, a, b, s, width);
         }
         if i % 7 < 3 {
@@ -520,14 +545,16 @@ fn shell(m: &mut Part, p: Vec3, f: Basis, stations: &[(f64, [[f64; 2]; 8])]) {
                 shell_point(p, f, a, profile_a[k]),
             ]);
         }
+        // The profile is clockwise in (y,z). The first cap therefore uses
+        // the profile order for its outward -x normal; the last reverses it.
         if i == 0 {
             for j in 1..7 {
-                m.tri([0, j + 1, j].map(|x| shell_point(p, f, a, profile_a[x])));
+                m.tri([0, j, j + 1].map(|x| shell_point(p, f, a, profile_a[x])));
             }
         }
         if i + 2 == stations.len() {
             for j in 1..7 {
-                m.tri([0, j, j + 1].map(|x| shell_point(p, f, b, profile_b[x])));
+                m.tri([0, j + 1, j].map(|x| shell_point(p, f, b, profile_b[x])));
             }
         }
     }
@@ -776,8 +803,78 @@ pub fn station_on_floor_weather(
 }
 
 #[cfg(test)]
-mod wet_surface_tests {
+mod tests {
     use super::*;
+    fn check_import_preserves_facet_order(part: &Part) {
+        use solidcraft_engine::kernel::Body;
+        let points: Vec<_> = part.0.positions.iter().map(|p| [p.x, p.y, p.z]).collect();
+        let body = Body::from_packed_mesh(&points, &part.0.triangles, &[]).unwrap();
+        let (native, facets) = body.triangle_mesh().unwrap();
+        assert_eq!(facets.len(), part.0.triangles.len());
+        for (i, (&a, &b)) in part.0.triangles.iter().zip(facets).enumerate() {
+            assert_eq!(
+                a.map(|j| part.0.positions[j as usize]),
+                b.map(|j| native[j as usize]),
+                "mesh importer changed orientation of facet {i}"
+            );
+        }
+    }
+
+    fn banked_points() -> [Road; 3] {
+        [0., 0.3f64, -0.2]
+            .into_iter()
+            .enumerate()
+            .map(|(i, bank)| Road {
+                p: Vec3::new(i as f64 * 18., i as f64 * 5., i as f64 * 3.),
+                y: Vec3::new(0., bank.cos(), bank.sin()),
+                z: Vec3::new(0., -bank.sin(), bank.cos()),
+                grounded: true,
+            })
+            .collect::<Vec<_>>()
+            .try_into()
+            .ok()
+            .unwrap()
+    }
+
+    #[test]
+    fn both_road_walls_keep_their_winding_through_native_import() {
+        let p = banked_points();
+        let mut road = Part::default();
+        for pair in p.windows(2) {
+            road_panel(&mut road, pair[0], pair[1], 31.);
+        }
+        check_import_preserves_facet_order(&road);
+    }
+
+    #[test]
+    fn mirrored_safety_rails_keep_their_winding_through_native_import() {
+        let p = banked_points();
+        for sign in [-1., 1.] {
+            let mut rail = Part::default();
+            for pair in p.windows(2) {
+                guard(&mut rail, pair[0], pair[1], sign, 62.);
+            }
+            check_import_preserves_facet_order(&rail);
+        }
+    }
+
+    #[test]
+    fn car_caps_keep_their_winding_through_native_import() {
+        let mut body = Part::default();
+        let f = basis(Vec3::X, Vec3::Z).unwrap();
+        shell(
+            &mut body,
+            Vec3::ZERO,
+            f,
+            &[
+                (-20., profile(12., -0.5, 15.)),
+                (0., profile(15., 0., 17.)),
+                (25., profile(11., 0.5, 13.)),
+            ],
+        );
+        check_import_preserves_facet_order(&body);
+    }
+
     #[test]
     fn rubber_clips_to_both_road_faces_and_remains_above_every_bank() {
         let a = Road {
