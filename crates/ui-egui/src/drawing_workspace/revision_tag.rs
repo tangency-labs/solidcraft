@@ -19,6 +19,9 @@ use crate::{
 #[derive(Default)]
 pub(super) struct Draft {
     tag: Option<u64>,
+    /// The tag's size and text as they were filled from: an undo that changes them refills the
+    /// fields, so an untouched OK can't send back what the undo took away.
+    filled_from: Option<(f64, Option<String>)>,
     size: String,
     text: String,
     /// The preview last worked out while placing. A pointer move only shifts it.
@@ -62,6 +65,15 @@ fn field(ui: &mut egui::Ui, label: &str, name: &str, value: &mut String, hint: &
     crate::scenario::publish_rect(&format!("drawing:revision_tag:{name}"), response.rect);
 }
 
+/// What the panel says without a revision row to tag: where to add one. The ribbon's own entries
+/// for it are still planned (#4894), so it names Add Revision in command search, each by the label
+/// the app shows.
+pub(crate) fn no_revision_note() -> String {
+    let label = |id| solidcraft_ui_text::tr_label(solidcraft_engine::find_command(id).map_or("", |c| c.label)).to_string();
+    let (search, command) = (label("ui.palette"), label("drawing.revision.add"));
+    tr!("ui.drawing_revision_tag.no_revision", search = &search, command = &command)
+}
+
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>) {
     let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() else { return };
     let tag = selected.and_then(|id| drawing.revision_tag(id).cloned());
@@ -69,9 +81,11 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>
         close_panel(app);
         return;
     }
-    if app.drawing_workspace.revision_tag.as_ref().is_none_or(|draft| draft.tag != selected) {
+    let stored = tag.as_ref().map(|tag| (tag.size_mm, tag.text.clone()));
+    if app.drawing_workspace.revision_tag.as_ref().is_none_or(|draft| draft.tag != selected || draft.filled_from != stored) {
         let draft = tag.as_ref().map(|tag| Draft {
             tag: selected,
+            filled_from: stored.clone(),
             size: tag.size_mm.to_string(),
             text: tag.text.clone().unwrap_or_default(),
             ..Draft::default()
@@ -86,15 +100,19 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>
             None => tr!("ui.drawing_revision_tag.shows", revision = revision(tag.row)),
         },
         (None, Some(row)) => tr!("ui.drawing_revision_tag.place", revision = row.revision.as_str()),
-        (None, None) => tr!("ui.drawing_revision_tag.no_revision").to_string(),
+        (None, None) => no_revision_note(),
     };
     let fields = tag.is_some() || newest.is_some();
     let (close, save) = super::inset(ui, |ui| {
         ui_kit::text(ui, &note, ui_kit::Text::Note("drawing_revision_tag_note"));
         if fields && let Some(draft) = app.drawing_workspace.revision_tag.as_mut() {
             field(ui, tr!("ui.drawing_panel.size"), "size", &mut draft.size, tr!("ui.drawing_panel.default"));
-            field(ui, tr!("ui.drawing_panel.text"), "text", &mut draft.text, "");
-            ui_kit::text(ui, tr!("ui.drawing_revision_tag.text_hint"), ui_kit::Text::Note("drawing_revision_tag_text_hint"));
+            // A lost tag shows its lost revision whatever its text says (`RevisionRecord::tag_text`).
+            let lost = tag.as_ref().is_some_and(|tag| tag.lost.is_some());
+            ui.add_enabled_ui(!lost, |ui| field(ui, tr!("ui.drawing_panel.text"), "text", &mut draft.text, ""));
+            if !lost {
+                ui_kit::text(ui, tr!("ui.drawing_revision_tag.text_hint"), ui_kit::Text::Note("drawing_revision_tag_text_hint"));
+            }
         }
         // A placing tool ends with Cancel; a placed tag's options with Cancel and OK, as a note's do.
         if tag.is_none() {

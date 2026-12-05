@@ -1620,6 +1620,21 @@ fn center_mark_tool_marks_a_clicked_circle_and_stays_in_hand() {
     assert!(!crate::drawing_workspace::placing_centre_mark(&h.app), "Esc leaves the tool");
 }
 
+/// #25975's curve where two fillets meet is round as the front view draws it, but no circle in the
+/// model, so it has no centre to mark. Center Mark passes over it as it does a straight edge: the
+/// click says what to pick and marks nothing.
+#[test]
+fn the_centre_mark_tool_passes_over_a_curve_with_no_model_centre() {
+    let (mut h, _) = fillets_meeting_at_a_corner();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    click_paper(&mut h, 125.586, 184.414);
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().centre_marks.is_empty());
+    assert_eq!(status(&h), Some(tr!("ui.drawing_centre_mark_tool.not_round")));
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
 /// Insert Image (#19031): the button asks for a picture, whose frame then follows the pointer at its
 /// own size, its pixels at the sheet's resolution. A click places it centred there in one undo step
 /// and ends the tool. Its panel's Cancel leaves the tool and places nothing. The scenario's picture is
@@ -1781,6 +1796,42 @@ fn a_balloons_panel_shows_its_number_and_chooses_its_parts_list() {
     h.step(&json!({"key": "Z", "cmd": true})).unwrap();
     h.frames(2);
     assert_eq!(named(&h), Some(lists.first().copied()), "Ctrl+Z brings it back");
+}
+
+/// A balloon's panel keeps its parts-list choice by list, not by row (CodeRabbit on #25431): with
+/// lists A, B and C and the panel open on a balloon that names B, deleting A leaves B chosen, and
+/// OK changes nothing.
+#[test]
+fn a_balloons_parts_list_choice_survives_a_list_deleted_before_it() {
+    let (mut h, part) = ballooned_plate();
+    let encode = solidcraft_engine::doc::ids::encode;
+    for _ in 0..2 {
+        h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"})).unwrap();
+    }
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    let lists: Vec<u64> = drawing
+        .tables
+        .iter()
+        .filter(|table| matches!(table.kind, solidcraft_engine::doc::drawing::table::Kind::PartsList(_)))
+        .map(|table| table.id)
+        .collect();
+    assert_eq!(lists.len(), 3);
+    let params = json!({"view": encode(drawing.views[0].id), "edge": {"point": [50, 0, 0], "path": [part]}, "at": [-40, -30]});
+    let added = h.app.run("drawing.balloon.add", params).unwrap();
+    let balloon = solidcraft_engine::doc::ids::decode(added["balloon"].as_str().unwrap()).unwrap();
+    h.app.run("drawing.balloon.edit", json!({"balloon": encode(balloon), "set": {"parts_list": encode(lists[1])}})).unwrap();
+    settle(&mut h);
+    let named = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon).map(|b| b.parts_list);
+    h.step(&json!({"click": on_screen(100.0, 150.0)})).unwrap();
+    h.frames(4);
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), "Balloon");
+    h.app.run("drawing.table.delete", json!({"table": encode(lists[0])})).unwrap();
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames(4);
+    assert_eq!(named(&h), Some(Some(lists[1])), "the balloon still names B");
+    assert_eq!(h.app.session.undo.len(), undo, "OK had nothing to change");
 }
 
 /// A dimension's record without its id: two placed alike have the same one.
@@ -2382,7 +2433,12 @@ fn revision_tag_tool_says_when_the_drawing_has_no_revision() {
     let (mut h, _) = plate_sheet();
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.revision.tag.add.planned"));
     h.frames(4);
-    assert!(h.widget(tr!("ui.drawing_revision_tag.no_revision")).is_some());
+    let note = crate::drawing_workspace::revision_tag::no_revision_note();
+    assert!(h.widget(&note).is_some(), "{note}");
+    // The note sends the user to Add Revision in command search: there it is, in this workspace.
+    assert!(note.contains("Add Revision") && note.contains("Search Commands"), "{note}");
+    let found = crate::shortcut_box::search(&h.app, "Add Revision");
+    assert!(found.iter().any(|row| row.0 == "drawing.revision.add"), "{found:?}");
     let (doc, steps) = (h.app.session.doc.to_json(), h.app.session.undo.len());
     h.step(&json!({"click": on_screen(300.0, 200.0)})).unwrap();
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (doc, steps));
@@ -2426,6 +2482,52 @@ fn double_clicking_a_revision_tag_opens_its_panel_and_ok_edits_it() {
     open(&mut h);
     field(&mut h, "size", 6, "60");
     assert_eq!((tags(&h)[0].size_mm, h.app.session.undo.len()), (8.3, steps + 2), "a side over 50 mm is refused");
+}
+
+/// A tag's panel follows an undo while it is open (CodeRabbit on #25431): resized to 10 mm, then
+/// opened, then the resize undone, the panel shows the size the tag has again, so an untouched OK
+/// changes nothing.
+#[test]
+fn an_open_revision_tag_panel_follows_an_undo() {
+    let (mut h, [_, newest]) = revised_sheet();
+    let tag = tag_at(&mut h, newest, [300.0, 200.0]);
+    let encode = solidcraft_engine::doc::ids::encode;
+    h.app.run("drawing.revision.tag.edit", json!({"tag": encode(tag), "set": {"size_mm": 10.0}})).unwrap();
+    settle(&mut h);
+    h.frames(60);
+    h.step(&json!({"click": on_screen(300.0, 200.0), "double": true})).unwrap();
+    h.frames(3);
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), tr!("ui.drawing_panel.revision_tag"));
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(3);
+    assert_eq!(tags(&h)[0].size_mm, 8.3, "the undo took the resize back");
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), tr!("ui.drawing_panel.revision_tag"), "the panel stays open");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"widget": tr!("ui.heading_ok")})).unwrap();
+    h.frames(2);
+    assert_eq!((tags(&h)[0].size_mm, h.app.session.undo.len()), (8.3, steps), "OK sends nothing back");
+}
+
+/// A tag whose revision row was deleted keeps showing that revision, whatever its text says
+/// (`RevisionRecord::tag_text`), so its panel's text field is off: text typed there is not taken.
+#[test]
+fn a_lost_revision_tags_text_field_is_off() {
+    let (mut h, [_, newest]) = revised_sheet();
+    tag_at(&mut h, newest, [300.0, 200.0]);
+    h.app.run("drawing.revision.delete", json!({"row": solidcraft_engine::doc::ids::encode(newest)})).unwrap();
+    settle(&mut h);
+    assert!(tags(&h)[0].lost.is_some());
+    h.frames(60);
+    h.step(&json!({"click": on_screen(300.0, 200.0), "double": true})).unwrap();
+    h.frames(3);
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), tr!("ui.drawing_panel.revision_tag"));
+    let steps = h.app.session.undo.len();
+    let centre = crate::scenario::rect_of("drawing:revision_tag:text").unwrap().center();
+    h.step(&json!({"click": [centre.x, centre.y]})).unwrap();
+    h.step(&json!({"text": "A1"})).unwrap();
+    h.step(&json!({"widget": tr!("ui.heading_ok")})).unwrap();
+    h.frames(2);
+    assert_eq!((tags(&h)[0].text.clone(), h.app.session.undo.len()), (None, steps));
 }
 
 /// One double-click on empty paper with the tool in hand places one tag, not one for each click.

@@ -32,11 +32,12 @@ pub(super) struct Draft {
     picked: edge_pick::Picked,
 }
 
-/// A placed balloon's panel fields: the parts list chosen (0: the one it works out itself, else the
-/// drawing's parts lists in order), and its number as read at revision `read_at` of the design.
+/// A placed balloon's panel fields: the parts list chosen, by its id (none: the one it works out
+/// itself), and its number as read at revision `read_at` of the design. An id, not a row, so a
+/// list deleted while the panel is open can't move the choice onto another list.
 pub(super) struct Edit {
     balloon: u64,
-    list: usize,
+    list: Option<u64>,
     read_at: Option<u64>,
     number: Option<String>,
 }
@@ -142,10 +143,9 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: u64) -> bo
         // An undo took the balloon away: nothing to edit.
         return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
-    let chosen = named.and_then(|id| lists.iter().position(|(list, _)| *list == id)).map_or(0, |at| at + 1);
     let mut edit = app.drawing_workspace.balloon_edit.take().filter(|edit| edit.balloon == selected).unwrap_or(Edit {
         balloon: selected,
-        list: chosen,
+        list: named,
         read_at: None,
         number: None,
     });
@@ -156,10 +156,12 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: u64) -> bo
     }
     let mut labels = vec![tr!("ui.drawing_panel.auto")];
     labels.extend(lists.iter().map(|(_, label)| label.as_str()));
-    edit.list = edit.list.min(lists.len());
+    // The row of each list: 0 is Auto. A chosen list deleted since falls back to the balloon's own.
+    let row_of = |id: Option<u64>| id.and_then(|id| lists.iter().position(|(list, _)| *list == id)).map(|at| at + 1);
+    let mut row = if edit.list.is_none() { 0 } else { row_of(edit.list).or_else(|| row_of(named)).unwrap_or(0) };
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         ui_kit::value_row(ui, tr!("ui.drawing_panel.number"), edit.number.as_deref().unwrap_or(tr!("ui.drawing_panel.none")));
-        let row = ui_kit::choice_row(ui, tr!("ui.drawing_browser_parts_list"), "drawing:balloon:parts_list", &mut edit.list, &labels);
+        let row = ui_kit::choice_row(ui, tr!("ui.drawing_browser_parts_list"), "drawing:balloon:parts_list", &mut row, &labels);
         crate::scenario::publish_handle("drawing:balloon:parts_list", row.rect.right_center() - egui::vec2(12.0, 0.0));
         ui.separator();
         ui.horizontal(|ui| {
@@ -173,7 +175,8 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: u64) -> bo
     if cancel {
         return true;
     }
-    let wanted = edit.list.checked_sub(1).and_then(|at| lists.get(at)).map(|(id, _)| *id);
+    let wanted = row.checked_sub(1).and_then(|at| lists.get(at)).map(|(id, _)| *id);
+    edit.list = wanted;
     app.drawing_workspace.balloon_edit = Some(edit);
     if !(apply || ok) || wanted == named {
         return ok;
