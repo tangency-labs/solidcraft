@@ -11,7 +11,7 @@
 //! copies glued, then the manifold test the boolean takes its manifold path by.
 //!
 //! **The proof.** Each shell of a solid region of a B-rep gets a box that holds every face of the
-//! shell within its tolerances ([`face_box`]): for a face on a plane, the vertices and the
+//! shell within its tolerances ([`proved_face_box`]): for a face on a plane, the vertices and the
 //! certified boxes of its edges' curves over intervals inside their curves' natural ones (a plane
 //! region lies in the hull of its boundary); for a curved face, [`proved_bounding_box`] (the
 //! certified box of its net over the face's stored UV domain, narrowed by its trims, which
@@ -37,13 +37,11 @@
 
 use crate::error::Result;
 use crate::geom::extent3d::Extent3d;
-use crate::geom::tol::{brep_xsect_tol_3d, zone_tol3d, SmallTopoType};
+use crate::geom::tol::{brep_xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
-use crate::query::face::p1::{probe, proved_bounding_box};
-use crate::surface::surface::SurfaceKind;
-use crate::topology::face::p2 as fp2;
+use crate::query::face::p1::{probe, proved_face_box};
 use crate::topology::shell::ShellType;
-use crate::topology::{edge, topology_traverser, vertex, Brep, FaceId};
+use crate::topology::{vertex, Brep, FaceId};
 
 const OP: &str = "boolean::apart";
 
@@ -245,7 +243,7 @@ fn shell_boxes(k: &Kernel, b: &Brep, shells: &[Vec<FaceId>]) -> Result<Option<Ve
         let mut held = Extent3d::new();
         for &f in faces {
             k.check_cancelled(OP)?;
-            let Some(x) = face_box(k, b, f, &mut scratch)? else {
+            let Some(x) = proved_face_box(k, b, f, &mut scratch)? else {
                 return Ok(None);
             };
             held = held.union(&x);
@@ -255,82 +253,8 @@ fn shell_boxes(k: &Kernel, b: &Brep, shells: &[Vec<FaceId>]) -> Result<Option<Ve
     Ok(Some(boxes))
 }
 
-/// A box that holds every point of face `f` of `b` within the tolerances of the face, its edges
-/// and its vertices, or `None` when none is proved. A face on a plane: its vertices and the
-/// certified boxes ([`crate::curve::curve::Curve::certified_bounding_box`]) of its edges'
-/// curves over their intervals, grown by the zone tolerance of twice the largest of those
-/// tolerances, as [`proved_bounding_box`] grows its box (a region of a plane lies in the hull of
-/// its boundary); any other face: [`proved_bounding_box`]'s. `scratch` is that function's copy
-/// of `b`.
-///
-/// # Errors
-/// A cancellation. Any other failure gives `None`.
-fn face_box(
-    k: &Kernel,
-    b: &Brep,
-    f: FaceId,
-    scratch: &mut Option<Brep>,
-) -> Result<Option<Extent3d>> {
-    let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
-        return Ok(None);
-    };
-    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
-        // the net's box, grown by how far the definition it approximates may lie from it
-        let bound = surface.procedural_definition().map_or(0.0, |d| d.bound());
-        if !(bound.is_finite() && bound >= 0.0) {
-            return Ok(None);
-        }
-        return Ok(proved_bounding_box(k, b, f, scratch)?.map(|mut x| {
-            x.expand_absolute(bound);
-            x
-        }));
-    }
-    let Some(mut tol) = probe(fp2::tolerance(b, f))? else {
-        return Ok(None);
-    };
-    let mut held = Extent3d::new();
-    let Some(vertices) = probe(crate::query::face::p2::face_vertices(b, f, false, None))? else {
-        return Ok(None);
-    };
-    for v in vertices {
-        let (Some(p), Some(t)) = (probe(vertex::point(b, v))?, probe(vertex::tolerance(b, v))?)
-        else {
-            return Ok(None);
-        };
-        held.add_point(p);
-        tol = tol.max(t);
-    }
-    let Some(edges) = probe(topology_traverser::face_edges(b, f))? else {
-        return Ok(None);
-    };
-    for e in edges {
-        let (Some(Some(curve)), Some(interval), Some(t)) = (
-            probe(edge::curve(b, e))?,
-            probe(edge::interval(b, e))?,
-            probe(edge::tolerance(b, e))?,
-        ) else {
-            return Ok(None);
-        };
-        // (a box of an interval past the curve's own is of the clamped interval)
-        if !interval.is_contained_by(&curve.natural_interval(), 0.0) {
-            return Ok(None);
-        }
-        let Some(Some(x)) = probe(curve.certified_bounding_box(k, &interval))? else {
-            return Ok(None);
-        };
-        held = held.union(&x);
-        tol = tol.max(t);
-    }
-    // a face with no vertex and no edge leaves the box as it began, inside out: no proof
-    if held.has_negative_volume() {
-        return Ok(None);
-    }
-    held.expand_absolute(zone_tol3d(k, 2.0 * tol));
-    Ok(Some(held))
-}
-
 /// Certified union bounding box of closed manifold solid `b` (all solid shells' certified
-/// [`face_box`]es united and expanded by `b`'s intersection tolerance), after gluing
+/// [`proved_face_box`]es united and expanded by `b`'s intersection tolerance), after gluing
 /// self-touching edge copies as a boolean union does. Returns `None` when `b` is not a closed
 /// manifold solid or when any face has no certified box.
 ///
