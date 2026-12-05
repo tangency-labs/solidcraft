@@ -251,6 +251,10 @@ fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64
     }
     // Preserve a closed collinear sliver's T-junction by splitting the sole triangle on
     // its long edge. Other zero-area triangles add no surface and are discarded.
+    // A sliver is a triangle whose third corner lies within the weld distance of its long
+    // side: the distance at which two corners are one vertex. Kept as a face, such a needle
+    // runs its short sides back along its long one, closer than the kernel's tolerance, and
+    // the solid fails the check booleans run (#18259).
     let mut kept = Vec::new();
     let mut slivers = Vec::new();
     for &[a, b, c] in source_triangles {
@@ -260,15 +264,14 @@ fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64
         let (Some(&pa), Some(&pb), Some(&pc)) = (positions.get(a as usize), positions.get(b as usize), positions.get(c as usize)) else {
             return Err(invalid("missing triangle vertex"));
         };
-        if normalize((pb - pa).cross(pc - pa)).is_some() {
+        let cross = (pb - pa).cross(pc - pa);
+        let long =
+            [(pa.distance(pb), c, a, b), (pb.distance(pc), a, b, c), (pc.distance(pa), b, c, a)].into_iter().max_by(|x, y| x.0.total_cmp(&y.0));
+        let thin = long.is_some_and(|(length, ..)| cross.length() <= epsilon * length);
+        if normalize(cross).is_some() && !thin {
             kept.push([a, b, c]);
         } else if a != b && b != c && c != a {
-            slivers.extend(
-                [(pa.distance(pb), c, a, b), (pb.distance(pc), a, b, c), (pc.distance(pa), b, c, a)]
-                    .into_iter()
-                    .max_by(|x, y| x.0.total_cmp(&y.0))
-                    .map(|(_, middle, u, v)| (u, v, middle)),
-            );
+            slivers.extend(long.map(|(_, middle, u, v)| (u, v, middle)));
         }
     }
     remove_fins(&mut kept);

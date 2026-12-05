@@ -35,11 +35,17 @@ pub(crate) struct TracePreview {
     applied_layout: Option<u64>,
     running: Option<(u64, u64, mpsc::Receiver<TraceResult>)>,
     error: bool,
+    compute_ms: Option<f64>,
+    overlay_ms: f64,
+    render_limit: usize,
     overlay: Option<TraceOverlay>,
+    overlay_running: Option<(OverlayKey, mpsc::Receiver<TraceOverlay>)>,
+    applying: Option<mpsc::Receiver<Result<solidcraft_engine::ComputedCommands, String>>>,
 }
 
 #[derive(Debug)]
 struct TraceResult {
+    elapsed_ms: f64,
     source: Blob,
     prepared: Option<Arc<PreparedTrace>>,
     masks: Vec<RegionMask>,
@@ -50,6 +56,7 @@ type OverlayKey = (u64, Option<usize>, Vec<egui::Color32>, usize);
 
 #[derive(Debug)]
 struct TraceOverlay {
+    elapsed_ms: f64,
     key: OverlayKey,
     version: u64,
     size: [u32; 2],
@@ -75,9 +82,10 @@ fn trace_frame(app: &SolveApp, c: &Canvas) -> Option<[Vec2; 4]> {
     c.anchor.as_ref().and_then(|a| app.session.doc.canvas_anchor_frame(c, a, &app.session.model.state()).ok())
 }
 
-fn preview_key(c: &Canvas, frame: Option<[Vec2; 4]>, regions: &[([f64; 2], f64)]) -> u64 {
+fn preview_key(c: &Canvas, frame: Option<[Vec2; 4]>, regions: &[([f64; 2], f64)], resolution: u32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    resolution.hash(&mut h);
     c.bytes().as_ptr().hash(&mut h);
     c.bytes().len().hash(&mut h);
     c.flip.hash(&mut h);
@@ -102,9 +110,12 @@ fn compute_trace(
     regions: Vec<([f64; 2], f64)>,
     prepared: Option<Arc<PreparedTrace>>,
     old: Vec<RegionMask>,
+    resolution: u32,
 ) -> TraceResult {
-    let prepared = prepared.or_else(|| PreparedTrace::new(c.bytes()).map(Arc::new));
-    let mut result = TraceResult { source: c.data.clone(), prepared, masks: Vec::new(), error: false };
+    let started = web_time::Instant::now();
+    let prepared =
+        prepared.filter(|image| image.resolution() == resolution).or_else(|| PreparedTrace::with_resolution(c.bytes(), resolution).map(Arc::new));
+    let mut result = TraceResult { elapsed_ms: 0.0, source: c.data.clone(), prepared, masks: Vec::new(), error: false };
     let Some(image) = result.prepared.as_ref() else {
         result.error = true;
         return result;
@@ -122,14 +133,15 @@ fn compute_trace(
         });
         result.masks.push(mask);
     }
+    result.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     result
 }
 
 fn update_trace(app: &SolveApp, ctx: &egui::Context, panel: &crate::browser::CanvasPanel, c: &Canvas) {
     let regions: Vec<_> = panel.points.iter().zip(&panel.trace_tolerances).map(|(p, t)| (*p, *t)).collect();
     let frame = trace_frame(app, c);
-    let key = preview_key(c, frame, &regions);
-    let layout = preview_key(c, frame, &regions.iter().map(|(p, _)| (*p, 0.0)).collect::<Vec<_>>());
+    let key = preview_key(c, frame, &regions, panel.trace_resolution);
+    let layout = preview_key(c, frame, &regions.iter().map(|(p, _)| (*p, 0.0)).collect::<Vec<_>>(), panel.trace_resolution);
     let Ok(mut cache) = panel.trace_preview.lock() else { return };
     if let Some((running_key, running_layout, rx)) = cache.running.as_ref() {
         let (running_key, running_layout) = (*running_key, *running_layout);
@@ -143,6 +155,10 @@ fn update_trace(app: &SolveApp, ctx: &egui::Context, panel: &crate::browser::Can
                 cache.applied = Some(running_key);
                 cache.applied_layout = Some(running_layout);
                 cache.overlay = None;
+                if running_key == key {
+                    cache.compute_ms = (!panel.points.is_empty()).then_some(result.elapsed_ms);
+                    cache.overlay_ms = 0.0;
+                }
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 cache.running = None;
@@ -155,21 +171,26 @@ fn update_trace(app: &SolveApp, ctx: &egui::Context, panel: &crate::browser::Can
         }
     }
     if cache.applied == Some(key) || cache.running.is_some() {
-        if cache.running.is_some() {
+        if cache.applied == Some(key) && !cache.error {
+            update_overlay(ctx, panel, &mut cache);
+        }
+        if cache.running.is_some() || cache.overlay_running.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         return;
     }
-    let same_source = cache.source.as_ref().is_some_and(|b| std::ptr::eq(b.as_bytes(), c.bytes()));
+    let same_source = cache.source.as_ref().is_some_and(|b| std::ptr::eq(b.as_bytes(), c.bytes()))
+        && cache.prepared.as_ref().is_some_and(|image| image.resolution() == panel.trace_resolution);
     let prepared = same_source.then(|| cache.prepared.clone()).flatten();
     let masks = if same_source { cache.masks.clone() } else { Vec::new() };
+    let resolution = panel.trace_resolution;
     #[cfg(not(target_arch = "wasm32"))]
     {
         let (tx, rx) = mpsc::channel();
         let worker_ctx = ctx.clone();
         let canvas = c.clone();
         match std::thread::Builder::new().name("canvas-region-preview".into()).spawn(move || {
-            let _ = tx.send(compute_trace(canvas, frame, regions, prepared, masks));
+            let _ = tx.send(compute_trace(canvas, frame, regions, prepared, masks, resolution));
             worker_ctx.request_repaint();
         }) {
             Ok(_) => cache.running = Some((key, layout, rx)),
@@ -182,7 +203,7 @@ fn update_trace(app: &SolveApp, ctx: &egui::Context, panel: &crate::browser::Can
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let result = compute_trace(c.clone(), frame, regions, prepared, masks);
+        let result = compute_trace(c.clone(), frame, regions, prepared, masks, resolution);
         cache.source = Some(result.source);
         cache.prepared = result.prepared;
         cache.masks = result.masks;
@@ -190,6 +211,8 @@ fn update_trace(app: &SolveApp, ctx: &egui::Context, panel: &crate::browser::Can
         cache.applied = Some(key);
         cache.applied_layout = Some(layout);
         cache.overlay = None;
+        cache.compute_ms = (!panel.points.is_empty()).then_some(result.elapsed_ms);
+        cache.overlay_ms = 0.0;
     }
     ctx.request_repaint();
 }
@@ -203,6 +226,7 @@ fn overlay_version() -> u64 {
 }
 
 fn make_overlay(key: OverlayKey, [w, h]: [usize; 2], masks: Vec<RegionMask>) -> TraceOverlay {
+    let started = web_time::Instant::now();
     let longest = w.max(h).max(1);
     let limit = key.3.max(1).min(longest);
     let ow = ((w as u64 * limit as u64 / longest as u64) as usize).max(1);
@@ -235,7 +259,59 @@ fn make_overlay(key: OverlayKey, [w, h]: [usize; 2], masks: Vec<RegionMask>) -> 
             }
         }
     }
-    TraceOverlay { key, version: 0, size: [ow as u32, oh as u32], rgba: Arc::new(rgba) }
+    TraceOverlay { elapsed_ms: started.elapsed().as_secs_f64() * 1000.0, key, version: 0, size: [ow as u32, oh as u32], rgba: Arc::new(rgba) }
+}
+
+/// Large overlays are composed beside the native window, including active-row recolouring.
+fn update_overlay(ctx: &egui::Context, panel: &crate::browser::CanvasPanel, cache: &mut TracePreview) {
+    let Some(applied) = cache.applied else { return };
+    cache.render_limit = ctx.input(|input| input.max_texture_side).max(1);
+    if cache.overlay.as_ref().is_some_and(|overlay| overlay.size.iter().any(|side| *side as usize > cache.render_limit)) {
+        cache.overlay = None;
+    }
+    let key = (applied, panel.trace_active, region_colors(panel.points.len(), panel.trace_active), cache.render_limit);
+    if let Some((_, done)) = cache.overlay_running.as_ref() {
+        match done.try_recv() {
+            Ok(mut overlay) => {
+                cache.overlay_running = None;
+                if overlay.key == key {
+                    overlay.version = overlay_version();
+                    cache.overlay_ms = overlay.elapsed_ms;
+                    cache.overlay = Some(overlay);
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => cache.overlay_running = None,
+            Err(mpsc::TryRecvError::Empty) => return,
+        }
+    }
+    if panel.trace_resolution <= PreparedTrace::DEFAULT_RESOLUTION || cache.overlay.as_ref().is_some_and(|overlay| overlay.key == key) {
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(prepared) = cache.prepared.as_ref() {
+        let dimensions = prepared.dimensions();
+        let masks = cache.masks.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker_key = key.clone();
+        let worker_ctx = ctx.clone();
+        if std::thread::Builder::new()
+            .name("canvas-region-overlay".into())
+            .spawn(move || {
+                let _ = tx.send(make_overlay(worker_key, dimensions, masks));
+                worker_ctx.request_repaint();
+            })
+            .is_ok()
+        {
+            cache.overlay_running = Some((key, rx));
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    if let Some(prepared) = cache.prepared.as_ref() {
+        let mut overlay = make_overlay(key, prepared.dimensions(), cache.masks.clone());
+        overlay.version = overlay_version();
+        cache.overlay_ms = overlay.elapsed_ms;
+        cache.overlay = Some(overlay);
+    }
 }
 
 /// Same image quad for every renderer; the active mask wins overlaps without accumulating alpha.
@@ -245,17 +321,22 @@ pub(crate) fn trace_overlay(app: &SolveApp, canvas: u64) -> Option<crate::gpu::G
     let mut cache = panel.trace_preview.lock().ok()?;
     let applied = cache.applied?;
     let regions: Vec<_> = panel.points.iter().map(|p| (*p, 0.0)).collect();
-    let current_layout = preview_key(c, trace_frame(app, c), &regions);
+    let current_layout = preview_key(c, trace_frame(app, c), &regions, panel.trace_resolution);
     if cache.error || cache.applied_layout != Some(current_layout) {
         return None;
     }
     let colors = region_colors(panel.points.len(), panel.trace_active);
-    let limit = 512;
+    let limit = if cache.render_limit == 0 { PreparedTrace::DEFAULT_RESOLUTION as usize } else { cache.render_limit };
     let key = (applied, panel.trace_active, colors.clone(), limit);
     if cache.overlay.as_ref().is_none_or(|o| o.key != key) {
+        if panel.trace_resolution > PreparedTrace::DEFAULT_RESOLUTION {
+            // The panel schedules composition; never scan a large mask on the window thread.
+            return cache.overlay.as_ref().filter(|overlay| overlay.key.0 == applied).and_then(|overlay| overlay_image(app, c, overlay));
+        }
         let dimensions = cache.prepared.as_ref()?.dimensions();
         let mut overlay = make_overlay(key, dimensions, cache.masks.clone());
         overlay.version = overlay_version();
+        cache.overlay_ms = overlay.elapsed_ms;
         cache.overlay = Some(overlay);
     }
     overlay_image(app, c, cache.overlay.as_ref()?)
@@ -265,6 +346,53 @@ fn overlay_image(app: &SolveApp, c: &Canvas, overlay: &TraceOverlay) -> Option<c
     let (vals, _) = app.session.doc.param_values();
     let corners = app.session.doc.canvas_corners(&vals, c, &app.session.model.state()).ok()?.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
     Some(crate::gpu::GpuImage { id: u64::MAX, version: overlay.version, size: overlay.size, rgba: overlay.rgba.clone(), corners, opacity: 1.0 })
+}
+
+fn tracing(panel: &crate::browser::CanvasPanel) -> bool {
+    panel.trace_preview.lock().is_ok_and(|cache| cache.applying.is_some())
+}
+
+fn poll_tracing(app: &mut SolveApp, panel: &crate::browser::CanvasPanel) -> Option<Result<(), String>> {
+    let result = {
+        let mut cache = panel.trace_preview.lock().ok()?;
+        let done = cache.applying.as_ref()?;
+        let result = match done.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Err(crate::tr!("browser.trace_computation_failed").into()),
+        };
+        cache.applying = None;
+        result
+    };
+    Some(result.and_then(|prepared| {
+        if app.file_load_holds() || app.file_picker_busy() {
+            return Err(solidcraft_ui_text::tr_by_id("a file operation is in progress").to_string());
+        }
+        let replies = app.session.accept_commands(prepared).map_err(|error| error.to_string())?;
+        app.big_operation = true;
+        for (id, reply) in replies {
+            app.command_completed(&id, Ok(reply))?;
+        }
+        Ok(())
+    }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn begin_tracing(app: &SolveApp, ctx: &egui::Context, panel: &crate::browser::CanvasPanel, params: Value) -> Result<(), String> {
+    let scratch = app.session.scratch_as_shown();
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::Builder::new()
+        .name("canvas-trace".into())
+        .spawn(move || {
+            let result = scratch.compute_commands(&[("canvas.to_sketch".into(), params)], None).map_err(|error| error.to_string());
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        })
+        .map_err(|error| crate::tr!("browser.trace_start_failed", error = &error.to_string()))?;
+    let mut cache = panel.trace_preview.lock().map_err(|error| error.to_string())?;
+    cache.applying = Some(rx);
+    Ok(())
 }
 
 /// Why `c` can no longer be placed by a sketch: the sketch whose frame it follows is deleted.
@@ -280,6 +408,22 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         app.tree.canvas_panel = None;
         return;
     };
+    if m.trace {
+        sync_trace_regions(&mut m);
+        match poll_tracing(app, &m) {
+            Some(Ok(())) => {
+                app.tree.canvas_panel = None;
+                return;
+            }
+            Some(Err(error)) => app.set_status(error, true),
+            None => {}
+        }
+    }
+    let applying = tracing(&m);
+    let busy = applying;
+    if busy {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
     let mut edit: Option<Value> = None;
     // "Follow a frame in the sketch" clicked: Some(true) ties the image to a construction
     // rectangle in a sketch (Frame Sketch), Some(false) sets it free again (#18405).
@@ -313,14 +457,15 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         .placed(pivot, at)
         .fields()
         .actions(ok, cancel, None)
-        .show(ctx, true, |ui| {
+        .show(ctx, !busy, |ui| {
             if m.trace {
-                sync_trace_regions(&mut m);
-                store_shared_tolerance(&mut m);
-                trace_rows(ui, &mut m, trace_height);
-                ui_kit::row(ui, tr!("browser.trace_tolerance"), |ui| ui_kit::slider(ui, &mut m.tolerance, 0.0..=100.0, Default::default()));
-                store_shared_tolerance(&mut m);
-                update_trace(app, ctx, &m, &c);
+                ui.add_enabled_ui(!busy, |ui| {
+                    sync_trace_regions(&mut m);
+                    store_shared_tolerance(&mut m);
+                    trace_rows(ui, &mut m, trace_height);
+                    ui_kit::row(ui, tr!("browser.trace_tolerance"), |ui| ui_kit::slider(ui, &mut m.tolerance, 0.0..=100.0, Default::default()));
+                    store_shared_tolerance(&mut m);
+                });
             } else if picks {
                 ui_kit::text(ui, solidcraft_ui_text::tr_by_id(hint(&m)), ui_kit::Text::Note("calibrate_hint"));
                 for (label, p) in [("Point A", &mut m.a), ("Point B", &mut m.b)] {
@@ -398,6 +543,9 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                 }
             }
         });
+    if m.trace && !applying && !closed && action != ui_kit::Action::Cancel && action != ui_kit::Action::Ok {
+        update_trace(app, ctx, &m, &c);
+    }
     if let Some(p) = edit
         && app.run("canvas.edit", p).is_ok()
     {
@@ -432,7 +580,24 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             app.tree.canvas_panel = Some(m);
             return;
         }
-        match app.run("canvas.to_sketch", trace_params(&mut m, c.id)) {
+        let params = trace_params(&mut m, c.id);
+        #[cfg(not(target_arch = "wasm32"))]
+        if app.apply_off_thread.is_some() || m.trace_resolution > PreparedTrace::DEFAULT_RESOLUTION {
+            if let Err(error) = begin_tracing(app, ctx, &m, params) {
+                app.set_status(error, true);
+            }
+            ctx.request_repaint();
+            app.tree.canvas_panel = Some(m);
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The synchronous trace allocates its own image buffers. Drop the shared preview
+            // cache first so the two sets do not coexist. The panel retains its picks.
+            let mut cache = m.trace_preview.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *cache = TracePreview::default();
+        }
+        match app.run("canvas.to_sketch", params) {
             Ok(_) => app.tree.canvas_panel = None,
             Err(e) => {
                 app.set_status(e, true);
@@ -501,13 +666,76 @@ fn trace_params(panel: &mut crate::browser::CanvasPanel, canvas: u64) -> Value {
     store_shared_tolerance(panel);
     let regions: Vec<_> =
         panel.points.iter().zip(&panel.trace_tolerances).map(|(at, tolerance)| json!({ "at": at, "tolerance": tolerance })).collect();
-    json!({ "canvas": canvas, "regions": regions })
+    json!({ "canvas": canvas, "regions": regions, "resolution": panel.trace_resolution })
+}
+
+fn preview_load(ms: f64) -> Option<&'static str> {
+    if !ms.is_finite() || ms < 0.0 {
+        return None;
+    }
+    Some(if ms < 100.0 {
+        "browser.trace_load_fluid"
+    } else if ms <= 500.0 {
+        "browser.trace_load_moderate"
+    } else {
+        "browser.trace_load_heavy"
+    })
+}
+
+fn preview_indicator(ui: &mut egui::Ui, panel: &crate::browser::CanvasPanel) -> f32 {
+    let t = Tokens::get();
+    let elapsed = panel.trace_preview.lock().ok().and_then(|cache| cache.compute_ms.map(|ms| ms + cache.overlay_ms));
+    let state = elapsed.and_then(preview_load);
+    let color = match state {
+        Some("browser.trace_load_fluid") => t.form_success,
+        Some("browser.trace_load_moderate") => t.warning,
+        Some("browser.trace_load_heavy") => t.form_error,
+        _ => t.form_dim,
+    };
+    let text = match (state, elapsed) {
+        (Some(state), Some(ms)) => {
+            crate::tr!("browser.trace_load_measurement", state = solidcraft_ui_text::tr_by_id(state), ms = &format!("{ms:.0}"))
+        }
+        _ => crate::tr!("browser.trace_load_pending").to_string(),
+    };
+    let row = ui.horizontal(|ui| {
+        let (dot, _) = ui.allocate_exact_size(vec2(t.space_8, t.space_8), egui::Sense::hover());
+        ui.painter().circle_filled(dot.center(), t.space_4, color);
+        ui_kit::text(ui, &text, ui_kit::Text::Inline);
+    });
+    solidcraft_ui_registry::publish_rect("trace:performance", row.response.rect);
+    row.response.rect.height()
 }
 
 fn trace_rows(ui: &mut egui::Ui, panel: &mut crate::browser::CanvasPanel, available_height: f32) -> egui::scroll_area::ScrollAreaOutput<()> {
     let t = Tokens::get();
+    let resolutions = [512, 1024, 2048, 4096, PreparedTrace::SOURCE_RESOLUTION];
+    let mut resolution = resolutions.iter().position(|r| *r == panel.trace_resolution).unwrap_or(0);
+    ui_kit::choice_row(
+        ui,
+        crate::tr!("browser.trace_resolution"),
+        "trace_resolution",
+        &mut resolution,
+        &[
+            crate::tr!("browser.trace_resolution_512"),
+            crate::tr!("browser.trace_resolution_1024"),
+            crate::tr!("browser.trace_resolution_2048"),
+            crate::tr!("browser.trace_resolution_4096"),
+            crate::tr!("browser.trace_resolution_source"),
+        ],
+    );
+    panel.trace_resolution = resolutions.get(resolution).copied().unwrap_or(PreparedTrace::DEFAULT_RESOLUTION);
+    let warning = ui
+        .scope(|ui| {
+            if panel.trace_resolution <= 1024 {
+                ui.set_invisible();
+            }
+            ui_kit::text(ui, crate::tr!("browser.trace_resolution_cost"), ui_kit::Text::Note("trace_resolution_cost"))
+        })
+        .inner;
+    let performance_height = preview_indicator(ui, panel);
     let hint = ui_kit::text(ui, &hint_text(panel), ui_kit::Text::Note("trace_hint"));
-    let status_height = ["browser.trace_preview_loading", "browser.trace_preview_failed"]
+    let status_height = ["browser.trace_preview_loading", "browser.trace_preview_failed", "browser.trace_computing", "browser.trace_limit"]
         .into_iter()
         .map(|key| {
             ui.painter()
@@ -518,8 +746,15 @@ fn trace_rows(ui: &mut egui::Ui, panel: &mut crate::browser::CanvasPanel, availa
         })
         .fold(0.0_f32, f32::max);
     // The list gets the workspace height left after the fixed chrome, hint, status and slider.
-    let reserved =
-        t.form_header_height + t.form_footer_height + t.space_24 * 2.0 + hint.rect.height() + status_height + t.control_height + t.form_gap_y * 4.0;
+    let reserved = t.form_header_height
+        + t.form_footer_height
+        + t.space_24 * 2.0
+        + hint.rect.height()
+        + status_height
+        + performance_height
+        + warning.rect.height()
+        + t.control_height * 2.0
+        + t.form_gap_y * 6.0;
     let list_height = (available_height.min(ui.ctx().content_rect().height()) - reserved).max(t.control_height);
     let colors = region_colors(panel.points.len(), panel.trace_active);
     let mut selected = None;
@@ -562,9 +797,11 @@ fn trace_rows(ui: &mut egui::Ui, panel: &mut crate::browser::CanvasPanel, availa
         remove_region(panel, i);
     }
     if let Ok(cache) = panel.trace_preview.lock() {
-        let status = if cache.error {
+        let status = if cache.applying.is_some() {
+            Some("browser.trace_computing")
+        } else if cache.error {
             Some("browser.trace_preview_failed")
-        } else if cache.running.is_some() {
+        } else if cache.running.is_some() || cache.overlay_running.is_some() {
             Some("browser.trace_preview_loading")
         } else {
             None
@@ -575,8 +812,12 @@ fn trace_rows(ui: &mut egui::Ui, panel: &mut crate::browser::CanvasPanel, availa
                 ui.set_invisible();
             }
             let message = status.unwrap_or("browser.trace_preview_loading");
-            let text = solidcraft_ui_text::tr_by_id(message);
-            ui_kit::text(ui, text, ui_kit::Text::Note("trace_preview_status"));
+            let text = if message == "browser.trace_limit" {
+                solidcraft_ui_text::format(message, &[("max", &MAX_TRACE_POINTS.to_string())])
+            } else {
+                solidcraft_ui_text::tr_by_id(message).to_string()
+            };
+            ui_kit::text(ui, &text, ui_kit::Text::Note("trace_preview_status"));
         });
     }
     regions
@@ -620,6 +861,9 @@ pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool) ->
     };
     if !panel.picks_points() && !panel.trace {
         return false;
+    }
+    if panel.trace && tracing(&panel) {
+        return true;
     }
     let doc = &app.session.doc;
     let Some(c) = doc.canvases.iter().find(|c| c.id == panel.canvas).cloned() else {
@@ -830,6 +1074,136 @@ mod tests {
         assert!(heights[0] < heights[1] && heights[1] < heights[2] && heights[2] < heights[3], "occupied heights: {heights:?}");
     }
 
+    #[test]
+    fn display_texture_fits_the_device_without_dropping_a_selected_source_pixel() {
+        let color = egui::Color32::from_rgba_unmultiplied(1, 2, 3, 255);
+        let mut pixels = vec![0; 8 * 4];
+        pixels[7] = 1;
+        pixels[3 * 8] = 1;
+        let pixels = std::sync::Arc::new(pixels);
+        let mask = super::RegionMask { seed: [7, 0], tolerance: 0.0, pixels: pixels.clone() };
+        let overlay = super::make_overlay((1, Some(0), vec![color], 4), [8, 4], vec![mask]);
+        assert_eq!(overlay.size, [4, 2]);
+        assert_eq!(&overlay.rgba[3 * 4..3 * 4 + 4], &color.to_srgba_unmultiplied());
+        assert_eq!(&overlay.rgba[4 * 4..4 * 4 + 4], &color.to_srgba_unmultiplied());
+        assert_eq!(pixels.len(), 32, "the full selection mask must be retained");
+        assert_eq!(pixels.iter().filter(|pixel| **pixel != 0).count(), 2);
+    }
+
+    #[test]
+    fn measured_preview_load_obeys_the_provisional_thresholds() {
+        for (ms, expected) in [
+            (0.0, "browser.trace_load_fluid"),
+            (99.9, "browser.trace_load_fluid"),
+            (100.0, "browser.trace_load_moderate"),
+            (500.0, "browser.trace_load_moderate"),
+            (500.1, "browser.trace_load_heavy"),
+        ] {
+            assert_eq!(super::preview_load(ms), Some(expected));
+        }
+        for ms in [-1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(super::preview_load(ms), None);
+        }
+    }
+
+    #[test]
+    fn performance_indicator_changes_do_not_resize_the_trace_card() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "fr".into();
+        let _language = h.app.prepare_text(&h.ctx);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 0);
+        panel.points = vec![[0.0, 0.0]; 5];
+        panel.trace_tolerances = vec![20.0; 5];
+        let mut baseline: Option<egui::Rect> = None;
+        for elapsed in [None, Some(3.0), Some(250.0), Some(9999.0)] {
+            panel.trace_preview.lock().unwrap().compute_ms = elapsed;
+            let mut measured = None;
+            let _ = h.ctx.run_ui(Default::default(), |ui| {
+                ui.set_width(320.0);
+                super::trace_rows(ui, &mut panel, 700.0);
+                measured = Some(ui.min_rect());
+            });
+            let rect = measured.unwrap();
+            assert!(rect.width() <= 320.5);
+            if let Some(previous) = baseline {
+                assert!((previous.height() - rect.height()).abs() < 0.5);
+            }
+            baseline = Some(rect);
+        }
+    }
+
+    #[test]
+    fn resolution_changes_invalidate_preview_keys_and_prepared_images() {
+        let mut h = crate::scenario::Harness::new();
+        let c = colored_canvas(&mut h);
+        let image = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let regions = vec![([-20.0, 0.0], 20.0)];
+        assert_ne!(super::preview_key(&c, None, &regions, 512), super::preview_key(&c, None, &regions, 1024));
+        let result = super::compute_trace(c, None, regions, Some(image.clone()), vec![], 1024);
+        let prepared = result.prepared.unwrap();
+        assert_eq!(prepared.resolution(), 1024);
+        assert!(!std::sync::Arc::ptr_eq(&image, &prepared));
+    }
+
+    fn computed_trace(h: &crate::scenario::Harness, c: &solidcraft_engine::doc::canvas::Canvas) -> solidcraft_engine::ComputedCommands {
+        h.app
+            .session
+            .scratch_as_shown()
+            .compute_commands(&[("canvas.to_sketch".into(), json!({"canvas": c.id, "at": [-20, 0], "tolerance": 0, "resolution": 1024}))], None)
+            .unwrap()
+    }
+
+    #[test]
+    fn completed_trace_is_adopted_once_and_remains_one_undo_step() {
+        let mut h = crate::scenario::Harness::new();
+        let c = colored_canvas(&mut h);
+        let panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
+        let prepared = computed_trace(&h, &c);
+        let before = h.app.session.doc.features.len();
+        let undo = h.app.session.undo.len();
+        let (tx, rx) = std::sync::mpsc::channel();
+        panel.trace_preview.lock().unwrap().applying = Some(rx);
+        tx.send(Ok(prepared)).unwrap();
+        super::poll_tracing(&mut h.app, &panel).unwrap().unwrap();
+        assert_eq!(h.app.session.doc.features.len(), before + 1);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        assert!(super::poll_tracing(&mut h.app, &panel).is_none());
+    }
+
+    #[test]
+    fn a_trace_computed_before_a_persons_edit_does_not_replace_it() {
+        let mut h = crate::scenario::Harness::new();
+        let c = colored_canvas(&mut h);
+        let panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
+        let prepared = computed_trace(&h, &c);
+        h.app.run("canvas.edit", json!({"canvas": c.id, "center": [7, 9]})).unwrap();
+        let doc = h.app.session.doc.clone();
+        let undo = h.app.session.undo.len();
+        let (tx, rx) = std::sync::mpsc::channel();
+        panel.trace_preview.lock().unwrap().applying = Some(rx);
+        tx.send(Ok(prepared)).unwrap();
+        assert!(super::poll_tracing(&mut h.app, &panel).unwrap().is_err());
+        assert_eq!(h.app.session.doc, doc);
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+
+    #[test]
+    fn pending_trace_keeps_its_picks_and_cancel_drops_the_result_receiver() {
+        let mut h = crate::scenario::Harness::new();
+        let c = colored_canvas(&mut h);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
+        panel.points = vec![[-20.0, 0.0]];
+        panel.trace_tolerances = vec![20.0];
+        let (tx, rx) = std::sync::mpsc::channel();
+        panel.trace_preview.lock().unwrap().applying = Some(rx);
+        h.app.tree.canvas_panel = Some(panel);
+        let proj = crate::viewport::projection(&h.app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+        assert!(super::click(&mut h.app, &proj, egui::pos2(400.0, 300.0), true));
+        assert_eq!(h.app.tree.canvas_panel.as_ref().unwrap().points.len(), 1);
+        h.app.tree.canvas_panel = None;
+        assert!(tx.send(Err("cancelled".into())).is_err());
+    }
+
     fn colored_canvas(h: &mut crate::scenario::Harness) -> solidcraft_engine::doc::canvas::Canvas {
         let mut image = image::RgbaImage::from_pixel(80, 40, image::Rgba([255, 255, 255, 255]));
         for y in 10..30 {
@@ -858,21 +1232,27 @@ mod tests {
         let p = placement.point(super::Vec2::new(20.0, 20.0));
         let q = placement.point(super::Vec2::new(60.0, 20.0));
         let regions = vec![([p.x, p.y], 0.0), ([q.x, q.y], 0.0), ([p.x, p.y], 15.0)];
-        let first = super::compute_trace(c.clone(), None, regions.clone(), Some(prepared.clone()), vec![]);
+        let first = super::compute_trace(c.clone(), None, regions.clone(), Some(prepared.clone()), vec![], super::PreparedTrace::DEFAULT_RESOLUTION);
         let mut changed = regions.clone();
         changed[0].1 = 15.0;
-        let second = super::compute_trace(c.clone(), None, changed, Some(prepared), first.masks.clone());
+        let second = super::compute_trace(c.clone(), None, changed, Some(prepared), first.masks.clone(), super::PreparedTrace::DEFAULT_RESOLUTION);
         assert!(std::sync::Arc::ptr_eq(&first.masks[1].pixels, &second.masks[1].pixels));
         assert_eq!(first.masks[0].pixels.iter().filter(|v| **v != 0).count(), 25 * 20);
         assert_eq!(second.masks[0].pixels.iter().filter(|v| **v != 0).count(), 35 * 20);
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
+        panel.trace_resolution = super::PreparedTrace::DEFAULT_RESOLUTION;
         panel.points = regions.iter().map(|r| r.0).collect();
         panel.trace_tolerances = regions.iter().map(|r| r.1).collect();
         super::activate_region(&mut panel, 0);
         {
             let mut cache = panel.trace_preview.lock().unwrap();
-            cache.applied = Some(super::preview_key(&c, None, &regions));
-            cache.applied_layout = Some(super::preview_key(&c, None, &regions.iter().map(|(p, _)| (*p, 0.0)).collect::<Vec<_>>()));
+            cache.applied = Some(super::preview_key(&c, None, &regions, super::PreparedTrace::DEFAULT_RESOLUTION));
+            cache.applied_layout = Some(super::preview_key(
+                &c,
+                None,
+                &regions.iter().map(|(p, _)| (*p, 0.0)).collect::<Vec<_>>(),
+                super::PreparedTrace::DEFAULT_RESOLUTION,
+            ));
             cache.prepared = first.prepared;
             cache.source = Some(first.source);
             cache.masks = first.masks;
@@ -902,19 +1282,21 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.run("component.create", json!({"name": "Picture"})).unwrap();
         let c = colored_canvas(&mut h);
+        let panel_resolution = super::PreparedTrace::DEFAULT_RESOLUTION;
         let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let p = placement.point(super::Vec2::new(20.0, 20.0));
         let regions = vec![([p.x, p.y], 20.0)];
-        let result = super::compute_trace(c.clone(), None, regions.clone(), Some(std::sync::Arc::new(prepared)), vec![]);
+        let result = super::compute_trace(c.clone(), None, regions.clone(), Some(std::sync::Arc::new(prepared)), vec![], panel_resolution);
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
+        panel.trace_resolution = panel_resolution;
         panel.points = vec![[p.x, p.y]];
         panel.trace_tolerances = vec![20.0];
         panel.trace_active = Some(0);
         {
             let mut cache = panel.trace_preview.lock().unwrap();
-            cache.applied = Some(super::preview_key(&c, None, &regions));
-            cache.applied_layout = Some(super::preview_key(&c, None, &[([p.x, p.y], 0.0)]));
+            cache.applied = Some(super::preview_key(&c, None, &regions, panel_resolution));
+            cache.applied_layout = Some(super::preview_key(&c, None, &[([p.x, p.y], 0.0)], panel_resolution));
             cache.source = Some(result.source);
             cache.prepared = result.prepared;
             cache.masks = result.masks;
@@ -945,14 +1327,15 @@ mod tests {
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let p = placement.point(super::Vec2::new(20.0, 20.0));
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
+        panel.trace_resolution = super::PreparedTrace::DEFAULT_RESOLUTION;
         panel.points = vec![[p.x, p.y]];
         panel.trace_tolerances = vec![0.0];
         let current = vec![([p.x, p.y], 0.0)];
         let old = vec![([p.x, p.y], 15.0)];
-        let current_key = super::preview_key(&c, None, &current);
-        let old_key = super::preview_key(&c, None, &old);
+        let current_key = super::preview_key(&c, None, &current, super::PreparedTrace::DEFAULT_RESOLUTION);
+        let old_key = super::preview_key(&c, None, &old, super::PreparedTrace::DEFAULT_RESOLUTION);
         let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(super::compute_trace(c.clone(), None, old, None, vec![])).unwrap();
+        tx.send(super::compute_trace(c.clone(), None, old, None, vec![], super::PreparedTrace::DEFAULT_RESOLUTION)).unwrap();
         {
             let mut cache = panel.trace_preview.lock().unwrap();
             cache.applied = Some(current_key);
@@ -1068,11 +1451,15 @@ mod tests {
         let params = super::trace_params(&mut panel, 7);
         assert_eq!(
             params,
-            json!({"canvas":7,"regions":[
+            json!({"canvas":7,"resolution":super::PreparedTrace::DEFAULT_RESOLUTION,"regions":[
                 {"at":[1.0,2.0],"tolerance":40.0}, {"at":[3.0,4.0],"tolerance":40.0}
             ]})
         );
-        assert!(params.get("at").is_none() && params.get("tolerance").is_none() && params.get("resolution").is_none());
+        assert!(
+            params.get("at").is_none()
+                && params.get("tolerance").is_none()
+                && params["resolution"].as_u64() == Some(u64::from(super::PreparedTrace::DEFAULT_RESOLUTION))
+        );
     }
 
     #[test]

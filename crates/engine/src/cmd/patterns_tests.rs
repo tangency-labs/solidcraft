@@ -8139,3 +8139,59 @@ fn pattern_count_parameter_preserves_existing_copy_overrides_and_clears() {
         assert_eq!(multi.doc.appearances.bodies.get(&copy), Some(&red), "circular copy {copy} should inherit red");
     }
 }
+
+/// A pattern copy of a seed in a group nothing fixed reaches is afloat with its seed, and so is
+/// what a joint places from the copy: the chain floats and a drive refuses it (#26373).
+#[test]
+fn pattern_copies_of_a_floating_seed_float_with_it() {
+    let mut s = Session::default();
+    let base = run(&mut s, "component.create", json!({"name": "Base", "activate": true}))["occurrence"].as_u64().expect("base");
+    run(&mut s, "solid.box", json!({"length": 50, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let arm = run(&mut s, "component.create", json!({"name": "Arm", "activate": true}))["occurrence"].as_u64().expect("arm");
+    run(&mut s, "solid.box", json!({"length": 30, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    // The anchored group: Base is grounded, so Arm is placed from it, and later groups are the
+    // ones nothing fixed reaches.
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"name": "Shoulder", "a": base, "b": arm, "type": "revolute", "at": {"occurrence": base, "point": [0, 0, 10], "z": [0, 0, 1]}}),
+    );
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "activate": true}))["occurrence"].as_u64().expect("pin");
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let rig = run(&mut s, "component.create", json!({"name": "Rig", "activate": true}))["occurrence"].as_u64().expect("rig");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    // A group of its own, joined to nothing grounded: Rig holds still, Pin is placed afloat.
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"name": "Hinge", "a": rig, "b": pin, "type": "revolute", "at": {"occurrence": rig, "point": [5, 5, 10], "z": [0, 0, 1]}}),
+    );
+    let pattern = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 15}));
+    let copy = pattern["occurrences"][0].as_u64().expect("copy");
+    let cap = run(&mut s, "component.create", json!({"name": "Cap", "activate": true}))["occurrence"].as_u64().expect("cap");
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 4}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"name": "Mount", "a": copy, "b": cap, "type": "rigid", "at": {"occurrence": copy, "point": [15, 0, 10], "z": [0, 0, 1]}}),
+    );
+    // The copy floats with its seed, so the part the joint places from the copy floats too.
+    let floating = run(&mut s, "joint.list", json!({}))["floating"].clone();
+    let names: Vec<String> = floating
+        .as_array()
+        .expect("floating")
+        .iter()
+        .flat_map(|c| c["occurrences"].as_array().expect("occurrences").iter().map(|o| o.as_str().unwrap_or_default().to_string()))
+        .collect();
+    assert!(names.iter().any(|n| n == "Cap:1"), "the part joined to a copy of a floating seed floats too: {names:?}");
+    // That chain does not move, and the reply says what it is joined to nothing through.
+    let d = run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+    assert_eq!(d["moved"], json!(false), "a floating chain does not move: {d}");
+    assert_eq!(d["unconnected"], json!("Rig:1"), "{d}");
+}
