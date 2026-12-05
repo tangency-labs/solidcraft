@@ -1,0 +1,131 @@
+{
+  "id": "material-en-gjs-500-7",
+  "look": "appearance-cast-iron",
+  "card": {
+    "schema_version": 2,
+    "designation": "EN-GJS-500-7",
+    "family": "metal",
+    "description": "Ductile (spheroidal graphite) cast iron EN-GJS-500-7, material number EN-JS1050 (5.3200).\nStrengths and elongation are Schmiedeberger Gießerei's guaranteed values for separately cast test pieces; the foundry asks to agree values above 30 mm wall thickness. Density, modulus, expansion and specific heat are from Kemptener Eisengiesserei's works standard, which prints no basis. Expansion and specific heat are means over a temperature span, given in each state. Hardness is printed only as a range and is left off.",
+    "designations": [
+      "EN-JS1050",
+      "5.3200"
+    ],
+    "sources": [
+      {
+        "id": "KE-GJS",
+        "title": "Kemptener Eisengiesserei Adam Hönig AG, \"KE-Werksnorm angelehnt an DIN EN-1563 Gusseisen mit Kugelgraphit (Sphäroguss)\", Stand 21.11.06",
+        "kind": "public_reference",
+        "license": "Facts cited from Kemptener Eisengiesserei Adam Hönig AG's public page; the page is not copied or redistributed.",
+        "reference": "https://www.ke-ag.de/wp-content/uploads/2017/11/Werkstofftabelle_GJS.pdf"
+      },
+      {
+        "id": "SCH-GJS",
+        "title": "Schmiedeberger Gießerei GmbH (Dihag Foundry Group), \"Werkstoffdatenblatt\", 2024",
+        "kind": "public_reference",
+        "license": "Facts cited from Schmiedeberger Gießerei GmbH's public page; the page is not copied or redistributed.",
+        "reference": "https://schmie-guss.de/wp-content/uploads/sites/4/2024/03/2024-Dihag_Schmiedeberg-Werkstoffdatenblatt-2.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 7100
+        },
+        "source_id": "KE-GJS",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Physikalische Eigenschaften\", row \"Dichte\", 7,1 kg/dm³; no temperature printed"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 169000000000.0
+        },
+        "source_id": "KE-GJS",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Mechanische Eigenschaften\", row \"Elastizitätsmodul E\", 169 GN/m²"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            1.25e-05,
+            1.25e-05,
+            1.25e-05
+          ],
+          "axes": "material123"
+        },
+        "source_id": "KE-GJS",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; row \"Therm. Ausdehnungskoeffizienz 20°C - 400°C\", 12,5 µm/(m*K); a mean over 20-400 °C"
+        }
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 515
+        },
+        "source_id": "KE-GJS",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; row \"Spez. Wärmekapazität 20°C - 550°C\", 515 J/(kg*K); a mean over 20-550 °C"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 500000000.0
+        },
+        "source_id": "SCH-GJS",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Gewährleistete Eigenschaften\"; \"Zugfestigkeit Rm [MPa]\"; separately cast test pieces"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "proof_stress",
+          "pa": 320000000.0
+        },
+        "source_id": "SCH-GJS",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Gewährleistete Eigenschaften\"; \"0,2 %-Dehngrenze Rp0,2 [MPa]\"; separately cast test pieces"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.07
+        },
+        "source_id": "SCH-GJS",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Gewährleistete Eigenschaften\"; \"Bruchdehnung [%]\"; separately cast test pieces"
+        },
+        "basis": "minimum"
+      }
+    ]
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "id": "material-en-gjl-250",
+  "look": "appearance-cast-iron",
+  "card": {
+    "schema_version": 2,
+    "designation": "EN-GJL-250",
+    "family": "metal",
+    "description": "Grey cast iron with lamellar graphite, structure \"Perlitic\". The sheet gives its data for reference only, with no liability for accuracy, and says heat and mechanical treatment change the properties a lot. Every strength, hardness, elongation and modulus cell on the page is a range, so only the density and the compressive strength are on the card.",
+    "designations": [
+      "EN-JL-1040",
+      "No 25 B",
+      "5.1301",
+      "GG25"
+    ],
+    "similar_to": [
+      "Cast Iron"
+    ],
+    "sources": [
+      {
+        "id": "NEW-20",
+        "title": "HEINRICH KIPP WERK GmbH & Co. KG, \"Data Sheet EN-GJL-250 - Cast iron with lamellar graphite\"",
+        "kind": "public_reference",
+        "license": "Facts cited from HEINRICH KIPP WERK GmbH & Co. KG's public page; the page is not copied or redistributed.",
+        "reference": "https://www.kippwerk.de/en/en-gjl-250"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 7200
+        },
+        "source_id": "NEW-20",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page"
+        }
+      },
+      {
+        "data": {
+          "kind": "compressive_strength",
+          "pa": 840000000
+        },
+        "source_id": "NEW-20",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Compressive strength Sdb\""
+        }
+      }
+    ]
+  }
+}

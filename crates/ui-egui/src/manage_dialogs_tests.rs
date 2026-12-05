@@ -273,6 +273,61 @@ fn physical_material_panel_reviews_saved_si_card_without_changing_the_design() {
     assert_eq!(h.app.run("component.properties", json!({})).unwrap(), mass);
 }
 
+/// A schema 2 card, which the panel can't draft yet, shows every value and is kept whole: a
+/// density edit and Duplicate save it as it is.
+#[test]
+fn physical_material_panel_keeps_a_version_2_card_whole() {
+    let mut h = fixture();
+    let card = json!({"schema_version":2,"designation":"Original synthetic printed card","family":"polymer",
+        "description":"Invented values for tests.","similar_to":["Generic PLA"],
+        "sources":[{"id":"test","title":"Original illustrative source","kind":"illustrative"}],
+        "properties":[
+            {"source_id":"test","basis":"typical","conditions":{"direction":"xy","method":"Synthetic method A"},"data":{"kind":"tensile_strength","pa":5e7}},
+            {"source_id":"test","conditions":{"direction":"z"},"data":{"kind":"tensile_strength","pa":3.5e7}},
+            {"source_id":"test","basis":"typical","data":{"kind":"hardness","scale":"shore_d","value":80.0}}]});
+    h.app.run("material.create", json!({"name":"Printed","density_g_cm3":1.24,"physical_card":card})).unwrap();
+    let saved = h.app.session.doc.user_material("Printed").unwrap().physical_card.clone();
+    h.app.start("material.assign");
+    let selected = h.app.session.doc.material_names().iter().position(|name| name == "Printed").unwrap();
+    let dialogs::Kind::Material { index, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("physical-material panel missing") };
+    *index = selected;
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:section:Properties"}})).unwrap();
+    h.frames(2);
+    for shown in [
+        "Description: Invented values for tests.",
+        "Similar to: Generic PLA",
+        "Tensile strength (xy, typical)",
+        "Tensile strength (z)",
+        "Hardness (shore_d, typical)",
+        "method: Synthetic method A ",
+        "basis: Unknown ",
+    ] {
+        assert!(h.widget(shown).is_some(), "{shown}");
+    }
+
+    h.step(&json!({"click":{"handle":"material:edit"}})).unwrap();
+    h.frames(2);
+    assert!(h.widget(solidcraft_ui_text::tr_by_id("material.editor.card_kept")).is_some());
+    physical_type(&mut h, "density", "1.3");
+    let draft = physical_editor(&mut h).draft.as_ref().unwrap().clone();
+    let command = draft.command(&h.app.session.doc).unwrap().unwrap();
+    assert_eq!(command, ("material.edit", json!({"material":"Printed","density_g_cm3":1.3})), "the card is not sent");
+    // The kept card makes the form scroll; Save runs the same operation as the button.
+    let mut dialog = h.app.dialog.take().unwrap();
+    let dialogs::Kind::Material { index, editor } = &mut dialog.kind else { panic!("physical material") };
+    editor.save(&mut h.app, index).unwrap();
+    let edited = h.app.session.doc.user_material("Printed").unwrap();
+    assert_eq!((edited.density, &edited.physical_card), (1.3, &saved));
+
+    editor.begin(&h.app.session.doc, Some("Printed"), true);
+    editor.draft.as_mut().unwrap().name = "Printed copy".into();
+    editor.save(&mut h.app, index).unwrap();
+    h.app.dialog = Some(dialog);
+    dialogs::cancel(&mut h.app);
+    assert_eq!(h.app.session.doc.user_material("Printed copy").unwrap().physical_card, saved);
+}
+
 #[test]
 fn appearance_is_dense_and_preserves_color_opacity_and_targets() {
     form("appearance.assign", &["Bodies", "Apply To", "Colour", "Opacity", "Library", "Search"]);

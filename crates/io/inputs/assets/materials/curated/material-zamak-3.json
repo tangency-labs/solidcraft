@@ -1,0 +1,137 @@
+{
+  "id": "material-zamak-3",
+  "look": null,
+  "card": {
+    "schema_version": 2,
+    "designation": "Zamak 3",
+    "family": "metal",
+    "description": "Mechanical values and conductivity are Dynacast's, process \"Hot-Chamber Die Casting\"; Dynacast's page prints no basis word. Density and expansion are Nyrstar's, the producer's: \"Physical data\", \"Density (kg/dm³ at 20°C)\" and \"Lin. thermal expansion (coef./°C)\"; the sheet's data are for the ingot alloy, with no basis word. Dynacast's density and expansion are not used. Dynacast's conductivity is printed in BTU/h·ft·°F (international table BTU) and converted exactly.",
+    "designations": [
+      "ZL3",
+      "ZL0400",
+      "ZnAl4",
+      "Alloy 3",
+      "Z33521"
+    ],
+    "sources": [
+      {
+        "id": "NEW-22",
+        "title": "Dynacast, \"Die Casting Material Selector\", live page",
+        "kind": "public_reference",
+        "license": "Facts cited from Dynacast's public page; the page is not copied or redistributed.",
+        "reference": "https://www.dynacast.com/metals/metal-selector-tool"
+      },
+      {
+        "id": "S17",
+        "title": "Nyrstar, \"Zinc Die Casting Alloys (ZAMAK) Technical Datasheet\", Nov 2020",
+        "kind": "public_reference",
+        "license": "Facts cited from Nyrstar's public page; the page is not copied or redistributed.",
+        "reference": "https://www.nyrstar.com/cdn/e335bc04-297c-463d-a3000-1eed850c4871/technical-data-sheet-zamak-overpelt-2021.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 282685049.019888
+        },
+        "source_id": "NEW-22",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; heading \"Tensile Strength\"; Hot-Chamber Die Casting; printed \"41\" PSI x 10³"
+        }
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 220632233.381376
+        },
+        "source_id": "NEW-22",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Yield Strength (0.2%)\"; Hot-Chamber Die Casting; printed \"32\" PSI x 10³"
+        }
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "brinell",
+          "value": 82
+        },
+        "source_id": "NEW-22",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; Hot-Chamber Die Casting; scale printed \"Brinell (HB)\""
+        }
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.1
+        },
+        "source_id": "NEW-22",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; Hot-Chamber Die Casting; printed \"% in 50mm\""
+        }
+      },
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 6600
+        },
+        "source_id": "S17",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Density (kg/dm³ at 20°C)\", at 20 °C as printed; ingot alloy data"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.0000274,
+            0.0000274,
+            0.0000274
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S17",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Lin. thermal expansion\" (printed \"coef./°C\"); no temperature printed on this row; ingot alloy data"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            113.01697371405184,
+            113.01697371405184,
+            113.01697371405184
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-22",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; printed \"65.3\" BTU/h∙ft∙°F (international table BTU, converted exactly); no temperature printed"
+        }
+      }
+    ]
+  }
+}

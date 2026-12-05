@@ -1,0 +1,87 @@
+{
+  "id": "material-5754-h22",
+  "look": "appearance-aluminum-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "5754-H22",
+    "family": "metal",
+    "description": "Aluminium-magnesium alloy EN AW-5754 (AlMg3) in temper H22 (strain hardened and partly annealed, quarter hard).\nThe card holds the alloy's physical values only, from a precision strip mill's sheet whose physical table names no temper. No maker page found prints strengths for H22, so the card has none; thermal conductivity is left off for the same reason as on 1050A-H14.",
+    "designations": [
+      "EN AW-5754",
+      "AlMg3",
+      "3.3535"
+    ],
+    "sources": [
+      {
+        "id": "LMSA-5754",
+        "title": "Lamineries MATTHEY, \"AlMg3 / Peraluman 300\" technical data sheet, file Peraluman_v22E",
+        "kind": "public_reference",
+        "license": "Facts cited from Lamineries MATTHEY's public page; the page is not copied or redistributed.",
+        "reference": "https://www.matthey.ch/fileadmin/user_upload/downloads/fichetechnique/EN/Peraluman_v22E.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 2680
+        },
+        "source_id": "LMSA-5754",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Physical properties\" table, row \"Density\", 2.68 g/cm3; no temperature printed"
+        }
+      },
+      {
+        "data": {
+          "kind": "elasticity",
+          "model": {
+            "symmetry": "isotropic",
+            "young_modulus_pa": 70500000000.0,
+            "poisson_ratio": 0.3
+          }
+        },
+        "source_id": "LMSA-5754",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Physical properties\" rows \"Modulus of elasticity\" 70.5 kN/mm2 and \"Poisson ratio\" 0.3; no temperature printed"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            2.37e-05,
+            2.37e-05,
+            2.37e-05
+          ],
+          "axes": "material123"
+        },
+        "source_id": "LMSA-5754",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; row \"Linear dilatation coefficient\", printed 23.7 10⁻⁶/°C; no temperature range printed"
+        }
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 897
+        },
+        "source_id": "LMSA-5754",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; row \"Specific heat at 20°C\", printed 897 J/(kg.K)"
+        }
+      }
+    ]
+  }
+}

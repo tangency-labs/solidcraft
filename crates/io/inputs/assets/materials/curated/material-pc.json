@@ -1,0 +1,161 @@
+{
+  "id": "material-pc",
+  "look": "appearance-abs-molded-pbr",
+  "card": {
+    "schema_version": 2,
+    "designation": "PC",
+    "family": "polymer",
+    "description": "Ensinger's grade TECANAT natural.\nEnsinger GmbH stock-shape product page, live, no version or date. Tables \"Mechanical properties | Value | Unit | Parameter | Norm\", \"Thermal properties ...\", \"Other properties ...\". No basis word, no temperature line and no dry or conditioned statement on the page, so every value is typical with \"basis not stated on the page\". The density appears only in the \"FACTS\" block, with no method. Where the page prints the expansion over several ranges, the card keeps 23-60 °C.\nThe specific heat was read on this page by the dispatcher on 2026-11-22.",
+    "designations": [
+      "polycarbonate"
+    ],
+    "similar_to": [
+      "Polycarbonate"
+    ],
+    "sources": [
+      {
+        "id": "S19",
+        "title": "Ensinger GmbH, \"TECANAT natural\" stock-shape product page",
+        "kind": "public_reference",
+        "license": "Facts cited from Ensinger GmbH's public page; the page is not copied or redistributed.",
+        "reference": "https://www.ensingerplastics.com/en/shapes/polycarbonate-tecanat-natural"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1190
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; FACTS block, no method"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 2200000000
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 1mm/min; DIN EN ISO 527-2",
+          "method": "DIN EN ISO 527-2"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 69000000
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 50mm/min; DIN EN ISO 527-2",
+          "method": "DIN EN ISO 527-2"
+        }
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 69000000
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; at yield; 50mm/min"
+        }
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.9
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 50mm/min"
+        }
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_d",
+          "value": 82
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; DIN EN ISO 868",
+          "method": "DIN EN ISO 868"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            0.25,
+            0.25,
+            0.25
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; ISO 22007-4:2008",
+          "method": "ISO 22007-4:2008"
+        }
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 1300
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; ISO 22007-4:2008",
+          "method": "ISO 22007-4:2008"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.00008,
+            0.00008,
+            0.00008
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 23-60°C, long.; DIN EN ISO 11359-1;2",
+          "method": "DIN EN ISO 11359-1;2"
+        }
+      }
+    ]
+  }
+}
