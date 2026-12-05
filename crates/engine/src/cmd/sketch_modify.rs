@@ -733,7 +733,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let at = pick_to_plane(s, p, cmd, pick)?;
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let ci = curve_arg(sk, p, cmd)?;
-        let released = release_trim_offsets(sk, doc, ci, cmd)?;
+        let released = release_trim_offsets(sk, doc, ci, at, cmd)?;
         let (out, _) = remove_piece(sk, ci, at, cmd)?;
         if model_edit {
             doc.prune_model_params();
@@ -765,8 +765,9 @@ fn released_family(kind: &CurveKind) -> Option<Released> {
 /// copy releases the whole copy (#8074), as a fillet at its corner does: a copy made from several
 /// lines and arcs, mixed or not, or from one line, circle or arc. Trimming a source releases its
 /// offsets when they are all lines or all round; a source in a chain mixing lines with arcs keeps
-/// its offset's association.
-fn release_trim_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, ci: usize, cmd: &str) -> Result<Vec<String>> {
+/// its offset's association, unless the trim removes the whole curve: an association cannot
+/// outlive its source (#26522).
+fn release_trim_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, ci: usize, at: Vec2, cmd: &str) -> Result<Vec<String>> {
     let Some(curve) = sk.curves.get(ci) else { return Ok(Vec::new()) };
     let id = curve.id.clone();
     // A trimmed chain offset's source: the offset's curves stay as ordinary geometry, and the
@@ -795,6 +796,11 @@ fn release_trim_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, ci: usi
     let line_or_arc = |id: &String| {
         sk.curve_index(id).and_then(|i| sk.curves.get(i)).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. }))
     };
+    // Nothing crosses the picked curve: the trim takes all of it.
+    let deletes = sk.offsets.iter().any(|offset| offset.sources.iter().any(|(source, _)| source == &id)) && {
+        let mut trial = sk.clone();
+        matches!(remove_piece(&mut trial, ci, at, cmd), Ok((TrimOutcome::Deleted { .. }, _)))
+    };
     let affected: Vec<usize> = sk
         .offsets
         .iter()
@@ -808,7 +814,7 @@ fn release_trim_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, ci: usi
             let lines_and_arcs = offset.outputs.iter().all(line_or_arc) && offset.sources.iter().all(|(source, _)| line_or_arc(source));
             (offset.topology.is_none()
                 && offset.sources.len() == offset.outputs.len()
-                && ((one_family && (of_source || (of_copy && offset.sources.len() == 1))) || (of_copy && lines_and_arcs)))
+                && ((one_family && (of_source || (of_copy && offset.sources.len() == 1))) || ((of_copy || (of_source && deletes)) && lines_and_arcs)))
                 .then_some(i)
         })
         .collect();
@@ -1174,10 +1180,11 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
             // A piece trim refuses (a closed spline crossed once) stays as it was.
             let before = sk.clone();
             let id: Vec<String> = sk.curves.get(ci).map(|c| c.id.clone()).into_iter().collect();
-            let cut = super::sketch_group::refuse_members(sk, &id, cmd).and_then(|()| release_trim_offsets(sk, doc, ci, cmd)).and_then(|released| {
-                let (out, gone) = remove_piece(sk, ci, q, cmd)?;
-                Ok((out.released(released), gone))
-            });
+            let cut =
+                super::sketch_group::refuse_members(sk, &id, cmd).and_then(|()| release_trim_offsets(sk, doc, ci, q, cmd)).and_then(|released| {
+                    let (out, gone) = remove_piece(sk, ci, q, cmd)?;
+                    Ok((out.released(released), gone))
+                });
             match cut {
                 Ok((out, gone)) => {
                     trimmed.push(out);

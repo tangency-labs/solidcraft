@@ -12,7 +12,7 @@ use super::*;
 use crate::thread_forms::{self as forms, ScrewThread, SteepFlank, ThreadGroove, ThreadGroup, ThreadHand, ThreadItem, ThreadTip};
 use solidcraft_kernel::threads::TipStandard;
 
-/// A cosmetic thread: on which cylinder, its thread, and the threaded part of the axis.
+/// A thread: on which cylinder, its thread, and the threaded part of the axis.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThreadInfo {
     pub feature: u64,
@@ -1212,6 +1212,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         }
     }
     for on in selected {
+        if *modeled {
+            // A modelled thread is the body's groove, not a cosmetic marking. Keep its record so
+            // `model.threads` and the Thread's own reply list it (#26387), then cut it below.
+            st.modelled_threads.entry(f.id).or_default().push(on.info.clone());
+        }
         if !*modeled {
             // A cosmetic thread's chamfered ends are cut all the same: the part's ends are what a
             // threaded part has, the thread itself only listed.

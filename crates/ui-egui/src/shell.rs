@@ -125,6 +125,7 @@ fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: 
     // receives transient warnings, so include it only when checking input shields.
     if !fitting {
         rects.extend(app.viewport.dialog_rect);
+        rects.extend(crate::end_plate_canvas::window_rect(app));
     }
     if include_confirm {
         rects.extend(crate::view_confirm::rect(app));
