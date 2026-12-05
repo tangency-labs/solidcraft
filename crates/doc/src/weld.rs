@@ -69,6 +69,11 @@ pub struct WeldPick {
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
+    /// The persistent name of the face or edge picked (`F2:+z`, `F1:+x|F1:+z`), which finds it
+    /// again after its part changes ([`crate::weld_follow`], T80). Older designs have none: their
+    /// picks are named the first time the weld follows its parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 impl WeldPick {
     pub fn validate(&self) -> Result<(), String> {
@@ -76,9 +81,12 @@ impl WeldPick {
         if points.iter().flatten().count() > 1 || points.iter().flatten().flatten().any(|v| !v.is_finite() || v.abs() >= 1e9) {
             return Err("a pick accepts at most one finite point, edge or face coordinate".into());
         }
+        if self.name.as_ref().is_some_and(|n| n.is_empty() || n.len() > crate::persistent_name::MAX_NAME_LEN) {
+            return Err("a pick's name must be 1 byte to 1 MiB long".into());
+        }
         if self.point.is_some() {
-            if self.body.is_some() || self.index.is_some() {
-                return Err("a fixed point has no body or index".into());
+            if self.body.is_some() || self.index.is_some() || self.name.is_some() {
+                return Err("a fixed point has no body, index or name".into());
             }
         } else if self.body.as_ref().is_none_or(|b| b.trim().is_empty() || b.len() > 1024) || self.index.is_none_or(|i| i > 1_000_000) {
             return Err("an edge or face pick needs body and index".into());

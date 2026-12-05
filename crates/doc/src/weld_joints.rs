@@ -163,6 +163,7 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
                 face: Some(on_face(part, face.face, middle)),
                 body: Some((*name).to_owned()),
                 index: Some(face.face),
+                name: None,
             });
         }
         if picks.len() < 2 {
