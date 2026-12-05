@@ -16127,6 +16127,58 @@ fn mixed_valence3_saddle_torus_exact_volume() {
         (dv_vert, dv_legs, dv_saddle)
     };
 
+    // 0. Fold-threshold dispatch: at 45 deg with r = 2.0, R_fold = 2 * sin(22.5 deg) /
+    //    (1 - sin(22.5 deg)) ~= 1.2398 mm. Below R_fold (R = 1.0) the planner declines so the
+    //    single pass runs unchanged; past R_fold (R = 1.5) the planner takes the two passes.
+    {
+        use solidcore::blend::blend_corner::mixed_saddle::{mixed_saddle_plan, MixedSaddlePlan};
+
+        let deg = 45.0_f64;
+        let theta = (0.5 * deg).to_radians();
+        let (ct, st) = (theta.cos(), theta.sin());
+        let base_vol = make_v_notch(deg).volume(1e-10).unwrap();
+        for &(big_r, expect_two_pass) in &[(1.0_f64, false), (1.5_f64, true)] {
+            let b = make_v_notch(deg);
+            let edges = [
+                edge_at(&b, [-0.5 * l * ct, 0.5 * l * st, h]),
+                edge_at(&b, [-0.5 * l * ct, -0.5 * l * st, h]),
+                edge_at(&b, [0.0, 0.0, 0.5 * h]),
+            ];
+            let (k_plan, mut brep_plan) = kernel_copy(&b);
+            let picked: Vec<_> = edges.iter().map(|&i| brep_plan.edge_list()[i]).collect();
+            let plan = mixed_saddle_plan(&k_plan, &mut brep_plan, &picked, &[r, r, big_r]).unwrap();
+            assert_eq!(
+                matches!(plan, MixedSaddlePlan::Passes(_)),
+                expect_two_pass,
+                "45deg R={big_r}: expected two_pass={expect_two_pass}"
+            );
+
+            blend_with(
+                &b,
+                Blend::Round,
+                &edges,
+                &[r, r, big_r],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("45deg fold-split R={big_r}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            assert_eq!(
+                b.counts().unwrap(),
+                [13, 31, 20],
+                "45deg fold-split R={big_r}: face/edge/vertex counts"
+            );
+            let (dv_vert, dv_legs, dv_saddle) = saddle_deltas(deg, big_r);
+            let want = base_vol + dv_vert - dv_legs - dv_saddle;
+            let got = b.volume(1e-10).unwrap();
+            assert!(
+                rel(got, want) < 1e-9,
+                "45deg fold-split R={big_r}: volume {got:.9} vs exact {want:.9}"
+            );
+        }
+    }
+
     // 1. Concave V-notch across acute, right, and obtuse angles, including:
     //    - 30 deg / 45 deg for R < R_fold, R > R_fold (R < r, R = r, R > r)
     //    - 60 deg at R = 2.0 (exact R == R_fold singularity)
