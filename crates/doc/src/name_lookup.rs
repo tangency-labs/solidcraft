@@ -1938,6 +1938,26 @@ pub(crate) fn face_resolved_on_body(st: &ModelState, body_index: usize, name: &s
     locate_in(std::iter::once((body_index, b)), name, Some(p)).is_ok()
 }
 
+/// The one body of `st` (not a mesh) with a face named `name` exactly or as a piece, when `name`
+/// also resolves on that body alone: then a lookup of `name` with no body named
+/// ([`locate_face_on_body`], [`locate_level_face_on_body`]) finds it on that body and nowhere
+/// else, whatever the other bodies are. `None` for a legacy or sheet name, a name no body or
+/// several bodies hold, or one found on its body only by a fallback.
+pub(crate) fn sole_exact_face_body(st: &ModelState, name: &str, p: Vec3) -> Option<usize> {
+    if crate::sheet::split_sheet_face_name(name).is_some() || legacy_name(name).is_some() {
+        return None;
+    }
+    let mut owner = None;
+    for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
+        let names = naming::names(b);
+        if (0..names.faces.len()).any(|face| crate::history_names::matches(&names, face, name).is_some_and(exactly)) && owner.replace(i).is_some() {
+            return None;
+        }
+    }
+    let i = owner?;
+    face_resolved_on_body(st, i, name, p).then_some(i)
+}
+
 /// [`locate_face_on_body`] for a face that stands only for where it lies: an extrude's From or To
 /// face, or a hole's start or To face. When the named face is now split into pieces (a letter with
 /// a closed hole cut into it leaves an island of it, #22281), every piece lies on the face's own

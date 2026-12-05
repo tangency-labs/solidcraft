@@ -458,7 +458,7 @@ impl eframe::App for App {
             // The 3D mouse's buttons, before the app reads the frame: Esc and held modifiers join its input.
             solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, space_mouse.buttons(), raw);
         }
-        self.solve.raw_input_hook_with_pointers(raw, self.pointers.take());
+        self.solve.raw_input_hook_with_pointers(ctx, raw, self.pointers.take());
     }
     /// A frame's UI: the starting page while the setup runs (in the saved language and fonts),
     /// then the app's, whose changed settings are written soon after (#8275).
@@ -631,7 +631,8 @@ impl eframe::App for App {
             log::error!("recovery: unsaved changes not kept: {design}");
             solidcraft_engine::note!("SolidCraft: unsaved changes not kept for recovery: {design}");
         }
-        // A GPU path tracer setup still running did not stop the app (#9236).
+        // A GPU path tracer setup still running did not stop the app (#9236), and a GPU path
+        // render ends before the GPU is torn down (#26384).
         solidcraft_ui_egui::render_workspace::close(&mut self.solve);
         solidcraft_ui_egui::open_elsewhere::close(&mut self.solve);
         // Before a restart (`Drop for App`) starts the next instance, which would otherwise get
@@ -1319,7 +1320,10 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
                 command.creation_flags(0x08000000);
             }
             if let Ok(mut child) = command.spawn() {
-                std::thread::spawn(move || child.wait());
+                // The folder is open either way; a reaper thread the system refuses must not crash the app.
+                let _ = std::thread::Builder::new().name("show in folder reaper".into()).spawn(move || {
+                    let _ = child.wait();
+                });
             }
         })),
         open_path: Some(Box::new(open_with::open_with_default_app)),
