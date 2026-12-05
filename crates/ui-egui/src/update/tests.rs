@@ -191,6 +191,7 @@ fn release() -> Release {
         "solidcraft-linux-x86_64.rpm",
         "solidcraft-linux-x86_64.snap",
         "solidcraft-macos-aarch64.dmg",
+        "solidcraft-macos-universal.dmg",
         "solidcraft-macos-x86_64.dmg",
         "solidcraft-windows-arm64-portable.zip",
         "solidcraft-windows-arm64.msi",
@@ -267,7 +268,7 @@ fn each_installation_gets_its_own_file() {
 #[test]
 fn release_answers_are_checked() {
     let r = release();
-    assert_eq!((r.tag.as_str(), r.version(), r.assets.len()), ("v0.10.0", "0.10.0", 20));
+    assert_eq!((r.tag.as_str(), r.version(), r.assets.len()), ("v0.10.0", "0.10.0", 22));
     let bad = |v: Value| Release::parse(v.to_string().as_bytes()).is_err();
     assert!(bad(json!({"tag_name": "v0.11.0-rc.1", "prerelease": true})));
     assert!(bad(json!({"tag_name": "v0.11.0", "draft": true})));

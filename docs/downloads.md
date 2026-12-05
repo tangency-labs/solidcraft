@@ -40,6 +40,7 @@ Older versions, checksums and other formats are on the [releases page](https://g
 Install details, upgrading from earlier builds and building from source are in
 
 [Getting started](https://docs.solidcraft.io/guide/getting-started.html).
+
 [windows-msi]: https://github.com/tangency-labs/solidcraft/releases/latest/download/solidcraft-windows-x64.msi
 [windows-arm64-msi]: https://github.com/tangency-labs/solidcraft/releases/latest/download/solidcraft-windows-arm64.msi
 [windows-x86-msi]: https://github.com/tangency-labs/solidcraft/releases/latest/download/solidcraft-windows-x86.msi

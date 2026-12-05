@@ -12,7 +12,7 @@
 #   Linux x86_64, aarch64   AppImage (+ .zsync), .deb, .rpm, .flatpak, .snap, .tar.gz packaging/linux
 #   Arch Linux x86_64, aarch64  .pkg.tar.zst, repackaged from the .tar.gz         the arch job
 #   FreeBSD x86_64          .tar.gz (built in a FreeBSD VM)                        packaging/freebsd
-#   macOS aarch64, x86_64   .dmg, and the CLI as a .zip                            packaging/macos
+#   macOS aarch64, x86_64   .dmg, and the CLI as a .zip; a universal .dmg as well  packaging/macos
 #   Windows x64, x86, arm64 .msi and a portable .zip; x64 also the plain .exe      packaging/windows
 #   Web                     a .zip of the static site                              packaging/web
 #   Python                  the client's wheel (python/, no binary) and each platform's released
@@ -403,7 +403,8 @@ jobs:
           if-no-files-found: error
 
   # Each architecture builds on its own runner; `macos` below signs and packages it on its own,
-  # one disk image and one CLI zip for Apple silicon and one for Intel.
+  # one disk image and one CLI zip for Apple silicon and one for Intel, and joins the two into the
+  # universal disk image as well.
   macos-build:
     name: macOS build ${{ matrix.arch }}
     needs: version
@@ -449,18 +450,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { arch: aarch64, target: aarch64-apple-darwin }
-          - { arch: x86_64, target: x86_64-apple-darwin }
+        # shortcut: universal only so 0.55-and-older apps, which update from
+        # solidcraft-macos-universal.dmg, still update in one click; drop it a release or two on.
+        arch: [aarch64, x86_64, universal]
     env:
       SOLIDCRAFT_VERSION: ${{ needs.version.outputs.version }}
       SOLIDCRAFT_BUILD_DATE: ${{ needs.version.outputs.date }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.arch != 'x86_64'
         with:
-          name: macos-bin-${{ matrix.arch }}
-          path: target/${{ matrix.target }}/release
+          name: macos-bin-aarch64
+          path: target/aarch64-apple-darwin/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.arch != 'aarch64'
+        with:
+          name: macos-bin-x86_64
+          path: target/x86_64-apple-darwin/release
       - name: Set up Developer ID signing and notarization
         # Optional until the APPLE_* secrets exist (docs/releasing.md, "macOS signing"). Without
         # them (forks, dry runs) the app keeps its ad-hoc signature and is not notarized.
@@ -487,7 +494,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-macos-${{ matrix.arch }}
-          path: dist/release/*
+          # The universal job ships its disk image only: the CLI zips are per architecture.
+          path: ${{ matrix.arch == 'universal' && 'dist/release/*.dmg' || 'dist/release/*' }}
           if-no-files-found: error
 
   windows:
@@ -814,7 +822,7 @@ jobs:
                 cp -- "$f" "solidcraft-${f#"solidcraft-$VERSION-"}" ;;
             esac
           done
-          for f in solidcraft-windows-x64.msi solidcraft-macos-aarch64.dmg solidcraft-macos-x86_64.dmg \
+          for f in solidcraft-windows-x64.msi solidcraft-macos-aarch64.dmg solidcraft-macos-x86_64.dmg solidcraft-macos-universal.dmg \
             solidcraft-linux-x86_64.AppImage solidcraft-linux-x86_64.deb solidcraft-linux-x86_64.rpm; do
             test -s "$f" || { echo "::error::missing version-less copy $f"; exit 1; }
           done

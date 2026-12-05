@@ -70,14 +70,14 @@ in this order:
 2. the `solidcraft-cli` it downloaded earlier for its own version;
 3. a `solidcraft-cli` on `PATH` (an installed SolidCraft), when it is the same minor version or newer;
 4. otherwise it downloads its own version's `solidcraft-cli` once: this platform's CLI archive from
-   the GitHub release `v<version>` (about 100 MB; about 200 MB for the universal macOS one), checked
+   the GitHub release `v<version>` (about 100 MB), checked
    against that release's `SHA256SUMS.txt` before anything runs (a mismatch is refused and
    deleted). It prints one line to stderr while it does, and keeps the binary in the user cache:
    `~/.cache/solidcraft/cli/<version>/` (or `$XDG_CACHE_HOME`), `~/Library/Caches/solidcraft/cli/<version>/`
    on macOS, `%LOCALAPPDATA%\solidcraft\cli\<version>\` on Windows.
 
-There are archives for Linux x86_64 and aarch64 (glibc), macOS (universal, notarized as released),
-Windows x64, x86 and arm64, and FreeBSD x86_64. `SOLIDCRAFT_NO_DOWNLOAD=1` turns the download off;
+There are archives for Linux x86_64 and aarch64 (glibc), macOS Apple silicon and Intel
+(notarized as released), Windows x64, x86 and arm64, and FreeBSD x86_64. `SOLIDCRAFT_NO_DOWNLOAD=1` turns the download off;
 with nothing else found, the command says what to do instead. `SOLIDCRAFT_DOWNLOAD_URL` names
 another folder holding the release's files (a mirror, or `file://`).
 
