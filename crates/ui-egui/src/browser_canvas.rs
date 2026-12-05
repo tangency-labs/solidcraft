@@ -1189,7 +1189,7 @@ fn canvas_point(app: &SolveApp, c: &Canvas, proj: &Proj, screen: Pos2, trace: bo
 
 /// In seconds per normalised notch: slower movement stays at one hundredth.
 /// A viewport click while Calibrate is open: set Point A or B on the image (#9108).
-pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool, allow_toggle: bool) -> bool {
+pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool, _allow_toggle: bool) -> bool {
     let Some(mut panel) = app.tree.canvas_panel.clone() else {
         return false;
     };
@@ -1206,24 +1206,10 @@ pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool, al
     if panel.trace && (!c.visible || c.opacity <= 0.0 || app.session.folder_hidden(crate::browser::CANVASES)) {
         return false;
     }
-    let Some((plane, point)) = canvas_point(app, &c, proj, screen, panel.trace) else { return false };
+    let Some((_, point)) = canvas_point(app, &c, proj, screen, panel.trace) else { return false };
     if panel.trace {
-        // Non-toggle marker clicks reactivate. Modifier picks use exact source masks, not a
-        // large screen hit box which could swallow a small neighbouring region.
-        if !allow_toggle
-            && let Some(i) = panel.points.iter().enumerate().find_map(|(i, point)| {
-                let p = proj.to_screen(plane.to_world(Vec2::new(point[0], point[1])))?;
-                let font = Tokens::get().font_body;
-                let label = egui::Rect::from_min_size(p + vec2(8.0, -10.0 - font), vec2(2.0 * font, font));
-                ((!add && (egui::Rect::from_center_size(p, vec2(24.0, 24.0)).contains(screen) || label.contains(screen)))
-                    || p.distance_sq(screen) < 0.25)
-                    .then_some(i)
-            })
-        {
-            if panel.trace_state.picks.is_empty() {
-                activate(&mut panel, i);
-                app.tree.canvas_panel = Some(panel);
-            }
+        if add && panel.picked_both && panel.points.len() >= MAX_TRACE_POINTS {
+            app.set_status(tr!("browser.trace_limit", max = &MAX_TRACE_POINTS.to_string()), true);
             return true;
         }
         sync_trace_regions(&mut panel);
@@ -1887,32 +1873,16 @@ mod tests {
         let picked = points(&h);
         assert_eq!(picked.len(), 3, "{picked:?}");
         assert!((picked[0][0] - a.0).abs() < 1e-3 && (picked[1][0] - b.0).abs() < 1e-3 && (picked[2][1] - d.1).abs() < 1e-3, "{picked:?}");
-        // A plain click on a marker reactivates its independent tolerance.
-        h.app.tree.canvas_panel.as_mut().unwrap().trace_state.tolerances[1] = 35.0;
+        // A plain click replaces the picks, including on an existing marker.
         assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), false, false));
-        let picked = points(&h);
-        assert_eq!(picked.len(), 3);
-        assert_eq!(h.app.tree.canvas_panel.as_ref().unwrap().trace_state.active, Some(1));
-        assert_eq!(h.app.tree.canvas_panel.as_ref().unwrap().tolerance, 35.0);
-        // Add-only on the same marker also reactivates the existing setting instead of adding one.
-        for _ in 0..5 {
-            assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), true, false));
-        }
-        assert_eq!(points(&h).len(), 3);
-        assert_eq!(h.app.tree.canvas_panel.as_ref().unwrap().tolerance, 35.0);
-        // A plain click away from the markers also preserves all regions.
-        assert!(super::click(&mut h.app, &proj, screen(c.center.x, c.center.y - 10.0), false, false));
-        assert_eq!(points(&h).len(), 3);
-        // At the limit, a new add-only pick is refused with the selection kept.
-        h.app.tree.canvas_panel.as_mut().unwrap().points = vec![[0.0, 0.0]; super::MAX_TRACE_POINTS];
+        assert_eq!(points(&h).len(), 1);
+        h.app.tree.canvas_panel.as_mut().unwrap().points.resize(super::MAX_TRACE_POINTS, [0.0, 0.0]);
         assert!(super::click(&mut h.app, &proj, screen(a.0, a.1), true, false));
-        finish_selection(&mut h);
         assert_eq!(points(&h).len(), super::MAX_TRACE_POINTS);
         assert!(super::click(&mut h.app, &proj, screen(a.0, a.1), false, false));
-        assert_eq!(points(&h).len(), super::MAX_TRACE_POINTS);
-        // A click off the image adds nothing, even with Ctrl.
+        assert_eq!(points(&h).len(), 1);
         assert!(!super::click(&mut h.app, &proj, screen(c.center.x + 500.0, c.center.y), true, false));
-        assert_eq!(points(&h).len(), super::MAX_TRACE_POINTS);
+        assert_eq!(points(&h).len(), 1);
     }
 
     #[test]
@@ -2089,14 +2059,15 @@ mod tests {
         let h = crate::scenario::Harness::new();
         let mut p = crate::browser::CanvasPanel::trace(&h.app, 1);
         p.points = vec![[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]];
-        p.trace_state.tolerances = vec![12.0, 35.0, 20.0];
+        p.tolerance = 35.0;
+        p.trace_state.tolerances = vec![35.0; 3];
         super::activate(&mut p, 1);
         super::remove_region(&mut p, 0);
         assert_eq!(p.trace_state.active, Some(0));
         assert_eq!(p.tolerance, 35.0);
-        assert_eq!(p.trace_state.tolerances, vec![35.0, 20.0]);
+        assert_eq!(p.trace_state.tolerances, vec![35.0; 2]);
         super::remove_region(&mut p, 0);
-        assert_eq!(p.tolerance, 20.0);
+        assert_eq!(p.tolerance, 35.0);
         super::remove_region(&mut p, 0);
         assert!(p.points.is_empty() && !p.picked_both && p.trace_state.active.is_none());
     }
@@ -2118,6 +2089,7 @@ mod tests {
                 [point.x, point.y]
             })
             .collect();
+        panel.tolerance = 35.0;
         panel.trace_state.tolerances = vec![35.0, 17.0, 0.0, 0.0, 0.0, 0.0];
         panel.trace_state.confirmed = vec![panel.points[0]];
         super::activate(&mut panel, 5);
@@ -2332,7 +2304,8 @@ mod tests {
         let b = trace_point(&c, 60.0, 20.0);
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
         panel.points = vec![a, b];
-        panel.trace_state.tolerances = vec![35.0, 17.0];
+        panel.tolerance = 17.0;
+        panel.trace_state.tolerances = vec![17.0; 2];
         pending_pick(&mut panel, &c, trace_point(&c, 25.0, 20.0), false);
         let result = selection_result(&panel, &c, vec![]);
         super::activate(&mut panel, 1);
@@ -2472,7 +2445,8 @@ mod tests {
                 [p.x, p.y]
             })
             .to_vec();
-        panel.trace_state.tolerances = vec![0.0, 15.0];
+        panel.tolerance = 15.0;
+        panel.trace_state.tolerances = vec![15.0; 2];
         panel.picked_both = true;
         super::activate(&mut panel, 0);
         h.app.tree.canvas_panel = Some(panel);
@@ -2483,8 +2457,8 @@ mod tests {
         let p = h.app.tree.canvas_panel.as_ref().unwrap();
         assert_eq!(p.trace_state.active, Some(1));
         assert_eq!(p.tolerance, 15.0);
-        assert_eq!(p.trace_state.tolerances, vec![0.0, 15.0]);
-        let track = crate::scenario::rect_of("dialog:slider_track:Tolerance — Region 2").unwrap();
+        assert_eq!(p.trace_state.tolerances, vec![15.0; 2]);
+        let track = crate::scenario::rect_of("dialog:slider_track:Tolerance").unwrap();
         let start = egui::pos2(track.left() + track.width() * 0.15, track.center().y);
         let end = egui::pos2(track.left() + track.width() * 0.65, track.center().y);
         h.frame_with(vec![
@@ -2494,7 +2468,7 @@ mod tests {
         h.frame_with(vec![egui::Event::PointerMoved(end)]);
         let p = h.app.tree.canvas_panel.as_ref().unwrap();
         assert!(h.ctx.input(|i| i.pointer.primary_down()));
-        assert_eq!(p.trace_state.tolerances[0], 0.0);
+        assert_eq!(p.trace_state.tolerances[0], p.trace_state.tolerances[1]);
         assert!(p.trace_state.tolerances[1] > 50.0, "the active tolerance changes before the pointer is released");
         h.frame_with(vec![egui::Event::PointerButton {
             pos: end,
