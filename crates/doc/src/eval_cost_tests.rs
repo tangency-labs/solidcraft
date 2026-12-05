@@ -12165,8 +12165,9 @@ fn inserting_a_part_reads_only_its_own_file() {
             assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
             assert_eq!(model.state().bodies.len(), (i + 1) * (1 + usize::from(with_feature)));
             assert_eq!(model.cache.lock().unwrap().pinned_imports().0, i + 1);
-            // Two parts with a feature each are the fewest evaluated ahead as chains.
-            let ahead = usize::from(with_feature && i > 0);
+            // Two parts with a feature each are the fewest evaluated ahead as chains; with one core
+            // (or on wasm) nothing is evaluated ahead and the timeline reads the new file itself.
+            let ahead = usize::from(with_feature && i > 0 && super::parallel::available_cores() > 1);
             assert_eq!((work.imports_read, work.imports_prefetched), (1, ahead), "insert {i} (feature {with_feature}): {work:?}");
         }
         let mut fresh = Model::new();

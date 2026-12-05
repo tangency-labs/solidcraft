@@ -89,7 +89,7 @@ fn without_parallel<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn available_cores() -> usize {
+pub(super) fn available_cores() -> usize {
     #[cfg(test)]
     if FORCE_SEQUENTIAL.with(std::cell::Cell::get) {
         return 1;
