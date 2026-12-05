@@ -194,6 +194,32 @@ mod tests {
         assert_eq!(white, vec![7, 11]);
     }
 
+    #[test]
+    fn surface_configuration_rejects_validation_errors() {
+        use crate::painter::surface_configuration_succeeded;
+
+        assert!(surface_configuration_succeeded(None));
+        let description = "Failed to wait for GPU to come idle before reconfiguring the Surface";
+        let error = crate::wgpu::Error::Validation { source: description.into(), description: description.into() };
+        assert!(!surface_configuration_succeeded(Some(error)));
+        assert!(surface_configuration_succeeded(None), "a later successful configure can draw again");
+    }
+
+    /// #25281: a refused configure sets the surface's flag and keeps frames from being taken;
+    /// the next successful configure clears it and drawing resumes.
+    #[test]
+    fn a_refused_configure_skips_frames_until_one_succeeds() {
+        use crate::painter::{record_configure, surface_configuration_succeeded};
+
+        let mut config_failed = false;
+        let description = "Failed to wait for GPU to come idle before reconfiguring the Surface";
+        let error = crate::wgpu::Error::Validation { source: description.into(), description: description.into() };
+        assert!(!record_configure(&mut config_failed, surface_configuration_succeeded(Some(error))), "no frame after a refusal");
+        assert!(config_failed, "the refusal is remembered, so the next frame configures again first");
+        assert!(record_configure(&mut config_failed, surface_configuration_succeeded(None)), "a frame after success");
+        assert!(!config_failed, "success clears the flag");
+    }
+
     /// #25217: the UI's frame uploaded on a lost device skips the frame instead of ending the app
     /// with egui-wgpu's "Failed to create staging buffer". Needs a graphics adapter; skipped
     /// without one.
