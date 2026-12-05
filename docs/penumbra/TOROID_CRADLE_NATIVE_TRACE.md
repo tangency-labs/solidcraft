@@ -41,3 +41,40 @@ The 33 comparisons passed in both body orders on both Vulkan backends
 single-event arithmetic with a test material, not proof of the authored
 cradle material, physical BSDF sampling, continuation inside the medium,
 or rendered image. Production shading keeps its fail-closed contact guard.
+
+## Rough support continuation, including the next glass event
+
+The mixed 128-slot diagnostic proves the first opaque contact on the
+actual retained toroid/cradle pair, then uses the renderer's existing
+visible-normal GGX conductor sampler instead of a perfect mirror. It
+preserves the two-word hit position and the incident glass medium,
+applies Beer attenuation once per traveled segment, consumes exactly
+two random draws for a rough hit, and never queues a below-horizon
+sample. A surviving support bounce is taken through a third certified
+event only after the independently owned support zero is consumed.
+The separate proof binds the new epoch, sample, full-film pixel, source
+triangle and occupied medium. A stale final proof row in a multi-ray
+return batch is rejected without changing any retained path.
+
+On Radeon and llvmpipe with both BVH triangle orders, the five Sobol
+ordinals 0, 1, 3, 6 and 7 produced identical outcome counts. Per
+combination, 105 second events covered 72 glass exits, 26 internal
+glass reflections, five rough support reflections and two rough null
+draws. The five live support returns reached a proved glass boundary;
+the next draw exited glass once and reflected inside four times. The
+null draws never reached that queue. Direction and compounded weight
+matched the separate f64 oracle. The glass uses its saved 1.54 IOR and
+extinction coefficients. The cradle's roughness 0.53 is used, but the
+RGB conductor indices are controlled synthetic values, not inferred
+from its artistic appearance. These are native shading events, not a
+full image, ordinary executor admission, or a claim that the real
+metal spectrum is known.
+
+An exploratory ordinal-11 control additionally reproduced an unrelated
+entry precision problem at fitted-film pixel 29. First refraction
+estimated a transport anchor 0.000078201 mm (Radeon) and 0.000080083 mm
+(llvmpipe) away from the independent exact entry point. The qualification
+guard refused these results before the rough continuation; the tolerance
+was not changed. The ordinary executor still needs a certified entry
+handoff and general ownership/optical-material admission before full
+Opus V can run with the actual contacts and lighting intact.

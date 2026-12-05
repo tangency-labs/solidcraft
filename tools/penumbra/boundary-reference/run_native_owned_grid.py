@@ -1,5 +1,6 @@
 """Execute a certified mixed exit/support batch for actual camera paths."""
 import argparse
+import cmath
 from collections import Counter
 import json
 import math
@@ -10,7 +11,8 @@ import numpy as np
 
 from certified_bvh import CertifiedBvh
 from optical_medium_distance import distance_words
-from owned_glass_exit import _owned_start,certify_owned_absorption,certify_owned_exit
+from owned_glass_exit import (_owned_start,certify_owned_absorption,certify_owned_exit,
+                              certify_reflected_exit)
 from probe_process import probe_process
 from run_deferred_glass_wavefront import PATH_BYTES,encode_owned_exit,path_ray,read_exact
 from run_native_camera_grid import fitted,request,verify,verify_bounce
@@ -22,7 +24,7 @@ CAP=128
 EPOCH=719
 
 
-def exact_answers(samples,layout,base,paths,parked):
+def exact_answers(samples,layout,base,paths,parked,rough_support=False):
     answers=bytearray(CAP*128)
     expected={}
     for i,sample in enumerate(samples):
@@ -38,9 +40,10 @@ def exact_answers(samples,layout,base,paths,parked):
         step=(Step((source,),"transmit",prior.direction),)
         carry,_=_owned_start(layout,incoming,step,prior,1,8192)
         visit=layout.finite_visibility(carry.ray,end=2**20,continuation=carry)
+        stop=None
         if visit.state=="opaque-blocked" and len(visit.blocker)==1:
             stop=certify_owned_absorption(layout,incoming,step,prior,1,visit.blocker[0].triangle.primitive)
-            proof,mm,mode=stop.intersection,stop.physical_distance_mm,3
+            proof,mm,mode=stop.intersection,stop.physical_distance_mm,6 if rough_support else 3
         else:
             proof=certify_owned_exit(layout,incoming,step,prior,1)
             t=visit.event.hits[0].t
@@ -51,7 +54,7 @@ def exact_answers(samples,layout,base,paths,parked):
         struct.pack_into("<I",raw,28,mode)
         struct.pack_into("<f",raw,92,mm)
         answers[128*i:128*(i+1)]=raw
-        expected[i]=(proof,mm,mode)
+        expected[i]=(proof,mm,mode,stop)
     return answers,expected
 
 
@@ -75,9 +78,47 @@ def fresnel_exit(incoming,normal,state,ior=1.52):
     return state,d/np.linalg.norm(d),0. if crosses else 1.,ior**2 if crosses else 1.
 
 
+def controlled_rough_draw(incoming, normal, state, ior, alpha):
+    """Independent f64 directional replay and Smith/complex-amplitude weight."""
+    view = -np.asarray(incoming)
+    normal = np.asarray(normal) / np.linalg.norm(normal)
+    axis = (0.,0.,1.) if abs(normal[2]) < .8 else (0.,1.,0.)
+    tangent = np.cross(axis,normal)
+    tangent /= np.linalg.norm(tangent)
+    bitangent = np.cross(normal,tangent)
+    basis = np.array([tangent,bitangent,normal])
+    stretched = (basis @ view) * (alpha,alpha,1.)
+    stretched /= np.linalg.norm(stretched)
+    uv=[]
+    for _ in range(2):
+        state=(state*747796405+2891336453)&0xffffffff
+        word=(((state>>((state>>28)+4))^state)*277803737)&0xffffffff
+        uv.append(((word^(word>>22))>>8)/2**24)
+    z = 1. - uv[0] * (1. + stretched[2])
+    r = math.sqrt(max(0.,1.-z*z))
+    phi = math.tau * uv[1]
+    h_local = (stretched + (r*math.cos(phi),r*math.sin(phi),z)) * (alpha,alpha,1.)
+    h_local[2] = max(0.,h_local[2])
+    half = basis.T @ (h_local / np.linalg.norm(h_local)) if np.linalg.norm(h_local)>1e-10 else normal
+    vh = float(view @ half)
+    direction = 2.*vh*half-view
+    cosine = float(normal @ direction)
+    if vh <= 0. or cosine <= 0.:
+        return state,None,(0.,0.,0.)
+    vh = min(1.,vh)
+    g1 = 2./(1.+math.sqrt(1.+alpha**2*(1./min(1.,cosine)**2-1.)))
+    energy=[]
+    for n,k in zip((.24,.42,.71),(3.2,2.4,1.8),strict=True):
+        m = complex(n,k)/ior
+        ct = cmath.sqrt(1.-(1.-vh*vh)/(m*m))
+        rs = (vh-m*ct)/(vh+m*ct)
+        rp = (m*vh-ct)/(m*vh+ct)
+        energy.append(g1*(abs(rs)**2+abs(rp)**2)*.5)
+    return state,direction,energy
+
+
 def verify_second(samples,paths,geometry,expected,final,ids, *, ior=1.52, sigma=SIGMA):
-    if sorted(ids)!=sorted(expected):
-        raise ValueError("second shade double-enqueued, lost or misaddressed a continuation")
+    live=[]
     counts=Counter()
     for i,sample in enumerate(samples):
         _,before,_=paths[sample.film_index]
@@ -85,10 +126,16 @@ def verify_second(samples,paths,geometry,expected,final,ids, *, ior=1.52, sigma=
         if i not in expected:
             if after!=before: raise ValueError("second shade touched an exterior path")
             continue
-        proof,mm,mode=expected[i]
+        proof,mm,mode,_=expected[i]
         ray=path_ray(before)
         state=struct.unpack_from("<I",before,144)[0]
-        if mode==3:
+        if mode==6:
+            t=struct.unpack_from("<36f",geometry,144*proof.primitive)
+            a,b,c=(np.array(t[j:j+3]) for j in (0,4,8))
+            state,d,gain=controlled_rough_draw(ray.direction,np.cross(b-a,c-a),state,ior,t[7])
+            owner=1.
+            counts["controlled-rough-null" if d is None else "controlled-rough-support-reflection"]+=1
+        elif mode==3:
             d,gain=reference_mirror(ray.direction,geometry,proof.primitive,ior)
             owner=1.
             counts["controlled-support-reflection"]+=1
@@ -103,21 +150,72 @@ def verify_second(samples,paths,geometry,expected,final,ids, *, ior=1.52, sigma=
                 or struct.unpack_from("<3f",after)!=proof.endpoint.hi
                 or struct.unpack_from("<3f",after,128)!=proof.endpoint.lo):
             raise ValueError("second shade changed ownership, source or exact boundary anchor")
-        if max(abs(x-y) for x,y in zip(struct.unpack_from("<3f",after,16),d,strict=True))>3e-6:
-            raise ValueError("second shade direction disagrees with independent optics")
+        if d is not None:
+            live.append(i)
+            if max(abs(x-y) for x,y in zip(struct.unpack_from("<3f",after,16),d,strict=True))>3e-6:
+                raise ValueError("second shade direction disagrees with independent optics")
         extinction=struct.unpack("<3f",struct.pack("<3f",*sigma))
         want=[v*g*math.exp(-s*mm) for v,g,s in zip(struct.unpack_from("<3f",before,32),gain,extinction,strict=True)]
         if max(abs(x-y) for x,y in zip(struct.unpack_from("<3f",after,32),want,strict=True))>3e-6:
             raise ValueError("second shade used the wrong physical extinction or surface energy")
+    if sorted(ids)!=live:
+        raise ValueError("second shade enqueued a null event, duplicated or lost a continuation")
     return counts
 
 
-def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, sigma=SIGMA):
+def check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sigma,corrupt=False):
+    parked=read_exact(p.stdout,bank)
+    answers=bytearray(CAP*128)
+    need_return = set(ids) & {i for i,(_,_,mode,_) in expected.items() if mode==6}
+    return_proofs={}
+    paths={}
+    for i,sample in enumerate(samples):
+        after=final[i*PATH_BYTES:(i+1)*PATH_BYTES]
+        paths[sample.film_index]=("after-second-shade",after,i in ids)
+        state,epoch,ordinal,pixel,source,owner,_,why=struct.unpack_from("<8I",parked,16+32*i)
+        if i not in need_return:
+            if state: raise ValueError("unrelated continuation entered the rough-return queue")
+            continue
+        stop=expected[i][3]
+        if (state,epoch,ordinal,pixel,source,owner,why)!=(
+                1,EPOCH+1,sample.ordinal,sample.film_index,stop.intersection.primitive,0x3f800000,8):
+            raise ValueError("rough return did not carry its exact support ownership")
+        proof,mm=certify_reflected_exit(layout,stop,path_ray(after))
+        raw=bytearray(encode_owned_exit(proof,epoch=epoch,sample=ordinal,pixel=pixel,
+                                       source_slot=source,hit_slot=proof.primitive))
+        struct.pack_into("<I",raw,28,4)
+        struct.pack_into("<f",raw,92,mm)
+        answers[128*i:128*(i+1)]=raw
+        return_proofs[i]=(proof,mm,4,None)
+    if corrupt:
+        if len(return_proofs) < 2:
+            raise ValueError("rough-return reject control needs two live support legs")
+        # A stale epoch in the final row must not consume the earlier valid proofs.
+        struct.pack_into("<I",answers,128*max(return_proofs),EPOCH)
+    p.stdin.write(answers)
+    p.stdin.flush()
+    claimed=read_exact(p.stdout,bank)
+    installed=read_exact(p.stdout,len(samples)*PATH_BYTES)
+    if corrupt:
+        if claimed!=parked or installed!=final:
+            raise ValueError("stale rough-return reply partially modified the batch")
+        return {"stale-rough-return-rejected":1}
+    if any(struct.unpack_from("<I",claimed,16+32*i)[0]!=2 for i in need_return):
+        raise ValueError("rough-return proof was not accepted")
+    after=read_exact(p.stdout,len(samples)*PATH_BYTES)
+    count=struct.unpack("<I",read_exact(p.stdout,4))[0]
+    outgoing=struct.unpack(f"<{count}I",read_exact(p.stdout,4*count))
+    counts=verify_second(samples,paths,geometry,return_proofs,after,outgoing,ior=ior,sigma=sigma)
+    return {f"rough-return-{key}":value for key,value in counts.items()}
+
+
+def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, sigma=SIGMA, rough_support=False, follow_return=False):
+    corrupt_return = corrupt=="stale-rough-return"
     samples,body=request(source,(0,0,12,10),ordinal,geometry,tree)
     n=len(samples)
     base_len=2*n*PATH_BYTES+4*(1+n)
     bank=16+32*CAP
-    with probe_process([exe,"--camera-owned"]) as p:
+    with probe_process([exe,"--camera-owned-return" if follow_return else "--camera-owned"]) as p:
         p.stdin.write(body)
         p.stdin.flush()
         _,_,base,kinds=verify(samples,layout,read_exact(p.stdout,base_len))
@@ -126,8 +224,8 @@ def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, si
         queue=read_exact(p.stdout,4*struct.unpack("<I",count)[0])
         _,paths=verify_bounce(samples,layout,base,kinds,shaded+count+queue,ior=ior,sigma=sigma)
         parked=read_exact(p.stdout,bank)
-        answers,expected=exact_answers(samples,layout,base,paths,parked)
-        if corrupt is not None:
+        answers,expected=exact_answers(samples,layout,base,paths,parked,rough_support)
+        if corrupt is not None and not corrupt_return:
             if len(expected)<2: raise ValueError("control does not exercise a mixed reply")
             # Invalidate the last reply; earlier valid slots must not be used.
             pos=128*max(expected)
@@ -144,7 +242,7 @@ def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, si
         p.stdin.flush()
         claimed=read_exact(p.stdout,bank)
         installed=read_exact(p.stdout,n*PATH_BYTES)
-        if corrupt is not None:
+        if corrupt is not None and not corrupt_return:
             if claimed!=parked or installed!=shaded or p.communicate(timeout=10)[0] or p.returncode:
                 raise ValueError(f"{corrupt} reply partially committed the batch")
             return Counter()
@@ -153,9 +251,12 @@ def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, si
         final=read_exact(p.stdout,n*PATH_BYTES)
         count=struct.unpack("<I",read_exact(p.stdout,4))[0]
         ids=struct.unpack(f"<{count}I",read_exact(p.stdout,4*count))
+        counts=verify_second(samples,paths,geometry,expected,final,ids,ior=ior,sigma=sigma)
+        if follow_return:
+            counts.update(check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sigma,corrupt_return))
         if p.communicate(timeout=10)[0] or p.returncode:
             raise ValueError("unexpected mixed ownership output")
-        return verify_second(samples,paths,geometry,expected,final,ids,ior=ior,sigma=sigma)
+        return counts
 
 
 if __name__=="__main__":
@@ -165,18 +266,39 @@ if __name__=="__main__":
     p.add_argument("support",type=Path)
     p.add_argument("--glass-ior",type=float,default=1.52)
     p.add_argument("--glass-extinction",type=float,nargs=3,default=SIGMA)
+    p.add_argument("--support-roughness",type=float,help="controlled rough conductor; explicit n/k are synthetic")
+    p.add_argument("--follow-rough-return",action="store_true")
+    p.add_argument("--ordinals",type=int,nargs="+",default=[0,7])
     args=p.parse_args()
+    if args.support_roughness is not None and not 0.02 <= args.support_roughness <= 1.:
+        p.error("support roughness must be within [0.02,1]")
+    if any(not 0<=value<2**32 for value in args.ordinals) or len(args.ordinals)>32:
+        p.error("invalid or unbounded sample ordinals")
+    if args.follow_rough_return and args.support_roughness is None:
+        p.error("rough return requires an explicit support roughness")
     optics=dict(ior=args.glass_ior,sigma=args.glass_extinction)
     glass,opaque=read_mesh(args.glass),read_mesh(args.support)
     for reverse in (False,True):
         geometry,tree=snapshot(glass,opaque,reverse,**optics)
+        if args.support_roughness is not None:
+            g=bytearray(geometry)
+            for pos in range(0,len(g),144):
+                if struct.unpack_from("<f",g,pos+12)[0]==2.:
+                    struct.pack_into("<f",g,pos+28,args.support_roughness**2)
+            geometry=bytes(g)
         geometry=exact_plane_ids(geometry)
         layout=CertifiedBvh(geometry,tree)
         source=fitted(glass,opaque,True,"sobol")
-        for ordinal in (0,7):
-            counts=launch(args.executable,source,ordinal,geometry,tree,layout,**optics)
+        for ordinal in args.ordinals:
+            counts=launch(args.executable,source,ordinal,geometry,tree,layout,**optics,rough_support=args.support_roughness is not None,follow_return=args.follow_rough_return)
             print(json.dumps({"reverse":reverse,"ordinal":ordinal,"counts":dict(counts)}),flush=True)
         for corrupt in ("stale","wrong-pixel","zero-travel"):
-            if launch(args.executable,source,0,geometry,tree,layout,corrupt=corrupt,**optics):
+            if launch(args.executable,source,0,geometry,tree,layout,corrupt=corrupt,**optics,rough_support=args.support_roughness is not None):
                 raise ValueError("corrupt witness cannot produce a qualified output")
             print(f"{corrupt} final answer rejected atomically",flush=True)
+        if args.follow_rough_return:
+            rejected=launch(args.executable,source,7,geometry,tree,layout,
+                            corrupt="stale-rough-return",rough_support=True,follow_return=True,**optics)
+            if rejected.get("stale-rough-return-rejected")!=1:
+                raise ValueError("stale third event did not fail atomically")
+            print("stale rough-return final answer rejected atomically",flush=True)

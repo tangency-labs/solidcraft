@@ -28,3 +28,22 @@ class InsideGlassDirectionTests(unittest.TestCase):
         authored=[fresnel_exit(incoming,(0.,0.,1.),n,1.54)[2] for n in range(512)]
         self.assertIn(0.,baseline)
         self.assertEqual(set(authored),{1.})
+
+    def test_controlled_rough_closure_can_null_and_cannot_create_energy(self):
+        from run_native_owned_grid import controlled_rough_draw
+        survived = nulls = 0
+        for state in range(512):
+            next_state, direction, weight = controlled_rough_draw(
+                (.8,0.,-.6),(0.,0.,1.),state,1.54,.53**2)
+            self.assertEqual(next_state,
+                ((state*747796405+2891336453)*747796405+2891336453)&0xffffffff)
+            if direction is None:
+                self.assertEqual(weight,(0.,0.,0.))
+                nulls += 1
+            else:
+                self.assertAlmostEqual(sum(x*x for x in direction),1.)
+                self.assertGreater(direction[2],0.)
+                self.assertTrue(all(0. <= w <= 1. for w in weight))
+                survived += 1
+        self.assertGreater(nulls,0)
+        self.assertGreater(survived,0)

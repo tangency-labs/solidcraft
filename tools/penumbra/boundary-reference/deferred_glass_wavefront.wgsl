@@ -21,7 +21,7 @@ struct GlassAnswer {
     owner_bits: u32,
     primitive: u32,
     t: f32,
-    proved: u32, // 1 owned glass exit, 2 nominated absorber, 3 nominated mirror, 4 exit after that mirror; 5 physical first exit in a mixed diagnostic
+    proved: u32, // 1 owned glass exit, 2 nominated absorber, 3 nominated mirror, 4 exit after that mirror; 5 physical first exit, 6 rough controlled conductor (mixed diagnostics only)
     source_hi: vec4<f32>, // w: signed travel low word
     source_lo: vec4<f32>, // w: nonnegative travel radius
     source_radius: vec4<f32>,
@@ -295,7 +295,8 @@ fn valid_glass_answer(i: u32) -> bool {
     let parked = glass_handoff.pending[i];
     let answer = glass_handoff.answers[i];
     let physical_first_exit = GLASS_CERTIFY_ALL && answer.proved == 5u;
-    if parked.state != 1u || answer.proved < 1u || (answer.proved > 4u && !physical_first_exit) ||
+    let rough_support = GLASS_CERTIFY_ALL && answer.proved == 6u;
+    if parked.state != 1u || answer.proved < 1u || (answer.proved > 4u && !physical_first_exit && !rough_support) ||
        answer.epoch != parked.epoch || parked.epoch != glass_handoff.epoch ||
        answer.sample != parked.sample || answer.sample != camera.dims.w ||
        answer.pixel != parked.pixel || answer.pixel != full_film_index(full_film_xy(i)) ||
@@ -324,7 +325,8 @@ fn valid_glass_answer(i: u32) -> bool {
     } else {
         if any(t.glass != vec4(0.0)) || any(t.brush != vec4(0.0)) ||
            t.a.w == ray.medium.w || t.a.w <= 0.0 || facing >= 0.0 ||
-           any(t.color.xyz != vec3(0.0)) || t.color.w != 0.0 { return false; }
+           any(t.color.xyz != vec3(0.0)) || t.color.w != 0.0 ||
+           (rough_support && !(t.b.w > 0.0 && t.b.w <= 1.0)) { return false; }
     }
     if answer.proved == 1u {
         if answer.hit_hi.w != 0.0 { return false; }
@@ -374,22 +376,43 @@ fn resume_glass() {
 fn deferred_support(i: u32, ray: Ray) -> bool {
     if !deferred_exit_ready(i,ray.state.y) { return false; }
     let a = glass_handoff.answers[i];
-    if a.proved != 2u && a.proved != 3u { return false; }
+    if a.proved != 2u && a.proved != 3u && a.proved != 6u { return false; }
     var stopped = ray;
     stopped.weight = vec4(ray.weight.xyz * homogeneous_attenuation(ray.medium.xyz,a.hit_hi.w),ray.weight.w);
     glass_handoff.pending[i].state = 0u;
-    if a.proved == 3u {
+    if a.proved == 3u || a.proved == 6u {
         let t = triangles[ray.state.y];
         let normal = normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
         let incident_ior = triangles[a.source].glass.w;
         // Explicit controlled optical constants, not inferred from the
         // actual support's artistic F0 or registered as a material.
-        let reflected_energy = conductor_reflectance(-dot(ray.d.xyz,normal),incident_ior,
-                                                       vec3(.24,.42,.71),vec3(3.2,2.4,1.8));
-        stopped.weight = vec4(stopped.weight.xyz * reflected_energy,stopped.weight.w);
+        let n = vec3(.24,.42,.71);
+        let k = vec3(3.2,2.4,1.8);
+        var direction = reflect(ray.d.xyz,normal);
+        var energy = vec3(0.0);
+        if a.proved == 6u {
+            // Use the ordinary renderer's single-scatter conductor sampler
+            // with explicit fixture n/k and authored roughness. The host
+            // proof names geometry and travel, not the sampled lobe.
+            var rng = ray.state.x;
+            let u = random(&rng);
+            let v = random(&rng);
+            let rough = rough_conductor_draw(normal,-ray.d.xyz,incident_ior,t.b.w,n,k,vec2(u,v));
+            stopped.state.x = rng;
+            direction = rough.direction;
+            energy = rough.weight;
+        } else {
+            energy = conductor_reflectance(-dot(ray.d.xyz,normal),incident_ior,n,k);
+        }
+        stopped.weight = vec4(stopped.weight.xyz * energy,stopped.weight.w);
         stopped.o = vec4(a.hit_hi.xyz,ray.o.w);
         stopped.transport_low = vec4(a.hit_lo.xyz,0.0);
-        stopped.d = vec4(reflect(ray.d.xyz,normal),1.0);
+        if all(energy == vec3(0.0)) {
+            // Below-horizon draw: a null event, not a resampling request.
+            rays[i] = stopped;
+            return true;
+        }
+        stopped.d = vec4(direction,1.0);
         glass_handoff.carry_radius[i] = a.hit_radius;
         glass_handoff.support_source[i] = vec4(ray.state.y,bitcast<u32>(ray.medium.w),
                                                  camera.dims.w,glass_handoff.epoch);

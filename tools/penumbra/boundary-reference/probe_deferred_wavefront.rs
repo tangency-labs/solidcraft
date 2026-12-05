@@ -47,7 +47,8 @@ fn main() -> Result<()> {
     let return_leg = camera_leg || run_mode.as_deref() == Some("--retained-support-return");
     let retained = return_leg || retained_absorber || run_mode.as_deref() == Some("--retained-glass-shade");
     const GRID_SLOTS: usize = 128;
-    let grid_owned = run_mode.as_deref() == Some("--camera-owned");
+    let grid_return = run_mode.as_deref() == Some("--camera-owned-return");
+    let grid_owned = grid_return || run_mode.as_deref() == Some("--camera-owned");
     let grid_hop = grid_owned || run_mode.as_deref() == Some("--camera-hop");
     let grid_bounce = grid_hop || run_mode.as_deref() == Some("--camera-bounce");
     let grid = grid_bounce || run_mode.as_deref() == Some("--camera-grid");
@@ -369,6 +370,49 @@ fn main() -> Result<()> {
                 let count=word(&outgoing,0) as usize;
                 if count>pixels as usize {return Err("invalid second continuation queue".into());}
                 output.write_all(&outgoing[..4*(1+count)])?;
+                if !grid_return { return Ok(()); }
+                // Follow only live controlled rough support legs. A null
+                // draw has no queue slot and must not reach this pass.
+                let mut support_queue = vec![0; incoming.len()];
+                let mut supports = vec![false; pixels as usize];
+                let mut n_support = 0usize;
+                for entry in 0..count {
+                    let i=word(&outgoing,4*(1+entry)) as usize;
+                    if i>=pixels as usize {return Err("invalid support queue identity".into());}
+                    if word(&answers,128*i+28)!=6 {continue;}
+                    if supports[i] {return Err("duplicate support continuation".into());}
+                    supports[i]=true;
+                    n_support+=1;
+                    support_queue[4*n_support..4*(n_support+1)].copy_from_slice(&(i as u32).to_le_bytes());
+                }
+                support_queue[..4].copy_from_slice(&(n_support as u32).to_le_bytes());
+                queue.write_buffer(&q0,0,&support_queue);
+                queue.write_buffer(&q1,0,&[0;4]);
+                queue.write_buffer(&deferred,0,&720u32.to_le_bytes());
+                queue.write_buffer(&deferred,16,&[0;32*GRID_SLOTS]);
+                dispatch(&even,&[&intersect]);
+                let parked=readback(&device,&queue,&deferred,pending_size)?;
+                output.write_all(&parked)?;
+                output.flush()?;
+                if word(&parked,8)!=0 ||
+                    supports.iter().enumerate().any(|(i,yes)| word(&parked,16+32*i)!=u32::from(*yes)) {
+                    return Err("untracked rough support return".into());
+                }
+                input.read_exact(&mut answers)?;
+                queue.write_buffer(&deferred,pending_size,&answers);
+                dispatch(&even,&[&resume]);
+                let claimed=readback(&device,&queue,&deferred,pending_size)?;
+                output.write_all(&claimed)?;
+                output.write_all(&readback(&device,&queue,&paths,size)?)?;
+                if supports.iter().enumerate().any(|(i,yes)| word(&claimed,16+32*i)!=2*u32::from(*yes)) {
+                    return Ok(());
+                }
+                dispatch(&even,&[&shade]);
+                output.write_all(&readback(&device,&queue,&paths,size)?)?;
+                let returned=readback(&device,&queue,&q1,incoming.len() as u64)?;
+                let n=word(&returned,0) as usize;
+                if n>n_support {return Err("invalid support-return continuation count".into());}
+                output.write_all(&returned[..4*(1+n)])?;
                 return Ok(());
             }
             if grid_hop {

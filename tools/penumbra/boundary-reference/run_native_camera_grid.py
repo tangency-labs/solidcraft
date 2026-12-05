@@ -154,8 +154,11 @@ def verify_bounce(samples, layout, base, per_pixel, tail, *, ior=1.52, sigma=SIG
             delta=max(abs(a-b) for a,b in zip(out.direction,direction,strict=True))
             if delta>2e-6 or max(abs(v-gain) for v in struct.unpack_from("<3f",shaded,32))>2e-6:
                 raise ValueError("native glass continuation disagrees with Fresnel/Snell oracle")
-            if max(abs(x-y) for x,y in zip(event.point,out.origin,strict=True))>6e-5:
-                raise ValueError("native continuation escaped the exact entry anchor")
+            anchor_error = max(abs(x-y) for x,y in zip(event.point,out.origin,strict=True))
+            if anchor_error>6e-5:
+                raise ValueError(f"native continuation escaped the exact entry anchor: "
+                                 f"sample {sample.ordinal}, film pixel {sample.film_index}, "
+                                 f"error {float(anchor_error):.9g} mm")
             outcome="transmit" if transmit else "reflect"
         elif kind=="opaque-reflection":
             if owner!=0. or guide!=1. or struct.unpack_from("<f",shaded,12)[0]!=2.:
