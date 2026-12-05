@@ -438,3 +438,193 @@ fn what_has_no_exact_characteristic_is_refused_by_name() {
     let r = swept_volume(&drum, &Motion::Slide { by: [0.0; 3] });
     assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
 }
+
+/// A body placed by a screw about the z axis at `from` degrees, then everything it passes
+/// through to `to` degrees, rising `per_turn` a turn.
+fn screwed(body: &Body, from: f64, to: f64, per_turn: f64) -> Body {
+    body.transform(&affine::rotation([0.0; 3], [0.0, 0.0, 1.0], degrees(from)).unwrap())
+        .unwrap();
+    body.transform(&affine::translation([0.0, 0.0, per_turn * from / 360.0]).unwrap())
+        .unwrap();
+    swept_volume(
+        body,
+        &Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: degrees(to - from),
+            rise: per_turn * (to - from) / 360.0,
+        },
+    )
+    .unwrap()
+}
+
+/// swept/square-bar-screwed-through-rod: a square thread, π5²·20 − (20/6)·2π∫₄⁵ ρ w(ρ) dρ,
+/// w(ρ) = 2 + (6/π)·acos(4/ρ). Four turns: each face's prism is embedded, the faces along the
+/// axis being shorter along it (2) than the rise of a turn (6).
+#[test]
+fn a_square_bar_screwed_through_a_rod() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let bar = make_box([4.0, -8.0, -1.0], [8.0, 16.0, 2.0]).unwrap();
+    let swept = screwed(&bar, -90.0, 1350.0, 6.0);
+    matches(
+        "square thread",
+        &cut(rod, swept),
+        1_300.550_213_182_866_9,
+        821.167_155_563_891_5,
+    );
+}
+
+/// A screw that would need a cone's characteristic off its axis is refused by name.
+#[test]
+fn a_screw_off_a_cones_axis_is_refused_by_name() {
+    let bit = upright_revolution(5.0, &[[0.0, -2.0], [5.0, 3.0], [0.0, 3.0]]);
+    let r = swept_volume(
+        &bit,
+        &Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 1.0,
+            rise: 1.0,
+        },
+    );
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("screwed")),
+        "{r:?}"
+    );
+}
+
+/// A flat end mill slid round a rounded corner path (two sides and two quarter arcs) in a plate:
+/// the groove is 6 wide and 3 deep along the centre line (40 straight, 2 · (π/2) · 10 round)
+/// with half a disc at each end, closed form `60·60·15 − 3(6(40 + 10π) + 9π)`.
+#[test]
+fn an_end_mill_taken_round_a_rounded_corner() {
+    use solidcore_ops::swept_volume::{swept_volume_along, PathPiece};
+    let plate = make_box([0.0, 0.0, -15.0], [60.0, 60.0, 15.0]).unwrap();
+    let mill = make_cylinder([20.0, 10.0, -3.0], 3.0, 20.0).unwrap();
+    let up = [0.0, 0.0, 1.0];
+    let path = [
+        PathPiece::Line {
+            by: [20.0, 0.0, 0.0],
+        },
+        PathPiece::Arc {
+            center: [40.0, 20.0, 0.0],
+            axis: up,
+            angle: FRAC_PI_2,
+        },
+        PathPiece::Line {
+            by: [0.0, 20.0, 0.0],
+        },
+        PathPiece::Arc {
+            center: [40.0, 40.0, 0.0],
+            axis: up,
+            angle: FRAC_PI_2,
+        },
+    ];
+    let tool = swept_volume_along(&mill, &path).unwrap();
+    let groove = cut(plate, tool);
+    let volume = 60.0 * 60.0 * 15.0 - 3.0 * (6.0 * (40.0 + 10.0 * PI) + 9.0 * PI);
+    let v = groove.volume(1e-10).unwrap();
+    assert!((v - volume).abs() <= 1e-6 * volume, "{v} vs {volume}");
+}
+
+/// cnc/flat-end-mill-profile: a flat end mill of radius 3 round a cross's outline, its corners
+/// rounded to 6, at three depths: 120·90·15 − 2r·d·L with the centre line's length L.
+#[test]
+fn a_flat_end_mill_profile() {
+    use solidcore_ops::swept_volume::{swept_volume_along, PathPiece};
+    let plate = make_box([0.0, 0.0, -15.0], [120.0, 90.0, 15.0]).unwrap();
+    let mill = make_cylinder([60.0, 10.0, 5.0], 3.0, 20.0).unwrap();
+    let cross: [[f64; 2]; 12] = [
+        [45.0, 10.0],
+        [75.0, 10.0],
+        [75.0, 30.0],
+        [100.0, 30.0],
+        [100.0, 60.0],
+        [75.0, 60.0],
+        [75.0, 80.0],
+        [45.0, 80.0],
+        [45.0, 60.0],
+        [20.0, 60.0],
+        [20.0, 30.0],
+        [45.0, 30.0],
+    ];
+    // a lap from (60, 10): each corner rounded to 6 (left turns about +z, right about −z)
+    let mut lap = Vec::new();
+    let mut at = [60.0, 10.0];
+    let n = cross.len();
+    for k in 1..=n {
+        let v = cross[k % n];
+        let a = cross[k - 1];
+        let b = cross[(k + 1) % n];
+        let d_in = [
+            (v[0] - a[0]).signum() * f64::from(v[0] != a[0]),
+            (v[1] - a[1]).signum() * f64::from(v[1] != a[1]),
+        ];
+        let d_out = [
+            (b[0] - v[0]).signum() * f64::from(b[0] != v[0]),
+            (b[1] - v[1]).signum() * f64::from(b[1] != v[1]),
+        ];
+        let t1 = [v[0] - 6.0 * d_in[0], v[1] - 6.0 * d_in[1]];
+        lap.push(PathPiece::Line {
+            by: [t1[0] - at[0], t1[1] - at[1], 0.0],
+        });
+        let left = d_in[0] * d_out[1] - d_in[1] * d_out[0] > 0.0;
+        let nrm = if left {
+            [-d_in[1], d_in[0]]
+        } else {
+            [d_in[1], -d_in[0]]
+        };
+        let c = [t1[0] + 6.0 * nrm[0], t1[1] + 6.0 * nrm[1]];
+        let axis = [0.0, 0.0, if left { 1.0 } else { -1.0 }];
+        lap.push(PathPiece::Arc {
+            center: [c[0], c[1], 0.0],
+            axis,
+            angle: FRAC_PI_2,
+        });
+        at = [v[0] + 6.0 * d_out[0], v[1] + 6.0 * d_out[1]];
+    }
+    lap.push(PathPiece::Line {
+        by: [60.0 - at[0], 10.0 - at[1], 0.0],
+    });
+    let mut path = vec![PathPiece::Line {
+        by: [0.0, 0.0, -8.0],
+    }];
+    for drop in [-3.0, -3.0, 0.0] {
+        path.extend(lap.iter().copied());
+        if drop != 0.0 {
+            path.push(PathPiece::Line {
+                by: [0.0, 0.0, drop],
+            });
+        }
+    }
+    path.push(PathPiece::Line {
+        by: [0.0, 0.0, 14.0],
+    });
+    let tool = swept_volume_along(&mill, &path).unwrap();
+    matches(
+        "flat end mill profile",
+        &cut(plate, tool),
+        147_468.743_881_421_45,
+        32_743.752_039_526_185,
+    );
+}
+
+/// An arc of a body that is not a solid of revolution about a line along the arc's axis is
+/// refused by name.
+#[test]
+fn an_arc_of_a_box_is_refused_by_name() {
+    use solidcore_ops::swept_volume::{swept_volume_along, PathPiece};
+    let b = make_box([10.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+    let r = swept_volume_along(
+        &b,
+        &[PathPiece::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 1.0,
+        }],
+    );
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("revolution")),
+        "{r:?}"
+    );
+}

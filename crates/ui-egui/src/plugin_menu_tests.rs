@@ -570,6 +570,76 @@ fn edit_form_renders_prefilled_values_and_missing_pick_error() {
 }
 
 #[test]
+fn plugin_schema_edits_through_a_headless_host_preserve_bounds_and_choice_values() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use solidcraft_panel_layout::form::{Element, Field as ToolField, Numeric};
+
+    struct GearEditor;
+    impl ToolBody for GearEditor {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<ToolField<'_>>) {
+            for field in fields {
+                match (field.id, field.element) {
+                    ("plugin_field_module", Element::Numeric(Numeric::Number(_, value, bounds, _, unit))) => {
+                        assert_eq!(field.help, Some("Tooth size"));
+                        assert_eq!(field.target, Some("plugin_dialog:field:module"));
+                        assert_eq!(bounds, 0.0..=50.0);
+                        assert_eq!(unit.trim(), "mm");
+                        *value = 4.5;
+                    }
+                    ("plugin_field_pressure_angle", Element::Choice { selected, options, .. }) => {
+                        assert_eq!(options, ["20", "25"]);
+                        *selected = 1;
+                    }
+                    ("plugin_field_teeth", Element::Numeric(Numeric::Integer(..))) => {
+                        assert!(!field.enabled, "the schema disables this field until Hub is enabled");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let app = SolveApp::new(Default::default(), Default::default());
+    let plugin = listed("gears", vec![entry("spur", "edit", json!([]))]);
+    let mut schema = gear_schema();
+    let hub_enabled = json!({"field":"hub", "eq":true});
+    schema["properties"]["teeth"]["x-solidcraft-enabled-when"] = hub_enabled.clone();
+    schema["properties"]["pressure_angle"] = json!({"type":"string","default":"20","oneOf":[
+        {"const":"14.5","x-solidcraft-when":hub_enabled},{"const":"20"},{"const":"25"}
+    ]});
+    let mut fields = form(&schema).unwrap();
+    let mut expected = params(&fields).unwrap();
+    expected["module"] = json!(4.5);
+    expected["pressure_angle"] = json!("25");
+    for (field, input) in &mut fields {
+        let (browse, edited) = form_fields::describe_field(&app, &mut GearEditor, &plugin, field, input, Vec::new());
+        assert!(!browse);
+        assert_eq!(edited, matches!(field.key.as_str(), "module" | "pressure_angle"));
+    }
+    assert_eq!(params(&fields).unwrap(), expected, "the submitted index maps back to the schema value and unrelated inputs retain their defaults");
+}
+
+#[test]
+fn identically_titled_plugin_options_edit_independent_drafts() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let mut command = entry("configure", "edit", json!([]));
+    command.input_schema = json!({"type":"object","properties":{
+        "outer":{"type":"boolean","title":"Enabled","default":false},
+        "inner":{"type":"boolean","title":"Enabled","default":false}
+    }});
+    h.app.plugin_menu.listed = vec![listed("fixture", vec![command])];
+    open_entry(&mut h.app, 0, 0);
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"plugin_dialog:field:outer"}})).unwrap();
+    let payload = |h: &crate::scenario::Harness| params(h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap()).unwrap();
+    assert_eq!(payload(&h), json!({"inner":false,"outer":true}));
+    h.step(&json!({"click":{"handle":"plugin_dialog:field:inner"}})).unwrap();
+    assert_eq!(payload(&h), json!({"inner":true,"outer":true}));
+}
+
+#[test]
 fn each_schema_type_becomes_its_field_with_limits_labels_and_defaults() {
     let fields = form(&gear_schema()).expect("drawn");
     let keys: Vec<&str> = fields.iter().map(|(f, _)| f.key.as_str()).collect();
@@ -1051,6 +1121,11 @@ fn swatch_dialog_dropdown_and_filtered_grid_render_and_send_const_values() {
             let image = ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures);
             assert_eq!(image.dimensions(), (1280, 720));
             image.save(output_dir.join(name)).unwrap();
+            if name == "grid-filtered.png"
+                && let Some(path) = std::env::var_os("SOLIDCRAFT_PLUGIN_DIALOG_EVIDENCE")
+            {
+                image.save(path).unwrap();
+            }
         }
     };
     let pointer = |pos, pressed| {

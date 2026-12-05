@@ -344,6 +344,31 @@ fn auto_constrain_fully_constrains_a_rough_sketch() {
 }
 
 #[test]
+fn auto_constrain_dimensions_keep_the_measured_values() {
+    for units in ["mm", "in", "m", "km"] {
+        let mut s = new_sketch();
+        s.doc_mut().units = units.into();
+        let id = s.active_sketch.unwrap();
+        let points = json!([[0, 0], [40.123456789, 0.000004321], [40.2, 25.987654321], [0.000007, 26], [0, 0]]);
+        run(&mut s, "sketch.line", json!({"points": points, "infer": false}));
+        let drawn = sketch(&s);
+        let r = run(&mut s, "sketch.auto_constrain", json!({"tolerance": 1e-6, "angle_tolerance": 0.0001}));
+        assert_eq!(r["dof"], 0, "{units}: {r}");
+        let state = s.model.state();
+        let after = &state.sketch(id).unwrap().sketch;
+        // Horizontal and Vertical level the bottom and left lines (4.3 and 7 µm), as the angle
+        // tolerance asks; the dimensions move nothing else.
+        for i in 0..drawn.points.len() {
+            let (a, b) = (drawn.point(i).unwrap(), after.point(i).unwrap());
+            let x = if a.x < 1e-5 { 0.0 } else { a.x };
+            assert!((x - b.x).abs() < 1e-8, "{units}, point {i}: {a:?} -> {b:?}");
+        }
+        let top = |sk: &solidcraft_sketch::Sketch| sk.point(sk.points.len() - 1).unwrap().y;
+        assert!((top(&drawn) - top(after)).abs() < 1e-8, "{units}");
+    }
+}
+
+#[test]
 fn auto_constrain_dimensions_construction_curves_without_moving_them() {
     for command in ["sketch.auto_constrain", "sketch.auto_constrain_from_datum", "sketch.finish_auto_constrain"] {
         for (create, params, dimension) in [
@@ -2514,6 +2539,33 @@ fn constraints_take_the_selection_from_their_own_specs() {
     run(&mut s, "sketch.finish", json!({}));
     s.selection = vec![curve("l2"), curve("l1")];
     assert!(fits(&s).is_empty(), "{:?}", fits(&s));
+}
+
+/// #25717: selecting a fit-point spline together with one of its own tangent handle lines (or the
+/// handle line alone) lets Horizontal/Vertical, Horizontal and Vertical constrain that handle.
+#[test]
+fn horizontal_vertical_preselection_takes_a_splines_own_tangent_handle() {
+    let mut s = new_sketch();
+    let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 6], [20, 2]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.spline.handles", json!({"curve": spline}));
+    let other_line = run(&mut s, "sketch.line", json!({"points": [[0, -10], [10, -10]], "infer": false}))["curves"][0].as_str().unwrap().to_string();
+    let handle =
+        sketch(&s).curves.iter().find(|c| c.spline_handle_of.as_deref() == Some(spline.as_str())).expect("a stored tangent handle line").id.clone();
+    let curve = |id: &str| crate::Sel::SketchCurve { id: id.into(), sketch: None };
+
+    for sel in [vec![curve(&handle)], vec![curve(&spline), curve(&handle)], vec![curve(&handle), curve(&spline)]] {
+        s.selection = sel.clone();
+        for cmd in ["sketch.constraint.horizontal_vertical", "sketch.constraint.horizontal", "sketch.constraint.vertical"] {
+            let params = crate::find_command(cmd).and_then(|c| c.for_selection(&s));
+            assert_eq!(params, Some(json!({"line": handle})), "{cmd} for {sel:?}");
+        }
+    }
+
+    // An unrelated line selected with the spline is not accepted as the spline's handle.
+    s.selection = vec![curve(&spline), curve(&other_line)];
+    for cmd in ["sketch.constraint.horizontal_vertical", "sketch.constraint.horizontal", "sketch.constraint.vertical"] {
+        assert!(crate::find_command(cmd).and_then(|c| c.for_selection(&s)).is_none(), "{cmd} must refuse spline + unrelated line");
+    }
 }
 
 /// A point placed by a parameter expression (#16554): the inspection says why it is fixed,

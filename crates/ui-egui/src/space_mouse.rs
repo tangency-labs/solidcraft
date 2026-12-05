@@ -303,8 +303,9 @@ pub fn default_long_button_jobs(device: &str) -> std::collections::BTreeMap<u8, 
 
 /// Whether a button may do anything now: only where navigation and the keyboard shortcuts would
 /// work (`navigate_frame`, `toolbar::shortcuts`), so a press in the background, with a picker open
-/// or while a field takes the keyboard doesn't move the view or run a command.
-fn buttons_active(app: &SolveApp, ctx: &egui::Context, focused: bool) -> bool {
+/// or while a field takes the keyboard doesn't move the view or run a command. The display says
+/// "paused" while this is false for a window with the focus.
+pub fn buttons_active(app: &SolveApp, ctx: &egui::Context, focused: bool) -> bool {
     app.preferences.space_mouse_enabled
         && focused
         && !app.prefs_window.shell.open
@@ -427,7 +428,7 @@ pub fn buttons_hook(app: &mut SolveApp, ctx: &egui::Context, seen: Buttons, raw:
 
 // `modifiers` are the keyboard's own; the Esc event pushed here still gets the modifiers other buttons hold
 // down, because `buttons_hook` adds them to every key event of the frame after all the jobs have run.
-fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egui::Modifiers, raw: &mut egui::RawInput) {
+pub(crate) fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egui::Modifiers, raw: &mut egui::RawInput) {
     match job {
         // Navigation, where the 3D mouse's section is.
         ButtonJob::Settings => crate::prefs::open_at(app, crate::prefs::PAGE_MOUSE3D),

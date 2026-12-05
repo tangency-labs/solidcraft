@@ -69,6 +69,65 @@ fn unified_shaft_threads_keep_their_series_size_and_class_after_reopen() {
     }
 }
 
+/// #26387: a modelled thread is the body's groove, not a cosmetic marking, and `model.threads`
+/// lists it beside the cosmetic ones, with its designation.
+#[test]
+fn a_modelled_thread_is_listed_by_model_threads_and_in_its_reply() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter":10,"height":30,"base":[0,0,0],"body_name":"Bolt"}));
+    let reply = run(&mut s, "solid.thread", json!({"face":[5,0,15],"designation":"M10","modeled":true}));
+    // The reply's `thread` field is the cosmetic annotation, which a modelled thread does not have
+    // (see `modelled_external_threads_m3_to_m20`); the list below is where the thread is reported.
+    assert!(reply["thread"].is_null(), "a modelled thread has no cosmetic annotation to reply with: {reply}");
+    let listed = run(&mut s, "model.threads", json!({}));
+    assert!(
+        listed["threads"].as_array().into_iter().flatten().any(|t| t["designation"] == "M10" && t["body"] == "Bolt"),
+        "model.threads lists the modelled thread: {listed}"
+    );
+    // The model cache keeps the record, so opening the design again still lists it.
+    let saved = s.model.saved(&s.doc).expect("a checked model keeps its cache");
+    s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).expect("the saved model cache is adopted");
+    let reopened = run(&mut s, "model.threads", json!({}));
+    assert!(
+        reopened["threads"].as_array().into_iter().flatten().any(|t| t["designation"] == "M10"),
+        "the modelled thread is listed after the model cache is adopted: {reopened}"
+    );
+}
+
+/// #26387: the grouped modelled path cuts the bodies and returns before the per-face loop, so
+/// its records must be kept before that: model.threads lists both grouped threads.
+#[test]
+fn a_grouped_modelled_thread_is_listed_by_model_threads() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":4,"height":20,"body_name":"First"}));
+    run(&mut s, "solid.cylinder", json!({"base":[20,0,0],"radius":4,"height":20,"body_name":"Second"}));
+    run(
+        &mut s,
+        "solid.thread",
+        json!({"faces":[{"body":"First","point":[4,0,10]},{"body":"Second","point":[24,0,10]}],"designation":"M8","modeled":true}),
+    );
+    let listed = run(&mut s, "model.threads", json!({}));
+    let bodies: Vec<&str> = listed["threads"].as_array().into_iter().flatten().filter_map(|t| t["body"].as_str()).collect();
+    assert_eq!(bodies.len(), 2, "both grouped modelled threads are listed: {listed}");
+}
+
+/// #26387: a modelled thread in a component occurrence travels with the placement, as a cosmetic
+/// one does, so the world state's model.threads lists it where the component is.
+#[test]
+fn a_placed_component_lists_its_modelled_thread_in_model_threads() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name":"Stud","grounded":false}));
+    run(&mut s, "solid.cylinder", json!({"diameter":8,"height":20}));
+    run(&mut s, "solid.thread", json!({"face":[4,0,10],"designation":"M8x1.25","modeled":true}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.move", json!({"occurrence":part["occurrence"],"translate":[30,20,10],"axis":[1,0,0],"angle":"0 deg"}));
+    let listed = run(&mut s, "model.threads", json!({}));
+    let threads: Vec<&Value> = listed["threads"].as_array().into_iter().flatten().collect();
+    assert_eq!(threads.len(), 1, "the placed modelled thread is listed: {listed}");
+    assert!(threads[0]["designation"].as_str().is_some_and(|d| d.starts_with("M8")), "the placed thread is an M8: {listed}");
+    assert!((threads[0]["axis"][2].as_f64().unwrap_or(0.0).abs() - 1.0).abs() < 1e-9, "the placed axis stays along Z: {listed}");
+}
+
 /// Before Unified support, an inch callout without a stored form was refused as metric.
 /// Opening it must not opt in; creating or explicitly editing that Thread records its series, UNC,
 /// which takes the place of the form.
@@ -451,6 +510,29 @@ fn a_modelled_tapped_hole_sets_its_wall_to_the_threads_minor_diameter() {
         let across = across_crests(&s, "Plate");
         assert!((across - crest).abs() < 1e-6, "{class:?}: {across} mm across the crests, not {crest}");
     }
+}
+
+/// Modelled M4x0.7 threads with a face each turn, one Thread feature per hole through an 11 mm
+/// plate, all build, to the volume the same threads have with continuous flanks. Through 11 mm
+/// the first groove leaves a face SMLib finds no point inside, and setting a later hole's wall to
+/// size asks for a point inside that wall alone.
+#[test]
+fn flat_flank_threads_on_holes_beside_each_other_all_build() {
+    let build = |continuous: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 90, "width": 30, "height": 11, "body_name": "Plate"}));
+        for x in [10.0, 30.0, 50.0, 70.0] {
+            run(&mut s, "solid.cylinder", json!({"base": [x, 10, -1], "radius": 2, "height": 13, "operation": "cut", "targets": ["Plate"]}));
+        }
+        for x in [12.0, 32.0, 52.0, 72.0] {
+            run(&mut s, "solid.thread", json!({"face": [x, 10, 5], "designation": "M4x0.7", "modeled": true, "continuous_flanks": continuous}));
+        }
+        let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{e:?}"))).collect();
+        assert!(errors.is_empty(), "continuous flanks {continuous}: {errors:?}");
+        exact_volume(&s, "Plate")
+    };
+    let (flat, continuous) = (build(false), build(true));
+    assert!((flat - continuous).abs() < 1e-6 * continuous, "{flat} vs {continuous} mm3");
 }
 
 const SIZES: [(f64, f64); 9] = [(3.0, 0.5), (4.0, 0.7), (5.0, 0.8), (6.0, 1.0), (8.0, 1.25), (10.0, 1.5), (12.0, 1.75), (16.0, 2.0), (20.0, 2.5)];

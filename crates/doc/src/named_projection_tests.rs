@@ -266,6 +266,19 @@ fn a_projection_saved_by_a_guessed_name_is_found_again_where_its_face_is_unchang
     assert_eq!(sketch.curves, saved.curves, "the same curves, ids and all");
     assert!(sketch.points.iter().zip(&saved.points).all(|(a, b)| a.id == b.id && a.pos.dist(b.pos) < 1e-9));
 
+    // Sketch26/27 in #22919 kept names qualified by several successive moves. All
+    // qualifiers belong to the guessed name: retaining one must not hide the root.
+    for guessed in ["shared:top@F90.1@F174.1", "shared:top@F90.1@F97.1@F174.1"] {
+        let mut sketch = saved.clone();
+        sketch.links[0].face_name = Some(guessed.into());
+        let warnings = crate::project::refresh_links(&doc, &BTreeMap::new(), &initial, &plane, &mut sketch).unwrap();
+        assert!(warnings.iter().any(|w| w.contains("has a new name; it was found again at its saved point")), "{guessed}: {warnings:?}");
+        assert!(!sketch.links[0].lost, "{guessed}");
+        assert_eq!(sketch.curves, saved.curves, "{guessed}: the profile's curve ids stay unchanged");
+        assert_eq!(sketch.points.len(), saved.points.len(), "{guessed}");
+        assert!(sketch.points.iter().zip(&saved.points).all(|(a, b)| a.id == b.id && a.pos.dist(b.pos) < 1e-9), "{guessed}");
+    }
+
     // The top face under the point is 30 mm wide now: not the face the link holds.
     let mut grown = ModelState::default();
     grown.bodies.push(named_box("Source", 30., 10.));
@@ -728,7 +741,7 @@ fn an_edge_named_by_a_piece_of_a_face_that_is_whole_again_is_found() {
 
 /// #19455: a chamfer saved by 0.44 on the top edge of a joined wall, between two patterned
 /// spheres, stored the edge with the spheres' faces in its qualifiers (`F2:face:6`, `F3:face:7`).
-/// A sphere's face is named by its index, and such a face no longer tells its neighbours apart, so
+/// A sphere's face used to be named by its index. It still does not tell its neighbours apart, so
 /// that piece of the wall is named without a qualifier now. The saved pick still lies on that one
 /// edge, so the chamfer finds it and builds as a chamfer picked there today does.
 #[test]
@@ -792,8 +805,7 @@ fn an_edge_saved_with_faces_named_by_index_in_its_qualifiers_is_found_at_its_pic
     let reach = (before.body.size() * 2e-3).max(1e-3);
     let through = solidcraft_kernel::edge_distance(&before.body, hit.edge, pick).unwrap();
     assert!(through.is_some_and(|d| d <= reach), "the found edge runs through the pick: {through:?}");
-    // The spheres' faces are named by index and not verified, so they tell no piece apart: the
-    // piece between them is the wall's side and top without a qualifier.
+    // Naming the sphere and its copy must leave the wall's side and top unqualified here.
     let names = crate::naming::edge_names(before);
     assert_eq!(names.get(hit.edge).map(String::as_str), Some("F5:side:l1|F5:top"), "{names:?}");
     // The same name at a point on no edge (the middle of the wall's side) finds nothing.
