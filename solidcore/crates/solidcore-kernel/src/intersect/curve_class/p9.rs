@@ -885,8 +885,22 @@ impl<O: ClassObject> CurveClassification<O> {
             };
             let found = find(tolerance)?;
             for s in found.as_slice() {
+                // A collapse that cannot evaluate the curves leaves the range as the solve
+                // gave it: only a cancel or an unported path stops the classification.
                 let mut s = *s;
-                collapse_tangent_touch(k, working, target, &edge.interval, tolerance, &mut s)?;
+                let mut touch = s;
+                if ignored(collapse_tangent_touch(
+                    k,
+                    working,
+                    target,
+                    &edge.interval,
+                    tolerance,
+                    &mut touch,
+                ))?
+                .is_some()
+                {
+                    s = touch;
+                }
                 solutions.push(named(&s, source_handle, edge.curve));
             }
             if reach.has_region() {
@@ -1753,5 +1767,21 @@ mod tests {
         let before = s;
         collapse_tangent_touch(&k, &crossing, &tangent, &span, 4e-5, &mut s).unwrap();
         assert_eq!(s, before);
+        // A line just above the touch, at height h, cuts the circle twice, at
+        // x = +-sqrt(20 h) (the circle's height there is x^2 / 20, to first order): two
+        // crossings, not a touch, though the gap between them stays under the tolerance.
+        // The range runs to where the circle is 4e-5 above the line, at angle a with
+        // 10 (1 - cos a) = h + 4e-5 either side.
+        for h in [1e-5_f64, 2e-5, 3.5e-5] {
+            let secant = line(Vec3::new(-5., h, 0.), Vec3::new(1., 0., 0.), 10.);
+            let a = det::acos(1. - (h + 4e-5) / 10.);
+            let mut s = range(
+                [on_circle(-a), on_circle(a)],
+                [5. - 10. * det::sin(a), 5. + 10. * det::sin(a)],
+            );
+            let before = s;
+            collapse_tangent_touch(&k, &circle, &secant, &span, 4e-5, &mut s).unwrap();
+            assert_eq!(s, before, "a secant at height {h} collapsed to a point");
+        }
     }
 }
