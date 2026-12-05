@@ -10958,6 +10958,80 @@ fn an_angled_channel_brace_reaches_the_far_face_at_both_ends_fitted_in_its_frame
     }
 }
 
+/// An earlier Frame Member `Beam` of `beam` along X, (0, 0)…(1000, 0), and a later one `B` of the 40 tube ([`tube`]),
+/// Butt and Fit Ends, its line from (500, 0) on the beam's, `degrees` off it, 400 long.
+fn tube_onto(beam: Value, degrees: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [1000, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "S", "profile": beam, "corner": "butt", "body_name": "Beam"}));
+    let end = [500.0 + 400.0 * degrees.to_radians().cos(), 400.0 * degrees.to_radians().sin()];
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+    run(&mut s, "sketch.line", json!({"points": [[500, 0], end]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "T", "profile": tube(), "corner": "butt", "fit_ends": true, "body_name": "B"}));
+    s
+}
+
+/// A 100 x 50 I-beam (web 4.5: its faces at y ±2.25, flanges 7 thick at z ±43…±50).
+fn i_beam_100() -> Value {
+    json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7})
+}
+
+#[test]
+fn a_tube_fitted_at_an_angle_to_an_earlier_i_beam_butts_its_web_across_the_open_side() {
+    // The 40 tube at 50° to the I-beam, its line ending on the beam's (connector_test1's l5). Its end, square to it,
+    // trails 20 cos 50° = 12.9 off the beam's line, in the open side between the flanges: the end is built on across it
+    // and cut flat on the web face, y 2.25. Its outer side, 20 off its line, meets that face at
+    // x = 500 − 20 sin 50° − (20 cos 50° − 2.25) / tan 50°; before, only the square end was cut, its corner left at
+    // x = 500 − 20 sin 50°, 10.6 off the web.
+    let mut s = tube_onto(i_beam_100(), 50.0);
+    let (sn, c) = (50f64.to_radians().sin(), 50f64.to_radians().cos());
+    let b = measured(&mut s, "B");
+    let x = 500.0 - 20.0 * sn - (20.0 * c - 2.25) * c / sn;
+    assert!((b.2[1] - 2.25).abs() < 1e-6 && (b.2[0] - x).abs() < 1e-6, "B's end is not all on the web (x {x}, y 2.25): {b:?}");
+    // The whole end on the web: the section times the length along the line from the web face.
+    let want = tube_area() * (400.0 - 2.25 / sn);
+    assert!(rel(b.1, want) < 1e-6, "B is not cut flat on the web: {b:?}, want volume {want}");
+    let faces = built(&mut s).1;
+    assert!(faces["B"].iter().any(|n| n.contains("corner_start:Beam:face:")), "B is not fitted to the beam: {:?}", faces["B"]);
+    let o = overlap_all(&mut s);
+    assert!(o < 1e-3, "the members overlap by {o} mm³");
+}
+
+#[test]
+fn a_tube_square_to_an_earlier_i_beam_is_fitted_flat_on_its_web_as_before() {
+    // The 40 tube square to the I-beam, its line ending on the beam's: its whole end, as drawn, lies in the web, so it
+    // is cut flat on the web face (y 2.25) without being built on, and its faces keep the names they had before an end
+    // into an open member could be built on: its 16 sides' and far end's own, and the fitted end's (building it on and
+    // cutting it back gave each side a `#[…]` mark).
+    let mut s = tube_onto(i_beam_100(), 90.0);
+    let b = measured(&mut s, "B");
+    assert!(near3(b.2, [480.0, 2.25, -20.0]) && near3(b.3, [520.0, 400.0, 20.0]), "{b:?}");
+    assert!(rel(b.1, tube_area() * (400.0 - 2.25)) < 1e-6, "{b:?}");
+    let faces = built(&mut s).1;
+    let mut want: Vec<String> = (0..=17).filter(|&k| k != 16).map(|k| format!("F4:l1:face:{k}")).collect();
+    want.push("F4:l1:corner_start:Beam:face:8".into());
+    want.sort();
+    assert_eq!(faces["B"], want);
+}
+
+#[test]
+fn a_tube_fitted_at_an_angle_to_an_earlier_tube_is_not_built_on() {
+    // A 25 wide, 60 tall tube along X (faces y ±12.5); the 40 tube at 40° from its line. The 40 tube's end trails
+    // 20 cos 40° = 15.3 off the line, past the near face: a closed tube meeting a closed tube is only cut, so that
+    // corner stays square where it was, x = 500 − 20 sin 40°, and its faces keep their names.
+    let mut s = tube_onto(json!({"kind": "rect_tube", "width": 25, "height": 60, "wall": 2}), 40.0);
+    let b = measured(&mut s, "B");
+    let x = 500.0 - 20.0 * 40f64.to_radians().sin();
+    assert!((b.2[1] - 12.5).abs() < 1e-6 && (b.2[0] - x).abs() < 1e-6, "B's end corner moved off (x {x}): {b:?}");
+    // Its volume as it was built before.
+    assert!(rel(b.1, 159_874.407_687_141_36) < 1e-9, "{b:?}");
+    let faces = built(&mut s).1;
+    assert!(faces["B"].iter().any(|n| n.contains("corner_start:Beam:face:")), "B is not fitted to the tube: {:?}", faces["B"]);
+}
+
 /// A V of I-beams (Fit Ends) whose point lies on the bottom channel's line of a 600 x 400 channel
 /// frame, its arms ending on the top channel's. Where the arms meet inside the channel, their
 /// corner builds them on through it and out; with Fit Ends nothing is left outside the frame

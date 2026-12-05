@@ -182,7 +182,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     // Fit Ends to Earlier Frames (None never fits): the earlier Frame Members' tubes and their copies, as cutting
     // tools, and this frame's own tubes laid before each free end (ruling A14), whether or not an earlier one exists.
     let fits = *fit_ends && !corner.is_none();
-    let (earlier, earlier_ids, earlier_reach) = if fits { earlier::earlier_tools(doc, vals, f, st, 0.0)? } else { Default::default() };
+    let (earlier, earlier_ids, earlier_reach, earlier_open) = if fits { earlier::earlier_tools(doc, vals, f, st, 0.0)? } else { Default::default() };
     // What free ends are fitted to stands off by this frame's gap: the earlier tubes grown by it.
     let grown_earlier = if fits && gap > 0.0 { Some(earlier::earlier_tools(doc, vals, f, st, gap)?.0) } else { None };
     if let Some(plan) = plan.as_mut() {
@@ -298,14 +298,20 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     let near = |k: usize, p: Vec3| near_with(&own_ends, k, p);
     let tool = |k: usize| member_tool(&segments, &regions, &placed, &own_ends, k, coped, gap);
     let fitting = grown_earlier.as_deref().unwrap_or(&earlier);
-    // An open section's end fitted to an earlier member is square to its own line, so at an angle one side trails the
-    // line's end: built on until each corner of its section box has left the far side of the room the earlier member
-    // takes ([`open_reach`]), then cut to that member's shape as any fit is.
-    let open = frame_multi_trim::is_open(&regions).then(|| frame_multi_trim::box_corners(&regions));
+    // An end fitted to an earlier member is square to its own line, so at an angle one side trails the line's end: built
+    // on until each corner of its section box has left the far side of the room the earlier member takes
+    // ([`open_reach`]), then cut to that member's shape as any fit is. An open section is built on into any earlier
+    // member; a closed one (a tube, a bar) only into an open one, to reach the web or leg across its open side, and only
+    // where its end as drawn leaves the earlier tubes ([`covered`]). A closed member's side is whole, so a tube meeting
+    // tubes, or square on a web, is only cut: its end and its faces' names as they were.
+    let own_open = frame_multi_trim::is_open(&regions);
+    let section_box = frame_multi_trim::box_corners(&regions);
+    let reaching: Vec<Reach> = earlier_reach.iter().zip(&earlier_open).filter(|(_, open)| own_open || **open).map(|(r, _)| *r).collect();
     let extend = |m: usize, at_start: bool, member: &Traced| -> Result<Traced> {
-        let (Some(corners), Some((id, a, b))) = (open.as_ref(), segments.get(m)) else { return Ok(member.clone()) };
-        let reach = open_reach((*a, *b), at_start, &placed(m, if at_start { *a } else { *b }), corners, &earlier_reach)?;
-        if reach <= 0.0 {
+        let Some((id, a, b)) = segments.get(m).filter(|_| !reaching.is_empty()) else { return Ok(member.clone()) };
+        let own = placed(m, if at_start { *a } else { *b });
+        let reach = open_reach((*a, *b), at_start, &own, &section_box, &reaching)?;
+        if reach <= 0.0 || (!own_open && covered(&own, &section_box, fitting)) {
             return Ok(member.clone());
         }
         let plane = placed(m, *a);
@@ -1676,8 +1682,20 @@ fn fit_reach(segments: &[(String, Vec3, Vec3)], regions: &[Region2], placed: &dy
     if reach.is_finite() { reach.clamp(0.0, length) } else { 0.0 }
 }
 
+/// Whether the box round a section's end (`corners`, four to a box, placed on `own`) lies wholly in the tubes `tools`,
+/// tested at its corners and its sides' middles: an end that leaves none of them is cut flat on them as it is, with no
+/// need to build it on ([`open_reach`]). A point the kernel can't classify counts as in.
+fn covered(own: &Plane, corners: &[Vec2], tools: &[(String, Traced)]) -> bool {
+    corners.as_chunks::<4>().0.iter().all(|r| {
+        r.iter().zip(r.iter().cycle().skip(1)).flat_map(|(p, q)| [*p, (*p + *q) * 0.5]).all(|q| {
+            let p = own.to_world(q);
+            tools.iter().any(|(_, t)| !matches!(t.body.classify_point(p), Ok(kernel::PointClass::Outside)))
+        })
+    })
+}
+
 /// How far past its line's end (`at_start`: its start) a member on `line` is built to fit the earlier members (`earlier`,
-/// each its line and the room its section takes about it) on an open section: until every point of its own section box
+/// each its line and the room its section takes about it): until every point of its own section box
 /// (`corners`, four to a box, placed square to the line at that end by `own`) has left the far side of the room of an
 /// earlier member the end lies in (a point along an edge can leave a round room later than the corners). At most the
 /// member's length; 0 where the end meets none.
@@ -2108,7 +2126,8 @@ fn fit_to_earlier(
                 continue;
             }
             let against: Vec<&Traced> = against.iter().collect();
-            // A free end fitted to an earlier member reaches its far side first (an open section at an angle).
+            // A free end fitted to an earlier member reaches its far side first (at an angle, an open section, or a
+            // closed one into an open member).
             let reached;
             let unextended = member;
             let member = if free && !earlier.is_empty() {

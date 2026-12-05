@@ -390,7 +390,11 @@ inside an earlier tube, or on two of them, is fitted rather than jointed, and br
 corner are fitted to each other. So is a corner of tubes in no sketch plane that lies inside an earlier
 tube or one of this frame's own sketch tubes. On a Mitre or Butt frame only free ends (ends at
 no corner) are fitted, to this frame's tubes before them in drawing order too, whether or not an
-earlier Frame Member exists; None never fits. Earlier tubes are never changed. A tube whose end is fitted
+earlier Frame Member exists; None never fits. A free end that meets an earlier open section (an angle, a
+channel, an I-beam) is built on across its open side to the leg or web beyond, whatever this frame's own
+section, so a box tube at an angle to an I-beam lies flat on its web. A box tube's, round tube's or bar's
+end that already lies wholly in the earlier tubes as drawn, or meets only earlier box tubes, round tubes
+or bars, is only cut. Earlier tubes are never changed. A tube whose end is fitted
 so deep that its middle lies inside the earlier tube keeps what comes out of it; one wholly inside fails.
 
 **Overrides.** Under Auto a `corners` entry may name any points where two or more tubes meet:

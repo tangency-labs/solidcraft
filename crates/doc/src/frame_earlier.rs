@@ -67,7 +67,8 @@ type Pose = (u64, Mat, Option<usize>);
 /// Every tube made before feature `f` by a FrameMember feature, and every moved / mirrored / patterned copy of
 /// one, as a cutting tool placed where that body is now: (body name, tool), and each one's id as an overlap piece's id
 /// names it (ruling O4): a Frame Member's own tube `<feature id>:<member id>` ([`frame_member_id`]), a copy (or a tube
-/// whose member isn't found) its body name; and each one's [`Reach`], its member's line placed where the tool is.
+/// whose member isn't found) its body name; each one's [`Reach`], its member's line placed where the tool is; and
+/// whether each one's section is open (an angle, a channel, a beam: [`frame_multi_trim::is_open`]).
 /// Tools are built once per call, each the tube's real shape when `f` copes ([`copes`]), grown by the weld gap `gap`
 /// (the fitted frame's, for what its ends are fitted to; 0 for the tubes as they are).
 pub fn earlier_tools(
@@ -76,7 +77,7 @@ pub fn earlier_tools(
     f: &Feature,
     st: &ModelState,
     gap: f64,
-) -> Result<(Vec<(String, Traced)>, Vec<String>, Vec<Reach>)> {
+) -> Result<(Vec<(String, Traced)>, Vec<String>, Vec<Reach>, Vec<bool>)> {
     let Some(here) = doc.features.iter().position(|g| g.id == f.id) else { return Ok(Default::default()) };
     let coped = copes(&f.kind);
     // Each Frame Member's own tube's id.
@@ -167,6 +168,7 @@ pub fn earlier_tools(
     let mut out = Vec::new();
     let mut ids = Vec::new();
     let mut reach = Vec::new();
+    let mut open = Vec::new();
     for b in &st.bodies {
         let Some((_, poses)) = tracked.get(&b.name) else { continue };
         let (Some(to_f), false, Ok(bounds)) = (into_f(b.component), b.body.is_mesh(), b.body.exact_bounds()) else { continue };
@@ -240,11 +242,12 @@ pub fn earlier_tools(
                 out.push((b.name.clone(), tool));
                 ids.push(ids_of.get(&b.name).cloned().unwrap_or_else(|| b.name.clone()));
                 reach.push((crate::apply_point(&at, a), crate::apply_point(&at, z), source.reach(k) * stretch(&at)));
+                open.push(source.open(k));
                 break 'body;
             }
         }
     }
-    Ok((out, ids, reach))
+    Ok((out, ids, reach, open))
 }
 
 /// How much `m` may lengthen a distance: 1 for a rigid move or a mirror, else infinite (no pair is then ruled out by
@@ -385,6 +388,17 @@ impl Members {
         }
         let ext = self.ends.get(m).map_or(0.0, |e| e.iter().flatten().map(|c| c.1).fold(0.0, f64::max));
         section_reach(&self.regions, self.ats.get(m).copied().unwrap_or(Vec2::ZERO)) + ext
+    }
+
+    /// Whether member m's section is open ([`frame_multi_trim::is_open`]).
+    fn open(&self, mut m: usize) -> bool {
+        for group in &self.groups {
+            if m < group.segments.len() {
+                return group.open(m);
+            }
+            m = m.saturating_sub(group.segments.len());
+        }
+        crate::frame_multi_trim::is_open(&self.regions)
     }
 
     /// Member m's tool, built the first time it is asked for.
