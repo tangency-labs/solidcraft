@@ -363,14 +363,14 @@ pub struct FaceCylinder {
 /// What `model.threads` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ModelThreads {
-    /// The cosmetic threads, in timeline order.
+    /// The threads, cosmetic and modelled, in timeline order.
     pub threads: Vec<ModelThread>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
 
-/// A cosmetic thread: on which cylinder, its size, and the threaded part of the axis.
+/// A thread: on which cylinder, its size, and the threaded part of the axis.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ModelThread {
     /// The id of the thread feature.
