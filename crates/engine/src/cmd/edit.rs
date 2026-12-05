@@ -2053,6 +2053,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_doc::validate_body_transfer(&s.doc, &solidcraft_doc::plain(bodies), *from, *to, transform)?;
         nf.component = *to;
     }
+    // Cell Grid refuses what its command refuses: a voronoi field on another shape would be stored
+    // and ignored. A design that already holds one can still have its other fields edited.
+    super::cell_grid::check_edit(&f.kind, &nf.kind, set)?;
     // Tab and Slot refuses, before evaluation, what its command refuses (design 11.1), against
     // the model the feature is added to.
     if matches!(nf.kind, FeatureKind::TabSlot { .. }) {

@@ -946,3 +946,21 @@ fn voronoi_corners_a_bit_of_the_corner_radius_cannot_cut_are_warned_of() {
     assert!(snapped.contains("corner radius of 3.5 mm"), "{snapped}");
     assert!(!grid("whole").contains("corner radius"), "whole cells are all rounded as asked");
 }
+
+#[test]
+fn timeline_edit_refuses_voronoi_fields_on_another_shape() {
+    let mut s = plate(62.0, 3.0);
+    let f = cut(&mut s, json!({"shape": "hexagon", "size": 12, "web": 3, "depth": 1.5, "name": "Vents"})).unwrap()["feature"].clone();
+    let before = s.doc.to_json();
+    for set in [json!({"corner_radius": 3.3}), json!({"seed": 4}), json!({"irregularity": 0.5})] {
+        let e = s.execute("timeline.edit", &json!({"feature": f, "set": set})).unwrap_err().to_string();
+        assert!(e.contains("is for `shape: voronoi`"), "{set}: {e}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "timeline.edit", json!({"feature": f, "set": {"web": 4}}));
+    // A voronoi grid cannot keep its own fields when it is given another shape, unless they are cleared.
+    run(&mut s, "timeline.edit", json!({"feature": f, "set": {"shape": "voronoi", "seed": 2}}));
+    let e = s.execute("timeline.edit", &json!({"feature": f, "set": {"shape": "hexagon"}})).unwrap_err().to_string();
+    assert!(e.contains("`seed` is for `shape: voronoi`"), "{e}");
+    run(&mut s, "timeline.edit", json!({"feature": f, "set": {"shape": "hexagon", "seed": null}}));
+}
