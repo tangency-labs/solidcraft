@@ -35,6 +35,22 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         return Some((centre - n * n.dot(centre - cut.origin), Some(-n)));
     }
     let Some(first) = &item else { return stored_plane(d) };
+    // Move/Copy's triad sits on a picked 3D sketch curve too, at the middle of its box: such a
+    // curve is a wire, not one of the sketch's own curves (#26629).
+    if let (Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }), Sel::SketchCurve { id, sketch }) = (&d.kind, first)
+        && let Some(w) = st
+            .sketches
+            .iter()
+            .filter(|ss| sketch.is_none_or(|k| ss.feature == k))
+            .find_map(|ss| ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)))
+        && !w.pts.is_empty()
+    {
+        let mut bounds = solidcraft_engine::geom::Aabb3::EMPTY;
+        for &p in &w.pts {
+            bounds.add(p);
+        }
+        return Some((bounds.center(), None));
+    }
     let (at, normal) = match first {
         Sel::Profile { sketch, index } => {
             let ss = st.sketch(*sketch)?;
