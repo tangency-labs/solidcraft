@@ -701,7 +701,8 @@ fn a_needle_whose_collapse_would_double_a_facet_stays() {
             &mut tris,
             &mut reach,
             &mut dropped,
-            &mut HashMap::new()
+            &mut HashMap::new(),
+            &mut Vec::new()
         ),
         0
     );
@@ -862,7 +863,14 @@ fn a_collapse_that_would_take_a_corner_past_the_limit_is_not_made() {
     let mut tris = triangles.clone();
     let mut names = HashMap::new();
     assert_eq!(
-        remove_slivers(&points, &mut tris, &mut reach, &mut dropped, &mut names),
+        remove_slivers(
+            &points,
+            &mut tris,
+            &mut reach,
+            &mut dropped,
+            &mut names,
+            &mut Vec::new()
+        ),
         0
     );
     assert_eq!(tris, triangles);
@@ -874,7 +882,14 @@ fn a_collapse_that_would_take_a_corner_past_the_limit_is_not_made() {
     // corner 8 into 4 is recorded for step 7.
     let mut reach = vec![0.0; points.len()];
     assert_eq!(
-        remove_slivers(&points, &mut tris, &mut reach, &mut dropped, &mut names),
+        remove_slivers(
+            &points,
+            &mut tris,
+            &mut reach,
+            &mut dropped,
+            &mut names,
+            &mut Vec::new()
+        ),
         1
     );
     assert!((reach[4] - 0.005).abs() < 1e-12, "{}", reach[4]);
@@ -2010,7 +2025,8 @@ fn reading_the_shells_bounds_is_charged_and_polled() {
     );
     // 400 cubes apart, 4,800 facets: 19,200 units, so the cancel is asked at 4,096, 8,192,
     // 12,288 and 16,384, the first while the bounds are read (a cancel there stops the pass
-    // before any facet is indexed). Without the bounds charged it would be asked three times.
+    // before any facet is indexed), and once before that, when the shells are grouped. Without
+    // the bounds charged it would be asked four times.
     let (mut points, mut triangles) = (Vec::new(), Vec::new());
     for i in 0..400u32 {
         let (p, t) = cuboid(
@@ -2031,7 +2047,7 @@ fn reading_the_shells_bounds_is_charged_and_polled() {
         by_nesting(&points, &mut tris, &triangles, &[], &count).unwrap(),
         19_200
     );
-    assert_eq!(asked.get(), 4);
+    assert_eq!(asked.get(), 5);
 }
 
 #[test]
@@ -2151,6 +2167,123 @@ fn a_ray_reads_inside_outside_on_a_facet_and_grazing_an_edge() {
         winding(&points, &triangles, edge_up, &mut 0, NEVER).unwrap(),
         Reading::Number(w) if (w - 1.0).abs() < 1e-9
     ));
+}
+
+#[test]
+fn a_facet_split_at_a_cap_keeps_its_vote() {
+    // CodeRabbit's case: a tetrahedron A-B-C-D in a box, its base split at M, 50 nm inside the
+    // base off the 10 mm edge A-B, into A-C-M and M-C-B, with the cap A-M-B filling the gap
+    // (a sliver: it goes, and the facet A-B-D across its long edge is split at M). With C-A-M
+    // and C-A-D given reversed, the base's other piece, B-C-D and A-B-D give three votes to
+    // two for the way it was given, if A-B-D's pieces still count for it: the tetrahedron
+    // stays a solid, its volume added. Without them the votes tie, and parity makes it a
+    // cavity.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [20.0; 3]);
+    let base = points.len() as u32;
+    let (a, b, c, d, m) = (base, base + 1, base + 2, base + 3, base + 4);
+    points.extend([
+        [5.0, 5.0, 5.0],
+        [15.0, 5.0, 5.0],
+        [5.0, 15.0, 5.0],
+        [5.0, 5.0, 15.0],
+        [10.0, 5.000_05, 5.0],
+    ]);
+    let after = [
+        [a, c, m],
+        [m, c, b],
+        [b, c, d],
+        [c, a, d],
+        [a, m, d],
+        [m, b, d],
+    ];
+    let solid = volume(&points, &after);
+    assert!(solid > 0.0);
+    triangles.extend([
+        [a, b, d],
+        [a, m, b],
+        [c, a, m],
+        [m, c, b],
+        [b, c, d],
+        [a, c, d],
+    ]);
+    let r = repaired(&points, &triangles);
+    assert_eq!(r.report.slivers_removed, 1, "{:?}", r.report);
+    assert_solid(&r, 8000.0 + solid, 1e-9);
+}
+
+#[test]
+fn a_cancel_before_one_shell_returns_is_seen() {
+    // A mesh of one shell returns before any work is charged, so the cancel is asked there.
+    let (points, triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let mut tris = triangles.clone();
+    assert_eq!(
+        by_nesting(&points, &mut tris, &triangles, &[], &|| true),
+        Err(RepairError::Cancelled)
+    );
+    assert_eq!(
+        by_nesting(&points, &mut tris, &triangles, &[], NEVER),
+        Ok(0)
+    );
+}
+
+#[test]
+fn a_point_on_a_facet_or_its_edge_reads_on_and_one_beside_it_does_not() {
+    // CodeRabbit's case: the cube [0, 2]³ and the point (1, 1, 2), on the diagonal the top's
+    // two facets share. The ray up from it grazes that edge, so the solid angle is read; in
+    // the top's plane exactly, the point lies on both facets' edge: on the shell, not a number
+    // (the rounded `sqrt(2) sqrt(2)` makes the corners seem seen round less than a half turn).
+    // A point in that plane beside the cube is not on it, and reads 0.
+    let (points, triangles) = cuboid([0.0; 3], [2.0; 3]);
+    let grid = FacetGrid::new(&points, &triangles, &mut 0, NEVER).unwrap();
+    let on_edge = [1.0, 1.0, 2.0];
+    assert_eq!(
+        ray_reading(&points, &triangles, &grid, on_edge, &mut 0, NEVER),
+        Ok(Reading::Unknown)
+    );
+    assert_eq!(
+        winding(&points, &triangles, on_edge, &mut 0, NEVER),
+        Ok(Reading::On)
+    );
+    assert_eq!(
+        winding(&points, &triangles, [0.5, 1.5, 2.0], &mut 0, NEVER),
+        Ok(Reading::On)
+    );
+    assert!(matches!(
+        winding(&points, &triangles, [3.0, 1.0, 2.0], &mut 0, NEVER),
+        Ok(Reading::Number(w)) if w.abs() < 1e-9
+    ));
+}
+
+#[test]
+fn a_side_that_cannot_be_decided_reads_unknown_not_on() {
+    // A facet with a corner at 1e-310 mm (subnormal) and a point in its plane well off its
+    // edges: the side cannot be decided exactly, which reads Unknown, by the ray and by the
+    // solid angle alike, never On; a point on a facet whose side can be decided reads On.
+    let points = vec![
+        [1e-310, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, -10.0],
+    ];
+    let triangles = vec![[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]];
+    let at = [2.0, 3.0, 0.0];
+    assert_eq!(side_of_plane(&points, [0, 1, 2], at), None);
+    assert_eq!(
+        winding(&points, &triangles, at, &mut 0, NEVER),
+        Ok(Reading::Unknown)
+    );
+    let grid = FacetGrid::new(&points, &triangles, &mut 0, NEVER).unwrap();
+    assert_eq!(
+        ray_reading(&points, &triangles, &grid, at, &mut 0, NEVER),
+        Ok(Reading::Unknown)
+    );
+    let mut decided = points.clone();
+    decided[0] = [0.0; 3];
+    assert_eq!(side_of_plane(&decided, [0, 1, 2], at), Some(0));
+    assert_eq!(
+        winding(&decided, &triangles, at, &mut 0, NEVER),
+        Ok(Reading::On)
+    );
 }
 
 #[test]
@@ -2295,23 +2428,26 @@ fn a_cavity_a_hair_inside_a_huge_thin_box_stays_a_cavity() {
 #[test]
 fn a_side_that_cannot_be_decided_is_not_taken_for_contact() {
     // CodeRabbit's case: the huge thin box with its lowest x at 1e-310 mm, a subnormal number
-    // whose products exact arithmetic cannot make. Over the caps no side can be decided, and
-    // that is not taken for the probe lying on them: the cavity cannot be placed, so it keeps
-    // the way it was given, and the repair holds 6.4e11 mm³ less the cavity's 2.16e11.
-    let (mut points, mut triangles) = cuboid([1e-310, 0.0, 0.0], [8e8, 8e8, 1e-6]);
-    let (hole_points, hole_triangles) = cuboid([1e8, 5e7, 2e-7], [7e8, 6.5e8, 8e-7]);
-    let base = points.len() as u32;
-    points.extend(hole_points);
-    triangles.extend(
-        hole_triangles
-            .iter()
-            .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
-    );
-    let mut tris = triangles.clone();
-    by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
-    assert!(tris == triangles, "the cavity was turned out");
-    let r = repaired(&points, &triangles);
-    assert_solid(&r, 4.24e11, 1e-3);
+    // whose products exact arithmetic cannot make (and at 1e-200 mm, whose cube is too small).
+    // Such a coordinate is weighed as 0, a move far below the weld, so every side is decided:
+    // the cavity is found inside the box and stays a cavity, and the repair holds 6.4e11 mm³
+    // less the cavity's 2.16e11. Taking an undecided side for contact turned the cavity out.
+    for least in [1e-310, 1e-200] {
+        let (mut points, mut triangles) = cuboid([least, 0.0, 0.0], [8e8, 8e8, 1e-6]);
+        let (hole_points, hole_triangles) = cuboid([1e8, 5e7, 2e-7], [7e8, 6.5e8, 8e-7]);
+        let base = points.len() as u32;
+        points.extend(hole_points);
+        triangles.extend(
+            hole_triangles
+                .iter()
+                .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
+        );
+        let mut tris = triangles.clone();
+        by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
+        assert!(tris == triangles, "the cavity was turned out at {least}");
+        let r = repaired(&points, &triangles);
+        assert_solid(&r, 4.24e11, 1e-3);
+    }
 }
 
 #[test]
@@ -3020,6 +3156,7 @@ fn two_caps_in_one_round_never_share_a_diagonal() {
         &mut reach,
         &mut dropped,
         &mut HashMap::new(),
+        &mut Vec::new(),
     );
     assert!(edge_uses(&tris).values().all(|n| *n <= 2), "{tris:?}");
 }

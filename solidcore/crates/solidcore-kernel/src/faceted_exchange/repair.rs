@@ -36,8 +36,11 @@
 //!    flat neighbour), the flat patch round the fold is laid again over its rim; it is flat, so
 //!    its shape stays.
 //! 7. Each closed shell is turned by where it lies ([`by_nesting`]): a shell inside no other
-//!    looks out of its material, and a shell inside another keeps the way it was given, so a
-//!    cavity looks into the material and a solid given inside another stays a solid.
+//!    looks out of its material, and a shell inside another keeps the way most of its given
+//!    facets ran, so a cavity's facets look out of the material round it into the void, and a
+//!    solid given inside another stays a solid. A nested shell whose given facets do not
+//!    decide (none left, or a tie) is turned by parity, and one whose place cannot be told
+//!    keeps the way it was given; [`by_nesting`] has the details.
 //!
 //! Where the surface still folds over itself after steps 1 to 6, its corners crowd within a few
 //! micrometres with facets overlapping (a common rounding fault of exports); those corners
@@ -657,13 +660,25 @@ fn one_pass(
     // 6. Slivers taken out and folds laid flat, so that the solid built on the mesh passes its
     // checks.
     stop()?;
-    report.slivers_removed +=
-        remove_slivers(points, tris, reach, &mut report.triangles_removed, names);
+    report.slivers_removed += remove_slivers(
+        points,
+        tris,
+        reach,
+        &mut report.triangles_removed,
+        names,
+        pieces,
+    );
     let laid = unfold(points, tris, &mut report.triangles_removed);
     report.folds_laid_flat += laid;
     if laid > 0 {
-        report.slivers_removed +=
-            remove_slivers(points, tris, reach, &mut report.triangles_removed, names);
+        report.slivers_removed += remove_slivers(
+            points,
+            tris,
+            reach,
+            &mut report.triangles_removed,
+            names,
+            pieces,
+        );
     }
     Ok(())
 }
@@ -2096,14 +2111,17 @@ fn stays_clean(points: &[V3], before: Tri, after: Tri) -> bool {
 /// are apart: a cap (a corner all but on the opposite edge) goes with the facet across its
 /// long edge, whose quadrilateral is split again at that corner; a needle (two corners all but
 /// one) has its short edge collapsed, where that keeps every edge to two facets (the link
-/// condition: the corners next to both ends of the edge are the two across it). Returns how many
-/// slivers went.
+/// condition: the corners next to both ends of the edge are the two across it). Each facet split
+/// at a cap's corner is recorded in `splits` with its two pieces, as [`split_at_corners`] records
+/// its splits, so [`by_nesting`] still counts it; the cap itself goes, and is not recorded.
+/// Returns how many slivers went.
 fn remove_slivers(
     points: &[V3],
     tris: &mut Vec<Tri>,
     reach: &mut [f64],
     dropped: &mut usize,
     names: &mut HashMap<u32, u32>,
+    splits: &mut Vec<(Tri, Tri)>,
 ) -> usize {
     let mut removed = 0;
     for _ in 0..MOST_SLIVER_ROUNDS {
@@ -2271,6 +2289,9 @@ fn remove_slivers(
                     }
                     added.push([b, c, d]);
                     added.push([c, a, d]);
+                    // `other` runs b to a, so both pieces run round its way.
+                    splits.push((other, [b, c, d]));
+                    splits.push((other, [c, a, d]));
                     diagonals.insert(key(c, d));
                     // The sliver goes; its neighbour is split, not taken out.
                     *dropped += 1;
@@ -2647,8 +2668,8 @@ fn remove_debris(points: &[V3], tris: &mut Vec<Tri>, keep: &BTreeSet<u32>) -> us
 /// cavity and a solid given inside another (material over material) stays a solid. The way a
 /// shell was given is the way most of its given facets run: each counts once, against the
 /// shell's facet over the same corners, or, where the passes split it, against its pieces
-/// (`splits`: each split as made, the facet and a piece of it, as [`split_at_corners`] records
-/// them), so a facet split at T-junctions, on any of its sides, still counts, and copies given
+/// (`splits`: each split as made, the facet and a piece of it, as [`split_at_corners`] and
+/// [`remove_slivers`] record them), so a facet split at T-junctions, on any of its sides, still counts, and copies given
 /// both ways cancel. Only a nested shell with no given facet left to count, or a tie, is turned
 /// by parity: inside an odd number of shells it looks in. Whether one shell lies inside another
 /// is its [`winding`] number at a point of the first.
@@ -2671,6 +2692,11 @@ fn by_nesting(
     let mut shells: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (i, of) in piece.iter().enumerate() {
         shells.entry(*of).or_default().push(i);
+    }
+    // Turning and grouping the facets is not charged: a cancel asked for meanwhile is seen here,
+    // before a mesh of one shell returns as done.
+    if cancelled() {
+        return Err(RepairError::Cancelled);
     }
     if shells.len() < 2 {
         return Ok(0);
@@ -2765,6 +2791,14 @@ fn by_nesting(
     }
     let tree = ShellTree::new(&bounds, &mut work, cancelled)?;
     let mut flip: BTreeSet<usize> = BTreeSet::new();
+    // The corners as the readings weigh them: a coordinate nearer 0 than [`LEAST_COORDINATE`]
+    // is 0 (a move far below the weld), so every product the exact predicates make is within
+    // the range of exact arithmetic and every side is decided.
+    let mut snapped: Vec<V3> = Vec::new();
+    for p in points {
+        charge(&mut work, 1, cancelled)?;
+        snapped.push(snap(*p));
+    }
     // A grid of each shell's facets seen from above, made the first time a point is read
     // against the shell.
     let mut grids: HashMap<usize, FacetGrid> = HashMap::new();
@@ -2774,6 +2808,7 @@ fn by_nesting(
                    grids: &mut HashMap<usize, FacetGrid>,
                    work: &mut u64|
      -> Result<Reading, RepairError> {
+        let (points, at) = (snapped.as_slice(), snap(at));
         if let std::collections::hash_map::Entry::Vacant(slot) = grids.entry(shell) {
             slot.insert(FacetGrid::new(points, facets, work, cancelled)?);
         }
@@ -2819,7 +2854,9 @@ fn by_nesting(
             // the other shell as all of it, as the two do not cross. Where a probe lies is read
             // by a ray up from it ([`ray_reading`], over a grid of the other shell's facets made
             // once), and by the solid angle of every facet ([`winding`]) only where the ray
-            // grazes an edge. A shell no probe can place keeps the way it was given (below).
+            // grazes an edge. With the corners snapped, every side is decided, so a probe goes
+            // unread only where it lies on the other shell; a shell all of whose probes do (two
+            // shells on one surface) cannot be placed, and keeps the way it was given (below).
             let mut inside = None;
             'probe: for nudge in [0.0, 1e-6] {
                 for t in mine {
@@ -3116,19 +3153,32 @@ fn winding(
             let Some(side) = side_of_plane(points, *t, at) else {
                 return Ok(Reading::Unknown);
             };
-            // On the facet: in its plane exactly and within it (the corners seen round it a
-            // full half turn, so `under` is not positive).
-            if side == 0 && under <= 0.0 {
-                return Ok(Reading::On);
+            if side == 0 {
+                // In its plane exactly: on the facet (its edges too) or beside it, decided
+                // exactly in the plane it is seen flattest in; beside it, it adds nothing.
+                match in_facet(points, *t, at) {
+                    Some(true) => return Ok(Reading::On),
+                    Some(false) => continue,
+                    None => return Ok(Reading::Unknown),
+                }
             }
             over = f64::from(side) * over.abs().max(f64::MIN_POSITIVE);
-            if side == 0 {
-                over = 0.0;
-            }
         }
         sum += 2.0 * det::atan2(over, under);
     }
     Ok(Reading::Number(sum / (4.0 * std::f64::consts::PI)))
+}
+
+/// The least coordinate, in mm, the readings of [`by_nesting`] weigh as it is; one nearer 0 is
+/// taken as 0 ([`snap`]). With every coordinate 0 or between this and [`FARTHEST`], each
+/// product the exact predicates ([`side_of_plane`], [`orient_xy`]) make, down to a rounding
+/// error times a coordinate (about `2^-104` of the cube of the least), stays above the least
+/// product exact arithmetic can hold (`2^-968`), and none overflows.
+const LEAST_COORDINATE: f64 = 1e-80;
+
+/// `p` with each coordinate nearer 0 than [`LEAST_COORDINATE`] made 0.
+fn snap(p: V3) -> V3 {
+    p.map(|c| if c.abs() < LEAST_COORDINATE { 0.0 } else { c })
 }
 
 /// What reading a closed, outward shell at a point gives ([`winding`], [`ray_reading`]).
@@ -3313,6 +3363,35 @@ fn ray_reading(
         }
     }
     Ok(Reading::Number(number as f64))
+}
+
+/// Whether `at`, in the plane of facet `t` (as [`side_of_plane`] has found), lies on it, its
+/// edges and corners included: seen along the axis the facet's normal is nearest, the turns
+/// from each edge to `at` ([`orient_xy`]) are none against the facet's own. `None` where a turn
+/// cannot be decided or the facet has no area seen so (it has none).
+fn in_facet(points: &[V3], t: Tri, at: V3) -> Option<bool> {
+    let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize).copied()) else {
+        return None;
+    };
+    let n = cross(sub(b, a), sub(c, a));
+    let size = |i: usize| n.get(i).map_or(0.0, |v| v.abs());
+    let along = (0..3).max_by(|i, j| size(*i).total_cmp(&size(*j)))?;
+    let flat = |p: V3| match along {
+        0 => [p[1], p[2]],
+        1 => [p[2], p[0]],
+        _ => [p[0], p[1]],
+    };
+    let (a, b, c, p) = (flat(a), flat(b), flat(c), flat(at));
+    let turn = orient_xy(a, b, c)?;
+    if turn == 0 {
+        return None;
+    }
+    for (x, y) in [(a, b), (b, c), (c, a)] {
+        if orient_xy(x, y, p)? == -turn {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// The turn from `a` to `b` to `c` in the plane, exactly: `1` counter-clockwise, `-1`
