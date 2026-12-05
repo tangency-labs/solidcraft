@@ -1058,7 +1058,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // small ([`arrow_ends`]): the dot on the edge goes under them, not over their heads.
     let dot_under = matches!(d.kind, Kind::Fillet { .. }) && dir.is_some();
     if dot_under {
-        painter.circle(bs, 3.5, t.manipulator, Stroke::new(1.0, Color32::WHITE));
+        measure_end(painter, bs);
     }
     // A chamfer of two distances: Distance 2 gets its own arrow along the other face.
     let faces = chamfer_face_dirs(app, d, base);
@@ -1510,7 +1510,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 arrow(painter, bs, bt, ink);
             }
             if clear == 0.0 && !dot_under {
-                painter.circle(bs, 3.5, t.manipulator, Stroke::new(1.0, Color32::WHITE));
+                measure_end(painter, bs);
             }
             anchor = ts;
             handles.push(arrow_grab(bs, ts));
@@ -2932,7 +2932,7 @@ fn measure_line(
     drag_label(ui, labels, 0, rect);
 }
 
-/// The dot at an end of a measured line.
+/// The dot at an end of a measured line, and on the edge under a fillet's or chamfer's arrow.
 fn measure_end(painter: &egui::Painter, at: Pos2) {
     painter.circle(at, 3.5, Tokens::get().manipulator, Stroke::new(1.0, Color32::WHITE));
 }
