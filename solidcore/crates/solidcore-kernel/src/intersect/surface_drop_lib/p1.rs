@@ -758,28 +758,29 @@ impl DropPt {
         // `across` exceeds 1% of the boundary UV tolerance and flattening would induce a
         // curvature radius below `1e-4` of the along-axis domain extent (Test #13's cusp scale).
         let h = end.t - start.t;
-        let would_cusp_monotone_crossing = |c0: f64,
-                                            d0: f64,
-                                            c3: f64,
-                                            d3: f64,
-                                            lo: f64,
-                                            hi: f64,
-                                            tol: f64,
-                                            along: f64,
-                                            along_dom: f64| {
-            if !(h.is_finite() && h > 0.0 && along_dom.is_finite() && along_dom > 0.0) {
-                return false;
-            }
-            let c1 = c0 + d0 * h / 3.0;
-            let c2 = c3 - d3 * h / 3.0;
-            let inside = |c: f64| c.is_finite() && lo <= c && c <= hi;
-            let monotone = (c0 < c1 && c1 < c2 && c2 < c3) || (c0 > c1 && c1 > c2 && c2 > c3);
-            if !(monotone && inside(c0) && inside(c1) && inside(c2) && inside(c3)) {
-                return false;
-            }
-            let across = (c3 - c0).abs();
-            across > 1e-2 * tol && along * along < 6.0 * across * (along_dom * 1e-4)
-        };
+        let would_cusp_monotone_crossing =
+            |c0: f64,
+             d0: f64,
+             c3: f64,
+             d3: f64,
+             lo: f64,
+             hi: f64,
+             tol: f64,
+             along: f64,
+             along_dom: f64| {
+                if !(h.is_finite() && h > 0.0 && along_dom.is_finite() && along_dom > 0.0) {
+                    return false;
+                }
+                let c1 = c0 + d0 * h / 3.0;
+                let c2 = c3 - d3 * h / 3.0;
+                let inside = |c: f64| c.is_finite() && lo <= c && c <= hi;
+                let monotone = (c0 < c1 && c1 < c2 && c2 < c3) || (c0 > c1 && c1 > c2 && c2 > c3);
+                if !(monotone && inside(c0) && inside(c1) && inside(c2) && inside(c3)) {
+                    return false;
+                }
+                let across = (c3 - c0).abs();
+                across > 1e-2 * tol && along * along < 6.0 * across * (along_dom * 1e-4)
+            };
         let mono_u = would_cusp_monotone_crossing(
             start.uv_pd[0].x,
             start.uv_pd[1].x,
