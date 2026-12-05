@@ -79,7 +79,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "profiles?: all | [index] | [{curves: [ids]}] (the profile whose outer loop is made of exactly these curves, or pieces of them; found again on every recompute, so it follows parameter changes; islands inside are its holes; an error when no profile or several match) | [{point:[x,y]}] (index and point picks are stored by their curves when that finds the same profile; a pick on a drawn profile that reference geometry, such as the projected outline of the face the sketch is on, cuts into regions takes the whole drawn profile); ",
             "exact_regions?: bool (each index or point pick is exactly the region it names, as the dialogs send); ",
             "default: every drawn profile, except that a loop inside another is its hole and a loop inside that hole is material again, and a region that closed loops crossing each other shut off but none of them holds is left out; ",
-            "face?: [x,y,z] (extrude a planar body face instead of a sketch profile); ",
+            "face?: [x,y,z] (extrude a planar body face instead of a sketch profile; refused with sketch or profiles); ",
             "faces?: [[x,y,z],…] (coplanar faces of one body); ",
             "face_body?: name (whose face, where faces of several bodies meet at the point); ",
             "fixed?: true (with face or faces: start on the face's plane as a fixed plane, which won't follow later changes to the face; for a face whose history can't keep an attachment, such as a converted mesh's); ",
@@ -202,10 +202,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FilletResult>)
         .params(concat!(
             "edges: [[x,y,z] point on edge | {body, index}] ; ",
-            "radius: expr; ",
+            "radius: expr (required except with type: two_distance); ",
             "tangent_chain?: bool (default true: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
-            "type?: constant|curvature (alias g2: curvature-continuous quintic between planar faces along straight edges, one planar end face at each end (including sloped ends); radius sets the equivalent circular setback, not constant curvature; exact fit only)|chord (radius is the width across)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
+            "type?: constant|curvature (alias g2: curvature-continuous quintic between planar faces along straight edges, one planar end face at each end (including sloped ends); radius sets the equivalent circular setback, not constant curvature; exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
+            "distance?, distance2?: two positive setback expressions with type: two_distance; flip?: bool swaps their faces; ",
             "radius2?; ",
             "start?: [x,y,z]; ",
             "radii?: [expr, …]; ",
@@ -215,7 +216,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "corner?: rolling|g2 (rolling, the default: the corners where three blended edges meet are pieces of the rolling ball's sphere, tangent to each blend; a curvature round's corners are always g2 patches, between its own sections; g2: each corner where three or more rounded edges meet, and every edge there is rounded, is set back (1.5 × the radius along each edge unless `setbacks` names it) and filled with a patch meeting the rounds and the faces round it to the second order (curvature-continuous seams, clear of the points where a round's section ends on a face), constant-radius exact fillets only, refused where it cannot be built); ",
             "setbacks?: [{vertex: [x,y,z], distance: expr}, …] (corner setbacks: the corner at the vertex nearest `vertex`, where every edge meeting it is rounded, starts its patch `distance` along each of those edges from the vertex, past where the rounds would meet (past the radius at a square corner), so the rounds blend through a larger patch; one distance for all of a corner's edges; constant-radius exact fillets only; with `corner: g2`, the G2 patch's corners); ",
             "turn?: mitre|swept (where two rounds turn round a sharp, straight, convex side edge square to both on a plane, such as the rounds along a boss's base at its upright edges: mitre, the default, runs them on to meet in a mitre; swept ends them at the side edge and fills the corner with their section revolved about it, a torus; swept takes type: constant, corner: rolling, no setbacks and fit: exact or reduce, and is refused with the reason where the rounds are unequal or the side edge is concave, curved or tangent); ",
-            "fit?: exact|reduce|taper|keep_edge (keep_edge: a concave edge whose flat wall is lower than the radius is rounded by a round tangent to the floor only, ending on the wall's top edge, so the top face and its edge stay as they are; the wall needs a straight top edge parallel to the edge and each end square to the edge or an upright face bounding the floor, such as a ring's cylinder; every other edge is rounded as usual; constant radius only; exact, the default: a radius too large for the geometry around the edges is refused, naming the largest that fits; reduce: where it doesn't fit it is reduced to the largest that does, one radius for edges sharing a face; the smallest used is returned as `radius_applied`, each edge's as `radii_applied: [{edge: [x,y,z], radius}]`, and noted in the feature's warning; taper: along each straight edge between planar faces where it doesn't fit, the radius follows the room there as a smooth spline, down to 0 where a face closes to a point, noted in the feature's warning)",
+            "fit?: exact|reduce|taper (exact, the default: a radius too large for the geometry around the edges is refused, naming the largest that fits; keep_edge is kept for older scripts: the same as exact; reduce: where it doesn't fit it is reduced to the largest that does, one radius for edges sharing a face; the smallest used is returned as `radius_applied`, each edge's as `radii_applied: [{edge: [x,y,z], radius}]`, and noted in the feature's warning; taper: along each straight edge between planar faces where it doesn't fit, the radius follows the room there as a smooth spline, down to 0 where a face closes to a point, noted in the feature's warning)",
         )),
     CommandSpec::new("solid.chamfer", "Chamfer", crate::checked!("solid.chamfer", chamfer)).begins_edit()
         .at("SOLID", "MODIFY")
@@ -1554,6 +1555,10 @@ fn extrude(s: &mut Session, p: &Value) -> Result<Value> {
         let (id, points, body) = super::face::sketch_of_faces(s, &points, cmd, str_(p, "face_body"), fixed)?;
         Some((id, Some(ProfileSel::Points { points }), Some(body)))
     } else {
+        // A face is the whole profile: a sketch or profiles beside it would be dropped unseen.
+        if p.get("face").is_some_and(|v| !v.is_null()) && (p.get("sketch").is_some_and(|v| !v.is_null()) || p.get("profiles").is_some()) {
+            return Err(bad(cmd, "an extrude's profile is either a face or a sketch, not both"));
+        }
         None
     };
     extrude_from(s, p, grouped)
@@ -2713,6 +2718,13 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         "solid.dogbone" => "relieve",
         _ => "round",
     };
+    // A fillet or chamfer with tangent propagation blends each picked edge's whole tangent chain,
+    // so a pick where edges of one chain meet blends the same edges whichever of them it is
+    // (#24659). A variable or spline radius runs from the picked edge on a closed chain, where
+    // the edge does matter.
+    let chained = matches!(cmd, "solid.fillet" | "solid.chamfer")
+        && bool_(p, "tangent_chain").unwrap_or(true)
+        && !matches!(str_(p, "type").map(str::to_ascii_lowercase).as_deref(), Some("variable" | "spline"));
     let st = s.model.state();
     // A picked point must lie on an edge (within the distance the kernel re-finds an edge from)
     // of the body the feature names, or of any body: a pick far from every edge would round
@@ -2786,7 +2798,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     // Per pick: the body it was found on, where it was picked, and how far from that body's edge.
     let mut found: Vec<(usize, String, Vec3, Vec3, f64)> = Vec::new();
     let mut seen: Vec<Vec3> = Vec::new();
-    for e in a {
+    for (entry, e) in a.iter().enumerate() {
         let pt = match edge_ref_form(e).map_err(|why| bad(cmd, why))? {
             EdgeRefForm::Point(pt) => pt,
             EdgeRefForm::Index { body, index } => {
@@ -2901,7 +2913,9 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                 nearest = edges.iter().map(|points| polyline_dist(points, q)).fold(nearest, f64::min);
             }
             let far = if nearest.is_finite() { format!("the nearest edge is {nearest:.3} mm away") } else { "there is no edge".to_string() };
-            return Err(bad(cmd, format!("no edge at [{}, {}, {}]: {far}", shown.x, shown.y, shown.z)));
+            // In a long list, which entry it is (#26245): the point alone leaves it to be found.
+            let which = if a.len() > 1 { format!("edge pick {} of {}: ", entry + 1, a.len()) } else { String::new() };
+            return Err(bad(cmd, format!("{which}no edge at [{}, {}, {}]: {far}", shown.x, shown.y, shown.z)));
         }
         // A body with only a seam there has no edge to blend, where another body has one.
         if hits.iter().any(|h| h.edge_like) {
@@ -2966,7 +2980,11 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                 meeting.swap_remove(j);
             }
         }
-        if chains > 1 {
+        // Edges of one tangent chain meeting there, the chain rounded whole, are one pick: as where
+        // a sliver edge a fraction of a micrometre long sits in a spline rim, its middle (all an
+        // app can record for it) within the pick's reach of both its ends (T-4536).
+        let in_one_chain = || st.bodies.get(row.body).is_some_and(|b| one_tangent_chain(b, hit.q, &wholes.concat()));
+        if chains > 1 && !(chained && in_one_chain()) {
             return Err(bad(
                 cmd,
                 format!("[{}, {}, {}] is where {chains} edges meet: give a point along one edge, such as its midpoint", shown.x, shown.y, shown.z),
@@ -3029,6 +3047,26 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         }
     };
     Ok(EdgePicks { points: out, body })
+}
+
+/// Whether edges `meeting` of `b`, which meet at `at`, all lie on one tangent chain, the one a
+/// fillet or chamfer with tangent propagation blends whole
+/// ([`solidcraft_doc::ModelBody::blend_chain`]). The chain is walked from the exact middle of the
+/// edge whose middle lies farthest from `at`: inside that edge, clear of the vertex they share.
+fn one_tangent_chain(b: &solidcraft_doc::ModelBody, at: Vec3, meeting: &[usize]) -> bool {
+    if meeting.len() < 2 {
+        return false;
+    }
+    let middle = |i: usize| {
+        let c = b.body.edge_curve(i)?;
+        let [t0, t1] = c.interval();
+        c.point(0.5 * (t0 + t1)).filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+    };
+    let Some((_, seed, from)) = meeting.iter().filter_map(|&i| middle(i).map(|p| (p.dist(at), i, p))).max_by(|a, b| a.0.total_cmp(&b.0)) else {
+        return false;
+    };
+    let chain = b.blend_chain(seed, from);
+    meeting.iter().all(|i| chain.contains(i))
 }
 
 /// "A", "A and B", "A, B and C", and past `most` names "A, B and 3 more".
@@ -3119,10 +3157,19 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     if d.abs() < 1e-9 {
         return Err(bad(cmd, "the distance must not be zero"));
     }
+    // Match the frame mapper's precedence so the face point and body name stay together across
+    // blend-edit, curved-face offset, and planar-face extrude dispatch.
+    let target_body = p.get("body").or_else(|| p.get("face_body")).and_then(Value::as_str);
     // A fillet's or chamfer's face: its size changes by the distance (the feature is edited). A
     // chamfer's face is flat, so this is asked before whether the face is planar (#4986).
     if let Some(fp) = vec3(face) {
-        let name = solidcraft_doc::naming::face_names_at(&s.model.state(), &[fp]).into_iter().next().unwrap_or_default();
+        let name = {
+            let st = s.model.state();
+            match target_body {
+                Some(body) => st.body(body).and_then(|b| solidcraft_doc::naming::face_name_at_body(b, fp)).unwrap_or_default(),
+                None => solidcraft_doc::naming::face_names_at(&st, &[fp]).into_iter().next().unwrap_or_default(),
+            }
+        };
         let fid = solidcraft_doc::persistent_name::made_by(&name);
         if solidcraft_doc::persistent_name::is_blend(&name) {
             let f = fid.and_then(|id| s.doc.feature(id)).cloned().ok_or_else(|| bad(cmd, "the blend's feature is gone"))?;
@@ -3139,13 +3186,13 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(json!({"feature": f.id, "edited": f.name, key: new, "recomputed": out.get("recomputed"), "restored": out.get("restored")}));
         }
         // Another curved face moves along its normal.
-        if super::face::face_is_planar(s, fp) == Some(false) {
+        if super::face::face_is_planar(s, fp, target_body) == Some(false) {
             let r = super::find_command("solid.offset_face").ok_or_else(|| bad(cmd, "solid.offset_face"))?;
             let mut q = json!({"faces": [face], "distance": distance});
             // The face's body, when given, goes along: found by point alone, a face inside another
             // part's box (a screw bore in a housing) can be looked for on that part instead.
-            if let Some(body) = p.get("body").filter(|b| b.is_string()) {
-                q["body"] = body.clone();
+            if let Some(body) = target_body {
+                q["body"] = json!(body);
             }
             return (r.run)(s, &q);
         }
@@ -3158,9 +3205,8 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (dist, dir, op) = if d > 0.0 { (distance, "positive", "join") } else { (flipped, "negative", "cut") };
     let mut q = json!({"face": face, "distance": dist, "direction": dir, "operation": op});
-    // Match the frame mapper's precedence so the face point and body name stay together.
-    if let Some(body) = p.get("body").or_else(|| p.get("face_body")).filter(|body| body.is_string()) {
-        q["face_body"] = body.clone();
+    if let Some(body) = target_body {
+        q["face_body"] = json!(body);
         q["targets"] = json!([body]);
     }
     extrude(s, &q).map_err(|error| match error {
@@ -3171,7 +3217,9 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
-    let picks = edge_points(s, p, cmd)?;
+    let faces = if p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
+    let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
+    let picks = if let Some(picked) = &face_picked { EdgePicks { points: Vec::new(), body: picked.body.clone() } } else { edge_points(s, p, cmd)? };
     // Each picked edge's own radius, in the order of `edges` (all rounded in one blend).
     let mut edge_radii = Vec::new();
     if let Some(list) = p.get("edge_radii") {
@@ -3197,11 +3245,18 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // `radius` stays the fillet's nominal radius (the first edge's, with `edge_radii`).
-    let radius = req_expr(cmd, p, "radius")?;
-    check_expr(s, &radius, Kind::Length, cmd, "radius")?;
-    let style = match str_(p, "type").map(str::to_ascii_lowercase).as_deref() {
+    let kind = str_(p, "type").map(str::to_ascii_lowercase);
+    let size_key = if kind.as_deref() == Some("two_distance") { "distance" } else { "radius" };
+    let radius = req_expr(cmd, p, size_key)?;
+    check_expr(s, &radius, Kind::Length, cmd, size_key)?;
+    let style = match kind.as_deref() {
         None | Some("constant") | Some("rolling_ball") => solidcraft_doc::FilletStyle::Constant,
         Some("chord") | Some("chord_length") => solidcraft_doc::FilletStyle::Chord,
+        Some("two_distance") => {
+            let distance2 = req_expr(cmd, p, "distance2")?;
+            check_expr(s, &distance2, Kind::Length, cmd, "distance2")?;
+            solidcraft_doc::FilletStyle::TwoDistance { distance2, flip: bool_(p, "flip").unwrap_or(false) }
+        }
         Some("curvature") | Some("g2") => solidcraft_doc::FilletStyle::Curvature,
         Some("variable") => {
             let radius2 = req_expr(cmd, p, "radius2")?;
@@ -3252,17 +3307,17 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             }
             solidcraft_doc::FilletStyle::Spline { start: Position(start), knots, radii }
         }
-        Some(o) => return Err(bad(cmd, format!("unknown fillet type `{o}` (constant, chord, variable, spline or curvature)"))),
+        Some(o) => return Err(bad(cmd, format!("unknown fillet type `{o}` (constant, chord, two_distance, variable, spline or curvature)"))),
     };
     let fit = match str_(p, "fit").map(str::to_ascii_lowercase).as_deref() {
-        None | Some("exact") => solidcraft_doc::FilletFit::Exact,
+        // `keep_edge`, from older scripts, is the default fit now: it builds that round.
+        None | Some("exact" | "keep_edge") => solidcraft_doc::FilletFit::Exact,
         Some("reduce") => solidcraft_doc::FilletFit::Reduce,
         Some("taper") => solidcraft_doc::FilletFit::Taper,
-        Some("keep_edge") => solidcraft_doc::FilletFit::KeepEdge,
-        Some(o) => return Err(bad(cmd, format!("unknown fit `{o}` (exact, reduce, taper or keep_edge)"))),
+        Some(o) => return Err(bad(cmd, format!("unknown fit `{o}` (exact, reduce or taper)"))),
     };
     if !fit.is_exact() && !style.is_constant() {
-        return Err(bad(cmd, "`fit: reduce`, `fit: taper` and `fit: keep_edge` take a constant radius"));
+        return Err(bad(cmd, "`fit: reduce` and `fit: taper` take a constant radius"));
     }
     // What fills the corners where three blended edges meet.
     let corner = match str_(p, "corner").map(str::to_ascii_lowercase).as_deref() {
@@ -3307,22 +3362,23 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, solidcraft_doc::EDGE_RADII_TAKE));
     }
-    let mut out = add_feature(
-        s,
-        p,
-        FeatureKind::Fillet {
-            edges: picks.points.into_iter().map(Position).collect(),
-            radius,
-            body: picks.body.map(BodyName::from),
-            style,
-            fit,
-            corner,
-            setbacks,
-            turn,
-            tangent_chain,
-            edge_radii,
-        },
-    )?;
+    let kind = FeatureKind::Fillet {
+        faces: faces.into_iter().map(FacePick).collect(),
+        edges: picks.points.into_iter().map(Position).collect(),
+        radius,
+        body: picks.body.map(BodyName::from),
+        style,
+        fit,
+        corner,
+        setbacks,
+        turn,
+        tangent_chain,
+        edge_radii,
+    };
+    let mut out = match &face_picked {
+        Some(picked) => add_face_feature(picked, s, p, kind)?,
+        None => add_feature(s, p, kind)?,
+    };
     // The radii the fillet used, when `fit: reduce` reduced it.
     if let Some(id) = out.get("feature").and_then(Value::as_u64)
         && let Some(state) = s.model.result(id).map(|res| &res.state)
@@ -3365,6 +3421,125 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
         },
     )
+}
+
+/// The bodies a combine changes or consumes, as one placement of a part: a body of a part that is
+/// placed more than once is copied at its placement into a component of its own (no link), and its
+/// placement is removed from the part, so the other placements keep their link and place.
+/// Returns the names to combine, and (body, copy, note anchor) for each body made independent. A
+/// note says so (the design's notes list it), and a placement a joint holds is refused.
+fn separate_placements(
+    s: &mut Session,
+    cmd: &str,
+    target: &str,
+    tools: Vec<String>,
+    keep_tools: bool,
+    join: bool,
+) -> Result<(String, Vec<String>, Vec<(String, String, Vec3)>)> {
+    // (name as given, is the target)
+    let wanted: Vec<(String, bool)> = std::iter::once((target.to_string(), true)).chain(tools.iter().map(|t| (t.clone(), false))).collect();
+    // Each body by its part, placement and source name, which stay as the others are separated.
+    let mut keys = Vec::new();
+    {
+        let state = s.model.state();
+        let frames = s.doc.body_frames_with_source(&state);
+        for (name, is_target) in &wanted {
+            let key = frames.iter().find(|f| f.0 == *name).map(|f| (f.2, f.3.clone(), f.1.clone()));
+            keys.push((name.clone(), *is_target, key));
+        }
+    }
+    let mut done: Vec<(String, String, Vec3)> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut target_component = None;
+    for (name, is_target, key) in keys {
+        let Some((comp, path, source)) = key else {
+            names.push(name);
+            continue;
+        };
+        let shared = s.doc.placements().iter().filter(|(c, ..)| *c == comp).count() > 1;
+        let own = if is_target { s.active_component == comp } else { keep_tools || Some(comp) == target_component };
+        // A cut's or intersect's tool that is a further placement is kept, with a warning (#20040).
+        let kept_tool = !is_target && !join && {
+            let state = s.model.state();
+            s.doc.body_frames_with_source(&state).iter().any(|f| f.0 == name && f.0 != f.1)
+        };
+        if !shared || own || kept_tool {
+            if is_target {
+                target_component = Some(comp);
+            }
+            // The name now: separating other placements renumbers them. The target is a body of
+            // the model: a further placement of it is its source's body.
+            let state = s.model.state();
+            let current = s.doc.body_frames_with_source(&state).into_iter().find(|f| f.2 == comp && f.3 == path && f.1 == source);
+            drop(state);
+            let own_name = current.map(|f| if is_target { f.1 } else { f.0 });
+            names.push(own_name.unwrap_or(name));
+            continue;
+        }
+        // The name now (earlier separations can renumber the placements), and where it stands.
+        let (_, world) = {
+            let state = s.model.state();
+            let frames = s.doc.body_frames_with_source(&state);
+            match frames.iter().find(|f| f.2 == comp && f.3 == path && f.1 == source) {
+                Some(f) => (f.0.clone(), f.4),
+                None => {
+                    names.push(name);
+                    continue;
+                }
+            }
+        };
+        let occurrence = match path.as_slice() {
+            [only] => *only,
+            _ => {
+                return Err(bad(
+                    cmd,
+                    format!("`{name}` is placed inside an assembly that is placed more than once: make that placement independent first"),
+                ));
+            }
+        };
+        let held = s.doc.assembly.joints.iter().any(|j| j.a.occurrences().chain(j.b.occurrences()).any(|o| o == occurrence));
+        if held {
+            return Err(bad(
+                cmd,
+                format!("`{name}` is a placement with a joint: remove its joints first, as making it independent would delete them"),
+            ));
+        }
+        // Which body of the part it is, to find its copy in the independent one.
+        let index = {
+            let state = s.model.state();
+            let frames = s.doc.body_frames_with_source(&state);
+            frames.iter().filter(|f| f.2 == comp && f.3 == path).position(|f| f.1 == source)
+        };
+        let made = s.execute("component.paste_new", &json!({"component": comp, "occurrence": occurrence}))?;
+        let copy_comp = made["component"].as_u64().ok_or_else(|| bad(cmd, format!("`{name}` could not be copied")))?;
+        let copy_occurrence = made["occurrence"].as_u64();
+        s.doc_mut().remove_occurrences(&std::collections::BTreeSet::from([occurrence]));
+        s.refresh();
+        let copy = {
+            let state = s.model.state();
+            let frames = s.doc.body_frames_with_source(&state);
+            let first = copy_occurrence.map(|o| vec![o]);
+            let found = frames.iter().filter(|f| f.2 == copy_comp && first.as_ref().is_none_or(|p| f.3.last() == p.last())).nth(index.unwrap_or(0));
+            found.map(|f| f.0.clone())
+        }
+        .ok_or_else(|| bad(cmd, format!("`{name}` could not be found in its copy")))?;
+        if is_target {
+            target_component = Some(copy_comp);
+        }
+        done.push((name.clone(), copy.clone(), Vec3::new(world[3][0], world[3][1], world[3][2])));
+        names.push(copy);
+    }
+    let mut it = names.into_iter();
+    let target = it.next().unwrap_or_else(|| target.to_string());
+    let tools: Vec<String> = it.collect();
+    for (from, to, anchor) in &done {
+        let text = format!(
+            "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
+        );
+        let id = s.doc_mut().allocate_id()?;
+        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false });
+    }
+    Ok((target, tools, done))
 }
 
 fn combine(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3425,6 +3600,10 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`offset_radius` must be positive"));
         }
     }
+    let keep_tools = bool_(p, "keep_tools").unwrap_or(false);
+    // A body that is one of several placements of a part is made independent first, so the
+    // combine takes this placement only.
+    let (target, tools, made_independent) = separate_placements(s, cmd, &target, tools, keep_tools, op == Operation::Join)?;
     // Where the one tool goes against the target (#23542).
     let placement = super::joints::constraint::combine_placement(s, p, &target, &tools, cmd)?;
     let mut out = add_feature(
@@ -3434,7 +3613,7 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
             target: target.clone().into(),
             tools: tools.into_iter().map(BodyName).collect(),
             operation: op,
-            keep_tools: bool_(p, "keep_tools").unwrap_or(false),
+            keep_tools,
             offset,
             offset_edges,
             offset_faces,
@@ -3442,6 +3621,9 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
             placement,
         },
     )?;
+    if !made_independent.is_empty() {
+        out["independent"] = json!(made_independent.iter().map(|(from, to, _)| json!({"body": from, "copy": to})).collect::<Vec<_>>());
+    }
     // How free a placed tool is left: 0 when its rules fix it (#23542).
     if let Some(Ok(placed)) = out["feature"].as_u64().and_then(|id| s.model.combine_placement(&s.doc, id)) {
         out["dof"] = json!(placed.dof);

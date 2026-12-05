@@ -371,6 +371,19 @@ pub fn cargo() -> Command {
     c
 }
 
+/// `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, as CI runs it, in a target
+/// directory of its own (`<target>/clippy`). Sharing the tests' target directory, a clippy run
+/// after a test build (or the other way round) sometimes found `ring` changed and rebuilt it and
+/// everything above it, `ureq` to the engine and the UI: about 5 minutes of clippy and 25 of test
+/// build on a run that changed nothing.
+pub fn clippy_workspace() -> (Command, &'static str) {
+    let mut c = cargo();
+    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| root().join("target"));
+    c.env("CARGO_TARGET_DIR", target.join("clippy"));
+    c.args(["clippy", "--workspace", "--all-targets", "--profile", "ci", "--", "-D", "warnings"]);
+    (c, "cargo clippy --workspace --all-targets --profile ci -- -D warnings")
+}
+
 pub(crate) fn run(mut cmd: Command, what: &str) -> Result<(), String> {
     eprintln!("$ {what}");
     let status = cmd.status().map_err(|e| format!("{what}: failed to spawn: {e}"))?;

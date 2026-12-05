@@ -3339,3 +3339,461 @@ fn export_animation_recreates_gpu_sequence_on_model_key_change_and_two_pass_gif(
     drop(g);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A grounded pivot `A` and an arm `B` on a revolute joint `Turn` about the z axis at the
+/// origin, the arm reaching to y 30: the numbers Route Check reports over a full turn of the arm
+/// follow by hand.
+fn arm() -> Session {
+    let mut s = Session::default();
+    for name in ["A", "B"] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -2], "radius": 4, "height": 12, "body_name": "Pivot"}));
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 3], "radius": 3, "height": 7, "body_name": "Bearing"}));
+    run(&mut s, "solid.box", json!({"corner": [-2.5, 0, 3], "length": 5, "width": 30, "height": 4, "body_name": "Arm"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "A:1", "grounded": true}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "flip": true, "name": "Turn", "a": {"occurrence": "A", "face": [0, 0, 10], "x": [1, 0, 0]}, "b": {"occurrence": "B", "face": [0, 0, 10], "x": [1, 0, 0]}}),
+    );
+    s
+}
+
+#[test]
+fn route_check_reports_the_length_envelope_over_a_full_turn() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}], "joint": "Turn", "from": 0, "to": 360, "samples": 5}),
+    );
+    // The arm's anchor is 30 mm from the axis, the ground anchor 10 mm beside it: over a full
+    // turn their distance is sqrt(1000) at the ends and 40 and 20 mm at the sides, whichever way
+    // the joint turns.
+    let end = (1000.0f64).sqrt();
+    let at = |i: usize| checked["lengths_mm"][i].as_f64().unwrap_or(f64::NAN);
+    assert!((at(0) - end).abs() < 1e-6 && (at(4) - end).abs() < 1e-6, "{checked}");
+    for i in 0..5 {
+        assert!((at(i) - end).abs() < 1e-6 || (at(i) - 40.0).abs() < 1e-6 || (at(i) - 20.0).abs() < 1e-6, "{checked}");
+    }
+    assert!((checked["length"]["min_mm"].as_f64().unwrap_or(f64::NAN) - 20.0).abs() < 1e-6, "{checked}");
+    assert!((checked["length"]["max_mm"].as_f64().unwrap_or(f64::NAN) - 40.0).abs() < 1e-6, "{checked}");
+    assert!((checked["length"]["swing_mm"].as_f64().unwrap_or(f64::NAN) - 20.0).abs() < 1e-6, "{checked}");
+    assert_eq!(checked["anchors"].as_u64(), Some(2));
+    assert_eq!(checked["samples"].as_u64(), Some(5));
+    assert!(checked["worst"]["sample"].as_u64().is_some_and(|k| k == 1 || k == 3));
+    assert!((checked["worst"]["length_mm"].as_f64().unwrap_or(f64::NAN) - 40.0).abs() < 1e-6, "{checked}");
+    assert!(checked["shortest"]["sample"].as_u64().is_some_and(|k| k == 1 || k == 3));
+    assert!((checked["shortest"]["length_mm"].as_f64().unwrap_or(f64::NAN) - 20.0).abs() < 1e-6, "{checked}");
+    assert!(checked["turns"].as_array().is_some_and(std::vec::Vec::is_empty), "{checked}");
+    assert!(checked["stopped_at"].is_null(), "{checked}");
+}
+
+#[test]
+fn route_check_reports_the_turn_at_a_middle_anchor() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [10, 0, 5]},
+                {"occurrence": "B", "point": [0, 15, 5]},
+                {"occurrence": "B", "point": [0, 30, 5]}
+            ],
+            "radius": 10,
+            "joint": "Turn",
+            "from": 0,
+            "to": 360,
+            "samples": 5
+        }),
+    );
+    // The middle anchor and the arm's end are both on the arm, 15 mm apart. Where the arm
+    // points along x, the ground anchor, the middle anchor and the arm's end lie on one line:
+    // the route runs straight through, no turn. Where the arm points along y, the route turns
+    // by the angle between its legs there: acos(15 / sqrt(325)) ≈ 33.69°. The route's length
+    // runs from 20 mm (the anchors in line) to 40 mm (folded).
+    let across = (15.0f64 / (325.0f64).sqrt()).acos();
+    assert_eq!(checked["turns"].as_array().map(Vec::len), Some(1));
+    let turn = &checked["turns"][0];
+    assert_eq!(turn["anchor"].as_u64(), Some(1));
+    assert!((turn["max_deg"].as_f64().unwrap_or(f64::NAN) - across.to_degrees()).abs() < 1e-9, "{checked}");
+    assert!(turn["at_sample"].as_u64().is_some_and(|k| k == 0 || k == 2 || k == 4));
+    assert!((turn["radius_mm"].as_f64().unwrap_or(f64::NAN) - 10.0).abs() < 1e-9, "{checked}");
+    assert!((turn["arc_mm"].as_f64().unwrap_or(f64::NAN) - 10.0 * across).abs() < 1e-9, "{checked}");
+    assert!((turn["bulge_mm"].as_f64().unwrap_or(f64::NAN) - 10.0 * (1.0 - (across / 2.0).cos())).abs() < 1e-9, "{checked}");
+    assert!((checked["length"]["min_mm"].as_f64().unwrap_or(f64::NAN) - 20.0).abs() < 1e-6, "{checked}");
+    assert!((checked["length"]["max_mm"].as_f64().unwrap_or(f64::NAN) - 40.0).abs() < 1e-6, "{checked}");
+}
+
+/// `round` marks a corner the cable may round past at its radius. Two 10 mm legs at a right
+/// angle, rounded at R5: each span keeps 10 − 5 mm and the arc adds 5π/2, so the centreline
+/// is 10 + 5π/2 at both poses (the anchors sit on the grounded part, so the joint moves
+/// nothing). The polyline report stays as it was.
+#[test]
+fn route_check_rounds_a_marked_corner_into_the_length() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [0, 0, 0]},
+                {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let rounded = &checked["rounded"];
+    assert_eq!(rounded["corners"], json!([1]));
+    let expected = 10.0 + 5.0 * std::f64::consts::PI / 2.0;
+    for sample in rounded["samples"].as_array().into_iter().flatten() {
+        assert_eq!(sample["result"], "fits", "{checked}");
+        assert!((sample["length_mm"].as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-9, "{checked}");
+    }
+    assert!((rounded["length"]["min_mm"].as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-9, "{checked}");
+    assert!((rounded["length"]["swing_mm"].as_f64().unwrap_or(f64::NAN)).abs() < 1e-9, "{checked}");
+    assert_eq!(checked["lengths_mm"], json!([20.0, 20.0]));
+}
+
+/// Two bends share the span between them: at R4 each right-angle bend takes 4 mm of straight
+/// off each span it joins, so the shared span must hold 8 mm. At 7 mm the route is short by
+/// 1 mm and gets no length; at 8 the arcs would join tangentially with no straight between
+/// them, which the numbers cannot settle, so the pose reads unresolved; at 9 one straight mm
+/// remains. The two bends lie in different planes.
+#[test]
+fn route_check_needs_the_shared_span_to_hold_both_bends() {
+    for (shared, expected) in [(7.0, "short_span"), (8.0, "unresolved_span"), (9.0, "fits")] {
+        let mut s = arm();
+        let checked = run(
+            &mut s,
+            "route.check",
+            json!({
+                "anchors": [
+                    {"occurrence": "A", "point": [0, 0, 0]},
+                    {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                    {"occurrence": "A", "point": [10, shared, 0], "round": true},
+                    {"occurrence": "A", "point": [10, shared, 10]}
+                ],
+                "radius": 4,
+                "joint": "Turn", "from": 0, "to": 90, "samples": 2
+            }),
+        );
+        let rounded = &checked["rounded"];
+        assert_eq!(rounded["corners"], json!([1, 2]));
+        for sample in rounded["samples"].as_array().into_iter().flatten() {
+            assert_eq!(sample["result"], expected, "{checked}");
+            if expected != "fits" {
+                assert_eq!(sample["span"], 1, "{checked}");
+            }
+            if expected == "short_span" {
+                assert!((sample["deficit_mm"].as_f64().unwrap_or(f64::NAN) - 1.0).abs() < 1e-9, "{checked}");
+            }
+        }
+        if expected == "fits" {
+            let length = 13.0 + 4.0 * std::f64::consts::PI;
+            assert!((rounded["length"]["max_mm"].as_f64().unwrap_or(f64::NAN) - length).abs() < 1e-9, "{checked}");
+        } else {
+            assert!(rounded.get("length").is_none(), "{checked}");
+        }
+    }
+}
+
+/// A corner without `round` stays on the path: only the marked corner's arc replaces its
+/// corner, and the unmarked one keeps its span whole on the end no arc takes from. The
+/// straights are 5 + 5 + 10 with the R5 arc: 20 + 5π/2.
+#[test]
+fn route_check_leaves_an_unmarked_corner_on_the_path() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [0, 0, 0]},
+                {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 10, 0]},
+                {"occurrence": "A", "point": [20, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let rounded = &checked["rounded"];
+    assert_eq!(rounded["corners"], json!([1]));
+    let expected = 20.0 + 5.0 * std::f64::consts::PI / 2.0;
+    for sample in rounded["samples"].as_array().into_iter().flatten() {
+        assert_eq!(sample["result"], "fits", "{checked}");
+        assert!((sample["length_mm"].as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-9, "{checked}");
+    }
+}
+
+/// Every pose is judged on its own spans: over the same motion, the pose with the larger
+/// turn fits (its shorter leg is 10 mm) while the pose with the smaller turn does not (its
+/// outgoing leg is 1 mm, shorter than the 5/3 mm the arc takes off it).
+#[test]
+fn route_check_judges_each_pose_on_its_own_spans() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [-10.6, -10.8, 0]},
+                {"occurrence": "A", "point": [-10.6, -0.8, 0], "round": true},
+                {"occurrence": "B", "point": [0, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let samples = &checked["rounded"]["samples"];
+    assert_eq!(samples[0]["result"], "fits", "{checked}");
+    assert_eq!(samples[1]["result"], "short_span", "{checked}");
+    assert_eq!(samples[1]["span"], 1, "{checked}");
+    assert!((samples[1]["deficit_mm"].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6, "{checked}");
+    assert!(checked["rounded"].get("length").is_none(), "{checked}");
+}
+
+/// `round` on an end of the route, or on a corner with no radius to round at, is refused
+/// before the motion is walked.
+#[test]
+fn route_check_refuses_round_on_an_end_or_without_a_radius() {
+    let mut s = arm();
+    let e = s
+        .execute(
+            "route.check",
+            &json!({"anchors": [
+                {"occurrence": "A", "point": [0, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 0, 0]}
+            ], "radius": 5, "joint": "Turn", "from": 0, "to": 90}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("anchor 0 is an end of the route"), "{e}");
+    let e = s
+        .execute(
+            "route.check",
+            &json!({"anchors": [
+                {"occurrence": "A", "point": [0, 0, 0]},
+                {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 10, 0]}
+            ], "joint": "Turn", "from": 0, "to": 90}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("anchor 1 is marked `round` with no bend radius"), "{e}");
+}
+
+/// Without a corner marked `round` the reply is the same as before, flag or no flag,
+/// including with the spare-length and clearance reports.
+#[test]
+fn route_check_without_round_replies_as_it_did() {
+    let mut s = arm();
+    let mut motion = json!({"radius": 10, "cut_length": 40, "od": 2, "against": ["A"], "joint": "Turn", "from": 0, "to": 360, "samples": 5});
+    motion["anchors"] = json!([
+        {"occurrence": "A", "point": [10, 0, 5]},
+        {"occurrence": "B", "point": [0, 15, 5]},
+        {"occurrence": "B", "point": [0, 30, 5]}
+    ]);
+    let plain = run(&mut s, "route.check", motion.clone());
+    motion["anchors"] = json!([
+        {"occurrence": "A", "point": [10, 0, 5], "round": false},
+        {"occurrence": "B", "point": [0, 15, 5], "round": false},
+        {"occurrence": "B", "point": [0, 30, 5], "round": false}
+    ]);
+    let flagged = run(&mut s, "route.check", motion);
+    assert_eq!(plain, flagged);
+    assert!(plain.get("rounded").is_none(), "{plain}");
+}
+
+#[test]
+fn route_check_refuses_what_is_no_route() {
+    let mut s = arm();
+    let a = json!({"occurrence": "A", "point": [10, 0, 5]});
+    let b = json!({"occurrence": "B", "point": [0, 30, 5]});
+    // One anchor is no route.
+    assert!(s.execute("route.check", &json!({"anchors": [a.clone()], "joint": "Turn", "from": 0, "to": 360})).is_err());
+    // An anchor without its point.
+    assert!(s.execute("route.check", &json!({"anchors": [{"occurrence": "A"}, b], "joint": "Turn", "from": 0, "to": 360})).is_err());
+    // A bend radius that allows no bend.
+    assert!(s.execute("route.check", &json!({"anchors": [a, b], "radius": 0, "joint": "Turn", "from": 0, "to": 360})).is_err());
+    // An anchor on no occurrence.
+    assert!(
+        s.execute("route.check", &json!({"anchors": [a, {"occurrence": "No part", "point": [0, 30, 5]}], "joint": "Turn", "from": 0, "to": 360}))
+            .is_err()
+    );
+    // No motion to sample.
+    assert!(s.execute("route.check", &json!({"anchors": [a, b]})).is_err());
+}
+
+#[test]
+fn route_check_reports_the_spare_length_and_its_deepest_loop() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [10, 0, 5]},
+                {"occurrence": "B", "point": [0, 15, 5]},
+                {"occurrence": "B", "point": [0, 30, 5]}
+            ],
+            "radius": 10,
+            "cut_length": 45,
+            "joint": "Turn",
+            "from": 0,
+            "to": 360,
+            "samples": 5
+        }),
+    );
+    // The route needs 20 mm where the anchors lie in line and 40 mm folded, so a cable cut at
+    // 45 mm has 25 mm spare at the short pose. The 15 mm span on the arm is where that spare
+    // loops deepest: 40 mm of cable on a 15 mm chord, about 14.4 mm deep.
+    let across = (325.0f64).sqrt() + 15.0;
+    let excess = checked["excess_mm"].as_array().unwrap();
+    for (got, want) in excess.iter().zip([45.0 - across, 5.0, 45.0 - across, 25.0, 45.0 - across]) {
+        assert!((got.as_f64().unwrap_or(f64::NAN) - want).abs() < 1e-6, "{checked}");
+    }
+    assert_eq!(checked["shortest"]["sample"].as_u64(), Some(3));
+    assert!((checked["shortest"]["length_mm"].as_f64().unwrap_or(f64::NAN) - 20.0).abs() < 1e-6, "{checked}");
+    assert_eq!(checked["slack_loop"]["span"].as_u64(), Some(1), "{checked}");
+    assert_eq!(checked["slack_loop"]["at_sample"].as_u64(), Some(3), "{checked}");
+    let depth = checked["slack_loop"]["depth_mm"].as_f64().unwrap_or(f64::NAN);
+    assert!((14.3..=14.6).contains(&depth), "{checked}");
+}
+
+#[test]
+fn route_check_reports_the_tubes_clearance_to_a_part() {
+    let mut s = arm();
+    // A wall the arm swings toward: its face 50 mm from the axis, the arm's end reaching 30 mm
+    // out. The tube ends flat at the arm's end, 20 mm from the wall where the arm points at it;
+    // the cross-section's chord comes off the reported gap, so it reads a little under 20 mm.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Wall"}));
+    run(&mut s, "solid.box", json!({"corner": [50, -50, -50], "length": 10, "width": 100, "height": 100, "body_name": "Wall"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Wall:1", "grounded": true}));
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}],
+            "od": 6,
+            "against": ["Wall"],
+            "joint": "Turn",
+            "from": 0,
+            "to": 360,
+            "samples": 5
+        }),
+    );
+    let clearance = &checked["clearance"];
+    let chord = 3.0 * (1.0 - (std::f64::consts::PI / 16.0).cos());
+    assert!((clearance["min_mm"].as_f64().unwrap_or(f64::NAN) - (20.0 - chord)).abs() < 1e-9, "{checked}");
+    assert!(clearance["at_sample"].as_u64().is_some_and(|k| k == 1 || k == 3), "{checked}");
+    assert_eq!(clearance["part"].as_str(), Some("Wall:1"), "{checked}");
+    assert!((clearance["at"][0].as_f64().unwrap_or(f64::NAN) - 50.0).abs() < 1e-6, "{checked}");
+    // The nearest point on the wall faces the tube's flat end, within its 3 mm radius of the
+    // arm's end at (0, 5).
+    let (y, z) = (clearance["at"][1].as_f64().unwrap_or(f64::NAN), clearance["at"][2].as_f64().unwrap_or(f64::NAN) - 5.0);
+    assert!(y * y + z * z <= 9.0 + 1e-6, "{checked}");
+    assert!(clearance["stopped_at"].is_null(), "{checked}");
+    // `od` and `against` come together.
+    assert!(
+        s.execute("route.check", &json!({"anchors": [{"occurrence": "A", "point": [10, 0, 5]}], "od": 6, "joint": "Turn", "from": 0, "to": 360}))
+            .is_err()
+    );
+    assert!(s.execute("route.check", &json!({"anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}], "against": ["Wall"], "joint": "Turn", "from": 0, "to": 360})).is_err());
+}
+
+#[test]
+fn route_check_names_the_mesh_body_it_cannot_measure() {
+    let mut s = arm();
+    run(&mut s, "component.create", json!({"name": "Fixture"}));
+    // The entered occurrence and the body under it have different names.
+    let fixture = s.doc.find_component("Fixture").unwrap();
+    let imported = s
+        .doc_mut()
+        .add_feature(
+            solidcraft_doc::FeatureKind::MeshImport {
+                file: "guard.stl".into(),
+                meshes: vec![solidcraft_doc::MeshData {
+                    name: "Scanned guard".into(),
+                    positions: vec![50.0, 0.0, 0.0, 50.0, 10.0, 0.0, 50.0, 0.0, 10.0].into(),
+                    triangles: vec![0, 1, 2].into(),
+                    color: None,
+                    corner_normals: Default::default(),
+                }],
+            },
+            Some("Imported guard"),
+        )
+        .unwrap();
+    s.doc_mut().feature_mut(imported).unwrap().component = fixture;
+    s.refresh();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    assert!(s.model.state().body("Scanned guard").unwrap().body.is_mesh());
+
+    let sweep = super::contact_sweep::ContactGeometry::of_sets(&s, &[vec![occ(&s, "Fixture")]]).err().expect("contact mesh body must be refused");
+    assert!(
+        matches!(
+            sweep,
+            crate::EngineError::BadParams { ref cmd, ref msg }
+                if cmd == "contact.sweep" && msg == "contact sweep does not support mesh bodies; disable their contact set to move them"
+        ),
+        "{sweep}"
+    );
+    let route = s
+        .execute(
+            "route.check",
+            &json!({
+                "anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}],
+                "od": 6,
+                "against": ["Fixture:1"],
+                "joint": "Turn",
+                "from": 0,
+                "to": 90,
+                "samples": 2
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            route,
+            crate::EngineError::BadParams { ref cmd, ref msg }
+                if cmd == "route.check" && msg.contains("`Scanned guard`") && msg.contains("`against`")
+        ),
+        "{route}"
+    );
+}
+
+#[test]
+fn route_check_clearance_stops_and_refuses_what_it_cannot_follow() {
+    let mut s = arm();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Wall"}));
+    run(&mut s, "solid.box", json!({"corner": [50, -50, -50], "length": 10, "width": 100, "height": 100, "body_name": "Wall"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Wall:1", "grounded": true}));
+    let anchors = json!([{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}]);
+    // A budget that is gone at once stops the clearance with no measurement: the reply keeps
+    // the stop instead of losing the clearance.
+    let stopped = run(
+        &mut s,
+        "route.check",
+        json!({"anchors": anchors, "od": 6, "against": ["Wall"], "budget_s": 0.000000001, "joint": "Turn", "from": 0, "to": 360, "samples": 5}),
+    );
+    assert!(stopped["clearance"]["min_mm"].is_null(), "{stopped}");
+    assert_eq!(stopped["clearance"]["stopped_at"].as_u64(), Some(0), "{stopped}");
+    // A study that keys a parameter rebuilds parts as it plays: the checked meshes would be
+    // from before the rebuild, so clearance is refused.
+    run(&mut s, "parameters.add", json!({"name": "reach", "expression": "30 mm"}));
+    run(&mut s, "motion.study", json!({"name": "Grow", "steps": 4, "params": [{"step": 2, "name": "reach", "value": "40 mm"}]}));
+    assert!(s.execute("route.check", &json!({"anchors": anchors, "od": 6, "against": ["Wall"], "study": "Grow", "samples": 3})).is_err());
+}

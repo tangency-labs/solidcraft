@@ -44,6 +44,8 @@ mod animation;
 pub(crate) mod associative;
 #[path = "contact_sweep.rs"]
 pub(crate) mod contact_sweep;
+#[path = "route_check.rs"]
+mod route_check;
 #[path = "motion_sweep.rs"]
 mod sweep;
 
@@ -212,6 +214,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&FIND_LIMITS_CONTRACT)
         .output(output_schema_for::<FindLimitsResult>)
         .params(sweep::FIND_LIMITS_DOC),
+    CommandSpec::new("route.check", "Route Check", crate::checked!("route.check", route_check::check))
+        .icon("trace")
+        .noundo()
+        .contract(&TypedContract::<crate::schema::route_check::RouteCheckParams>::new())
+        .output(output_schema_for::<crate::schema::route_check::RouteChecked>)
+        .params(route_check::DOC),
     CommandSpec::new("motion.list", "List Motion Studies", crate::checked!("motion.list", list_studies))
         .icon("list")
         .noundo()
@@ -666,6 +674,11 @@ fn drive_with_contact_within(
     stop_at_budget: bool,
 ) -> Result<(Value, joints::Solution)> {
     let baseline = s.doc.clone();
+    // #25873: a solve moves a shown view's shown placement along with the design. The trials below
+    // reset the design to `baseline` over and over, so the moves the drive started with go back at
+    // the top of every placement: each solve composes the follow once over the whole move, and the
+    // free moves a moved part loses are dropped afresh.
+    let moves0 = (s.pending_moves.clone(), s.exploded.clone(), s.pending_move_records.clone());
     let start: Vec<(u64, Vec<f64>)> =
         want.iter().map(|(id, _)| (*id, s.doc.assembly.joints.iter().find(|j| j.id == *id).map(|j| j.values.clone()).unwrap_or_default())).collect();
     // Closed loops follow the driven values from where they start.
@@ -681,6 +694,9 @@ fn drive_with_contact_within(
     let set = |s: &mut Session, t: f64| {
         // Trial order must not affect free anchors or linked joint placements.
         s.doc = baseline.clone();
+        s.pending_moves.clone_from(&moves0.0);
+        s.exploded.clone_from(&moves0.1);
+        s.pending_move_records.clone_from(&moves0.2);
         let doc = s.doc_mut();
         for ((id, a), (_, b)) in start.iter().zip(want) {
             if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == *id) {

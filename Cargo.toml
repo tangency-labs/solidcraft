@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.54.0"
+version = "0.56.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -28,6 +28,7 @@ solidcraft-feature-sheet-metal = { path = "crates/feature-sheet-metal" }
 solidcraft-feature-drawing = { path = "crates/feature-drawing" }
 solidcraft-feature-holes = { path = "crates/feature-holes" }
 solidcraft-feature-frames = { path = "crates/feature-frames" }
+solidcraft-feature-route = { path = "crates/feature-route" }
 solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid" }
 solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit" }
 solidcraft-feature-fabrication = { path = "crates/feature-fabrication" }

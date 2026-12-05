@@ -1040,6 +1040,105 @@ rules, canvases or placements, or a message that quotes the old name, is still e
 feature evaluated) to 1.2 ms (none); with the plate's width a sketch dimension's parameter, from
 18660 ms to 1.4 ms.
 
+## Boundary Surface through 3D sketch splines: each side proved once a span (2026-12-04, #26358)
+
+A boundary surface through a network of 3D sketch splines took tens of seconds, and the time
+grew with the fit points of its four outer curves, not with the surface. A canopy 1.1 m by
+1.78 m through 13 × 7 splines took 33.6 s, all but 0.1 s of it in one kernel query,
+`curve_face_gap_bound`, run 864 times.
+
+After the surface is built, each side's drawn curve is proved to lie within its edges'
+tolerance (#16510, `input_gap` in `crates/kernel/src/boundary_network.rs`). The proof took a 3D
+sketch curve as the points the surface is fitted to, 24 for each span of a drawn spline, and
+ran once for every line between two of them. A proof costs the same for a short line as for a
+whole span: 257 nearest-point searches on the surface, the first a global search over its
+control net, then the enclosure of the gap over at least 32 pieces. So one span, a single
+cubic, cost 24 proofs, and a network's proofs were 24 times the spans of its four sides.
+
+A side is now proved against the 3D sketch path's own curves (`CurveSource::Path`,
+`path_pieces`): each span of a drawn spline, each arc, each line, one proof a curve. The
+surface is fitted to the same points as before, and the kernel's proof is the same.
+
+`solidcraft-cli run` of a script that draws the splines and builds the surface, `profiling`
+builds of `main` (0796c7d6c6) and of this change run alternately, three runs each, on an Apple
+M3 Pro (11 cores, load average 6 to 12 from the system's file indexing). Medians and ranges of
+the `surface.boundary` command:
+
+| Network | Proofs before | Proofs now | `main` | Now |
+|---|---:|---:|---|---|
+| Canopy, 5 × 4 splines | 336 | 14 | 8.61 s (8.49–8.87) | 0.72 s (0.70–0.77) |
+| Canopy, 7 × 5 | 480 | 20 | 17.60 s (17.18–17.79) | 0.71 s (0.70–0.78) |
+| Canopy, 9 × 5 | 576 | 24 | 22.35 s (21.95–23.24) | 0.84 s (0.82–0.88) |
+| Canopy, 13 × 7 | 864 | 36 | 33.63 s (33.61–33.76) | 0.98 s (0.96–0.99) |
+| 200 mm panel, 4 × 3 splines, 14 spans on its sides | 336 | 14 | 3.54 s (3.44–3.54) | 0.25 s (0.18–0.26) |
+| 200 mm panel, 4 × 3 splines, 96 spans on its sides | 2,304 | 96 | 16.31 s (15.98–16.67) | 0.67 s (0.66–0.68) |
+
+The canopy's script is in #26358; every fit point of it is a crossing. The design that showed
+the problem (13 × 7 splines, a 201 × 319 control net) went from 84.9 s to 4.8 s for the whole
+run, 1,056 proofs to 44 (one run each).
+`benchmark_network_of_drawn_splines` (`crates/kernel/src/boundary_network.rs`) builds the
+canopy both ways in one process, alternating: 9.3 s (9.2–9.6) against 0.67 s (0.66–0.70) for
+5 × 4, and 32.6 s (32.5–33.5) against 0.99 s (0.98–1.03) for 13 × 7.
+
+The surface is the same: one face each, the same area to the last digit printed
+(2,044,045.095397 mm² for 13 × 7), and a STEP export that matches line for line, the split
+of the canopy by a closed 3D spline included. What changes is what the edges' tolerance
+states. It was twice the proved distance of those lines from the surface, so it carried each
+line's sag from the spline. It is twice the proved distance of the spline itself: 0.110 mm
+became 0.015 mm for the 5 × 4 canopy, 0.0125 mm became 0.0021 mm for 13 × 7 (the one
+number that differs in the STEP files, their uncertainty), and 0.023 mm became 0.014 mm in
+the design that showed the problem.
+
+A split of such a face by a closed 3D spline is not faster (3.5 s for 23 fit points, 13.2 s
+for 89 on the 13 × 7 canopy, as on `main`): that is the surface intersection of each span's
+strip with the face, #26359.
+
+## A modelled Thread on holes: every wall set to size in one face move, then one cut (2026-12-04)
+
+A modelled Thread feature on several holes took time that grew with the square of its faces. A
+120 × 200 × 13 mm plate with 4 mm holes 20 mm apart, threaded M4x0.7, took 68 s for 6 holes and
+269 s for 12. Each hole's wall is first set to the thread's size by a face move (`sized_face`,
+`kernel::offset_faces`), then its groove is cut. The holes went one at a time, so the face move
+of the k-th hole ran on a body that already had k − 1 grooves. The face move copies the whole
+body, bounds the trim curves of every face again and checks that the body faces outward. The
+grooves' helical faces are most of that work: 12 holes with 6 of them threaded took 70 s, as 6
+holes all threaded did (69 s). Threading 5 holes, then a 6th in a second feature, took 49.3 s
+and 21.9 s; the 6th hole alone takes 1.5 s.
+
+A Thread feature now cuts internal threads on holes that lie apart as a pattern of tapped holes
+does (`cut_apart_taps`): it sets every wall to size first, joins the grooves into one tool, and
+cuts them with one boolean and one check. The grooves keep the feature's flank style.
+
+The walls also move to size together (`sized_faces`). A face move works on the whole body, so one
+move per wall still cost each wall the body's size: 0.57 s a wall with 6 holes, 0.82 to 0.88 s
+with 12, 10.0 s of the feature's 23.9 s. Walls whose moves differ by no more than `AT_SIZE` (1e-6
+mm) now share one move. One thread's holes measure radii a few bits apart: grouped by exact
+distance, 12 holes made 3 moves and 4 holes 4. A group of external threads (`cut_grouped`) moves
+its faces the same way.
+
+Release builds on a 14-core Mac, run with the command-line tool. `main` (41d4326ba3) and one move
+per wall (131ee45ca5 with the grouped cut) ran alternately, load average under 8. One face move is
+this change on ae46216a22, 6 and 12 holes alternating. The thread code and the face move are the
+same on both bases. `main` at ae46216a22 took 71.8 s for 6 holes and 283.1 s for 12 (one run
+each, load average up to 16).
+
+| Holes threaded | `main` | One move per wall | One face move |
+|---|---|---|---|
+| 1 | 1.6 s | 1.5 s | 1.5 s |
+| 6 | 68.2 s (67.8 to 69.6, 3 runs) | 10.1 s (10.0 to 10.3, 3 runs) | 9.1 s (9.1 to 9.3, 3 runs) |
+| 12 | 269.4 s | 23.3 s | 18.3 s (18.2 to 18.3, 3 runs) |
+| 54 | not run | 218.3 s | not run |
+
+The times are the Thread feature's. A whole run of the 6-hole plate took 10.0 to 10.2 s and the
+12-hole plate 20.0 s (3 runs each), 1.99 times as long. The one face move took 2.29 s for 6 walls
+and 4.55 s for 12, 0.38 s a wall at both. At 6 and 12 holes the plate's volume, area, face count
+and edge count match `main`: 311,212.60 and 310,425.20 mm³.
+
+The walls still go one at a time where the grooves can't share a cut: tools that meet, chamfered
+ends, a thread run to a hole's bottom, a taper thread, a hole narrowed first, and a build with
+validation other than each feature. Each wall there still pays for the grooves before it; that
+cost is the kernel's face move.
+
 ## Mirror: a body of planes and splines is its record reflected (2026-12-03)
 
 Mirroring a body made a new body in SMLib: the body's SMLib form, `SmBrep::Transform` on a copy
@@ -1587,8 +1686,10 @@ view and the two projected from it were drawn from nothing. Two things were thro
 drawn again can use:
 
 1. **The prepared bodies went once the sheet was drawn.** They now stay with the drawing, without
-   the meshes, which are most of the bytes (and without the bodies themselves past 200,000 faces;
-   what `hlr` can't draw stays known either way).
+   the meshes, and without the bodies themselves once they hold more than 256 MiB as
+   `hlr::Prepared::heap_bytes` estimates it (what `hlr` can't draw stays known either way). The
+   cap was first 200,000 faces, which let a 2,244-body assembly keep about 7.5 GB: a face's trim
+   is sampled whatever the face's size, so the faces alone don't say what a body holds.
 2. **`hlr` drew each scene again.** A scene's hidden lines do not depend on the view's scale or on
    what the view shows of them (hidden lines, tangent edges' style), only on its bodies, where they
    stand, and the direction of sight. What `hlr` drew is kept by those (up to 400,000 lines over
@@ -1650,3 +1751,68 @@ builds, display on, load average 8 to 23, medians with the range):
 The export's "before" was taken in a round with a load average over 65, and is high for that; the
 5 s of the section above is the calmer figure. The sheet exported as SVG has the same paths from
 both builds.
+
+## An assembly's views drawn from its meshes: no hidden pieces nobody draws (2026-12-04)
+
+Every view of an assembly of 2,244 bodies (194 distinct meshes) was refused with "the lines take
+more work than the limit allows", after 7 to 12 s. Its bodies are drawn from their meshes, and the
+mesh projection (`crates/engine/src/mesh_lines/scene.rs`) hit two of its limits:
+
+- It made every hidden piece of every line, and a view with hidden lines off drops them only
+  afterwards. Of the 2.0 to 2.1 million pieces a view of the assembly makes, 2.0 to 2.1 million are
+  hidden and 5,700 to 32,000 visible, against a limit of 1 million pieces.
+- Its occlusion work has a fixed limit of 200 million steps, whatever the scene's size. The
+  assembly's views need 223 to 378 million, about 100 to 180 for each of their 2.0 to 2.1 million
+  segments. With both limits lifted, the occlusion of a view takes 1.5 to 2.3 s.
+
+Now a view that draws no hidden lines makes no hidden pieces, and the work limit grows by 400
+for each segment (up to the 4 million segments allowed). The three views of the assembly are drawn:
+
+| View | Segments | Occlusion | Snapshot, all told |
+|---|---:|---:|---:|
+| front | 2,071,224 | 1.7 s | 11.4 s |
+| top | 2,032,004 | 2.0 s | 7.3 s |
+| iso | 2,138,838 | 2.9 s | 8.3 s |
+
+Most of the rest is meshing the bodies, 4.5 to 5.2 s, once for the views that follow. On the design
+of 104 bodies above, its four standard views take as long as before (3 runs each, alternating:
+2.21 to 2.50 s on main 3c0f5c97f2, 2.01 to 2.33 s with the change), and the sheet it exports as SVG
+draws the same lines: each straight line of it covers the same length in both, to 0.001 mm. A line
+two bodies' edges both lie on can be drawn by the other body's edge, in more pieces, because where
+lines lie on each other the mesh projection gave a stretch to the body with the nearest piece,
+hidden ones included. For the same reason a view without hidden lines reports fewer
+`covered_pieces`: a hidden piece under a visible one no longer counts.
+
+Apple M2 Max, `profiling` builds, display on.
+
+## A design change meshes and indexes only the bodies it changed (2026-12-04)
+
+On the Drawing sheet, a change to the design redrew the sheet's four views in about as long as
+drawing them the first time: 1.6 s against 1.7 s on a design of 104 bodies, whether the change
+touched two bodies or twenty. The first view after the change did most of it: it meshed every
+shown body again for the mesh projection, and welded each mesh and built its triangle tree again,
+though the change left all but a few bodies as they were. The sheet let go of the meshes after
+every redraw and on every change to the design.
+
+Now the sheet keeps each body's mesh, found again only for the very same body (the same record,
+split lines and mesh, showing the same placement) at the same tolerance, and what it made of each
+mesh for finding lines, found again for a mesh with the same contents at the same merge tolerance.
+Each is kept within 256 MiB.
+
+Changing a parameter and back, on the design of 104 bodies with spline skins, its four standard
+views on a sheet (3 rounds of 4 changes each, the builds alternating; main 340cd0f562; Apple M2
+Max, `profiling` builds, display on):
+
+| | Main | With the change |
+|---|---:|---:|
+| the sheet redrawn after a change | 1.57 to 1.68 s | 1.36 to 1.48 s |
+| of which the first view prepares | 555 to 635 ms | 375 to 424 ms |
+| heap held once drawn | 405 MB | 525 MB |
+
+The sheets the two builds export are the same. What is left of a change's redraw is the exact
+bodies prepared again (their estimate is 667 MB, over the 256 MiB the sheet keeps) and each view's
+hidden lines found again, as every view holds a body that changed.
+
+On an assembly of 2,244 bodies, its front, top and iso views take 9.6, 6.8 and 7.2 s with the
+change against 11.8, 8.5 and 7.5 s on main (one run each), and the heap held after them is the
+same (5.70 and 5.75 GB).

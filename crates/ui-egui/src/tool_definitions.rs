@@ -22,7 +22,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::expr("diameter", "Diameter", diameter, "").with_quantity(Quantity::Length),
                 Field::choice("pipe_type", "Type", hollow, &super::PIPE_TYPES),
                 Field::expr("wall", "Wall", wall, "").with_quantity(Quantity::Length).enabled(tube),
-                Field::choice("pp_op", "Operation", operation, &super::OP_LABELS),
+                Field::choice("pp_op", "Operation", operation, &super::OP_LABELS).reveals(&[super::targets::TARGETS]),
             ]
         }
         Kind::Scale { factor, per_axis, factor_x, factor_y, factor_z } => {
@@ -63,7 +63,9 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         Kind::OffsetPlane { offset } if !through_point => vec![Field::expr("offset", "Distance", offset, "")],
         Kind::TangentPlane { angle } if d.inputs.get(1).is_some_and(|i| !i.items.is_empty()) => vec![Field::expr("angle", "Angle", angle, "")],
         Kind::PathPlane { t, .. } | Kind::Construct { t: Some(t), .. } => vec![Field::expr("position", "Position (0 to 1)", t, "")],
-        Kind::MeshConvert { tolerance, repair } => vec![
+        Kind::MeshConvert { tolerance, method, repair } => vec![
+            Field::choice("mesh_convert_method", tr!("ui.mesh_convert.method"), method, &super::MESH_CONVERT_METHOD_LABELS)
+                .with_help(tr!("ui.mesh_convert.method_tip")),
             Field::expr("tolerance", "Tolerance", tolerance, ""),
             Field::section("mesh_convert_options", "Options", true, vec![Field::toggle("repair", "Repair mesh first", repair)]),
         ],
@@ -166,6 +168,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Plastic { .. }
         | Kind::Frame { .. }
         | Kind::EndCap { .. }
+        | Kind::EndPlate { .. }
         | Kind::Weld { .. }
         | Kind::Dogbone { .. }
         | Kind::TabSlot { .. }
@@ -181,6 +184,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Part { .. }
         | Kind::PartSize { .. }
         | Kind::Pulley { .. }
+        | Kind::Gear(_)
         | Kind::Generator(_)
         | Kind::Text { .. }
         | Kind::TextMove { .. }

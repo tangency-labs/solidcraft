@@ -421,6 +421,11 @@ enum Section<'a> {
     Chord(&'a [f64]),
     /// A radius law; the size is its larger end radius.
     Variable(f64),
+    /// A tangent conic between rails at the two setbacks.
+    Conic {
+        sizes: &'a [ChamferSize],
+        along: &'a [FaceId],
+    },
     /// Chamfers by their sizes, each first size along the face named (empty: the blend edge
     /// use's).
     Chamfer {
@@ -437,7 +442,7 @@ impl Section<'_> {
 
 /// The session's overflow-first switches ([`blend_edges`]): with them it stops, nothing
 /// built, when blends of several edges overflow their faces across cliffs (or, `classify_only`,
-/// always), and reports the overflowing edges and the mitred pairs.
+/// always), and reports the overflowing edges and the pairs that stay together.
 #[derive(Clone, Copy)]
 struct Overflow {
     classify_only: bool,
@@ -448,8 +453,8 @@ struct Overflow {
 struct Stopped {
     /// The edges whose blends overflow, when the session stopped for them.
     overflow: Option<Vec<EdgeId>>,
-    /// The edges of each two rounds mitred at a face's concave corner, two by two.
-    mitred: Vec<EdgeId>,
+    /// Pairs that must stay in the same pass, at a mitre or at an overflowing end.
+    coupled: Vec<[EdgeId; 2]>,
     /// The Roll-over corners the corners step refused, with [`RollOverStep::Classify`].
     roll_overs: Vec<RollOver>,
     /// The edges of each two blends whose bands cross only past free ends of their edges, two
@@ -1090,6 +1095,7 @@ fn prepare(
         (Section::Chord(sizes), _) => {
             s.prepare_per_edge_constant_distance(k, edges, sizes, &circular, 1, 1.0)
         }
+        (Section::Conic { sizes, along }, _) => s.prepare_conics_along(k, edges, sizes, along),
         (Section::Chamfer { sizes, along }, _) => {
             s.prepare_chamfers_along(k, edges, sizes, along).map(|_| ())
         }
@@ -1470,7 +1476,10 @@ fn pass_on(
                         && s.error_info().code == FilletErrorType::OverflowFirst as i32
                     {
                         stopped.overflow = Some(s.overflow_edges());
-                        stopped.mitred = s.mitred_edges();
+                        stopped.coupled = s.overflow_end_pairs();
+                        stopped
+                            .coupled
+                            .extend_from_slice(s.mitred_edges().as_chunks::<2>().0);
                     }
                     stopped.crossing = s.bands_crossing_past_ends().to_vec();
                     stopped.meeting = s.bands_meeting_at_free_ends().to_vec();
@@ -1764,17 +1773,20 @@ fn crossing_end_passes(
 
 /// The rounds of [`blend`] when blends of several edges overflow their faces (the first call
 /// stopped in `b`, `edges` its edges, `sizes` theirs, `overflowing` the edges whose blends it
-/// found to overflow, `mitred` the mitred pairs it found): the blends that overflow on their own
+/// found to overflow, `coupled` the pairs it must keep together): blends that overflow on their own
 /// (each edge's alone, classified in `b`, where nothing was built) and in the first call go
 /// first on `fresh` (the untouched input, copied before the first call; a copy keeps the order,
 /// so the edge at index i of `b` is at index i of `fresh`), the asked edges tagged ([`Picked`]).
+/// A blend whose classification alone fails (not a refusal: the kernel builds no geometry for
+/// it alone) goes as the first call found it, which blended it with the others (#10843). A
+/// blend refused alone is refused.
 /// A blend that overflows alone but not with the other asked blends (#22796: a round that
 /// alone runs on past its end into a notch, where with the round of the notch's side edge it
 /// turns the corner) stays with the others: going first, it would be built past its corner
 /// before the round it meets there. Each other asked edge is then what is left of it, the
 /// edges carrying its tag, rounded at its size in a second pass that is handed the faces the
 /// first made, so it meets the first rounds as one blend. An asked edge with nothing left is
-/// `dropped`. Two rounds mitred at a face's concave corner go first together. Where none goes
+/// `dropped`. Two rounds coupled at a mitre or an overflowing end go first together. Where none goes
 /// first, or all do, the edges are rounded together as before. Every pass turns as `turn`. The
 /// result is `fresh`, untagged.
 #[allow(clippy::too_many_arguments)] // the C API's overflow_first
@@ -1788,7 +1800,7 @@ fn overflow_first(
     turn: Turn,
     edge_turns: &[EdgeEndTurns],
     overflowing: &[EdgeId],
-    mitred: &[EdgeId],
+    coupled: &[[EdgeId; 2]],
     dropped: &mut [bool],
     contract: Contract,
 ) -> solidcore::Result<Result<Brep>> {
@@ -1821,7 +1833,18 @@ fn overflow_first(
             roll_over: RollOverStep::No,
             contract,
         };
-        match pass(k, b, alone, &mut stopped)? {
+        // (#10843) an edge whose blend alone fails (a corner arc of a plate's outline, whose
+        // trace alone has no section where it runs on into unblended sides) is not classified:
+        // it goes as the first call, which blended it with the others, found it
+        let mut unclassified = false;
+        let classification =
+            b.with_rollback_untouched(|probe| pass(k, probe, alone, &mut stopped), |_| false)?;
+        match classification {
+            Err(Refused::Error(Error::BlendFailed { class, .. }))
+                if stopped.overflow.is_none() && !class.is_refusal() =>
+            {
+                unclassified = true;
+            }
             Err(Refused::Error(why)) if stopped.overflow.is_none() => return Ok(Err(why)),
             Err(Refused::Corner(_)) => {
                 return Ok(Err(Error::Unsupported(
@@ -1837,15 +1860,13 @@ fn overflow_first(
             Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
         )?;
         if let Some(flag) = goes_first.get_mut(i) {
-            *flag =
-                stopped.overflow.is_some_and(|over| !over.is_empty()) && overflowing.contains(&e);
+            *flag = (unclassified || stopped.overflow.is_some_and(|over| !over.is_empty()))
+                && overflowing.contains(&e);
         }
     }
-    // a round mitred to one that goes first goes with it, through every mitre
+    // a round coupled to one that goes first goes with it, through every pair
     let place = |e: &EdgeId| edges.iter().position(|p| p == e);
-    // two by two (an odd last one is no pair)
-    let (mitred_pairs, _) = mitred.as_chunks::<2>();
-    let pairs: Vec<(usize, usize)> = mitred_pairs
+    let pairs: Vec<(usize, usize)> = coupled
         .iter()
         .filter_map(|[a, b]| Some((place(a)?, place(b)?)))
         .collect();
@@ -3933,7 +3954,7 @@ fn blend_on_body(
         let Some(fresh) = fresh else {
             return Ok(Err(Error::Exception));
         };
-        let mitred = std::mem::take(&mut stopped.mitred);
+        let coupled = std::mem::take(&mut stopped.coupled);
         let overflowing = stopped.overflow.take().unwrap_or_default();
         let mut first_picks = vec![false; picked.len()];
         return match overflow_first(
@@ -3946,7 +3967,7 @@ fn blend_on_body(
             turn,
             edge_turns,
             &overflowing,
-            &mitred,
+            &coupled,
             &mut first_picks,
             contract,
         )? {
@@ -4770,6 +4791,89 @@ fn carried_face_indices(
     Ok(Ok(out))
 }
 
+/// Whether `body` holds a planar face on the plane through `origin` with outward unit normal
+/// along `along` × `across` (the kernel's
+/// [`solidcore::blend::carried_face::plane_face_survives`]).
+///
+/// # Errors
+/// [`Error::Argument`] for non-finite frame vectors or collinear `along` and `across`; the
+/// kernel's refusals.
+pub fn plane_face_survives(
+    body: &Body,
+    origin: [f64; 3],
+    along: [f64; 3],
+    across: [f64; 3],
+) -> Result<bool> {
+    let finite = origin
+        .iter()
+        .chain(&along)
+        .chain(&across)
+        .all(|x| x.is_finite());
+    if !finite {
+        return Err(Error::Argument);
+    }
+    let pt = |a: [f64; 3]| solidcore::Point3::new(a[0], a[1], a[2]);
+    let vec = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    read_body("plane_face_survives", body, |k, b| {
+        solidcore::blend::carried_face::plane_face_survives(
+            k,
+            b,
+            pt(origin),
+            vec(along),
+            vec(across),
+        )
+    })
+}
+
+/// Whether any `(face, edge)` candidate in `rounded` (indexed by `rounded_order`) whose edge
+/// tangent at its middle aligns with `along` meets `other_face` on `body` (indexed by
+/// `body_order`) at an angle past `0.25°` (the kernel's
+/// [`solidcore::blend::carried_face::rolled_edge_samples`] and
+/// [`solidcore::blend::carried_face::any_sample_tilted_from_face`]).
+///
+/// # Errors
+/// [`Error::Argument`] for an out-of-range face or edge index or a non-finite `along`; the
+/// kernel's refusals.
+pub fn rolled_off_other_face(
+    body: &Body,
+    body_order: &crate::Order,
+    other_face: usize,
+    rounded: &Body,
+    rounded_order: &crate::Order,
+    candidates: &[(usize, usize)],
+    along: [f64; 3],
+) -> Result<bool> {
+    if !along.iter().all(|x| x.is_finite()) {
+        return Err(Error::Argument);
+    }
+    let other = crate::order::face(body_order, other_face)?;
+    let mut mapped = Vec::with_capacity(candidates.len());
+    for &(f, e) in candidates {
+        mapped.push((
+            crate::order::face(rounded_order, f)?,
+            crate::order::edge(rounded_order, e)?,
+        ));
+    }
+    if mapped.is_empty() {
+        return Ok(false);
+    }
+    let samples = read_body("rolled_edge_samples", rounded, |k, rb| {
+        Ok(Some(solidcore::blend::carried_face::rolled_edge_samples(
+            k,
+            rb,
+            &mapped,
+            Vec3::new(along[0], along[1], along[2]),
+        )?))
+    })?
+    .unwrap_or_default();
+    if samples.is_empty() {
+        return Ok(false);
+    }
+    read_body("any_sample_tilted_from_face", body, |k, bb| {
+        solidcore::blend::carried_face::any_sample_tilted_from_face(k, bb, other, &samples)
+    })
+}
+
 /// Not upstream: the equal chamfer or the constant round (`kind`) of `body`'s edges `edges`
 /// (through `order`, or the body's own edge order), `each` its distance back along both faces
 /// or its radius, built by carrying the blend on past the edges' ends until it leaves the part,
@@ -5389,6 +5493,46 @@ pub fn chamfer_sides_facing_with(
         contract,
         InTurn::No,
     )
+}
+
+/// Round the selected edges with a tangent conic between two face setbacks.
+/// Each edge's first face is the most upward-facing one, kept on one side
+/// through a tangent chain. `flip` swaps the setbacks across those same faces.
+///
+/// # Errors
+/// `Argument` for invalid sizes or picks, or a blend refusal if the rails or
+/// section cannot be built.
+pub fn fillet_two_distances(
+    body: &Body,
+    edges: &[usize],
+    distances: [f64; 2],
+    flip: bool,
+) -> Result<()> {
+    if edges.is_empty() || !distances.into_iter().all(size_ok) {
+        return Err(Error::Argument);
+    }
+    let [a, b] = distances;
+    let sizes = [ChamferSize::Distances(if flip { [b, a] } else { [a, b] })];
+    let contract = Contract::Closed;
+    with_body("fillet_two_distances", body, |k, b| {
+        let picked = match each_once(b.edge_list(), edges) {
+            Ok(picked) => picked,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some(along) = first_faces(k, b, None, &picked, Along::Facing([0.0, 0.0, 1.0]))? else {
+            return Ok(Err(Error::Argument));
+        };
+        let expect = Expect::under(k, b, Proof::default(), contract)?;
+        let section = Section::Conic {
+            sizes: &sizes,
+            along: &along,
+        };
+        let pass = together(&picked, section, Turn::Mitre, &[], &[], contract);
+        if let Err(e) = pass_or_refuse(k, b, pass)? {
+            return Ok(Err(e));
+        }
+        done(k, b, expect, contract)
+    })?
 }
 
 /// The face each of `picked` has its first distance along, as `along` names it: by index

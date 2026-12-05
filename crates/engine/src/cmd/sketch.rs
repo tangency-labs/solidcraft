@@ -1982,6 +1982,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             visibility: entry.visibility.clone(),
             part: None,
             section,
+            evaluated: None,
         });
         if s.undo.len() > crate::MAX_UNDO {
             s.undo.remove(0);

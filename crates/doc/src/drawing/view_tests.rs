@@ -1075,6 +1075,28 @@ fn a_section_view_resolves_saves_and_goes_with_its_parent() {
     d.validate().unwrap();
 }
 
+/// A section's label is named by its cutting line (ISO 128-30, #26386): its letter reads twice about a
+/// dash (`A-A`), the words a made label carries are not its name and print as none, and words of its own
+/// print before it; hiding the label hides it all, its letter stays given.
+#[test]
+fn a_sections_label_reads_its_letter_twice_about_a_dash() {
+    let (mut d, mut id_source, [front, ..]) = three();
+    let cut = add(&mut d, &mut id_source, section(front), ViewPlace::At([150.0, 60.0]), ViewOverrides::default());
+    d.validate().unwrap();
+    d.give_letter(cut).unwrap();
+    assert_eq!(d.label_text(cut).as_deref(), Some("A-A"), "its scale is its sheet's, so nothing else reads");
+    view_mut(&mut d, cut).label.as_mut().unwrap().words = "THROUGH THE HOLES".into();
+    assert_eq!(d.label_text(cut).as_deref(), Some("THROUGH THE HOLES A-A"), "words of its own print before it");
+    view_mut(&mut d, cut).label.as_mut().unwrap().name = "BORE".into();
+    assert_eq!(d.label_text(cut).as_deref(), Some("THROUGH THE HOLES A-A\nBORE"));
+    view_mut(&mut d, cut).label.as_mut().unwrap().show_letter = false;
+    assert_eq!(d.label_text(cut).as_deref(), Some("BORE"), "no letter, nothing to name the cut by");
+    let label = view_mut(&mut d, cut).label.as_mut().unwrap();
+    (label.show_letter, label.shown) = (true, false);
+    assert_eq!((d.label_text(cut), letter(&d, cut).as_deref()), (None, Some("A")), "hidden, its letter kept");
+    d.validate().unwrap();
+}
+
 /// A section view keeps its rules on reading: placed at a point, a line that keeps the cutting line's
 /// rules, a parent the drawing has, no unknown field.
 #[test]

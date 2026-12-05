@@ -1031,6 +1031,41 @@ fn a_fillet_survives_when_a_still_split_face_loses_its_distinguishing_neighbour(
     assert!(volume(&mut s, "Body1") < sharp_volume - 1.0, "the -X rim should still be filleted");
 }
 
+/// An extrude's From picked where three bodies' faces lie at the point (#26084): the bar's end face
+/// that a kept tool's cut left, the tool's own face (both named after the tool's face, #25379), and
+/// a third body's face. The two that share a name find neither face again, so the From is named
+/// after the third body's face, whichever face is nearest by rounding, and the cut builds, also
+/// when the design is reopened. It cuts 4 x 4 x 2 from the 10 x 10 x 10 block.
+#[test]
+fn an_extrude_from_where_a_kept_tool_cut_left_two_faces_of_one_name_names_a_face_it_finds_again() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [30, -5, -5], "operation": "new", "body_name": "Clip"}));
+    run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Clip"], "operation": "cut", "keep_tools": true}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "operation": "new", "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Window"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3, 3], "p1": [7, 7]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Window", "from": [30, 5, 5], "distance": 2, "direction": "positive", "operation": "cut", "targets": ["Block"], "name": "Cut"}),
+    );
+    let block_face = faces(&mut s, "Block")
+        .iter()
+        .find(|f| f["plane_normal"][0].as_f64().is_some_and(|x| x < -0.99) && (vec(&f["centroid"]).x - 30.0).abs() < 1e-6)
+        .and_then(|f| f["name"].as_str().map(str::to_string));
+    let stored = s.doc.find_feature("Cut").map(|f| f.face_names.clone()).unwrap_or_default();
+    assert_eq!(Some(stored), block_face.map(|n| vec![n]), "the From is named after the block's face");
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut reopened] {
+        let id = s.doc.find_feature("Cut").unwrap().id;
+        assert_eq!(s.model.result(id).unwrap().error, None, "the cut finds its From face");
+        let block = volume(s, "Block");
+        assert!((block - (1000.0 - 32.0)).abs() < 1e-6, "the block: {block}");
+    }
+}
+
 /// A cut that keeps its tool leaves the cut body's new end face lying on the tool's face, both
 /// named after the tool's face (#25379). A Hole placed there finds its face again: the one its
 /// axis enters. Drilled into the cut body, it drills the cut body; placed with no direction, it
@@ -1067,4 +1102,43 @@ fn a_hole_on_the_face_a_kept_tool_cut_leaves_finds_the_face_it_enters() {
         assert!((bar - bar_want).abs() < 0.5, "the bar: {bar} vs {bar_want}");
         assert!((clip - clip_want).abs() < 0.5, "the clip: {clip} vs {clip_want}");
     }
+}
+
+/// #23681: repeated command calls must read the body's cached exact areas. A blind hole
+/// keeps the reported 2π·2.5·12 wall area; another hole changes the top face's area and
+/// must not inherit the old body's cache. No wall-clock threshold is needed.
+#[test]
+fn model_faces_reuses_exact_areas_until_a_blind_hole_changes_the_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 600, "width": 560, "height": 18, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [37, 37, 18], "diameter": 5, "depth": 12}));
+    let original = s.model.state().body("Plate").unwrap().body.clone();
+    let count = original.record().faces.len();
+    assert!((0..count).all(|f| !original.has_kept_face_area(f)));
+
+    let first = faces(&mut s, "Plate");
+    assert_eq!(first.len(), count);
+    assert!((0..count).all(|f| original.has_kept_face_area(f)), "the command fills the shared body cache");
+    let wall = first.iter().find(|f| f.get("cylinder").is_some()).unwrap();
+    assert!((wall["area"].as_f64().unwrap() - 2.0 * PI * 2.5 * 12.0).abs() < 1e-6);
+    for _ in 0..4 {
+        assert_eq!(faces(&mut s, "Plate"), first);
+    }
+
+    let top_area = |all: &[Value]| {
+        all.iter()
+            .find(|f| f["plane_normal"][2].as_f64().is_some_and(|z| z > 0.99) && f["point"][2].as_f64().is_some_and(|z| (z - 18.0).abs() < 1e-6))
+            .unwrap()["area"]
+            .as_f64()
+            .unwrap()
+    };
+    let before = top_area(&first);
+    assert!((before - (600.0 * 560.0 - PI * 2.5 * 2.5)).abs() < 1e-6);
+    run(&mut s, "solid.hole", json!({"position": [563, 37, 18], "diameter": 5, "depth": 12}));
+    let changed = s.model.state().body("Plate").unwrap().body.clone();
+    assert!((0..changed.record().faces.len()).all(|f| !changed.has_kept_face_area(f)));
+    let after = faces(&mut s, "Plate");
+    assert!((top_area(&after) - (before - PI * 2.5 * 2.5)).abs() < 1e-6);
+    assert!((0..changed.record().faces.len()).all(|f| changed.has_kept_face_area(f)));
+    assert_eq!(faces(&mut s, "Plate"), after);
 }
