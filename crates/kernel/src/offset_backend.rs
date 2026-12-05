@@ -222,11 +222,14 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
             let failure = seen.borrow().clone();
             // A fast run's refusal that the evaluation drops for a certified run of the same
             // shell needs no hint: each wall tried is a whole shell, and the certified run's
-            // refusal, the one shown, tries them itself.
+            // refusal, the one shown, tries them itself. It says it left them, so the evaluation
+            // runs it certified whatever the refusal's kind.
             let error = match failure {
-                Some(f) if shell_may_be_thinner(&f) && !crate::rigor::certified_retry_follows() => {
-                    thinner_shell_hint(thickness, &f, first, |t| attempt(t).is_ok())
+                Some(f) if shell_may_be_thinner(&f) && crate::rigor::certified_retry_follows() => {
+                    crate::rigor::leave_wording_to_certified_run();
+                    first
                 }
+                Some(f) if shell_may_be_thinner(&f) => thinner_shell_hint(thickness, &f, first, |t| attempt(t).is_ok()),
                 _ => first,
             };
             return Err(crate::failure::remember(error, code));

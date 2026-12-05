@@ -86,6 +86,9 @@ pub fn rigor() -> Rigor {
 thread_local! {
     /// A failure of this thread's work is run again certified ([`CertifiedRetry`]).
     static RETRY_FOLLOWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Work inside the [`CertifiedRetry`] scope left the wording of its refusal to the certified
+    /// run ([`leave_wording_to_certified_run`]).
+    static WORDING_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// While it lives, a failure of this thread's work is run again certified: the evaluation runs a
@@ -99,7 +102,16 @@ pub struct CertifiedRetry(bool);
 impl CertifiedRetry {
     /// A failure of this thread's work from now on is run again certified when `retried`.
     pub fn follows(retried: bool) -> Self {
+        WORDING_LEFT.with(|c| c.set(false));
         Self(RETRY_FOLLOWS.with(|c| c.replace(retried)))
+    }
+
+    /// Whether work inside this scope left the wording of its refusal to the certified run (a
+    /// shell's search for a thinner wall that builds): the fast run's refusal is then not the
+    /// one to show, whatever its kind, so the certified run must follow.
+    #[must_use]
+    pub fn left_wording(&self) -> bool {
+        WORDING_LEFT.with(std::cell::Cell::get)
     }
 }
 
@@ -121,6 +133,12 @@ pub fn with_certified_retry<R>(f: impl FnOnce() -> R) -> R {
 #[must_use]
 pub(crate) fn certified_retry_follows() -> bool {
     rigor() == Rigor::Fast && RETRY_FOLLOWS.with(std::cell::Cell::get)
+}
+
+/// Notes that this thread's work left the wording of a refusal to the certified run that follows
+/// it ([`certified_retry_follows`], [`CertifiedRetry::left_wording`]).
+pub(crate) fn leave_wording_to_certified_run() {
+    WORDING_LEFT.with(|c| c.set(true));
 }
 
 /// Sets this thread's rigor, and tells the kernels the router reaches, giving the one before.
