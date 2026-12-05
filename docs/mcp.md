@@ -1201,7 +1201,9 @@ union. For example:
 
 Do not combine `regions` with `at` or the top-level `tolerance`. Existing single-point
 and point-list `at` calls keep their global tolerance and existing behaviour. The
-working resolution remains 512 pixels on the longest side. Programmatic calls do
+working resolution remains 512 pixels on the longest side.
+For explicit `regions` calls, set `"keep_small_contours": true` to retain small
+contours. Omitting the option or setting it to false preserves existing filtering. Programmatic calls do
 not open the Trace Region card.
 
 The interactive Trace Region card keeps its shared slider: edits apply to all
