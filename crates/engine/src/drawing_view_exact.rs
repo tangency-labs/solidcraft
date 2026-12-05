@@ -686,6 +686,11 @@ fn refuse(exact: &mut Exact, which: impl Fn(usize) -> bool) {
     }
 }
 
+enum GroupInput {
+    Known(std::result::Result<Group, Fallback>),
+    Edges { drawn: Arc<[bool]>, tangent: Arc<[bool]> },
+}
+
 /// Per placement group, its first body as `prepared` holds it, prepared for `hlr` with `opts` when no
 /// earlier view that `hides` tangent edges alike has, or why it can't be drawn exact; with the
 /// `edges` this view draws of it. When it `hides` them, the tangent edges it leaves out are left out
@@ -715,7 +720,7 @@ fn prepare(
             return None;
         }
         if let Some(body) = ready(*i) {
-            return Some(Ok(body.clone()));
+            return Some(GroupInput::Known(body.clone()));
         }
         let (drawn, tangent) = match index_of(*i).and_then(|index| prepared.bodies.get(&index)) {
             Some(Ok(group)) => (group.drawn.clone(), group.tangent.clone()),
@@ -732,7 +737,7 @@ fn prepare(
                 (Arc::from(drawn), Arc::from(tangent))
             }
         };
-        Some(Err((drawn, tangent)))
+        Some(GroupInput::Edges { drawn, tangent })
     });
     let mut classified = Vec::with_capacity(firsts.len());
     for result in results {
@@ -747,7 +752,7 @@ fn prepare(
         .iter()
         .zip(&classified)
         .filter_map(|((i, item), entry)| {
-            let Err((drawn, tangent)) = entry.as_ref()? else { return None };
+            let GroupInput::Edges { drawn, tangent } = entry.as_ref()? else { return None };
             let omit = shown.bodies.get(*i).and_then(|b| shown.section_edges.get(&b.index));
             let left_out = if hides {
                 tangent.iter().zip(drawn.iter()).enumerate().filter(|(_, (t, d))| **t && !**d).map(|(e, _)| e).collect()
@@ -776,11 +781,11 @@ fn prepare(
     // Groups are numbered in the order of their first bodies.
     for ((i, _), entry) in firsts.into_iter().zip(classified) {
         let (drawn, tangent) = match entry {
-            Some(Ok(known)) => {
+            Some(GroupInput::Known(known)) => {
                 groups.push(known);
                 continue;
             }
-            Some(Err(flags)) => flags,
+            Some(GroupInput::Edges { drawn, tangent }) => (drawn, tangent),
             // A worker that panicked lost its body's edges, so the fallback is not kept.
             None => {
                 groups.push(Err(Fallback::Unread));
