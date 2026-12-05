@@ -1032,11 +1032,13 @@ mod tests {
         for running in [false, true, false, true, false] {
             let (_sender, receiver) = std::sync::mpsc::channel();
             panel.trace_preview.lock().unwrap().running = running.then_some((1, 1, receiver));
-            let _ = h.ctx.run_ui(Default::default(), |ui| {
-                ui.set_width(320.0);
-                super::trace_rows(ui, &mut panel, 700.0);
-                positions.push(ui.next_widget_position());
-            });
+            h.ctx
+                .run_ui(Default::default(), |ui| {
+                    ui.set_width(320.0);
+                    super::trace_rows(ui, &mut panel, 700.0);
+                    positions.push(ui.next_widget_position());
+                })
+                .drop_without_applying_deltas();
         }
         assert!(positions.windows(2).all(|pair| pair[0] == pair[1]), "preview status moved the controls: {positions:?}");
     }
@@ -1051,12 +1053,14 @@ mod tests {
             panel.trace_tolerances = vec![20.0; count];
             super::activate_region(&mut panel, count - 1);
             let mut size = None;
-            let _ = h.ctx.run_ui(Default::default(), |ui| {
-                ui.set_width(320.0);
-                let list = super::trace_rows(ui, &mut panel, 700.0);
-                // ScrollAreaOutput reports the pre-shrink viewport; measure the actual occupied UI as well.
-                size = Some((ui.min_rect().width(), ui.min_rect().height(), list.inner_rect.height(), list.content_size.y));
-            });
+            h.ctx
+                .run_ui(Default::default(), |ui| {
+                    ui.set_width(320.0);
+                    let list = super::trace_rows(ui, &mut panel, 700.0);
+                    // ScrollAreaOutput reports the pre-shrink viewport; measure the actual occupied UI as well.
+                    size = Some((ui.min_rect().width(), ui.min_rect().height(), list.inner_rect.height(), list.content_size.y));
+                })
+                .drop_without_applying_deltas();
             let (width, height, viewport_height, content) = size.unwrap();
             assert!(width <= 320.5, "{count} regions widened the panel to {width}");
             let first = crate::scenario::rect_of("trace:remove:0").unwrap();
@@ -1118,11 +1122,13 @@ mod tests {
         for elapsed in [None, Some(3.0), Some(250.0), Some(9999.0)] {
             panel.trace_preview.lock().unwrap().compute_ms = elapsed;
             let mut measured = None;
-            let _ = h.ctx.run_ui(Default::default(), |ui| {
-                ui.set_width(320.0);
-                super::trace_rows(ui, &mut panel, 700.0);
-                measured = Some(ui.min_rect());
-            });
+            h.ctx
+                .run_ui(Default::default(), |ui| {
+                    ui.set_width(320.0);
+                    super::trace_rows(ui, &mut panel, 700.0);
+                    measured = Some(ui.min_rect());
+                })
+                .drop_without_applying_deltas();
             let rect = measured.unwrap();
             assert!(rect.width() <= 320.5);
             if let Some(previous) = baseline {
@@ -1268,9 +1274,10 @@ mod tests {
         assert_eq!(images[1].rgba, overlay.rgba);
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let proj = crate::viewport::projection(&h.app, rect);
-        let output = h.ctx.run_ui(Default::default(), |ui| {
+        let mut output = h.ctx.run_ui(Default::default(), |ui| {
             crate::ref_images::show(&h.app, ui, ui.painter(), &proj);
         });
+        output.textures_delta.clear();
         assert!(output.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count() >= 2);
         // A changed selection cannot be painted with the old masks, even before the next poll.
         h.app.tree.canvas_panel.as_mut().unwrap().points.remove(0);

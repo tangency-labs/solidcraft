@@ -880,17 +880,20 @@ mod tests {
                 v.native_window = Some(main_window);
             }
             let (mut main, mut other) = (false, false);
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 drag_area(ui, bar);
                 main = ui.input(|i| i.pointer.any_pressed());
                 let mut child = RawInput { viewport_id: pop_out, screen_rect: Some(screen), ..Default::default() };
                 let info = egui::ViewportInfo { parent: Some(ViewportId::ROOT), native_window: Some(pop_out_window), ..Default::default() };
                 child.viewports.insert(pop_out, info);
-                let _ = ui.ctx().run_ui(child, |ui| {
-                    drag_area(ui, bar);
-                    other = ui.input(|i| i.pointer.any_pressed());
-                });
-            });
+                ui.ctx()
+                    .run_ui(child, |ui| {
+                        drag_area(ui, bar);
+                        other = ui.input(|i| i.pointer.any_pressed());
+                    })
+                    .drop_without_applying_deltas();
+            })
+            .drop_without_applying_deltas();
             (main, other)
         };
         assert_eq!(frame(), (false, false));
@@ -1132,18 +1135,21 @@ mod tests {
             input
         };
         let (mut main, mut other) = (None, None);
-        let _ = ctx.run_ui(main_input(), |ui| {
+        ctx.run_ui(main_input(), |ui| {
             drag_area(ui, bar);
             let mut child =
                 RawInput { viewport_id: pop_out, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 320.0))), ..Default::default() };
             let info = egui::ViewportInfo { parent: Some(ViewportId::ROOT), native_window: Some(pop_out_window), ..Default::default() };
             child.viewports.insert(pop_out, info);
-            let _ = ui.ctx().run_ui(child, |ui| {
-                drag_area(ui, pop_out_bar);
-                other = bar_this_pass(ui.ctx());
-            });
+            ui.ctx()
+                .run_ui(child, |ui| {
+                    drag_area(ui, pop_out_bar);
+                    other = bar_this_pass(ui.ctx());
+                })
+                .drop_without_applying_deltas();
             main = bar_this_pass(ui.ctx());
-        });
+        })
+        .drop_without_applying_deltas();
         assert_eq!(other, Some(pop_out_bar), "the pop-out's own bar");
         assert_eq!(main, Some(bar), "the main window's bar, not the pop-out's laid out after it");
         let ppp = ctx.pixels_per_point();
@@ -1154,7 +1160,7 @@ mod tests {
         // A window that lays out no bar this pass has none: last pass's bar is not this pass's.
         // The pop-out, not drawn in this frame, keeps the bar of its own last pass.
         let mut stale = Some(bar);
-        let _ = ctx.run_ui(main_input(), |ui| stale = bar_this_pass(ui.ctx()));
+        ctx.run_ui(main_input(), |ui| stale = bar_this_pass(ui.ctx())).drop_without_applying_deltas();
         assert_eq!(stale, None);
         assert_eq!(caption::hit(main_window, px(900.0), px(BAR / 2.0)), CaptionHit::Outside);
         assert_eq!(caption::hit(pop_out_window, px(240.0), px(BAR / 2.0)), CaptionHit::Drag);
@@ -1280,7 +1286,7 @@ mod tests {
             if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
                 v.native_window = Some(window);
             }
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 // The view fills the window and takes clicks and drags.
                 ui.interact(ui.max_rect(), Id::unique("view"), Sense::click_and_drag());
                 let layer = |order, name: &'static str| LayerId::new(order, Id::unique(name));
@@ -1290,7 +1296,8 @@ mod tests {
                     let front = ui.new_child(egui::UiBuilder::new().layer_id(layer(Order::Foreground, "menu over the bar")).max_rect(ui.max_rect()));
                     front.interact(Rect::from_min_size(pos2(300.0, 0.0), vec2(200.0, 300.0)), Id::unique("menu row"), Sense::click());
                 }
-            });
+            })
+            .drop_without_applying_deltas();
         };
         let ppp = ctx.pixels_per_point();
         let hit = |x: f32| caption::hit(window, (x * ppp) as i32, (BAR / 2.0 * ppp) as i32);
@@ -1312,7 +1319,7 @@ mod tests {
                 if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
                     v.native_window = Some(window);
                 }
-                let _ = ctx.run_ui(input, resize_zones);
+                ctx.run_ui(input, resize_zones).drop_without_applying_deltas();
             }
             ctx.read_response(Id::unique(("titlebar-resize", 0usize))).is_some()
         };
