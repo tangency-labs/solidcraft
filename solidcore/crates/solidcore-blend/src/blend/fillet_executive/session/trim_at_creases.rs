@@ -1063,10 +1063,10 @@ fn pieces_in_face_to_ends(
 }
 
 /// #19696: the material class of sheet piece `p` (`in_material`'s `(in, on_boundary)`)
-/// from a probe at least `clearance` from every edge of the piece, when its first probe
-/// `inner` (classified on the target's boundary) lies within `clearance` of one; `None`
-/// when `inner` is clear of them (its class stands) or no probe of the piece is, and the
-/// farthest lies on the boundary.
+/// from its probe farthest from every edge of the piece, when its first probe `inner` is
+/// classified on the target's boundary; `None` when no sample lies farther from the
+/// piece's edges than `inner` (its class stands), or when the farthest lies within
+/// `clearance` of one and on the boundary.
 ///
 /// The piece's edges are its creases and rails: each lies on a face of the target, within
 /// the trim's tolerance. A probe within the target's zone tolerance and the trim's `on_tol`
@@ -1082,6 +1082,13 @@ fn pieces_in_face_to_ends(
 /// boundary is the piece itself lying on it, away from its creases. A piece with no sample
 /// that far takes its farthest sample's class when that sample is off the boundary
 /// (solidcore#3496), and `None` otherwise.
+///
+/// A probe past `clearance` is still no evidence by itself where the piece meets a face of
+/// the target tangentially along one of its edges (solidcore#3397): its gap from that face
+/// grows as the distance from the edge to the power of one more than the contact's order,
+/// so a G2 piece stays within the target's tolerance of the face far past `clearance` (a G2
+/// corner face of a half cylinder's top set back 3, probed 2e-3 from its edge on the
+/// cylinder). The farthest sample is taken whenever `inner` is on the boundary.
 fn classify_clear_of_piece_edges(
     k: &Kernel,
     sheet: &mut Brep,
@@ -1103,13 +1110,13 @@ fn classify_clear_of_piece_edges(
         }
         Ok(Some(nearest))
     };
-    if gap(inner, sheet)?.is_some_and(|d| d > clearance) {
-        return Ok(None);
-    }
+    // solidcore#3397: `inner` itself is a candidate, so a sample replaces it only where it
+    // lies farther from the piece's edges
+    let from_inner = gap(inner, sheet)?;
     let mut best: Option<(f64, Point3)> = None;
     for q in face::p2::interior_line_samples(k, sheet, p, 0.5)? {
         if let Some(d) = gap(q, sheet)? {
-            if best.is_none_or(|(b, _)| d > b) {
+            if best.is_none_or(|(b, _)| d > b) && from_inner.is_none_or(|i| d > i) {
                 best = Some((d, q));
             }
         }
