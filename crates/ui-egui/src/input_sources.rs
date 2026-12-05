@@ -269,6 +269,8 @@ pub struct Pointers {
     latest: Option<(Source, Pos2)>,
     /// This frame's events, kept for tools to read.
     frame: PointerFrame,
+    /// A pen hold opened a row's menu: the tip's lift is dropped (`pencil::pen_hold_menu`).
+    pub(crate) hold_menu: bool,
     /// Features reported by pens or their selected digitizer since the app started.
     pen_caps: PenCaps,
     /// Capabilities confirmed by pointer input, kept separate from a shared digitizer descriptor.
