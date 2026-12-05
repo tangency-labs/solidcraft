@@ -860,8 +860,9 @@ impl core::fmt::Debug for Origin {
 /// Build one with [`Failure::new`] and its `at` and `caused_by` methods, then make it a
 /// [`SolidError`] with [`Failure::into_error`]. Its message is
 /// `"{operation}: {reason}"`, followed by the site and the fit when known and
-/// `"; caused by {cause}"` when it keeps the error of the stage it comes from. The cause is
-/// also its [`std::error::Error::source`].
+/// `"; caused by {cause}"` when it keeps the error of the stage it comes from, then
+/// `"; {what}: {retry}"` when a retry that ran after it was refused too ([`Failure::retry`]).
+/// The cause is also its [`std::error::Error::source`].
 ///
 /// Its class is [`Failure::kind`], derived from the reason, so class and cause cannot
 /// disagree. It also records, privately, the status the pinned C++ reports for the same
@@ -883,6 +884,11 @@ pub struct Failure {
     /// The error of the stage this failure comes from, kept where a caller reports a
     /// stage's failure as its own, generic one (#2511).
     pub cause: Option<SolidError>,
+    /// The refusal of a retry that ran after this failure, with the phrase that names the
+    /// retry (e.g. "with the seams turned clear"): shown after the failure's message so a
+    /// reader sees how far the retry got (#22792). It is not a cause: no decision reads it,
+    /// and the failure's reason, class and status stay this failure's own.
+    pub retry: Option<(&'static str, SolidError)>,
     /// The entity a site not yet moved onto [`Failure::site`] names, untyped (its body is
     /// not known to be the caller's): read through [`SolidError::entity`], and by the
     /// decisions that read it before the record existed. [`SolidError::or_at`] never
@@ -913,6 +919,7 @@ impl Failure {
             site: Site::default(),
             fit: None,
             cause: None,
+            retry: None,
             origin: Origin(core::panic::Location::caller()),
         }
     }
@@ -1008,6 +1015,9 @@ impl core::fmt::Display for Failure {
         }
         if let Some(cause) = &self.cause {
             write!(f, "; caused by {cause}")?;
+        }
+        if let Some((what, retry)) = &self.retry {
+            write!(f, "; {what}: {retry}")?;
         }
         Ok(())
     }
@@ -1900,6 +1910,67 @@ impl SolidError {
         }
     }
 
+    /// True when the error is a routine's failure that answers with an `SmStatus` the way a
+    /// [`SolidError::Upstream`] does: an `Upstream` (a status not typed yet), or a
+    /// [`SolidError::Failed`] whose reason replaced an `Upstream` site (the reasons
+    /// [`SolidError::upstream_status`] lists). Named on the variant and the reason without
+    /// reading the status, and `upstream_status()` reads the status through it, so it is
+    /// true exactly when `upstream_status()` is `Some`. Unlike
+    /// [`SolidError::is_operation_failure`] it is false for a [`Reason::Failed`] phrase, the
+    /// refused blends and the causes that never replaced a status. Callers that skip a call failing
+    /// this way use it (RFC 0024 step 2d). Both matches are exhaustive, so a new variant or
+    /// reason is decided here.
+    #[must_use]
+    pub const fn is_failed_routine(&self) -> bool {
+        match self {
+            Self::Upstream { .. } => true,
+            Self::Failed(f) => match &f.reason {
+                Reason::Nurbs(nurbs::NurbsFailure::BSpline(_))
+                | Reason::Intersect(_)
+                | Reason::Primitive(_)
+                | Reason::Mass(_)
+                | Reason::Heal(_)
+                | Reason::Geom(_)
+                | Reason::Query(_)
+                | Reason::Topology(_)
+                | Reason::Surface(_) => true,
+                Reason::Sweep(w) => w.replaces_upstream_status(),
+                Reason::Curve(c) => c.replaces_upstream_status(),
+                Reason::Offset(o) => o.replaces_upstream_status(),
+                Reason::Blend(b) => b.replaces_upstream_status(),
+                Reason::Failed(_)
+                | Reason::Nurbs(_)
+                | Reason::Boolean(_)
+                | Reason::Defeature(_)
+                | Reason::Datum(_)
+                | Reason::Develop(_)
+                | Reason::Fill(_)
+                | Reason::Teeth(_)
+                | Reason::Threads(_)
+                | Reason::FootPastDomainEnd { .. }
+                | Reason::EdgeOffItsFaces { .. } => false,
+            },
+            Self::FilletRefused { .. }
+            | Self::BlendRefused { .. }
+            | Self::RoundRefused { .. }
+            | Self::InvalidInput { .. }
+            | Self::MeshTopology { .. }
+            | Self::NotFound { .. }
+            | Self::Degenerate { .. }
+            | Self::NotConverged { .. }
+            | Self::Unsupported { .. }
+            | Self::PortInvariant { .. }
+            | Self::PreparationRequired { .. }
+            | Self::Cancelled { .. }
+            | Self::OutOfFuel { .. }
+            | Self::FaceTrimsUnavailable { .. }
+            | Self::UnsureRegion { .. }
+            | Self::ExtendRefused { .. }
+            | Self::DefinitionNotCertified { .. }
+            | Self::Unported { .. } => false,
+        }
+    }
+
     /// The status of an error that answers with an `SmStatus` the way a
     /// [`SolidError::Upstream`] does: its `code`, or the status of a failure that replaced
     /// an `Upstream` site ([`nurbs::BSplineFailure`], [`intersect::IntersectFailure`],
@@ -1912,28 +1983,14 @@ impl SolidError {
     /// [`offset::OffsetFailure::replaces_upstream_status`],
     /// [`blend::BlendFailure::replaces_upstream_status`])). The callers that branch on an
     /// upstream status use it so that they treat both alike; it goes with `Upstream` in
-    /// the last PR of the typed-errors work.
+    /// the last PR of the typed-errors work. Which errors have one is
+    /// [`SolidError::is_failed_routine`]; the status is then [`SolidError::sm_status`]'s.
     #[must_use]
     pub fn upstream_status(&self) -> Option<i32> {
-        match self {
-            Self::Upstream { code, .. } => Some(*code),
-            Self::Failed(f) => match &f.reason {
-                Reason::Nurbs(nurbs::NurbsFailure::BSpline(_))
-                | Reason::Intersect(_)
-                | Reason::Primitive(_)
-                | Reason::Mass(_)
-                | Reason::Heal(_)
-                | Reason::Geom(_)
-                | Reason::Query(_)
-                | Reason::Topology(_)
-                | Reason::Surface(_) => Some(f.status),
-                Reason::Sweep(w) if w.replaces_upstream_status() => Some(f.status),
-                Reason::Curve(c) if c.replaces_upstream_status() => Some(f.status),
-                Reason::Offset(o) if o.replaces_upstream_status() => Some(f.status),
-                Reason::Blend(b) if b.replaces_upstream_status() => Some(f.status),
-                _ => None,
-            },
-            _ => None,
+        if self.is_failed_routine() {
+            self.sm_status()
+        } else {
+            None
         }
     }
 
@@ -2132,6 +2189,21 @@ impl SolidError {
     #[must_use]
     pub fn fit(&self) -> Option<Fit> {
         self.failure().and_then(|f| f.fit)
+    }
+
+    /// This error followed by the refusal of a retry that ran after it, which `what` names
+    /// ([`Failure::retry`]), for a [`SolidError::Failed`] whose message the retry's does not
+    /// repeat. What failed, its class and its status stay this error's own; other errors,
+    /// and a retry with the same message, are returned as they are.
+    #[must_use]
+    pub fn with_retry(self, what: &'static str, retry: Self) -> Self {
+        match self {
+            Self::Failed(mut f) if retry.to_string() != f.to_string() => {
+                f.retry = Some((what, retry));
+                Self::Failed(f)
+            }
+            other => other,
+        }
     }
 
     /// This error with the empty slots of its site filled from `site` (a
@@ -2576,6 +2648,40 @@ mod tests {
              offset face run along one another, so the offset walls would meet there"
         );
         assert_eq!(walls_touch(None).entity(), None);
+    }
+
+    #[test]
+    fn a_failure_shows_the_refusal_of_the_retry_after_it_without_taking_its_class() {
+        let first = walls_touch(Some(FaceId::from_index(3)));
+        let retry = walls_touch(Some(FaceId::from_index(5)));
+        let e = first
+            .clone()
+            .with_retry("with the seams turned clear", retry.clone());
+        assert_eq!(
+            e.to_string(),
+            format!("{first}; with the seams turned clear: {retry}")
+        );
+        // what failed stays the first failure's: its class, status, entity and causes
+        assert_eq!(e.kind(), first.kind());
+        assert_eq!(e.sm_status(), first.sm_status());
+        assert_eq!(e.entity(), first.entity());
+        assert_eq!(e.cause(), None);
+        assert_eq!(e.root_cause(), &e);
+        // a retry refused with the same message adds nothing
+        assert_eq!(
+            first
+                .clone()
+                .with_retry("with the seams turned clear", first.clone()),
+            first
+        );
+        // an error that is not a failure carries no retry
+        let cancelled = SolidError::Cancelled { operation: "shell" };
+        assert_eq!(
+            cancelled
+                .clone()
+                .with_retry("with the seams turned clear", retry),
+            cancelled
+        );
     }
 
     #[test]
@@ -3753,6 +3859,161 @@ mod tests {
         for e in &others {
             assert!(!e.is_operation_failure(), "{e:?}");
             assert_eq!(e.sm_status(), None, "{e:?}");
+        }
+    }
+
+    /// `is_failed_routine` names, without reading a status, the errors `upstream_status()`
+    /// gave a status before it read it through the predicate: `Upstream`, and a `Failed`
+    /// whose reason replaced an `Upstream` site. One error per variant and per reason (a
+    /// sweep, curve and offset cause on each side of its own predicate; every blend cause
+    /// replaced a status), and `upstream_status()` is the status exactly for those (RFC 0024
+    /// step 2d).
+    #[test]
+    fn a_failed_routine_is_what_upstream_status_reads() {
+        use crate::blend::round_room::RoundRefusal;
+        use crate::error::blend::{BlendRefusal, FitKind, FitSize};
+        use crate::surface::extend::ExtendRefusal;
+
+        let (op, edge, face) = ("op", EdgeId::from_index(3), FaceId::from_index(4));
+        let failed = |reason: Reason| Failure::new(op, reason).into_error();
+        let routines = [
+            SolidError::Upstream {
+                operation: op,
+                code: SM_ERR_INVALID_INPUT,
+                entity: None,
+            },
+            failed(nurbs::NurbsFailure::BSpline(nurbs::BSplineFailure::ArcKindUnsupported).into()),
+            failed(intersect::IntersectFailure::AbstractLocalSolver.into()),
+            failed(primitive::PrimitiveFailure::AxisInsideFace.into()),
+            failed(mass::MassFailure::EdgeCurveSingular.into()),
+            failed(heal::HealFailure::ChangesStillTracked.into()),
+            failed(geom::GeomFailure::BoxNotSetUp.into()),
+            failed(query::QueryFailure::BoundOverflows.into()),
+            failed(topology::TopologyFailure::AbsorbedCurveAtNoFiniteDistance.into()),
+            failed(surface::SurfaceFailure::AltCachesFull.into()),
+            failed(sweep::SweepFailure::BaseCurveEndsCoincide.into()),
+            failed(curve::CurveFailure::AuxiliaryVectorZero.into()),
+            failed(offset::OffsetFailure::Failed("x").into()),
+            failed(blend::BlendFailure::Failed("x").into()),
+        ];
+        let others = [
+            failed(Reason::Failed("x")),
+            failed(nurbs::NurbsFailure::Knots.into()),
+            failed(boolean::BooleanFailure::CoincidenceUnresolved.into()),
+            failed(defeature::DefeatureFailure::LoopNotPlanar.into()),
+            failed(datum::DatumFailure::ParallelPlanes.into()),
+            failed(develop::DevelopFailure::NotExactClass.into()),
+            failed(fill::FillFailure::NoTouchingLine.into()),
+            failed(
+                teeth::TeethFailure::OutOfRange {
+                    what: "module",
+                    value: -1.0,
+                    above: 0.0,
+                    up_to: 100.0,
+                }
+                .into(),
+            ),
+            failed(threads::ThreadFailure::NotFinite { what: "diameter" }.into()),
+            failed(Reason::FootPastDomainEnd {
+                support: 0,
+                s: [0.0, 1.0],
+                uv: [[0.0, 1.0], [0.0, 1.0]],
+                domain: [[0.0, 0.5], [0.0, 1.0]],
+            }),
+            failed(Reason::EdgeOffItsFaces {
+                gap: 1e-3,
+                bound: 1e-4,
+                tolerance: 1e-6,
+            }),
+            failed(sweep::SweepFailure::LoftEndAngle { end: 0, angle: 2.0 }.into()),
+            failed(curve::CurveFailure::OffsetCurveOutsideModel.into()),
+            failed(offset::OffsetFailure::FacesApart { face }.into()),
+            SolidError::FilletRefused {
+                operation: op,
+                code: SM_ERR,
+                entity: Some(EntityRef::Edge(edge)),
+                reason: None,
+                fit: FitSize {
+                    size: 3.0,
+                    edge: Some(edge),
+                    kind: FitKind::Radius,
+                },
+            },
+            BlendRefusal::RoundTooSmall {
+                edge,
+                turn: 0.1,
+                tolerance: 1e-6,
+                smallest_radius: 1e-5,
+            }
+            .error(op, SM_ERR_INVALID_INPUT),
+            SolidError::RoundRefused {
+                operation: op,
+                code: SM_ERR,
+                refusal: RoundRefusal::LawRadiusUnusable {
+                    at: 2.0,
+                    radius: f64::INFINITY,
+                },
+            },
+            SolidError::invalid_input(op, "x"),
+            SolidError::MeshTopology {
+                open: 1,
+                nonmanifold: 0,
+                inconsistent: 0,
+                start: [0.0; 3],
+                end: [1.0, 0.0, 0.0],
+            },
+            SolidError::NotFound {
+                operation: op,
+                entity: EntityRef::Face(face),
+            },
+            SolidError::Degenerate {
+                operation: op,
+                entity: None,
+            },
+            SolidError::NotConverged {
+                operation: op,
+                iterations: 9,
+            },
+            SolidError::UnsureRegion {
+                operation: op,
+                region: RegionId::from_index(1),
+            },
+            SolidError::Unsupported {
+                operation: op,
+                reason: "x",
+            },
+            SolidError::FaceTrimsUnavailable {
+                operation: op,
+                entity: EntityRef::Face(face),
+            },
+            SolidError::port_invariant(op, "owner"),
+            SolidError::PreparationRequired { operation: op },
+            SolidError::cancelled(op),
+            SolidError::OutOfFuel {
+                operation: op,
+                spent: 11,
+                limit: 10,
+            },
+            SolidError::ExtendRefused {
+                operation: op,
+                refusal: ExtendRefusal::WeightVanishes,
+                distance: Some(1.0),
+            },
+            SolidError::DefinitionNotCertified {
+                operation: op,
+                face: EntityRef::Face(face),
+                eps: 1e-9,
+            },
+            SolidError::unported("X::y", "geom.x"),
+        ];
+        for e in &routines {
+            assert!(e.is_failed_routine(), "{e:?}");
+            assert!(e.sm_status().is_some(), "{e:?}");
+            assert_eq!(e.upstream_status(), e.sm_status(), "{e:?}");
+        }
+        for e in &others {
+            assert!(!e.is_failed_routine(), "{e:?}");
+            assert_eq!(e.upstream_status(), None, "{e:?}");
         }
     }
 
