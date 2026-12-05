@@ -602,8 +602,9 @@ impl Error {
         }
     }
 
-    /// True for a kernel failure that has no type in ops yet and passes on as its status
-    /// ([`Error::Status`]): a generic kernel failure. A caller that treats every such failure
+    /// True for [`Error::Status`]: a failure that passes on as a bare status, either a kernel
+    /// failure ops has no type for yet or one of ops' own checks that still reports a kernel
+    /// status (a measure that is not finite, an unclassified locate). A caller that treats every such failure
     /// alike (for example as one a thinner wall may cure) asks this rather than matching the
     /// variant, so it stays correct when the status leaves the error (RFC 0024 §7.2, §7.4).
     #[must_use]
@@ -1673,17 +1674,20 @@ fn typed(e: SolidError) -> Error {
 }
 
 /// True when the kernel error `e` means the call gave no answer on its input, so a caller
-/// that skips an entity when a call fails may skip it (`session::answer`, and SolidCraft's
-/// calls that the C API checked for success): `e` is an operation failure
+/// that skips an entity when a call fails may skip it (`session::answer`, and a client's calls
+/// that skip an entity when the call fails): `e` is an operation failure
 /// ([`SolidError::is_operation_failure`]: a typed failure, a status not typed yet or a
 /// refused blend), and nothing in its cause chain ([`SolidError::cause`]) is a solidcore-side
 /// failure ([`SolidError::is_port_failure`]), a stop the caller asked for
-/// ([`SolidError::is_cancelled`]) or a blend certificate that spent its work budget
-/// ([`SolidError::is_not_certified`]). Such a stage failed because a call was unported, the
-/// caller stopped it or the work was given up, which is no answer of the operation on its input.
+/// ([`SolidError::is_cancelled`]: cancelled or out of fuel) or a blend certificate that spent
+/// its work budget ([`SolidError::is_not_certified`]). Those say a call was unported, the
+/// caller stopped it or the work was given up, not what the operation answers on its input, so
+/// the caller's call fails with them.
 ///
-/// It names the error's variants and never reads its status number (RFC 0024 §7.3, step A),
-/// and answers as `is_status_answer()` with no certificate past its budget in the chain did.
+/// It decides on the error's variants and kinds, not on its status number (RFC 0024 §7.3,
+/// step A; an `Upstream`'s kind comes from its code, but no status maps to a port-failure
+/// kind), and answers as `is_status_answer()` with no certificate past its budget in the chain
+/// did.
 #[must_use]
 pub fn is_no_answer(e: &SolidError) -> bool {
     e.is_operation_failure()
@@ -1985,6 +1989,18 @@ mod no_answer_tests {
         ] {
             assert!(!is_no_answer(&stage(cause.clone())), "{cause:?}");
         }
+        // a spent certificate in the middle of the chain counts, not only at its root
+        let mid = Failure::new(
+            OP,
+            Reason::Blend(BlendFailure::NotCertified {
+                halvings: 4,
+                stations: 64,
+            }),
+        )
+        .caused_by(SolidError::invalid_input(OP, "x"))
+        .into_error();
+        assert!(!is_no_answer(&stage(mid.clone())), "{mid:?}");
+        assert_eq!(is_no_answer(&stage(mid.clone())), by_status(&stage(mid)));
     }
 
     #[test]

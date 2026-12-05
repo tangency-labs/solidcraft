@@ -976,7 +976,7 @@ fn written(
 /// input.
 ///
 /// # Errors
-/// The kernel's error when it is no operation failure, or when its cause chain holds a port
+/// The kernel's error when it is not an operation failure, or when its cause chain holds a port
 /// failure, a cancellation or a certificate past its budget.
 pub(crate) fn answer<T>(r: solidcore::Result<T>) -> solidcore::Result<Option<T>> {
     match r {
