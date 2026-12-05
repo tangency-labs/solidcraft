@@ -88,6 +88,15 @@ class AnchoredTests(unittest.TestCase):
         with self.assertRaisesRegex(Unresolved,'incident ray'):
             Continuation.from_hit(self.incident,fake,(1,0,0),'transmit',self.rev)
 
+    def test_direct_retained_base_does_not_round_away_low_word(self):
+        tiny=2.**-100
+        w=OriginWords((32768.,0.,0.),(0.,0.,0.),(tiny,0.,0.),(0.,0.,0.))
+        self.assertEqual(w.enclose()[0],(Q(32768)+Q(tiny),)*2)
+        with self.assertRaisesRegex(ValueError,'binary32'):
+            OriginWords(w.base,(Q(1,3),0,0),w.lo,w.radius)
+        with self.assertRaisesRegex(ValueError,'negative'):
+            OriginWords(w.base,w.hi,w.lo,(-tiny,0,0))
+
     def test_subnormal_radius_and_large_coordinate_rebasing(self):
         s=Q(1,2**160)
         # Split zeros still enclose a tiny finite positive residual.

@@ -175,3 +175,25 @@ constructed incident ray on each face supplied a certified anchor; the same
 outgoing direction then found a real positive-distance exit, unchanged under
 candidate-order reversal. This is not a reconstruction of the unrecorded
 incident rays and does not qualify the original full 8K frame.
+
+### GPU broad-phase probe for an enclosed continuation
+
+`enclosed_slab.wgsl` uses each local high/low origin and its separate residual
+radius, then computes strictly enclosing forward-box intervals in the
+triangle's anchor frame. It can prune only when the interval is empty. A
+parallel axis with an uncertain origin is kept if that origin range overlaps
+the closed slab, including a zero-distance face. Invalid, non-finite,
+subnormal, or out-of-range retained input defers rather than becoming a
+miss. This probe cannot certify a mesh hit or authorize a medium transition.
+
+Rebuild the same native test harness and run
+`PEN_NATIVE=1 python3 run_slab.py`, or omit the environment assignment to run
+the wgpu-py llvmpipe harness. On RX 9070 XT / RADV the rational CPU oracle
+found 900 possible forward intervals among 5,004 supported trials. The
+shader retained all 900, bounded both endpoints, retained 130 additional
+overlapping/uncertain cases, certified 3,974 misses and refused five
+invalid/unsupported controls separately. There were no false prunes.
+The control with a perpendicular offset is retained only when the
+nonzero origin radius is included. This is not a calibration of
+production BVH/node bounds or a claim that the path is already integrated.
+The separate llvmpipe 25.0.7 software Vulkan run matched every aggregate and bound check.

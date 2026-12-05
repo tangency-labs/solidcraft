@@ -3,13 +3,17 @@ use wgpu::{self, util::DeviceExt};
 fn main()->Result<(),Box<dyn std::error::Error>> {
     let mut args=std::env::args().skip(1);
     let entry=args.next().unwrap_or_else(||"main".to_owned());
-    let exact=match args.next().as_deref() {None=>false,Some("--exact")=>true,Some(x)=>panic!("unexpected flag {x}")};
+    let mode=args.next();
+    assert!(matches!(mode.as_deref(),None|Some("--exact")|Some("--slab")));
     assert!(args.next().is_none());
     assert!(matches!(entry.as_str(),"main"|"order_pairs"));
     let mut raw=Vec::new();
     std::io::stdin().read_to_end(&mut raw)?;
-    assert!(!raw.is_empty() && raw.len()%96==0 && raw.len()<=10_000*96);
-    let stride=if entry=="main" {96} else {192};
+    let slab=mode.as_deref()==Some("--slab");
+    assert!(!slab || entry=="main");
+    let lane=if slab {112} else {96};
+    assert!(!raw.is_empty() && raw.len()%lane==0 && raw.len()<=10_000*lane);
+    let stride=if entry=="main" {lane} else {2*lane};
     assert_eq!(raw.len()%stride,0);
     let count=raw.len()/stride;
     let inst=wgpu::Instance::new(wgpu::InstanceDescriptor {backends:wgpu::Backends::VULKAN,..wgpu::InstanceDescriptor::new_without_display_handle()});
@@ -20,7 +24,11 @@ fn main()->Result<(),Box<dyn std::error::Error>> {
     if sw { assert_eq!(info.device_type,wgpu::DeviceType::Cpu); }
     else { assert!(info.name.contains("9070 XT"),"{info:?}"); }
     let (d,q)=pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
-    let (source,width)=if exact {(include_str!("exact_probe.wgsl"),8)} else {(include_str!("filtered_probe.wgsl"),64)};
+    let (source,width)=match mode.as_deref() {
+        Some("--exact") => (include_str!("exact_probe.wgsl"),8),
+        Some("--slab") => (include_str!("enclosed_slab.wgsl"),64),
+        _ => (include_str!("filtered_probe.wgsl"),64),
+    };
     let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:None,source:wgpu::ShaderSource::Wgsl(source.into())});
     let pipe=d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:None,layout:None,module:&module,entry_point:Some(&entry),compilation_options:Default::default(),cache:None});
     let input=d.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:None,contents:&raw,usage:wgpu::BufferUsages::STORAGE});

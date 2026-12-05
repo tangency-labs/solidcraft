@@ -34,6 +34,17 @@ class OriginWords:
     lo: tuple
     radius: tuple
 
+    def __post_init__(self):
+        # Direct retained-buffer construction must not let Python float
+        # addition silently downgrade the exact slab reference.
+        object.__setattr__(self,'base',qvec(self.base))
+        for field in ('hi','lo','radius'):
+            words=qvec(getattr(self,field))
+            if any(Q(_f32_word(v))!=v for v in words):
+                raise ValueError('origin enclosure words must be retained binary32 values')
+            if field=='radius' and any(v<0 for v in words):
+                raise ValueError('origin enclosure radius cannot be negative')
+
     @classmethod
     def from_point(cls,base,exact):
         base,exact=qvec(base),qvec(exact)
