@@ -75,6 +75,7 @@ impl<P: Copy> Runs<P> {
     }
 
     /// How many segments there are.
+    #[cfg(test)]
     fn count(&self) -> usize {
         self.points.len().saturating_sub(self.ends.len())
     }

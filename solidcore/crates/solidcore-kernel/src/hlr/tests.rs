@@ -5223,7 +5223,10 @@ fn a_perforated_plates_prepared_body_holds_each_chart_point_about_once() {
     let rims = 25 * 2 * 16 * Options::default().trim_samples;
     assert!(segments >= rims, "{segments}");
     let bytes = def.heap_bytes();
-    assert!(bytes < 48 * segments, "{bytes} bytes for {segments} chart segments");
+    assert!(
+        bytes < 48 * segments,
+        "{bytes} bytes for {segments} chart segments"
+    );
 }
 
 /// A straight edge is one segment in the chart and one chord in space, not `trim_samples` of each,
