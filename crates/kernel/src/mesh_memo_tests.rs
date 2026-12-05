@@ -104,6 +104,38 @@ fn export_mesh_refuses_a_spec_out_of_range_and_gives_a_mesh_bodys_own_triangles(
     assert_eq!(stats, PlanStats::default());
 }
 
+/// The welded mesh with a size field: fine where the field asks (near the top of a box), the
+/// body's own size elsewhere, closed (every side run by exactly two triangles, once each way),
+/// each triangle on its B-rep face, each edge's nodes given, and the box's volume exactly
+/// (planar faces: the facets are the faces, so the volume is 30 × 20 × 10 to rounding).
+#[test]
+fn a_welded_mesh_is_fine_where_its_size_field_asks_and_closed() {
+    let part = box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 10.0)).unwrap();
+    let fine = |p: Vec3| if p.z > 9.0 { 0.5 } else { f64::NAN };
+    let (mesh, _) = part.welded_mesh(&MeshSpec::chord(0.01), Some(&fine)).unwrap();
+    assert_eq!(mesh.tri_face.len(), mesh.triangles.len());
+    assert_eq!(mesh.edges.len(), 12, "a box has twelve edges");
+    let mut sides = std::collections::HashMap::new();
+    for t in &mesh.triangles {
+        for k in 0..3 {
+            *sides.entry((t[k], t[(k + 1) % 3])).or_insert(0u32) += 1;
+        }
+    }
+    assert!(sides.iter().all(|(&(a, b), &n)| n == 1 && sides.get(&(b, a)) == Some(&1)), "closed and oriented");
+    let p = |i: u32| mesh.positions[i as usize];
+    let volume: f64 = mesh.triangles.iter().map(|t| p(t[0]).dot(p(t[1]).cross(p(t[2]))) / 6.0).sum();
+    assert!((volume - 6000.0).abs() < 1e-6, "{volume}");
+    let longest = |t: &[u32; 3]| (0..3).map(|k| (p(t[k]) - p(t[(k + 1) % 3])).length()).fold(0.0, f64::max);
+    let top: Vec<&[u32; 3]> = mesh.triangles.iter().filter(|t| t.iter().all(|&i| p(i).z > 9.999)).collect();
+    // The top is 600 mm²; triangles no longer than 1.5 × 0.5 mm a side are at most 0.24 mm² each.
+    assert!(top.len() > 2000, "{} triangles on top", top.len());
+    assert!(top.iter().all(|t| longest(t) <= 0.75 + 1e-9), "the top keeps to the asked size");
+    let low = mesh.triangles.iter().filter(|t| t.iter().all(|&i| p(i).z < 1e-9)).count();
+    assert!(low < 200, "the bottom keeps the body's own size: {low} triangles");
+    let tri = crate::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+    assert!(tri.welded_mesh(&MeshSpec::chord(0.01), None).is_err(), "a mesh body has no faces");
+}
+
 /// Two meshes the same to the bit: points, triangles, edges and every edge flag.
 fn same_mesh(a: &Mesh, b: &Mesh) -> bool {
     let bits = |p: &[Vec3]| p.iter().flat_map(|q| [q.x.to_bits(), q.y.to_bits(), q.z.to_bits()]).collect::<Vec<u64>>();
