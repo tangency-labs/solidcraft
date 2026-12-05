@@ -2339,7 +2339,8 @@ impl FootBlend {
     ///
     /// # Errors
     ///
-    /// The defects of the lengths and the end sections.
+    /// The defects of the lengths and the end sections, and a cancel or a spent budget
+    /// ([`SolidError::is_cancelled`]) met while cutting them.
     fn toe_laws(
         &self,
         k: &Kernel,
@@ -2373,6 +2374,7 @@ impl FootBlend {
             ];
             match self.span_segments(k, legs, 0.0, span, shapes) {
                 Ok(segments) => laws.extend(segments.into_iter().filter(|s| s.2.is_some())),
+                Err(e) if e.is_cancelled() => return Err(e),
                 Err(e) if !e.is_defect() => {}
                 Err(e) => return Err(e),
             }
@@ -6293,13 +6295,15 @@ mod tests {
     /// leg of 45, is "no toe" for the whole leg; in a taper whose tip is the joint's end the
     /// leg there is 22.5, which the face reaches, so the miss stays a solve that did not
     /// converge. Near the zone's whole section the leg, 42.75, is past the face again: "no
-    /// toe". The reach's work list polls the kernel's token before each cell.
+    /// toe". The reach's work list polls the kernel's token before each cell, and a cancel
+    /// met while a shaped end's zones are cut stops the toes' laws instead of skipping the span.
     #[test]
     fn no_toe_in_a_tapered_end_is_decided_at_the_station_s_leg() {
         use super::{BeadEnd, FootRamp, LegLaw, Miss, MissKind};
         use crate::geom::extent3d::Extent3d;
         use crate::geom::vector3d::Point3;
-        use crate::kernel::{Kernel, KernelOptions};
+        use crate::kernel::{CancelToken, Kernel, KernelOptions};
+        use crate::SolidError;
         let k = Kernel::new(&KernelOptions::default());
         let (mut blend, [lo, hi]) = square_corner(&k);
         blend.boxes = [
@@ -6344,6 +6348,24 @@ mod tests {
         // the reach stops at its next cell when cancelled
         let polls = own_polls(|k| blend.reach_below(k, 0, at(0.5), 45.0));
         assert!(polls > 0, "the reach's work list does not poll");
+        // a cancel in a tapered end's span is reported, at every poll the laws make
+        let ends = [BeadEnd::Taper; 2];
+        let counting = CancelToken::after_polls(u64::MAX);
+        let mut k = Kernel::new(&KernelOptions::default());
+        k.set_cancel_token(counting.clone());
+        let laws = blend.toe_laws(&k, [4.0; 2], &[], ends).unwrap();
+        assert!(!laws.is_empty(), "the tapered ends make no zones");
+        let total = counting.polls().unwrap();
+        assert!(total > 0, "the laws do not poll");
+        for limit in 1..=total {
+            let mut k = Kernel::new(&KernelOptions::default());
+            k.set_cancel_token(CancelToken::after_polls(limit));
+            let stopped = blend.toe_laws(&k, [4.0; 2], &[], ends);
+            assert!(
+                stopped.as_ref().is_err_and(SolidError::is_cancelled),
+                "poll {limit}: {stopped:?}"
+            );
+        }
     }
 }
 
