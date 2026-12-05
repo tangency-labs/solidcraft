@@ -24,6 +24,8 @@ macro_rules! assistant_preferences {
             /// conversation starts with), and open the panel (#7009). Off by default: an agent starts
             /// only when a message is sent or Connect is pressed, and the panel opens when asked for.
             agent_connect_at_start: bool = false, PAGE_ASSISTANT;
+            /// Saved per-agent harness configuration values (`option_id -> value`), applied when connecting.
+            agent_config_values: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> = Default::default(), PAGE_ASSISTANT;
             /// Let AI agents connect: the localhost control channel (MCP) listens on
             /// `agent_control_port`, unless `--control`/`SOLIDCRAFT_CONTROL_PORT` name one for the run.
             /// Turning it on or off, or changing the port, takes effect at once ([`crate::control_switch`]).
@@ -38,12 +40,17 @@ macro_rules! assistant_preferences {
             /// they run on the window thread, and the window waits for each.
             agent_off_thread: bool = true, PAGE_ASSISTANT;
             agent_permissions: std::collections::BTreeMap<String, crate::agent_chat::agents::Mode> = Default::default(), PAGE_ASSISTANT;
+            /// Saved per-agent service tier preference for OpenAI/Anthropic API endpoints.
+            agent_service_tiers: std::collections::BTreeMap<String, crate::agent_chat::agents::ServiceTier> = Default::default(), PAGE_ASSISTANT;
             /// Keep one Assistant conversation across open design tabs and Edit in Place instead of a
             /// separate chat per tab (#16282). Off by default so each tab keeps its own chat.
             agent_shared_session: bool = false, PAGE_ASSISTANT;
             /// Each reply's thinking (the dimmed text a model streams while it works) starts folded, with
             /// a control to open it (#17072). Off: it is shown open, as before.
             agent_thinking_folded: bool = true, PAGE_ASSISTANT;
+            /// Optional per-agent allowlist of model IDs shown in the Assistant model picker.
+            /// Empty or absent means all models reported by that agent are shown.
+            agent_visible_models: std::collections::BTreeMap<String, Vec<String>> = Default::default(), PAGE_ASSISTANT;
             /// AI features (docs/agent-chat.md): the master switch. Off: no AI button, shortcut, menu
             /// entry or panel, and nothing is looked for or started.
             ai_features: bool = true, PAGE_ASSISTANT;
