@@ -45,11 +45,13 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // key and the twist's roll (roll_key, trackpad_twist_rolls, #22691) are two more portable
     // Navigation preferences; 113 -> 115 because show_discord_button and show_donate_button ride
     // along so a profile can deploy the common setup (#25189); 115 -> 117 because
-    // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences.
-    // 117 -> 118 because timeline_row_eyes (#25707) is a portable Layout preference.
+    // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences;
+    // 117 -> 119 because touch_twist_turns and touch_twist_snap (two-finger twist and its snap
+    // step) are two more portable Pen & Touch preferences.
+    // 119 -> 120 because timeline_row_eyes (#25707) is a portable Layout preference.
     assert_eq!(
         keys.len(),
-        118,
+        120,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -919,6 +921,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "timeline_origin_bodies",
         "timeline_row_eyes",
         "toast_place",
+        "touch_twist_snap",
+        "touch_twist_turns",
         "trackpad_pan",
         "trackpad_twist_rolls",
         "trackpad_twist_turns",
@@ -948,8 +952,9 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: one more portable key, keyboard_profile (the keyboard profile your keys sit on, #15302).
     // Test change: two more portable keys, show_discord_button and show_donate_button (#25189).
     // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
+    // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
     // Test change: one more portable key, timeline_row_eyes (the eyes on History rows, #25707).
-    assert_eq!(expected.len(), 118);
+    assert_eq!(expected.len(), 120);
     assert_eq!(actual, expected);
 }
 

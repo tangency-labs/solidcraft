@@ -1254,7 +1254,7 @@
     "forms.soft.radius": "Raggio di influenza",
     "forms.soft.sharp": "Netta",
     "forms.soft.smooth": "Morbida",
-    "forms.soft.trim_wall": "La selezione morbida non è disponibile per le Forme con pareti di taglio derivate. Disattivala per modificare la Forma.",
+    "forms.soft.trim_wall": "La selezione morbida raggiunge il bordo della parete ritagliata. Seleziona punti più lontani dal bordo, riduci il raggio o disattiva la selezione morbida.",
     "forms.translation_snap.enabled": "Aggancia le traslazioni",
     "forms.translation_snap.help": "Sposta in multipli dell'incremento a partire da dove è iniziato il trascinamento, lungo l'asse o il piano attivo. Si applica prima della selezione morbida e all'estrusione con Maiusc. Ctrl/Cmd evita l'aggancio; anche Alt lo evita se attivato nella preferenza esistente del manipolatore. Rotazione, scala e trasformazioni numeriche mantengono le proprie impostazioni.",
     "forms.translation_snap.increment": "Incremento di aggancio",

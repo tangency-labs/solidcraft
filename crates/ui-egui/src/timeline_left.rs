@@ -1277,7 +1277,7 @@ fn feature_row_body(
         error: error.is_some(),
         warning: warning.is_some(),
         reference,
-        ink: sketch_state.and_then(|state| state.ink(&t)),
+        ink: matches!(kind, TimelineKind::Sketch).then(|| crate::sketch_state::icon_ink(app, id, sketch_state, &t)).flatten(),
         accent: crate::workspace::tab_accent(&t, if dragged { "SKETCH" } else { &app.ui.tab }),
     }
     .paint_with_trailing(ui.painter(), chip, style, trailing);

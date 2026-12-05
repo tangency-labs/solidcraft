@@ -2107,9 +2107,7 @@ fn quiet(app: &SolveApp, r: &Running) -> bool {
         && app.control_job.is_none()
         && app.chat_jobs.job.is_none()
         && !app.agent.busy()
-        && app.docs.closing.is_none()
-        && app.docs.quitting.is_none()
-        && app.docs.batch.is_none()
+        && !app.docs.save_prompt_busy()
 }
 
 fn landing(app: &SolveApp, r: &Running) -> Land {
@@ -2126,7 +2124,7 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
     }
     // The tab list is being edited (a close prompt, a quit, Close Other/All Tabs): landing a
     // design behind would insert a slot and shift the indices those hold. Wait until it is over.
-    if app.docs.closing.is_some() || app.docs.quitting.is_some() || app.docs.batch.is_some() {
+    if app.docs.save_prompt_busy() {
         return Land::Wait;
     }
     let opens_own_tab = r.request.opens_own_tab();
@@ -4506,7 +4504,14 @@ M30
         started_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         tick(&mut app, &ctx);
 
-        let summary = running_summary();
+        // This window's rows: `running_summary` lists every window's, and the other tests here
+        // that open a design run beside this one, in the same process.
+        let own = |app: &SolveApp| {
+            let all = ACTIVE_SUMMARIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            all.iter().filter(|(id, _)| *id == app.file_load.summary_id).flat_map(|(_, rows)| rows.clone()).collect::<Vec<Value>>()
+        };
+        let summary = own(&app);
+        assert!(running_summary().iter().any(|row| summary.contains(row)), "this window's rows are in running_summary: {summary:?}");
         assert!(
             summary.iter().any(|row| row["job"] == "file_load" && row["command"] == "doc.open" && row["state"] == "running"),
             "active doc.open must be visible in running_summary: {summary:?}"
@@ -4520,7 +4525,7 @@ M30
         assert_eq!(reply["ok"], false, "{reply}");
         assert!(reply["error"].as_str().is_some_and(|e| e.contains("cancelled")), "{reply}");
         assert!(app.file_load.idle());
-        assert!(!running_summary().iter().any(|row| row["command"] == "doc.open"), "cancelled file_load leaves running_summary");
+        assert!(!own(&app).iter().any(|row| row["command"] == "doc.open"), "cancelled file_load leaves running_summary");
 
         let _ = release_tx.send(());
         let _ = std::fs::remove_dir_all(&dir);

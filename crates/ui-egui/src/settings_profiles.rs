@@ -146,6 +146,8 @@ const PROFILE_KEYS: &[&str] = &[
     "timeline_origin_bodies",
     "timeline_row_eyes",
     "toast_place",
+    "touch_twist_snap",
+    "touch_twist_turns",
     "trackpad_pan",
     "trackpad_twist_rolls",
     "trackpad_twist_turns",
