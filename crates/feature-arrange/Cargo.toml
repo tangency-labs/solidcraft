@@ -1,0 +1,17 @@
+[package]
+name = "solidcraft-feature-arrange"
+description = "SolidCraft Arrange: parts laid out on sheets, from the outlines they cover seen from above"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+solidcore = { workspace = true }
+solidcore-convert = { workspace = true }
+solidcore-ops = { workspace = true }
+solidcore-record = { workspace = true }
+solidcraft-math = { workspace = true }
+thiserror = { workspace = true }

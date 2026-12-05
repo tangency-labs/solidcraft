@@ -57,6 +57,7 @@ pub const STAGE_A: &[&str] = &[
     "crates/feature-shaft-spline",
     "crates/feature-weld",
     "crates/feature-mesh-fit",
+    "crates/feature-arrange",
 ];
 
 /// App crates that rename a solidcore dependency (`sc = { package = "solidcore-record" }`): the

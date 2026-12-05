@@ -70,6 +70,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Align { .. } => Some("solid.align"),
         Kind::ScanAlign(_) => Some("scan.align"),
         Kind::Remove => Some("solid.remove"),
+        Kind::Arrange { .. } => Some("solid.arrange"),
         Kind::PathPattern { .. } => Some("solid.pattern.path"),
         Kind::Combine { .. } => Some("solid.combine"),
         Kind::FingerJoint { .. } => Some("solid.finger_joint"),
@@ -745,6 +746,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     } else if matches!(d.kind, Kind::PatternRect { .. }) {
         // Each direction's pick shows in its own group, with its quantity and spacing (#9634).
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
+    } else if matches!(d.kind, Kind::Arrange { .. }) {
+        // Arrange shows its picks among its own sections.
     } else if matches!(d.kind, Kind::Move { .. }) {
         // Object (above), Selection, then the Move Type and its own picks.
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
@@ -1297,6 +1300,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
         }
+        Kind::Arrange { .. } => enter |= arrange_rows(app, d, host),
         _ => enter |= additional_rows(app, d, host),
     }
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
@@ -1560,6 +1564,128 @@ fn coil_section_rows(host: &mut impl ToolBody, extra: &mut serde_json::Map<Strin
         }
     }
     enter
+}
+
+/// The Arrange dialog: the parts, then the sheet (a rectangle or a picked flat face), how the parts
+/// are placed (the gap, their turns, the side they lie on, with the bottom faces when picked), the
+/// copies, and what the preview could not place. A hidden pick keeps what it holds.
+fn arrange_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
+    use crate::dialogs::{ARRANGE_BOTTOMS, ARRANGE_FACE, ARRANGE_PARTS, ARRANGE_PLANE, ARRANGE_TURNS};
+    use solidcraft_panel_layout::form::Quantity;
+    let mut enter = false;
+    let shown = |d: &Dialog| match &d.kind {
+        Kind::Arrange { on_face, lay_flat, .. } => (*on_face, !*lay_flat),
+        _ => (false, false),
+    };
+    // Clicks in the view never go to a pick that is not shown.
+    let (on_face, picking) = shown(d);
+    if (d.active == ARRANGE_FACE && !on_face) || (d.active == ARRANGE_PLANE && on_face) || (d.active == ARRANGE_BOTTOMS && !picking) {
+        d.active = ARRANGE_PARTS;
+    }
+    picks_range(host, d, &app.session, ARRANGE_PARTS..ARRANGE_PARTS + 1, PickLayout::Inline);
+
+    if host.expanded("arrange_sheet", "arrange.sheet", true) {
+        if let Kind::Arrange { on_face, .. } = &mut d.kind {
+            let mut i = usize::from(*on_face);
+            render(host, [Field::segments("arrange_sheet_kind", "arrange.sheet", &mut i, &["arrange.rectangle", "arrange.flat_face"], &[])]);
+            if (i == 1) != *on_face {
+                *on_face = i == 1;
+                d.active = if *on_face { ARRANGE_FACE } else { ARRANGE_PARTS };
+            }
+        }
+        if shown(d).0 {
+            picks_range(host, d, &app.session, ARRANGE_FACE..ARRANGE_FACE + 1, PickLayout::Inline);
+            render(host, [Field::hint("arrange_face_hint", "arrange.face_hint")]);
+        } else {
+            picks_range(host, d, &app.session, ARRANGE_PLANE..ARRANGE_PLANE + 1, PickLayout::Inline);
+            render(host, [Field::hint("arrange_plane_hint", "arrange.plane_hint")]);
+        }
+        if let Kind::Arrange { on_face, width, length, margin, .. } = &mut d.kind {
+            if !*on_face {
+                enter |= render(
+                    host,
+                    [
+                        Field::expr("arrange_width", "ui.width", width, "").with_quantity(Quantity::Length),
+                        Field::expr("arrange_length", "ui.length", length, "").with_quantity(Quantity::Length),
+                    ],
+                );
+            }
+            enter |= render(host, [Field::expr("arrange_margin", "arrange.edge_margin", margin, "").with_quantity(Quantity::Length)]);
+        }
+    }
+
+    if host.expanded("arrange_placement", "arrange.placement", true) {
+        if let Kind::Arrange { spacing, turn, lay_flat, .. } = &mut d.kind {
+            let labels = ARRANGE_TURNS.map(|(_, label)| label);
+            let old = *lay_flat;
+            enter |= render(
+                host,
+                [
+                    Field::expr("arrange_gap", "Gap", spacing, "").with_quantity(Quantity::Length),
+                    Field::choice("arrange_turn", "arrange.rotation", turn, &labels),
+                    Field::toggle("arrange_lay_flat", "arrange.lay_flat", lay_flat),
+                ],
+            );
+            if *lay_flat != old {
+                if !*lay_flat {
+                    d.active = ARRANGE_BOTTOMS;
+                } else if d.active == ARRANGE_BOTTOMS {
+                    d.active = ARRANGE_PARTS;
+                }
+            }
+        }
+        if shown(d).1 {
+            picks_range(host, d, &app.session, ARRANGE_BOTTOMS..ARRANGE_BOTTOMS + 1, PickLayout::Inline);
+            render(host, [Field::hint("arrange_bottoms_hint", "arrange.bottoms_hint")]);
+        } else {
+            render(host, [Field::hint("arrange_lay_flat_hint", "arrange.lay_flat_hint")]);
+        }
+    }
+
+    if host.expanded("arrange_copies", "arrange.copies", true)
+        && let Kind::Arrange { on_face, keep, avoid, quantity, sheets, .. } = &mut d.kind
+    {
+        enter |= quantity_row(host, &app.session.doc, "arrange_quantity", "arrange.copies_of_each", quantity);
+        // A face is one sheet.
+        if !*on_face {
+            enter |= count_row_to(host, &app.session.doc, "arrange_sheets", "arrange.sheets", sheets, 100);
+        }
+        enter |= render(host, [Field::toggle("arrange_keep", "arrange.keep", keep), Field::toggle("arrange_avoid", "arrange.avoid", avoid)]);
+    }
+
+    // What the preview could not place, before OK.
+    if let Some(reply) = app.preview.reply.as_ref() {
+        let lines = arrange_notes(reply);
+        render(host, lines.iter().enumerate().map(|(i, line)| Field::warning(ARRANGE_NOTE_IDS[i.min(ARRANGE_NOTE_IDS.len() - 1)], line)));
+    }
+    enter
+}
+
+/// Ids for Arrange's warning lines, one per kind of note `arrange_notes` gives.
+const ARRANGE_NOTE_IDS: [&str; 4] = ["arrange_note_0", "arrange_note_1", "arrange_note_2", "arrange_note_3"];
+
+/// What an Arrange reply says did not go as asked, in the UI's language: the parts that did not
+/// fit, the copies that did not, the parts placed by their box, and a layout hurried to finish.
+pub(crate) fn arrange_notes(reply: &serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+    let names = |k: &str| -> Vec<&str> { reply.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect() };
+    let mut out = Vec::new();
+    let left = names("unplaced");
+    if !left.is_empty() {
+        out.push(solidcraft_ui_text::format("arrange.left_out", &[("count", &left.len().to_string()), ("names", &left.join(", "))]));
+    }
+    let copies = reply.get("copies_left").and_then(Value::as_u64).unwrap_or(0);
+    if copies > 0 {
+        out.push(solidcraft_ui_text::format("arrange.copies_left", &[("count", &copies.to_string())]));
+    }
+    let boxed = names("boxed");
+    if !boxed.is_empty() {
+        out.push(solidcraft_ui_text::format("arrange.boxed", &[("names", &boxed.join(", "))]));
+    }
+    if reply.get("hurried").and_then(Value::as_bool) == Some(true) {
+        out.push(solidcraft_ui_text::tr("arrange.hurried").to_string());
+    }
+    out
 }
 
 /// An angle text field stepped by `delta` arrows of `step_deg`: a plain number moves and keeps

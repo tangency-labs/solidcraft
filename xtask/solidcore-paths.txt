@@ -8,3 +8,4 @@
 # lists the paths counted.
 crates/smlib 300
 crates/feature-mesh-fit 145
+crates/feature-arrange 45
