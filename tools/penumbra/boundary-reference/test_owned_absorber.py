@@ -4,7 +4,7 @@ import unittest
 
 from boundary import Ray, Unresolved
 from certified_bvh import CertifiedBvh
-from owned_glass_exit import certify_owned_absorption, certify_owned_exit
+from owned_glass_exit import certify_owned_absorption, certify_owned_exit, certify_reflected_exit
 from run_deferred_glass_wavefront import scene
 from transport_history import Step
 
@@ -49,3 +49,26 @@ class OwnedAbsorberTests(unittest.TestCase):
             certify_owned_absorption(layout,a,steps,r,2,b)
         with self.assertRaisesRegex(Unresolved,"nominated absorber"):
             certify_owned_absorption(layout,a,steps,r,1,steps[0].expected_facets[0])
+
+    def test_consumes_support_zero_but_keeps_positive_return_to_entry_face(self):
+        layout,a,steps,r,b=self.fixture(-1.125)
+        proof=certify_owned_absorption(layout,a,steps,r,1,b)
+        contact=proof.incident.at(proof.hit.t)
+        exit,mm=certify_reflected_exit(layout,proof,Ray(contact,(0,0,2)))
+        self.assertEqual((exit.source, exit.primitive, exit.owner),
+                         (b,proof.intersection.source,1))
+        self.assertEqual(exit.travel.hi[0],.0625)
+        self.assertEqual(mm,.125)
+
+    def test_return_cannot_reuse_stale_scene_or_shifted_glass_state(self):
+        layout,a,steps,r,b=self.fixture(-1.125)
+        proof=certify_owned_absorption(layout,a,steps,r,1,b)
+        contact=proof.incident.at(proof.hit.t)
+        bad=(contact[0],contact[1],contact[2]+Fraction(1,1024))
+        with self.assertRaisesRegex(Unresolved,"outside the support enclosure"):
+            certify_reflected_exit(layout,proof,Ray(bad,(0,0,1)))
+        with self.assertRaisesRegex(Unresolved,"boundary side"):
+            certify_reflected_exit(layout,proof,Ray(contact,(0,0,-1)))
+        other,*_=self.fixture(-1.125,reverse=True)
+        with self.assertRaisesRegex(Unresolved,"stale"):
+            certify_reflected_exit(other,proof,Ray(contact,(0,0,1)))

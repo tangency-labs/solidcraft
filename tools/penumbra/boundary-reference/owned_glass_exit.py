@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 import struct
 
-from boundary import Ray, Unresolved
+from boundary import Event, Hit, Ray, Unresolved
 from continuation import Continuation, OriginWords
 from transport_history import replay_packed
 
@@ -82,6 +82,8 @@ class OwnedAbsorption:
     # this certificate; it never grants an ordinary surface BSDF.
     intersection: OwnedIntersection
     physical_distance_mm: float
+    incident: Ray
+    hit: Hit
 
 
 def certify_owned_absorption(snapshot, camera, prefix, retained, owner, absorber, *, candidate_limit=8192):
@@ -105,4 +107,43 @@ def certify_owned_absorption(snapshot, camera, prefix, retained, owner, absorber
                       OriginWords.from_point(zero, (hit.t, 0, 0)), retained.origin == carry.ray.origin)
     _,_,word = distance_words(carry.ray, hit.t, hit.t)
     mm = struct.unpack("<f",struct.pack("<I",word))[0]
-    return OwnedAbsorption(proof, mm)
+    return OwnedAbsorption(proof, mm, carry.ray, hit)
+
+
+
+def certify_reflected_exit(snapshot, support, retained, *, candidate_limit=8192):
+    """Continue from a uniquely proved support, consuming only its exact zero.
+
+    Diagnostic callers obtain support with certify_owned_absorption before
+    sampling the controlled mirror. The immutable snapshot still supplies all
+    candidate and source identities; this does not extend ordinary admission.
+    """
+    from optical_medium_distance import distance_words
+
+    prior = support.intersection
+    hit = support.hit
+    if (prior.revision != snapshot.revision or hit.triangle.primitive != prior.primitive
+            or hit.triangle.material != "opaque" or not hit.entry or not hit.t > 0
+            or not prior.owner or hit.triangle.owner == prior.owner):
+        raise Unresolved("stale or invalid certified support")
+    point = support.incident.at(hit.t)
+    zero = (Fraction(0),) * 3
+    if OriginWords.from_point(zero, point) != prior.endpoint:
+        raise Unresolved("support hit anchor changed")
+    if any(not low <= v <= high for v,(low,high) in
+           zip(retained.origin, prior.endpoint.enclose(), strict=True)):
+        raise Unresolved("observed reflected origin is outside the support enclosure")
+    contact = Event("qualified-support-reflection", (hit,), point, prior.owner, prior.owner)
+    carry = Continuation.from_hit(support.incident,contact,retained.direction,"reflect",snapshot.revision)
+    first = snapshot.first_event(carry.ray,continuation=carry,max_candidates=candidate_limit).event
+    if (first is None or first.kind != "glass-exit" or len(first.hits) != 1
+            or first.medium_before != prior.owner or first.medium_if_transmitted != 0):
+        raise Unresolved("reflected ray does not first reach a unique owner exit")
+    target = first.hits[0]
+    if target.t <= 0 or target.triangle == hit.triangle:
+        raise Unresolved("support zero cannot be reused as a positive exit")
+    exact = OwnedIntersection(snapshot.revision,prior.primitive,target.triangle.primitive,prior.owner,
+                              prior.endpoint,OriginWords.from_point(zero,first.point),
+                              OriginWords.from_point(zero,(target.t,0,0)),point==retained.origin)
+    _,_,word = distance_words(carry.ray,target.t,target.t)
+    return exact,struct.unpack("<f",struct.pack("<I",word))[0]

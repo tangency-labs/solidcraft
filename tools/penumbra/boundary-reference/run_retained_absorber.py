@@ -16,7 +16,7 @@ import numpy as np
 
 from boundary import Ray, Unresolved
 from certified_bvh import CertifiedBvh
-from owned_glass_exit import _owned_start, certify_owned_absorption
+from owned_glass_exit import _owned_start, certify_owned_absorption, certify_reflected_exit
 from run_deferred_glass_wavefront import PATH_BYTES, encode_owned_exit
 from run_deferred_wavefront import fixture
 from transport_history import Step
@@ -87,7 +87,7 @@ def rays(path):
             yield sources[int(p[0])],p[5:8]
 
 
-def prove(layout, records):
+def prove(layout, records, *, exit_geometry=None):
     proved=[]
     for incoming,direction in records:
         try:
@@ -101,6 +101,11 @@ def prove(layout, records):
             if result.state!="opaque-blocked" or len(result.blocker)!=1:
                 continue
             q=certify_owned_absorption(layout,incoming,prefix,observed,1,result.blocker[0].triangle.primitive)
+            if exit_geometry is not None:
+                predicted,_=reference_mirror(direction,exit_geometry,q.intersection.primitive)
+                predicted=tuple(float(x) for x in np.asarray(predicted,dtype=np.float32))
+                carry=Ray.from_words(q.intersection.endpoint.hi,q.intersection.endpoint.lo,predicted)
+                certify_reflected_exit(layout,q,carry)
             proved.append((q,direction))
         except Unresolved:
             continue
@@ -127,7 +132,7 @@ def reference_mirror(direction, geometry, primitive):
     return output,result
 
 
-def run(exe, geometry, tree, proof, *, corrupt=False, reflector=False):
+def make_request(geometry, tree, proof, *, corrupt=False, reflector=False):
     camera,_,_,_=fixture(-1.,False,True)
     control=bytearray(368)
     struct.pack_into("<4I",control,0,1802,2,0,0)
@@ -149,10 +154,16 @@ def run(exe, geometry, tree, proof, *, corrupt=False, reflector=False):
         struct.pack_into("<I",answer,28,3 if reflector else 2)
         struct.pack_into("<f",answer,92,q.physical_distance_mm)
         control[80+128*i:208+128*i]=answer
+        struct.pack_into("<3f",control,336+16*i,*event.origin.radius)
     if corrupt:
         struct.pack_into("<I",control,208+20,0xffffffff)
     request=(camera+struct.pack("<2I",len(geometry)//144,len(tree)//32)+geometry+tree
              +struct.pack("<2I",2,0)+control+paths)
+    return request,control,paths
+
+
+def run(exe, geometry, tree, proof, *, corrupt=False, reflector=False):
+    request,control,paths=make_request(geometry,tree,proof,corrupt=corrupt,reflector=reflector)
     result=subprocess.run([exe,"--retained-absorb-shade"],input=request,stdout=subprocess.PIPE,
                           timeout=40,check=True).stdout
     if corrupt:

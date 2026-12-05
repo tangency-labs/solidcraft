@@ -1122,3 +1122,20 @@ original artistic material; no asset was edited or exported. The
 reflective path restores split origin and keeps the dielectric on
 enqueue. Full curved automatic ownership, subsequent tracking, authored
 material and the high-resolution gates remain open.
+
+
+### Controlled reflected return reaches real glass shade
+
+Both native intersect passes in the controlled support replay now park
+the exact retained rays themselves. The first takes rays after their
+seeded glass entry and resolves the nominated actual support; the
+second starts from that support's split origin produced by native
+mirror shade. The exact CPU resolver considers the full retained pair
+for both replies and consumes only the certified zero at the previous
+support. A second glass hit, including a return to the original glass
+face at positive travel, still reaches the usual dielectric shade.
+Independent Fresnel and Beer checks match the two retained rays across
+both pack orders and both adapters: one exits and one remains inside.
+Stale second replies do not change either live ray or the film.
+This controlled support test does not enable full curved optical scene
+admission, or qualify production material/secondary caustic transport.

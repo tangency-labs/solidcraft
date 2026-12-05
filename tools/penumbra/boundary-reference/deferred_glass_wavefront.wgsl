@@ -18,7 +18,7 @@ struct GlassAnswer {
     owner_bits: u32,
     primitive: u32,
     t: f32,
-    proved: u32, // 1 owned glass exit, 2 nominated absorber, 3 nominated mirror
+    proved: u32, // 1 owned glass exit, 2 nominated absorber, 3 nominated mirror, 4 exit after that mirror
     source_hi: vec4<f32>, // w: signed travel low word
     source_lo: vec4<f32>, // w: nonnegative travel radius
     source_radius: vec4<f32>,
@@ -34,6 +34,7 @@ struct GlassHandoff {
     pending: array<ParkedGlass,2>,
     answers: array<GlassAnswer,2>,
     carry_radius: array<vec4<f32>,2>, // survives clearing the bounce reply
+    support_source: array<vec4<u32>,2>, // exact slot, medium bits, sample, previous epoch
 };
 @group(0) @binding(8) var<storage, read_write> glass_handoff: GlassHandoff;
 
@@ -154,6 +155,14 @@ fn glass_tree_reason(ray: Ray, nominal: u32, upper: f32, radius: vec3<f32>,
     return reason;
 }
 
+fn is_current_support_source(i: u32, ray: Ray) -> bool {
+    if i >= 2u || glass_handoff.epoch == 0u { return false; }
+    let previous = glass_handoff.support_source[i];
+    return previous.w > 0u && previous.w == glass_handoff.epoch - 1u &&
+        previous.x == ray.state.y && previous.y == bitcast<u32>(ray.medium.w) &&
+        previous.z == camera.dims.w;
+}
+
 fn glass_wait(i: u32, ray: Ray, hit: Hit) -> bool {
     if ray.medium.w <= 0.0 { return false; }
     var reason = 2u;
@@ -166,7 +175,9 @@ fn glass_wait(i: u32, ray: Ray, hit: Hit) -> bool {
         atomicOr(&glass_handoff.overflow,2u);
         return true;
     }
-    if hit.error == 0u && hit.index < arrayLength(&triangles) {
+    let after_support = is_current_support_source(i,ray);
+    if after_support { reason = 8u; } // prove the next positive event despite nominal classification
+    if !after_support && hit.error == 0u && hit.index < arrayLength(&triangles) {
         let t = triangles[hit.index];
         if t.a.w == ray.medium.w && t.glass.w > 0.0 && t.brush.x > 0.0 {
             let proof = inside_candidate_proof(t,ray,glass_handoff.carry_radius[i].xyz);
@@ -219,11 +230,16 @@ fn deferred_exit_ready(i: u32, primitive: u32) -> bool {
            glass_handoff.answers[i].primitive == primitive;
 }
 
-fn deferred_exit_attenuation(i: u32, primitive: u32, sigma: vec3<f32>) -> vec3<f32> {
-    if !deferred_exit_ready(i,primitive) { return vec3(1.0); }
-    // Signed low term corrects travel already accounted for by normal shading.
-    // The CPU certificate separately bounds the unrepresented remainder.
-    return exp(-sigma * glass_handoff.answers[i].source_hi.w);
+fn deferred_owned_attenuation(i: u32, primitive: u32, sigma: vec3<f32>, incoming: vec3<f32>,
+                             normal: vec3<f32>) -> vec3<f32> {
+    if !deferred_exit_ready(i,primitive) { return normal; }
+    let answer = glass_handoff.answers[i];
+    if answer.proved == 4u {
+        return incoming * homogeneous_attenuation(sigma,answer.hit_hi.w);
+    }
+    // Existing ordinary glass diagnostic uses the signed correction to its
+    // original parameter attenuation, unchanged for backwards controls.
+    return normal * exp(-sigma * answer.source_hi.w);
 }
 
 fn deferred_exit_anchor(i: u32, primitive: u32, normal: ShellPoint) -> ShellPoint {
@@ -234,6 +250,10 @@ fn deferred_exit_anchor(i: u32, primitive: u32, normal: ShellPoint) -> ShellPoin
     }
     let a = glass_handoff.answers[i];
     glass_handoff.carry_radius[i] = a.hit_radius;
+    if a.proved == 4u {
+        glass_handoff.support_source[i] = vec4(0u);
+        glass_handoff.pending[i].state = 0u;
+    }
     return ShellPoint(a.hit_hi.xyz,a.hit_lo.xyz);
 }
 
@@ -271,7 +291,7 @@ fn glass_geometry_agrees(a: GlassAnswer, direction: vec3<f32>, source: Triangle,
 fn valid_glass_answer(i: u32) -> bool {
     let parked = glass_handoff.pending[i];
     let answer = glass_handoff.answers[i];
-    if parked.state != 1u || (answer.proved < 1u || answer.proved > 3u) ||
+    if parked.state != 1u || (answer.proved < 1u || answer.proved > 4u) ||
        answer.epoch != parked.epoch || parked.epoch != glass_handoff.epoch ||
        answer.sample != parked.sample || answer.sample != camera.dims.w ||
        answer.pixel != parked.pixel || answer.pixel != full_film_index(full_film_xy(i)) ||
@@ -293,22 +313,36 @@ fn valid_glass_answer(i: u32) -> bool {
        !(ray.medium.w > 0.0) || ray.state.w != 0u { return false; }
     let t = triangles[answer.primitive];
     let facing = dot(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz),ray.d.xyz);
-    if answer.proved == 1u {
-        if t.glass.w <= 0.0 || t.brush.x <= 0.0 || t.a.w != ray.medium.w || facing <= 0.0 ||
-           answer.hit_hi.w != 0.0 { return false; }
+    if answer.proved == 1u || answer.proved == 4u {
+        if t.glass.w <= 0.0 || t.brush.x <= 0.0 || t.a.w != ray.medium.w || facing <= 0.0 {
+            return false;
+        }
     } else {
         if any(t.glass != vec4(0.0)) || any(t.brush != vec4(0.0)) ||
            t.a.w == ray.medium.w || t.a.w <= 0.0 || facing >= 0.0 ||
-           any(t.color.xyz != vec3(0.0)) || t.color.w != 0.0 ||
-           !(answer.hit_hi.w > 0.0 && answer.hit_hi.w < 1e6) { return false; }
+           any(t.color.xyz != vec3(0.0)) || t.color.w != 0.0 { return false; }
+    }
+    if answer.proved == 1u {
+        if answer.hit_hi.w != 0.0 { return false; }
+    } else {
+        if !(answer.hit_hi.w > 0.0 && answer.hit_hi.w < 1e6) { return false; }
         // Metric sanity, not the authority for distance. The host proves the
         // physical norm of the exact signed parameter independently.
         let approximate = (answer.t + answer.source_hi.w) * length(ray.d.xyz);
         if !(abs(approximate-answer.hit_hi.w) <= 2e-6*approximate) { return false; }
     }
     let source = triangles[answer.source];
-    return source.glass.w > 0.0 && source.brush.x > 0.0 &&
-           source.a.w == ray.medium.w && glass_geometry_agrees(answer,ray.d.xyz,source,t);
+    if answer.proved == 4u {
+        if parked.reason != 8u || !is_current_support_source(i,ray) ||
+           any(source.glass != vec4(0.0)) || source.a.w == ray.medium.w ||
+           dot(cross(source.b.xyz-source.a.xyz,source.c.xyz-source.a.xyz),ray.d.xyz) <= 0.0 {
+            return false;
+        }
+    } else {
+        if parked.reason == 8u || source.glass.w <= 0.0 || source.brush.x <= 0.0 ||
+           source.a.w != ray.medium.w { return false; }
+    }
+    return glass_geometry_agrees(answer,ray.d.xyz,source,t);
 }
 
 @compute @workgroup_size(1)
@@ -354,6 +388,8 @@ fn deferred_support(i: u32, ray: Ray) -> bool {
         stopped.transport_low = vec4(a.hit_lo.xyz,0.0);
         stopped.d = vec4(reflect(ray.d.xyz,normal),1.0);
         glass_handoff.carry_radius[i] = a.hit_radius;
+        glass_handoff.support_source[i] = vec4(ray.state.y,bitcast<u32>(ray.medium.w),
+                                                 camera.dims.w,glass_handoff.epoch);
         let q = atomicAdd(&outgoing.size,1u);
         if q < arrayLength(&outgoing.ids) { outgoing.ids[q] = i; }
         else { stopped.state.w |= 2u; }

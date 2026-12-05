@@ -6,6 +6,40 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## 18:10 UTC: curved support reflection and the next glass boundary
+
+In the qualification-only native wavefront build, two rays from the actual
+Opus V toroid/support pair now go through **native intersection, proved
+support reflection, native next intersection, and validated glass shade**.
+The input still seeds the earlier glass refraction. This is not a camera
+crop, a full-region render, an admission change, or the authored support's
+BRDF. The independent exact host oracle replays the full captured pair
+and the native WGSL runner uses explicit controlled conductor constants.
+
+- **Source ownership:** only the accepted support shade creates a
+  continuation claim with the actual face, medium, sample and prior epoch.
+  The next intersect parks the live ray without changing it. The exact
+  resolver consumes only the previous support's event at zero; a genuine
+  positive hit back on the original glass face still counts.
+- **Physical transport:** an independently proved distance in millimeters
+  supplies attenuation in the return leg, while signed intersection travel
+  and a split origin still represent geometry. Of the two rays, one
+  transmits out of the glass and one reflects at the boundary, matching
+  independent branch, direction-side, RNG and throughput checks.
+- **Validation:** both packed triangle orders agree on Radeon and software
+  Vulkan. Max RGB deviation from the independent expected throughput is
+  1.573e-7. The support authorization is cleared after shade. A stale
+  second reply changes neither parked ray nor film, and the previous
+  absorber/glass-exit cases still pass, including overflow.
+- **Remaining:** remove the seeded-refraction requirement with a bounded
+  camera-driven optical crop, bind the workflow to the real submission,
+  qualify the authored conductor's rough/colored BSDF, then rerun the
+  nine regions and the full scene. No ordinary engine/default changes.
+
+Focused tests: **459 passed, two skipped** (73 Node, 254 boundary Python,
+45 Opus Python, 77 quality Python, 10 Rust). Native Vulkan checks are
+separate. No existing model was edited.
+
 ## 18:01 UTC: typed support shade inside the deferred wavefront
 
 Implemented a qualification-only extension of the **real native** resume

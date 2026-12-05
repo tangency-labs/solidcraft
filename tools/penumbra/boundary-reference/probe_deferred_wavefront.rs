@@ -43,7 +43,8 @@ fn main() -> Result<()> {
     let mut output = output.lock();
     let run_mode = std::env::args().nth(1);
     let retained_absorber = run_mode.as_deref() == Some("--retained-absorb-shade");
-    let retained = retained_absorber || run_mode.as_deref() == Some("--retained-glass-shade");
+    let return_leg = run_mode.as_deref() == Some("--retained-support-return");
+    let retained = return_leg || retained_absorber || run_mode.as_deref() == Some("--retained-glass-shade");
     let glass = retained || run_mode.as_deref() == Some("--glass");
     let mut camera_bytes = [0; 8016];
     input.read_exact(&mut camera_bytes)?;
@@ -113,7 +114,7 @@ fn main() -> Result<()> {
             base.replace(classify, "if glass_wait(i,ray,h) { return; }")
                 .replace(
                     "// PENUMBRA_DEFERRED_GLASS_ATTENUATION",
-                    "w *= deferred_exit_attenuation(i,ray.state.y,ray.medium.xyz);",
+                    "w = deferred_owned_attenuation(i,ray.state.y,ray.medium.xyz,ray.weight.xyz,w);",
                 )
                 .replace(
                     "// PENUMBRA_DEFERRED_GLASS_ANCHOR",
@@ -207,7 +208,7 @@ fn main() -> Result<()> {
             usage,
         })
     };
-    let mut ctl = vec![0; if glass { 368 } else { 48 }];
+    let mut ctl = vec![0; if glass { 400 } else { 48 }];
     ctl[..8].copy_from_slice(&flags);
     let camera = create(&camera_bytes, B::UNIFORM);
     let triangles = create(&geometry, B::STORAGE);
@@ -218,7 +219,12 @@ fn main() -> Result<()> {
         // Private input is submitted only after independent exact CPU replay
         // over all geometry. The compact textureless fixture shades the
         // actual retained facets; it is not a full scene traversal.
-        input.read_exact(&mut ctl)?;
+        input.read_exact(&mut ctl[..368])?;
+        if return_leg {
+            // The input may carry exact replies, but never a parked slot
+            // for this live first-trace fixture. Only intersect may park it.
+            ctl[16..80].fill(0);
+        }
         input.read_exact(&mut path_data)?;
         let paths = word(&ctl, 4);
         assert!(paths == 1 || paths == 2);
@@ -226,7 +232,7 @@ fn main() -> Result<()> {
         incoming[8..].copy_from_slice(&1u32.to_le_bytes());
     }
     let paths = create(&path_data, B::STORAGE | B::COPY_SRC);
-    let q0 = create(&incoming, B::STORAGE | B::COPY_DST);
+    let q0 = create(&incoming, B::STORAGE | B::COPY_DST | B::COPY_SRC);
     let q1 = create(&[0; 12], B::STORAGE | B::COPY_DST | B::COPY_SRC);
     let film = create(&[0; 32], B::STORAGE | B::COPY_SRC);
     let lights = create(&[0; 9744], B::UNIFORM);
@@ -264,6 +270,13 @@ fn main() -> Result<()> {
     if retained {
         let count = word(&ctl, 4) as usize;
         let size = (176 * count) as u64;
+        if return_leg {
+            dispatch(&even, &[&intersect]);
+            let parked = readback(&device,&queue,&deferred,80)?;
+            output.write_all(&parked)?;
+            output.write_all(&readback(&device,&queue,&paths,size)?)?;
+            if (0..count).any(|i| word(&parked,16+32*i) != 1) { return Ok(()); }
+        }
         dispatch(&even, &[&resume]);
         let result = readback(&device, &queue, &deferred, 80)?;
         output.write_all(&result)?;
@@ -274,6 +287,38 @@ fn main() -> Result<()> {
         dispatch(&even, &[&shade]);
         output.write_all(&readback(&device, &queue, &paths, size)?)?;
         output.write_all(&readback(&device, &queue, &deferred, 368)?[336..])?;
+        if return_leg {
+            let queued = readback(&device,&queue,&q1,4)?;
+            output.write_all(&queued)?;
+            if word(&queued,0) != count as u32 { return Ok(()); }
+            queue.write_buffer(&deferred,0,&(word(&ctl,0)+1).to_le_bytes());
+            queue.write_buffer(&deferred,16,&[0;320]);
+            queue.write_buffer(&q0,0,&[0;4]);
+            dispatch(&odd,&[&intersect]);
+            let parked = readback(&device,&queue,&deferred,80)?;
+            output.write_all(&parked)?;
+            output.write_all(&readback(&device,&queue,&paths,size)?)?;
+            output.flush()?;
+            if (0..count).any(|i| word(&parked,16+32*i) != 1) { return Ok(()); }
+            let mut answers = [0;256];
+            input.read_exact(&mut answers)?;
+            queue.write_buffer(&deferred,80,&answers);
+            dispatch(&odd,&[&resume]);
+            let claimed = readback(&device,&queue,&deferred,80)?;
+            output.write_all(&claimed)?;
+            output.write_all(&readback(&device,&queue,&paths,size)?)?;
+            if (0..count).any(|i| word(&claimed,16+32*i) != 2) {
+                output.write_all(&readback(&device,&queue,&film,32)?)?;
+                return Ok(());
+            }
+            dispatch(&odd,&[&shade]);
+            output.write_all(&readback(&device,&queue,&paths,size)?)?;
+            output.write_all(&readback(&device,&queue,&deferred,400)?[336..])?;
+            output.write_all(&readback(&device,&queue,&q0,4)?)?;
+            dispatch(&even,&[&sum]);
+            output.write_all(&readback(&device,&queue,&film,32)?)?;
+            return Ok(());
+        }
         if retained_absorber {
             output.write_all(&readback(&device, &queue, &q1, 4)?)?;
             dispatch(&even, &[&sum]);
