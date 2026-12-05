@@ -1916,6 +1916,34 @@ fn face_pattern_attractors_come_from_the_near_far_modifiers() {
     h.app.run(&redefine, again).unwrap();
 }
 
+/// Measure from and Blend to show in the Blend section, under its note and above the near and far
+/// values, not left over at the foot of the form; folded, they are out of sight.
+#[test]
+fn face_pattern_blend_picks_show_in_the_blend_section() {
+    use crate::dialogs_face_pattern::{ATTRACTORS, FAR_ATTRACTORS};
+    let mut h = fixture();
+    let mut d = representative(&h, "solid.pattern.face");
+    // A pattern that blends opens with its Blend section unfolded.
+    if let Kind::FacePattern(f) = &mut d.kind {
+        f.saved_bodies = vec!["Body1".into()];
+    }
+    draw_form(&mut h, &mut d, "solid.pattern.face");
+    assert_eq!(scenario::count_of("dialog:unplaced_picks"), Some(0.0), "a pick box no control drew");
+    let near = scenario::rect_of("dialog:row:Near distance").expect("Near distance drawn");
+    for label in [ATTRACTORS, FAR_ATTRACTORS] {
+        let row = scenario::rect_of(&format!("dialog:row:{label}")).unwrap_or_else(|| panic!("{label} not drawn"));
+        assert!(row.bottom() <= near.top() + 0.5, "{label} {row:?} above Near distance {near:?}");
+    }
+    // A new pattern: Blend folded, no near or far picks in sight.
+    let mut h = fixture();
+    let mut d = representative(&h, "solid.pattern.face");
+    draw_form(&mut h, &mut d, "solid.pattern.face");
+    assert_eq!(scenario::count_of("dialog:unplaced_picks"), Some(0.0), "a pick box no control drew");
+    for label in [ATTRACTORS, FAR_ATTRACTORS] {
+        assert!(scenario::rect_of(&format!("dialog:row:{label}")).is_none(), "{label} shows while Blend is folded");
+    }
+}
+
 /// Pattern on Face's Avoid pick takes bodies and points but not edges; with picks, the dialog sends
 /// them with the avoid margin, and an edit brings them back as picks. Allow overhang goes and
 /// comes back with them.

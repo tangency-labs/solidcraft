@@ -10,7 +10,7 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Attract, Avoid, FaceLayout, Falloff, Noise, PatternKind};
 
 use crate::SolveApp;
-use crate::dialogs::tool_body::{PickLayout, ToolBody, picks_range, render};
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind, quantity_row, set_object_accepting};
 use crate::selection::{self, BODIES, FACES, SelInput, SelectionExt as _, point_value as pt};
 use crate::tool_form::Field;
@@ -238,9 +238,6 @@ pub(crate) fn draw(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
         if !d.inputs.iter().any(|i| i.label == ATTRACTORS) {
             set_attractor_inputs(d, true);
         }
-        if let Some(at) = d.inputs.iter().position(|i| i.label == ATTRACTORS) {
-            picks_range(host, d, &app.session, at..at + 2, PickLayout::Group);
-        }
         let Kind::FacePattern(f) = &mut d.kind else { return enter };
         let (note, near_hint, far_hint) = if between {
             ("Instances blend from one set of objects to the other", "hold near values within", "hold far values within")
@@ -253,7 +250,8 @@ pub(crate) fn draw(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
         enter |= render(
             host,
             [
-                Field::hint("fp_blend_note", note),
+                // Measure from and Blend to follow the note that explains them.
+                Field::hint("fp_blend_note", note).reveals(&[ATTRACTORS, FAR_ATTRACTORS]),
                 Field::expr("fp_near", "Near distance", &mut f.near, near_hint),
                 Field::expr("fp_far", "Far distance", &mut f.far, far_hint),
                 Field::expr("fp_scale_near", "Scale near", &mut f.scale_near, &scale),
@@ -267,7 +265,9 @@ pub(crate) fn draw(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
             ],
         );
     } else {
-        // Folded away, the section's picks go while empty, and take no more picks.
+        // Folded away, the section's picks go while empty, and take no more picks; kept ones
+        // stay out of sight with the section.
+        host.hide_picks(&[ATTRACTORS, FAR_ATTRACTORS]);
         if !attracting {
             set_attractor_inputs(d, false);
         }
