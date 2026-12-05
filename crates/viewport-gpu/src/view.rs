@@ -8131,16 +8131,23 @@ mod glass_tests {
             square(&mut sc, 5.0, [0, 0, 255, 255], false);
             Some(sc)
         };
-        let pixel = |cover: bool, [highlight, pv]: [Option<GpuScene>; 2]| {
-            middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model(cover), GpuScene::default(), [highlight, pv], false, 1, [0.0; 4])
-        };
-        let Some(preview_alone) = pixel(false, [None, preview()]) else {
-            eprintln!("skipping: no GPU adapter");
-            return;
-        };
-        assert_eq!(pixel(false, [pick(), preview()]), Some(preview_alone), "the preview covers the pick it grows from");
-        assert_ne!(pixel(true, [pick(), preview()]), pixel(true, [None, preview()]), "a body in front of both still shows the pick through it");
-        assert_ne!(pixel(false, [pick(), None]), pixel(false, [None, None]), "with no preview the pick shows as before");
+        // With order-independent transparency and without.
+        for oit in [false, true] {
+            let pixel = |cover: bool, [highlight, pv]: [Option<GpuScene>; 2]| {
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model(cover), GpuScene::default(), [highlight, pv], oit, 1, [0.0; 4])
+            };
+            let Some(preview_alone) = pixel(false, [None, preview()]) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            assert_eq!(pixel(false, [pick(), preview()]), Some(preview_alone), "the preview covers the pick it grows from (oit {oit})");
+            assert_ne!(
+                pixel(true, [pick(), preview()]),
+                pixel(true, [None, preview()]),
+                "a body in front of both still shows the pick through it (oit {oit})"
+            );
+            assert_ne!(pixel(false, [pick(), None]), pixel(false, [None, None]), "with no preview the pick shows as before (oit {oit})");
+        }
     }
 
     /// A flat colour comes out as the same bytes whether the window's surface is sRGB or not,
@@ -8345,7 +8352,6 @@ mod glass_tests {
         if !oit {
             r.oit = None;
         }
-        let none = || Arc::new(Mutex::new(None));
         let frame = Frame {
             hover_body: None,
             product_lights: None,
