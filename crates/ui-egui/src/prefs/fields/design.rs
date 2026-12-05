@@ -46,6 +46,9 @@ macro_rules! design_preferences {
             drawing_sheet_colour: String = "white".into(), PAGE_DESIGN;
             /// Where the Drawing workspace shows its sheet chooser.
             drawing_sheets_visibility: String = "multiple".into(), PAGE_DESIGN;
+            /// The tag a drawing's file name gets, and whether before or after the name (#22732):
+            /// `_drw` after it by default (`bracket_drw.sc`).
+            drawing_tag: solidcraft_engine::doc::file_kind::NameTag = solidcraft_engine::doc::file_kind::FileKind::Drawing.default_tag(), PAGE_DESIGN;
             /// The file name File › Export and Save As Mesh offer: `{design}` and `{body}` stand for the
             /// design's and the exported body's names (`export_name`). `{component}` names an explicitly
             /// exported component (otherwise the usual export name). Empty: the design name for the

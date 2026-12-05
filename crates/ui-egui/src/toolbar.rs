@@ -681,7 +681,8 @@ impl FileAction {
             return;
         }
         match self {
-            Self::New => crate::documents::new_design(app),
+            // Asks for the kind when Preferences offers parts and assemblies (#22732).
+            Self::New => crate::new_kind_chooser::new_design(app),
             Self::NewDrawing => new_drawing(app),
             Self::Open => app.pick_open(|app, path| {
                 if let Some(path) = path {
@@ -720,6 +721,14 @@ impl FileAction {
 /// drawing open in Design would refuse every model command, so a refused create goes back, but
 /// only if this call entered Drawing: started in Drawing, the user stays where they were.
 fn new_drawing(app: &mut SolveApp) {
+    // With parts, assemblies and drawings (#22732), a part's or an assembly's drawing is a drawing
+    // file of its own that links the design; a drawing file makes its drawings in itself.
+    if app.preferences.file_kinds == crate::prefs::FileKinds::PartsAndAssemblies
+        && app.session.doc.kind != Some(solidcraft_engine::doc::file_kind::FileKind::Drawing)
+    {
+        crate::new_kind_chooser::drawing_of_open_design(app);
+        return;
+    }
     let entered = !crate::drawing_workspace::active(app);
     let made = crate::workspace::enter(app, "drawing").and_then(|()| {
         app.run("drawing.create", json!({})).map(drop).inspect_err(|_| {

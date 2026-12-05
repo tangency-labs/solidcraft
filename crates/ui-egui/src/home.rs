@@ -756,6 +756,8 @@ enum FileAction {
     New(&'static str),
     /// A new design that is a part or an assembly (#22732), in the preferred units.
     NewKind(solidcraft_engine::doc::file_kind::FileKind),
+    /// A drawing file of a design file the user picks (#22732).
+    NewDrawingFile,
     Open,
     Import,
     Save,
@@ -993,10 +995,25 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
         // After Open and Import, so the tiles people know stay where they were, and only when
         // Preferences › Design › File kinds asks for parts and assemblies (#22732).
         ("home:new_part", "box", tr!(app, "home.new_part"), tr!(app, "home.new_part_hint").into(), false, FileAction::NewKind(FileKind::Part)),
-        ("home:new_assembly", "component", tr!(app, "home.new_assembly"), tr!(app, "home.new_assembly_hint").into(), false, FileAction::NewKind(FileKind::Assembly)),
+        (
+            "home:new_assembly",
+            "component",
+            tr!(app, "home.new_assembly"),
+            tr!(app, "home.new_assembly_hint").into(),
+            false,
+            FileAction::NewKind(FileKind::Assembly),
+        ),
+        (
+            "home:new_drawing",
+            "drawing_base_view",
+            tr!(app, "home.new_drawing"),
+            tr!(app, "new_kind.drawing_hint").into(),
+            false,
+            FileAction::NewDrawingFile,
+        ),
     ]
     .into_iter()
-    .filter(|(.., chosen)| kinds_on || !matches!(chosen, FileAction::NewKind(_)))
+    .filter(|(.., chosen)| kinds_on || !matches!(chosen, FileAction::NewKind(_) | FileAction::NewDrawingFile))
     .map(|(id, icon, title, hint, primary, chosen)| start_page::Tile {
         id: id.into(),
         icon: start_page::Icon::Kit(icon),
@@ -1227,12 +1244,16 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
                 }
             }
         }
+        // The rail's New asks for the kind when Preferences offers parts and assemblies (#22732);
+        // the tiles already say what they make.
+        FileAction::New("preferred") => crate::new_kind_chooser::new_design(app),
         FileAction::New(units) => {
             crate::documents::new_design(app);
             if units != "preferred" && !app.home.open && crate::documents::active_is_blank(app) {
                 crate::prefs::apply_new_design_units(app, units);
             }
         }
+        FileAction::NewDrawingFile => crate::new_kind_chooser::make(app, crate::new_kind_chooser::Choice::Drawing),
         FileAction::NewKind(kind) => {
             crate::documents::new_design(app);
             if !app.home.open && crate::documents::active_is_blank(app) {
@@ -2011,7 +2032,10 @@ mod tests {
         assert_eq!(tiles(&h.app), ["home:new_mm", "home:new_inches", "home:open_tile", "home:import"]);
         let mut h = h;
         h.app.preferences.file_kinds = crate::prefs::FileKinds::PartsAndAssemblies;
-        assert_eq!(tiles(&h.app), ["home:new_mm", "home:new_inches", "home:open_tile", "home:import", "home:new_part", "home:new_assembly"]);
+        assert_eq!(
+            tiles(&h.app),
+            ["home:new_mm", "home:new_inches", "home:open_tile", "home:import", "home:new_part", "home:new_assembly", "home:new_drawing"]
+        );
     }
 
     /// #22732: New part and New assembly make a clean design of that kind in a new tab; New after

@@ -9,7 +9,8 @@ fn tag(text: &str, position: TagPosition) -> NameTag {
 fn kinds_read_their_ids_and_nothing_else() {
     assert_eq!(FileKind::parse("part"), Some(FileKind::Part));
     assert_eq!(FileKind::parse(" Assembly "), Some(FileKind::Assembly));
-    assert_eq!(FileKind::parse("drawing"), None);
+    assert_eq!(FileKind::parse("Drawing"), Some(FileKind::Drawing));
+    assert_eq!(FileKind::parse("sheet"), None);
     assert_eq!(FileKind::parse(""), None);
     for kind in FileKind::ALL {
         assert_eq!(FileKind::parse(kind.id()), Some(kind));
@@ -79,7 +80,7 @@ fn hostile_stems_never_panic() {
 
 #[test]
 fn the_longer_matching_tag_names_the_kind() {
-    let tags = KindTags { part: tag("_s", TagPosition::Suffix), assembly: tag("_sht", TagPosition::Suffix) };
+    let tags = KindTags { part: tag("_s", TagPosition::Suffix), assembly: tag("_sht", TagPosition::Suffix), ..KindTags::default() };
     assert_eq!(tags.kind_of("cover_sht"), Some(FileKind::Assembly));
     assert_eq!(tags.kind_of("cover_s"), Some(FileKind::Part));
     assert_eq!(tags.kind_of("cover"), None);
@@ -89,4 +90,22 @@ fn the_longer_matching_tag_names_the_kind() {
     assert_eq!(tags.file_stem(None, "lift table"), "lift table");
     assert_eq!(tags.name_in(Some(FileKind::Assembly), "lift_asm"), "lift");
     assert_eq!(tags.name_in(Some(FileKind::Part), "lift_asm"), "lift_asm");
+}
+
+/// A drawing holds linked designs only: a component of its own is what it may not hold, as a
+/// part may not hold one; a linked design and what is below it is what it holds.
+#[test]
+fn a_drawing_holds_linked_designs_only() {
+    use crate::{Component, DesignLink};
+
+    let mut doc = Document::new("Bracket drawing");
+    doc.kind = Some(FileKind::Drawing);
+    doc.components.push(Component { id: 7, parent: 0, name: "Bracket:1".into(), ..Default::default() });
+    doc.components.push(Component { id: 8, parent: 7, name: "Inner".into(), ..Default::default() });
+    assert_eq!(doc.kind_breaches(), [KindBreach::Component(7), KindBreach::Component(8)], "a component of its own");
+    doc.links.insert(7, DesignLink { path: "parts/bracket_prt.sc".into(), feature: 3, ..Default::default() });
+    assert!(doc.kind_breaches().is_empty(), "a linked design, and what is below it, is what a drawing holds");
+    let tags = KindTags::default();
+    assert_eq!(tags.file_stem(Some(FileKind::Drawing), "bracket"), "bracket_drw");
+    assert_eq!(tags.kind_of("bracket_drw"), Some(FileKind::Drawing));
 }

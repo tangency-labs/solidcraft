@@ -1,4 +1,4 @@
-//! File kinds (#22732): a design can say it is a part or an assembly, and then holds only what
+//! File kinds (#22732): a design can say it is a part, an assembly or a drawing, and then holds only what
 //! that kind may hold. A design without a kind is a hybrid design and holds anything, as every
 //! design did before kinds.
 //!
@@ -7,6 +7,10 @@
 //! - An **assembly** holds components, their placements and joints, sketches (a layout sketch)
 //!   and construction geometry. It makes no bodies of its own: every body comes from a component
 //!   that is a part of its own (a linked design, an imported file, a standard part or a gear).
+//! - A **drawing** holds its drawings and linked designs (Insert Design) with their placements
+//!   and joints, sketches and construction geometry. It makes no bodies of its own and holds no
+//!   component that is not a linked design or inside one. Its views can only show linked parts
+//!   and assemblies.
 //!
 //! [`Document::kind_breaches`] lists what a design holds that its kind may not. The engine
 //! refuses a command that adds to that list; a design that already breaks its kind (a damaged
@@ -28,30 +32,33 @@ use crate::{Document, FeatureKind};
 pub enum FileKind {
     Part,
     Assembly,
+    Drawing,
 }
 
 impl FileKind {
-    pub const ALL: [FileKind; 2] = [FileKind::Part, FileKind::Assembly];
+    pub const ALL: [FileKind; 3] = [FileKind::Part, FileKind::Assembly, FileKind::Drawing];
 
-    /// The id commands and saved designs use: `part`, `assembly`.
+    /// The id commands and saved designs use: `part`, `assembly`, `drawing`.
     pub fn id(self) -> &'static str {
         match self {
             FileKind::Part => "part",
             FileKind::Assembly => "assembly",
+            FileKind::Drawing => "drawing",
         }
     }
 
-    /// The kind an id names (`part`, `assembly`, ignoring case and surrounding spaces).
+    /// The kind an id names (`part`, `assembly`, `drawing`, ignoring case and surrounding spaces).
     pub fn parse(id: &str) -> Option<FileKind> {
         let id = id.trim();
         FileKind::ALL.into_iter().find(|kind| kind.id().eq_ignore_ascii_case(id))
     }
 
-    /// The tag a file of this kind gets when no other is set: `_prt`, `_asm`, after the name.
+    /// The tag a file of this kind gets when no other is set: `_prt`, `_asm`, `_drw`, after the name.
     pub fn default_tag(self) -> NameTag {
         let text = match self {
             FileKind::Part => "_prt",
             FileKind::Assembly => "_asm",
+            FileKind::Drawing => "_drw",
         };
         NameTag { text: text.to_string(), position: TagPosition::Suffix }
     }
@@ -60,9 +67,10 @@ impl FileKind {
 /// Something a design holds that its kind may not.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum KindBreach {
-    /// A part holds this component (by id).
+    /// A part holds this component, or a drawing one that is not a linked design (by id).
     Component(u64),
-    /// An assembly makes a body with this feature (by id), outside any part it holds.
+    /// An assembly or a drawing makes a body with this feature (by id), outside the parts it
+    /// holds.
     Feature(u64),
 }
 
@@ -80,6 +88,16 @@ impl Document {
                     .filter(|f| !parts.contains(&f.component) && makes_assembly_body(&f.kind))
                     .map(|f| KindBreach::Feature(f.id))
                     .collect()
+            }
+            Some(FileKind::Drawing) => {
+                let linked = self.linked_components();
+                let components = self.components.iter().filter(|c| !linked.contains(&c.id)).map(|c| KindBreach::Component(c.id));
+                let features = self
+                    .features
+                    .iter()
+                    .filter(|f| !linked.contains(&f.component) && makes_assembly_body(&f.kind))
+                    .map(|f| KindBreach::Feature(f.id));
+                components.chain(features).collect()
             }
         }
     }
@@ -101,8 +119,17 @@ impl Document {
     /// The components that are parts of their own in an assembly: linked designs, standard parts
     /// and gears, and every component below one of them.
     fn part_components(&self) -> BTreeSet<u64> {
-        let roots: BTreeSet<u64> = self.links.keys().chain(self.parts.keys()).chain(self.gears.keys()).copied().collect();
-        let mut parts = roots.clone();
+        self.below(self.links.keys().chain(self.parts.keys()).chain(self.gears.keys()).copied().collect())
+    }
+
+    /// The linked designs (Insert Design) and every component below one: all a drawing may hold.
+    fn linked_components(&self) -> BTreeSet<u64> {
+        self.below(self.links.keys().copied().collect())
+    }
+
+    /// `roots` and every component below one of them.
+    fn below(&self, roots: BTreeSet<u64>) -> BTreeSet<u64> {
+        let mut parts = roots;
         // Depth is bounded by the number of components; a damaged parent loop ends there too.
         for _ in 0..self.components.len() {
             let before = parts.len();
@@ -207,17 +234,18 @@ impl NameTag {
     }
 }
 
-/// The tag each kind gets: the defaults (`_prt`, `_asm`, after the name) until a host sets its
+/// The tag each kind gets: the defaults (`_prt`, `_asm`, `_drw`, after the name) until a host sets its
 /// own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KindTags {
     pub part: NameTag,
     pub assembly: NameTag,
+    pub drawing: NameTag,
 }
 
 impl Default for KindTags {
     fn default() -> Self {
-        KindTags { part: FileKind::Part.default_tag(), assembly: FileKind::Assembly.default_tag() }
+        KindTags { part: FileKind::Part.default_tag(), assembly: FileKind::Assembly.default_tag(), drawing: FileKind::Drawing.default_tag() }
     }
 }
 
@@ -226,6 +254,7 @@ impl KindTags {
         match kind {
             FileKind::Part => &self.part,
             FileKind::Assembly => &self.assembly,
+            FileKind::Drawing => &self.drawing,
         }
     }
 

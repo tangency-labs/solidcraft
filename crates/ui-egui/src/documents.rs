@@ -1540,6 +1540,14 @@ pub(crate) fn design_opened(app: &mut SolveApp, path: &str) {
     {
         view_open(app, kind, None, true);
     }
+    // A drawing file opens on its drawing, in Drawing (#22732): that is all it is for.
+    if app.session.doc.kind == Some(solidcraft_engine::doc::file_kind::FileKind::Drawing)
+        && !app.session.doc.drawings.is_empty()
+        && !crate::drawing_workspace::active(app)
+        && let Err(e) = crate::workspace::enter(app, "drawing")
+    {
+        app.set_status(e, true);
+    }
 }
 
 /// Close the view `id` of the shown design (never the last one; Reopen brings it back).

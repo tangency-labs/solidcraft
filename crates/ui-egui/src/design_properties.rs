@@ -165,13 +165,14 @@ fn compression_row(app: &SolveApp, ui: &mut egui::Ui, d: &mut DesignProperties) 
 }
 
 /// The "Kind" row (#22732): a hybrid design holds anything; a part holds no components; an
-/// assembly makes no bodies of its own. The tooltip says so.
+/// assembly makes no bodies of its own; a drawing holds only linked designs. The tooltip says so.
 fn kind_row(app: &SolveApp, ui: &mut egui::Ui, d: &mut DesignProperties) {
-    let kinds: [Option<FileKind>; 3] = [None, Some(FileKind::Part), Some(FileKind::Assembly)];
+    let kinds: [Option<FileKind>; 4] = [None, Some(FileKind::Part), Some(FileKind::Assembly), Some(FileKind::Drawing)];
     let options = [
         tr!(app, "ui.design_properties.kind_hybrid").to_string(),
         tr!(app, "ui.design_properties.kind_part").to_string(),
         tr!(app, "ui.design_properties.kind_assembly").to_string(),
+        tr!(app, "ui.design_properties.kind_drawing").to_string(),
     ];
     let labels: Vec<&str> = options.iter().map(String::as_str).collect();
     let was = kinds.iter().position(|kind| *kind == d.kind).unwrap_or(0);

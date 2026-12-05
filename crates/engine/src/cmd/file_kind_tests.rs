@@ -3,7 +3,7 @@ use solidcraft_derive::json;
 use solidcraft_doc::Document;
 use solidcraft_doc::file_kind::{FileKind, KindTags, NameTag, TagPosition};
 
-use super::{ADD_COMPONENTS, ASSEMBLY_REFUSES, MAKE_BODIES, PART_REFUSES, READ_ONLY};
+use super::{ADD_COMPONENTS, ADD_OWN_COMPONENTS, ASSEMBLY_REFUSES, DRAWING_REFUSES, MAKE_BODIES, PART_REFUSES, READ_ONLY};
 use crate::Session;
 use crate::cmd::find_command;
 
@@ -23,7 +23,7 @@ fn refusal(s: &Session, id: &str) -> Option<String> {
 
 #[test]
 fn every_listed_command_is_registered() {
-    for id in ADD_COMPONENTS.iter().chain(READ_ONLY) {
+    for id in ADD_COMPONENTS.iter().chain(ADD_OWN_COMPONENTS).chain(READ_ONLY) {
         assert!(find_command(id).is_some(), "{id} is not a command");
     }
     for entry in MAKE_BODIES {
@@ -47,8 +47,8 @@ fn file_new_makes_a_design_of_the_kind() {
 #[test]
 fn a_bad_kind_leaves_the_open_design_as_it_is() {
     let mut s = new_design("assembly");
-    let err = s.execute("file.new", &json!({"name": "other", "kind": "drawing"})).unwrap_err().to_string();
-    assert!(err.contains("part, assembly or hybrid"), "{err}");
+    let err = s.execute("file.new", &json!({"name": "other", "kind": "sheet"})).unwrap_err().to_string();
+    assert!(err.contains("part, assembly, drawing or hybrid"), "{err}");
     assert_eq!(s.doc.name, "bracket");
     assert_eq!(s.doc.kind, Some(FileKind::Assembly));
 }
@@ -151,16 +151,43 @@ fn document_kind_replies_the_file_stem() {
     let reply = run(&mut s, "document.kind", json!({"kind": "part"}));
     assert_eq!(reply["kind"], json!("part"));
     assert_eq!(reply["file_stem"], json!("bracket_prt"));
-    assert!(s.execute("document.kind", &json!({"kind": "drawing"})).is_err());
+    assert!(s.execute("document.kind", &json!({"kind": "sheet"})).is_err());
     assert!(s.execute("document.kind", &json!({})).is_err());
 }
 
 #[test]
 fn tags_that_clash_or_cant_be_in_a_file_name_are_refused() {
     let tag = |text: &str, position| NameTag { text: text.to_string(), position };
-    let same = KindTags { part: tag("_x", TagPosition::Suffix), assembly: tag("_X", TagPosition::Suffix) };
+    let same = KindTags { part: tag("_x", TagPosition::Suffix), assembly: tag("_X", TagPosition::Suffix), ..KindTags::default() };
     assert!(super::set_kind_tags(same).is_err());
-    let bad = KindTags { part: tag("a/b", TagPosition::Suffix), assembly: tag("_asm", TagPosition::Suffix) };
+    let bad = KindTags { part: tag("a/b", TagPosition::Suffix), assembly: tag("_asm", TagPosition::Suffix), ..KindTags::default() };
     assert!(super::set_kind_tags(bad).is_err());
+    let drawing_as_part = KindTags { drawing: tag("_PRT", TagPosition::Suffix), ..KindTags::default() };
+    let why = super::kind_tags_problem(&drawing_as_part).unwrap_or_default();
+    assert!(why.contains("part and drawing"), "{why}");
     assert_eq!(super::kind_tags(), KindTags::default());
+}
+
+/// #22732: a drawing holds linked designs only. Making a body or a component of its own is greyed
+/// out with the reason; Insert Design, placements and joints are not. A design that holds a body
+/// can't become a drawing, naming it.
+#[test]
+fn a_drawing_greys_out_what_is_not_a_linked_design() {
+    let s = new_design("drawing");
+    assert_eq!(s.doc.kind, Some(FileKind::Drawing));
+    for id in ["solid.box", "solid.extrude", "component.create", "file.insert_step", "parts.insert"] {
+        let why = refusal(&s, id).unwrap_or_else(|| panic!("{id} is not greyed out"));
+        assert!(why.contains(DRAWING_REFUSES), "{id}: {why}");
+    }
+    for id in ["component.insert_design", "joint.create", "sketch.create", "drawing.create"] {
+        assert_eq!(refusal(&s, id), None, "{id} is what a drawing does");
+    }
+    let mut s = new_design("hybrid");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let err = s.execute("document.kind", &json!({"kind": "drawing"})).unwrap_err().to_string();
+    assert!(err.contains("can't be a drawing") && err.contains("makes a body"), "{err}");
+    assert_eq!(s.doc.kind, None);
+    let mut s = new_design("drawing");
+    let reply = run(&mut s, "document.kind", json!({"kind": "drawing"}));
+    assert_eq!(reply["file_stem"], json!("bracket_drw"));
 }

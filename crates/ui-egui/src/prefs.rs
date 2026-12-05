@@ -1065,7 +1065,7 @@ impl FileKinds {
 
 /// The tags file names get, as Preferences › Design › File kinds sets them.
 pub fn kind_tags(p: &Prefs) -> solidcraft_engine::doc::file_kind::KindTags {
-    solidcraft_engine::doc::file_kind::KindTags { part: p.part_tag.clone(), assembly: p.assembly_tag.clone() }
+    solidcraft_engine::doc::file_kind::KindTags { part: p.part_tag.clone(), assembly: p.assembly_tag.clone(), drawing: p.drawing_tag.clone() }
 }
 
 /// Save As names parts and assemblies with the preferred tags from now on. Tags that can't be
@@ -4972,10 +4972,12 @@ fn prepare_preferences(
         }
     }
     // Tags Save As can't use are refused, naming why (#22732).
-    if (new.part_tag != app.preferences.part_tag || new.assembly_tag != app.preferences.assembly_tag)
+    if (new.part_tag != app.preferences.part_tag
+        || new.assembly_tag != app.preferences.assembly_tag
+        || new.drawing_tag != app.preferences.drawing_tag)
         && let Some(problem) = solidcraft_engine::cmd::file_kind::kind_tags_problem(&kind_tags(&new))
     {
-        return Err(format!("`part_tag` and `assembly_tag`: {problem}"));
+        return Err(format!("`part_tag`, `assembly_tag` and `drawing_tag`: {problem}"));
     }
     if new.max_step_file_mb != app.preferences.max_step_file_mb || new.max_design_file_mb != app.preferences.max_design_file_mb {
         let mb = solidcraft_engine::io::limits::MB;
@@ -11244,7 +11246,10 @@ mod tests {
         use solidcraft_engine::doc::file_kind::{FileKind, NameTag, TagPosition};
         let mut h = crate::scenario::Harness::new();
         assert_eq!(h.app.preferences.file_kinds, super::FileKinds::Hybrid);
-        assert_eq!((h.app.preferences.part_tag.clone(), h.app.preferences.assembly_tag.clone()), (FileKind::Part.default_tag(), FileKind::Assembly.default_tag()));
+        assert_eq!(
+            (h.app.preferences.part_tag.clone(), h.app.preferences.assembly_tag.clone()),
+            (FileKind::Part.default_tag(), FileKind::Assembly.default_tag())
+        );
 
         let out = h.call("ui.prefs", json!({"file_kinds": "parts_and_assemblies", "part_tag": {"text": "PRT-", "position": "prefix"}}));
         assert_eq!(out["result"]["file_kinds"], "parts_and_assemblies", "{out}");

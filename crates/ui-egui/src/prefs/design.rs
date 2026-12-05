@@ -22,6 +22,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         "prefs.file_kinds.new_designs",
         "prefs.file_kinds.part_tag",
         "prefs.file_kinds.assembly_tag",
+        "prefs.file_kinds.drawing_tag",
     ]
     .into_iter()
     .map(|id| ui_kit::ContentWidth::label(ui, app.tr_by_id(id)))
@@ -416,12 +417,14 @@ fn file_kinds(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
                 let (label, handle) = match kind {
                     FileKind::Part => (tr!(app, "prefs.file_kinds.part_tag"), "part_tag"),
                     FileKind::Assembly => (tr!(app, "prefs.file_kinds.assembly_tag"), "assembly_tag"),
+                    FileKind::Drawing => (tr!(app, "prefs.file_kinds.drawing_tag"), "drawing_tag"),
                 };
                 let after = tr!(app, "prefs.file_kinds.after_name").to_string();
                 let before = tr!(app, "prefs.file_kinds.before_name").to_string();
                 let tag = match kind {
                     FileKind::Part => &mut app.preferences.part_tag,
                     FileKind::Assembly => &mut app.preferences.assembly_tag,
+                    FileKind::Drawing => &mut app.preferences.drawing_tag,
                 };
                 ui_kit::row(ui, label, |ui| {
                     ui_kit::settings_control_width(ui, t.space_24 * 4.0, |ui| {
@@ -450,7 +453,13 @@ fn file_kinds(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
             None => {
                 let part = tags.file_stem(Some(FileKind::Part), "bracket");
                 let assembly = tags.file_stem(Some(FileKind::Assembly), "gearbox");
-                let sample = tr!("prefs.file_kinds.sample", part = &format!("{part}.sc"), assembly = &format!("{assembly}.sc"));
+                let drawing = tags.file_stem(Some(FileKind::Drawing), "bracket");
+                let sample = tr!(
+                    "prefs.file_kinds.sample",
+                    part = &format!("{part}.sc"),
+                    assembly = &format!("{assembly}.sc"),
+                    drawing = &format!("{drawing}.sc")
+                );
                 ui_kit::text(ui, &sample, ui_kit::Text::Hint("file_kinds"));
             }
         }

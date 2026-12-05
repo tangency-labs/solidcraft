@@ -27,7 +27,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("document.kind", "Desig
     .icon("settings")
     .contract(&KIND_CONTRACT)
     .output(output_schema_for::<DocumentKindResult>)
-    .params("kind: part|assembly|hybrid (a part holds no components; an assembly makes no bodies of its own; a hybrid design holds anything) → kind, file_stem")];
+    .params("kind: part|assembly|drawing|hybrid (a part holds no components; an assembly makes no bodies of its own; a drawing holds only linked designs (Insert Design), their placements and its drawings; a hybrid design holds anything) → kind, file_stem")];
 
 /// The id of a design without a kind.
 const HYBRID: &str = "hybrid";
@@ -36,6 +36,23 @@ const HYBRID: &str = "hybrid";
 const PART_REFUSES: &str = "Parts can't hold components. Make an assembly for this.";
 /// Why an assembly refuses the commands that make bodies.
 const ASSEMBLY_REFUSES: &str = "Assemblies can't make bodies. Make a part and insert it.";
+/// Why a drawing refuses the commands that add a model of its own.
+const DRAWING_REFUSES: &str = "Drawings hold only linked parts. Insert a saved design instead.";
+
+/// Commands that add a component that is not a linked design: greyed out in a drawing, which
+/// holds linked designs only (Insert Design).
+const ADD_OWN_COMPONENTS: &[&str] = &[
+    "component.create",
+    "component.extract",
+    "component.from_bodies",
+    "component.paste_new",
+    "file.insert_gerber",
+    "file.insert_mesh",
+    "file.insert_step",
+    "gear.insert",
+    "parts.fastener",
+    "parts.insert",
+];
 
 /// Commands whose job is to add a component, a placement or a joint: greyed out in a part.
 const ADD_COMPONENTS: &[&str] = &[
@@ -120,6 +137,10 @@ pub(crate) fn refusal(s: &Session, spec: &CommandSpec) -> Option<&'static str> {
             let makes = listed(MAKE_BODIES, spec.id) && !READ_ONLY.contains(&spec.id);
             (makes && !s.doc.is_part_component(s.active_component)).then_some(ASSEMBLY_REFUSES)
         }
+        FileKind::Drawing => {
+            let models = listed(ADD_OWN_COMPONENTS, spec.id) || (listed(MAKE_BODIES, spec.id) && !READ_ONLY.contains(&spec.id));
+            models.then_some(DRAWING_REFUSES)
+        }
     }
 }
 
@@ -140,6 +161,12 @@ pub(crate) fn refuse_breach(before: &Document, after: &Document) -> Result<()> {
 
 fn breach_message(doc: &Document, breach: &KindBreach) -> String {
     let name = doc.kind_breach_name(breach);
+    if doc.kind == Some(FileKind::Drawing) {
+        return match breach {
+            KindBreach::Component(_) => format!("{DRAWING_REFUSES} (`{name}` is not linked)"),
+            KindBreach::Feature(_) => format!("{DRAWING_REFUSES} (`{name}` makes a body)"),
+        };
+    }
     match breach {
         KindBreach::Component(_) => format!("{PART_REFUSES} (`{name}` is a component)"),
         KindBreach::Feature(_) => format!("{ASSEMBLY_REFUSES} (`{name}` makes a body)"),
@@ -156,12 +183,12 @@ pub(crate) fn parse_kind(cmd: &str, id: &str) -> Result<Option<FileKind>> {
     if id.trim().eq_ignore_ascii_case(HYBRID) {
         return Ok(None);
     }
-    FileKind::parse(id).map(Some).ok_or_else(|| bad(cmd, format!("kind must be part, assembly or hybrid, not `{id}`")))
+    FileKind::parse(id).map(Some).ok_or_else(|| bad(cmd, format!("kind must be part, assembly, drawing or hybrid, not `{id}`")))
 }
 
 fn document_kind(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "document.kind";
-    let id = p.get("kind").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`kind` must be part, assembly or hybrid"))?;
+    let id = p.get("kind").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`kind` must be part, assembly, drawing or hybrid"))?;
     let kind = parse_kind(cmd, id)?;
     if s.doc.kind != kind {
         let mut probe = (*s.doc).clone();
@@ -169,6 +196,7 @@ fn document_kind(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(breach) = probe.kind_breaches().first() {
             let name = probe.kind_breach_name(breach);
             let what = match breach {
+                KindBreach::Component(_) if kind == Some(FileKind::Drawing) => format!("`{name}` is not a linked design"),
                 KindBreach::Component(_) => format!("it holds the component `{name}`"),
                 KindBreach::Feature(_) => format!("`{name}` makes a body"),
             };
@@ -186,6 +214,7 @@ fn article(kind: Option<FileKind>) -> &'static str {
     match kind {
         Some(FileKind::Part) => "a part",
         Some(FileKind::Assembly) => "an assembly",
+        Some(FileKind::Drawing) => "a drawing",
         None => "a hybrid design",
     }
 }
@@ -210,16 +239,19 @@ pub fn set_kind_tags(tags: KindTags) -> std::result::Result<(), String> {
 }
 
 /// Why [`set_kind_tags`] would refuse these tags, naming the kind: a tag that can't be in a file
-/// name, or the same tag in the same place for both kinds. None when they can be used.
+/// name, or the same tag in the same place for two kinds. None when they can be used.
 pub fn kind_tags_problem(tags: &KindTags) -> Option<String> {
     for kind in FileKind::ALL {
         if let Some(problem) = tags.get(kind).problem() {
             return Some(format!("{}: {problem}", kind.id()));
         }
     }
-    let (part, assembly) = (&tags.part, &tags.assembly);
-    (part.position == assembly.position && part.text.eq_ignore_ascii_case(&assembly.text))
-        .then(|| "part and assembly can't have the same tag".to_string())
+    // Two kinds with one tag in one place would make one file name read as either kind.
+    let all = FileKind::ALL;
+    all.iter().enumerate().flat_map(|(i, a)| all.iter().skip(i + 1).map(move |b| (*a, *b))).find_map(|(a, b)| {
+        let (x, y) = (tags.get(a), tags.get(b));
+        (x.position == y.position && x.text.eq_ignore_ascii_case(&y.text)).then(|| format!("{} and {} can't have the same tag", a.id(), b.id()))
+    })
 }
 
 /// The file name, without folder or extension, the design's kind gives it.
