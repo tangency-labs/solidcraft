@@ -347,10 +347,11 @@ mod tests {
         frame.push(event);
         app.pointers.begin_frame(frame, &[]);
         let ctx = crate::fonts::test_context();
-        let output = ctx.run_ui(Default::default(), |ui| {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
             super::device(&mut app, ui);
             super::reports(&mut app, ui);
         });
+        output.textures_delta.clear();
         let texts: Vec<_> = output
             .shapes
             .iter()
@@ -385,7 +386,8 @@ mod tests {
         assert_eq!(app.pen_detector.reply, None, "nothing requested on startup");
         app.pen_detector.start();
         let ctx = crate::fonts::test_context();
-        let output = ctx.run_ui(Default::default(), |ui| super::device(&mut app, ui));
+        let mut output = ctx.run_ui(Default::default(), |ui| super::device(&mut app, ui));
+        output.textures_delta.clear();
         let texts: Vec<_> = output
             .shapes
             .iter()
