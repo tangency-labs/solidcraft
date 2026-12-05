@@ -821,3 +821,22 @@ The optical references cover two separate building blocks, finite
 rectangular light through a planar absorbing slab and GGX rough
 dielectric-to-conductor reflection, including energy agreement under
 independent integration. Neither currently qualifies curved caustics.
+
+### Sealed repaired geometry consumed by the native runner
+
+The three diagnostic tile launches were repeated against the actual
+staged replacement geometry and rebuilt BVH, not just against a separate
+static packet. Before upload, the driver compared the original packed
+geometry byte for byte and verified the complete camera contract,
+masking only the native tile origin and clipped dimensions. A single-bit
+change outside that camera allowlist refused in an independent check.
+Each load preserved 701 occurrences and installed 799,618 triangles,
+524,287 nodes and the 218 prevalidated reciprocal facet pairs.
+
+In all three sealed launches the first observed refusal was the
+deliberate marker at a paired face whose optical scattering is not yet
+qualified. The run did not fall back to an air-F0 conductor or
+misrepresent that as a finished tile. This confirms that native
+traversal can reach the staged repaired interfaces. It does not show
+that they can yet scatter correctly, that later diagnostics are absent,
+or that any tile has passed the full region receipt gate.
