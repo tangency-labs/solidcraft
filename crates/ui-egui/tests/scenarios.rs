@@ -229,8 +229,11 @@ fn home_tab_and_file_recent_open_designs() {
         {"widget":"Open Recent"}
     ]))
     .unwrap();
+    // The Open Recent row reads "recent.solidcraft — <folder>", with the folder shortened to `~/…`
+    // inside the home folder (where Windows keeps its temp folder). Find the row by its file name:
+    // no row shows the full path.
     h.run(&json!([
-        {"widget":path},
+        {"widget":"recent.solidcraft"},
         {"until":{"file_busy":false}},
         {"expect":{"home":false,"bodies":1,"documents":1}}
     ]))

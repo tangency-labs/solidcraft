@@ -776,6 +776,54 @@ fn a_sheet_with_an_offset_section_draws_only_the_jog_beside_a_blind_pocket() {
     assert_eq!(offset_jog_spans(&mut s, 100, 60, 28), [(70_000, 80_000)]);
 }
 
+/// The cubic side of a 100 × 40 × 1 mm plate's round lies a little off its circular rims.
+#[test]
+fn a_thin_section_across_a_spline_round_fills_and_exports() {
+    use solidcraft_geom::Region2Geom;
+    use solidcraft_geom::paper::{Item, ObjectKind};
+
+    let folder = Folder::new("drawing-thin-section-spline-round");
+    let step = folder.path("plate.step");
+    std::fs::write(&step, include_bytes!("../../../../tests/step-regressions/thin_plate_spline_round.step")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": step}));
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "projection": "first", "units": "mm"}));
+    let std = run(&mut s, "drawing.view.standard", json!({"sheet": "Sheet 1"}));
+    assert_eq!(std["scale"]["text"], "1:1");
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({"parent": std["top"], "line": {"kind": "full", "points": [[-10, 37], [110, 37]], "arrows": "left"}}),
+    );
+    let reply = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let view = reply["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    assert_eq!(view["status"], "drawn", "{view}");
+    assert_eq!(view["hatches"][0]["filled"], true, "{view}");
+
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let scene = sheet_scene(&s, sheet);
+    let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+    let fills: Vec<_> = group
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fill { region } => Some(region),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills.len(), 1);
+    // The cut is a 1 mm tall rectangle ending where y = 37 meets the r = 10 round centered at (90, 30).
+    let expected_area = 90.0 + 51.0_f64.sqrt();
+    let area = fills[0].area();
+    assert!((area - expected_area).abs() < 1e-4, "filled area {area} mm², expected {expected_area} mm²");
+
+    let pdf = exported(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
+    assert!(pdf.starts_with(b"%PDF-"));
+    let dxf = exported(&mut s, json!({"sheet": "Sheet 1", "format": "dxf"}));
+    solidcraft_io::read_dxf_file(std::str::from_utf8(&dxf).unwrap()).unwrap();
+}
+
 /// Intersect the rendered hatch strokes with two horizontal lines through a blind pocket.
 fn check_section_on_pocket_wall(kind: &str, points: Value, reference_hides_model: Option<bool>) {
     use solidcraft_geom::paper::{Item, ObjectKind};
