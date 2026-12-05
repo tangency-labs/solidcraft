@@ -140,3 +140,38 @@ certified zero-distance incident event; a different material or nearby
 face must survive. Measure the fast-lane deferral frequency and precision
 queue cost on real scenes before choosing this implementation for
 production. The fallback is not registered in the image renderer.
+
+### Surface-anchored continuation reference
+
+`continuation.py` checks the same exact incident event against the incoming
+ray and against the triangle's barycentric reconstruction. The outgoing branch
+must be oriented to the correct side of the recorded face, and reflection must
+preserve the previous medium. The resulting exact root is authoritative. A
+triangle-local high/low f32 representation carries a separately rounded-up
+Cartesian error radius; the rounded words alone are not the new path origin.
+The enclosing rational slabs may reject geometry only when *every* origin
+in that enclosure misses. A fast lane that cannot carry its bound defers.
+
+A geometry revision token protects this reference contract against stale reuse.
+At zero distance, only the complete list of immutable incident primitives
+may be consumed. A matching body, material and plane are not permission to
+erase another primitive. Both triangles of a known welded seam, and both
+primitives of an authorized bond, must have been captured as part of the same
+event. A different coincident hit, a changed primitive or a lost source
+primitive is unresolved. The model uses a complete candidate inventory; it
+does not assume the GPU BVH currently satisfies that requirement.
+
+`python3 -m unittest -v` now runs 21 tests, including non-dyadic local
+origins, subnormal residuals, stale and incomplete events, zero-distance
+negative controls, welded and bonded cases, real interfaces separated by
+2^-45 in scene units, and 1,000 deterministic forward orientations against
+closed conservative slabs. This is a CPU qualification of the contract,
+not production ray state, BVH integration, or a full-frame claim.
+
+A controlled retained-geometry replay used two actual prior glass faces and
+their recorded outgoing directions. The original rounded words produced an
+inconsistent entry into occupied glass in each case. An independently
+constructed incident ray on each face supplied a certified anchor; the same
+outgoing direction then found a real positive-distance exit, unchanged under
+candidate-order reversal. This is not a reconstruction of the unrecorded
+incident rays and does not qualify the original full 8K frame.

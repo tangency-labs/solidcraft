@@ -114,12 +114,9 @@ def classify(ray, hits, occupied=0, certified_bonds=frozenset(), previous=None):
     if previous is not None:
         if previous.point!=ray.origin:
             raise Unresolved('continuation origin does not match the previous event')
+        incident_triangles={p.triangle for p in previous.hits}
         def consumed(h):
-            return h.t==ZERO and any(
-                h.triangle.owner==p.triangle.owner and
-                h.triangle.material==p.triangle.material and
-                not any(cross(h.normal,p.normal)) and dot(h.normal,p.normal)>0
-                for p in previous.hits)
+            return h.t==ZERO and h.triangle in incident_triangles
         hits=tuple(h for h in hits if not consumed(h))
         if any(h.t==ZERO for h in hits):
             raise Unresolved('continuation touches an unconsumed interface')
