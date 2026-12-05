@@ -6390,6 +6390,69 @@ fn a_views_label_sits_above_it_and_moves_with_it() {
     assert_eq!((label_box(&hidden), state(&hidden, top)), (None, None));
 }
 
+/// View and detail labels follow the drawing's drafting standard: 5.0 mm on ISO A-size sheets
+/// (ISO 3098-2, >= 3.5 mm) and 6.0 mm on ASME sheets (ASME Y14.2-2014 Table 1, >= 6 mm / 0.24 in),
+/// and the cached sheet provider updates when the sheet switches between ISO and ASME.
+#[test]
+fn view_label_height_follows_the_drawings_drafting_standard() {
+    let cap_heights = |scene: &Scene| -> Vec<(String, f64)> {
+        scene
+            .groups
+            .iter()
+            .filter(|g| g.kind == ObjectKind::ViewLabel)
+            .flat_map(|g| {
+                g.items.iter().filter_map(|item| match item {
+                    Item::Text(run) => {
+                        let font = scene.fonts.iter().find(|f| f.id == run.font)?;
+                        Some((run.text.clone(), f64::from(font.metrics.cap_height) * run.scale))
+                    }
+                    _ => None,
+                })
+            })
+            .collect()
+    };
+
+    let (mut s, sheet, [front, top]) = front_and_top();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(top), "set": {"place": {"at": [300.0, 220.0]}}}));
+    run(
+        &mut s,
+        "drawing.view.detail",
+        json!({
+            "parent": ids::encode(front),
+            "boundary": {"circle": {"centre": [5.0, 5.0], "radius": 8.0}},
+            "place": {"at": [180.0, 120.0]},
+            "scale": "2:1",
+        }),
+    );
+
+    // ISO A3 sheet: 5.0 mm capitals.
+    let iso_scene = built(&s, sheet).scene;
+    let iso_caps = cap_heights(&iso_scene);
+    assert!(iso_caps.len() >= 2, "{iso_caps:?}");
+    for (text, cap) in &iso_caps {
+        assert!((cap - 5.0).abs() < 1e-6, "ISO label `{text}` expected 5.0 mm, got {cap}");
+    }
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&iso_scene));
+
+    // Switch sheet to ANSI B (ASME Y14.2-2014 Table 1): 6.0 mm capitals for both view and detail labels.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "size": {"standard": "ansi_b"}}));
+    let asme_scene = built(&s, sheet).scene;
+    let asme_caps = cap_heights(&asme_scene);
+    assert!(asme_caps.len() >= 2, "{asme_caps:?}");
+    for (text, cap) in &asme_caps {
+        assert!((cap - 6.0).abs() < 1e-6, "ASME label `{text}` expected 6.0 mm, got {cap}");
+    }
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&asme_scene));
+
+    // An explicit standard choice overrides the sheet-size default.
+    run(&mut s, "drawing.gdt.standard", json!({"standard": "iso"}));
+    let explicit_iso = built(&s, sheet).scene;
+    for (text, cap) in cap_heights(&explicit_iso) {
+        assert!((cap - 5.0).abs() < 1e-6, "explicit ISO label `{text}` expected 5.0 mm, got {cap}");
+    }
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&explicit_iso));
+}
+
 fn cached_sketch_group(scene: &Scene, id: u64) -> &Group {
     scene.groups.iter().find(|group| group.kind == ObjectKind::Sketch && group.object == id).unwrap()
 }
