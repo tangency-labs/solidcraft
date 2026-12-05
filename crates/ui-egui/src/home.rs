@@ -754,6 +754,10 @@ enum FileAction {
     Back,
     Section(Section),
     New(&'static str),
+    /// A Linked design's part, assembly or drawing file (`new_linked`), after MisterMakerNL's #26746.
+    NewPart,
+    NewAssembly,
+    NewDrawingFile,
     Open,
     Import,
     Save,
@@ -982,8 +986,13 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
     let shortcut = if cfg!(target_os = "macos") { "⌘O" } else { "Ctrl+O" };
     let open_hint = tr!("home.open_hint", shortcut = shortcut);
     let tiles = [
-        ("home:new_mm", "new", tr!(app, "home.new_mm"), start_page::Label::from(tr!(app, "home.new_mm_hint")), true, FileAction::New("mm")),
-        ("home:new_inches", "new", tr!(app, "home.new_inches"), tr!(app, "home.new_inches_hint").into(), false, FileAction::New("in")),
+        // A Unified design: everything in one .sc, as ever, first.
+        ("home:new_mm", "new", tr!(app, "home.new_mm"), start_page::Label::from(tr!(app, "home.new_unified_hint")), true, FileAction::New("mm")),
+        ("home:new_inches", "new", tr!(app, "home.new_inches"), tr!(app, "home.new_unified_inches_hint").into(), false, FileAction::New("in")),
+        // A Linked design: parts, assemblies and drawings in files of their own that link.
+        ("home:new_part", "box", tr!(app, "home.new_part"), tr!(app, "home.new_part_hint").into(), false, FileAction::NewPart),
+        ("home:new_assembly", "component", tr!(app, "home.new_assembly"), tr!(app, "home.new_assembly_hint").into(), false, FileAction::NewAssembly),
+        ("home:new_drawing_file", "drawing_base_view", tr!(app, "home.new_drawing_file"), tr!(app, "home.new_drawing_file_hint").into(), false, FileAction::NewDrawingFile),
         ("home:open_tile", "open", tr!(app, "home.open"), open_hint.into(), false, FileAction::Open),
         ("home:import", "import", tr!(app, "home.import"), tr!(app, "home.import_hint").into(), false, FileAction::Import),
     ]
@@ -1234,6 +1243,9 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
                 crate::prefs::apply_new_design_units(app, units);
             }
         }
+        FileAction::NewPart => crate::new_linked::new_part(app),
+        FileAction::NewAssembly => crate::new_linked::new_assembly(app),
+        FileAction::NewDrawingFile => crate::new_linked::new_drawing_file(app),
         FileAction::Open => app.pick_open(|app, path| {
             if let Some(path) = path {
                 app.open_chosen_file(&path);

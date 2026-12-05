@@ -5318,9 +5318,11 @@ fn a_drawing_file_opens_on_the_design_it_draws_and_saves_back_to_its_file() {
     let mut s = design();
     run(&mut s, "file.save_as", json!({"path": part}));
     let made = run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_design(&std::fs::read(&part).unwrap()).unwrap().drawings.len(), 1, "a Unified design keeps it");
     assert!(refused(&mut s, "drawing.save_file", json!({"path": folder.path("bracket.sc")})).contains(".scdwg"));
     let saved = run(&mut s, "drawing.save_file", json!({"path": file}));
-    assert_eq!((&saved["drawing"], &saved["moved_out"]), (&made["id"], &json!(true)));
+    assert_eq!((&saved["drawing"], &saved["moved_out"]), (&made["id"], &json!(true)), "the part's file holds it until saved");
     let on_disk = solidcraft_io::read_drawing_file(&file).unwrap();
     let paths: Vec<Option<&str>> = on_disk.sources.iter().map(|source| source.path.as_deref()).collect();
     assert_eq!(paths, [Some("bracket.scprt")], "the part, relative to the drawing file's folder");
@@ -5352,7 +5354,8 @@ fn a_drawing_file_opens_only_on_the_design_it_draws() {
     let mut s = design();
     run(&mut s, "file.save_as", json!({"path": part}));
     run(&mut s, "drawing.create", json!({}));
-    run(&mut s, "drawing.save_file", json!({"path": file}));
+    let saved = run(&mut s, "drawing.save_file", json!({"path": file}));
+    assert!(saved.get("moved_out").is_none() && !s.is_dirty(), "a new drawing kept in its own file is saved: {saved}");
     let mut other = design();
     let why = refused(&mut other, "drawing.save_file", json!({"path": folder.path("other.scdwg")}));
     assert!(why.contains("open a drawing") || why.contains("save the design first"), "{why}");

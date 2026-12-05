@@ -594,6 +594,12 @@ pub enum FileAction {
     New,
     /// Make a drawing of the open design and show its first sheet in Drawing.
     NewDrawing,
+    /// A new design saved as a part (`.scprt`): Linked design.
+    NewPart,
+    /// A new design saved as an assembly (`.scasm`): Linked design.
+    NewAssembly,
+    /// Pick a part or assembly file and keep a new drawing of it in a drawing file (`.scdwg`).
+    NewDrawingFile,
     /// Pick a design or an exchange file to open.
     Open,
     /// Save the active design, asking for a path when needed.
@@ -680,6 +686,9 @@ impl FileAction {
         match self {
             Self::New => crate::documents::new_design(app),
             Self::NewDrawing => new_drawing(app),
+            Self::NewPart => crate::new_linked::new_part(app),
+            Self::NewAssembly => crate::new_linked::new_assembly(app),
+            Self::NewDrawingFile => crate::new_linked::new_drawing_file(app),
             Self::Open => app.pick_open(|app, path| {
                 if let Some(path) = path {
                     app.open_chosen_file(&path);
@@ -769,6 +778,10 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     let mut rows = vec![row("new", tr!(app, "ui.new_design"), &new_key, "new", true)];
     // The icon `drawing.create` itself uses.
     rows.push(row("new_drawing", tr!(app, "ui.new_drawing"), "", "new", FileAction::NewDrawing.enabled(app)));
+    // Linked design: parts, assemblies and drawings in files of their own.
+    rows.push(row("new_part", tr!(app, "ui.new_part"), "", "new", FileAction::NewPart.enabled(app)));
+    rows.push(row("new_assembly", tr!(app, "ui.new_assembly"), "", "new", FileAction::NewAssembly.enabled(app)));
+    rows.push(row("new_drawing_file", &format!("{}…", tr!(app, "ui.new_drawing_file")), "", "new", FileAction::NewDrawingFile.enabled(app)));
     rows.push(row("open", &format!("{}…", tr!(app, "ui.open")), &open_key, "open", true));
     let mut recent: Vec<Item> = app
         .home
@@ -964,6 +977,9 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "ui.appBarCustomize" => app.start(id),
         "new" => FileAction::New.run(app),
         "new_drawing" => FileAction::NewDrawing.run(app),
+        "new_part" => FileAction::NewPart.run(app),
+        "new_assembly" => FileAction::NewAssembly.run(app),
+        "new_drawing_file" => FileAction::NewDrawingFile.run(app),
         "open" => FileAction::Open.run(app),
         "clear_recent" => FileAction::ClearRecent.run(app),
         "file.insert_step" => FileAction::Command("file.insert_step").run(app),
@@ -1084,13 +1100,15 @@ pub(crate) fn save_as(app: &mut SolveApp) {
 }
 
 /// The extension Save As offers: the open file's own when it is one a design is saved as today
-/// (`.sc`, `.scprt` or `.scasm`, which hold the same design), else `.sc`.
+/// (`.sc`, `.scprt` or `.scasm`, which hold the same design), a new part's or assembly's
+/// (`Session::save_extension`), else `.sc`.
 fn own_design_extension(app: &SolveApp) -> &'static str {
     let own = app.session.path.as_deref().and_then(|path| std::path::Path::new(path).extension()).and_then(|e| e.to_str());
+    let fresh = if app.session.path.is_none() { app.session.save_extension } else { None };
     solidcraft_engine::io::SAVED_DESIGN_EXTS
         .iter()
         .copied()
-        .find(|ext| own.is_some_and(|own| own.eq_ignore_ascii_case(ext)))
+        .find(|ext| own.or(fresh).is_some_and(|own| own.eq_ignore_ascii_case(ext)))
         .unwrap_or(solidcraft_engine::io::DESIGN_EXT)
 }
 

@@ -168,7 +168,9 @@ fn save_file(s: &mut Session, p: &Value) -> Result<Value> {
     let bytes = file_bytes(s, id, &design, &whole_file).map_err(|e| bad(cmd, e))?;
     solidcraft_io::vfs::check(file).map_err(|e| EngineError::Other(e.to_string()))?;
     solidcraft_io::write_atomic(Path::new(&whole_file), &bytes, false).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
-    let moved_out = s.drawing_files.insert(id, whole_file.clone()).is_none();
+    let was_kept = s.drawing_files.insert(id, whole_file.clone()).is_some();
+    let in_design_file = s.drawing_kept_in_its_file(id);
+    let moved_out = !was_kept && in_design_file;
     to_reply(
         cmd,
         SaveFileResult { path: whole_file, bytes: bytes.len(), drawing: ids::encode(id), design, moved_out, param_warnings: Vec::new() },
