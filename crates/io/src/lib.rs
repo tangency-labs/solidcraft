@@ -22,6 +22,7 @@ mod dxf;
 mod dxf_out;
 mod e57;
 mod excellon;
+pub mod export_stamp;
 pub mod formats;
 mod gerber;
 mod gerber_area;
@@ -32,6 +33,7 @@ pub use design::DesignCompression;
 pub use design::DesignContainerReader;
 pub use design::DesignFile;
 pub use design::DesignPreview;
+pub use design::DesignStampFacts;
 pub use design::FileKind;
 pub use design::ImportCache;
 pub use design::MAX_FORM_DRAFT_BYTES;
@@ -50,6 +52,8 @@ pub use design::SignatureSource;
 pub use design::Signer;
 pub use design::THUMBNAIL_SIZE;
 pub use design::design_content_sha256;
+pub use design::design_stamp_facts;
+pub use design::design_stamp_facts_file;
 pub use design::design_text;
 pub use design::file_kind;
 pub use design::has_design_provenance;
@@ -1884,14 +1888,36 @@ fn per_placed_body<'a, R: Send>(
 ) -> Result<(Vec<(&'a solidcraft_doc::ModelBody, R)>, Vec<String>)> {
     let meshed = shared_placements(sel);
     let pairs: Vec<(&solidcraft_doc::ModelBody, &Placed)> = sel.iter().copied().zip(&meshed).collect();
-    let thread_results = solidcraft_kernel::map_on_threads(&pairs, EXPORT_THREADS, |(b, body)| f(b, body));
+    let watch = solidcraft_kernel::watch::current();
+    let cancelled = || watch.as_ref().is_some_and(|watch| watch.cancelled());
+    let completed = std::sync::Mutex::new(0);
+    if let Some(watch) = &watch {
+        watch.progress("mesh_export", 0, sel.len());
+    }
+    let thread_results = solidcraft_kernel::map_on_threads(&pairs, EXPORT_THREADS, |(b, body)| {
+        if cancelled() {
+            return None;
+        }
+        let result = f(b, body);
+        // In-flight bodies may finish on different threads. Publish the counts in order.
+        if let Some(watch) = &watch
+            && let Ok(mut done) = completed.lock()
+        {
+            *done += 1;
+            watch.progress("mesh_export", *done, sel.len());
+        }
+        Some(result)
+    });
+    if cancelled() {
+        return Err(IoError::Invalid("mesh export cancelled".into()));
+    }
 
     let mut successful = Vec::new();
     let mut notes = Vec::new();
     let mut first_err = None;
 
     for (r, b) in thread_results.into_iter().zip(sel) {
-        match r {
+        match r.flatten() {
             Some(Ok((val, item_notes))) => {
                 successful.push((*b, val));
                 notes.extend(item_notes);
@@ -3291,6 +3317,7 @@ mod tests {
         .unwrap();
         doc.add_feature(
             FeatureKind::Fillet {
+                faces: Vec::new(),
                 edges: vec![solidcraft_doc::Position(Vec3::new(0.0, 0.0, 5.0))],
                 radius: "4".into(),
                 body: None,
@@ -3600,6 +3627,7 @@ mod tests {
         .unwrap();
         doc.add_feature(
             FeatureKind::Fillet {
+                faces: Vec::new(),
                 edges: vec![solidcraft_doc::Position(Vec3::new(0.1, -0.3, 5.0 + 1.0 / 3.0))],
                 radius: "4".into(),
                 body: None,

@@ -30,7 +30,7 @@ tool built from a sketch, cut from each target, the cut body split into lumps) i
 | a body of the model before the feature | as they were |
 | a moved copy of one (pattern, mirror) | `<name>@F<feature>.<instance>` |
 | the cavity side of a shell grown outward | `F<feature>:inner(<name>)` |
-| a body the feature built | by role: `F<feature>:side:<sketch curve>`, `start`/`top`/`bottom`/`end` caps, `+x`… box sides, `face:<k>` imported faces, `link:<digest>` faces of a linked design (see below) |
+| a body the feature built | by role: `F<feature>:side:<sketch curve>`, `start`/`top`/`bottom`/`end` caps, `+x`… box sides, `side` for a sphere’s surface, `face:<k>` imported faces, `link:<digest>` faces of a linked design (see below) |
 | a copied tool of a patterned feature | `F<feature>:<role>@F<pattern>.<instance>` |
 
 `crates/doc/src/history_names.rs` names each face of the result from its origins: a kept or
@@ -89,7 +89,10 @@ longer lies on the face says so: `face ... was found by geometry, not exact hist
    piece, which the faces listed in its name still bound;
 3. the pieces of it (it was split, or it is on several bodies): the one nearest the reference's
    point, and the feature says it was split;
-4. nothing: the feature falls back to the geometry it recorded and says the face no longer exists.
+4. for a sphere face numbered in an older boolean result, the one side of that sphere under the
+   saved point. The same rule applies to an old edge or vertex pick that names that face.
+   A missing or ambiguous pick leaves the reference unresolved.
+5. nothing: the feature falls back to the geometry it recorded and says the face no longer exists.
 
 An edge name is found as the edge between the two faces it names, each found as above: when
 exactly one edge runs between them it is that edge, even after a split of one of its faces.

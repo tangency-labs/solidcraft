@@ -86,8 +86,11 @@ fn shown_features(app: &SolveApp, compact: bool) -> usize {
 }
 
 pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path: &[u64], depth: usize, acts: &mut Actions) {
-    // A search lists only what it finds, and it doesn't look for features.
+    // Keep search results flat inside their own Features folder, even when the
+    // normal browser shows the combined History. The history marker and its
+    // drag targets belong to the unfiltered history, not the result list.
     if app.tree.search.on() {
+        search_rows(app, rows, component, path, depth, acts);
         return;
     }
     // Compact history: every feature of the component, sketches too, in history order with the
@@ -649,6 +652,59 @@ fn lit_by_selection(app: &SolveApp) -> BTreeSet<u64> {
     lit
 }
 
+/// Show only matching feature rows, reusing their normal selection and edit behavior.
+fn search_rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path: &[u64], depth: usize, acts: &mut Actions) {
+    if app.tree.search.hits().and_then(|hits| hits.feature_ids(path)).is_none() {
+        return;
+    }
+    let scope = if path.is_empty() { format!("c{component}") } else { occurrence_key(path) };
+    let key = format!("{scope}/features");
+    let open = is_open(app, &key, false);
+    let r = node_row(
+        rows,
+        Spec { key: &key, ..Default::default() },
+        Row { depth, fold: Some(open), icon: "folder", label: tr!("ui.features"), dim: true, ..Default::default() },
+    );
+    if r.fold || r.clicked {
+        toggle(app, &key, false);
+    }
+    if !open {
+        return;
+    }
+    let Some(ids) = app.tree.search.hits().and_then(|hits| hits.feature_ids(path)) else { return };
+    let features = &app.session.doc.features;
+    // Only an open folder needs its indices. The current model already indexes
+    // the component's non-sketch features in history order.
+    let indices: Vec<usize> = match current_model(app) {
+        Some(model) => model
+            .features
+            .get(&component)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&index| features.get(index).is_some_and(|feature| ids.contains(&feature.id)))
+            .collect(),
+        None => features
+            .iter()
+            .enumerate()
+            .filter_map(|(index, feature)| (feature.component == component && ids.contains(&feature.id)).then_some(index))
+            .collect(),
+    };
+    let here = Here { component, path, scope: &scope, body_row: None };
+    let mut window = Window::new(rows.ui());
+    let mut order_key = String::new();
+    for index in indices {
+        if window.builds() {
+            window.catch_up(rows.ui());
+            let _ = feature_row(app, rows, acts, &here, index, depth + 1, None, Mark::None, None);
+            window.catch_up(rows.ui());
+        } else {
+            pass_over(app, rows, &here, index, &mut window, &mut order_key);
+        }
+    }
+    window.catch_up(rows.ui());
+}
+
 /// One feature or sketch row; returns whether its fold arrow was clicked.
 #[allow(clippy::too_many_arguments)]
 fn feature_row(
@@ -708,7 +764,7 @@ fn feature_row(
         .then(|| app.session.model.state().sketch(id).map(crate::sketch_state::SketchState::of))
         .flatten();
     let state_tip = sketch_state.map(crate::sketch_state::SketchState::text);
-    let ink = sketch_state.and_then(|state| state.ink(&Tokens::get()));
+    let ink = is_sketch.then(|| crate::sketch_state::icon_ink(app, id, sketch_state, &Tokens::get())).flatten();
     // A cut feature has a dashed outline until Paste moves it.
     let cut = app.cut.features.contains(&id);
     let r = node_row(
@@ -725,6 +781,7 @@ fn feature_row(
             name: true,
             rename: true,
             selected,
+            emphasis: app.tree.search.hits().filter(|h| h.feature_ids(path).is_some_and(|ids| ids.contains(&id))).and_then(|h| h.span(&label)),
             dim: dim || (!is_sketch && eye == Some(false)),
             cut,
             action,
@@ -1904,6 +1961,40 @@ mod tests {
             let edit = items.into_iter().find(|item| item.id == "ui.editSketch").unwrap_or_else(|| panic!("{menu}: no Edit Profile Sketch"));
             assert_eq!((edit.label.as_str(), edit.tip.as_deref(), edit.enabled), ("Edit Profile Sketch", Some(named), true), "{menu}");
         }
+    }
+
+    /// #20405: a sketch's menu lists the features built from it, read from their inputs; picking one
+    /// selects it. A sketch nothing is built from has the entry off, saying so.
+    #[test]
+    fn a_sketch_menu_lists_the_features_that_use_it() {
+        let mut h = Harness::new();
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Lid outline"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,15]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let plate = h.app.run("solid.extrude", json!({"sketch": sketch, "distance":10,"body_name":"Plate"})).unwrap()["feature"].as_u64().unwrap();
+        let spare = h.app.run("sketch.create", json!({"plane":"XZ","name":"Spare"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.circle.center", json!({"center":[40,5],"radius":3})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let lid = h.app.run("solid.extrude", json!({"sketch": sketch, "distance":2,"body_name":"Lid"})).unwrap()["feature"].as_u64().unwrap();
+        assert_eq!(crate::timeline::sketch_users(&h.app, sketch), vec![plate, lid]);
+
+        let used_by = |app: &SolveApp, id: u64| {
+            crate::context_menu::items(app, &Target::Sketch { id })
+                .into_iter()
+                .find(|item| item.id == "ui.sketchUsedBy")
+                .expect("Used by in the sketch menu")
+        };
+        let item = used_by(&h.app, sketch);
+        assert!(item.enabled);
+        let names: Vec<String> = [plate, lid].iter().map(|id| crate::i18n::tr_name(&h.app.session.doc.feature(*id).unwrap().name)).collect();
+        assert_eq!(item.children.iter().map(|child| child.label.clone()).collect::<Vec<_>>(), names);
+
+        let none = used_by(&h.app, spare);
+        assert!(!none.enabled && none.children.is_empty());
+        assert_eq!(none.tip.as_deref(), Some(h.app.tr_by_id("browser.sketch_used_by_none")));
+
+        crate::context_menu::run_item(&mut h.app, &item.children[1], egui::pos2(0.0, 0.0));
+        assert_eq!(h.app.session.selection, vec![Sel::Feature { id: lid }], "picking a user selects it");
     }
 
     /// A feature's browser row has the timeline's actions: its sketch button and menu edit the

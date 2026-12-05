@@ -551,7 +551,7 @@ fn keep_seam_side(
 ///
 /// Each named variant is one upstream status; [`PointOutcome::Other`] keeps any other
 /// status a failed callee carried (or a stale [`DropPt::drop_deriv_rtn`]), because the
-/// drop records the status it gave up with in `DropCurveFail::fail_status`.
+/// drop records the status it gave up with in its failure record (`DropStop::Step`).
 /// [`PointOutcome::from_status`] and [`PointOutcome::status`] are exact inverses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PointOutcome {
@@ -1365,7 +1365,10 @@ pub(crate) fn flush_curve_with_policy(
     // postprocess the curve (not upstream: bounded moves where the surface allows it)
     let fixed = match policy {
         BoundaryPolicy::Bounded(k, b) => {
-            fix_boundary_curves_bounded(k, ctrl_poly, knots, uv_domain, uv_tol_x, uv_tol_y, b)?
+            let fixed =
+                fix_boundary_curves_bounded(k, ctrl_poly, knots, uv_domain, uv_tol_x, uv_tol_y, b)?;
+            b.clear_proved_span();
+            fixed
         }
         BoundaryPolicy::Unbounded => fix_boundary_curves(ctrl_poly, uv_domain, uv_tol_x, uv_tol_y)?,
         BoundaryPolicy::Preserve => {
@@ -1453,6 +1456,74 @@ pub fn add_to_curve(
     )
 }
 
+/// A candidate for a nearly collapsed side whose tiny derivative produces an
+/// out-of-domain interior control. The caller must check its image against the
+/// input curve before using it: a control off the pole can move in 3D.
+pub(crate) fn near_pole_polygon(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    start: &DropPt,
+    end: &DropPt,
+    approx_tol_3d: f64,
+) -> Result<Option<[Point2; 4]>> {
+    let scale = end.t - start.t;
+    if scale < EFF_ZERO {
+        return Ok(None);
+    }
+    let p1 = start.uv_pd[0];
+    let p4 = end.uv_pd[0];
+    let p2 = p1 + (start.uv_pd[1] * scale) / 3.0;
+    let p3 = p4 - (end.uv_pd[1] * scale) / 3.0;
+    // The established dog-leg construction handles ends already traced as poles.
+    if (start.on_pole != Some(false) || end.on_pole != Some(false))
+        && is_dog_leg(p1, p2, p3, p4, 35.0, 45.0)
+    {
+        return Ok(None);
+    }
+    let (min, max) = (uv_domain.min(), uv_domain.max());
+    for (at_start, end_pt, inner) in [(true, p1, p2), (false, p4, p3)] {
+        if uv_domain.contains_point(inner, 0.0) {
+            continue;
+        }
+        let (singular, direction) = is_singularity(k, surface, end_pt, approx_tol_3d)?;
+        let out_along = match direction {
+            SurfParamType::U => inner.x < min.x || inner.x > max.x,
+            SurfParamType::V => inner.y < min.y || inner.y > max.y,
+            _ => false,
+        };
+        if singular && out_along {
+            return Ok(Some(straighten_pole([p1, p2, p3, p4], at_start, direction)));
+        }
+    }
+    Ok(None)
+}
+
+/// Line up the endpoint on the pole and its adjacent control with the controls
+/// at the other end, along the varying coordinate of the pole.
+fn straighten_pole(
+    [mut p1, mut p2, mut p3, mut p4]: [Point2; 4],
+    at_start: bool,
+    direction: SurfParamType,
+) -> [Point2; 4] {
+    if direction == SurfParamType::U {
+        if at_start {
+            p1.x = p4.x;
+            p2.x = p3.x;
+        } else {
+            p4.x = p1.x;
+            p3.x = p2.x;
+        }
+    } else if at_start {
+        p1.y = p4.y;
+        p2.y = p3.y;
+    } else {
+        p4.y = p1.y;
+        p3.y = p2.y;
+    }
+    [p1, p2, p3, p4]
+}
+
 /// [`add_to_curve`] whose flush fixes the polygon up as [`flush_curve_bounded`] does with
 /// `bound` (not upstream). The span's own pole straightening (a span starting or ending on
 /// a pole whose polygon is a dog-leg moves its pole end along the pole, upstream's code
@@ -1520,6 +1591,7 @@ pub(crate) fn add_to_curve_with_policy(
         start,
         end,
         end.t - start.t,
+        None,
         ctrl_poly,
         knots,
         approx_tol_3d,
@@ -1543,6 +1615,7 @@ pub(crate) fn add_span_with_policy(
     start: &DropPt,
     end: &DropPt,
     tangent_scale: f64,
+    pole_polygon: Option<[Point2; 4]>,
     ctrl_poly: &mut Vec<Point3>,
     knots: &mut Vec<f64>,
     approx_tol_3d: f64,
@@ -1552,54 +1625,28 @@ pub(crate) fn add_span_with_policy(
     fix_bc_change: &mut bool,
     policy: BoundaryPolicy<'_>,
 ) -> Result<()> {
-    // locals for hermite curve segment
     let scale = end.t - start.t;
-    let mut p1 = start.uv_pd[0];
-    let d1 = start.uv_pd[1] * tangent_scale;
-    let mut p4 = end.uv_pd[0];
-    let d2 = end.uv_pd[1] * tangent_scale;
-
-    // Bezier segement interior control points are end points +/- 1st derivs divided by
-    // degree
-    let mut p2 = p1 + d1 / 3.0;
-    let mut p3 = p4 - d2 / 3.0;
-
-    // when beg/end pt is on a pole - straighten out dog-leg shapes
-    let start_on_pole = start.on_pole != Some(false);
     let preserve = matches!(policy, BoundaryPolicy::Preserve);
-    let dog_leg = if !preserve && (start_on_pole || end.on_pole != Some(false)) {
-        is_dog_leg(p1, p2, p3, p4, 35.0, 45.0)
+    let [mut p1, p2, p3, mut p4] = if let Some(polygon) = pole_polygon {
+        // The trace checked these exact controls against the input curve.
+        polygon
     } else {
-        false
-    };
-    if dog_leg {
-        // fetch the singularity direction
-        let (_, singular_direction) = if start_on_pole {
-            is_singularity(k, surface, p1, approx_tol_3d)?
+        let p1 = start.uv_pd[0];
+        let p4 = end.uv_pd[0];
+        let p2 = p1 + (start.uv_pd[1] * tangent_scale) / 3.0;
+        let p3 = p4 - (end.uv_pd[1] * tangent_scale) / 3.0;
+        let start_on_pole = start.on_pole != Some(false);
+        if !preserve
+            && (start_on_pole || end.on_pole != Some(false))
+            && is_dog_leg(p1, p2, p3, p4, 35.0, 45.0)
+        {
+            let pole = if start_on_pole { p1 } else { p4 };
+            let (_, direction) = is_singularity(k, surface, pole, approx_tol_3d)?;
+            straighten_pole([p1, p2, p3, p4], start_on_pole, direction)
         } else {
-            is_singularity(k, surface, p4, approx_tol_3d)?
-        };
-
-        // straighten out pole by moving Pt on Singularity in line with End of segment
-        // not on singularity
-        if singular_direction == SurfParamType::U {
-            // U varies, V const along singularity
-            if start_on_pole {
-                p1.x = p4.x;
-                p2.x = p3.x;
-            } else {
-                p4.x = p1.x;
-                p3.x = p2.x;
-            }
-        } else if start_on_pole {
-            // V varies, U const along singularity
-            p1.y = p4.y;
-            p2.y = p3.y;
-        } else {
-            p4.y = p1.y;
-            p3.y = p2.y;
+            [p1, p2, p3, p4]
         }
-    }
+    };
 
     // when span is zero length or discontinuous with the growing curve arrays,
     // output current controlPoint and knot lists as a curve.
@@ -1607,7 +1654,8 @@ pub(crate) fn add_span_with_policy(
         let p1_3d = Vec3::from(p1);
         if (scale < EFF_ZERO) // zero length span
             || ((last_knot - start.t).abs() > EFF_ZERO // next segment discontinuous in param space
-                || p1_3d.distance(last_pt) > EFF_ZERO)
+                || p1_3d.distance(last_pt) > EFF_ZERO
+                || (pole_polygon.is_some() && p1_3d != last_pt))
         // next segment discontinuous in image space
         {
             // span is notC0 or zeroLength - create current curve, restart lists, and
@@ -1655,6 +1703,10 @@ pub(crate) fn add_span_with_policy(
     ctrl_poly.push(Vec3::from(p2));
     ctrl_poly.push(Vec3::from(p3));
     ctrl_poly.push(Vec3::from(p4));
+
+    if let (Some(_), BoundaryPolicy::Bounded(_, bound)) = (pole_polygon, policy) {
+        bound.note_proved_span();
+    }
 
     // return error for huge drop point counts
     if ctrl_poly.len() >= MAX_CTRL_POINTS {

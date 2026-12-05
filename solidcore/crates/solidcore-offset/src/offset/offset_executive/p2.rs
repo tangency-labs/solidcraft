@@ -324,12 +324,13 @@ fn refuse_singular_or_folding_offset(
     };
     match regularity {
         Regularity::Regular => Ok(()),
-        Regularity::Folds { largest } => Err(Failure::new(
+        Regularity::Folds { largest, at } => Err(Failure::new(
             operation,
             OffsetFailure::Folds {
                 face,
                 distance,
                 largest,
+                at,
             },
         )
         .into_error()),
@@ -1743,7 +1744,14 @@ impl OffsetExecutive {
                         super::p1::ignored_unless_defect(Err::<(), _>(e))?;
                     }
                 }
-                Ok(())
+                self.mate_pending_periodic_edges(
+                    kernel,
+                    original,
+                    mark_type,
+                    &marked,
+                    notifications,
+                    OP_SOLID,
+                )
             })??;
 
             // cpp:745–753: ruled side walls for lamina edges (SE).
@@ -1864,6 +1872,10 @@ impl OffsetExecutive {
             None
         };
         self.allocate_offset_brep(kernel, notifications)?;
+        // (not upstream, solidcraft#18252) the recesses the move covers, before any reach
+        if self.operation() == OffsetOperation::LocalOperation {
+            self.find_covered_recesses(kernel, original)?;
+        }
         let faces = bp1::faces(original, None)?;
         for id in faces {
             kernel.check_cancelled(OP_EXTENDED)?;
@@ -2110,6 +2122,15 @@ impl OffsetExecutive {
                 )?;
             }
 
+            self.mate_pending_periodic_edges(
+                kernel,
+                original,
+                mark_type,
+                &marked,
+                notifications,
+                OP_EXTENDED,
+            )?;
+
             for tube in opening_tubes {
                 kernel.check_cancelled(OP_EXTENDED)?;
                 self.build_opening_tube(kernel, &tube, notifications)?;
@@ -2155,15 +2176,17 @@ impl OffsetExecutive {
             // (not upstream, #24625) past an edge where an open face's tangent step and
             // another neighbour part, the offsets rebuilt with the step carried on
             self.rebuild_around_open_lenses(kernel, original, notifications)?;
+            // (not upstream, solidcraft#18252) the recesses the move covers, closed
+            self.rebuild_covered_recesses(kernel, original, notifications)?;
 
             // (not upstream, the executor's own split flags are the only path since
             // #2981: fork tangency-labs/smlib 5d428ae, 7ff0a94, 2e1bb8c): close the
             // loop gaps the offset leaves (a local operation's step walls' ends, a solid
             // offset's vertex where two consecutive edges' offsets run parallel), then split
-            // the edges that run past a step wall's corner (after WR-531's caps below, in the
-            // fork's order)
+            // the edges that run past a step wall's corner or a gap segment's end (after
+            // WR-531's caps below, in the fork's order)
             self.reconstruct_periodic_boundaries(kernel, original, notifications)?;
-            self.close_loop_gaps(kernel, original, notifications)?;
+            let gap_ends = self.close_loop_gaps(kernel, original, notifications)?;
 
             // Not upstream (WR-531; the fork's tangency-labs/smlib@d5dadaa): a vertex where
             // one face closes on itself to a point (a cone's apex, the tip of a drilled hole:
@@ -2220,7 +2243,7 @@ impl OffsetExecutive {
             }
 
             if self.operation() == OffsetOperation::LocalOperation {
-                self.split_edges_at_step_corners(kernel, notifications)?;
+                self.split_edges_at_step_corners(kernel, &gap_ends, notifications)?;
             }
 
             // Not upstream (WR-341, tangency-labs/solidcore#977): the excess faces are found
@@ -2563,7 +2586,10 @@ impl OffsetExecutive {
     /// finds nothing reads as no move, which keeps the vertex). (#24992) A touch whose walls
     /// on both sides (a wall the operation moves too: its new surface) pass within the
     /// vertex's tolerance of the point of the new surface nearest the vertex is kept whole,
-    /// and noted (`kept_pinches`) for the edges' trims.
+    /// and noted (`kept_pinches`) for the edges' trims. (not upstream) Then the same on the
+    /// faces that keep their surfaces, where a moved face takes one side's corner off the
+    /// vertex and leaves the other's on it
+    /// ([`crate::topology::brep::vertex_fans::split_kept_face_pinches`]).
     ///
     /// # Errors
     ///
@@ -2678,6 +2704,30 @@ impl OffsetExecutive {
             &mut walls_meet,
         )?;
         self.kept_pinches.extend(met);
+        // (not upstream) a face that keeps its surface, whose outline touches itself at a
+        // vertex where a moved face takes one side's corner off the vertex and leaves the
+        // other's on it (a boss's wall moved in, beside a notch's corner): the vertex is split
+        // there too, one per fan (`split_kept_face_pinches`)
+        let kept: Vec<FaceId> = faces
+            .iter()
+            .copied()
+            .filter(|f| !moved.contains(f))
+            .collect();
+        let mut parts = |k: &Kernel, b: &Brep, v: VertexId, sides: [&[FaceId]; 2]| {
+            let tolerance = b.vertex(v)?.tolerance;
+            let mut moves_side = [false; 2];
+            for (side, moves_it) in sides.iter().zip(&mut moves_side) {
+                for &g in *side {
+                    if moved.contains(&g) && moves(k, b, g, v)?.abs() > tolerance {
+                        *moves_it = true;
+                    }
+                }
+            }
+            Ok(moves_side[0] != moves_side[1])
+        };
+        crate::topology::brep::vertex_fans::split_kept_face_pinches(
+            kernel, original, &kept, &mut parts,
+        )?;
         Ok(())
     }
 
@@ -3268,6 +3318,76 @@ impl OffsetExecutive {
         self.relate_edge_face(tube.edge, face);
         self.push_closing_face(face);
         Ok(())
+    }
+
+    /// Not upstream (#22792): mate again, once every other edge is mated, each edge left
+    /// unmated only because a seam end of it waited for the boundaries at its far corner
+    /// (`PeriodicEnd::Pending`). Its branch is then the one those boundaries own. A far
+    /// boundary may itself be such an edge: one that waits for it is noted again while it is
+    /// unmated, so the noted edges are taken again after any pass that mates one of them,
+    /// until a pass mates none, whatever their order. An edge that still cannot be mated
+    /// stays unmated, as before.
+    fn mate_pending_periodic_edges(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &mut Brep,
+        mark_type: MarkType,
+        marked: &BTreeSet<EdgeuseId>,
+        notifications: &mut OffsetNotifications<'_>,
+        operation: &'static str,
+    ) -> Result<()> {
+        loop {
+            let pending = std::mem::take(&mut self.pending_periodic_mates);
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let mut mated = false;
+            for (edgeuse, other) in pending {
+                kernel.check_cancelled(operation)?;
+                if !self.unmated_edgeuses.contains(&edgeuse) {
+                    continue;
+                }
+                let (Some(offset), Some(offset_other)) =
+                    (self.offset_edgeuse(edgeuse), self.offset_edgeuse(other))
+                else {
+                    continue;
+                };
+                let mut stores = NotificationStores {
+                    records: &mut *notifications.records,
+                    attributes: &mut *notifications.attributes,
+                    key_of: notifications.original_key_of,
+                };
+                match self.mate_edges_across_with_marked(
+                    kernel,
+                    original,
+                    edgeuse,
+                    other,
+                    offset,
+                    offset_other,
+                    mark_type,
+                    marked,
+                    &mut stores,
+                    notifications.result_key_of,
+                ) {
+                    Ok(()) => {
+                        mated = true;
+                        let edge = input_edgeuse_edge(original, edgeuse, operation)?;
+                        for u in crate::topology::edge::edgeuses(original, edge, None, None)? {
+                            self.unmated_edgeuses.remove(&u);
+                        }
+                    }
+                    // (a seam end that waits again is noted again and cuts no curve)
+                    Err(e) => {
+                        super::p1::ignored_unless_defect(Err::<(), _>(e))?;
+                    }
+                }
+            }
+            // a pass that mates none leaves the noted edges unmated; each pass that goes on
+            // mates one more of the finitely many noted edges, which is never taken again
+            if !mated {
+                return Ok(());
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3863,7 +3983,9 @@ pub struct SimpleShell {
 /// moves off the rim, or a sliver beside a seam whose offset is empty, refuses the offset.
 /// Where that still fails, ring-torus bands can also turn their meridians clear of a
 /// notched rim (#25115). Each retry must turn a new seam. The first shell that builds
-/// is kept, and if none builds the first refusal stands, unless a retry was cancelled.
+/// is kept, and if none builds the first refusal stands, unless a retry was cancelled; the
+/// last retry's own refusal follows its message, so a reader sees how far the retry got
+/// (#22792).
 ///
 /// # Errors
 ///
@@ -3884,41 +4006,53 @@ pub fn shell_brep_simple_reporting(
         }
     };
     match shell_with_rim_clearance(kernel, original, options, faces) {
-        Ok(Some(shell)) => Ok(shell),
+        Ok(Ok(shell)) => Ok(shell),
         Err(e) if e.is_cancelled() => Err(e),
+        Ok(Err(Some(retry))) => Err(refused.with_retry("with the seams turned clear", retry)),
         _ => Err(refused),
     }
 }
 
 /// Try the cone and cylinder rim clearance first so a shell it can already build keeps
 /// its parameterisation. Apply the toroidal clearance to the same working copy only
-/// after that attempt. `None` means neither clearance provides a further shell to try.
+/// after that attempt. `Ok(Err(_))` means no further shell was built: it holds the last
+/// retry's refusal, `None` where neither clearance turned a seam to try or no try was
+/// refused for a reason of its own (an unported step, work given up).
 fn shell_with_rim_clearance(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
-) -> Result<Option<SimpleShell>> {
+) -> Result<core::result::Result<SimpleShell, Option<SolidError>>> {
     use crate::offset::shell_seams::{seams_clear_of_loops, Clearance};
     let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Features)?;
+    let mut refusal = None;
     if cleared.features > 0 {
         match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces) {
-            Err(e) if !e.is_unported_or_cancelled() => {}
-            r => return r.map(Some),
+            Err(e) if !e.is_unported_or_cancelled() => refusal = Some(e),
+            r => return r.map(Ok),
         }
     }
-    let tori = seams_clear_of_loops(
+    let tori = match seams_clear_of_loops(
         kernel,
         &mut source,
         faces,
         Clearance::TorusRims(options.offset.distance),
-    )?;
+    ) {
+        Err(e) if !e.is_cancelled() => return Ok(Err(refusal)),
+        r => r?,
+    };
     if tori.features == 0 {
-        return Ok(None);
+        return Ok(Err(refusal));
     }
     cleared.turned.extend(tori.turned);
     cleared.not_cleared.extend(tori.not_cleared);
-    shell_of_cleared(kernel, &mut source, &mut cleared, options, faces).map(Some)
+    match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces) {
+        Ok(shell) => Ok(Ok(shell)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(e) if e.is_unported_or_cancelled() => Ok(Err(refusal)),
+        Err(e) => Ok(Err(Some(e))),
+    }
 }
 
 /// [`shell_brep_simple_reporting`]'s working copy of `original`, with the seams of its cones

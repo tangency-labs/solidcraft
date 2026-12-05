@@ -3061,6 +3061,72 @@ fn mirror_of_a_boss_and_a_cut_from_its_face_makes_both_copies() {
     assert!(rel(both, want) < 1e-6, "ring {ring} mm³, lid {lid} mm³, mirrored {both} mm³ (expected {want})");
 }
 
+/// #23564: a post joined to a plate, a slot cut into the post's wall, and a circular pattern of
+/// both about the post's own axis. Each copy of the post lies on the post, so it re-added the
+/// material the original slot had removed: only the three copies of the slot were left. The
+/// pattern copies the post before the slot, as the timeline made them, so all four slots stay.
+#[test]
+fn a_pattern_of_a_join_and_a_later_cut_keeps_the_original_cut() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 300, "width": 300, "height": 40}));
+    run(&mut s, "solid.cylinder", json!({"radius": 44, "height": 120, "base": [150, 150, 40], "operation": "join"}));
+    run(&mut s, "solid.box", json!({"corner": [190, 147, 110], "length": 40, "width": 6, "height": 40, "operation": "cut"}));
+    let r = run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"features": ["Cylinder1", "Box2"], "axis": {"face": [194, 150, 45]}, "count": 4, "angle": "270 deg"}),
+    );
+    assert!(r["error"].is_null(), "{r}");
+    // One slot takes, over its 6 mm width and 40 mm height, the post's wall beyond x = 40 mm
+    // from the axis: the integral of sqrt(44² - y²) - 40 over y in [-3, 3], times 40.
+    let (r0, a) = (44.0f64, 3.0f64);
+    let slot = 40.0 * (a * (r0 * r0 - a * a).sqrt() + r0 * r0 * (a / r0).asin() - 2.0 * a * 40.0);
+    let want = 300.0 * 300.0 * 40.0 + PI * r0 * r0 * 120.0 - 4.0 * slot;
+    let v = volume(&mut s);
+    assert!(rel(v, want) < 1e-6, "{v} mm³, expected {want} mm³ (four slots of {slot} mm³)");
+    // The original slot keeps its own faces, named as the cut's (no instance after them).
+    let faces = run(&mut s, "model.faces", json!({"body": "Body1"}));
+    let names: Vec<&str> = faces["faces"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str()).collect();
+    for role in ["+y", "-y", "+z", "-z", "-x"] {
+        let name = format!("F3:{role}");
+        assert!(names.contains(&name.as_str()), "no face {name} in {names:?}");
+    }
+}
+
+/// #23564 with a finite To Object slot whose stop is gone before the pattern: the slot is cut
+/// again before the post's copies from its own inputs, as its copies are, and not refused because
+/// its stop face is no longer in the model. All four slots stay, in the plate and in the post.
+#[test]
+fn a_pattern_of_a_join_and_a_later_to_object_cut_whose_stop_is_removed_keeps_the_original_cut() {
+    let mut s = Session::default();
+    for (command, params) in [
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 300, "width": 300, "height": 40})),
+        ("solid.cylinder", json!({"radius": 44, "height": 120, "base": [150, 150, 40], "operation": "join"})),
+        // The slot's stop: its bottom face at z = 150 ends the cut.
+        ("solid.box", json!({"corner": [180, 140, 150], "length": 60, "width": 20, "height": 10, "body_name": "Stop"})),
+        ("sketch.create", json!({"plane": "XY", "name": "Profile"})),
+        ("sketch.rectangle.two_point", json!({"p0": [190, 147], "p1": [230, 153]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "Profile", "to": [210, 150, 150], "operation": "cut", "targets": ["Body1"], "name": "Slot"})),
+        ("solid.remove", json!({"bodies": ["Stop"]})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let r = run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"features": ["Cylinder1", "Slot"], "axis": {"face": [106, 150, 45]}, "count": 4, "angle": "270 deg"}),
+    );
+    assert!(r["error"].is_null(), "{r}");
+    // One slot takes 40 x 6 x 40 mm of the plate, and, over its 110 mm in the post, the post's
+    // wall beyond x = 40 mm from the axis: the integral of sqrt(44² - y²) - 40 over y in [-3, 3].
+    let (r0, a) = (44.0f64, 3.0f64);
+    let in_post = 110.0 * (a * (r0 * r0 - a * a).sqrt() + r0 * r0 * (a / r0).asin() - 2.0 * a * 40.0);
+    let want = 300.0 * 300.0 * 40.0 + PI * r0 * r0 * 120.0 - 4.0 * (40.0 * 6.0 * 40.0 + in_post);
+    let v = volume(&mut s);
+    assert!(rel(v, want) < 1e-6, "{v} mm³, expected {want} mm³ (four slots)");
+}
+
 /// #15054: a boss (`Boss`) joined to a bar, and a cut (`Slot`) up to the boss's top that splits
 /// the boss in two. Mirrored or patterned together, each copy of the cut ends at the copy of that
 /// top, as the cut did: the top the cut was made up to is in two pieces once the cut has run, so
@@ -4337,8 +4403,9 @@ fn pattern_on_path_with_a_gap_is_still_refused() {
 /// #24969: a sketch picked with the features built from it is left out of a mirror or pattern,
 /// which copies those features, instead of failing with "Sketch cannot be patterned or mirrored
 /// yet". A pin of radius 3 and height 10 on a 100 x 40 x 10 plate is patterned 3 times 10 apart
-/// (x = 20, 30, 40) and mirrored across x = 50 with its sketch picked: six pins. A pick of the
-/// sketch alone still fails.
+/// (x = 20, 30, 40) and mirrored across x = 50 with its sketch picked: six pins. #26200: a pick of
+/// the sketch alone, in a mirror or a pattern, is refused saying what copies it instead, and
+/// leaves the timeline as it was.
 #[test]
 fn mirror_and_pattern_leave_out_a_picked_sketch() {
     let pin = std::f64::consts::PI * 9.0 * 10.0;
@@ -4353,8 +4420,17 @@ fn mirror_and_pattern_leave_out_a_picked_sketch() {
     assert!(r["error"].is_null(), "pattern: {r}");
     assert!(rel(volume(&mut s), 40000.0 + 3.0 * pin) < 1e-6, "pattern: {}", volume(&mut s));
     let plane = json!({"origin": [50, 0, 0], "normal": [1, 0, 0]});
-    let error = s.execute("solid.mirror", &json!({"features": ["Boss"], "plane": plane})).map(|_| ()).unwrap_err().to_string();
-    assert!(error.contains("Boss"), "{error}");
+    let features = s.doc.features.len();
+    let alone = [
+        ("solid.mirror", json!({"features": ["Boss"], "plane": plane})),
+        ("solid.mirror", json!({"features": ["Boss"], "plane": "XZ"})),
+        ("solid.pattern.rectangular", json!({"features": ["Boss"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10})),
+    ];
+    for (cmd, p) in alone {
+        let error = s.execute(cmd, &p).map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("Boss is a sketch") && error.contains("the sketch's own Mirror or Pattern"), "{cmd}: {error}");
+        assert_eq!(s.doc.features.len(), features, "{cmd}: the refused copy is not left in the timeline");
+    }
     let r = run(&mut s, "solid.mirror", json!({"features": ["Boss", "Pin", "Row"], "plane": plane}));
     assert!(r["error"].is_null(), "mirror: {r}");
     assert!(rel(volume(&mut s), 40000.0 + 6.0 * pin) < 1e-6, "mirror: {}", volume(&mut s));
@@ -4549,6 +4625,56 @@ fn pattern_of_a_combine_whose_tools_are_suppressed_changes_nothing() {
         assert_eq!(s.model.result(pattern).and_then(|r| r.error.clone()), None, "{operation}");
         assert!(rel(volume(&mut s), 40000.0) < 1e-6, "{operation}: {}", volume(&mut s));
     }
+}
+
+/// A root mirror of a root Combine whose tool and target are both in part B follows B moved
+/// later, though the Combine, whose tool stays where it was on its target, is not built again:
+/// the mirror across x = 5 is made in B's frame, which moved. With B 4 further along x, Peg's
+/// pocket is at x 5..11 and its image at x -1..5, one 12 x 5 pocket; kept from before the move,
+/// the image went with B to x 7..13.
+#[test]
+fn a_mirrored_combine_follows_the_part_of_its_tool_and_target_moved_later() {
+    let mut s = placed_parts(180.0, 20.0);
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 5, "name": "MirrorPlane"}));
+    run(&mut s, "solid.box", json!({"corner": [1, 5, 25], "length": 6, "width": 5, "height": 10, "operation": "new", "body_name": "Peg"}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Peg"], "component": "B"}));
+    run(&mut s, "solid.combine", json!({"target": "BoxB", "tools": ["Peg"], "operation": "cut", "keep_tools": true, "name": "PegCut"}));
+    let (one, _, _) = pockets(&mut s, "BoxB");
+    assert!(rel(one, 16000.0 - 150.0) < 1e-9, "the Combine alone leaves {one}");
+    let r = run(&mut s, "solid.mirror", json!({"features": ["PegCut"], "plane": "MirrorPlane"}));
+    assert!(r["error"].is_null() && r["warning"].is_null(), "{r}");
+    let (v, _, got) = pockets(&mut s, "BoxB");
+    assert!(rel(v, 15800.0) < 1e-9 && got.len() == 1 && near(got[0].1, [5.0, 7.5, 25.0]), "before the move: {v} {got:?}");
+    run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [4, 0, 0]}));
+    run(&mut s, "component.capture_position", json!({}));
+    let (v, _, got) = pockets(&mut s, "BoxB");
+    let case = format!("{v} {got:?}");
+    assert!(rel(v, 15700.0) < 1e-9, "{case}");
+    assert!(got.len() == 1 && rel(got[0].0, 60.0) < 1e-9 && near(got[0].1, [5.0, 7.5, 25.0]), "{case}");
+}
+
+/// A pattern of a Combine saved before #2247, whose tools are `Posts` and the piece a cut used to
+/// split off it, `Posts (1)` (in `Posts` now), copies `Posts` and skips the piece, as the Combine
+/// does, instead of failing on an unknown body. Two 10 x 10 posts cut 10 deep through an 80 x 20 x
+/// 10 slab; their copies 5 along x widen each hole to 15.
+#[test]
+fn pattern_of_a_combine_with_a_piece_a_cut_used_to_split_off_copies_its_body() {
+    let mut s = Session::default();
+    let post = |name: &str, x: f64| json!({"length": 10, "width": 10, "height": 30, "center": [x, 0, 25], "operation": "new", "body_name": name});
+    run(&mut s, "solid.box", post("Posts", -20.0));
+    run(&mut s, "solid.box", post("Post2", 20.0));
+    run(&mut s, "solid.combine", json!({"target": "Posts", "tools": ["Post2"], "operation": "join"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 20, "height": 10, "center": [0, 0, 25], "operation": "new", "body_name": "Slab"}));
+    run(
+        &mut s,
+        "solid.combine",
+        json!({"target": "Slab", "tools": ["Posts", "Posts (1)"], "operation": "cut", "keep_tools": true, "name": "SlabCut"}),
+    );
+    let slab = |s: &Session| s.model.state().body("Slab").map_or(f64::NAN, |b| b.measure().unwrap().volume);
+    assert!(rel(slab(&s), 16000.0 - 2000.0) < 1e-9, "the Combine alone: {}", slab(&s));
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["SlabCut"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 5}));
+    assert!(r["error"].is_null(), "{r}");
+    assert!(rel(slab(&s), 16000.0 - 3000.0) < 1e-9, "{}", slab(&s));
 }
 
 /// #18048: a pattern of a Draft drafts the copied face where the draft finds it now. The pad's
@@ -6312,6 +6438,42 @@ fn a_mirror_across_a_picked_face_follows_the_source_parameter() {
     assert!((max_z(&s) - 30.).abs() < 1e-6);
 }
 
+/// The extrusion end face is a dependency, including after saving and reopening (#23240).
+#[test]
+fn a_mirror_of_a_parameterized_extrusion_follows_its_end_face_after_reopen() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"height","expression":"10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Section"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Section","distance":"height","body_name":"Block"}));
+    run(&mut s, "solid.mirror", json!({"bodies":["Block"],"plane":{"face":[10,10,10]},"combine":true}));
+    let check = |s: &Session, height: f64| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        // Reflecting [0, h] across z=h adds [h, 2h].
+        let bounds = state.bodies[0].body.exact_bounds().unwrap();
+        assert!(bounds.min.z.abs() < 1e-6, "{bounds:?}");
+        assert!((bounds.max.z - 2. * height).abs() < 1e-6, "{bounds:?}");
+        assert!(matches!(
+            &s.doc.features.last().unwrap().kind,
+            solidcraft_doc::FeatureKind::Mirror { plane: solidcraft_doc::PlaneRef::Face { anchor: Some(_), .. }, .. }
+        ));
+    };
+    check(&s, 10.);
+    run(&mut s, "parameters.change", json!({"name":"height","expression":"15 mm"}));
+    check(&s, 15.);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check(&reopened, 15.);
+    // Shrink past the original pick: resolving by its saved coordinates would lose the face.
+    run(&mut reopened, "parameters.change", json!({"name":"height","expression":"5 mm"}));
+    check(&reopened, 5.);
+    // Persist the shrunken extrusion too: its anchor must survive another rebuild.
+    let reopened_again = Session::new(solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap());
+    check(&reopened_again, 5.);
+}
+
 /// The feature owner changes from root to the component of the copied seed.
 /// The picked face and its anchor must both be authored in that frame.
 #[test]
@@ -7843,4 +8005,193 @@ fn rectangular_pattern_sheet_fold_applies_copies_in_order() {
     assert_eq!(st2.surface_sheets.len(), 2);
     assert_eq!(st2.surface_sheets[0].sheet.panels.len(), 2, "source sheet keeps its single fold");
     assert_eq!(st2.surface_sheets[1].sheet.panels.len(), 2, "second sheet receives the translated fold");
+}
+
+/// Regression (#25967): raising a pattern's count parameter after saving/reopening gives the newly
+/// added copies the source body's appearance, including `STYLED_ITEM` entries in STEP export, and
+/// rolls back cleanly with `edit.undo`.
+#[test]
+fn pattern_copies_added_by_raising_count_parameter_inherit_source_appearance() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-test-25967-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let sc_path = dir.join("pegs.sc");
+    let step_path = dir.join("pegs_k5.step");
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "2", "unit": ""}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": "2 mm", "width": "2 mm", "height": "3 mm", "corner": [0, 0, 0], "operation": "new", "body_name": "peg_1"}),
+    );
+    run(&mut s, "appearance.assign", json!({"bodies": ["peg_1"], "color": "#ff8000"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["peg_1"], "dir1": [1, 0, 0], "count1": "k", "spacing1": "5 mm", "body_name_template": "peg_{i}", "body_name_start": 2}),
+    );
+    let orange = s.doc.appearances.bodies.get("peg_1").cloned().expect("peg_1 is orange");
+    assert_eq!(s.doc.appearances.bodies.get("peg_2"), Some(&orange));
+    run(&mut s, "file.save", json!({"path": sc_path.to_str().unwrap()}));
+
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": sc_path.to_str().unwrap()}));
+    let evals_before = reopened.evaluations;
+    run(&mut reopened, "parameters.change", json!({"name": "k", "expression": "5"}));
+    assert_eq!(reopened.evaluations, evals_before + 1, "inheriting copy appearances must not trigger a second refresh");
+
+    let st = reopened.model.state();
+    for name in ["peg_1", "peg_2", "peg_3", "peg_4", "peg_5"] {
+        assert_eq!(reopened.doc.appearances.bodies.get(name), Some(&orange), "{name} should inherit appearance");
+        let mb = st.body(name).unwrap_or_else(|| panic!("missing body {name}"));
+        assert_eq!(reopened.doc.model_body_look(mb), Some(orange.clone()), "{name} model_body_look");
+    }
+
+    run(&mut reopened, "file.export_step", json!({"path": step_path.to_str().unwrap()}));
+    let step = std::fs::read_to_string(&step_path).expect("read exported STEP");
+    let mut brep_ids = std::collections::BTreeMap::new();
+    for line in step.lines() {
+        if let Some(rest) = line.strip_prefix('#')
+            && let Some((id, tail)) = rest.split_once("=MANIFOLD_SOLID_BREP('")
+            && let Some((name, _)) = tail.split_once('\'')
+        {
+            brep_ids.insert(name.to_string(), format!("#{id})"));
+        }
+    }
+    for name in ["peg_1", "peg_2", "peg_3", "peg_4", "peg_5"] {
+        let target = brep_ids.get(name).unwrap_or_else(|| panic!("STEP missing MANIFOLD_SOLID_BREP for {name}"));
+        let styled = step.lines().any(|line| line.contains("STYLED_ITEM(") && line.contains(target));
+        assert!(styled, "STEP missing STYLED_ITEM for {name} ({target})");
+    }
+
+    run(&mut reopened, "edit.undo", json!({}));
+    assert_eq!(reopened.doc.appearances.bodies.get("peg_1"), Some(&orange));
+    assert_eq!(reopened.doc.appearances.bodies.get("peg_2"), Some(&orange));
+    for name in ["peg_3", "peg_4", "peg_5"] {
+        assert!(!reopened.doc.appearances.bodies.contains_key(name), "undo must revert {name} appearance");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression (#25967): parameter-, configuration-, and unsuppress-driven pattern growth inherits
+/// source appearances for new copies while preserving existing copy overrides and explicit clears.
+#[test]
+fn pattern_count_parameter_preserves_existing_copy_overrides_and_clears() {
+    // 1) Existing overrides and explicit clears survive raising `k`; new copies inherit orange.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "3", "unit": ""}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 3, "corner": [0, 0, 0], "operation": "new", "body_name": "peg_1"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["peg_1"], "color": "#ff8000"}));
+    let pat = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["peg_1"], "dir1": [1, 0, 0], "count1": "k", "spacing1": 5, "body_name_template": "peg_{i}", "body_name_start": 2}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    let orange = s.doc.appearances.bodies.get("peg_1").cloned().unwrap();
+    run(&mut s, "appearance.assign", json!({"bodies": ["peg_2"], "color": "#00aa44"}));
+    let green = s.doc.appearances.bodies.get("peg_2").cloned().unwrap();
+    run(&mut s, "appearance.assign", json!({"bodies": ["peg_3"]}));
+    assert_eq!(s.doc.appearances.bodies.get("peg_3"), None);
+
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "5"}));
+    assert_eq!(s.doc.appearances.bodies.get("peg_2"), Some(&green), "explicit override on peg_2 preserved");
+    assert_eq!(s.doc.appearances.bodies.get("peg_3"), None, "explicit clear on peg_3 preserved");
+    assert_eq!(s.doc.appearances.bodies.get("peg_4"), Some(&orange), "new peg_4 inherits orange");
+    assert_eq!(s.doc.appearances.bodies.get("peg_5"), Some(&orange), "new peg_5 inherits orange");
+
+    // 2) Raising `k` while the pattern is suppressed then unsuppressing colours only new copies.
+    run(&mut s, "timeline.suppress", json!({"feature": pat, "suppressed": true}));
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "6"}));
+    run(&mut s, "timeline.suppress", json!({"feature": pat, "suppressed": false}));
+    assert_eq!(s.doc.appearances.bodies.get("peg_2"), Some(&green));
+    assert_eq!(s.doc.appearances.bodies.get("peg_3"), None);
+    assert_eq!(s.doc.appearances.bodies.get("peg_6"), Some(&orange), "peg_6 added while suppressed inherits orange");
+
+    // 3) Starting at `k = 1` (zero initial copies) + multi-body + circular + config row activation.
+    let mut multi = Session::default();
+    run(&mut multi, "parameters.add", json!({"name": "k", "expression": "1", "unit": ""}));
+    run(&mut multi, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [0, 0, 0], "operation": "new", "body_name": "Base"}));
+    run(&mut multi, "solid.cylinder", json!({"diameter": 3, "height": 8, "base": [0, 12, 0], "operation": "new", "body_name": "Post"}));
+    run(&mut multi, "appearance.assign", json!({"bodies": ["Post"], "color": "#cc2222"}));
+    let red = multi.doc.appearances.bodies.get("Post").cloned().unwrap();
+    run(&mut multi, "solid.pattern.rectangular", json!({"bodies": ["Base", "Post"], "dir1": [1, 0, 0], "count1": "k", "spacing1": 15}));
+    run(
+        &mut multi,
+        "solid.pattern.circular",
+        json!({"bodies": ["Post"], "axis": {"origin": [-20, 12, 0], "dir": [0, 0, 1]}, "count": "k", "angle": "180 deg"}),
+    );
+    run(&mut multi, "config.column", json!({"param": "k"}));
+    run(&mut multi, "config.row", json!({"name": "Three", "values": {"k": "3"}}));
+    run(&mut multi, "config.activate", json!({"row": "Three"}));
+    for copy in ["Base (2)", "Base (3)"] {
+        assert_eq!(multi.doc.appearances.bodies.get(copy), None, "{copy} source was unstyled");
+    }
+    for copy in ["Post (2)", "Post (3)"] {
+        assert_eq!(multi.doc.appearances.bodies.get(copy), Some(&red), "{copy} should inherit red");
+    }
+    let circ_id = multi.doc.features.last().unwrap().id;
+    let circ_copies: Vec<String> = multi.model.state().bodies.iter().filter(|b| b.feature == circ_id).map(|b| b.name.clone()).collect();
+    assert_eq!(circ_copies.len(), 2);
+    for copy in circ_copies {
+        assert_eq!(multi.doc.appearances.bodies.get(&copy), Some(&red), "circular copy {copy} should inherit red");
+    }
+}
+
+/// A pattern copy of a seed in a group nothing fixed reaches is afloat with its seed, and so is
+/// what a joint places from the copy: the chain floats and a drive refuses it (#26373).
+#[test]
+fn pattern_copies_of_a_floating_seed_float_with_it() {
+    let mut s = Session::default();
+    let base = run(&mut s, "component.create", json!({"name": "Base", "activate": true}))["occurrence"].as_u64().expect("base");
+    run(&mut s, "solid.box", json!({"length": 50, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let arm = run(&mut s, "component.create", json!({"name": "Arm", "activate": true}))["occurrence"].as_u64().expect("arm");
+    run(&mut s, "solid.box", json!({"length": 30, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    // The anchored group: Base is grounded, so Arm is placed from it, and later groups are the
+    // ones nothing fixed reaches.
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"name": "Shoulder", "a": base, "b": arm, "type": "revolute", "at": {"occurrence": base, "point": [0, 0, 10], "z": [0, 0, 1]}}),
+    );
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "activate": true}))["occurrence"].as_u64().expect("pin");
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let rig = run(&mut s, "component.create", json!({"name": "Rig", "activate": true}))["occurrence"].as_u64().expect("rig");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    // A group of its own, joined to nothing grounded: Rig holds still, Pin is placed afloat.
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"name": "Hinge", "a": rig, "b": pin, "type": "revolute", "at": {"occurrence": rig, "point": [5, 5, 10], "z": [0, 0, 1]}}),
+    );
+    let pattern = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 15}));
+    let copy = pattern["occurrences"][0].as_u64().expect("copy");
+    let cap = run(&mut s, "component.create", json!({"name": "Cap", "activate": true}))["occurrence"].as_u64().expect("cap");
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 4}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"name": "Mount", "a": copy, "b": cap, "type": "rigid", "at": {"occurrence": copy, "point": [15, 0, 10], "z": [0, 0, 1]}}),
+    );
+    // The copy floats with its seed, so the part the joint places from the copy floats too.
+    let floating = run(&mut s, "joint.list", json!({}))["floating"].clone();
+    let names: Vec<String> = floating
+        .as_array()
+        .expect("floating")
+        .iter()
+        .flat_map(|c| c["occurrences"].as_array().expect("occurrences").iter().map(|o| o.as_str().unwrap_or_default().to_string()))
+        .collect();
+    assert!(names.iter().any(|n| n == "Cap:1"), "the part joined to a copy of a floating seed floats too: {names:?}");
+    // That chain does not move, and the reply says what it is joined to nothing through.
+    let d = run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+    assert_eq!(d["moved"], json!(false), "a floating chain does not move: {d}");
+    assert_eq!(d["unconnected"], json!("Rig:1"), "{d}");
 }

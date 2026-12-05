@@ -3043,6 +3043,104 @@ fn fair_surface_tolerance_is_a_length_in_the_design_unit() {
     assert_eq!(crate::length_input::fields(&app.session.doc, &mut k).len(), 1);
 }
 
+/// Surface Fillet's radius and Surface Chamfer's distances are lengths: a bare value follows the
+/// design unit on OK, as Fair's tolerance does; the chamfer's angle is not one.
+#[test]
+fn surface_fillet_and_chamfer_sizes_are_lengths_in_the_design_unit() {
+    use crate::dialogs_surface::Surf;
+    let mut app = app_with(json!([
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"body_name":"A"}},
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"corner":[20,0,0],"body_name":"B"}},
+    ]));
+    app.session.execute("document.units", &json!({"units":"in"})).unwrap();
+    let faces = vec![
+        Sel::Face { body: "A".into(), index: 0, point: Vec3::new(5.0, 5.0, 10.0) },
+        Sel::Face { body: "B".into(), index: 0, point: Vec3::new(20.0, 5.0, 5.0) },
+    ];
+    let mm = |app: &SolveApp, p: &serde_json::Value, key: &str| app.session.doc.eval(p[key].as_str().unwrap_or_default(), ValueKind::Length).unwrap();
+
+    let mut d = start(&mut app, faces.clone(), "surface.fillet");
+    let Kind::Surface(Surf::Fillet { radius, .. }) = &mut d.kind else { panic!("expected the Surface Fillet dialog") };
+    *radius = "3".into();
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert!((mm(&app, &p, "radius") - 76.2).abs() < 1e-9, "{p}");
+
+    let mut d = start(&mut app, faces, "surface.chamfer");
+    let Kind::Surface(Surf::Chamfer { distance, ctype, distance2, .. }) = &mut d.kind else { panic!("expected the Surface Chamfer dialog") };
+    (*distance, *ctype, *distance2) = ("1".into(), 1, "2".into());
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert!((mm(&app, &p, "distance") - 25.4).abs() < 1e-9, "{p}");
+    assert!((mm(&app, &p, "distance2") - 50.8).abs() < 1e-9, "{p}");
+    let mut k = d.kind.clone();
+    assert_eq!(crate::length_input::fields(&app.session.doc, &mut k).len(), 2);
+}
+
+/// Surface Fillet and Surface Chamfer open a dialog that picks a face on each side (#24974): the
+/// ribbon sent them without `a` and `b`, so they always failed. Two selected faces fill the two
+/// picks, each sent as its body and point, and an edit brings both back.
+#[test]
+fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::doc::{BodyName, FaceAt, FeatureKind, FilletTrim, IDENTITY, Position};
+    let mut app = app_with(json!([
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"body_name":"A"}},
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"corner":[20,0,0],"body_name":"B"}},
+    ]));
+    let top = Sel::Face { body: "A".into(), index: 0, point: Vec3::new(5.0, 5.0, 10.0) };
+    let side = Sel::Face { body: "B".into(), index: 0, point: Vec3::new(20.0, 5.0, 5.0) };
+
+    for id in ["surface.fillet", "surface.chamfer"] {
+        let mut d = start(&mut app, vec![], id);
+        assert_eq!(d.inputs.len(), 2, "{id}");
+        assert!(d.inputs.iter().all(|i| i.accept == crate::selection::FACES && !i.multi), "{id}");
+        assert!(apply_commands(&app, &d).is_err(), "{id}: no faces yet");
+        d.inputs[0].items = vec![top.clone()];
+        assert!(apply_commands(&app, &d).is_err(), "{id}: one face only");
+
+        let d = start(&mut app, vec![top.clone(), side.clone()], id);
+        assert_eq!((&d.inputs[0].items, &d.inputs[1].items), (&vec![top.clone()], &vec![side.clone()]), "{id}");
+        let (sent, p) = apply_commands(&app, &d).unwrap().remove(0);
+        assert_eq!(sent, id);
+        assert_eq!(p["a"], json!({"body":"A", "point":[5.0,5.0,10.0]}), "{id}");
+        assert_eq!(p["b"], json!({"body":"B", "point":[20.0,5.0,5.0]}), "{id}");
+        assert!(p.get("trim").is_none(), "{id}: both is the default");
+    }
+
+    let a = FaceAt { body: BodyName::from("A"), point: Position(Vec3::new(5.0, 5.0, 10.0)) };
+    let b = FaceAt { body: BodyName::from("B"), point: Position(Vec3::new(20.0, 5.0, 5.0)) };
+    let edit = |feature: &FeatureKind| {
+        let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, feature, &IDENTITY).unwrap();
+        let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
+        (k.clone(), crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0))
+    };
+    let fillet = FeatureKind::SurfaceFillet { a: a.clone(), b: b.clone(), radius: "3 mm".into(), trim: FilletTrim::First, extend: true };
+    let (k, (id, p)) = edit(&fillet);
+    assert!(matches!(k, Surf::Fillet { trim: 1, extend: true, .. }));
+    assert_eq!(id, "surface.fillet");
+    assert_eq!(
+        p,
+        json!({"a":{"body":"A", "point":[5.0,5.0,10.0]}, "b":{"body":"B", "point":[20.0,5.0,5.0]}, "radius":"3 mm", "trim":"first", "extend":true})
+    );
+    let chamfer = FeatureKind::SurfaceChamfer {
+        a,
+        b,
+        distance: "2 mm".into(),
+        distance2: None,
+        angle: Some("30 deg".into()),
+        flip: true,
+        trim: FilletTrim::None,
+        extend: false,
+    };
+    let (k, (id, p)) = edit(&chamfer);
+    assert!(matches!(k, Surf::Chamfer { ctype: 2, flip: true, trim: 2, .. }));
+    assert_eq!(id, "surface.chamfer");
+    assert_eq!(
+        p,
+        json!({"a":{"body":"A", "point":[5.0,5.0,10.0]}, "b":{"body":"B", "point":[20.0,5.0,5.0]},
+               "distance":"2 mm", "angle":"30 deg", "flip":true, "trim":"none", "extend":false})
+    );
+}
+
 /// Edit Feature restores a Fair or Match pick on the body it was saved on, even when another
 /// body has geometry at the same point (here the seam the two boxes share).
 #[test]
@@ -4923,6 +5021,48 @@ fn delete_face_defaults_to_heal_true() {
     crate::dialogs::cancel(&mut h.app);
 }
 
+/// A blind hole's wall picked alone: the healer refuses it, so the floor it closes in goes too.
+/// The dialog's preview marks the floor on the plate as it was, apart from the picked wall, and
+/// says so under the picks; OK deletes both and the status line says it once.
+#[test]
+fn delete_face_dialog_marks_and_names_the_floor_a_blind_holes_wall_takes() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [30, 20, 5], "radius": 3, "height": 6, "body_name": "Drill"})).unwrap();
+    h.app.run("solid.combine", json!({"target": "Plate", "tools": ["Drill"], "operation": "cut"})).unwrap();
+    let before = h.app.session.model.state();
+    let plate = before.body("Plate").expect("the plate");
+    let floor = solidcraft_engine::doc::appearance::face_index_at(plate, Vec3::new(30.0, 20.0, 5.0)).expect("the hole's floor");
+    let floor_tris = plate.mesh().tri_face.iter().filter(|f| **f as usize == floor).count();
+    assert!(floor_tris > 0);
+
+    h.app.session.selection = vec![crate::dialogs::face_sel(&h.app.session, Vec3::new(33.0, 20.0, 7.5)).expect("the hole's wall")];
+    h.app.start("face.delete");
+    h.frames_after_preview(4);
+    let grown = h.app.preview.grown.clone().expect("the preview takes the floor with the wall");
+    assert_eq!((grown.body.as_str(), grown.faces.as_slice()), ("Plate", [floor].as_slice()));
+    let line = "Delete Face: also removed 1 face (the face closed in by the pick)";
+    assert!(h.widget(line).is_some(), "the dialog says so before OK");
+
+    // The second highlight: the floor's triangles drawn through the model in the dropped-material
+    // colour, and nothing else drawn that way.
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::get());
+    let built = crate::preview::compute(&h.app.session, &commands, colors).unwrap();
+    let mut scene = built.scene;
+    let lost = scene.color(colors.lost);
+    let records: Vec<&[u8]> = scene.xray.chunks(32).collect();
+    assert_eq!(records.len(), 3 * floor_tris);
+    assert!(records.iter().all(|r| r[24..28] == lost.0.to_le_bytes()));
+
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(line));
+    let after = h.app.session.model.state();
+    let plate = &after.body("Plate").unwrap().body;
+    assert_eq!(plate.face_count(), 6, "the plate is whole again");
+}
+
 /// #2494: two planes selected first, Axis Through Two Planes takes both and makes the axis
 /// where they meet.
 #[test]
@@ -5454,7 +5594,7 @@ fn mesh_conversion_direct_and_dialog_commands_use_source_bound_names() {
     let preview = crate::dialogs::preview_commands(&dialog.app, dialog.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands, preview);
     assert_eq!(commands[0].0, "mesh.convert");
-    assert_eq!(commands[0].1, json!({"body":"Mesh","tolerance":"0.05 mm"}));
+    assert_eq!(commands[0].1, json!({"body":"Mesh","tolerance":"0.05 mm","method":"standard"}));
     dialog.step(&json!({"key":"Enter"})).unwrap();
     until_conversion_applied(&mut dialog);
     assert!(dialog.app.dialog.is_none());
@@ -6700,4 +6840,35 @@ fn a_sketch_hidden_behind_a_face_is_not_picked_but_the_face_is() {
     let at = proj.to_screen(Vec3::new(15.0, 15.0, 0.0)).unwrap();
     let editing = crate::viewport::pick(&h.app, &proj, at);
     assert!(point(&editing), "the edited sketch's own point stays pickable: {editing:?}");
+}
+
+#[test]
+fn fillet_dialog_keeps_face_intent_in_command() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.session.selection = vec![crate::dialogs::face_sel(&h.app.session, Vec3::new(5.0, 5.0, 20.0)).unwrap()];
+    h.app.start("solid.fillet");
+    h.frames(2);
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].0, "solid.fillet");
+    assert_eq!(commands[0].1["faces"].as_array().unwrap().len(), 1);
+    assert!(commands[0].1.get("edges").is_none(), "face edges are resolved by the engine");
+}
+
+#[test]
+fn restored_face_fillet_keeps_faces_when_tangent_chain_changes() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("solid.fillet", json!({"faces":[[5,5,20]],"radius":1,"name":"Round"})).unwrap();
+    let id = h.app.session.doc.find_feature("Round").unwrap().id;
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(d.inputs[0].items.iter().any(|s| matches!(s, Sel::Face { .. })));
+    for enabled in [true, false] {
+        if let crate::dialogs::Kind::Fillet { chain, .. } = &mut d.kind {
+            *chain = enabled;
+        }
+        d.sync_fillet_chain(&h.app.session);
+        assert!(d.inputs[0].items.iter().any(|s| matches!(s, Sel::Face { .. })));
+    }
 }

@@ -23,6 +23,10 @@ const MAX_SHARED_TRIANGLES: usize = 2_000_000;
 const VIEW_NODES_MIB: usize = 256;
 const MAX_VIEW_NODES: usize = VIEW_NODES_MIB * 1024 * 1024 / std::mem::size_of::<Aabb3>();
 const WORK: usize = 200_000_000;
+/// The occlusion work each projected segment adds to [`WORK`]: a scene of many bodies makes many
+/// segments, each tested against what lies in front of it (about 100 to 200 each in an assembly
+/// of 2,244 bodies), so its views get the work they need, up to [`MAX_SEGMENTS`] of them.
+const WORK_PER_SEGMENT: usize = 400;
 /// The cosine under which a surface normal (or a facet's) counts as square to the view: well above
 /// the rounding of an exactly side-on view and the lean a mesh's chord error gives a thin facet.
 const EDGE_ON: f64 = 1e-3;
@@ -424,7 +428,7 @@ impl<'a> Budget<'a> {
 }
 
 struct Query<'a, 'b> {
-    shared: &'a [Shared],
+    shared: &'a [Arc<Shared>],
     scene: &'a Scene,
     projected: &'a [Projected],
     instances: &'a Bvh,
@@ -513,7 +517,35 @@ fn is_reference(scene: &Scene, owner: Owner) -> bool {
 /// its triangles' tree and its edges' triangles. Views of one scene share it ([`drawing_from`]).
 pub(crate) struct Index {
     eps: f64,
-    shared: Vec<Shared>,
+    shared: Vec<Arc<Shared>>,
+}
+
+/// What the last [`index_kept`] made of each mesh, at its merge tolerance: the next index of a scene
+/// holding a mesh with the same contents at the same tolerance takes it as it is, so after a design
+/// change only the meshes it changed are welded and sorted again. Meshes are matched by their
+/// contents, compared whole ([`same_mesh`]). Kept only while the scene's meshes hold at most
+/// [`KEPT_INDEX_BYTES`].
+#[derive(Default)]
+pub(crate) struct KeptIndex {
+    kept: Vec<(u64, Arc<Shared>)>,
+}
+
+/// The mesh buffers an index is kept for at most ([`KeptIndex`]).
+const KEPT_INDEX_BYTES: usize = 256 << 20;
+
+/// Whether `a` and `b` hold the same mesh: every buffer an index reads, or a scene's lines do,
+/// equal element for element. Nothing is measured.
+fn same_mesh(a: &Mesh, b: &Mesh) -> bool {
+    let Mesh { positions: p0, normals: n0, triangles: t0, tri_face: f0, edges: e0, edge_faces: a0, .. } = a;
+    let Mesh { positions: p1, normals: n1, triangles: t1, tri_face: f1, edges: e1, edge_faces: a1, .. } = b;
+    p0.len() == p1.len() && t0.len() == t1.len() && t0 == t1 && p0 == p1 && n0 == n1 && f0 == f1 && e0 == e1 && a0 == a1
+}
+
+impl KeptIndex {
+    /// What was made of a mesh the same as `mesh` at `eps`.
+    fn find(&self, mesh: &Mesh, eps: f64) -> Option<Arc<Shared>> {
+        self.kept.iter().find(|(at, kept)| *at == eps.to_bits() && same_mesh(&kept.mesh, mesh)).map(|(_, kept)| kept.clone())
+    }
 }
 
 /// The lines of `scene`'s placed meshes and of the `sketch` runs, seen from `view`.
@@ -521,13 +553,19 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
     let start = Instant::now();
     let index = index(scene, sketch)?;
     let indexed_ms = start.elapsed().as_secs_f64() * 1000.;
-    let mut drawing = drawing_from(scene, &index, sketch, view)?;
+    let mut drawing = drawing_from(scene, &index, sketch, view, true)?;
     drawing.projection_ms += indexed_ms;
     Ok(drawing)
 }
 
 /// The [`Index`] of `scene` drawn with the `sketch` runs.
 pub(crate) fn index(scene: &Scene, sketch: &[Part]) -> Result<Index, Refused> {
+    index_kept(scene, sketch, &mut KeptIndex::default())
+}
+
+/// [`index`], taking what `kept` holds of a mesh the same as one of the scene's, and keeping what it
+/// made there in place of the rest.
+pub(crate) fn index_kept(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex) -> Result<Index, Refused> {
     let scale = scene
         .placements
         .iter()
@@ -547,9 +585,13 @@ pub(crate) fn index(scene: &Scene, sketch: &[Part]) -> Result<Index, Refused> {
         return Err(Refused::MeshTriangles(MAX_SHARED_TRIANGLES));
     }
     let progress = Stage::new("dxf_index", scene.meshes.len());
+    let found: &KeptIndex = kept;
     let shared = parallel(&scene.meshes, |m| {
         progress.check()?;
-        let shared = Shared::new(m, eps, &progress)?;
+        let shared = match found.find(m, eps) {
+            Some(shared) => shared,
+            None => Arc::new(Shared::new(m, eps, &progress)?),
+        };
         progress.advance(1)?;
         Ok(shared)
     })?;
@@ -557,11 +599,16 @@ pub(crate) fn index(scene: &Scene, sketch: &[Part]) -> Result<Index, Refused> {
     if count.is_none_or(|n| n > MAX_VIEW_NODES) {
         return Err(Refused::ViewNodes(VIEW_NODES_MIB));
     }
+    let bytes = scene.meshes.iter().map(|m| super::meshes::buffer_bytes(m)).fold(0usize, usize::saturating_add);
+    kept.kept = if bytes <= KEPT_INDEX_BYTES { shared.iter().map(|s| (eps.to_bits(), s.clone())).collect() } else { Vec::new() };
     Ok(Index { eps, shared })
 }
 
-/// [`drawing`] with the scene's `index`, made for it and the same `sketch` runs ([`index`]).
-pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: &View) -> Result<Drawing, Refused> {
+/// [`drawing`] with the scene's `index`, made for it and the same `sketch` runs ([`index`]). Without
+/// `hidden`, the scene's lines come without their hidden pieces: none is made, so none counts
+/// against [`MAX_LINES`]. The visible ones are the same, as a visible stretch is drawn over a hidden
+/// one.
+pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: &View, hidden: bool) -> Result<Drawing, Refused> {
     let start = Instant::now();
     let (eps, shared) = (index.eps, index.shared.as_slice());
     let count = AtomicUsize::new(0);
@@ -593,8 +640,10 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
     let projection_ms = start.elapsed().as_secs_f64() * 1000.;
     let start = Instant::now();
     let depth_eps = view.depth_eps(eps);
-    let global = AtomicUsize::new(WORK);
+    let global = AtomicUsize::new(WORK.max(segment_count.saturating_mul(WORK_PER_SEGMENT)));
     let output = AtomicUsize::new(0);
+    let hidden_pieces = AtomicUsize::new(0);
+    let too_many = || Refused::Pieces { most: MAX_LINES, hidden: hidden_pieces.load(Ordering::Relaxed) };
     let chunks = projected.iter().flat_map(|p| p.segments.chunks(128)).collect::<Vec<_>>();
     let progress = Stage::new("dxf_occlusion", segment_count);
     let results = parallel(&chunks, |chunk| {
@@ -619,14 +668,17 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
             };
             query.instance_node(0)?;
             let mut cursor = 0.;
-            let mut emit = |lo: f64, hi: f64, hidden: bool| -> Result<(), Refused> {
+            let mut emit = |lo: f64, hi: f64, is_hidden: bool| -> Result<(), Refused> {
                 let (p, q) = (xy(a + (b - a) * lo), xy(a + (b - a) * hi));
-                if p.dist(q) > eps {
+                if p.dist(q) > eps && (hidden || !is_hidden) {
                     if !claim(&output, 1, MAX_LINES) {
-                        return Err(Refused::Work);
+                        return Err(too_many());
+                    }
+                    if is_hidden {
+                        hidden_pieces.fetch_add(1, Ordering::Relaxed);
                     }
                     let depth = a.z + (b.z - a.z) * (lo + hi) / 2.;
-                    lines.push(Line { a: p, b: q, hidden, owner, covered: false, depth });
+                    lines.push(Line { a: p, b: q, hidden: is_hidden, owner, covered: false, depth });
                 }
                 Ok(())
             };
@@ -699,7 +751,10 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
                     path.points.push(q);
                 } else {
                     if !claim(&output, 1, MAX_LINES) {
-                        return Err(Refused::Work);
+                        return Err(too_many());
+                    }
+                    if hidden {
+                        hidden_pieces.fetch_add(1, Ordering::Relaxed);
                     }
                     paths.push(Path { points: vec![p, q], closed: false, hidden });
                 }
@@ -848,11 +903,59 @@ mod tests {
         for (yaw, pitch, roll) in [(0., std::f64::consts::FRAC_PI_2, 0.), (0.7, 0.4, 0.2), (0., 0., 0.)] {
             for fov in [0., 0.6] {
                 let cam = Camera { target: Vec3::new(4., 3., 1.), yaw, pitch, roll, fov, distance: 100., ..Default::default() };
-                let expected = super::super::projection::reference_drawing(&flat, &cam).unwrap();
+                let expected = canonical(super::super::projection::reference_drawing(&flat, &cam).unwrap());
                 let actual = drawing(&scene, &[], &View::from_camera(&cam)).unwrap();
-                assert_eq!(canonical(actual.lines), canonical(expected), "yaw={yaw}, pitch={pitch}, fov={fov}");
+                assert_eq!(canonical(actual.lines), expected, "yaw={yaw}, pitch={pitch}, fov={fov}");
+                // Without hidden pieces: the same visible ones, and nothing else.
+                let index = index(&scene, &[]).unwrap();
+                let visible = drawing_from(&scene, &index, &[], &View::from_camera(&cam), false).unwrap();
+                let mut expected = expected;
+                assert!(expected.iter().any(|(.., hidden)| *hidden), "yaw={yaw}, pitch={pitch}, fov={fov}: the boxes hide each other");
+                expected.retain(|(.., hidden)| !hidden);
+                assert_eq!(canonical(visible.lines), expected, "yaw={yaw}, pitch={pitch}, fov={fov}");
             }
         }
+    }
+
+    /// A scene's index takes what the last one made of a mesh with the same contents (a copy, not
+    /// the same buffers) at the same merge tolerance, and draws the same lines from it; a mesh that
+    /// changed is indexed again, and so is every mesh once the scene's size, and so its merge
+    /// tolerance, changes.
+    #[test]
+    fn an_index_takes_what_was_made_of_the_same_mesh() {
+        let placement = |x: f64| Placement {
+            mesh: 0,
+            transform: solidcraft_doc::rigid(Vec3::new(x, 0., 0.), Vec3::ZERO, Vec3::Z, 0.),
+            edge_clips: Default::default(),
+            silhouette_clips: Vec::new(),
+            visibility: vec![true; 12],
+            tangent: Vec::new(),
+            joins: Vec::new(),
+            reference: false,
+        };
+        let scene = |mesh: Mesh, far: f64| Scene {
+            meshes: vec![Arc::new(mesh)],
+            placements: vec![placement(0.), placement(far)],
+            triangles: 24,
+            bytes: 0,
+            sources: false,
+            reference_hides_model: true,
+        };
+        let view = View::from_camera(&Camera { target: Vec3::new(4., 3., 1.), yaw: 0.7, pitch: 0.4, distance: 100., ..Default::default() });
+        let mut kept = KeptIndex::default();
+        let first = scene(box_mesh(), 5.);
+        let made = index_kept(&first, &[], &mut kept).unwrap();
+        let again = scene(box_mesh(), 5.);
+        let taken = index_kept(&again, &[], &mut kept).unwrap();
+        assert!(Arc::ptr_eq(&made.shared[0], &taken.shared[0]));
+        let lines = |scene: &Scene, index: &Index| canonical(drawing_from(scene, index, &[], &view, true).unwrap().lines);
+        assert_eq!(lines(&again, &taken), lines(&again, &index(&again, &[]).unwrap()));
+        let mut moved = box_mesh();
+        moved.positions[6].z += 0.5;
+        let changed = index_kept(&scene(moved, 5.), &[], &mut kept).unwrap();
+        assert!(!Arc::ptr_eq(&taken.shared[0], &changed.shared[0]));
+        let wider = index_kept(&scene(box_mesh(), 50.), &[], &mut kept).unwrap();
+        assert!(!Arc::ptr_eq(&made.shared[0], &wider.shared[0]) && wider.eps != made.eps);
     }
 
     #[test]

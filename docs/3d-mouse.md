@@ -64,14 +64,24 @@ section then shows two jobs in each key's row, under **Press** and **Held**; a k
 is **As a short press** does its short job when held, and one that holds Shift, Ctrl or Alt has no
 held job, since the modifier stays held for as long as the key is down. On the devices we have
 measured (SpaceMouse Pro and SpaceMouse Enterprise) each row is named by the key printed on it
-(**T**, its held job **T, held**); others show **Button N**. The SpaceMouse Enterprise starts with
-the jobs printed on its keys, and T, R and F held give the bottom, left and back views; read
-without smed, its keys start with no job, as before. The first time a device is read through smed,
+(**T**, its held job **T, held**), and every key is listed from the start, also one without a job;
+others show **Button N** once it is pressed. The SpaceMouse Enterprise starts with
+the jobs printed on its keys, and T, R and F held give the bottom, left and back views. Its keys
+1–12 start with SolidCraft's commands: Create Sketch, Line, Rectangle, Circle, Dimension and
+Finish Sketch on 1–6, Extrude, Revolve, Fillet and Hole on 7–10, Undo and Redo on 11 and 12. Read
+without smed, its keys start with no job, as before. Jobs saved before stay as they are; the
+Buttons section's reset gives these. The first time a device is read through smed,
 it takes over the calibration and button jobs saved for it read directly (smed passes its axes on
 unchanged and numbers its keys the same way), where it has none of its own; long jobs start from
 the defaults, and the direct settings stay for when it is read directly again. smed keeps the
 rotation lock: its Lock key or **Rotation lock** in the Buttons section switches it, the key's LED
 shows it, and the view then only pans and zooms.
+
+With smed 0.2 or later, the SpaceMouse Enterprise's display shows what keys 1–12 do on a press,
+with the command's icon where it has one, while SolidCraft's window has the focus; a change in the
+Buttons section shows there straight away. When the window loses the focus, smed shows its own page
+again. The display only shows the jobs: the keys run them as before. While the keys do nothing
+(Preferences, a dialog, a menu or a text field is open), its header reads "Buttons · paused".
 
 Older SpaceNavigators use Logitech's vendor id `046d`, so add a rule with their product id (see
 `lsusb`) instead of matching every Logitech device. A homemade device needs a rule with its own

@@ -540,37 +540,24 @@ fn section_points(
     let uvs = [pnt.uv_pos(SrfIndex::First), pnt.uv_pos(SrfIndex::Second)];
     let base = solver.base_mut();
     let mut at = [Point3::UNDEF; 3];
-    {
-        let slot = base
-            .surface_mut(0)?
-            .ok_or_else(|| null_defect(BALL_OFFSETS))?;
-        at[0] = slot.surface.surface.evaluate_point_extending(k, uvs[0])?;
-    }
     for (rail, uv) in uvs.into_iter().enumerate() {
         let slot = base
-            .surface(rail)?
+            .surface_mut(rail)?
             .ok_or_else(|| null_defect(BALL_OFFSETS))?;
-        let offset = &slot.surface.surface;
-        let p = offset.base_surface().evaluate_point(k, uv)?;
+        let offset = &mut slot.surface.surface;
+        let q = offset.evaluate_point_extending(k, uv)?;
+        if rail == 0 {
+            at[0] = q;
+        }
+        // Read each rail point where its offset read its base — wrapped across any periodic
+        // seam (`evaluated_uv`, #19679) and on the extension just made — so `|rail - centre| == R`
+        // holds instead of clamping raw wrapped UV onto the base domain boundary.
+        let at_uv = offset.evaluated_uv(k, uv)?;
+        let base_srf = offset.base_surface();
+        let p = offset
+            .with_extended_base_surface(|ext| ext.unwrap_or(base_srf).evaluate_point(k, at_uv))?;
         if let Some(dst) = at.get_mut(rail + 1) {
             *dst = p;
-        }
-        // a rail past its base surface's domain lies on its extension, as the offset
-        // evaluates it
-        if let Some(extended) = offset.extended_base_surface() {
-            if !offset
-                .base_surface()
-                .natural_uv_domain_with_nurb(k)?
-                .contains_point(uv, 0.0)
-                && extended
-                    .natural_uv_domain_with_nurb(k)?
-                    .contains_point(uv, 0.0)
-            {
-                let p = extended.evaluate_point(k, uv)?;
-                if let Some(dst) = at.get_mut(rail + 1) {
-                    *dst = p;
-                }
-            }
         }
     }
     Ok(Some((pnt, at)))

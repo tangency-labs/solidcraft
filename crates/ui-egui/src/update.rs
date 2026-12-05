@@ -29,6 +29,11 @@ use crate::SolveApp;
 use crate::ui_kit;
 use solidcraft_theme::Tokens;
 
+/// The Mac App Store build (the `mas` cargo feature, issue #26091): the store updates the app, so
+/// it never checks, offers, downloads or installs an update, and Help and Preferences leave the
+/// update entries out (App Review guideline 2.4.5(vii)). Every other build leaves it false.
+pub const STORE_BUILD: bool = cfg!(feature = "mas");
+
 /// The repository releases come from.
 pub const REPO: &str = "tangency-labs/solidcraft";
 /// The one request an update check makes.
@@ -747,7 +752,8 @@ pub fn offered(app: &SolveApp) -> Option<&Release> {
 /// Checks may run here: a release build with the host's HTTP client, or a test feed, unless the
 /// organization's policy turned checks off.
 pub fn available(app: &mut SolveApp) -> bool {
-    !app.updater.off
+    !STORE_BUILD
+        && !app.updater.off
         && app.policy.mandatory.check_for_updates() != Some(false)
         && (app.updater.feed.is_some() || (app.services.http_get.is_some() && app.updater.kind().checks()))
 }
@@ -755,6 +761,9 @@ pub fn available(app: &mut SolveApp) -> bool {
 /// Per frame: the first frame of each launch starts an automatic check, the open app checks
 /// again once a day (an hour after a failure), and a finished check is collected.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    if STORE_BUILD {
+        return;
+    }
     poll_install(app);
     // Quitting to restart or install was cancelled (a "save changes?" answered Cancel).
     if app.updater.launch.is_some() && app.docs.quitting.is_none() && !app.quit_requested {
@@ -790,6 +799,9 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 /// Check now (Help or Preferences): show progress and the result, ignoring the daily interval,
 /// but not GitHub's rate limit. A check already in flight serves the manual request too.
 pub fn check_now(app: &mut SolveApp, ctx: &egui::Context) {
+    if STORE_BUILD {
+        return;
+    }
     app.updater.open = true;
     // Keep a download or a completed installation on screen without starting another check.
     if app.updater.job.is_some() || app.updater.installed.as_ref().is_some_and(Result::is_ok) || !available(app) {
@@ -886,7 +898,13 @@ fn poll(app: &mut SolveApp) {
                 app.preferences.update.skipped.clear();
                 app.preferences.update.remind_after = 0.0;
             }
-            if app.updater.job.is_none() && app.updater.release.as_ref().is_none_or(|known| !is_newer(&known.tag, &release.tag)) {
+            // The verified DMG belongs to the release selected when it was downloaded.
+            // A later automatic check must not replace its version or notes while the
+            // Quit and update action still opens that older prepared image (#18844).
+            if app.updater.job.is_none()
+                && !matches!(&app.updater.installed, Some(Ok(install::Outcome::DmgReady(_))))
+                && app.updater.release.as_ref().is_none_or(|known| !is_newer(&known.tag, &release.tag))
+            {
                 app.updater.release = Some(release);
             }
         }
@@ -901,6 +919,9 @@ fn poll(app: &mut SolveApp) {
 
 /// How this installation updates in place, when the host can download (None: Download only).
 pub fn install_method(app: &mut SolveApp) -> Option<install::Method> {
+    if STORE_BUILD {
+        return None;
+    }
     // A launcher updates its copies itself: no Update now, no replacing the AppImage under it.
     if app.updater.managed_by().is_some() {
         return None;
@@ -988,17 +1009,30 @@ fn poll_install(app: &mut SolveApp) {
             app.updater.graphics_restart = false;
             crate::documents::request_quit(app);
         }
-        Ok(install::Outcome::Opened(dmg)) => {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let _ = std::process::Command::new("open").arg(dmg).spawn();
-            }
-            let _ = dmg;
-        }
+        // A verified macOS disk image waits for an explicit Quit and update action.
+        // Starting Finder while the old app is running makes dragging the new bundle fail.
+        Ok(install::Outcome::DmgReady(_)) => {}
         Ok(install::Outcome::Restart(_)) => {}
         Err(e) => log::warn!("update: {e}"),
     }
     app.updater.installed = Some(result);
+}
+
+/// Quit using the normal save/Discard/Cancel prompts and open the verified macOS disk
+/// image only after the old executable has fully exited (#18844). Cancellation clears the
+/// pending launch, while the verified DMG remains available for a later attempt.
+pub fn quit_and_open_dmg(app: &mut SolveApp) {
+    if let Some(Ok(install::Outcome::DmgReady(dmg))) = &app.updater.installed {
+        if !dmg.is_file() {
+            // The staged image can disappear while the Update window is open.
+            // Never quit the app for an installer that is no longer available.
+            app.updater.installed = None;
+            return;
+        }
+        app.updater.launch = Some(install::open_dmg_after_exit(dmg, std::process::id()));
+        app.updater.graphics_restart = false;
+        crate::documents::request_quit(app);
+    }
 }
 
 /// Restart now: close (asking about unsaved designs), then start the new version.
@@ -1052,6 +1086,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.updater.open {
         return;
     }
+    // Two app instances may share a staging directory. A different instance's
+    // cleanup can remove our verified DMG; offer a fresh download instead of
+    // promising a Quit and update action that cannot open anything (#18844).
+    if matches!(&app.updater.installed, Some(Ok(install::Outcome::DmgReady(path))) if !path.is_file()) {
+        app.updater.installed = None;
+    }
     if app.updater.job.is_none()
         && !app.updater.installed.as_ref().is_some_and(Result::is_ok)
         && (matches!(app.updater.status, Status::Checking | Status::Failed(_)) || offered_or_newer(app).is_none())
@@ -1070,12 +1110,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let state = match &app.updater.installed {
         _ if downloading => State::Downloading,
         Some(Ok(install::Outcome::Restart(_))) => State::Restart,
-        Some(Ok(install::Outcome::Installer(..) | install::Outcome::Opened(_))) => State::Started,
+        Some(Ok(install::Outcome::Installer(..))) => State::Started,
+        Some(Ok(install::Outcome::DmgReady(_))) => State::ReadyDmg,
         _ => State::Offer,
     };
     let primary = match (&install, one_click) {
         (Some(install::Method::Msi { .. }), true) => tr!("update.install_msi"),
-        (Some(install::Method::Dmg), true) => tr!("update.download_open"),
+        (Some(install::Method::Dmg), true) => tr!("update.prepare_dmg"),
         (Some(_), true) => tr!("update.update_now"),
         _ if kind.system_managed() => tr!("update.release_page"),
         _ => tr!("update.download"),
@@ -1084,6 +1125,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let (ok, cancel, apply) = match state {
         State::Downloading => ("", tr!("ui.cancel"), None),
         State::Restart => (tr!("update.restart"), tr!("update.restart_later"), None),
+        State::ReadyDmg => (tr!("update.quit_and_update"), tr!("ui.close"), None),
         State::Started => ("", tr!("ui.close"), None),
         // Managed: nothing here installs or downloads; the launcher does.
         State::Offer if managed.is_some() => ("", tr!("update.later"), Some(tr!("update.skip"))),
@@ -1138,8 +1180,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 (_, Some(Ok(install::Outcome::Installer(..))), _) => {
                     ui_kit::text(ui, tr!("update.installer_started"), ui_kit::Text::Report("installer", false));
                 }
-                (_, Some(Ok(install::Outcome::Opened(_))), _) => {
-                    ui_kit::text(ui, tr!("update.dmg_opened"), ui_kit::Text::Report("dmg", false));
+                (State::ReadyDmg, Some(Ok(install::Outcome::DmgReady(_))), _) => {
+                    // The disk image stays closed until the app has quit. Show the actual
+                    // order of operations, with the first step as the primary button.
+                    ui_kit::text(ui, tr!("update.dmg_ready"), ui_kit::Text::Report("dmg_ready", false));
+                    for (text, name) in [
+                        (tr!("update.dmg_step_quit"), "dmg_step_quit"),
+                        (tr!("update.dmg_step_copy"), "dmg_step_copy"),
+                        (tr!("update.dmg_step_reopen"), "dmg_step_reopen"),
+                    ] {
+                        ui_kit::text(ui, text, ui_kit::Text::Note(name));
+                    }
                 }
                 (_, Some(Err(e)), _) => {
                     ui_kit::text(ui, &tr!("update.install_failed", error = e), ui_kit::Text::Report("failed", true));
@@ -1161,7 +1212,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         (State::Offer, ui_kit::Action::Cancel) => Some("later"),
         (State::Offer, _) if also_download => Some("download"),
         (State::Restart, ui_kit::Action::Ok) => Some("restart"),
-        (State::Restart | State::Started, ui_kit::Action::Cancel) => Some("close"),
+        (State::ReadyDmg, ui_kit::Action::Ok) => Some("quit_dmg"),
+        (State::Restart | State::ReadyDmg | State::Started, ui_kit::Action::Cancel) => Some("close"),
         (State::Downloading, ui_kit::Action::Cancel) => Some("cancel_download"),
         _ => None,
     };
@@ -1182,6 +1234,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         Some("install") => start_install(app, ctx),
         Some("restart") => restart(app),
+        Some("quit_dmg") => quit_and_open_dmg(app),
         Some("close") => app.updater.open = false,
         Some("cancel_download") => {
             // Drop the job from the UI at once so Cancel leaves "Downloading" immediately; the
@@ -1233,8 +1286,10 @@ enum State {
     Downloading,
     /// The update is installed and waits for a restart.
     Restart,
-    /// An installer or disk image was started; nothing is left to do here.
+    /// An installer is waiting for SolidCraft to close.
     Started,
+    /// A verified macOS disk image waits for Quit and update before Finder opens.
+    ReadyDmg,
 }
 
 /// Preferences ▸ General: the automatic check and Check now.
@@ -1608,5 +1663,11 @@ pub mod install;
 
 #[cfg(test)]
 mod install_tests;
+// The updater's behaviour, in a build that has it: the store build (`mas`) leaves it out.
+// (Two attributes: clippy counts a module as tests only under a plain `cfg(test)`.)
 #[cfg(test)]
+#[cfg(not(feature = "mas"))]
 mod tests;
+// What the store build leaves out, and that every other build keeps it.
+#[cfg(test)]
+mod store_tests;
