@@ -3568,7 +3568,7 @@ fn shifted_whole(sk: &Sketch, new: &[String]) -> Option<Sketch> {
     let mut moved = sk.clone();
     for i in piece {
         if let Some(pt) = moved.points.get_mut(i) {
-            pt.pos = pt.pos + delta;
+            pt.pos += delta;
         }
     }
     Some(moved)
