@@ -4815,10 +4815,10 @@ fn import_options_long_help_does_not_cover_footer() {
         let mut tooltip = None;
         for shape in &h.shapes {
             crate::test_support::each_shape(&shape.shape, &mut |shape| {
-                if let egui::Shape::Text(text) = shape {
-                    if text.galley.text() == help {
-                        tooltip = Some(egui::Rect::from_min_size(text.pos, text.galley.size()).expand(8.0));
-                    }
+                if let egui::Shape::Text(text) = shape
+                    && text.galley.text() == help
+                {
+                    tooltip = Some(egui::Rect::from_min_size(text.pos, text.galley.size()).expand(8.0));
                 }
             });
         }
