@@ -1,7 +1,7 @@
 """Instrument a private plain native-shader source copy; no write to renderer.
 
 Guards enumerated edges, including the 16-entry finite studio light table.
-Optical volumes/planes, HDR/texture/aging LUTs, host indirect and auxiliary
+HDR/texture/aging LUTs, host indirect and auxiliary
 lanes, optional guide/probe shaders and shader variants outside the
 assembled source remain unqualified. Never emits a global zero receipt.
 """
@@ -15,11 +15,16 @@ def instrument(source, lane):
     # A new raw address in one of them must be reviewed, not silently left
     # outside the instrumentation. Other buffer families remain unqualified.
     for family,count in [(r"incoming\.ids",4),(r"outgoing\.ids",4),(r"nodes",1),
-                         (r"studio\.lights",5),(r"proxy",3),(r"triangles",7)]:
+                         (r"studio\.lights",5),(r"proxy",3),(r"triangles",7),
+                         (r"camera\.optical",48)]:
         if len(re.findall(r"\b"+family+r"\s*\[",source))!=count:
             raise ValueError("unrecognized native bounds index family")
     if len(re.findall(r"\boutgoing\.size\b", source)) != 4:
         raise ValueError("unrecognized outgoing queue counter use")
+    for shape in (r"\boptical\s*:\s*array<OpticalVolume,\s*50>",
+                  r"\bplanes\s*:\s*array<vec4<f32>,\s*5>"):
+        if not re.search(shape,source):
+            raise ValueError("optical uniform capacity changed")
     if not re.search(r"\blights\s*:\s*array<Light,\s*16>", source) or not re.search(
         r"\bproxy\s*:\s*array<f32,\s*16>", source
     ):
@@ -93,6 +98,31 @@ def instrument(source, lane):
          'let q=native_bounds_reserve_outgoing();', 4),
         ('if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}',
          'if q!=NATIVE_BOUNDS_QUEUE_REFUSED {outgoing.ids[q]=i;} else {ray.state.w|=2u;}', 4),
+        ('    for (var slot=0u; slot<camera.optical_meta.x; slot++) {',
+         '''    if !native_bounds_check(NATIVE_BOUNDS_OPTICAL_SLOT,camera.optical_meta.x<=50u) {return Hit(end,MISS,1u);}
+    for (var slot=0u; slot<camera.optical_meta.x; slot++) {''', 1),
+        ('    let exit=stop.distance;',
+         '''    if !native_bounds_check(NATIVE_BOUNDS_OPTICAL_SLOT,native_bounds_optical_slot(slot,camera.optical_meta.x)) {return Hit(stop.distance,MISS,1u);}
+    let exit=stop.distance;''', 1),
+        ('    let miss=Hit(end,MISS,0u);',
+         '''    if !native_bounds_check(NATIVE_BOUNDS_OPTICAL_SLOT,native_bounds_optical_slot(slot,camera.optical_meta.x)) {return Hit(end,MISS,1u);}
+    let miss=Hit(end,MISS,0u);''', 1),
+        ('        let p=camera.optical[slot].planes[far_side];',
+         '''        if !native_bounds_check(NATIVE_BOUNDS_OPTICAL_FACE,native_bounds_optical_face(far_side,true)) {return Hit(end,MISS,1u);}
+        let p=camera.optical[slot].planes[far_side];''', 1),
+        ('    if camera.optical[slot].hi.w>0.0 {return prism_boundary',
+         '''    if !native_bounds_check(NATIVE_BOUNDS_OPTICAL_SLOT,native_bounds_optical_slot(slot,camera.optical_meta.x)) {return Hit(end,MISS,1u);}
+    if camera.optical[slot].hi.w>0.0 {return prism_boundary''', 1),
+        ('        optics=camera.optical[slot].optics;',
+         '''        if !native_bounds_check(NATIVE_BOUNDS_OPTICAL_SLOT,native_bounds_optical_slot(slot,camera.optical_meta.x)) {rays[i]=ray;return;}
+        if !native_bounds_check(NATIVE_BOUNDS_OPTICAL_FACE,native_bounds_optical_face(glass_face,camera.optical[slot].hi.w>0.0)) {rays[i]=ray;return;}
+        optics=camera.optical[slot].optics;''', 1),
+        ('                for (var k=0u;k<camera.optical_meta.x;k++) {',
+         '''                if !native_bounds_check(NATIVE_BOUNDS_OPTICAL_SLOT,camera.optical_meta.x<=50u) {rays[i]=ray;return;}
+                for (var k=0u;k<camera.optical_meta.x;k++) {''', 1),
+        ('        for(var slot=0u;slot<camera.optical_meta.x;slot++) {',
+         '''        if !native_bounds_check(NATIVE_BOUNDS_OPTICAL_SLOT,camera.optical_meta.x<=50u) {return blocked;}
+        for(var slot=0u;slot<camera.optical_meta.x;slot++) {''', 1),
         ('        count--; let node=nodes[stack[count]];',
          '''        count--;
         let node_slot=stack[count];

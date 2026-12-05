@@ -29,6 +29,8 @@ class Instrument(unittest.TestCase):
         self.assertRegex(text,r"NATIVE_BOUNDS_SHADOW_TRI[^\n]*\n\s*let t=triangles\[h.index\]")
         self.assertEqual(text.count("let q=native_bounds_reserve_outgoing();"),4)
         self.assertNotIn("atomicAdd(&outgoing.size",text)
+        self.assertEqual(text.count("native_bounds_check(NATIVE_BOUNDS_OPTICAL_SLOT,"),7)
+        self.assertEqual(text.count("native_bounds_check(NATIVE_BOUNDS_OPTICAL_FACE,"),2)
         self.assertNotIn("fn no_global_bounds_errors",text)
 
     def test_drift_or_occupied_binding_refuses(self):
@@ -38,6 +40,8 @@ class Instrument(unittest.TestCase):
             self.source+"\nfn bad_light_index(){ let q=studio.lights[0u]; }\n",
             self.source+"\nfn bad_triangle_index(){ let q=triangles[0u]; }\n",
             self.source+"\nfn bad_size_reset(){atomicStore(&outgoing.size,0u); }\n",
+            self.source.replace("array<OpticalVolume, 50>", "array<OpticalVolume, 49>"),
+            self.source+"\nfn bad_optical_index(){ let q=camera.optical[0u]; }\n",
             self.source+"\nfn bad_node_index(){ let q=nodes[0u]; }\n",
             self.source+"\n@group(0) @binding(12) var<uniform> other:vec4<u32>;\n",
             self.source.replace("let i=incoming.ids[id.x];","let i=incoming.ids[id.x+1u];",1),

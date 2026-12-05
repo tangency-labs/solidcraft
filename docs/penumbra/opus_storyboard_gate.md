@@ -89,3 +89,13 @@ its exact translation bound is below 1.18 mm. That residual is a numerical
 local check, not a claim about a physically integrated chassis. The
 correction is not exported: applying it to the benchmark requires checking
 wheel/road contact, effective suspension load and the adopted camera track.
+
+Run `opus_vehicle_join_clearance.py` with the same three native capture inputs
+to bound the correction against the real perimeter obstacles. Against 588
+static AABBs in 344 sampled clearance intervals, the original 12.50 mm
+minimum separation can lose no more than the global 1.1745 mm
+translation bound, retaining at least 11.32 mm under that sampled test.
+The ground window audit (2,402 samples) records at most 0.0584 mm
+displacement along the local chassis up axis and no lateral displacement.
+This is a chassis proxy, not a reconstruction of actual wheel/road patches.
+No geometry or motion change is authorized by this numerical check alone.

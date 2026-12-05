@@ -54,6 +54,16 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>){
         _=native_bounds_check(NATIVE_BOUNDS_SHADE_TRI,correct);
     }
     if x==11u {_=native_bounds_check(NATIVE_BOUNDS_SHADOW_TRI,native_bounds_mesh_id(43u,43u,0xfffffe00u));}
+    if x==12u {
+        let cases=native_bounds_optical_slot(49u,50u) && !native_bounds_optical_slot(50u,50u)
+            && !native_bounds_optical_slot(0u,0u) && !native_bounds_optical_slot(0u,51u);
+        _=native_bounds_check(NATIVE_BOUNDS_OPTICAL_SLOT,cases);
+    }
+    if x==13u {
+        let cases=native_bounds_optical_face(4u,true) && !native_bounds_optical_face(5u,true)
+            && native_bounds_optical_face(5u,false) && !native_bounds_optical_face(6u,false);
+        _=native_bounds_check(NATIVE_BOUNDS_OPTICAL_FACE,cases);
+    }
     let slot=native_bounds_reserve_outgoing();
     if slot!=NATIVE_BOUNDS_QUEUE_REFUSED {outgoing.ids[slot]=x+1u;}
 }
@@ -140,7 +150,7 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>){
         .chunks_exact(4)
         .map(|p| u32::from_le_bytes(p.try_into().unwrap()))
         .collect::<Vec<_>>();
-    assert_eq!(&ledger[..4], &[419, 8191, 6780, 0]);
+    assert_eq!(&ledger[..4], &[419, 32767, 6780, 0]);
     assert_eq!(ledger[4],5);
     let mut tickets=ledger[5..].to_vec();
     tickets.sort_unstable();
@@ -148,7 +158,7 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>){
     tickets.dedup();
     assert_eq!(tickets.len(),5);
     println!(
-        "Actual live-source WGSL validated. Software Vulkan: 13 domains seen, 8 sticky fault classes, 5 unique queue reservations for 16 contenders; 8 light-count and 7 mesh-ID cases agreed."
+        "Actual live-source WGSL validated. Software Vulkan: 15 domains seen, 8 sticky fault classes, 5 unique queue reservations for 16 contenders; 8 light-count and 7 mesh-ID and 8 optical slot/face cases agreed."
     );
     Ok(())
 }

@@ -25,6 +25,14 @@ const NATIVE_BOUNDS_SHADOW_TRI:u32 = 2048u;
 
 const NATIVE_BOUNDS_QUEUE_APPEND:u32 = 4096u;
 const NATIVE_BOUNDS_QUEUE_REFUSED:u32 = 0xffffffffu;
+const NATIVE_BOUNDS_OPTICAL_SLOT:u32 = 8192u;
+const NATIVE_BOUNDS_OPTICAL_FACE:u32 = 16384u;
+fn native_bounds_optical_slot(slot:u32, slot_count:u32) -> bool {
+    return slot_count<=50u && slot<slot_count;
+}
+fn native_bounds_optical_face(face:u32, prism:bool) -> bool {
+    return face<select(6u,5u,prism);
+}
 fn native_bounds_append_eligible(index:u32, capacity:u32) -> bool {
     return index<capacity;
 }

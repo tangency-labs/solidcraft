@@ -4,7 +4,7 @@ fn main()->Result<(),Box<dyn std::error::Error>> {
     let mut args=std::env::args().skip(1);
     let entry=args.next().unwrap_or_else(||"main".to_owned());
     let mode=args.next();
-    assert!(matches!(mode.as_deref(),None|Some("--exact")|Some("--slab")|Some("--anchor")|Some("--contact-slots")|Some("--carrier-front")));
+    assert!(matches!(mode.as_deref(),None|Some("--exact")|Some("--exact-window")|Some("--slab")|Some("--anchor")|Some("--contact-slots")|Some("--carrier-front")));
     assert!(args.next().is_none());
     assert!(matches!(entry.as_str(),"main"|"order_pairs"|"select_packet"));
     let mut raw=Vec::new();
@@ -38,7 +38,15 @@ fn main()->Result<(),Box<dyn std::error::Error>> {
     if sw { assert_eq!(info.device_type,wgpu::DeviceType::Cpu); }
     else { assert!(info.name.contains("9070 XT"),"{info:?}"); }
     let (d,q)=pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+    let exact_window;
     let (source,width)=match mode.as_deref() {
+        Some("--exact-window") => {
+            assert_eq!(entry,"main");
+            let arithmetic=include_str!("exact_probe.wgsl").split_once("@compute @workgroup_size(8)")
+                .expect("exact probe entry-point marker").0;
+            exact_window=format!("{}\n{}",arithmetic,include_str!("transport_exact_window.wgsl"));
+            (exact_window.as_str(),8)
+        },
         Some("--exact") => (include_str!("exact_probe.wgsl"),8),
         Some("--slab") => (include_str!("enclosed_slab.wgsl"),64),
         Some("--contact-slots") => (include_str!("contact_slot_probe.wgsl"),64),

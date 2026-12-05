@@ -1092,3 +1092,39 @@ pixel audit records remained identical. The last event stays refused rather
 than using a receipt for a different ray. This is a captured proof with
 host-supplied reference anchors, not permission to move on to a production
 8K render or an image export.
+
+### Re-issuing the source receipt for the changed ray
+
+The final refused path was not exempted from the source check. Its newly
+observed directions were replayed against the complete retained inventory:
+all nine exact events and their medium/side transitions agreed. Relative to
+the previous receipt, the direction first changed at the fifth recorded
+event. The last receipt was rebuilt from the new physical history and the
+next native run matched it without changing the prior controls. At 64
+samples per pixel the scoped Radeon diagnostic had zero flags across
+32,768 pixels and 2,097,152 accumulation observations. All audit records
+outside the original 54 remained identical. The raw film was accepted by
+the diagnostic readback and intentionally not exported.
+
+This closes the captured region as a reproducible diagnostic. Its source
+receipts and reference anchor points were supplied by the independent
+replay. A production run must generate appropriate receipts for new paths
+and qualify all regions in a common build, with complete ownership and
+bounds coverage. This result is neither a complete frame nor proof of
+automatic receipt regeneration in production.
+
+A separate executable WGSL fallback fixture now checks a retained exact
+positive-hit ratio against a **half-open** upper limit using integer dyadic
+arithmetic, without a rounded distance or a larger epsilon. Radeon matched
+the rational oracle on 637 cases, including exact endpoint, neighboring
+positive distances down to 2^-72 mm, both facings, exact zero, and an edge.
+A zero or ambiguous candidate still requires source ownership; the check
+is per primitive, not a proof of candidate enumeration or production cost.
+
+Separate Radeon integer comparisons used the two retained triangles from
+each of the 54 live incidents, in both input orders. All 108 decisions
+agreed with the rational first event between those two candidates: 70
+selected the incoming front and 38 selected the earlier prior facet.
+This does not certify whole-BVH candidate enumeration. The new half-open
+window probe did not finish in the 95-second software Vulkan harness; no
+software parity or production cost claim is made for that path.

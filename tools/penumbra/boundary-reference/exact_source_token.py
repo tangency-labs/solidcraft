@@ -4,6 +4,7 @@ The receipt is content-addressed, not signed. Verify against the trusted
 immutable scene and camera/sample prefix; a digest alone grants no authority.
 """
 from dataclasses import dataclass
+from fractions import Fraction as Q
 import hashlib
 import json
 
@@ -13,12 +14,29 @@ from precision_replay_gate import SampleKey, Snapshot
 
 
 @dataclass(frozen=True)
+class Arrival:
+    """Stored conservative parameter bracket, measured on the incident ray."""
+    lower: Q
+    upper: Q
+    end: Q | None = None
+
+    def exact_fields(self):
+        try:
+            if any(type(n) is bool for n in (self.lower, self.upper, self.end)):
+                raise TypeError("boolean bound")
+            return Q(self.lower), Q(self.upper), None if self.end is None else Q(self.end)
+        except (ValueError, TypeError, OverflowError, ZeroDivisionError) as exc:
+            raise Unresolved("stored arrival bounds must be finite rational values") from exc
+
+
+@dataclass(frozen=True)
 class Scatter:
     sample: SampleKey
     facets: tuple[int, ...]
     direction: tuple
     branch: str
     medium: int
+    arrival: Arrival | None = None
 
 
 @dataclass(frozen=True)
@@ -47,10 +65,15 @@ def _event(snapshot, ray, previous, occupied):
     return event
 
 
-def prove(snapshot, camera, sample, history):
+def prove(snapshot, camera, sample, history, *, max_arrival_width=None):
     """Reconstruct every first event before minting the final zero-skip receipt."""
     if not isinstance(snapshot, Snapshot) or not isinstance(camera, Ray) or not isinstance(sample, SampleKey):
         raise Unresolved("missing trusted source context")
+    cap = None
+    if max_arrival_width is not None:
+        cap, _, _ = Arrival(max_arrival_width, 0).exact_fields()
+        if cap < 0:
+            raise Unresolved("negative arrival width policy")
     history = tuple(history)
     if not history or sample.bounce != 0 or len(history)*len(snapshot.triangles) > 100_000:
         raise Unresolved("missing camera prefix or whole-inventory proof budget exhausted")
@@ -71,17 +94,31 @@ def prove(snapshot, camera, sample, history):
         c = Continuation.from_hit(ray, event, scatter.direction, scatter.branch, snapshot.revision)
         if type(scatter.medium) is not int or scatter.medium != c.medium:
             raise Unresolved("reported outgoing medium disagrees with exact continuation")
-        ext.append((scatter.sample.record(), ids, event.kind, str(event.hits[0].t),
-                    scatter.branch, _ray_key(c.ray), c.medium))
+        travel = event.hits[0].t
+        bracket = None
+        if cap is not None or scatter.arrival is not None:
+            if type(scatter.arrival) is not Arrival or cap is None:
+                raise Unresolved("stored arrival requires a bracket per bounce and trusted width policy")
+            lo, hi, end = scatter.arrival.exact_fields()
+            if not (0 < lo <= travel <= hi):
+                raise Unresolved("stored arrival does not enclose exact positive travel")
+            if hi-lo > cap:
+                raise Unresolved("stored arrival is wider than trusted policy")
+            if end is not None and not hi < end:
+                raise Unresolved("stored arrival cannot prove the exclusive end")
+            bracket = tuple(None if n is None else str(n) for n in (lo, hi, end))
+        ext.append((scatter.sample.record(), ids, event.kind, str(travel),
+                    scatter.branch, _ray_key(c.ray), c.medium, bracket))
         ray, previous, medium = c.ray, event, c.medium
-    payload = ("penumbra-zero-source-v1", snapshot.fingerprint, _ray_key(camera), ext)
+    payload = ("penumbra-zero-source-v2", snapshot.fingerprint, _ray_key(camera),
+               None if cap is None else str(cap), ext)
     digest = hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("ascii")).hexdigest()
     return SourceToken(digest, ids, history[-1].sample, ray, medium)
 
 
-def authorize(snapshot, camera, sample, history, receipt, consumed_zero):
+def authorize(snapshot, camera, sample, history, receipt, consumed_zero, *, max_arrival_width=None):
     """Reprove context and accept only the complete exact source group as consumed."""
-    expected = prove(snapshot, camera, sample, history)
+    expected = prove(snapshot, camera, sample, history, max_arrival_width=max_arrival_width)
     if (type(receipt) is not SourceToken or type(receipt.medium) is not int
             or type(receipt.source_ids) is not tuple
             or any(type(p) is not int for p in receipt.source_ids) or receipt != expected):

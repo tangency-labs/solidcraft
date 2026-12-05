@@ -64,3 +64,41 @@ class SourceTokenTests(unittest.TestCase):
         self.assertEqual(authorize(scene,GLASS_CAMERA,AT,(enter,leave),t,(GLASS_OUT.primitive,)),t)
         with self.assertRaisesRegex(Unresolved,"outgoing medium"):
             prove(scene,GLASS_CAMERA,AT,(replace(enter,medium=0),leave))
+
+    def test_arrival_bracket_binds_policy_and_retained_values(self):
+        from exact_source_token import Arrival
+        exact = replace(PRE, arrival=Arrival(1,1,1+GAP))
+        token = prove(SC,CAM,AT,(exact,),max_arrival_width=GAP)
+        self.assertEqual(authorize(SC,CAM,AT,(exact,),token,(10,11),max_arrival_width=GAP),token)
+        alternatives = (replace(exact,arrival=Arrival(1-GAP/2,1,1+GAP)),
+                        replace(exact,arrival=Arrival(1,1,2)),
+                        replace(exact,direction=(1,1,0)))
+        for alt in alternatives:
+            with self.assertRaisesRegex(Unresolved,"stale or forged"):
+                authorize(SC,CAM,AT,(alt,),token,(10,11),max_arrival_width=GAP)
+
+    def test_bad_stored_arrival_never_enlarges_bounded_authority(self):
+        from exact_source_token import Arrival
+        bad = ((Arrival(1+GAP,1+GAP),"enclose"),
+               (Arrival(0,1),"enclose"),
+               (Arrival(1,2),"wider"),
+               (Arrival(1,1+GAP,1+GAP),"exclusive"),
+               (Arrival(1,1,1),"exclusive"),
+               (Arrival(True,1),"finite"),
+               (Arrival(1,float("inf")),"finite"))
+        for bracket, reason in bad:
+            with self.assertRaisesRegex(Unresolved,reason):
+                prove(SC,CAM,AT,(replace(PRE,arrival=bracket),),max_arrival_width=GAP)
+        with self.assertRaisesRegex(Unresolved,"trusted width"):
+            prove(SC,CAM,AT,(replace(PRE,arrival=Arrival(1,1)),))
+
+    def test_bounds_apply_to_each_earlier_bounce_and_correct_incoming_scale(self):
+        from exact_source_token import Arrival
+        earlier = replace(PRE,arrival=Arrival(1,1),direction=(2,0,0))
+        second = Scatter(replace(AT,bounce=1),(20,),(-1,0,0),"reflect",0,Arrival(GAP/2,GAP/2))
+        token = prove(SC,CAM,AT,(earlier,second),max_arrival_width=0)
+        self.assertEqual(token.source_ids,(20,))
+        with self.assertRaisesRegex(Unresolved,"enclose"):
+            prove(SC,CAM,AT,(earlier,replace(second,arrival=Arrival(GAP,GAP))),max_arrival_width=0)
+        with self.assertRaisesRegex(Unresolved,"bracket per bounce"):
+            prove(SC,CAM,AT,(replace(earlier,arrival=None),second),max_arrival_width=GAP)

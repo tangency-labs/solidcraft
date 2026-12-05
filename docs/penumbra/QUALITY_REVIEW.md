@@ -252,3 +252,40 @@ exact source receipts and the already certified fronts cleared 53 of the
 54 earlier tile refusals, leaving one changed-path case refused. This
 verifies the captured decision path, not general receipt construction or
 production release readiness.
+
+### Follow-up: refreshed receipt and review coverage
+
+- **Verified for this diagnostic:** replaying the changed real direction
+  chain from the camera verified nine events; refreshing that exact source
+  receipt cleared the last flagged pixel in the 64-sample Radeon tile.
+  All 54 earlier failures are now reproducibly cleared in the same scoped
+  diagnostic variant. The complete production 8K frame remains gated.
+- **Source receipts:** strict bounded mode now requires a rational stored
+  travel bracket at every previous bounce, checks that the exact positive
+  travel is enclosed and below the exclusive endpoint, and stamps the
+  direction, medium and bracket into the receipt. Changing a still-valid
+  direction or bracket cannot reuse the prior receipt.
+- **Native access guards:** private qualification now validates the 50
+  optical volume slots and differentiates prism and box plane allowances.
+  Naga and software Vulkan exercised valid and invalid table edges. Native
+  same-submission global receipt coverage remains open.
+- **Finite curved lighting:** independent finite-receiver MIS reduced RMS
+  error by 71% versus unguided cosine in the randomized synthetic aperture
+  test. A blocked or missed receiver collected exactly zero without
+  changing upstream optical accounting. No actual rotor claim.
+- **Saved jobs:** a read-only Workspace gate compares the same named shot
+  in legacy and Penumbra without removing denoise or indirect controls.
+  Visual parity and cold desktop reopen remain open, so default migration
+  remains blocked.
+- **Vehicle:** the isolated jump continuity correction leaves at least
+  11.32 mm clearance against the 588 measured obstacles over the 344
+  sampled intervals. Tire patch, suspension and between-sample collisions
+  are not qualified; the authored vehicle is unchanged.
+
+This review passed 138 boundary tests, 29 Workspace tests, three
+finite-receiver MIS tests and two jump-clearance tests. A small isolated
+Radeon exact fallback probe also matched 637 half-open travel cases; its
+approach does not give the regular renderer authority to skip old faces.
+The retained real-candidate Radeon check additionally matched 108 ordered
+pair comparisons; regular GPU enumeration and software execution of the
+new exact window path remain unqualified.
