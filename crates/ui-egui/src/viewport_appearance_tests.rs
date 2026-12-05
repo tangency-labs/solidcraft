@@ -2,6 +2,7 @@ use super::build_scene;
 use crate::{Services, SolveApp};
 use serde_json::json;
 use solidcore_record::Vec3;
+use solidcraft_engine::geom::{Vec2Geom as _, Vec3Geom as _};
 use solidcraft_engine::{Session, doc, kernel};
 
 #[test]
