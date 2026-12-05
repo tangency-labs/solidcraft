@@ -79,7 +79,8 @@ fn asme_metric_dimensions_omit_trailing_zeros() {
     reads(&dimension, 50.0, "50");
     reads(&run(&mut s, ADD, json!({"view": view["view"], "kind": height})), 0.5, "0.5");
     let scene = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
-    let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["object"] == dimension["dimension"]).unwrap();
+    let id = ids::decode(dimension["dimension"].as_str().unwrap()).unwrap();
+    let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["object"] == id).unwrap();
     assert!(group["items"].as_array().unwrap().iter().any(|item| item["text"] == "50"), "{group}");
 }
 
