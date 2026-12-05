@@ -505,6 +505,9 @@ pub struct TopologySolver<'t, 'a, O> {
     pub objects: &'a dyn TopologyObjects<O>,
     /// `m_pLocalSolver`: the local solver of the running tree solve.
     pub local_solver: Option<LocalSolver<'a, O>>,
+    /// (not upstream, #26758) How many object pairs the local solvers solved: the
+    /// solve's exact work, the same on every machine, which tests count.
+    pub local_solves: u64,
 }
 
 impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
@@ -564,6 +567,7 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
             kernel,
             objects,
             local_solver: None,
+            local_solves: 0,
         }
     }
 
@@ -867,8 +871,10 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
                 kernel: self.kernel,
                 objects: self.objects,
                 local_solver: None,
+                local_solves: 0,
             };
             let result = scoped.solve_trees(&object_tree, tree2, local);
+            self.local_solves = self.local_solves.saturating_add(scoped.local_solves);
             self.restore_base(scoped.base, tree2);
             result?;
         }

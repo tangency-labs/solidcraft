@@ -1879,6 +1879,24 @@ fn ray_brep_solve(
     line: &crate::curve::curve::Curve,
     tol: f64,
 ) -> Result<crate::geom::solution_array::SolutionArray<crate::topology::brep_cache::CacheObject>> {
+    ray_brep_solve_counted(k, b, line, tol).map(|(solutions, _)| solutions)
+}
+
+/// The solutions of a ray and how many object pairs the solve's local solvers solved
+/// (not upstream, #26758;
+/// [`crate::intersect::topology_solver::p1::TopologySolver::brep_curve_solve_counted`]).
+type RaySolve = (
+    crate::geom::solution_array::SolutionArray<crate::topology::brep_cache::CacheObject>,
+    u64,
+);
+
+/// [`ray_brep_solve`] with the solve's count of local solves (not upstream, #26758).
+fn ray_brep_solve_counted(
+    k: &Kernel,
+    b: &mut Brep,
+    line: &crate::curve::curve::Curve,
+    tol: f64,
+) -> Result<RaySolve> {
     use crate::geom::attribute::ObjectKey;
     use crate::geom::global_solver::{SolutionRequested, SolverOperation};
     use crate::geom::object::ObjectRef;
@@ -1889,7 +1907,7 @@ fn ray_brep_solve(
     let cache = query.cache(k, b)?;
     let identity = query.effective_identity();
     let objects = crate::query::brep::LiveBrepObjects::new(b, &identity, Some(cache))?;
-    TopologySolver::brep_curve_solve(
+    TopologySolver::brep_curve_solve_counted(
         k,
         &objects,
         Some(CacheObject::Brep),
@@ -2903,5 +2921,221 @@ mod tests {
             ShellMembers::Faceuses(vec![fu_u])
         );
         assert_eq!(b.faceuse(fu_u).unwrap().shell, Some(dst));
+    }
+
+    // ---- #26758: rays of the inner-shell test on a body with many cavities ---------------
+
+    use crate::intersect::topology_solver::p2::tests::without_segment_cull;
+    use crate::math::{Point3, Vec3};
+
+    /// The side of the cube [`cavity_grid_body`] cuts.
+    const GRID_SIDE: f64 = 30.0;
+
+    /// The corners of the 2 mm cube cavities of [`cavity_grid_body`]: a 3 x 3 x 3 grid
+    /// at 10 mm spacing, centred in the cells of the 30 mm cube.
+    fn grid_cavities() -> Vec<Point3> {
+        let at = |n: u8| 4.0 + 10.0 * f64::from(n);
+        let mut corners = Vec::new();
+        for i in 0..3_u8 {
+            for j in 0..3_u8 {
+                for l in 0..3_u8 {
+                    corners.push(Point3::new(at(i), at(j), at(l)));
+                }
+            }
+        }
+        corners
+    }
+
+    /// A 30 mm cube with 27 sealed 2 mm cube cavities: the shape of #26758 (a solid with
+    /// many closed cavities), 168 faces in 28 shells.
+    fn cavity_grid_body(k: &mut Kernel) -> Brep {
+        use crate::boolean::api_brep::boolean;
+        use crate::geom::a_object::BooleanOperation;
+        use crate::primitive::api_primitives::create_box;
+        let mut body = create_box(k, Point3::ZERO, GRID_SIDE, GRID_SIDE, GRID_SIDE).unwrap();
+        for corner in grid_cavities() {
+            let cavity = create_box(k, corner, 2.0, 2.0, 2.0).unwrap();
+            body = boolean(k, body, cavity, BooleanOperation::Difference)
+                .unwrap()
+                .result;
+        }
+        body
+    }
+
+    /// The parameters at which the segment from `start` along the unit `direction` for
+    /// `length` crosses the faces of the cube at `corner` with side `side`, by clipping
+    /// it against the cube's slabs. Each crossing is asserted to be at least `clear`
+    /// from every edge of the cube, so it is one face's, not an edge's.
+    fn cube_crossings(ray: (Point3, Vec3, f64), corner: Point3, side: f64, clear: f64) -> Vec<f64> {
+        let (start, direction, length) = ray;
+        let axes = [
+            (start.x, direction.x, corner.x),
+            (start.y, direction.y, corner.y),
+            (start.z, direction.z, corner.z),
+        ];
+        let (mut enter, mut leave) = (f64::NEG_INFINITY, f64::INFINITY);
+        for (s, d, c) in axes {
+            let (a, b) = ((c - s) / d, (c + side - s) / d);
+            enter = enter.max(a.min(b));
+            leave = leave.min(a.max(b));
+        }
+        let mut crossings = Vec::new();
+        if enter < leave {
+            for t in [enter, leave] {
+                if (0.0..=length).contains(&t) {
+                    let p = start + t * direction;
+                    let inside = [(p.x, corner.x), (p.y, corner.y), (p.z, corner.z)]
+                        .iter()
+                        .filter(|(v, c)| *v > c + clear && *v < c + side - clear)
+                        .count();
+                    assert_eq!(inside, 2, "the crossing at {t} is near an edge of the cube");
+                    crossings.push(t);
+                }
+            }
+        }
+        crossings
+    }
+
+    /// A ray as [`is_inner_shell_of`] fires one: from the first cavity's centre, oblique
+    /// to every axis, twice the body's diagonal long.
+    fn oblique_ray() -> (Point3, Vec3, f64) {
+        let direction = Vec3::new(1.0, 0.43, 0.71);
+        (
+            Point3::new(5.0, 5.0, 5.0),
+            direction / direction.length(),
+            2.0 * GRID_SIDE * 3.0_f64.sqrt(),
+        )
+    }
+
+    fn ray_line((start, direction, length): (Point3, Vec3, f64)) -> crate::curve::curve::Curve {
+        use crate::curve::line::{BoundedLineOptions, Line};
+        use crate::geom::extent1d::Extent1d;
+        crate::curve::curve::Curve::from(Line::bounded(
+            start,
+            direction,
+            &Extent1d::from_min_max(0.0, length),
+            &BoundedLineOptions {
+                scale: 1.0,
+                dim: 3,
+                ..BoundedLineOptions::default()
+            },
+        ))
+    }
+
+    /// The ray's solutions and its count of local solves, on a new cache of `b`.
+    fn solve_ray(k: &Kernel, b: &mut Brep, ray: (Point3, Vec3, f64)) -> RaySolve {
+        ray_brep_solve_counted(k, b, &ray_line(ray), 1e-6).unwrap()
+    }
+
+    /// The root cause of #26758, counted. An oblique ray's one box spans nearly the
+    /// whole body, so the box cull alone keeps nearly every vertex, edge and face for an
+    /// exact solve; the segment cull keeps only those near the ray. The solutions are
+    /// the same either way and are the crossings the cubes' slabs give.
+    #[test]
+    fn an_oblique_ray_solves_only_the_objects_near_it() {
+        let mut k = Kernel::default();
+        let mut b = cavity_grid_body(&mut k);
+        assert_eq!(crate::topology::brep::faces(&b, None).unwrap().len(), 168);
+        let ray = oblique_ray();
+        let (solutions, culled) = solve_ray(&k, &mut b, ray);
+        let (before, boxes_only) = without_segment_cull(|| solve_ray(&k, &mut b, ray));
+        assert_eq!(solutions.as_slice(), before.as_slice());
+
+        let mut expected = cube_crossings(ray, Point3::ZERO, GRID_SIDE, 0.1);
+        for corner in grid_cavities() {
+            expected.extend(cube_crossings(ray, corner, 2.0, 0.1));
+        }
+        expected.sort_by(f64::total_cmp);
+        let mut found: Vec<f64> = solutions
+            .as_slice()
+            .iter()
+            .map(|s| s.start.parameters[0])
+            .collect();
+        found.sort_by(f64::total_cmp);
+        assert_eq!(found.len(), expected.len(), "{found:?} vs {expected:?}");
+        for (f, e) in found.iter().zip(&expected) {
+            assert!((f - e).abs() < 1e-6, "{found:?} vs {expected:?}");
+        }
+        // the box cull alone solves 492 of the body's 560 vertices, edges and faces for
+        // this ray; the segment cull, the two faces it crosses
+        assert!(
+            boxes_only > 400,
+            "{boxes_only} local solves with the box cull alone"
+        );
+        assert!(
+            culled <= 10,
+            "{culled} local solves for {} crossings",
+            expected.len()
+        );
+    }
+
+    /// The cull keeps every answer at the boundaries where one could be lost: rays
+    /// through a corner and an edge of the cube and of a cavity, along an edge, lying in
+    /// a face, ending on a face or just short of it, and oblique rays from every cavity.
+    /// Each gives exactly the solutions of the box cull alone, which solves every object
+    /// whose box meets the ray's.
+    #[test]
+    fn the_segment_cull_keeps_every_answer_of_the_box_cull() {
+        let mut k = Kernel::default();
+        let mut b = cavity_grid_body(&mut k);
+        let unit = |v: Vec3| v / v.length();
+        let diagonal = unit(Vec3::new(1.0, 1.0, 1.0));
+        let mut rays = vec![
+            // through the cube's corners and a cavity's corners (the main diagonal)
+            (Point3::new(-5.0, -5.0, -5.0), diagonal, 60.0),
+            // through a cavity's edge, oblique in the plane z = 5
+            (
+                Point3::new(-1.0, -1.0, 5.0),
+                unit(Vec3::new(1.0, 1.0, 0.0)),
+                50.0,
+            ),
+            // along an edge of the cube
+            (Point3::new(-5.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 40.0),
+            // lying in a cavity's face, along it
+            (Point3::new(-5.0, 4.0, 5.0), Vec3::new(1.0, 0.0, 0.0), 40.0),
+            // lying in the cube's top face, oblique
+            (
+                Point3::new(-2.0, 3.0, 30.0),
+                unit(Vec3::new(1.0, 0.7, 0.0)),
+                40.0,
+            ),
+            // ending on a cavity's face, and 1e-7 short of it
+            (Point3::new(0.0, 5.0, 5.0), Vec3::new(1.0, 0.0, 0.0), 4.0),
+            (
+                Point3::new(0.0, 5.0, 5.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                4.0 - 1e-7,
+            ),
+            // starting outside the cube, oblique, missing it
+            (
+                Point3::new(-10.0, 40.0, 0.0),
+                unit(Vec3::new(1.0, 0.2, 0.9)),
+                50.0,
+            ),
+        ];
+        // as the inner-shell test fires them: from each cavity, oblique
+        for (i, corner) in grid_cavities().into_iter().enumerate() {
+            let f = f64::from(u8::try_from(i).unwrap());
+            let direction = unit(Vec3::new(1.0, 0.31 + 0.02 * f, -0.67 + 0.05 * f));
+            rays.push((
+                corner + Vec3::new(1.0, 1.0, 1.0),
+                direction,
+                2.0 * GRID_SIDE * 3.0_f64.sqrt(),
+            ));
+        }
+        let (mut culled, mut boxes_only) = (0, 0);
+        for ray in rays {
+            let (with_cull, n) = solve_ray(&k, &mut b, ray);
+            let (before, m) = without_segment_cull(|| solve_ray(&k, &mut b, ray));
+            assert_eq!(with_cull.as_slice(), before.as_slice(), "ray {ray:?}");
+            assert!(n <= m, "ray {ray:?}: {n} local solves, {m} before");
+            culled += n;
+            boxes_only += m;
+        }
+        // 164 local solves for the 35 rays, 3707 with the box cull alone
+        assert!(
+            culled * 10 < boxes_only,
+            "{culled} local solves, {boxes_only} before"
+        );
     }
 }
