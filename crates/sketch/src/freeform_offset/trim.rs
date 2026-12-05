@@ -815,7 +815,11 @@ fn fit_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, period
 }
 
 /// Fit one kept arc: a spline for each run of offset pieces, an exact arc for each corner.
-fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], mode: Fit, work: &mut usize) -> Result<Fitted> {
+/// `held`: the curves a rebuild holds for this arc's outputs, in order (empty for a new offset).
+/// A run whose held curve is a spline stays a spline: a source read back in another form (an
+/// arc's projection read as a spline, or the other way round, #21018) rebuilds the curves it
+/// made instead of refusing.
+fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], mode: Fit, held: &[CurveKind], work: &mut usize) -> Result<Fitted> {
     let pieces = arc_pieces(raw, arc)?;
     let at = |end: End, u: f64| match end {
         End::Crossing(i) => crossings.get(i).map(|c| c.at).ok_or_else(|| bad("offset crossing vanished")),
@@ -855,7 +859,9 @@ fn fit_arc(raw: &Raw, arc: &Arc, crossings: &[Crossing], mode: Fit, work: &mut u
         if corner {
             let Src::Corner { at, sweep, .. } = raw.piece(piece)? else { return Err(bad("offset run changed kind")) };
             outs.push(Out::Arc { center: *at, start: node, end: next, sweep: sweep * (to - from) });
-        } else if let Some(out) = (mode == Fit::Exact).then(|| exact_run(raw, run, node, next)).flatten() {
+        } else if let Some(out) =
+            (mode == Fit::Exact && !matches!(held.get(outs.len()), Some(CurveKind::Spline { .. }))).then(|| exact_run(raw, run, node, next)).flatten()
+        {
             outs.push(out);
         } else {
             let periodic = arc.start == End::Seam && arc.end == End::Seam && start == 0 && end == pieces.len();
@@ -1344,16 +1350,6 @@ impl Sketch {
     /// the result is open splines meeting at sharp corners, not linked to the source. A curve
     /// with a corner of its own is offset the same way, its outer corners rounded.
     pub fn offset_freeform(&mut self, source: usize, forward: bool, distance: f64) -> Result<FreeformOffsetOutput> {
-        // An open curve's offset is one cubic B-spline on the curve's own pieces, certified
-        // span by span, kept with its source like a chain's (#4590 on the tracker: the linked
-        // offset of a single Bezier was a spline through 65 nodes). A closed curve keeps its
-        // periodic linked offset, and any offset this can't make falls back to it.
-        if let Ok(raw) = Raw::chain(self, &[(source, forward)], distance)
-            && !raw.closed
-            && let Ok(curves) = self.add_trimmed_offset(&raw, &samples(&raw), false)
-        {
-            return Ok(FreeformOffsetOutput::Unlinked(curves));
-        }
         let plain = match self.add_freeform_offset(source, forward, distance) {
             Ok(output) => return Ok(FreeformOffsetOutput::Linked(output)),
             Err(error) => error,
@@ -1391,7 +1387,7 @@ impl Sketch {
         if crossings.is_empty() && require_crossing {
             return Err(Trim::NothingToTrim);
         }
-        let fitted = match self.kept_curves(raw, us, &crossings, Fit::Exact) {
+        let fitted = match self.kept_curves(raw, us, &crossings, Fit::Exact, &[]) {
             Ok(fitted) => fitted,
             Err(error) => return Err(Trim::Failed(error)),
         };
@@ -1459,11 +1455,17 @@ impl Sketch {
 
     /// The curves the trimmed offset is made of: the runs of the plain offset that are kept
     /// between its crossings, each fitted and certified.
-    fn kept_curves(&self, raw: &Raw, us: &[f64], crossings: &[Crossing], mode: Fit) -> Result<Vec<Fitted>> {
+    fn kept_curves(&self, raw: &Raw, us: &[f64], crossings: &[Crossing], mode: Fit, held: &[CurveKind]) -> Result<Vec<Fitted>> {
         let src = us.iter().map(|u| raw.source(*u)).collect::<Result<Vec<_>>>()?;
         let arcs = kept_arcs(raw, crossings, us, &src)?;
         let mut work = MAX_OFFSET_WORK;
-        let fitted = arcs.iter().map(|arc| fit_arc(raw, arc, crossings, mode, &mut work)).collect::<Result<Vec<_>>>()?;
+        let mut fitted = Vec::with_capacity(arcs.len());
+        let mut made = 0usize;
+        for arc in &arcs {
+            let arc = fit_arc(raw, arc, crossings, mode, held.get(made..).unwrap_or(&[]), &mut work)?;
+            made += arc.outs.len();
+            fitted.push(arc);
+        }
         verify_trimmed(&fitted)?;
         Ok(fitted)
     }
@@ -1498,11 +1500,11 @@ impl Sketch {
                                 if nodes.len() != pts.len() || knots.is_some() != *control))
                 })
         };
-        let exact = self.kept_curves(&raw, &us, &crossings, Fit::Exact);
+        let exact = self.kept_curves(&raw, &us, &crossings, Fit::Exact, &held);
         let fitted = match exact {
             Ok(fitted) if matches(&fitted, true) => fitted,
             exact => {
-                let legacy = self.kept_curves(&raw, &us, &crossings, Fit::Legacy);
+                let legacy = self.kept_curves(&raw, &us, &crossings, Fit::Legacy, &[]);
                 match (exact, legacy) {
                     (_, Ok(legacy)) if matches(&legacy, true) => legacy,
                     (Ok(exact), _) if matches(&exact, false) => exact,
@@ -1970,7 +1972,7 @@ mod tests {
             let pts = us.iter().map(|u| raw.point(*u)).collect::<Result<Vec<_>>>().unwrap();
             let crossings = crossings(&raw, &us, &pts).unwrap();
             let before: usize = legacy
-                .kept_curves(&raw, &us, &crossings, Fit::Legacy)
+                .kept_curves(&raw, &us, &crossings, Fit::Legacy, &[])
                 .unwrap()
                 .iter()
                 .flat_map(|f| f.outs.iter())
@@ -1984,27 +1986,34 @@ mod tests {
         }
     }
 
-    /// The offset of one open Bezier is one cubic B-spline on its own piece, certified within
-    /// the offset tolerance (#4590 on the tracker: the linked offset was a spline through 65
-    /// nodes, the Bezier's piece cut in 64).
+    /// A Bezier closed by a line offsets to one cubic B-spline on the Bezier's own piece, the
+    /// line's parallel line and two corner arcs, every curve within the offset tolerance (#4590
+    /// on the tracker: the Bezier's offset was a spline through dozens of nodes and the line's a
+    /// spline too).
     #[test]
-    fn an_open_bezier_offsets_to_one_compact_spline() {
+    fn a_bezier_closed_by_a_line_offsets_to_one_compact_spline_and_a_line() {
         for distance in [2.0, -2.0] {
             let mut sk = Sketch::new();
-            let pts =
+            let pts: Vec<usize> =
                 [(0.0, 0.0), (10.0, 20.0), (30.0, 20.0), (40.0, 0.0)].iter().map(|(x, y)| sk.add_point(Vec2::new(*x, *y), None).unwrap()).collect();
+            let (a, b) = (pts[0], pts[3]);
             let bezier =
                 sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
-            let source = sk.exact_pieces(bezier);
-            let FreeformOffsetOutput::Unlinked(curves) = sk.offset_freeform(bezier, true, distance).unwrap() else {
-                panic!("an open curve's offset is kept like a chain's");
-            };
-            assert_eq!(curves.len(), 1, "one curve ({distance})");
-            let CurveKind::Spline { pts, control: true, degree: 3, nurbs: Some(_), .. } = &sk.curves[curves[0]].kind else {
-                panic!("a control point spline ({distance})");
-            };
-            assert!(pts.len() <= 16, "{} control points ({distance})", pts.len());
-            check_offset(&sk, &source, &curves, distance.abs(), false);
+            let line = sk.add_line_pts(b, a, None).unwrap();
+            let order = vec![(bezier, true), (line, true)];
+            let source: Vec<Seg2> = order.iter().flat_map(|(c, _)| sk.exact_pieces(*c)).collect();
+            let curves = sk.offset_freeform_chain(&order, distance).unwrap();
+            check_offset(&sk, &source, &curves, distance.abs(), true);
+            let splines: Vec<usize> = curves
+                .iter()
+                .filter_map(|c| match &sk.curves[*c].kind {
+                    CurveKind::Spline { pts, control: true, degree: 3, nurbs: Some(_), .. } => Some(pts.len()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(splines.len(), 1, "one control point spline ({distance})");
+            assert!(splines[0] <= 16, "{} control points ({distance})", splines[0]);
+            assert_eq!(curves.iter().filter(|c| matches!(sk.curves[**c].kind, CurveKind::Line { .. })).count(), 1, "{distance}");
         }
     }
 
@@ -2022,7 +2031,7 @@ mod tests {
         let us = samples(&raw);
         let pts = us.iter().map(|u| raw.point(*u)).collect::<Result<Vec<_>>>().unwrap();
         let crossings = crossings(&raw, &us, &pts).unwrap();
-        let legacy = sk.kept_curves(&raw, &us, &crossings, Fit::Legacy).unwrap();
+        let legacy = sk.kept_curves(&raw, &us, &crossings, Fit::Legacy, &[]).unwrap();
         let outs: Vec<&Out> = legacy.iter().flat_map(|f| f.outs.iter()).collect();
         assert_eq!(outs.len(), curves.len());
         let mut lines = 0;
