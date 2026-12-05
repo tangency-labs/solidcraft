@@ -97,3 +97,9 @@ least 3.85 mm and 8.00 mm modeled clearance, respectively. All 18
 gallery/example unit tests passed, including wood grounding and tree
 determinism. Opus IV's 511 stable body records and its original saved
 render settings remain unchanged.
+
+The Radeon RX 9070 XT composition diagnostic completed the 1.20-million-
+triangle scene at 1536 × 864 and 12 samples per pixel in 40.3 seconds
+(render and export). This saved both PNG and raw linear EXR. The diagnostic
+uses opaque stand-ins for thirty glass appearances and omits the native
+aging effects; it is not the final optical render or an 8K qualification.
