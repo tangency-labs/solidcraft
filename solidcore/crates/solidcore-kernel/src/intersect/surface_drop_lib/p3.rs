@@ -2729,27 +2729,61 @@ impl Surface {
                                 // (not upstream: a stretched last span runs on to the end only
                                 // where its stretch is proved over the longer range, else it
                                 // ends where it was proved; see `clamped_sliver`)
-                                let proved = end_gap_length < approx_tol_3d
-                                    && match last_span {
-                                        Some(s)
-                                            if s.stretched
-                                                && knots.last() == Some(&s.end.t)
-                                                && s.end.t < s_interval.max() =>
-                                        {
-                                            s.stretch(
-                                                k,
-                                                this,
-                                                curve,
-                                                &s_uv_domain,
-                                                s.start.t,
-                                                s_interval.max(),
-                                                (uv_tol_x, uv_tol_y),
-                                                approx_tol_3d,
-                                            )?
-                                            .is_some()
-                                        }
-                                        _ => true,
+                                // (a straightened pole span was proved over its own range at
+                                // the same parameter, so running its knot on to the end
+                                // re-parameterizes it: it is proved again over the longer
+                                // range, from the end it emits, and the gap counted)
+                                let pole_tail = match last_span {
+                                    Some(s)
+                                        if knots.last() == Some(&s.end.t)
+                                            && s.end.t < s_interval.max() =>
+                                    {
+                                        s.pole_polygon.map(|p| (s.start.t, p))
+                                    }
+                                    _ => None,
+                                };
+                                let proved = if let Some((from, polygon)) = pole_tail {
+                                    let emitted_end = this.evaluate_point(k, polygon[3])?;
+                                    let gap = if emitted_end.distance(curve_end) < approx_tol_3d {
+                                        pole_span_gap(
+                                            k,
+                                            this,
+                                            curve,
+                                            &s_uv_domain,
+                                            polygon,
+                                            (from, s_interval.max()),
+                                            approx_tol_3d,
+                                        )?
+                                    } else {
+                                        None
                                     };
+                                    if let Some(gap) = gap {
+                                        max_approx_dev = max_approx_dev.max(gap);
+                                    }
+                                    gap.is_some()
+                                } else {
+                                    end_gap_length < approx_tol_3d
+                                        && match last_span {
+                                            Some(s)
+                                                if s.stretched
+                                                    && knots.last() == Some(&s.end.t)
+                                                    && s.end.t < s_interval.max() =>
+                                            {
+                                                s.stretch(
+                                                    k,
+                                                    this,
+                                                    curve,
+                                                    &s_uv_domain,
+                                                    s.start.t,
+                                                    s_interval.max(),
+                                                    (uv_tol_x, uv_tol_y),
+                                                    approx_tol_3d,
+                                                )?
+                                                .is_some()
+                                            }
+                                            _ => true,
+                                        }
+                                };
                                 if proved {
                                     if let Some(last) = knots.last_mut() {
                                         *last = s_interval.max();
@@ -2996,7 +3030,16 @@ impl Surface {
                             && move_bound.is_some()
                             && matches!(this.kind(), SurfaceKind::BSpline(_))
                         {
+                            // The straightened end moves along the side in UV, so it may
+                            // only be an end of the curve: a moved start must begin a new
+                            // curve, a moved end must be the interval's end. Elsewhere the
+                            // next span would start off it and split the drop into pieces
+                            // that don't span the interval.
                             near_pole_polygon(k, this, &s_uv_domain, &start, &end, approx_tol_3d)?
+                                .filter(|p| {
+                                    (p[0] == start.uv_pd[0] || (knots.is_empty() && lead.is_none()))
+                                        && (p[3] == end.uv_pd[0] || end.t >= s_interval.max())
+                                })
                         } else {
                             None
                         };
