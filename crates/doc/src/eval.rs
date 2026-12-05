@@ -7201,11 +7201,10 @@ fn now() -> web_time::Instant {
 /// refused by the check of its result came back with other numbers.
 fn proofs_cannot_change(error: &DocError) -> bool {
     use kernel::KernelError as K;
-    match error {
-        DocError::Kernel(K::Invalid(_) | K::TooLarge(_)) => true,
-        DocError::Unknown(_) | DocError::Reselect { .. } | DocError::LostProjections { .. } => true,
-        _ => false,
-    }
+    matches!(
+        error,
+        DocError::Kernel(K::Invalid(_) | K::TooLarge(_)) | DocError::Unknown(_) | DocError::Reselect { .. } | DocError::LostProjections { .. }
+    )
 }
 
 /// A feature may recover from a kernel call before failing for a different reason. Only
