@@ -3951,9 +3951,7 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
 
     let mut before_dof = None;
     let mut residual = None;
-    let mut dropped_candidates: Vec<String> = Vec::new();
     let (outcome, info) = edit(s, p, cmd, true, |sk, _| {
-        dropped_candidates = sk.dimension_params().into_iter().cloned().collect();
         let k = pick(sk)?;
         // A line's two ends on each other shrink it to a point, as a line's own end at its
         // middle does (see `c_midpoint`).
@@ -4011,10 +4009,6 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(Outcome::Added(id, before_dof, residual))
     })?;
 
-    // A merge may have dropped a suppressed dimension, as a delete would: its parameter goes too.
-    if matches!(outcome, Outcome::Merged(_)) {
-        s.doc_mut().prune_model_params_named(&dropped_candidates);
-    }
     match outcome {
         Outcome::Merged(point) => {
             reply(cmd, CoincidentResult { made: CoincidentMade::Merged { point, existing: false, sketch: info }, param_warnings: Vec::new() })

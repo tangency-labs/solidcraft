@@ -8024,19 +8024,6 @@ impl Document {
         self.params.retain(|p| !p.model || used.contains(&p.name));
     }
 
-    /// Remove the model parameters among `names` that nothing names any more: no dimension,
-    /// feature, parameter or text parameter (`number(d1, 1)`) uses them. Other parameters stay.
-    pub fn prune_model_params_named(&mut self, names: &[String]) {
-        if names.is_empty() {
-            return;
-        }
-        let mut used = self.referenced_names();
-        for t in &self.text_params {
-            used.extend(crate::text_params::references(&t.text));
-        }
-        self.params.retain(|p| !p.model || !names.contains(&p.name) || used.contains(&p.name));
-    }
-
     fn referenced_names(&self) -> Vec<String> {
         let mut used: Vec<String> = Vec::new();
         for rule in &self.configs.rules {
