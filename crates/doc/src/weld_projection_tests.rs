@@ -317,9 +317,12 @@ fn shell(ri: f64, ro: f64) -> Body {
     solidcraft_kernel::profiles::revolve_curves(&p, [0.0; 3], [0.0, 0.0, 1.0], 1.0, true, None).unwrap()
 }
 
+/// cos 0.5 and sin 0.5: the direction at angle 0.5 (radians), the middle of the shells.
+const HALF: [f64; 2] = [0.877_582_561_890_372_8, 0.479_425_538_604_203];
+
 /// The point at radius `r`, angle 0.5 and height `z` on the shells.
 fn on_shell(r: f64, z: f64) -> [f64; 3] {
-    [r * 0.5f64.cos(), r * 0.5f64.sin(), z]
+    [r * HALF[0], r * HALF[1], z]
 }
 
 /// On flat, square sheets the weld built from the picks is the site's and weld's: round
@@ -365,7 +368,7 @@ fn on_flat_sheets_the_weld_from_the_picks_is_the_site_s_weld() {
 fn round_projections_on_curved_sheets_are_spots_at_their_own_sites() {
     let (inner, outer) = (shell(50.0, 51.5), shell(51.5, 52.5));
     let both: &[&Body] = &[&inner, &outer];
-    let in_dir = [-(0.5f64.cos()), -(0.5f64.sin()), 0.0];
+    let in_dir = [-HALF[0], -HALF[1], 0.0];
     let face = outer.face_hits_by_ray(on_shell(60.0, 0.0), in_dir).unwrap()[0].face;
     let round = |z: f64| Projection { at: on_shell(52.5, z), shape: ProjectionShape::Round { d1: 4.0 } };
     let picked = [round(-6.0), round(6.0)];
@@ -405,7 +408,7 @@ fn round_projections_on_curved_sheets_follow_them_turned_and_read_back() {
     let moved = |b: &Body| Body::from_record(solidcraft_kernel::transform_matrix(b, m).unwrap().record().clone()).unwrap();
     let at = |p: [f64; 3]| solidcraft_kernel::affine::apply_point(&m, p);
     let build = |inner: &Body, outer: &Body, at: &dyn Fn([f64; 3]) -> [f64; 3]| {
-        let (o, a) = (at([0.0; 3]), at([-(0.5f64.cos()), -(0.5f64.sin()), 0.0]));
+        let (o, a) = (at([0.0; 3]), at([-HALF[0], -HALF[1], 0.0]));
         let face = outer.face_hits_by_ray(at(on_shell(60.0, 0.0)), [a[0] - o[0], a[1] - o[1], a[2] - o[2]]).unwrap()[0].face;
         let picked = [Projection { at: at(on_shell(52.5, 4.0)), shape: ProjectionShape::Round { d1: 4.0 } }];
         projection_weld_on(&[inner, outer], 1, face, &picked, Some(SpotSide::Lower)).unwrap().remove(0)
