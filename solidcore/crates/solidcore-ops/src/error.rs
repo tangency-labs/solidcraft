@@ -558,6 +558,12 @@ impl FailureCode {
     /// The kind of a failure ops itself decided, with no kernel error behind it.
     pub const OPS: u16 = 0;
 
+    /// The kind of a fillet or chamfer whose corner's edges the kernel's executive could not
+    /// compute ([`solidcore::error::ErrorKind::CornerEdgesNotComputed`]), for a caller that
+    /// tells that failure by its kind.
+    pub const CORNER_EDGES_NOT_COMPUTED: u16 =
+        solidcore::error::ErrorKind::CornerEdgesNotComputed.code();
+
     /// The code of `call` failing with the kernel's error `e`.
     #[must_use]
     pub fn of_kernel(call: &'static str, e: &SolidError) -> Self {
