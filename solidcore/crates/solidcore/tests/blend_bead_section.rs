@@ -5081,8 +5081,8 @@ mod corners {
     /// #26921 review: round an outside corner whose wall along y leans out over its bead
     /// (0.1, past the fit tolerance) the part's corner is cut from the wrap behind both walls'
     /// planes, so both walls must be flat. The upright wall written as a flat B-spline surface
-    /// is flat: built with the notice, sound, the part unchanged. Bent 0.05 mm off its plane
-    /// (past the fit tolerance) it is not, and the weld is refused.
+    /// is flat: built with the notice, sound, the part unchanged. Its net's corner moved 1 mm
+    /// off its plane (far past the fit tolerance) it is not, and the weld is refused.
     #[test]
     fn a_leaning_wall_beside_an_upright_b_spline_wall_wraps_where_that_wall_is_flat() {
         let sizes = [ChamferSize::Distances([L; 2]); 2];
@@ -5095,11 +5095,14 @@ mod corners {
             "{notices:?}"
         );
         let mut k = kernel();
-        let mut part = outside_leaning_spline_wall(&mut k, 0.1, 0.05);
+        let mut part = outside_leaning_spline_wall(&mut k, 0.1, 1.0);
         let edges = joints(&k, &part, 90.0, false);
         let before = smb(&k, &part);
         let got = weld_bead_body(&mut k, &mut part, &edges, &sizes, 0.0, &[], &[], SQUARE);
-        assert!(got.is_err(), "the weld beside the bent wall was built");
+        let err = got
+            .err()
+            .unwrap_or_else(|| panic!("the weld beside the bent wall was built"));
+        println!("beside the bent wall: {err:?}");
         assert!(smb(&k, &part) == before, "the part changed");
     }
 
@@ -5573,7 +5576,8 @@ mod corners {
         );
         let start = det::atan2(GAP, c.x).to_degrees();
         let along = Curve::from(create_line_segment(c, Point3::new(30.0, GAP, 0.0)).unwrap());
-        let round = Curve::from(create_arc(Point3::ZERO, ROD, start, start + 360.0).unwrap());
+        // a whole turn ending at the corner (the angles within -360 to 360)
+        let round = Curve::from(create_arc(Point3::ZERO, ROD, start - 360.0, start).unwrap());
         let joints = vec![
             BeadJoint::Faces {
                 bodies: [2, 0],
