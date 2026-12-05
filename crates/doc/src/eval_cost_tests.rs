@@ -5564,19 +5564,22 @@ fn round_of_every_edge(doc: &mut Document, body: &kernel::Body, radius: &str) ->
 /// is the one reported. A live preview shows the fast run's refusal instead (T-4536: the second
 /// run doubled every refused preview, on every edge picked and every radius typed), and keeps it
 /// out of the cache its copies share, so the feature's OK on the design still runs it certified.
+/// The round is the one of [`a_refused_round_that_names_no_radius_to_try_does_not_search_for_one`].
 #[test]
 fn a_preview_shows_the_fast_refusal_and_leaves_the_certified_run_to_ok() {
     kernel::rigor::following_designs(|| {
-        let mut doc = Document::new("a round too large for its block");
-        block(&mut doc, "Part", Vec3::ZERO, [10.0, 10.0, 10.0]);
+        let mut doc = Document::new("ball-trimmed block");
+        block(&mut doc, "Part", Vec3::new(-30.0, -20.0, 0.0), [60.0, 40.0, 25.0]);
+        let ball = FeatureKind::Sphere { center: point_expr(Vec3::new(0.0, 0.0, 12.5)), radius: "35.75".into(), operation: Operation::Intersect };
+        doc.add_feature(ball, None).unwrap();
         let mut model = Model::new();
         model.evaluate(&doc);
         assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
-        // A 20 mm round of one top edge of the 10 mm block: wider than both faces beside it.
+        let top = [Vec3::new(30.0, -10.0, 25.0), Vec3::new(-30.0, 10.0, 25.0), Vec3::new(-15.0, -20.0, 25.0), Vec3::new(15.0, 20.0, 25.0)];
         let kind = FeatureKind::Fillet {
             faces: Vec::new(),
-            edges: vec![Position(Vec3::new(5.0, 0.0, 10.0))],
-            radius: "20".into(),
+            edges: top.into_iter().map(Position).collect(),
+            radius: "5".into(),
             body: None,
             style: Default::default(),
             fit: Default::default(),
@@ -5591,13 +5594,13 @@ fn a_preview_shows_the_fast_refusal_and_leaves_the_certified_run_to_ok() {
         let mut preview = model.clone();
         preview.set_preview(true);
         let work = counted(|| preview.evaluate(&doc));
-        let error = preview.result(fillet).and_then(|r| r.error.clone());
-        assert!(error.is_some(), "the preview shows the refusal");
+        let error = preview.result(fillet).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
         assert_eq!(work.blends, 1, "the preview runs the round once: {work:?}");
         // OK: not taken from the preview's cache, the fast run and the certified run.
         let work = counted(|| model.evaluate(&doc));
-        let error = model.result(fillet).and_then(|r| r.error.clone());
-        assert!(error.is_some(), "OK refuses the round too");
+        let error = model.result(fillet).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
         assert_eq!(work.blends, 2, "OK runs the refused round again certified: {work:?}");
     });
 }
