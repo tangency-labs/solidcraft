@@ -343,9 +343,7 @@ fn a_selected_drawn_3d_point_wears_its_selection_ring() {
         shapes
             .iter()
             .filter_map(|shape| match shape {
-                egui::Shape::Circle(circle)
-                    if circle.radius == 6.0 && circle.stroke.width == 2.0 && circle.fill == egui::Color32::TRANSPARENT =>
-                {
+                egui::Shape::Circle(circle) if circle.radius == 6.0 && circle.stroke.width == 2.0 && circle.fill == egui::Color32::TRANSPARENT => {
                     Some(circle.center)
                 }
                 _ => None,
