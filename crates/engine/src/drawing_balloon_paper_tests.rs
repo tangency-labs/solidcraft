@@ -110,8 +110,8 @@ fn what_it_cant_draw_leaves_the_rest_and_says_why() {
         assert_eq!(circle_of(&near.group).len(), Loop2::circle(Vec2::ZERO, RADIUS_MM).segs.len());
     }
     assert!(parts(&drawn(&balloon([0.0, 0.0]), Some("3"), Some(Vec2::new(at_rim + 0.01, 0.0))).group).2.is_some());
-    // An unassigned code point: no font anywhere has a glyph for it.
-    let unset = drawn(&balloon([0.0, 0.0]), Some("\u{378}"), Some(Vec2::new(30.0, 0.0)));
+    // U+FFFF, a noncharacter no font maps: Unifont draws a box for unassigned code points (#26297).
+    let unset = drawn(&balloon([0.0, 0.0]), Some("\u{FFFF}"), Some(Vec2::new(30.0, 0.0)));
     assert!(unset.why.as_deref().is_some_and(|why| why.contains("no glyph")), "{:?}", unset.why);
     assert!(parts(&unset.group).3.is_none() && parts(&unset.group).2.is_some() && unset.fonts.is_empty());
 }
