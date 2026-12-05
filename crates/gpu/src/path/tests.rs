@@ -8681,6 +8681,91 @@ fn scene_centre_and_camera_target_rebases_render_the_same_image_to_rounding_nois
     }
 }
 
+/// A 100 m scene seen orthographically, zoomed on a 0.06 mm detail 50 m from its centre: an f32 position
+/// relative to the centre moves in steps of 4 microns, several pixels. The rebase origin must follow the
+/// camera there, so the film agrees with the one rendered around the camera target itself.
+#[test]
+fn far_off_centre_orthographic_zoom_renders_like_the_camera_target_frame() {
+    let Some(executor) = executor() else { return };
+    // Two small spheres at opposite ends of the scene: its centre is the origin, the detail is far from it.
+    let detail = Vec3::new(50_000.0, 21_000.0, 7.0);
+    let unit = sphere(white());
+    let unit = &unit.meshes[0].mesh;
+    let mut mesh = Mesh::default();
+    for (centre, radius) in [(detail, 0.03), (-detail, 1.0)] {
+        let first = mesh.positions.len() as u32;
+        mesh.positions.extend(unit.positions.iter().map(|p| *p * radius + centre));
+        mesh.normals.extend(unit.normals.iter().copied());
+        mesh.triangles.extend(unit.triangles.iter().map(|t| t.map(|i| i + first)));
+        mesh.tri_face.extend(unit.tri_face.iter().copied());
+    }
+    let bounds = mesh.bounds();
+    let scene = ProductScene {
+        meshes: vec![ProductMesh {
+            name: "far detail".into(),
+            mesh: Arc::new(mesh),
+            color: [255; 3],
+            opacity: 1.0,
+            surface: Some(white()),
+            transmission: None,
+            faces: Vec::new(),
+        }],
+        bounds,
+    };
+    let mut image = request(64);
+    image.camera.fov = 0.0;
+    image.camera.distance = 0.2; // half height 0.08 mm: a pixel is 2.5 microns
+    image.camera.target = detail;
+    let options = JobOptions { samples: 8, max_depth: 2, seed: 5, ..Default::default() };
+    let render = |image: &ImageRequest, camera_origin: bool| {
+        executor.context.rebase_on_camera_target.store(camera_origin, Ordering::Relaxed);
+        let mut task = Task::new(executor.context.clone(), scene.clone(), image.clone(), options, CancelToken::default()).unwrap();
+        for _ in 0..options.samples {
+            task.complete_sample().unwrap();
+        }
+        (task.origin, task.read_linear().unwrap())
+    };
+    let (origin, film) = render(&image, false);
+    let (target, reference) = render(&image, true);
+    assert_eq!(target, detail);
+    let centre = scene::rebase_origin(&scene, detail, f64::NAN);
+    assert_ne!(origin, centre, "the origin must have left the scene centre");
+    let (mut squared, mut peak, mut covered) = (0.0_f64, 0.0_f64, 0_usize);
+    for (a, b) in film.iter().flatten().zip(reference.iter().flatten()) {
+        squared += f64::from(*a - *b).powi(2);
+        peak = peak.max(f64::from(a.abs()));
+    }
+    for (a, b) in film.iter().zip(&reference) {
+        covered += usize::from(a != b);
+    }
+    let mse = squared / (film.len() * 4) as f64;
+    let psnr = if mse == 0.0 { f64::INFINITY } else { 10.0 * (peak * peak / mse).log10() };
+    eprintln!("far orthographic zoom: origin {origin:?}, PSNR {psnr:.1} dB, {covered} of {} pixels differ", film.len());
+    assert!(peak > 0.1, "the detail must be in view");
+    assert!(psnr > 50.0, "PSNR {psnr} dB against the camera target frame");
+
+    // Panning inside a grid cell keeps the prepared geometry; leaving it prepares again.
+    let mut pan = image.clone();
+    pan.camera.target += Vec3::new(30.0, -20.0, 0.0);
+    render(&image, false);
+    executor.context.rebase_on_camera_target.store(false, Ordering::Relaxed);
+    let task = Task::new(executor.context.clone(), scene.clone(), pan, options, CancelToken::default()).unwrap();
+    assert_eq!(task.origin, origin);
+    assert!(task.scene_cache_hit, "a pan inside the grid cell must reuse the BVH");
+    let mut leave = image.clone();
+    leave.camera.target += Vec3::new(5_000.0, 0.0, 0.0);
+    let task = Task::new(executor.context.clone(), scene.clone(), leave, options, CancelToken::default()).unwrap();
+    assert_ne!(task.origin, origin);
+    // A wide view of the same scene keeps the centre, and with it the BVH across the whole pan.
+    let mut wide = image.clone();
+    wide.camera.distance = 200_000.0;
+    let task = Task::new(executor.context.clone(), scene.clone(), wide.clone(), options, CancelToken::default()).unwrap();
+    assert_eq!(task.origin, centre);
+    wide.camera.target += Vec3::new(500.0, 0.0, 0.0);
+    let task = Task::new(executor.context.clone(), scene, wide, options, CancelToken::default()).unwrap();
+    assert!(task.scene_cache_hit && task.origin == centre);
+}
+
 #[test]
 fn batched_samples_render_the_same_film_bit_for_bit_as_one_submission_per_sample() {
     use solidcraft_render::job::{PunctualLightOptions, PunctualLights, StudioLighting};

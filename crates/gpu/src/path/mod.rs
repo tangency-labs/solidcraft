@@ -407,12 +407,19 @@ impl Context {
     }
     /// The origin geometry is uploaded relative to (see `scene::rebase_origin`) and the key of the
     /// scene prepared around it.
-    fn identify(&self, scene: &ProductScene, camera_target: Vec3, nested_media: bool, cancel: &CancelToken) -> Result<(Vec3, scene::PreparedKey)> {
+    fn identify(
+        &self,
+        scene: &ProductScene,
+        camera_target: Vec3,
+        pixel_mm: f64,
+        nested_media: bool,
+        cancel: &CancelToken,
+    ) -> Result<(Vec3, scene::PreparedKey)> {
         #[cfg(test)]
         if self.rebase_on_camera_target.load(Ordering::Relaxed) {
             return Ok((camera_target, scene::PreparedKey::with_memo(scene, camera_target, nested_media, cancel, &self.mesh_memo)?));
         }
-        scene::PreparedKey::identify(scene, camera_target, nested_media, cancel, &self.mesh_memo)
+        scene::PreparedKey::identify(scene, camera_target, pixel_mm, nested_media, cancel, &self.mesh_memo)
     }
     fn lookup_textures(&self, key: &[u8; 32]) -> Option<wgpu::Buffer> {
         if !self.healthy.load(Ordering::Acquire) {
@@ -934,6 +941,15 @@ fn use_opaque_pipeline(scene: &ProductScene, options: JobOptions) -> bool {
         && scene.meshes.iter().all(|body| body.opacity == 1.0 && body.faces.iter().all(|face| face.opacity == 1.0))
 }
 
+/// World size (mm) of one traced pixel at the camera target, `NAN` for an image that cannot be traced:
+/// what decides whether the rebase origin must follow the camera (see `scene::rebase_origin`).
+fn traced_pixel_mm(request: &ImageRequest, options: JobOptions) -> f64 {
+    match solidcraft_render::job::supersampled_dimensions(request.width, request.height, options.supersampling) {
+        Ok((_, height)) if height > 0 => 2.0 * request.camera.half_height() / f64::from(height),
+        _ => f64::NAN,
+    }
+}
+
 fn trace_request(request: &ImageRequest, options: JobOptions) -> Result<ImageRequest> {
     let mut trace = request.clone();
     (trace.width, trace.height) = solidcraft_render::job::supersampled_dimensions(request.width, request.height, options.supersampling)?;
@@ -965,7 +981,7 @@ fn admission_with_device_limits(scene: &ProductScene, request: &ImageRequest, op
     }
     options.aging.validate_scene(scene)?;
     // The same origin the job rebases its geometry on (see scene::rebase_origin).
-    let origin = scene::rebase_origin(scene, request.camera.target);
+    let origin = scene::rebase_origin(scene, request.camera.target, traced_pixel_mm(output, options));
     if options.finishing.photographic.active() && request.transparent_background {
         return Err(JobError::new(ErrorCode::InvalidRequest, "photographic effects require opaque output; choose it explicitly"));
     }
@@ -1273,7 +1289,7 @@ impl ImageExecutor for Executor {
     fn validate_prepared(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions, cancel: &CancelToken) -> Result<()> {
         self.context.ensure_available()?;
         cancel.check()?;
-        let (origin, key) = self.context.identify(scene, request.camera.target, options.nested_media, cancel)?;
+        let (origin, key) = self.context.identify(scene, request.camera.target, traced_pixel_mm(request, options), options.nested_media, cancel)?;
         validate_punctual_origin(options, origin)?;
         options.aging.gpu_layers([origin.x, origin.y, origin.z])?;
         if let Some(volume) = options.volume.filter(|volume| volume.active()) {
@@ -1484,7 +1500,8 @@ impl Task {
             adaptive: options.adaptive.is_some(),
         };
         let mut lease = context.lease_film(film_shape);
-        let (origin, cache_key) = context.identify(&scene, request.camera.target, options.nested_media, &cancel)?;
+        let (origin, cache_key) =
+            context.identify(&scene, request.camera.target, traced_pixel_mm(&output_request, options), options.nested_media, &cancel)?;
         validate_punctual_origin(options, origin)?;
         let aging = options.aging.gpu_layers([origin.x, origin.y, origin.z])?;
         let mut volume = if let Some(v) = options.volume.filter(|v| v.active()) {

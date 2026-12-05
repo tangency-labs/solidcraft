@@ -119,10 +119,11 @@ const MAX_CENTRED_HALF_EXTENT_MM: f64 = 9e6;
 /// relative to. It is the centre of the scene's vertex box, so an orbit, pan or zoom (a different
 /// `camera.target`) keeps the prepared scene valid and only the uniform eye offset changes.
 /// Falls back to `camera_target` when the scene has no finite vertices, is too large to centre,
-/// or the camera is farther than [`MAX_CAMERA_OFFSET_MM`] from the centre.
-pub(super) fn rebase_origin(scene: &ProductScene, camera_target: Vec3) -> Vec3 {
+/// or the camera is farther than [`MAX_CAMERA_OFFSET_MM`] from the centre. `pixel_mm` is the world
+/// size of one traced pixel at the target; see [`origin_from_extent`].
+pub(super) fn rebase_origin(scene: &ProductScene, camera_target: Vec3, pixel_mm: f64) -> Vec3 {
     let extent = scene.meshes.iter().map(|body| vertex_extent(&body.mesh.positions)).fold(NO_VERTICES, merge_extent);
-    origin_from_extent(extent, camera_target)
+    origin_from_extent(extent, camera_target, pixel_mm)
 }
 
 /// Box of the vertices, `None` when any is non-finite. [`NO_VERTICES`] is the neutral element.
@@ -143,13 +144,49 @@ fn merge_extent(a: Extent, b: Extent) -> Extent {
     Some((Vec3::new(alo.x.min(blo.x), alo.y.min(blo.y), alo.z.min(blo.z)), Vec3::new(ahi.x.max(bhi.x), ahi.y.max(bhi.y), ahi.z.max(bhi.z))))
 }
 
-fn origin_from_extent(extent: Extent, camera_target: Vec3) -> Vec3 {
+/// Largest distance (mm) from a grid origin to the farthest vertex: the upload limit, with margin.
+const MAX_GRID_ORIGIN_EXTENT_MM: f64 = 9.9e6;
+/// Relative spacing of f32 values (2^-23): a coordinate of magnitude `m` is stored in steps of up to `m` times this.
+const F32_RELATIVE_STEP: f64 = 1.0 / 8_388_608.0;
+/// The scene centre is kept as the origin while the f32 step of the camera's offset from it stays
+/// below this fraction of a pixel; past it the geometry the camera looks at, and the eye, are
+/// quantized in whole pixels.
+const CENTRE_STEP_PIXELS: f64 = 0.25;
+/// With the origin on the grid, the camera target is at most half a cell from it and its f32 step
+/// is at most this fraction of a pixel.
+const GRID_STEP_PIXELS: f64 = 1.0 / 16.0;
+
+/// The size of the origin grid cells (mm), a power of two, for traced pixels of `pixel_mm`.
+fn grid_cell(pixel_mm: f64) -> f64 {
+    let cell = pixel_mm * GRID_STEP_PIXELS / (0.5 * F32_RELATIVE_STEP);
+    2f64.powi(cell.log2().floor() as i32)
+}
+
+fn origin_from_extent(extent: Extent, camera_target: Vec3, pixel_mm: f64) -> Vec3 {
     let Some((lo, hi)) = extent.filter(|(lo, hi)| lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z) else { return camera_target };
     let centre = Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, (lo.z + hi.z) * 0.5);
     let half = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z) * 0.5;
     let offset = camera_target - centre;
-    let near = offset.x.abs().max(offset.y.abs()).max(offset.z.abs()) <= MAX_CAMERA_OFFSET_MM;
-    if half <= MAX_CENTRED_HALF_EXTENT_MM && near { centre } else { camera_target }
+    let reach = offset.x.abs().max(offset.y.abs()).max(offset.z.abs());
+    let near = reach <= MAX_CAMERA_OFFSET_MM;
+    if !(half <= MAX_CENTRED_HALF_EXTENT_MM && near) {
+        return camera_target;
+    }
+    // Far from the centre of a large scene and zoomed in, an f32 position relative to the centre is
+    // coarser than a pixel: the rays' origins and the vertices around the target would be quantized in
+    // steps of several pixels. Then the origin is the camera target rounded to a grid, whose cell shrinks
+    // with the pixel. The prepared scene stays valid for every camera whose target rounds to the same
+    // point, so a pan inside a cell still reuses it.
+    if !(pixel_mm.is_finite() && pixel_mm > 0.0) || reach * F32_RELATIVE_STEP <= pixel_mm * CENTRE_STEP_PIXELS {
+        return centre;
+    }
+    let cell = grid_cell(pixel_mm);
+    let snap = |value: f64| (value / cell).round() * cell;
+    let origin = Vec3::new(snap(camera_target.x), snap(camera_target.y), snap(camera_target.z));
+    // The upload accepts positions up to 1e7 mm from the origin: keep the vertex box inside it, with margin.
+    let spread = |axis: fn(&Vec3) -> f64| (axis(&lo) - axis(&origin)).abs().max((axis(&hi) - axis(&origin)).abs());
+    let farthest = spread(|p| p.x).max(spread(|p| p.y)).max(spread(|p| p.z));
+    if origin.is_finite() && farthest <= MAX_GRID_ORIGIN_EXTENT_MM { origin } else { centre }
 }
 
 /// Exact immutable preparation identity for GPU geometry, BVH and optical certificates.
@@ -417,6 +454,7 @@ impl PreparedKey {
     pub(super) fn identify(
         scene: &ProductScene,
         camera_target: Vec3,
+        pixel_mm: f64,
         nested_media: bool,
         cancel: &CancelToken,
         memo: &MeshMemo,
@@ -426,7 +464,7 @@ impl PreparedKey {
             cancel.check()?;
             extent = merge_extent(extent, memo.facts(&body.mesh, cancel)?.1);
         }
-        let origin = origin_from_extent(extent, camera_target);
+        let origin = origin_from_extent(extent, camera_target, pixel_mm);
         Ok((origin, Self::with_memo(scene, origin, nested_media, cancel, memo)?))
     }
 }
