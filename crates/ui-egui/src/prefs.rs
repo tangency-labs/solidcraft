@@ -8202,6 +8202,7 @@ mod tests {
             ("browser_fold_other_components", json!(true), PAGE_LAYOUT),
             ("browser_rows_start_closed", json!(true), PAGE_LAYOUT),
             ("browser_hide_construction_folder", json!(true), PAGE_LAYOUT),
+            ("browser_hide_features_folder", json!(true), PAGE_LAYOUT),
             ("browser_hide_sketches_folder", json!(true), PAGE_LAYOUT),
             ("browser_history_without_folder", json!(true), PAGE_LAYOUT),
             ("quick_measure", json!(true), PAGE_GRAPHICS),
