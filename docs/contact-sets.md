@@ -16,6 +16,14 @@ to leave the bodies just short of penetration, within the tessellated contact to
 Motion links and limits participate in the trajectory checks. Moving a body between
 components preserves its placement for contact checks through its body offset.
 
+A drag (`joint.reach`) moves every joint between the dragged part and the ground along one
+path, and a contact stops them all where two parts meet. The joints that leave both of those
+parts where they are then go on toward the pointer, checked for contact as the first move was:
+a handle carried by a linkage keeps turning on its own pivot after the linkage has reached its
+stop. The reply still names the pair that stopped the reach. A joint that moves one of the two
+touching parts, or something inside it, stays where the contact stopped it, also when it would
+carry both together. A reach that turns an axis too (`z`) stops as a whole.
+
 A drive can also stop where a closed loop of joints (a four-bar, a slider-crank) can no longer
 close; it then returns `stopped_by_loop` instead, with the joint whose loop opens and the
 fraction reached. When both apply, the motion stops at whichever comes first, and only that
