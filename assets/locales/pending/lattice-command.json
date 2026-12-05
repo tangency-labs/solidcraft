@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.solid.lattice": "Lattice"
+  },
+  "ar": {
+    "cmd.solid.lattice": "هيكل شبكي"
+  },
+  "de": {
+    "cmd.solid.lattice": "Gitterstruktur"
+  },
+  "he": {
+    "cmd.solid.lattice": "סריג"
+  },
+  "ja": {
+    "cmd.solid.lattice": "ラティス"
+  },
+  "ko": {
+    "cmd.solid.lattice": "격자 구조"
+  },
+  "vi": {
+    "cmd.solid.lattice": "Cấu trúc lưới"
+  },
+  "zh": {
+    "cmd.solid.lattice": "点阵"
+  }
+}

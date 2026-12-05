@@ -80,6 +80,7 @@ mod features_more;
 mod hole_stacks;
 mod holes;
 mod join_pieces;
+mod lattice;
 mod loft_handles;
 mod tab_slot;
 mod thread_engagement;
@@ -788,6 +789,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(features_more::COMMANDS.iter());
     v.extend(cam::COMMANDS.iter());
     v.extend(cell_grid::COMMANDS.iter());
+    v.extend(lattice::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());

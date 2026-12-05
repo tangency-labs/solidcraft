@@ -139,6 +139,8 @@ impl Walk for crate::document::CellGridMode {}
 impl Walk for solidcraft_feature_cell_grid::data::CellShape {}
 impl Walk for solidcraft_feature_cell_grid::data::DotGrid {}
 impl Walk for solidcraft_feature_cell_grid::data::Clip {}
+// A lattice's numbers are plain values: no expressions, references or names.
+impl Walk for solidcraft_feature_lattice::LatticeSpec {}
 impl Walk for crate::document::FilletFit {}
 impl Walk for crate::document::FilletCorner {}
 impl Walk for crate::document::FilletTurn {}

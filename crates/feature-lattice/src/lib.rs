@@ -36,9 +36,10 @@ mod trig;
 #[cfg(test)]
 mod tests;
 
-use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 
+/// The plain point a lattice's corners and grades are given in.
+pub use cad_values::Vec3;
 pub use cell::CellKind;
 pub use error::LatticeError;
 pub use grade::{Grade, MIN_GRADE_LENGTH};
@@ -177,6 +178,32 @@ impl LatticeSpec {
         };
         Solid { field, region: Region { min: anchor, max: [self.max.x, self.max.y, self.max.z] } }
     }
+}
+
+/// The builds kept by [`build_cached`]: a design rebuilds its timeline often, and a lattice whose
+/// numbers did not change is the same mesh.
+const KEPT: usize = 2;
+
+/// [`build`], reusing the mesh of a recent build of the same spec and limits. A build is a pure
+/// function of them, so the kept mesh is the one a new build would make.
+///
+/// # Errors
+///
+/// As [`build`].
+pub fn build_cached(spec: &LatticeSpec, limits: &Limits) -> Result<std::sync::Arc<LatticeMesh>, LatticeError> {
+    use std::sync::{Arc, LazyLock, Mutex};
+    type Kept = Vec<(LatticeSpec, Limits, Arc<LatticeMesh>)>;
+    static KEPT_BUILDS: LazyLock<Mutex<Kept>> = LazyLock::new(Default::default);
+    let found = KEPT_BUILDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(s, l, _)| s == spec && l == limits).map(|k| k.2.clone());
+    if let Some(mesh) = found {
+        return Ok(mesh);
+    }
+    let mesh = Arc::new(build(spec, limits)?);
+    let mut kept = KEPT_BUILDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    kept.retain(|(s, l, _)| !(s == spec && l == limits));
+    kept.insert(0, (*spec, *limits, mesh.clone()));
+    kept.truncate(KEPT);
+    Ok(mesh)
 }
 
 /// Builds the mesh of a lattice body, with its proved deviation and volume.

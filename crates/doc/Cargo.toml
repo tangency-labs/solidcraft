@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 solidcraft-feature-cam = { workspace = true }
 solidcraft-feature-cell-grid = { workspace = true }
+solidcraft-feature-lattice = { workspace = true }
 solidcraft-feature-fabrication = { workspace = true }
 solidcraft-feature-frames = { workspace = true }
 solidcraft-feature-holes = { workspace = true }

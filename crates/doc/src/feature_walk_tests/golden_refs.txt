@@ -312,6 +312,7 @@ mesh_convert
   remap_bodies: body
 mesh_reduce
   remap_bodies: body
+lattice
 mesh_import
 repair
   remap_bodies: body

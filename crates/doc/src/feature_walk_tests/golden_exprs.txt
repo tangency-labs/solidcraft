@@ -699,6 +699,7 @@ mesh_convert
     Tolerance = mesh_convert.tolerance (Length)
   expressions: mesh_convert.tolerance
 mesh_reduce
+lattice
 mesh_import
 repair
   inputs:

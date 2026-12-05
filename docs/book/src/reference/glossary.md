@@ -533,6 +533,18 @@ features are computed.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
 
+### gyroid
+
+A periodic surface, the set where `sin X cos Y + sin Y cos Z + sin Z cos X` equals a level, that
+splits space into two connected channels.
+
+- **In SolidCraft:** `fill: gyroid` on `solid.lattice`, with `size` its period and `level` the
+  value it is cut at; the body is the side where the function is at most the level (a network
+  gyroid).
+- **Don't use:** TPMS for this one surface (it names the whole family).
+- **Elsewhere:** gyroid infill, gyroid lattice.
+- **For translators:** a named surface; keep the mathematical name.
+
 ### interleaved grooves
 
 The count of separate helical grooves a thread has wound side by side at an even spacing, each turn
@@ -584,6 +596,19 @@ carries the chosen one.
 - **Elsewhere:** keyboard profile, keyboard scheme, keymap.
 - **For translators:** a set of keyboard shortcuts, not a settings profile, a sketch profile or a
   frame profile (see *Words with more than one meaning*, "Profile").
+
+### lattice
+
+A body made of one cell repeated in three directions, either thin rods (struts) joining the cell's
+corners and centres, or a gyroid, cut to a box.
+
+- **In SolidCraft:** `solid.lattice` and its `LatticeFeature` timeline feature, with `fill` (`cubic`,
+  `body_centred`, `face_centred`, `octet`, `gyroid`), `size`, `radius`, `level`, `grade`, `min`,
+  `max` and `tolerance`. A lattice body is a mesh body, made for export and printing.
+- **Don't use:** infill (a slicer's), cell grid (`solid.cell_grid`, which cuts a flat pattern of
+  cells through a body).
+- **Elsewhere:** lattice structure, truss lattice, beam lattice.
+- **For translators:** a 3D structure of repeated cells, not a 2D grid or a crystal.
 
 ### lay
 

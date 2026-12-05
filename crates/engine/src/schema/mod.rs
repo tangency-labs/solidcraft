@@ -124,6 +124,7 @@ pub mod inspect;
 pub mod interference;
 pub mod joint_sweep;
 pub mod joints;
+pub mod lattice;
 pub mod libraries;
 pub mod loft_handles;
 pub mod machinability;

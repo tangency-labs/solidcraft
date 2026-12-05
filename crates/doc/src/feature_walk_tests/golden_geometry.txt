@@ -292,5 +292,6 @@ capture_position
 import
 mesh_convert
 mesh_reduce
+lattice
 mesh_import
 repair
