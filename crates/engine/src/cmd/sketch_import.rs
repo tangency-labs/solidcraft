@@ -11,7 +11,7 @@ use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, GroupScale, LinkKin
 use super::CommandSpec;
 use super::sketch::{Left, edit_solved, ids_of};
 use super::sketch_store;
-use crate::params::{bad, bool_, num, str_, vec2};
+use crate::params::{bad, bool_, num, opt_vec2, str_};
 use crate::schema::sketch_import::{
     AirfoilInserted, DrawingBoundsParams, DrawingBoundsResult, DrawingBox, DrawingInserted, DxfExported, ExportDxfParams, ExportDxfResult,
     ExportSvgParams, ExportSvgResult, InsertAirfoilParams, InsertDxfParams, InsertSvgParams, InsertedGroup, SketchSolve, SvgExported,
@@ -540,7 +540,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         Some("center") => (lo + hi) * 0.5,
         Some(_) => return Err(bad(cmd, "`align` must be \"origin\" or \"center\"")),
     };
-    let off = p.get("at").and_then(vec2).unwrap_or(Vec2::ZERO);
+    let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
     let mut created = None;
     if s.active_sketch.is_none() {
         let mut cp = json!({"plane": p.get("plane").cloned().unwrap_or(json!("XY")), "project_edges": false});
@@ -749,7 +749,7 @@ fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(v.as_str().and_then(AirfoilFormat::parse).ok_or_else(|| bad(cmd, "`format` must be \"selig\" or \"lednicer\""))?),
     };
     let tol = num(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, 10.0);
-    let off = p.get("at").and_then(vec2).unwrap_or(Vec2::ZERO);
+    let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
     let airfoil = solidcraft_io::read_airfoil(&text, format).map_err(|e| airfoil_error(p, e.to_string()))?;
     if airfoil.points.len() > solidcraft_sketch::MAX_SPLINE_POINTS {
         return Err(airfoil_error(p, format!("{} points; a spline takes at most {}", airfoil.points.len(), solidcraft_sketch::MAX_SPLINE_POINTS)));
