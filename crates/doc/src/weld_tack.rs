@@ -38,11 +38,15 @@
 //! built, and a point off the joint is moved onto it: each with a notice. A point farther from
 //! the joint than a tack is long is refused.
 //!
-//! Parts standing apart (Q226, Q227): each tack is read at each face's nearest point to the joint
-//! and centred midway between them, so it bridges the gap; a gap past the zone tolerance gives a
+//! Parts standing apart (Q226, Q227): each tack is read at the two faces' nearest points in the
+//! joint's section at the tack's middle and centred midway between them, so it bridges the gap,
+//! their distance, and stays at its place along the joint; a gap past the zone tolerance gives a
 //! notice. ISO 5817 and AWS D1.1 judge the finished weld, not the tack that holds the fit-up, so
 //! the tack notes any gap, as a plug weld does. A gap wider than the tack's radius (its own size
-//! across, Q227) is refused, as is one part reaching into the other past the zone tolerance.
+//! across, Q227) is refused, as is a path lying inside a part past the zone tolerance (the run of
+//! a found joint along an edge sunk into the other part). Parts reaching into each other with the
+//! path on their faces get the tack in the corner they show, as a fillet between parts is built
+//! on the outer faces.
 //!
 //! # Not covered
 //!
@@ -85,7 +89,7 @@ pub enum TackRefusal {
     #[error("tack {tack} lies wholly inside the parts")]
     Buried { tack: usize },
     /// At tack `tack` the parts stand `gap` apart, wider than the tack's radius `bridges`; or, `gap`
-    /// negative, one reaches into the other past the zone tolerance.
+    /// negative, the joint's path lies that deep inside a part, past the zone tolerance.
     #[error(
         "at tack {tack} the parts stand {gap} apart (negative: one reaches into the other); a tack bridges at most {bridges}: close the gap or lengthen the tacks"
     )]
@@ -399,29 +403,73 @@ pub fn tack_weld(joint: &TackJoint, placement: &TackPlacement) -> Result<Tacks> 
     Ok(Tacks { bodies, length: spans.iter().map(|[a, b]| b - a).sum(), notices })
 }
 
+/// The most turns [`dome`] takes each face's nearest point to the other's, and to slide one back
+/// onto the tack's section: two settle a joint of flat faces; the rest are for curved ones.
+const NEAREST_TURNS: usize = 8;
+
 /// Tack `i` and the gap it bridges: the ellipsoid of `length` along the path at `s` and radius `r`
-/// across it, centred midway between each face's nearest point to the path there, less the parts,
-/// kept on the inner side of each flat face's plane (through that point), and only its piece in
-/// the corner.
+/// across it, centred midway between the two faces' nearest points in the path's section there,
+/// less the parts, kept on the inner side of each flat face's plane (through its point), and only
+/// its piece in the corner. The nearest points are found by turns from the path's point: each
+/// face's nearest point to the other face's, slid along the face back into the section, until the
+/// distance between them, the gap, stops shrinking. The section holds the tack at its station: a
+/// face sloping along the path does not draw it away.
 fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, tol: f64) -> Result<(Body, f64)> {
     let (on, t) = path.at(s)?;
-    let mut normals = [[0.0; 3]; 2];
+    let nearest = |k: usize, p: [f64; 3]| -> Result<solidcraft_kernel::api::MembersClosest> {
+        let (body, face) = joint.faces[k];
+        body.closest_to_point(&[face], &[], p)?.ok_or(TackRefusal::NoNormal { tack: i })
+    };
+    let normal = |k: usize, p: [f64; 3]| -> Result<[f64; 3]> {
+        let (body, face) = joint.faces[k];
+        let n = body.face_normal_at(face, p.into())?.ok_or(TackRefusal::NoNormal { tack: i })?;
+        Ok([n.x, n.y, n.z])
+    };
+    // face k's nearest point to `p` in the section: its nearest point, slid along the face (the
+    // path's tangent laid in the face's tangent plane) back onto the section, until it stays; on a
+    // flat face that is the nearest point of the face's line in the section
+    let in_section = |k: usize, p: [f64; 3]| -> Result<[f64; 3]> {
+        let mut foot = nearest(k, p)?.to;
+        for _ in 0..NEAREST_TURNS {
+            let off = affine::distance_along(on, t, foot);
+            if off.abs() <= tol {
+                break;
+            }
+            let n = normal(k, foot)?;
+            let along = sub(t, scale(n, affine::distance_along([0.0; 3], n, t)));
+            let rate = affine::distance_along([0.0; 3], along, t);
+            // a face square to the path meets the section only on its edge: keep its point
+            if rate <= tol {
+                break;
+            }
+            foot = nearest(k, sub(foot, scale(along, off / rate)))?.to;
+        }
+        Ok(foot)
+    };
     let mut feet = [[0.0; 3]; 2];
-    let mut gap = 0.0;
-    for ((n, foot), &(body, face)) in normals.iter_mut().zip(&mut feet).zip(&joint.faces) {
-        let near = body.closest_to_point(&[face], &[], on)?.ok_or(TackRefusal::NoNormal { tack: i })?;
-        let found = body.face_normal_at(face, near.to.into())?.ok_or(TackRefusal::NoNormal { tack: i })?;
-        *n = [found.x, found.y, found.z];
-        *foot = near.to;
+    for (k, foot) in feet.iter_mut().enumerate() {
+        let near = nearest(k, on)?;
         // the path behind a face's outward normal: inside that part
-        if affine::distance_along(near.to, *n, on) < -tol {
+        if affine::distance_along(near.to, normal(k, near.to)?, on) < -tol {
             return Err(TackRefusal::Gap { tack: i, gap: -near.distance, bridges: r });
         }
-        gap += near.distance;
+        *foot = in_section(k, on)?;
+    }
+    let mut gap = f64::INFINITY;
+    for _ in 0..NEAREST_TURNS {
+        feet[1] = in_section(1, feet[0])?;
+        feet[0] = in_section(0, feet[1])?;
+        let d = len(sub(feet[0], feet[1]));
+        let shrunk = gap - d;
+        gap = d;
+        if shrunk <= tol {
+            break;
+        }
     }
     if gap > r {
         return Err(TackRefusal::Gap { tack: i, gap, bridges: r });
     }
+    let normals = [normal(0, feet[0])?, normal(1, feet[1])?];
     let p = add(scale(feet[0], 0.5), scale(feet[1], 0.5));
     // across the joint: into the corner (both faces' normals point out of their parts, into it),
     // and square to that
