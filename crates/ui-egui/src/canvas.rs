@@ -1054,6 +1054,12 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             select_all: *distance2 != before,
         });
     }
+    // A fillet's or chamfer's arrows end on their sizes' points, by the edge when a size is
+    // small ([`arrow_ends`]): the dot on the edge goes under them, not over their heads.
+    let dot_under = matches!(d.kind, Kind::Fillet { .. }) && dir.is_some();
+    if dot_under {
+        measure_end(painter, bs);
+    }
     // A chamfer of two distances: Distance 2 gets its own arrow along the other face.
     let faces = chamfer_face_dirs(app, d, base);
     let look2 = chamfer_look(d, 1);
@@ -1069,7 +1075,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             painter,
             proj,
             (base, bs, t2),
-            (l2, false, 0.0),
+            (l2, false, 0.0, true),
             egui::Id::unique("sc_manipulator2"),
             (half_height, decimals),
             look2,
@@ -1430,6 +1436,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     let mut second = second_before.clone();
     let one_size = one_size_blend(d);
     let blend_cap = blend_drag_cap(app, d);
+    // A fillet's or chamfer's arrow ends on its size's point ([`arrow_ends`]).
+    let head_on_value = matches!(d.kind, Kind::Fillet { .. });
     // What the arrow last wrote into this window's value: a drag let go past the largest size
     // that fits, before a preview could name it, ends there once one does (#18722).
     let left_by_drag = arrow_id.with(("left by drag", d.opened));
@@ -1475,7 +1483,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             ui,
             painter,
             proj,
-            ArrowLine { base, bs, n, l: half + baseline, signed, clear_px: clear, look: look1, max: blend_cap },
+            ArrowLine { base, bs, n, l: half + baseline, signed, clear_px: clear, look: look1, max: blend_cap, head_on_value },
             arrow_id,
             half_height,
             &stops,
@@ -1501,8 +1509,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 let ink = if pattern_split.is_some() { behind_ink(t.manipulator) } else { t.manipulator };
                 arrow(painter, bs, bt, ink);
             }
-            if clear == 0.0 {
-                painter.circle(bs, 3.5, t.manipulator, Stroke::new(1.0, Color32::WHITE));
+            if clear == 0.0 && !dot_under {
+                measure_end(painter, bs);
             }
             anchor = ts;
             handles.push(arrow_grab(bs, ts));
@@ -2176,7 +2184,7 @@ fn drag_arrow(
     decimals: u8,
     value: &mut String,
 ) -> Option<Pos2> {
-    drag_arrow_looked(doc, ui, painter, proj, (base, bs, n), (l, signed, clear_px), id, (half_height, decimals), ArrowLook::Plain, value)
+    drag_arrow_looked(doc, ui, painter, proj, (base, bs, n), (l, signed, clear_px, false), id, (half_height, decimals), ArrowLook::Plain, value)
 }
 
 /// The colour of a second arrow beside one drawn in `ink` (a pattern's extent beside its
@@ -2288,7 +2296,7 @@ fn extent_arrow(
 ) -> Option<Pos2> {
     let l = crate::length_input::eval(doc, value, ValueKind::Length).ok().filter(|v| v.is_finite())?;
     let scale = if ahead > 0.0 { ahead } else { 1.0 };
-    let line = ArrowLine { base, bs, n, l: l * scale, signed: false, clear_px: 0.0, look: ArrowLook::Plain, max: None };
+    let line = ArrowLine { base, bs, n, l: l * scale, signed: false, clear_px: 0.0, look: ArrowLook::Plain, max: None, head_on_value: false };
     let ts = if scale != 1.0 || behind > 0.0 {
         let mut shown = format_len(doc, l * scale);
         let original = shown.clone();
@@ -2310,7 +2318,8 @@ fn extent_arrow(
     ts.map(|(ts, _, _)| ts)
 }
 
-/// [`drag_arrow`] drawn with `look` (a chamfer's two arrows tell which distance is being edited).
+/// [`drag_arrow`] drawn with `look` (a chamfer's two arrows tell which distance is being edited),
+/// its head on the value's point when `head_on_value` (see [`arrow_ends`]).
 #[allow(clippy::too_many_arguments)]
 fn drag_arrow_looked(
     doc: &solidcraft_engine::doc::Document,
@@ -2318,13 +2327,13 @@ fn drag_arrow_looked(
     painter: &egui::Painter,
     proj: &Proj,
     (base, bs, n): (Vec3, Pos2, Vec3),
-    (l, signed, clear_px): (f64, bool, f32),
+    (l, signed, clear_px, head_on_value): (f64, bool, f32, bool),
     id: egui::Id,
     (half_height, decimals): (f64, u8),
     look: ArrowLook,
     value: &mut String,
 ) -> Option<Pos2> {
-    let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None };
+    let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None, head_on_value };
     let t = Tokens::get();
     drag_arrow_to(doc, ui, painter, proj, line, id, half_height, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
 }
@@ -2342,6 +2351,29 @@ struct ArrowLine {
     look: ArrowLook,
     /// The most a drag may reach: a blend's largest size that fits ([`blend_drag_cap`]).
     max: Option<f64>,
+    /// A value shorter than the arrow's shortest length keeps the head on the value's point and
+    /// the shortest length behind it (a fillet's or chamfer's arrow, [`arrow_ends`]), instead of
+    /// the tail on the base and the head past the value.
+    head_on_value: bool,
+}
+
+/// Where a drag arrow from `base` along `n` showing `l` stands, as (tail, head) in model space,
+/// with `min` its shortest drawn length. A longer value runs from the base to the value's point.
+/// A shorter one is drawn at `min`: from the base, or, with `head_on_value`, ending on the value's
+/// point with `min` behind it. A fillet's or chamfer's small default size then keeps the head
+/// where the size is, on the edge's round or setback, and the stub out of the part, as an
+/// extrude's head sits on its end face; from the edge, the stub ran into the part and its head
+/// stood a stub's length past the size it sets.
+pub(crate) fn arrow_ends(base: Vec3, n: Vec3, l: f64, min: f64, head_on_value: bool) -> (Vec3, Vec3) {
+    let sign = if l < 0.0 { -1.0 } else { 1.0 };
+    if l.abs() >= min {
+        (base, base + n * l)
+    } else if head_on_value {
+        let head = base + n * l;
+        (head - n * (min * sign), head)
+    } else {
+        (base, base + n * (min * sign))
+    }
 }
 
 /// Whether the window is a Fillet or Chamfer of one size, which its main arrow drags (a variable
@@ -2401,22 +2433,26 @@ fn drag_arrow_to(
     value: &mut String,
     ink: [Color32; 2],
 ) -> Option<(Pos2, Option<crate::extrude_face_snap::Stop>, bool)> {
-    let ArrowLine { base, bs, n, l, signed, clear_px, look, max } = line;
+    let ArrowLine { base, bs, n, l, signed, clear_px, look, max, head_on_value } = line;
     let mut stopped = None;
     let min = f64::from(40.0 + clear_px) * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
-    let tip = |length: f64| {
-        let shown = if length.abs() < min { min * if length < 0.0 { -1.0 } else { 1.0 } } else { length };
-        proj.to_screen(base + n * shown)
+    // The arrow's tail and head on screen for a value.
+    let ends = |length: f64| {
+        let (tail, head) = arrow_ends(base, n, length, min, head_on_value);
+        let tail = if head_on_value && length.abs() < min { proj.to_screen(tail)? } else { bs };
+        Some((tail, proj.to_screen(head)?))
     };
-    let mut ts = tip(l)?;
-    // Where the drawn arrow starts: the base, or past the cleared marker.
-    let start = |ts: Pos2| if clear_px > 0.0 && (ts - bs).length() > clear_px { bs + (ts - bs).normalized() * clear_px } else { bs };
+    let (mut tail, mut ts) = ends(l)?;
+    // Where the drawn arrow starts: the tail, or past the cleared marker at the base.
+    let start = |tail: Pos2, ts: Pos2| {
+        if clear_px > 0.0 && (ts - tail).length() > clear_px { tail + (ts - tail).normalized() * clear_px } else { tail }
+    };
     let at_tip = egui::Rect::from_center_size(ts, vec2(ARROW_TIP, ARROW_TIP));
     // Over the stem, the arrow answers where the pointer is. A placement handle the arrow crosses
     // (the turn ring's grip) keeps the pointer: the arrow then answers nowhere.
     let hover = ui.input(|i| i.pointer.hover_pos());
     let on_handle = hover.is_some_and(crate::place_gizmo::drawn_at);
-    let on_stem = hover.filter(|p| !on_handle && !at_tip.contains(*p) && to_segment(*p, start(ts), ts) <= ARROW_STEM_REACH);
+    let on_stem = hover.filter(|p| !on_handle && !at_tip.contains(*p) && to_segment(*p, start(tail, ts), ts) <= ARROW_STEM_REACH);
     let area = if on_handle {
         egui::Rect::NOTHING
     } else {
@@ -2424,7 +2460,7 @@ fn drag_arrow_to(
     };
     let press_on_stem = ui
         .input(|i| i.pointer.press_origin())
-        .is_some_and(|p| !crate::place_gizmo::drawn_at(p) && !at_tip.contains(p) && to_segment(p, start(ts), ts) <= ARROW_STEM_REACH);
+        .is_some_and(|p| !crate::place_gizmo::drawn_at(p) && !at_tip.contains(p) && to_segment(p, start(tail, ts), ts) <= ARROW_STEM_REACH);
     let r = take_press(ui, ui.interact(area, id, egui::Sense::DRAG), on_stem.is_some() && press_on_stem);
     let double = r.contains_pointer() && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
     // How far along the arrow the press was short of its end: the drag keeps that gap.
@@ -2469,7 +2505,7 @@ fn drag_arrow_to(
         }
         // A stop on a face keeps its exact depth, not a rounded one.
         *value = if free || stopped.is_some() || capped.is_some() { format_len(doc, v) } else { format_len_drag(doc, v, step, decimals) };
-        ts = tip(v)?;
+        (tail, ts) = ends(v)?;
     }
     // Paint the value just read from this frame's pointer, including the value box anchor.
     // Using the old distance here made both trail the drag by another frame.
@@ -2493,7 +2529,7 @@ fn drag_arrow_to(
         ArrowLook::Active => (hot_ink, 3.5),
         ArrowLook::Dimmed => (rest.gamma_multiply(0.4), 2.0),
     };
-    arrow_wide(painter, start(ts), ts, col, width);
+    arrow_wide(painter, start(tail, ts), ts, col, width);
     if hot {
         painter.circle_stroke(ts, 8.0, Stroke::new(1.5, col));
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -2898,7 +2934,7 @@ fn measure_line(
     drag_label(ui, labels, 0, rect);
 }
 
-/// The dot at an end of a measured line.
+/// The dot at an end of a measured line, and on the edge under a fillet's or chamfer's arrow.
 fn measure_end(painter: &egui::Painter, at: Pos2) {
     painter.circle(at, 3.5, Tokens::get().manipulator, Stroke::new(1.0, Color32::WHITE));
 }
