@@ -1137,11 +1137,13 @@ fn renamed_edge(b: &ModelBody, m: &Mesh, faces: &Names, wanted: &str, near: Vec3
 /// there now lies between two of its own sides). A blend of that corner means the corner, not
 /// whatever the old pick `near` now lies on (often a vertex where three edges meet, or a long
 /// edge nearby). The edge taken is a straight crease between two flat faces, one of them a face
-/// the name gives exactly ([`exactly`]), running along `dir` (the picked edge's direction), not
-/// one of `taken` (the edges the blend's other references found), and nearest `near`, within a
-/// quarter of the body's size. `None` for a curved edge (`dir` zero), a name saved before format
-/// 14, a mesh body, a name one of whose faces no longer exists (that is [`renamed_edge`]'s), or two
-/// faces that still meet somewhere (a split edge's pieces). Never a seam where a round meets a wall tangent (#775). The caller says the name moved.
+/// the name gives exactly ([`exactly`]) and the other made by the same feature, running along
+/// `dir` (the picked edge's direction), not one of `taken` (the edges the blend's other references
+/// found), and nearest `near`, within a quarter of the body's size. `None` for a curved edge (`dir`
+/// zero), a name saved before format 14, a mesh body, a name one of whose faces no longer exists
+/// (that is [`renamed_edge`]'s), two faces that still meet somewhere (a split edge's pieces), or an
+/// edge another feature covered: never an edge against another feature's face. Never a seam where
+/// a round meets a wall tangent (#775). The caller says the name moved.
 pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &[usize]) -> Option<EdgeHit> {
     let dir = dir.normalized()?;
     if legacy_name(name).is_some() || b.body.is_mesh() || !near.is_finite() {
@@ -1170,7 +1172,16 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
     if pairs.is_empty() || still_meet {
         return None;
     }
-    let named = |f: u32| pairs.iter().any(|&(x, y)| answers(f as usize, x) || answers(f as usize, y));
+    // Face `f` answers to a face of the name, and face `g` was made by the same feature: the
+    // edge between them is that feature's own corner, never one against another feature's face.
+    let made_by = |f: u32| faces.faces.get(f as usize).and_then(|n| crate::persistent_name::made_by(n));
+    let own = |f: u32, g: u32| {
+        pairs
+            .iter()
+            .flat_map(|&(x, y)| [x, y])
+            .any(|x| answers(f as usize, x) && made_by(g).is_some_and(|m| crate::persistent_name::made_by(x) == Some(m)))
+    };
+    let named = |fa: u32, fb: u32| own(fa, fb) || own(fb, fa);
     let plane = |f: u32| match solidcraft_kernel::face_surface(&b.body, f as usize) {
         Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) => Some(Vec3::from(normal)),
         _ => None,
@@ -1180,7 +1191,7 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
     let mut best: Option<(f64, usize)> = None;
     for (i, fs) in m.edge_faces.iter().enumerate() {
         let [fa, fb] = fs.as_slice() else { continue };
-        if taken.contains(&i) || !(named(*fa) || named(*fb)) || !crease(*fa, *fb) {
+        if taken.contains(&i) || !named(*fa, *fb) || !crease(*fa, *fb) {
             continue;
         }
         let Some(e) = m.edges.get(i) else { continue };
