@@ -56,9 +56,16 @@ impl Default for EnvironmentRequest {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ExperimentalExecutor {
+    WavefrontV2,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ProgressiveStart {
+    experimental_executor: Option<ExperimentalExecutor>,
     supersampling: Option<u32>,
     denoise_settings: solidcraft_render::job::DenoiseSettings,
     denoise_diagnostics: bool,
@@ -193,6 +200,9 @@ pub(crate) fn form_refusal(params: &Value, progressive: bool) -> Option<&'static
             || params.get("led_samples").is_some()
             || environment.is_some_and(|e| e.is_object() && e.get("kind").is_none());
         return refused.then_some("progressive rendering does not accept CPU raytrace, environment or LED options");
+    }
+    if params.get("experimental_executor").is_some() {
+        return Some("experimental_executor requires progressive rendering");
     }
     let refused = raytrace.is_some_and(|o| ["clear_coats", "textures"].iter().any(|key| o.contains_key(*key)))
         || environment.is_some_and(|e| e.get("kind").is_some())
@@ -728,6 +738,18 @@ fn prepare_progressive(
         return Err(bad(command, message));
     }
     let mut input: ProgressiveStart = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let explicit_v2 = matches!(input.experimental_executor, Some(ExperimentalExecutor::WavefrontV2));
+    let v2 = solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID;
+    let mut backend = s.render_backend();
+    if explicit_v2 {
+        backend.executors.retain(|executor| executor.id.as_str() == v2);
+        if backend.executors.is_empty() {
+            return Err(bad(command, "experimental Wavefront V2 image executor is not installed"));
+        }
+    } else {
+        // Registration permits explicit requests only, never automatic promotion or fallback.
+        backend.executors.retain(|executor| executor.id.as_str() != v2);
+    }
     let coats = input.settings.as_mut().map_or_else(Default::default, |settings| std::mem::take(&mut settings.coats));
     let inline_optics = input.settings.as_mut().map_or_else(Default::default, |settings| std::mem::take(&mut settings.optics));
     let normalized_optics = saved_optics.filter(|bindings| !bindings.is_empty());
@@ -872,7 +894,6 @@ fn prepare_progressive(
             features.push(solidcraft_render::RenderFeature::Refraction);
         }
     }
-    let mut backend = s.render_backend();
     if require_gpu_path {
         backend.executors.retain(|executor| executor.id.as_str() == "gpu-path");
         if backend.executors.is_empty() {
@@ -895,6 +916,9 @@ fn prepare_progressive(
     .map_err(|e| bad(command, e.to_string()))?;
     if require_gpu_path && resolved.executor.as_str() != "gpu-path" {
         return Err(bad(command, "saved gpu_path method requires the gpu-path executor; another progressive executor cannot substitute for it"));
+    }
+    if explicit_v2 && resolved.executor.as_str() != v2 {
+        return Err(bad(command, "another executor cannot substitute for explicit Wavefront V2"));
     }
     if options.denoise && resolved.executor.as_str() != "gpu-path" {
         return Err(bad(command, "denoise requires the native gpu-path executor"));

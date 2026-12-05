@@ -35,6 +35,8 @@ mod light_union_tests;
 mod lighting;
 pub mod linear_exr;
 mod linear_exr_decode;
+#[doc(hidden)]
+pub mod master_derivative;
 pub mod looks;
 #[cfg(feature = "raytrace-cpu")]
 pub(crate) mod output;
@@ -402,6 +404,12 @@ pub trait ImageExecutor: Send + Sync {
     /// Pure metadata: complete passes this request can publish (including adaptive pilots).
     /// The host prepays at most two immutable PNG snapshots in addition to executor work.
     fn preview_samples(&self, _options: JobOptions) -> Option<u32> {
+        None
+    }
+    /// Optional sparse provisional schedule for registered executors.
+    /// Nonzero ordinals must be increasing and below preview_samples();
+    /// zero is trailing padding. None preserves strict successive passes.
+    fn sparse_preview_passes(&self, _options: JobOptions) -> Option<[u32; 2]> {
         None
     }
     fn preview_unavailable_reason(&self, _options: JobOptions) -> Option<&'static str> {

@@ -41,6 +41,7 @@ pub(crate) const GPU_ONLY: &[&str] = &[
     "caustics",
     "denoise_diagnostics",
     "denoise_settings",
+    "experimental_executor",
     "finishing",
     "lens",
     "lighting",
@@ -168,6 +169,11 @@ impl JsonSchema for RenderRequest {
             json!({"description": "`true`: the GPU form, rendered progressively by the GPU path tracer; the keys \
             marked GPU apply. `false` or left out: the runtime form, for the raster executor or, with `integrator: raytrace`, \
             the CPU ray tracer. Default: false.", "type": "boolean", "default": false}),
+        );
+        put(
+            "experimental_executor",
+            json!({"description": "Progressive requests only. Explicitly select the registered experimental Wavefront V2 image executor. Never saved; no fallback. Omit for existing selection rules.",
+            "type": ["string", "null"], "enum": ["wavefront_v2", null]}),
         );
         put(
             "integrator",

@@ -178,13 +178,21 @@ impl TextureMap {
     pub fn decode(&self, cancel: &CancelToken) -> Result<Vec<f32>> {
         self.decode_with_source(cancel).map(|(_, linear)| linear)
     }
+    /// Normalized RGBA8 channel codes, before linearization. This uses exactly
+    /// the same validated and cancellable codec entry as the float lane.
+    pub fn decode_encoded(&self, cancel: &CancelToken) -> Result<crate::texture_input::DecodedTexture> {
+        cancel.check()?;
+        self.source.decode(|| cancel.is_cancelled()).map_err(|e| {
+            if cancel.is_cancelled() { JobError::new(ErrorCode::Cancelled, "texture decoding cancelled") } else { invalid(e.to_string()) }
+        })
+    }
+    /// Codec admission bound, not a measured RSS or a guarantee about external drivers.
+    pub const CODEC_ALLOCATION_LIMIT: u64 = crate::texture_input::MAX_CODEC_BYTES;
+
     /// Decode once and retain exact source bytes for compact GPU upload alongside
     /// normalized linear pixels for mip generation.
     pub fn decode_with_source(&self, cancel: &CancelToken) -> Result<(crate::texture_input::DecodedTexture, Vec<f32>)> {
-        cancel.check()?;
-        let decoded = self.source.decode(|| cancel.is_cancelled()).map_err(|e| {
-            if cancel.is_cancelled() { JobError::new(ErrorCode::Cancelled, "texture decoding cancelled") } else { invalid(e.to_string()) }
-        })?;
+        let decoded = self.decode_encoded(cancel)?;
         let mut rgba = Vec::new();
         rgba.try_reserve_exact(decoded.rgba().len()).map_err(|_| JobError::new(ErrorCode::AllocationFailed, "texture pixel allocation failed"))?;
         for (index, pixel) in decoded.rgba().as_chunks::<4>().0.iter().enumerate() {

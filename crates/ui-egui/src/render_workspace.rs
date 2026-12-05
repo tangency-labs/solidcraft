@@ -59,6 +59,14 @@ pub(crate) mod displayed;
 pub(crate) mod light;
 #[path = "render_workspace_live.rs"]
 pub(crate) mod live;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "render_workspace_penumbra.rs"]
+mod penumbra;
+
+fn is_gpu_image_executor(id: &str) -> bool {
+    id == "gpu-path" || id == solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID
+}
+
 #[path = "render_workspace_prepare.rs"]
 pub(crate) mod prepare;
 
@@ -141,6 +149,10 @@ pub struct State {
     pending_setup: Option<PathFactory>,
     pub host: Option<ExecutorDescriptor>,
     pub path_host: PathHost,
+    #[cfg(not(target_arch = "wasm32"))]
+    penumbra_host: PathHost,
+    #[cfg(not(target_arch = "wasm32"))]
+    penumbra_manual: bool,
     /// How long the last path tracer setup took, in seconds, per viewport adapter
     /// ([`adapter_key`]); kept in the preferences to estimate the next one.
     pub setup_seconds: std::collections::BTreeMap<String, f64>,
@@ -603,6 +615,10 @@ impl Default for State {
             thumbnails: Default::default(),
             host: None,
             path_host: PathHost::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            penumbra_host: PathHost::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            penumbra_manual: false,
             pending_setup: None,
             setup_seconds: Default::default(),
             setup_key: None,
@@ -1010,6 +1026,8 @@ pub(crate) fn apply_memory_policy(app: &SolveApp) {
 
 pub fn sync_backend(app: &mut SolveApp) {
     #[cfg(not(target_arch = "wasm32"))]
+    penumbra::sync(app);
+    #[cfg(not(target_arch = "wasm32"))]
     if wants_path_host(app) {
         app.render_workspace.start_deferred_path_host();
     }
@@ -1047,6 +1065,10 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if let Some(image) = app.render_workspace.clipboard_image.take() {
         ctx.copy_image(image);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(app.render_workspace.penumbra_host, PathHost::Preparing(..)) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     if matches!(app.render_workspace.path_host, PathHost::Preparing(..)) {
         // Poll even in Design or an idle window, without continuously redrawing.
@@ -1111,6 +1133,8 @@ pub fn reset_document(app: &mut SolveApp) {
     let image_host = app.render_workspace.image_host.clone();
     let geometry_budget = app.render_workspace.geometry_budget;
     let path_host = std::mem::take(&mut app.render_workspace.path_host);
+    #[cfg(not(target_arch = "wasm32"))]
+    let penumbra_host = std::mem::take(&mut app.render_workspace.penumbra_host);
     let setup_seconds = std::mem::take(&mut app.render_workspace.setup_seconds);
     let setup_key = app.render_workspace.setup_key.take();
     let pending_setup = app.render_workspace.pending_setup.take();
@@ -1125,6 +1149,7 @@ pub fn reset_document(app: &mut SolveApp) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         // The running-setup marker is the application's, like the setup itself.
+        app.render_workspace.penumbra_host = penumbra_host;
         app.render_workspace.setup_marker = setup_marker;
         app.render_workspace.crashed_setup = crashed_setup;
     }
@@ -1402,6 +1427,8 @@ pub(crate) fn job_busy(app: &SolveApp) -> bool {
 }
 pub(crate) fn output_stage_tools(app: &mut SolveApp, ui: &mut egui::Ui) {
     inspector::stage_tools(app, ui);
+    #[cfg(not(target_arch = "wasm32"))]
+    penumbra::controls(app, ui);
 }
 
 pub(crate) fn job_ready(app: &SolveApp, id: &str) -> Result<(), String> {
@@ -2162,7 +2189,7 @@ fn cache_completed_image(app: &mut SolveApp, ctx: &egui::Context) {
                 return Ok(texture);
             }
             let captured = handle.status().map_err(|e| e.to_string())?;
-            let budget = if frame.info.executor.as_str() == "gpu-path" {
+            let budget = if is_gpu_image_executor(frame.info.executor.as_str()) {
                 solidcraft_engine::render::job::GPU_PATH_LIMITS
             } else {
                 captured_image_limits(&captured.request)
@@ -2195,7 +2222,7 @@ fn cache_denoise_mask(app: &mut SolveApp, ctx: &egui::Context) {
         let png = frame.denoise_mask_png().ok_or(tr!("render.denoise_mask_unavailable"))?;
         let mask = frame.denoise_mask_info().ok_or(tr!("render.denoise_mask_unavailable"))?;
         let captured = handle.status().map_err(|error| error.to_string())?;
-        let budget = if frame.info.executor.as_str() == "gpu-path" {
+        let budget = if is_gpu_image_executor(frame.info.executor.as_str()) {
             solidcraft_engine::render::job::GPU_PATH_LIMITS
         } else {
             captured_image_limits(&captured.request)
@@ -2278,7 +2305,7 @@ fn cache_preview_frame(app: &mut SolveApp, ctx: &egui::Context, info: &PreviewIn
         if info.frame.executor != captured.resolved.executor || info.frame.scene_generation != captured.scene_generation {
             return Err(tr!("render.error_provisional_identity").into());
         }
-        let limits = if info.frame.executor.as_str() == "gpu-path" {
+        let limits = if is_gpu_image_executor(info.frame.executor.as_str()) {
             let target = captured.options.preview_target().map_err(|e| e.to_string())?;
             let adaptive =
                 solidcraft_engine::render::job::adaptive::AdaptivePreview::at(captured.options, info.samples_per_pixel).map_err(|e| e.to_string())?;
@@ -2657,7 +2684,7 @@ fn result_header(app: &mut SolveApp, ui: &mut egui::Ui) {
             .ok()
             .and_then(|handle| handle.status().ok())
             .map(|status| {
-                if preview.frame.executor.as_str() == "gpu-path" {
+                if is_gpu_image_executor(preview.frame.executor.as_str()) {
                     status.options.samples
                 } else {
                     status.request.raytrace.as_ref().and_then(|options| options.preview_target().ok()).unwrap_or(preview.samples_per_pixel)
