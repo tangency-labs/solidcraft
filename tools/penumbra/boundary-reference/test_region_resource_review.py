@@ -1,5 +1,8 @@
+import hashlib
 import importlib
+import json
 from pathlib import Path
+import tempfile
 import unittest
 
 import check_region_resource_review as review
@@ -43,3 +46,62 @@ class ResourceTests(unittest.TestCase):
         fixture.manifest.write_bytes(fixture.manifest.read_bytes()+b"\n")
         with self.assertRaisesRegex(review.gate.Refused,"disagrees with trusted pin"):
             check(fixture.manifest,fixture.names,fixed_pin)
+
+    def test_sampled_tile_and_input_types_fail_before_allocation(self):
+        for overrides in ({"tile_width": 2048}, {"tile_width": 512,"tile_height": 128},
+                          {"width": 1536.0}, {"scale": True}, {"triangles": float("nan")},
+                          {"vertices": -1}, {"glass": 1}):
+            values = dict(width=1536, height=864, scale=2, triangles=256, vertices=768, faces=0)
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                review.FilmEnvelope(**(values|overrides)).bytes(32,0,0)
+
+    def test_authorized_projection_keeps_synthetic_capacity_and_opus_qualification_distinct(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        repo = Path(__file__).resolve().parents[3]
+        manifest = root/"capacity.json"
+        case=dict(schema="penumbra-capacity-inventory-v1", scope="authored_opus",
+                  build_sha256="b"*64, scene_sha256="c"*64, bodies=967, triangles=1_200_000,
+                  vertices=3_600_000, faces=0, glass=True, binding_bytes=256*review.MIB,
+                  preparation_extra_bytes=8*review.MIB)
+        def save(value):
+            raw=json.dumps(value,sort_keys=True).encode()
+            manifest.write_bytes(raw)
+            return hashlib.sha256(raw).hexdigest()
+        trusted=save(case)
+        r=review.project_output_ladder(repo,manifest,trusted)
+        self.assertEqual(r["scope"],"authored_opus")
+        a,b,c=r["rows"]
+        self.assertEqual([x["sampled_output"] for x in (a,b,c)],
+                         [[3840,2160],[7680,4320],[15360,8640]])
+        self.assertEqual(a["projected_refusal_reasons"],[])
+        self.assertEqual(b["projected_refusal_reasons"],["whole_still_host_ledger"])
+        self.assertEqual(c["projected_refusal_reasons"],["whole_still_host_ledger"])
+        self.assertEqual(b["resource_bytes"]["raw_exr"],c["resource_bytes"]["raw_exr"])
+        self.assertFalse(any(r[k] for k in ("native_execution_authorized","render_qualified",
+                                          "export_permitted","denoise_permitted")))
+        low_binding=case|{"scope":"synthetic","binding_bytes":128*review.MIB}
+        synthetic=review.project_output_ladder(repo,manifest,save(low_binding))
+        self.assertEqual(synthetic["scope"],"synthetic")
+        self.assertEqual(synthetic["rows"][0]["projected_refusal_reasons"],["triangle_binding"])
+        self.assertFalse(synthetic["render_qualified"])
+        with self.assertRaisesRegex(review.gate.Refused,"disagrees with trusted pin"):
+            review.project_output_ladder(repo,manifest,trusted)
+        for key in ("vertices","triangles","binding_bytes","preparation_extra_bytes"):
+            with self.subTest(key=key):
+                bad=case|{key:True}
+                with self.assertRaisesRegex(review.gate.Refused,"unsigned integer"):
+                    review.project_output_ladder(repo,manifest,save(bad))
+        incomplete=dict(case)
+        del incomplete["vertices"]
+        with self.assertRaisesRegex(review.gate.Refused,"incomplete"):
+            review.project_output_ladder(repo,manifest,save(incomplete))
+
+    def test_large_or_untrusted_region_manifest_refused_before_hashing_full_file(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        oversized = root/"large-manifest.json"
+        with oversized.open("wb") as file:
+            file.truncate(128*review.MIB)
+        with self.assertRaisesRegex(review.gate.Refused,"bounded metadata"):
+            review.qualified_preflight(oversized, [], "c"*64)
+        with self.assertRaisesRegex(review.gate.Refused,"no externally trusted"):
+            review.qualified_preflight(oversized, [], None)

@@ -1,19 +1,43 @@
-"""Private QC projection, not a render admission decision or receipt producer."""
+"""Private capacity projection and region recheck, never render qualification.
+
+Use `python check_region_resource_review.py REPO INVENTORY SHA256` for the
+4K/8K ladder. SHA256 must be authorized independently of INVENTORY. JSON schema:
+penumbra-capacity-inventory-v1; scope: synthetic or authored_opus; SHA-256
+build_sha256 and scene_sha256; integer bodies, triangles, vertices, faces,
+binding_bytes (negotiated device minimum), preparation_extra_bytes (texture,
+HDRI and other known charges); and boolean glass. Missing inputs are not
+silently treated as zero. A fitting estimate alone grants no execution.
+"""
 from dataclasses import dataclass
+import argparse
+import json
 import re
 from pathlib import Path
 
 import qualify_opus_regions as gate
 
 MIB = 1 << 20
+TILE_SIDE_LIMIT = 1024
+TILE_PIXEL_LIMIT = 131_072
+TRIANGLE_LIMIT = 1_250_000
+TILED_HOST_LIMIT = 2048 * MIB
+LADDER = ((3840, 2160, 1), (7680, 4320, 1), (7680, 4320, 2))
+
+
+def pinned_json(path, trusted_pin, label):
+    if type(trusted_pin) is not str or not re.fullmatch(r"[a-f0-9]{64}", trusted_pin):
+        raise gate.Refused(f"no externally trusted {label} pin")
+    if path.is_symlink() or not path.is_file():
+        raise gate.Refused(f"{label} must be a regular file")
+    data, pin = gate.read_json(path)  # reads at most 1 MiB plus one byte
+    if pin != trusted_pin:
+        raise gate.Refused(f"{label} manifest disagrees with trusted pin")
+    return data
 
 
 def qualified_preflight(manifest, regions, trusted_manifest_sha256, master=None):
     """The trusted pin must come from the operator, outside the receipt tree."""
-    if not re.fullmatch(r"[a-f0-9]{64}", trusted_manifest_sha256):
-        raise gate.Refused("no externally trusted qualification pin")
-    if manifest.is_symlink() or gate.hash_file(manifest) != trusted_manifest_sha256:
-        raise gate.Refused("qualification manifest disagrees with trusted pin")
+    pinned_json(manifest, trusted_manifest_sha256, "qualification")
     pin, _, _ = gate.tiles(manifest, regions)
     if pin != trusted_manifest_sha256:
         raise gate.Refused("authoritative qualification manifest was replaced")
@@ -38,17 +62,22 @@ class FilmEnvelope:
     tile_height: int = 128
 
     def bytes(self, path_extra, cpu_retained_extra, encode_extra):
+        values = (self.width, self.height, self.scale, self.triangles, self.vertices,
+                  self.faces, self.tile_width, self.tile_height, path_extra,
+                  cpu_retained_extra, encode_extra)
+        if any(type(n) is not int or not 0 <= n < 2**64 for n in values) or type(self.glass) is not bool:
+            raise ValueError("resource inputs require unsigned integer counts and a boolean glass flag")
         w,h,s,t = self.width,self.height,self.scale,self.triangles
         if not (0<w<=8192 and 0<h<=8192 and w*h<=33554432 and s in (1,2)):
             raise ValueError("outside supported output envelope")
-        if min(t,self.vertices,self.faces,path_extra,cpu_retained_extra,encode_extra)<0:
-            raise ValueError("negative resource bound")
         if self.tile_width<1 or self.tile_height<1:
             raise ValueError("invalid tile")
         pixels=w*h
         tw,th=min(w,self.tile_width),min(h,self.tile_height)
         band=w*th*16
         tile=tw*th*s*s
+        if tw*s > TILE_SIDE_LIMIT or th*s > TILE_SIDE_LIMIT or tile > TILE_PIXEL_LIMIT:
+            raise ValueError("sampled tile exceeds its native scratch envelope")
         geometry=t*164+self.vertices*48+self.faces*256
         prepare=t*488+MIB+cpu_retained_extra
         if self.glass: prepare+=144*MIB+t*144
@@ -65,6 +94,49 @@ class FilmEnvelope:
                 "triangle_binding_upper":t*144, "node_binding_upper":t*2*32}
 
 
+def project_output_ladder(repo, inventory, trusted_pin):
+    """Project independent gates for 4K native, 8K native and true 2x 8K."""
+    case = pinned_json(inventory, trusted_pin, "capacity inventory")
+    fields = {"schema", "scope", "build_sha256", "scene_sha256", "bodies",
+              "triangles", "vertices", "faces", "glass", "binding_bytes",
+              "preparation_extra_bytes"}
+    if (set(case) != fields or case["schema"] != "penumbra-capacity-inventory-v1"
+            or case["scope"] not in ("synthetic", "authored_opus")):
+        raise gate.Refused("unknown or incomplete capacity inventory")
+    for key in ("build_sha256", "scene_sha256"):
+        gate.digest(case[key])
+    for key in ("bodies", "triangles", "vertices", "faces", "binding_bytes",
+                "preparation_extra_bytes"):
+        if type(case[key]) is not int or not 0 <= case[key] < 2**64:
+            raise gate.Refused("capacity inventory requires unsigned integer counts")
+    binding = case["binding_bytes"]
+    if not 0 < binding <= 256 * MIB:
+        raise gate.Refused("invalid negotiated Tiled Final binding size")
+    stride = verify_current_source(repo)
+    rows = []
+    for w,h,s in LADDER:
+        envelope = FilmEnvelope(w,h,s,case["triangles"],case["vertices"],case["faces"],case["glass"])
+        b = envelope.bytes(stride,case["preparation_extra_bytes"],0)
+        reasons = []
+        if not (0 < case["bodies"] <= 4096 and 0 < case["triangles"] <= TRIANGLE_LIMIT
+                and case["vertices"] <= 3 * TRIANGLE_LIMIT and case["faces"] <= TRIANGLE_LIMIT):
+            reasons.append("geometry_count")
+        if b["triangle_binding_upper"] > binding:
+            reasons.append("triangle_binding")
+        if b["node_binding_upper"] > binding:
+            reasons.append("node_binding")
+        if b["required_base_admission"] > TILED_HOST_LIMIT:
+            reasons.append("base_tile_host_ledger")
+        if b["projected_host_admission"] > TILED_HOST_LIMIT:
+            reasons.append("whole_still_host_ledger")
+        rows.append({"output": [w,h], "scale": s, "sampled_output": [w*s,h*s],
+                     "resource_bytes": b, "projected_refusal_reasons": reasons})
+    return {"scope": case["scope"], "kind": "capacity_projection_with_raw_exr",
+            "limits": {"host_bytes": TILED_HOST_LIMIT, "binding_bytes": binding},
+            "rows": rows, "native_execution_authorized": False, "render_qualified": False,
+            "export_permitted": False, "denoise_permitted": False}
+
+
 def verify_current_source(repo:Path):
     """Refuse if this independent projection no longer maps to the source."""
     def pin(file,*landmarks):
@@ -75,6 +147,7 @@ def verify_current_source(repo:Path):
     film=pin("crates/gpu/src/wavefront/film.rs",
              "const DEFAULT_TILE: [u32; 2] = [256, 128];",
              "const TILED_WORK_LIMIT: u64 = 2048 << 20;",
+             "const TILED_GEOMETRY_TRIANGLES: u64 = 1_250_000;",
              "a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes();",
              "a.preparation_bytes += u64::from(request.width) * 16 + 4096;",
              "a.encoded_limit = pixels * 8 + 65536;",
@@ -84,13 +157,33 @@ def verify_current_source(repo:Path):
     if not film.index("self.run.take();") < film.index("self.display.encode_at("):
         raise ValueError("source changed; PNG encoding could overlap native Run")
     pin("crates/gpu/src/wavefront/mod.rs",
+        "const BENCHMARK_MAX_PIXELS: u64 = 131_072;",
+        "max_dimension: 1024, max_pixels: 524_288",
+        "if scene.meshes.len() > 4096 || (!self.supports_glass_models()",
+        "triangles * core::TRIANGLE_BYTES > binding_limit || 2 * triangles * core::NODE_BYTES > binding_limit",
         "triangles * 164 + vertices * 48 + faces * 256",
         "pixels * (240 + core::PATH_EXTRA_BYTES)",
         "(128 << 20) + triangles * 144 + (16 << 20)",
         "triangles * 488 + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes + hdr_bytes")
     pin("crates/render/src/job/linear_exr.rs","Ok(w * h * 16 + h * 16 + 4096)")
     core=pin("crates/gpu/src/wavefront/core.rs","PATH_BYTES - 144",
-             "TRIANGLE_BYTES: u64 = 144;","NODE_BYTES: u64 = 32;")
+             "TRIANGLE_BYTES: u64 = 144;","NODE_BYTES: u64 = 32;", ".min(256 << 20);")
     if core.count("PATH_BYTES: u64 = 11 * 16;")!=1:
         raise ValueError("path stride changed")
     return 11*16-144
+
+def main(argv=None):
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("repo", type=Path)
+    cli.add_argument("private_inventory", type=Path)
+    cli.add_argument("trusted_sha256")
+    args = cli.parse_args(argv)
+    try:
+        result = project_output_ladder(args.repo, args.private_inventory, args.trusted_sha256)
+    except (OSError, ValueError, TypeError):
+        cli.exit(2, "Capacity projection refused; check input provenance, type and source limits.\n")
+    print(json.dumps(result, indent=2, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

@@ -66,6 +66,40 @@ class GateTests(unittest.TestCase):
         self.assertTrue(r["checks"]["rmse_improved"])
         self.assertFalse(r["checks"]["hard_edge_retained"])
 
+    def test_false_color_passes_signed_projection_but_fails_orthogonal_gate(self):
+        c = self.clean.copy()
+        true_edge = self.clean[40, 30].astype(np.float64) - self.clean[40, 15]
+        perpendicular = np.array([-true_edge[1], true_edge[0], 0])
+        perpendicular *= .65 * np.linalg.norm(true_edge) / np.linalg.norm(perpendicular)
+        c[32:64, 20:90] += perpendicular
+        exr(self.filtered, c, self.alpha, "synthetic orthogonal false color")
+        r = self.gate(code=1)
+        self.assertTrue(r["checks"]["rmse_improved"])
+        self.assertTrue(r["checks"]["hard_edge_retained"])
+        self.assertTrue(r["checks"]["no_hard_edge_overshoot"])
+        self.assertAlmostEqual(r["metrics"]["signed_edge_retention_p05"], 1.)
+        self.assertAlmostEqual(r["metrics"]["signed_edge_retention_p95"], 1.)
+        self.assertGreater(r["metrics"]["orthogonal_edge_outlier_pairs"], 32)
+        self.assertFalse(r["checks"]["no_orthogonal_edge_artifact"])
+        self.assertTrue(self.gate("--max-orthogonal-edge-error", "1.0")["accepted"])
+
+    def test_orthogonal_threshold_rejects_nonfinite_and_nonpositive_values(self):
+        exr(self.filtered, self.clean + self.noise*.03, self.alpha)
+        for value in ("nan", "0", "1.5"):
+            with self.subTest(value=value):
+                r = self.gate("--max-orthogonal-edge-error", value, code=2)
+                self.assertIn("invalid quality thresholds", r["input_error"])
+
+    def test_extreme_finite_edge_floors_do_not_add_zero_gradient_pairs(self):
+        exr(self.filtered, self.clean + self.noise*.03, self.alpha)
+        ordinary = self.gate()
+        tiny = self.gate("--edge-floor", "1e-320")
+        self.assertEqual(tiny["metrics"]["reference_hard_edge_pairs"],
+                         ordinary["metrics"]["reference_hard_edge_pairs"])
+        huge = self.gate("--edge-floor", "1e300", code=1)
+        self.assertEqual(huge["metrics"]["reference_hard_edge_pairs"], 0)
+        self.assertFalse(huge["checks"]["edges_sufficient"])
+
     def test_alpha_change_and_leak_fail_even_if_clean_rgb(self):
         a = self.alpha.copy()
         a[19, 20] = .9

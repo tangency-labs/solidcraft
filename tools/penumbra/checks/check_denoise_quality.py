@@ -77,11 +77,13 @@ def rms(a, b, mask):
     return float((total / (3 * count)) ** 0.5)
 
 
-def edges(reference, filtered, mask, floor):
+def edges(reference, filtered, mask, floor, max_orthogonal_error):
     # Reference gradients determine the sample locations; the noisy master and
     # filtered candidate cannot select which edges are graded. RGB projection
     # measures signed directional contrast and retains isoluminant color edges.
     values = []
+    orthogonal_outliers = 0
+    orthogonal_limit2 = max_orthogonal_error * max_orthogonal_error
     for axis in (0, 1):
         a, b = (np.moveaxis(x, axis, 0) for x in (reference, filtered))
         eligible = np.moveaxis(mask, axis, 0)
@@ -89,14 +91,27 @@ def edges(reference, filtered, mask, floor):
             stop = min(start + 128, len(a))
             u = a[start:stop].astype(np.float64) - a[start - 1:stop - 1]
             sq = np.einsum("...i,...i->...", u, u)
-            keep = eligible[start:stop] & eligible[start - 1:stop - 1] & (sq >= floor**2)
+            # Compare magnitudes so an extreme but finite edge floor
+            # cannot overflow or turn a zero gradient into a sample.
+            keep = eligible[start:stop] & eligible[start - 1:stop - 1] & (np.sqrt(sq) >= floor)
             v = b[start:stop][keep].astype(np.float64) - b[start - 1:stop - 1][keep]
-            values.append(np.einsum("...i,...i->...", v, u[keep]) / sq[keep])
+            direction, strength2 = u[keep], sq[keep]
+            projection = np.einsum("...i,...i->...", v, direction) / strength2
+            values.append(projection)
+            # Signed projection alone is blind to a large color discontinuity
+            # perpendicular to the true edge. Bound that error relative to
+            # the same reference gradient, without storing a second image
+            # worth of ratios. The comparison uses squared linear RGB norms.
+            residual = v - projection[:, None] * direction
+            residual2 = np.einsum("...i,...i->...", residual, residual)
+            orthogonal_outliers += int(np.count_nonzero(
+                residual2 > strength2 * orthogonal_limit2
+            ))
     if not any(len(v) for v in values):
-        return 0, None, None
+        return 0, None, None, 0
     d = np.concatenate(values)
     q = np.percentile(d, (5, 95))
-    return len(d), float(q[0]), float(q[1])
+    return len(d), float(q[0]), float(q[1]), orthogonal_outliers
 
 
 def evaluate(raw, derivative, reference, args):
@@ -119,13 +134,17 @@ def evaluate(raw, derivative, reference, args):
     before = rms(a, r, mask)
     after = rms(b, r, mask)
     gain = (before - after) / before if before else None
-    count, q05, q95 = edges(r, b, (al >= .99) & (rl >= .99), args.edge_floor)
+    count, q05, q95, orthogonal_outliers = edges(
+        r, b, (al >= .99) & (rl >= .99), args.edge_floor, args.max_orthogonal_edge_error
+    )
     report = {
         "alpha_changed_pixels": int(alpha_diff), "reference_alpha_mae": ref_alpha,
         "raw_zero_alpha_leak_pixels": int(raw_leak), "derivative_zero_alpha_leak_pixels": int(new_leak),
         "covered_rgb_pixels": int(mask.sum()), "raw_rgb_rmse": before, "derivative_rgb_rmse": after,
         "relative_rmse_gain": gain, "reference_hard_edge_pairs": count,
         "signed_edge_retention_p05": q05, "signed_edge_retention_p95": q95,
+        "orthogonal_edge_outlier_pairs": orthogonal_outliers,
+        "orthogonal_edge_outlier_fraction": orthogonal_outliers / count if count else None,
     }
     checks = {
         "alpha_exact": not alpha_diff,
@@ -135,6 +154,7 @@ def evaluate(raw, derivative, reference, args):
         "edges_sufficient": count >= args.min_edge_pairs,
         "hard_edge_retained": q05 is not None and q05 >= args.min_edge_retention,
         "no_hard_edge_overshoot": q95 is not None and q95 <= args.max_edge_retention,
+        "no_orthogonal_edge_artifact": count > 0 and orthogonal_outliers * 20 <= count,
     }
     return report, checks
 
@@ -150,16 +170,20 @@ def parser():
     p.add_argument("--min-edge-pairs", type=int, default=32)
     p.add_argument("--min-edge-retention", type=float, default=.90)
     p.add_argument("--max-edge-retention", type=float, default=1.35)
+    p.add_argument("--max-orthogonal-edge-error", type=float, default=.35,
+                   help="maximum orthogonal RGB error relative to reference gradient "
+                        "for at least 95%% of qualified edge pairs")
     p.add_argument("--max-reference-alpha-mae", type=float, default=.02)
     return p
 
 
 def check(args):
     bounds = (args.min_rmse_gain, args.edge_floor, args.min_edge_retention,
-              args.max_edge_retention, args.max_reference_alpha_mae)
+              args.max_edge_retention, args.max_reference_alpha_mae, args.max_orthogonal_edge_error)
     if (not np.isfinite(bounds).all() or not 0 < args.min_rmse_gain <= 1 or args.edge_floor <= 0 or
             not 0 < args.min_edge_retention <= 1 <= args.max_edge_retention or
-            not 0 <= args.max_reference_alpha_mae <= 1 or args.min_edge_pairs < 1):
+            not 0 <= args.max_reference_alpha_mae <= 1 or
+            not 0 < args.max_orthogonal_edge_error <= 1 or args.min_edge_pairs < 1):
         raise ValueError("invalid quality thresholds")
     paths = (args.raw, args.derivative, args.reference)
     if any(a.samefile(b) for i, a in enumerate(paths) for b in paths[i + 1:]):
@@ -180,6 +204,8 @@ def check(args):
                 thresholds=dict(min_rmse_gain=args.min_rmse_gain, edge_floor=args.edge_floor,
                                 min_edge_pairs=args.min_edge_pairs, min_edge_retention=args.min_edge_retention,
                                 max_edge_retention=args.max_edge_retention,
+                                max_orthogonal_edge_error=args.max_orthogonal_edge_error,
+                                max_orthogonal_edge_outlier_fraction=.05,
                                 max_reference_alpha_mae=args.max_reference_alpha_mae))
 
 
