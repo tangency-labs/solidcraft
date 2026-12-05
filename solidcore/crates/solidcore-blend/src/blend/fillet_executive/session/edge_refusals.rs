@@ -240,6 +240,8 @@ const UNTRACED_LEAVES_FACE: &str =
 /// faces, each face is sized and the lesser size is noted, at its face; where either face has no
 /// such ball the refusal has no size. A round
 /// whose contacts reach their faces at some section keeps `error`.
+/// An isolated classification probe also keeps `error` when no size was found.
+/// The full blend can supply end sections that the isolated round lacks.
 ///
 /// Asked only after the trace has failed, so it never refuses a round that builds. Only a
 /// constant ball ([`rolls_a_ball`]) is judged. Its sections are solved at the points strictly
@@ -394,6 +396,9 @@ pub(super) fn untraced_round_leaves_its_face(
             let fit = rho - margin;
             (fit > 0.0 && fit.is_finite()).then_some((fit, at, face))
         });
+    if executive.classify_only && fit.is_none() {
+        return Ok(error);
+    }
     let face = fit.map_or(first_face, |(_, _, face)| face);
     let edge_object = FilletObject::Topology(FilletBody::Target, EntityRef::Edge(blended));
     executive.error.note_edge_error(

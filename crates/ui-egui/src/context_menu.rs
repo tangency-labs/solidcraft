@@ -135,6 +135,10 @@ pub enum Target {
     NamedView {
         name: String,
     },
+    /// One named selection in the Named Selections folder (#18716).
+    NamedSelection {
+        name: String,
+    },
     /// A canvas (reference image).
     Canvas {
         id: u64,
@@ -330,6 +334,8 @@ pub enum RenameWhat {
     TimelineGroup(u64),
     Canvas(u64),
     View(String),
+    /// A named selection, by name (#18716).
+    Selection(String),
     Joint(u64),
     SavedSection(String),
 }
@@ -804,6 +810,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             })
             .collect(),
         Target::NamedView { name } => crate::browser::view_items(app, name),
+        Target::NamedSelection { name } => crate::browser::named_selection_items(app, name),
         Target::InsertDesign => insert_design_items(app),
         Target::ReplaceSketchFile { sketch, path, sketches } => sketches
             .iter()
@@ -905,6 +912,11 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
     if let Some(p) = crate::browser::selection_group(app, target) {
         v.push(Item::sep());
         v.push(act("ui.groupSelected", "Group Selected", "folder").with(p));
+    }
+    // Anything of the model selected: it can be kept as a named selection (#18716).
+    if crate::browser::selection_savable(app, target) {
+        v.push(Item::sep());
+        v.push(cmd(app, "named_selection.save", solidcraft_ui_text::tr("cmd.named_selection_save")).with(json!({})));
     }
     each_item(&mut v, &mut |item: &mut Item| {
         if item.id != "ui.appearance" {
@@ -1405,6 +1417,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         {
             v.push(cmd(app, "parts.resize", "Change Part Size").with(json!({"component":component})));
         }
+        if let Some(component) = crate::dialogs_gear::selected(app) {
+            v.push(cmd(app, "gear.edit", "Edit Gear").with(json!({"component":component})));
+        }
         v.push(Item::sep());
         v.push(act("ui.clear", "Clear Selection", "close").key("Esc"));
     }
@@ -1499,6 +1514,9 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         if let Some(component) = crate::dialogs_part_size::component_for_bodies(app, bodies) {
             v.push(cmd(app, "parts.resize", "Change Part Size").with(json!({"component":component})));
         }
+        if let Some(component) = crate::dialogs_gear::of_bodies(app, bodies) {
+            v.push(cmd(app, "gear.edit", "Edit Gear").with(json!({"component":component})));
+        }
         v.push(Item::sep());
         if !browser {
             v.push(act("ui.findBrowser", "Find in Browser", "list").with(json!({ "body": b })));
@@ -1572,6 +1590,8 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         act("ui.revolveSketch", "Revolve", "revolve").with(json!({ "sketch": id })).on(has_profiles && !editing),
         Item::sep(),
         rule.one(act("ui.editSketch", "Edit Sketch", "sketch").with(json!({ "sketch": id })).on(!editing)),
+        // Near the top, so its list has room beside it in a small window.
+        used_by_item(app, id),
         draw,
         rule.one(act("ui.redefineSketch", "Redefine Sketch Plane", "plane").with(json!({ "sketch": id }))),
         replace_sketch_item(app, id).on(!editing),
@@ -1599,6 +1619,18 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         items.splice(0..0, stroke_edit_items(app).into_iter().chain([Item::sep()]));
     }
     items
+}
+
+/// Used by (#20405): the features built from the sketch, one entry each, which selects it and
+/// shows it in the Browser and the History as Find in Timeline does. Off when there are none.
+fn used_by_item(app: &SolveApp, sketch: u64) -> Item {
+    let mut item = act("ui.sketchUsedBy", "Used by", "rollback");
+    for feature in crate::timeline::sketch_users(app, sketch).into_iter().filter_map(|id| app.session.doc.feature(id)) {
+        let name = crate::i18n::tr_name(&feature.name);
+        item.children.push(act("ui.findTimeline", &name, crate::timeline::icon_of(&feature.kind)).with(json!({ "feature": feature.id })));
+    }
+    let none = item.children.is_empty().then(|| tr!(app, "browser.sketch_used_by_none").to_string());
+    item.off_because(none)
 }
 
 /// Replace Sketch (#11125): each other sketch of the design, whose contents can take the place
@@ -1711,7 +1743,7 @@ fn joint_items(app: &SolveApp, id: u64) -> Vec<Item> {
         cmd(app, "joint.edit", if j.suppressed { "Unsuppress" } else { "Suppress" }).with(json!({ "joint": id, "suppressed": !j.suppressed })),
         Item::sep(),
         act("ui.delete", "Delete", "delete").key("Del").with(json!({ "joints": [id] })),
-        act("ui.rename", "Rename", "rename").with(json!({ "joint": id })),
+        act("ui.rename", "Rename", "rename").key("F2").with(json!({ "joint": id })),
         Item::sep(),
         // Hiding a joint hides only its glyph: it still constrains and moves the parts.
         act("browser.visibility", "Show/Hide", "eye").key("V").with(json!({ "joints": joints, "visible": hidden })),
@@ -1923,6 +1955,9 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let mut v = Vec::new();
     if doc.parts.contains_key(&id) {
         v.push(cmd(app, "parts.resize", "Edit").with(json!({"component":id})));
+    }
+    if doc.gears.contains_key(&id) {
+        v.push(cmd(app, "gear.edit", "Edit Gear").with(json!({"component":id})));
     }
     // What a double-click on the row does comes first.
     let activate = act("ui.activate", "Activate", "component").with(json!({ "component": id })).on(!active);
@@ -2461,6 +2496,29 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     {
         v.push(cmd(app, "sketch.spline.remove_point", "Remove Spline Point").with(json!({ "curve": spline.id, "point": point })));
     }
+    // #8131: a point that curves share, or that a coincident constraint holds, alone, detaches
+    // here too, not only from the badge that shows beside it while one of its curves is
+    // selected. Each click detaches one curve, the last drawn, and moves its end 10 px along it
+    // so the gap shows. An offset's output is passed over, as `sketch.detach_point` refuses it.
+    if let ([], [point]) = (curves.as_slice(), points.as_slice())
+        && let Some(pi) = ss.sketch.resolve_point(point)
+        && let Some(curve) = ss.sketch.curves.iter().enumerate().rev().find_map(|(ci, c)| {
+            (!ss.sketch.is_linked_curve(ci)
+                && ss.sketch.group_refusal(&c.id).is_none()
+                && !ss.sketch.offsets.iter().any(|o| o.outputs.iter().any(|id| id == &c.id))
+                && !ss.sketch.freeform_offsets.iter().any(|o| o.output == c.id)
+                && crate::sketch_tools::point_is_detachable_for_curve(&ss.sketch, ci, pi))
+            .then(|| c.id.clone())
+        })
+    {
+        let mut params = json!({ "curve": curve, "point": point });
+        if let Some(rect) = app.viewport.rect
+            && let Some(px_per_mm) = crate::sketch_tools::sketch_px_per_mm(&ss.plane, &crate::viewport::projection(app, rect))
+        {
+            params["distance"] = json!(10.0 / f64::from(px_per_mm.max(1e-3)));
+        }
+        v.push(cmd(app, "sketch.detach_point", "Detach Sketch Point").with(params));
+    }
     // Projected geometry is fixed by its source already.
     let projected = ents.iter().all(|e| {
         ss.sketch.curve_index(e).map_or_else(
@@ -2652,6 +2710,13 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.start("parts.resize");
             }
         }
+        "gear.edit" => {
+            if let Some(component) = id_of(&p, "component") {
+                crate::dialogs_gear::open(app, component);
+            } else {
+                app.start("gear.edit");
+            }
+        }
         "ui.appBarEdit" => crate::app_bar_custom::run(app, &p),
         "ui.appBarCustomize" | "ui.appBarReset" => app.start(&item.id),
         "ui.repeat" => {
@@ -2839,6 +2904,8 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 RenameWhat::Canvas(c)
             } else if let Some(v) = p.get("view").and_then(Value::as_str) {
                 RenameWhat::View(v.to_string())
+            } else if let Some(v) = p.get("selection").and_then(Value::as_str) {
+                RenameWhat::Selection(v.to_string())
             } else if let Some(j) = id_of(&p, "joint") {
                 RenameWhat::Joint(j)
             } else if let Some(s) = p.get("section").and_then(Value::as_str) {
@@ -3019,8 +3086,8 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::browser::redefine_sketch(app, id);
             }
         }
-        // Its entries are in its submenu.
-        "ui.replaceSketch" => {}
+        // Their entries are in their submenus.
+        "ui.replaceSketch" | "ui.sketchUsedBy" => {}
         "ui.replaceSketchFromFile" => {
             if let Some(id) = id_of(&p, "sketch") {
                 replace_sketch_from_file(app, id, at);
@@ -3579,18 +3646,32 @@ pub fn toggle_visibility(app: &mut SolveApp) {
     }
 }
 
-/// Rename what is selected (F2): one body, sketch or feature, construction plane, component
-/// picked in the browser, canvas, or a group whose Browser row was clicked.
+/// Rename what is selected (F2): one body, sketch or feature, construction plane, component,
+/// canvas or joint picked in the browser, or a group or saved view whose Browser row was clicked.
 pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
-    // A clicked group row takes precedence, as it does for V: groups have no selection of their own.
+    // A clicked group or saved view row takes precedence, as it does for V: they have no
+    // selection of their own.
     if let Some(g) = crate::browser::picked_group(app) {
         start_rename(app, RenameWhat::Group(g), at);
+        return true;
+    }
+    if let Some(v) = crate::browser::picked_view(app) {
+        start_rename(app, RenameWhat::View(v), at);
         return true;
     }
     // A clicked History folder too, as a double-click on it does: folders are not in the
     // selection either (#16213).
     if let ([], [g]) = (app.session.selection.as_slice(), app.tree.picked_timeline_groups.as_slice()) {
         start_rename(app, RenameWhat::TimelineGroup(*g), at);
+        return true;
+    }
+    // One joint picked in the browser or the History, with nothing else selected.
+    if app.session.selection.is_empty()
+        && app.tree.picked_components.is_empty()
+        && app.tree.picked_canvases.is_empty()
+        && let [j] = app.tree.picked_joints.as_slice()
+    {
+        start_rename(app, RenameWhat::Joint(*j), at);
         return true;
     }
     let what = match (app.session.selection.as_slice(), app.tree.picked_components.as_slice(), app.tree.picked_canvases.as_slice()) {
@@ -3655,6 +3736,7 @@ pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
         RenameWhat::TimelineGroup(g) => doc.timeline_groups.iter().find(|group| group.id == *g).map(|group| group.name.clone()).unwrap_or_default(),
         RenameWhat::Canvas(c) => doc.canvases.iter().find(|x| x.id == *c).map(|x| x.name.clone()).unwrap_or_default(),
         RenameWhat::View(v) => v.clone(),
+        RenameWhat::Selection(v) => v.clone(),
         RenameWhat::SavedSection(s) => s.clone(),
         RenameWhat::Joint(j) => doc.assembly.joints.iter().find(|x| x.id == *j).map(|x| x.name.clone()).unwrap_or_default(),
     };
@@ -3692,7 +3774,14 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
         RenameWhat::Group(g) => app.run("browser.rename_group", json!({ "group": g, "name": name })).map(|_| ()),
         RenameWhat::TimelineGroup(g) => app.run("timeline.rename_group", json!({ "group": g, "name": name })).map(|_| ()),
         RenameWhat::Canvas(c) => app.run("canvas.edit", json!({ "canvas": c, "name": name })).map(|_| ()),
-        RenameWhat::View(v) => app.run("view.rename", json!({ "view": v, "name": name })).map(|_| ()),
+        RenameWhat::View(v) => {
+            let renamed = app.run("view.rename", json!({ "view": v, "name": name })).map(|_| ());
+            if renamed.is_ok() {
+                crate::browser::follow_renamed_view(app, v, &name);
+            }
+            renamed
+        }
+        RenameWhat::Selection(v) => app.run("named_selection.rename", json!({ "selection": v, "name": name })).map(|_| ()),
         RenameWhat::SavedSection(s) => app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ()),
         RenameWhat::Joint(j) => app.run("joint.edit", json!({ "joint": j, "name": name })).map(|_| ()),
     };
@@ -3886,8 +3975,12 @@ pub fn dismiss_if_browser_took(app: &mut SolveApp) {
     app.set_status(tr!(app, "ui.context_menu_browser_took").to_owned(), false);
 }
 
+fn radial_active(app: &SolveApp) -> bool {
+    app.menu.radial && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app)
+}
+
 fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
-    app.menu.radial = target == Target::Viewport && app.preferences.radial_context_menu;
+    app.menu.radial = target == Target::Viewport && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app);
     app.menu.target = target;
     app.menu.opener = None;
     app.menu.shown = false;
@@ -4033,6 +4126,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::NamedView { name } => {
             doc.named_views.iter().any(|v| v.name == *name) || crate::browser::STANDARD_VIEWS.iter().any(|(label, _)| label == name)
         }
+        Target::NamedSelection { name } => doc.named_selections.iter().any(|x| x.name == *name),
         Target::Canvas { id } => doc.canvases.iter().any(|c| c.id == *id),
         Target::PointCloud { id } => doc.point_clouds.iter().any(|c| c.id == *id),
         // Shown or hidden, the browser lists it, in the Analysis folder while it has any plane.
@@ -4072,7 +4166,7 @@ pub fn describe(app: &SolveApp) -> Value {
     let Some(at) = app.viewport.context_menu else {
         return json!({ "open": false, "pending": app.menu.pending.is_some() });
     };
-    let mut radial = if app.menu.radial { radial_items(app) } else { Vec::new() };
+    let mut radial = if radial_active(app) { radial_items(app) } else { Vec::new() };
     show_current_keys(app, &mut radial);
     let mut rows = items(app, &app.menu.target);
     show_current_keys(app, &mut rows);
@@ -4120,7 +4214,7 @@ pub fn entries(app: &SolveApp, target: &Target) -> Vec<Item> {
 pub fn pick(app: &mut SolveApp, key: &str) -> Result<Value, String> {
     let Some(at) = app.viewport.context_menu else { return Err("no menu is open".into()) };
     let target = app.menu.target.clone();
-    let mut all = if app.menu.radial { radial_items(app) } else { Vec::new() };
+    let mut all = if radial_active(app) { radial_items(app) } else { Vec::new() };
     all.extend(entries(app, &target));
     let item =
         all.into_iter().find(|i| !i.is_sep() && !i.is_heading() && (i.id == key || i.label == key)).ok_or_else(|| format!("no menu item `{key}`"))?;
@@ -4188,6 +4282,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 /// Draw the open menu in `ctx`'s window and act on its picks and on clicks outside it.
 fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(at) = app.viewport.context_menu else { return };
+    if !app.preferences.radial_context_menu || crate::mouse_gesture::active(app) {
+        app.menu.radial = false;
+    }
     let target = app.menu.target.clone();
     let mut list = items(app, &target);
     show_current_keys(app, &mut list);
@@ -5035,6 +5132,86 @@ mod tests {
         assert_eq!(places(&h), left, "the spline runs through its other points");
     }
 
+    /// #8131: a right-click on the point two lines share offers Detach Sketch Point, which
+    /// detaches the last drawn line there and leaves a gap that shows. A free end isn't offered it.
+    #[test]
+    fn shared_point_context_menu_detaches_the_last_line() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let drawn = h.app.run("sketch.line", json!({"points":[[5,5],[25,5],[25,20]]})).unwrap();
+        let lines: Vec<String> = drawn["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
+        let [first, last] = lines.as_slice() else { panic!("two lines: {drawn}") };
+        let sid = h.app.session.active_sketch.unwrap();
+        let ends = |h: &crate::scenario::Harness, line: &str| {
+            let state = h.app.session.world_state().unwrap();
+            let sk = &state.sketch(sid).unwrap().sketch;
+            let ids = sk.curves[sk.curve_index(line).unwrap()].kind.point_ids();
+            (ids[0], ids[1], sk.point(ids[0]).unwrap(), sk.point(ids[1]).unwrap())
+        };
+        let (_, shared, _, corner) = ends(&h, first);
+        assert_eq!(ends(&h, last).0, shared, "the lines share their corner");
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 80.0;
+        h.settle();
+
+        h.step(&json!({"click":{"world":[5,5,0]},"button":"right"})).unwrap();
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchPoint { .. }]), "{:?}", h.app.session.selection);
+        assert!(items(&h.app, &Target::Viewport).iter().all(|item| item.id != "sketch.detach_point"), "a free end");
+        close(&mut h.app);
+
+        h.step(&json!({"click":{"world":[25,5,0]},"button":"right"})).unwrap();
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchPoint { .. }]), "{:?}", h.app.session.selection);
+        let menu = items(&h.app, &Target::Viewport);
+        let item = menu.iter().find(|item| item.id == "sketch.detach_point").expect("a shared point offers Detach Sketch Point");
+        assert_eq!(item.label, "Detach Sketch Point");
+        assert_eq!(item.params.as_ref().and_then(|p| p["curve"].as_str()), Some(last.as_str()), "the last drawn line goes");
+        assert!(item.enabled);
+        h.step(&json!({"click":{"handle":"menu:sketch.detach_point"}})).unwrap();
+
+        let (_, kept, _, still) = ends(&h, first);
+        let (start, _, moved, _) = ends(&h, last);
+        assert_eq!((kept, still), (shared, corner), "the first line keeps its corner");
+        assert_ne!(start, shared, "the last line has its own end now");
+        let gap = moved.dist(corner);
+        assert!(gap > 0.1 && gap < 10.0, "its end moved a few pixels along it: {gap} mm");
+        assert!((moved.x - 25.0).abs() < 1e-6 && moved.y > 5.0, "along the line, toward its other end: {moved:?}");
+    }
+
+    /// #8131: `sketch.detach_point` refuses an offset's output, so the corner two offset lines
+    /// share offers no Detach Sketch Point, while the corner of the lines they follow still does.
+    #[test]
+    fn offset_corner_context_menu_offers_no_detach() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let drawn = h.app.run("sketch.line", json!({"points":[[5,5],[25,5],[25,20]]})).unwrap();
+        let lines: Vec<String> = drawn["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
+        let offset = h.app.run("sketch.offset", json!({"curves":lines,"distance":3,"chain":true})).unwrap();
+        let outputs: Vec<String> = offset["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
+        let sid = h.app.session.active_sketch.unwrap();
+        let state = h.app.session.world_state().unwrap();
+        let sk = &state.sketch(sid).unwrap().sketch;
+        let ids = |line: &str| sk.curves[sk.curve_index(line).unwrap()].kind.point_ids();
+        let [a, b] = outputs.as_slice() else { panic!("two offset lines: {offset}") };
+        let corner = ids(a).into_iter().find(|p| ids(b).contains(p)).expect("the offset lines share their corner");
+        let corner = sk.point(corner).unwrap();
+        assert!((corner.x - 25.0).hypot(corner.y - 5.0) > 2.0, "the offset corner is apart: {corner:?}");
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 80.0;
+        h.settle();
+
+        h.step(&json!({"click":{"world":[corner.x,corner.y,0]},"button":"right"})).unwrap();
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchPoint { .. }]), "{:?}", h.app.session.selection);
+        assert!(items(&h.app, &Target::Viewport).iter().all(|item| item.id != "sketch.detach_point"), "an offset corner");
+        close(&mut h.app);
+
+        h.step(&json!({"click":{"world":[25,5,0]},"button":"right"})).unwrap();
+        let menu = items(&h.app, &Target::Viewport);
+        let item = menu.iter().find(|item| item.id == "sketch.detach_point").expect("the lines' own corner still offers it");
+        assert_eq!(item.params.as_ref().and_then(|p| p["curve"].as_str()), Some(lines[1].as_str()));
+    }
+
     #[test]
     fn transform_face_menu_accepts_a_single_curved_or_planar_face() {
         let mut h = crate::scenario::Harness::new();
@@ -5209,6 +5386,61 @@ mod tests {
             output.textures_delta.clear();
         }
         assert!(app.viewport.context_menu.is_none());
+    }
+
+    /// #25764: pressing a SpaceMouse Compact side button mapped to Fit/Home with radial menus
+    /// disabled must only run the mapped view action and never open a radial or context menu, even
+    /// if an emulated Secondary click arrives alongside it.
+    #[test]
+    fn spacemouse_side_button_with_radial_disabled_runs_action_without_opening_menu() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.look_at_anim = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.settle();
+        assert!(!h.app.preferences.radial_context_menu, "radial context menu stays off by default");
+
+        let device = "hid 256f:c635";
+        h.app.space_mouse.device = Some(device.into());
+        h.app.preferences.space_mouse_buttons.insert(
+            device.into(),
+            [(1, crate::space_mouse::ButtonJob::View("fit".into())), (2, crate::space_mouse::ButtonJob::View("home".into()))].into(),
+        );
+        let point = h.at(&json!({"world":[0,0,0]})).unwrap();
+        let pos = pos2(point[0] as f32, point[1] as f32);
+
+        for (mask, label) in [(0b01, "Button 1 Fit"), (0b10, "Button 2 Home")] {
+            h.app.cam.distance = 500.0;
+            let before = h.app.cam;
+            let now = h.ctx.input(|i| i.time) + 1.0;
+            let mut raw = egui::RawInput {
+                focused: true,
+                time: Some(now),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, modifiers: egui::Modifiers::NONE },
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: false, modifiers: egui::Modifiers::NONE },
+                ],
+                ..Default::default()
+            };
+            let seen = crate::space_mouse::Buttons {
+                device: Some(device.into()),
+                down: crate::space_mouse::ButtonSet::from_mask(mask),
+                taps: crate::space_mouse::ButtonSet::from_mask(mask),
+                ..Default::default()
+            };
+            crate::space_mouse::buttons_hook(&mut h.app, &h.ctx, seen, &mut raw);
+            h.frame_with(raw.events);
+            assert_ne!(h.app.cam, before, "{label} changed the camera");
+            assert!(h.app.viewport.context_menu.is_none(), "{label} must not open a context menu");
+            assert!(!h.app.menu.radial, "{label} must keep radial menu off");
+        }
+
+        // Even if `radial` was somehow latched while the preference is off, `open_target` / `describe` keep it off.
+        h.app.menu.radial = true;
+        open_for(&mut h.app, pos, Target::Viewport);
+        assert!(!h.app.menu.radial);
+        assert!(describe(&h.app)["radial"].as_array().unwrap().is_empty());
     }
 
     #[test]
