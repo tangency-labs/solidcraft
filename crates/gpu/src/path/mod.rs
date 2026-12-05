@@ -87,6 +87,8 @@ const PUNCTUAL_COUNTER_BYTES: u64 = 24;
 // paths (any systematic error such as an ambiguous boundary origin) fails the job.
 const FAILURE_FRACTION: f64 = 1e-6;
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// Below this many uploaded bytes `make_resident` does not wait for the device.
+const UPLOAD_WAIT_BYTES: u64 = 64 * 1024;
 // Software Vulkan drivers can compile a pipeline at its first dispatch, which on a cold
 // shader cache exceeds the per-dispatch hang timeout. Setup dispatches once with no work
 // and allows this longer wait, so jobs keep the short one.
@@ -250,6 +252,77 @@ struct Context {
     layout: wgpu::BindGroupLayout,
     // Device-level warm start of the work quanta (see `dispatch::Warm`).
     warm: dispatch::Warm,
+    // The film and denoiser buffers of the last finished job, for the next one of the same shape.
+    film_pool: std::sync::Mutex<FilmPool>,
+}
+
+/// Retained GPU film storage is bounded: a job whose buffers exceed this many bytes in total
+/// leaves nothing behind, so a one-off large image never pins its working set.
+const FILM_POOL_LIMIT_BYTES: u64 = 2 << 30;
+
+/// What a job's film buffers depend on besides their byte sizes: a different shape frees the pool.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+struct FilmShape {
+    width: u32,
+    height: u32,
+    filter: bool,
+    adaptive: bool,
+}
+
+/// One GPU-private film buffer with the (size, usage) it is pooled under.
+#[derive(Clone)]
+struct FilmEntry {
+    size: u64,
+    usage: wgpu::BufferUsages,
+    buffer: wgpu::Buffer,
+}
+
+/// Only the buffers of the last job that ended: the next job takes every entry out (so two jobs
+/// never hold the same buffer), and gives its own back when its `Task` is dropped.
+#[derive(Default)]
+struct FilmPool {
+    shape: FilmShape,
+    entries: Vec<FilmEntry>,
+}
+
+/// The film buffers one job draws from the pool or creates. A buffer taken from the pool holds
+/// the previous job's contents: [`FilmLease::zero`] clears it in the queue before any work of this
+/// job (a fresh buffer is zero already). The queue runs submissions in order, so work of a job
+/// that was cancelled while still draining finishes before the clear.
+#[derive(Default)]
+struct FilmLease {
+    spare: Vec<FilmEntry>,
+    reused: Vec<wgpu::Buffer>,
+    lent: Vec<FilmEntry>,
+}
+impl FilmLease {
+    fn take(&mut self, device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        let usage = usage | wgpu::BufferUsages::COPY_DST;
+        let buffer = if let Some(index) = self.spare.iter().position(|entry| entry.size == size && entry.usage == usage) {
+            let entry = self.spare.swap_remove(index);
+            self.reused.push(entry.buffer.clone());
+            entry.buffer
+        } else {
+            // A size that is not in the pool: the shape changed, so what is left is not coming back.
+            self.spare.clear();
+            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+        };
+        self.lent.push(FilmEntry { size, usage, buffer: buffer.clone() });
+        buffer
+    }
+    /// Submit the clears of the reused buffers, ahead of everything this job submits next.
+    fn zero(&mut self, context: &Context) -> Result<()> {
+        self.spare.clear();
+        if self.reused.is_empty() {
+            return Ok(());
+        }
+        let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("path film clear") });
+        for buffer in self.reused.drain(..) {
+            encoder.clear_buffer(&buffer, 0, None);
+        }
+        context.queue.submit([encoder.finish()]);
+        Ok(())
+    }
 }
 
 /// Identity of a prepared environment table: it depends on the decoded source only, never on
@@ -293,7 +366,24 @@ impl Context {
     fn clear_scene_cache(&self) {
         let evicted = self.scene_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let resources = std::mem::take(&mut *self.resource_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        drop((evicted, resources));
+        let film = std::mem::take(&mut *self.film_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        drop((evicted, resources, film));
+    }
+    /// The pooled film buffers when the job has the pool's shape; otherwise they are freed here,
+    /// before the job allocates anything.
+    fn lease_film(&self, shape: FilmShape) -> FilmLease {
+        let pool = std::mem::take(&mut *self.film_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let spare = if pool.shape == shape && self.healthy.load(Ordering::Acquire) { pool.entries } else { Vec::new() };
+        FilmLease { spare, reused: Vec::new(), lent: Vec::new() }
+    }
+    /// Keep a finished job's film buffers for the next one, unless the device failed or they are
+    /// too large to leave allocated.
+    fn return_film(&self, shape: FilmShape, entries: Vec<FilmEntry>) {
+        let bytes: u64 = entries.iter().map(|entry| entry.size).sum();
+        let keep = bytes <= FILM_POOL_LIMIT_BYTES && self.healthy.load(Ordering::Acquire);
+        let kept = FilmPool { shape, entries: if keep { entries } else { Vec::new() } };
+        let previous = std::mem::replace(&mut *self.film_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner), kept);
+        drop(previous);
     }
     fn lookup_or_evict_prepared_scene(&self, key: &scene::PreparedKey) -> Option<PreparedScene> {
         if !self.healthy.load(Ordering::Acquire) {
@@ -412,10 +502,15 @@ impl Context {
                 return Err(error);
             }
         };
-        let submission = self.queue.submit([]);
-        self.wait(submission, TIMEOUT)?;
         let geometry_bytes = fresh_upload.as_ref().map_or(0, |(upload, ..)| (upload.geometry.len() + upload.nodes.len()) as u64);
         let uploaded = [geometry_bytes, texture_bytes.len() as u64, environment_bytes.len() as u64];
+        // A real upload is flushed and waited for here, so the first dispatch of the job is not timed
+        // with it. Placeholders and cached resources leave nothing worth a round trip: their few bytes
+        // go out with the job's own first submission.
+        if uploaded.iter().sum::<u64>() > UPLOAD_WAIT_BYTES {
+            let submission = self.queue.submit([]);
+            self.wait(submission, TIMEOUT)?;
+        }
         drop(fresh_upload);
         let scene_cache_hit = cached_scene.is_some();
         if !scene_cache_hit {
@@ -644,6 +739,7 @@ impl Executor {
             clamped_photon_glass: std::sync::OnceLock::new(),
             scene_cache,
             warm,
+            film_pool: Default::default(),
             resource_cache,
             mesh_memo: scene::MeshMemo::default(),
             #[cfg(test)]
@@ -1293,6 +1389,9 @@ struct Task {
     cancel: CancelToken,
     uniform: wgpu::Buffer,
     accumulation: wgpu::Buffer,
+    /// Film and denoiser buffers of this job, handed back to the context pool when it is dropped.
+    film: Vec<FilmEntry>,
+    film_shape: FilmShape,
     pages: Vec<image_pages::FilmPage>,
     /// Pages whose first dispatch has run under error scopes (see [`Task::dispatch`]).
     validated_pages: Vec<bool>,
@@ -1350,6 +1449,13 @@ struct Task {
     #[cfg(test)]
     resident_uploads: (u64, u64, u64),
 }
+impl Drop for Task {
+    fn drop(&mut self) {
+        // Work this job still has in flight (a cancelled drain) is ordered before the clear of the
+        // next job that takes these buffers, on the same queue.
+        self.context.return_film(self.film_shape, std::mem::take(&mut self.film));
+    }
+}
 impl Task {
     fn new(context: Arc<Context>, scene: ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Self> {
         Self::new_with_page_rows(context, scene, request, options, cancel, None)
@@ -1369,6 +1475,15 @@ impl Task {
         request = trace_request(&request, options)?;
         let opaque_scene = use_opaque_pipeline(&scene, options);
         let has_textures = request.textures.is_some();
+        // The previous job's film buffers, when this one has their shape; anything else is freed
+        // now, before this job uploads or allocates.
+        let film_shape = FilmShape {
+            width: request.width,
+            height: request.height,
+            filter: options.denoise || options.denoise_diagnostics,
+            adaptive: options.adaptive.is_some(),
+        };
+        let mut lease = context.lease_film(film_shape);
         let (origin, cache_key) = context.identify(&scene, request.camera.target, options.nested_media, &cancel)?;
         validate_punctual_origin(options, origin)?;
         let aging = options.aging.gpu_layers([origin.x, origin.y, origin.z])?;
@@ -1459,12 +1574,12 @@ impl Task {
             let mut pages = scene::reserved(page_layout.page_count() as usize)?;
             for window in page_layout.windows() {
                 cancel.check()?;
-                let accumulation = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("path accumulation page"),
-                    size: page_layout.buffer_bytes(window.core_pixels)?,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                });
+                let accumulation = lease.take(
+                    device,
+                    "path accumulation page",
+                    page_layout.buffer_bytes(window.core_pixels)?,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                );
                 let mut entries: Vec<_> = [&uniform, &triangles, &nodes, &accumulation, &environment]
                     .iter()
                     .enumerate()
@@ -1493,6 +1608,7 @@ impl Task {
                     &accumulation,
                     options.adaptive.is_some(),
                     page_layout,
+                    &mut lease,
                     &cancel,
                 )?)
             } else {
@@ -1507,8 +1623,13 @@ impl Task {
                 return Err(error);
             }
         };
-        let submission = context.queue.submit([]);
-        context.wait(submission, TIMEOUT)?;
+        // Reused film buffers are zeroed in the queue, ahead of everything this job submits. Nothing
+        // waits here: the first dispatch (or a warm-up below) waits for them with its own work.
+        if let Err(error) = checked_creation(&context.device, || lease.zero(&context)) {
+            context.clear_scene_cache();
+            return Err(error);
+        }
+        let film = std::mem::take(&mut lease.lent);
         let upload_ms = resident.upload_ms + uploading.elapsed().as_secs_f64() * 1000.0;
         log::info!("gpu-path BVH {bvh_ms:.3} ms (cached={cache_hit}), upload {upload_bytes} bytes in {upload_ms:.3} ms");
         cancel.check()?;
@@ -1550,6 +1671,8 @@ impl Task {
             cancel,
             uniform,
             accumulation,
+            film,
+            film_shape,
             validated_pages: vec![false; pages.len()],
             validated_batch: false,
             #[cfg(test)]

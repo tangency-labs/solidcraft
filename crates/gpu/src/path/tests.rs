@@ -8799,6 +8799,64 @@ fn sample_batching_benchmark() {
     }
 }
 
+/// The film and denoiser buffers of a finished job serve the next one of the same shape, and the
+/// film it renders is the one a fresh allocation gives, bit for bit, even when the buffers were
+/// dirtied by a job that was dropped in the middle of its samples. Jobs alive together never
+/// share a buffer.
+#[test]
+fn film_pool_hands_buffers_to_the_next_job_without_changing_its_film() {
+    let Some(executor) = executor() else { return };
+    let context = &executor.context;
+    let scene = sphere(white());
+    let image = request(40);
+    for denoise in [false, true] {
+        let options = JobOptions { samples: 6, max_depth: 3, seed: 9, denoise, ..Default::default() };
+        let render = |image: &ImageRequest, options: JobOptions, samples: u32| {
+            let mut task = Task::new(context.clone(), scene.clone(), image.clone(), options, CancelToken::default()).unwrap();
+            for _ in 0..samples {
+                task.complete_sample().unwrap();
+            }
+            task
+        };
+        let bits = |task: &Task| {
+            let film = task.read_linear().unwrap();
+            let mut bits: Vec<u32> = film.iter().flatten().map(|v| v.to_bits()).collect();
+            if let Some(denoiser) = &task.denoiser {
+                bits.extend(denoiser.read_filtered(task, false).unwrap().iter().flatten().map(|v| v.to_bits()));
+            }
+            bits
+        };
+        context.clear_scene_cache();
+        assert!(context.film_pool.lock().unwrap().entries.is_empty());
+        let fresh = render(&image, options, options.samples);
+        let expected = bits(&fresh);
+        assert!(!fresh.film.is_empty());
+        drop(fresh);
+        assert!(!context.film_pool.lock().unwrap().entries.is_empty(), "denoise={denoise}: a finished job leaves its buffers behind");
+        // A job that stops after two samples (a cancelled drain) leaves dirty buffers.
+        let mut other = image.clone();
+        other.camera.yaw += 0.7;
+        let abandoned = render(&other, JobOptions { seed: 4, ..options }, 2);
+        let dirty: Vec<_> = abandoned.film.iter().map(|entry| entry.buffer.clone()).collect();
+        drop(abandoned);
+        let reused = render(&image, options, options.samples);
+        assert!(reused.film.iter().all(|entry| dirty.contains(&entry.buffer)), "denoise={denoise}: the next job takes the pooled buffers");
+        assert!(context.film_pool.lock().unwrap().entries.is_empty(), "the pool gives everything it holds to one job");
+        assert_eq!(bits(&reused), expected, "denoise={denoise}: a reused film must equal a fresh one exactly");
+        // While `reused` is alive, a second job gets buffers of its own.
+        let beside = render(&image, options, options.samples);
+        assert!(beside.film.iter().all(|entry| !reused.film.iter().any(|other| other.buffer == entry.buffer)));
+        assert_eq!(bits(&beside), expected, "denoise={denoise}: so does a job that runs next to another");
+        // A different size frees the pool instead of keeping both sets.
+        let larger = ImageRequest { width: 48, height: 48, ..image.clone() };
+        drop((reused, beside));
+        assert!(!context.film_pool.lock().unwrap().entries.is_empty());
+        let resized = render(&larger, options, 1);
+        assert!(resized.film.iter().all(|entry| dirty.iter().all(|old| *old != entry.buffer)));
+        assert!(context.film_pool.lock().unwrap().entries.is_empty());
+    }
+}
+
 /// Every film page is dispatched under error scopes once, its first time, and never again: a
 /// paged film validates its later pages too, and a sample costs no scope push or pop.
 #[test]

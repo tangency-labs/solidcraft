@@ -186,7 +186,8 @@ impl Resources {
         size: u64,
         adaptive_preview: bool,
     ) -> Result<Self> {
-        Self::build(context, path_uniform, scene, accumulation, size, adaptive_preview, None, &CancelToken::default())
+        let mut lease = super::FilmLease::default();
+        Self::build(context, path_uniform, scene, accumulation, size, adaptive_preview, None, &mut lease, &CancelToken::default())
     }
 
     pub(super) fn new_for_layout(
@@ -196,9 +197,11 @@ impl Resources {
         accumulation: &wgpu::Buffer,
         adaptive_preview: bool,
         layout: super::image_pages::Layout,
+        lease: &mut super::FilmLease,
         cancel: &CancelToken,
     ) -> Result<Self> {
-        Self::build(context, path_uniform, scene, accumulation, u64::from(layout.max_window_pixels()) * 16, adaptive_preview, Some(layout), cancel)
+        let size = u64::from(layout.max_window_pixels()) * 16;
+        Self::build(context, path_uniform, scene, accumulation, size, adaptive_preview, Some(layout), lease, cancel)
     }
 
     fn build(
@@ -209,18 +212,14 @@ impl Resources {
         size: u64,
         adaptive_preview: bool,
         layout: Option<super::image_pages::Layout>,
+        lease: &mut super::FilmLease,
         cancel: &CancelToken,
     ) -> Result<Self> {
         let pipelines = Pipelines::shared(context, cancel)?;
         let device = &context.device;
         let error_scopes = scopes(device);
-        let buffer = |label, bytes| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
+        let mut buffer = |label, bytes| {
+            lease.take(device, label, bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST)
         };
         let input = layout.filter(|layout| layout.is_paged()).map(|layout| buffer("denoise gathered film window", size * u64::from(layout.planes)));
         let accumulation = input.as_ref().unwrap_or(accumulation);
