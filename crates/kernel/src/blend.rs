@@ -10,9 +10,6 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
-mod keep_edge;
-pub use keep_edge::fillet_keep_edge;
-
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop, OrientedEdge, Shell, Surface};
 use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
@@ -177,13 +174,18 @@ impl Faces {
 /// for a closed edge (both ends at one vertex) or one that does not end at `v`.
 pub(crate) fn leaving(rec: &Brep, e: usize, v: u32) -> Option<Vec3> {
     let edge = rec.edges.get(e)?;
-    let [a, b] = edge.vertices;
+    leaving_on(edge.vertices, edge.parameters(), edge.interval, v)
+}
+
+/// [`leaving`] of an edge from `vertices[0]` to `vertices[1]` on `curve` over `interval`.
+pub(crate) fn leaving_on(vertices: [u32; 2], curve: &Curve, interval: [f64; 2], v: u32) -> Option<Vec3> {
+    let [a, b] = vertices;
     if a == b {
         None
     } else if a == v {
-        curve_tangent(edge.parameters(), edge.interval[0])
+        curve_tangent(curve, interval[0])
     } else if b == v {
-        curve_tangent(edge.parameters(), edge.interval[1]).map(|t| t * -1.0)
+        curve_tangent(curve, interval[1]).map(|t| t * -1.0)
     } else {
         None
     }
@@ -263,7 +265,9 @@ pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
 /// as for [`concave_overflow_round`].
 pub(crate) fn or_carried_on(plain: Result<Body>, body: &Body, edges: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Body> {
     match (plain, edges) {
-        (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_))), [pick]) => concave_overflow_round(body, *pick, reach, blend)?.ok_or(e),
+        (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
+            concave_overflow_round(body, *pick, reach, blend)?.ok_or(e)
+        }
         (plain, _) => plain,
     }
 }
@@ -317,7 +321,7 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         Ok((b, gone)) => Ok((closed(body, b)?, gone)),
         // Just past the largest round that fits, SMLib fails it as an operation (its status 1001)
         // rather than sizing it as too large, as it does the chamfer ([`chamfer_carrying_face`]).
-        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_))) => match edges {
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => match edges {
             [pick] => {
                 let code = crate::failure::code_for(&e);
                 match concave_overflow_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))? {
@@ -379,8 +383,78 @@ fn blended_within(body: &Body, slab: &Body, rounded: &Body, keep: &Body, bounds:
     crate::boolean(rounded, &waste, crate::BoolOp::Cut).ok()?
 }
 
-/// A step of [`carried_on_round`] that failed, and why.
-type FailedStep = (&'static str, String);
+/// A step of [`carried_on_round`] that failed, why, and the failed call of the solidcore wrapper
+/// it failed with where `why` is that call's words ([`KernelError::Wrapper`]).
+type FailedStep = (&'static str, String, Option<KernelError>);
+
+/// The failure of a blend carried on past its flat face, at the step `what`, for `why`: where the
+/// step failed with a call of the solidcore wrapper whose words are `why`, that call with its
+/// error kept whole, said after the step (#25053). The same words either way.
+fn carried_on_failure((what, why, cause): FailedStep) -> KernelError {
+    let words = format!("the blend runs off the flat face beside its edge, and building it with that face carried on failed {what}");
+    match cause {
+        Some(KernelError::Wrapper { call, error, note }) if crate::wrapper_words(&call, &error, &note) == why => {
+            KernelError::Wrapper { call: format!("{words}: {call}"), error, note }
+        }
+        _ => KernelError::Failed(format!("{words}: {why}")),
+    }
+}
+
+/// Whether `rounded` (the blend of `carried`, which extended `c_face` past its outline) built by
+/// rolling off `e`'s other face (`other`) onto a sharp edge of `other`: `other` has no surviving
+/// face in `rounded` and the blend face meets `other`'s far edge (parallel to `along`) at an
+/// angle past half the kernel's angle tolerance from `other`'s normal (0.25°, whereas an exact fit
+/// is tangent to `other` within that bound and edge-contact rollover is at least 0.5°).
+fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carried: &Body, rounded: &Body, along: [f64; 3]) -> Result<bool> {
+    use crate::history::FaceOrigin;
+    let Some(other) = rec.faces_of(e).into_iter().map(|f| f as usize).find(|&f| f != c_face) else {
+        return Ok(false);
+    };
+    let (Some(ch), Some(rh)) = (carried.history(), rounded.history()) else {
+        return Ok(false);
+    };
+    let on_carried = |orig: usize| {
+        ch.faces
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.origins.contains(&FaceOrigin::Face { operand: 0, face: orig }))
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>()
+    };
+    let other_on_carried = on_carried(other);
+    let survives = |f: usize| rh.faces.iter().any(|rf| rf.origins.contains(&FaceOrigin::Face { operand: 0, face: f }));
+    if other_on_carried.iter().any(|&oc| survives(oc)) {
+        return Ok(false);
+    }
+    let own_on_carried = on_carried(c_face);
+    let rf = Faces::of(rounded)?;
+    let mut candidates = Vec::new();
+    for (bf, prov) in rh.faces.iter().enumerate() {
+        if !prov.origins.iter().any(|o| matches!(o, FaceOrigin::Edge { operand: 0, .. })) {
+            continue;
+        }
+        for u in rf.uses(bf) {
+            let ue = u.edge as usize;
+            let adj = rf.faces_of(ue);
+            let touches_own = adj.iter().any(|&af| {
+                rh.faces
+                    .get(af as usize)
+                    .is_some_and(|p| own_on_carried.iter().any(|&oc| p.origins.contains(&FaceOrigin::Face { operand: 0, face: oc })))
+            });
+            if !touches_own {
+                candidates.push((bf, ue));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+    let (Some(bform), Some(rform)) = (body.ops_body(), rounded.ops_body()) else {
+        return Ok(false);
+    };
+    solidcore_ops::rolled_off_other_face(&bform.0, &bform.1, other, &rform.0, &rform.1, &candidates, along)
+        .map_err(|err| crate::body::ops_failure("checking the rolled face", err))
+}
 
 /// [`concave_overflow_round`]'s steps.
 fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
@@ -401,14 +475,11 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
     // The step `what` failed with `cause`; or gave nothing.
     let failed = |what: &'static str| {
         move |cause: KernelError| -> Option<FailedStep> {
-            let why = match cause {
-                KernelError::Failed(why) => why,
-                other => other.to_string(),
-            };
-            Some((what, without_fit_note(&why)))
+            let why = without_fit_note(&cause.failed_words().unwrap_or_else(|| cause.to_string()));
+            Some((what, why, Some(cause)))
         }
     };
-    let nothing = |what: &'static str| -> Option<FailedStep> { Some((what, "it gave no body".to_owned())) };
+    let nothing = |what: &'static str| -> Option<FailedStep> { Some((what, "it gave no body".to_owned(), None)) };
     let volume = |x: &Body| crate::measure(x).map(|m| m.volume);
     // A face whose carried-on blend fails at a step gives way to the edge's other face. `None`:
     // the blend itself fails with the face carried on, so carrying it on does not apply.
@@ -421,6 +492,8 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
         let what = "joining the slab to the body";
         let carried = crate::boolean(body, &slab, crate::BoolOp::Union).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
         let rounded = blend(&carried).map_err(|_| None)?;
+        let rolled_onto_other =
+            rolled_off_other_face(body, &rec, e, c.face, &carried, &rounded, c.along).map_err(failed("checking the rolled face"))?;
         let what = "cutting the carried-on body from the blended one";
         let fill = crate::boolean(&rounded, &carried, crate::BoolOp::Cut).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
         // the face itself, by its index, for its sheet
@@ -455,11 +528,26 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
             Err(first) => (blended_within(body, &slab, &rounded, &keep, bounds, room).ok_or(first)?, false),
         };
         let joined = closed(body, joined).map_err(failed("checking that the result is closed"))?;
+        if rolled_onto_other {
+            let carried_survives = if history {
+                joined
+                    .history()
+                    .is_some_and(|h| h.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face: c.face })))
+            } else {
+                let what = "checking the carried face";
+                let jform = joined.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into())).map_err(failed(what))?;
+                solidcore_ops::plane_face_survives(&jform.0, c.origin, c.along, c.across)
+                    .map_err(|err| failed(what)(crate::body::ops_failure(what, err)))?
+            };
+            if !carried_survives {
+                return Err(None);
+            }
+        }
         let what = "measuring the result";
         if volume(&joined).map_err(failed(what))? > volume(body).map_err(failed(what))? {
             Ok(if history { over_body_alone(joined, body, e) } else { joined.without_history() })
         } else {
-            Err(Some(("checking that the result adds material", "it adds none".to_owned())))
+            Err(Some(("checking that the result adds material", "it adds none".to_owned(), None)))
         }
     };
     let mut first: Option<FailedStep> = None;
@@ -472,10 +560,10 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
             }
         }
     }
-    let Some((what, why)) = first else { return Ok(None) };
-    Err(KernelError::Failed(format!(
-        "the blend runs off the flat face beside its edge, and building it with that face carried on failed {what}: {why}"
-    )))
+    match first {
+        Some(step) => Err(carried_on_failure(step)),
+        None => Ok(None),
+    }
 }
 
 /// What a refusal of a setback too short for its corner says before the least that builds (in
@@ -1037,7 +1125,7 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
                     None
                 };
             }
-            Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_))) => {
+            Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => {
                 // The initial midpoint can fail below a working band. Keep the upper
                 // interval for exploration, as with an unvalidated estimate. Its width
                 // fits in 14 bits, within the remaining calls' initial cap of 2^21.
@@ -1168,6 +1256,18 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     crate::blend_smlib::chamfer(body, edges, distance)
 }
 
+/// A tangent conic fillet with a setback on each adjacent face.
+pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
+    body.require_brep("fillet")?;
+    if !distances.into_iter().all(|d| d.is_finite() && d > 1e-6 && d < 1e6) {
+        return Err(KernelError::Invalid("fillet distances must be positive".into()));
+    }
+    if edges.is_empty() || edges.len() > 1000 {
+        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    }
+    crate::blend_smlib::fillet_two_distances(body, edges, distances, flip)
+}
+
 pub use solidcraft_kernel_api::ChamferSide;
 
 /// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
@@ -1200,7 +1300,7 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
     match (chamfer(body, edges, distance), edges) {
         // Just past the largest that fits, SMLib fails the chamfer as an operation (its status
         // 1001) rather than sizing it as too large; the error kinds say no more than that.
-        (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_))), [pick]) => {
+        (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
             concave_overflow_round(body, *pick, distance, |carried| chamfer(carried, &[*pick], distance))?.ok_or(e)
         }
         (plain, _) => plain,
@@ -1221,7 +1321,7 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
     match (chamfer_sides(body, edges, d1, side, flip), edges) {
         // As the equal chamfer: past its face SMLib refuses it as too large, and just past the
         // largest that fits it fails it as an operation (its status 1001).
-        (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_))), [pick]) => {
+        (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
             // Deliberate: where the first face cannot be told, SMLib's refusal stands.
             let Some(first) = first_face_normal(body, *pick, flip) else { return Err(e) };
             // The reach sizes only the slab the flat face is carried on as (four times the
@@ -1853,7 +1953,7 @@ pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelErr
     );
     let error = match e {
         KernelError::Invalid(m) => KernelError::Invalid(m + &why),
-        KernelError::Failed(m) => KernelError::Failed(m + &why),
+        e @ (KernelError::Failed(_) | KernelError::Wrapper { .. }) => e.failed_and(&why),
         KernelError::TooLarge(m) => KernelError::TooLarge(m + &why),
         e => e,
     };
@@ -2029,7 +2129,7 @@ mod tests {
     #[test]
     fn a_concave_chamfer_just_past_its_face_builds() {
         let body = boss_on_rounded_plate();
-        assert!(matches!(chamfer(&body, &[BOSS_EDGE], 7.02), Err(KernelError::Failed(_))));
+        assert!(matches!(chamfer(&body, &[BOSS_EDGE], 7.02), Err(KernelError::Wrapper { .. })));
         let before = crate::measure(&body).unwrap().volume;
         let mut last = before;
         for d in [7.0, 7.01, 7.02, 7.05, 7.1, 8.0] {
@@ -2050,7 +2150,7 @@ mod tests {
     #[test]
     fn a_concave_round_just_past_its_face_builds() {
         let body = boss_on_rounded_plate();
-        assert!(matches!(fillet(&body, &[BOSS_EDGE], 5.32), Err(KernelError::Failed(_))));
+        assert!(matches!(fillet(&body, &[BOSS_EDGE], 5.32), Err(KernelError::Wrapper { .. })));
         let (fits, _) = fillet_removing(&body, &[BOSS_EDGE], 5.29, FilletTurn::Mitre).unwrap();
         let plain = fillet(&body, &[BOSS_EDGE], 5.29).unwrap();
         assert_eq!(crate::encode_native_body(&fits).unwrap(), crate::encode_native_body(&plain).unwrap());
@@ -2394,8 +2494,11 @@ mod tests {
         for c in [10.01, 10.02, 12.0] {
             let r = c * half.tan();
             let plain = fillet(&body, &[WALL_EDGE], r);
-            // in the 60° wedge the ball 12 from the edge reaches the top's sharp end and rolls on it
-            let onto_edge = wedge == 60.0 && c == 12.0;
+            // the ball 12 from the edge reaches the top's sharp end and rolls on it (#24374: its
+            // direction from that end is 15.5°, 9.6° and 5.7° off the top's normal in the 60°,
+            // 90° and 120° wedges); 10.01 and 10.02 from it, it lies within the kernel's angle
+            // tolerance (0.5°) of that normal and SMLib refuses it
+            let onto_edge = c == 12.0;
             match &plain {
                 Ok(_) if onto_edge => {}
                 Err(KernelError::TooLarge(_)) if !onto_edge => {}
@@ -2452,7 +2555,8 @@ mod tests {
 
     /// With the wall's side leaning back 30° (a wedge of 120°) a blend stands over the wall's
     /// foot, behind the line of the edge, and is whole there: where it runs past the top's end
-    /// it continues the blend SMLib builds below it.
+    /// it continues the blend SMLib builds below it; the round 12 from the edge rolls on the
+    /// top's sharp end ([`wall_round_on_the_tops_end`]).
     #[test]
     fn a_blend_in_a_wedge_wider_than_square_is_whole_over_the_other_face() {
         wall_blends_run_on_past_the_tops_end(120.0);
@@ -2460,8 +2564,8 @@ mod tests {
 
     /// With the wall's side upright, or leaning 30° over the top (wedges of 90° and 60°), no
     /// blend stands behind the line of the edge, and the blends run on past the top's end as
-    /// they did, but for the 60° round 12 from the edge, whose ball rolls on the top's sharp
-    /// end ([`wall_round_on_the_tops_end`]).
+    /// they did, but for the round 12 from the edge, whose ball rolls on the top's sharp end
+    /// ([`wall_round_on_the_tops_end`]).
     #[test]
     fn a_blend_in_a_wedge_up_to_square_runs_on_past_its_face() {
         for wedge in [90.0, 60.0] {
@@ -2583,6 +2687,20 @@ mod tests {
         assert_eq!(across_x, 4, "two of the four edges, for either flip");
     }
 
+    /// (#25844) A two-distance chamfer on two symmetric upright edges sharing the front face of a
+    /// box removes the exact prism volume `2 * (1/2 * d1 * d2 * h)` and keeps the body symmetric
+    /// across x = 0 (`center_of_mass.x == 0`), instead of applying d1 on the front face on one
+    /// edge and d2 on the other.
+    #[test]
+    fn two_distance_chamfer_on_symmetric_upright_edges_is_symmetric() {
+        let body = crate::box_solid(Vec3::new(-10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let edges = [Vec3::new(-10.0, 0.0, 5.0), Vec3::new(10.0, 0.0, 5.0)];
+        let out = chamfer_sides(&body, &edges, 3.0, ChamferSide::Distance(1.0), false).unwrap();
+        let m = crate::measure(&out).unwrap();
+        assert!((m.volume - 1970.0).abs() < 1e-6, "volume {} vs 1970.0", m.volume);
+        assert!(m.centroid.x.abs() < 1e-9, "asymmetric chamfer: centroid {:?}", m.centroid);
+    }
+
     /// With 5 along the boss, 6.38 along the plate is the largest that fits the plate's face (its
     /// contact at x 32.4994) and is SMLib's body; 6.4 SMLib fails as an operation and 6.45 it
     /// refuses as too large. Carried on they build, and the chamfer grows with its first distance
@@ -2592,7 +2710,7 @@ mod tests {
         let body = boss_on_rounded_plate();
         let side = ChamferSide::Distance(5.0);
         let plain = |d: f64| chamfer_sides(&body, &[BOSS_EDGE], d, side, false);
-        assert!(matches!(plain(6.4), Err(KernelError::Failed(_))));
+        assert!(matches!(plain(6.4), Err(KernelError::Wrapper { .. })));
         assert!(matches!(plain(6.45), Err(KernelError::TooLarge(_))));
         let fits = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 6.38, side, false).unwrap();
         assert_eq!(crate::encode_native_body(&fits).unwrap(), crate::encode_native_body(&plain(6.38).unwrap()).unwrap());
@@ -2763,7 +2881,7 @@ mod tests {
         assert!((24.0 * section(5.0, steep).2 - fits).abs() < 1e-4, "{fits}");
 
         let angle = 45f64.to_radians();
-        assert!(matches!(plain(6.45, angle), Err(KernelError::Failed(_))));
+        assert!(matches!(plain(6.45, angle), Err(KernelError::Wrapper { .. })));
         assert!(matches!(plain(8.0, angle), Err(KernelError::TooLarge(why)) if why.contains("the largest distance that fits is")));
         let (largest, mut last) = carried(6.43, angle);
         assert_eq!(crate::encode_native_body(&largest).unwrap(), crate::encode_native_body(&plain(6.43, angle).unwrap()).unwrap());
@@ -2797,10 +2915,145 @@ mod tests {
         let body = boss_on_rounded_plate();
         let side = ChamferSide::Distance(12.0);
         let plain = chamfer_sides(&body, &[BOSS_EDGE], 6.0, side, false).unwrap_err();
-        assert!(matches!(&plain, KernelError::Failed(why) if why.contains("reach past the rails")), "{plain}");
+        assert!(matches!(&plain, KernelError::Wrapper { .. }) && plain.to_string().contains("reach past the rails"), "{plain}");
         let kept = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 6.0, side, false).unwrap_err();
         assert_eq!(kept.to_string(), plain.to_string());
         assert_eq!(std::mem::discriminant(&kept), std::mem::discriminant(&plain));
+    }
+
+    /// One error of each kind the solidcore wrapper gives ([`solidcraft_smlib::Error`]), the
+    /// statuses its words name among them, and the blend failure SMLib gives the two-sided chamfer
+    /// of [`a_two_sided_chamfer_that_is_not_carried_on_keeps_smlibs_error`] (its status 1001).
+    fn wrapper_errors() -> Vec<solidcraft_smlib::Error> {
+        use solidcore_ops::Error as Ops;
+        use solidcraft_smlib::Error as E;
+        let body = boss_on_rounded_plate();
+        let (sb, _) = crate::native::smlib_body_ordered(&body).unwrap();
+        let tol = body.size() * 0.05 + 1e-3;
+        let pick = [BOSS_EDGE.x, BOSS_EDGE.y, BOSS_EDGE.z];
+        let blend_failed = sb.chamfer_sides(&[pick], tol, 6.0, solidcraft_smlib::ChamferSecond::Distance(12.0), [0.0, 0.0, 1.0]).unwrap_err();
+        let E::Refused(refusal) = &blend_failed else { panic!("{blend_failed:?}") };
+        let at = [1.0, 2.0, 3.0];
+        vec![
+            E::RefusedWithDiagnostic { refusal: refusal.clone(), diagnostic: "the kernel's statement".into() },
+            blend_failed,
+            E::Status(1001),
+            E::Status(1007),
+            E::Status(1025),
+            E::Argument,
+            E::Empty,
+            E::NotSolid,
+            E::NoMatch { point: 0 },
+            E::Ambiguous { point: 1 },
+            E::NoRoom,
+            E::WallsTouch,
+            E::OutlineTouches { at, detail: "the kernel's failure".into() },
+            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None },
+            E::SetbackTooShort { least: 1.5, at: Some(at), builds: true },
+            E::WallFolds { largest: Some(0.25), at: None },
+            E::Unsupported,
+            E::DraftCutsThrough { at, depth: 0.5 },
+            E::BlendsNotFollowed { exact: true, why: "a surface that cannot be continued".into() },
+            E::CornerUnsupported { why: Some("four edges".into()), at: Some(at) },
+            E::FaceClosesToPoint { at: Some(at) },
+            E::TurnRefused { room: false, why: "a curved side edge".into(), at: Some(at) },
+            E::CornerRefused { corner: 2 },
+            E::NoEffect,
+            E::ToolStopsShort,
+            E::NotExact,
+            E::Corner { why: solidcraft_smlib::sweeps::CornerRefusal::Apart, at },
+            E::Exception,
+            E::Record(solidcraft_smlib::import::Unsupported::NotYet("a part")),
+            E::Solidcore("smlib_chamfer_sides: the kernel's failure".into()),
+            E::Refused(Ops::Status(1001)),
+            E::Refused(Ops::NoRoom),
+            E::RefusedWithDiagnostic { refusal: Ops::NotSolid, diagnostic: "the shell is open".into() },
+            E::Rejected { operation: "blend::chamfer", reason: "the distance is not positive" },
+            E::Internal("smlib_chamfer_sides: index out of bounds".into()),
+            E::NotOneFoot { found: 2 },
+            E::Unported("a corner of this kind"),
+            E::Cancelled("smlib_chamfer_sides"),
+        ]
+    }
+
+    /// A failed call of the solidcore wrapper reads as the operation's failure, the call, then the
+    /// wrapper's error in its own words (a panic the wrapper caught as the kernel's internal
+    /// error), and a blend's tangent chain it cannot end at is said after them as after any other
+    /// failure: for every kind of error, the same words as a failure built from the text (#25053).
+    #[test]
+    fn a_failed_wrapper_call_reads_as_the_call_then_the_wrappers_words() {
+        const CALL: &str = "SMLib chamfer: operation";
+        let next = Some(Vec3::new(1.0, 2.0, 3.0));
+        let errors = wrapper_errors();
+        assert!(errors[1].to_string().starts_with("the blend failed (status 1001): "), "{}", errors[1]);
+        for e in errors {
+            let made = KernelError::smlib(CALL, e.clone());
+            let text = match &e {
+                solidcraft_smlib::Error::Internal(m) => KernelError::Internal(format!("{CALL}: {m}")),
+                e => KernelError::Failed(format!("{CALL}: {e}")),
+            };
+            assert_eq!(made.to_string(), text.to_string(), "{e:?}");
+            assert_eq!(with_continuation(made, next).to_string(), with_continuation(text, next).to_string(), "{e:?}");
+        }
+    }
+
+    /// A failed call of the solidcore wrapper keeps the wrapper's error whole, next to the call,
+    /// also with a tangent chain said after it, and the status it stands for is read from that
+    /// error's fields: exactly the errors whose words name status 1001 stand for 1001, so the
+    /// chamfer's scale search starts where its match on the words started. Words alone stand for
+    /// no status, also the wrapper's free text: a call that is not a blend words a solidcore-ops
+    /// status in it where the kernel gives no statement (#25053).
+    #[test]
+    fn a_failed_wrapper_call_keeps_its_error_and_its_status_by_type() {
+        const CALL: &str = "SMLib chamfer: operation";
+        let text = KernelError::smlib(CALL, solidcraft_smlib::Error::Solidcore("smlib_copy: solidcore failed (status 1001)".into()));
+        assert_eq!(text.wrapper_status(), None);
+        for e in wrapper_errors() {
+            let made = KernelError::smlib(CALL, e.clone());
+            if let solidcraft_smlib::Error::Internal(_) = e {
+                assert!(matches!(made, KernelError::Internal(_)), "{made:?}");
+                continue;
+            }
+            assert!(matches!(&made, KernelError::Wrapper { call, error, note } if call == CALL && **error == e && note.is_empty()), "{made:?}");
+            let continued = with_continuation(made.clone(), Some(Vec3::new(1.0, 2.0, 3.0)));
+            assert!(matches!(&continued, KernelError::Wrapper { error, note, .. } if **error == e && !note.is_empty()), "{continued:?}");
+            for err in [&made, &continued] {
+                assert_eq!(err.wrapper_status() == Some(1001), err.to_string().contains("(status 1001)"), "{err:?}");
+                assert_eq!(err.failed_words().map(|w| format!("the operation failed: {w}")), Some(err.to_string()));
+            }
+        }
+        assert_eq!(KernelError::Failed("SMLib chamfer: operation: the blend failed (status 1001): x".into()).wrapper_status(), None);
+    }
+
+    /// A blend carried on past its flat face that fails at a step with a failed call of the
+    /// solidcore wrapper keeps that call's error, and its status, after the step: the same words
+    /// as before it was kept. A step whose words lost their fit note, or that failed otherwise,
+    /// fails in words (#25053).
+    #[test]
+    fn a_carried_on_blend_failing_at_a_step_keeps_the_steps_wrapper_error() {
+        const WHAT: &str = "joining the slab to the body";
+        let said = |why: &str| {
+            format!(
+                "the operation failed: the blend runs off the flat face beside its edge, and building it with that face carried on failed {WHAT}: {why}"
+            )
+        };
+        let step = KernelError::smlib("SMLib boolean: union", solidcraft_smlib::Error::Status(1001));
+        let why = step.failed_words().unwrap();
+        let failed = carried_on_failure((WHAT, why.clone(), Some(step)));
+        assert_eq!(failed.to_string(), said(&why));
+        assert_eq!(failed.wrapper_status(), Some(1001));
+        let noted = with_continuation(KernelError::smlib("SMLib boolean: union", solidcraft_smlib::Error::Status(1001)), Some(Vec3::ZERO));
+        let why = noted.failed_words().unwrap();
+        let failed = carried_on_failure((WHAT, why.clone(), Some(noted)));
+        assert_eq!((failed.to_string(), failed.wrapper_status()), (said(&why), Some(1001)));
+        let fit = solidcraft_smlib::Error::Solidcore("blend: the round is too large; the largest radius that fits is 2 mm".into());
+        let step = KernelError::smlib("SMLib fillet: operation", fit);
+        let why = without_fit_note(&step.failed_words().unwrap());
+        assert!(!why.contains("2 mm"), "{why}");
+        let failed = carried_on_failure((WHAT, why.clone(), Some(step)));
+        assert!(matches!(&failed, KernelError::Failed(_)) && failed.to_string() == said(&why), "{failed:?}");
+        let failed = carried_on_failure((WHAT, "it gave no body".into(), None));
+        assert_eq!(failed, KernelError::Failed(said("it gave no body").trim_start_matches("the operation failed: ").to_owned()));
     }
 
     /// The first face is the second of the pair only where it leans more, the first where they
@@ -4133,6 +4386,59 @@ mod tests {
 
             let removed = vol_before - crate::measure(&both_done).unwrap().volume;
             assert!((removed - both_chamfers_removed).abs() < 1e-4, "at ({cx}, {cy}): {removed} vs {both_chamfers_removed}");
+        }
+    }
+
+    /// core#3429: an open square tube sharing its sheet body with a separate circular tube.
+    fn square_and_circular_tubes() -> Body {
+        let p = [Vec2::new(0.0, 0.0), Vec2::new(80.0, 0.0), Vec2::new(80.0, 80.0), Vec2::new(0.0, 80.0)];
+        let square = (0..4).map(|i| Seg2::Line { a: p[i], b: p[(i + 1) % 4] }).collect();
+        let pi = std::f64::consts::PI;
+        let circle = vec![
+            Seg2::Arc { center: Vec2::new(35.0, 35.0), radius: 15.0, start: 0.0, sweep: pi },
+            Seg2::Arc { center: Vec2::new(35.0, 35.0), radius: 15.0, start: pi, sweep: pi },
+        ];
+        crate::extrude_sheet(&Plane::XY, &[square, circle], 0.0, 10.0).unwrap()
+    }
+
+    #[test]
+    fn a_corner_chamfer_beside_a_separate_circular_tube_builds() {
+        let body = square_and_circular_tubes();
+        let pick = [Vec3::new(0.0, 0.0, 5.0)];
+        let faces = body.faces(0.01).unwrap().len();
+        let open = body.validity();
+        for d in [2.0, 5.0, 9.0, 20.0] {
+            let made = [
+                ("equal", crate::chamfer(&body, &pick, d)),
+                ("two distances", crate::chamfer_sides(&body, &pick, d, crate::ChamferSide::Distance(d), false)),
+                ("carrying", crate::chamfer_sides_carrying_face(&body, &pick, d, crate::ChamferSide::Distance(d), false)),
+            ];
+            for (how, made) in made {
+                let made = made.unwrap_or_else(|e| panic!("{how} {d}: {e}"));
+                assert_eq!(made.validity(), open, "{how} {d}");
+                assert_eq!(made.faces(0.01).unwrap().len(), faces + 1, "{how} {d}");
+            }
+        }
+        let too_large = crate::chamfer(&body, &pick, 85.0).map(|_| ()).unwrap_err().to_string();
+        assert!(too_large.contains("that fits"), "{too_large}");
+    }
+
+    /// An L-bracket with 35 mm inside legs rounded at r = 36 (past both inside faces) must stay
+    /// refused with SMLib's largest fitting radius (34.9), rather than carrying one face on and
+    /// rolling onto the other's sharp top edge; at r = 35 it fits both faces exactly.
+    #[test]
+    fn an_l_bracket_inside_bend_past_both_faces_is_refused() {
+        let foot = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 5.0)).unwrap();
+        let wall = crate::box_solid(Vec3::ZERO, Vec3::new(5.0, 20.0, 40.0)).unwrap();
+        let bracket = crate::boolean(&foot, &wall, crate::BoolOp::Union).unwrap().unwrap();
+        let pick = [Vec3::new(5.0, 10.0, 5.0)];
+        let (fit, _) = fillet_removing(&bracket, &pick, 35.0, FilletTurn::Mitre).unwrap();
+        let want = 7500.0 + 20.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 35.0 * 35.0;
+        assert!((crate::measure(&fit).unwrap().volume - want).abs() < 1e-6);
+        let err = fillet_removing(&bracket, &pick, 36.0, FilletTurn::Mitre).unwrap_err();
+        match err {
+            KernelError::TooLarge(why) => assert!(why.contains("34.9"), "{why}"),
+            other => panic!("expected TooLarge naming 34.9, got {other:?}"),
         }
     }
 }

@@ -253,7 +253,7 @@ pub struct WeldCreateParams {
     /// Welding symbol built from the settings; validated using the geometry record's rules.
     #[serde(default)]
     #[schemars(with = "Option<SymbolSchema>")]
-    pub symbol: Option<solidcraft_geom::weld::Weld>,
+    pub symbol: Option<solidcraft_feature_weld::symbol_drawing::Weld>,
 }
 
 /// Non-destructive testing of one weld.

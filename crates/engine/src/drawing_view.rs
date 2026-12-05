@@ -19,7 +19,6 @@ use std::sync::Arc;
 use solidcore_record::{Plane, Vec2};
 use solidcraft_doc::config::RowKey;
 use solidcraft_doc::drawing::cutting_line::SectionKind;
-use solidcraft_doc::drawing::dimension::Dimension;
 use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy, View, ViewKind};
 use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_doc::drawing_view::{Exploded, HiddenBody, Pose, Shows, StudyStep, ViewConfiguration};
@@ -418,6 +417,7 @@ pub struct Choice {
     exploded: Exploded,
     pose: Vec<(u64, Vec<u64>)>,
     study: Option<StudyStep>,
+    study_evaluates: bool,
 }
 
 impl Choice {
@@ -434,7 +434,7 @@ impl Choice {
             ViewConfiguration::Active => None,
             ViewConfiguration::Row(row) => Some(row),
         };
-        Choice { configuration, exploded: view.exploded.value, pose, study }
+        Choice { configuration, exploded: view.exploded.value, pose, study, study_evaluates: false }
     }
 
     /// Whether it draws the design as it places its parts, as the default choice does.
@@ -443,13 +443,13 @@ impl Choice {
     }
 
     /// Whether making its copy evaluates the design, so only its view's job makes it, off the window's
-    /// thread ([`crate::drawing_scene::Job::run`]). A row of the configuration table does: on a key
-    /// ([`ViewSessions::choice`]) it is a row other than the one the design is in, or one the design no
-    /// longer has, and putting it on the copy evaluates the design. A position or an exploded view
-    /// doesn't: it only moves parts already built (0.02-0.38 ms a copy on the test assemblies), so any
-    /// reader makes it, the window's frame paths included.
+    /// thread ([`crate::drawing_scene::Job::run`]). A row of the configuration table or a motion
+    /// study with configuration/parameter keyframes does: on a key ([`ViewSessions::choice`]) it
+    /// changes configuration or parameter values and rebuilds the design. A plain position,
+    /// joint-only study, or exploded view doesn't: it only moves parts already built (0.02-0.38 ms
+    /// a copy on the test assemblies), so any reader makes it, the window's frame paths included.
     pub fn evaluates(&self) -> bool {
-        self.row().is_some()
+        self.row().is_some() || self.study_evaluates
     }
 
     /// The row of the configuration table its copy is put in, if any; on a key, see
@@ -491,7 +491,8 @@ impl<'a> ViewSessions<'a> {
     pub fn choice(&self, view: &ResolvedView) -> Choice {
         let choice = Choice::of(view);
         let own = |row: &u64| self.placed.doc.configs.active_row().is_some_and(|active| active.id == *row) && self.matches();
-        Choice { configuration: choice.configuration.filter(|row| !own(row)), ..choice }
+        let study_evaluates = choice.study.and_then(|at| at.drawn(&self.placed.doc.assembly.studies)).is_some_and(|(m, _)| m.has_model_keys());
+        Choice { configuration: choice.configuration.filter(|row| !own(row)), study_evaluates, ..choice }
     }
 
     /// Whether the design is still in its active row ([`solidcraft_doc::Document::configuration_matches`]):
@@ -595,6 +596,10 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
     let study = choice.study.and_then(|at| at.drawn(&copy.doc.assembly.studies)).map(|(m, step)| (m.clone(), step));
     let (want, given): (Vec<(u64, Vec<f64>)>, BTreeSet<(u64, usize)>) = match study {
         Some((m, step)) => {
+            if m.has_model_keys() {
+                crate::cmd::motion::apply_study_model_step(&mut copy, &m, f64::from(step), crate::drawing_scene::CMD)
+                    .map_err(|_| Unmeasured::NotPosed)?;
+            }
             let m = crate::cmd::motion::resolve_study(&copy, &m, crate::drawing_scene::CMD).map_err(|_| Unmeasured::NotPosed)?;
             (values_at(&copy, &m, f64::from(step), crate::drawing_scene::CMD).map_err(|_| Unmeasured::NotPosed)?, keyed(&m))
         }
@@ -822,7 +827,7 @@ pub fn measured<'a>(
         Some(cut) if matches!(cut.line.kind(), SectionKind::Full | SectionKind::Offset) => Cow::Owned(sectioned(&set, cut)?),
         _ => set,
     };
-    let extents = measure(&set, &view.basis)?;
+    let extents = measure(&set, &view.drawn())?;
     Ok((set, extents))
 }
 
@@ -1020,11 +1025,12 @@ pub fn frame(basis: Plane, scale: Scale, model: &Aabb2, centre: Vec2, cmd: &str)
 
 /// The frame saved view `view` draws through, its middle at `centre` on paper: [`frame`]'s, the
 /// model's middle there, except a detail view's, whose boundary's centre is there, so the region
-/// it shows sits on its place whatever else the model holds.
+/// it shows sits on its place whatever else the model holds. Through its basis turned
+/// ([`ResolvedView::drawn`]); a detail view is never turned, nor drawn from a turned view.
 pub fn view_frame(view: &ResolvedView, model: &Aabb2, centre: Vec2, cmd: &str) -> Result<ViewFrame> {
     match view.detail {
         Some(boundary) => ViewFrame::new(view.basis, view.scale.value, boundary.centre(), centre).map_err(|e| bad(cmd, e.to_string())),
-        None => frame(view.basis, view.scale.value, model, centre, cmd),
+        None => frame(view.drawn(), view.scale.value, model, centre, cmd),
     }
 }
 
@@ -1057,7 +1063,7 @@ pub fn on_sheet(s: &Session, drawing: &Drawing, id: u64, cmd: &str) -> Result<On
     on_sheet_from(&mut ViewSessions::new(s), drawing, id, cmd)
 }
 
-/// Where a saved view puts what it draws on its sheet ([`dimension_view_on_sheet`]).
+/// Where a saved view puts what it draws on its sheet ([`view_on_sheet`]).
 pub(crate) struct ViewOnSheet {
     /// The frame its records are laid out through, centred on the view.
     pub frame: ViewFrame,
@@ -1067,23 +1073,25 @@ pub(crate) struct ViewOnSheet {
     pub size: Vec2,
     /// The line group its lines and records are drawn in.
     pub line_group: LineGroup,
+    /// Its turn on its sheet, in degrees anticlockwise: what is laid out on its own axes turns by it.
+    pub rotation: f64,
 }
 
-/// Where the view of `dimension` puts what it draws on its sheet, as the sheet draws it: its frame,
-/// centre, sheet size and line group, measured from where the design places its parts ([`on_sheet`];
-/// an occurrence move not captured yet is left out). A full section places what points at the model
+/// Where view `id` of `d` puts what it draws on its sheet, as the sheet draws it, for a dimension or a
+/// note on the view: its frame, centre, sheet size and line group, measured from where the design
+/// places its parts ([`on_sheet`]; an occurrence move not captured yet is left out). A full section places what points at the model
 /// as any view does; the edges its cut makes have no model references (#13046).
 /// A missing or unsupported view, or one with nothing to measure, returns
 /// [`crate::drawing_scene::NOT_DRAWN`]. A view that draws no model edges, a flat
 /// pattern view ([`no_model_edges`]), has no place for what points at the model
-/// ([`crate::drawing_scene::NO_PLACE`]).
-pub(crate) fn dimension_view_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension, cmd: &str) -> std::result::Result<ViewOnSheet, &'static str> {
+/// ([`crate::drawing_scene::NO_PLACE`]). `points_at_model` says whether what asks does, as the
+/// sheet's rule reads it: a dimension always, a note when it has leaders.
+pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: bool, cmd: &str) -> std::result::Result<ViewOnSheet, &'static str> {
     use crate::drawing_scene::{NO_PLACE, NOT_DRAWN, designed};
-    let id = dimension.view;
     let copy = (!s.pending_moves.is_empty()).then(|| designed(s));
     let s = copy.as_ref().unwrap_or(s);
     let view = d.resolve_view(id).map_err(|_| NOT_DRAWN)?;
-    if d.view(id).and_then(no_model_edges).is_some() {
+    if points_at_model && d.view(id).and_then(no_model_edges).is_some() {
         return Err(NO_PLACE);
     }
     if not_drawable_apart(&view).is_some() || not_cut_yet(&view).is_some() {
@@ -1096,18 +1104,18 @@ pub(crate) fn dimension_view_on_sheet(s: &Session, d: &Drawing, dimension: &Dime
     else {
         return Err(NOT_DRAWN);
     };
-    Ok(ViewOnSheet { frame: through, centre, size, line_group: view.line_group.value })
+    Ok(ViewOnSheet { frame: through, centre, size, line_group: view.line_group.value, rotation: view.rotation })
 }
 
 /// [`on_sheet`], drawn from `sessions`: one read of several views makes each copy once.
 pub fn on_sheet_from(sessions: &mut ViewSessions, drawing: &Drawing, id: u64, cmd: &str) -> Result<OnSheet> {
     let view = drawn_view(sessions.placed, drawing, id).map_err(|e| bad(cmd, e.to_string()))?;
     if let Some(of) = &view.flat {
-        return flat_on_sheet(drawing, id, &flat(sessions.placed, of, cmd), cmd);
+        return flat_on_sheet(drawing, id, &flat(sessions.placed, of, view.rotation, cmd), cmd);
     }
     let centre = drawing.view_centre(id).map_err(|e| bad(cmd, e.to_string()))?;
     let shown = shown_by(sessions, &view);
-    let measured = measured(&shown, &view).map(|(set, e)| (e, shows(&set, &view.basis, &e, view.reference_shown_percent)));
+    let measured = measured(&shown, &view).map(|(set, e)| (e, shows(&set, &view.drawn(), &e, view.reference_shown_percent)));
     placed(&view, measured, centre, cmd)
 }
 
@@ -1189,6 +1197,12 @@ impl Room {
     pub fn holds(&self, boundary: &Aabb2) -> bool {
         let space = self.space.inflated(EPS);
         space.contains(boundary.min) && space.contains(boundary.max) && self.clear_of_block(boundary)
+    }
+
+    /// The room that keeps `by` from this one's border and block: the space pulled in by `by` on every side and
+    /// the block grown by `by`. A view this room holds is `by` clear of both.
+    pub fn inset(&self, by: f64) -> Room {
+        Room { space: self.space.inflated(-by), block: self.block.map(|block| block.inflated(by)) }
     }
 }
 
@@ -1356,5 +1370,36 @@ mod tests {
         let result = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || sectioned(&set, &cut)).unwrap();
         assert!(result.cut.is_empty());
         assert!(result.uncut.as_deref().is_some_and(|why| why.contains("cancelled")), "{:?}", result.uncut);
+    }
+
+    #[test]
+    fn copy_for_config_only_study_applies_model_keys_and_evaluates() {
+        let mut s = Session::default();
+        s.execute("parameters.add", &serde_json::json!({"name": "len", "expression": "50 mm"})).unwrap();
+        s.execute("component.create", &serde_json::json!({"name": "Part"})).unwrap();
+        s.execute("solid.box", &serde_json::json!({"length": "len", "width": 10, "height": 10})).unwrap();
+        s.execute("component.activate", &serde_json::json!({"component": "root"})).unwrap();
+        s.execute("config.configure", &serde_json::json!({"params": ["len"]})).unwrap();
+        s.execute("config.row", &serde_json::json!({"name": "Small", "values": {"param:len": "20 mm"}})).unwrap();
+        s.execute("motion.study", &serde_json::json!({"name": "ModelOnly", "steps": 10, "configs": [{"step": 0, "config": "Small"}]})).unwrap();
+        s.execute("motion.study", &serde_json::json!({"name": "NoModel", "steps": 10, "configs": []})).unwrap();
+
+        let drw = s.execute("drawing.create", &serde_json::json!({})).unwrap();
+        let sheet = drw["sheets"][0]["id"].clone();
+        let view_str = s.execute("drawing.view.base", &serde_json::json!({"sheet": sheet, "scale": "1:1"})).unwrap()["view"].clone();
+        s.execute("drawing.view.edit", &serde_json::json!({"view": view_str, "set": {"pose": {"study": "ModelOnly", "step": 5}}})).unwrap();
+        let view_id = s.doc.drawings[0].views[0].id;
+        let view = s.doc.drawings[0].resolve_view(view_id).unwrap();
+
+        let choice = ViewSessions::new(&s).choice(&view);
+        assert!(choice.evaluates(), "model-keyed study should require evaluation");
+        let copy = copy_for(&s, &choice).unwrap();
+        assert_eq!(copy.session.doc.param("len").map(|p| p.expr.as_str()), Some("20 mm"));
+        let bounds = copy.session.model.state().bodies[0].outline_bounds();
+        assert!((bounds.max.x - bounds.min.x - 20.0).abs() < 1e-6, "expected 20 mm rebuilt box, got {bounds:?}");
+
+        s.execute("drawing.view.edit", &serde_json::json!({"view": view_str, "set": {"pose": {"study": "NoModel", "step": 5}}})).unwrap();
+        let plain_view = s.doc.drawings[0].resolve_view(view_id).unwrap();
+        assert!(!ViewSessions::new(&s).choice(&plain_view).evaluates(), "joint/non-model study stays lightweight");
     }
 }

@@ -2,6 +2,7 @@
 //! form: the kernel's [`solidcore::geom::axial_section::axial_section`] on records' numbers
 //! (#17496, #17498, #17499, #17500). Ops converts.
 
+pub use solidcore::geom::axial_section::AxisSpread;
 use solidcore::geom::axial_section::{
     self as k, AxialPiece as KPiece, CommonAxis as KCommonAxis, Revolved as KRevolved,
 };
@@ -193,6 +194,37 @@ pub fn screw_speed_range(
         pitch,
         &points,
     )
+}
+
+/// How `points` lie about the line through `axis_point` along `axis_dir`, with `normals` of the
+/// surfaces they lie on (the kernel's [`k::spread_about_axis`]): their least and greatest
+/// distance from it, the widest turn about it with none of them in it, and the most a normal
+/// leans along it. `None` for a number that is not finite, a direction of no length or no points.
+#[must_use]
+pub fn spread_about_axis(
+    axis_point: [f64; 3],
+    axis_dir: [f64; 3],
+    points: &[[f64; 3]],
+    normals: &[[f64; 3]],
+) -> Option<AxisSpread> {
+    let points: Vec<Vec3> = points.iter().map(|&p| vec(p)).collect();
+    let normals: Vec<Vec3> = normals.iter().map(|&n| vec(n)).collect();
+    k::spread_about_axis(vec(axis_point), vec(axis_dir), &points, &normals)
+}
+
+/// `count` points `radius` from the line through `axis_point` along `axis_dir`, at `level` along
+/// it, evenly round it (the kernel's [`k::points_round_axis`]). `None` for a number that is not
+/// finite or a direction of no length.
+#[must_use]
+pub fn points_round_axis(
+    axis_point: [f64; 3],
+    axis_dir: [f64; 3],
+    level: f64,
+    radius: f64,
+    count: usize,
+) -> Option<Vec<[f64; 3]>> {
+    let points = k::points_round_axis(vec(axis_point), vec(axis_dir), level, radius, count)?;
+    Some(points.into_iter().map(|p| [p.x, p.y, p.z]).collect())
 }
 
 /// Whether the plane through `plane_point` square to `plane_normal` holds the axis of `on`

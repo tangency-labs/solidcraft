@@ -85,6 +85,11 @@ pub(crate) fn current() -> Option<Arc<Scope>> {
     CURRENT.with(|c| c.borrow().clone())
 }
 
+/// The mode this thread's work is checked under, `None` outside [`validating`].
+pub(crate) fn current_mode() -> Option<Validation> {
+    CURRENT.with(|c| c.borrow().as_deref().map(|s| s.mode))
+}
+
 /// Run `f` in `scope` (one [`current`] gave on another thread), restoring this thread's own
 /// afterwards, also when `f` panics.
 pub(crate) fn within<R>(scope: Option<Arc<Scope>>, f: impl FnOnce() -> R) -> R {
@@ -138,23 +143,64 @@ pub(crate) fn skipped() -> bool {
 /// the end names the step and any operand that already failed the check.
 #[derive(Debug)]
 pub(crate) struct Unchecked {
-    record: std::sync::Weak<solidcore_record::brep::Brep>,
+    of: Of,
     /// The step, as its own refusal names it (`SMLib fillet`).
     what: String,
-    /// The records of the bodies the step combined (to name one that already fails the check): let
-    /// go once the check takes them.
-    operands: std::sync::Mutex<Option<Vec<Arc<Record>>>>,
+    /// The bodies the step combined (to name one that already fails the check): let go once the
+    /// check takes them.
+    operands: std::sync::Mutex<Option<Vec<Operand>>>,
+}
+
+/// Whose check an [`Unchecked`] is: a record's, or a body another kernel holds (its record not
+/// read to say so).
+#[derive(Debug)]
+enum Of {
+    Record(std::sync::Weak<Record>),
+    Held(std::sync::Weak<crate::held::HeldCell>),
+}
+
+/// An operand of a step left unchecked: its record, or the body another kernel holds, whose
+/// record is read only should the step's result fail its check.
+#[derive(Debug)]
+enum Operand {
+    Record(Arc<Record>),
+    Held(Arc<crate::held::HeldCell>),
+}
+
+impl Operand {
+    #[track_caller]
+    fn record(&self) -> &Arc<Record> {
+        match self {
+            Operand::Record(r) => r,
+            Operand::Held(h) => h.record(std::panic::Location::caller()),
+        }
+    }
 }
 
 impl Unchecked {
-    pub(crate) fn new(record: &Arc<Record>, what: &str, operands: &[&Body]) -> Unchecked {
-        let operands = operands.iter().map(|b| b.record.arc().clone()).collect();
-        Unchecked { record: Arc::downgrade(record), what: what.to_string(), operands: std::sync::Mutex::new(Some(operands)) }
+    pub(crate) fn new(record: &crate::body::RecordCell, what: &str, operands: &[&Body]) -> Unchecked {
+        let operands = operands
+            .iter()
+            .map(|b| match &b.record {
+                crate::body::RecordCell::Held(h) => Operand::Held(h.clone()),
+                r => Operand::Record(r.arc().clone()),
+            })
+            .collect();
+        let of = match record {
+            crate::body::RecordCell::Held(h) => Of::Held(Arc::downgrade(h)),
+            r => Of::Record(Arc::downgrade(r.arc())),
+        };
+        Unchecked { of, what: what.to_string(), operands: std::sync::Mutex::new(Some(operands)) }
     }
 
     /// The step's operands, taken (once), when this is `record`'s.
-    fn take(&self, record: &Arc<solidcore_record::brep::Brep>) -> Option<Vec<Arc<Record>>> {
-        if !std::ptr::eq(self.record.as_ptr(), Arc::as_ptr(record)) {
+    fn take(&self, record: &crate::body::RecordCell) -> Option<Vec<Operand>> {
+        let mine = match (&self.of, record) {
+            (Of::Held(w), crate::body::RecordCell::Held(h)) => std::ptr::eq(w.as_ptr(), Arc::as_ptr(h)),
+            (Of::Held(_), _) | (Of::Record(_), crate::body::RecordCell::Held(_)) => false,
+            (Of::Record(w), r) => std::ptr::eq(w.as_ptr(), Arc::as_ptr(r.arc())),
+        };
+        if !mine {
             return None;
         }
         self.operands.lock().ok().and_then(|mut r| r.take())
@@ -197,10 +243,38 @@ pub(crate) fn check_decoded(what: &str, record: &Record) -> Result<DecodedCheck>
 /// a copy of the form, so the token over this thread's work stops it. A record the import refuses
 /// goes to [`check_decoded`], which says why.
 fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
+    if let Some(held) = held_check(body) {
+        return held;
+    }
     match body.smlib().and_then(|b| b.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))) {
         Ok(copy) => copy.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib(format!("{what}: check"), e)),
         Err(_) => check_decoded(what, body.record()),
     }
+}
+
+/// The check of a body another kernel holds, by that kernel
+/// ([`solidcraft_kernel_api::HeldBody::check`]), no record read; `None` when no other kernel holds
+/// it or its kernel gives no check (the record is checked then). A check that cannot run is the
+/// error why.
+fn held_check(body: &Body) -> Option<Result<DecodedCheck>> {
+    let held = body.held_body()?;
+    // (the whole body, at the rigor the work runs at: the same check solidcore runs on its own)
+    let rigor = crate::rigor::rigor();
+    let given = crate::guard("held body check", || held.check(None, rigor).transpose().map_err(KernelError::from)).transpose()?;
+    Some(given.map(|v| match v {
+        solidcraft_kernel_api::Validity::Valid => DecodedCheck::Valid,
+        solidcraft_kernel_api::Validity::Invalid(why) => DecodedCheck::Refused(why),
+    }))
+}
+
+/// What `body`'s check says, as the loopback kernel answers its held bodies' checks: the check
+/// [`check_kept`] runs, on solidcore's form of the body.
+#[cfg(feature = "backend-loopback")]
+pub(crate) fn validity(body: &Body) -> Result<solidcraft_kernel_api::Validity> {
+    Ok(match check_imported("SMLib", body)? {
+        DecodedCheck::Valid => solidcraft_kernel_api::Validity::Valid,
+        DecodedCheck::Refused(why) => solidcraft_kernel_api::Validity::Invalid(why),
+    })
 }
 
 /// What a step says of a result SMLib's check refuses, naming the operands (the input of a
@@ -255,6 +329,19 @@ fn test_names(text: &str) -> Option<Vec<&str>> {
 /// Whole test names: other tests of the same classes (a cusp, a kink) say something about the shape.
 const STORAGE_TESTS: &[&str] = &["SmBSplineCurve::Test #15 Bad Repeated CPts", "SmPolarConversion::Test #3 Angles"];
 
+/// Imported STEP/IGES solids frequently carry a tight fillet/trim spline that trips SMLib's
+/// curvature-cusp warning (`Test #13` / `Test #14 Bad CurveCusp`) on untouched faces far from
+/// the user's edit. Unlike [`STORAGE_TESTS`], these are NEVER waived by string match alone:
+/// [`inherited_untouched_curve_cusps`] accepts them ONLY when (1) every operand's check succeeds,
+/// (2) the result's cusp count does not exceed the operands' total cusp count, and (3)
+/// [`failing_check_local`] proves zero failures on every face and edge created or modified by the
+/// operation according to its [`crate::history::History`].
+const INHERITED_CURVE_CUSP_TESTS: &[&str] = &["SmBSplineCurve::Test #13 Bad CurveCusp", "SmBSplineCurve::Test #14 Bad CurveCusp"];
+
+fn matches_named_test(name: &str, list: &[&str]) -> bool {
+    list.iter().any(|t| name.strip_prefix(t).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')))
+}
+
 /// Whether `detail`, the check of a step's result, fails only [`STORAGE_TESTS`] an operand's check
 /// (`operands`, as [`refuses`] takes them) fails too. A boolean, round or shell that carries
 /// the curves of such a part over untouched makes a result that fails the same tests, which says
@@ -265,14 +352,91 @@ pub(crate) fn inherited(detail: &str, operands: &[solidcraft_smlib::Result<solid
     let Some(names) = test_names(detail).filter(|n| !n.is_empty()) else { return false };
     let Ok(checks) = operands.iter().map(|c| c.as_ref()).collect::<std::result::Result<Vec<_>, _>>() else { return false };
     let had: Vec<&str> = checks.iter().filter_map(|c| test_names(&c.text)).flatten().collect();
-    let storage = |n: &str| STORAGE_TESTS.iter().any(|t| n.strip_prefix(t).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')));
-    names.iter().all(|n| storage(n) && had.contains(n))
+    names.iter().all(|n| matches_named_test(n, STORAGE_TESTS) && had.contains(n))
+}
+
+/// Whether `detail` fails only [`STORAGE_TESTS`] and [`INHERITED_CURVE_CUSP_TESTS`] with at least
+/// one curve-cusp test, every operand check ran cleanly, and no curve-cusp test appears more times
+/// in `detail` than across `operands` (i.e. zero new cusps were introduced).
+pub(crate) fn inherited_curve_cusps_only(detail: &str, operands: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> bool {
+    let Some(names) = test_names(detail).filter(|n| !n.is_empty()) else { return false };
+    let Ok(checks) = operands.iter().map(|c| c.as_ref()).collect::<std::result::Result<Vec<_>, _>>() else { return false };
+    let had: Vec<&str> = checks.iter().filter_map(|c| test_names(&c.text)).flatten().collect();
+    let mut saw_cusp = false;
+    let mut result_cusp_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for &n in &names {
+        if matches_named_test(n, STORAGE_TESTS) {
+            if !had.contains(&n) {
+                return false;
+            }
+        } else if matches_named_test(n, INHERITED_CURVE_CUSP_TESTS) {
+            saw_cusp = true;
+            *result_cusp_counts.entry(n).or_insert(0) += 1;
+        } else {
+            return false;
+        }
+    }
+    if !saw_cusp {
+        return false;
+    }
+    for (cusp_name, count) in result_cusp_counts {
+        let operand_count = had.iter().filter(|&&h| h == cusp_name).count();
+        if count > operand_count {
+            return false;
+        }
+    }
+    true
+}
+
+/// Faces and edges created or modified by the operation that built `body`, from its
+/// [`crate::history::History`]. Returns `None` when `body` carries no exact history.
+fn changed_entities_from_history(body: &Body) -> Option<(Vec<usize>, Vec<usize>)> {
+    use crate::history::{Change, EdgeOrigin};
+    let h = body.history()?;
+    let mut changed_faces = Vec::new();
+    let mut changed_face_set = std::collections::HashSet::new();
+    for (fi, f) in h.faces.iter().enumerate() {
+        if f.change != Change::Kept {
+            changed_faces.push(fi);
+            changed_face_set.insert(fi);
+        }
+    }
+    let mut changed_edges = Vec::new();
+    for (ei, e) in h.edges.iter().enumerate() {
+        let touches_changed_face = e.faces.iter().any(|f| changed_face_set.contains(f));
+        let single_kept_edge = matches!(e.origins.as_slice(), [EdgeOrigin::Edge { .. }]);
+        if touches_changed_face || !single_kept_edge {
+            changed_edges.push(ei);
+        }
+    }
+    Some((changed_faces, changed_edges))
+}
+
+/// Locality-verified waiver for pre-existing `Bad CurveCusp` warnings carried over on untouched
+/// faces/edges of an imported operand: returns `true` only when [`inherited_curve_cusps_only`]
+/// holds AND [`failing_check_local`] confirms zero check failures on every face and edge created
+/// or modified by the operation.
+pub(crate) fn inherited_untouched_curve_cusps(
+    body: &Body,
+    detail: &str,
+    operands: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>],
+) -> bool {
+    if !inherited_curve_cusps_only(detail, operands) {
+        return false;
+    }
+    let Some((changed_faces, changed_edges)) = changed_entities_from_history(body) else {
+        return false;
+    };
+    if changed_faces.is_empty() && changed_edges.is_empty() {
+        return true;
+    }
+    matches!(failing_check_local(body, &changed_faces, &changed_edges), Ok(None))
 }
 
 /// Whether `err` is a step refusal caused solely by SMLib's check rejecting the result while
 /// every input operand passed SMLib's check (the operation itself succeeded).
 pub fn is_result_only_check_refusal(err: &KernelError) -> bool {
-    matches!(err, KernelError::Failed(msg) if msg.contains("SMLib's check refuses the result:"))
+    err.failed_words().is_some_and(|msg| msg.contains("SMLib's check refuses the result:"))
 }
 
 /// SMLib's full check of a body a feature keeps, once a step of the feature left its check to
@@ -283,20 +447,26 @@ pub fn check_kept(body: &Body) -> Result<()> {
     if body.is_mesh() {
         return Ok(());
     }
-    match body.unchecked.as_deref().and_then(|u| u.take(body.record.arc()).map(|o| (u, o))) {
-        Some((u, operands)) => verdict(&u.what, check_imported(&u.what, body), &operands),
-        None => verdict("SMLib", body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)), &[]),
+    match body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
+        Some((u, operands)) => verdict(&u.what, Some(body), check_imported(&u.what, body), &operands),
+        None if body.held_body().is_some() => verdict("SMLib", Some(body), check_imported("SMLib", body), &[]),
+        None => verdict(
+            "SMLib",
+            Some(body),
+            body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)),
+            &[],
+        ),
     }
 }
 
 /// What [`check_kept`] makes of SMLib's check of what step `what` made of `operands`.
-fn verdict(what: &str, check: Result<DecodedCheck>, operands: &[Arc<Record>]) -> Result<()> {
+fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operands: &[Operand]) -> Result<()> {
     match check? {
         DecodedCheck::Valid => Ok(()),
         DecodedCheck::Refused(detail) => {
             let checks: Vec<_> =
-                operands.iter().map(|o| solidcraft_smlib::Brep::from_record(o, true).and_then(|s| s.check_owned(CheckLevel::All))).collect();
-            if inherited(&detail, &checks) {
+                operands.iter().map(|o| solidcraft_smlib::Brep::from_record(o.record(), true).and_then(|s| s.check_owned(CheckLevel::All))).collect();
+            if inherited(&detail, &checks) || body.is_some_and(|b| inherited_untouched_curve_cusps(b, &detail, &checks)) {
                 return Ok(());
             }
             Err(KernelError::Failed(format!("{what}: {}: {detail}", refuses(checks.into_iter()))))
@@ -432,7 +602,7 @@ enum Kept {
     Nothing,
     /// A step's result, taken with its operands: a clone of the body, which shares its record and
     /// the SMLib form made from it ([`check_imported`]).
-    Step { what: String, body: Box<Body>, operands: Vec<Arc<Record>> },
+    Step { what: String, body: Box<Body>, operands: Vec<Operand> },
     /// A copy of the body's SMLib form, made when the check was detached.
     Copy(Box<Result<solidcraft_smlib::Brep>>),
 }
@@ -446,8 +616,12 @@ pub fn detach_kept(body: &Body) -> KeptCheck {
     if body.is_mesh() {
         return KeptCheck(Kept::Nothing, stop);
     }
-    if let Some((u, operands)) = body.unchecked.as_deref().and_then(|u| u.take(body.record.arc()).map(|o| (u, o))) {
+    if let Some((u, operands)) = body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
         return KeptCheck(Kept::Step { what: u.what.clone(), body: Box::new(body.clone()), operands }, stop);
+    }
+    // Another kernel's body does not change: its kernel checks it when the check runs.
+    if body.held_body().is_some() {
+        return KeptCheck(Kept::Step { what: "SMLib".to_string(), body: Box::new(body.clone()), operands: Vec::new() }, stop);
     }
     KeptCheck(Kept::Copy(Box::new(body.smlib().and_then(|b| b.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))))), stop)
 }
@@ -465,10 +639,13 @@ impl Kept {
         match self {
             Kept::Nothing => Ok(()),
             // Both branches own the SMLib form they check: the work's token stops them.
-            Kept::Step { what, body, operands } => verdict(&what, check_imported(&what, &body), &operands),
-            Kept::Copy(copy) => {
-                verdict("SMLib", (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)), &[])
-            }
+            Kept::Step { what, body, operands } => verdict(&what, Some(&body), check_imported(&what, &body), &operands),
+            Kept::Copy(copy) => verdict(
+                "SMLib",
+                None,
+                (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)),
+                &[],
+            ),
         }
     }
 }
@@ -867,5 +1044,62 @@ mod tests {
         let single_err = refuses([check_err()].into_iter());
         assert_eq!(single_err, "SMLib's check refuses the result (the input could not be checked)");
         assert!(!is_result_only_check_refusal(&as_kernel_err(single_err)));
+    }
+
+    #[test]
+    fn inherited_curve_cusps_only_accepts_non_increasing_cusp_counts_and_refuses_new_or_other_defects() {
+        let report = |text: &str| solidcraft_smlib::CheckReport { failures: text.lines().count(), text: text.to_string() };
+        let detail = |text: &str| format!("{} failed tests:\n{text}", text.lines().count());
+        let cusp14 = "SmBSplineCurve::Test #14 Bad CurveCusp: 3D BSplineCurve Warning: Extremely small radius of curvature (radius= 1e-09) [owner SmBSplineCurve]";
+        let cusp13 = "SmBSplineCurve::Test #13 Bad CurveCusp: 2D BSplineCurve Warning: Extremely small radius of curvature (radius= 1e-09) [owner SmBSplineCurve]";
+        let spline = "SmBSplineCurve::Test #15 Bad Repeated CPts: BSplineCurve has Internal Coincident ControlPoints (tolerance= 1e-06) [owner SmBSplineCurve]";
+        let edge = "SmEdge::Test #7 Bad Edge Length: less than edge tolerance (offset=0, tolerance=1e-6) [owner SmEdge]";
+
+        // Pre-existing cusp carried over with equal or lower count -> eligible for locality check.
+        assert!(inherited_curve_cusps_only(&detail(cusp14), &[Ok(report(cusp14)), Ok(report(""))]));
+        assert!(inherited_curve_cusps_only(&detail(&format!("{cusp14}\n{spline}")), &[Ok(report(&format!("{cusp14}\n{spline}"))), Ok(report(""))]));
+        assert!(inherited_curve_cusps_only(&detail(cusp13), &[Ok(report(&format!("{cusp13}\n{cusp13}"))), Ok(report(""))]));
+
+        // A NEW cusp (count 2 vs operand count 1, or 1 vs 0) -> strictly refused.
+        assert!(!inherited_curve_cusps_only(&detail(&format!("{cusp14}\n{cusp14}")), &[Ok(report(cusp14)), Ok(report(""))]));
+        assert!(!inherited_curve_cusps_only(&detail(cusp14), &[Ok(report("")), Ok(report(""))]));
+
+        // Any structural/non-cusp defect alongside a cusp -> strictly refused.
+        assert!(!inherited_curve_cusps_only(&detail(&format!("{cusp14}\n{edge}")), &[Ok(report(&format!("{cusp14}\n{edge}"))), Ok(report(""))]));
+
+        // Storage test alone (no cusp) -> handled by `inherited`, not `inherited_curve_cusps_only`.
+        assert!(!inherited_curve_cusps_only(&detail(spline), &[Ok(report(spline))]));
+
+        // Operand check failure -> strictly refused.
+        assert!(!inherited_curve_cusps_only(&detail(cusp14), &[Ok(report(cusp14)), Err(solidcraft_smlib::Error::Argument)]));
+    }
+
+    #[test]
+    fn inherited_untouched_curve_cusps_requires_clean_local_check_on_modified_entities() {
+        use solidcore_record::Vec3;
+        let report = |text: &str| solidcraft_smlib::CheckReport { failures: text.lines().count(), text: text.to_string() };
+        let detail = |text: &str| format!("{} failed tests:\n{text}", text.lines().count());
+        let cusp14 = "SmBSplineCurve::Test #14 Bad CurveCusp: 3D BSplineCurve Warning: Extremely small radius of curvature (radius= 1e-09) [owner SmBSplineCurve]";
+
+        // Clean boolean of two valid boxes: history marks the modified faces/edges and
+        // `failing_check_local` passes with 0 failures on all modified entities.
+        let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let b = crate::box_solid(Vec3::new(15.0, 5.0, 5.0), Vec3::new(30.0, 15.0, 15.0)).unwrap();
+        let joined = crate::boolean(&a, &b, crate::BoolOp::Union).unwrap().unwrap();
+        assert!(
+            inherited_untouched_curve_cusps(&joined, &detail(cusp14), &[Ok(report(cusp14)), Ok(report(""))]),
+            "untouched pre-existing cusp with clean modified faces/edges must be accepted"
+        );
+        // Without history, locality cannot be proven -> refused.
+        let no_hist = joined.clone().without_history();
+        assert!(
+            !inherited_untouched_curve_cusps(&no_hist, &detail(cusp14), &[Ok(report(cusp14)), Ok(report(""))]),
+            "without exact history, inherited cusp must not be waived blindly"
+        );
+        // If a NEW cusp was introduced (operand had 0 cusps) -> refused even with clean history.
+        assert!(
+            !inherited_untouched_curve_cusps(&joined, &detail(cusp14), &[Ok(report("")), Ok(report(""))]),
+            "new cusp not present on operands must be refused"
+        );
     }
 }

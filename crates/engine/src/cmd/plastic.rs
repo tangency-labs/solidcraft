@@ -261,7 +261,7 @@ fn placed(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3)> {
     let at = p.get("position").and_then(vec3).ok_or_else(|| bad(cmd, "`position` must be a point [x, y, z] on a face"))?;
     let dir = match p.get("direction") {
         Some(v) => direction3(v).and_then(|d| d.normalized()).ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z]"))?,
-        None => super::face::face_normal(s, at).ok_or_else(|| bad(cmd, "no planar face there (give `direction`)"))?,
+        None => super::face::face_normal_in(s, at, str_(p, "body")).ok_or_else(|| bad(cmd, "no planar face there (give `direction`)"))?,
     };
     Ok((at, dir))
 }
@@ -439,7 +439,7 @@ mod tests {
         let state = s.model.state();
         let shell = &state.body("Body1").unwrap().body;
         assert!(shell.validity().is_empty(), "shell: {:?}", shell.validity());
-        let (plane, band) = solidcraft_kernel::rim_band(shell, Vec3::new(0.0, -27.541660374585607, 0.0), 1.5, 0.0, false).unwrap();
+        let (plane, band) = solidcraft_feature_plastic::lip::rim_band(shell, Vec3::new(0.0, -27.541660374585607, 0.0), 1.5, 0.0, false).unwrap();
         let cutter = solidcraft_kernel::extrude(&plane, &[band], -2.0, 0.0).unwrap();
         for body in &cutter {
             assert!(body.validity().is_empty(), "cutter: {:?}", body.validity());
@@ -782,5 +782,64 @@ mod tests {
         // Width and depth grow by the 0.1 clearance: (80·50 − 77.8·47.8)·2.1.
         let want = (4000.0 - 77.8 * 47.8) * 2.1;
         assert!(rel(v0 - volume(&mut g), want) < 1e-6, "{} {want}", v0 - volume(&mut g));
+    }
+
+    /// When two bodies touch flush, `plastic.boss`, `plastic.snap_fit`, and `plastic.rest` with
+    /// `body` and no explicit `direction` must read the outward face normal from the named body,
+    /// not an earlier touching body whose face normal points the opposite way.
+    #[test]
+    fn placed_plastic_features_respect_body_for_face_normal() {
+        let make = || {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": "Bottom"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [0, 0, 10], "length": 20, "width": 20, "height": 10, "operation": "new_body", "body_name": "Top"}),
+            );
+            s
+        };
+
+        // Boss on Top's z = 10 bottom face (outward normal -Z), flush with Bottom's z = 10 top face (+Z).
+        let mut s = make();
+        let before_bottom = s.model.state().body("Bottom").unwrap().body.clone();
+        let reply = run(&mut s, "plastic.boss", json!({"position": [10, 10, 10], "body": "Top", "diameter": 6, "height": 5}));
+        let fid = reply["feature"].as_u64().unwrap();
+        match &s.doc.feature(fid).unwrap().kind {
+            solidcraft_doc::FeatureKind::Boss { direction, .. } => {
+                assert!(direction.0.z < -0.99, "boss direction should point along Top's -Z normal, got {:?}", direction.0);
+            }
+            other => panic!("expected Boss, got {other:?}"),
+        }
+        assert!(s.model.state().body("Bottom").unwrap().body.same(&before_bottom), "Bottom must stay untouched");
+        let top_vol = solidcraft_kernel::measure(&s.model.state().body("Top").unwrap().body).unwrap().volume;
+        let expected_top = 4000.0 + PI * 9.0 * 5.0;
+        assert!(rel(top_vol, expected_top) < 1e-3, "Top volume {top_vol} != {expected_top}");
+
+        // Snap fit on Top's z = 10 bottom face.
+        let mut s = make();
+        let reply = run(
+            &mut s,
+            "plastic.snap_fit",
+            json!({"position": [10, 10, 10], "body": "Top", "hook": [1, 0, 0], "length": 6, "thickness": 1.5, "width": 4, "catch_depth": 1, "catch_length": 2}),
+        );
+        let fid = reply["feature"].as_u64().unwrap();
+        match &s.doc.feature(fid).unwrap().kind {
+            solidcraft_doc::FeatureKind::SnapFit { direction, .. } => {
+                assert!(direction.0.z < -0.99, "snap_fit direction should point along Top's -Z normal, got {:?}", direction.0);
+            }
+            other => panic!("expected SnapFit, got {other:?}"),
+        }
+
+        // Rest on Top's z = 10 bottom face.
+        let mut s = make();
+        let reply = run(&mut s, "plastic.rest", json!({"position": [10, 10, 10], "body": "Top", "width": 8, "height": 4}));
+        let fid = reply["feature"].as_u64().unwrap();
+        match &s.doc.feature(fid).unwrap().kind {
+            solidcraft_doc::FeatureKind::Rest { direction, .. } => {
+                assert!(direction.0.z < -0.99, "rest direction should point along Top's -Z normal, got {:?}", direction.0);
+            }
+            other => panic!("expected Rest, got {other:?}"),
+        }
     }
 }

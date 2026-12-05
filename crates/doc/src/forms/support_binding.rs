@@ -3,7 +3,7 @@ use super::{BoundarySupport, invalid};
 use crate::forms::association::{NamedEdge, SupportRef};
 use crate::{ModelBody, ModelState, Result};
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,7 +60,7 @@ impl IntrinsicCurve {
             .control_points()
             .filter(|c| (2..=256).contains(&c.len()))
             .ok_or_else(|| invalid("periodic support requires a bounded exact rational parameterization"))?;
-        let inverse = crate::kernel::affine::inverse(&body.source_transform).map_err(|_| invalid("support source transform is singular"))?;
+        let inverse = crate::kernel::affine::inverse(&body.support_frame()).map_err(|_| invalid("support source transform is singular"))?;
         let first = curve.curve.knots.first().copied().ok_or_else(|| invalid("missing intrinsic knots"))?;
         let last = curve.curve.knots.last().copied().ok_or_else(|| invalid("missing intrinsic knots"))?;
         if !first.is_finite() || !last.is_finite() || last <= first {
@@ -259,8 +259,7 @@ impl BoundaryBinding {
                     let names = match &mut vertex_names {
                         Some(names) => names,
                         None => {
-                            let inverse =
-                                crate::mat_inverse(&body.source_transform).ok_or_else(|| invalid("support source transform is singular"))?;
+                            let inverse = crate::mat_inverse(&body.support_frame()).ok_or_else(|| invalid("support source transform is singular"))?;
                             let local = crate::ModelState::default().body_in_frame(body, &inverse)?;
                             vertex_names.insert(crate::naming::vertex_names(&local))
                         }

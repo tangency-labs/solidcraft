@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
 
 use super::{InsertStepParams, StepInserted};
@@ -14,21 +15,28 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<InsertStepParams>(),
         &[
+            "angle",
+            "axis",
             "body_index",
             "envelope",
             "flatten",
             "folder",
+            "format",
             "history",
             "link",
             "matrix",
             "name",
             "names",
+            "options",
+            "origin",
             "overwrite",
+            "parent",
             "path",
             "reader",
             "split_folder",
             "split_to_files",
             "tolerance",
+            "translate",
             "up",
         ],
     );

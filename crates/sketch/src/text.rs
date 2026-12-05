@@ -13,11 +13,11 @@
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 
-use crate::fonts::{FontData, font_data_saved, font_data_styled};
+use crate::fonts::{FontData, SavedFontNote, font_data_saved, font_data_styled};
 use crate::link::{LinkGeom, LinkKind, LinkSource, MAX_LINK_ENTITIES};
 use crate::model::{Result, Sketch, SketchError};
 
@@ -552,7 +552,7 @@ pub fn saved_text_geometry(
     angle: f64,
     style: &TextStyle,
     path: Option<&[Vec2]>,
-) -> Result<(Vec<LinkGeom>, Option<String>)> {
+) -> Result<(Vec<LinkGeom>, Option<SavedFontNote>)> {
     check_text(text, at, height, angle, style)?;
     let ((data, slant), note) = font_data_saved(font, style.bold, style.italic)?;
     Ok((lay_text(&data, slant, text, at, height, angle, style, path)?, note))
@@ -747,7 +747,7 @@ impl Sketch {
 
     /// [`Sketch::text_source_geometry`] for a text saved in the design: set in what this computer
     /// has when it lacks the text's font, with a note saying so ([`saved_text_geometry`], #19230).
-    pub fn saved_text_source_geometry(&self, src: &LinkSource) -> Result<(Vec<LinkGeom>, Option<String>)> {
+    pub fn saved_text_source_geometry(&self, src: &LinkSource) -> Result<(Vec<LinkGeom>, Option<SavedFontNote>)> {
         let LinkSource::Text { text, at, height, angle, font, style, .. } = src else {
             return Err(SketchError::Invalid("not a text".into()));
         };

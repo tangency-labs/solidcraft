@@ -212,8 +212,8 @@ impl FormTransformJob {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
     use solidcraft_geom::Vec3Geom;
+    use solidcraft_kernel::api::record::Vec3;
     use std::sync::Arc;
 
     pub(super) fn capped_form() -> (Session, usize) {

@@ -1,9 +1,9 @@
 //! Transactional Forms editing sessions. Saved source lives in doc::forms::Definition.
 use crate::{EngineError, Result};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::subdivision::{Cage, SurfacePreview, primitives::Parameters};
+use solidcraft_kernel::api::record::Vec3;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

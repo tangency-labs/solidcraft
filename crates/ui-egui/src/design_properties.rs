@@ -1,7 +1,8 @@
 //! The Design Properties window (#1015): the design's project, part number, revision, author,
 //! organization, description, material, finish (with a list of common finishes to pick from; a
 //! design that is one part carries them itself, #20114) and licence, and a read-only list of the data other tools keep in
-//! the design. OK applies the edited fields through one `document.metadata.set` (one undo step);
+//! the design, and how hard its saves compress the saved model (#19988). OK applies the edited
+//! fields through one `document.metadata.set` (one undo step);
 //! Cancel and the close button change nothing. File → Design Properties…, the Browser's
 //! Document Settings, the root component's menu and `ui.start` of `document.metadata` or
 //! `document.metadata.set` open it. [`show_object`] draws the Properties card (mass, volume, area,
@@ -16,7 +17,7 @@ use std::sync::Arc;
 use egui::{Align2, FontId, Stroke};
 use serde_json::{Map, Value, json};
 use solidcore_record::Vec3;
-use solidcraft_engine::doc::metadata::{DESCRIPTION, FINISH, Owner, keys};
+use solidcraft_engine::doc::metadata::{CACHE_LEVEL, DESCRIPTION, FINISH, Owner, keys};
 use solidcraft_engine::doc::progress::Progress;
 
 use crate::SolveApp;
@@ -35,33 +36,43 @@ pub struct DesignProperties {
     pub opened: Vec<String>,
     /// The fields as edited.
     pub fields: Vec<String>,
+    /// The design's own saved-model level when the window opened; `None` when it has none and
+    /// saves as Preferences says.
+    pub opened_level: Option<u8>,
+    /// The level as picked.
+    pub level: Option<u8>,
     /// The last refusal from `document.metadata.set`.
     pub error: Option<String>,
-    /// What the fields were when OK was refused: `error` stays only while they still are.
-    refused: Option<Vec<String>>,
+    /// What the fields and the level were when OK was refused: `error` stays only while they still are.
+    refused: Option<(Vec<String>, Option<u8>)>,
 }
 
 impl DesignProperties {
     pub fn new(app: &SolveApp) -> Self {
         let m = &app.session.doc.metadata;
         let opened: Vec<String> = keys(Owner::Design).map(|k| m.text(k.name).unwrap_or_default().to_string()).collect();
-        DesignProperties { fields: opened.clone(), opened, error: None, refused: None }
+        let opened_level = m.cache_level();
+        DesignProperties { fields: opened.clone(), opened, opened_level, level: opened_level, error: None, refused: None }
     }
 
     /// Show why OK was refused, for as long as the fields stay as they are.
     fn refuse(&mut self, error: String) {
-        self.refused = Some(self.fields.clone());
+        self.refused = Some((self.fields.clone(), self.level));
         self.error = Some(error);
     }
 
     /// The fields that differ from what the window opened with, as `document.metadata.set`
-    /// takes them (empty text removes the key).
+    /// takes them (empty text removes the key, and so does no level).
     pub fn changes(&self) -> Map<String, Value> {
-        keys(Owner::Design)
+        let mut values: Map<String, Value> = keys(Owner::Design)
             .zip(self.opened.iter().zip(&self.fields))
             .filter(|(_, (was, now))| was != now)
             .map(|(k, (_, now))| (k.name.to_string(), Value::String(now.clone())))
-            .collect()
+            .collect();
+        if self.level != self.opened_level {
+            values.insert(CACHE_LEVEL.to_string(), self.level.map_or(Value::Null, Value::from));
+        }
+        values
     }
 }
 
@@ -91,11 +102,45 @@ fn preview(v: &Value) -> String {
     if text.chars().count() <= PREVIEW_CHARS { text } else { format!("{}…", text.chars().take(PREVIEW_CHARS).collect::<String>()) }
 }
 
+/// The "Saved model compression" row (#19988): the design's own level by the names Preferences
+/// gives the levels, or "Default (…)" naming the Preferences choice a design without one saves
+/// with. A level a script set that has no name is listed as "Level N" while the design has it.
+fn compression_row(app: &SolveApp, ui: &mut egui::Ui, d: &mut DesignProperties) {
+    use crate::prefs::SavedModelCompression as Choice;
+    let name = |choice: Choice| match choice {
+        Choice::Fastest => tr!(app, "prefs.saved_model_compression.fastest").to_string(),
+        Choice::Balanced => tr!(app, "prefs.saved_model_compression.balanced").to_string(),
+        Choice::Smallest => tr!(app, "prefs.saved_model_compression.smallest").to_string(),
+    };
+    let follows = name(app.preferences.saved_model_compression);
+    let mut levels: Vec<Option<u8>> = vec![None];
+    let mut options = vec![tr!("ui.design_properties.compression_default", choice = &follows).to_string()];
+    for choice in Choice::ALL {
+        levels.push(Some(choice.level()));
+        options.push(name(choice));
+    }
+    for level in [d.opened_level, d.level].into_iter().flatten() {
+        if !levels.contains(&Some(level)) {
+            levels.push(Some(level));
+            options.push(tr!("ui.design_properties.compression_level", level = &level.to_string()).to_string());
+        }
+    }
+    let was = levels.iter().position(|level| *level == d.level).unwrap_or(0);
+    let mut selected = was;
+    let labels: Vec<&str> = options.iter().map(String::as_str).collect();
+    let label = tr!(app, "prefs.saved_model_compression").to_string();
+    let tip = tr!(app, "ui.design_properties.compression_tip").to_string();
+    ui_kit::row(ui, &label, |ui| ui_kit::dropdown(ui, "sc_design_properties_compression", &mut selected, &labels)).on_hover_text(tip);
+    if selected != was {
+        d.level = levels.get(selected).copied().flatten();
+    }
+}
+
 /// Draw the window when it is open. Called once per frame.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut d) = app.design_properties.take() else { return };
     // A refused OK's message is about the fields it ran with (#641): once they change, it goes.
-    if d.refused.as_ref().is_some_and(|was| *was != d.fields) {
+    if d.refused.as_ref().is_some_and(|(fields, level)| *fields != d.fields || *level != d.level) {
         d.error = None;
         d.refused = None;
     }
@@ -111,9 +156,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             if key == DESCRIPTION {
                 ui_kit::multiline_text_field(ui, label, egui::Id::unique(("sc_design_properties", key)), field);
             } else if key == FINISH {
-                ui_kit::row(ui, label, |ui| crate::finish_field::editor(ui, "design_properties", field));
+                ui_kit::row(ui, label, |ui| crate::finish_field::editor(ui, "design_properties", field, ui_kit::scrollable_text_field));
             } else {
-                ui_kit::row(ui, label, |ui| ui_kit::text_field(ui, field, ""));
+                ui_kit::row(ui, label, |ui| ui_kit::scrollable_text_field(ui, field, ""));
             }
             // Saved by another tool as something other than text: kept unless typed over.
             if metadata.get(key).is_some() && metadata.text(key).is_none() && d.opened.get(i).is_some_and(String::is_empty) {
@@ -121,6 +166,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
         ui_kit::text(ui, tr!("ui.design_properties.exports"), ui_kit::Text::Note("exports"));
+        compression_row(app, ui, &mut d);
         let others: Vec<(&String, &Value)> = metadata.others().collect();
         if !others.is_empty() {
             let heading = format!("{} ({})", tr!("ui.design_properties.others"), others.len());
@@ -406,8 +452,7 @@ fn inertia_rows(app: &SolveApp, total: &Value) -> Vec<(String, Vec<String>)> {
     }
     for (n, axis) in total["principal_axes"].as_array().into_iter().flatten().enumerate() {
         let Some(e) = point(axis) else { continue };
-        let label = tr!("ui.properties.principal_axis", number = &(n + 1).to_string());
-        rows.push((label, [e.x, e.y, e.z].map(|x| format!("{:.4}", if x.abs() < 5e-5 { 0.0 } else { x })).to_vec()));
+        rows.push((axis_label(n), [e.x, e.y, e.z].map(|x| format!("{:.4}", if x.abs() < 5e-5 { 0.0 } else { x })).to_vec()));
     }
     rows
 }
@@ -430,16 +475,23 @@ fn centre_and_axes(v: &Value) -> Option<(Vec3, Vec<Vec3>, f64)> {
     Some((centre, axes, reach.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(10.0)))
 }
 
+/// What the view writes at the tip of the `n`th principal axis (from 0): the name of the
+/// window's row for it, so the line cannot be taken for a coordinate axis (#24488).
+fn axis_label(n: usize) -> String {
+    tr!("ui.properties.principal_axis", number = &(n + 1).to_string())
+}
+
 /// While the Properties window is open: its centre of mass, with each principal axis standing
-/// out of it in the X, Y and Z colours in turn and numbered as the window lists them (#8095).
+/// out of it (#8095) in the principal axis colours, never the X, Y and Z ones, and named at its
+/// tip as the window's row names it, "Principal axis 1" (#24488).
 pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let Some((centre, axes, reach)) = app.menu.props.as_ref().and_then(|(_, v)| centre_and_axes(v)) else { return };
     let Some(at) = proj.to_screen(centre) else { return };
     let tk = solidcraft_theme::Tokens::view();
-    for (n, (axis, colour)) in axes.iter().zip(tk.axes()).enumerate() {
+    for (n, (axis, colour)) in axes.iter().zip(tk.principal_axes()).enumerate() {
         let Some(tip) = proj.to_screen(centre + *axis * reach) else { continue };
         painter.line_segment([at, tip], Stroke::new(2.0, colour));
-        painter.text(tip, Align2::LEFT_BOTTOM, (n + 1).to_string(), FontId::proportional(tk.font_small), colour);
+        painter.text(tip, Align2::LEFT_BOTTOM, axis_label(n), FontId::proportional(tk.font_small), colour);
     }
     painter.circle(at, 6.0, tk.panel.gamma_multiply(0.8), Stroke::new(1.6, tk.accent));
     painter.line_segment([at - egui::vec2(10.0, 0.0), at + egui::vec2(10.0, 0.0)], Stroke::new(1.2, tk.accent));
@@ -544,9 +596,10 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     if !bodies.is_empty() && skipped == bodies.len() as u64 {
         rows.push(("", solidcraft_ui_text::tr_label("Open surface — no volume").to_string()));
     } else {
-        rows.push(("Mass", format!("{:.3} g", number(total, "mass_g"))));
+        rows.push(("Mass", crate::prefs::show_mass(app, number(total, "mass_g"))));
         if let Some(mass) = v["physical_override"]["mass"].as_f64() {
-            rows.push(("Mass override", format!("{mass:.3} kg")));
+            // The override is in kilograms; it shows as the Mass row does.
+            rows.push(("Mass override", crate::prefs::show_mass(app, mass * 1000.0)));
         }
         rows.push(("Volume", crate::prefs::show_mm(app, number(total, "volume_mm3"), 3)));
     }
@@ -772,6 +825,37 @@ mod tests {
     }
 
     #[test]
+    fn the_mass_follows_the_mass_unit_and_decimals() {
+        let defaults = crate::prefs::Prefs::default();
+        assert_eq!((defaults.mass_unit.as_str(), defaults.mass_decimals), ("kg", 2), "kilograms at 2 decimals by default");
+        let mut h = Harness::new();
+        let measured = |grams: f64| json!({"bodies": [], "total": {"mass_g": grams, "volume_mm3": 1.0, "area_mm2": 1.0}});
+        for (grams, unit, decimals, shown) in [
+            (9420.0, "kg", 2, "9.42 kg"),
+            (9420.0, "g", 1, "9420.0 g"),
+            (9420.0, "lb", 2, "20.77 lb"),
+            (1.29, "kg", 2, "0.0013 kg"),
+            // A saved unit that isn't a mass unit: kilograms, at the decimals chosen. Too many
+            // decimals: 8, as for a length.
+            (9420.0, "mm", 3, "9.420 kg"),
+            (9420.0, "kg", 40, "9.42000000 kg"),
+        ] {
+            (h.app.preferences.mass_unit, h.app.preferences.mass_decimals) = (unit.into(), decimals);
+            h.app.menu.props = Some(("Plate".into(), measured(grams)));
+            h.frames(2);
+            assert!(h.widget(shown).is_some(), "{grams} g in {unit} at {decimals} places reads {shown}");
+        }
+        // A component's mass override (kilograms) follows the same setting.
+        (h.app.preferences.mass_unit, h.app.preferences.mass_decimals) = ("g".into(), 1);
+        let mut overridden = measured(9420.0);
+        overridden["physical_override"] = json!({"mass": 2.5});
+        h.app.menu.props = Some(("Motor".into(), overridden));
+        h.frames(2);
+        assert!(h.widget("2500.0 g").is_some(), "the 2.5 kg override in grams");
+        assert_eq!(crate::prefs::show_mass(&h.app, f64::NAN), "—", "a mass that isn't a number");
+    }
+
+    #[test]
     fn active_form_refuses_the_properties_window_without_queuing_it() {
         let mut h = Harness::new();
         h.app.run("form.prototype.create", json!({"primitive":"box"})).unwrap();
@@ -893,6 +977,12 @@ mod tests {
         assert!((centre - Vec3::new(5.0, 10.0, 15.0)).len() < 1e-9, "{centre:?}");
         assert_eq!(axes, [Vec3::Z, Vec3::Y, Vec3::X * -1.0]);
         assert!((reach - 1400f64.sqrt() / 3.0).abs() < 1e-9, "{reach}");
+        // #24488: each axis is named as its row and drawn in none of the X, Y and Z colours.
+        assert_eq!(super::axis_label(2), "Principal axis 3");
+        let tk = solidcraft_theme::Tokens::view();
+        for colour in tk.principal_axes() {
+            assert!(!tk.axes().contains(&colour), "{colour:?} is an X, Y or Z colour");
+        }
         assert_eq!(super::window_title("Untitled", &v), "Properties", "the whole design's card has no file name in its title");
 
         // Copy matrix: the shown tensor, three tab-separated rows at full precision.
@@ -917,7 +1007,7 @@ mod tests {
         assert!((rows[0][0] - m * (400.0 + 900.0) / 12.0).abs() < 1e-6 * rows[0][0] && rows[0][1] == 0.0, "{text}");
 
         // #12218: a click on a value copies it as shown, and the status bar says so.
-        let mass = format!("{m:.3} g");
+        let mass = crate::prefs::show_mass(&h.app, m);
         // It reads as what it is and its value.
         let [x, y] = h.widget(&format!("Mass: {mass}")).expect("the mass cell");
         let (request, _reply) = crate::control::ControlRequest::new("ui.click", json!({"x": x, "y": y}));
@@ -1201,6 +1291,96 @@ mod tests {
         let m = &h.app.session.doc.metadata;
         assert_eq!((m.text("material"), m.text("finish")), (Some("5052-H32, 0.090 in"), Some("Powder coat, RAL 9005, matt")));
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    }
+
+    /// #19988: the design's own saved-model level is a row of the window. It reads "Default (…)"
+    /// with the Preferences choice while the design has none; OK sets or removes it with the
+    /// other properties, and a level without a name is shown and kept.
+    #[test]
+    fn the_window_sets_the_designs_saved_model_compression() {
+        let mut h = Harness::new();
+        h.app.preferences.language = "en".into();
+        crate::design_properties::open(&mut h.app);
+        h.frames(2);
+        assert!(h.widget("Saved model compression").is_some());
+        assert!(h.widget("Default (Balanced)").is_some(), "a design without a level follows Preferences");
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"widget": "Default (Balanced)"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Smallest"})).unwrap();
+        h.frames(2);
+        let d = h.app.design_properties.as_mut().unwrap();
+        assert_eq!((d.opened_level, d.level), (None, Some(9)));
+        d.fields[0] = "ACME enclosures".into();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        let m = &h.app.session.doc.metadata;
+        assert_eq!((m.cache_level(), m.project()), (Some(9), Some("ACME enclosures")));
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step with the other properties");
+
+        // The default entry names the Preferences choice; picking it removes the design's level.
+        h.app.preferences.saved_model_compression = crate::prefs::SavedModelCompression::Fastest;
+        crate::design_properties::open(&mut h.app);
+        h.frames(2);
+        assert!(h.widget("Smallest").is_some(), "the design's own level");
+        h.step(&json!({"widget": "Smallest"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Default (Fastest)"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert_eq!(h.app.session.doc.metadata.get("cache_level"), None);
+
+        // A level a script set that has no name: shown as it is, and OK leaves it alone.
+        h.app.run("document.metadata.set", json!({"key": "cache_level", "value": 4})).unwrap();
+        let undo = h.app.session.undo.len();
+        crate::design_properties::open(&mut h.app);
+        h.frames(2);
+        assert!(h.widget("Level 4").is_some());
+        assert!(h.app.design_properties.as_ref().unwrap().changes().is_empty());
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert_eq!(h.app.session.doc.metadata.cache_level(), Some(4));
+        assert_eq!(h.app.session.undo.len(), undo, "nothing changed, no undo step");
+    }
+
+    #[test]
+    fn scrolling_a_long_finish_keeps_its_picker_usable() {
+        let mut h = Harness::new();
+        let long = format!("Start {} End", "0123456789 ".repeat(12));
+        h.app.run("document.metadata.set", json!({"values": {"finish": long}})).unwrap();
+        h.step(&json!({"start": "document.metadata"})).unwrap();
+        h.frames(2);
+
+        let editor = solidcraft_ui_registry::rect_of("dialog:widget:Finish").unwrap();
+        let text_x = |h: &Harness| {
+            h.shapes
+                .iter()
+                .find_map(|painted| match &painted.shape {
+                    egui::Shape::Text(text) if text.galley.text() == long => Some(text.pos.x),
+                    _ => None,
+                })
+                .expect("Finish is painted")
+        };
+        let start = text_x(&h);
+        h.frame_with(vec![
+            egui::Event::PointerMoved(editor.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(-200.0, 0.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            },
+        ]);
+        h.frames(3);
+        assert!(text_x(&h) < start, "the long Finish value scrolls sideways");
+
+        let shown = crate::finish_field::common().next().unwrap();
+        let stored = crate::finish_field::common_values().into_iter().next().unwrap();
+        h.step(&json!({"widget": tr!("ui.finish.pick")})).unwrap();
+        h.step(&json!({"widget": shown})).unwrap();
+        let draft = h.app.design_properties.as_ref().unwrap();
+        assert_eq!(draft.changes().get("finish"), Some(&json!(stored)));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert_eq!(h.app.session.doc.metadata.text("finish"), Some(stored.as_str()));
     }
 
     /// #12218: an inertia cell reads as its entry and value; a row whose label does not name each

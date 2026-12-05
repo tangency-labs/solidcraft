@@ -1,6 +1,6 @@
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::{PickMode, Sel};
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::scenario::Harness;
 use crate::viewport::Hit;

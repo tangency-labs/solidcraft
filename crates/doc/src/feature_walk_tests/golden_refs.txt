@@ -1,6 +1,8 @@
 newer_file_feature
 frame_end_cap
   remap_refs: ends[0].member.feature, ends[0].plane.base.base.feature
+frame_end_plate
+  remap_refs: ends[0].member.feature, ends[0].plane.base.base.feature
 frame_member_turn
   remap_refs: member.feature
 form
@@ -46,6 +48,7 @@ cylinder_references
 sphere
 torus
 cone
+cone_references
 combine
   remap_bodies: target, tools[0]
 finger_joint
@@ -80,8 +83,8 @@ hole_hardware
 thread
 shaft_spline
 loft
-  sketches: [4, 5, 6]
-  remap_refs: rails[0].sketch, sections[0].sketch, sections[1].sketch
+  sketches: [4, 5, 6, 7]
+  remap_refs: centerline.sketch, rails[0].sketch, sections[0].sketch, sections[1].sketch
   remap_bodies: targets[0]
 sweep
   sketches: [1, 2]
@@ -192,6 +195,10 @@ sheet_fold
   remap_bodies: body
 sheet_path
   sketches: [1]
+  remap_refs: sketch
+  remap_bodies: body
+sheet_jog
+  sketches: [7]
   remap_refs: sketch
   remap_bodies: body
 sheet_tab
