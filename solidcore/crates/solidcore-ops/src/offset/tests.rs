@@ -209,24 +209,63 @@ fn slanted_rim_cylinder(r: f64, bottom: f64, drop: f64, round: f64) -> Body {
     body
 }
 
+/// The radii of the faces of `b` that are rounds of an exact class, in rising order.
+fn exact_round_radii(b: &Body) -> Vec<f64> {
+    let (record, _) = b.to_record().unwrap();
+    let mut radii: Vec<f64> = record
+        .faces
+        .iter()
+        .filter_map(|f| match &f.surface {
+            solidcore_record::brep::Surface::Blend { definition } => match definition.as_ref() {
+                solidcore_record::brep::blend::BlendDefinition::ExactRound(d) => Some(d.radius),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    radii.sort_by(f64::total_cmp);
+    radii
+}
+
 /// A shell offsets a round of an exact class whose net is a B-spline (solidcore#3424: a
 /// round on a slanted rim refused every wall since the shell kept the rounds' definitions).
-/// That round's own offset is an offset surface of its net, with no NURBS form to certify
-/// the moved definition on; it is the exact offset all the same and is kept without one.
+/// That round's own offset is the round of the moved radius about the same centre line, a
+/// net of the round's own spans that keeps its definition (tangency-labs/solidcraft#25065:
+/// it was the offset surface of the round's net, kept without a definition, which the shell
+/// then fitted with a net of as many spans as its tolerance asked for).
 /// The body is convex, so a closed shell of wall 1 leaves the cavity of its points at least
 /// 1 inside: the same construction on the faces moved in by 1, the cylinder r 9 from z = 1,
 /// the plane moved 1 along its normal and the rim's round 2 - 1. The shell's volume is the
 /// body's less that cavity's, each volume within its relative accuracy 1e-8, and the walls
 /// placed within the body's tolerance over both boundaries, each of less area than the
-/// uncut cylinder's side and two of its slanted ends, 2 pi 10 40 + 2 pi 10² / cos 20°.
+/// uncut cylinder's side and two of its slanted ends, 2 pi 10 40 + 2 pi 10² / cos 20°. Its
+/// rounds of an exact class are the rim's, r 2, and one of the cavity for each of them,
+/// r 2 - 1 (each radius to 1e-12, the rounding a round's radius is recorded with).
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
-fn a_round_on_a_slanted_rim_shells_by_its_offset_surface() {
+fn a_round_on_a_slanted_rim_shells_to_its_round_of_the_moved_radius() {
     all_fixes();
     let body = slanted_rim_cylinder(10.0, 0.0, 0.0, 2.0);
     let cavity = slanted_rim_cylinder(9.0, 1.0, 1.0, 1.0);
     let (outer, inner) = (volume(&body), volume(&cavity));
+    let rim = exact_round_radii(&body);
+    assert!(
+        !rim.is_empty() && rim.iter().all(|r| (r - 2.0).abs() < 1e-12),
+        "the rim's rounds before the shell: {rim:?}"
+    );
     shell(&body, &order(&body), &[], -1.0).unwrap();
+    let rounds = exact_round_radii(&body);
+    let (cavity, kept): (Vec<f64>, Vec<f64>) = rounds.iter().partition(|r| **r < 1.5);
+    assert_eq!(
+        (cavity.len(), kept.len()),
+        (rim.len(), rim.len()),
+        "a cavity round for each of the rim's: {rounds:?}"
+    );
+    assert!(
+        cavity.iter().all(|r| (r - 1.0).abs() < 1e-12)
+            && kept.iter().all(|r| (r - 2.0).abs() < 1e-12),
+        "the cavity's rounds r 2 - 1 and the rim's r 2: {rounds:?}"
+    );
     assert!(body.is_manifold_solid().unwrap());
     body.check_solid().unwrap();
     let report = body.check(crate::CheckLevel::All).unwrap();
