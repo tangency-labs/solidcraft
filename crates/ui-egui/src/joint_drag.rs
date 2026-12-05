@@ -1037,6 +1037,10 @@ mod tests {
             oit: false,
             edges: false,
         });
+        // Refinement follows the wall clock: once the camera has rested, a finer step can be
+        // swapped in at any frame, a slow machine's drag frames too. That changes the scene's key
+        // without the drag building anything, so it is held: this checks what the drag builds.
+        h.app.viewport.suspend_refinement = true;
         h.frames(2);
         let before = crate::open_meshing::shown_world(&h.app);
         let arm = before.bodies.iter().find(|b| b.mesh().bounds().max.x > 50.0).map(|b| b.name.clone()).expect("the arm's body");
