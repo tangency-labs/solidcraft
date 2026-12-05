@@ -6351,6 +6351,7 @@ dependencies = [
  "solidcraft-feature-fabrication",
  "solidcraft-feature-frames",
  "solidcraft-feature-holes",
+ "solidcraft-feature-image-relief",
  "solidcraft-feature-mesh-fit",
  "solidcraft-feature-plastic",
  "solidcraft-feature-shaft-spline",

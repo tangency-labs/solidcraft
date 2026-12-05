@@ -10,7 +10,7 @@
 mod grey;
 mod map;
 
-pub use grey::{Grey, MAX_PIXELS};
+pub use grey::{Grey, MAX_PIXELS, image_info};
 pub use map::Mapping;
 
 use cad_values::Vec3;

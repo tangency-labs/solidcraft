@@ -154,6 +154,8 @@ impl Walk for crate::document::LoftConnector {}
 impl Walk for crate::document::LoftEndLeave {}
 impl Walk for crate::document::RailFit {}
 impl Walk for crate::document::DomeShape {}
+impl Walk for crate::document::ReliefMapping {}
+impl Walk for crate::document::ReliefImage {}
 impl Walk for crate::document::CoilSection {}
 impl Walk for crate::document::CoilEndCut {}
 impl Walk for crate::document::ThinSide {}

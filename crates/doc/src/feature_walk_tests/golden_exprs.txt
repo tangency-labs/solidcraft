@@ -699,6 +699,13 @@ mesh_convert
     Tolerance = mesh_convert.tolerance (Length)
   expressions: mesh_convert.tolerance
 mesh_reduce
+image_relief
+  inputs:
+    Width = image_relief.width (Length)
+    Angle = image_relief.angle (Angle)
+    Height = image_relief.height (Length)
+    Resolution = image_relief.resolution (Length)
+  expressions: image_relief.width, image_relief.angle, image_relief.height, image_relief.resolution
 mesh_import
 repair
   inputs:

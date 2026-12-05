@@ -292,5 +292,8 @@ capture_position
 import
 mesh_convert
 mesh_reduce
+image_relief
+  moves: face[0], face[1], face[2]
+  face points: [0, 0, 0]
 mesh_import
 repair

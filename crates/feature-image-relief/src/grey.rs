@@ -18,21 +18,34 @@ pub struct Grey {
     values: Vec<f32>,
 }
 
+/// An image file's format (`png`) and pixel size, read from its header.
+///
+/// # Errors
+/// [`ReliefError::Image`] for bytes that are not a PNG image, or an image of no pixels or more
+/// than [`MAX_PIXELS`].
+pub fn image_info(bytes: &[u8]) -> Result<(&'static str, u32, u32), ReliefError> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| ReliefError::Image(e.to_string()))?;
+    let format = match reader.format() {
+        Some(image::ImageFormat::Png) => "png",
+        _ => return Err(ReliefError::Image("not a PNG image".into())),
+    };
+    let (w, h) = reader.into_dimensions().map_err(|e| ReliefError::Image(e.to_string()))?;
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels == 0 || pixels > MAX_PIXELS {
+        return Err(ReliefError::Image(format!("an image of {w} × {h} pixels; at most 4096 × 4096")));
+    }
+    Ok((format, w, h))
+}
+
 impl Grey {
-    /// An image file (PNG or JPEG) read as grey levels: the luma of its colour, times its alpha.
+    /// A PNG image read as grey levels: the luma of its colour, times its alpha.
     ///
     /// # Errors
-    /// [`ReliefError::Image`] for bytes that are not a PNG or JPEG image, or an image of no pixels
-    /// or more than [`MAX_PIXELS`].
+    /// As [`image_info`].
     pub fn decode(bytes: &[u8]) -> Result<Grey, ReliefError> {
-        let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-            .with_guessed_format()
-            .map_err(|e| ReliefError::Image(e.to_string()))?;
-        let (w, h) = reader.into_dimensions().map_err(|e| ReliefError::Image(e.to_string()))?;
-        let pixels = u64::from(w) * u64::from(h);
-        if pixels == 0 || pixels > MAX_PIXELS {
-            return Err(ReliefError::Image(format!("an image of {w} × {h} pixels; at most 4096 × 4096")));
-        }
+        let (_, w, h) = image_info(bytes)?;
         let decoded = image::load_from_memory(bytes).map_err(|e| ReliefError::Image(e.to_string()))?;
         let la = decoded.to_luma_alpha32f();
         let values = la.pixels().map(|p| p.0[0].clamp(0.0, 1.0) * p.0[1].clamp(0.0, 1.0)).collect();

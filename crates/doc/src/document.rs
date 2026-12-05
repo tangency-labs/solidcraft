@@ -890,6 +890,70 @@ impl DomeShape {
     }
 }
 
+/// How an image relief lays its image on its face (#26741): along the face, keeping lengths, or
+/// straight along the face's normal at the pick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReliefMapping {
+    /// Along the face, as a label.
+    #[default]
+    Wrap,
+    /// Along the normal at the pick, as a projector.
+    Project,
+}
+
+impl ReliefMapping {
+    pub fn is_wrap(&self) -> bool {
+        *self == ReliefMapping::Wrap
+    }
+}
+
+/// The image an image relief raises, kept in the design (#26741). Its bytes are shared by the
+/// document's copies, as a canvas's are, and a design container writes them to a part of their
+/// own; the record keeps the format, the pixel size and a hash of the bytes, so it changes when
+/// the image does (the rebuild cache reads the record).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReliefImage {
+    /// `png`.
+    pub format: String,
+    /// Pixel size.
+    pub pixels: [u32; 2],
+    /// FNV-1a 64 of the bytes, in hex.
+    pub hash: String,
+    #[serde(default, skip_serializing, deserialize_with = "crate::blob::lenient")]
+    pub data: crate::blob::Blob,
+}
+
+impl ReliefImage {
+    /// The image file `bytes` kept for a relief.
+    ///
+    /// # Errors
+    /// Bytes that are not a PNG image, larger than a canvas may be, or of more pixels than a
+    /// relief reads.
+    pub fn new(bytes: Vec<u8>) -> Result<ReliefImage> {
+        if bytes.len() > crate::canvas::MAX_CANVAS_BYTES {
+            return Err(DocError::Invalid(format!("the image is {} bytes; at most {}", bytes.len(), crate::canvas::MAX_CANVAS_BYTES)));
+        }
+        let (format, w, h) = solidcraft_feature_image_relief::image_info(&bytes).map_err(|e| DocError::Invalid(e.to_string()))?;
+        Ok(ReliefImage { format: format.into(), pixels: [w, h], hash: relief_image_hash(&bytes), data: bytes.into() })
+    }
+
+    /// Whether `bytes` are this image's.
+    pub fn holds(&self, bytes: &[u8]) -> bool {
+        self.hash == relief_image_hash(bytes)
+    }
+}
+
+/// FNV-1a 64 of `bytes`, in hex: the same in every build and on every platform.
+pub fn relief_image_hash(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 /// Where a thin wall lies against its curves. A closed loop's inside is the area it encloses;
 /// an open chain's is the side it bends toward (a straight one's, the left of its first
 /// curve as drawn).
@@ -3911,6 +3975,29 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         percentage: Option<f64>,
     },
+    /// Image Relief (#26741): a copy of `body` as a mesh body, its face at `face` raised (or sunk)
+    /// along the face's normal by the grey levels of `image`, light high: the image centred on
+    /// the pick, `width` wide and turned by `angle`, laid on by `mapping`. Triangles are at most
+    /// about `resolution` long where the image has a slope. The body itself is kept.
+    ImageRelief {
+        body: BodyName,
+        face: FacePick,
+        image: ReliefImage,
+        #[walk(length = "Width")]
+        width: Expr,
+        #[walk(angle = "Angle")]
+        angle: Expr,
+        #[walk(length = "Height")]
+        height: Expr,
+        #[walk(length = "Resolution")]
+        resolution: Expr,
+        #[serde(default, skip_serializing_if = "ReliefMapping::is_wrap")]
+        mapping: ReliefMapping,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        engrave: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        invert: bool,
+    },
     /// Mesh bodies imported from a 3MF or STL file, embedded in the design.
     MeshImport {
         /// Source file name (display only).
@@ -5336,6 +5423,7 @@ impl FeatureKind {
             FeatureKind::MeshImport { .. } => "MeshFeature",
             FeatureKind::MeshConvert { .. } => "MeshConvertFeature",
             FeatureKind::MeshReduce { .. } => "MeshReduceFeature",
+            FeatureKind::ImageRelief { .. } => "ImageReliefFeature",
             FeatureKind::Repair { .. } => "RepairFeature",
             FeatureKind::CapturePosition { .. } => "CapturePositionFeature",
         }
@@ -5445,6 +5533,7 @@ impl FeatureKind {
             FeatureKind::Import { .. } => "import",
             FeatureKind::MeshConvert { .. } => "mesh_convert",
             FeatureKind::MeshReduce { .. } => "mesh_reduce",
+            FeatureKind::ImageRelief { .. } => "image_relief",
             FeatureKind::MeshImport { .. } => "mesh_import",
             FeatureKind::Repair { .. } => "repair",
             FeatureKind::CapturePosition { .. } => "capture_position",
@@ -5555,6 +5644,7 @@ impl FeatureKind {
             "MeshFeature" => "mesh_import",
             "MeshConvertFeature" => "mesh_convert",
             "MeshReduceFeature" => "mesh_reduce",
+            "ImageReliefFeature" => "image_relief",
             "RepairFeature" => "repair",
             "CapturePositionFeature" => "capture_position",
             _ => return None,
@@ -5679,6 +5769,7 @@ impl FeatureKind {
             FeatureKind::Form { .. } => DefaultFeatureKind::Form,
             FeatureKind::MeshConvert { .. } => DefaultFeatureKind::ConvertMesh,
             FeatureKind::MeshReduce { .. } => DefaultFeatureKind::ReduceMesh,
+            FeatureKind::ImageRelief { .. } => DefaultFeatureKind::ImageRelief,
             FeatureKind::Repair { .. } => DefaultFeatureKind::Repair,
             FeatureKind::CapturePosition { .. } => DefaultFeatureKind::CapturePosition,
         }
@@ -5832,6 +5923,7 @@ define_default_feature_kinds!(
     Form => ("Form", "feature_name.Form", None),
     ConvertMesh => ("ConvertMesh", "feature_name.ConvertMesh", Some("cmd.mesh_convert")),
     ReduceMesh => ("ReduceMesh", "feature_name.ReduceMesh", Some("cmd.mesh_reduce")),
+    ImageRelief => ("ImageRelief", "feature_name.ImageRelief", Some("cmd.mesh_image_relief")),
     Repair => ("Repair", "feature_name.Repair", Some("ui.feature_kind.repair")),
     CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
 );
@@ -7683,6 +7775,9 @@ impl Document {
         let mut kinds = Vec::new();
         if self.canvases.iter().any(|c| !c.data.is_empty()) {
             kinds.push("images");
+        }
+        if self.features.iter().any(|f| matches!(&f.kind, FeatureKind::ImageRelief { image, .. } if !image.data.is_empty())) {
+            kinds.push("image relief images");
         }
         if self.drawings.iter().any(|d| d.has_binary_data()) {
             kinds.push("drawing images");

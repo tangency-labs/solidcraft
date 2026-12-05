@@ -312,6 +312,8 @@ mesh_convert
   remap_bodies: body
 mesh_reduce
   remap_bodies: body
+image_relief
+  remap_bodies: body
 mesh_import
 repair
   remap_bodies: body

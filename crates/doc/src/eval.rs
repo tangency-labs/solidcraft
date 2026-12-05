@@ -6689,6 +6689,15 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
             // fold in here, each relative to the reading component, as `reads.paths` does.
             return mirror_placements_digest(doc, f, st, plane, placements, bodies) ^ datum_paths_digest(doc, f, &datums);
         }
+        FeatureKind::ImageRelief { body, .. } => {
+            reads.placed_body(st, body);
+            if let Some(st) = st {
+                let name = copy_body_name(st, f, 0, &format!("{body} Relief"));
+                serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
+            } else {
+                reads.all = true;
+            }
+        }
         FeatureKind::MeshReduce { body, .. } => {
             reads.placed_body(st, body);
             if let Some(st) = st {
@@ -27426,6 +27435,50 @@ fn eval_feature_kind(
             let name = copy_body_name(st, f, 0, &format!("{body} Reduced"));
             // A stored placement for the new body takes precedence. Otherwise materialize the
             // source offset in its geometry: no new document placement is needed.
+            let result = match source_offset.filter(|_| !doc.body_offsets.contains_key(&name)) {
+                Some(offset) => kernel::transform_matrix(&result, offset)?,
+                None => result,
+            };
+            st.bodies.push(ModelBody::new(name, result, f.id));
+            Ok(())
+        }
+        FeatureKind::ImageRelief { body, face, image, width, angle, height, resolution, mapping, engrave, invert } => {
+            let (width, angle) = (val(vals, width, Kind::Length)?, val(vals, angle, Kind::Angle)?);
+            let (height, resolution) = (val(vals, height, Kind::Length)?, val(vals, resolution, Kind::Length)?);
+            let source = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+            if doc.model_body_component(source) != f.component {
+                return Err(DocError::Invalid("activate the body's component before adding an image relief to it".into()));
+            }
+            if source.body.is_mesh() {
+                return Err(DocError::Invalid("an image relief needs a face of a solid, not of a mesh body".into()));
+            }
+            let index = crate::appearance::face_index_at(source, face.0).ok_or_else(|| DocError::Invalid("the image relief's face is not on the body".into()))?;
+            if image.data.is_empty() {
+                return Err(DocError::Invalid("the image relief has no image".into()));
+            }
+            let grey = solidcraft_feature_image_relief::Grey::decode(image.data.as_bytes()).map_err(|e| DocError::Invalid(e.to_string()))?;
+            let mapping = match mapping {
+                crate::ReliefMapping::Wrap => solidcraft_feature_image_relief::Mapping::Wrap,
+                crate::ReliefMapping::Project => solidcraft_feature_image_relief::Mapping::Project,
+            };
+            let relief = solidcraft_feature_image_relief::Relief {
+                face: index,
+                anchor: face.0,
+                width,
+                angle,
+                height,
+                engrave: *engrave,
+                invert: *invert,
+                mapping,
+                resolution,
+                max_triangles: solidcraft_feature_image_relief::DEFAULT_MAX_TRIANGLES,
+            };
+            let made = solidcraft_feature_image_relief::relief(&source.body, &grey, &relief).map_err(|e| DocError::Invalid(e.to_string()))?;
+            let result = kernel::mesh_body(&made.positions, &made.triangles)?;
+            let source_offset = doc.model_body_offset(source).copied();
+            let name = copy_body_name(st, f, 0, &format!("{body} Relief"));
+            // As Reduce Mesh: a stored placement for the new body takes precedence; otherwise the
+            // source's offset is put in its geometry.
             let result = match source_offset.filter(|_| !doc.body_offsets.contains_key(&name)) {
                 Some(offset) => kernel::transform_matrix(&result, offset)?,
                 None => result,
