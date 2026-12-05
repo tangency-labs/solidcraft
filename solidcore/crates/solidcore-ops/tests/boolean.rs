@@ -8579,3 +8579,83 @@ fn a_crown_whose_peak_touches_a_paddles_flat_top_intersects_it() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// #24628: a ring joined on a disc of its outside radius, overlapping the disc's top by a
+/// hair, is one body. The two seams lie along each other over the overlap; at 0.001 to
+/// 0.01 the ends of that shared piece of seam became one proto vertex, the rim circles were
+/// taken for the piece, and the join was refused ("another entity is already related").
+/// The union's volume is the disc's and the ring's less the overlap: π r² h + π (r² - ri²)
+/// (h' - overlap).
+#[test]
+fn a_ring_joined_on_a_disc_overlapping_it_by_a_hair_is_one_body() {
+    all_fixes();
+    let circle = |r: f64, up: bool| Curve::Arc {
+        center: [0.0; 3],
+        axis: if up {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 0.0, -1.0]
+        },
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: if up { 0.0 } else { -TAU },
+        end: if up { TAU } else { 0.0 },
+    };
+    let mut failures = Vec::new();
+    // (the issue's Ø20 disc 8 thick with a Ø20/Ø14 ring 9 tall, and its Ø152/Ø114 pair)
+    for (r, ri, h, rh) in [(10.0, 7.0, 8.0, 9.0), (76.0, 57.0, 8.0, 9.0)] {
+        for overlap in [0.0, 1e-4, 1e-3, 5e-3, 1e-2, 2e-2, 0.1, 1.0] {
+            let disc = extrude(
+                &[circle(r, true)],
+                [0.0, 0.0, 1.0],
+                h,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            let ring = extrude(
+                &[circle(r, true), circle(ri, false)],
+                [0.0, 0.0, 1.0],
+                rh,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            ring.transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, h - overlap, 1.0],
+            ])
+            .unwrap();
+            let want = PI * r * r * h + PI * (r * r - ri * ri) * (rh - overlap);
+            match boolean(disc, ring, BooleanOp::Union) {
+                Ok(Some(u)) => {
+                    let report = u.check(CheckLevel::All).unwrap();
+                    if !report.is_valid() {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: not valid: {}",
+                            report.text
+                        ));
+                    }
+                    if u.solid_count().unwrap() != 1 {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: {} solids",
+                            u.solid_count().unwrap()
+                        ));
+                    }
+                    let v = volume(&u);
+                    if (v - want).abs() > 1e-6 * want {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: V {v}, closed form {want}"
+                        ));
+                    }
+                }
+                other => failures.push(format!("r {r} overlap {overlap}: {other:?}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
