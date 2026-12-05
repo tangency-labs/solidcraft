@@ -185,12 +185,12 @@ def plan_samples(camera, lights, role_bounds, source_floor, shots=SHOTS):
                           center[2]+18*math.sin(math.pi*x)]
             key_gain = 1.0+.12*light_wave
             route_phase_s = ((cursor+i)/FPS) % lap
-            car_center = vehicle.sample(route,route_times,route_phase_s)[2][0] if "vehicle" in anchors else None
+            car_center = vehicle.sample_chassis(route,route_times,route_phase_s)[0] if "vehicle" in anchors else None
             aiming = look
             amount = distance
             if name == "car-follow":
                 need(car_center is not None, "follow shot has no scripted moving vehicle")
-                aiming = vehicle.add(car_center,(-90.,0.,min(-47.,source_floor-2.)-31.+18.))
+                aiming = vehicle.add(car_center,(-90.,0.,min(-47.,source_floor-2.)-31.))
                 amount = 240.
             rotor = (2*math.pi*turns*x) if turns else None
             result.append((cursor+i, name, (yaw,pitch,amount*camera_scale,*aiming), light_id,

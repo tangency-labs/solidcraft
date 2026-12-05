@@ -44,14 +44,18 @@ Run `opus_storyboard_framing.py` with the same three files to test every
 scheduled frame and both sides of each editorial cut. Each planned camera
 uses the captured camera convention and 16:9 delivery aspect. Projected
 corners come from individual captured body AABBs and a route-aligned vehicle
-envelope sampled at each editorial frame; the follow shot tests the dynamic
+envelope sampled at each editorial frame. The camera and projected envelope
+reuse the exported chassis pose, including the 18 mm local ride offsets and
+continuous takeoff/landing interpolation; the follow shot tests the dynamic
 car envelope, not the whole track. The audit refuses wrong route samples and
 returns 1 when framing fails. It does not check pixel visibility, occlusion,
 or animated rotor extent (only the saved station bounds).
 
 In the authentic read-only run, the initial wide-camera plans failed (76/192
-establish and 67/192 reveal frames fitted). Backing up only those two editorial
-cameras by 12% made all 1,440 frame checks pass, including the 12 shot endpoints.
+establish and 67/192 reveal frames fitted). The initial follow audit also
+centered the car envelope on the road rather than the chassis. With the two
+wide cameras backed up by 12% and shared chassis-relative framing for the car,
+all 1,440 frame checks pass, including the 12 shot endpoints.
 Worst margins were 7.49% and 9.52% of the NDC half-frame for the opening and
-closing wide shots, and 2.84% for the car follow. Nothing was written to either
+closing wide shots, and 15.49% for the car follow. Nothing was written to either
 source archive; no preview or final movie was rendered.

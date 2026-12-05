@@ -1,5 +1,7 @@
 import unittest
 
+import opus_v_vehicle as vehicle
+
 from opus_release_gates import Refused
 from opus_storyboard_framing import framing
 from opus_storyboard_gate import SHOTS, plan_samples
@@ -36,6 +38,27 @@ class CameraFraming(unittest.TestCase):
                 if r[5] is not None and r[1]!="car-follow" else r for r in self.rows]
         with self.assertRaisesRegex(Refused, "does not match route"):
             framing(rows,self.camera,self.groups,-7.)
+
+
+    def test_chassis_matches_canonical_frames_and_continuous_jump(self):
+        for layout in ("perimeter","overhead"):
+            route = vehicle.circuit(layout)
+            times = [0.]
+            for segment in route:
+                times.append(times[-1]+segment.duration)
+            for f in vehicle.build(layout=layout)["frames"]:
+                self.assertEqual(vehicle.sample_chassis(route,times,f["t_s"])[0],f["position_mm"])
+            for i, segment in enumerate(route):
+                if not segment.airborne:
+                    continue
+                for boundary in times[i:i+2]:
+                    p = vehicle.sample_chassis(route,times,boundary-1e-8)[0]
+                    q = vehicle.sample_chassis(route,times,boundary+1e-8)[0]
+                    self.assertLess(vehicle.magnitude(vehicle.sub(p,q)), 0.001)
+                mid = (times[i]+times[i+1])*.5
+                road = vehicle.sample(route,times,mid)[2][0]
+                body = vehicle.sample_chassis(route,times,mid)[0]
+                self.assertGreater(vehicle.magnitude(vehicle.sub(body,road)),17.)
 
 
 if __name__ == "__main__":

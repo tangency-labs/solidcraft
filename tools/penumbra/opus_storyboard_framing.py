@@ -30,7 +30,7 @@ def framing(rows, camera, groups, floor):
                                         min_ndc_margin=None, start_fits=None, end_fits=None))
         dyn = []
         if car_pos is not None:
-            pos, forward, _, up = vehicle.sample(route,times,idx/FPS % times[-1])[2]
+            pos, forward, _, up = vehicle.sample_chassis(route,times,idx/FPS % times[-1])
             need(pos == car_pos, "storyboard vehicle pose does not match route")
             dyn = car(dict(position_mm=pos, forward=forward, up=up),shift)
         checked = dyn

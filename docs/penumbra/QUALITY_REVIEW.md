@@ -124,7 +124,10 @@ No whole-repository build or end-to-end desktop verification is implied.
 - **Opus V framing:** the opening and closing editorial cameras are pulled
   back 12%. The read-only native-body and per-pose vehicle envelope test
   grew from 1,199/1,440 fitting planned frames to 1,440/1,440, including both
-  sides of all five cuts. This validates conservative framing, not visibility
+  sides of all five cuts. The subsequent chassis-relative check uses the
+  exported sprung center through loops and takeoff/landing, correcting the
+  earlier road-centered envelope. The minimum follow margin is 15.49%.
+  This validates conservative framing, not visibility
   behind another part, rotor animated extent, beauty or a completed film.
 - **Still pending:** a production unbiased origin and candidate fallback,
   a native whole-frame 8K EXR, validated denoising on real animated clips,

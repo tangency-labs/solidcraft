@@ -216,6 +216,24 @@ def sample(segments, times, time):
     return segment, u, segment.pose(u)
 
 
+def chassis_pose(segments, segment, u, road_pose):
+    """Apply the shared sprung ride offset to a road sample, including the jump."""
+    p, forward, lateral, up = road_pose
+    if segment.airborne:
+        i = segments.index(segment)
+        launch_offset = scale(segments[i-1].pose(1.0)[3], RIDE_HEIGHT)
+        land_offset = scale(segments[i+1].pose(0.0)[3], RIDE_HEIGHT)
+        offset = add(scale(launch_offset, 1.0 - u), scale(land_offset, u))
+    else:
+        offset = scale(up, RIDE_HEIGHT)
+    return add(p, offset), forward, lateral, up
+
+
+def sample_chassis(segments, times, time):
+    segment, u, pose = sample(segments, times, time)
+    return chassis_pose(segments, segment, u, pose)
+
+
 def build(fps=120, layout="perimeter"):
     segments = circuit(layout)
     times = [0.0]
@@ -247,11 +265,6 @@ def build(fps=120, layout="perimeter"):
         if segment.airborne:
             speed = sqrt(TRACK_SPEED**2 + (GRAVITY * BALLISTIC_DURATION * (0.5 - u))**2)
             targets = [-2.4] * 4
-            # A linear offset joins both sprung chassis endpoints without
-            # adding a rotating road-normal offset or extra acceleration.
-            launch_offset = scale(segments[7].pose(1.0)[3], RIDE_HEIGHT)
-            land_offset = scale(segments[9].pose(0.0)[3], RIDE_HEIGHT)
-            chassis = add(p, add(scale(launch_offset, 1.0 - u), scale(land_offset, u)))
         else:
             speed = segment.speed
             # d(tangent)/ds gives centripetal acceleration. Effective spring
@@ -265,9 +278,7 @@ def build(fps=120, layout="perimeter"):
             pitch = 0.6 * forward[2]
             targets = [0.8 * (normal_g - 1) + s * 0.35 * side_g + a * pitch
                        for a, s in ((1, 1), (1, -1), (-1, 1), (-1, -1))]
-            # Spring visualized at the wheels; chassis offset remains fixed
-            # so the scripted landing joins its exact world-space endpoint.
-            chassis = add(p, scale(up, RIDE_HEIGHT))
+        chassis, _, _, _ = chassis_pose(segments, segment, u, (p, forward, lateral, up))
         steps = max(1, int(dt / 0.003) + 1)
         for _ in range(steps):
             for i, target in enumerate(targets):
