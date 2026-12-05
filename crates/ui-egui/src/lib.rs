@@ -5554,9 +5554,12 @@ impl SolveApp {
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
-        let _ = self.pointers.begin_frame(input, &raw.events);
+        let taps = self.pointers.begin_frame(input, &raw.events);
         pencil::pen_hold_menu(self, ctx, raw);
-        self.raw_input_hook(raw);
+        self.raw_input_hook_with_pen(raw, taps.pen_release);
+        if taps.lost {
+            pencil::cancel_sketch_stroke(self);
+        }
     }
 
     /// Process a frame with what the platform says about its taps (a pen tip lifted, a finger
@@ -5565,6 +5568,9 @@ impl SolveApp {
         pencil::filter(self, ctx, raw, &taps);
         pencil::pen_hold_menu(self, ctx, raw);
         self.raw_input_hook_with_pen(raw, taps.pen_release);
+        if taps.lost {
+            pencil::cancel_sketch_stroke(self);
+        }
     }
 
     /// Process a frame with a platform-identified pen-tip release in egui coordinates.

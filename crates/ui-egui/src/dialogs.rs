@@ -7863,6 +7863,11 @@ fn hole_defaults(s: &Session) -> Kind {
 
 /// Start a sketch on a picked plane or planar face and turn the view to face it.
 pub fn start_sketch(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
+    start_sketch_in_view(app, sel, None)
+}
+
+/// A pen stroke belongs to the view it was pressed in, even before that view takes focus.
+pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u64>) -> Result<(), String> {
     let mut params = match sel {
         Sel::Plane { name } => json!({ "plane": shown_origin_plane(app, name).unwrap_or_else(|| json!(name)) }),
         Sel::Face { .. } => json!({
@@ -7875,6 +7880,9 @@ pub fn start_sketch(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
         && let Some(flip) = flip_toward_viewer(app, name)
     {
         params["flip"] = json!(flip);
+    }
+    if let Some(view) = view {
+        params["view"] = json!(view);
     }
     let before = app.settled_cam();
     app.run("sketch.create", params).map_err(|error| crate::friendly_error("sketch.create", &error))?;
