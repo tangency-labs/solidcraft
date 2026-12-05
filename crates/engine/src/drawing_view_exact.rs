@@ -1042,7 +1042,7 @@ mod tests {
         let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
         let groups = prepare(&placed, &shown, &options(), true, &edges, &|| false, &|| {}, &mut prepared).unwrap();
         let [Ok(group)] = groups.as_slice() else { panic!("{:?}", groups.iter().map(Result::is_ok).collect::<Vec<_>>()) };
-        assert_eq!(group.tangent.iter().zip(&group.drawn).filter(|(t, d)| **t && !**d).count(), 2);
+        assert_eq!(group.tangent.iter().zip(group.drawn.iter()).filter(|(t, d)| **t && !**d).count(), 2);
         assert_eq!(prepared.defs.len(), 1);
         assert!(matches!(prepared.bodies.get(&(shown.bodies[0].index, true)), Some(Ok(Group { def: Some(0), .. }))));
     }
