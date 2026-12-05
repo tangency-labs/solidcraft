@@ -68,6 +68,12 @@ render, and desktop acceptance are different levels of evidence.
 - One actual internal rotor reflection now reaches a validated third
   interface. A physical control finds no forward deposit for this branch
   in the measured fixture, and keeps 232 first-through arrivals.
+- The independent finite-light ticket reference now has a matching WGSL
+  probe. Radeon and forced llvmpipe agree on all 2,213 selections and
+  cumulative integer cutoffs; the inverse-mass results agree within
+  one Float32 ULP. Float normalization alone misassigned the extreme
+  RADV case and shifted an ordinary cutoff by one ticket. The actual
+  light chooser is unchanged pending cost and image comparisons.
 - The CPU CAD wear field uses authored face IDs, exact welded corners and
   millimetre-scale edge/recess distance. It is not a GPU material layer
   until integrated and tested against a native CAD capture.
@@ -77,6 +83,10 @@ render, and desktop acceptance are different levels of evidence.
 - The Quick checkpoint contract rejects impossible or missing phases,
   stale final-frame data and inconsistent backend or shape. Native
   desktop Live and tiled Final are still not registered together.
+
+The combined focused suites for this tranche passed 329 checks with two
+skips. Separate Rust component and native device probes are reported
+above, not included in that count. This is not full upstream CI.
 
 ## Historical snapshots
 
