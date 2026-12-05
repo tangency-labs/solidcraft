@@ -8,7 +8,7 @@ egui gets its usual events for widgets. Beside them, each platform fills a raw p
 
 - `PointerEvent`: `source` (mouse, pen, eraser, touch, unknown), the platform's pointer `id`, `is_primary`, `phase` (down, move, up, cancel, hover enter, hover leave), `buttons` and the `button` that changed, `on_canvas`, and a `Sample`: position in canvas points, timestamp, pressure, tangential pressure, tilt (x/y degrees and altitude/azimuth radians), twist and contact width and height. Each event also carries its coalesced and predicted samples. A reading the platform doesn't have is `None`. The app never fills in a guess.
 - `PointerFrame`: one frame's events, the egui touches whose source the platform named (`touch_sources`), whether every contact was lost (window blur, page hidden), and how many events were dropped.
-- `Pointers` (`SolveApp::pointers`) follows the contacts from frame to frame: which are down, whether a pen tip is down, and the latest source. Pencil mode's taps (`pencil::PlatformTaps`) are worked out from it.
+- `Pointers` (`SolveApp::pointers`) follows the contacts from frame to frame: which are down, whether a pen tip is down, and the latest source. Pen and finger taps (`pencil::PlatformTaps`) are worked out from it.
 
 The input is hostile. An event whose position is not finite is dropped. Every other reading is clamped to its documented range. A frame holds at most `MAX_EVENTS` moves plus `MAX_STATE_EVENTS` downs, ups and cancels, so a contact's start and end survive a flood. If even an end doesn't fit, the frame is marked lost and every contact is let go, so no contact stays reported down. Each event keeps at most `MAX_SAMPLES` coalesced and `MAX_PREDICTED` predicted samples.
 
@@ -25,12 +25,13 @@ The web app reads the canvas's PointerEvents (`pointerdown`, `pointermove`, `poi
 
 The desktop app gets every main-window event from eframe (`App::repaint_on_window_event`). winit 0.30 has no pen events. On Windows a pen's `WM_POINTER` messages arrive as touches, with the pen's pressure as their force. On macOS and X11 a tablet pen moves the mouse, and Wayland's tablet protocol isn't read. So on the desktop the pen's tilt, twist, barrel buttons, eraser and hover are missing, and on Windows a pen shows up as a touch. Fixing that needs native pen input, without patching winit or egui.
 
-The native iPad host reuses the winit adapter. On iOS, winit sets `Force::Calibrated::altitude_angle` only for `UITouchType::Pencil`; the adapter uses that explicit platform distinction to report `Source::Pen`. It remembers the source until release or cancellation, even when a later event has no force data, and names the matching egui touch so Pencil mode excludes it from finger navigation. A pressure-sensitive finger stays a finger. This distinction is enabled only on iOS; desktop input retains its existing classification. Azimuth, hover, double-tap, squeeze and coalesced/predicted samples are not exposed by this initial native adapter.
+The native iPad host reuses the winit adapter. On iOS, winit sets `Force::Calibrated::altitude_angle` only for `UITouchType::Pencil`; the adapter uses that explicit platform distinction to report `Source::Pen`. It remembers the source until release or cancellation, even when a later event has no force data, and names the matching egui touch so Pencil mode excludes it from finger navigation. A pressure-sensitive finger stays a finger. This distinction is enabled only on iOS; desktop input retains its existing classification. The native bridge also forwards hover position and available hover angles, plus the system-preferred double-tap and squeeze actions. Coalesced and predicted touch samples are not exposed. Physical Pencil behavior still needs hardware verification; Simulator tests cannot certify it.
 
 Native frames also set `native_touch_pointer`: egui-winit normally gives its mouse mirror to the first touch, which may be a resting finger. While a Pencil is down, the shared raw-input hook derives the widget pointer from that typed Pencil stream and keeps finger touches for navigation. A finger cannot take its pointer position or release it. Pencil cancellation and primary finger cancellation discard the held widget press without manufacturing a click; cancelling a palm cannot release an active Pencil. Focus loss and background occlusion discard all contacts, pending taps and navigation ownership.
 
 ## Behaviour that reads the source
 
+- Pen selection uses the reported source, with Pencil mode on or off: taps toggle picks, empty taps clear, and double-taps select the whole body or sketch (`pencil.rs`, `viewport.rs`). Pencil mode controls finger navigation and double-taps. Pen presses and lifts, fingers going down and mirrored pen touches all come from the stream.
 - Pencil mode (web and native iPad): a pen selects and draws, finger drags move the view (`pencil.rs`). In tablet layout, a short single-finger tap also selects through the common picker: model edges have a 14-point reach, compared with the mouse's ordinary 6 points. Tapping another edge adds it; tapping a selected edge removes it. Movement beyond the camera's 6-point drag threshold, multiple fingers, cancellation and Pencil strokes cannot become selection taps.
 - Palm rejection (Pencil mode only): one touch resting on the screen when the pen tip is down is a palm, including a finger that arrived before the Pencil. It doesn't click, move the view or become a tap until it lifts. If a second touch lands while that palm is still down, both become fingers of one gesture, so two fingers still pan and pinch-zoom while the pen stays down. A palm that landed on a panel can't take the view this way. Tablet Finger mode lets fingers use drawing tools again even after a Pencil has been used.
 - Mouse behaviour is the same as before. egui's events for the mouse are untouched.
@@ -43,3 +44,53 @@ Native frames also set `native_touch_pointer`: egui-winit normally gives its mou
 4. Push each event into a `PointerFrame` (it sanitizes and caps). If the platform also turns contacts into egui touches, name their sources with `note_touch_source`. Set `lost` when contacts end without being heard.
 5. Hand the frame over before each frame: `SolveApp::raw_input_hook_with_input` (with Pencil mode's filtering) or `raw_input_hook_with_pointers` (without it).
 6. Add conversion tests with synthetic platform events next to the platform's reader, as `pointer_stream.rs` and `winit_pointers.rs` do.
+
+## Discovering pen buttons
+
+Pointer Events describe each event's held buttons, not the buttons a pen could have. A hover
+press with `buttons=2` or `4` and pressure zero is still evidence of a barrel button. The raw pen
+listener requests a frame itself: eframe listens to compatibility mouse movement and recognised
+mouse buttons, so a pen-only hover event must not wait for the next tip tap to drain the queue. Eraser bits
+alone do not prove contact: an eraser with zero pressure can hover too. Some platforms report an
+eraser button only when the tip touches, so there is no earlier pointer event to discover.
+
+There is no browser-wide button inventory in Pointer Events. Its `persistentDeviceId` can
+identify a pen within a browsing session, but does not enumerate capabilities.
+[InputDeviceCapabilities](https://wicg.github.io/input-device-capabilities/) describes touch
+compatibility events and scrolling, without a pen button list. See the
+[Pointer Events interface](https://www.w3.org/TR/pointerevents4/).
+
+Preferences offers **Detect my pen** when the host exposes WebHID. It asks the user to choose a
+digitizer (`usagePage=0x0D`), then reads WebHID's parsed descriptor collections from every
+returned interface. A touch interface can be listed before the pen interface on the same device. It never calls
+`open`, receives input reports, sends reports, or uses vendor/product IDs. Input report usages
+Barrel Switch (0x44), Secondary Barrel Switch (0x5A), Eraser (0x45), Invert (0x3C), In Range
+(0x32), and Tip Pressure (0x30) describe capabilities before a button is pressed. Padding, finger and puck collections do not count as pen capabilities. A digitizer descriptor can describe several compatible pens;
+these are supported capabilities, not proof that the pen in hand has every button. In Range
+support is not proof of hover. Descriptor discovery never manufactures a last pen sample.
+
+WebHID is an optional Chromium desktop capability (Chrome and Edge); browser policy and device
+permissions can prevent detection. Linux uses hidraw; device permissions can limit access.
+Chromium has no blanket Digitizers-page blocklist rule. Windows gives Raw Input Manager
+exclusive input access to pen digitizers, so direct input reports cannot be relied on. Its HID
+backend falls back to a handle with no read/write access and still obtains preparsed descriptor
+information. Descriptor discovery does not need input access or an open WebHID connection.
+If the selected interface exposes no pen usages, Preferences says it could not read a pen
+descriptor; it never guesses from the device's name or a vendor interface.
+
+Sources checked on 2026-12-03:
+
+- [Chrome WebHID documentation](https://developer.chrome.com/docs/capabilities/hid)
+- [USB HID Digitizer usage definitions](https://www.usb.org/sites/default/files/hut1_21_0.pdf)
+- [WebHID blocklist](https://github.com/whatwg/hid/blob/main/blocklist.txt)
+- [Chromium Windows HID enumeration and OpenDevice fallback](https://chromium.googlesource.com/chromium/src/+/main/services/device/hid/hid_service_win.cc)
+- [Windows exclusive HID clients](https://learn.microsoft.com/en-us/windows-hardware/drivers/hid/hid-architecture#hid-clients-supported-in-windows)
+- [WebHID discussion of Windows digitizer access](https://github.com/whatwg/hid/issues/125)
+
+For a future native implementation, libinput's `libinput_tablet_tool_has_button(tool,
+BTN_STYLUS)` and `BTN_STYLUS2` report supported barrel buttons before their first press, once
+the tool enters proximity. `libinput_tablet_tool_get_type` identifies an eraser tool; eraser
+button mode capabilities can distinguish firmware buttons that virtually invert the pen.
+These capabilities still depend on what the driver and tool expose. No native discovery path
+is implemented here. See [libinput tablet events](https://wayland.freedesktop.org/libinput/doc/latest/api/group__event__tablet.html)
+and [tablet eraser buttons](https://wayland.freedesktop.org/libinput/doc/latest/tablet-support.html).

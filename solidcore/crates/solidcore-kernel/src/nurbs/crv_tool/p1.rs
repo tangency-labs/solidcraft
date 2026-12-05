@@ -622,7 +622,8 @@ impl Curve {
     ///
     /// Errors with [`NurbsFailure::Parameter`] when `u` is on or outside the ends of the
     /// knot vector. A failing `N_BasisFindGlobalMax` is handled: its maximum is taken
-    /// as `1`.
+    /// as `1`. With `tol` infinite no removal stops at the bound, and the basis maximum is
+    /// not searched for.
     pub fn remove_knot(&self, u: f64, nu: usize, tol: f64) -> Result<KnotRemoval> {
         const OP: &str = "nurbs::crv_tool::p1::Curve::remove_knot";
         let pw = self.cpts();
@@ -658,9 +659,18 @@ impl Curve {
         let mut rw: Vec<CPoint> = storage(2 * p, OP)?;
 
         // A failing `N_BasisFindGlobalMax` is handled: fall back to the bound max == 1.
+        // With no tolerance (`tol` infinite) no product passes it, whatever the maximum, so the
+        // maximum is not searched for: the search's Newton step stops on an absolute size of the
+        // basis' slope, which over short spans it can take its every iteration to reach, and a
+        // removal by `tol` infinite costs no more than its new points.
+        let unbounded = tol == f64::INFINITY;
         let global_max = |uq: &[f64], i: isize| -> Result<f64> {
             let knq = KnotVector::new(uq, ux(m, OP)?)?;
-            Ok(match find_global_max(&knq, ux(i, OP)?, pu, lto) {
+            let i = ux(i, OP)?;
+            if unbounded {
+                return Ok(1.0);
+            }
+            Ok(match find_global_max(&knq, i, pu, lto) {
                 Ok((max, _)) => max,
                 Err(_) => 1.0,
             })
@@ -1141,6 +1151,20 @@ mod tests {
         assert_eq!(r.removed, 1);
         assert_eq!(r.curve.n(), 3);
         assert_eq!(r.curve.knots(), &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+    }
+
+    /// With `tol` infinite the basis maximum is not searched for; the result is the one of the full
+    /// search under a tolerance no bound reaches (`f64::MAX`): every removal passes either way.
+    #[test]
+    fn remove_knot_infinite_tolerance_equals_the_full_search() {
+        let c = cubic().insert_knot(0.25, 2).unwrap();
+        for (u, nu) in [(0.25, 2), (0.5, 1), (0.25, 1)] {
+            let unbounded = c.remove_knot(u, nu, f64::INFINITY).unwrap();
+            let searched = c.remove_knot(u, nu, f64::MAX).unwrap();
+            assert_eq!(unbounded.removed, searched.removed, "u {u} nu {nu}");
+            assert_eq!(unbounded.curve, searched.curve, "u {u} nu {nu}");
+            assert_eq!(unbounded.removed, nu, "u {u} nu {nu}");
+        }
     }
 
     #[test]

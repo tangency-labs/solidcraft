@@ -1288,10 +1288,28 @@ fn tablet_finger_hold_opens_selection_actions_without_moving_the_model() {
             );
             native_frames(&mut h, 1);
         }
-        assert!(h.app.viewport.context_menu.is_some(), "a stationary finger exposes selection actions, pencil={pencil_mode}");
+        assert_eq!(h.app.viewport.context_menu.is_some(), pencil_mode, "only Pencil mode opens the context menu before lift");
+        assert!(h.app.viewport.select_other.popup.is_none(), "Finger mode waits for the held contact to lift");
         touch_frame(&mut h, 2, egui::TouchPhase::End, at, true);
         native_frames(&mut h, 3);
-        assert!(h.app.viewport.context_menu.is_some(), "lifting the held finger keeps the menu open");
+        if pencil_mode {
+            assert!(h.app.viewport.context_menu.is_some(), "lifting the held finger keeps the Pencil-mode context menu open");
+            assert!(h.app.viewport.select_other.popup.is_none());
+        } else {
+            assert!(h.app.viewport.context_menu.is_none());
+            let popup = h.app.viewport.select_other.popup.as_ref().expect("lifting in Finger mode opens Select Other");
+            let (index, row) = popup.rows.iter().enumerate().find(|(_, row)| matches!(row.sel, solidcraft_engine::Sel::Body { .. })).unwrap();
+            let selected = row.sel.clone();
+            assert_ne!(
+                h.app.session.selection.as_slice(),
+                std::slice::from_ref(&selected),
+                "the body differs from the face selected before the hold"
+            );
+            let target = handle_at(&format!("select_other:{index}")).expect("the body is an actual visible Select Other row");
+            finger_tap(&mut h, target, 3);
+            assert!(h.app.viewport.select_other.popup.is_none(), "choosing a row closes Select Other");
+            assert_eq!(h.app.session.selection, [selected], "a native finger tap selects the body's exact entity");
+        }
         assert_eq!(h.app.cam, camera);
         assert_eq!(h.app.session.doc, before);
     }

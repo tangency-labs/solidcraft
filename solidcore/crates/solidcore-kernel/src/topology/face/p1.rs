@@ -1555,7 +1555,8 @@ pub fn insert_loop(b: &mut Brep, f: FaceId, l: LoopId) -> Result<()> {
     let fu_2 = fu_2.ok_or_else(|| null("face use without mate"))?;
     faceuse_post_insert(b, fu_1, lu_1)?;
     faceuse_post_insert(b, fu_2, lu_2)?;
-    face_notify(b, f, NotifyOperation::PostEdit)?;
+    // (not upstream, #12063) the notice goes to the inserted loop's uses only
+    lu1::face_notify_edit_loops(b, f, NotifyOperation::PostEdit, &[l])?;
     Ok(())
 }
 
@@ -1585,7 +1586,8 @@ pub fn remove_loop(b: &mut Brep, f: FaceId, l: LoopId) -> Result<()> {
     })?;
     faceuse_remove(b, fu_1, lu_1)?;
     faceuse_remove(b, fu_2, lu_2)?;
-    face_notify(b, f, NotifyOperation::PostEdit)?;
+    // (not upstream, #12063) the notice goes to the removed loop's uses on the face: none
+    lu1::face_notify_edit_loops(b, f, NotifyOperation::PostEdit, &[l])?;
     Ok(())
 }
 

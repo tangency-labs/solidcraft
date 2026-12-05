@@ -688,10 +688,12 @@ mod tests {
                 sheet: false,
                 copy_of: None,
                 mesh: None,
+                unchecked_faces: Vec::new(),
             }],
             vec![kernel::StepNode {
                 name: name.into(),
                 transform: crate::IDENTITY,
+                metadata: Default::default(),
                 bodies: vec![0],
                 items: Vec::new(),
                 left_out: Vec::new(),

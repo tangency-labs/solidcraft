@@ -547,18 +547,25 @@ fn offscreen_starting() -> std::sync::MutexGuard<'static, ()> {
 /// unset) wgpu's default adapter, as before; under `hardware` or `software` the one
 /// `solidcraft_viewport_gpu::select` picks for headless pictures of that tier, so `software` keeps the
 /// tests off the hardware GPU; under `cpu`, as for pictures, none. `None` when none qualifies.
+///
+/// The test process lists its adapters once (`select::native_adapters`), and asks wgpu for its
+/// default one once: a test that listed them again while other tests drew crashed the process
+/// inside the Vulkan loader (#18368).
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn offscreen_adapter(policy: solidcraft_viewport_gpu::select::Policy) -> Option<wgpu::Adapter> {
-    use solidcraft_viewport_gpu::select::Policy;
-    let mut desc = solidcraft_viewport_gpu::instance_descriptor_from_env();
-    desc.backends = offscreen_backends();
-    let instance = solidcraft_viewport_gpu::select::start_instance(desc);
+    use solidcraft_viewport_gpu::select::{self, Policy};
     match policy {
-        Policy::Auto => pollster::block_on(instance.request_adapter(&Default::default())).ok(),
-        Policy::Hardware | Policy::Software => {
-            let found = pollster::block_on(instance.enumerate_adapters(offscreen_backends()));
-            solidcraft_viewport_gpu::select::pick_among(found, policy).map(|(adapter, _)| adapter)
+        Policy::Auto => {
+            static DEFAULT: std::sync::Mutex<Option<wgpu::Adapter>> = std::sync::Mutex::new(None);
+            let mut default = DEFAULT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if default.is_none() {
+                let mut desc = solidcraft_viewport_gpu::instance_descriptor_from_env();
+                desc.backends = offscreen_backends();
+                *default = pollster::block_on(select::start_instance(desc).request_adapter(&Default::default())).ok();
+            }
+            default.clone()
         }
+        Policy::Hardware | Policy::Software => select::pick_among(select::native_adapters(), policy).map(|(adapter, _)| adapter),
         Policy::Cpu => None,
     }
 }
@@ -1543,8 +1550,14 @@ mod tests {
                 s.animation_time = 0.0;
             });
             let choices = [
-                SearchChoice { value: "one", label: "One", tip: "First choice detail", group: Some(&heading) },
-                SearchChoice { value: "two", label: "Two", tip: "Second choice detail", group: (target != "heading").then_some("Other") },
+                SearchChoice { value: "one", label: "One", tip: "First choice detail", group: Some(&heading), ..Default::default() },
+                SearchChoice {
+                    value: "two",
+                    label: "Two",
+                    tip: "Second choice detail",
+                    group: (target != "heading").then_some("Other"),
+                    ..Default::default()
+                },
             ];
             let mut widget = egui::Id::NULL;
             let mut time = 0.0;
@@ -1580,6 +1593,7 @@ mod tests {
                                     note: Some(&note),
                                     open_group: None,
                                     enabled: true,
+                                    ..Default::default()
                                 },
                             );
                             widget = result.response.id;

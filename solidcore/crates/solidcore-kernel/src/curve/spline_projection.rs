@@ -12,7 +12,15 @@ use crate::prism::read::{PlanarPiece, PlanarSpline, Run};
 
 const OP: &str = "curve::spline_projection";
 const MAX_DEGREE: usize = 32;
-const MAX_CONTROLS: usize = 8192;
+/// Most control points one record spline direction may carry. Clamping an interval inserts at
+/// most `MAX_DEGREE` knots at each end, so this keeps `2 * MAX_DEGREE` of room past that cap.
+///
+/// A known limit: this is the cap [`insert_knot`] checks, not the record's 131072. A net of up to
+/// 131135 controls (a record's 131072 plus insertions made on it) takes one more knot, to this
+/// many (131136), and is refused only there; callers that insert repeatedly stop at the first
+/// refusal. A tighter cap at the record's own would refuse the clamping of a net at the record
+/// cap, so it stays.
+const MAX_CONTROLS: usize = 131_072 + 2 * MAX_DEGREE;
 
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
@@ -410,6 +418,32 @@ pub fn merge_planar_joints(s: &PlanarSpline) -> Result<PlanarSpline> {
     Ok(out)
 }
 
+/// Not upstream: the units of the body's net budget ([`crate::prism::read::NET_WORK`]) that
+/// [`merge_planar_joints`] of `s` costs: [`crate::prism::read::JOINT_MERGE_UNITS`] for each
+/// control (it works through the whole spline) for each distinct interior knot (it offers each
+/// one for removal). Nothing for a spline it returns as it is (a degree below 2, a rational one).
+#[must_use]
+pub fn merge_planar_joints_cost(s: &PlanarSpline) -> usize {
+    if s.degree < 2 || s.weights.iter().any(|w| *w != 1.0) {
+        return 0;
+    }
+    let n = s.points.len();
+    let (Some(&lo), Some(&hi)) = (s.knots.get(s.degree), s.knots.get(n)) else {
+        return usize::MAX;
+    };
+    let mut distinct = 0usize;
+    let mut last = None;
+    for t in s.knots.iter().copied().filter(|t| lo < *t && *t < hi) {
+        if last != Some(t) {
+            distinct += 1;
+            last = Some(t);
+        }
+    }
+    distinct
+        .saturating_mul(n)
+        .saturating_mul(crate::prism::read::JOINT_MERGE_UNITS)
+}
+
 /// Not upstream: `s` cut exactly (the pieces are its own spans: their controls, weights and
 /// parameter), in order along it, at the interior knot nearest each of `at` that passes within
 /// `rel (1 + extent)` of it, `extent` the largest spread of its control points along x or y (its
@@ -501,7 +535,8 @@ pub fn split_planar_at(
 }
 
 /// Project one native curve interval, preserving its selected direction and exact form.
-/// The analytic decisions and their whole-span certificates are those of prism reading.
+/// The analytic decisions and their whole-span certificates are those of prism reading. A net of
+/// more than 4096 controls is not read (see [`project_curve_within`]).
 pub fn project_curve(
     curve: &Curve,
     interval: [f64; 2],
@@ -511,6 +546,22 @@ pub fn project_curve(
     tol: f64,
     work: &mut usize,
 ) -> Option<Vec<PlanarPiece>> {
+    project_curve_within(curve, interval, forward, ends, frame, tol, work, &mut 0)
+}
+
+/// [`project_curve`] with the body's net budget `nets` ([`crate::prism::read::NET_WORK`]), shared
+/// with the other edges of the body.
+#[allow(clippy::too_many_arguments)]
+pub fn project_curve_within(
+    curve: &Curve,
+    interval: [f64; 2],
+    forward: bool,
+    ends: [Vec3; 2],
+    frame: &Frame,
+    tol: f64,
+    work: &mut usize,
+    nets: &mut usize,
+) -> Option<Vec<PlanarPiece>> {
     let k = crate::Kernel::default();
     let native = crate::curve::from_parameters::from_parameters(&k, curve, interval).ok()?;
     let run = Run {
@@ -519,7 +570,45 @@ pub fn project_curve(
         forward,
         ends,
     };
-    crate::prism::read::planar_curves(&k, &run, frame, tol, work)
+    crate::prism::read::planar_curves_within(&k, &run, frame, tol, work, nets)
+}
+
+/// The points a native edge's curve over `interval` is read between, from its vertices
+/// `ends` (at the interval's min and max). A vertex the curve's end reaches within the reading's
+/// `tol` is kept. A vertex further off, but within `source_tol`, the tolerance the record gives
+/// the edge and its vertices, gives way to the curve's own end: an edge's curve need only pass
+/// within that tolerance of its vertices (a STEP part's short spline edge started 4e-3 mm from
+/// its vertex, inside its 1e-2 mm edge tolerance), and the reading certifies the curve, whose
+/// ends the caller moves onto the vertices again. `None` where a vertex is further off than
+/// `source_tol`, or the curve does not evaluate there.
+pub fn edge_ends(
+    curve: &Curve,
+    interval: [f64; 2],
+    ends: [Vec3; 2],
+    tol: f64,
+    source_tol: f64,
+) -> Option<[Vec3; 2]> {
+    if !(tol.is_finite() && source_tol.is_finite()) {
+        return None;
+    }
+    let k = crate::Kernel::default();
+    let native = crate::curve::from_parameters::from_parameters(&k, curve, interval).ok()?;
+    let [start, end] = ends;
+    let reached = |t: f64, vertex: Vec3| {
+        let at = native.curve.evaluate_point(&k, t).ok()?;
+        let gap = at.distance(vertex);
+        if gap <= tol {
+            Some(vertex)
+        } else if gap <= source_tol {
+            Some(at)
+        } else {
+            None
+        }
+    };
+    Some([
+        reached(native.interval.min(), start)?,
+        reached(native.interval.max(), end)?,
+    ])
 }
 
 /// The exact circular image of a cylinder boundary viewed along its axis.
@@ -569,8 +658,94 @@ pub fn cylinder_projection(
     )
 }
 
+/// The arc of the circle a planar native curve's ends and its directions there give, read in
+/// `target` (a frame the curve lies parallel to): the circle through both ends of the curve that
+/// touches it at its start ([`crate::math::tangent_arc_centre_2d`]) and is square to the radius at
+/// its end too ([`crate::math::is_square_to_radius_2d`]), every span certified within `tol` of it
+/// and turning one way, between the vertices `ends` ([`crate::prism::read::circular_boundary`], as
+/// [`cylinder_projection`] certifies a rim against its cylinder). The circle comes from the
+/// curve's own end data, never from a fit through its points.
+///
+/// A variable round's end is such a curve. It ends on the ball the round has there, square to the
+/// round's two faces, so the circle is that ball's and its radius the round's law there. Where the
+/// law changes, the end between those two points is no circle: a variable round is the envelope
+/// of its balls (`docs/generic-blend.md`), and its end stands up to about
+/// `((sqrt 2 - 1)^2 / 2) r r'^2` off the ball's circle between square faces.
+///
+/// `None` for curve ends within `tol` of each other (one point gives no one circle), a frame that
+/// is not orthonormal, a start direction along the chord, an end direction not square to the
+/// radius, a circle that stands off the chord by no more than `tol` (the curve is then as much its
+/// chord as that circle, and its end directions give no radius), or a curve further than `tol` off
+/// the circle.
+pub fn end_tangent_circle_projection(
+    curve: &Curve,
+    interval: [f64; 2],
+    ends: [Vec3; 2],
+    target: &Frame,
+    tol: f64,
+) -> Option<Vec<PlanarPiece>> {
+    if !crate::prism::profile::frame_is_orthonormal(target) {
+        return None;
+    }
+    let k = crate::Kernel::default();
+    let native = crate::curve::from_parameters::from_parameters(&k, curve, interval).ok()?;
+    let local = |p: Vec3| crate::prism::profile::to_local(target, p);
+    // The curve's end and its direction there, in the frame: its first derivative, mapped as the
+    // frame maps points (an affine map), made a unit direction. At a knot, `from_left` reads the
+    // span that starts there (`Side::Left`) and its opposite the span that ends there, so each end
+    // is read on the curve's own side.
+    let end_of = |t: f64, from_left: bool| {
+        let d = native.curve.evaluate(&k, t, 1, from_left, true).ok()?;
+        let (p, v) = (*d.first()?, *d.get(1)?);
+        let (q, r) = (local(p), local(p + v));
+        Some((q, crate::math::unit_between_2d([q.x, q.y], [r.x, r.y])?))
+    };
+    let (a, start) = end_of(native.interval.min(), true)?;
+    let (b, end) = end_of(native.interval.max(), false)?;
+    let chord = a.distance(b);
+    if !(chord.is_finite() && chord > tol) {
+        return None;
+    }
+    let (centre, radius) = crate::math::tangent_arc_centre_2d([a.x, a.y], [b.x, b.y], start)?;
+    if !crate::math::is_square_to_radius_2d(centre, [b.x, b.y], end) {
+        return None;
+    }
+    // How far the arc stands off its chord, r (1 - cos h) for the angle h between the start
+    // direction and the chord (half the arc's turn), written so that a shallow arc keeps its
+    // digits.
+    let along = (b - a) / chord;
+    let (cos, sin) = (
+        start[0] * along.x + start[1] * along.y,
+        start[0] * along.y - start[1] * along.x,
+    );
+    let rise = if cos > 0.0 {
+        radius * sin * sin / (1.0 + cos)
+    } else {
+        radius * (1.0 - cos)
+    };
+    if !(rise.is_finite() && rise > tol) {
+        return None;
+    }
+    let run = Run {
+        curve: &native.curve,
+        interval: native.interval,
+        forward: true,
+        ends,
+    };
+    crate::prism::read::circular_boundary(
+        &k,
+        &run,
+        target,
+        crate::math::Point2::new(centre[0], centre[1]),
+        radius,
+        tol,
+        &mut 262_144,
+    )
+}
+
 /// Whether the selected native curve is readable in a plane parallel to `frame`.
-/// Uses the same trimmed-net and endpoint checks as projection, with the parallel guard.
+/// Uses the same trimmed-net and endpoint checks as projection, with the parallel guard. A net of
+/// more than 4096 controls is not read (see [`has_parallel_projection_within`]).
 pub fn has_parallel_projection(
     curve: &Curve,
     interval: [f64; 2],
@@ -578,6 +753,20 @@ pub fn has_parallel_projection(
     frame: &Frame,
     tol: f64,
     work: &mut usize,
+) -> bool {
+    has_parallel_projection_within(curve, interval, ends, frame, tol, work, &mut 0)
+}
+
+/// [`has_parallel_projection`] with the body's net budget `nets`
+/// ([`crate::prism::read::NET_WORK`]), shared with the other edges of the body.
+pub fn has_parallel_projection_within(
+    curve: &Curve,
+    interval: [f64; 2],
+    ends: [Vec3; 2],
+    frame: &Frame,
+    tol: f64,
+    work: &mut usize,
+    nets: &mut usize,
 ) -> bool {
     let k = crate::Kernel::default();
     let Ok(native) = crate::curve::from_parameters::from_parameters(&k, curve, interval) else {
@@ -589,7 +778,7 @@ pub fn has_parallel_projection(
         forward: true,
         ends,
     };
-    crate::prism::read::parallel_curves(&k, &run, frame, tol, work).is_some()
+    crate::prism::read::parallel_curves_within(&k, &run, frame, tol, work, nets).is_some()
 }
 
 /// Preserve a full analytic ellipse's identity without interpreting its NURBS
@@ -709,6 +898,62 @@ mod tests {
         let ends = if forward { ends } else { [ends[1], ends[0]] };
         project_curve(c, interval, forward, ends, frame, 1e-6, &mut 262_144)
     }
+
+    #[test]
+    fn an_edge_curve_off_its_vertex_within_the_edge_tolerance_is_read_between_its_own_ends() {
+        // A short cubic edge, as a STEP part had one: its curve starts 4e-3 mm from its start
+        // vertex, inside the record's 1e-2 mm edge tolerance, far outside the reading's 1e-6.
+        let curve = Curve::Spline {
+            knots: vec![0., 0., 0., 0., 1e-3, 1e-3, 1e-3, 1e-3],
+            points: vec![
+                [0., 0., 0.],
+                [3e-4, 2e-4, 0.],
+                [6e-4, 2e-4, 0.],
+                [1e-3, 0., 0.],
+            ],
+        };
+        let interval = [0., 1e-3];
+        let (start, end) = (at(&curve, 0.), at(&curve, 1e-3));
+        let off = start + Vec3::new(0., 4e-3, 0.);
+        let read = |ends| project_curve(&curve, interval, true, ends, &frame(), 1e-6, &mut 262_144);
+        assert!(
+            read([off, end]).is_none(),
+            "the vertex itself is beyond the reading's tolerance"
+        );
+
+        let ends = edge_ends(&curve, interval, [off, end], 1e-6, 1e-2).unwrap();
+        assert_eq!(
+            ends,
+            [start, end],
+            "the curve's own start replaces the vertex off it"
+        );
+        let pieces = read(ends).expect("the curve is read between its own ends");
+        let [PlanarPiece::Spline(s)] = pieces.as_slice() else {
+            panic!("{pieces:?}")
+        };
+        assert!(
+            s.points
+                .first()
+                .unwrap()
+                .distance(to_local(&frame(), start))
+                < 1e-15
+        );
+        assert!(s.points.last().unwrap().distance(to_local(&frame(), end)) < 1e-15);
+
+        // A vertex the curve reaches within the reading's tolerance is kept as it is.
+        let near = start + Vec3::new(0., 5e-7, 0.);
+        assert_eq!(
+            edge_ends(&curve, interval, [near, end], 1e-6, 1e-2),
+            Some([near, end])
+        );
+        // Beyond the record's tolerance the curve is not this edge's: nothing is read.
+        assert_eq!(edge_ends(&curve, interval, [off, end], 1e-6, 1e-3), None);
+        assert_eq!(
+            edge_ends(&curve, interval, [off, end], 1e-6, f64::INFINITY),
+            None
+        );
+    }
+
     fn projected_curve(s: &PlanarSpline) -> Curve {
         Curve::RationalSpline {
             knots: s.knots.clone(),
@@ -787,6 +1032,159 @@ mod tests {
             assert_eq!(*radius, 1.0);
             assert!((*sweep - f64::from(quarters) * FRAC_PI_2).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn a_curve_square_to_one_circle_at_both_ends_reads_as_it_where_it_keeps_to_it() {
+        use crate::prism::profile::Seg2;
+        use std::f64::consts::FRAC_PI_2;
+
+        // The unit quarter-circle cubic of the test above: its ends and its directions there are
+        // the circle's exactly, and between them it stands up to (9k^2 + 6k - 6)/216, 0.000273,
+        // off it. So it reads as that circle within 0.001, from no cylinder, and not within
+        // 0.00025. Three of them end to end read as three quarters of it.
+        let k = 4.0 / 3.0 * (2.0_f64.sqrt() - 1.0);
+        let error = (9.0 * k * k + 6.0 * k - 6.0) / 216.0;
+        assert!(error > 0.00025 && error < 0.000273);
+        let quarter = [[1.0, 0.0], [1.0, k], [k, 1.0], [0.0, 1.0]];
+        let turned = |quarters: u32| {
+            let mut points = Vec::new();
+            let mut knots = vec![0.0; 4];
+            for q in 0..quarters {
+                if q > 0 {
+                    knots.extend([f64::from(q); 3]);
+                }
+                for (i, [x, y]) in quarter.into_iter().enumerate() {
+                    if q > 0 && i == 0 {
+                        continue;
+                    }
+                    let [x, y] = match q % 4 {
+                        0 => [x, y],
+                        1 => [-y, x],
+                        2 => [-x, -y],
+                        _ => [y, -x],
+                    };
+                    points.push([x, y, 0.0]);
+                }
+            }
+            knots.extend([f64::from(quarters); 4]);
+            Curve::Spline { knots, points }
+        };
+        let read = |c: &Curve, interval: [f64; 2], tol: f64| {
+            let ends = interval.map(|t| at(c, t));
+            end_tangent_circle_projection(c, interval, ends, &frame(), tol)
+        };
+        for quarters in [1u32, 3] {
+            let curve = turned(quarters);
+            let interval = [0.0, f64::from(quarters)];
+            let pieces = read(&curve, interval, 0.001).unwrap();
+            let [PlanarPiece::Seg(Seg2::Arc {
+                center,
+                radius,
+                sweep,
+                ..
+            })] = pieces.as_slice()
+            else {
+                panic!("{pieces:?}")
+            };
+            assert!(center.length() < 1e-12, "{pieces:?}");
+            assert!((*radius - 1.0).abs() < 1e-12, "{pieces:?}");
+            assert!(
+                (*sweep - f64::from(quarters) * FRAC_PI_2).abs() < 1e-12,
+                "{pieces:?}"
+            );
+            assert!(read(&curve, interval, 0.00025).is_none(), "{quarters}");
+        }
+        // A whole turn ends where it starts: one point gives no one circle. So does an exact
+        // circle stopped 0.0001 of a quarter short of a whole turn, its ends 0.00014 apart; three
+        // quarters of it read.
+        assert!(read(&turned(4), [0.0, 4.0], 0.001).is_none());
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let circle = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+            homogeneous: vec![
+                [1.0, 0.0, 0.0, 1.0],
+                [w, w, 0.0, w],
+                [0.0, 1.0, 0.0, 1.0],
+                [-w, w, 0.0, w],
+                [-1.0, 0.0, 0.0, 1.0],
+                [-w, -w, 0.0, w],
+                [0.0, -1.0, 0.0, 1.0],
+                [w, -w, 0.0, w],
+                [1.0, 0.0, 0.0, 1.0],
+            ],
+        };
+        assert!(read(&circle, [0.0, 3.0], 0.001).is_some());
+        assert!(read(&circle, [0.0, 4.0 - 1e-4], 0.001).is_none());
+        let cubic = |points: Vec<[f64; 3]>| Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            points,
+        };
+        // Twice as wide: the circle its start gives is centred at (0.75, 0) with radius 1.25,
+        // and its end, along -x, is 0.6 off square to that circle's radius there.
+        let wide = cubic(vec![
+            [2.0, 0.0, 0.0],
+            [2.0, k, 0.0],
+            [2.0 * k, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]);
+        assert!(read(&wide, [0.0, 1.0], 0.001).is_none());
+        // The quarter with its third control 0.00055 higher keeps within 0.00048 of the unit
+        // circle its start gives, but its end is 0.001 off square to that circle's radius: its
+        // end data give no one circle.
+        let turned_end = cubic(vec![
+            [1.0, 0.0, 0.0],
+            [1.0, k, 0.0],
+            [k, 1.00055, 0.0],
+            [0.0, 1.0, 0.0],
+        ]);
+        assert!(read(&turned_end, [0.0, 1.0], 0.001).is_none());
+        // A straight curve leaves its start along its chord: no circle. One that leaves it and
+        // meets its end 1e-6 off its chord gives a circle of radius 1.5e6 that stands only 7.5e-7
+        // off the chord: the curve is as much its chord, so no radius either.
+        for points in [
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+            ],
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 1e-6, 0.0],
+                [2.0, 1e-6, 0.0],
+                [3.0, 0.0, 0.0],
+            ],
+        ] {
+            assert!(read(&cubic(points.to_vec()), [0.0, 1.0], 0.001).is_none());
+        }
+        // A quarter between two straight pieces that meet it at corners, read on the quarter's
+        // span alone: each end is read on the quarter's side of its knot.
+        let cornered = Curve::Spline {
+            knots: vec![
+                0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0,
+            ],
+            points: vec![
+                [2.0, -1.0, 0.0],
+                [5.0 / 3.0, -2.0 / 3.0, 0.0],
+                [4.0 / 3.0, -1.0 / 3.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, k, 0.0],
+                [k, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [-1.0 / 3.0, 4.0 / 3.0, 0.0],
+                [-2.0 / 3.0, 5.0 / 3.0, 0.0],
+                [-1.0, 2.0, 0.0],
+            ],
+        };
+        let pieces = read(&cornered, [1.0, 2.0], 0.001).unwrap();
+        let [PlanarPiece::Seg(Seg2::Arc { center, radius, .. })] = pieces.as_slice() else {
+            panic!("{pieces:?}")
+        };
+        assert!(
+            center.length() < 1e-12 && (*radius - 1.0).abs() < 1e-12,
+            "{pieces:?}"
+        );
     }
 
     #[test]
@@ -1240,6 +1638,65 @@ mod tests {
         }
         let (_, trim) = segment(2, &knots, &controls, 0.0, u).unwrap();
         assert!(trim.last().unwrap()[3] > 1.0);
+    }
+
+    /// The merge of a spline is charged one unit for each control for each distinct interior
+    /// knot, and nothing where it merges nothing. Degree 3 on 7 controls, knots 0 0 0 0 1 2 3 4
+    /// 4 4 4 (11 knots, 7 controls): the interior knots 1, 2, 3 are 3 distinct, 3 * 7 = 21. With
+    /// 1 and 3 doubled (0 0 0 0 1 1 2 3 3 4 4 4 4: 13 knots, 9 controls) the distinct ones are
+    /// still 1, 2, 3 and the cost is 3 * 9 = 27. A degree 1 spline, and a rational one
+    /// (a weight other than 1), cost nothing.
+    #[test]
+    fn the_merge_cost_counts_distinct_interior_knots_on_every_control() {
+        let spline = |degree: usize, knots: &[f64], weights: Vec<f64>| PlanarSpline {
+            degree,
+            knots: knots.to_vec(),
+            points: (0..knots.len() - degree - 1)
+                .map(|i| Vec2::new(i as f64, 0.0))
+                .collect(),
+            weights,
+        };
+        let simple = [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
+        assert_eq!(merge_planar_joints_cost(&spline(3, &simple, vec![])), 21);
+        let doubled = [
+            0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0, 4.0,
+        ];
+        assert_eq!(merge_planar_joints_cost(&spline(3, &doubled, vec![])), 27);
+        let line = [0.0, 0.0, 1.0, 2.0, 3.0, 3.0];
+        assert_eq!(merge_planar_joints_cost(&spline(1, &line, vec![])), 0);
+        let mut weights = vec![1.0; 7];
+        weights[3] = 2.0;
+        assert_eq!(merge_planar_joints_cost(&spline(3, &simple, weights)), 0);
+    }
+
+    /// The control cap of `insert_knot` is `MAX_CONTROLS` = 131072 + 2 * 32 = 131136, past the
+    /// record's 131072: a net of 131135 controls takes a knot (it then has 131136) and a net of
+    /// 131136 is refused. The net is degree 1 over `n` controls, whose `n + 2` knots are
+    /// 0, 0, 1, ..., n - 2, n - 1, n - 1 (clamped, the domain 0 to n - 1, a span of 1 each); 0.5
+    /// is inside the first span, 1.5 the second.
+    #[test]
+    fn insert_knot_grows_a_net_past_the_record_cap_to_the_edge_of_its_own() {
+        let net = |n: usize| {
+            let mut knots = vec![0.0];
+            knots.extend((0..n).map(|i| i as f64));
+            knots.push((n - 1) as f64);
+            let controls: Vec<[f64; 4]> = (0..n).map(|i| [i as f64, 0.0, 0.0, 1.0]).collect();
+            (knots, controls)
+        };
+        assert_eq!(MAX_CONTROLS, 131_136);
+        let (knots, controls) = net(MAX_CONTROLS - 1);
+        assert_eq!(knots.len(), controls.len() + 2);
+        let (k, c) = insert_knot(1, &knots, &controls, 0.5).unwrap();
+        assert_eq!(
+            c.len(),
+            131_136,
+            "one control more than the net had, past 131072"
+        );
+        assert_eq!(k.len(), c.len() + 2);
+        assert!(
+            insert_knot(1, &k, &c, 1.5).is_err(),
+            "refused at the cap itself"
+        );
     }
 
     /// Hermite pieces of an ellipse, one per station, each interior knot three times: a

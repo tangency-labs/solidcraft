@@ -290,9 +290,9 @@ crates/solidcore-blend/src/blend/fillet_executive/p1.rs	FilletExecutive::remove_
 crates/solidcore-blend/src/blend/fillet_executive/p2.rs	FilletExecutive::collect_tangent_edge_sequence_narrow	Vec::insert	1	proven	insert(0, prev)	index 0 is never past the end
 crates/solidcore-blend/src/blend/fillet_executive/session.rs	SessionEdgeLookup::solver_pair_ops_mut	split_at	1	open	split_at_mut(hi)	
 crates/solidcore-blend/src/blend/fillet_executive/session.rs	SessionObjects::calc_solver_geometry_noting	split_at	1	open	split_at_mut(index)	
-crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular	with_capacity	1	open	Vec::with_capacity(STEPS)	
-crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular	with_capacity	2	open	Vec::with_capacity(STEPS)	
-crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular	with_capacity	3	open	Vec::with_capacity(STEPS)	
+crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular_scan	with_capacity	1	open	Vec::with_capacity(STEPS)	
+crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular_scan	with_capacity	2	open	Vec::with_capacity(STEPS)	
+crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular_scan	with_capacity	3	open	Vec::with_capacity(STEPS)	
 crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	solve4	swap	1	open	swap(kk, pivot)	
 crates/solidcore-blend/src/blend/fillet_executive/session/band_cuts.rs	section_breaks_through	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-blend/src/blend/fillet_executive/session/band_cuts.rs	section_breaks_through	with_capacity	1	open	Vec::with_capacity(meets.len() + 2)	
@@ -384,6 +384,7 @@ crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c2_sort_points	Vec::insert	
 crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c2_trace_to_edge_ends	Vec::insert	1	proven	insert(0, r)	index 0 is never past the end
 crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c4_cusp_recovery	Vec::insert	1	proven	insert(0, new_pnt)	index 0 is never past the end
 crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c4_trace	Vec::drain	1	open	drain(..ii)	
+crates/solidcore-blend/src/blend/fillet_solver/p5/end_sections_fit.rs	rail_at_end_surface	with_capacity	1	proven	Vec::with_capacity(RAIL_SAMPLES + 1)	constant capacity
 crates/solidcore-blend/src/blend/fillet_standard_solver/p2.rs	CircularCrossSectionFsg::piece_definitions	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-blend/src/blend/fillet_standard_solver/p2.rs	CircularCrossSectionFsg::piecewise_surface	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-blend/src/blend/fillet_standard_solver/p2.rs	LinearCrossSectionFsg::definition_surface	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
@@ -510,8 +511,8 @@ crates/solidcore-kernel/src/eval/ray_tensor.rs	Search::derivative_bounds	int-rem
 crates/solidcore-kernel/src/eval/ray_tensor.rs	Search::evaluate	chunks	1	proven	chunks_exact(nu)	Only prove_with reaches these private methods; it validates degree in 1..=16 and sets immutable size=degree+1, so nu is in 2..=17 through every subdivision
 crates/solidcore-kernel/src/eval/ray_tensor.rs	Search::root	f64::clamp	1	proven	clamp(i.lo, i.hi)	The first enclosure is an ordered interval strictly inside (0,1); refinements only keep nonempty interval intersections, so clamp bounds stay finite and ordered
 crates/solidcore-kernel/src/eval/ray_tensor.rs	curve_value	copy_from_slice	1	proven	copy_from_slice(controls)	row is the checked mutable prefix ..controls.len() of the fixed buffer; source and destination lengths are exactly controls.len()
-crates/solidcore-kernel/src/eval/sphere.rs	curve_on_sphere	int-div	1	proven	b / p	degree calls basis_check, which requires 1 <= p <= 16
-crates/solidcore-kernel/src/eval/sphere.rs	curve_on_sphere	int-rem	1	proven	(n - 1) % p	degree calls basis_check, which requires 1 <= p <= 16
+crates/solidcore-kernel/src/eval/sphere.rs	curve_coefficients	int-div	1	proven	b / p	degree calls basis_check, which requires 1 <= p <= 16
+crates/solidcore-kernel/src/eval/sphere.rs	curve_coefficients	int-rem	1	proven	(n - 1) % p	degree calls basis_check, which requires 1 <= p <= 16
 crates/solidcore-kernel/src/eval/sphere.rs	cuts	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/eval/sphere.rs	insert	Vec::insert	1	proven	insert(k + 1, t)	k + 1 < knots.len() checked before insertion
 crates/solidcore-kernel/src/eval/sphere.rs	surface_on_sphere	int-div	1	proven	bu / p	degree calls basis_check for both directions, requiring p and q in 1..=16

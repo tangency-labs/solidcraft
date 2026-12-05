@@ -201,6 +201,30 @@ fn edit_starts_from_the_section_as_it_was_left() {
     assert!(plane.is_empty());
 }
 
+/// A construction plane sets a fixed cut position when the section is saved.
+#[test]
+fn section_explains_when_it_copies_a_construction_plane() {
+    for [width, height] in [[1280, 720], [820, 520]] {
+        for plane in ["CutPlane", "XZ"] {
+            let mut h = harness();
+            h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+            h.app.run("construct.plane.offset", json!({"base":"XZ","offset":10,"name":"CutPlane"})).unwrap();
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            h.app.run("select.set", json!({"items":[{"type":"plane","name":plane}]})).unwrap();
+            h.step(&json!({"start":"inspect.section"})).unwrap();
+            h.frames(3);
+
+            let selection = h.call("ui.selection", json!({}));
+            assert_eq!(selection.pointer("/result/dialog/0/items/0/name").and_then(|name| name.as_str()), Some(plane), "{selection}");
+            let hint = crate::scenario::rect_of("dialog:hint:section_plane_copy");
+            assert_eq!(hint.is_some(), plane == "CutPlane", "{plane} at {width} × {height}");
+            if let Some(hint) = hint {
+                assert!(hint.top() >= 0.0 && hint.bottom() <= height as f32, "{hint:?} at {width} × {height}");
+            }
+        }
+    }
+}
+
 /// The dialog's Hatch option: the preview follows it, OK makes the section with it, and the
 /// section keeps it when hidden and shown again or edited.
 #[test]

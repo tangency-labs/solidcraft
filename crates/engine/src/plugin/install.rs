@@ -15,6 +15,23 @@ pub const MAX_ZIP_BYTES: usize = 80 << 20;
 pub const LIMITS: safe_zip::Limits =
     safe_zip::Limits { max_entries: 256, max_entry_bytes: craft_plugin::MAX_IMPORTER_COMPONENT_BYTES as u64, max_total_bytes: MAX_ZIP_BYTES as u64 };
 
+/// Whether this build installs plugins from an address (`plugin.install` with `url`): false in the
+/// Mac App Store build (the `mas` feature, issue #26091), where App Review guideline 2.5.2 bars
+/// downloading code that adds features. Its local `.zip` installs remain available; the first
+/// iPad beta disables both sources through the app's plugin policy.
+pub const NETWORK_INSTALLS: bool = super::available() && !cfg!(feature = "mas");
+
+/// The typed refusal of an install from an address in a build without them ([`NETWORK_INSTALLS`]).
+pub fn network_install_refused() -> HostError {
+    if let Err(error) = super::require_available() {
+        return error;
+    }
+    HostError::UnsupportedCapability {
+        capability: "install_from_url".into(),
+        reason: "this version installs plugins from a file only: download the plugin's .zip and pass its path".into(),
+    }
+}
+
 /// Why a `.zip` was not installed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InstallError {

@@ -121,16 +121,21 @@ final class SolidCraftUITests: XCTestCase {
     }
 
     func test05CornerCancelDiscardsEditedDimensionWithoutLeavingTheSketch() throws {
-        try openRectangleDimension()
-        try tapSoftwareKeys("25")
-        try tapSoftwareReturn()
+        try openRectangleDimension(systemKeyboard: false)
+        try nativeButton("Clear").tap()
+        try nativeButton("2").tap()
+        try nativeButton("5").tap()
+        _ = try nativeDimensionValue("25")
+        XCTAssertFalse(softwareKeyboardVisible(), "The app number pad edits without opening UIKit's keyboard")
+        attachScreenshot("The touch number pad entered 25 without a system keyboard")
+        try nativeButton("Enter").tap()
         try assertCommittedDimension("25")
         // A second tap of the active command ends the tool, allowing a real
         // finger double-tap on the displayed dimension to reopen its editor.
         try tapRibbonTool("Dimension")
         let value = try waitForDimension("25")
         coordinate(CGPoint(x: value.frame.midX, y: value.frame.midY)).doubleTap()
-        try waitForKeyboard(visible: true)
+        try showSystemKeyboardFromNumberPad()
         try tapSoftwareKeys("39")
         _ = try nativeDimensionValue("39")
         attachScreenshot("Uncommitted dimension preview before corner Cancel")
@@ -165,12 +170,52 @@ final class SolidCraftUITests: XCTestCase {
         try drawRectangle()
         try tapRibbonTool("Rectangle")
         let rect = drawingRectangle
-        coordinate(CGPoint(x: rect.midX, y: rect.minY)).press(forDuration: 0.9)
-        // Egui maps a stationary native touch held past 0.8 s to secondary_clicked,
-        // which opens the shared sketch context menu. Its Repeat entry is unique.
-        let title = try waitForText("Repeat 2-Point Rectangle", region: canvas)
+        let heldEdge = CGPoint(x: rect.midX, y: rect.minY)
+        XCTAssertTrue(try rectangleEdgeCoverage(rect, selectedOnly: true).allSatisfy { $0 < 0.25 },
+                      "The rectangle starts without a selected edge")
+        // The shared Finger-mode contract arms Select Other at 0.5 s and opens
+        // it on lift. Choosing the named curve must select that actual edge.
+        coordinate(heldEdge).press(forDuration: 0.9)
+        let selectTitle = try waitForText("Select Other", region: canvas)
+        let selectPopup = CGRect(x: selectTitle.frame.minX - 12, y: selectTitle.frame.minY - 12,
+                                 width: 300, height: 350).intersection(canvas)
+        var line: VisibleText?
+        try waitForState("Select Other offers a rectangle edge") {
+            guard let rows = try? self.recognizeText(in: selectPopup) else { return false }
+            line = rows.first {
+                self.normalizedText($0.value).range(of: "^[^\\p{L}\\p{N}]*Line\\s+[1-4]$",
+                                                    options: [.regularExpression, .caseInsensitive]) != nil
+            }
+            return line != nil
+        }
+        guard let line else { throw TestFailure.visibleState("Rectangle edge in Select Other") }
+        coordinate(CGPoint(x: line.frame.midX, y: line.frame.midY)).tap()
+        try waitForTextToDisappear("Select Other", region: selectPopup)
+        try waitForState("The chosen top edge is selected without selecting the other three edges") {
+            guard let selected = try? self.rectangleEdgeCoverage(rect, selectedOnly: true) else { return false }
+            return selected[0] > 0.7 && selected.dropFirst().allSatisfy { $0 < 0.25 }
+        }
+        attachScreenshot("Finger hold selected the named rectangle edge through Select Other")
+
+        // A context menu over geometry selects that geometry again. Use a
+        // verified empty spot for the general sketch menu and its Undo action.
+        let empty = CGPoint(x: rect.minX - 40, y: rect.maxY + 40)
+        coordinate(empty).tap()
+        try waitForState("The empty canvas tap clears the selected edge") {
+            guard let selected = try? self.rectangleEdgeCoverage(rect, selectedOnly: true) else { return false }
+            return selected.allSatisfy { $0 < 0.25 }
+        }
+
+        // Pencil mode reserves finger drags for navigation and opens the iPad
+        // context menu on a still finger hold. Its Undo remains a real action.
+        try tapText("Finger", region: header)
+        _ = try waitForText("Pencil", region: header)
+        coordinate(empty).press(forDuration: 0.9)
+        // A popup can extend above the canvas into the ribbon on a small iPad.
+        let menuBounds = screenFrame.insetBy(dx: 0, dy: 32)
+        let title = try waitForText("Repeat 2-Point Rectangle", region: menuBounds)
         let popup = CGRect(x: title.frame.minX - 12, y: title.frame.minY - 12,
-                           width: max(280, title.frame.width + 90), height: 500).intersection(canvas)
+                           width: max(280, title.frame.width + 90), height: 600).intersection(menuBounds)
         _ = try waitForText("Sketch Dimension", region: popup)
         attachScreenshot("A long UIKit finger hold opened the shared sketch context menu")
         try tapText("Undo", region: popup)
@@ -512,8 +557,9 @@ final class SolidCraftUITests: XCTestCase {
         // The mini can place the floating editor to the left of the Browser's
         // normal canvas boundary. Anchor its value to the actual native label.
         let editor = try nativeElement("Dimension: d1")
+        let bottom = softwareKeyboardVisible() ? keyboard.frame.minY : screenFrame.maxY
         return CGRect(x: editor.frame.minX, y: editor.frame.maxY, width: 240, height: 50)
-            .intersection(CGRect(x: 0, y: 0, width: screenFrame.width, height: keyboard.frame.minY))
+            .intersection(CGRect(x: 0, y: 0, width: screenFrame.width, height: bottom))
     }
 
     private func nativeDimensionValue(_ value: String) throws -> XCUIElement {
@@ -708,14 +754,28 @@ final class SolidCraftUITests: XCTestCase {
         confirm.tap()
     }
 
-    private func openRectangleDimension() throws {
+    private func openRectangleDimension(systemKeyboard: Bool = true) throws {
         try drawRectangle()
         try tapRibbonTool("Dimension")
         let rect = drawingRectangle
         coordinate(CGPoint(x: rect.midX, y: rect.minY)).tap()
-        try waitForKeyboard(visible: true)
         _ = try nativeElement("Dimension: d1")
-        attachScreenshot("Real UIKit software keyboard editing a picked rectangle edge")
+        _ = try nativeButton("Clear")
+        _ = try nativeButton("Keyboard")
+        try waitForKeyboard(visible: false)
+        attachScreenshot("A picked rectangle edge opens the touch number pad")
+        if systemKeyboard {
+            try showSystemKeyboardFromNumberPad()
+            attachScreenshot("Real UIKit software keyboard editing a picked rectangle edge")
+        }
+    }
+
+    private func showSystemKeyboardFromNumberPad() throws {
+        let button = try nativeButton("Keyboard")
+        XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+        XCTAssertTrue(screenFrame.contains(button.frame), "The number pad's Keyboard action stays reachable")
+        button.tap()
+        try waitForKeyboard(visible: true)
     }
 
     private func waitForKeyboard(visible: Bool) throws {
@@ -926,7 +986,7 @@ final class SolidCraftUITests: XCTestCase {
         }
     }
 
-    private func rectangleEdgeCoverage(_ rect: CGRect) throws -> [Double] {
+    private func rectangleEdgeCoverage(_ rect: CGRect, selectedOnly: Bool = false) throws -> [Double] {
         guard let image = uprightImage(XCUIScreen.main.screenshot()) else {
             throw TestFailure.visibleState("Screenshot pixels unavailable")
         }
@@ -951,6 +1011,12 @@ final class SolidCraftUITests: XCTestCase {
                     let red = Int(pixels[at])
                     let green = Int(pixels[at + 1])
                     let blue = Int(pixels[at + 2])
+                    // The shared default palette uses (0, 127, 255) for the
+                    // selected edge core, distinct from sketch blue (30, 90, 200).
+                    if selectedOnly {
+                        if red < 20 && green > 105 && green < 155 && blue > 225 { return true }
+                        continue
+                    }
                     if blue > red + 35 && blue > green + 25 && blue > 110 { return true }
                 }
             }

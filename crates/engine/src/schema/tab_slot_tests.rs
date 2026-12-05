@@ -10,6 +10,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<TabSlotParams>(),
         &[
+            "bit_diameter",
             "body_name",
             "body_names",
             "clearance",
@@ -18,6 +19,9 @@ fn schemas_and_the_key_check_agree() {
             "name",
             "participants",
             "protrusion",
+            "relief",
+            "relief_side",
+            "relief_tab_roots",
             "seed",
             "slot_plates",
             "spacing",

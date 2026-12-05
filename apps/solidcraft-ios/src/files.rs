@@ -319,7 +319,7 @@ fn check_write(directory: &Path, id: &str, params: &serde_json::Value, session: 
         Some(path) => check(path),
         None => Ok(()), // The command's own schema reports missing or malformed parameters.
     };
-    if id == "file.save"
+    if matches!(id, "file.save" | "file.save_all")
         && let Some(path) = params.get("path").and_then(serde_json::Value::as_str).filter(|path| !path.trim().is_empty()).or(session.path.as_deref())
     {
         check(path)?;
@@ -571,6 +571,23 @@ mod tests {
         }
         session.execute("file.new", &json!({})).unwrap();
         assert!(matches!(session.execute("file.save", &json!({"path":public})), Err(solidcraft_engine::EngineError::Refused { .. })));
+        // Save All calls the engine's save helper directly. Reading and editing a public
+        // original in one command sequence must not bypass the host's write check.
+        let mut original = Session::default();
+        original.execute("file.save_as", &json!({"path":public})).unwrap();
+        let original_bytes = std::fs::read(&public).unwrap();
+        session.execute("doc.open", &json!({"path":public})).unwrap();
+        session.doc_mut().name = "Public edit".into();
+        assert!(session.is_dirty());
+        assert!(matches!(session.execute("file.save_all", &json!({})), Err(solidcraft_engine::EngineError::Refused { .. })));
+        assert!(session.is_dirty());
+        assert_eq!(std::fs::read(&public).unwrap(), original_bytes);
+        let private = files.documents.join("Working.sc");
+        session.execute("file.save_as", &json!({"path":private})).unwrap();
+        session.doc_mut().name = "Private edit".into();
+        assert_eq!(session.execute("file.save_all", &json!({})).unwrap()["saved_count"], 1);
+        assert!(!session.is_dirty());
+        assert_eq!(std::fs::read(&public).unwrap(), original_bytes);
         assert!(check_write(&files.documents, "assembly.propagate", &json!({"dry_run":true}), &session).is_ok());
         assert!(check_write(&files.documents, "assembly.propagate", &json!({"dry_run":false}), &session).is_err());
         for command in ["doc.open", "file.insert_step"] {

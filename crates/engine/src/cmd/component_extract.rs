@@ -507,9 +507,26 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
                 *from = to_root(*from);
                 *to = to_root(*to);
             }
-            FeatureKind::Mirror { placements, .. } | FeatureKind::Pattern { placements, .. } => {
+            FeatureKind::Mirror { placements, .. } => {
                 for path in placements {
                     local_path(path, &sc.own);
+                }
+            }
+            FeatureKind::Pattern { pattern, placements, .. } => {
+                for path in placements {
+                    local_path(path, &sc.own);
+                }
+                let members = match pattern {
+                    solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
+                    | solidcraft_doc::PatternKind::Circular { skip_members, .. }
+                    | solidcraft_doc::PatternKind::Path { skip_members, .. } => skip_members,
+                };
+                // A saved body identity uses the same occurrence path as its source pick.
+                // Rebase dormant identities too, so they can match when the copy returns.
+                for member in members {
+                    if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { path, .. }) = &mut member.2 {
+                        local_path(path, &sc.own);
+                    }
                 }
             }
             FeatureKind::Emboss { face: Some(face), .. } => {
@@ -537,6 +554,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
         o.parent = to_root(o.parent);
     }
     part.parts.retain(|c, _| sc.children.contains(c));
+    part.gears.retain(|c, _| sc.children.contains(c));
     part.links.retain(|c, _| sc.children.contains(c));
     part.body_components = part.body_components.iter().filter(|(_, c)| sc.subtree.contains(c)).map(|(b, c)| (b.clone(), to_root(*c))).collect();
     let moved = part.body_components.clone();
@@ -634,6 +652,8 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     d.body_components.retain(|_, c| !sc.subtree.contains(c));
     d.body_offsets.retain(|b, _| !sc.bodies.contains(b));
     d.parts.retain(|c, _| !children.contains(c));
+    // The component keeps its link but not the gear's teeth: Edit Gear would delete the link with them.
+    d.gears.retain(|c, _| !children.contains(c) && *c != comp);
     d.links.retain(|c, _| !children.contains(c));
     d.appearances.components.retain(|c, _| !children.contains(c));
     d.canvases.retain(|c| !sc.subtree.contains(&c.component));
@@ -1469,6 +1489,48 @@ mod tests {
     }
 
     #[test]
+    fn extracting_a_body_pattern_rebases_active_and_dormant_skip_identities_with_their_sources() {
+        let mut s = Session::default();
+        let holder = run(&mut s, "component.create", json!({"name":"Holder"}));
+        let (holder, own) = (holder["component"].as_u64().unwrap(), holder["occurrence"].as_u64().unwrap());
+        let pin = run(&mut s, "component.create", json!({"name":"Pin","parent":holder}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":4,"width":4,"height":4,"body_name":"Seed"}));
+        run(&mut s, "component.activate", json!({"component":holder}));
+        let pattern = run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies":["Seed"],"dir1":[1,0,0],"count1":4,"spacing1":20,"skip_members":[[2,0,0],[4,0,0]]}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        run(&mut s, "timeline.edit", json!({"feature":pattern,"set":{"pattern":{"count1":"3"}}}));
+        let before = serde_json::to_value(&s.doc.feature(pattern).unwrap().kind).unwrap();
+        assert_eq!(before["placements"], json!([[own, pin]]));
+        assert_eq!(before["pattern"]["skip_members"].as_array().unwrap().len(), 2);
+        for member in before["pattern"]["skip_members"].as_array().unwrap() {
+            assert_eq!(member[2]["path"], json!([own, pin]));
+        }
+        let expected = vec![[64, 200, 200, 200], [64, 4200, 200, 200]];
+        assert_eq!(shapes(&s), expected, "the original and instance 3 remain");
+        let scope = scope(&s, holder, CMD).unwrap();
+        let (part, _) = part_design(&s, &scope, "holder", CMD).unwrap();
+        assert_eq!(shapes(&part), expected, "extraction must not restore the skipped instance");
+        let after = serde_json::to_value(&part.doc.feature(pattern).unwrap().kind).unwrap();
+        assert_eq!(after["placements"], json!([[pin]]));
+        for member in after["pattern"]["skip_members"].as_array().unwrap() {
+            assert_eq!(member[2]["path"], json!([pin]), "active and dormant selections follow the source path");
+        }
+        let result = part.model.result(pattern).unwrap();
+        assert!(result.error.is_none(), "{result:?}");
+        assert!(result.warning.as_deref().is_some_and(|warning| warning.contains("1 saved exclusion")), "only instance 4 is dormant: {result:?}");
+        let mut reopened = Session::new(Document::from_json(&part.doc.to_json()).unwrap());
+        assert_eq!(shapes(&reopened), expected);
+        run(&mut reopened, "timeline.edit", json!({"feature":pattern,"set":{"pattern":{"count1":"4"}}}));
+        assert_eq!(shapes(&reopened), expected, "instance 4 remains skipped when its saved placement returns");
+        assert!(reopened.model.result(pattern).unwrap().warning.is_none());
+    }
+
+    #[test]
     fn extract_moves_the_history_to_its_own_design_and_links_it() {
         let dir = folder("basic");
         let (mut s, plate, other) = assembly();
@@ -1760,6 +1822,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #25555: Break Link keeps full history when renumbering pushes one face of a numbered edge
+    /// (`~2`) from one digit to two while the other stays single-digit, flipping text sort order.
+    #[test]
+    fn break_link_keeps_history_when_renumbering_flips_edge_face_sort_order() {
+        let dir = folder("break-digit-flip");
+        let make_slotted_tube = |path: &Path, spacers: usize| {
+            let mut part = Session::default();
+            run(&mut part, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+            run(&mut part, "sketch.line", json!({"points": [[18, 0], [25, 0]]}));
+            run(&mut part, "sketch.line", json!({"points": [[25, 0], [25, 40]]}));
+            run(&mut part, "sketch.line", json!({"points": [[25, 40], [18, 40]]}));
+            run(&mut part, "sketch.line", json!({"points": [[18, 40], [18, 0]]}));
+            run(&mut part, "sketch.finish", json!({}));
+            run(&mut part, "solid.revolve", json!({"sketch": "Profile", "axis": "Y", "angle": "360 deg", "body_name": "Tube", "name": "Tube"}));
+            for i in 0..spacers {
+                run(&mut part, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60 + i * 8, 0, 0]}));
+            }
+            run(
+                &mut part,
+                "solid.box",
+                json!({"length": 10, "width": 20, "height": 5, "corner": [17, 10, -2.5], "operation": "cut", "targets": ["Tube"], "name": "Slot"}),
+            );
+            run(&mut part, "solid.chamfer", json!({"edges": [[18, 30, 0]], "distance": 1, "tangent_chain": false, "name": "Lead-in"}));
+            assert!(part.model.results.iter().all(|r| r.error.is_none()), "source part errors: {:?}", part.model.results);
+            run(&mut part, "file.save", json!({"path": path}));
+        };
+
+        // Case 1: 4 spacer boxes into an empty design (Tube F2->F5, Slot F7->F10).
+        let part4 = dir.join("part4.sc");
+        make_slotted_tube(&part4, 4);
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": part4}))["component"].as_u64().unwrap();
+        let before = shapes(&s);
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!((&out["history"], &out["warnings"]), (&json!(true), &json!([])), "{out}");
+        assert_eq!(out["features"].as_array().map(Vec::len), Some(8), "{out}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "assembly errors: {:?}", s.model.results);
+        assert_eq!(shapes(&s), before);
+
+        // Case 2: 9 spacer boxes into a design that already has 5 features (Tube F2->F10, Slot F12->F20).
+        let part9 = dir.join("part9.sc");
+        make_slotted_tube(&part9, 9);
+        let mut s2 = Session::default();
+        for i in 0..5 {
+            run(&mut s2, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [-40 - i * 8, 0, 0]}));
+        }
+        let comp2 = run(&mut s2, "component.insert_design", json!({"path": part9}))["component"].as_u64().unwrap();
+        let before2 = shapes(&s2);
+        let out2 = run(&mut s2, "component.break_link", json!({"component": comp2}));
+        assert_eq!((&out2["history"], &out2["warnings"]), (&json!(true), &json!([])), "{out2}");
+        assert_eq!(out2["features"].as_array().map(Vec::len), Some(13), "{out2}");
+        assert!(s2.model.results.iter().all(|r| r.error.is_none()), "assembly2 errors: {:?}", s2.model.results);
+        assert_eq!(shapes(&s2), before2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Whether the design file at `path` holds a rebuild cache.
     fn has_cache(path: &Path) -> bool {
         let bytes = std::fs::read(path).unwrap();
@@ -1998,11 +2117,12 @@ mod tests {
         run(&mut s, "component.create", json!({"name": "Taller"}));
         run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 13}));
         run(&mut s, "component.activate", json!({"component": 0}));
-        // Nothing is grounded, so OnCopy floats until PinHold, the first joint, goes with Plate's
-        // history: then the copy holds still and Other is placed on it
+        // Nothing is grounded, and the solver places the copy's joint chain either way (holding
+        // one of its own where the design has it): OnCopy places Other before PinHold goes with
+        // Plate's history as it does after, so the swap moves nothing and warns of nothing (#26373).
         let out = run(&mut s, "component.extract", json!({"component": "Plate", "path": dir.join("plate.solidcraft")}));
         assert_eq!(out["copies"], json!([{"component": copy, "name": s.doc.components.iter().find(|c| c.id == copy).unwrap().name}]), "{out}");
-        assert!(out["warnings"].to_string().contains("the joints now place Other"), "{out}");
+        assert_eq!(out["warnings"], json!([]), "{out}");
         assert_eq!(run(&mut s, "component.copies", json!({"component": plate}))["copies"], out["copies"]);
         let shapes_before = shapes(&s);
 

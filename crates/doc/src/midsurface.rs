@@ -43,7 +43,7 @@ use solidcraft_kernel::{
 
 use crate::sheet_surface_convert::{cylinder_chart, cylinder_chart_in, face_region, planar_face};
 use crate::{DocError, Result};
-use solidcraft_develop::Query;
+use solidcraft_feature_sheet_metal::Query;
 
 /// The most faces a body may have to be analysed.
 pub const MAX_FACES: usize = 20_000;
@@ -635,13 +635,12 @@ fn edge_points(q: &Query, f: usize) -> Option<Vec<[f64; 3]>> {
 /// common round the axis. The charts unwrap each outline on its own turn, so `y` is also compared
 /// a turn either way; the three turned copies do not overlap, so their shares add up.
 fn common_round(x: &[Region2], y: &[Region2], slack: f64, what: &str) -> Result<f64> {
-    use solidcraft_develop::prelude::*;
     if x.is_empty() || y.is_empty() {
         return Ok(0.0);
     }
     let mut common = 0.0;
     for turns in [-1.0, 0.0, 1.0] {
-        let turned = solidcraft_develop::Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::new(0.0, turns * std::f64::consts::TAU) };
+        let turned = solidcraft_feature_sheet_metal::Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::new(0.0, turns * std::f64::consts::TAU) };
         let moved: Vec<Region2> = y.iter().map(|r| Region2 { outer: turned.loop2(&r.outer), holes: Vec::new() }).collect();
         let shared = planar_regions_boolean(x, &moved, BoolOp::Intersect, slack)
             .map_err(|e| DocError::Invalid(format!("midsurface: {what} compared round their axis: {e}")))?;
