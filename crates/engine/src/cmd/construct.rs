@@ -114,7 +114,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("point_along_path")
         .contract(&POINT_ALONG_PATH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); name?"),
+        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); chain?: bool (an edge path runs along its whole tangent chain; default false); name?"),
     CommandSpec::new("construct.point.average", "Point at Average of Points", crate::checked!("construct.point.average", point_average)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("c_midpoint")
@@ -156,7 +156,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane_along_path")
         .contract(&PLANE_ALONG_PATH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); name? The plane is square to the path there"),
+        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); chain?: bool (an edge path runs along its whole tangent chain; default false); name? The plane is square to the path there"),
     CommandSpec::new("construct.plane.perpendicular", "Perpendicular Plane", crate::checked!("construct.plane.perpendicular", plane_perpendicular)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_perpendicular")

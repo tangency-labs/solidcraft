@@ -1307,10 +1307,14 @@ fn resolve_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, chain: bool) -> Result<PathRun<'a
             let start = kernel::datum::point_along_edge(&b.body, i, 0.0).map_err(refused)?.0;
             let end = kernel::datum::point_along_edge(&b.body, i, 1.0).map_err(refused)?.0;
             let flip = end.dist(*first) < start.dist(*first);
-            let order = if chain { chain_order(b, i)? } else { None };
-            let mut order = order.unwrap_or_else(|| vec![(i, false)]);
+            let found = if chain { chain_order(b, i)? } else { None };
+            let (mut order, closed) = found.unwrap_or_else(|| (vec![(i, false)], false));
             if flip {
                 order = order.into_iter().rev().map(|(e, r)| (e, !r)).collect();
+                // A closed chain still starts on the picked edge, at the end it is drawn from.
+                if closed && let Some(k) = order.iter().position(|&(e, _)| e == i) {
+                    order.rotate_left(k);
+                }
             }
             let pieces = if order.len() == 1 {
                 order.into_iter().map(|(edge, reversed)| ChainEdge { edge, reversed, length: 0.0 }).collect()
@@ -1337,9 +1341,10 @@ fn resolve_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, chain: bool) -> Result<PathRun<'a
 /// The edges of edge `i`'s tangent chain ([`kernel::tangent_chain_edges`], the walk Fillet's
 /// Tangent chain takes) in walking order, each with whether it runs against its own direction:
 /// from the far end of the chain behind `i`, through `i` the way it runs, to the far end ahead.
-/// A closed chain starts where `i` starts. `None` when the chain is `i` alone or holds an
-/// intersection edge, which has no exact curve to measure.
-fn chain_order(b: &ModelBody, i: usize) -> Result<Option<Vec<(usize, bool)>>> {
+/// A closed chain (`true` with it) starts where `i` starts. `None` when the chain is `i` alone
+/// or holds an intersection edge, which has no exact curve to measure. A chain that branches at
+/// a vertex has no one way round and is refused.
+fn chain_order(b: &ModelBody, i: usize) -> Result<Option<(Vec<(usize, bool)>, bool)>> {
     let refused = |e: kernel::KernelError| worded(Asked::AlongPath { t: 0.5 }, e);
     let mid = kernel::datum::point_along_edge(&b.body, i, 0.5).map_err(refused)?.0;
     let members = kernel::tangent_chain_edges(&b.body, &[mid])?;
@@ -1366,7 +1371,7 @@ fn chain_order(b: &ModelBody, i: usize) -> Result<Option<Vec<(usize, bool)>>> {
     let Some([start, end]) = ends(i) else { return Ok(None) };
     // Walk on from a vertex through the members not yet taken, each edge entered at the vertex
     // it shares with the one before. Each step takes an edge, so a walk ends within the chain.
-    let mut walk = |from: u32| -> Vec<(usize, bool)> {
+    let mut walk = |from: u32| -> (Vec<(usize, bool)>, u32) {
         let mut out = Vec::new();
         let mut at = from;
         while let Some(e) = at_vertex.get(&at).and_then(|es| es.iter().copied().find(|&e| take(e))) {
@@ -1375,14 +1380,18 @@ fn chain_order(b: &ModelBody, i: usize) -> Result<Option<Vec<(usize, bool)>>> {
             out.push((e, reversed));
             at = if reversed { a } else { z };
         }
-        out
+        (out, at)
     };
-    let ahead = walk(end);
-    let behind = walk(start);
+    let (ahead, reached) = walk(end);
+    let (behind, _) = walk(start);
+    let closed = behind.is_empty() && reached == start;
     let mut order: Vec<(usize, bool)> = behind.into_iter().rev().map(|(e, r)| (e, !r)).collect();
     order.push((i, false));
     order.extend(ahead);
-    Ok(Some(order))
+    if order.len() != members.len() {
+        return Err(bad("the tangent chain branches at a vertex, so it has no one way round: turn Tangent chain off or pick an edge of a chain that doesn't branch"));
+    }
+    Ok(Some((order, closed)))
 }
 
 /// The point and unit tangent a fraction `t` (0…1) of the way along `path`: by exact arc length

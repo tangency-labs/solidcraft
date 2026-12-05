@@ -1,5 +1,6 @@
-//! Save `chain: true` on Plane Along Path and Point Along Path when the path is an edge's whole
-//! tangent chain, so the position runs along every edge that continues the picked one smoothly
-//! (#26900). A path of one edge or a sketch curve saves no `chain`, and older designs have none:
-//! their position runs along the picked edge alone, as before. The last release warns about the
-//! newer format and preserves the data it cannot read when saving.
+//! Save `chain: true` on Plane Along Path and Point Along Path when Tangent chain is on, so an
+//! edge path runs along every edge that continues the picked one smoothly (#26900). With it off
+//! nothing is saved, and older designs have none: their position runs along the picked edge
+//! alone, as before. A sketch curve, or an edge with no smooth neighbours, runs as before with it
+//! on too. The last release warns about the newer format and preserves the data it cannot read
+//! when saving.
