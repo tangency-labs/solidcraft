@@ -1,0 +1,22 @@
+[
+  {"note": "On a single quad, keep the bottom pick, correct a mistaken left pick with Backspace and again with Undo, then choose the opposite top edge. The finished seam splits the original face into two."},
+  {"call": "ui.resize", "params": {"width": 1280, "height": 720}},
+  {"call": "ui.prefs", "params": {"forms_compact_editor": true}},
+  {"call": "engine.execute", "params": {"command": "form.prototype.create", "params": {"primitive": "plane", "dimensions": [24, 18, 1], "segments": [1, 1, 1], "levels": 1}}},
+  {"camera": {"yaw": 0, "pitch": 1.5707963267948966}},
+  {"click": {"handle": "forms_insert_points"}},
+  {"expect": {"shown_handles": ["forms_commit_chain"]}},
+  {"click": {"world": [0, -8.25, 0]}},
+  {"click": {"world": [-11, 0, 0]}},
+  {"key": "Backspace"},
+  {"click": {"world": [-11, 0, 0]}},
+  {"key": "Z", "cmd": true},
+  {"expect": {"shown_handles": ["forms_commit_chain"], "query": {"command": "form.prototype.inspect", "path": ["hierarchy"], "value": null}}},
+  {"click": {"world": [0, 8.25, 0]}},
+  {"click": {"handle": "forms_commit_chain"}},
+  {"until": {"query": {"command": "form.prototype.inspect", "path": ["undo"], "value": 1}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["hierarchy", "leaves", 0, "active"], "value": false}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["hierarchy", "leaves", 1, "active"], "value": true}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["hierarchy", "leaves", 2, "active"], "value": true}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["hierarchy", "leaves", 3], "value": null}}}
+]
