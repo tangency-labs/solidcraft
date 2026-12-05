@@ -850,6 +850,157 @@ fn double_click_edits_each_iso_7200_cell_in_place() {
     }
 }
 
+/// A double-click on the title block's projection symbol, where the plate's sheet draws it.
+fn double_click_the_projection_symbol(h: &mut Harness) {
+    use solidcraft_engine::geom::title_block::CellKind;
+    let at = {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let record = &drawing.sheets[0];
+        let (block, placed) = (record.title_block.as_ref().unwrap(), record.title_block_layout().unwrap().unwrap());
+        let i = block.cells.iter().position(|cell| matches!(cell.kind, CellKind::ProjectionSymbol)).unwrap();
+        let rect = placed.cells[i].rect;
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        let (x, y) = ((rect.min.x + rect.max.x) / 2.0, (rect.min.y + rect.max.y) / 2.0);
+        [paper.left() + paper.width() * x as f32 / 420.0, paper.bottom() - paper.height() * y as f32 / 297.0]
+    };
+    // Past the double click's time, so a click just before (OK, Cancel) doesn't make it a third click.
+    h.frames(30);
+    h.step(&json!({"click": at, "double": true})).unwrap();
+    h.frames(4);
+}
+
+/// Types `text` in the Title Block window's field labelled `label` (nothing: clears it).
+fn type_in_title_block_window(h: &mut Harness, label: &str, text: &str) {
+    let field = reveal_in_title_block_window(h, label).center();
+    h.step(&json!({"click": [field.x, field.y]})).unwrap();
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    if text.is_empty() {
+        h.step(&json!({"key": "Delete"})).unwrap();
+    } else {
+        h.step(&json!({"text": text})).unwrap();
+    }
+    h.frames(2);
+}
+
+/// Scrolls the window's body, as a user does, until the field labelled `label` shows whole between
+/// the window's header and its buttons; the lower cells start below them on a 1000-point screen.
+fn reveal_in_title_block_window(h: &mut Harness, label: &str) -> egui::Rect {
+    let handle = format!("dialog:control:{label}");
+    for _ in 0..32 {
+        let field = crate::scenario::rect_of(&handle).unwrap_or_else(|| panic!("no {label} field"));
+        let top = crate::scenario::rect_of("dialog:header").expect("the window's header").bottom();
+        let bottom = crate::scenario::handle_at("dialog:OK").expect("the window's OK").y - solidcraft_theme::Tokens::get().form_footer_height / 2.0;
+        if field.top() >= top && field.bottom() <= bottom {
+            return field;
+        }
+        let delta = if field.top() < top { 100 } else { -100 };
+        h.call("ui.scroll", json!({"x": field.center().x, "y": (top + bottom) / 2.0, "delta": delta}));
+        h.frames(20);
+    }
+    panic!("the {label} field could not be scrolled into view");
+}
+
+/// The title block's window (#19010): a double-click where no cell's text can be typed in place,
+/// such as the projection symbol, opens it, and the in-place box doesn't open. OK types over Title
+/// and sets the drawing's Organization, which Legal owner reads, in one undo step; one Undo takes
+/// both back.
+#[test]
+fn a_double_click_on_the_title_blocks_symbol_opens_its_window_and_ok_is_one_undo_step() {
+    let (mut h, _) = plate_sheet();
+    let window = crate::drawing_workspace::title_block::is_open;
+    let read = |h: &mut Harness| {
+        let sheet = h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id;
+        let cells = crate::drawing_workspace::title_block::shown_cells(&mut h.app, sheet).unwrap();
+        let text = |name: &str| cells.iter().find(|cell| cell["name"] == name).and_then(|cell| cell["text"].as_str()).map(str::to_owned);
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        (drawing.properties.text("organization").map(str::to_owned), text("title"), text("legal_owner"))
+    };
+    let before = read(&mut h);
+    assert_eq!(before.0, None, "the drawing has no organization yet");
+    double_click_the_projection_symbol(&mut h);
+    assert!(!crate::dim_view::editing(), "the projection symbol has no text to type over");
+    assert!(window(&h.app), "the double-click opens the title block's window");
+    let undo = h.app.session.undo.len();
+    type_in_title_block_window(&mut h, "Organization", "ACME Tools");
+    type_in_title_block_window(&mut h, "Title", "MOUNTING PLATE");
+    assert_eq!(h.app.session.undo.len(), undo, "typing changes nothing before OK");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(4);
+    assert!(!window(&h.app), "OK closes the window");
+    let (organization, title, owner) = read(&mut h);
+    assert_eq!(organization.as_deref(), Some("ACME Tools"));
+    assert_eq!(title.as_deref(), Some("MOUNTING PLATE"));
+    assert_eq!(owner.as_deref(), Some("ACME Tools"), "Legal owner reads the drawing's organization");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "both changes are one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(read(&mut h), before, "one Undo takes both back");
+}
+
+/// Cancel and Esc close the title block's window and change nothing. A cleared field, or the cell's
+/// own value typed back, drops the text typed over the cell, as the in-place box does, and a cell
+/// whose text doesn't change sends nothing.
+#[test]
+fn the_title_block_window_changes_nothing_on_cancel_or_escape_and_clears_typed_text() {
+    let (mut h, _) = plate_sheet();
+    let window = crate::drawing_workspace::title_block::is_open;
+    let typed = |h: &Harness, name: &str| h.app.session.drawing("drawing.inspect").unwrap().sheets[0].title_block_overrides.get(name).cloned();
+    h.app.run("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"title": "MOUNTING PLATE", "language": "DE"}})).unwrap();
+    let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    for close in ["Cancel", "Escape"] {
+        double_click_the_projection_symbol(&mut h);
+        assert!(window(&h.app));
+        type_in_title_block_window(&mut h, "Title", "Not kept");
+        if close == "Escape" {
+            h.step(&json!({"key": "Escape"})).unwrap();
+        } else {
+            h.step(&json!({"click": {"handle": "dialog:Cancel"}})).unwrap();
+        }
+        h.frames(4);
+        assert!(!window(&h.app), "{close} closes the window");
+        assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), before, "{close} changes nothing");
+    }
+
+    double_click_the_projection_symbol(&mut h);
+    type_in_title_block_window(&mut h, "Title", "");
+    type_in_title_block_window(&mut h, "Language", "EN");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(4);
+    assert_eq!(typed(&h, "title"), None, "a cleared field shows the cell's own value again");
+    assert_eq!(typed(&h, "language"), None, "so does the cell's own value typed back");
+    assert_eq!(h.app.session.undo.len(), before.1 + 1);
+
+    // Nothing changed: OK closes the window and adds no undo step.
+    double_click_the_projection_symbol(&mut h);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(4);
+    assert!(!window(&h.app));
+    assert_eq!(h.app.session.undo.len(), before.1 + 1, "nothing changed is no step");
+}
+
+/// The window says where each cell of the built-in block takes its value from, and lists the
+/// drawing properties the block reads (its identification number and its legal owner's), in the
+/// design properties' order.
+#[test]
+fn the_title_block_window_names_where_each_cell_comes_from() {
+    use crate::drawing_workspace::title_block;
+    use solidcraft_engine::geom::title_block::{CellKind, default_block};
+    let block = default_block();
+    let from = |name: &str| {
+        let cell = block.cells.iter().find(|cell| cell.name == name).unwrap();
+        let CellKind::Text(text) = &cell.kind else { panic!("{name} is a text cell") };
+        title_block::sources(&text.content).into_iter().map(solidcraft_ui_text::tr).collect::<Vec<_>>()
+    };
+    assert_eq!(from("title"), ["Follows the model"]);
+    assert_eq!(from("mass"), ["Follows the model"]);
+    assert_eq!(from("created_by"), ["Follows the newest row of the revision table"]);
+    assert_eq!(from("identification_number"), ["Follows the drawing's properties"]);
+    assert_eq!(from("legal_owner"), ["Follows the drawing's properties"]);
+    assert_eq!(from("language"), ["Follows the drawing"]);
+    assert_eq!(from("sheet"), ["Follows the sheet"], "its two sheet fields name the sheet once");
+    assert_eq!(from("general_tolerances"), ["Typed text only"]);
+    assert_eq!(title_block::properties(&block), ["part_number", "organization"]);
+}
+
 /// A view just placed says so before its lines arrive: it is listed as waiting and shows its box
 /// with Projecting…, and that goes once it is drawn. Placing the standard views and drawing them
 /// evaluates the model no more times than it was evaluated before.
