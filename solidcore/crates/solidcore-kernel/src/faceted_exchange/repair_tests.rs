@@ -2130,6 +2130,95 @@ fn shells_that_hold_only_a_corner_of_another_are_passed_over() {
 }
 
 #[test]
+fn a_ray_reads_inside_outside_on_a_facet_and_grazing_an_edge() {
+    // A 10 mm cube looking out: a ray up from its middle leaves through the top (1), one from
+    // beside it meets nothing (0), and one from below it enters and leaves (0); a point on the
+    // top lies on a facet; a ray up the line where the top's two facets meet grazes an edge,
+    // and is not read (the solid angle of every facet is weighed instead, and gives 1).
+    let (points, triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let mut work = 0;
+    let grid = FacetGrid::new(&points, &triangles, &mut work, NEVER).unwrap();
+    let read = |at: V3| ray_reading(&points, &triangles, &grid, at, &mut 0, NEVER).unwrap();
+    assert_eq!(read([2.0, 7.0, 5.0]), Reading::Number(1.0));
+    assert_eq!(read([12.0, 7.0, 5.0]), Reading::Number(0.0));
+    assert_eq!(read([2.0, 7.0, -5.0]), Reading::Number(0.0));
+    assert_eq!(read([2.0, 7.0, 10.0]), Reading::On);
+    // (5, 5) lies on the line where the top's two facets meet.
+    let edge_up = [5.0, 5.0, 5.0];
+    let edge_reading = read(edge_up);
+    assert!(matches!(edge_reading, Reading::Unknown), "{edge_reading:?}");
+    assert!(matches!(
+        winding(&points, &triangles, edge_up, &mut 0, NEVER).unwrap(),
+        Reading::Number(w) if (w - 1.0).abs() < 1e-9
+    ));
+}
+
+#[test]
+fn parts_in_a_torus_opening_are_read_without_a_full_scan() {
+    // CodeRabbit's case: a torus of 120,000 facets (major radius 500 mm, minor 50 mm) looking
+    // out, 6,000 unit tetrahedra in a 100 × 60 grid at 2 mm pitch in its opening, and one in
+    // its material, all given inside out. Every tetrahedron's bounds lie within the torus's,
+    // so each is looked for inside it; a ray up from each reads only the torus facets over it
+    // (none over the opening, one over the tube), not all 120,000 (720 million units, past the
+    // limit). Those in the opening are turned out; the one in the material stays a cavity.
+    let (rings, round) = (600u32, 100u32);
+    let mut points = Vec::new();
+    for i in 0..rings {
+        let u = f64::from(i) / f64::from(rings) * std::f64::consts::TAU;
+        for j in 0..round {
+            let v = f64::from(j) / f64::from(round) * std::f64::consts::TAU;
+            let r = 500.0 + 50.0 * det::cos(v);
+            points.push([r * det::cos(u), r * det::sin(u), 50.0 * det::sin(v)]);
+        }
+    }
+    let at = |i: u32, j: u32| (i % rings) * round + (j % round);
+    let mut torus = Vec::new();
+    for i in 0..rings {
+        for j in 0..round {
+            let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+            torus.extend([[a, b, c], [a, c, d]]);
+        }
+    }
+    if volume(&points, &torus) < 0.0 {
+        for t in &mut torus {
+            t.swap(1, 2);
+        }
+    }
+    let tetra = |o: V3, points: &mut Vec<V3>| -> Vec<Tri> {
+        let base = points.len() as u32;
+        points.extend([
+            o,
+            [o[0] + 1.0, o[1], o[2]],
+            [o[0], o[1] + 1.0, o[2]],
+            [o[0], o[1], o[2] + 1.0],
+        ]);
+        [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]
+            .map(|t: Tri| t.map(|c| c + base))
+            .to_vec()
+    };
+    let (mut given, mut expected) = (torus.clone(), torus.clone());
+    for i in 0..100u32 {
+        for j in 0..60u32 {
+            let o = [f64::from(i) * 2.0 - 100.0, f64::from(j) * 2.0 - 60.0, 0.0];
+            let out = tetra(o, &mut points);
+            given.extend(out.iter().map(|t| [t[0], t[2], t[1]]));
+            expected.extend(out);
+        }
+    }
+    let cavity = tetra([499.5, -0.5, -0.5], &mut points);
+    let inward: Vec<Tri> = cavity.iter().map(|t| [t[0], t[2], t[1]]).collect();
+    given.extend(&inward);
+    expected.extend(&inward);
+    let mut tris = given.clone();
+    let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+    assert!(
+        tris == expected,
+        "a part in the opening stayed inside out, or the cavity turned"
+    );
+    assert!(work < 5_000_000, "{work}");
+}
+
+#[test]
 fn a_nudged_probe_that_leaves_its_shell_is_not_used() {
     // Two shells on one surface: an L-shaped prism 1,000 mm tall, a 10 mm block with a flange
     // 0.1 µm thick and 1,000 mm long, given once looking in and once, over corners of its own,
@@ -2199,6 +2288,28 @@ fn a_cavity_a_hair_inside_a_huge_thin_box_stays_a_cavity() {
     by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
     assert!(tris == triangles, "the cavity was turned out");
     // And through the whole repair: 6.4e11 mm³ less the cavity's 2.16e11.
+    let r = repaired(&points, &triangles);
+    assert_solid(&r, 4.24e11, 1e-3);
+}
+
+#[test]
+fn a_side_that_cannot_be_decided_is_not_taken_for_contact() {
+    // CodeRabbit's case: the huge thin box with its lowest x at 1e-310 mm, a subnormal number
+    // whose products exact arithmetic cannot make. Over the caps no side can be decided, and
+    // that is not taken for the probe lying on them: the cavity cannot be placed, so it keeps
+    // the way it was given, and the repair holds 6.4e11 mm³ less the cavity's 2.16e11.
+    let (mut points, mut triangles) = cuboid([1e-310, 0.0, 0.0], [8e8, 8e8, 1e-6]);
+    let (hole_points, hole_triangles) = cuboid([1e8, 5e7, 2e-7], [7e8, 6.5e8, 8e-7]);
+    let base = points.len() as u32;
+    points.extend(hole_points);
+    triangles.extend(
+        hole_triangles
+            .iter()
+            .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
+    );
+    let mut tris = triangles.clone();
+    by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
+    assert!(tris == triangles, "the cavity was turned out");
     let r = repaired(&points, &triangles);
     assert_solid(&r, 4.24e11, 1e-3);
 }
@@ -2802,7 +2913,7 @@ fn a_cancel_is_seen_while_one_large_shell_is_read() {
     let mut work = 0;
     let w = winding(&points, cylinder_triangles, at, &mut work, NEVER).unwrap();
     assert!(
-        w.is_some_and(|w| (w - 1.0).abs() < 1e-9) && work == 12_000,
+        matches!(w, Reading::Number(w) if (w - 1.0).abs() < 1e-9) && work == 12_000,
         "{w:?} {work}"
     );
     let mut tris = triangles;
@@ -2814,8 +2925,8 @@ fn a_cancel_is_seen_while_one_large_shell_is_read() {
     );
     // The same through `repair`, on held-piece restoration: a needle (held, its short edge
     // within the weld) given as a cavity inside the cylinder. The final pass over the restored
-    // mesh reads the whole cylinder; a cancel asked for at the last poll of a whole run is
-    // seen there, not returned as repaired.
+    // mesh reads the cylinder's 12,000 facets into a grid to find the needle in it; a cancel
+    // asked for at the last poll of a whole run is seen, not returned as repaired.
     let (mut points, mut triangles) = cylinder(3000, 10.0, 10.0);
     let (needle_points, needle_triangles) = needle(0.0005);
     let base = points.len() as u32;
@@ -2841,14 +2952,14 @@ fn a_cancel_is_seen_while_one_large_shell_is_read() {
         "the needle stays a cavity"
     );
     let last = polls.get();
-    // Putting the needle back weighs the shells' facets and the given ones, then reads the
-    // cylinder's 12,000 facets, polled on the way (every 4096), not once before the read: nine
-    // more polls than the cylinder alone, where one charge before the read gave seven.
+    // Putting the needle back weighs the shells' facets and the given ones (14 polls more than
+    // the cylinder alone), then reads the cylinder's facets into the grid, polled on the way
+    // (every 4096 units): 23 more in all. A grid made without polling would give 14.
     let (cylinder_points, cylinder_triangles) = cylinder(3000, 10.0, 10.0);
     polls.set(0);
     repair(&cylinder_points, &cylinder_triangles, &counting).unwrap();
     assert!(
-        last >= polls.get() + 8,
+        last >= polls.get() + 20,
         "{last} polls with the needle, {} without",
         polls.get()
     );

@@ -2765,6 +2765,27 @@ fn by_nesting(
     }
     let tree = ShellTree::new(&bounds, &mut work, cancelled)?;
     let mut flip: BTreeSet<usize> = BTreeSet::new();
+    // A grid of each shell's facets seen from above, made the first time a point is read
+    // against the shell.
+    let mut grids: HashMap<usize, FacetGrid> = HashMap::new();
+    let read_at = |shell: usize,
+                   facets: &[Tri],
+                   at: V3,
+                   grids: &mut HashMap<usize, FacetGrid>,
+                   work: &mut u64|
+     -> Result<Reading, RepairError> {
+        if let std::collections::hash_map::Entry::Vacant(slot) = grids.entry(shell) {
+            slot.insert(FacetGrid::new(points, facets, work, cancelled)?);
+        }
+        let reading = match grids.get(&shell) {
+            Some(grid) => ray_reading(points, facets, grid, at, work, cancelled)?,
+            None => Reading::Unknown,
+        };
+        match reading {
+            Reading::Unknown => winding(points, facets, at, work, cancelled),
+            known => Ok(known),
+        }
+    };
     for (me, ((k, mine), my_bounds)) in shell_tris.iter().zip(&bounds).enumerate() {
         // Given looking out: it stays so wherever it lies, so where it lies is not looked for
         // (it is still in the tree, as a shell that may hold others).
@@ -2772,6 +2793,9 @@ fn by_nesting(
             continue;
         }
         let mut depth = 0;
+        // A shell that holds this one's bounds but where no probe could say whether this one
+        // lies inside it.
+        let mut undecided = false;
         for other in tree.holding(*my_bounds, &mut work, cancelled)? {
             charge(&mut work, 1, cancelled)?;
             let (Some((_, theirs)), Some(their_bounds)) =
@@ -2792,8 +2816,10 @@ fn by_nesting(
             // thousandth of the shell's thinnest extent, and it is used only where this shell's
             // own winding number says it did land in that material (a concave shell may be
             // thinner there than its bounds): a point of its material lies on the same side of
-            // the other shell as all of it, as the two do not cross. A shell no probe can place
-            // is counted as not inside the other.
+            // the other shell as all of it, as the two do not cross. Where a probe lies is read
+            // by a ray up from it ([`ray_reading`], over a grid of the other shell's facets made
+            // once), and by the solid angle of every facet ([`winding`]) only where the ray
+            // grazes an edge. A shell no probe can place keeps the way it was given (below).
             let mut inside = None;
             'probe: for nudge in [0.0, 1e-6] {
                 for t in mine {
@@ -2820,27 +2846,30 @@ fn by_nesting(
                         (a[2] + b[2] + c[2]) / 3.0 - step * n[2],
                     ];
                     if nudge > 0.0 {
-                        match winding(points, mine, at, &mut work, cancelled)? {
-                            Some(own) if own > 0.75 => {}
+                        match read_at(me, mine, at, &mut grids, &mut work)? {
+                            Reading::Number(own) if own > 0.75 => {}
                             _ => continue,
                         }
                     }
-                    let Some(w) = winding(points, theirs, at, &mut work, cancelled)? else {
-                        continue;
-                    };
-                    if (w - 0.5).abs() > 0.25 {
-                        inside = Some(w > 0.5);
-                        break 'probe;
+                    if let Reading::Number(w) = read_at(other, theirs, at, &mut grids, &mut work)? {
+                        if (w - 0.5).abs() > 0.25 {
+                            inside = Some(w > 0.5);
+                            break 'probe;
+                        }
                     }
                 }
             }
-            if inside == Some(true) {
-                depth += 1;
+            match inside {
+                Some(true) => depth += 1,
+                Some(false) => {}
+                None => undecided = true,
             }
         }
         // The way it was given: most of its given facets, against the way it runs now.
         let votes = given_votes.get(me).copied().unwrap_or(0).signum();
         let inward = match (depth, votes) {
+            // Where it lies could not be told for every shell round it: the way it was given.
+            _ if undecided => votes == -1,
             // Inside no other shell, or given looking out: out.
             (0, _) | (_, 1) => false,
             (_, -1) => true,
@@ -3057,18 +3086,19 @@ const WINDING_POLL: u64 = 4096;
 /// material, 0 outside or in a cavity (the solid angle each facet spans from `at`, summed over
 /// a full turn; A. van Oosterom, J. Strackee, "The Solid Angle of a Plane Triangle", IEEE
 /// TBME 1983). A point in the plane of a facet but off it gets nothing from it; a point on a
-/// facet (or its edge) has no number, as it lies on the shell: `None`. Which side of a facet's
-/// plane the point lies on is decided exactly ([`side_of_plane`]) where the rounded volume is
-/// too small to tell, so a point a hair off a large facet is off it, on the side it is. Each
-/// facet read is charged to `work` ([`charge`]), so a cancel is seen while one large shell is
-/// read.
+/// facet (or its edge) has no number, as it lies on the shell: [`Reading::On`]. Which side of a
+/// facet's plane the point lies on is decided exactly ([`side_of_plane`]) where the rounded
+/// volume is too small to tell, so a point a hair off a large facet is off it, on the side it
+/// is; where even that cannot be told (corners too small for exact products), the number is
+/// [`Reading::Unknown`], never taken for a point on the facet. Each facet read is charged to
+/// `work` ([`charge`]), so a cancel is seen while one large shell is read.
 fn winding(
     points: &[V3],
     triangles: &[Tri],
     at: V3,
     work: &mut u64,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Option<f64>, RepairError> {
+) -> Result<Reading, RepairError> {
     let mut sum = 0.0;
     for t in triangles {
         charge(work, 1, cancelled)?;
@@ -3083,11 +3113,13 @@ fn winding(
         // units in the last place of the corners' product); below that the side is decided
         // exactly, and the volume keeps its size but takes that side.
         if over.abs() <= 1e-12 * la * lb * lc {
-            let side = side_of_plane(points, *t, at);
+            let Some(side) = side_of_plane(points, *t, at) else {
+                return Ok(Reading::Unknown);
+            };
             // On the facet: in its plane exactly and within it (the corners seen round it a
             // full half turn, so `under` is not positive).
             if side == 0 && under <= 0.0 {
-                return Ok(None);
+                return Ok(Reading::On);
             }
             over = f64::from(side) * over.abs().max(f64::MIN_POSITIVE);
             if side == 0 {
@@ -3096,7 +3128,222 @@ fn winding(
         }
         sum += 2.0 * det::atan2(over, under);
     }
-    Ok(Some(sum / (4.0 * std::f64::consts::PI)))
+    Ok(Reading::Number(sum / (4.0 * std::f64::consts::PI)))
+}
+
+/// What reading a closed, outward shell at a point gives ([`winding`], [`ray_reading`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reading {
+    /// How many times the shell winds round the point: 1 inside its material, 0 outside.
+    Number(f64),
+    /// The point lies on a facet of the shell.
+    On,
+    /// Not told: the ray grazes an edge or a corner, or a side could not be decided exactly.
+    Unknown,
+}
+
+/// A shell's facets seen from above (along z), by the cells of a grid over the plane: each cell
+/// as long and as wide as the facets typically are (their median extents), each facet listed in
+/// the cells its shadow's bounds cover, and one that would cover more than
+/// [`FacetGrid::MOST_CELLS`] listed for every point (`wide`).
+struct FacetGrid {
+    lo: [f64; 2],
+    cell: [f64; 2],
+    cells: HashMap<[i64; 2], Vec<usize>>,
+    wide: Vec<usize>,
+}
+
+impl FacetGrid {
+    /// Most cells a facet is listed in.
+    const MOST_CELLS: u64 = 64;
+
+    /// The grid over `facets`; each facet, and each cell it is listed in, is charged to `work`.
+    fn new(
+        points: &[V3],
+        facets: &[Tri],
+        work: &mut u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, RepairError> {
+        let shadow = |t: &Tri| -> Option<([f64; 2], [f64; 2])> {
+            let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize)) else {
+                return None;
+            };
+            Some((
+                [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1])],
+                [a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1])],
+            ))
+        };
+        let mut lo = [f64::INFINITY; 2];
+        let mut extents: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        for t in facets {
+            charge(work, 1, cancelled)?;
+            let Some((l, h)) = shadow(t) else {
+                continue;
+            };
+            for i in 0..2 {
+                if let (Some(slot), Some(x), Some(y), Some(e)) =
+                    (lo.get_mut(i), l.get(i), h.get(i), extents.get_mut(i))
+                {
+                    *slot = slot.min(*x);
+                    e.push(y - x);
+                }
+            }
+        }
+        let mut cell = [1.0; 2];
+        for (c, e) in cell.iter_mut().zip(extents.iter_mut()) {
+            e.sort_by(f64::total_cmp);
+            let typical = e.get(e.len() >> 1).copied().unwrap_or(0.0);
+            if typical > 0.0 && typical.is_finite() {
+                *c = typical;
+            }
+        }
+        let mut grid = Self {
+            lo,
+            cell,
+            cells: HashMap::new(),
+            wide: Vec::new(),
+        };
+        for (i, t) in facets.iter().enumerate() {
+            charge(work, 1, cancelled)?;
+            let Some((l, h)) = shadow(t) else {
+                continue;
+            };
+            let ([ax, ay], [bx, by]) = (grid.at(l), grid.at(h));
+            let count = [(ax, bx), (ay, by)].iter().fold(1u64, |n, (a, b)| {
+                n.saturating_mul(b.saturating_sub(*a).unsigned_abs().saturating_add(1))
+            });
+            if count > Self::MOST_CELLS {
+                grid.wide.push(i);
+                continue;
+            }
+            charge(work, count, cancelled)?;
+            for x in ax..=bx {
+                for y in ay..=by {
+                    grid.cells.entry([x, y]).or_default().push(i);
+                }
+            }
+        }
+        Ok(grid)
+    }
+
+    /// The cell a point (its first two coordinates) lies in; past the grid's reach, saturated.
+    fn at(&self, p: [f64; 2]) -> [i64; 2] {
+        [0, 1].map(|i| {
+            let (Some(v), Some(lo), Some(cell)) = (p.get(i), self.lo.get(i), self.cell.get(i))
+            else {
+                return 0;
+            };
+            let k = ((v - lo) / cell).floor();
+            if k.is_nan() {
+                0
+            } else {
+                k as i64
+            }
+        })
+    }
+}
+
+/// How many times the closed, outward `facets` wind round `at`, read along a ray straight up
+/// from it: each facet the ray passes through counts +1 where it faces up (the ray leaves the
+/// material) and -1 where it faces down. Only the facets listed in `at`'s cell of `grid` are
+/// looked at, each charged to `work`. Where `at` lies in a facet's shadow, and on which side of
+/// its plane, is decided exactly where rounding could tell it wrong ([`orient_xy`],
+/// [`side_of_plane`]). A point on a facet reads [`Reading::On`]; a ray that grazes an edge or a
+/// corner of one, or a side that cannot be decided, reads [`Reading::Unknown`] (and the caller
+/// weighs every facet's solid angle instead).
+fn ray_reading(
+    points: &[V3],
+    facets: &[Tri],
+    grid: &FacetGrid,
+    at: V3,
+    work: &mut u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Reading, RepairError> {
+    let p = [at[0], at[1]];
+    let listed = grid.cells.get(&grid.at(p)).into_iter().flatten();
+    let mut number = 0i64;
+    for i in listed.chain(&grid.wide) {
+        charge(work, 1, cancelled)?;
+        let Some(t) = facets.get(*i) else {
+            continue;
+        };
+        let [Some(a), Some(b), Some(c)] = t.map(|k| points.get(k as usize)) else {
+            continue;
+        };
+        let (a2, b2, c2) = ([a[0], a[1]], [b[0], b[1]], [c[0], c[1]]);
+        // Not under the facet's shadow at all: passed over without exact arithmetic.
+        if p[0] < a2[0].min(b2[0]).min(c2[0])
+            || p[0] > a2[0].max(b2[0]).max(c2[0])
+            || p[1] < a2[1].min(b2[1]).min(c2[1])
+            || p[1] > a2[1].max(b2[1]).max(c2[1])
+        {
+            continue;
+        }
+        let (Some(up), Some(s1), Some(s2), Some(s3)) = (
+            orient_xy(a2, b2, c2),
+            orient_xy(a2, b2, p),
+            orient_xy(b2, c2, p),
+            orient_xy(c2, a2, p),
+        ) else {
+            return Ok(Reading::Unknown);
+        };
+        if up == 0 {
+            // A facet seen edge on: the ray misses it unless it runs along it.
+            if s1 == 0 && s2 == 0 && s3 == 0 {
+                return Ok(Reading::Unknown);
+            }
+            continue;
+        }
+        if s1 == -up || s2 == -up || s3 == -up {
+            continue;
+        }
+        if s1 == 0 || s2 == 0 || s3 == 0 {
+            return Ok(Reading::Unknown);
+        }
+        // Under the facet's shadow: through it if the facet lies above the point (behind it
+        // where it faces up, in front where it faces down).
+        let Some(side) = side_of_plane(points, *t, at) else {
+            return Ok(Reading::Unknown);
+        };
+        if side == 0 {
+            return Ok(Reading::On);
+        }
+        if side == up {
+            number += i64::from(up);
+        }
+    }
+    Ok(Reading::Number(number as f64))
+}
+
+/// The turn from `a` to `b` to `c` in the plane, exactly: `1` counter-clockwise, `-1`
+/// clockwise, `0` in a line. The rounded value decides where it is well past its rounding error
+/// (Shewchuk's bound); below that, the sum `ax by - ay bx + bx cy - by cx + cx ay - cy ax` of
+/// exact products. `None` where a product cannot be made exactly (a coordinate too small).
+fn orient_xy(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<i32> {
+    use crate::geom::expansion;
+    let left = (a[0] - c[0]) * (b[1] - c[1]);
+    let right = (a[1] - c[1]) * (b[0] - c[0]);
+    let det = left - right;
+    let bound = 3.330_669_073_875_47e-16 * (left.abs() + right.abs());
+    if det > bound {
+        return Some(1);
+    }
+    if -det > bound {
+        return Some(-1);
+    }
+    let mut total = vec![0.0];
+    for (x, y, sign) in [
+        (a[0], b[1], 1.0),
+        (a[1], b[0], -1.0),
+        (b[0], c[1], 1.0),
+        (b[1], c[0], -1.0),
+        (c[0], a[1], 1.0),
+        (c[1], a[0], -1.0),
+    ] {
+        let term = expansion::product(x * sign, y)?;
+        total = expansion::add(&total, &term);
+    }
+    Some(expansion::sign(&total))
 }
 
 /// The side of the plane of facet `t` the point `at` lies on, exactly: `1` behind it (its normal,
@@ -3104,12 +3351,13 @@ fn winding(
 /// sign of the volume `winding` reads. The volume `det(a - at, b - at, c - at)` is
 /// `det(a, b, c) - det(at, b, c) - det(a, at, c) - det(a, b, at)` (a determinant is linear in
 /// each row, and one with `at` twice is 0), each term an exact expansion of the corners as
-/// given; `0` also where an expansion would overflow.
-fn side_of_plane(points: &[V3], t: Tri, at: V3) -> i32 {
+/// given. `None` where an expansion cannot be made exactly (a product past the range of exact
+/// arithmetic, as with a coordinate too small): an unknown side, never taken for the plane.
+fn side_of_plane(points: &[V3], t: Tri, at: V3) -> Option<i32> {
     use crate::geom::expansion;
     use crate::math::Vec3;
     let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize).copied()) else {
-        return 0;
+        return None;
     };
     let (a, b, c, d) = (Vec3::from(a), Vec3::from(b), Vec3::from(c), Vec3::from(at));
     let terms = (
@@ -3119,10 +3367,10 @@ fn side_of_plane(points: &[V3], t: Tri, at: V3) -> i32 {
         expansion::det3(a, b, d),
     );
     let (Some(abc), Some(dbc), Some(adc), Some(abd)) = terms else {
-        return 0;
+        return None;
     };
     let total = expansion::sub(&expansion::sub(&expansion::sub(&abc, &dbc), &adc), &abd);
-    expansion::sign(&total)
+    Some(expansion::sign(&total))
 }
 
 #[cfg(test)]
