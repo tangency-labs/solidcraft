@@ -12,19 +12,126 @@
 //! corner whose tolerance covers its gap) may hold a whole edge of the other operand, which is
 //! then one point in the result, and is squeezed before the boolean (`squeezed_into_balls`).
 
+use crate::curve::curve::CurveKind;
 use crate::curve::from_parameters::zone_tolerance;
 use crate::error::Result;
 use crate::geom::extent3d::Extent3d;
-use crate::geom::tol::size_estimate_to_zone_tol_3d;
+use crate::geom::tol::{coincidence_tol_3d, size_estimate_to_zone_tol_3d};
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::combine_coincident_vertices;
 use crate::topology::brep::validation::{check_brep, update_tolerances_after_boolean, CheckLevel};
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
 use crate::topology::{edge, vertex, Brep, EdgeId};
+
+/// Two different drops of a corner on the two straight edges of a planar corner are
+/// two places. If both lie in the intersection search bands but past the edges' own
+/// coincidence reach, imprinting the corner on either edge can also join it to the
+/// other drop. Resolve their separation before any face pair is classified.
+fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Result<f64> {
+    let mut smallest = f64::INFINITY;
+    // A longer separation already fits the operands' feature resolution.
+    let window = zone / FEATURE_MARGIN;
+    for id in body.vertices().ids() {
+        let v = body.vertex(id)?;
+        for &(q, q_zone) in other.in_window(v.point.x, window) {
+            let apart = v.point.distance(q);
+            let error = gamma(8) * (v.point.length() + q.length());
+            // These are two different native corners even at the intersection search width.
+            if !(apart - error > v.tolerance + q_zone && apart - error <= window) {
+                continue;
+            }
+            for f in vertex::faces(body, id)? {
+                let Some(SurfaceKind::Plane(plane)) =
+                    body.face(f)?.surface.as_ref().map(Surface::kind)
+                else {
+                    continue;
+                };
+                let normal = plane.position().z_axis();
+                let delta = q - v.point;
+                if !matches!(
+                    delta
+                        .dot(normal)
+                        .abs()
+                        .partial_cmp(&(error * normal.length())),
+                    Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+                ) {
+                    continue;
+                }
+                let mut feet: Vec<(Point3, f64, f64, f64)> = Vec::new();
+                for e in vertex::edges(body, id, Some(f))? {
+                    let ed = body.edge(e)?;
+                    let Some(curve) = ed
+                        .curve
+                        .as_ref()
+                        .filter(|c| matches!(c.kind(), CurveKind::Line(_)))
+                    else {
+                        continue;
+                    };
+                    let start = curve.evaluate_point(k, ed.interval.min())?;
+                    let end = curve.evaluate_point(k, ed.interval.max())?;
+                    let line = end - start;
+                    let len = line.length();
+                    let coordinate_error = gamma(32) * (q.length() + start.length() + end.length());
+                    if len.partial_cmp(&coordinate_error) != Some(core::cmp::Ordering::Greater) {
+                        continue;
+                    }
+                    let from_start = q - start;
+                    let fraction = from_start.dot(line) / line.dot(line);
+                    let rounding =
+                        coordinate_error * (1.0 + from_start.length() / (len - coordinate_error));
+                    if !(fraction * len > rounding && (1.0 - fraction) * len > rounding) {
+                        continue;
+                    }
+                    let foot = start + fraction * line;
+                    let gap = q.distance(foot);
+                    let contact = coincidence_tol_3d(k, q_zone, ed.tolerance);
+                    // The foot is distinctly off this edge, but the wider intersection
+                    // search still includes it (including rounding at the band's end).
+                    if !(gap - rounding > contact && gap - rounding <= q_zone + ed.tolerance) {
+                        continue;
+                    }
+                    for &(other_foot, other_zone, other_gap, other_error) in &feet {
+                        let span = foot.distance(other_foot) - rounding - other_error;
+                        if span > coincidence_tol_3d(k, ed.tolerance, other_zone) {
+                            smallest = smallest.min(span).min(gap - rounding).min(other_gap);
+                        }
+                    }
+                    feet.push((foot, ed.tolerance, gap - rounding, rounding));
+                }
+            }
+        }
+    }
+    Ok(smallest)
+}
+
+/// Both operands must represent their own geometry at the finer resolution. Each
+/// keeps any larger tolerance its actual edge and vertex gaps require.
+fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+    let zone = a.tolerance().min(b.tolerance());
+    let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
+    let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
+    let need = zone_tolerance(FEATURE_MARGIN * first.min(second));
+    if need < zone && valid_at_zone(k, a, need)? && valid_at_zone(k, b, need)? {
+        tightened(k, a, need)?;
+        tightened(k, b, need)?;
+    }
+    Ok(())
+}
+
+fn valid_at_zone(k: &mut Kernel, body: &Brep, zone: f64) -> Result<bool> {
+    let mut trial = brep_copy(k, body)?;
+    tightened(k, &mut trial, zone)?;
+    match check_brep(k, &mut trial, CheckLevel::Level2) {
+        Ok(c) => Ok(c.is_valid()),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
 
 /// The share of a body's shortest edge its tolerance may reach: solidcore-step reads a part
 /// at this share of its shortest edge where the file's stated tolerance cannot tell its
@@ -58,6 +165,7 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 /// Those of [`tightened_to_finer`] and [`squeezed_into_balls`].
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     tightened_to_finer(k, a, b)?;
+    resolve_distinct_corner_feet(k, a, b)?;
     squeezed_into_balls(k, b, a)?;
     squeezed_into_balls(k, a, b)
 }
@@ -88,14 +196,7 @@ fn tightened_to_finer(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> 
     if need.partial_cmp(&coarse.tolerance()) != Some(core::cmp::Ordering::Less) {
         return Ok(());
     }
-    let mut trial = brep_copy(k, coarse)?;
-    tightened(k, &mut trial, need)?;
-    let valid = match check_brep(k, &mut trial, CheckLevel::Level2) {
-        Ok(c) => c.is_valid(),
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => false,
-    };
-    if valid {
+    if valid_at_zone(k, coarse, need)? {
         tightened(k, coarse, need)?;
     }
     Ok(())
@@ -198,7 +299,10 @@ impl Balls {
     /// The balls whose point's x lies within twice the widest tolerance of `x`: every ball
     /// that can hold a point at `x`, the window's own rounding far inside the doubling.
     fn near(&self, x: f64) -> &[(Point3, f64)] {
-        let reach = 2.0 * self.widest;
+        self.in_window(x, 2.0 * self.widest)
+    }
+
+    fn in_window(&self, x: f64, reach: f64) -> &[(Point3, f64)] {
         let lo = self.by_x.partition_point(|b| b.0.x < x - reach);
         let hi = self.by_x.partition_point(|b| b.0.x <= x + reach);
         self.by_x.get(lo..hi).unwrap_or_default()
@@ -363,6 +467,29 @@ fn tightened(k: &mut Kernel, b: &mut Brep, zone: f64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the displaced diagonal corner has two distinct interior feet within
+    /// the wide search band. A point on a single edge or its end keeps that contact.
+    #[test]
+    fn separate_drops_at_a_planar_corner_set_its_resolution() {
+        let mut k = Kernel::default();
+        let body =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 70.0, 35.0, 0.3)
+                .unwrap();
+        let zone = 1e-5;
+        let feature = |q| {
+            let other = Balls {
+                by_x: vec![(q, zone)],
+                widest: zone,
+            };
+            distinct_corner_feet(&k, &body, &other, zone).unwrap()
+        };
+        let d = 2e-5;
+        let diagonal = feature(Point3::new(d, d, 0.0));
+        assert!((diagonal - d).abs() < 1e-10);
+        assert!(feature(Point3::new(d, 0.0, 0.0)).is_infinite());
+        assert!(feature(Point3::ZERO).is_infinite());
+    }
 
     /// The unit ball about the origin does not hold (1, 2^-27, 0) (2^27 = 134 217 728): the point lies
     /// sqrt(1 + 2^-54) from the centre, but that rounds to 1, so a plain comparison of the
