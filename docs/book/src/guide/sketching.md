@@ -558,7 +558,8 @@ plane, even when that plane differs from the active sketch. These snaps capture 
 they do not create associative links to the source points.
 New 3D geometry follows its sketch's component placement, including the selected occurrence
 and pending position changes. Click a drawn fit point to show its move triad; its arrows move
-along world X, Y and Z. Scripts also supply world coordinates to `sketch.line3d`,
+along world X, Y and Z. With a drawn 3D curve picked, **Move/Copy Sketch Entities** shows its
+triad at the centre of the curve's bounding box (the middle of a line). Scripts also supply world coordinates to `sketch.line3d`,
 `sketch.arc3d`, `sketch.spline3d`, `sketch.spline3d.control_point`, `sketch.point3d` and
 `sketch.move3d`. Activate the desired occurrence before
 editing an explicit sketch belonging to a component with multiple placements.
