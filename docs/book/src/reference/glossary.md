@@ -629,6 +629,16 @@ its provenance, not its place.
 - **Elsewhere:** library location, library path.
 - **For translators:** a place on a disk or a drive; not a place in a design.
 
+### Linked design
+
+A design kept in several files that link each other: its parts in part files (`.scprt`), its
+assemblies in assembly files (`.scasm`) and its drawings in drawing files (`.scdwg`).
+
+- **In SolidCraft:** `component.save_part` and `component.split_all` make one from a Unified
+  design; `file.package` turns it back into one. The extension restricts nothing: a part file
+  is a design file like `.sc`.
+- **For translators:** the opposite of *Unified design*; "linked" as in a component link.
+
 ### linked subassembly
 
 A linked component whose link keeps the components of the linked design as components inside it.
@@ -1220,6 +1230,13 @@ straight edge square to them.
 - **Elsewhere:** mitred corner, swept corner, corner sweep.
 - **For translators:** "Mitre" and "Swept" name the two shapes, not a direction of travel;
   "Auto" names the choice between them, made at each corner.
+
+### Unified design
+
+A design kept in one `.sc` file, with its parts, assemblies and drawings inside it: the default.
+
+- **In SolidCraft:** every design saved as `.sc`; `file.package` makes one from a Linked design.
+- **For translators:** the opposite of *Linked design*.
 
 ### view angles
 

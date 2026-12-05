@@ -879,13 +879,13 @@ impl Session {
 
 /// `component.extract`, as the module comment describes it. The new design's file is written
 /// last, once this design is found to look as it did before.
-pub(super) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
+pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = component_key(s, p, "component", CMD)?;
     let sc = scope(s, comp, CMD)?;
     let given = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096).ok_or_else(|| bad(CMD, "`path` is required"))?;
     let file = absolute(Path::new(given));
     if !solidcraft_io::is_design_container_path(&file) {
-        return Err(bad(CMD, "the new design must be a .sc file"));
+        return Err(bad(CMD, "the new design must be a design file: .sc, .scprt or .scasm"));
     }
     if s.path.as_deref().is_some_and(|own| absolute(Path::new(own)) == file) {
         return Err(bad(CMD, "choose another file than this design's own"));
@@ -2463,5 +2463,116 @@ mod tests {
         assert!(!unmeasured(&bodies[0].body).matches(&unmeasured(&moved)));
         assert!(!unmeasured(&bodies[0].body).matches(&unmeasured(&bodies[1].body)));
         assert!(!unmeasured(&bodies[0].body).matches(&Shape::of(&again[0].body).unwrap()));
+    }
+
+    /// Two parts, A grounded and B on a slider joint picked on their faces, in one Unified design.
+    fn slider_design() -> Session {
+        let mut s = Session::default();
+        for (name, x) in [("A", 0), ("B", 20)] {
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "component.create", json!({"name": name}));
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": format!("{name}Body")}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let a = s.doc.occurrence_of(s.doc.find_component("A").unwrap()).unwrap().id;
+        run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+        run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "name": "Rail"}));
+        s
+    }
+
+    /// Volume, area and centre of mass of everything the design places, rounded past what a link's
+    /// STEP round trip changes.
+    fn mass(s: &Session) -> [i64; 5] {
+        let (mut volume, mut area, mut moment) = (0.0, 0.0, [0.0; 3]);
+        for b in s.world_state().unwrap().bodies.iter() {
+            let m = solidcraft_kernel::measure(&b.body).unwrap();
+            volume += m.volume;
+            area += m.area;
+            for (sum, c) in moment.iter_mut().zip([m.centroid.x, m.centroid.y, m.centroid.z]) {
+                *sum += c * m.volume;
+            }
+        }
+        let [x, y, z] = moment.map(|m| (m / volume * 100.0).round() as i64);
+        [volume.round() as i64, area.round() as i64, x, y, z]
+    }
+
+    /// Split into Part Files: a two-part Unified design becomes two part files and, saved as an
+    /// assembly file, a Linked design with the same bodies and mass, whose slider joint (picked on
+    /// the parts' faces) still drives; one undo step brings the Unified design back, and the
+    /// written files stay. Package then flattens it into one design again, links cut.
+    #[test]
+    fn split_all_makes_a_linked_design_with_the_same_bodies_mass_and_joints() {
+        let dir = folder("split-all");
+        let mut s = slider_design();
+        run(&mut s, "file.save", json!({"path": dir.join("rig.sc")}));
+        let (before, weight) = (shapes(&s), mass(&s));
+        let out = run(&mut s, "component.split_all", json!({}));
+        let parts: Vec<&str> = out["parts"].as_array().unwrap().iter().map(|p| p["path"].as_str().unwrap()).collect();
+        assert_eq!(parts, [dir.join("A.scprt").to_str().unwrap(), dir.join("B.scprt").to_str().unwrap()], "{out}");
+        assert_eq!(out["kept"], json!([]), "{out}");
+        assert_eq!(out["assembly"], dir.join("rig.scasm").to_str().unwrap(), "{out}");
+        assert_eq!(s.doc.links.len(), 2);
+        assert_eq!((shapes(&s), mass(&s)), (before.clone(), weight));
+
+        // Saved as the assembly file and opened again: the same, and the joint drives B.
+        run(&mut s, "file.save_as", json!({"path": dir.join("rig.scasm")}));
+        let mut linked = Session::default();
+        run(&mut linked, "doc.open", json!({"path": dir.join("rig.scasm")}));
+        assert_eq!(linked.doc.links.len(), 2);
+        assert!(linked.model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!((shapes(&linked), mass(&linked)), (before.clone(), weight));
+        let mut unified = slider_design();
+        for x in [&mut linked, &mut unified] {
+            let driven = run(x, "joint.drive", json!({"joint": "Rail", "value": 15}));
+            assert_eq!(driven["moved"], true, "{driven}");
+        }
+        assert_eq!((shapes(&linked), mass(&linked)), (shapes(&unified), mass(&unified)));
+        assert_ne!(shapes(&linked), before, "B slid");
+
+        // Each part file is a design of its own, with its part's history.
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": dir.join("B.scprt")}));
+        assert_eq!(volumes(&part).get("BBody"), Some(&1_000_000));
+
+        // One undo step; the files stay.
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.links.is_empty() && s.doc.features.iter().all(|f| !matches!(f.kind, FeatureKind::Import { .. })));
+        assert!(dir.join("A.scprt").is_file() && dir.join("B.scprt").is_file());
+
+        // Split again: the part files are there, so nothing is written without `overwrite`.
+        let e = s.execute("component.split_all", &json!({})).unwrap_err().to_string();
+        assert!(e.contains("already there"), "{e}");
+        run(&mut s, "component.split_all", json!({"overwrite": true}));
+
+        // Package: one Unified design, nothing linked, the same bodies and mass.
+        let flat = dir.join("flat.sc");
+        run(&mut linked, "edit.undo", json!({}));
+        run(&mut linked, "file.package", json!({"path": flat}));
+        let mut packed = Session::default();
+        run(&mut packed, "doc.open", json!({"path": flat}));
+        assert!(packed.doc.links.is_empty());
+        assert!(packed.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Box { .. })), "the parts' history came in");
+        assert_eq!((shapes(&packed), mass(&packed)), (before, weight));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Save as Part File: the part file goes beside the design, named after the component, and is
+    /// a link at the same placement; a design with no file gives it nowhere to go, and says so.
+    #[test]
+    fn save_part_writes_a_part_file_beside_the_design() {
+        let dir = folder("save-part");
+        let (mut s, plate, _) = assembly();
+        let (vol, cen) = (volumes(&s), centroids(&s));
+        let e = s.execute("component.save_part", &json!({"component": "Plate"})).unwrap_err().to_string();
+        assert!(e.contains("save the design first"), "{e}");
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        let out = run(&mut s, "component.save_part", json!({"component": "Plate"}));
+        assert_eq!(out["path"], "Plate.scprt", "{out}");
+        assert!(s.doc.links.contains_key(&plate));
+        assert_eq!((volumes(&s), centroids(&s)), (vol, cen));
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": dir.join("Plate.scprt")}));
+        assert!(part.doc.param("plate_h").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
