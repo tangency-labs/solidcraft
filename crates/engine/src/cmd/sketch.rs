@@ -3479,25 +3479,31 @@ fn apply_in_order_with_size(
         ordered(&[second], *f);
     }
     const TEMP: &str = "__keep_size";
-    for (h, extra) in tries {
-        let mut trial = sk.clone();
-        trial.constraints.extend(extra.into_iter().map(|kind| solidcraft_sketch::Constraint {
-            id: TEMP.into(),
-            kind,
-            param: None,
-            driven: false,
-            driven_param: None,
-            text: None,
-        }));
-        let ok = solve_with(&mut trial, &h, None, Analysis::StatusOnly, None).ok();
-        trial.constraints.retain(|c| c.id != TEMP);
-        // A supporting-line constraint may legitimately shorten a segment by a large
-        // fraction when it projects almost side-on.
-        let degenerate = if keep_size_first { collapsed(sk, &trial) } else { shrunk(sk, &trial).is_some() };
-        if ok && !degenerate && !flung(sk, &trial) {
-            *sk = trial;
-            return Ok(());
-        }
+    let held = |base: &Sketch| {
+        tries.iter().find_map(|(h, extra)| {
+            let mut trial = base.clone();
+            trial.constraints.extend(extra.iter().cloned().map(|kind| solidcraft_sketch::Constraint {
+                id: TEMP.into(),
+                kind,
+                param: None,
+                driven: false,
+                driven_param: None,
+                text: None,
+            }));
+            let ok = solve_with(&mut trial, h, None, Analysis::StatusOnly, None).ok();
+            trial.constraints.retain(|c| c.id != TEMP);
+            // A supporting-line constraint may legitimately shorten a segment by a large
+            // fraction when it projects almost side-on.
+            let degenerate = if keep_size_first { collapsed(sk, &trial) } else { shrunk(sk, &trial).is_some() };
+            (ok && !degenerate && !flung(sk, &trial)).then_some(trial)
+        })
+    };
+    // Held where it is, a shape whose size is all dimensioned (a slot with its length) far
+    // from where the new constraint puts it reads as turning its tangent caps over: shifted
+    // there whole first, it only has to settle (#26218).
+    if let Some(trial) = held(sk).or_else(|| shifted_whole(sk, new).and_then(|moved| held(&moved))) {
+        *sk = trial;
+        return Ok(());
     }
     // Both could move but holding either one leads nowhere: solve as usual. One movable first
     // entity is enough: a symmetry's axis never moves, and with a width fixed between the mirrored
@@ -3538,6 +3544,78 @@ fn apply_in_order_with_size(
         return Err(bad(cmd, format!("that conflicts with the sketch: it conflicts with {}", conflicts.join(", "))));
     }
     Err(bad(cmd, "that conflicts with the sketch: neither entity can move to satisfy it (they are fixed or fully constrained)"))
+}
+
+/// The sketch with the free geometry joined to the point of a just-added MidPoint (one of
+/// `new`) moved as one piece, so that the point is at the line's middle: `None` when no new
+/// constraint is a MidPoint on a line, the point is there already, or the piece holds a point
+/// that can't move (fixed, projected, or pinned by a constraint).
+fn shifted_whole(sk: &Sketch, new: &[String]) -> Option<Sketch> {
+    let (q, delta) = sk.constraints.iter().filter(|c| new.contains(&c.id)).find_map(|c| match c.kind {
+        ConstraintKind::Midpoint { p, l } => {
+            let (a, b) = line_pts(sk, l)?;
+            let (at, to) = (sk.point(p)?, (a + b) * 0.5);
+            let delta = to - at;
+            (delta.x.is_finite() && delta.y.is_finite() && at.dist(to) > 1e-9).then_some((p, delta))
+        }
+        _ => None,
+    })?;
+    let piece = joined_to(sk, q, new);
+    let locked = sk.locked_points();
+    if piece.iter().any(|i| locked.get(*i).copied().unwrap_or(true)) {
+        return None;
+    }
+    let mut moved = sk.clone();
+    for i in piece {
+        if let Some(pt) = moved.points.get_mut(i) {
+            pt.pos = pt.pos + delta;
+        }
+    }
+    Some(moved)
+}
+
+/// The points joined to point `q` through curves and the constraints other than `new`
+/// (`q` among them).
+fn joined_to(sk: &Sketch, q: usize, new: &[String]) -> Vec<usize> {
+    // Each curve's points, and each constraint's points and curves' points, as one link.
+    let curve_points = |c: usize| sk.curves.get(c).map(|c| c.kind.point_ids()).unwrap_or_default();
+    let mut links: Vec<Vec<usize>> = (0..sk.curves.len()).map(curve_points).collect();
+    for c in sk.constraints.iter().filter(|c| !new.contains(&c.id)) {
+        let found = std::cell::RefCell::new(Vec::new());
+        c.kind.clone().remap(
+            &|p| {
+                found.borrow_mut().push(p);
+                Some(p)
+            },
+            &|l| {
+                found.borrow_mut().extend(curve_points(l));
+                Some(l)
+            },
+        );
+        links.push(found.into_inner());
+    }
+    let mut of_point = vec![Vec::new(); sk.points.len()];
+    for (k, link) in links.iter().enumerate() {
+        for p in link {
+            if let Some(ks) = of_point.get_mut(*p) {
+                ks.push(k);
+            }
+        }
+    }
+    let mut seen = vec![false; sk.points.len()];
+    let mut stack = vec![q];
+    let mut out = Vec::new();
+    while let Some(p) = stack.pop() {
+        match seen.get_mut(p) {
+            Some(s) if !*s => *s = true,
+            _ => continue,
+        }
+        out.push(p);
+        for link in of_point.get(p).into_iter().flatten().filter_map(|k| links.get(*k)) {
+            stack.extend(link.iter().copied());
+        }
+    }
+    out
 }
 
 /// A sketch this large is not probed constraint by constraint for a conflict message.
