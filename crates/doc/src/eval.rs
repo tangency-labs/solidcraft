@@ -8061,6 +8061,13 @@ impl Model {
         let rolled_states: Vec<Arc<ModelState>> = rolled_results.values().map(|(_, _, r)| r.state.clone()).collect();
         let mut kept_before: Option<std::collections::HashSet<usize>> = None;
         self.context = base_ctx;
+        // Certify geometry is part of this context, not of a feature's fingerprint. The results
+        // already on the model were built at `previous_context`. Reusing them after the setting
+        // changes would keep a fast blend's unchecked faces once Certify geometry is on, and
+        // would skip naming them when it is turned off.
+        if previous_context != base_ctx {
+            reuse = false;
+        }
         let prev_import_digests = std::mem::take(&mut self.import_digests);
         self.import_digests = ImportDigests::of(doc, &prev_import_digests, heal);
         let mut import_layouts: BTreeMap<_, _> =
