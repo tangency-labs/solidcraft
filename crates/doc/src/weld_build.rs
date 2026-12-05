@@ -27,7 +27,6 @@
 //! | surfacing | `area`: face picks on the one part surfaced                                              |
 //! | stud      | `ring`: the stud's foot edge or side face (none: a stud of size `d` at the point); `point` / `area`: the face it stands on |
 
-use solidcore_record::Vec3;
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 
@@ -193,7 +192,7 @@ fn picked(s: &WeldSettings, kind: &str, parts: &[(&str, &Body)]) -> Result<Vec<P
             let index = p.index.ok_or(WeldBuildRefusal::Picks("an edge or face pick has no index"))?;
             // a face's point snapped onto the face: a click a hair off it (a part moved, a file
             // read back) is on it within the weld tolerance (Q135)
-            let on_face = |q: [f64; 3]| parts[part].1.point_lies_on_face(index, Vec3::from(q), TOUCH).ok().flatten().map(|v| [v.x, v.y, v.z]);
+            let on_face = |q: [f64; 3]| parts[part].1.point_lies_on_face(index, q.into(), TOUCH).ok().flatten().map(|v| [v.x, v.y, v.z]);
             let at = match (p.edge, p.face) {
                 (Some(q), _) => Some(q),
                 (None, Some(q)) => Some(on_face(q).unwrap_or(q)),
@@ -429,8 +428,7 @@ fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: 
         return Ok((outer, faces));
     }
     let edges_of = |f: usize| adjacency.iter().filter(move |(fs, _)| fs.iter().any(|&g| g as usize == f));
-    let mean = |pts: &[Vec3]| if pts.is_empty() { f64::INFINITY } else { pts.iter().map(|p| distance(other, *p)).sum::<f64>() / pts.len() as f64 };
-    let far = |f: usize| mean(&edges_of(f).flat_map(|(_, pts)| pts.iter().copied()).collect::<Vec<_>>());
+    let far = |f: usize| mean_distance(other, edges_of(f).flat_map(|(_, pts)| pts.iter().map(|v| [v.x, v.y, v.z])));
     let neighbours = |f: usize| {
         let mut out: Vec<usize> = Vec::new();
         for g in edges_of(f).flat_map(|(fs, _)| fs.iter().map(|&g| g as usize)) {
@@ -444,7 +442,10 @@ fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: 
         [] => return Err(WeldBuildRefusal::Picks("a butt weld needs a face or an edge picked on each plate")),
         // the top face: its groove face is across its edge nearest the other plate
         [f] if neighbours(f).into_iter().any(|g| far(g) < far(f)) => {
-            let nearest = edges_of(f).filter(|(_, pts)| !pts.is_empty()).min_by(|x, y| mean(&x.1).total_cmp(&mean(&y.1)));
+            let nearest = edges_of(f).filter(|(_, pts)| !pts.is_empty()).min_by(|x, y| {
+                let (a, b) = (x.1.iter().map(|v| [v.x, v.y, v.z]), y.1.iter().map(|v| [v.x, v.y, v.z]));
+                mean_distance(other, a).total_cmp(&mean_distance(other, b))
+            });
             (f, nearest.map(|(fs, _)| fs.iter().map(|&g| g as usize).filter(|&g| g != f).collect()).unwrap_or_default())
         }
         // the face across the gap: the arrow side is its largest neighbour
@@ -465,8 +466,14 @@ fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: 
 }
 
 /// How far `p` is from `body`.
-fn distance(body: &Body, p: Vec3) -> f64 {
-    body.nearest_face(p).map_or(f64::INFINITY, |(d, _)| d)
+fn distance(body: &Body, p: [f64; 3]) -> f64 {
+    body.nearest_face(p.into()).map_or(f64::INFINITY, |(d, _)| d)
+}
+
+/// The mean distance of `points` from `body`; infinite for none.
+fn mean_distance(body: &Body, points: impl Iterator<Item = [f64; 3]>) -> f64 {
+    let (sum, n) = points.fold((0.0, 0usize), |(s, n), p| (s + distance(body, p), n + 1));
+    if n == 0 { f64::INFINITY } else { sum / n as f64 }
 }
 
 /// What a spot's or a seam's process makes of it (ISO 4063).
@@ -516,9 +523,8 @@ fn spot_stack<'a>(top: usize, named_sheets: &[usize], at: [f64; 3], parts: &[(&s
     let mut found: Vec<(f64, usize)> = if named_sheets.len() > 1 {
         named_sheets.iter().filter(|&&i| i != top).map(|&i| (0.0, i)).collect()
     } else {
-        let p = Vec3::from(at);
         let mut f: Vec<(f64, usize)> =
-            (0..parts.len()).filter(|&i| i != top).map(|i| (distance(parts[i].1, p), i)).filter(|(d, _)| *d <= STACK_REACH).collect();
+            (0..parts.len()).filter(|&i| i != top).map(|i| (distance(parts[i].1, at), i)).filter(|(d, _)| *d <= STACK_REACH).collect();
         f.sort_by(|x, y| x.0.total_cmp(&y.0));
         f
     };
@@ -537,7 +543,7 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let top = match (points.first(), fixed.first()) {
         (Some(p), _) => p.part,
         (None, Some(&q)) => (0..parts.len())
-            .find(|&i| distance(parts[i].1, Vec3::from(q)) <= TOUCH)
+            .find(|&i| distance(parts[i].1, q) <= TOUCH)
             .ok_or(WeldBuildRefusal::Picks("the point picked for a spot is on no part"))?,
         (None, None) => return Err(WeldBuildRefusal::Picks("a spot weld needs a place on the top sheet in `point`")),
     };
@@ -553,8 +559,8 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                     .iter()
                     .find(|p| p.part == top)
                     .map(|p| p.index)
-                    .filter(|&f| body.point_lies_on_face(f, Vec3::from(q), TOUCH).ok().flatten().is_some());
-                let face = on.or_else(|| body.face_within(Vec3::from(q), TOUCH).ok().flatten());
+                    .filter(|&f| body.point_lies_on_face(f, q.into(), TOUCH).ok().flatten().is_some());
+                let face = on.or_else(|| body.face_within(q.into(), TOUCH).ok().flatten());
                 Ok((face.ok_or(WeldBuildRefusal::Picks("a point picked for a spot is not on the top sheet"))?, q))
             })
             .collect::<Result<_>>()?
@@ -697,11 +703,11 @@ fn plug(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let below = match hole.iter().chain(&area).find(|p| p.part != wall.part) {
         Some(p) => p.part,
         None => {
-            let rim: Vec<Vec3> = top
+            let rim: Vec<[f64; 3]> = top
                 .edge_faces_and_points()
                 .into_iter()
                 .filter(|(fs, _)| fs.iter().any(|&f| f as usize == wall.index))
-                .flat_map(|(_, pts)| pts)
+                .flat_map(|(_, pts)| pts.into_iter().map(|v| [v.x, v.y, v.z]))
                 .collect();
             (0..parts.len())
                 .filter(|&i| i != wall.part)

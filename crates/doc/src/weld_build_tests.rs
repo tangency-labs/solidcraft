@@ -5,7 +5,6 @@
 
 use std::f64::consts::TAU;
 
-use solidcore_record::Vec3;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp};
 
@@ -234,7 +233,7 @@ fn surfacing_builds_from_its_record_beside_another_part() {
 #[test]
 fn a_stud_weld_builds_from_its_record() {
     let build = |there: bool| {
-        let stud = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 5.0, 14.0).unwrap();
+        let stud = solidcraft_kernel::cylinder([0.0, 0.0, 0.0].into(), [0.0, 0.0, 1.0].into(), 5.0, 14.0).unwrap();
         let [plate, stud] = placed([block([-15.0, -15.0, -4.0], [15.0, 15.0, 0.0]), stud], there);
         let side = stud.face_hits_by_ray(at([20.0, 0.0, 7.0], there), dir([-1.0, 0.0, 0.0], there)).unwrap()[0];
         let p = at([10.0, 10.0, 0.0], there);
