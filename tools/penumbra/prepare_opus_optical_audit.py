@@ -13,7 +13,8 @@ import zipfile
 import numpy as np
 
 
-from opus_release_gates import need
+from optical_world_identity_reference import world_facets_digest
+from opus_release_gates import _read_json, need
 
 _WORLD_CANDIDATE_MARGIN = 0.001
 _PLACEMENT_TOLERANCE = 1e-8
@@ -48,7 +49,62 @@ def provisional_packed_bounds(world_bounds, camera):
     return packed.astype(np.float64)
 
 
-def mine(design, inventory, shot, out, world_pairs=False, other_candidates=False, full_retained=False):
+def audit_world_digests(rows, authored, archive_hash, native, key, source, world_for):
+    need(native.get("scope") == "saved_product_scene_world_geometry_not_gpu_dispatch"
+         and native.get("scheme") == "Penumbra/ordered-world-facets/f64le/v1",
+         "unexpected native world receipt scope")
+    need(native.get("archive_sha256") == archive_hash, "native receipt refers to a different archive")
+    selected = native.get("saved_shot", {})
+    need(isinstance(selected, dict) and selected.get("name") == authored["name"]
+         and selected.get("camera") == authored["setup"]["camera"], "native receipt refers to a different saved camera")
+    captured = native.get("bodies")
+    need(isinstance(captured, list) and len(rows) == len(captured) == native.get("stable_targets")
+         and 0 < len(captured) <= 1024, "incomplete stable native inventory")
+    expected = {}
+    total = 0
+    for i, body in enumerate(captured):
+        need(isinstance(body, dict), "invalid native body evidence")
+        target = body.get("stable_target")
+        count = body.get("triangles")
+        digest = body.get("world_f64_sha256")
+        need(isinstance(target, dict) and body.get("ordinal") == i and type(count) is int and count > 0
+             and isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest),
+             "invalid native body identity or digest")
+        code = key(target)
+        need(code not in expected, "repeated stable target in native receipt")
+        expected[code] = (count, digest)
+        total += count
+    need(total == native.get("triangles") and total <= 2_000_000, "native archive digest triangle budget mismatch")
+    optical = {key(v["target"]) for v in authored["setup"]["optics"]}
+    result = {"native_world_matched":0, "native_world_unresolved":0, "unresolved_placed_targets":0,
+              "unresolved_optical_targets":0, "unresolved_with_matching_bounds":0,
+              "native_world_bodies":len(rows), "native_world_triangles":total, "geometry_written":False}
+    for row in rows:
+        target = row.get("stable_target")
+        need(isinstance(target, dict), "archive inventory has no stable target")
+        record = expected.pop(key(target), None)
+        need(record is not None, "archive inventory does not match native stable targets")
+        count, digest = record
+        p, ix, verified = source(target)
+        need(verified is row and len(ix) == count, "archive and native mesh inventories differ")
+        # A digest mismatch is unresolved, not proof the shape is wrong:
+        # Vec3 operations and independent NumPy reconstruction can round differently.
+        world = world_for(p, target)
+        if world_facets_digest(world, ix) == digest:
+            result["native_world_matched"] += 1
+        else:
+            result["native_world_unresolved"] += 1
+            result["unresolved_placed_targets"] += bool(target["occurrence_path"])
+            result["unresolved_optical_targets"] += key(target) in optical
+            used = world[np.unique(ix)]
+            actual = np.stack((used.min(axis=0), used.max(axis=0)))
+            bounds = [row["bounds"]["min"], row["bounds"]["max"]]
+            result["unresolved_with_matching_bounds"] += bool(np.allclose(actual, bounds, rtol=0, atol=_PLACEMENT_TOLERANCE))
+    return result
+
+
+def mine(design, inventory, shot, out, world_pairs=False, other_candidates=False, full_retained=False,
+         native_audit=None):
     world_pairs = world_pairs or other_candidates or full_retained
     inputs = (design, inventory, shot)
     def digest(p):
@@ -62,7 +118,6 @@ def mine(design, inventory, shot, out, world_pairs=False, other_candidates=False
     key = lambda t: json.dumps(t, sort_keys=True, separators=(",", ":"))
     index = {key(r["stable_target"]):r for r in rows if r.get("stable_target") is not None}
     need(len(set(key(b["target"]) for b in bindings)) == len(bindings), "duplicate optical binding target")
-    out.mkdir()
     with zipfile.ZipFile(design) as archive:
         need(archive.getinfo("document.json").file_size < 32 << 20, "archived metadata exceeds staging budget")
         doc = json.loads(archive.read("document.json"))
@@ -100,7 +155,7 @@ def mine(design, inventory, shot, out, world_pairs=False, other_candidates=False
             need(len(ix)==r["triangles"] and len(ix)<=100_000, "mesh face count mismatch or limit exceeded")
             return p, ix, r
 
-        def world_capture(p, ix, r, target, base, retained_only=False):
+        def world_for(p, target):
             # The archive stores column-major transforms. A row vector
             # therefore applies child first, then its ancestor matrix.
             column_major = np.eye(4)
@@ -115,7 +170,16 @@ def mine(design, inventory, shot, out, world_pairs=False, other_candidates=False
                 need(np.allclose(basis@basis.T,np.eye(3),atol=1e-9,rtol=0) and np.linalg.det(basis)>0, "non-rigid occurrence placement")
                 column_major = transform @ column_major
                 parent = occ["component"]
-            world = p @ column_major[:3,:3] + column_major[3,:3]
+            return p @ column_major[:3,:3] + column_major[3,:3]
+
+        if native_audit is not None:
+            result = audit_world_digests(rows, authored, before[0], native_audit, key, source, world_for)
+            need(before == [digest(p) for p in inputs], "audit source changed during comparison")
+            return result
+        out.mkdir()
+
+        def world_capture(p, ix, r, target, base, retained_only=False):
+            world = world_for(p, target)
             actual = np.stack((world[np.unique(ix)].min(axis=0),world[np.unique(ix)].max(axis=0)))
             native = np.array([r["bounds"]["min"],r["bounds"]["max"]],dtype=np.float64)
             # Stable IDs select the placement; its archive-space bounds must
@@ -225,7 +289,24 @@ if __name__ == "__main__":
     p.add_argument("--world-pairs",action="store_true")
     p.add_argument("--other-candidates",action="store_true")
     p.add_argument("--full-retained", action="store_true", help="Stage all original camera-relative Float32 triangles privately")
+    p.add_argument("--audit-native-world", type=Path, help="compare privately with a pinned native capture and write no geometry")
+    p.add_argument("--native-capture-sha256", help="expected digest of the private native world receipt")
     a=p.parse_args()
     if a.other_candidates and a.full_retained:
         p.error("--other-candidates and --full-retained are separate staging modes")
-    mine(a.design,a.inventory,a.shot,a.new_output_directory,a.world_pairs,a.other_candidates,a.full_retained)
+    if a.audit_native_world is not None:
+        if not a.native_capture_sha256 or a.world_pairs or a.other_candidates or a.full_retained:
+            p.error("native world audit requires a receipt pin and is separate from geometry staging")
+        try:
+            native = _read_json(a.audit_native_world, a.native_capture_sha256, 2 << 20)
+            need(isinstance(native, dict), "native capture must be a record")
+            result = mine(a.design, a.inventory, a.shot, a.new_output_directory, native_audit=native)
+        except (ValueError, KeyError, TypeError, OSError):
+            p.exit(2, "Native world audit refused an input or its provenance.\n")
+        print(json.dumps(result))
+        if result["native_world_unresolved"]:
+            p.exit(1)
+    else:
+        if a.native_capture_sha256:
+            p.error("native world receipt pin requires --audit-native-world")
+        mine(a.design,a.inventory,a.shot,a.new_output_directory,a.world_pairs,a.other_candidates,a.full_retained)

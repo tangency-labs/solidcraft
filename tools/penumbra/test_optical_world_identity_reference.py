@@ -43,3 +43,34 @@ class SolvedWorldIdentityTests(unittest.TestCase):
         self.assertNotEqual(plain,self.native)
         self.assertNotEqual(world_facets_digest(self.p,np.append(self.tris,self.tris[:1],axis=0)),
                             self.native)
+
+    def test_native_world_audit_rejects_alien_archives_and_distinguishes_same_bounds(self):
+        import json
+        from prepare_opus_optical_audit import audit_world_digests
+
+        target = dict(definition="reference", feature=7, component=0, occurrence_path=[])
+        shot = dict(name="test", setup=dict(camera=dict(target=[0,0,0]), optics=[dict(target=target)]))
+        archive_hash = "ef" * 32
+        row = dict(stable_target=target, triangles=len(self.tris),
+                   bounds=dict(min=self.p.min(axis=0).tolist(), max=self.p.max(axis=0).tolist()))
+        native = dict(
+            scope="saved_product_scene_world_geometry_not_gpu_dispatch", scheme="Penumbra/ordered-world-facets/f64le/v1",
+            archive_sha256=archive_hash, saved_shot=dict(name="test", camera=shot["setup"]["camera"]),
+            stable_targets=1, triangles=len(self.tris),
+            bodies=[dict(ordinal=0, stable_target=target, triangles=len(self.tris), world_f64_sha256=self.native)],
+        )
+        def audit(transform, expected=archive_hash, saved=shot):
+            return audit_world_digests([row], saved, expected, native,
+                                      lambda t: json.dumps(t, sort_keys=True),
+                                      lambda _t: (self.p, self.tris, row), lambda p, _t: transform(p))
+        result = audit(lambda p: p)
+        self.assertEqual(result["native_world_matched"], 1)
+        self.assertFalse(result["geometry_written"])
+        result = audit(lambda p: p * [-1.,-1.,1.])
+        self.assertEqual(result["unresolved_with_matching_bounds"], 1)
+        self.assertEqual(result["unresolved_optical_targets"], 1)
+        self.assertEqual(result["native_world_matched"], 0)
+        with self.assertRaisesRegex(ValueError, "different archive"):
+            audit(lambda p: p, expected="ab" * 32)
+        with self.assertRaisesRegex(ValueError, "different saved camera"):
+            audit(lambda p: p, saved=dict(name="test", setup=dict(camera=dict(target=[0,0,1]))))

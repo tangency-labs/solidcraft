@@ -971,3 +971,35 @@ guide output. No new Opus image was produced. Penumbra remains opt-in.
 Focused automated suite totals: 583 passed, two skipped, plus the
 separately executed full 8K raw-encoder test and 18 Vulkan guide checks.
 The focused suite does not execute the desktop GUI test harness.
+
+## December 5, 20:25 UTC: native saved-world capture
+
+A private engine example now opens one saved archive, resolves the named
+shot and stable body inventory, and hashes the ordered, oriented
+world-space facets from the native product extractor. The receipt binds
+the immutable archive bytes and the resolved saved camera. It contains
+no vertices and is explicitly not a GPU dispatch, prepared-scene or
+image receipt. The optional audited staging mode requires a pinned
+receipt, matches stable targets and counts, and exits nonzero rather
+than certifying unresolved geometry. Audit mode writes no geometry.
+
+On the retained 701-body Opus V candidate, native extraction recorded
+799,032 triangles and all 701 stable targets. The saved camera matched
+the previous native readback exactly. Independent archive reconstruction
+matched 647 bodies bit-for-bit, including all of the shot's optical
+bindings and all occurrence-placed targets. The 54 remaining bodies
+are in the vehicle/track feature and all pass the old bounds check.
+A separate diagnostic found identical unoriented triangle multisets on
+all 54; ignoring triangle list order and cyclic corner rotation while
+keeping winding did not recover parity, nor did globally reversing
+every facet. This points to differences in individual facet orientation
+or opposite-wound duplicate handling, not to different vertex
+locations. The strict result remains unresolved: do not normalize the
+evidence merely to pass the gate. Locate the stage that rewinds the
+facets and use the exact renderer-visible order for qualification.
+
+The 14 focused world, staging and pair audit tests passed. The resumed
+isolated native editor `cargo check --tests` passed in 2m 08s and
+typechecked the Preview/Final and authored-light corrections; it did
+not run the GUI tests. No render was launched in the world-capture
+pass and no private scene or receipt was published.
