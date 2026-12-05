@@ -256,7 +256,7 @@ pub use preferences_figures::paint_theme_thumbnail_rounded;
 pub use preferences_navigation::*;
 pub use preferences_small::*;
 pub use radial::RADIAL_RADIUS;
-pub use radial::radial_menu;
+pub use radial::{radial_menu, radial_menu_with_center};
 pub use reports::*;
 pub use review::ReviewAndApply;
 pub use search::CommandSearch;

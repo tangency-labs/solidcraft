@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.pen.wheel_category": "Category: {name}",
+    "prefs.pen.wheel_category_missing": "Category unavailable for this selection"
+  },
+  "ar": {
+    "prefs.pen.wheel_category": "الفئة: {name}",
+    "prefs.pen.wheel_category_missing": "الفئة غير متاحة لهذا التحديد"
+  },
+  "de": {
+    "prefs.pen.wheel_category": "Kategorie: {name}",
+    "prefs.pen.wheel_category_missing": "Kategorie für diese Auswahl nicht verfügbar"
+  },
+  "he": {
+    "prefs.pen.wheel_category": "קטגוריה: {name}",
+    "prefs.pen.wheel_category_missing": "הקטגוריה אינה זמינה לבחירה זו"
+  },
+  "ja": {
+    "prefs.pen.wheel_category": "カテゴリ: {name}",
+    "prefs.pen.wheel_category_missing": "この選択ではカテゴリを利用できません"
+  },
+  "ko": {
+    "prefs.pen.wheel_category": "범주: {name}",
+    "prefs.pen.wheel_category_missing": "이 선택 항목에서는 범주를 사용할 수 없습니다"
+  },
+  "vi": {
+    "prefs.pen.wheel_category": "Danh mục: {name}",
+    "prefs.pen.wheel_category_missing": "Danh mục không khả dụng cho lựa chọn này"
+  },
+  "zh": {
+    "prefs.pen.wheel_category": "类别：{name}",
+    "prefs.pen.wheel_category_missing": "此选择下该类别不可用"
+  }
+}

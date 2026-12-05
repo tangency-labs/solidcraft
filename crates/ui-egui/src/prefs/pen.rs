@@ -93,6 +93,12 @@ fn right_click(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn wheel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let (_, jobs) = button_job_entries(app, false);
     let mut entries = vec![("selection".to_string(), tr!(app, "prefs.pen.wheel_selection").to_string())];
+    entries.extend(crate::pen_wheel::categories(&crate::context_menu::items(app, &crate::context_menu::Target::Viewport)).into_iter().map(|item| {
+        (
+            format!("category:{}", item.id),
+            tr!(app, "prefs.pen.wheel_category", name = solidcraft_ui_text::tr_command(&item.id, &item.label)).to_string(),
+        )
+    }));
     entries.extend(jobs.into_iter().filter(|(value, _)| value.starts_with("cmd:")));
     ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
         hint_under_controls(ui, tr!(app, "prefs.pen.wheel_hint"), "pen_wheel_hint");
@@ -149,12 +155,18 @@ fn wheel_picker(ui: &mut egui::Ui, position: usize, current: Option<&str>, entri
     let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: Some(value) }).collect();
     let filter_id = egui::Id::unique(("sc_pen_wheel_filter", position));
     let mut filter: String = ui.data_mut(|data| data.get_temp(filter_id).unwrap_or_default());
-    let value = current.map_or_else(|| "selection".to_string(), |id| format!("cmd:{id}"));
-    let shown = picked_label(entries, &value, || current.unwrap_or_default().to_string());
+    let value = current.map_or_else(|| "selection".to_string(), |id| if id.starts_with("category:") { id.to_string() } else { format!("cmd:{id}") });
+    let shown = picked_label(entries, &value, || {
+        if current.is_some_and(|id| id.starts_with("category:")) {
+            crate::tr!("prefs.pen.wheel_category_missing").to_string()
+        } else {
+            current.unwrap_or_default().to_string()
+        }
+    });
     let id = format!("sc_pen_wheel_slot_{position}");
     let chosen = ui_kit::searchable_dropdown(ui, &id, &shown, &mut filter, &options, None, None);
     ui.data_mut(|data| data.insert_temp(filter_id, filter));
-    chosen.map(|value| value.strip_prefix("cmd:").map(str::to_string))
+    chosen.map(|value| if value.starts_with("category:") { Some(value) } else { value.strip_prefix("cmd:").map(str::to_string) })
 }
 
 /// The platform supplies this only where descriptor detection is available.

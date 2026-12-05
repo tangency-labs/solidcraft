@@ -1,12 +1,9 @@
 //! The pen wheel: a pen's right-click in the view opens the view's menu as a ring of big wedges
 //! round the pen tip instead of a list, when Preferences > Pen & Touch says so (the default).
 //!
-//! By default the wedges are the menu's own rows ([`crate::context_menu::items`]). Flyouts and
-//! overflow sit behind More, which opens the usual list at the same point. Preferences can
-//! replace seven positions with fixed commands; customized wheels reserve the eighth for More.
-//! Two ways to choose: press, move toward a wedge and
-//! let go (a flick), or let go first and tap a wedge. A tap outside the ring or in its centre
-//! closes it, and so does Esc. A mouse or a finger keeps the menu as it was.
+//! More opens the menu's own categories; each category opens another ring. The centre of an
+//! inner ring goes back. A held pen can pass through categories before releasing on a command.
+//! Mouse, touch and the pen's Menu preference retain the list menu.
 
 use crate::input_sources::Source;
 use crate::ui_kit::{Container, Item, Menu, Surface};
@@ -15,20 +12,23 @@ use egui::{Pos2, Rect, Vec2, vec2};
 
 /// The wheel's slots, clockwise from the top: the ring's eight.
 const SLOTS: usize = 8;
-/// Customized layouts reserve the eighth sector for the full menu.
+/// Customized layouts reserve the eighth sector for the category ring.
 pub(crate) const EDITABLE_SLOTS: usize = SLOTS - 1;
 /// Travel shorter than this leaves the wheel open for a tap.
 const DEAD_ZONE: f32 = 36.0;
 /// The ring's hole, where a tap closes the wheel.
 const HOLE: f32 = 56.0;
-/// The More wedge's id: it opens the list instead of running anything.
+/// The More wedge opens categories or the next page.
 pub(crate) const MORE: &str = "ui.penWheelMore";
 
 /// An open wheel.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Wheel {
     /// The opening button is still down: moving to a wedge and letting go picks it.
     pub flick: bool,
+    levels: Vec<Vec<Item>>,
+    /// The next stroke segment starts at the last transition, while the drawing stays in place.
+    anchor: Option<Pos2>,
 }
 
 /// What a frame's input does to an open wheel.
@@ -52,8 +52,70 @@ pub(crate) fn is_open(app: &SolveApp) -> bool {
 pub(crate) fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held, flick: bool) {
     crate::context_menu::open(app, at, held);
     if app.viewport.context_menu == Some(at) && app.menu.target == crate::context_menu::Target::Viewport {
-        app.menu.wheel = Some(Wheel { flick });
+        app.menu.wheel = Some(Wheel { flick, ..Default::default() });
         app.menu.radial = false;
+    }
+}
+
+/// Preserve submenus and each separator group. Unnamed groups take their first row's label;
+/// their saved identity follows the group's first command, independently of selection parameters.
+pub(crate) fn categories(list: &[Item]) -> Vec<Item> {
+    let mut result = Vec::new();
+    let mut group: Vec<Item> = Vec::new();
+    let mut heading: Option<String> = None;
+    let flush = |group: &mut Vec<Item>, result: &mut Vec<Item>, heading: &mut Option<String>| {
+        if let Some(first) = group.first() {
+            let id = format!("category:{}", first.id);
+            let mut category = first.clone();
+            category.id = id;
+            category.shortcut.clear();
+            category.params = None;
+            category.submenu_action = false;
+            if let Some(label) = heading.take() {
+                category.label = label;
+            }
+            category.children = std::mem::take(group);
+            category.enabled = category.children.iter().any(|item| item.enabled);
+            result.push(category);
+        }
+    };
+    for item in list {
+        if item.is_sep() || item.is_heading() || !item.children.is_empty() {
+            flush(&mut group, &mut result, &mut heading);
+            if item.is_heading() {
+                heading = Some(item.label.clone());
+            }
+            if !item.children.is_empty() {
+                result.push(item.clone());
+            }
+        } else {
+            group.push(item.clone());
+        }
+    }
+    flush(&mut group, &mut result, &mut heading);
+    result
+}
+
+/// Page every inner ring at seven entries, leaving the eighth direction for the next page.
+fn page(list: &[Item], more: &str) -> Vec<Item> {
+    let rows: Vec<_> = list.iter().filter(|item| !item.is_sep() && !item.is_heading()).cloned().collect();
+    if rows.len() <= EDITABLE_SLOTS {
+        return rows;
+    }
+    let mut result = rows.iter().take(EDITABLE_SLOTS).cloned().collect::<Vec<_>>();
+    result.push(Item::submenu(MORE, more, "dots", rows.into_iter().skip(EDITABLE_SLOTS).collect()));
+    result
+}
+
+impl Wheel {
+    fn descend(&mut self, rows: Vec<Item>, pointer: Option<Pos2>) {
+        self.levels.push(rows);
+        self.anchor = pointer;
+    }
+
+    fn back(&mut self) {
+        self.levels.pop();
+        self.anchor = None;
     }
 }
 
@@ -81,7 +143,16 @@ fn configured_wedges(app: &SolveApp, list: &[Item], more: &str) -> Vec<Item> {
         .iter()
         .enumerate()
         .map(|(position, command)| match command {
-            Some(id) => fixed_wedge(app, id),
+            Some(id) => {
+                if let Some(category_id) = id.strip_prefix("category:") {
+                    categories(list)
+                        .into_iter()
+                        .find(|item| item.id == category_id)
+                        .unwrap_or_else(|| crate::context_menu::act(id, tr!(app, "prefs.pen.wheel_category_missing"), "dots").on(false))
+                } else {
+                    fixed_wedge(app, id)
+                }
+            }
             None => selection
                 .get(position)
                 .filter(|item| item.id != MORE)
@@ -150,12 +221,17 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
         crate::context_menu::close(app);
         return None;
     }
-    let wedges = configured_wedges(app, list, tr!(app, "ui.app_bar_more"));
+    let mut wheel = app.menu.wheel.take().unwrap_or_default();
+    let wedges =
+        wheel.levels.last().map_or_else(|| configured_wedges(app, list, tr!(app, "ui.app_bar_more")), |rows| page(rows, tr!(app, "ui.app_bar_more")));
     let center = Menu::marking_center(at, ctx.content_rect());
     let pointer = ctx.input(|i| i.pointer.latest_pos());
     let offset = pointer.map(|p| p - center);
-    let mut wheel = app.menu.wheel.unwrap_or_default();
-    let choice_offset = if wheel.flick { flick_offset(pointer, at, center) } else { offset.filter(|o| o.length() <= crate::ui_kit::RADIAL_RADIUS) };
+    let choice_offset = if wheel.flick {
+        wheel.anchor.map_or_else(|| flick_offset(pointer, at, center), |anchor| pointer.map(|p| p - anchor))
+    } else {
+        offset.filter(|o| o.length() <= crate::ui_kit::RADIAL_RADIUS)
+    };
     let hot = choice_offset.and_then(slot).filter(|k| *k < wedges.len());
     let radius = crate::ui_kit::RADIAL_RADIUS + solidcraft_theme::Tokens::get().space_4;
     let ring = Rect::from_center_size(center, vec2(radius * 2.0, radius * 2.0));
@@ -163,12 +239,31 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
         Container::new(ctx, Surface::Popup).area(id).kind(egui::UiKind::Menu).fixed_pos(ring.min).order(egui::Order::Foreground).show(ctx, |ui| {
             let _ = ui.allocate_exact_size(ring.size(), egui::Sense::click());
             // Picks come from `step`, so a flick and a tap pick the same way.
-            let _ = crate::ui_kit::radial_menu(ui, center, &wedges, hot);
+            let back = (!wheel.levels.is_empty()).then(|| tr!(app, "ui.back"));
+            let _ = crate::ui_kit::radial_menu_with_center(ui, center, &wedges, hot, back);
+            if back.is_some() {
+                crate::scenario::publish_target("pen_wheel:back", Rect::from_center_size(center, Vec2::splat(HOLE)));
+            }
         });
     let (released, tapped) =
         ctx.input(|i| (i.pointer.button_released(egui::PointerButton::Secondary), i.pointer.button_pressed(egui::PointerButton::Primary)));
     Menu::record_open(ctx, id, area.response.rect, area.response.layer_id);
-    let step = step(&mut wheel, choice_offset, released, tapped, wedges.len());
+    let inner = !wheel.levels.is_empty();
+    let transition = hot.and_then(|k| wedges.get(k)).is_some_and(|item| item.enabled && (item.id == MORE || !item.children.is_empty()));
+    let released_back = released && wheel.flick && wheel.anchor.is_some() && choice_offset.is_some_and(|o| o.length() >= HOLE);
+    let step = if tapped && offset.is_none_or(|o| !o.is_finite() || o.length() > crate::ui_kit::RADIAL_RADIUS) {
+        Step::Close
+    } else if (tapped || released_back) && inner && offset.is_some_and(|o| o.length() < HOLE) {
+        if released {
+            wheel.flick = false;
+        }
+        wheel.back();
+        Step::Stay
+    } else if wheel.flick && !released && transition {
+        hot.map_or(Step::Stay, Step::Pick)
+    } else {
+        step(&mut wheel, choice_offset, released, tapped, wedges.len())
+    };
     app.menu.wheel = Some(wheel);
     match step {
         Step::Stay => None,
@@ -179,15 +274,19 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
         }
         Step::Pick(k) => {
             let item = wedges.get(k).filter(|item| item.enabled).cloned()?;
-            if item.id == MORE {
-                // Keep menu ownership until the usual list draws on the next frame.
-                app.menu.wheel = None;
+            if item.id == MORE || !item.children.is_empty() {
+                let rows = if item.children.is_empty() { categories(list) } else { item.children };
+                if let Some(wheel) = &mut app.menu.wheel {
+                    wheel.descend(rows, pointer);
+                }
                 return None;
             }
+            let fixed =
+                !inner && app.preferences.pen_wheel_slots.get(k).is_some_and(|slot| slot.as_ref().is_some_and(|id| !id.starts_with("category:")));
             Menu::dismiss(ctx, id);
             crate::context_menu::close(app);
-            if let Some(command) = app.preferences.pen_wheel_slots.get(k).cloned().flatten() {
-                app.start(&command);
+            if fixed {
+                app.start(&item.id);
                 return None;
             }
             Some(item)
@@ -202,6 +301,157 @@ mod tests {
 
     fn rows(n: usize) -> Vec<Item> {
         (0..n).map(|i| crate::context_menu::act(&format!("ui.row{i}"), &format!("Row {i}"), "")).collect()
+    }
+
+    #[test]
+    fn categories_follow_separator_groups_and_keep_submenus_and_disabled_rows() {
+        let mut list = rows(2);
+        list[1].enabled = false;
+        list.push(Item::sep());
+        list.push(Item::submenu("ui.nested", "Nested", "", rows(3)));
+        list.push(Item::sep());
+        list.push(Item::action("ui.disabled", "Disabled", "").on(false));
+        let groups = categories(&list);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].label, "Row 0");
+        assert_eq!(groups[0].children, list[..2]);
+        assert!(!groups[0].children[1].enabled);
+        assert_eq!(groups[1], list[3]);
+        assert!(!groups[2].enabled);
+    }
+
+    #[test]
+    fn category_pages_preserve_every_command_and_back_restores_the_previous_page() {
+        let commands = rows(19);
+        let first = page(&commands, "More");
+        assert_eq!(first.len(), 8);
+        assert_eq!(first[7].id, MORE);
+        let second = page(&first[7].children, "More");
+        let third = page(&second[7].children, "More");
+        assert_eq!(third.len(), 5);
+        let all: Vec<_> = first[..7].iter().chain(&second[..7]).chain(&third).cloned().collect();
+        assert_eq!(all, commands);
+        let mut wheel = Wheel::default();
+        wheel.descend(commands.clone(), None);
+        wheel.descend(first[7].children.clone(), None);
+        wheel.back();
+        assert_eq!(wheel.levels.last(), Some(&commands));
+        wheel.back();
+        assert!(wheel.levels.is_empty());
+    }
+
+    #[test]
+    fn custom_category_opens_the_current_menu_group_and_is_disabled_when_absent() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let list = rows(3);
+        let category = categories(&list).remove(0);
+        app.preferences.pen_wheel_slots[0] = Some(format!("category:{}", category.id));
+        assert_eq!(configured_wedges(&app, &list, "More")[0], category);
+        assert!(!configured_wedges(&app, &[], "More")[0].enabled);
+        let saved: crate::prefs::Prefs = serde_json::from_value(serde_json::to_value(&app.preferences).unwrap()).unwrap();
+        assert_eq!(saved.pen_wheel_slots, app.preferences.pen_wheel_slots);
+    }
+
+    fn frame(app: &mut SolveApp, ctx: &egui::Context, list: &[Item], pos: Pos2, released: bool, tapped: bool) -> Option<Item> {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if released || tapped {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: if released { egui::PointerButton::Secondary } else { egui::PointerButton::Primary },
+                pressed: tapped,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let mut picked = None;
+        let _ = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))), events, ..Default::default() },
+            |ui| {
+                picked = show(app, ui.ctx(), pos2(640.0, 360.0), list);
+            },
+        );
+        picked
+    }
+
+    #[test]
+    fn held_pen_flicks_through_more_and_a_category_before_releasing_on_a_command() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let ctx = crate::fonts::test_context();
+        let list = rows(9);
+        app.viewport.context_menu = Some(pos2(640.0, 360.0));
+        app.menu.wheel = Some(Wheel { flick: true, ..Default::default() });
+        // More is northwest. The next upward segment enters the first separator group.
+        let more = pos2(560.0, 280.0);
+        assert!(frame(&mut app, &ctx, &list, more, false, false).is_none());
+        assert_eq!(app.menu.wheel.as_ref().unwrap().levels.len(), 1);
+        // Staying still must not accidentally open another level.
+        frame(&mut app, &ctx, &list, more, false, false);
+        assert_eq!(app.menu.wheel.as_ref().unwrap().levels.len(), 1);
+        let category = more - vec2(0.0, 80.0);
+        frame(&mut app, &ctx, &list, category, false, false);
+        assert_eq!(app.menu.wheel.as_ref().unwrap().levels.len(), 2);
+        let picked = frame(&mut app, &ctx, &list, category - vec2(0.0, 80.0), true, false).unwrap();
+        assert_eq!(picked.id, "ui.row0");
+        assert!(app.menu.wheel.is_none());
+    }
+
+    #[test]
+    fn a_custom_category_tap_opens_its_ring_and_inner_commands_keep_their_parameters() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let ctx = crate::fonts::test_context();
+        let list = vec![Item::submenu("ui.views", "Views", "", vec![Item::action("ui.nav", "Pan", "pan").with(serde_json::json!({"mode":"pan"}))])];
+        app.preferences.pen_wheel_slots[0] = Some("category:ui.views".into());
+        app.viewport.context_menu = Some(pos2(640.0, 360.0));
+        app.menu.wheel = Some(Wheel::default());
+        assert!(frame(&mut app, &ctx, &list, pos2(640.0, 260.0), false, true).is_none());
+        assert_eq!(app.menu.wheel.as_ref().unwrap().levels.len(), 1);
+        let picked = frame(&mut app, &ctx, &list, pos2(640.0, 260.0), false, true).unwrap();
+        assert_eq!(picked.id, "ui.nav");
+        assert_eq!(picked.params, Some(serde_json::json!({"mode":"pan"})));
+    }
+
+    #[test]
+    fn inner_centre_goes_back_and_disabled_commands_never_run() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let ctx = crate::fonts::test_context();
+        app.viewport.context_menu = Some(pos2(640.0, 360.0));
+        let commands = vec![Item::action("ui.off", "Off", "").on(false)];
+        let mut wheel = Wheel::default();
+        wheel.descend(commands.clone(), None);
+        app.menu.wheel = Some(wheel);
+        assert!(frame(&mut app, &ctx, &commands, pos2(640.0, 260.0), false, true).is_none());
+        assert!(app.menu.wheel.is_some());
+        frame(&mut app, &ctx, &commands, pos2(640.0, 360.0), false, true);
+        assert!(app.menu.wheel.as_ref().unwrap().levels.is_empty());
+    }
+
+    #[test]
+    fn a_held_stroke_can_release_on_the_visible_back_centre() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let ctx = crate::fonts::test_context();
+        app.viewport.context_menu = Some(pos2(640.0, 360.0));
+        let parent = rows(3);
+        let mut wheel = Wheel { flick: true, ..Default::default() };
+        wheel.descend(parent.clone(), Some(pos2(560.0, 280.0)));
+        wheel.descend(rows(2), Some(pos2(560.0, 200.0)));
+        app.menu.wheel = Some(wheel);
+        assert!(frame(&mut app, &ctx, &[], pos2(640.0, 360.0), true, false).is_none());
+        let wheel = app.menu.wheel.as_ref().unwrap();
+        assert_eq!(wheel.levels, vec![parent]);
+        assert!(!wheel.flick);
+    }
+
+    #[test]
+    fn tapping_outside_closes_every_inner_level() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let ctx = crate::fonts::test_context();
+        app.viewport.context_menu = Some(pos2(640.0, 360.0));
+        let mut wheel = Wheel::default();
+        wheel.descend(rows(3), None);
+        wheel.descend(rows(2), None);
+        app.menu.wheel = Some(wheel);
+        frame(&mut app, &ctx, &[], pos2(1000.0, 600.0), false, true);
+        assert!(app.menu.wheel.is_none());
+        assert!(app.viewport.context_menu.is_none());
     }
 
     #[test]
@@ -299,18 +549,18 @@ mod tests {
         let up = vec2(0.0, -100.0);
         let right = vec2(100.0, 0.0);
         // Held: nothing happens yet, wherever the pen is.
-        let mut wheel = Wheel { flick: true };
+        let mut wheel = Wheel { flick: true, ..Default::default() };
         assert_eq!(step(&mut wheel, Some(right), false, false, 8), Step::Stay);
         // Let go to the right: the slot clockwise a quarter turn from the top.
         assert_eq!(step(&mut wheel, Some(right), true, false, 8), Step::Pick(2));
         // Let go past the ring still picks in that direction.
-        let mut wheel = Wheel { flick: true };
+        let mut wheel = Wheel { flick: true, ..Default::default() };
         assert_eq!(step(&mut wheel, Some(up * 4.0), true, false, 8), Step::Pick(0));
         // Let go toward a slot with no wedge closes.
-        let mut wheel = Wheel { flick: true };
+        let mut wheel = Wheel { flick: true, ..Default::default() };
         assert_eq!(step(&mut wheel, Some(-right), true, false, 3), Step::Close);
         // Let go near the centre: it stays, and the next tap on a wedge picks it.
-        let mut wheel = Wheel { flick: true };
+        let mut wheel = Wheel { flick: true, ..Default::default() };
         assert_eq!(step(&mut wheel, Some(vec2(5.0, 5.0)), true, false, 8), Step::Stay);
         assert!(!wheel.flick);
         assert_eq!(step(&mut wheel, Some(up), false, false, 8), Step::Stay);
@@ -322,7 +572,7 @@ mod tests {
         for distance in [35.0, 36.0, 45.0, 55.0, 56.0, 100.0] {
             let offset = vec2(distance, 0.0);
             let hot = slot(offset);
-            let mut wheel = Wheel { flick: true };
+            let mut wheel = Wheel { flick: true, ..Default::default() };
             assert_eq!(step(&mut wheel, Some(offset), true, false, 8), hot.map_or(Step::Stay, Step::Pick));
         }
     }
@@ -333,7 +583,7 @@ mod tests {
         for press in [pos2(1.0, 1.0), pos2(1279.0, 719.0)] {
             let center = Menu::marking_center(press, screen);
             assert!(center.distance(press) > DEAD_ZONE);
-            let mut wheel = Wheel { flick: true };
+            let mut wheel = Wheel { flick: true, ..Default::default() };
             assert_eq!(step(&mut wheel, flick_offset(Some(press), press, center), true, false, 8), Step::Stay);
             assert_eq!(step(&mut wheel, Some(vec2(100.0, 0.0)), false, true, 8), Step::Pick(2));
         }
@@ -342,10 +592,10 @@ mod tests {
     #[test]
     fn a_tap_outside_the_ring_or_in_its_hole_closes_the_wheel() {
         for offset in [vec2(0.0, 0.0), vec2(0.0, -200.0), vec2(f32::NAN, 0.0)] {
-            let mut wheel = Wheel { flick: false };
+            let mut wheel = Wheel { flick: false, ..Default::default() };
             assert_eq!(step(&mut wheel, Some(offset), false, true, 8), Step::Close, "{offset:?}");
         }
-        let mut wheel = Wheel { flick: false };
+        let mut wheel = Wheel { flick: false, ..Default::default() };
         assert_eq!(step(&mut wheel, None, false, true, 8), Step::Close);
     }
 }

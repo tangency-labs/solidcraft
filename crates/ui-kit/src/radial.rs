@@ -90,6 +90,11 @@ fn paint_sector(p: &egui::Painter, center: Pos2, k: usize, fill: Color32, stroke
 }
 
 pub fn radial_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>) -> Option<Item> {
+    radial_menu_with_center(ui, center, items, hot, None)
+}
+
+/// A nested ring can reserve its centre for a navigation label instead of the hovered command.
+pub fn radial_menu_with_center(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>, center_label: Option<&str>) -> Option<Item> {
     let t = Tokens::get();
     let accent = solidcraft_theme::TabAccent::current(ui.ctx());
     let mut picked = None;
@@ -150,7 +155,9 @@ pub fn radial_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>
     }
     let p = ui.painter();
     p.circle(center, INNER - t.space_6, t.dialog_body, Stroke::new(1.0, t.dialog_border));
-    if let Some(item) = hot.and_then(|k| items.get(k)) {
+    if let Some(label) = center_label {
+        p.text(center, Align2::CENTER_CENTER, label, FontId::proportional(t.font_label), t.form_ink);
+    } else if let Some(item) = hot.and_then(|k| items.get(k)) {
         p.text(
             center - vec2(0.0, t.space_6),
             Align2::CENTER_CENTER,
@@ -172,6 +179,25 @@ pub fn radial_menu(ui: &mut Ui, center: Pos2, items: &[Item], hot: Option<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_ring_centre_shows_back_without_overpainting_the_hovered_name() {
+        let ctx = egui::Context::default();
+        let items = vec![Item::action("test.radial_transform", "Transform selection", "")];
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            radial_menu_with_center(ui, egui::pos2(300.0, 300.0), &items, Some(0), Some("Back"));
+        });
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels.iter().filter(|label| **label == "Back").count(), 1);
+        assert_eq!(labels.iter().filter(|label| **label == "Transform selection").count(), 1);
+    }
 
     #[test]
     fn long_radial_labels_wrap_without_losing_the_action_name() {
