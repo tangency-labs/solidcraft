@@ -4775,14 +4775,15 @@ mod corners {
     /// degrees (each foot 0.5 mm off the floor's normal through the root, past the fit
     /// tolerance), the wrap-around's wall leg turns into the part near the walls' corner edge:
     /// the part's corner is cut from it and the weld is built with a notice naming the corner
-    /// and the lean. Flat and concave, legs 5 against 5 and against 8 (a convex bead on a
-    /// leaning wall is the bead's own convex gate's, as within the tolerance). Sound, the part
-    /// unchanged, and the weld does not reach into the part: their union's volume is the sum
-    /// of theirs.
+    /// and the lean. Flat, legs 5 against 5 and against 8 (an arc, convex or concave, on a
+    /// leaning wall is the bead's own gate's, [`WeldGap::ConvexNotProved`] and
+    /// [`WeldGap::ConcaveNotProved`], refused before the corner as within the tolerance; a
+    /// concave 0.5 is, on the PC, 5 Dec). Sound, the part unchanged, and the weld does not reach
+    /// into the part: their union's volume is the sum of theirs.
     #[test]
     fn walls_leaning_out_over_their_beads_cut_the_wrap_with_a_notice() {
         let lean = 0.1_f64;
-        for (second, h) in [([L; 2], 0.0), ([L; 2], -0.5), ([8.0, 8.0], 0.0)] {
+        for (second, h) in [([L; 2], 0.0), ([8.0, 8.0], 0.0)] {
             let mut k = kernel();
             let mut part = outside_both_leaning(&mut k, lean);
             let edges = joints(&k, &part, 90.0, false);

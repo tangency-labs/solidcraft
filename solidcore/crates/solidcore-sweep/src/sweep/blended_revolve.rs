@@ -110,7 +110,7 @@ fn nurbs_at(mut b: BSplineCurve, degree: usize) -> Result<Nurbs> {
     let (Some(&t0), Some(&t1)) = (c.knots.first(), c.knots.last()) else {
         return Err(bad("a profile curve has no knots"));
     };
-    if !(t1 > t0) {
+    if t0.is_nan() || t1.is_nan() || t1 <= t0 {
         return Err(bad("a profile curve has no parameter range"));
     }
     let unique = c.knots.iter().map(|t| (t - t0) / (t1 - t0)).collect();
@@ -228,7 +228,7 @@ pub fn blended_revolve(
     if !(angle > 0.0 && angle < TAU) {
         return Err(bad("the turn is not within (0, 2 pi)"));
     }
-    if !(tolerance >= 0.0 && tolerance <= MAX_COORD) {
+    if !(0.0..=MAX_COORD).contains(&tolerance) {
         return Err(bad("the tolerance is not a length"));
     }
     let pairs = from
@@ -248,7 +248,7 @@ pub fn blended_revolve(
             }
         }
     }
-    if !(reach > 1e-6) {
+    if reach.is_nan() || reach <= 1e-6 {
         return Err(bad("the profile lies on the axis"));
     }
     let e0 = farthest * (1.0 / reach);
@@ -313,16 +313,24 @@ pub fn blended_revolve(
                     weights.push(w);
                     continue;
                 }
-                let (r, h) = (ra + (rb - ra) * s, ha + (hb - ha) * s);
-                let (sn, cs) = det::sin_cos(j as f64 * half);
-                let out = e0 * cs + side * sn;
-                let (scale, arc) = if j % 2 == 1 {
-                    (1.0 / det::cos(half), det::cos(half))
-                } else {
-                    (1.0, 1.0)
+                // An odd column is its span's middle control point; an interior even column, the
+                // joint of two spans, sits halfway between its odd neighbours so the surface stays
+                // tangent-continuous across the double knot even where the radius or height
+                // blends (with one section that is exactly the circle's point).
+                let odd = |i: usize| {
+                    let s = i as f64 / (columns - 1) as f64;
+                    let (r, h) = (ra + (rb - ra) * s, ha + (hb - ha) * s);
+                    let (sn, cs) = det::sin_cos(i as f64 * half);
+                    origin + axis * h + (e0 * cs + side * sn) * (r / det::cos(half))
                 };
-                net.push(origin + axis * h + out * (r * scale));
-                weights.push(w * arc);
+                if j % 2 == 1 {
+                    net.push(odd(j));
+                    weights.push(w * det::cos(half));
+                } else {
+                    let (before, after) = (odd(j - 1), odd(j + 1));
+                    net.push(before + (after - before) * 0.5);
+                    weights.push(w);
+                }
             }
         }
         let surface = BSplineSurface::create_canonical(&CanonicalSurfaceData {

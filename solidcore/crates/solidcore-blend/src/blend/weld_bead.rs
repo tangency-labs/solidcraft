@@ -2020,6 +2020,19 @@ impl CornerEnd {
             .get(i)
             .is_some_and(|s| matches!(s.surface.kind(), SurfaceKind::Plane(_)))
     }
+
+    /// Whether support `i` is flat within `tolerance`, whatever its surface's kind (a wall
+    /// swept along a line out of square is a plane built as a spline).
+    ///
+    /// # Errors
+    ///
+    /// Those of the surface's planarity test.
+    fn flat(&self, k: &Kernel, i: usize, tolerance: f64) -> Result<bool> {
+        match self.blend.sides().get(i) {
+            Some(s) => Ok(s.surface.is_planar(k, tolerance)?.is_planar),
+            None => Ok(false),
+        }
+    }
 }
 
 /// Whether bead `b` at a corner lies against the back of bead `a`'s wall (support `wa`, a
@@ -2590,17 +2603,19 @@ struct WrapEnd {
 
 /// The profile of bead end `e` (legs `legs`, floor support `floor`) that a wrap-around turns:
 /// in the plane of its end section, from the root along the floor to the floor's foot, along
-/// the end section (at `sagitta`) to the wall's foot, and back to the root.
+/// the end section (at `sagitta`) to the wall's foot, and back to the root. A wall whose foot
+/// stands out over the bead past `tolerance` is read for flatness within it.
 ///
 /// # Errors
 ///
-/// Those of the end section, the curves and the directions.
+/// Those of the end section, the curves, the directions and the wall's planarity test.
 fn wrap_end(
     k: &Kernel,
     e: &CornerEnd,
     legs: [f64; 2],
     floor: usize,
     sagitta: f64,
+    tolerance: f64,
 ) -> Result<WrapEnd> {
     let wall = 1 - floor;
     let s = &e.station;
@@ -2631,7 +2646,7 @@ fn wrap_end(
         off,
         lean,
         wall_normal,
-        wall_planar: e.planar(wall),
+        wall_planar: e.planar(wall) || (off > tolerance && e.flat(k, wall, tolerance)?),
     })
 }
 
@@ -2660,8 +2675,8 @@ fn wrap_piece(
 ) -> Result<Option<(Brep, Option<f64>)>> {
     let [(ea, legs_a, ja), (eb, legs_b, jb)] = ends;
     let (from, to) = (
-        wrap_end(k, ea, legs_a, ja, sagitta)?,
-        wrap_end(k, eb, legs_b, jb, sagitta)?,
+        wrap_end(k, ea, legs_a, ja, sagitta, tolerance)?,
+        wrap_end(k, eb, legs_b, jb, sagitta, tolerance)?,
     );
     let over = from.off > tolerance || to.off > tolerance;
     if (over && !(from.wall_planar && to.wall_planar))
