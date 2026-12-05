@@ -12009,6 +12009,32 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
     assert_eq!(c.pinned_imports().0, 0, "a deleted feature's import is let go");
 }
 
+/// What an evaluation ahead keeps for the run after it is bounded by bytes as well as by count:
+/// the first result is always kept, then nothing past the byte budget.
+#[test]
+fn kept_results_are_bounded_by_bytes() {
+    use super::CachedEval;
+    let e = CachedEval {
+        error: None,
+        error_code: None,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        ms: 1.0,
+        state: Arc::new(ModelState::default()),
+    };
+    let kept = KeptResults::default();
+    kept.put(1, &e, super::kept_bytes() + 1);
+    assert_eq!(kept.len(), 1, "the first result is always kept");
+    kept.put(2, &e, 1);
+    assert_eq!(kept.len(), 1, "nothing past the byte budget");
+    kept.put(1, &e, 5);
+    assert_eq!((kept.len(), kept.bytes()), (1, 5), "a result kept again is charged anew");
+    kept.put(2, &e, 1);
+    assert_eq!((kept.len(), kept.bytes()), (2, 6));
+}
+
 /// Imported parts that together hold more than the byte budget of cached changes are not parsed
 /// again when an earlier feature is edited: each import's result is held for its feature (the
 /// design this was found on held 451 MB of imported parts, and every edit before them replayed

@@ -2157,6 +2157,85 @@ mod tests {
         assert_eq!(body.face_list().len(), 1, "one wall");
     }
 
+    /// Hermite pieces of the circle of radius 1 about (70, 20) between the angles `at`, as
+    /// Béziers joined at triple knots spaced by arc length (C1, as a sketch reads a fillet's
+    /// rail): one cubic B-spline.
+    fn hermite_arc(at: &[f64]) -> Curve {
+        let c = Point3::new(70.0, 20.0, 0.0);
+        let on = |t: f64| c + Vec3::new(det::cos(t), det::sin(t), 0.0);
+        let tangent = |t: f64| Vec3::new(-det::sin(t), det::cos(t), 0.0);
+        let mut points = vec![on(at[0])];
+        let mut knots = vec![0.0];
+        let mut multiplicities = vec![4];
+        let mut s = 0.0;
+        for w in at.windows(2) {
+            let h = w[1] - w[0];
+            points.push(on(w[0]) + tangent(w[0]) * (h / 3.0));
+            points.push(on(w[1]) - tangent(w[1]) * (h / 3.0));
+            points.push(on(w[1]));
+            s += h;
+            knots.push(s);
+            multiplicities.push(3);
+        }
+        *multiplicities.last_mut().unwrap() = 4;
+        Curve::from(
+            api_curves::create_canonical_curve(&api_curves::CanonicalCurveParams {
+                points: &points,
+                knots: &knots,
+                knot_multiplicities: &multiplicities,
+                weights: None,
+                degree: 3,
+                form: BSplineCurveForm::Unspecified,
+            })
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_profile_with_a_piece_shorter_than_its_bend_shows_sweeps_one_wall() {
+        // T-4536 (tangency-labs/solidcore#3539): a sketch over a round's edge held a Hermite
+        // piece 1.5e-4 long between pieces of 0.5. Any piece that short lies within a
+        // thousandth of the tolerance of its chord (c^2 / 8r = 2.8e-9 here), so it was taken
+        // for a line, cut off at both ends, and swept into a sliver wall 1.5e-4 wide with an
+        // edge that short at each end. It bends as its neighbours do: one wall.
+        let mut k = Kernel::default();
+        let profile = hermite_arc(&[0.0, 0.5, 0.5 + 1.5e-4, 1.0 + 1.5e-4]);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let body = create_linear_sweep(&mut k, &[Some(&profile)], z, 10.0, false).unwrap();
+        assert_eq!(body.face_list().len(), 1, "one wall");
+    }
+
+    #[test]
+    fn a_straight_piece_between_curved_ones_still_sweeps_its_own_plane() {
+        // A straight cubic span (its control points evenly along a line) between two curved
+        // ones, tangent to both: the joints next to the line are cut, so it sweeps into a plane.
+        let mut k = Kernel::default();
+        let curve = api_curves::create_canonical_curve(&api_curves::CanonicalCurveParams {
+            points: &[
+                Point3::new(-3.0, -3.0, 0.0),
+                Point3::new(-2.0, -1.0, 0.0),
+                Point3::new(-1.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(2.0, 0.0, 0.0),
+                Point3::new(3.0, 0.0, 0.0),
+                Point3::new(4.0, 0.0, 0.0),
+                Point3::new(5.0, 1.0, 0.0),
+                Point3::new(5.0, 3.0, 0.0),
+            ],
+            knots: &[0.0, 1.0, 2.0, 3.0],
+            knot_multiplicities: &[4, 3, 3, 4],
+            weights: None,
+            degree: 3,
+            form: BSplineCurveForm::Unspecified,
+        })
+        .unwrap();
+        let profile = Curve::from(curve);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let body = create_linear_sweep(&mut k, &[Some(&profile)], z, 10.0, false).unwrap();
+        assert_eq!(body.face_list().len(), 3, "a wall, a plane and a wall");
+    }
+
     #[test]
     fn a_profile_whose_speed_jumps_at_a_tangent_joint_sweeps_one_wall() {
         let mut k = Kernel::default();
