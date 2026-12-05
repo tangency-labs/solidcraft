@@ -338,6 +338,12 @@ pub(crate) enum GapRepairOutcome {
 /// the result only when SMLib takes it and its SMLib check fails fewer tests than both the
 /// deciding solidcore check and SMLib's own check of `body`, with zero regressed test classes.
 pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailure>) -> Result<GapRepairOutcome> {
+    repair_bad_gaps_exempt(body, max_gap, own, &[])
+}
+
+/// [`repair_bad_gaps`], ignoring test numbers in `exempt` when judging SMLib's check of `body`
+/// and the repaired result (used after sewing, where tolerance-bound tests are exempted).
+pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&CheckFailure>, exempt: &[u32]) -> Result<GapRepairOutcome> {
     let Some(form) = body.ops_body() else {
         return Ok(GapRepairOutcome::Unchanged { refused: Vec::new() });
     };
@@ -372,11 +378,13 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
         log::debug!(target: "repair", "bad-gap repair not kept: SMLib refuses the repaired body: {}", refused.why);
         return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     }
-    let check = crate::validation::failing_check(&out).map_err(|e| match e {
-        e @ KernelError::Internal(_) => e,
-        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
-        e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the repaired body: {e}"))),
-    })?;
+    let check = crate::validation::failing_check(&out)
+        .map_err(|e| match e {
+            e @ KernelError::Internal(_) => e,
+            _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+            e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the repaired body: {e}"))),
+        })?
+        .and_then(|c| without_exempt(c, exempt));
     if let Some(why) = worse(before, check.as_ref()) {
         if report.refused.is_empty() {
             log::debug!(target: "repair", "bad-gap repair not kept: {why}");
@@ -391,15 +399,21 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
         return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     }
     let checked;
+    let own_filtered;
     let own = if check.is_some() || before.failures == 0 {
         match own {
-            Some(own) => Some(own),
+            Some(own) => {
+                own_filtered = without_exempt(own.clone(), exempt);
+                own_filtered.as_ref()
+            }
             None => {
-                checked = crate::validation::failing_check(body).map_err(|e| match e {
-                    e @ KernelError::Internal(_) => e,
-                    _ if stopped() => KernelError::Heal(HealFailure::Stopped),
-                    e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),
-                })?;
+                checked = crate::validation::failing_check(body)
+                    .map_err(|e| match e {
+                        e @ KernelError::Internal(_) => e,
+                        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+                        e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),
+                    })?
+                    .and_then(|c| without_exempt(c, exempt));
                 checked.as_ref()
             }
         }
@@ -494,6 +508,21 @@ fn worse_by_kind(was: &BTreeMap<String, usize>, failures: usize, after: Option<&
         .then(|| format!("SMLib's check of the healed body fails {} tests, the body's {}", after.failures, before_failures))
 }
 
+/// Drops any test in `exempt` from `failure`, returning `None` if nothing remains.
+fn without_exempt(mut failure: CheckFailure, exempt: &[u32]) -> Option<CheckFailure> {
+    if exempt.is_empty() {
+        return Some(failure);
+    }
+    failure.tests.retain(|t| {
+        let num = t.number.or_else(|| {
+            t.name.split_once("::Test #").and_then(|(_, rest)| rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok())
+        });
+        !num.is_some_and(|n| exempt.contains(&n))
+    });
+    failure.failures = failure.tests.iter().map(|t| t.times).sum();
+    (!failure.tests.is_empty()).then_some(failure)
+}
+
 /// A failed test's kind, `SmEdge::Test #7`, from its line or its name.
 fn kind(line: &str) -> Option<String> {
     let (owner, rest) = line.trim().split_once("::Test #")?;
@@ -561,5 +590,54 @@ mod tests {
         assert!(worse_than(&own, Some(&failed(&[("SmLoop::Test #2 Bad Loop Orient", 1)]))).is_some_and(|w| w.contains("SmLoop::Test #2")));
         assert!(worse_than(&own, Some(&failed(&[("SmFace::Test #34 Face has", 2)]))).is_some_and(|w| w.contains("SmFace::Test #34")));
         assert!(worse_than(&own, Some(&failed(&[("SmEdge::Test #7 Bad Edge Length", 3)]))).is_some_and(|w| w.contains("SmEdge::Test #7")));
+    }
+
+    #[test]
+    fn repair_bad_gaps_exempt_ignores_tolerance_bound_tests() {
+        let v = solidcore_record::Vec3::new;
+        let b = crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+        let faces: Vec<Body> = [[5.0, 10.0, 0.0], [5.0, 10.0, 30.0], [0.0, 10.0, 15.0], [10.0, 10.0, 15.0], [5.0, 0.0, 15.0], [5.0, 20.0, 15.0]]
+            .iter()
+            .map(|p| crate::copy_faces(&b, &[v(p[0], p[1], p[2])]).unwrap())
+            .collect();
+        let open = crate::stitch(&[&faces[0], &faces[2], &faces[3], &faces[4], &faces[5]], 0.0).unwrap();
+        let lid = crate::transform(&faces[1], v(0.0, 0.0, 0.03), v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 0.0).unwrap();
+        let part = crate::stitch(&[&open, &lid], 1e-6).unwrap();
+        let (sewn, _) = crate::repair(&part, &crate::RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        let mut r = sewn.record().clone();
+        // Introduce a curable 3e-4 mm Bad Gap on a bottom edge alongside the sewn lid's #59/#82.
+        let mut moved = false;
+        for e in &mut r.edges {
+            if let solidcore_record::brep::Curve::Line { start, end } = &mut e.curve
+                && start[2].abs() < 1e-6
+                && end[2].abs() < 1e-6
+            {
+                start[2] += 3.0e-4;
+                end[2] += 3.0e-4;
+                moved = true;
+                break;
+            }
+        }
+        assert!(moved);
+        let bad = Body::from_record(r).unwrap();
+        // Without exempting tolerance-bound tests (#59/#82), the remaining check still carries them.
+        match repair_bad_gaps(&bad, 0.2, None).unwrap() {
+            GapRepairOutcome::Healed(_, gap) => assert!(gap.check.is_some(), "{gap:?}"),
+            GapRepairOutcome::Unchanged { refused } => panic!("expected Healed, got Unchanged({refused:?})"),
+        }
+        // Exempting [5, 6, 59, 82] (the post-stitch path) accepts the healed body with zero non-exempt failures.
+        match repair_bad_gaps_exempt(&bad, 0.2, None, &[5, 6, 59, 82]).unwrap() {
+            GapRepairOutcome::Healed(repaired, gap) => {
+                assert!(gap.grown_edges >= 1, "{gap:?}");
+                assert_eq!(gap.failed[1], 0, "{gap:?}");
+                assert!(gap.check.is_none(), "{gap:?}");
+                assert!(repaired.smlib().is_ok());
+            }
+            GapRepairOutcome::Unchanged { refused } => panic!("expected Healed, got Unchanged({refused:?})"),
+        }
+        let mixed = failed(&[("SmBrep::Test #1 Bad Gap", 1), ("SmBrep::Test #59 Tolerance", 2), ("SmBrep::Test #82 Tolerance", 3)]);
+        let stripped = without_exempt(mixed, &[5, 6, 59, 82]).expect("non-exempt test kept");
+        assert_eq!(stripped.failures, 1);
+        assert_eq!(stripped.tests.len(), 1);
     }
 }

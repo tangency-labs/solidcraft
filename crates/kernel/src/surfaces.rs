@@ -988,8 +988,11 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
 /// [`stitch`] at `tol` exactly, taking a result whose SMLib check fails no more tests than the
 /// bodies' own records do, leaving out the tests `exempt` (by SMLib's test number): Repair Part
 /// sews parts SMLib's check already finds fault with (an import's edges off their faces), and
-/// an edge sewn across a gap carries that gap as its own tolerance.
-pub(crate) fn stitch_no_worse(bodies: &[&Body], tol: f64, exempt: &[u32]) -> Result<Body> {
+/// an edge sewn across a gap carries that gap as its own tolerance. If stitching introduces new
+/// `SmBrep::Test #0-#4 Bad Gap` failures curable within `repair_gap` by
+/// [`crate::tolerance_heal::repair_bad_gaps`], the post-stitch gap repair is applied before
+/// judging the result against the input.
+pub(crate) fn stitch_no_worse(bodies: &[&Body], tol: f64, repair_gap: f64, exempt: &[u32]) -> Result<(Body, Option<crate::GapRepair>)> {
     if bodies.is_empty() {
         return Err(invalid("nothing to stitch"));
     }
@@ -999,12 +1002,15 @@ pub(crate) fn stitch_no_worse(bodies: &[&Body], tol: f64, exempt: &[u32]) -> Res
     if !(tol.is_finite() && tol > 0.0) {
         return Err(invalid("a stitch tolerance must be positive"));
     }
+    if !(repair_gap.is_finite() && repair_gap > 0.0) {
+        return Err(invalid("a repair gap must be positive"));
+    }
     let records: Vec<&Brep> = bodies.iter().map(|b| b.record()).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let c = without_t_junctions(parts.canonical()?, &offsets, tol)?;
-    let (body, h) = imp::stitched_no_worse(&c.brep, tol, exempt)?;
+    let (body, h, gap_repair) = imp::stitched_no_worse(&c.brep, tol, repair_gap, exempt)?;
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
-    Ok(body.with_checked_history(h, &record::counts(bodies)))
+    Ok((body.with_checked_history(h, &record::counts(bodies)), gap_repair))
 }
 
 /// A surface body thickened into a solid: offset along the faces' normals by `thickness`
@@ -2351,21 +2357,42 @@ mod imp {
     }
 
     /// [`stitched`], taking a result whose check fails no more tests outside `exempt` than the
-    /// input's does. The body's tolerance is left as SMLib's stitch gives it (not raised over the
-    /// sewn edges), as Repair Part keeps the part's own.
-    pub(super) fn stitched_no_worse(r: &Brep, tol: f64, exempt: &[u32]) -> Result<(Body, Option<History>)> {
-        stitched_with(r, tol, false, |input, sewn| {
-            let counted = |b: &SmBrep| -> Result<usize> {
-                let report = b.check(CheckLevel::All).map_err(sm("stitch"))?;
-                Ok(report.failed_tests().into_iter().filter(|t| !exempt.contains(t)).count())
-            };
-            let (was, now) = (counted(input)?, counted(sewn)?);
-            if now > was {
-                let check = sewn.check(CheckLevel::All).map_err(sm("stitch"))?;
-                return Err(failed(format!("SMLib stitch: SMLib's check finds the sewn part worse ({now} failed tests, {was} before): {check}")));
+    /// input's does, running post-stitch bad-gap repair within `repair_gap` if stitching
+    /// introduced new bad gaps. The body's tolerance is left as SMLib's stitch gives it (not
+    /// raised over the sewn edges), as Repair Part keeps the part's own.
+    pub(super) fn stitched_no_worse(
+        r: &Brep,
+        tol: f64,
+        repair_gap: f64,
+        exempt: &[u32],
+    ) -> Result<(Body, Option<History>, Option<crate::GapRepair>)> {
+        let (brep, order) = crate::native::smlib_record_ordered(r)?;
+        let tagged = brep.tagged(0).map_err(sm("stitch"))?;
+        let (sewn, _closed) = tagged.stitch_uncovered(tol).map_err(sm("stitch"))?;
+        let counted = |b: &SmBrep| -> Result<usize> {
+            let report = b.check(CheckLevel::All).map_err(sm("stitch"))?;
+            Ok(report.failed_tests().into_iter().filter(|t| !exempt.contains(t)).count())
+        };
+        let (was, now) = (counted(&brep)?, counted(&sewn)?);
+        let (record, kept) = sewn.to_native_ordered().map_err(|e| failed(format!("SMLib stitch: {e}")))?;
+        let body = Body::from_smlib_record(record)?;
+        if now > was {
+            match crate::tolerance_heal::repair_bad_gaps_exempt(&body, repair_gap, None, exempt) {
+                Ok(crate::tolerance_heal::GapRepairOutcome::Healed(repaired, gap_report)) => {
+                    if let Ok(sm_repaired) = repaired.smlib()
+                        && counted(&sm_repaired)? <= was
+                    {
+                        return Ok((*repaired, None, Some(gap_report)));
+                    }
+                }
+                Err(e @ KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
+                Ok(_) | Err(_) => {}
             }
-            Ok(())
-        })
+            let check = sewn.check(CheckLevel::All).map_err(sm("stitch"))?;
+            return Err(failed(format!("SMLib stitch: SMLib's check finds the sewn part worse ({now} failed tests, {was} before): {check}")));
+        }
+        let h = order.and_then(|order| sewn.history().ok().and_then(|raw| raw.history(&[order], &kept).ok()));
+        Ok((body, h, None))
     }
 
     /// The record `r` sewn at `tol`, the result taken when `accept` (given SMLib's input and
