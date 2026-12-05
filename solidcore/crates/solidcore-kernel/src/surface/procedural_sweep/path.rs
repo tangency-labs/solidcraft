@@ -76,9 +76,9 @@ const FITTED_GOAL: f64 = 1e-7;
 
 /// The same for a net built from its definition, which is that definition to rounding, so the
 /// enclosure is all that is left of the bound: the bound is about the goal, `1e-8 (1 + size)`
-/// with `size` the part's reach about its middle (wherever the part sits), which is at most a
-/// tenth of the kernel's tolerance (`ZONE_TOL_3D = 1e-5`) for parts up to about a hundred mm
-/// across; a larger part gets a looser bound and, above the tolerance,
+/// with `size` the part's reach from the path's start (wherever the part sits), which is at
+/// most a tenth of the kernel's tolerance (`ZONE_TOL_3D = 1e-5`) for parts up to about a
+/// hundred mm across; a larger part gets a looser bound and, above the tolerance,
 /// keeps the fit ([`crate::primitive::primitive_creation`]'s `curve_sweep`).
 const EXACT_GOAL: f64 = 1e-8;
 
@@ -797,8 +797,8 @@ impl PathMotion {
     }
 
     /// The certified bound (module docs).
-    /// `goal_rel`: the remainder of a cell, relative to `1 + size` (the net's reach about its
-    /// middle, at most the largest coordinate met), below which the cell is not split.
+    /// `goal_rel`: the remainder of a cell, relative to `1 + size` (the part's reach from the
+    /// path's start, at most the largest coordinate met), below which the cell is not split.
     fn certify(&self, cols: &NetView, goal_rel: f64) -> Result<f64> {
         let bounds = PathBounds::new(&self.path)?;
         let (v0, v1) = cols.domain;
@@ -832,25 +832,25 @@ impl PathMotion {
             .flat_map(|c| c.pts.ctrl.iter())
             .fold(0.0_f64, |m, p| m.max(p.length()))
             .max(self.reach()? + reach);
-        // the goal is relative to the part's size, which moving the part does not change: its
-        // reach about the middle of the net's box, never more than its reach from the origin
-        let inf = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-        let (lo, hi) =
-            cols.columns
-                .iter()
-                .flat_map(|c| c.pts.ctrl.iter())
-                .fold((inf, -inf), |(lo, hi), p| {
-                    (
-                        Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z)),
-                        Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z)),
-                    )
-                });
-        let mid = (lo + hi) * 0.5;
-        let size = cols
-            .columns
-            .iter()
-            .flat_map(|c| c.pts.ctrl.iter())
-            .fold(0.0_f64, |m, p| m.max((*p - mid).length()));
+        // the goal is relative to the part's size, which moving the part does not change: `big`
+        // measured from the path's start instead of the origin, never more than `big`. A sweep
+        // places its path's start at the origin (`prepare_curve_sweep`), so there it is `big`.
+        let path = self.path.canonical()?;
+        let size = match path.control_points.first() {
+            Some(s) => {
+                let from = |x: f64, y: f64, z: f64| Vec3::new(x - s.x, y - s.y, z - s.z).length();
+                let path_reach = path
+                    .control_points
+                    .iter()
+                    .fold(0.0_f64, |m, p| m.max(from(p.x, p.y, p.z)));
+                cols.columns
+                    .iter()
+                    .flat_map(|c| c.pts.ctrl.iter())
+                    .fold(0.0_f64, |m, p| m.max(from(p.x, p.y, p.z)))
+                    .max(path_reach + reach)
+            }
+            None => big,
+        };
         let size = if size.is_finite() { size.min(big) } else { big };
         let goal = goal_rel * (1.0 + size);
         let mut worst = 0.0_f64;
