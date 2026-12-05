@@ -1405,6 +1405,10 @@ pub struct Assembly {
     /// occurrences inside them ([`placed`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub poses: Vec<PlacedPose>,
+    /// Saved cable routes: ordered anchors on parts, with the bends the cable may round
+    /// past ([`crate::routes`]). Older designs have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<crate::routes::CableRoute>,
 }
 
 impl Assembly {

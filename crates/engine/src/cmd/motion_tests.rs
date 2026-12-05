@@ -3797,3 +3797,170 @@ fn route_check_clearance_stops_and_refuses_what_it_cannot_follow() {
     run(&mut s, "motion.study", json!({"name": "Grow", "steps": 4, "params": [{"step": 2, "name": "reach", "value": "40 mm"}]}));
     assert!(s.execute("route.check", &json!({"anchors": anchors, "od": 6, "against": ["Wall"], "study": "Grow", "samples": 3})).is_err());
 }
+
+/// A saved route keeps its anchors as the parts they sit on see them: create resolves each
+/// anchor to its part, list reads them back, edit replaces them without changing the id,
+/// delete removes the route, and each is one undo step. The route survives the document's
+/// own JSON round trip, which is what a design file saves.
+#[test]
+fn saved_routes_create_list_edit_delete_and_round_trip() {
+    let mut s = arm();
+    let made = run(
+        &mut s,
+        "route.create",
+        json!({"name": "Dress pack", "od": 6, "anchors": [
+            {"occurrence": "A", "point": [10, 0, 5]},
+            {"occurrence": "B", "point": [0, 15, 5], "round": true, "radius": 10},
+            {"occurrence": "B", "point": [0, 30, 5]}
+        ]}),
+    );
+    assert_eq!(made["name"], "Dress pack", "{made}");
+    assert_eq!(made["anchors"], 3, "{made}");
+    let id = made["route"].as_u64().unwrap();
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"].as_array().map(Vec::len), Some(1), "{listed}");
+    let route = &listed["routes"][0];
+    assert_eq!(route["od"].as_f64(), Some(6.0), "{listed}");
+    let anchors = route["anchors"].as_array().cloned().unwrap_or_default();
+    assert_eq!(anchors.len(), 3, "{listed}");
+    for (i, anchor) in anchors.iter().enumerate() {
+        assert_eq!(anchor["state"], "at", "{listed}");
+        assert_eq!(anchor["anchor"].as_u64(), Some(i as u64), "{listed}");
+    }
+    assert_eq!(anchors[0]["occurrence"], "A:1", "{listed}");
+    assert_eq!(anchors[1]["occurrence"], "B:1", "{listed}");
+    // The design's own JSON, which a file saves, keeps the route.
+    let saved = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(saved.assembly.routes.len(), 1);
+    assert_eq!(saved.assembly.routes[0].id, id);
+    assert_eq!(saved.assembly.routes[0].name, "Dress pack");
+    // Editing replaces the anchors and keeps the id; renaming keeps it too.
+    let edited = run(
+        &mut s,
+        "route.edit",
+        json!({"route": id, "name": "Dress pack 2", "anchors": [
+            {"occurrence": "A", "point": [10, 0, 5]},
+            {"occurrence": "B", "point": [0, 30, 5]}
+        ]}),
+    );
+    assert_eq!(edited["route"].as_u64(), Some(id), "{edited}");
+    assert_eq!(edited["name"], "Dress pack 2", "{edited}");
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["anchors"].as_array().map(Vec::len), Some(2), "{listed}");
+    // One undo step each way.
+    let undo = s.undo.len();
+    run(&mut s, "route.delete", json!({"route": "Dress pack 2"}));
+    assert!(run(&mut s, "route.list", json!({}))["routes"].as_array().is_some_and(|routes| routes.is_empty()));
+    assert_eq!(s.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "route.list", json!({}))["routes"].as_array().map(Vec::len), Some(1));
+}
+
+/// A saved route checks as its own anchors do: the reply is the same as the same anchors
+/// given to `route.check` directly. The route's own outside diameter stands in when the call
+/// leaves `od` out.
+#[test]
+fn a_saved_route_checks_as_its_anchors_do() {
+    let mut s = arm();
+    let anchors = json!([
+        {"occurrence": "A", "point": [0, 0, 0]},
+        {"occurrence": "A", "point": [10, 0, 0], "round": true, "radius": 5},
+        {"occurrence": "A", "point": [10, 10, 0]}
+    ]);
+    run(&mut s, "route.create", json!({"anchors": anchors, "od": 2}));
+    let motion = json!({"od": 2, "against": ["A"], "joint": "Turn", "from": 0, "to": 90, "samples": 2});
+    let mut ad_hoc_params = motion.clone();
+    ad_hoc_params["anchors"] = anchors;
+    let ad_hoc = run(&mut s, "route.check", ad_hoc_params);
+    let mut by_route = motion.clone();
+    by_route["route"] = json!("Route1");
+    let by_route = run(&mut s, "route.check", by_route);
+    assert_eq!(ad_hoc, by_route);
+    // The saved od stands in when the call leaves it out.
+    let mut without_od = json!({"route": "Route1", "against": ["A"], "joint": "Turn", "from": 0, "to": 90, "samples": 2});
+    let checked = run(&mut s, "route.check", without_od.clone());
+    assert!(checked["clearance"].is_object(), "{checked}");
+    without_od["route"] = json!(999999);
+    assert!(s.execute("route.check", &without_od).is_err());
+    // Give both, or neither, is refused.
+    let both = json!({"route": "Route1", "anchors": [{"occurrence": "A", "point": [0, 0, 0]}, {"occurrence": "A", "point": [10, 0, 0]}], "joint": "Turn", "from": 0, "to": 90});
+    let e = s.execute("route.check", &both).unwrap_err().to_string();
+    assert!(e.contains("not both"), "{e}");
+    let neither = json!({"joint": "Turn", "from": 0, "to": 90});
+    let e = s.execute("route.check", &neither).unwrap_err().to_string();
+    assert!(e.contains("give `anchors`"), "{e}");
+}
+
+/// A route whose part is deleted keeps every anchor and names the broken one: `route.list`
+/// reports it broken with its reason, and `route.check` refuses to walk a truncated route.
+/// Undoing the deletion repairs the route.
+#[test]
+fn a_deleted_part_breaks_the_routes_anchor_until_undo() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "A", "point": [10, 0, 5]},
+            {"occurrence": "B", "point": [0, 15, 5]},
+            {"occurrence": "B", "point": [0, 30, 5]}
+        ]}),
+    );
+    run(&mut s, "component.delete", json!({"component": "B"}));
+    let listed = run(&mut s, "route.list", json!({}));
+    let anchors = listed["routes"][0]["anchors"].as_array().cloned().unwrap_or_default();
+    assert_eq!(anchors[0]["state"], "at", "{listed}");
+    for broken in &anchors[1..] {
+        assert_eq!(broken["state"], "broken", "{listed}");
+        assert_eq!(broken["reason"], "path", "{listed}");
+    }
+    let e = s.execute("route.check", &json!({"route": "Route1", "joint": "Turn", "from": 0, "to": 90})).unwrap_err().to_string();
+    assert!(e.contains("route `Route1` anchor 1 is broken"), "{e}");
+    run(&mut s, "edit.undo", json!({}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert!(listed["routes"][0]["anchors"].as_array().is_some_and(|anchors| anchors.iter().all(|anchor| anchor["state"] == "at")), "{listed}");
+}
+
+/// A relink that re-sources a linked design keeps every host id while the geometry under them
+/// changes; the anchor's pinned source fingerprint catches it. Two source files sharing
+/// their ids, as the relink's tree sync reuses them: the route's anchor on the nested part
+/// breaks with the source reason until it is re-attached.
+#[test]
+fn a_resourced_link_breaks_the_routes_anchor() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-route-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("source.sc");
+    run(&mut s_from(&source, 10), "file.save", json!({"path": source}));
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": source, "structure": true}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "NestedPart:1", "point": [5, 5, 5]},
+            {"occurrence": "NestedPart:1", "point": [8, 5, 5]}
+        ]}),
+    );
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["anchors"][1]["state"], "at", "{listed}");
+    // A different source, its parts sharing the first one's ids, replaces the link under the
+    // same host component: every path and component id stays, the geometry changes.
+    let other = dir.join("other.sc");
+    run(&mut s_from(&other, 17), "file.save", json!({"path": other}));
+    run(&mut s, "component.relink", json!({"component": "source", "path": other, "structure": true}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["anchors"][1]["state"], "broken", "{listed}");
+    assert_eq!(listed["routes"][0]["anchors"][1]["reason"], "source", "{listed}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    /// A source design with one nested part, its box `size` mm long, named for the file it
+    /// becomes: two sources differ in their box and in their name, so in their fingerprint.
+    fn s_from(path: &std::path::Path, size: i64) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "file.new", json!({"name": path.file_stem().unwrap().to_string_lossy()}));
+        run(&mut s, "component.create", json!({"name": "NestedPart"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": size, "width": 4, "height": 6, "body_name": "ChildBox"}));
+        s
+    }
+}

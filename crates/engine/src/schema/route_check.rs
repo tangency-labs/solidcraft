@@ -7,7 +7,8 @@
 //! The anchors and the motion read as Motion Trace's point and motion, and whether an occurrence,
 //! study or joint exists stays the handler's to check, as `motion_trace.rs` explains.
 
-use schemars::{JsonSchema, Schema};
+use schemars::{JsonSchema, Schema, SchemaGenerator};
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -23,6 +24,18 @@ pub const MAX_ANCHORS: usize = 64;
 fn occurrence_and_point_required(schema: &mut Schema) {
     require(schema, "occurrence");
     require(schema, "point");
+}
+
+/// `route`: an id or a name, with the handler's message for anything else, `null` included.
+fn route_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    match Value::deserialize(d)? {
+        v @ (Value::Number(_) | Value::String(_)) => Ok(Some(v)),
+        _ => Err(D::Error::custom("`route` must be an id or a name")),
+    }
+}
+
+fn route_schema(_: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({"description": "A saved route, by id (a number) or name.", "type": ["number", "string"]})
 }
 
 /// One anchor of a route: a point on a part, as Motion Trace's `occurrence` and `point`.
@@ -48,11 +61,20 @@ pub struct RouteAnchorParam {
 }
 
 /// Check a cable, hose or wire route along a motion, on a copy: the design is not changed.
+/// The route is either `anchors` given here, or a saved `route` by id or name — exactly one
+/// of the two.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RouteCheckParams {
-    /// The route's anchors, in order along it: 2 to 64.
-    pub anchors: Vec<RouteAnchorParam>,
+    /// The route's anchors, in order along it: 2 to 64. Give these, or a saved `route` —
+    /// not both, and not neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchors: Option<Vec<RouteAnchorParam>>,
+    /// A saved route to check, by id or name. Give this, or `anchors` — not both, and not
+    /// neither. The route's own outside diameter stands in when `od` is left out.
+    #[serde(default, deserialize_with = "route_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "route_schema")]
+    pub route: Option<Value>,
     /// The smallest bend radius every anchor without its own allows, in mm (above 0).
     #[serde(default)]
     pub radius: Option<f64>,
