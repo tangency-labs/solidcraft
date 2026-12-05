@@ -310,6 +310,43 @@ fn a_slot_names_both_ends() {
     assert_eq!(b[0].rims, vec![2, 3, 6, 7], "{b:?}");
 }
 
+/// [`partial_wall`] with its first side split at mid-height into two collinear edges, numbered 0
+/// and 1 so they come first in the face's edges; the other side moves to edge 4.
+fn split_side_wall(from: f64, to: f64, swap: bool) -> Brep {
+    let mut brep = partial_wall(from, to, swap);
+    let (a, _) = if swap { (to, from) } else { (from, to) };
+    let p = [3.0 * a.cos(), 3.0 * a.sin()];
+    if let Some(other) = brep.edges.get(1).cloned() {
+        brep.edges.push(other);
+    }
+    brep.edges[0] = line_edge([p[0], p[1], 0.0], [p[0], p[1], 1.0]);
+    brep.edges[1] = line_edge([p[0], p[1], 1.0], [p[0], p[1], 2.0]);
+    brep.faces[0].loops =
+        vec![Loop::Edges { edges: vec![use_of(0, 0.0, 1.0), use_of(1, 1.0, 2.0), use_of(4, 0.0, 2.0), use_of(2, 0.0, 0.0), use_of(3, 2.0, 2.0)] }];
+    brep
+}
+
+#[test]
+fn a_corner_fillet_with_a_side_split_in_two_is_not_a_bore() {
+    // A quarter turn (a plate's 90° corner fillet, R3) whose side at the first angle is two
+    // collinear edges: it has two distinct sides, a quarter turn apart, so it covers π/2 and is
+    // no bore. Reading only the first two edges took the two pieces of one side for both sides,
+    // no angle between them, and the whole turn for the wall. Either side may be the split one.
+    let quarter = std::f64::consts::FRAC_PI_2;
+    for swap in [false, true] {
+        let b = bores(&split_side_wall(0.0, quarter, swap));
+        assert_eq!(b.as_ref().map(Vec::len).ok(), Some(0), "swap {swap}: {b:?}");
+    }
+    // The same split on a keyway hole's wall leaves it the one bore it was.
+    let tau = std::f64::consts::TAU;
+    for swap in [false, true] {
+        let b = bores(&split_side_wall(0.3, tau - 0.3, swap)).unwrap_or_default();
+        assert_eq!(b.len(), 1, "swap {swap}: {b:?}");
+        assert_eq!(b[0].d, 6.0);
+        assert_eq!(b[0].rims, vec![2, 3]);
+    }
+}
+
 #[test]
 fn a_keyway_hole_is_a_bore_with_its_arcs() {
     // The wall covers 0.3 to 2π − 0.3 rad: a keyway of 0.6 rad is cut out of it, so it covers

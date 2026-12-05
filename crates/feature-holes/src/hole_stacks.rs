@@ -410,10 +410,22 @@ fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, edges: &[Option<([Vec
         let d = p - point;
         d.dot(y).atan2(d.dot(x))
     };
-    let (Some(first), Some(second)) = (sides.first(), sides.get(1)) else {
+    // Every side's angle, a side split into collinear pieces counted once: a partial wall has
+    // exactly two sides, and any other count is not one this reads.
+    let mut angles: Vec<f64> = Vec::new();
+    for side in &sides {
+        let at = angle(*side);
+        let apart = |b: f64| {
+            let spread = (at - b).rem_euclid(std::f64::consts::TAU);
+            spread.min(std::f64::consts::TAU - spread) * radius
+        };
+        if !angles.iter().any(|b| apart(*b) <= NEAR) {
+            angles.push(at);
+        }
+    }
+    let [a, b] = angles[..] else {
         return None;
     };
-    let (a, b) = (angle(*first), angle(*second));
     let mid = rim?;
     // Counterclockwise from one side to the other is `ccw`; the rim's middle says whether that
     // way or the other way round is the wall.

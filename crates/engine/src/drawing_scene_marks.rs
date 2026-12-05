@@ -146,25 +146,29 @@ pub(super) fn groups(
                     excluded.insert((edge.body.clone(), edge.origin_feature, edge.path.clone(), edge.name.clone()));
                 }
             }
-            let kept: Vec<_> = candidates
-                .into_iter()
-                .filter(|mark| {
-                    !mark
-                        .sources
-                        .iter()
-                        .any(|edge| excluded.contains(&(edge.body.clone(), edge.origin_feature, edge.path.clone(), edge.name.clone())))
-                })
-                .collect();
-            let mut out: Vec<Mark> = kept
+            let dropped: Vec<bool> = candidates
                 .iter()
                 .map(|mark| {
+                    mark.sources.iter().any(|edge| excluded.contains(&(edge.body.clone(), edge.origin_feature, edge.path.clone(), edge.name.clone())))
+                })
+                .collect();
+            let mut out: Vec<Mark> = candidates
+                .iter()
+                .zip(&dropped)
+                .filter(|(_, dropped)| !**dropped)
+                .map(|(mark, _)| {
                     let centre = frame.to_paper(view.basis.to_world(mark.center)) + *at;
                     let result = group(*id, centre, mark.radius * frame.scale().factor(), AUTO_OVERSHOOT_MM);
                     automatic(*id, result.map_err(|e| e.to_string()))
                 })
                 .collect();
-            // The circle through the centres of equal holes laid evenly round one circle.
-            for circle in bolt_circles(&kept, &view.basis) {
+            // The circle through the centres of holes laid evenly round one circle, read from every
+            // hole before exclusions: it stays while any of its holes keeps its mark.
+            let circles = bolt_circles(&candidates, &view.basis).map_err(|e| bad(CMD, e.to_string()))?;
+            for circle in circles.circles {
+                if circle.holes.iter().all(|hole| dropped.get(*hole).copied().unwrap_or(true)) {
+                    continue;
+                }
                 let centre = frame.to_paper(view.basis.to_world(circle.center)) + *at;
                 out.push(automatic(*id, Ok(bolt_circle_group(*id, centre, circle.diameter / 2.0 * frame.scale().factor()))));
             }
@@ -181,7 +185,56 @@ pub(super) fn groups(
             }
         }
     }
+    let windows = detail_windows(drawing, frames);
+    if !windows.is_empty() {
+        for mark in &mut groups {
+            to_detail_window(&windows, mark);
+        }
+    }
     groups
+}
+
+/// The windows of the detail views among `frames`, in the sheet coordinates the marks are built
+/// in: each view's region on its parent's plane, through its frame, moved as its marks are.
+fn detail_windows(drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>) -> BTreeMap<u64, solidcraft_geom::drawing_detail::Shape> {
+    use solidcraft_geom::drawing_detail::Shape;
+    let mut out = BTreeMap::new();
+    for (id, (frame, at)) in frames {
+        let Some(region) = drawing
+            .view(*id)
+            .filter(|view| matches!(view.kind, solidcraft_doc::drawing::view::ViewKind::Detail { .. }))
+            .and_then(|_| drawing.resolve_view(*id).ok())
+            .and_then(|view| view.detail)
+        else {
+            continue;
+        };
+        let window = match crate::drawing_view::detail_window(&region, frame) {
+            Shape::Circle { centre, radius } => Shape::Circle { centre: centre + *at, radius },
+            Shape::Rectangle(b) => Shape::Rectangle(solidcraft_geom::Aabb2 { min: b.min + *at, max: b.max + *at }),
+        };
+        out.insert(*id, window);
+    }
+    out
+}
+
+/// A detail view's centre marks and lines cut to its window, as its lines are: what lies outside
+/// is not drawn, and a mark wholly outside draws nothing. Feature frames and datum boxes are
+/// placed by their owner and kept whole.
+fn to_detail_window(windows: &BTreeMap<u64, solidcraft_geom::drawing_detail::Shape>, mark: &mut Mark) {
+    if !matches!(mark.kind, ObjectKind::CentreMark | ObjectKind::CentreLine) {
+        return;
+    }
+    let (Some(group), Some(window)) = (mark.group.as_ref(), windows.get(&mark.view)) else {
+        return;
+    };
+    match solidcraft_geom::paper::clip::clipped(group, &solidcraft_geom::paper::Clip::from(*window)) {
+        Ok(cut) if cut.items.is_empty() => mark.group = None,
+        Ok(cut) => mark.group = Some(cut),
+        Err(e) => {
+            mark.group = None;
+            mark.why = Some(format!("its detail window can't cut it: {e}"));
+        }
+    }
 }
 
 fn automatic(view: u64, result: std::result::Result<Group, String>) -> Mark {
@@ -267,20 +320,15 @@ pub(super) fn group(id: u64, centre: Vec2, radius: f64, overshoot: f64) -> Resul
 }
 
 /// The pitch circle of a bolt pattern as a chain-dashed stroke of two half circles, `radius`
-/// paper millimetres about `centre`. A radius that is not finite and positive has no strokes.
-fn bolt_circle_group(id: u64, centre: Vec2, radius: f64) -> Group {
+/// paper millimetres about `centre`, each with a long dash centred at its middle. A radius that is
+/// not finite and positive has no strokes.
+pub(super) fn bolt_circle_group(id: u64, centre: Vec2, radius: f64) -> Group {
     use std::f64::consts::PI;
     let mut items = Vec::new();
     if centre.is_finite() && radius.is_finite() && radius > 0.0 {
-        let (lengths_mm, phase_mm) = (vec![3.6, 0.54, 0.18, 0.54], 0.0);
         for start in [0.0, PI] {
             let arc = solidcraft_kernel::api::record::Seg2::Arc { center: centre, radius, start, sweep: PI };
-            items.push(Item::Stroke {
-                path: vec![arc],
-                closed: false,
-                width_mm: WIDTH_MM,
-                pattern: Some(Dashes { lengths_mm: lengths_mm.clone(), phase_mm }),
-            });
+            items.push(Item::Stroke { path: vec![arc], closed: false, width_mm: WIDTH_MM, pattern: Some(chain(radius * PI / 2.0)) });
         }
     }
     Group { object: id, kind: ObjectKind::CentreMark, items }
@@ -289,11 +337,15 @@ fn bolt_circle_group(id: u64, centre: Vec2, radius: f64) -> Group {
 fn stroke(line: solidcore_record::Seg2) -> Item {
     let (a, b) = (line.start(), line.end());
     let length = solidcraft_feature_drawing::ops::paper_gaps::straight_length([a.x, a.y], [b.x, b.y]);
+    Item::Stroke { path: vec![line], closed: false, width_mm: WIDTH_MM, pattern: Some(chain(length / 2.0)) }
+}
+
+/// The chain line's dashes, with the middle of a long dash `at` millimetres along the path.
+fn chain(at: f64) -> Dashes {
     let long = 3.6;
     let lengths_mm = vec![long, 0.54, 0.18, 0.54];
-    let period = lengths_mm.iter().sum();
-    let phase_mm = (long / 2.0 - length / 2.0).rem_euclid(period);
-    Item::Stroke { path: vec![line], closed: false, width_mm: WIDTH_MM, pattern: Some(Dashes { lengths_mm, phase_mm }) }
+    let period: f64 = lengths_mm.iter().sum();
+    Dashes { lengths_mm, phase_mm: (long / 2.0 - at).rem_euclid(period) }
 }
 
 /// Apply the same sheet obstacles to manual and automatic centre strokes at assembly time.
@@ -302,19 +354,24 @@ pub(super) fn cut_gaps(mut group: Group, gaps: &mut drawing_centre_mark::GapCutt
     for item in group.items {
         match item {
             Item::Stroke { path, closed: false, width_mm, pattern: Some(pattern) } if path.len() == 1 => {
-                if let Some(solidcore_record::Seg2::Line { a, b }) = path.first().copied() {
-                    let pieces = gaps.cut(a, b).map_err(|e| e.to_string())?;
-                    let period: f64 = pattern.lengths_mm.iter().sum();
-                    for (piece, from) in pieces {
-                        items.push(Item::Stroke {
-                            path: vec![piece],
-                            closed: false,
-                            width_mm,
-                            pattern: Some(Dashes { lengths_mm: pattern.lengths_mm.clone(), phase_mm: (pattern.phase_mm + from).rem_euclid(period) }),
-                        });
+                let pieces = match path.first().copied() {
+                    Some(solidcraft_kernel::api::record::Seg2::Line { a, b }) => gaps.cut(a, b).map_err(|e| e.to_string())?,
+                    Some(solidcraft_kernel::api::record::Seg2::Arc { center, radius, start, sweep }) => {
+                        gaps.cut_arc(center, radius, start, sweep).map_err(|e| e.to_string())?
                     }
-                } else {
-                    items.push(Item::Stroke { path, closed: false, width_mm, pattern: Some(pattern) });
+                    _ => {
+                        items.push(Item::Stroke { path, closed: false, width_mm, pattern: Some(pattern) });
+                        continue;
+                    }
+                };
+                let period: f64 = pattern.lengths_mm.iter().sum();
+                for (piece, from) in pieces {
+                    items.push(Item::Stroke {
+                        path: vec![piece],
+                        closed: false,
+                        width_mm,
+                        pattern: Some(Dashes { lengths_mm: pattern.lengths_mm.clone(), phase_mm: (pattern.phase_mm + from).rem_euclid(period) }),
+                    });
                 }
             }
             other => items.push(other),

@@ -9174,13 +9174,19 @@ fn cross_bore_svg_number(s: &str) -> Option<(f64, &str)> {
 /// A plate 100 across (x), 20 thick (y) and 100 tall (z), with Ø6 holes through it at the given
 /// (x, z) centres, drawn by a front view that looks along y at 1:2 with automatic marks on.
 fn bolted(centres: &[[f64; 2]]) -> (Session, u64, u64) {
+    let holes: Vec<[f64; 3]> = centres.iter().map(|[x, z]| [*x, *z, 3.0]).collect();
+    bolted_sized(&holes)
+}
+
+/// [`bolted`], each hole `[x, z, radius]`.
+fn bolted_sized(holes: &[[f64; 3]]) -> (Session, u64, u64) {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 100, "body_name": "Plate"}));
-    for (i, [x, z]) in centres.iter().enumerate() {
+    for (i, [x, z, r]) in holes.iter().enumerate() {
         run(
             &mut s,
             "solid.cylinder",
-            json!({"radius": 3, "height": 22, "base": [x, -1, z], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": format!("Bolt{i}")}),
+            json!({"radius": r, "height": 22, "base": [x, -1, z], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": format!("Bolt{i}")}),
         );
     }
     let (mut s, sheet, [front, _]) = front_and_top_of(s);
@@ -9214,6 +9220,197 @@ fn four_equal_holes_round_one_circle_get_marks_and_a_bolt_circle() {
         assert!(pattern.is_some());
     }
     assert_eq!(circles[0].items.len(), 2);
+}
+
+/// The view's automatic groups split into crosses (all straight strokes) and bolt circles (all
+/// arcs): each cross's middle, and each circle's centre, radius and the sweep its pieces cover.
+fn crosses_and_circles(scene: &Scene, view: u64) -> (Vec<Vec2>, Vec<(Vec2, f64, f64)>) {
+    let (mut crosses, mut circles) = (Vec::new(), Vec::new());
+    for group in automatic_scene_groups(scene, view) {
+        let arcs: Vec<(Vec2, f64, f64)> = group
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Stroke { path, .. } => match path.first() {
+                    Some(Seg2::Arc { center, radius, sweep, .. }) => Some((*center, *radius, sweep.abs())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        match arcs.first() {
+            Some((centre, radius, _)) => circles.push((*centre, *radius, arcs.iter().map(|a| a.2).sum())),
+            None => {
+                let (lo, hi, _) = reach(&group);
+                crosses.push((lo + hi) * 0.5);
+            }
+        }
+    }
+    (crosses, circles)
+}
+
+/// The bolt circle belongs to the pattern, not to each mark: excluding one hole of four keeps
+/// the circle (diameter 50 at 1:2, radius 12.5 on paper) and drops only that cross; excluding all
+/// four drops the circle too, and including one again brings it back.
+#[test]
+fn excluding_one_hole_keeps_the_bolt_circle_and_excluding_all_drops_it() {
+    let centres = [[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]];
+    let (mut s, sheet, front) = bolted(&centres);
+    let view = ids::encode(front);
+    run(&mut s, "drawing.auto_center_mark.exclude", json!({"view": view, "edge": [78, 0, 50]}));
+    let (crosses, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+    assert_eq!((crosses.len(), circles.len()), (3, 1), "{crosses:?} {circles:?}");
+    assert!((circles[0].1 - 12.5).abs() < 1e-6);
+    for [x, z] in &centres[1..] {
+        run(&mut s, "drawing.auto_center_mark.exclude", json!({"view": view, "edge": [x + 3.0, 0.0, *z]}));
+    }
+    assert!(automatic_scene_groups(&settled(&mut s, sheet).scene, front).is_empty());
+    let inspected = run(&mut s, "drawing.auto_center_mark.inspect", json!({"view": view}));
+    assert_eq!(inspected["bolt_circles"][0]["marks"], 4, "the circle is read before exclusions: {inspected}");
+    assert!((inspected["bolt_circles"][0]["diameter"].as_f64().unwrap() - 50.0).abs() < 1e-6);
+    let reference = inspected["exclusions"][0]["reference"].clone();
+    run(&mut s, "drawing.auto_center_mark.include", json!({"view": view, "reference": reference}));
+    let (crosses, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+    assert_eq!((crosses.len(), circles.len()), (1, 1));
+}
+
+/// Two plates stacked along the view direction, the ring cut through both: each body's four
+/// holes lie on the same circle, which is drawn once. Two plates side by side, each with its own
+/// ring, draw two circles.
+#[test]
+fn stacked_plates_draw_one_bolt_circle_and_side_by_side_plates_two() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 100, "body_name": "Upper", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 100, "corner": [0, 20, 0], "body_name": "Lower", "operation": "new"}));
+    for (i, [x, z]) in [[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]].iter().enumerate() {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 3, "height": 42, "base": [x, -1, z], "axis": "Y", "operation": "cut", "targets": ["Upper", "Lower"], "name": format!("Bolt{i}")}),
+        );
+    }
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
+    let (_, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+    assert_eq!(circles.len(), 1, "{circles:?}");
+    assert!((circles[0].1 - 12.5).abs() < 1e-6);
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 100, "body_name": "Left", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 100, "corner": [150, 0, 0], "body_name": "Right", "operation": "new"}));
+    for (body, dx) in [("Left", 0.0), ("Right", 150.0)] {
+        for (i, [x, z]) in [[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]].iter().enumerate() {
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": 3, "height": 22, "base": [x + dx, -1.0, *z], "axis": "Y", "operation": "cut", "targets": [body], "name": format!("{body}{i}")}),
+            );
+        }
+    }
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
+    let (crosses, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+    assert_eq!((crosses.len(), circles.len()), (8, 2), "{circles:?}");
+    assert!((circles[0].0.dist(circles[1].0) - 75.0).abs() < 1e-6, "150 apart at 1:2");
+}
+
+/// A ring's circle comes from where its holes are, not their sizes: one Ø8 hole among three Ø6
+/// keeps the circle, and eight holes alternating Ø6 and Ø8 round one circle draw it once.
+#[test]
+fn a_ring_of_mixed_hole_sizes_draws_one_bolt_circle() {
+    let ring = |n: usize, r: f64, size: &dyn Fn(usize) -> f64| -> Vec<[f64; 3]> {
+        (0..n)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / n as f64;
+                [50.0 + r * a.cos(), 50.0 + r * a.sin(), size(i)]
+            })
+            .collect()
+    };
+    for (holes, radius) in
+        [(ring(4, 25.0, &|i| if i == 0 { 4.0 } else { 3.0 }), 12.5), (ring(8, 30.0, &|i| if i % 2 == 0 { 3.0 } else { 4.0 }), 15.0)]
+    {
+        let (mut s, sheet, front) = bolted_sized(&holes);
+        let (crosses, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+        assert_eq!((crosses.len(), circles.len()), (holes.len(), 1), "{holes:?}");
+        assert!((circles[0].1 - radius).abs() < 1e-6, "{circles:?}");
+    }
+}
+
+/// A hole 0.01 off the circle (at x = 75.01) breaks the ring: four marks, no circle, and
+/// inspect says why.
+#[test]
+fn a_hole_a_hundredth_off_the_circle_has_no_bolt_circle() {
+    let (mut s, sheet, front) = bolted(&[[75.01, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    let (crosses, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+    assert_eq!((crosses.len(), circles.len()), (4, 0));
+    let inspected = run(&mut s, "drawing.auto_center_mark.inspect", json!({"view": ids::encode(front)}));
+    assert!(inspected.get("bolt_circles").is_none(), "{inspected}");
+    assert_eq!(inspected["no_bolt_circle"][0]["holes"], 4);
+    assert_eq!(inspected["no_bolt_circle"][0]["why"], solidcraft_doc::drawing::auto_marks::ON_NO_CIRCLE);
+}
+
+/// A view turned 30 degrees on its sheet turns its marks and its circle together: the circle
+/// is still centred on the middle of the four crosses, radius 12.5.
+#[test]
+fn a_turned_view_keeps_its_bolt_circle_on_its_marks() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"rotation": 30.0}}));
+    let (crosses, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+    assert_eq!((crosses.len(), circles.len()), (4, 1));
+    let middle = crosses.iter().fold(Vec2::ZERO, |sum, c| sum + *c) * 0.25;
+    assert!(circles[0].0.dist(middle) < 1e-6 && (circles[0].1 - 12.5).abs() < 1e-6, "{circles:?} {middle:?}");
+    for c in &crosses {
+        assert!((c.dist(middle) - 12.5).abs() < 1e-6, "each cross on the circle: {c:?}");
+    }
+}
+
+/// Deleting one hole of four leaves three at 0, 90 and 180 degrees: not even, so no circle.
+#[test]
+fn deleting_a_hole_of_the_ring_drops_its_bolt_circle() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    run(&mut s, "timeline.delete", json!({"feature": "Bolt3"}));
+    let (crosses, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+    assert_eq!((crosses.len(), circles.len()), (3, 0));
+}
+
+/// A detail view draws its centre marks and bolt circle cut to its window, not whole at the
+/// detail's scale. The window x 65..85, z 40..60 holds the hole at (75, 50) and the part of the
+/// circle (radius 25 about (50, 50)) whose sine is within 10 / 25 of zero: a sweep of
+/// 2 * asin(0.4) radians. The other three holes are outside.
+#[test]
+fn a_detail_view_cuts_its_bolt_circle_and_marks_to_its_window() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    let region = json!({"rectangle": {"min": [65.0, 40.0], "max": [85.0, 60.0]}});
+    let made = run(&mut s, "drawing.view.detail", json!({"parent": ids::encode(front), "boundary": region, "place": {"at": [300.0, 100.0]}}));
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(detail), "enabled": true}));
+    let scene = settled(&mut s, sheet).scene;
+    let (crosses, circles) = crosses_and_circles(&scene, detail);
+    assert_eq!((crosses.len(), circles.len()), (1, 1), "{crosses:?} {circles:?}");
+    assert!((circles[0].2 - 2.0 * 0.4f64.asin()).abs() < 1e-6, "{circles:?}");
+    assert_eq!(bytes(&scene), bytes(&built(&s, sheet).scene));
+}
+
+/// A bolt circle's arcs take gaps at sheet obstacles as a centre line's strokes do, each piece
+/// keeping the dash phase it had: a line across the top of a circle of radius 10 cuts the first
+/// half circle in two and leaves the second whole.
+#[test]
+fn bolt_circle_gaps_keep_the_arcs_dash_phase() {
+    use solidcraft_feature_drawing::drawing_centre_mark::{GapCutter, GapObstacles};
+    let original = marks::bolt_circle_group(42, Vec2::ZERO, 10.0);
+    let obstacles = GapObstacles { lines: vec![(Vec2::new(0.0, 9.0), Vec2::new(0.0, 11.0))], boxes: Vec::new() };
+    let cut = marks::cut_gaps(original.clone(), &mut GapCutter::new(&obstacles, 1.0)).unwrap();
+    assert_eq!(cut.items.len(), 3, "{cut:?}");
+    assert_eq!(cut.items[2], original.items[1]);
+    let Item::Stroke { pattern: Some(first), .. } = &original.items[0] else { panic!("a patterned stroke") };
+    let period: f64 = first.lengths_mm.iter().sum();
+    let half = std::f64::consts::FRAC_PI_2;
+    for item in &cut.items[..2] {
+        let Item::Stroke { path, pattern: Some(piece), .. } = item else { panic!("a patterned piece") };
+        let Some(Seg2::Arc { start, sweep, radius, .. }) = path.first() else { panic!("an arc piece") };
+        assert!(*start + *sweep < half - 0.05 || *start > half + 0.05, "the gap at the top: {start} {sweep}");
+        assert!((piece.phase_mm - (first.phase_mm + radius * start).rem_euclid(period)).abs() < 1e-9);
+    }
 }
 
 /// Rows, scatters, uneven rings and fewer than three holes have no bolt circle; each hole keeps
@@ -9287,9 +9484,14 @@ fn a_hole_with_a_keyway_gets_one_mark() {
 #[test]
 fn bolt_patterns_at_extreme_places_never_panic() {
     let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
-    for scale in ["1:1000", "1000:1", "1:1"] {
+    for (scale, radius) in [("1:1000", Some(0.025)), ("1000:1", None), ("1:1", Some(25.0))] {
         let _ = s.execute("drawing.view.edit", &json!({"view": ids::encode(front), "set": {"scale": scale}}));
-        let _ = built(&s, sheet);
+        let scene = built(&s, sheet).scene;
+        if let Some(radius) = radius {
+            let (_, circles) = crosses_and_circles(&scene, front);
+            assert_eq!(circles.len(), 1, "{scale}");
+            assert!((circles[0].1 - radius).abs() < radius * 1e-9, "{scale}: {circles:?}");
+        }
     }
 }
 
