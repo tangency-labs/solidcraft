@@ -203,3 +203,10 @@ band ownership tests and three vehicle timing tests passed, plus the native
 those 35 audit pixels. The nineteen unqualified paths still refused, with
 all other audit records unchanged. No general fallback, desktop release,
 whole Opus export, or denoised master has been qualified.
+
+A complementary CPU reference models localized dirt along signed concave
+CAD junctions. It rejects ambiguous topology, requires correctly oriented
+welded geometry and does not share masks between separate occurrences with
+reused face IDs. Five tests pass, including stale occurrence labels and
+malformed triangle arity. This is a geometric groove mask, not ambient
+occlusion, a volumetric effect or an editable native aging layer yet.
