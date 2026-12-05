@@ -679,6 +679,55 @@ fn a_pen_stroke_replays_its_press_after_typing() {
 }
 
 #[test]
+fn a_lost_pen_press_after_typing_never_replays_a_click() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    use egui::{Event, PointerButton, Pos2};
+    for native in [false, true] {
+        for released in [false, true] {
+            let mut h = harness("sketch.line");
+            let p = h.call("ui.at", json!({"sketch": [-20.0, -10.0]}))["result"].clone();
+            let a = Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32);
+            let button = |pressed| Event::PointerButton { pos: a, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            let mut events = vec![Event::Text("2".into()), Event::PointerMoved(a), button(true)];
+            let mut down = PointerEvent::new(Source::Pen, 9, Phase::Down, a, 0.0);
+            down.buttons = 1;
+            down.button = Some(0);
+            let mut input = PointerFrame { events: vec![down], ..Default::default() };
+            if released {
+                events.push(button(false));
+                let mut up = PointerEvent::new(Source::Pen, 9, Phase::Up, a, 0.1);
+                up.button = Some(0);
+                input.push(up);
+            }
+            if native {
+                let mut raw = egui::RawInput { events, ..Default::default() };
+                h.app.raw_input_hook_with_pointers(&mut raw, input);
+            } else {
+                h.frame_with_input(events, input);
+            }
+            assert!(h.app.viewport.pen_line_stroke.is_none());
+            let lost = PointerFrame { lost: true, ..Default::default() };
+            if native {
+                let mut raw = egui::RawInput::default();
+                h.app.raw_input_hook_with_pointers(&mut raw, lost);
+                assert!(!raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })), "a lost deferred pen press never reaches egui");
+                h.frame_with(raw.events);
+            } else {
+                h.frame_with_input(Vec::new(), lost);
+            }
+            assert!(!h.ctx.input(|i| i.pointer.primary_down()), "a lost deferred pen press never reaches egui");
+            assert!(h.app.pen_release.is_none());
+            h.frames(2);
+            assert!(h.app.tool.as_ref().unwrap().pts.is_empty(), "a lost deferred pen tap leaves no draft point");
+            assert!(h.app.viewport.pen_line_stroke.is_none());
+            click_at(&mut h, [20.0, 10.0]);
+            assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 1, "the next mouse click starts its own line");
+            assert_eq!(curves(&h), 0);
+        }
+    }
+}
+
+#[test]
 fn a_cancelled_pen_stroke_keeps_a_finished_chain_finished() {
     use crate::pencil::PlatformTaps;
     use egui::{Event, PointerButton, Pos2};
