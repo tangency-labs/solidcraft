@@ -14,12 +14,11 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use solidcore_record::{Plane, Vec2};
 use solidcraft_doc::config::RowKey;
 use solidcraft_doc::drawing::cutting_line::SectionKind;
-use solidcraft_doc::drawing::dimension::Dimension;
 use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy, View, ViewKind};
 use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_doc::drawing_view::{Exploded, HiddenBody, Pose, Shows, StudyStep, ViewConfiguration};
@@ -820,16 +819,50 @@ pub fn measured<'a>(
     shown: &'a std::result::Result<ShownSet, Unmeasured>,
     view: &DrawnView,
 ) -> std::result::Result<(Cow<'a, ShownSet>, Extents), Unmeasured> {
+    measured_with_section(shown, view, None)
+}
+
+/// A section already cut from one world state and one selection of visible bodies.
+pub(crate) struct MeasuredSection {
+    source: Weak<ModelState>,
+    visible: Vec<Shown>,
+    cut: ShownSet,
+}
+
+/// Like [`measured`], reusing a cut when its source and filtered bodies still match.
+/// The caller keeps the entry only while the cut specification is unchanged.
+pub(crate) fn measured_with_section<'a>(
+    shown: &'a std::result::Result<ShownSet, Unmeasured>,
+    view: &DrawnView,
+    section: Option<&'a mut Option<MeasuredSection>>,
+) -> std::result::Result<(Cow<'a, ShownSet>, Extents), Unmeasured> {
     let set = shown.as_ref().map_err(|why| *why)?.of_view(view);
     if set.bodies.is_empty() {
         return Err(Unmeasured::NothingChosen);
     }
     let set = match &view.cut {
-        Some(cut) if matches!(cut.line.kind(), SectionKind::Full | SectionKind::Offset) => Cow::Owned(sectioned(&set, cut)?),
+        Some(cut) if matches!(cut.line.kind(), SectionKind::Full | SectionKind::Offset) => match section {
+            Some(kept) => retained_section(&set, cut, kept)?,
+            None => Cow::Owned(sectioned(&set, cut)?),
+        },
         _ => set,
     };
     let extents = measure(&set, &view.drawn())?;
     Ok((set, extents))
+}
+
+fn retained_section<'a>(set: &ShownSet, cut: &Cut, kept: &'a mut Option<MeasuredSection>) -> std::result::Result<Cow<'a, ShownSet>, Unmeasured> {
+    let source = Arc::downgrade(&set.state);
+    if !kept.as_ref().is_some_and(|entry| Weak::ptr_eq(&entry.source, &source) && entry.visible == set.bodies) {
+        *kept = None;
+        let cut = sectioned(set, cut)?;
+        // Uncut parts can report an interrupted or failed cut, so measure them again next time.
+        if cut.uncut.is_some() {
+            return Ok(Cow::Owned(cut));
+        }
+        *kept = Some(MeasuredSection { source, visible: set.bodies.clone(), cut });
+    }
+    kept.as_ref().map(|entry| Cow::Borrowed(&entry.cut)).ok_or(Unmeasured::NothingChosen)
 }
 
 /// Outcome of cutting one model body along a section plane.
@@ -1064,7 +1097,7 @@ pub fn on_sheet(s: &Session, drawing: &Drawing, id: u64, cmd: &str) -> Result<On
     on_sheet_from(&mut ViewSessions::new(s), drawing, id, cmd)
 }
 
-/// Where a saved view puts what it draws on its sheet ([`dimension_view_on_sheet`]).
+/// Where a saved view puts what it draws on its sheet ([`view_on_sheet`]).
 pub(crate) struct ViewOnSheet {
     /// The frame its records are laid out through, centred on the view.
     pub frame: ViewFrame,
@@ -1078,21 +1111,21 @@ pub(crate) struct ViewOnSheet {
     pub rotation: f64,
 }
 
-/// Where the view of `dimension` puts what it draws on its sheet, as the sheet draws it: its frame,
-/// centre, sheet size and line group, measured from where the design places its parts ([`on_sheet`];
-/// an occurrence move not captured yet is left out). A full section places what points at the model
+/// Where view `id` of `d` puts what it draws on its sheet, as the sheet draws it, for a dimension or a
+/// note on the view: its frame, centre, sheet size and line group, measured from where the design
+/// places its parts ([`on_sheet`]; an occurrence move not captured yet is left out). A full section places what points at the model
 /// as any view does; the edges its cut makes have no model references (#13046).
 /// A missing or unsupported view, or one with nothing to measure, returns
 /// [`crate::drawing_scene::NOT_DRAWN`]. A view that draws no model edges, a flat
 /// pattern view ([`no_model_edges`]), has no place for what points at the model
-/// ([`crate::drawing_scene::NO_PLACE`]).
-pub(crate) fn dimension_view_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension, cmd: &str) -> std::result::Result<ViewOnSheet, &'static str> {
+/// ([`crate::drawing_scene::NO_PLACE`]). `points_at_model` says whether what asks does, as the
+/// sheet's rule reads it: a dimension always, a note when it has leaders.
+pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: bool, cmd: &str) -> std::result::Result<ViewOnSheet, &'static str> {
     use crate::drawing_scene::{NO_PLACE, NOT_DRAWN, designed};
-    let id = dimension.view;
     let copy = (!s.pending_moves.is_empty()).then(|| designed(s));
     let s = copy.as_ref().unwrap_or(s);
     let view = d.resolve_view(id).map_err(|_| NOT_DRAWN)?;
-    if d.view(id).and_then(no_model_edges).is_some() {
+    if points_at_model && d.view(id).and_then(no_model_edges).is_some() {
         return Err(NO_PLACE);
     }
     if not_drawable_apart(&view).is_some() || not_cut_yet(&view).is_some() {
@@ -1198,6 +1231,12 @@ impl Room {
     pub fn holds(&self, boundary: &Aabb2) -> bool {
         let space = self.space.inflated(EPS);
         space.contains(boundary.min) && space.contains(boundary.max) && self.clear_of_block(boundary)
+    }
+
+    /// The room that keeps `by` from this one's border and block: the space pulled in by `by` on every side and
+    /// the block grown by `by`. A view this room holds is `by` clear of both.
+    pub fn inset(&self, by: f64) -> Room {
+        Room { space: self.space.inflated(-by), block: self.block.map(|block| block.inflated(by)) }
     }
 }
 

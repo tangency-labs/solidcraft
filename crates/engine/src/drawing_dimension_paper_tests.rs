@@ -25,7 +25,7 @@ fn edge() -> ModelEdge {
 }
 
 fn corner() -> ModelPoint {
-    ModelPoint { body: "B".into(), origin_feature: 1, edges: vec!["e".into(), "f".into()], centre: false, end_of_first: false, path: Vec::new() }
+    ModelPoint { body: "B".into(), origin_feature: 1, edges: vec!["e".into(), "f".into()], centre: false, end_of_first: None, path: Vec::new() }
 }
 
 fn face() -> ModelFace {
@@ -52,7 +52,7 @@ fn length(direction: LinearDirection) -> DimensionKind {
 
 /// `dimension` on paper in the built-in font, in English.
 fn laid(dimension: &Dimension, resolved: &Resolved, frame: &ViewFrame) -> Option<OnPaper> {
-    paper_group(dimension, resolved, frame, 0.0, LineGroup::DEFAULT, &PaperFonts::new("", "en", true))
+    paper_group(dimension, resolved, frame, 0.0, LineGroup::DEFAULT, &PaperFonts::new("", "en", true), ViewShape::default())
 }
 
 fn drawn(kind: DimensionKind, offset: f64, points: &[[f64; 2]], text: &str, scale: &str) -> Group {
@@ -83,8 +83,17 @@ pub(crate) fn measured(text: &str) -> f64 {
 fn a_dimensions_lines_are_its_groups_thin_line() {
     let widths = |group| {
         let d = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
-        let drawn =
-            paper_group(&d, &read(&[[0.0, 0.0], [40.0, 0.0]], "40.00"), &view_at("1:1"), 0.0, group, &PaperFonts::new("", "en", true)).unwrap().group;
+        let drawn = paper_group(
+            &d,
+            &read(&[[0.0, 0.0], [40.0, 0.0]], "40.00"),
+            &view_at("1:1"),
+            0.0,
+            group,
+            &PaperFonts::new("", "en", true),
+            ViewShape::default(),
+        )
+        .unwrap()
+        .group;
         let strokes = drawn.items.iter().filter_map(|i| match i {
             Item::Stroke { width_mm, .. } => Some(*width_mm),
             _ => None,
@@ -445,6 +454,84 @@ fn an_ordinate_set_shows_each_number_at_its_leaders_end() {
     assert!(ends.len() == 4 && ends.iter().all(|y| close(*y, -10.0)), "{ends:?}");
 }
 
+/// An ordinate set keeps clear of its view's outline on a turned view too: a 60 x 20 outline (on the
+/// view's own axes, from (0, 0)) drawn turned a quarter, a set from (0, 0) to (60, 0), 10 above. Its
+/// corners are on the side away from its line, so each leader starts a gap past the outline's far
+/// side (y 21) instead of running up the 20 mm sides, and ends 10 past it (y 30): turned with the view,
+/// x -21 to -30. A dashed line half a gap past it is hidden and doesn't count. Without the shape, a gap
+/// off each corner, as before.
+#[test]
+fn an_ordinate_leader_on_a_turned_view_starts_past_its_outline() {
+    let kind = DimensionKind::Ordinate { origin: corner(), targets: Vec::new(), direction: LinearDirection::Horizontal };
+    // Its points as the turned view's frame puts them on paper.
+    let mut r = read(&[[0.0, 0.0], [0.0, 60.0]], "60");
+    r.text = None;
+    r.members = vec![Member { measured: Measured { value: 60.0, foreshortened: false }, text: "60.00".into() }];
+    let turned = |p: [f64; 2]| Vec2::new(-p[1], p[0]);
+    let corners = [[0.0, 0.0], [60.0, 0.0], [60.0, 20.0], [0.0, 20.0]].map(turned);
+    let side = |i: usize| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] };
+    let stroke = |path: Vec<Seg2>, pattern| Item::Stroke { path, closed: false, width_mm: 0.5, pattern };
+    let hidden = Some(solidcraft_geom::paper::Dashes { lengths_mm: vec![3.0, 1.5], phase_mm: 0.0 });
+    let outline = Group {
+        object: 8,
+        kind: ObjectKind::View,
+        items: vec![stroke((0..4).map(side).collect(), None), stroke(vec![Seg2::Line { a: turned([-5.0, 21.5]), b: turned([65.0, 21.5]) }], hidden)],
+    };
+    let shape = ViewShape { boundary: Some(corners.into_iter().collect()), lines: Some(&outline), neighbours: &[] };
+    let fonts = PaperFonts::new("", "en", true);
+    let leaders = |shape| {
+        let d = dimension(kind.clone(), 10.0, TextPlace::Centred);
+        let mut lines = parts(&paper_group(&d, &r, &view_at("1:1"), 90.0, LineGroup::DEFAULT, &fonts, shape).unwrap().group).0;
+        lines.sort_by(|a, b| a[0].y.total_cmp(&b[0].y));
+        lines
+    };
+    let near = |lines: &[Vec<Vec2>], want: [[f64; 2]; 2]| {
+        lines.iter().any(|l| l.len() == 2 && l[0].dist(turned(want[0])) < 1e-6 && l[1].dist(turned(want[1])) < 1e-6)
+    };
+    let clear = leaders(shape);
+    assert!(clear.len() == 2 && near(&clear, [[0.0, 21.0], [0.0, 30.0]]) && near(&clear, [[60.0, 21.0], [60.0, 30.0]]), "{clear:?}");
+    let unknown = leaders(ViewShape::default());
+    assert!(unknown.len() == 2 && near(&unknown, [[0.0, 1.0], [0.0, 10.0]]) && near(&unknown, [[60.0, 1.0], [60.0, 10.0]]), "{unknown:?}");
+}
+
+/// On a view turned other than square, the box round the view on paper stands out past its outline on
+/// its own axes. The same 60 x 20 outline turned 45 degrees, its box on paper about 56.6 mm square: the
+/// set's line stands 10 past the outline on the view's own axes (y 30), not 10 past that box turned back.
+#[test]
+fn an_ordinate_set_on_a_view_turned_45_degrees_stands_10_past_its_outline() {
+    let kind = DimensionKind::Ordinate { origin: corner(), targets: Vec::new(), direction: LinearDirection::Horizontal };
+    let (sin, cos) = (std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2);
+    let turned = |p: [f64; 2]| Vec2::new(cos * p[0] - sin * p[1], sin * p[0] + cos * p[1]);
+    let at = |p: [f64; 2]| {
+        let q = turned(p);
+        [q.x, q.y]
+    };
+    let mut r = read(&[at([0.0, 0.0]), at([60.0, 0.0])], "60");
+    r.text = None;
+    r.members = vec![Member { measured: Measured { value: 60.0, foreshortened: false }, text: "60.00".into() }];
+    let corners = [[0.0, 0.0], [60.0, 0.0], [60.0, 20.0], [0.0, 20.0]].map(turned);
+    let outline = Group {
+        object: 8,
+        kind: ObjectKind::View,
+        items: vec![Item::Stroke {
+            path: (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect(),
+            closed: false,
+            width_mm: 0.5,
+            pattern: None,
+        }],
+    };
+    let shape = ViewShape { boundary: Some(corners.into_iter().collect()), lines: Some(&outline), neighbours: &[] };
+    let d = dimension(kind, 10.0, TextPlace::Centred);
+    let fonts = PaperFonts::new("", "en", true);
+    let lines = parts(&paper_group(&d, &r, &view_at("1:1"), 45.0, LineGroup::DEFAULT, &fonts, shape).unwrap().group).0;
+    let back = |p: Vec2| Vec2::new(cos * p.x + sin * p.y, -sin * p.x + cos * p.y);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for line in &lines {
+        let (start, end) = (back(line[0]), back(line[line.len() - 1]));
+        assert!((start.y - 21.0).abs() < 1e-6 && (end.y - 30.0).abs() < 1e-6, "{start:?} to {end:?}");
+    }
+}
+
 /// Two targets 1 mm apart, and two at one distance: their numbers are moved apart until none overlap,
 /// and the leader of each moved one jogs, straight up to 2 mm short of the line, then on a slant to
 /// its number. A number that has room stays on its leader.
@@ -568,8 +655,8 @@ fn the_marks_are_found_in_the_font_and_a_missing_glyph_is_reported() {
         scene.add_fonts(on.fonts);
         scene.validate().unwrap();
     }
-    // An unassigned code point: no font anywhere has a glyph for it.
-    let on = laid(&dimension(circle, 10.0, TextPlace::Centred), &read(&points, "\u{378}"), &view_at("1:1")).unwrap();
+    // U+FFFF, a noncharacter no font maps: Unifont draws a box for unassigned code points (#26297).
+    let on = laid(&dimension(circle, 10.0, TextPlace::Centred), &read(&points, "\u{FFFF}"), &view_at("1:1")).unwrap();
     assert!(on.why.as_deref().is_some_and(|why| why.contains("no glyph")), "{:?}", on.why);
     assert!(runs(&on.group).is_empty() && on.fonts.is_empty());
     assert_eq!(parts(&on.group).1.len(), 2, "its arrows");
@@ -808,13 +895,13 @@ fn a_chains_layout_has_each_shared_extension_line_once_and_a_box_per_member() {
     }
 }
 
-/// A text the font can't set ("\u{378}": no font has a glyph for it) leaves its lines and arrows laid
+/// A text the font can't set (U+FFFF, a noncharacter no font maps) leaves its lines and arrows laid
 /// out, but no box; the group's `why` says why.
 #[test]
 fn a_text_the_font_cant_set_has_no_box() {
     let circle = DimensionKind::Radial { edge: edge(), diameter: true };
     let points = [[0.0, 0.0], [6.0, 0.0], [-6.0, 0.0], [6.0, 0.0]];
-    let on = laid(&dimension(circle, 10.0, TextPlace::Centred), &read(&points, "\u{378}"), &view_at("1:1")).unwrap();
+    let on = laid(&dimension(circle, 10.0, TextPlace::Centred), &read(&points, "\u{FFFF}"), &view_at("1:1")).unwrap();
     assert!(on.why.as_deref().is_some_and(|why| why.contains("no glyph")), "{:?}", on.why);
     assert!(on.layout.text_boxes.is_empty(), "{:?}", on.layout);
     assert_eq!(on.layout.arrows.len(), 2, "{:?}", on.layout);

@@ -12,7 +12,7 @@ use super::*;
 use crate::thread_forms::{self as forms, ScrewThread, SteepFlank, ThreadGroove, ThreadGroup, ThreadHand, ThreadItem, ThreadTip};
 use solidcraft_kernel::threads::TipStandard;
 
-/// A cosmetic thread: on which cylinder, its thread, and the threaded part of the axis.
+/// A thread: on which cylinder, its thread, and the threaded part of the axis.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThreadInfo {
     pub feature: u64,
@@ -1192,13 +1192,25 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             selected.push(on);
         }
     }
+    // Record every selected face's modelled thread before a grouped cut can return early, so the
+    // grouped paths list them too (#26387).
+    if *modeled {
+        for on in &selected {
+            st.modelled_threads.entry(f.id).or_default().push(on.info.clone());
+        }
+    }
     if *modeled && *tip == ThreadTip::None && selected.len() > 1 && super::EVAL_VALIDATION.get() == kernel::Validation::EachFeature {
         match cut_grouped(st, &selected, *continuous_flanks) {
             Ok(Some(next)) => {
                 *st = next;
                 return Ok(());
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if let Some(next) = cut_apart_taps(st, &selected, *continuous_flanks)? {
+                    *st = next;
+                    return Ok(());
+                }
+            }
             Err(DocError::Kernel(_)) => {
                 #[cfg(test)]
                 super::cost_tests::count(|c| c.grouped_thread_fallbacks += 1);
@@ -1297,17 +1309,9 @@ fn cut_grouped(st: &ModelState, selected: &[ThreadOn], continuous_flanks: bool) 
     for (name, group) in groups {
         let index = st.bodies.iter().position(|body| body.name == name).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
         let original = st.bodies.get(index).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
-        // Each face set to its thread's size first ([`sized_face`]), one after another on the body.
-        let mut input = original.traced();
-        let mut radii = Vec::with_capacity(group.len());
-        for on in &group {
-            let (sized, radius) = match on.size {
-                Some(size) => sized_face(input, &on.info, &on.cyl, size)?,
-                None => (input, on.cyl.radius),
-            };
-            input = sized;
-            radii.push(radius);
-        }
+        let Some((input, radii)) = sized_faces(original.traced(), &group)? else {
+            return Ok(None);
+        };
         let tools = group
             .iter()
             .zip(&radii)
@@ -1363,10 +1367,12 @@ fn tap_tools_apart(group: &[&ThreadOn]) -> bool {
 }
 
 /// Plain internal taps lying apart share one cut per body and its one validity check, each wall
-/// first set to its thread's size ([`sized_face`]) as [`cut`] sets it. `None` leaves every tap on
-/// [`cut`]: an unsupported tap, overlapping tools, a wall the kernel can't set to the size or a
-/// refused boolean.
-pub(super) fn cut_apart_taps(st: &ModelState, ons: &[ThreadOn]) -> Result<Option<ModelState>> {
+/// first set to its thread's size ([`sized_faces`]) as [`cut_with_flanks`] sets it, and each groove
+/// made with `continuous_flanks`. `None` leaves the taps to be cut one at a time: an unsupported
+/// tap, overlapping tools, a wall the kernel can't set to the size or a refused boolean. Every
+/// wall is set before the first groove: a wall set on a grooved body pays for each groove on it
+/// (docs/perf.md, "A modelled Thread on holes").
+pub(super) fn cut_apart_taps(st: &ModelState, ons: &[ThreadOn], continuous_flanks: bool) -> Result<Option<ModelState>> {
     if ons.len() < 2 || super::EVAL_VALIDATION.get() != kernel::Validation::EachFeature {
         return Ok(None);
     }
@@ -1388,23 +1394,16 @@ pub(super) fn cut_apart_taps(st: &ModelState, ons: &[ThreadOn]) -> Result<Option
     for (name, group) in groups {
         let index = st.bodies.iter().position(|body| body.name == name).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
         let original = st.bodies.get(index).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
-        // Each wall set to its thread's size first, one after another on the body, as `cut` sets
-        // each before its groove; the grooves are cut from there. One the kernel can't set leaves
-        // the taps to `cut`, which refuses it there, or leaves that copy unthreaded.
-        let mut input = original.traced();
+        // A wall the kernel can't set leaves the taps to `cut`, which refuses it there, or leaves
+        // that copy unthreaded.
+        let Some((input, radii)) = sized_faces(original.traced(), &group)? else {
+            return Ok(None);
+        };
         let mut tools = Vec::with_capacity(group.len());
-        for on in group {
-            let (sized, radius) = match on.size {
-                Some(size) => match sized_face(input, &on.info, &on.cyl, size) {
-                    Ok(sized) => sized,
-                    Err(_) => return Ok(None),
-                },
-                None => (input, on.cyl.radius),
-            };
-            input = sized;
+        for (on, radius) in group.iter().zip(radii) {
             // The service's drill, which a refusal of the groove advises, as `cut` gives it.
             let drill = on.thread.tap_drill().ok();
-            match groove_tool(&on.info, &modelled_groove(on)?, drill, on.cyl, on.ends, on.steep, on.ease, radius, None, false) {
+            match groove_tool(&on.info, &modelled_groove(on)?, drill, on.cyl, on.ends, on.steep, on.ease, radius, None, continuous_flanks) {
                 Ok(tool) => tools.push(tool),
                 Err(DocError::Kernel(_)) => return Ok(None),
                 Err(error) => return Err(error),
@@ -1464,11 +1463,9 @@ fn modelled_groove(on: &ThreadOn) -> Result<ThreadGroove> {
 /// the way, a face it cannot carry on) or the face at the pick is not on the thread's cylinder
 /// afterwards ([`set_to_size`]).
 fn sized_face(input: Traced, t: &ThreadInfo, cyl: &kernel::CylinderFace, size: FaceSize) -> Result<(Traced, f64)> {
-    // How far the face moves out from the axis (into a hole: a negative distance).
-    let by = size.radius - cyl.radius;
-    if !(by.abs() > AT_SIZE) {
+    let Some(distance) = size_move(cyl, size) else {
         return Ok((input, cyl.radius));
-    }
+    };
     let (place, which) = if cyl.internal { ("hole", "minor") } else { ("shaft", "major") };
     let of = match &t.class {
         _ if size.drill => format!("the {} thread's tap drill", t.designation),
@@ -1481,18 +1478,60 @@ fn sized_face(input: Traced, t: &ThreadInfo, cyl: &kernel::CylinderFace, size: F
             "a modelled thread sets its face to the thread's size first, and this {from} mm {place} can't be set to {to} mm, {of}: {why}; make the {place} {to} mm where it is made, or make the thread cosmetic"
         ))
     };
-    // Along the face's outward normal, out of the material: away from the axis on a shaft, towards
-    // it in a hole.
-    let distance = if cyl.internal { -by } else { by };
     let unmoved = |e: kernel::KernelError| refused(format!("the kernel could not move its face there ({e})"));
+    #[cfg(test)]
+    super::cost_tests::count(|c| c.thread_face_moves += 1);
     let moved = kernel::offset_faces(&input.body, &[size.at], distance).map_err(unmoved)?;
-    // The pick, moved out from the axis with the face, lies on the thread's cylinder now.
-    let axis = Plane::from_normal(cyl.axis_point, *cyl.axis).ok_or_else(|| DocError::Invalid("thread axis".into()))?;
-    let at = solidcraft_feature_shaft_spline::route::moved_out(&axis, size.at, by);
-    if let Err(found) = set_to_size(&moved, cyl, size, at, t.pitch, &axis) {
+    if let Err(found) = moved_to_size(&moved, t, cyl, size)? {
         return Err(refused(format!("the face the kernel moved is not the {place}'s round face (where it was picked the body has {found})")));
     }
     Ok((Traced::step(moved, &[&input]), size.radius))
+}
+
+/// How far [`sized_face`] moves the face along its outward normal, out of the material: away from
+/// the axis on a shaft, towards it in a hole. `None` for a face within [`AT_SIZE`] of the size.
+fn size_move(cyl: &kernel::CylinderFace, size: FaceSize) -> Option<f64> {
+    let by = size.radius - cyl.radius;
+    (by.abs() > AT_SIZE).then_some(if cyl.internal { -by } else { by })
+}
+
+/// [`set_to_size`] at the pick moved out from the axis with the face, which lies on the thread's
+/// cylinder now.
+fn moved_to_size(moved: &Body, t: &ThreadInfo, cyl: &kernel::CylinderFace, size: FaceSize) -> Result<std::result::Result<(), String>> {
+    let axis = Plane::from_normal(cyl.axis_point, *cyl.axis).ok_or_else(|| DocError::Invalid("thread axis".into()))?;
+    let at = solidcraft_feature_shaft_spline::route::moved_out(&axis, size.at, size.radius - cyl.radius);
+    Ok(set_to_size(moved, cyl, size, at, t.pitch, &axis))
+}
+
+/// Every face of `group` set to its thread's size as [`sized_face`] sets it, with the radius each
+/// groove is cut from. Faces whose moves differ by no more than [`AT_SIZE`] (one thread's holes,
+/// each wall's radius measured apart) go in one face move by the first one's distance, which
+/// leaves each within [`AT_SIZE`] of its size: a move works on the whole body, so one per face
+/// costs the body's size again for each (docs/perf.md, "A modelled Thread on holes"). `None` where
+/// a move fails or leaves a face off its size; [`sized_face`], one face at a time, says which and
+/// why.
+fn sized_faces(input: Traced, group: &[&ThreadOn]) -> Result<Option<(Traced, Vec<f64>)>> {
+    let moves: Vec<Option<(FaceSize, f64)>> = group.iter().map(|on| on.size.and_then(|size| Some((size, size_move(&on.cyl, size)?)))).collect();
+    let mut left: Vec<(&ThreadOn, FaceSize, f64)> = group.iter().zip(&moves).filter_map(|(on, m)| m.map(|(size, d)| (*on, size, d))).collect();
+    let mut input = input;
+    while let Some(&(_, _, distance)) = left.first() {
+        let (faces, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, _, d)| (d - distance).abs() <= AT_SIZE);
+        left = rest;
+        let picks: Vec<Vec3> = faces.iter().map(|(_, size, _)| size.at).collect();
+        #[cfg(test)]
+        super::cost_tests::count(|c| c.thread_face_moves += 1);
+        let Ok(moved) = kernel::offset_faces(&input.body, &picks, distance) else {
+            return Ok(None);
+        };
+        for (on, size, _) in &faces {
+            if moved_to_size(&moved, &on.info, &on.cyl, *size)?.is_err() {
+                return Ok(None);
+            }
+        }
+        input = Traced::step(moved, &[&input]);
+    }
+    let radii = group.iter().zip(&moves).map(|(on, m)| m.map_or(on.cyl.radius, |(size, _)| size.radius)).collect();
+    Ok(Some((input, radii)))
 }
 
 /// Whether the face move left the round face of `moved` at the thread's size where it was

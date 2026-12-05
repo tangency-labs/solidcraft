@@ -376,6 +376,13 @@ pub(crate) fn profile_sketch_tip(app: &SolveApp, sketch: u64) -> Option<String> 
     Some(tr!("browser.edit_profile_sketch_of", sketch = &name))
 }
 
+/// The features built from `sketch` (its profiles, paths or points), in timeline order (#20405).
+/// Read from the features' inputs, with no evaluation, so it is quick on a long history; unlike
+/// Dependents, it doesn't say what else would fail without the sketch.
+pub(crate) fn sketch_users(app: &SolveApp, sketch: u64) -> Vec<u64> {
+    app.session.doc.features.iter().filter(|f| f.id != sketch && f.kind.input_sketches().contains(&sketch)).map(|f| f.id).collect()
+}
+
 /// An Edit Profile Sketch entry that names its sketch on hover. A reason the entry is off, set
 /// after this, takes the hover's place.
 pub(crate) fn naming_profile_sketch(app: &SolveApp, item: Item, sketch: Option<u64>) -> Item {
@@ -467,6 +474,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::BoundingSolid { .. } => "bounding_solid",
         FeatureKind::Pipe { .. } => "pipe",
         FeatureKind::FrameEndCap { .. } => "end_cap",
+        FeatureKind::FrameEndPlate { .. } => "end_plate",
         FeatureKind::FrameGusset { .. } => "gusset",
         FeatureKind::FrameMember { .. } => "frame_member",
         FeatureKind::FrameCope { .. } => "frame_cope",
@@ -730,10 +738,12 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         v.push(rule.one(Item::action("ui.editFeature", edit, icon).with(json!({ "feature": id }))));
     }
     if matches!(feature.kind, FeatureKind::Sketch { .. }) {
-        let redefine =
-            crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id }).into_iter().filter(|item| item.id == "ui.redefineSketch");
-        // The sketch's own menu already has the rule on it.
-        v.extend(redefine);
+        // Redefine Sketch Plane and the sketch's own colour (#18115), from the sketch's own menu,
+        // which already has the rule on it.
+        let from_sketch = crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id })
+            .into_iter()
+            .filter(|item| item.id == "ui.redefineSketch" || item.id == "sketch.set_color");
+        v.extend(from_sketch);
     }
     if let Some(sketch) = TimelineKind::of(&feature.kind).profile_sketch() {
         let item = Item::action("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({ "sketch": sketch.0 }));
@@ -1707,7 +1717,7 @@ impl history_bar::Contents for BarSteps<'_> {
                 },
                 error: res.is_some_and(|r| r.error.is_some()),
                 warning: res.is_some_and(has_warning),
-                ink: sketch_state.and_then(|state| state.ink(&t)),
+                ink: matches!(kind, TimelineKind::Sketch).then(|| crate::sketch_state::icon_ink(app, *id, sketch_state, &t)).flatten(),
                 tip: &tip,
                 handle: self.rows.handles.get(at),
             });

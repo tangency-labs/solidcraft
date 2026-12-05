@@ -4403,8 +4403,9 @@ fn pattern_on_path_with_a_gap_is_still_refused() {
 /// #24969: a sketch picked with the features built from it is left out of a mirror or pattern,
 /// which copies those features, instead of failing with "Sketch cannot be patterned or mirrored
 /// yet". A pin of radius 3 and height 10 on a 100 x 40 x 10 plate is patterned 3 times 10 apart
-/// (x = 20, 30, 40) and mirrored across x = 50 with its sketch picked: six pins. A pick of the
-/// sketch alone still fails.
+/// (x = 20, 30, 40) and mirrored across x = 50 with its sketch picked: six pins. #26200: a pick of
+/// the sketch alone, in a mirror or a pattern, is refused saying what copies it instead, and
+/// leaves the timeline as it was.
 #[test]
 fn mirror_and_pattern_leave_out_a_picked_sketch() {
     let pin = std::f64::consts::PI * 9.0 * 10.0;
@@ -4419,8 +4420,17 @@ fn mirror_and_pattern_leave_out_a_picked_sketch() {
     assert!(r["error"].is_null(), "pattern: {r}");
     assert!(rel(volume(&mut s), 40000.0 + 3.0 * pin) < 1e-6, "pattern: {}", volume(&mut s));
     let plane = json!({"origin": [50, 0, 0], "normal": [1, 0, 0]});
-    let error = s.execute("solid.mirror", &json!({"features": ["Boss"], "plane": plane})).map(|_| ()).unwrap_err().to_string();
-    assert!(error.contains("Boss"), "{error}");
+    let features = s.doc.features.len();
+    let alone = [
+        ("solid.mirror", json!({"features": ["Boss"], "plane": plane})),
+        ("solid.mirror", json!({"features": ["Boss"], "plane": "XZ"})),
+        ("solid.pattern.rectangular", json!({"features": ["Boss"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10})),
+    ];
+    for (cmd, p) in alone {
+        let error = s.execute(cmd, &p).map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("Boss is a sketch") && error.contains("the sketch's own Mirror or Pattern"), "{cmd}: {error}");
+        assert_eq!(s.doc.features.len(), features, "{cmd}: the refused copy is not left in the timeline");
+    }
     let r = run(&mut s, "solid.mirror", json!({"features": ["Boss", "Pin", "Row"], "plane": plane}));
     assert!(r["error"].is_null(), "mirror: {r}");
     assert!(rel(volume(&mut s), 40000.0 + 6.0 * pin) < 1e-6, "mirror: {}", volume(&mut s));
@@ -6428,6 +6438,42 @@ fn a_mirror_across_a_picked_face_follows_the_source_parameter() {
     assert!((max_z(&s) - 30.).abs() < 1e-6);
 }
 
+/// The extrusion end face is a dependency, including after saving and reopening (#23240).
+#[test]
+fn a_mirror_of_a_parameterized_extrusion_follows_its_end_face_after_reopen() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"height","expression":"10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Section"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Section","distance":"height","body_name":"Block"}));
+    run(&mut s, "solid.mirror", json!({"bodies":["Block"],"plane":{"face":[10,10,10]},"combine":true}));
+    let check = |s: &Session, height: f64| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        // Reflecting [0, h] across z=h adds [h, 2h].
+        let bounds = state.bodies[0].body.exact_bounds().unwrap();
+        assert!(bounds.min.z.abs() < 1e-6, "{bounds:?}");
+        assert!((bounds.max.z - 2. * height).abs() < 1e-6, "{bounds:?}");
+        assert!(matches!(
+            &s.doc.features.last().unwrap().kind,
+            solidcraft_doc::FeatureKind::Mirror { plane: solidcraft_doc::PlaneRef::Face { anchor: Some(_), .. }, .. }
+        ));
+    };
+    check(&s, 10.);
+    run(&mut s, "parameters.change", json!({"name":"height","expression":"15 mm"}));
+    check(&s, 15.);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check(&reopened, 15.);
+    // Shrink past the original pick: resolving by its saved coordinates would lose the face.
+    run(&mut reopened, "parameters.change", json!({"name":"height","expression":"5 mm"}));
+    check(&reopened, 5.);
+    // Persist the shrunken extrusion too: its anchor must survive another rebuild.
+    let reopened_again = Session::new(solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap());
+    check(&reopened_again, 5.);
+}
+
 /// The feature owner changes from root to the component of the copied seed.
 /// The picked face and its anchor must both be authored in that frame.
 #[test]
@@ -8092,4 +8138,60 @@ fn pattern_count_parameter_preserves_existing_copy_overrides_and_clears() {
     for copy in circ_copies {
         assert_eq!(multi.doc.appearances.bodies.get(&copy), Some(&red), "circular copy {copy} should inherit red");
     }
+}
+
+/// A pattern copy of a seed in a group nothing fixed reaches is afloat with its seed, and so is
+/// what a joint places from the copy: the chain floats and a drive refuses it (#26373).
+#[test]
+fn pattern_copies_of_a_floating_seed_float_with_it() {
+    let mut s = Session::default();
+    let base = run(&mut s, "component.create", json!({"name": "Base", "activate": true}))["occurrence"].as_u64().expect("base");
+    run(&mut s, "solid.box", json!({"length": 50, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let arm = run(&mut s, "component.create", json!({"name": "Arm", "activate": true}))["occurrence"].as_u64().expect("arm");
+    run(&mut s, "solid.box", json!({"length": 30, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    // The anchored group: Base is grounded, so Arm is placed from it, and later groups are the
+    // ones nothing fixed reaches.
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"name": "Shoulder", "a": base, "b": arm, "type": "revolute", "at": {"occurrence": base, "point": [0, 0, 10], "z": [0, 0, 1]}}),
+    );
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "activate": true}))["occurrence"].as_u64().expect("pin");
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let rig = run(&mut s, "component.create", json!({"name": "Rig", "activate": true}))["occurrence"].as_u64().expect("rig");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    // A group of its own, joined to nothing grounded: Rig holds still, Pin is placed afloat.
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"name": "Hinge", "a": rig, "b": pin, "type": "revolute", "at": {"occurrence": rig, "point": [5, 5, 10], "z": [0, 0, 1]}}),
+    );
+    let pattern = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 15}));
+    let copy = pattern["occurrences"][0].as_u64().expect("copy");
+    let cap = run(&mut s, "component.create", json!({"name": "Cap", "activate": true}))["occurrence"].as_u64().expect("cap");
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 4}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"name": "Mount", "a": copy, "b": cap, "type": "rigid", "at": {"occurrence": copy, "point": [15, 0, 10], "z": [0, 0, 1]}}),
+    );
+    // The copy floats with its seed, so the part the joint places from the copy floats too.
+    let floating = run(&mut s, "joint.list", json!({}))["floating"].clone();
+    let names: Vec<String> = floating
+        .as_array()
+        .expect("floating")
+        .iter()
+        .flat_map(|c| c["occurrences"].as_array().expect("occurrences").iter().map(|o| o.as_str().unwrap_or_default().to_string()))
+        .collect();
+    assert!(names.iter().any(|n| n == "Cap:1"), "the part joined to a copy of a floating seed floats too: {names:?}");
+    // That chain does not move, and the reply says what it is joined to nothing through.
+    let d = run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+    assert_eq!(d["moved"], json!(false), "a floating chain does not move: {d}");
+    assert_eq!(d["unconnected"], json!("Rig:1"), "{d}");
 }

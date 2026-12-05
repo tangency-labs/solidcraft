@@ -3533,13 +3533,19 @@ fn raw_host_shared_move_menu_is_a_pointer_independent_alternative_to_drag() {
     }
 }
 
-/// Float lifts a listed panel (the 2D Timeline) off where it shows, at its shown size and a
-/// step up and in; any other panel floats at the free area's top-left corner at its saved size.
+/// Float lifts a panel off where it shows, a step up and in, so a panel docked on the right
+/// does not land on a panel docked on the left, such as the Browser (#17047: both went to the
+/// free area's top-left corner). A listed panel floats at its shown size, any other at its
+/// saved size.
 #[test]
-fn raw_host_float_puts_a_listed_panel_where_it_showed_and_others_at_the_corner() {
+fn raw_host_float_puts_a_panel_where_it_showed_and_a_listed_one_at_its_shown_size() {
     for in_place in [true, false] {
         let mut h = PanelMountHarness::new(false).unwrap();
-        open_editor(&mut h);
+        h.dispatch(vec![
+            fixture_open("fixture.log", "landing", "landing-section", Zone::Left, 0).unwrap(),
+            fixture_open("fixture.editor", "editor", "editor-section", Zone::Right, 1).unwrap(),
+        ])
+        .unwrap();
         let mut raw = RawPanelHost::new(h, 1.0);
         raw.host.set_float_in_place(if in_place { vec![id("editor")] } else { Vec::new() });
         raw.frame(Vec::new(), false);
@@ -3552,15 +3558,21 @@ fn raw_host_float_puts_a_listed_panel_where_it_showed_and_others_at_the_corner()
         raw.frame(Vec::new(), false);
         let floated = raw.content.runtime.layout().layout().containing(&id("editor")).unwrap().clone();
         let step = solidcraft_theme::Tokens::get().space_24;
+        let origin = Point { x: shown.origin.x + step, y: shown.origin.y - step };
+        assert_eq!(floated.location, SectionLocation::Floating { origin });
         if in_place {
-            let origin = Point { x: shown.origin.x + step, y: shown.origin.y - step };
-            assert_eq!(floated.location, SectionLocation::Floating { origin });
             let width = shown.size.width.min(capacity.size.width - 2.0 * step);
             assert_eq!(floated.size, Size { width, height: shown.size.height });
         } else {
-            assert_eq!(floated.location, SectionLocation::Floating { origin: capacity.origin });
             assert_eq!(floated.size, docked.size);
         }
+        let frame = raw.host.frame().unwrap();
+        let card = |wanted: &SectionId| frame.layout.sections.iter().find(|card| card.section == *wanted).unwrap().outer;
+        let (moved, left) = (card(&floated.id), card(&section("landing-section")));
+        assert!(
+            moved.origin.x >= left.origin.x + left.size.width,
+            "in place {in_place}: the floated panel {moved:?} covers the panel docked on the left {left:?}"
+        );
     }
 }
 
@@ -14545,6 +14557,82 @@ fn plugin_panel_toolbar_button_receives_selected_table_row() {
 }
 
 #[test]
+fn plugin_panel_button_after_a_long_table_stays_in_the_panel_as_it_resizes() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.data = PanelData::default();
+    let updates: Vec<_> = (0..80)
+        .flat_map(|row| {
+            [
+                Datum { path: format!("/tools/{row}/id"), value: UiValue::Text(format!("tool-{row}")) },
+                Datum { path: format!("/tools/{row}/name"), value: UiValue::Text(format!("Cutter {row}")) },
+            ]
+        })
+        .collect();
+    panel.data.set_data(&updates).unwrap();
+    panel.data.merge_frame();
+    let table = Node {
+        widget: Widget::Table(TableSpec {
+            bind: "/tools".into(),
+            row_id: "id".into(),
+            columns: vec![Column { key: "name".into(), label: "Tool".into(), unit: None }],
+            select: SelectionMode::Single,
+            on_select: None,
+            on_edit: None,
+        }),
+    };
+    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into() }) };
+    // The issue's layouts (#26057): the button after the table in a group, and below it in a vertical split.
+    let layouts = [
+        vec![Node { widget: Widget::Group(vec![1, 2]) }, table.clone(), apply.clone()],
+        vec![Node { widget: Widget::Split(SplitSpec { vertical: true, first: 1, second: 2 }) }, table, apply],
+    ];
+    for nodes in layouts {
+        panel.panel.layout = Layout { root: 0, nodes };
+        let ctx = crate::fonts::test_context();
+        let mut actions = Vec::new();
+        let mut time = 0.0;
+        for height in [510.0, 300.0, 200.0] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, height));
+            let mut frame = |events: Vec<egui::Event>| {
+                time += 1.0 / 60.0;
+                crate::scenario::clear_handles();
+                let input = egui::RawInput { screen_rect: Some(screen), events, time: Some(time), ..Default::default() };
+                crate::test_support::frame(&ctx, input, |ui| super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0))
+            };
+            frame(Vec::new());
+            let button = crate::scenario::rect_of("plugin-panel:machining:tools:button:apply").unwrap();
+            assert!(screen.contains_rect(button), "at {height} the button after 80 rows is in the panel: {button:?}");
+            // Over the table's rows, just above the button: a row's own rect can sit under the header.
+            frame(vec![
+                egui::Event::PointerMoved(egui::pos2(screen.center().x, button.top() - 40.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -5_000.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                },
+            ]);
+            for _ in 0..120 {
+                frame(Vec::new());
+            }
+            let last = crate::scenario::rect_of("plugin-panel:machining:tools:row:tool-79").unwrap_or_else(|| {
+                panic!("at {height} the last row scrolls into view: {:?}", crate::scenario::rects("plugin-panel:machining:tools:"))
+            });
+            let button = crate::scenario::rect_of("plugin-panel:machining:tools:button:apply").unwrap();
+            assert!(
+                last.bottom() <= button.top() && screen.contains_rect(button),
+                "at {height} the last row {last:?} sits above the button {button:?}"
+            );
+            frame(crate::test_support::pointer(button.center(), true));
+            frame(crate::test_support::pointer(button.center(), false));
+        }
+        assert_eq!(actions.iter().filter(|(entry, event)| entry == "apply" && event.event == EventKind::Press).count(), 3, "{actions:?}");
+    }
+}
+
+#[test]
 fn plugin_panel_table_double_click_on_cell_text_runs_on_edit() {
     use solidcraft_engine::plugin::ui::*;
 
@@ -16871,4 +16959,25 @@ fn plugin_panel_button_sends_the_picked_row_beside_tables_without_selection() {
     }
     let rows: Vec<_> = actions.iter().map(|(_, event)| event.row.clone()).collect();
     assert_eq!(rows, vec![None, Some("tool-0".to_owned())], "no row before a pick, the picked one after it");
+}
+
+/// #25366: each design opened takes a retained document owner; closing it gives the owner back,
+/// so designs opened one after another, far more than the 32 owners, all keep their panels.
+#[test]
+fn designs_opened_one_after_another_keep_their_panels() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    super::production::enable_production(&mut app).unwrap();
+    let mut retained = None;
+    for opening in 0..40 {
+        crate::documents::new_tab(&mut app);
+        assert_eq!(app.docs.count(), 2, "opening {opening}");
+        let listed = app.run("panel.list", serde_json::json!({}));
+        assert!(listed.is_ok(), "opening {opening}: {listed:?}");
+        app.panel_runtime.as_mut().unwrap().reconcile(&app.session).unwrap();
+        let active = app.docs.active;
+        crate::documents::close(&mut app, active, true);
+        // The controllers kept stay as many as after the first design closed.
+        let count = app.panel_runtime().unwrap().controller_count();
+        assert_eq!(*retained.get_or_insert(count), count, "opening {opening}");
+    }
 }

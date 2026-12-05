@@ -68,10 +68,11 @@ pub static COMMANDS: &[CommandSpec] = &[
              on the arc of its outline in the view that is on them}}, {cone: {face: a face of a cone whose two silhouettes in the view \
              are on it, read as its included angle, foreshortened unless the view's plane holds its axis}}, {silhouettes: {a, b: {face, side: near or far, the silhouette nearer the other cylinder or farther}, \
              direction?: as a linear one's, aligned being square to them}: two of one cylinder make its cylinder dimension}, \
-             {faces: {a, b: flat, parallel faces the view sees edge-on, direction?: as a linear one's, aligned being square to them}}, \
+             {faces: {a, b: flat, parallel faces the view sees edge-on, or the outside of a cylinder, read at its tangent square to the direction on the side away from the other face, \
+             direction?: as a linear one's, aligned being square to a flat one (two cylinders take a direction)}}, \
              {overall: {body: a body's name, path?, direction?: horizontal (its width, default) or vertical (its height): its size in the view with rounded corners included, \
-             between the two flat faces that bound it, saved as a faces dimension; where no two flat faces bound it, the diameter of a whole cylinder \
-             or circle that does (a cylinder or a radial diameter dimension); a body with a bulge past its flat faces is refused}} or \
+             between the two flat faces that bound it, else to a cylinder's tangent where a round bounds it (an arc seen end-on, or a silhouette), saved as a faces dimension; \
+             a body one whole cylinder or circle bounds on both sides takes its diameter (a cylinder or a radial diameter dimension); a bulge of another shape is refused}} or \
              {chain: {points: [3 to 64 corners, in order along one line], direction?: as a linear one's, aligned being first to \
              last}} or {baseline: {origin: a corner, targets: [2 to 64 corners, in any order], direction?: as a linear one's, aligned \
              being from the origin to the last target, the others running toward the target farthest from it}: a dimension from the origin to each target, stacked 7 mm apart on paper, the \
@@ -232,9 +233,9 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     answer(s, ADD, id)
 }
 
-/// The kind of an overall width or height of `body` on view `view` of `record`: its two bounding flat
-/// faces, or the round that bounds it ([`solidcraft_doc::Document::overall_kind`]), found on the
-/// session the view draws from.
+/// The kind of an overall width or height of `body` on view `view` of `record`: its two bounding
+/// faces, flat or round, or the diameter of the one round that bounds it
+/// ([`solidcraft_doc::Document::overall_kind`]), found on the session the view draws from.
 fn overall_kind(s: &mut Session, record: &Drawing, view: u64, body: &str, path: &[u64], vertical: bool) -> Result<DimensionKind> {
     let basis = record.resolve_view(view).map_err(|why| bad(ADD, why.to_string()))?.basis;
     let mut sessions = crate::drawing_view::ViewSessions::new(s);
@@ -539,7 +540,7 @@ fn drag_on_sheet(s: &Session, d: &Drawing, id: u64, drag: Drag, cmd: &str) -> Re
         .read_on(d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
         .map_err(|e| bad(cmd, e.to_string()))?;
     let r = read.into_iter().next().ok_or_else(|| bad(cmd, format!("dimension {} wasn't read", ids::encode(id))))?;
-    let on = crate::drawing_view::dimension_view_on_sheet(s, d, dimension, cmd).map_err(|why| bad(cmd, why))?;
+    let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, cmd).map_err(|why| bad(cmd, why))?;
     let lettering = PaperFonts::new(&d.font, &d.language, false);
     dragged(dimension, &r, &on.frame, on.rotation, &lettering, drag.seen_from(on.centre)).map_err(|why| {
         let words = match why {
@@ -714,6 +715,30 @@ fn kind_settings(kind: &DimensionKind) -> (Option<LinearDirection>, Option<Readi
     }
 }
 
+/// The offset and text place that move dimension `id` of `d`'s text by `by` on paper: from where its
+/// text's centre is now, as inspect lays it out, by the drag that `drawing.dimension.edit`'s
+/// `text_to_mm` is ([`drag_on_sheet`]). Refused in the drag's words where it can't go, such as a
+/// chain's texts, which sit on its members.
+pub(super) fn text_moved(s: &Session, d: &Drawing, id: u64, by: Vec2, cmd: &str) -> Result<(f64, TextPlace)> {
+    let dimension = d.dimension(id).ok_or_else(|| no_dimension(cmd, id))?;
+    let read = crate::drawing_view::ViewSessions::new(s)
+        .read_on(d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
+        .map_err(|e| bad(cmd, e.to_string()))?;
+    let r = read.into_iter().next().ok_or_else(|| bad(cmd, format!("dimension {} wasn't read", ids::encode(id))))?;
+    let (paper, centre, _) = alone_on_sheet(s, d, dimension, &r).map_err(|why| bad(cmd, why.unwrap_or_else(|| NO_PLACE.to_owned())))?;
+    let corners = paper.layout.text_boxes.first().ok_or_else(|| bad(cmd, "its text has no box on the sheet to move"))?;
+    let text = corners.iter().fold(Vec2::ZERO, |sum, p| sum + *p) * 0.25 + centre;
+    drag_on_sheet(s, d, id, Drag::Text(text + by), cmd)
+}
+
+/// Dimension `id` of `d` given `offset` and `text`, as a drag places them.
+pub(super) fn place_text(d: &mut Drawing, id: u64, (offset, text): (f64, TextPlace)) {
+    if let Some(dimension) = d.dimension_index(id).and_then(|at| d.dimensions.get_mut(at)).map(Arc::make_mut) {
+        dimension.offset_mm = offset;
+        dimension.text = text;
+    }
+}
+
 /// `cmd`'s error for a dimension `id` the open drawing doesn't have.
 fn no_dimension(cmd: &str, id: u64) -> EngineError {
     bad(cmd, format!("the drawing has no dimension {}", ids::encode(id)))
@@ -869,21 +894,33 @@ fn alone_on_sheet(
 ) -> std::result::Result<(crate::drawing_dimension_paper::OnPaper, Vec2, Scene), Option<String>> {
     // The view draws from where the design places its parts, as the sheet does; a dimension reads the
     // same either way, as it reads the model, not the session's moves.
-    let on = crate::drawing_view::dimension_view_on_sheet(s, d, dimension, INSPECT).map_err(|why| Some(why.to_string()))?;
+    let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, INSPECT).map_err(|why| Some(why.to_string()))?;
     let centre = on.centre;
+    // An ordinate set keeps clear of what its view draws, as on the sheet: read only for one.
+    let drawn =
+        if matches!(dimension.kind, DimensionKind::Ordinate { .. }) { crate::drawing_scene::view_shape_now(s, d, dimension.view) } else { None };
+    let shape = crate::drawing_scene::ShapeNow::shape(drawn.as_ref());
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
-    let Some(paper) = paper_group(dimension, r, &on.frame, on.rotation, on.line_group, &PaperFonts::new(&d.font, &d.language, false)) else {
+    let fonts = PaperFonts::new(&d.font, &d.language, false);
+    let Some(paper) = paper_group(dimension, r, &on.frame, on.rotation, on.line_group, &fonts, shape) else {
         return Err((!r.points.is_empty()).then(|| NO_PLACE.to_string()));
     };
-    // No layout at all until the font is found: a short span's lines depend on its text's width.
-    if paper.pending {
-        return Err(Some(TEXT_WAITS.to_string()));
-    }
-    // As the sheet takes it: alone on its sheet, its group must pass the paper scene's checks.
-    let mut alone = Scene::new(on.size, vec![moved(&paper.group, centre)]);
-    alone.add_fonts(paper.fonts.clone());
-    alone.validate().map_err(|e| Some(e.to_string()))?;
+    let alone = alone_scene(&paper, centre, on.size).map_err(Some)?;
     Ok((paper, centre, alone))
+}
+
+/// `paper` (a dimension's or a note's) alone on a sheet `size` in paper mm, moved to `centre`, as the
+/// sheet takes its group: a scene that passes the paper scene's checks, or the sheet's words for why
+/// not. None at all while its text waits for a font ([`TEXT_WAITS`]), as a short span's lines depend
+/// on its text's width. Inspect's layout is measured as it stands in this scene.
+pub(super) fn alone_scene(paper: &crate::drawing_dimension_paper::OnPaper, centre: Vec2, size: Vec2) -> std::result::Result<Scene, String> {
+    if paper.pending {
+        return Err(TEXT_WAITS.to_string());
+    }
+    let mut alone = Scene::new(size, vec![moved(&paper.group, centre)]);
+    alone.add_fonts(paper.fonts.clone());
+    alone.validate().map_err(|e| e.to_string())?;
+    Ok(alone)
 }
 
 /// The dimension `params` (as `drawing.dimension.add` takes them) would add, alone on its sheet and

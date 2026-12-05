@@ -233,7 +233,7 @@ fn accept(
     spawn: &SpawnThread,
     handle: impl Fn(TcpStream) + Clone + Send + 'static,
 ) {
-    for stream in listener.incoming().flatten() {
+    for mut stream in listener.incoming().flatten() {
         if shared.stopped.load(Ordering::SeqCst) {
             break;
         }
@@ -247,10 +247,19 @@ fn accept(
             continue;
         }
         let id = shared.next.fetch_add(1, Ordering::Relaxed);
-        // The socket the connection is served on moves into its thread, so a copy is kept here: one
-        // with no thread still has to answer the client, and `Stop` still has a socket to close.
-        let held = stream.try_clone().ok();
-        if let Some(copy) = held.as_ref().and_then(|copy| copy.try_clone().ok()) {
+        // The socket moves into the thread that serves the connection, so a copy goes there and the
+        // one it was accepted on stays here: a connection with no thread still has to answer the
+        // client, and `Stop` still has a socket to close. A socket that gives no copy cannot be
+        // served on a thread at all, so it is refused here, on the socket itself (#26214).
+        let serving = match stream.try_clone() {
+            Ok(copy) => copy,
+            Err(_) => {
+                open.fetch_sub(1, Ordering::Relaxed);
+                refuse(&mut stream, None, &json!({"ok": false, "error": NO_THREAD}), max_line, drain);
+                continue;
+            }
+        };
+        if let Ok(copy) = serving.try_clone() {
             shared.lock().push((id, copy));
         }
         // Stopped while this one was being accepted: it is closed with the rest.
@@ -259,7 +268,7 @@ fn accept(
         }
         let (handle, serving_open, serving_shared) = (handle.clone(), Arc::clone(&open), Arc::clone(shared));
         if spawn(Box::new(move || {
-            handle(stream);
+            handle(serving);
             serving_open.fetch_sub(1, Ordering::Relaxed);
             serving_shared.lock().retain(|(i, _)| *i != id);
         }))
@@ -268,14 +277,12 @@ fn accept(
             continue;
         }
         // No thread for it: its seat among `max` goes back to someone else, and the client reads
-        // why instead of a reset (#26214). The socket it was accepted on is still here, so the
-        // refusal goes out even with no second handle to read what it sent.
+        // why instead of a reset (#26214). The socket it was accepted on never left this thread, so
+        // the refusal goes out on it; a second handle only buys the read of what it already sent.
         open.fetch_sub(1, Ordering::Relaxed);
         shared.lock().retain(|(i, _)| *i != id);
-        if let Some(mut out) = held {
-            let mut reader = out.try_clone().ok().map(|socket| BufReader::new(ClientInput { socket, deadline: None, stopped: None }));
-            refuse(&mut out, reader.as_mut(), &json!({"ok": false, "error": NO_THREAD}), max_line, drain);
-        }
+        let mut reader = stream.try_clone().ok().map(|socket| BufReader::new(ClientInput { socket, deadline: None, stopped: None }));
+        refuse(&mut stream, reader.as_mut(), &json!({"ok": false, "error": NO_THREAD}), max_line, drain);
     }
     // Before the caller's `Stop` hears the thread end, so the port is free by then (#14752).
     drop(listener);
@@ -630,6 +637,41 @@ impl Running {
         let ticket = Arc::clone(&req.ticket);
         self.lock().push(InFlight { key, connection, id, method, command, steps, since: Instant::now(), started, owner, ticket });
         Listing { running: Arc::clone(self), key }
+    }
+
+    /// The requests of connections other than `asker`'s, as `control.running` lists them.
+    fn others(&self, asker: u64) -> Vec<Value> {
+        let rows = self.result(asker);
+        rows.get("running").and_then(Value::as_array).into_iter().flatten().filter(|r| r.get("self").is_none()).cloned().collect()
+    }
+
+    /// `control.cancel {connection, id?}` from `asker`'s connection: cancel the request another
+    /// connection of this app (so with its token) has running, as that connection would. Waiting
+    /// its turn it is removed, computing off the window thread it is stopped; on the window thread
+    /// it cannot be. Its own connection's `control.pending` then reports how it ended.
+    fn cancel_other(&self, asker: u64, connection: u64, id: Option<&Value>) -> Value {
+        let id = id.filter(|v| !v.is_null());
+        let found = self
+            .lock()
+            .iter()
+            .find(|e| e.connection == connection && id.is_none_or(|id| *id == e.id))
+            .map(|e| (e.id.clone(), e.method.clone(), Arc::clone(&e.ticket)));
+        let Some((id, method, job)) = found else {
+            return json!({"ok": false, "error": format!(
+                "nothing to cancel: connection {connection} has no such request running (control.running lists them)"
+            )});
+        };
+        let (outcome, note) = match job.cancel() {
+            Cancel::Removed => ("removed", "cancelled: it was still waiting its turn and will not run; nothing was applied"),
+            Cancel::Stopped { .. } => ("stopped", "stopped: it was computing off the window thread; nothing was applied"),
+            Cancel::Already => ("already", "it was already cancelled or stopped; nothing of it was applied"),
+            Cancel::Running => {
+                return json!({"ok": false, "cancellable": false, "error": format!(
+                    "cannot be cancelled: request {id} of connection {connection} is running on the app's window thread; it finishes and its connection gets the reply"
+                )});
+            }
+        };
+        json!({"ok": true, "result": {"cancelled": id, "connection": connection, "by": asker, "method": method, "outcome": outcome, "note": note}})
     }
 
     /// Cancel an active request owned by `owner` (from an authorized out-of-band side channel of
@@ -993,6 +1035,15 @@ impl Hub {
                         json!({"ok": true, "result": with_background(running.result(connection), &*self.protocol)})
                     } else if method == "control.capabilities" {
                         json!({"ok": true, "result": self.protocol.capabilities()})
+                    } else if method == "control.cancel"
+                        && late.is_none()
+                        && let Some(other) = params.get("connection").and_then(Value::as_u64).filter(|c| *c != connection)
+                    {
+                        // Another connection's request: an agent that reconnected (a new MCP
+                        // session on the same bridge token) can stop what its old one left running.
+                        let r = running.cancel_other(connection, other, params.get("id"));
+                        (self.wake)();
+                        r
                     } else if method == "control.cancel" {
                         let r = if pending.is_none()
                             && params.get("id").is_none_or(Value::is_null)
@@ -1007,7 +1058,20 @@ impl Hub {
                         r
                     } else if method == "control.pending" {
                         match (pending.take(), late) {
-                            (None, _) => json!({"ok": true, "result": with_background(json!({"pending": null}), &*self.protocol)}),
+                            (None, _) => {
+                                // What other connections of this app have running (#3654): a client
+                                // that reconnected sees its old connection's request, not "nothing".
+                                let mut r = json!({"pending": null});
+                                let others = running.others(connection);
+                                if !others.is_empty() {
+                                    r["note"] = json!(format!(
+                                        "nothing of this connection is running; {} request(s) of other connections are (cancel one with control.cancel {{connection, id}})",
+                                        others.len()
+                                    ));
+                                    r["others"] = Value::Array(others);
+                                }
+                                json!({"ok": true, "result": with_background(r, &*self.protocol)})
+                            }
                             (Some(p), Some(reply)) => {
                                 json!({"ok": true, "result": with_background(json!({"pending": p.id, "method": p.method, "done": true, "reply": reply}), &*self.protocol)})
                             }
@@ -1466,6 +1530,22 @@ mod tests {
         let r = ask(&mut a, json!({"id": 8, "method": "control.cancel"}));
         assert!(r["ok"] == true && r["result"]["cancelled"].is_null(), "{r}");
         assert_eq!(*ran.lock().unwrap(), ["slow"], "the cancelled request never ran");
+
+        // Named by its connection (as `control.running` lists it), another connection's request
+        // is cancelled as its own would be: a client that reconnected stops what it left running.
+        let r = ask(&mut a, json!({"id": 9, "method": "queued"}));
+        assert_eq!(r["running"], true, "{r}");
+        let r = ask(&mut b, json!({"id": 3, "method": "control.pending"}));
+        assert_eq!(r["result"]["pending"], Value::Null, "{r}");
+        let others = r["result"]["others"].as_array().cloned().unwrap_or_default();
+        assert_eq!(others.len(), 1, "the other connection's request is shown: {r}");
+        assert_eq!(others[0]["id"], 9, "{r}");
+        let conn = others[0]["connection"].clone();
+        let r = ask(&mut b, json!({"id": 4, "method": "control.cancel", "params": {"connection": conn, "id": 99}}));
+        assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.starts_with("nothing to cancel")), "{r}");
+        let r = ask(&mut b, json!({"id": 5, "method": "control.cancel", "params": {"connection": conn, "id": 9}}));
+        assert_eq!((&r["ok"], &r["result"]["cancelled"], &r["result"]["outcome"]), (&json!(true), &json!(9), &json!("removed")), "{r}");
+        assert_eq!(*ran.lock().unwrap(), ["slow"], "the request cancelled from another connection never ran");
     }
 
     /// #1618: a request that outlasts its wait says it is still running; the connection keeps its
