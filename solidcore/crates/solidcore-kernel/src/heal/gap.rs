@@ -1844,9 +1844,7 @@ fn surface_drop(
     // Upstream ignores the DropPoint status (no `SER`) and reads `bSuccess`/`dDist`
     // either way; on failure they keep their initial values (`FALSE`, the guess, `BIG_DOUBLE`).
     Ok(
-        match ignored(
-            surface.drop_point::<crate::surface::surface::p4::NoObject>(k, point, domain, &opts),
-        )? {
+        match ignored(surface.drop_point::<NoObject>(k, point, domain, &opts))? {
             Some(d) => (d.success, d.result_uv, d.gap),
             None => (false, guess.unwrap_or(Point2::UNDEF), BIG_DOUBLE),
         },
