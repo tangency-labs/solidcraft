@@ -1,0 +1,120 @@
+{
+  "combined_extension_glass_bodies": 6,
+  "composed_scene": {
+    "added_bodies": 98,
+    "base_bodies": 511,
+    "base_triangles": 729874,
+    "groups": [
+      "optical",
+      "materials",
+      "mechanical",
+      "vehicle",
+      "backdrop"
+    ],
+    "name": "Opus V",
+    "original_saved_setup_unchanged": true,
+    "original_unchanged": true,
+    "phase": 0.35,
+    "total_triangles": 798044,
+    "whole_scene_check": {
+      "actual_first_refusal": "InvalidScene: Penumbra closed mesh: self-intersection or non-topological contact between retained triangles 25 and 45",
+      "admitted": false,
+      "whole_render_started": false
+    }
+  },
+  "native_radeon": {
+    "all-additions": {
+      "bodies": 98,
+      "elapsed_s": 1.157947001,
+      "extension_only": true,
+      "native_render": true,
+      "triangles": 68170
+    },
+    "chicane-through-lens": {
+      "bodies": 21,
+      "elapsed_s": 5.304536372,
+      "extension_only": true,
+      "native_render": true,
+      "triangles": 17472
+    },
+    "chicane-trackside": {
+      "bodies": 21,
+      "elapsed_s": 5.389204466,
+      "extension_only": true,
+      "native_render": true,
+      "triangles": 17472
+    },
+    "materials": {
+      "bodies": 15,
+      "elapsed_s": 2.219190834,
+      "extension_only": true,
+      "native_render": true,
+      "triangles": 41730
+    },
+    "mechanical": {
+      "bodies": 25,
+      "elapsed_s": 3.464636532,
+      "extension_only": true,
+      "native_render": true,
+      "triangles": 6748
+    },
+    "optical": {
+      "bodies": 37,
+      "elapsed_s": 2.5324425870000002,
+      "extension_only": true,
+      "native_render": true,
+      "triangles": 2220
+    },
+    "vehicle-jump": {
+      "bodies": 15,
+      "elapsed_s": 0.748414971,
+      "extension_only": true,
+      "native_render": true,
+      "triangles": 15584
+    },
+    "vehicle-loop": {
+      "bodies": 15,
+      "elapsed_s": 0.912228446,
+      "extension_only": true,
+      "native_render": true,
+      "triangles": 15584
+    },
+    "vehicle-overview": {
+      "bodies": 15,
+      "elapsed_s": 1.112728856,
+      "extension_only": true,
+      "native_render": true,
+      "triangles": 15584
+    }
+  },
+  "separate_m2_diagnostic": {
+    "actual_first_refusal": "InvalidScene: Penumbra rejects touching or overlapping surfaces (render.scene indices: optical body 141, other body 146)",
+    "admitted": false,
+    "whole_render_started": false
+  },
+  "toroid_cradle_same_stable_targets": true,
+  "vehicle": {
+    "airborne_frames": 14,
+    "clearance": [
+      {
+        "car_mm": 14.698855369399958,
+        "kind": "prism",
+        "road_mm": 20.490434855514337
+      },
+      {
+        "car_mm": 18.02134000779364,
+        "kind": "lens",
+        "road_mm": 20.766854797752544
+      },
+      {
+        "car_mm": 21.0,
+        "kind": "filter",
+        "road_mm": 20.818799642878503
+      }
+    ],
+    "deterministic_regeneration": true,
+    "frames": 287,
+    "schema": "opus-v-vehicle-v2",
+    "track_points": 420
+  }
+}

@@ -1,0 +1,223 @@
+// Headless ownership and back-pressure contract. Host actions are data; no
+// unimplemented desktop or renderer RPC is invoked by this reference.
+const TRANSPORT = new Set(['document', 'geometry', 'transforms', 'materials', 'camera', 'lights', 'environment']);
+const PRESERVES_SCENE = new Set(['width', 'height', 'samples', 'max_depth', 'supersampling', 'denoise']);
+const integer = n => Number.isSafeInteger(n) && n >= 0;
+const copy = v => structuredClone(v);
+const TERMINAL = new Set(['cancelled', 'completed', 'failed']);
+const PHASE = new Set(['queued', 'preparing', 'running', 'encoding', 'cancelling', ...TERMINAL]);
+export const nativeId = id => id && typeof id === 'object' &&
+  Object.keys(id).length === 3 && ['session','serial','generation'].every(k => integer(id[k]));
+export const sameJob = (a,b) => a===b || (nativeId(a) && nativeId(b) &&
+  a.session===b.session && a.serial===b.serial && a.generation===b.generation);
+
+
+export const EXECUTOR = 'penumbra';
+
+export function finalIntent(generation, shot) {
+  if (!integer(generation)) throw new TypeError("invalid generation");
+  return {action:"startFinal", executor:EXECUTOR, generation, shot:copy(shot)};
+}
+
+export function applyPreset(shot, which, name, resolved) {
+  const allowed = which === 'scene' ? ['Studio', 'Workbench', 'Dark Studio'] : ['Quick', 'Standard', 'Final'];
+  if (!['scene', 'quality'].includes(which) || !allowed.includes(name) || !resolved || Object.getPrototypeOf(resolved) !== Object.prototype)
+    throw new TypeError('unknown or unresolved preset');
+  const scope = which === 'quality' ? PRESERVES_SCENE : new Set(['lights', 'environment', 'background', 'stage', 'camera']);
+  if (Object.keys(resolved).some(k => !scope.has(k))) throw new TypeError('preset modifies another scope');
+  const applied = copy(resolved);
+  if (which === 'scene' && shot.cameraEdited) delete applied.camera;
+  return {...copy(shot), ...applied};
+}
+
+export class LiveWorkspace {
+  #session = 0;
+  #revision = 0;
+  #serial = 0;
+  #active = null; // Starts and cancels retain the single slot until acknowledged.
+  #pending = null;
+  #dirty = new Set();
+  #display = null;
+  #presentation = 0;
+  #time = 0;
+  #enabled = false;
+  #mode = 'interactive';
+  #capture = null;
+
+  constructor({dragMs = 32, idleMs = 100} = {}) {
+    if (!integer(dragMs) || !integer(idleMs)) throw new TypeError('invalid delays');
+    this.dragMs = dragMs;
+    this.idleMs = idleMs;
+  }
+
+  #advance(now) {
+    if (!integer(now) || now < this.#time) throw new RangeError('time must be monotonic');
+    this.#time = now;
+  }
+
+  open(now, {generation, shot}) {
+    this.#advance(now);
+    this.#enabled = true;
+    ++this.#session;
+    this.#revision = 0;
+    this.#display = null;
+    this.#dirty.clear();
+    this.#mode = 'refine';
+    this.#capture = null;
+    this.edit(now, {generation, shot, kinds:['document']});
+  }
+
+  close(now) {
+    this.#advance(now);
+    this.#enabled = false;
+    this.#pending = null;
+    this.#display = null;
+    this.#dirty.clear();
+  }
+
+  edit(now, {generation, shot, kinds, dragging = false}) {
+    this.#advance(now);
+    if (!this.#enabled || !integer(generation) || !Array.isArray(kinds) || !kinds.length ||
+        kinds.some(x => !TRANSPORT.has(x) && x !== 'presentation'))
+      throw new TypeError('invalid edit');
+    if (this.#capture && generation < this.#capture.generation)
+      throw new RangeError('engine generation cannot move backwards within a session');
+    if (kinds.includes('presentation')) ++this.#presentation;
+    const transport = kinds.filter(k => TRANSPORT.has(k));
+    if (!transport.length) return;
+    for (const k of transport) this.#dirty.add(k);
+    // Keep an earliest drag deadline across a burst; trailing debounce alone
+    // can starve previews until mouse-up. Idle edits may still coalesce.
+    const deadline = now + (dragging ? this.dragMs : this.idleMs);
+    const due = dragging && this.#pending?.mode === 'interactive' ?
+      Math.min(deadline, this.#pending.due) : deadline;
+    this.#capture = {generation, shot:copy(shot)};
+    this.#pending = {...this.#capture, mode:dragging?'interactive':'refine', due};
+    this.#mode = this.#pending.mode;
+    ++this.#revision;
+  }
+
+  settle(now) {
+    this.#advance(now);
+    if (!this.#enabled || this.#mode !== 'interactive') return;
+    this.#mode = 'refine';
+    // Mode changes reuse the newest known shot, never a mouse-up payload.
+    this.#pending = {...this.#capture, mode:'refine', due:now+this.idleMs};
+  }
+
+  // At most one action per call; native work has a separate lease barrier.
+  advance(now) {
+    this.#advance(now);
+    const a = this.#active;
+    if (a) {
+      if (!a.cancelling && a.job !== undefined && !a.terminal &&
+          (!this.#enabled || a.captureMismatch || a.key.session !== this.#session ||
+           (this.#pending !== null && this.#pending.due <= now))) {
+        a.cancelling = true;
+        return {action:'cancelPreview', job:copy(a.job), key:a.key};
+      }
+      return null;
+    }
+    const p = this.#pending;
+    if (!p || p.due > now || !this.#enabled) return null;
+    this.#pending = null;
+    const key = Object.freeze({session:this.#session, revision:this.#revision,
+      generation:p.generation, serial:++this.#serial});
+    this.#active = {key, sample:0, sequence:0};
+    return {action:'startPreview', executor:EXECUTOR, key, mode:p.mode,
+      shot:copy(p.shot), dirty:[...this.#dirty].sort()};
+  }
+
+  #matches(key) {
+    const k = this.#active?.key;
+    return k && key && k.session===key.session && k.revision===key.revision &&
+      k.generation===key.generation && k.serial===key.serial;
+  }
+
+  started(key, job) {
+    if (!this.#matches(key) || this.#active.job !== undefined ||
+        (!(typeof job === 'string' && job) && !nativeId(job))) return false;
+    this.#active.job = copy(job);
+    return true;
+  }
+
+  // A start refusal has no job (undefined); a submitted job must terminate by
+  // its own identity, never merely by a cancel request being sent.
+  ended(key, job) {
+    if (!this.#matches(key) || !sameJob(this.#active.job, job)) return false;
+    if (nativeId(job)) return false;
+    this.#active = null;
+    return true;
+  }
+
+  // This is a separate trusted in-process event, only after the exact
+  // JobHandle reports work_released(). It is not a JSON status field.
+  workReleased(key, job, released) {
+    if (released !== true || !nativeId(job) || !this.#matches(key) ||
+        !sameJob(this.#active.job,job)) return false;
+    this.#active=null;
+    return true;
+  }
+
+  get preparationReady() { return this.#active === null; }
+
+  // Real engine wire adapter. JobId.generation does not mean scene_generation.
+  // An unexpected scene capture still owns a native job which we must cancel.
+  startRpc(key, receipt) {
+    // WorkspaceRpc inspects the exact executor/profile, dimensions and quality
+    // requested. A changed-but-accepted job still owns the native lease.
+    return this.startNative(key, receipt?.start, {discard:receipt?.stale!==false});
+  }
+
+  startNative(key, status, {discard=false} = {}) {
+    if (!nativeId(status?.job) || !this.started(key,status.job)) return false;
+    // Register the exact native lease even when the response is unpublishable.
+    // A valid job with incomplete metadata is not a refused submission.
+    const phase=status.progress?.phase;
+    this.#active.captureMismatch = discard || status.scene_generation !== key.generation || !PHASE.has(phase);
+    if (phase === 'cancelling') this.#active.cancelling = true;
+    if (TERMINAL.has(phase)) this.#active.terminal = true;
+    return true;
+  }
+
+  statusNative(key, status, film) {
+    const a=this.#active;
+    if (!a || !this.#matches(key) || !nativeId(status?.job) ||
+        !sameJob(a.job,status.job) || a.terminal || !PHASE.has(status.progress?.phase)) return false;
+    if (status.scene_generation !== key.generation) a.captureMismatch = true;
+    const preview = status.preview;
+    const frame = preview?.frame;
+    const phase = status.progress.phase;
+    if (phase === 'cancelling') a.cancelling = true;
+    const ok = (phase === 'running' || phase === 'encoding' || phase === 'completed') &&
+      integer(preview?.frame_sequence) && preview.frame_sequence > a.sequence &&
+      frame?.scene_generation===key.generation && sameJob(frame.job,a.job) &&
+      frame.executor===EXECUTOR && this.#accept({key,job:status.job,sample:preview.samples_per_pixel,film});
+    if (ok) a.sequence = preview.frame_sequence;
+    // Publication is terminal before all native work may have been released.
+    if (TERMINAL.has(phase)) a.terminal = true;
+    return !!ok;
+  }
+
+  presentationFrame() {
+    return this.#display && {...this.#display,
+      presentation:this.#presentation, stale:this.#display.key.revision!==this.#revision};
+  }
+
+  accept(frame) {
+    // Native publication must prove the captured generation, executor and
+    // monotone frame sequence via statusNative; this is the legacy adapter.
+    return !nativeId(frame?.job) && this.#accept(frame);
+  }
+
+  #accept({key, job, sample, film}) {
+    const a = this.#active;
+    if (!this.#enabled || !this.#matches(key) || a.job === undefined || !sameJob(a.job,job) || a.cancelling || a.captureMismatch || a.terminal ||
+        key.session!==this.#session || key.revision!==this.#revision ||
+        !integer(sample) || sample <= a.sample || film == null) return false;
+    a.sample = sample;
+    this.#display = {film, sample, key:a.key};
+    this.#dirty.clear();
+    return true;
+  }
+}

@@ -1,0 +1,202 @@
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -18,7 +18,7 @@
+     color: vec4<f32>, // w is emitted radiance multiplier
+     brush: vec4<f32>, // xyz world-space direction, w cross-axis roughness squared
+     na: vec4<f32>, nb: vec4<f32>, nc: vec4<f32>, // authored opaque corners; na.w holds dielectric F0
+-    glass: vec4<f32>, // RGB extinction per mm and IOR (>0 for smooth glass)
++    glass: vec4<f32>, // if w>0: RGB extinction and IOR. Else xyz stores an opaque coat
+ };
+ struct Node { lo: vec3<f32>, start: u32, hi: vec3<f32>, count: u32 };
+ struct Ray {
+@@ -433,6 +433,40 @@
+     return DielectricSample(l,weight);
+ }
+ 
++// Bounded compatibility clearcoat; outside this ISA the record remains opaque.
++fn coat_directional_bound(f0:f32,c:f32)->f32 {
++    let v=clamp(c,0.0,1.0);
++    return schlick(vec3<f32>(f0),v/sqrt(2.0*(1.0+sqrt(max(0.0,1.0-v*v))))).x;
++}
++fn eval_coated_dielectric(f:SurfaceFrame,v:vec3<f32>,l:vec3<f32>,color:vec3<f32>,f0:f32,layer:vec3<f32>)->vec3<f32>{
++    let base=eval_opaque_dielectric(f,v,l,color,f0);
++    if layer.x==0.0 || layer.z==0.0 {return base;}
++    let nv=clamp(dot(f.n,v),0.0,1.0);
++    let nl=clamp(dot(f.n,l),0.0,1.0);
++    if nv==0.0 || nl==0.0 {return vec3<f32>(0.0);}
++    let attenuation=(1.0-layer.x*coat_directional_bound(layer.z,nv))*(1.0-layer.x*coat_directional_bound(layer.z,nl));
++    let coat=SurfaceFrame(f.n,f.t,f.b,vec2(layer.y));
++    return base*attenuation+layer.x*eval_conductor(coat,v,l,vec3<f32>(layer.z));
++}
++fn sample_coated_dielectric(f:SurfaceFrame,v:vec3<f32>,color:vec3<f32>,f0:f32,layer:vec3<f32>,rng:ptr<function,u32>)->DielectricSample{
++    if layer.x==0.0 || layer.z==0.0 {return sample_opaque_dielectric(f,v,color,f0,rng);}
++    let p=layer.x*0.5;
++    let coat=SurfaceFrame(f.n,f.t,f.b,vec2(layer.y));
++    let x=random(rng);
++    var l=vec3<f32>(0.0);
++    if x < p {
++        l=reflect(-v,ggx_half_normal(coat,v,vec2(random(rng),random(rng))));
++    } else if x < p+(1.0-p)*0.5 {
++        l=cosine_direction(f.n,rng);
++    } else {
++        l=reflect(-v,ggx_half_normal(f,v,vec2(random(rng),random(rng))));
++    }
++    let pdf=(1.0-p)*0.5*(max(0.0,dot(f.n,l))/PI+ggx_pdf_iso(f,v,l))+p*ggx_pdf_iso(coat,v,l);
++    var weight=vec3<f32>(0.0);
++    if pdf>0.0 {weight=eval_coated_dielectric(f,v,l,color,f0,layer)/pdf;}
++    return DielectricSample(l,weight);
++}
++
+ // Direct proposal for one chosen analytic rectangle only. Analytic panels do not
+ // exist in the transport BVH; the continuation estimator never counts this endpoint.
+ fn hit_analytic_rect(origin:vec3<f32>,d:vec3<f32>,light:Light)->vec4<f32> {
+@@ -654,6 +688,7 @@
+     var ggx=t.b.w;
+     let dielectric_f0=t.na.w;
+     let opaque_dielectric=dielectric_f0>0.0;
++    let opaque_coat=opaque_dielectric && t.glass.w==0.0 && t.glass.x>0.0;
+     var metallic=select(0.0,1.0,ggx>0.0 && !opaque_dielectric);
+     var albedo=t.color.xyz;
+     let v=-ray.d.xyz;
+@@ -715,7 +750,9 @@
+                 let end=length(segment);
+                 if end>2.0*EPS {
+                     ray.shadow_segment=vec4(segment/end,end-EPS);
+-                    if opaque_dielectric {
++                    if opaque_coat {
++                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_coated_dielectric(ggx_frame,v,omega,albedo,dielectric_f0,t.glass.xyz)*(f32(count)*geometry),0);
++                    } else if opaque_dielectric {
+                         ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_opaque_dielectric(ggx_frame,v,omega,albedo,dielectric_f0)*(f32(count)*geometry),0);
+                     } else if mixed_metal {
+                         let diffuse=albedo*(cs/PI);
+@@ -734,7 +771,9 @@
+         let cos_sun=max(0.0,dot(n,camera.sun.xyz));
+         if cos_sun>0.0 && (!use_normals || dot(ng,camera.sun.xyz)>0.0) && any(camera.sun_rgb.xyz>vec3<f32>(0)) {
+             ray.shadow_segment=vec4(camera.sun.xyz,FAR);
+-            if opaque_dielectric {
++            if opaque_coat {
++                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_coated_dielectric(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0,t.glass.xyz),0);
++            } else if opaque_dielectric {
+                 ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_opaque_dielectric(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0),0);
+             } else if mixed_metal {
+                 let diffuse=albedo*(cos_sun/PI);
+@@ -756,7 +795,11 @@
+         // selection PDF; its internal directional PDF remains unchanged.
+         sample_conductor=random(&rng)<metallic;
+     }
+-    if opaque_dielectric {
++    if opaque_coat {
++        let draw=sample_coated_dielectric(ggx_frame,v,albedo,dielectric_f0,t.glass.xyz,&rng);
++        ray.d=vec4(draw.direction,0.0);
++        ray.weight=vec4(incoming_weight*draw.weight,1.0);
++    } else if opaque_dielectric {
+         let draw=sample_opaque_dielectric(ggx_frame,v,albedo,dielectric_f0,&rng);
+         ray.d=vec4(draw.direction,0.0);
+         ray.weight=vec4(incoming_weight*draw.weight,1.0);
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -34,7 +34,7 @@
+     pub(super) vertices: [V3; 3],
+     pub(super) color: [f32; 4],
+     pub(super) normals: [V3; 3],
+-    pub(super) glass: [f32; 4],
++    pub(super) optics_or_coat: [f32; 4],
+ }
+ #[derive(Clone, Copy, Default)]
+ struct Node {
+@@ -129,7 +129,7 @@
+         for (index, n) in t.normals.into_iter().enumerate() {
+             vec4(&mut geom, n, if index == 0 { t.dielectric_f0 } else { 0.0 });
+         }
+-        words(&mut geom, t.glass);
++        words(&mut geom, t.optics_or_coat);
+     }
+     Ok(geom)
+ }
+@@ -255,7 +255,7 @@
+             vertices: [[x, 0.0, 0.0], [x, 1.0, 0.0], [x, 0.0, 1.0]],
+             color: [0.2, 0.3, 0.4, 0.0],
+             normals: [[0.0; 3]; 3],
+-            glass: [0.0; 4],
++            optics_or_coat: [0.0; 4],
+         }
+     }
+     #[test]
+@@ -267,6 +267,7 @@
+         b[13].color = [0.6, 0.2, 0.1, 0.0];
+         b[13].ggx_alpha = 0.25;
+         b[13].dielectric_f0 = 0.04;
++        b[13].optics_or_coat = [0.70,0.12_f32.powi(2),0.04,0.0];
+         b[13].normals = [[1.0, 0.0, 0.0]; 3];
+         let hit = cache.pack(b.clone(), true).unwrap();
+         assert_ne!(data.0, hit.0);
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -192,10 +192,11 @@
+     color: V3,
+     ggx_alpha: f32,
+     dielectric_f0: f32,
++    clear_coat: [f32; 3], // weight, GGX alpha, neutral dielectric F0
+ }
+ fn is_opaque_dielectric(surface: OpaqueSurface) -> bool {
+     surface.metallic() == 0.0 && (1.01..=2.0).contains(&surface.dielectric_ior())
+-        && (0.045..=1.0).contains(&surface.roughness()) && surface.clear_coat().is_none()
++        && (0.045..=1.0).contains(&surface.roughness())
+         && !surface.has_flakes() && !surface.metal_energy_compensation()
+ }
+ fn appearance(name: &str, color: [u8; 3], opacity: f64, surface: Option<OpaqueSurface>, transmission: bool) -> Result<Finish> {
+@@ -206,11 +207,14 @@
+         let dielectric = is_opaque_dielectric(surface);
+         let conductor = surface.metallic() == 1.0 && (0.045..=1.0).contains(&surface.roughness());
+         let index_matched = surface.metallic() == 0.0 && surface.dielectric_ior() == 1.0;
+-        if surface.clear_coat().is_some() || surface.has_flakes() || surface.metal_energy_compensation()
+-            || !(conductor || index_matched || dielectric)
++        let coat = surface.clear_coat().filter(|coat| coat.weight() > 0.0 && coat.ior() != 1.0);
++        if coat.is_some_and(|coat| !dielectric || !(1.01..=2.0).contains(&coat.ior())) {
++            return Err(scene_error(format!("{name}: Penumbra clear coat requires an isotropic opaque dielectric substrate and coat IOR 1.01..2")));
++        }
++        if surface.has_flakes() || surface.metal_energy_compensation() || !(conductor || index_matched || dielectric)
+         {
+             return Err(scene_error(format!(
+-                "{name}: experimental Render v2 accepts uncoated pure metal, diffuse or opaque dielectric IOR 1.01..2, not a mixture, coating or flakes"
++                "{name}: experimental Render v2 accepts uncoated pure metal, diffuse or opaque dielectric IOR 1.01..2, not a mixture or flakes"
+             )));
+         }
+         let c = surface.base_color();
+@@ -219,9 +223,13 @@
+             color: [c.x as f32, c.y as f32, c.z as f32],
+             ggx_alpha: if conductor || dielectric { surface.roughness().powi(2) as f32 } else { 0.0 },
+             dielectric_f0: if dielectric { ((eta - 1.0) / (eta + 1.0)).powi(2) as f32 } else { 0.0 },
++            clear_coat: coat.map_or([0.0; 3], |layer| {
++                let t = (layer.ior() - 1.0) / (layer.ior() + 1.0);
++                [layer.weight() as f32, layer.roughness().powi(2) as f32, (t * t) as f32]
++            }),
+         });
+     }
+-    Ok(Finish { color: color.map(|c| srgb8_to_linear(c) as f32), ggx_alpha: 0.0, dielectric_f0: 0.0 })
++    Ok(Finish { color: color.map(|c| srgb8_to_linear(c) as f32), ggx_alpha: 0.0, dielectric_f0: 0.0, clear_coat: [0.0; 3] })
+ }
+ 
+ fn vec(v: Vec3) -> V3 {
+@@ -406,7 +414,7 @@
+         let glass_slot = optical.iter().position(|entry| entry.body == index);
+         let glass_here = glass_slot.map(|slot| optical[slot]);
+         let base = if glass_here.is_some() {
+-            Finish { color: [0.0; 3], ggx_alpha: 0.0, dielectric_f0: 0.0 }
++            Finish { color: [0.0; 3], ggx_alpha: 0.0, dielectric_f0: 0.0, clear_coat: [0.0; 3] }
+         } else {
+             appearance(&body.name, body.color, body.opacity, body.surface, body.transmission.is_some())?
+         };
+@@ -461,7 +469,11 @@
+                 multiple_scattering: compensation && finish.ggx_alpha > 0.0 && finish.dielectric_f0 == 0.0,
+                 vertices: p,
+                 normals: shading,
+-                glass: glass_here.map_or([0.0; 4], |g| g.attenuation_ior),
++                // The fourth word discriminates glasses from opaque layer
++                // records. Checked optical surfaces never share a coat.
++                optics_or_coat: glass_here.map_or([
++                    finish.clear_coat[0], finish.clear_coat[1], finish.clear_coat[2], 0.0
++                ], |g| g.attenuation_ior),
+                 color: [finish.color[0], finish.color[1], finish.color[2], 0.0],
+             });
+         }

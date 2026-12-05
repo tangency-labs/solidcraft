@@ -1,0 +1,87 @@
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -594,6 +594,67 @@
+     }
+     rays[i]=ray;
+ }
++// Compensated F32 pairs for reconstructing a rounded-outside hit on a
++// certified triangle. This does not move the ray through the interface.
++fn shell_dp_sum(a:f32,b:f32)->vec2<f32>{
++    let s=a+b;
++    let back=s-a;
++    return vec2(s,(a-(s-back))+(b-back));
++}
++fn shell_dp_add(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{
++    let s=shell_dp_sum(a.x,b.x);
++    return shell_dp_sum(s.x,s.y+(a.y+b.y));
++}
++fn shell_dp_sub(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{
++    return shell_dp_add(a,-b);
++}
++fn shell_dp_mul(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{
++    let p=a.x*b.x;
++    return shell_dp_sum(p,fma(a.x,b.x,-p)+(a.x*b.y+a.y*b.x));
++}
++fn shell_dp_dot(a:array<vec2<f32>,3>,b:array<vec2<f32>,3>)->vec2<f32>{
++    return shell_dp_add(shell_dp_add(shell_dp_mul(a[0],b[0]),shell_dp_mul(a[1],b[1])),shell_dp_mul(a[2],b[2]));
++}
++fn shell_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,snapped:vec3<f32>)->vec3<f32>{
++    let a=t.a.xyz;
++    let b=t.b.xyz;
++    let c=t.c.xyz;
++    let face=cross(b-a,c-a);
++    let sides=vec3(dot(cross(b-a,snapped-a),face),
++                   dot(cross(c-b,snapped-b),face),
++                   dot(cross(a-c,snapped-c),face));
++    if min(sides.x,min(sides.y,sides.z))>=0.0 {return snapped;}
++    var ab:array<vec2<f32>,3>;
++    var ac:array<vec2<f32>,3>;
++    var start:array<vec2<f32>,3>;
++    var ray:array<vec2<f32>,3>;
++    var point:array<vec2<f32>,3>;
++    for(var k=0u;k<3u;k++){
++        ab[k]=shell_dp_sum(b[k],-a[k]);
++        ac[k]=shell_dp_sum(c[k],-a[k]);
++        ray[k]=vec2(d[k],0.0);
++        point[k]=shell_dp_add(vec2(o[k],0.0),shell_dp_mul(ray[k],vec2(distance,0.0)));
++        start[k]=shell_dp_sub(point[k],vec2(a[k],0.0));
++    }
++    var n:array<vec2<f32>,3>;
++    for(var k=0u;k<3u;k++){
++        let i=(k+1u)%3u;
++        let j=(k+2u)%3u;
++        n[k]=shell_dp_sub(shell_dp_mul(ab[i],ac[j]),shell_dp_mul(ab[j],ac[i]));
++    }
++    let denominator=shell_dp_dot(ray,n).x;
++    if denominator==0.0 {return snapped;}
++    let correction=-shell_dp_dot(start,n).x/denominator;
++    // A refinement is only valid near the reported hit. Never move a distant
++    // or ill-conditioned ray to a different crossing and never clamp distance.
++    if !(abs(correction)<=4.8e-7*max(1.0,distance)) {return snapped;}
++    var result=vec3(0.0);
++    for(var k=0u;k<3u;k++){
++        result[k]=shell_dp_add(point[k],shell_dp_mul(ray[k],vec2(correction,0.0))).x;
++    }
++    return result;
++}
++
+ @compute @workgroup_size(64)
+ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
+     if id.x>=atomicLoad(&incoming.size){return;}
+@@ -671,6 +732,7 @@
+             weight=polished_glass.weight;
+             crosses=polished_glass.transmitted;
+         }
++        let incident=ray.d.xyz;
+         ray.state.x=rng;
+         ray.d=vec4(direction,1.0);
+         ray.weight=vec4(w*weight,1.0);
+@@ -698,7 +760,7 @@
+             var delta=ray.hit.xyz-p0;
+             delta[k]=0.0;
+             delta[k]=-dot(delta,n0)/n0[k];
+-            ray.o=vec4(p0+delta,ray.o.w);
++            ray.o=vec4(shell_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta),ray.o.w);
+         } else {
+             ray.o=vec4(ray.hit.xyz+select(n,-n,crosses)*(8.0*EPS),ray.o.w);
+         }

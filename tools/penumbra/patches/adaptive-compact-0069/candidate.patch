@@ -1,0 +1,83 @@
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -537,6 +537,7 @@
+     depth: u32,
+     pixels: u32,
+     adaptive: Option<Arc<[u8]>>,
++    adaptive_count: u32,
+     pub(super) sample: u32,
+ }
+ impl Run {
+@@ -565,12 +566,21 @@
+         if texture_data.is_some() && (caustic_data.is_some() || !gpu.supports_texture_storage()) {
+             return Err("unsupported Penumbra texture storage combination".into());
+         }
++        let mut adaptive_count=0;
+         if let Some(budgets)=adaptive.as_ref(){
+             let irradiance=caustic_data.as_mut().ok_or("adaptive qualification needs the caustic fixture")?;
+             if budgets.len()!=pixels as usize || irradiance.len()!=16+128*128*4 {
+                 return Err("unmatched adaptive fixture buffer".into());
+             }
+-            irradiance.extend(budgets.iter().flat_map(|&b|f32::from(b).to_le_bytes()));
++            for (i,&budget) in budgets.iter().enumerate(){
++                if budget==96 {
++                    irradiance.extend_from_slice(&(i as u32).to_le_bytes());
++                    adaptive_count+=1;
++                }else if budget!=24 { return Err("unsupported fixed adaptive tier".into()); }
++            }
++            if adaptive_count!=pixels/3 || pixels%3!=0 || pixels>1<<24 {
++                return Err("mismatched fixed adaptive density".into());
++            }
+         }
+         let selected = 0;
+         let source = if caustic_data.is_some() {
+@@ -598,7 +608,11 @@
+         let source = if adaptive.is_some(){
+             let src=source.into_owned();
+             let limit="    let i=id.x;if i>=camera.dims.x*camera.dims.y{return;}";
+-            let filtered=format!("{limit}\n    if camera.dims.w>=u32(optical_receiver.irradiance[16384u+i]) {{return;}}");
++            let filtered="    let pixels=camera.dims.x*camera.dims.y;
++    let active_count=select(pixels,pixels/3u,camera.dims.w>=24u);
++    if id.x>=active_count {return;}
++    var i=id.x;
++    if camera.dims.w>=24u {i=bitcast<u32>(optical_receiver.irradiance[16384u+id.x]);}";
+             let mut s=src;
+             for entry in ["primary","accumulate"] {
+                 let key=format!("fn {entry}(@builtin(global_invocation_id) id: vec3<u32>) {{\n{limit}");
+@@ -608,7 +622,8 @@
+             }
+             let old="    incoming.ids[i]=i;\n    if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}";
+             if !s.contains(old){return Err("adaptive shader remap cannot find queue".into());}
+-            let new="    if camera.dims.w<24u {\n        incoming.ids[i]=i;\n        if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}\n    } else {\n        let offset=atomicAdd(&incoming.size,1u);\n        incoming.ids[offset]=i;\n    }";
++            let new="    incoming.ids[id.x]=i;
++    if id.x==0u {atomicStore(&incoming.size,active_count);}";
+             std::borrow::Cow::Owned(s.replace(old,new))
+         }else{source};
+         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+@@ -675,7 +690,7 @@
+         if let Some(error) = pollster::block_on(guard.pop()) {
+             return Err(error.into());
+         }
+-        Ok(Self { gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, intersect, shade, shadow, sum, pixels, depth, adaptive, sample: 0 })
++        Ok(Self { gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, intersect, shade, shadow, sum, pixels, depth, adaptive, adaptive_count, sample: 0 })
+     }
+     fn wait(&self, index: wgpu::SubmissionIndex) -> Result<()> {
+         if let Err(error) = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(Duration::from_secs(30)) }) {
+@@ -686,7 +701,8 @@
+     }
+     pub(super) fn pass(&mut self) -> Result<()> {
+         self.gpu.ensure_available()?;
+-        let block_count = self.pixels.div_ceil(64);
++        let active=if self.adaptive.is_some() && self.sample>=24 {self.adaptive_count}else{self.pixels};
++        let block_count = active.div_ceil(64);
+         let dispatch = |encoder: &mut wgpu::CommandEncoder, group: &wgpu::BindGroup, pipeline: &wgpu::ComputePipeline| {
+             let mut pass = encoder.begin_compute_pass(&Default::default());
+             pass.set_pipeline(pipeline);
+@@ -696,7 +712,6 @@
+         let queue = &self.gpu.queue;
+         queue.write_buffer(&self.params, 124, &self.sample.to_le_bytes());
+         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+-        if self.adaptive.is_some() && self.sample>=24 {encoder.clear_buffer(&self.q0,0,Some(4));}
+         dispatch(&mut encoder, &self.even, &self.primary);
+         for b in 0..self.depth {
+             let (bind, next) = if b % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) };

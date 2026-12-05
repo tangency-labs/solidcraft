@@ -1,0 +1,96 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -468,7 +468,40 @@
+         mesh,
+     })
+ }
++/// A rare F32 cross product can become zero by subtracting two long
++/// nearly equal edges, even though its three packed positions are distinct.
++/// Cyclic rotation preserves winding and positions; check its oriented
++/// f32 area against the f64 capture before using it. Never fabricate the
++/// triangle or recover a collapsed pair of stored vertices.
++fn stable_narrow_triangle<T: Copy>(p: [V3;3], capture: [Vec3;3], indices: [T;3]) -> Option<([V3;3], [T;3], V3)> {
++    let cross64=(capture[1]-capture[0]).cross(capture[2]-capture[0]);
++    let area_sq=cross64.dot(cross64);
++    if !area_sq.is_finite() || area_sq <= 1e-20 { return None; }
++    let rotate = [(1,2,0), (2,0,1)];
++    let mut best = None;
++    let mut max_error_sq = area_sq / 64.0; // 12.5% relative vector error, not a feature-size claim.
++    for (a,b,c) in rotate {
++        let q = [p[a],p[b],p[c]];
++        let normal = cross(sub(q[1],q[0]),sub(q[2],q[0]));
++        if dot(normal,normal) <= 1e-20 { continue; }
++        let diff = Vec3::new(f64::from(normal[0]),f64::from(normal[1]),f64::from(normal[2])) - cross64;
++        let error = diff.dot(diff);
++        if error < max_error_sq {
++            max_error_sq=error;
++            best=Some((q,[indices[a],indices[b],indices[c]],normal));
++        }
++    }
++    best
++}
++
+ fn lower_scene(scene: &ProductScene, origin: Vec3, n: usize, compensation: bool, optical: &mut [OpticalVolume], cancel: &CancelToken) -> Result<Vec<Triangle>> {
++    lower_scene_profile(scene, origin, n, compensation, optical, cancel, false)
++}
++
++fn lower_scene_profile(
++    scene: &ProductScene, origin: Vec3, n: usize, compensation: bool, optical: &mut [OpticalVolume],
++    cancel: &CancelToken, extended_opaque_narrow_triangles: bool,
++) -> Result<Vec<Triangle>> {
+     let mut triangles = Vec::new();
+     triangles.try_reserve_exact(n).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
+     for (index, body) in scene.meshes.iter().enumerate() {
+@@ -501,18 +534,27 @@
+                 cancel.check()?;
+             }
+             let mut p = [[0.0; 3]; 3];
+-            for (dst, id) in p.iter_mut().zip(t) {
+-                *dst = bounded(*body.mesh.positions.get(*id as usize).ok_or_else(|| scene_error("invalid triangle vertex"))? - origin)?;
++            let mut captured=[Vec3::ZERO;3];
++            for ((dst,src), id) in p.iter_mut().zip(captured.iter_mut()).zip(t) {
++                *src = *body.mesh.positions.get(*id as usize).ok_or_else(|| scene_error("invalid triangle vertex"))?;
++                *dst = bounded(*src - origin)?;
+             }
+-            let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
++            let mut corner_indices = *t;
++            let mut n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+             if dot(n, n) <= 1e-20 {
+-                return Err(scene_error("degenerate triangle in experimental Render v2 capture"));
++                let restored = if extended_opaque_narrow_triangles && glass_here.is_none() {
++                    stable_narrow_triangle(p,captured,corner_indices)
++                } else { None };
++                let Some((q,ids,normal))=restored else {
++                    return Err(scene_error(format!("degenerate triangle in experimental Render v2 capture: {} triangle {i}",body.name)));
++                };
++                (p,corner_indices,n)=(q,ids,normal);
+             }
+             let finish = body.mesh.tri_face.get(i).and_then(|face| faces.get(face)).copied().unwrap_or(base);
+             let mut shading = [[0.0; 3]; 3];
+             if finish.ggx_alpha > 0.0 {
+                 let ng = n.map(|x| x / dot(n, n).sqrt());
+-                let authored = t.map(|id| body.mesh.normals.get(id as usize).copied()
++                let authored = corner_indices.map(|id| body.mesh.normals.get(id as usize).copied()
+                     .and_then(|v| v.normalized()).map(vec));
+                 if let [Some(a), Some(b), Some(c)] = authored {
+                     let normals = [a, b, c];
+@@ -775,7 +817,8 @@
+         let (studio, d, rgb) = lighting(o, request.camera.target)?;
+         let mut glass = optical_volumes(scene, request, o)?;
+         let _ = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+-        let _ = lower_scene(scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation, &mut glass, cancel)?;
++        let _ = lower_scene_profile(scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
++            &mut glass, cancel, self.workload==Workload::ExtendedAuthored)?;
+         let _ = camera(request, o, &studio, d, rgb, &glass)?;
+         cancel.check()
+     }
+@@ -785,7 +828,8 @@
+         let (studio, d, rgb) = lighting(o, request.camera.target)?;
+         let mut glass = optical_volumes(&scene, &request, o)?;
+         let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+-        let geometry = lower_scene(&scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation, &mut glass, &cancel)?;
++        let geometry = lower_scene_profile(&scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
++            &mut glass, &cancel, self.workload==Workload::ExtendedAuthored)?;
+         let camera = camera(&request, o, &studio, d, rgb, &glass)?;
+         let texture_data=request.textures.as_deref().map(|maps|textured::pack(&self.gpu,maps,scene.meshes.len(),request.camera.target,&cancel,self.workload.atlas())).transpose()?;
+         drop(scene);

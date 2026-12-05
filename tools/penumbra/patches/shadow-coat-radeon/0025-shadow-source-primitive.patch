@@ -1,0 +1,23 @@
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -273,7 +273,7 @@
+                     // Reconstructing the hit from a distant F32 camera
+                     // can put its origin behind the source despite EPS.
+                     // Exclude only the previous triangle, never its body
+-                    // or adjacent surfaces; primary/shadow pass MISS.
++                    // or adjacent surfaces; primary visibility passes MISS.
+                     if index==excluded {continue;}
+                     dist=triangle_hit(t,o,d,result.distance);
+                     take=dist<result.distance;
+@@ -855,7 +855,10 @@
+     if id.x>=atomicLoad(&incoming.size){return;}
+     let i=incoming.ids[id.x];var ray=rays[i];
+     if ray.state.z==0u {return;}
+-    let h=trace(ray.o.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,true,0.0,MISS);ray.state.w|=h.error;
++    // Only opaque shade schedules a shadow ray. The same source
++    // triangle cannot occlude its outward segment, but any other
++    // triangle (even on the same captured body) still can.
++    let h=trace(ray.o.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,true,0.0,ray.state.y);ray.state.w|=h.error;
+     if h.index==MISS && h.error==0u {ray.value=vec4(ray.value.xyz+ray.shadow.xyz,ray.value.w);}
+     rays[i]=ray;
+ }

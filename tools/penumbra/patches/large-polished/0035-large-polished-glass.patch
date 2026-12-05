@@ -1,0 +1,227 @@
+--- a/crates/gpu/src/wavefront/closed_mesh.rs
++++ b/crates/gpu/src/wavefront/closed_mesh.rs
+@@ -12,6 +12,10 @@
+ use robust::{Coord3D, orient3d};
+ 
+ pub(super) const MAX_FACES: usize = 128;
++pub(super) const LARGE_FACES: usize = 5120;
++// Includes up to 1 MiB for ContactIndex as well as positions, incidence,
++// exact plane keys and traversal temporaries. Charged in the image admission.
++pub(super) const LARGE_PREPARATION_BYTES: u64 = 8 << 20;
+ 
+ fn invalid(detail: &str) -> JobError {
+     JobError::new(ErrorCode::InvalidScene, format!("Penumbra closed mesh: {detail}"))
+@@ -63,17 +67,19 @@
+ // retained coordinates. Exact, inclusive boxes keep seam/vertex contacts.
+ fn first_contact(raw: &[[Vec3; 3]], cancel: &CancelToken) -> Result<(bool, usize)> {
+     const INDEX_SCALE: f64 = 16_777_216.0;
+-    const INDEX_CAP: u64 = 32 * 1024;
+-    const BUILD_STEPS: usize = 4096;
+-    const QUERY_STEPS: usize = MAX_FACES * (2 * MAX_FACES);
++    let (index_cap, build_steps, query_steps) = if raw.len() > MAX_FACES {
++        (1 << 20, 120_000, 2_000_000usize)
++    } else {
++        (32 * 1024, 4096, MAX_FACES * (2 * MAX_FACES))
++    };
+     let scale = |t: [Vec3; 3]| t.map(|p| p * INDEX_SCALE);
+     let exhausted = || JobError::new(ErrorCode::LimitExceeded, "Penumbra closed mesh: contact index budget exhausted");
+-    if ContactIndex::required_bytes(raw.len())? > INDEX_CAP {
++    if ContactIndex::required_bytes(raw.len())? > index_cap {
+         return Err(exhausted());
+     }
+     let mut index = ContactIndex::new(raw.len())?;
+     let mut ready = false;
+-    for _ in 0..BUILD_STEPS {
++    for _ in 0..build_steps {
+         if index.step(|i| raw.get(i).copied().map(scale), cancel)? {
+             ready = true;
+             break;
+@@ -82,7 +88,7 @@
+     if !ready {
+         return Err(exhausted());
+     }
+-    let mut budget = QUERY_STEPS;
++    let mut budget = query_steps;
+     let mut exact_pairs = 0;
+     for (i, &triangle) in raw.iter().enumerate() {
+         let mut query = index.query(scale(triangle))?;
+@@ -206,6 +212,23 @@
+     if !(13..=MAX_FACES).contains(&input.len()) {
+         return Err(invalid("requires 13..128 retained triangles"));
+     }
++    certify_topology(input, eye, lo, hi, cancel)
++}
++
++pub(super) fn certify_large(
++    input: &[[V3;3]], eye: V3, lo: V3, hi: V3, cancel: &CancelToken,
++) -> Result<Vec<f32>> {
++    cancel.check()?;
++    if !(MAX_FACES+1..=LARGE_FACES).contains(&input.len()) {
++        return Err(invalid("large glass requires 129..5120 retained triangles"));
++    }
++    certify_topology(input, eye, lo, hi, cancel)?;
++    lattice_plane_ids(input, cancel)?.ok_or_else(|| JobError::new(ErrorCode::LimitExceeded,
++        "Penumbra large glass requires the bounded exact interface-plane lattice"))
++}
++
++fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &CancelToken) -> Result<()> {
++    cancel.check()?;
+     if (0..3).any(|k| lo[k] < -256.0 || hi[k] > 256.0 || hi[k] - lo[k] < 0.25)
+         || !(0..3).any(|k| eye[k] < lo[k] - 0.01 || eye[k] > hi[k] + 0.01)
+     {
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -105,6 +105,15 @@
+     }))
+ }
+ 
++/// Single large polished shell qualification only; not registered by the app.
++#[doc(hidden)]
++pub fn large_polished_glass_benchmark_host() -> Result<ImageHost> {
++    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor {
++        gpu, caustic: None, workload: Workload::LargePolishedGlass, layout: None,
++    }))
++}
++
+ /// Separate, exact-fixture host; do not register this in the application.
+ /// The experimental executor must still be explicitly requested per render.
+ #[doc(hidden)]
+@@ -163,6 +172,7 @@
+     LargeAtlas,
+     Combined,
+     ExtendedAuthored,
++    LargePolishedGlass,
+ }
+ 
+ impl Workload {
+@@ -173,6 +183,7 @@
+             Self::LargeAtlas => ATLAS_BENCHMARK_TRIANGLES,
+             Self::Combined => COMBINED_BENCHMARK_TRIANGLES,
+             Self::ExtendedAuthored => EXTENDED_AUTHORED_TRIANGLES,
++            Self::LargePolishedGlass => 8192,
+         }
+     }
+ 
+@@ -188,12 +199,12 @@
+         match self {
+             Self::ExtendedAuthored => textured::AtlasPolicy::ExtendedAuthored,
+             Self::LargeAtlas | Self::Combined => textured::AtlasPolicy::Benchmark,
+-            Self::Standard | Self::LargeGeometry => textured::AtlasPolicy::Standard,
++            Self::Standard | Self::LargeGeometry | Self::LargePolishedGlass => textured::AtlasPolicy::Standard,
+         }
+     }
+ 
+     fn maps_allowed(self) -> bool {
+-        self != Self::LargeGeometry
++        !matches!(self, Self::LargeGeometry | Self::LargePolishedGlass)
+     }
+ }
+ 
+@@ -375,7 +386,7 @@
+ }
+ // Keep in lockstep with the WGSL uniform array and six reserved hit IDs per slot.
+ const OPTICAL_VOLUME_CAP: usize = 4;
+-fn optical_volumes(scene: &ProductScene, request: &ImageRequest, o: JobOptions) -> Result<Vec<OpticalVolume>> {
++fn optical_volumes(scene: &ProductScene, request: &ImageRequest, o: JobOptions, workload: Workload) -> Result<Vec<OpticalVolume>> {
+     if !scene.has_transmission() {
+         return Ok(Vec::new());
+     }
+@@ -387,13 +398,13 @@
+     if candidates.len() > OPTICAL_VOLUME_CAP {
+         return Err(scene_error("Penumbra admits at most four certified optical bodies"));
+     }
+-    let volumes = candidates.into_iter().map(|index| optical_volume(scene, index, request, o)).collect::<Result<Vec<_>>>()?;
++    let volumes = candidates.into_iter().map(|index| optical_volume(scene, index, request, o, workload)).collect::<Result<Vec<_>>>()?;
+     if volumes.len() != 1 && volumes.iter().any(|v| v.mesh) {
+         return Err(scene_error("Penumbra permits one general closed mesh without other optical volumes"));
+     }
+     Ok(volumes)
+ }
+-fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o: JobOptions) -> Result<OpticalVolume> {
++fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o: JobOptions, workload: Workload) -> Result<OpticalVolume> {
+     let b = &scene.meshes[index];
+     let dielectric = b.transmission.ok_or_else(|| scene_error("missing whole-body optics"))?;
+     let valid_surface = |surface: OpaqueSurface| surface.clear_coat().is_none() && !surface.has_flakes() && surface.metallic() == 0.0;
+@@ -416,7 +427,8 @@
+     }
+ 
+     let n = b.mesh.triangles.len();
+-    let mesh = (13..=closed_mesh::MAX_FACES).contains(&n);
++    let mesh_cap = if workload == Workload::LargePolishedGlass { closed_mesh::LARGE_FACES } else { closed_mesh::MAX_FACES };
++    let mesh = (13..=mesh_cap).contains(&n);
+     if !mesh && !matches!(n, 8 | 12) {
+         return Err(scene_error("Penumbra glass requires a certified cuboid, triangular prism, or bounded closed mesh"));
+     }
+@@ -587,8 +599,13 @@
+         if let Some(glass) = glass_here {
+             let vertices: Vec<_> = triangles[start..].iter().map(|t| t.vertices).collect();
+             if glass.mesh {
+-                closed_mesh::certify(&vertices, glass.eye, glass.lo, glass.hi, cancel)?;
+-                for (t, id) in triangles[start..].iter_mut().zip(closed_mesh::plane_ids(&vertices, cancel)?) {
++                let plane_ids = if vertices.len() > closed_mesh::MAX_FACES {
++                    closed_mesh::certify_large(&vertices, glass.eye, glass.lo, glass.hi, cancel)?
++                } else {
++                    closed_mesh::certify(&vertices, glass.eye, glass.lo, glass.hi, cancel)?;
++                    closed_mesh::plane_ids(&vertices, cancel)?
++                };
++                for (t, id) in triangles[start..].iter_mut().zip(plane_ids) {
+                     t.brush[0] = id; // disjoint from the opaque GGX brush lane
+                 }
+             } else if vertices.len() == 8 {
+@@ -723,7 +740,7 @@
+                 Availability::Unavailable { reason: "experimental Render v2 device is unavailable".into() }
+             },
+             limits: RenderLimits {
+-                max_pixels: if self.workload.large_atlas() { BENCHMARK_MAX_PIXELS } else { LIMITS.max_pixels },
++                max_pixels: if self.workload.large_atlas() || self.workload==Workload::LargePolishedGlass { BENCHMARK_MAX_PIXELS } else { LIMITS.max_pixels },
+                 max_scratch_bytes: self.memory_limit_bytes(),
+                 ..LIMITS
+             },
+@@ -774,6 +791,18 @@
+             return Err(JobError::new(ErrorCode::LimitExceeded,
+                 "Penumbra large-atlas benchmark requires opaque pinhole work at up to 131072 pixels, 48 samples, and 12 bounces"));
+         }
++        if self.workload == Workload::LargePolishedGlass {
++            if pixels > BENCHMARK_MAX_PIXELS || o.samples > BENCHMARK_MAX_SAMPLES || o.max_depth > BENCHMARK_MAX_DEPTH
++                || o.lens.is_some() || request.textures.is_some() || scene.meshes.len() > 16 {
++                return Err(JobError::new(ErrorCode::LimitExceeded,
++                    "Penumbra large polished glass requires pinhole, no maps, at most 16 bodies, 131072 pixels, 48 samples, 12 bounces"));
++            }
++            let mut media = scene.meshes.iter().filter(|b| b.transmission.is_some());
++            if !media.next().is_some_and(|b| (closed_mesh::MAX_FACES+1..=closed_mesh::LARGE_FACES).contains(&b.mesh.triangles.len()))
++                || media.next().is_some() {
++                return Err(scene_error("Penumbra large polished glass requires exactly one optical body with 129..5120 triangles"));
++            }
++        }
+         // Binding-level caps and total admission answer different questions.
+         // Each buffer must fit independently even when the host lease fits.
+         let binding_limit = self.gpu.geometry_binding_limit();
+@@ -782,7 +811,8 @@
+         }
+         let geometry_bytes = triangles * 164 + vertices * 48 + faces * 256;
+         let pixel_scratch_bytes = pixels * 240;
+-        let optical_bytes = if self.caustic.is_some() { 2 * (16 + 128 * 128 * 4) } else { 0 };
++        let optical_bytes = if self.caustic.is_some() { 2 * (16 + 128 * 128 * 4) }
++            else if self.workload==Workload::LargePolishedGlass { closed_mesh::LARGE_PREPARATION_BYTES } else { 0 };
+         let texture_bytes = if let Some(maps)=request.textures.as_deref() {
+             if self.caustic.is_some() || !self.workload.maps_allowed() {
+                 return Err(invalid("Penumbra planar maps are only admitted on experimental hosts with planar-map storage"));
+@@ -815,7 +845,7 @@
+         let limits = self.admit(scene, request, o)?;
+         if let Some(maps) = request.textures.as_deref() { textured::certify_dielectric_metallic(maps, scene, cancel)?; }
+         let (studio, d, rgb) = lighting(o, request.camera.target)?;
+-        let mut glass = optical_volumes(scene, request, o)?;
++        let mut glass = optical_volumes(scene, request, o, self.workload)?;
+         let _ = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+         let _ = lower_scene_profile(scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
+             &mut glass, cancel, self.workload==Workload::ExtendedAuthored)?;
+@@ -826,7 +856,7 @@
+         let limits = self.admit(&scene, &request, o)?;
+         if let Some(maps) = request.textures.as_deref() { textured::certify_dielectric_metallic(maps, &scene, &cancel)?; }
+         let (studio, d, rgb) = lighting(o, request.camera.target)?;
+-        let mut glass = optical_volumes(&scene, &request, o)?;
++        let mut glass = optical_volumes(&scene, &request, o, self.workload)?;
+         let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+         let geometry = lower_scene_profile(&scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
+             &mut glass, &cancel, self.workload==Workload::ExtendedAuthored)?;

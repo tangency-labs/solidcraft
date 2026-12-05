@@ -11,6 +11,7 @@ mod curve_display;
 pub mod film;
 mod gif;
 pub mod glass_model;
+pub mod cad_wear;
 pub mod job;
 pub mod lighting;
 pub mod mapping;
@@ -40,6 +41,21 @@ pub use backend::BackendId;
 pub use backend::ExecutorDescriptor;
 pub use backend::ExecutorId;
 pub use backend::MAX_RENDER_ID_BYTES;
+
+/// Penumbra's canonical executor identity in registry and render job metadata.
+pub const PENUMBRA_EXECUTOR_ID: &str = "penumbra";
+
+/// Deprecated Rust symbol retained for source compatibility.
+#[deprecated(note = "use PENUMBRA_EXECUTOR_ID")]
+pub const EXPERIMENTAL_WAVEFRONT_V2_ID: &str = PENUMBRA_EXECUTOR_ID;
+
+/// Legacy input spelling kept for scripts and saved-job launches.
+pub const LEGACY_PENUMBRA_SELECTOR: &str = "wavefront_v2";
+
+/// Accept both wire spellings, while reporting only the canonical executor ID.
+pub fn is_penumbra_selector(s: Option<&str>) -> bool {
+    matches!(s, Some(PENUMBRA_EXECUTOR_ID | LEGACY_PENUMBRA_SELECTOR))
+}
 pub use backend::RenderFeature;
 pub use backend::RenderFormat;
 pub use backend::RenderLimits;
@@ -94,3 +110,5 @@ pub const SURF_001_ROUGHNESS_PATH: &str =
 pub const SURF_001_METALLIC: &[u8] = include_bytes!("../inputs/assets/render/starter/materials/exports/SURF-001/metallic.png");
 /// Path for file-based readers of `crates/render/inputs/assets/render/starter/materials/exports/SURF-001/metallic.png`.
 pub const SURF_001_METALLIC_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/inputs/assets/render/starter/materials/exports/SURF-001/metallic.png");
+
+pub mod denoise_guard;

@@ -260,6 +260,14 @@ impl AgingStack {
         Ok(())
     }
     pub fn validate_scene(&self, scene: &ProductScene) -> Result<()> {
+        self.validate_scene_with_optical_bypass(scene, false)
+    }
+    /// Penumbra lowers body-level transmission before any opaque aging work.
+    /// Keep the legacy GPU and CPU admission contracts unchanged.
+    pub fn validate_penumbra_scene(&self, scene: &ProductScene) -> Result<()> {
+        self.validate_scene_with_optical_bypass(scene, true)
+    }
+    fn validate_scene_with_optical_bypass(&self, scene: &ProductScene, optical_bypass: bool) -> Result<()> {
         self.validate()?;
         for layer in self.iter().filter(|layer| layer.active()) {
             if let Some(target) = layer.target {
@@ -273,6 +281,13 @@ impl AgingStack {
             }
             for (index, body) in scene.meshes.iter().enumerate() {
                 if body.name.starts_with("__render_stage__/") || layer.target.is_some_and(|t| t.body_index as usize != index) {
+                    continue;
+                }
+                // Global layers never shade a fully transmissive body. Do
+                // not charge its unrelated extent against an opaque mask's
+                // periodic precision. With face overrides, conservatively
+                // keep the cap: one of those faces may be opaque.
+                if optical_bypass && layer.target.is_none() && body.transmission.is_some() && body.faces.is_empty() {
                     continue;
                 }
                 let bounds = body.mesh.bounds();
@@ -392,6 +407,63 @@ mod tests {
         let name = BodyName::new("Módulo Ω").unwrap();
         assert_eq!(serde_json::from_str::<BodyName>(&serde_json::to_string(&name).unwrap()).unwrap(), name);
     }
+    #[test]
+    fn penumbra_global_aging_skips_only_pure_transmission_and_legacy_is_unchanged() {
+        use solidcraft_geom::{Aabb3, Mesh};
+        use solidcraft_kernel_api::Vec3;
+        use std::sync::Arc;
+
+        fn plate(name: &str, width: f64) -> crate::ProductMesh {
+            crate::ProductMesh {
+                name: name.into(),
+                mesh: Arc::new(Mesh {
+                    positions: vec![Vec3::ZERO, Vec3::new(width, 0., 0.), Vec3::Y],
+                    triangles: vec![[0, 1, 2]],
+                    tri_face: vec![0],
+                    ..Default::default()
+                }),
+                color: [128; 3],
+                opacity: 1.0,
+                surface: None,
+                transmission: None,
+                faces: Vec::new(),
+            }
+        }
+
+        let mut glass = plate("Wide glass", 100.);
+        glass.transmission = Some(crate::transmission::Transmission::new(Vec3::ZERO, Some(2.)).unwrap());
+        let mut scene = ProductScene {
+            bounds: Aabb3::EMPTY,
+            meshes: vec![plate("Small weathered finish", 4.), glass.clone()],
+        };
+        let mut stack = AgingStack::default();
+        stack.push(AgingLayer { scale_mm: 0.01, ..AgingLayer::preset(AgingKind::Dust) }).unwrap();
+        stack.validate_penumbra_scene(&scene).unwrap();
+        assert!(stack.validate_scene(&scene).unwrap_err().message.contains("4096 repeats"));
+
+        // The large bounding box must still count for an entirely opaque
+        // body or when the transparent body has a potentially opaque face.
+        scene.meshes[1].transmission = None;
+        assert!(stack.validate_penumbra_scene(&scene).unwrap_err().message.contains("4096 repeats"));
+        scene.meshes[1] = glass;
+        scene.meshes[1].faces.push(crate::FaceAppearance {
+            face: 0,
+            color: [96; 3],
+            opacity: 1.0,
+            surface: None,
+            transmission: None,
+        });
+        assert!(stack.validate_penumbra_scene(&scene).unwrap_err().message.contains("4096 repeats"));
+
+        // Explicit glass targets must still fail before any bounds exception.
+        scene.meshes[1].faces.clear();
+        stack.get_mut(0).unwrap().target = Some(BodyTarget {
+            body_index: 1,
+            body_name: BodyName::new("Wide glass").unwrap(),
+        });
+        assert!(stack.validate_penumbra_scene(&scene).unwrap_err().message.contains("explicit glass"));
+    }
+
     #[test]
     fn periodic_rebasing_and_disabled_layers_have_exact_boundaries() {
         let mut stack = AgingStack::default();

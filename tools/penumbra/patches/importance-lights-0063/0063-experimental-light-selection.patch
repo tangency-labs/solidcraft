@@ -1,0 +1,217 @@
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -351,6 +351,7 @@
+ }
+ 
+ pub(super) struct Device {
++    importance_lights: bool,
+     pub(super) info: wgpu::AdapterInfo,
+     healthy: Arc<AtomicBool>,
+     device: wgpu::Device,
+@@ -362,6 +363,11 @@
+     }
+     pub(super) fn open_normal() -> Result<Self> {
+         Self::open_device(7,6)
++    }
++    pub(super) fn open_importance_lights() -> Result<Self> {
++        let mut engine=Self::open_normal()?;
++        engine.importance_lights=true;
++        Ok(engine)
+     }
+     pub(super) fn open_optical_fixture() -> Result<Self> {
+         Self::open_with_storage_buffers(7)
+@@ -391,7 +397,7 @@
+             lost.store(false, Ordering::Release);
+             log::warn!("experimental Render v2 device lost ({reason:?}): {message}");
+         });
+-        Ok(Self { info: adapter.get_info(), device, queue, healthy })
++        Ok(Self { info: adapter.get_info(), device, queue, healthy, importance_lights: false })
+     }
+     pub(super) fn supports_texture_storage(&self) -> bool {
+         self.device.limits().max_storage_buffers_per_shader_stage>=7
+@@ -558,6 +564,11 @@
+         } else {
+             std::borrow::Cow::Borrowed(SHADER)
+         };
++        let source = if gpu.importance_lights {
++            let from="const IMPORTANCE_LIGHTS: bool = false;";
++            if !source.contains(from) {return Err("missing light selection probe switch".into());}
++            std::borrow::Cow::Owned(source.replace(from,"const IMPORTANCE_LIGHTS: bool = true;"))
++        } else {source};
+         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+         let module =
+             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wavefront proof"), source: wgpu::ShaderSource::Wgsl(source) });
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -49,6 +49,16 @@
+ /// Explicit, native opt-in. The application does not call this constructor yet.
+ pub fn host() -> Result<ImageHost> {
+     Ok(host_layout_diagnostics(true)?.0)
++}
++
++/// Experimental direct-light proposal only, not registered with the application.
++#[doc(hidden)]
++pub fn importance_lights_benchmark_host() -> Result<ImageHost> {
++    let gpu=Arc::new(Device::open_importance_lights().map_err(device_error)?);
++    let layout=Arc::new(LayoutCache::default());
++    ImageHost::with_executor(Arc::new(Executor {
++        gpu, caustic: None, workload: Workload::Standard, layout: Some((layout,true)),
++    }))
+ }
+ 
+ /// Native acceptance/test constructor. Diagnostic telemetry does not affect output.
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -52,6 +52,40 @@
+ const EPS: f32 = 1e-5;
+ const PI: f32 = 3.141592653589793;
+ const FAR: f32 = 1e30;
++const IMPORTANCE_LIGHTS: bool = false;
++struct LightChoice { index:u32, inverse_pmf:f32 }
++fn choose_studio_light(hit:vec3<f32>,n:u32,draw:f32)->LightChoice {
++    let uniform=LightChoice(min(u32(draw*f32(n)),n-1u),f32(n));
++    if !IMPORTANCE_LIGHTS || n<=1u {return uniform;}
++    var proxy:array<f32,16>;
++    var total=0.0;
++    for(var i=0u;i<n;i++){
++        let e=studio.lights[i];
++        let displacement=e.position.xyz-hit;
++        let area=max(0.0,e.position.w);
++        let peak=max(e.rgb.x,max(e.rgb.y,e.rgb.z));
++        let geometry=max(1e-12,dot(displacement,displacement)+0.25*area);
++        let w=peak*area/geometry;
++        proxy[i]=w;
++        total+=w;
++    }
++    if !(total>0.0) {return uniform;}
++    // Mixed uniform support keeps dim, occluded or very distant lights
++    // sampled, while still concentrating most samples on strong panels.
++    let floor=0.125/f32(n);
++    let scale=0.875/total;
++    var cdf=0.0;
++    var index=0u;
++    var pmf=0.0;
++    for(var i=0u;i<n;i++){
++        index=i;
++        pmf=floor+scale*proxy[i];
++        cdf+=pmf;
++        if draw<cdf {break;}
++    }
++    return LightChoice(index,1.0/pmf);
++}
++
+ 
+ fn random(state: ptr<function,u32>) -> f32 {
+     *state = (*state)*747796405u+2891336453u;
+@@ -988,8 +1022,9 @@
+     if count>0u {
+         // Independent PCG stream; transport dimensions and the legacy branch are unchanged.
+         var direct_rng=hash32(ray.state.x ^ 0x4c494748u);
+-        let index=min(u32(random(&direct_rng)*f32(count)),count-1u);
+-        let light=studio.lights[index];
++        let draw=random(&direct_rng);
++        let pick=choose_studio_light(ray.hit.xyz,count,draw);
++        let light=studio.lights[pick.index];
+         let area=light.position.w;
+         let ab=vec2<f32>(random(&direct_rng),random(&direct_rng))*2.0-1.0;
+         var destination=vec4(light.position.xyz+light.u.xyz*ab.x+light.v.xyz*ab.y,1.0);
+@@ -1039,17 +1074,17 @@
+                 if end>2.0*EPS {
+                     ray.shadow_segment=vec4(segment/end,end-EPS);
+                     if opaque_coat {
+-                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_coated_opaque(ggx_frame,v,omega,albedo,dielectric_f0,t.glass.xyz,ms_blend)*(f32(count)*geometry),0);
++                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_coated_opaque(ggx_frame,v,omega,albedo,dielectric_f0,t.glass.xyz,ms_blend)*(pick.inverse_pmf*geometry),0);
+                     } else if opaque_dielectric {
+-                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_opaque_dielectric(ggx_frame,v,omega,albedo,dielectric_f0)*(f32(count)*geometry),0);
++                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_opaque_dielectric(ggx_frame,v,omega,albedo,dielectric_f0)*(pick.inverse_pmf*geometry),0);
+                     } else if mixed_metal {
+                         let diffuse=albedo*(cs/PI);
+                         let specular=eval_conductor(ggx_frame,v,omega,albedo)+ggx_multiple(ggx_frame,v,omega,albedo,ms_blend);
+-                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*mix(diffuse,specular,metallic)*(f32(count)*geometry),0);
++                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*mix(diffuse,specular,metallic)*(pick.inverse_pmf*geometry),0);
+                     } else if ggx>0.0 {
+-                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*(eval_conductor(ggx_frame,v,omega,albedo)+ggx_multiple(ggx_frame,v,omega,albedo,ms_blend))*(f32(count)*geometry),0);
++                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*(eval_conductor(ggx_frame,v,omega,albedo)+ggx_multiple(ggx_frame,v,omega,albedo,ms_blend))*(pick.inverse_pmf*geometry),0);
+                     } else {
+-                        ray.shadow=vec4(ray.weight.xyz*light.rgb.xyz*(f32(count)*geometry*cs/PI),0);
++                        ray.shadow=vec4(ray.weight.xyz*light.rgb.xyz*(pick.inverse_pmf*geometry*cs/PI),0);
+                     }
+                     ray.state.z=1u;
+                 }
+--- /dev/null
++++ b/crates/gpu/examples/penumbra_studio_light_proposal.rs
+@@ -0,0 +1,74 @@
++//! Native multi-panel direct light proposal qualification.
++use serde_json::json;
++use solidcraft_engine::{Session, product_scene};
++use solidcraft_gpu::wavefront;
++use solidcraft_render::{ProductScene,job::{CancelToken,ImageRequest,JobId,JobOptions,Phase,ImageHost}};
++use std::{error::Error,fs,path::Path,time::Duration};
++
++fn capture(h:&ImageHost,out:&Path,key:&str,i:u64,s:ProductScene,r:&ImageRequest,p:JobOptions)
++    ->Result<(),Box<dyn Error>> {
++    let t=std::time::Instant::now();
++    let prepared=h.prepare_submission(s,r.clone(),p,None,CancelToken::default())?;
++    let task=h.submit_prepared(JobId{session:63,serial:i,generation:1},1,prepared)?;
++    let st=task.wait_timeout(Duration::from_secs(60))?;
++    if st.progress.phase!=Phase::Completed{return Err(format!("{key} {:?}",st.error).into());}
++    let frame=task.frame()?.ok_or("no frame")?;
++    fs::write(out.join(format!("{key}.png")),frame.png())?;
++    fs::write(out.join(format!("{key}.exr")),frame.linear_exr().ok_or("no linear master")?)?;
++    fs::write(out.join(format!("{key}.ms")),format!("{:.3}",t.elapsed().as_secs_f64()*1000.))?;
++    Ok(())
++}
++fn panels(mode:&str)->Vec<serde_json::Value>{
++    if mode=="single"{
++        return vec![json!({"center":[0.,-23.,27.],"u":[4.,0.,0.],"v":[0.,-4.,0.],"radiance":[140.,110.,90.]})]
++    }
++    let mut list=Vec::new();
++    for i in 0..4 {
++        let x=f64::from(i%2)*37.-18.5;
++        let y=f64::from(i/2)*29.-25.;
++        let power=if mode=="balance" {12.} else if i==1 {180.} else if i==3 {45.} else {1.8};
++        list.push(json!({"center":[x,y,25.+f64::from(i%3)*3.],"u":[2.8,0.,0.],"v":[0.,-2.8,0.],
++            "radiance":[power,(0.68+0.07*f64::from(i%4))*power,(0.92-0.09*f64::from(i%4))*power]}));
++    }
++    list
++}
++fn settings(spec:&[serde_json::Value],n:u32,seed:u32)->Result<JobOptions,serde_json::Error>{
++    serde_json::from_value(json!({"samples":n,"seed":seed,"max_depth":1,"linear_exr":true,"exposure_ev":0.0,
++      "lighting":{"environment":[0,0,0],"area_lights":spec}}))
++}
++fn main()->Result<(),Box<dyn Error>>{
++    let argv:Vec<_>=std::env::args_os().collect();
++    if argv.len()!=3{return Err("usage: importance NEW_OUTPUT all|quick".into());}
++    let out=Path::new(&argv[1]);fs::create_dir(out)?;
++    let hw=argv[2]=="all";
++    if !hw && argv[2]!="quick" {return Err("unknown evaluation profile".into());}
++    let mut design=Session::default();
++    design.execute("solid.box",&json!({"length":128,"width":128,"height":3,"corner":[-64.,-64.,-3.],"body_name":"Neutral receiver"}))?;
++    design.execute("appearance.assign",&json!({"bodies":["Neutral receiver"],"color":"#b9b9b9","opacity":1}))?;
++    let scene=product_scene::extract(&design)?;
++    let r:ImageRequest=serde_json::from_value(json!({"width":108,"height":80,"transparent_background":true,"background":[0,0,0],
++       "camera":{"target":[0,0,0],"yaw":0.,"pitch":std::f64::consts::FRAC_PI_2,"distance":76,"fov":0.}}))?;
++    let main=wavefront::host()?;
++    let skill=wavefront::importance_lights_benchmark_host()?;
++    let mut i=0;
++    for (name,h) in [("uniform",&main),("weighted",&skill)] {
++      i+=1; capture(h,out,&format!("single-{name}"),i,scene.clone(),&r,settings(&panels("single"),16,37)?)?;
++    }
++    let seeds:Vec<u32>=if hw{vec![37,211,587,821]}else{vec![37,211]};
++    for mode in if hw{vec!["skew","balance"]}else{vec!["skew"]}{
++      let lights=panels(mode);
++      for &seed in &seeds {
++        for (name,h) in [("uniform",&main),("weighted",&skill)] {
++          i+=1;capture(h,out,&format!("{mode}-{name}-{seed}"),i,scene.clone(),&r,settings(&lights,24,seed)?)?;
++        }
++      }
++      // Independent direct-only reference: render every panel in isolation,
++      // and add its linear signal. No reuse of the light-selection estimator.
++      if hw {
++        for (j,panel) in lights.iter().enumerate(){
++          i+=1;capture(&main,out,&format!("{mode}-panel-{j:02}"),i,scene.clone(),&r,settings(std::slice::from_ref(panel),256,1021+j as u32*7)?)?;
++        }
++      }
++    }
++    Ok(())
++}

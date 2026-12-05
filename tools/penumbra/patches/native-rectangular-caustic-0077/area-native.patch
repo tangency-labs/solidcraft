@@ -1,0 +1,46 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -258,6 +258,19 @@
+     ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
+ }
+ 
++/// Internal fixture for two certified rectangles with equal emitted power.
++#[doc(hidden)]
++#[derive(Clone,Copy,Debug)]
++pub enum OpusAreaLightFixture { Compact,Broad }
++
++/// Only accepts the corresponding immutable, external area-light irradiance.
++/// The optical fixture, not the camera integrator, owns the sole emitter.
++#[doc(hidden)]
++pub fn opus_area_light_fixture_host(flux_watts:Vec<f32>,aperture:OpusAreaLightFixture)->Result<ImageHost>{
++    let caustic=Some(caustic_receiver::Fixture::opus_area_light(flux_watts,aperture)?);
++    let gpu=Arc::new(Device::open_optical_fixture().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor{gpu,caustic,workload:Workload::Standard,layout:None}))
++}
+ /// Internal static-budget pilot using an independently measured, fixed sample map.
+ #[doc(hidden)]
+ pub fn opus_combined_adaptive_host(flux_watts: Vec<f32>,step:u32,yaw:i8,budget:Vec<u8>)->Result<ImageHost>{
+--- a/crates/gpu/src/wavefront/caustic_receiver.rs
++++ b/crates/gpu/src/wavefront/caustic_receiver.rs
+@@ -159,6 +159,21 @@
+         Self::from_flux(flux_watts,Screen::OpusPairedY { geometry })
+     }
+ 
++    pub(super) fn opus_area_light(flux: Vec<f32>, aperture:super::OpusAreaLightFixture) -> Result<Self> {
++        let expected=match aperture {
++            super::OpusAreaLightFixture::Compact => "9eae6658303dc9aee6b8fabd66e7111baf90a9df5b2cd3f5ca404778d1db034c",
++            super::OpusAreaLightFixture::Broad => "68f8e5fe7311e99feb97b1488b8a9037a31de998de655eaf5faaf87c3a27aa9f",
++        };
++        let mut digest=Sha256::new();
++        for v in &flux { digest.update(v.to_le_bytes()); }
++        if format!("{:x}",digest.finalize())!=expected {
++            return Err(invalid("Opus area-light fixture requires the matching certified irradiance"));
++        }
++        Self::from_flux(flux,Screen::OpusPairedY{
++            geometry:"966608cff5618b50d2d7fa24beea0eb47dd729831a3c662f9a73d1750fa1732e",
++        })
++    }
++
+     pub(super) fn opus_adaptive(flux: Vec<f32>, step:u32, yaw:i8, budget:Vec<u8>) -> Result<Self> {
+         let expected=match step {
+             0 => "e85de54b99dc2e7f53a19a86739ff250920dda68b417161f8587fc2f15904ea2",

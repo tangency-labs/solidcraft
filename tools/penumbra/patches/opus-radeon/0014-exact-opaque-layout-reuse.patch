@@ -1,0 +1,558 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -6,6 +6,8 @@
+ mod prism;
+ use core::{Device, Light, Run, Studio, Triangle, V3, cross, dot, sub, vec4};
+ #[doc(hidden)]
++pub use core::{LayoutCache, LayoutStats};
++#[doc(hidden)]
+ pub use preview_capture::{MatchedMattePreview, capture_matched_matte_preview};
+ use solidcraft_geom::{MeshGeom, Vec3Geom};
+ use solidcraft_kernel_api::Vec3;
+@@ -39,9 +41,17 @@
+ 
+ /// Explicit, native opt-in. The application does not call this constructor yet.
+ pub fn host() -> Result<ImageHost> {
++    Ok(host_layout_diagnostics(true)?.0)
++}
++
++/// Native acceptance/test constructor. Diagnostic telemetry does not affect output.
++#[doc(hidden)]
++pub fn host_layout_diagnostics(reuse: bool) -> Result<(ImageHost,Arc<LayoutCache>)> {
+     let gpu = Arc::new(Device::open().map_err(device_error)?);
+     log::info!("experimental Render v2 adapter {} ({:?})", gpu.info.name, gpu.info.backend);
+-    ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None, large_geometry_benchmark: false }))
++    let layout = Arc::new(LayoutCache::default());
++    let host = ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None, large_geometry_benchmark: false, layout: Some((layout.clone(), reuse)) }))?;
++    Ok((host, layout))
+ }
+ 
+ /// Explicit large-geometry qualification host. The ordinary UI and default
+@@ -50,7 +60,7 @@
+ #[doc(hidden)]
+ pub fn large_geometry_benchmark_host() -> Result<ImageHost> {
+     let gpu = Arc::new(Device::open().map_err(device_error)?);
+-    ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None, large_geometry_benchmark: true }))
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic: None, large_geometry_benchmark: true, layout: None }))
+ }
+ 
+ /// Separate, exact-fixture host; do not register this in the application.
+@@ -59,7 +69,7 @@
+ pub fn caustic_fixture_host(flux_watts: Vec<f32>) -> Result<ImageHost> {
+     let caustic = Some(caustic_receiver::Fixture::new(flux_watts)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+-    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, large_geometry_benchmark: false }))
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, large_geometry_benchmark: false, layout: None }))
+ }
+ 
+ /// Explicit capture for the experimental, pinhole matte pilot, not automatic
+@@ -106,6 +116,7 @@
+     gpu: Arc<Device>,
+     caustic: Option<caustic_receiver::Fixture>,
+     large_geometry_benchmark: bool,
++    layout: Option<(Arc<LayoutCache>,bool)>,
+ }
+ impl Executor {
+     fn geometry_limit(&self) -> u64 {
+@@ -419,6 +430,7 @@
+                 }
+             }
+             triangles.push(Triangle {
++                capture_index: 0,
+                 occurrence,
+                 ggx_alpha: finish.ggx_alpha,
+                 brush: [0.0; 4],
+@@ -551,7 +563,13 @@
+         (o.samples <= 3).then_some("Penumbra needs more than three samples for a provisional image")
+     }
+     fn memory_limit_bytes(&self) -> u64 {
+-        if self.large_geometry_benchmark { LARGE_GEOMETRY_BENCHMARK_BYTES } else { LIMITS.max_scratch_bytes }
++        if self.large_geometry_benchmark {
++            LARGE_GEOMETRY_BENCHMARK_BYTES
++        } else if self.layout.as_ref().is_some_and(|(_, enabled)| *enabled) {
++            LIMITS.max_scratch_bytes - core::LAYOUT_RESERVE_BYTES
++        } else {
++            LIMITS.max_scratch_bytes
++        }
+     }
+     fn descriptor(&self) -> Result<ExecutorDescriptor> {
+         Ok(ExecutorDescriptor {
+@@ -654,7 +672,8 @@
+         drop(scene);
+         cancel.check()?;
+         let caustic = self.caustic.as_ref().map(|fixture| fixture.pack(&request)).transpose()?;
+-        let run = Run::new(self.gpu.clone(), camera, lights, caustic, geometry, request.width * request.height, o.max_depth).map_err(device_error)?;
++        let layout = self.layout.as_ref().map(|(cache, enable)| (cache.as_ref(), *enable && glass.is_empty()));
++        let run = Run::new(self.gpu.clone(), camera, lights, caustic, geometry, request.width * request.height, o.max_depth, layout).map_err(device_error)?;
+         cancel.check()?;
+         Ok(Box::new(Work { run: Some(run), request, options: o, cancel, exr: None, exr_bytes: None, png: None, checkpoint: None, preview: None }))
+     }
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -1,7 +1,7 @@
+ //! Bounded wavefront work, stepped one complete pass at a time by the image host.
+ use std::{
+     sync::{
+-        Arc,
++        Arc, Mutex,
+         atomic::{AtomicBool, Ordering},
+     },
+     time::Duration,
+@@ -25,6 +25,7 @@
+ }
+ #[derive(Clone, Copy)]
+ pub(super) struct Triangle {
++    pub(super) capture_index: u32, // CPU layout permutation; never serialized
+     pub(super) occurrence: u32,
+     pub(super) ggx_alpha: f32,
+     pub(super) multiple_scattering: bool,
+@@ -92,13 +93,24 @@
+     }
+     nodes[at] = node;
+ }
+-fn pack(mut triangles: Vec<Triangle>) -> Result<(Vec<u8>, Vec<u8>)> {
++fn build_layout(triangles: &mut [Triangle]) -> Result<Vec<u8>> {
+     let mut nodes = Vec::new();
+     nodes.try_reserve_exact(triangles.len() * 2)?;
+     nodes.push(Node::default());
+-    build_node(&mut triangles, &mut nodes, 0, 0);
++    build_node(triangles, &mut nodes, 0, 0);
++    let mut tree = Vec::new();
++    tree.try_reserve_exact(nodes.len() * NODE_BYTES as usize)?;
++    for n in nodes {
++        words(&mut tree, n.lo);
++        tree.extend_from_slice(&n.start.to_le_bytes());
++        words(&mut tree, n.hi);
++        tree.extend_from_slice(&n.count.to_le_bytes());
++    }
++    Ok(tree)
++}
++fn pack_triangles(len: usize, triangles: impl IntoIterator<Item = Triangle>) -> Result<Vec<u8>> {
+     let mut geom = Vec::new();
+-    geom.try_reserve_exact(triangles.len() * TRIANGLE_BYTES as usize)?;
++    geom.try_reserve_exact(len * TRIANGLE_BYTES as usize)?;
+     for t in triangles {
+         for (index, v) in t.vertices.into_iter().enumerate() {
+             vec4(
+@@ -113,19 +125,190 @@
+         }
+         words(&mut geom, t.color);
+         words(&mut geom, t.brush);
+-        for n in t.normals { vec4(&mut geom, n, 0.0); }
++        for n in t.normals {
++            vec4(&mut geom, n, 0.0);
++        }
+         words(&mut geom, t.glass);
+     }
+-    let mut tree = Vec::new();
+-    tree.try_reserve_exact(nodes.len() * NODE_BYTES as usize)?;
+-    for n in nodes {
+-        words(&mut tree, n.lo);
+-        tree.extend_from_slice(&n.start.to_le_bytes());
+-        words(&mut tree, n.hi);
+-        tree.extend_from_slice(&n.count.to_le_bytes());
++    Ok(geom)
++}
++fn pack(mut triangles: Vec<Triangle>) -> Result<(Vec<u8>, Vec<u8>)> {
++    let tree = build_layout(&mut triangles)?;
++    Ok((pack_triangles(triangles.len(), triangles)?, tree))
++}
++
++const LAYOUT_TRIANGLES: usize = 8_192;
++const LAYOUT_BYTES: usize = 1 << 20;
++/// At most one resident entry and one new entry during replacement. This
++/// reservation is outside, and deducted from, the normal host job budget.
++pub(super) const LAYOUT_RESERVE_BYTES: u64 = 2 * LAYOUT_BYTES as u64;
++#[doc(hidden)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
++pub struct LayoutStats {
++    pub bvh_builds: u64,
++    pub layout_hits: u64,
++    pub bypasses: u64,
++    pub triangle_records_packed: u64,
++    pub tree_buffers_prepared: u64,
++    pub retained_bytes: usize,
++}
++#[derive(Default)]
++pub struct LayoutCache {
++    state: Mutex<LayoutState>,
++}
++#[derive(Default)]
++struct LayoutState {
++    stats: LayoutStats,
++    entry: Option<LayoutEntry>,
++}
++struct LayoutEntry {
++    key: Vec<[u32; 10]>,
++    order: Vec<u32>,
++    tree: Vec<u8>,
++}
++fn geometry_key(t: &Triangle) -> [u32; 10] {
++    [
++        t.occurrence,
++        t.vertices[0][0].to_bits(),
++        t.vertices[0][1].to_bits(),
++        t.vertices[0][2].to_bits(),
++        t.vertices[1][0].to_bits(),
++        t.vertices[1][1].to_bits(),
++        t.vertices[1][2].to_bits(),
++        t.vertices[2][0].to_bits(),
++        t.vertices[2][1].to_bits(),
++        t.vertices[2][2].to_bits(),
++    ]
++}
++impl LayoutCache {
++    pub fn snapshot(&self) -> std::result::Result<LayoutStats, &'static str> {
++        self.state.lock().map(|s| s.stats).map_err(|_| "Penumbra layout cache poisoned")
++    }
++    fn pack(&self, mut triangles: Vec<Triangle>, eligible: bool) -> Result<(Vec<u8>, Vec<u8>)> {
++        let n = triangles.len();
++        if !eligible || n > LAYOUT_TRIANGLES {
++            let data = pack(triangles)?;
++            let mut s = self.state.lock().map_err(|_| "Penumbra layout cache poisoned")?;
++            s.stats.bypasses += 1;
++            s.stats.bvh_builds += 1;
++            s.stats.triangle_records_packed += n as u64;
++            s.stats.tree_buffers_prepared += 1;
++            return Ok(data);
++        }
++        let mut s = self.state.lock().map_err(|_| "Penumbra layout cache poisoned")?;
++        if let Some(e) = &s.entry
++            && e.key.len() == n
++            && triangles.iter().map(geometry_key).eq(e.key.iter().copied())
++        {
++            // No old appearance travels through the cache. Use the permutation
++            // against the new capture and reserve this job's private BVH bytes.
++            let geom = pack_triangles(n, e.order.iter().map(|&i| triangles[i as usize]))?;
++            let mut tree = Vec::new();
++            tree.try_reserve_exact(e.tree.len())?;
++            tree.extend_from_slice(&e.tree);
++            s.stats.layout_hits += 1;
++            s.stats.triangle_records_packed += n as u64;
++            s.stats.tree_buffers_prepared += 1;
++            return Ok((geom, tree));
++        }
++        let mut key = Vec::new();
++        key.try_reserve_exact(n)?;
++        key.extend(triangles.iter().map(geometry_key));
++        for (i, t) in triangles.iter_mut().enumerate() {
++            t.capture_index = i as u32;
++        }
++        let tree = build_layout(&mut triangles)?;
++        let mut order = Vec::new();
++        order.try_reserve_exact(n)?;
++        order.extend(triangles.iter().map(|t| t.capture_index));
++        let geom = pack_triangles(n, triangles)?;
++        let bytes = key.capacity() * std::mem::size_of::<[u32; 10]>() + order.capacity() * 4 + tree.capacity();
++        if bytes <= LAYOUT_BYTES {
++            let mut retained_tree = Vec::new();
++            retained_tree.try_reserve_exact(tree.len())?;
++            retained_tree.extend_from_slice(&tree);
++            let actual = key.capacity() * std::mem::size_of::<[u32; 10]>() + order.capacity() * 4 + retained_tree.capacity();
++            if actual <= LAYOUT_BYTES {
++                s.entry = Some(LayoutEntry { key, order, tree: retained_tree });
++                s.stats.retained_bytes = actual;
++            }
++        }
++        s.stats.bvh_builds += 1;
++        s.stats.triangle_records_packed += n as u64;
++        s.stats.tree_buffers_prepared += 1;
++        Ok((geom, tree))
++    }
++}
++#[cfg(test)]
++mod layout_tests {
++    use super::*;
++    fn tri(i: u32) -> Triangle {
++        let x = (i / 3) as f32;
++        Triangle {
++            capture_index: 0,
++            occurrence: i + 1,
++            ggx_alpha: 0.0,
++            multiple_scattering: false,
++            brush: [0.0; 4],
++            vertices: [[x, 0.0, 0.0], [x, 1.0, 0.0], [x, 0.0, 1.0]],
++            color: [0.2, 0.3, 0.4, 0.0],
++            normals: [[0.0; 3]; 3],
++            glass: [0.0; 4],
++        }
++    }
++    #[test]
++    fn exact_reuse_reapplies_the_permutation_to_fresh_appearance() {
++        let cache = LayoutCache::default();
++        let a: Vec<_> = (0..51).map(tri).collect(); // repeated centroids stress tie order
++        let mut b = a.clone();
++        let data = cache.pack(a, true).unwrap();
++        b[13].color = [0.6, 0.2, 0.1, 0.0];
++        b[13].ggx_alpha = 0.25;
++        b[13].normals = [[1.0, 0.0, 0.0]; 3];
++        let hit = cache.pack(b.clone(), true).unwrap();
++        assert_ne!(data.0, hit.0);
++        assert_eq!(data.1, hit.1);
++        assert_eq!(pack(b).unwrap(), hit);
++        let s = cache.snapshot().unwrap();
++        assert_eq!(s.bvh_builds, 1);
++        assert_eq!(s.layout_hits, 1);
++        assert_eq!(s.triangle_records_packed, 102);
++    }
++    #[test]
++    fn key_keeps_bitwise_geometry_occurrence_and_capture_order() {
++        let cache = LayoutCache::default();
++        let mut a: Vec<_> = (0..30).map(tri).collect();
++        cache.pack(a.clone(), true).unwrap();
++        a[0].vertices[0][0] = f32::from_bits(1);
++        cache.pack(a.clone(), true).unwrap();
++        a[4].occurrence += 7;
++        cache.pack(a.clone(), true).unwrap();
++        a.swap(5, 6);
++        cache.pack(a, true).unwrap();
++        let s = cache.snapshot().unwrap();
++        assert_eq!(s.bvh_builds, 4);
++        assert_eq!(s.layout_hits, 0);
++    }
++    #[test]
++    fn bypass_does_not_evict_or_grow_the_resident_entry() {
++        let cache = LayoutCache::default();
++        let a: Vec<_> = (0..LAYOUT_TRIANGLES as u32).map(tri).collect();
++        cache.pack(a.clone(), true).unwrap();
++        let before = cache.snapshot().unwrap().retained_bytes;
++        assert!(before > 0 && before <= LAYOUT_BYTES);
++        let mut big = a.clone();
++        big.push(tri(LAYOUT_TRIANGLES as u32));
++        cache.pack(big, true).unwrap();
++        cache.pack(a.clone(), false).unwrap();
++        cache.pack(a, true).unwrap();
++        let s = cache.snapshot().unwrap();
++        assert_eq!(s.bypasses, 2);
++        assert_eq!(s.bvh_builds, 3);
++        assert_eq!(s.layout_hits, 1);
++        assert_eq!(s.retained_bytes, before);
+     }
+-    Ok((geom, tree))
+ }
++
+ pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
+     let mut data = Vec::new();
+     if let Some(studio) = studio {
+@@ -334,10 +517,14 @@
+         geometry: Vec<Triangle>,
+         pixels: u32,
+         depth: u32,
++        layout:Option<(&LayoutCache,bool)>,
+     ) -> Result<Self> {
+         gpu.ensure_available()?;
+         let device = &gpu.device;
+-        let (geo, node) = pack(geometry)?;
++        let (geo, node) = match layout {
++            Some((cache,eligible))=>cache.pack(geometry,eligible)?,
++            None=>pack(geometry)?,
++        };
+         let binding_limit = gpu.geometry_binding_limit();
+         if geo.len() as u64 > binding_limit || node.len() as u64 > binding_limit {
+             return Err("Penumbra geometry buffers exceed the device binding envelope".into());
+--- a/crates/gpu/src/wavefront/preview_capture.rs
++++ b/crates/gpu/src/wavefront/preview_capture.rs
+@@ -100,7 +100,7 @@
+     let gpu = Arc::new(core::Device::open().map_err(device_error)?);
+     let guide = gpu.capture_guide(&params, matched, pixels as u32).map_err(device_error)?;
+     cancel.check()?;
+-    let mut run = core::Run::new(gpu, params, lights, None, geometry, pixels as u32, o.max_depth).map_err(device_error)?;
++    let mut run = core::Run::new(gpu, params, lights, None, geometry, pixels as u32, o.max_depth, None).map_err(device_error)?;
+     for _ in 0..o.samples {
+         cancel.check()?;
+         run.pass().map_err(device_error)?;
+--- /dev/null
++++ b/crates/gpu/examples/penumbra_cad_reuse.rs
+@@ -0,0 +1,192 @@
++//! End-to-end opaque layout reuse in a real SolidCraft command session.
++//! The last-result revision check is the same one as the Workspace UI, but
++//! no GUI or global default is changed or exercised by this example.
++use serde_json::{Value, json};
++use solidcraft_engine::{
++    Session,
++    render_preparation::{Kind, finish_retained, prepare},
++};
++use solidcraft_gpu::wavefront;
++use solidcraft_render::job::{CancelToken, CpuHost, JobHandle, JobId, Phase};
++use std::{
++    error::Error,
++    fs,
++    path::Path,
++    sync::Arc,
++    time::{Duration, Instant},
++};
++
++fn start(s: &mut Session, p: &Value) -> Result<JobHandle, Box<dyn Error>> {
++    let mut checked = prepare(s.scratch(), Kind::Check, p.clone(), CancelToken::default())?;
++    let a = finish_retained(s, &mut checked)?;
++    assert_eq!(a["resolved"]["executor"], wavefront::EXECUTOR_ID);
++    let mut prepared = prepare(s.scratch(), Kind::Start, p.clone(), CancelToken::default())?;
++    let started = finish_retained(s, &mut prepared)?;
++    let id: JobId = serde_json::from_value(started["job"].clone())?;
++    Ok(s.render_job_handle(id)?)
++}
++fn capture(h: &JobHandle, out: &Path, label: &str) -> Result<(Vec<u8>, Vec<u8>), Box<dyn Error>> {
++    let status = h.wait_timeout(Duration::from_secs(180))?;
++    if status.progress.phase != Phase::Completed {
++        return Err(format!("{label}: {:?}", status.error).into());
++    }
++    let frame = h.frame()?.ok_or("missing frame")?;
++    let png = frame.png().to_vec();
++    let exr = frame.linear_exr().ok_or("missing linear master")?.to_vec();
++    fs::write(out.join(format!("{label}.png")), &png)?;
++    fs::write(out.join(format!("{label}.exr")), &exr)?;
++    fs::write(out.join(format!("{label}.json")), serde_json::to_vec_pretty(&status)?)?;
++    Ok((png, exr))
++}
++fn appearance(scene: &mut Session, color: &str) -> Result<(), Box<dyn Error>> {
++    scene.execute("appearance.assign", &json!({"bodies":["CAD coupon"],"color":color,"opacity":1.0}))?;
++    Ok(())
++}
++fn params() -> Value {
++    json!({
++        "progressive":true,"experimental_executor":"wavefront_v2","samples":48,"max_depth":8,"seed":37,"linear_exr":true,
++        "lighting":{"environment":[0.12,0.16,0.23],"area_lights":[
++            {"center":[-36,-35,62],"u":[0,18,0],"v":[20,0,0],"radiance":[5.8,4.7,4.2]},
++            {"center":[45,35,52],"u":[0,13,0],"v":[14,0,0],"radiance":[3.2,4.1,5.7]}
++        ]},
++        "settings":{"width":256,"height":176,"camera":{
++            "target":[14.0,10.0,7.0],"yaw":-0.64,"pitch":0.51,"distance":76.0,"fov":0.51},"background":[15,20,28]}
++    })
++}
++fn main() -> Result<(), Box<dyn Error>> {
++    let out = std::env::args_os().nth(1).ok_or("usage: penumbra_cad_reuse NEW_DIRECTORY")?;
++    fs::create_dir(&out)?;
++    let out = fs::canonicalize(out)?;
++    let mut scene = Session::default();
++    scene.set_render_job_host(Some(CpuHost::cooperative()))?;
++    let (host, stats) = wavefront::host_layout_diagnostics(true)?;
++    scene.register_render_job_host(host)?;
++    scene.execute("solid.box", &json!({"length":28,"width":20,"height":14,"body_name":"CAD coupon"}))?;
++    scene.execute(
++        "solid.box",
++        &json!({"length":110,"width":88,"height":2,"corner":[-40,-34,-3],
++        "body_name":"Stand","operation":"new"}),
++    )?;
++    appearance(&mut scene, "#c18332")?;
++    scene.execute("appearance.assign", &json!({"bodies":["Stand"],"color":"#3f5276","opacity":1.0}))?;
++    let p = params();
++    let initial_meshes = solidcraft_engine::product_scene::extract(&scene)?;
++    let stats0 = stats.snapshot()?;
++    assert_eq!(stats0.bvh_builds, 0);
++    let before = capture(&start(&mut scene, &p)?, &out, "before")?;
++    let first = stats.snapshot()?;
++    assert_eq!(first.bvh_builds, 1);
++    assert_eq!(first.layout_hits, 0);
++    assert!(first.retained_bytes > 0 && first.retained_bytes <= (1 << 20));
++
++    appearance(&mut scene, "#3d75ba")?;
++    let recolored_meshes = solidcraft_engine::product_scene::extract(&scene)?;
++    let reused_cad_meshes =
++        initial_meshes.meshes.iter().zip(&recolored_meshes.meshes).filter(|(a, b)| a.name == b.name && Arc::ptr_eq(&a.mesh, &b.mesh)).count();
++    let colored = capture(&start(&mut scene, &p)?, &out, "recolored")?;
++    let second = stats.snapshot()?;
++    assert_eq!(second.bvh_builds, 1, "material-only edit built a new BVH");
++    assert_eq!(second.layout_hits, 1);
++    assert_eq!(second.triangle_records_packed, first.triangle_records_packed * 2);
++    assert_eq!(second.tree_buffers_prepared, first.tree_buffers_prepared + 1);
++    assert_ne!(before.0, colored.0, "material change produced identical PNG");
++    assert_ne!(before.1, colored.1, "material change produced identical EXR");
++
++    let cold = |doc: &solidcraft_engine::doc::Document| -> Result<(Session, Arc<wavefront::LayoutCache>), Box<dyn Error>> {
++        let mut s = Session::new(doc.clone());
++        s.set_render_job_host(Some(CpuHost::cooperative()))?;
++        let (host, stats) = wavefront::host_layout_diagnostics(false)?;
++        s.register_render_job_host(host)?;
++        Ok((s, stats))
++    };
++    let (mut reference, refstats) = cold(&*scene.doc)?;
++    let expected = capture(&start(&mut reference, &p)?, &out, "recolored-uncached")?;
++    assert!(expected == colored, "cached result differs from the uncached result");
++    assert_eq!(refstats.snapshot()?.bvh_builds, 1);
++    assert_eq!(refstats.snapshot()?.bypasses, 1);
++    assert_eq!(refstats.snapshot()?.retained_bytes, 0);
++    drop(reference);
++
++    // Check an uncommitted capsule and an already-running job independently.
++    let mut stale = prepare(scene.scratch(), Kind::Start, p.clone(), CancelToken::default())?;
++    let mut active = p.clone();
++    active["samples"] = json!(144);
++    let old = start(&mut scene, &active)?;
++    let old_revision = scene.revision;
++    let cutoff = Instant::now() + Duration::from_secs(90);
++    let mut preview_spp = None;
++    while Instant::now() < cutoff {
++        if let Some(preview) = old.preview()? {
++            preview_spp = Some(preview.info.samples_per_pixel);
++            assert_eq!(preview.info.frame.scene_generation, old_revision);
++            break;
++        }
++        if old.status()?.progress.phase.terminal() {
++            break;
++        }
++        std::thread::sleep(Duration::from_millis(1));
++    }
++    let edit_phase = old.status()?.progress.phase;
++    assert!(!edit_phase.terminal() && preview_spp.is_some(), "did not observe an active source at edit time");
++    assert!(old.frame()?.is_none());
++    let pre_triangles = scene.execute("render.scene", &json!({}))?;
++    scene.execute("solid.chamfer", &json!({"body":"CAD coupon","edges":[[14,0,14]],"distance":3,"tangent_chain":false}))?;
++    let new_revision = scene.revision;
++    assert_ne!(new_revision, old_revision);
++    let post_triangles = scene.execute("render.scene", &json!({}))?;
++    assert_ne!(pre_triangles["bodies"][0]["triangles"], post_triangles["bodies"][0]["triangles"]);
++
++    let stale_message = match finish_retained(&mut scene, &mut stale) {
++        Err(err) if err.to_string().contains("source changed") => err.to_string(),
++        other => return Err(format!("expected stale real chamfer refusal: {other:?}").into()),
++    };
++    let historical = capture(&old, &out, "historical-before-chamfer")?;
++    assert_ne!(historical.0.len(), 0);
++    let hframe = old.frame()?.ok_or("missing historical frame")?;
++    assert_eq!(hframe.info.scene_generation, old_revision);
++    assert_ne!(hframe.info.scene_generation, scene.revision, "historical result was marked current");
++    let third = stats.snapshot()?;
++    assert_eq!(third.bvh_builds, 1);
++    assert_eq!(third.layout_hits, 2);
++    let latest = start(&mut scene, &p)?;
++    let updated = capture(&latest, &out, "chamfered")?;
++    let fresh = latest.frame()?.ok_or("missing current frame")?;
++    assert_eq!(fresh.info.scene_generation, scene.revision);
++    assert_ne!(updated.0, colored.0, "actual chamfer produced identical PNG");
++    let fourth = stats.snapshot()?;
++    assert_eq!(fourth.bvh_builds, 2);
++    assert_eq!(fourth.layout_hits, 2);
++    let (mut control, _) = cold(&*scene.doc)?;
++    let verified = capture(&start(&mut control, &p)?, &out, "chamfered-uncached")?;
++    assert!(verified == updated, "new layout does not match the uncached result");
++    drop(control);
++
++    let mut turned = p.clone();
++    turned["samples"] = json!(8);
++    turned["settings"]["width"] = json!(144);
++    turned["settings"]["height"] = json!(96);
++    turned["settings"]["camera"]["yaw"] = json!(-0.88);
++    capture(&start(&mut scene, &turned)?, &out, "turned")?;
++    let fifth = stats.snapshot()?;
++    assert_eq!(fifth.bvh_builds, 2);
++    assert_eq!(fifth.layout_hits, 3);
++    turned["settings"]["camera"]["target"] = json!([14.5, 10.0, 7.0]);
++    capture(&start(&mut scene, &turned)?, &out, "panned")?;
++    let sixth = stats.snapshot()?;
++    assert_eq!(sixth.bvh_builds, 3);
++    assert_eq!(sixth.layout_hits, 3);
++
++    fs::write(
++        out.join("verified-cad-reuse.json"),
++        serde_json::to_vec_pretty(&json!({
++            "baseline":first,"appearance_only":second,"in_flight_before_edit":third,"after_chamfer":fourth,
++            "appearance_and_chamfer_match_uncached_png_exr":true,
++            "mesh_arcs_reused_on_recolor":reused_cad_meshes,"captured_meshes":initial_meshes.meshes.len(),
++            "after_fixed_target_rotation":fifth,"after_camera_pan":sixth,
++            "old_capture_revision":old_revision,"current_revision":new_revision,"old_capture_is_historical":true,
++            "phase_at_edit":edit_phase,"preview_samples_at_edit":preview_spp,"stale_capsule_refusal":stale_message,
++            "triangles_before":pre_triangles["bodies"][0]["triangles"],"triangles_after":post_triangles["bodies"][0]["triangles"]
++        }))?,
++    )?;
++    Ok(())
++}

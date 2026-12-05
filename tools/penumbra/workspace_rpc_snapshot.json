@@ -1,0 +1,103 @@
+{
+  "preflight": {
+    "scene_generation": 1,
+    "resolved": {
+      "backend": "builtin",
+      "estimated_scratch_bytes": 78899200,
+      "executor": "penumbra",
+      "format": "png",
+      "height": 460,
+      "profile": {
+        "features": [
+          "hdri",
+          "pbr",
+          "refraction",
+          "progressive"
+        ],
+        "formats": [
+          "png"
+        ],
+        "mode": "preview",
+        "operation": "image"
+      },
+      "warnings": [],
+      "width": 640
+    },
+    "options": {
+      "denoise": false,
+      "linear_exr": true,
+      "max_depth": 4,
+      "samples": 48
+    }
+  },
+  "status": {
+    "job": {
+      "generation": 1,
+      "serial": 1,
+      "session": 4
+    },
+    "scene_generation": 1,
+    "resolved": {
+      "backend": "builtin",
+      "estimated_scratch_bytes": 78899200,
+      "executor": "penumbra",
+      "format": "png",
+      "height": 460,
+      "profile": {
+        "features": [
+          "hdri",
+          "pbr",
+          "refraction",
+          "progressive"
+        ],
+        "formats": [
+          "png"
+        ],
+        "mode": "preview",
+        "operation": "image"
+      },
+      "warnings": [],
+      "width": 640
+    },
+    "progress": {
+      "done": 1,
+      "phase": "completed",
+      "total": 1
+    },
+    "frame": {
+      "alpha": "straight",
+      "backend": "builtin",
+      "encoding": "srgb",
+      "executor": "penumbra",
+      "height": 460,
+      "job": {
+        "generation": 1,
+        "serial": 1,
+        "session": 4
+      },
+      "png_bytes": 162554,
+      "png_sha256": "9eae416fb5803086e93794b8a3a8f037c8dc5eec0392cdf64fa446d76462af43",
+      "scene_generation": 1,
+      "width": 640
+    },
+    "linear_master": {
+      "alpha": "coverage_premultiplied",
+      "bytes": 4718387,
+      "encoding": "scene_linear_srgb_d65",
+      "sha256": "c74f1dc7e9d13e2ed008f1efdd66ebcbce7c48b3ee99f6dcd2e7db8600c5d62e"
+    },
+    "queue": {
+      "error": null,
+      "job": null,
+      "running": 0,
+      "shot": null,
+      "waiting": 0
+    },
+    "options": {
+      "denoise": false,
+      "linear_exr": true,
+      "max_depth": 4,
+      "samples": 48
+    }
+  }
+}

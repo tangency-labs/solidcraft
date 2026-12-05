@@ -1,0 +1,26 @@
+{
+  "en": {
+    "render.penumbra.title": "Penumbra Render (Experimental)",
+    "render.penumbra.help": "Try Penumbra for this shot. The workspace's default renderer and saved shot stay unchanged.",
+    "render.penumbra.method": "Select GPU Raytrace to try Penumbra.",
+    "render.penumbra.start_device": "Initialize Penumbra",
+    "render.penumbra.manual": "Use the current sample and depth settings",
+    "render.penumbra.render": "Render with Penumbra"
+  },
+  "es": {
+    "render.penumbra.title": "Penumbra Render (experimental)",
+    "render.penumbra.help": "Prueba Penumbra en esta toma. El motor por defecto y la toma guardada no cambian.",
+    "render.penumbra.method": "Selecciona el trazado de rayos por GPU para probar Penumbra.",
+    "render.penumbra.start_device": "Inicializar Penumbra",
+    "render.penumbra.manual": "Usar el muestreo y la profundidad actuales",
+    "render.penumbra.render": "Renderizar con Penumbra"
+  },
+  "ca": {
+    "render.penumbra.title": "Penumbra Render (experimental)",
+    "render.penumbra.help": "Prova Penumbra en aquesta presa. El motor per defecte i la presa desada no canvien.",
+    "render.penumbra.method": "Selecciona el traçat de rajos per GPU per provar Penumbra.",
+    "render.penumbra.start_device": "Inicialitza Penumbra",
+    "render.penumbra.manual": "Fes servir el mostreig i la profunditat actuals",
+    "render.penumbra.render": "Renderitza amb Penumbra"
+  }
+}

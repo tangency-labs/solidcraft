@@ -1,0 +1,199 @@
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -24,7 +24,7 @@
+ struct Ray {
+     o: vec4<f32>, d: vec4<f32>, weight: vec4<f32>, value: vec4<f32>,
+     hit: vec4<f32>, shadow: vec4<f32>,
+-    shadow_segment: vec4<f32>, // xyz unit direction, w maximum distance
++    shadow_segment: vec4<f32>, // shadow direction & limit, or certified origin lows when w=-1
+     state: vec4<u32>, // RNG, intersected triangle, pending shadow, diagnostic
+     medium: vec4<f32>, // RGB extinction per mm and occupied occurrence
+ };
+@@ -197,7 +197,7 @@
+     return result;
+ }
+ // Shared-edge projected intersection for the exact F32 uploaded shell.
+-fn shell_triangle_hit(t:Triangle,o:vec3<f32>,d:vec3<f32>,end:f32,near_shell:bool,inside:bool)->f32 {
++fn shell_triangle_hit(t:Triangle,o:vec3<f32>,d:vec3<f32>,end:f32,near_shell:bool,inside:bool,origin_low:vec3<f32>)->f32 {
+     let xy=select(0u,1u,abs(d.y)>abs(d.x));
+     let kz=select(xy,2u,abs(d.z)>abs(d[xy]));
+     let kx=(kz+1u)%3u;
+@@ -211,13 +211,16 @@
+     let det=u+v+w;
+     let edge_scale=max(abs(u),max(abs(v),abs(w)));
+     let edge_margin=min(abs(u),min(abs(v),abs(w)));
+-    if det==0.0 {return end;}
+-    if edge_margin<=8.0e-6*edge_scale {
+-        // A rounded projection can put a certified shell ray on the
+-        // wrong side of a facet and toggle its medium incorrectly.
+-        if !shell_precise_triangle_member(t,o,d) {return end;}
+-    } else if min(u,min(v,w))<0.0 && max(u,max(v,w))>0.0 {return end;}
+-    let dist=(u*a[kz]+v*b[kz]+w*c[kz])/(det*d[kz]);
++    let carried=any(origin_low!=vec3(0.0));
++    if det==0.0 && !carried {return end;}
++    if !carried {
++        if edge_margin<=8.0e-6*edge_scale {
++            if shell_precise_triangle_distance(t,o,d,vec3(0.0),end)>=end {return end;}
++        } else if min(u,min(v,w))<0.0 && max(u,max(v,w))>0.0 {return end;}
++    }
++    var dist=end;
++    if carried {dist=shell_precise_triangle_distance(t,o,d,origin_low,end);}
++    else {dist=(u*a[kz]+v*b[kz]+w*c[kz])/(det*d[kz]);}
+     if dist>EPS && dist<end {return dist;}
+     if near_shell && dist>=0.0 && dist<end {
+         let orientation=dot(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz),d);
+@@ -225,7 +228,7 @@
+     }
+     return end;
+ }
+-fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32) -> Hit {
++fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, origin_low:vec3<f32>) -> Hit {
+     var result=Hit(end,MISS,0u);
+     for (var slot=0u; slot<camera.optical_meta.x; slot++) {
+         if camera.optical[slot].hi.w<0.0 {continue;}
+@@ -276,7 +279,7 @@
+                     // crossing or overrides an opaque hit.
+                     let tie=4.8e-7*max(1.0,result.distance);
+                     let limit=min(end,result.distance+select(0.0,tie,same_best));
+-                    dist=shell_triangle_hit(t,o,d,limit,same_previous,medium>0.0);
++                    dist=shell_triangle_hit(t,o,d,limit,same_previous,medium>0.0,origin_low);
+                     if dist>=limit {continue;}
+                     let side=dot(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz),d);
+                     orientation=select((side<0.0),(side>0.0),medium>0.0);
+@@ -581,7 +584,8 @@
+ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
+     if id.x>=atomicLoad(&incoming.size){return;}
+     let i=incoming.ids[id.x]; var ray=rays[i];
+-    let h=trace(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y);
++    let low=select(vec3(0.0),ray.shadow_segment.xyz,ray.shadow_segment.w<0.0);
++    let h=trace(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low);
+     ray.state.y=h.index; ray.state.w|=h.error; ray.hit.w=h.distance;
+     if h.index!=MISS {ray.hit=vec4(ray.o.xyz+ray.d.xyz*h.distance,h.distance);}
+     // The diffuse/rough continuations already account for directly visible
+@@ -723,7 +727,7 @@
+     }
+     return c;
+ }
+-fn shell_precise_triangle_member(t:Triangle,o:vec3<f32>,d:vec3<f32>)->bool {
++fn shell_precise_triangle_distance(t:Triangle,o:vec3<f32>,d:vec3<f32>,origin_low:vec3<f32>,end:f32)->f32 {
+     var e:array<vec2<f32>,3>;
+     var f:array<vec2<f32>,3>;
+     var s:array<vec2<f32>,3>;
+@@ -731,7 +735,7 @@
+     for(var k=0u;k<3u;k++){
+         e[k]=shell_precise_dp_sum(t.b[k],-t.a[k]);
+         f[k]=shell_precise_dp_sum(t.c[k],-t.a[k]);
+-        s[k]=shell_precise_dp_sum(o[k],-t.a[k]);
++        s[k]=shell_precise_dp_sub(vec2(o[k],origin_low[k]),vec2(t.a[k],0.0));
+         v[k]=vec2(d[k],0.0);
+     }
+     let p=shell_precise_dp_cross(v,f);
+@@ -740,11 +744,14 @@
+     let u=shell_precise_dp_dot(s,p);
+     let vv=shell_precise_dp_dot(v,q);
+     let w=shell_precise_dp_sub(det,shell_precise_dp_add(u,vv));
+-    if det.x==0.0 {return false;}
++    if det.x==0.0 {return end;}
+     let sign=select(-1.0,1.0,det.x>0.0);
+-    return sign*u.x>=0.0 && sign*vv.x>=0.0 && sign*w.x>=0.0;
+-}
+-fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,snapped:vec3<f32>)->vec3<f32>{
++    if sign*u.x<0.0 || sign*vv.x<0.0 || sign*w.x<0.0 {return end;}
++    let result=shell_precise_dp_dot(f,q).x/det.x;
++    return select(end,result,result>=0.0 && result<end);
++}
++struct ShellPoint { hi:vec3<f32>,lo:vec3<f32> }
++fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,snapped:vec3<f32>,origin_low:vec3<f32>)->ShellPoint{
+     let a=t.a.xyz;
+     let b=t.b.xyz;
+     let c=t.c.xyz;
+@@ -754,10 +761,10 @@
+                    dot(cross(a-c,snapped-c),face));
+     // A close but nominally positive barycentric coordinate does not
+     // rule out adjacent-facet self-intersection at F32 precision.
+-    let near_edge=8.0e-6*dot(face,face);
++    let near_edge=3.2e-5*dot(face,face);
+     let nearest_edge=min(sides.x,min(sides.y,sides.z));
+     if abs(nearest_edge)>near_edge {
+-        return shell_refine_origin(t,o,d,distance,snapped);
++        return ShellPoint(shell_refine_origin(t,o,d,distance,snapped),vec3(0.0));
+     }
+     var ab:array<vec2<f32>,3>;
+     var ac:array<vec2<f32>,3>;
+@@ -768,7 +775,7 @@
+         ab[k]=shell_precise_dp_sum(b[k],-a[k]);
+         ac[k]=shell_precise_dp_sum(c[k],-a[k]);
+         ray[k]=vec2(d[k],0.0);
+-        point[k]=shell_precise_dp_add(vec2(o[k],0.0),shell_precise_dp_mul(ray[k],vec2(distance,0.0)));
++        point[k]=shell_precise_dp_add(vec2(o[k],origin_low[k]),shell_precise_dp_mul(ray[k],vec2(distance,0.0)));
+         start[k]=shell_precise_dp_sub(point[k],vec2(a[k],0.0));
+     }
+     var n:array<vec2<f32>,3>;
+@@ -778,15 +785,24 @@
+         n[k]=shell_precise_dp_sub(shell_precise_dp_mul(ab[i],ac[j]),shell_precise_dp_mul(ab[j],ac[i]));
+     }
+     let denominator=shell_precise_dp_dot(ray,n).x;
+-    if denominator==0.0 {return snapped;}
++    if denominator==0.0 {return ShellPoint(snapped,vec3(0.0));}
+     let correction=-shell_precise_dp_dot(start,n).x/denominator;
+     // A refinement is only valid near the reported hit. Never move a distant
+     // or ill-conditioned ray to a different crossing and never clamp distance.
+     let origin_extent=max(abs(o.x),max(abs(o.y),abs(o.z)));
+-    if !(abs(correction)<=4.8e-7*max(1.0,distance)+1.2e-7*origin_extent) {return snapped;}
+-    var result=vec3(0.0);
++    let envelope=4.8e-7*max(1.0,distance)+1.2e-7*origin_extent;
++    let cosine=abs(denominator)/length(face);
++    // Compare the residual perpendicular to the actual primitive. At
++    // grazing incidence, a few coordinate ULPs are more ray-distance
++    // ULPs. The longitudinal cap still forbids switching crossings.
++    if !(abs(correction)<=8.0*envelope && abs(correction)*cosine<=envelope) {
++        return ShellPoint(snapped,vec3(0.0));
++    }
++    var result=ShellPoint(vec3(0.0),vec3(0.0));
+     for(var k=0u;k<3u;k++){
+-        result[k]=shell_precise_dp_add(point[k],shell_precise_dp_mul(ray[k],vec2(correction,0.0))).x;
++        let cell=shell_precise_dp_add(point[k],shell_precise_dp_mul(ray[k],vec2(correction,0.0)));
++        result.hi[k]=cell.x;
++        result.lo[k]=cell.y;
+     }
+     return result;
+ }
+@@ -795,6 +811,8 @@
+ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
+     if id.x>=atomicLoad(&incoming.size){return;}
+     let i=incoming.ids[id.x];var ray=rays[i];ray.state.z=0u;
++    let low=select(vec3(0.0),ray.shadow_segment.xyz,ray.shadow_segment.w<0.0);
++    ray.shadow_segment=vec4(0.0);
+     if ray.state.y==EMITTER {
+         ray.value=vec4(ray.value.xyz+ray.weight.xyz*ray.shadow.xyz,ray.value.w);
+         rays[i]=ray;return;
+@@ -905,8 +923,9 @@
+             var delta=ray.hit.xyz-p0;
+             delta[k]=0.0;
+             delta[k]=-dot(delta,n0)/n0[k];
+-            let origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta);
+-            ray.o=vec4(origin,ray.o.w);
++            let origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta,low);
++            ray.o=vec4(origin.hi,ray.o.w);
++            ray.shadow_segment=vec4(origin.lo,-1.0);
+         } else {
+             ray.o=vec4(ray.hit.xyz+select(n,-n,crosses)*(8.0*EPS),ray.o.w);
+         }
+@@ -1123,7 +1142,7 @@
+     // The branch is nonphysical by design: fixed ray, external-angle
+     // reciprocal interface Fresnel, unshifted Beer chords, no extra RNG.
+     for (var cross_index=0u; cross_index<=64u; cross_index++) {
+-        let h=trace(o,d,remaining,false,medium,excluded);
++        let h=trace(o,d,remaining,false,medium,excluded,vec3(0.0));
+         if h.error!=0u {return ShadowVisibility(vec3<f32>(0.0),h.error);}
+         if h.index==MISS {
+             if medium!=0.0 {return blocked;}
+@@ -1175,7 +1194,7 @@
+         ray.state.w|=visibility.error;
+         ray.value=vec4(ray.value.xyz+ray.shadow.xyz*visibility.transmission,ray.value.w);
+     } else {
+-        let h=trace(ray.o.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,true,0.0,ray.state.y);ray.state.w|=h.error;
++        let h=trace(ray.o.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,true,0.0,ray.state.y,vec3(0.0));ray.state.w|=h.error;
+         if h.index==MISS && h.error==0u {ray.value=vec4(ray.value.xyz+ray.shadow.xyz,ray.value.w);}
+     }
+     rays[i]=ray;

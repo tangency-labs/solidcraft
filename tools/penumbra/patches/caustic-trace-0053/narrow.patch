@@ -1,0 +1,44 @@
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -615,7 +615,7 @@
+ fn shell_dp_dot(a:array<vec2<f32>,3>,b:array<vec2<f32>,3>)->vec2<f32>{
+     return shell_dp_add(shell_dp_add(shell_dp_mul(a[0],b[0]),shell_dp_mul(a[1],b[1])),shell_dp_mul(a[2],b[2]));
+ }
+-fn shell_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,snapped:vec3<f32>)->vec3<f32>{
++fn shell_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,snapped:vec3<f32>,internal_reflect:bool)->vec3<f32>{
+     let a=t.a.xyz;
+     let b=t.b.xyz;
+     let c=t.c.xyz;
+@@ -623,7 +623,12 @@
+     let sides=vec3(dot(cross(b-a,snapped-a),face),
+                    dot(cross(c-b,snapped-b),face),
+                    dot(cross(a-c,snapped-c),face));
+-    if min(sides.x,min(sides.y,sides.z))>=0.0 {return snapped;}
++    // A close but nominally positive barycentric coordinate does not
++    // rule out adjacent-facet self-intersection at F32 precision.
++    let near_edge=8.0e-6*dot(face,face);
++    let nearest_edge=min(sides.x,min(sides.y,sides.z));
++    let inside_near_edge=internal_reflect && nearest_edge>=0.0 && nearest_edge<=near_edge;
++    if nearest_edge>=0.0 && !inside_near_edge {return snapped;}
+     var ab:array<vec2<f32>,3>;
+     var ac:array<vec2<f32>,3>;
+     var start:array<vec2<f32>,3>;
+@@ -647,7 +652,8 @@
+     let correction=-shell_dp_dot(start,n).x/denominator;
+     // A refinement is only valid near the reported hit. Never move a distant
+     // or ill-conditioned ray to a different crossing and never clamp distance.
+-    if !(abs(correction)<=4.8e-7*max(1.0,distance)) {return snapped;}
++    let origin_extent=max(abs(o.x),max(abs(o.y),abs(o.z)));
++    if !(abs(correction)<=4.8e-7*max(1.0,distance)+select(0.0,1.2e-7*origin_extent,inside_near_edge)) {return snapped;}
+     var result=vec3(0.0);
+     for(var k=0u;k<3u;k++){
+         result[k]=shell_dp_add(point[k],shell_dp_mul(ray[k],vec2(correction,0.0))).x;
+@@ -769,7 +775,7 @@
+             var delta=ray.hit.xyz-p0;
+             delta[k]=0.0;
+             delta[k]=-dot(delta,n0)/n0[k];
+-            ray.o=vec4(shell_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta),ray.o.w);
++            ray.o=vec4(shell_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta,ray.medium.w>0.0 && !crosses),ray.o.w);
+         } else {
+             ray.o=vec4(ray.hit.xyz+select(n,-n,crosses)*(8.0*EPS),ray.o.w);
+         }

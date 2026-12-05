@@ -1,0 +1,383 @@
+diff --git a/crates/gpu/src/path/textures.rs b/crates/gpu/src/path/textures.rs
+--- a/crates/gpu/src/path/textures.rs
++++ b/crates/gpu/src/path/textures.rs
+@@ -7,6 +7,11 @@
+     textures::{BaseColorMode, RuntimeTextures, TextureMap, normal_direction_variance, unit_normal_texel},
+ };
+ use solidcraft_render::texture_input::MapRole;
++use solidcraft_viewport::surface::srgb8_to_linear;
++
++// The compact legacy lane stores source bytes plus exact f32 decode tables.
++// Its level count and sampler flags are identical to the float legacy lane.
++const COMPACT_DECODE_WORDS: usize = 2 * 256;
+ use solidcraft_render::texture_sampling::{
+     TextureView,
+     mips::{MAX_MIP_TAIL_BYTES, MipChain},
+@@ -27,6 +32,7 @@
+     map: Option<&TextureMap>,
+     cancel: &CancelToken,
+     quality: bool,
++    compact_legacy: bool,
+     shared: &mut std::collections::BTreeMap<([u8; 32], u8), (u32, [u32; 2])>,
+ ) -> Result<(u32, [u32; 2])> {
+     let Some(map) = map else {
+@@ -37,6 +43,27 @@
+         return Ok(*record);
+     }
+     let (encoded, mut rgba) = map.decode_with_source(cancel)?;
++    if compact_legacy && !quality && !map.gpu_mip_filtering() {
++        let offset = bytes.len() / 4;
++        bytes.resize(bytes.len() + 8 * 4, 0);
++        let pixel_offset = u32::try_from(bytes.len() / 4)
++            .map_err(|_| JobError::new(ErrorCode::LimitExceeded, "compact texture buffer offset overflow"))?;
++        let [width, height] = map.dimensions();
++        let kind = if map.role() == MapRole::BaseColor { 6 } else { 7 };
++        for (index, word) in [1, 2, 0, 0, pixel_offset, width, height, kind].into_iter().enumerate() {
++            write_word(bytes, offset + index, word)?;
++        }
++        // Copy immutable normalized source RGBA8 without generating mips or
++        // applying the quality lane's per-texel normal renormalization.
++        for chunk in encoded.rgba().chunks(64 * 1024) {
++            cancel.check()?;
++            bytes.extend_from_slice(chunk);
++        }
++        let record = (u32::try_from(offset)
++            .map_err(|_| JobError::new(ErrorCode::LimitExceeded, "compact texture descriptor overflow"))?, [width, height]);
++        shared.insert(map.identity(), record);
++        return Ok(record);
++    }
+     let normal_variance = quality && map.role() == MapRole::NormalOpenGl;
+     if normal_variance {
+         for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+@@ -117,17 +144,36 @@
+     Ok(record)
+ }
+ pub(crate) fn flatten(resources: Option<&RuntimeTextures>, body_count: usize, origin: Vec3, cancel: &CancelToken) -> Result<Vec<u8>> {
++    flatten_with_legacy_layout(resources, body_count, origin, cancel, false)
++}
++
++pub(crate) fn flatten_with_legacy_layout(
++    resources: Option<&RuntimeTextures>, body_count: usize, origin: Vec3, cancel: &CancelToken, compact_legacy: bool,
++) -> Result<Vec<u8>> {
+     let Some(resources) = resources else {
+         return Ok(vec![0; 16]);
+     };
+     let header = (4 + body_count + 1).next_multiple_of(4);
+     let record_words = resources.bindings().len() * 24;
+-    let capacity = usize::try_from(packed_bytes(resources, body_count))
++    let capacity = usize::try_from(packed_bytes_with_legacy_layout(resources, body_count, compact_legacy))
+         .map_err(|_| JobError::new(ErrorCode::LimitExceeded, "GPU mip buffer capacity overflow"))?;
+     let mut bytes = super::scene::reserved(capacity)?;
+     bytes.resize((header + record_words) * 4, 0);
+     write_word(&mut bytes, 0, (body_count + 1) as u32)?;
+     write_word(&mut bytes, 1, u32::from(resources.filtering()))?;
++    if compact_legacy {
++        let table = u32::try_from(bytes.len() / 4)
++            .map_err(|_| JobError::new(ErrorCode::LimitExceeded, "compact decode table offset overflow"))?;
++        write_word(&mut bytes, 2, table)?;
++        // Use the exact same formula and f64-to-f32 boundary as
++        // TextureMap::decode_with_source, for all 256 entries of each role.
++        for i in 0..=u8::MAX {
++            bytes.extend_from_slice(&(srgb8_to_linear(i) as f32).to_le_bytes());
++        }
++        for i in 0..=u8::MAX {
++            bytes.extend_from_slice(&((f64::from(i) / 255.0) as f32).to_le_bytes());
++        }
++    }
+     let mut shared = std::collections::BTreeMap::new();
+     for (index, binding) in resources.bindings().iter().enumerate() {
+         cancel.check()?;
+@@ -144,10 +190,10 @@
+                 write_word(&mut bytes, record + offset + k, (c as f32).to_bits())?;
+             }
+         }
+-        let (base, base_size) = pixels(&mut bytes, binding.base_color.as_ref(), cancel, resources.filtering(), &mut shared)?;
+-        let (normal, normal_size) = pixels(&mut bytes, binding.normal.as_ref(), cancel, resources.filtering(), &mut shared)?;
+-        let (roughness, roughness_size) = pixels(&mut bytes, binding.roughness.as_ref(), cancel, resources.filtering(), &mut shared)?;
+-        let (metallic, metallic_size) = pixels(&mut bytes, binding.metallic.as_ref(), cancel, resources.filtering(), &mut shared)?;
++        let (base, base_size) = pixels(&mut bytes, binding.base_color.as_ref(), cancel, resources.filtering(), compact_legacy, &mut shared)?;
++        let (normal, normal_size) = pixels(&mut bytes, binding.normal.as_ref(), cancel, resources.filtering(), compact_legacy, &mut shared)?;
++        let (roughness, roughness_size) = pixels(&mut bytes, binding.roughness.as_ref(), cancel, resources.filtering(), compact_legacy, &mut shared)?;
++        let (metallic, metallic_size) = pixels(&mut bytes, binding.metallic.as_ref(), cancel, resources.filtering(), compact_legacy, &mut shared)?;
+         let roles = if metallic != 0 {
+             4
+         } else if roughness != 0 {
+@@ -188,9 +234,14 @@
+ /// Exact packed storage admission for the admitted dimensions and filtering policy.
+ /// Count each content/role/policy once, including only level zero for legacy maps.
+ pub(crate) fn packed_bytes(resources: &RuntimeTextures, body_count: usize) -> u64 {
++    packed_bytes_with_legacy_layout(resources, body_count, false)
++}
++
++pub(crate) fn packed_bytes_with_legacy_layout(resources: &RuntimeTextures, body_count: usize, compact_legacy: bool) -> u64 {
+     let bindings = resources.bindings().len() as u64;
+     let quality = resources.filtering();
+     let mut bytes = 4 * ((5 + body_count as u64).next_multiple_of(4) + bindings * 24);
++    if compact_legacy { bytes += (COMPACT_DECODE_WORDS * 4) as u64; }
+     let mut seen = std::collections::BTreeSet::new();
+     for binding in resources.bindings() {
+         for map in [&binding.base_color, &binding.normal, &binding.roughness, &binding.metallic].into_iter().flatten() {
+@@ -199,7 +250,8 @@
+             }
+             let [mut width, mut height] = map.dimensions().map(u64::from);
+             let mut levels = 1;
+-            let mut pixel_bytes = width * height * if quality { 4 } else { 16 };
++            let compact_base = compact_legacy && !map.gpu_mip_filtering();
++            let mut pixel_bytes = width * height * if quality || compact_base { 4 } else { 16 };
+             if quality || map.gpu_mip_filtering() {
+                 while width > 1 || height > 1 {
+                     width = (width / 2).max(1);
+diff --git a/crates/gpu/src/wavefront/textured.rs b/crates/gpu/src/wavefront/textured.rs
+--- a/crates/gpu/src/wavefront/textured.rs
++++ b/crates/gpu/src/wavefront/textured.rs
+@@ -45,15 +45,28 @@
+             }
+         }
+     }
+-    let bytes = crate::path::textures::packed_bytes(maps, scene.meshes.len());
+-    if bytes > MAX_PACKED_BYTES || bytes > gpu.geometry_binding_limit() {
+-        return Err(invalid("Penumbra packed planar atlas exceeds its 16 MiB/device binding limit"));
+-    }
++    atlas_layout(gpu, maps, scene.meshes.len())?;
++    // The existing conservative lease intentionally continues to charge
++    // the decoded CPU data and an upper bound on the packed GPU bytes.
+     Ok(maps.working_bytes())
+ }
+ 
+-pub(super) fn pack(maps: &RuntimeTextures, count: usize, origin: Vec3, cancel: &CancelToken) -> Result<Vec<u8>> {
+-    crate::path::textures::flatten(Some(maps), count, origin, cancel)
++fn atlas_layout(gpu: &Device, maps: &RuntimeTextures, count: usize) -> Result<bool> {
++    let limit = MAX_PACKED_BYTES.min(gpu.geometry_binding_limit());
++    let bytes = crate::path::textures::packed_bytes(maps, count);
++    if bytes <= limit {
++        return Ok(false);
++    }
++    let compact = crate::path::textures::packed_bytes_with_legacy_layout(maps, count, true);
++    if compact > limit {
++        return Err(invalid(format!("Penumbra packed planar atlas exceeds its 16 MiB/device binding limit ({compact} > {limit} bytes after compact legacy packing)")));
++    }
++    Ok(true)
++}
++
++pub(super) fn pack(gpu: &Device, maps: &RuntimeTextures, count: usize, origin: Vec3, cancel: &CancelToken) -> Result<Vec<u8>> {
++    let compact = atlas_layout(gpu, maps, count)?;
++    crate::path::textures::flatten_with_legacy_layout(Some(maps), count, origin, cancel, compact)
+ }
+ 
+ /// Reuse the production atlas fetch, repeat, sRGB, trilinear and local normal
+@@ -63,6 +76,11 @@
+     let (_, mapping) = LEGACY_SAMPLER.split_once("struct TextureSurface").ok_or("missing shared texture surface block")?;
+     let (mapping, _) = mapping.split_once("@compute").ok_or("missing shared texture reference boundary")?;
+     let sampling = sampling.replace("@group(0) @binding(5)", "@group(0) @binding(8)").replace("    if !HAS_TEXTURES {return 0u;}\n", "");
++    let texel = "    let encoded=unpack4x8unorm(texture_words[offset+pixel]).xyz;";
++    if sampling.matches(texel).count() != 1 {
++        return Err("missing or duplicate shared legacy texture decode tail".into());
++    }
++    let sampling = sampling.replacen(texel, &format!("{}{texel}", include_str!("compact_texel.wgsl")), 1);
+     let included = format!("{sampling}\nstruct TextureSurface{mapping}\n{}", include_str!("texture_footprint.wgsl"));
+     Ok(source.replace("// PENUMBRA_TEXTURE_BINDING", &included).replace("    // PENUMBRA_TEXTURE_SHADE", include_str!("texture_shade.wgsl")))
+ }
+diff --git a/crates/gpu/src/wavefront/mod.rs b/crates/gpu/src/wavefront/mod.rs
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -675,7 +675,7 @@
+         let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+         let geometry = lower_scene(&scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation, &mut glass, &cancel)?;
+         let camera = camera(&request, o, &studio, d, rgb, &glass)?;
+-        let texture_data=request.textures.as_deref().map(|maps|textured::pack(maps,scene.meshes.len(),request.camera.target,&cancel)).transpose()?;
++        let texture_data=request.textures.as_deref().map(|maps|textured::pack(&self.gpu,maps,scene.meshes.len(),request.camera.target,&cancel)).transpose()?;
+         drop(scene);
+         cancel.check()?;
+         let caustic = self.caustic.as_ref().map(|fixture| fixture.pack(&request)).transpose()?;
+diff --git a/crates/gpu/src/wavefront/compact_texel.wgsl b/crates/gpu/src/wavefront/compact_texel.wgsl
+new file mode 100644
+--- /dev/null
++++ b/crates/gpu/src/wavefront/compact_texel.wgsl
+@@ -0,0 +1,8 @@
++    if encoding==6u || encoding==7u {
++        let packed=texture_words[offset+pixel];
++        let lut=texture_words[2]+select(0u,256u,encoding==7u);
++        return bitcast<vec3<f32>>(vec3<u32>(
++            texture_words[lut+(packed&255u)],
++            texture_words[lut+((packed>>8u)&255u)],
++            texture_words[lut+((packed>>16u)&255u)]));
++    }
+diff --git a/crates/gpu/examples/penumbra_opus_carousel.rs b/crates/gpu/examples/penumbra_opus_carousel.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/gpu/examples/penumbra_opus_carousel.rs
+@@ -0,0 +1,174 @@
++//! Two exact recovered OPUS IV bodies using their original published material maps.
++use serde_json::{Value, json};
++use solidcraft_engine::{
++    Session,
++    render_preparation::{Kind, finish_retained, prepare},
++};
++use solidcraft_gpu::wavefront;
++use solidcraft_render::job::{CancelToken, CpuHost, JobId, Phase};
++use std::{error::Error, fs, path::Path, time::Duration};
++
++fn capture(s: &mut Session, p: &Value, o: &Path, k: &str) -> Result<(Vec<u8>, Vec<u8>), Box<dyn Error>> {
++    let checked = s.execute("render.preflight", p)?;
++    assert_eq!(checked["resolved"]["executor"], wavefront::EXECUTOR_ID);
++    let mut capsule = prepare(s.scratch(), Kind::Start, p.clone(), CancelToken::default())?;
++    let submitted = finish_retained(s, &mut capsule)?;
++    let id: JobId = serde_json::from_value(submitted["job"].clone())?;
++    let h = s.render_job_handle(id)?;
++    let status = h.wait_timeout(Duration::from_secs(120))?;
++    if status.progress.phase != Phase::Completed {
++        return Err(format!("{k}: {:?}", status.error).into());
++    }
++    let frame = h.frame()?.ok_or("missing frame")?;
++    let png = frame.png().to_vec();
++    let exr = frame.linear_exr().ok_or("missing master")?.to_vec();
++    fs::write(o.join(format!("{k}.png")), &png)?;
++    fs::write(o.join(format!("{k}.exr")), &exr)?;
++    fs::write(o.join(format!("{k}.json")), serde_json::to_vec_pretty(&status)?)?;
++    Ok((png, exr))
++}
++fn over_cap(out: &Path) -> Result<(), Box<dyn Error>> {
++    let mut scene = Session::default();
++    scene.set_render_job_host(Some(CpuHost::cooperative()))?;
++    scene.register_render_job_host(wavefront::host()?)?;
++    let ids = ["SURF-005", "SURF-006", "SURF-007", "SURF-008", "SURF-009", "SURF-010"];
++    let mut bindings = Vec::new();
++    for (i, id) in ids.into_iter().enumerate() {
++        let name = format!("Budget sample {i}");
++        let x = (i * 22) as f64;
++        scene.execute(
++            "solid.box",
++            &json!({"length":20,"width":20,"height":3,
++            "body_name":name,"corner":[x,0,0],"operation":"new"}),
++        )?;
++        scene.execute(
++            "appearance.assign",
++            &json!({"bodies":[name],"color":"#b9b9b9","opacity":1.0,
++            "pbr":{"metallic":1.0,"roughness":0.45,"dielectric_ior":1.5}}),
++        )?;
++        let mut b = json!({"body_index":i,"body_name":name,"frame":{"origin":[x,0,3],"u":[20,0,0],"v":[0,20,0]},
++            "base_color_mode":"replace","flip_v":true,"normal_strength":1.0});
++        for (f, role) in [
++            ("base_color_srgb", "base_color"),
++            ("normal_opengl", "normal_open_gl"),
++            ("roughness_linear", "roughness"),
++            ("metallic_linear", "metallic"),
++        ] {
++            b[f] = json!(format!("builtin://{id}/{role}"));
++        }
++        bindings.push(b);
++    }
++    let input = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":4,"max_depth":2,
++        "linear_exr":true,"lighting":{"environment":[0.13,0.18,0.21]},
++        "settings":{"width":128,"height":80,"camera":{"target":[65,10,3],"yaw":-0.44,"pitch":0.65,"distance":190,"fov":0.75}},
++        "raytrace":{"textures":bindings}});
++    let mut refused = Vec::new();
++    for command in ["render.preflight", "render.start"] {
++        match scene.execute(command, &input) {
++            Err(e) if e.to_string().contains("after compact legacy packing") => refused.push(e.to_string()),
++            other => return Err(format!("{command} failed the hard atlas limit witness: {other:?}").into()),
++        }
++    }
++    assert_eq!(refused[0], refused[1]);
++    fs::write(
++        out,
++        serde_json::to_vec_pretty(&json!({"over_cap_rejected_check_and_start":true,
++        "candidate_body_count":6,"reasons":refused}))?,
++    )?;
++    Ok(())
++}
++fn main() -> Result<(), Box<dyn Error>> {
++    use solidcraft_engine::doc::{apply_point, apply_vector, render_resources::HdrId};
++    use solidcraft_kernel_api::Vec3;
++    let a: Vec<_> = std::env::args_os().collect();
++    if a.len() == 3 && a[1] == "--over-cap" {
++        return over_cap(Path::new(&a[2]));
++    }
++    if a.len() != 5 {
++        return Err("usage: penumbra_opus_carousel SUBSET.sc PROVENANCE.json STARTER_EXPORTS NEW_OUT".into());
++    }
++    let bytes = fs::read(&a[1])?;
++    assert!(bytes.len() < (1 << 20));
++    let info: Value = serde_json::from_slice(&fs::read(&a[2])?)?;
++    assert_eq!(HdrId::of(&bytes).to_string(), info["subset_sha256"].as_str().ok_or("subset sha")?);
++    let doc = solidcraft_io::read_design(&bytes)?;
++    let mut scene = Session::new(doc);
++    scene.set_render_job_host(Some(CpuHost::cooperative()))?;
++    scene.register_render_job_host(wavefront::host()?)?;
++    let out = Path::new(&a[4]);
++    fs::create_dir(out)?;
++    let inv = scene.execute("render.scene", &json!({}))?;
++    assert_eq!(inv["bodies"].as_array().ok_or("native rows")?.len(), 2);
++    let world = scene.world_state()?;
++    let meshes = solidcraft_engine::product_scene::extract(&scene)?;
++    let mut mapped = Vec::new();
++    let mut atlas = std::collections::BTreeSet::new();
++    let point = |v: &Value| -> Result<Vec3, Box<dyn Error>> {
++        let q: [f64; 3] = serde_json::from_value(v.clone())?;
++        Ok(Vec3::new(q[0], q[1], q[2]))
++    };
++    let arr = |v: Vec3| [v.x, v.y, v.z];
++    for (i, p) in info["bindings"].as_array().ok_or("bindings")?.iter().enumerate() {
++        let witness = &info["native_scene"][i];
++        let name = witness["name"].as_str().ok_or("original name")?;
++        let n = inv["bodies"]
++            .as_array()
++            .ok_or("rows")?
++            .iter()
++            .position(|b| b["stable_target"] == p["target"] && b["name"] == name)
++            .ok_or("exact native target")?;
++        for key in ["name", "bounds", "triangles", "opacity", "face_appearances", "color"] {
++            assert_eq!(inv["bodies"][n][key], witness[key], "{name}:{key}");
++        }
++        let m = meshes.meshes.get(n).ok_or("body ordinal")?;
++        assert_eq!(m.name, name);
++        assert!(m.surface.is_some_and(|s| s.metallic() == 1.0));
++        assert_eq!(m.faces.len(), 0);
++        let placement = &world.body(name).ok_or("exact world target")?.source_transform;
++        let local = &p["local_frame"];
++        // Same coordinate and flip convention as the built-in saved binding resolver.
++        let frame = json!({"origin":arr(apply_point(placement,point(&local["origin"])?)),
++                         "u":arr(apply_vector(placement,point(&local["u"])?)),
++                         "v":arr(apply_vector(placement,point(&local["v"])?))});
++        let id = p["source"]["id"].as_str().ok_or("catalog id")?;
++        assert!(["SURF-009", "SURF-010"].contains(&id));
++        let mut wire = json!({"body_index":n,"body_name":name,"base_color_mode":"replace","flip_v":true,
++                            "frame":frame,"normal_strength":p["normal_strength"]});
++        for (field, role, sha) in [
++            ("base_color_srgb", "base_color", "base_color_sha256"),
++            ("normal_opengl", "normal_open_gl", "normal_sha256"),
++            ("roughness_linear", "roughness", "roughness_sha256"),
++            ("metallic_linear", "metallic", "metallic_sha256"),
++        ] {
++            let resource = Path::new(&a[3]).join(id).join(format!("{role}.png"));
++            let observed = HdrId::of(&fs::read(resource)?).to_string();
++            assert_eq!(observed, p["source"][sha].as_str().ok_or("expected digest")?);
++            atlas.insert(observed);
++            wire[field] = json!(format!("builtin://{id}/{role}"));
++        }
++        mapped.push(wire);
++    }
++    assert_eq!(mapped.len(), 2);
++    assert_eq!(atlas.len(), 7);
++    let mut p = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":96,"max_depth":8,"seed":37,
++         "linear_exr":true,"metal_energy_compensation":true,
++         "settings":{"width":368,"height":280,"camera":{"target":[-340,25,210],"yaw":-0.31,"pitch":0.26,"distance":520,"fov":0.53},"background":[13,17,29]},
++         "lighting":{"environment":[0.19,0.22,0.30],"area_lights":[
++            {"center":[-450,-135,350],"u":[0,74,0],"v":[91,0,0],"radiance":[5.1,4.0,3.2]},
++            {"center":[-220,16,334],"u":[0,62,0],"v":[50,0,0],"radiance":[3.2,4.4,6.1]},
++            {"center":[-287,-110,146],"u":[59,0,0],"v":[0,0,47],"radiance":[2.8,3.2,4.2]}]}});
++    let control = capture(&mut scene, &p, out, "scalar-original")?;
++    p["raytrace"] = json!({"textures":mapped});
++    let authored = capture(&mut scene, &p, out, "carousel-authored-maps")?;
++    assert_ne!(authored.0, control.0);
++    assert_ne!(authored.1, control.1);
++    fs::write(
++        out.join("verified-carousel.json"),
++        serde_json::to_vec_pretty(&json!({
++            "true_opus_subset":true,"source_geometry_appearance_and_mesh_targets_match":true,
++            "saved_planar_local_frame_transformed_using_native_body_source_transform":true,
++            "original_distinct_verified_map_sha256":atlas,"triangles":4128,"parameters":p
++        }))?,
++    )?;
++    Ok(())
++}

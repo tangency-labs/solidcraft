@@ -1,0 +1,338 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -256,6 +256,61 @@
+     let caustic = Some(caustic_receiver::Fixture::opus_combined_motion(flux_watts, step, yaw_deg)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+     ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
++}
++
++/// Explicit source identities for the two-panel caustic qualification.
++#[doc(hidden)]
++#[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
++pub enum OpusAreaPanel { Left,Right }
++
++/// Experimental one-or-two-emitter ledger. Camera emitters remain disabled.
++#[doc(hidden)]
++pub fn opus_two_panel_fixture_host(components:Vec<(OpusAreaPanel,f64,Vec<f32>)>)->Result<ImageHost>{
++    let caustic=Some(caustic_receiver::Fixture::opus_two_panels(components)?);
++    let gpu=Arc::new(Device::open_optical_fixture().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor{gpu,caustic,workload:Workload::Standard,layout:None}))
++}
++/// Linear fixture-basis source power and its neutral, prevalidated flux map.
++#[doc(hidden)]
++pub struct OpusAreaColor {
++    pub panel: OpusAreaPanel,
++    pub power_rgb: [f64;3],
++    pub neutral_flux_watts: Vec<f32>,
++}
++
++/// Experimental RGB atlas; no light is independently added by the camera.
++#[doc(hidden)]
++pub fn opus_rgb_panel_fixture_host(components:Vec<OpusAreaColor>)->Result<ImageHost>{
++    let caustic=Some(caustic_receiver::Fixture::opus_rgb_panels(components)?);
++    let gpu=Arc::new(Device::open_optical_fixture().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor{gpu,caustic,workload:Workload::Standard,layout:None}))
++}
++/// Certified diffuse screen alone, for the RGB irradiance oracle.
++#[doc(hidden)]
++pub fn opus_rgb_receiver_fixture_host(components:Vec<OpusAreaColor>)->Result<ImageHost>{
++    let caustic=Some(caustic_receiver::Fixture::opus_rgb_receiver(components)?);
++    let gpu=Arc::new(Device::open_optical_fixture().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor{gpu,caustic,workload:Workload::Standard,layout:None}))
++}
++/// Two fixed absorption vectors; IOR is shared across the visible RGB basis.
++#[doc(hidden)]
++#[derive(Clone,Copy,Debug,Eq,PartialEq)]
++pub enum OpusBeerProfile{ Neutral, Amber }
++
++/// Native scene uses this exact profile at both camera and photon traversal.
++#[doc(hidden)]
++#[derive(Clone)]
++pub struct OpusBeerPanel{
++    pub panel:OpusAreaPanel,
++    pub relative_power:f64,
++    pub unit_flux_rgb:[Vec<f32>;3],
++}
++/// Opt-in only. Independently generated maps must match the CAD fixture.
++#[doc(hidden)]
++pub fn opus_beer_fixture_host(profile:OpusBeerProfile,components:Vec<OpusBeerPanel>,receiver_only:bool)->Result<ImageHost>{
++    let caustic=Some(caustic_receiver::Fixture::opus_rgb_beer(profile,components,receiver_only)?);
++    let gpu=Arc::new(Device::open_optical_fixture().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor{gpu,caustic,workload:Workload::Standard,layout:None}))
+ }
+ 
+ /// Internal static-budget pilot using an independently measured, fixed sample map.
+@@ -1054,7 +1109,7 @@
+         let geometry_bytes = triangles * 164 + vertices * 48 + faces * 256;
+         let pixel_scratch_bytes = pixels * 240;
+         let adaptive_bytes=if self.caustic.as_ref().and_then(|f| f.adaptive()).is_some() {pixels*5} else {0};
+-        let optical_bytes = if self.caustic.is_some() { 2 * (16 + 128 * 128 * 4) }
++        let optical_bytes = if let Some(fixture)=&self.caustic { 2 * fixture.atlas_len() as u64 }
+             else if self.workload.disjoint_meshes() { 2 * closed_mesh::LARGE_PREPARATION_BYTES }
+             else if matches!(self.workload, Workload::LargePolishedGlass | Workload::DispersiveClosedMesh | Workload::RoughClosedMesh) { closed_mesh::LARGE_PREPARATION_BYTES } else { 0 };
+         let texture_bytes = if let Some(maps)=request.textures.as_deref() {
+@@ -1111,7 +1166,8 @@
+         let caustic = self.caustic.as_ref().map(|fixture| fixture.pack(&request)).transpose()?;
+         let layout = self.layout.as_ref().map(|(cache, enable)| (cache.as_ref(), *enable && glass.is_empty()));
+         let adaptive=self.caustic.as_ref().and_then(|f|f.adaptive());
+-        let run = Run::new(self.gpu.clone(), camera, lights, caustic, geometry, request.width * request.height, o.max_depth, layout, texture_data,adaptive).map_err(device_error)?;
++        let rgb=self.caustic.as_ref().is_some_and(|f| f.is_rgb());
++        let run = Run::new(self.gpu.clone(), camera, lights, caustic, rgb, geometry, request.width * request.height, o.max_depth, layout, texture_data,adaptive).map_err(device_error)?;
+         cancel.check()?;
+         Ok(Box::new(Work { run: Some(run), request, options: o, cancel, exr: None, exr_bytes: None, png: None, checkpoint: None, preview: None }))
+     }
+--- a/crates/gpu/src/wavefront/caustic_receiver.rs
++++ b/crates/gpu/src/wavefront/caustic_receiver.rs
+@@ -18,6 +18,8 @@
+ 
+ pub(super) struct Fixture {
+     flux_watts: Box<[f32]>,
++    rgb_extra: Option<[Box<[f32]>;2]>,
++    beer_rgb: [f64;3],
+     screen: Screen,
+     adaptive: Option<(u32,std::sync::Arc<[u8]>)>,
+ }
+@@ -159,6 +161,40 @@
+         Self::from_flux(flux_watts,Screen::OpusPairedY { geometry })
+     }
+ 
++    pub(super) fn opus_two_panels(
++        mut components: Vec<(super::OpusAreaPanel,f64,Vec<f32>)>
++    )->Result<Self>{
++        if components.is_empty() || components.len()>2 {
++            return Err(invalid("Opus panel ledger requires one or two received maps"));
++        }
++        components.sort_by_key(|s|s.0);
++        if components.windows(2).any(|s|s[0].0==s[1].0) {
++            return Err(invalid("duplicate Opus area emitter"));
++        }
++        let mut total_power=0.;
++        let mut target=vec![0.0f64;NX*NX];
++        for (panel,power,part) in &components {
++            if !power.is_finite() || !(0.0..=1.0).contains(power) || *power==0.0 || part.len()!=NX*NX{
++                return Err(invalid("Opus panel requires a bounded nonzero emitter power and exact map length"));
++            }
++            total_power+=power;
++            let expected=match panel {
++                super::OpusAreaPanel::Left => "ff5f1a95b83f1fd28d10eadbdf9602b5766dd14968706e1585c3cd0f81c058be",
++                super::OpusAreaPanel::Right => "d9865d4dc24f1dae16a4087e0011d6b2ca6bddd378eafeb17072b80291c0efb3",
++            };
++            let mut digest=Sha256::new();
++            for v in part { digest.update(v.to_le_bytes()); }
++            if format!("{:x}",digest.finalize())!=expected {
++                return Err(invalid("Opus panel flux is stale or does not match its emitter"));
++            }
++            for (dst,value) in target.iter_mut().zip(part) {*dst+=f64::from(*value)*power;}
++        }
++        if total_power>1.0 {return Err(invalid("Opus panel emitter budget exceeds 1 W"));}
++        Self::from_flux(target.into_iter().map(|x|x as f32).collect(),Screen::OpusPairedY{
++            geometry:"966608cff5618b50d2d7fa24beea0eb47dd729831a3c662f9a73d1750fa1732e",
++        })
++    }
++
+     pub(super) fn opus_adaptive(flux: Vec<f32>, step:u32, yaw:i8, budget:Vec<u8>) -> Result<Self> {
+         let expected=match step {
+             0 => "e85de54b99dc2e7f53a19a86739ff250920dda68b417161f8587fc2f15904ea2",
+@@ -184,6 +220,101 @@
+ 
+     pub(super) fn allows_glass(&self) -> bool { matches!(self.screen, Screen::OpusPairedY { .. }) }
+ 
++    // RGB radiometric proxy: each calibrated single-emitter map is neutral
++    // and is multiplied by three nonnegative linear channel coefficients.
++    // Neither wavelength-dependent refraction nor source spectra are inferred.
++    pub(super) fn opus_rgb_panels(
++        mut components: Vec<super::OpusAreaColor>,
++    ) -> Result<Self> {
++        if components.is_empty() || components.len()>2 {
++            return Err(invalid("Opus RGB ledger requires one or two sources"));
++        }
++        components.sort_by_key(|s|s.panel);
++        if components.windows(2).any(|s|s[0].panel==s[1].panel) {
++            return Err(invalid("duplicate Opus RGB area source"));
++        }
++        if components.iter().any(|s| s.power_rgb.iter().any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
++                           || s.power_rgb.iter().all(|&p|p==0.0)) {
++            return Err(invalid("Opus RGB requires finite nonnegative and nonzero source power"));
++        }
++        if components.iter().flat_map(|s|s.power_rgb).sum::<f64>()>1.0 {
++            return Err(invalid("Opus RGB source budget exceeds one fixture unit"));
++        }
++        // Validate even a source with zero red before aggregating all three channels.
++        let first = &components[0];
++        let mut fixture=Self::opus_two_panels(vec![(first.panel,1.0,first.neutral_flux_watts.clone())])?;
++        if let Some(second)=components.get(1) {
++            Self::opus_two_panels(vec![(second.panel,1.0,second.neutral_flux_watts.clone())])?;
++        }
++        let channel=|i:usize| -> Box<[f32]> {
++            (0..NX*NX).map(|p| components.iter().map(|s| f64::from(s.neutral_flux_watts[p])*s.power_rgb[i])
++                .sum::<f64>() as f32).collect()
++        };
++        fixture.flux_watts=channel(0);
++        fixture.rgb_extra=Some([channel(1),channel(2)]);
++        Ok(fixture)
++    }
++
++    // Each map is bound to the exact geometry, source, RGB attenuation
++    // profile and path stream. Still a closed qualification, not import.
++    pub(super) fn opus_rgb_beer(
++        profile:super::OpusBeerProfile,
++        mut components: Vec<super::OpusBeerPanel>,
++        receiver_only:bool,
++    )->Result<Self>{
++        use super::{OpusAreaPanel as Panel,OpusBeerProfile as Profile};
++        if components.is_empty() || components.len()>2 {
++            return Err(invalid("Opus Beer fixture requires one or two sources"));
++        }
++        components.sort_by_key(|s|s.panel);
++        if components.windows(2).any(|s|s[0].panel==s[1].panel) {
++            return Err(invalid("duplicate Opus Beer fixture source"));
++        }
++        if components.iter().any(|s| !(0.0..=1.0).contains(&s.relative_power) || s.relative_power==0.0)
++         || components.iter().map(|s|s.relative_power).sum::<f64>()>1.0 {
++            return Err(invalid("Opus Beer fixture relative power violates its bound"));
++        }
++        for panel in &components{
++            let expected=match panel.panel{
++                Panel::Left=>["ff5f1a95b83f1fd28d10eadbdf9602b5766dd14968706e1585c3cd0f81c058be","bbb70cbb9a66b05983aa9999af05f5b6d554f626685da2c4510f0f94f4c6230f","4ad3b70c0ad1a1fe62a42db01245ee285adac4dfa1eb24911659efe3f5ea4021"],
++                Panel::Right=>["d9865d4dc24f1dae16a4087e0011d6b2ca6bddd378eafeb17072b80291c0efb3","eb6f63cccbf4b1c329fd83f2b23a049631859fb4ed271a9f27e4117d9e1a85a7","f0f98102bfa23d7ac453704c7428890975c68a9750079e603c69fe5447afd37f"],
++            };
++            for (i,map) in panel.unit_flux_rgb.iter().enumerate(){
++                if map.len()!=NX*NX || map.iter().any(|x| !(0.0..=1.0).contains(x))
++                    || map.iter().map(|x| f64::from(*x)).sum::<f64>()>1.0 {
++                    return Err(invalid("Opus Beer fixture requires finite unit flux"));
++                }
++                let mut digest=Sha256::new();
++                for v in map {digest.update(v.to_le_bytes());}
++                let at=if profile==Profile::Neutral{0}else{i};
++                if format!("{:x}",digest.finalize())!=expected[at]{
++                    return Err(invalid("Opus Beer flux does not match certified panel, profile or channel"));
++                }
++            }
++        }
++        let channel=|i:usize| -> Vec<f32> {
++            (0..NX*NX).map(|p|components.iter().map(|s| f64::from(s.unit_flux_rgb[i][p])*s.relative_power)
++                .sum::<f64>() as f32).collect()
++        };
++        let screen=if receiver_only{Screen::OpusRotorY}else{Screen::OpusPairedY{
++            geometry:"966608cff5618b50d2d7fa24beea0eb47dd729831a3c662f9a73d1750fa1732e",
++        }};
++        let mut f=Self::from_flux(channel(0),screen)?;
++        f.rgb_extra=Some([channel(1).into_boxed_slice(),channel(2).into_boxed_slice()]);
++        f.beer_rgb=match profile{Profile::Neutral=>[0.0008;3],Profile::Amber=>[0.0008,0.008,0.032]};
++        Ok(f)
++    }
++
++    pub(super) fn opus_rgb_receiver(components:Vec<super::OpusAreaColor>)->Result<Self> {
++        let mut fixture=Self::opus_rgb_panels(components)?;
++        fixture.screen=Screen::OpusRotorY;
++        Ok(fixture)
++    }
++
++    pub(super) fn is_rgb(&self)->bool { self.rgb_extra.is_some() }
++
++    pub(super) fn atlas_len(&self)->usize { 16 + 4*NX*NX*if self.is_rgb() {3} else {1} }
++
+     fn from_flux(flux_watts: Vec<f32>, screen: Screen) -> Result<Self> {
+         if flux_watts.len() != NX * NX
+             || flux_watts.iter().any(|f| !f.is_finite() || !(0.0..=1.0).contains(f))
+@@ -191,7 +322,7 @@
+         {
+             return Err(invalid("optical fixture requires a 128×128 photon flux map bounded by 1 watt"));
+         }
+-        Ok(Self { flux_watts: flux_watts.into_boxed_slice(), screen, adaptive: None })
++        Ok(Self { flux_watts: flux_watts.into_boxed_slice(), screen, adaptive: None, rgb_extra: None, beer_rgb: [0.0008;3] })
+     }
+ 
+     pub(super) fn validate(&self, scene: &ProductScene, request: &ImageRequest, opts: JobOptions) -> Result<()> {
+@@ -213,7 +344,7 @@
+         let body = match (self.screen, scene.meshes.as_slice()) {
+             (Screen::OpusPairedY { geometry }, [receiver, rotor]) => {
+                 let t = solidcraft_render::transmission::Transmission::new(
+-                    super::Vec3::new(0.0008, 0.0008, 0.0008), None).expect("constant valid transmission");
++                    super::Vec3::new(self.beer_rgb[0], self.beer_rgb[1], self.beer_rgb[2]), None).expect("constant valid transmission");
+                 let surface = solidcraft_viewport::surface::OpaqueSurface::new(
+                     super::Vec3::new(0.,0.,0.), 0., 0.5, 1.52).expect("constant valid glass surface");
+                 if rotor.name != "Rotor - twelve facet convex glass" || rotor.opacity != 1.0
+@@ -315,12 +446,14 @@
+             Screen::OpusRotorY | Screen::OpusPairedY { .. } => (OPUS_CENTRE,-OPUS_SIDE),
+         };
+         let delta = bounded(super::Vec3::new(p[0],p[1],p[2]) - request.camera.target)?;
+-        let mut bytes = Vec::with_capacity(16 + 4 * NX * NX);
++        let mut bytes = Vec::with_capacity(self.atlas_len());
+         core::vec4(&mut bytes, delta, signed_side as f32);
+         let area = (signed_side / NX as f64).powi(2);
+         // Keep BRDF factor and material application at the camera hit. Only
+-        // scalar irradiance is stored here, no pixel-space overlay is applied.
+-        for f in &self.flux_watts {
++        // Each component is planar irradiance, not a pixel-space overlay.
++        let planes=std::iter::once(self.flux_watts.as_ref())
++            .chain(self.rgb_extra.iter().flatten().map(|p| p.as_ref()));
++        for f in planes.flatten() {
+             bytes.extend_from_slice(&((f64::from(*f) / area) as f32).to_le_bytes());
+         }
+         Ok(bytes)
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -545,6 +545,7 @@
+         camera: Vec<u8>,
+         light_data: Vec<u8>,
+         mut caustic_data: Option<Vec<u8>>,
++        caustic_rgb: bool,
+         geometry: Vec<Triangle>,
+         pixels: u32,
+         depth: u32,
+@@ -565,6 +566,9 @@
+         if texture_data.is_some() && (caustic_data.is_some() || !gpu.supports_texture_storage()) {
+             return Err("unsupported Penumbra texture storage combination".into());
+         }
++        if caustic_rgb && (adaptive.is_some() || caustic_data.as_ref().map(Vec::len)!=Some(16+128*128*12)) {
++            return Err("unmatched RGB fixture buffer".into());
++        }
+         if let Some(budgets)=adaptive.as_ref(){
+             let irradiance=caustic_data.as_mut().ok_or("adaptive qualification needs the caustic fixture")?;
+             if budgets.len()!=pixels as usize || irradiance.len()!=16+128*128*4 {
+@@ -577,7 +581,8 @@
+             std::borrow::Cow::Owned(
+                 SHADER
+                     .replace("// PENUMBRA_FIXTURE_BINDING", include_str!("caustic_receiver_binding.wgsl"))
+-                    .replace("    // PENUMBRA_FIXTURE_SHADE", include_str!("caustic_receiver_shade.wgsl")),
++                    .replace("    // PENUMBRA_FIXTURE_SHADE", include_str!("caustic_receiver_shade.wgsl"))
++                    .replace("const FIXTURE_RGB: bool = false;", if caustic_rgb { "const FIXTURE_RGB: bool = true;" } else { "const FIXTURE_RGB: bool = false;" }),
+             )
+         } else if texture_data.is_some() {
+             std::borrow::Cow::Owned(super::textured::shader(SHADER)?)
+--- a/crates/gpu/src/wavefront/preview_capture.rs
++++ b/crates/gpu/src/wavefront/preview_capture.rs
+@@ -101,7 +101,7 @@
+     let gpu = Arc::new(core::Device::open().map_err(device_error)?);
+     let guide = gpu.capture_guide(&params, matched, pixels as u32).map_err(device_error)?;
+     cancel.check()?;
+-    let mut run = core::Run::new(gpu, params, lights, None, geometry, pixels as u32, o.max_depth, None, None, None).map_err(device_error)?;
++    let mut run = core::Run::new(gpu, params, lights, None, false, geometry, pixels as u32, o.max_depth, None, None, None).map_err(device_error)?;
+     for _ in 0..o.samples {
+         cancel.check()?;
+         run.pass().map_err(device_error)?;
+--- a/crates/gpu/src/wavefront/caustic_receiver_shade.wgsl
++++ b/crates/gpu/src/wavefront/caustic_receiver_shade.wgsl
+@@ -7,7 +7,13 @@
+         let uv = select(local.yz,local.xz,y_screen) / side + 0.5;
+         if abs(select(local.x,local.y,y_screen)) < 0.00005 && all(uv >= vec2(0.0)) && all(uv < vec2(1.0)) {
+             let index = vec2<u32>(uv * 128.0);
+-            let e = optical_receiver.irradiance[index.y * 128u + index.x];
+-            ray.value = vec4(ray.value.xyz + incoming_weight * t.color.xyz * (e / PI), ray.value.w);
++            let at = index.y * 128u + index.x;
++            let e = optical_receiver.irradiance[at];
++            if FIXTURE_RGB {
++                let rgb = vec3(e, optical_receiver.irradiance[at+16384u], optical_receiver.irradiance[at+32768u]);
++                ray.value = vec4(ray.value.xyz + incoming_weight * t.color.xyz * (rgb / PI), ray.value.w);
++            } else {
++                ray.value = vec4(ray.value.xyz + incoming_weight * t.color.xyz * (e / PI), ray.value.w);
++            }
+         }
+     }
+--- a/crates/gpu/src/wavefront/caustic_receiver_binding.wgsl
++++ b/crates/gpu/src/wavefront/caustic_receiver_binding.wgsl
+@@ -1,2 +1,3 @@
++const FIXTURE_RGB: bool = false;
+ struct OpticalReceiver { centre_side: vec4<f32>, irradiance: array<f32> };
+ @group(0) @binding(8) var<storage, read> optical_receiver: OpticalReceiver;

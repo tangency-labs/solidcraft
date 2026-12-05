@@ -1,0 +1,70 @@
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -104,10 +104,13 @@
+     }
+     return r*vec2(cos(angle),sin(angle));
+ }
+-fn box_hit(node: Node, o: vec3<f32>, d: vec3<f32>, end: f32, near_shell:bool) -> bool {
++fn box_hit(node: Node, o: vec3<f32>, d: vec3<f32>, end: f32, near_shell:bool, has_shell:bool) -> bool {
+     var near=select(EPS,0.0,near_shell); var far=end;
+-    let a=max(abs(node.lo),abs(node.hi));
+-    let pad=select(0.0,8e-7*max(1.0,max(a.x,max(a.y,a.z))),near_shell);
++    // The projected shell predicate and the BVH slab test round
++    // differently at grazing edges. Keep the candidate box conservative,
++    // including the primary ray, without moving any triangle or hit point.
++    let a=max(max(abs(node.lo),abs(node.hi)),abs(o));
++    let pad=select(0.0,8e-7*max(1.0,max(a.x,max(a.y,a.z))),has_shell);
+     for (var k=0u;k<3u;k++) {
+         if d[k] == 0.0 {
+             if o[k]<node.lo[k]-pad || o[k]>node.hi[k]+pad { return false; }
+@@ -234,22 +237,46 @@
+         if u32(prev.a.w)==camera.optical_meta.z {previous_plane=prev.brush.x;}
+     }
+     let near_shell=previous_plane>0.0;
++    let mesh_scene=camera.optical_meta.z>0u;
++    var best_is_shell=false;
++    var best_orientation=false;
+     var stack: array<u32,32>; var count=1u;stack[0]=0u;
+     while count>0u {
+         count--; let node=nodes[stack[count]];
+-        if !box_hit(node,o,d,result.distance,near_shell) { continue; }
++        let pad=select(0.0,4.8e-7*max(1.0,result.distance),best_is_shell);
++        if !box_hit(node,o,d,min(end,result.distance+pad),near_shell,mesh_scene) {continue;}
+         if node.count>0u {
+             for(var i=0u;i<node.count;i++) {
+                 let index=node.start+i;
+                 let t=triangles[index];
++                let shell=camera.optical_meta.x>0u && t.glass.w>0.0;
+                 var dist=result.distance;
+-                if camera.optical_meta.x>0u && t.glass.w>0.0 {
++                var take=false;
++                var orientation=false;
++                if shell {
+                     if u32(t.a.w)!=camera.optical_meta.z || index==excluded || (near_shell && t.brush.x==previous_plane) {continue;}
+-                    dist=shell_triangle_hit(t,o,d,result.distance,near_shell,medium>0.0);
++                    // True grazing chords can be shorter than one F32 travel
++                    // distance ULP. Compare both contenders before trusting
++                    // BVH visitation order. This never repairs a lone wrong
++                    // crossing or overrides an opaque hit.
++                    let tie=4.8e-7*max(1.0,result.distance);
++                    let limit=min(end,result.distance+select(0.0,tie,best_is_shell));
++                    dist=shell_triangle_hit(t,o,d,limit,near_shell,medium>0.0);
++                    if dist>=limit {continue;}
++                    let side=dot(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz),d);
++                    orientation=select((side<0.0),(side>0.0),medium>0.0);
++                    let ambiguous=best_is_shell && abs(dist-result.distance)<=tie && orientation!=best_orientation;
++                    take=select(dist<result.distance,orientation,ambiguous);
+                 } else {
+                     dist=triangle_hit(t,o,d,result.distance);
++                    take=dist<result.distance;
++                }
++                if take {
++                    result=Hit(dist,index,0u);
++                    if any {return result;}
++                    best_is_shell=shell;
++                    best_orientation=orientation;
+                 }
+-                if dist<result.distance {result=Hit(dist,index,0u);if any {return result;}}
+             }
+         } else {
+             if count+2u>32u {return Hit(FAR,MISS,1u);}

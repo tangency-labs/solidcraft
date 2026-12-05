@@ -911,6 +911,7 @@ impl CaptureLease<'_> {
 /// Captured, completely validated input under the existing host budget. This
 /// has no job identity, document or camera mutation, and cannot be cloned.
 pub struct PreparedSubmission {
+    executor_input: Option<Box<dyn std::any::Any + Send>>,
     scene: ProductScene,
     public_request: ImageRequest,
     work_request: Option<ImageRequest>,
@@ -1010,6 +1011,7 @@ impl PreparedSubmission {
 }
 
 struct Work {
+    executor_input: Option<Box<dyn std::any::Any + Send>>,
     #[cfg(feature = "raytrace-cpu")]
     proof: Vec<crate::raytrace::image::CertifiedOptics>,
     #[cfg(feature = "raytrace-cpu")]
@@ -1171,6 +1173,16 @@ fn validate_denoise_mask(bytes: &Vec<u8>, request: &ImageRequest, scale: u32, re
     Ok(())
 }
 
+// Keep the same bounded checkpoint accounting for sparse or dense producer
+// schedules. No skipping is accepted unless an executor declared exact passes.
+fn checkpoint_slots(target: u32, sparse: Option<[u32; 2]>) -> Result<u32> {
+    match sparse {
+        None => Ok(target.saturating_sub(1).min(2)),
+        Some([a, b]) if a > 0 && a < target && (b == 0 || (b > a && b < target)) => Ok(1 + u32::from(b != 0)),
+        Some(_) => Err(JobError::new(ErrorCode::InvalidRequest, "invalid sparse checkpoint schedule")),
+    }
+}
+
 struct Running {
     source_master: Option<Arc<RenderFrame>>,
     task: Option<WorkTask>,
@@ -1180,6 +1192,7 @@ struct Running {
     next_preview_sequence: u32,
     next_checkpoint_pass: u32,
     checkpoint_target: u32,
+    sparse_checkpoint_passes: Option<[u32; 2]>,
     checkpoints: Option<Arc<CheckpointCredits>>,
     // Must remain last: see WorkRelease.
     _work_release: WorkRelease,
@@ -1385,8 +1398,13 @@ impl Running {
         } else {
             0
         };
+        let sparse_checkpoint_passes = if work.regrade.is_none() {
+            work.executor.as_ref().and_then(|executor| executor.sparse_preview_passes(options))
+        } else {
+            None
+        };
         let checkpoints = (|| {
-            let slots = checkpoint_target.saturating_sub(1).min(2);
+            let slots = checkpoint_slots(checkpoint_target, sparse_checkpoint_passes)?;
             if slots == 0 {
                 return Ok(None);
             }
@@ -1417,7 +1435,7 @@ impl Running {
                 super::regrade::RegradeTask::new(source, presentation, work.handle.0.cancel.clone()).and_then(TaskSlot::new).map(WorkTask::Regrade)
             } else if let Some(executor) = work.executor {
                 let request = work.request.ok_or_else(|| JobError::new(ErrorCode::Internal, "missing registered executor request"))?;
-                executor.begin(work.scene, request, options, work.handle.0.cancel.clone()).map(WorkTask::Registered)
+                executor.begin_prepared(work.scene, request, options, work.handle.0.cancel.clone(), work.executor_input).map(WorkTask::Registered)
             } else {
                 // CPU textures are work-owned just like registered resources. The
                 // public/status request has already had those Arcs removed.
@@ -1445,6 +1463,7 @@ impl Running {
                 next_preview_sequence: 1,
                 next_checkpoint_pass: 1,
                 checkpoint_target,
+                sparse_checkpoint_passes,
                 checkpoints,
                 _work_release: work._work_release,
             }),
@@ -1585,7 +1604,11 @@ impl Running {
         if let Some(samples_per_pixel) = preview_samples {
             let target_samples = self.checkpoint_target;
             let frame_sequence = self.next_preview_sequence;
-            let expected = Some(self.next_checkpoint_pass);
+            let expected = if let Some(passes) = self.sparse_checkpoint_passes {
+                passes.get((frame_sequence - 1) as usize).copied().filter(|pass| *pass != 0)
+            } else {
+                Some(self.next_checkpoint_pass)
+            };
             if expected != Some(samples_per_pixel) || samples_per_pixel >= target_samples || self.task.is_none() {
                 return Err(JobError::new(ErrorCode::Internal, "invalid progressive checkpoint sequence"));
             }
@@ -1722,6 +1745,88 @@ impl Running {
     }
 }
 
+fn extract_cancelled<T, const N: usize>(
+    queue: &mut VecDeque<T>,
+    mut is_cancelled: impl FnMut(&T) -> bool,
+) -> [Option<T>; N] {
+    // All callers enforce QUEUE_LIMIT before publishing. Do not remove
+    // anything when that invariant is violated; no item may drop under lock.
+    let mut retired = std::array::from_fn(|_| None);
+    let len = queue.len();
+    if len > N {
+        return retired;
+    }
+    let mut next = 0;
+    for _ in 0..len {
+        let Some(work) = queue.pop_front() else { break };
+        if is_cancelled(&work) {
+            retired[next] = Some(work);
+            next += 1;
+        } else {
+            queue.push_back(work);
+        }
+    }
+    retired
+}
+
+#[cfg(test)]
+mod queue_retirement_tests {
+    use super::*;
+    use std::sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct Work {
+        id: u32,
+        cancel: bool,
+        probe: Option<(Weak<Mutex<VecDeque<Work>>>, Arc<AtomicUsize>)>,
+    }
+    impl Drop for Work {
+        fn drop(&mut self) {
+            if let Some((weak, observed)) = &self.probe {
+                assert!(
+                    weak.upgrade().unwrap().try_lock().is_ok(),
+                    "retirement under queue mutex"
+                );
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    #[test]
+    fn retired_work_drops_only_after_unlock_and_survivors_are_fifo() {
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let observed = Arc::new(AtomicUsize::new(0));
+        let mut guard = queue.lock().unwrap();
+        for (id, cancel) in [(1, false), (2, true), (3, false), (4, true)] {
+            guard.push_back(Work {
+                id,
+                cancel,
+                probe: cancel.then(|| (Arc::downgrade(&queue), observed.clone())),
+            });
+        }
+        let retired = extract_cancelled::<_, 4>(&mut guard, |w| w.cancel);
+        assert_eq!(guard.iter().map(|w| w.id).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(
+            retired.iter().flatten().map(|w| w.id).collect::<Vec<_>>(),
+            [2, 4]
+        );
+        assert_eq!(observed.load(Ordering::SeqCst), 0);
+        drop(guard);
+        drop(retired);
+        assert_eq!(observed.load(Ordering::SeqCst), 2);
+    }
+    #[test]
+    fn wrong_capacity_leaves_queue_unmodified() {
+        let mut queue = VecDeque::from([1, 2, 3]);
+        assert!(
+            extract_cancelled::<_, 2>(&mut queue, |_| true)
+                .iter()
+                .all(Option::is_none)
+        );
+        assert_eq!(queue, [1, 2, 3]);
+    }
+}
+
 struct Shared {
     queue: Mutex<VecDeque<Work>>,
     active: Mutex<Option<Weak<Record>>>,
@@ -1732,6 +1837,20 @@ struct Shared {
 }
 
 impl Shared {
+    /// One bounded pass. Reacquire after retirement so admission sees any
+    /// concurrent enqueues and rechecks stop and queue capacity. A cancellation
+    /// published during the unlocked window can be retried by the next caller.
+    fn lock_queue_reaping_cancelled(&self) -> Result<std::sync::MutexGuard<'_, VecDeque<Work>>> {
+        let mut queue = self.queue.lock().map_err(|_| JobError::new(ErrorCode::HostUnavailable, "render queue lock poisoned"))?;
+        let retired = extract_cancelled::<_, QUEUE_LIMIT>(&mut queue, |work| work.handle.0.cancel.is_cancelled());
+        if retired[0].is_none() {
+            return Ok(queue);
+        }
+        drop(queue);
+        drop(retired);
+        self.queue.lock().map_err(|_| JobError::new(ErrorCode::HostUnavailable, "render queue lock poisoned"))
+    }
+
     /// Tell the native worker to stop and wake it. The worker checks `stop` and starts waiting
     /// while it holds the queue lock, so both happen under that lock: a wake sent between the
     /// check and the wait would be lost, and the worker would wait for good (#14500).
@@ -2166,7 +2285,7 @@ impl ImageHost {
                 if !(1..=options.preview_target()?).contains(&samples) {
                     return Err(JobError::new(ErrorCode::InvalidRequest, "executor preview target exceeds captured sampling passes"));
                 }
-                let slots = samples.saturating_sub(1).min(2);
+                let slots = checkpoint_slots(samples, executor.sparse_preview_passes(options))?;
                 if slots != 0 {
                     let previews = admission
                         .encoded_limit
@@ -2487,10 +2606,7 @@ impl ImageHost {
         // Reap cancelled queued captures on the preparation caller, before a
         // replacement competes for their still-held credit. Never hold this
         // lock while geometry is certified.
-        {
-            let mut queue = self.0.shared.queue.lock().map_err(|_| JobError::new(ErrorCode::HostUnavailable, "render queue lock poisoned"))?;
-            queue.retain(|work| !work.handle.0.cancel.is_cancelled());
-        }
+        drop(self.0.shared.lock_queue_reaping_cancelled()?);
         let combined_bytes = estimated_total_bytes
             .checked_add(request_bytes)
             .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "prepared work/request byte overflow"))?;
@@ -2533,6 +2649,7 @@ impl ImageHost {
         // Move all captured ownership under fields that drop before the leases
         // before any remaining fallible certificate/options allocation.
         let mut prepared = PreparedSubmission {
+            executor_input: None,
             scene,
             public_request,
             work_request,
@@ -2572,7 +2689,8 @@ impl ImageHost {
             }
         }
         if let Some(executor) = &self.0.executor {
-            executor.validate_prepared(&prepared.scene, prepared.request(), options, &prepared.cancel)?;
+            let input = executor.prepare_executor_input(&prepared.scene, prepared.request(), options, &prepared.cancel)?;
+            prepared.executor_input = input;
         }
         prepared.cancel.check()?;
         prepared.options = if options.is_structural_default() { None } else { Some(RetainedOptions::new(options)?) };
@@ -2604,16 +2722,15 @@ impl ImageHost {
         }
         prepared.cancel.check()?;
         let options = prepared.options()?;
-        let mut queue = self.0.shared.queue.lock().map_err(|_| JobError::new(ErrorCode::HostUnavailable, "render queue lock poisoned"))?;
+        // Cooperative hosts have no background worker to reap replacements.
+        // Keep native retirement on the preparation caller/worker, not here.
+        let mut queue = if self.0.kind == HostKind::Cooperative {
+            self.0.shared.lock_queue_reaping_cancelled()?
+        } else {
+            self.0.shared.queue.lock().map_err(|_| JobError::new(ErrorCode::HostUnavailable, "render queue lock poisoned"))?
+        };
         if self.0.shared.stop.load(Ordering::Acquire) {
             return Err(JobError::new(ErrorCode::HostUnavailable, "image host has stopped"));
-        }
-        // Cooperative hosts have no background worker to reap cancelled work.
-        // Replacement may cancel queued jobs after preparing the new submission.
-        // Keep native retirement on the preparation caller/worker: completion
-        // must not destroy large request/source backing on the UI.
-        if self.0.kind == HostKind::Cooperative {
-            queue.retain(|work| !work.handle.0.cancel.is_cancelled());
         }
         if queue.len() >= QUEUE_LIMIT {
             return Err(JobError::new(ErrorCode::QueueFull, "image queue is full"));
@@ -2627,6 +2744,7 @@ impl ImageHost {
         }
         let prepared = slot.take().ok_or_else(|| JobError::new(ErrorCode::Internal, "prepared render vanished before enqueue"))?;
         let PreparedSubmission {
+            executor_input,
             scene,
             public_request,
             work_request,
@@ -2673,6 +2791,7 @@ impl ImageHost {
             done: Condvar::new(),
         }));
         queue.push_back(Work {
+            executor_input,
             regrade: None,
             #[cfg(feature = "raytrace-cpu")]
             proof,
@@ -2768,11 +2887,10 @@ impl ImageHost {
             integrator: Integrator::Raster,
             raytrace: None,
         };
-        let mut queue = self.0.shared.queue.lock().map_err(|_| JobError::new(ErrorCode::HostUnavailable, "render queue lock poisoned"))?;
+        let mut queue = self.0.shared.lock_queue_reaping_cancelled()?;
         if self.0.shared.stop.load(Ordering::Acquire) {
             return Err(JobError::new(ErrorCode::HostUnavailable, "image host has stopped"));
         }
-        queue.retain(|work| !work.handle.0.cancel.is_cancelled());
         if queue.len() >= QUEUE_LIMIT {
             return Err(JobError::new(ErrorCode::QueueFull, "image queue is full"));
         }
@@ -2814,6 +2932,7 @@ impl ImageHost {
         }));
         handle.settle_request_metadata()?;
         queue.push_back(Work {
+            executor_input: None,
             #[cfg(feature = "raytrace-cpu")]
             proof: Vec::new(),
             #[cfg(feature = "raytrace-cpu")]

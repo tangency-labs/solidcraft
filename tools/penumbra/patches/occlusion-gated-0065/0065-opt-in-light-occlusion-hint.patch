@@ -1,0 +1,220 @@
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -352,6 +352,7 @@
+ 
+ pub(super) struct Device {
+     importance_lights: bool,
++    occlusion_hint: bool,
+     pub(super) benchmark_panels: Option<Box<[solidcraft_render::job::AreaLight]>>,
+     pub(super) info: wgpu::AdapterInfo,
+     healthy: Arc<AtomicBool>,
+@@ -371,10 +372,11 @@
+         Ok(engine)
+     }
+     pub(super) fn open_panel_benchmark(
+-        panels: Box<[solidcraft_render::job::AreaLight]>, weighted: bool,
++        panels: Box<[solidcraft_render::job::AreaLight]>, weighted: bool, occlusion_hint: bool,
+     ) -> Result<Self> {
+         let mut engine=Self::open_normal()?;
+         engine.importance_lights=weighted;
++        engine.occlusion_hint=weighted&&occlusion_hint;
+         engine.benchmark_panels=Some(panels);
+         Ok(engine)
+     }
+@@ -406,7 +408,7 @@
+             lost.store(false, Ordering::Release);
+             log::warn!("experimental Render v2 device lost ({reason:?}): {message}");
+         });
+-        Ok(Self { info: adapter.get_info(), device, queue, healthy, importance_lights: false, benchmark_panels: None })
++        Ok(Self { info: adapter.get_info(), device, queue, healthy, importance_lights: false, occlusion_hint: false, benchmark_panels: None })
+     }
+     pub(super) fn supports_texture_storage(&self) -> bool {
+         self.device.limits().max_storage_buffers_per_shader_stage>=7
+@@ -576,7 +578,13 @@
+         let source = if gpu.importance_lights {
+             let from="const IMPORTANCE_LIGHTS: bool = false;";
+             if !source.contains(from) {return Err("missing light selection probe switch".into());}
+-            std::borrow::Cow::Owned(source.replace(from,"const IMPORTANCE_LIGHTS: bool = true;"))
++            let mut selected=source.replace(from,"const IMPORTANCE_LIGHTS: bool = true;");
++            if gpu.occlusion_hint {
++                let from="const OCCLUSION_LIGHTS: bool = false;";
++                if !selected.contains(from) {return Err("missing occlusion proposal switch".into());}
++                selected=selected.replace(from,"const OCCLUSION_LIGHTS: bool = true;");
++            }
++            std::borrow::Cow::Owned(selected)
+         } else {source};
+         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+         let module =
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -65,11 +65,21 @@
+ /// The existing 4-light shared CAD schema remains untouched.
+ #[doc(hidden)]
+ pub fn studio_panels_benchmark_host(panels: Vec<solidcraft_render::job::AreaLight>, weighted: bool) -> Result<ImageHost> {
++    experimental_panel_host(panels,weighted,false)
++}
++
++/// Isolated opaque-scene proposal test, with a visibility hint for the dominant panel.
++#[doc(hidden)]
++pub fn studio_occlusion_benchmark_host(panels: Vec<solidcraft_render::job::AreaLight>) -> Result<ImageHost> {
++    experimental_panel_host(panels,true,true)
++}
++
++fn experimental_panel_host(panels:Vec<solidcraft_render::job::AreaLight>,weighted:bool,occlusion_hint:bool)->Result<ImageHost> {
+     if panels.is_empty() || panels.len()>core::LIGHT_CAP {
+         return Err(invalid("studio benchmark requires 1..16 rectangular panels"));
+     }
+     for panel in &panels {panel.validate()?;}
+-    let gpu=Arc::new(Device::open_panel_benchmark(panels.into_boxed_slice(),weighted).map_err(device_error)?);
++    let gpu=Arc::new(Device::open_panel_benchmark(panels.into_boxed_slice(),weighted,occlusion_hint).map_err(device_error)?);
+     let layout=Arc::new(LayoutCache::default());
+     ImageHost::with_executor(Arc::new(Executor {
+         gpu, caustic: None, workload: Workload::Standard, layout: Some((layout,true)),
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -53,12 +53,15 @@
+ const PI: f32 = 3.141592653589793;
+ const FAR: f32 = 1e30;
+ const IMPORTANCE_LIGHTS: bool = false;
++const OCCLUSION_LIGHTS: bool = false;
+ struct LightChoice { index:u32, inverse_pmf:f32 }
+-fn choose_studio_light(hit:vec3<f32>,n:u32,draw:f32)->LightChoice {
++fn choose_studio_light(hit:vec3<f32>,shadow_origin:vec3<f32>,primitive:u32,n:u32,draw:f32)->LightChoice {
+     let uniform=LightChoice(min(u32(draw*f32(n)),n-1u),f32(n));
+     if !IMPORTANCE_LIGHTS || n<=1u {return uniform;}
+     var proxy:array<f32,16>;
+     var total=0.0;
++    var dominant=0u;
++    var dominant_weight=0.0;
+     for(var i=0u;i<n;i++){
+         let e=studio.lights[i];
+         let displacement=e.position.xyz-hit;
+@@ -68,8 +71,38 @@
+         let w=peak*area/geometry;
+         proxy[i]=w;
+         total+=w;
++        if w>dominant_weight {dominant=i;dominant_weight=w;}
+     }
+     if !(total>0.0) {return uniform;}
++    if OCCLUSION_LIGHTS && dominant_weight>0.60*total && camera.optical_meta.x==0u {
++        // One deterministic hint before drawing the light. It changes only
++        // proposal weights: the real sampled position still gets an exact
++        // visibility ray and the full inverse PMF, retaining uniform support.
++        let p=studio.lights[dominant];
++        var likely_covered=true;
++        // Test the center first; if that is occluded, require all four
++        // inset corners. A penumbra must not be mistaken for a closed box.
++        // Can still miss narrow apertures; never zero the original support.
++        for (var k=0u;k<5u;k++){
++            var target_pos=p.position.xyz;
++            if k>0u {
++                let corner=k-1u;
++                let u=select(-0.88,0.88,(corner&1u)!=0u);
++                let v=select(-0.88,0.88,(corner&2u)!=0u);
++                target_pos+=p.u.xyz*u+p.v.xyz*v;
++            }
++            let segment=target_pos-shadow_origin;
++            let dist=length(segment);
++            if dist<=2.0*EPS {likely_covered=false;break;}
++            let probe=trace(shadow_origin,segment/dist,dist-EPS,true,0.0,primitive,vec3(0.0));
++            if probe.error!=0u || probe.index==MISS {likely_covered=false;break;}
++        }
++        if likely_covered {
++            let new_weight=dominant_weight*0.0625;
++            proxy[dominant]=new_weight;
++            total=(total-dominant_weight)+new_weight;
++        }
++    }
+     // Mixed uniform support keeps dim, occluded or very distant lights
+     // sampled, while still concentrating most samples on strong panels.
+     let floor=0.125/f32(n);
+@@ -1023,7 +1056,7 @@
+         // Independent PCG stream; transport dimensions and the legacy branch are unchanged.
+         var direct_rng=hash32(ray.state.x ^ 0x4c494748u);
+         let draw=random(&direct_rng);
+-        let pick=choose_studio_light(ray.hit.xyz,count,draw);
++        let pick=choose_studio_light(ray.hit.xyz,to_scene,ray.state.y,count,draw);
+         let light=studio.lights[pick.index];
+         let area=light.position.w;
+         let ab=vec2<f32>(random(&direct_rng),random(&direct_rng))*2.0-1.0;
+--- /dev/null
++++ b/crates/gpu/examples/penumbra_studio_occlusion_bench.rs
+@@ -0,0 +1,78 @@
++//! Native multi-panel direct light proposal qualification.
++use serde_json::json;
++use solidcraft_engine::{Session, product_scene};
++use solidcraft_gpu::wavefront;
++use solidcraft_render::{ProductScene,job::{CancelToken,ImageRequest,JobId,JobOptions,Phase,ImageHost}};
++use std::{error::Error,fs,path::Path,time::Duration};
++
++fn capture(h:&ImageHost,out:&Path,key:&str,i:u64,s:ProductScene,r:&ImageRequest,p:JobOptions)
++    ->Result<(),Box<dyn Error>> {
++    let t=std::time::Instant::now();
++    let prepared=h.prepare_submission(s,r.clone(),p,None,CancelToken::default())?;
++    let task=h.submit_prepared(JobId{session:63,serial:i,generation:1},1,prepared)?;
++    let st=task.wait_timeout(Duration::from_secs(60))?;
++    if st.progress.phase!=Phase::Completed{return Err(format!("{key} {:?}",st.error).into());}
++    let frame=task.frame()?.ok_or("no frame")?;
++    fs::write(out.join(format!("{key}.png")),frame.png())?;
++    fs::write(out.join(format!("{key}.exr")),frame.linear_exr().ok_or("no linear master")?)?;
++    fs::write(out.join(format!("{key}.ms")),format!("{:.3}",t.elapsed().as_secs_f64()*1000.))?;
++    Ok(())
++}
++
++fn panels()->Vec<solidcraft_render::job::AreaLight>{
++    (0..12).map(|i|{
++        let p=if i==3 {190.} else if i==10 {25.} else {1.8};
++        solidcraft_render::job::AreaLight {
++            center:[f64::from(i%4)*19.-28.5,f64::from(i/4)*21.-30.,32.+f64::from(i%3)*3.],
++            u:[2.8,0.,0.],v:[0.,-2.8,0.],radiance:[p,p*0.81,p*0.69],
++        }
++    }).collect()
++}
++fn options(n:u32,seed:u32)->Result<JobOptions,serde_json::Error>{
++    serde_json::from_value(json!({"samples":n,"seed":seed,"max_depth":1,"linear_exr":true,
++       "lighting":{"environment":[0,0,0]}}))
++}
++fn main()->Result<(),Box<dyn Error>> {
++    let args:Vec<_>=std::env::args_os().collect();
++    if args.len()!=3{return Err("usage: native-panels NEW_OUTPUT all|quick".into());}
++    let out=Path::new(&args[1]);fs::create_dir(out)?;
++    let hw=args[2]=="all";
++    if !hw && args[2]!="quick" {return Err("unknown evaluation profile".into());}
++    let l=panels();
++    assert!(wavefront::studio_panels_benchmark_host(vec![l[0];17],true).is_err());
++    let mut invalid=l[0];invalid.radiance=[-1.,0.,0.];
++    assert!(wavefront::studio_panels_benchmark_host(vec![invalid],true).is_err());
++    assert!(serde_json::from_value::<JobOptions>(json!({"lighting":{"area_lights":l}})).is_err());
++    let r:ImageRequest=serde_json::from_value(json!({"width":108,"height":80,"transparent_background":true,"background":[0,0,0],
++       "camera":{"target":[0,0,0],"yaw":0.,"pitch":std::f64::consts::FRAC_PI_2,"distance":76,"fov":0.}}))?;
++    let mut design=Session::default();
++    design.execute("solid.box",&json!({"length":128,"width":128,"height":3,"corner":[-64.,-64.,-3.],"body_name":"Receiver"}))?;
++
++    let clear=product_scene::extract(&design)?;
++    let c=l[3].center;
++    design.execute("solid.box",&json!({"length":4.,"width":4.,"height":0.2,"corner":[c[0]-2.,c[1]-2.,c[2]-6.],"body_name":"Slit blocker","operation":"new"}))?;
++    let partial=product_scene::extract(&design)?;
++    design.execute("solid.box",&json!({"length":10.,"width":10.,"height":10.,"corner":[c[0]-5.,c[1]-5.,c[2]-5.],"body_name":"Opaque shroud","operation":"new"}))?;
++    let hidden=product_scene::extract(&design)?;
++    assert_eq!(clear.meshes.len(),1);assert_eq!(partial.meshes.len(),2);assert_eq!(hidden.meshes.len(),3);
++    let u=wavefront::studio_panels_benchmark_host(l.clone(),false)?;
++    let w=wavefront::studio_panels_benchmark_host(l.clone(),true)?;
++    let o=wavefront::studio_occlusion_benchmark_host(l.clone())?;
++    let mut cases=vec![("hidden",hidden)];
++    if hw {cases.extend([("clear",clear),("partial",partial)]);}
++    let mut j=0;
++    for (mode,scene) in cases {
++        for (name,h) in [("uniform",&u),("weighted",&w),("hint",&o)] {
++            for seed in if hw{vec![37,211,587,821]}else{vec![37,211]}{
++                j+=1; capture(h,out,&format!("{mode}-{name}-{seed}"),j,scene.clone(),&r,options(24,seed)?)?;
++            }
++        }
++        if hw {
++            for (i,panel) in l.iter().enumerate(){
++                let h=wavefront::studio_panels_benchmark_host(vec![*panel],false)?;
++                j+=1; capture(&h,out,&format!("{mode}-panel-{i:02}"),j,scene.clone(),&r,options(256,1021+i as u32*7)?)?;
++            }
++        }
++    }
++    Ok(())
++}

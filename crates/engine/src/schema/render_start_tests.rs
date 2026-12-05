@@ -57,6 +57,7 @@ fn schemas_and_the_key_check_agree() {
             "denoise_diagnostics",
             "denoise_settings",
             "environment",
+            "experimental_executor",
             "finishing",
             "integrator",
             "led_samples",
@@ -506,5 +507,33 @@ fn requests_the_contract_takes_run_as_before() {
         assert!(warned.get("param_warnings").is_none(), "{p}: {warned}");
         let started = session(ParamCheck::Warn).execute("render.start", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(started["job"].is_object() && started.get("param_warnings").is_none(), "{p}: {started}");
+    }
+}
+
+#[test]
+fn explicit_penumbra_saved_selector_does_not_replace_saved_options() {
+    for selector in [solidcraft_render::PENUMBRA_EXECUTOR_ID, solidcraft_render::LEGACY_PENUMBRA_SELECTOR] {
+        for setup in [
+            json!({"setup":"Portable look","experimental_executor":selector}),
+            json!({"settings":{"job":{"method":"gpu_path","options":{"samples":24}}},"experimental_executor":selector}),
+            json!({"progressive":true,"experimental_executor":selector,"samples":24}),
+        ] {
+            assert!(serde_json::from_value::<RenderRequest>(setup).is_ok());
+        }
+        for (setup, message) in [
+            (json!({"settings":{"job":{"method":"gpu_path"}},"experimental_executor":selector,"samples":99}), "saved job already defines"),
+            (json!({"settings":{"job":{"method":"raster"}},"experimental_executor":selector}), "saved job already defines"),
+            (json!({"settings":{"job":{"method":"cpu_raytrace"}},"experimental_executor":selector}), "saved job already defines"),
+            (json!({"experimental_executor":selector}), "requires progressive rendering"),
+        ] {
+            let error = serde_json::from_value::<RenderRequest>(setup).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+    for p in [
+        json!({"settings":{"job":{"method":"gpu_path"}},"experimental_executor":"unknown"}),
+        json!({"progressive":true,"experimental_executor":"unknown"}),
+    ] {
+        assert!(serde_json::from_value::<RenderRequest>(p).is_err());
     }
 }

@@ -1,0 +1,277 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -196,7 +196,13 @@
+ /// Internal fixture only: combine the calibrated authored rotor and screen.
+ #[doc(hidden)]
+ pub fn opus_rotor_paired_flux_host(flux_watts: Vec<f32>) -> Result<ImageHost> {
+-    let caustic = Some(caustic_receiver::Fixture::opus_paired(flux_watts)?);
++    opus_rotor_motion_flux_host(flux_watts, 12)
++}
++
++/// Internal fixture: the motion step binds geometry and illumination together.
++#[doc(hidden)]
++pub fn opus_rotor_motion_flux_host(flux_watts: Vec<f32>, step: u32) -> Result<ImageHost> {
++    let caustic = Some(caustic_receiver::Fixture::opus_paired(flux_watts, step)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+     ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
+ }
+--- a/crates/gpu/src/wavefront/caustic_receiver.rs
++++ b/crates/gpu/src/wavefront/caustic_receiver.rs
+@@ -14,7 +14,7 @@
+ const OPUS_SIDE: f64 = 128.0;
+ const OPUS_NAME: &str = "Opus rotor directional receiver";
+ #[derive(Clone,Copy)]
+-enum Screen { LegacyX, OpusRotorY, OpusPairedY }
++enum Screen { LegacyX, OpusRotorY, OpusPairedY { geometry: &'static str } }
+ 
+ pub(super) struct Fixture {
+     flux_watts: Box<[f32]>,
+@@ -24,22 +24,29 @@
+ impl Fixture {
+     pub(super) fn new(flux_watts: Vec<f32>) -> Result<Self> { Self::from_flux(flux_watts,Screen::LegacyX) }
+     pub(super) fn opus_rotor(flux_watts: Vec<f32>) -> Result<Self> { Self::from_flux(flux_watts,Screen::OpusRotorY) }
+-    pub(super) fn opus_paired(flux_watts: Vec<f32>) -> Result<Self> {
++    pub(super) fn opus_paired(flux_watts: Vec<f32>, step: u32) -> Result<Self> {
+         let mut digest = Sha256::new();
+         for v in &flux_watts { digest.update(v.to_le_bytes()); }
+         let hash = format!("{:x}", digest.finalize());
+-        let approved = [
++        let (geometry, approved) = match step {
++            12 => ("966608cff5618b50d2d7fa24beea0eb47dd729831a3c662f9a73d1750fa1732e", [
+             "eb3b8158028468d10451e1b5b2fe94b22728feb17329a91a16cf97df6bb81130",
+             "c6c177faaa1d6a6f2f9c59d9956fd847a373cedcc400071218cb2f1696e5e1e0",
+-        ];
++        ]),
++            6 => ("d40148871912cb563184e78ce5caeaf18da17b782bddd10746de56229423665a", [
++                "67f8e99bb64bd64d46482702493eb48632cf3d114c53f1fd6aeffa84ac4695d2",
++                "fc3b7b3e24cf45b3f13a4dacad4a70e822042a6afcf9630d0d70d3d9cdc130df",
++            ]),
++            _ => return Err(invalid("paired Opus fixture does not certify this motion step")),
++        };
+         if !approved.contains(&hash.as_str()) &&
+             !(flux_watts.len() == NX * NX && flux_watts.iter().all(|v| v.to_bits() == 0)) {
+             return Err(invalid("paired Opus fixture requires an unchanged certified flux map"));
+         }
+-        Self::from_flux(flux_watts, Screen::OpusPairedY)
++        Self::from_flux(flux_watts, Screen::OpusPairedY { geometry })
+     }
+ 
+-    pub(super) fn allows_glass(&self) -> bool { matches!(self.screen, Screen::OpusPairedY) }
++    pub(super) fn allows_glass(&self) -> bool { matches!(self.screen, Screen::OpusPairedY { .. }) }
+ 
+     fn from_flux(flux_watts: Vec<f32>, screen: Screen) -> Result<Self> {
+         if flux_watts.len() != NX * NX
+@@ -59,7 +66,7 @@
+             return Err(invalid("Opus directional receiver owns all lighting; camera lights must be explicitly empty"));
+         }
+         let body = match (self.screen, scene.meshes.as_slice()) {
+-            (Screen::OpusPairedY, [receiver, rotor]) => {
++            (Screen::OpusPairedY { geometry }, [receiver, rotor]) => {
+                 let t = solidcraft_render::transmission::Transmission::new(
+                     super::Vec3::new(0.0008, 0.0008, 0.0008), None).expect("constant valid transmission");
+                 let surface = solidcraft_viewport::surface::OpaqueSurface::new(
+@@ -80,7 +87,7 @@
+                     for i in tri { digest.update(i.to_le_bytes()); }
+                 }
+                 let fingerprint = format!("{:x}", digest.finalize());
+-                if fingerprint != "966608cff5618b50d2d7fa24beea0eb47dd729831a3c662f9a73d1750fa1732e" {
++                if fingerprint != geometry {
+                     return Err(scene_error("paired Opus rotor no longer matches flux geometry"));
+                 }
+                 receiver
+@@ -160,7 +167,7 @@
+     pub(super) fn pack(&self, request: &ImageRequest) -> Result<Vec<u8>> {
+         let (p, signed_side)=match self.screen {
+             Screen::LegacyX => ([CENTRE_X,0.0,0.0],SIDE),
+-            Screen::OpusRotorY | Screen::OpusPairedY => (OPUS_CENTRE,-OPUS_SIDE),
++            Screen::OpusRotorY | Screen::OpusPairedY { .. } => (OPUS_CENTRE,-OPUS_SIDE),
+         };
+         let delta = bounded(super::Vec3::new(p[0],p[1],p[2]) - request.camera.target)?;
+         let mut bytes = Vec::with_capacity(16 + 4 * NX * NX);
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -654,6 +654,106 @@
+     }
+     return result;
+ }
++fn shell_precise_sum_integer_word(x:f32,base:u32)->u32 {
++    let bits=bitcast<u32>(x);
++    let exp=(bits>>23u)&255u;
++    let mantissa=(bits&0x7fffffu)|select(0u,0x800000u,exp!=0u);
++    let at=max(exp,1u)-base;
++    let shifted=mantissa<<at;
++    return select(shifted,0u-shifted,(bits>>31u)!=0u);
++}
++fn shell_precise_dp_sum(a:f32,b:f32)->vec2<f32>{
++    let s=a+b;
++    // Explicit integer residual. Retaining (s - a) in floating-point code
++    // is not portable under shader reassociation.
++    if s==a {return vec2(s,b);}
++    if s==b {return vec2(s,a);}
++    if s==0.0 {return vec2(s,0.0);}
++    let ea=max((bitcast<u32>(a)>>23u)&255u,1u);
++    let eb=max((bitcast<u32>(b)>>23u)&255u,1u);
++    let es=max((bitcast<u32>(s)>>23u)&255u,1u);
++    let base=min(ea,eb);
++    // Opposite-sign cancellation to a smaller exponent is exact.
++    // These finite, bounded geometry inputs do not span >=31 bins
++    // unless the rounded result already equals the larger input.
++    if es<base || max(es,max(ea,eb))-base>=31u || es==255u {
++        return vec2(s,0.0);
++    }
++    let low=shell_precise_sum_integer_word(a,base)+shell_precise_sum_integer_word(b,base)-shell_precise_sum_integer_word(s,base);
++    return vec2(s,ldexp(f32(bitcast<i32>(low)),i32(base)-150));
++}
++
++fn shell_precise_dp_add(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{
++    let s=shell_precise_dp_sum(a.x,b.x);
++    return shell_precise_dp_sum(s.x,s.y+(a.y+b.y));
++}
++fn shell_precise_dp_sub(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{
++    return shell_precise_dp_add(a,-b);
++}
++
++fn shell_precise_split(a:f32)->vec2<f32>{
++    let upper=bitcast<f32>(bitcast<u32>(a)&0xfffff000u);
++    return vec2(upper,a-upper);
++}
++fn shell_precise_dp_mul(a:vec2<f32>,b:vec2<f32>)->vec2<f32>{
++    // Split the 24-bit significands into <=12-bit terms. The leading
++    // product is exact and the residual does not depend on fused fma.
++    let x=shell_precise_split(a.x);
++    let y=shell_precise_split(b.x);
++    let p=a.x*b.x;
++    let tail=x.y*y.y-(((p-x.x*y.x)-x.y*y.x)-x.x*y.y);
++    return shell_precise_dp_sum(p,tail+(a.x*b.y+a.y*b.x));
++}
++
++fn shell_precise_dp_dot(a:array<vec2<f32>,3>,b:array<vec2<f32>,3>)->vec2<f32>{
++    return shell_precise_dp_add(shell_precise_dp_add(shell_precise_dp_mul(a[0],b[0]),shell_precise_dp_mul(a[1],b[1])),shell_precise_dp_mul(a[2],b[2]));
++}
++fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,snapped:vec3<f32>)->vec3<f32>{
++    let a=t.a.xyz;
++    let b=t.b.xyz;
++    let c=t.c.xyz;
++    let face=cross(b-a,c-a);
++    let sides=vec3(dot(cross(b-a,snapped-a),face),
++                   dot(cross(c-b,snapped-b),face),
++                   dot(cross(a-c,snapped-c),face));
++    // A close but nominally positive barycentric coordinate does not
++    // rule out adjacent-facet self-intersection at F32 precision.
++    let near_edge=8.0e-6*dot(face,face);
++    let nearest_edge=min(sides.x,min(sides.y,sides.z));
++    if nearest_edge<0.0 || nearest_edge>near_edge {
++        return shell_refine_origin(t,o,d,distance,snapped);
++    }
++    var ab:array<vec2<f32>,3>;
++    var ac:array<vec2<f32>,3>;
++    var start:array<vec2<f32>,3>;
++    var ray:array<vec2<f32>,3>;
++    var point:array<vec2<f32>,3>;
++    for(var k=0u;k<3u;k++){
++        ab[k]=shell_precise_dp_sum(b[k],-a[k]);
++        ac[k]=shell_precise_dp_sum(c[k],-a[k]);
++        ray[k]=vec2(d[k],0.0);
++        point[k]=shell_precise_dp_add(vec2(o[k],0.0),shell_precise_dp_mul(ray[k],vec2(distance,0.0)));
++        start[k]=shell_precise_dp_sub(point[k],vec2(a[k],0.0));
++    }
++    var n:array<vec2<f32>,3>;
++    for(var k=0u;k<3u;k++){
++        let i=(k+1u)%3u;
++        let j=(k+2u)%3u;
++        n[k]=shell_precise_dp_sub(shell_precise_dp_mul(ab[i],ac[j]),shell_precise_dp_mul(ab[j],ac[i]));
++    }
++    let denominator=shell_precise_dp_dot(ray,n).x;
++    if denominator==0.0 {return snapped;}
++    let correction=-shell_precise_dp_dot(start,n).x/denominator;
++    // A refinement is only valid near the reported hit. Never move a distant
++    // or ill-conditioned ray to a different crossing and never clamp distance.
++    let origin_extent=max(abs(o.x),max(abs(o.y),abs(o.z)));
++    if !(abs(correction)<=4.8e-7*max(1.0,distance)+1.2e-7*origin_extent) {return snapped;}
++    var result=vec3(0.0);
++    for(var k=0u;k<3u;k++){
++        result[k]=shell_precise_dp_add(point[k],shell_precise_dp_mul(ray[k],vec2(correction,0.0))).x;
++    }
++    return result;
++}
+ 
+ @compute @workgroup_size(64)
+ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
+@@ -769,7 +869,13 @@
+             var delta=ray.hit.xyz-p0;
+             delta[k]=0.0;
+             delta[k]=-dot(delta,n0)/n0[k];
+-            ray.o=vec4(shell_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta),ray.o.w);
++            var origin=p0+delta;
++            if ray.medium.w>0.0 && !crosses {
++                origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,origin);
++            } else {
++                origin=shell_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,origin);
++            }
++            ray.o=vec4(origin,ray.o.w);
+         } else {
+             ray.o=vec4(ray.hit.xyz+select(n,-n,crosses)*(8.0*EPS),ray.o.w);
+         }
+--- a/crates/gpu/examples/penumbra_opus_paired_caustic.rs
++++ b/crates/gpu/examples/penumbra_opus_paired_caustic.rs
+@@ -36,13 +36,14 @@
+     use solidcraft_viewport::surface::OpaqueSurface;
+     use std::sync::Arc;
+     let argv:Vec<_>=std::env::args_os().collect();
+-    if argv.len()!=4{return Err("usage: pair MOTION.sc FLUX_DIRECTORY NEW_OUTPUT_DIRECTORY".into());}
++    if argv.len()!=5{return Err("usage: pair MOTION.sc FLUX_DIRECTORY NEW_OUTPUT_DIRECTORY STEP".into());}
++    let step:u32=argv[4].to_str().ok_or("step is not UTF-8")?.parse()?;
+     let (inp,out)=(Path::new(&argv[2]),Path::new(&argv[3]));
+     fs::create_dir(out)?;
+     let anim=fs::read(&argv[1])?;
+     if anim.len()>64*1024*1024 {return Err("motion document too large".into());}
+     let mut solved=Session::new(solidcraft_io::read_design(&anim)?);
+-    solved.execute("motion.play",&json!({"study":"OPUS IV Audit - glass rotor","step":12}))?;
++    solved.execute("motion.play",&json!({"study":"OPUS IV Audit - glass rotor","step":step}))?;
+     let mut authored=product_scene::extract_where(&solved, |m| m.name=="Rotor - twelve facet convex glass")?;
+     assert_eq!(authored.meshes.len(),1);
+     let mut rotor=authored.meshes.pop().unwrap();
+@@ -66,13 +67,21 @@
+     let d=read("glass-direct")?;
+     let t=read("glass-total")?;
+     let z=vec![0.;128*128];
+-    let h=wavefront::opus_rotor_paired_flux_host(t.clone())?;
++    let h=wavefront::opus_rotor_motion_flux_host(t.clone(),step)?;
++    let wrong_step=if step==6 {12} else {6};
++    assert!(wavefront::opus_rotor_motion_flux_host(t.clone(),wrong_step).is_err());
++    assert!(wavefront::opus_rotor_motion_flux_host(z.clone(),7).is_err());
++    let wrong_h=wavefront::opus_rotor_motion_flux_host(z.clone(),wrong_step)?;
+     let deny=|scene:ProductScene, req:&ImageRequest, opts:JobOptions, expected:&str| {
+         let error=h.prepare_submission(scene,req.clone(),opts,None,CancelToken::default()).err().expect("expected explicit refusal").to_string();
+         assert!(error.contains(expected),"{error}");
+         error
+     };
+-    let mut neg=Vec::new();
++    let invalid_pose=wrong_h.prepare_submission(real.clone(),r.clone(),p,None,CancelToken::default())
++        .err().expect("expected wrong-pose refusal").to_string();
++    assert!(invalid_pose.contains("no longer matches flux geometry"),"{invalid_pose}");
++    drop(wrong_h);
++    let mut neg=vec![invalid_pose];
+     let mut moved=real.clone();
+     Arc::make_mut(&mut moved.meshes[1].mesh).positions[0].x+=0.1;
+     neg.push(deny(moved,&r,p,"no longer matches flux geometry"));
+@@ -84,16 +93,16 @@
+     let mut unlit=p;unlit.lighting=None;
+     neg.push(deny(real.clone(),&r,unlit,"owns all lighting"));
+     let mut atlas=t.clone();atlas[123]+=1e-8;
+-    assert!(wavefront::opus_rotor_paired_flux_host(atlas).is_err());
++    assert!(wavefront::opus_rotor_motion_flux_host(atlas,step).is_err());
+     fs::write(out.join("negative-checks.json"),serde_json::to_vec_pretty(&neg)?)?;
+     render(&h,out,"full",1,real.clone(),&r,p)?;
+     render(&h,out,"full-replay",2,real.clone(),&r,p)?;
+     render(&h,out,"alternate",3,real.clone(),&r2,p)?;
+     drop(h);
+-    let h=wavefront::opus_rotor_paired_flux_host(d)?;
++    let h=wavefront::opus_rotor_motion_flux_host(d,step)?;
+     render(&h,out,"without-caustics",4,real.clone(),&r,p)?;
+     drop(h);
+-    let h=wavefront::opus_rotor_paired_flux_host(z)?;
++    let h=wavefront::opus_rotor_motion_flux_host(z,step)?;
+     render(&h,out,"zero",5,real,&r,p)?;
+     Ok(())
+ }
