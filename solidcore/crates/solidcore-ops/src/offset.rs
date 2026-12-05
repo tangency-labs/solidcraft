@@ -328,6 +328,10 @@ fn offset_refused(
         OffsetFailure::ShellFeatureOverhangsRound { at } => {
             OffsetRefusal::FeatureOverhangsOpening { at }
         }
+        OffsetFailure::ShellVoidsTouch { face, at } => OffsetRefusal::VoidsTouch {
+            face: face_index(index(EntityRef::Face(face))),
+            at,
+        },
         OffsetFailure::PeriodicSeamIncidence {
             face, ends, rims, ..
         } => OffsetRefusal::SeamIncidence {

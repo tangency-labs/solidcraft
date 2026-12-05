@@ -90,6 +90,10 @@ macro_rules! unpaged_preferences {
             render_library_recent: std::collections::VecDeque<(String, String)> = Default::default();
             /// Render shell preference, independent of the document and Design history.
             render_shots_strip: bool = true;
+            /// A problem report attaches the model (.sc file): ticked or not on the last report, kept for
+            /// the next, across restarts too. Set by the report's own check box; no Preferences page shows
+            /// or resets it. Off until the person first ticks it.
+            report_include_design: bool = false;
             /// Save as mesh: the last format (`stl` or `3mf`). Older versions also kept a "send to slicer"
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.
