@@ -6228,4 +6228,60 @@ mod workspace_menu_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn body_menu_keeps_repair_part_after_partial_repair_and_clears_when_fully_repaired() {
+        let step = include_str!("../../../tests/step-regressions/block_edge_off_its_face.step")
+            .replace("LENGTH_MEASURE(1.E-6)", "LENGTH_MEASURE(1.E-5)")
+            .replace(
+                "#200=CARTESIAN_POINT('',(0.00000000000000000E0,0.00000000000000000E0,0.00000000000000000E0));",
+                "#200=CARTESIAN_POINT('',(4.00000000000000019E-4,0.00000000000000000E0,0.00000000000000000E0));",
+            )
+            .replace(
+                "#206=CARTESIAN_POINT('',(2.00000000000000000E1,3.00000000000000000E1,1.00000000000000000E1));",
+                "#206=CARTESIAN_POINT('',(2.00000000000000000E1,3.00000000000000000E1,1.00080000000000000E1));",
+            )
+            .replace("2.00000000000000004E-3", "0.00000000000000000E0")
+            .replace("#320=EDGE_CURVE('',#220,#228,#300,.T.);", "#320=EDGE_CURVE('',#220,#221,#300,.T.);")
+            .replace("#403=ORIENTED_EDGE('',#332,.F.);", "")
+            .replace(",#403,", ",")
+            .replace("#403=ORIENTED_EDGE('',*,*,#332,.F.);", "")
+            .replace("#441=ORIENTED_EDGE('',*,*,#332,.T.);", "")
+            .replace(",#441,", ",");
+        let dir = std::env::temp_dir().join(format!("solidcraft-ui-partial-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block_two_gaps.step");
+        std::fs::write(&path, step).unwrap();
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let imported = h.app.run("file.insert_step", json!({"path": path.to_string_lossy()})).unwrap();
+        let id = imported["feature"].as_u64().unwrap();
+        h.app.session.model.result(id).and_then(|r| r.import_report.clone()).expect("import report").settled().expect("check finishes");
+        h.app.session.model.settle_import_checks();
+
+        h.app.run("body.repair", json!({"body": "Bloco", "gap": "0.002 mm"})).unwrap();
+        h.frames(2);
+        let st = h.app.session.model.state();
+        let bloco = st.body("Bloco").expect("partially repaired body");
+        assert!(crate::browser_defects::body_tip(&h.app.session.model, bloco).is_some());
+        assert!(crate::refused_part::needs_repair(&h.app.session.model, bloco));
+        for in_browser in [true, false] {
+            let menu = body_items(&h.app, &["Bloco".to_string()], in_browser);
+            assert!(menu.iter().any(|i| i.id == crate::refused_part::REPAIR), "partial repair should still offer Repair Part");
+        }
+
+        h.app.run("body.repair", json!({"body": "Bloco", "gap": "0.2 mm"})).unwrap();
+        h.frames(2);
+        let st = h.app.session.model.state();
+        let bloco = st.body("Bloco").expect("fully repaired body");
+        assert!(crate::browser_defects::body_tip(&h.app.session.model, bloco).is_none());
+        assert!(!crate::refused_part::needs_repair(&h.app.session.model, bloco));
+        for in_browser in [true, false] {
+            let menu = body_items(&h.app, &["Bloco".to_string()], in_browser);
+            assert!(menu.iter().all(|i| i.id != crate::refused_part::REPAIR), "fully repaired body should not offer Repair Part");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

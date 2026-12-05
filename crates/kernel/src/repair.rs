@@ -151,6 +151,10 @@ pub struct RepairReport {
     /// The part was a closed solid inside out (its volume proved negative): its faces were
     /// turned over, so that it faces outward (#21738).
     pub reoriented: bool,
+    /// SMLib's check of the repaired body as kept ([`crate::validation::failing_check`]): what
+    /// it fails, `None` when it passes or when SMLib refuses the body outright ([`Self::modelling`]
+    /// is `false`).
+    pub check: Option<crate::validation::CheckFailure>,
 }
 
 impl RepairReport {
@@ -334,6 +338,20 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     report.largest_edge_tolerance[1] = largest_tolerance(after);
     report.closed = !after.faces.is_empty() && after.edges.iter().all(|e| e.uses.len() >= 2);
     report.modelling = current.smlib().is_ok();
+    if report.modelling {
+        let changed_after_heal = report.reoriented || !report.rebuilt.is_empty() || !report.sewn.is_empty() || report.holes.iter().any(|h| h.patched);
+        report.check = if !changed_after_heal {
+            if let Some(gap) = &report.gap_repaired {
+                gap.check.clone()
+            } else if let Some(healed) = &report.healed {
+                healed.check.clone()
+            } else {
+                None
+            }
+        } else {
+            crate::validation::failing_check(&current)?
+        };
+    }
     Ok((current, report))
 }
 
@@ -891,7 +909,44 @@ mod tests {
         let (repaired2, report2) = repair(&bad2, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
         let gap_rep2 = report2.gap_repaired.as_ref().expect("gap_repaired report populated");
         assert!(gap_rep2.moved_vertices >= 1, "{gap_rep2:?}");
+        assert!(report2.check.is_none(), "check passes after vertex repair: {:?}", report2.check);
         assert!(crate::validation::failing_check(&repaired2).unwrap().is_none(), "check passes after vertex repair");
+    }
+
+    #[test]
+    fn partial_repair_populates_remaining_check_failures_on_report() {
+        let step = crate::STEP_BLOCK_EDGE_OFF_ITS_FACE
+            .replace("LENGTH_MEASURE(1.E-6)", "LENGTH_MEASURE(1.E-5)")
+            .replace(
+                "#200=CARTESIAN_POINT('',(0.00000000000000000E0,0.00000000000000000E0,0.00000000000000000E0));",
+                "#200=CARTESIAN_POINT('',(4.00000000000000019E-4,0.00000000000000000E0,0.00000000000000000E0));",
+            )
+            .replace(
+                "#206=CARTESIAN_POINT('',(2.00000000000000000E1,3.00000000000000000E1,1.00000000000000000E1));",
+                "#206=CARTESIAN_POINT('',(2.00000000000000000E1,3.00000000000000000E1,1.00080000000000000E1));",
+            )
+            .replace("2.00000000000000004E-3", "0.00000000000000000E0")
+            .replace("#320=EDGE_CURVE('',#220,#228,#300,.T.);", "#320=EDGE_CURVE('',#220,#221,#300,.T.);")
+            .replace("#403=ORIENTED_EDGE('',#332,.F.);", "")
+            .replace(",#403,", ",")
+            .replace("#403=ORIENTED_EDGE('',*,*,#332,.F.);", "")
+            .replace("#441=ORIENTED_EDGE('',*,*,#332,.T.);", "")
+            .replace(",#441,", ",");
+        let imp = crate::step_import_shared(&step).unwrap();
+        let bad = imp.bodies[0].body.clone();
+        assert!(crate::validation::failing_check(&bad).unwrap().is_some());
+
+        // Partial repair: 0.002 mm fixes the 4e-4 mm vertex gap while leaving the 8e-3 mm corner gap.
+        let (partial, report) = repair(&bad, &RepairOptions { gap: 0.002, patch_holes: false, heal_first: true }).unwrap();
+        assert!(report.modelling);
+        assert!(report.check.is_some(), "partial repair must preserve remaining check failure: {report:?}");
+        assert_eq!(report.check, crate::validation::failing_check(&partial).unwrap());
+
+        // Full repair: 0.2 mm resolves the remaining 8e-3 mm corner gap.
+        let (full, full_report) = repair(&partial, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        assert!(full_report.modelling);
+        assert!(full_report.check.is_none(), "full repair clears check failure: {:?}", full_report.check);
+        assert!(crate::validation::failing_check(&full).unwrap().is_none());
     }
 
     #[test]
