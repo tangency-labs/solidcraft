@@ -1473,6 +1473,9 @@ pub struct ModelState {
     pub(crate) origin_frames: OriginFrames,
     /// Cosmetic threads (from Thread features and threaded holes).
     pub threads: Vec<ThreadInfo>,
+    /// Modelled threads (a Thread cut into the body), by feature. They are the body's groove, not
+    /// a cosmetic marking, and `model.threads` lists them beside the cosmetic ones (#26387).
+    pub modelled_threads: BTreeMap<u64, Vec<ThreadInfo>>,
     pub bodies: Vec<ModelBody>,
     /// Shared between states: a feature that does not change a sketch keeps it as it was.
     pub sketches: Vec<Arc<SolvedSketch>>,
@@ -1686,6 +1689,7 @@ impl ModelState {
             frame_bodies,
             origin_frames,
             threads,
+            modelled_threads,
             bodies: _,
             sketches,
             sketch_copies,
@@ -1716,6 +1720,7 @@ impl ModelState {
             frame_bodies: frame_bodies.clone(),
             origin_frames: origin_frames.clone(),
             threads: threads.clone(),
+            modelled_threads: modelled_threads.clone(),
             bodies,
             sketches: sketches.clone(),
             sketch_copies: sketch_copies.clone(),
@@ -1817,6 +1822,9 @@ impl ModelState {
             }
         }
         serde_json::to_string(&self.threads).unwrap_or_default().hash(&mut h);
+        if !self.modelled_threads.is_empty() {
+            serde_json::to_string(&self.modelled_threads).unwrap_or_default().hash(&mut h);
+        }
         serde_json::to_string(&self.surface_sheets).unwrap_or_default().hash(&mut h);
         // Construction axes, planes and points so far: features find them here by name, and a
         // result taken from the cache brings back the ones it was made with, so one moved past
@@ -2541,7 +2549,12 @@ impl ModelState {
     pub fn retained_bytes(&self) -> usize {
         let bodies: usize = self.bodies.iter().map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
         let sketches: usize = self.sketches.iter().map(|s| s.retained_bytes()).sum();
-        bodies + sketches + self.surface_sheets.len() * 4096 + self.threads.len() * 192 + self.construct.len() * 192
+        bodies
+            + sketches
+            + self.surface_sheets.len() * 4096
+            + self.threads.len() * 192
+            + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
+            + self.construct.len() * 192
     }
 
     /// [`ModelState::retained_bytes`] of what this state holds that `before` does not: bodies
@@ -2560,7 +2573,12 @@ impl ModelState {
         let sketches: usize = self.sketches.iter().filter(|s| !kept.contains(&Arc::as_ptr(s))).map(|s| s.retained_bytes()).sum();
         // A state holds its sheets made from surfaces as it holds its threads, a copy of its own:
         // each is charged.
-        bodies + sketches + self.surface_sheets.len() * 4096 + self.threads.len() * 192 + self.construct.len() * 192
+        bodies
+            + sketches
+            + self.surface_sheets.len() * 4096
+            + self.threads.len() * 192
+            + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
+            + self.construct.len() * 192
     }
 
     pub fn body(&self, name: &str) -> Option<&ModelBody> {
@@ -5155,6 +5173,8 @@ struct ModelChange {
     named_faces: Option<Vec<Vec3>>,
     /// Cosmetic threads appended by this feature (`t.feature == feature`), in order.
     added_threads: Arc<[ThreadInfo]>,
+    /// Modelled threads this feature made (`t.feature == feature`), in order.
+    modelled_threads: Option<Vec<ThreadInfo>>,
     /// Inflated exact bounds of bodies this feature made or changed whose face names may fall
     /// back to geometry: replaying is sound only while no unread non-mesh body overlaps them.
     clear_of: Arc<[solidcraft_geom::Aabb3]>,
@@ -5217,7 +5237,10 @@ impl Change {
                         Changed::Kept(_) => 0,
                     })
                     .sum();
-                made + c.bodies.len() * 64 + c.sketch.as_ref().map_or(0, |s| s.retained_bytes()) + c.added_threads.len() * 128
+                made + c.bodies.len() * 64
+                    + c.sketch.as_ref().map_or(0, |s| s.retained_bytes())
+                    + c.added_threads.len() * 128
+                    + c.modelled_threads.as_ref().map_or(0, |t| t.len()) * 128
             }
             Change::Import(c) => {
                 let made: usize = c.bodies.iter().map(|b| b.body.retained_bytes()).sum();
@@ -5491,6 +5514,7 @@ impl ModelState {
             && self.grown_pick == before.grown_pick
             && self.pattern_left_out == before.pattern_left_out
             && self.named_faces == before.named_faces
+            && self.modelled_threads == before.modelled_threads
             && self.cut_extents.len() == before.cut_extents.len();
         if !same_rest || self.bodies.len() < before.bodies.len() || self.threads.len() < before.threads.len() {
             return None;
@@ -5544,7 +5568,8 @@ impl ModelState {
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
             && others_same(&self.member_ends, &before.member_ends, feature)
-            && others_same(&self.named_faces, &before.named_faces, feature);
+            && others_same(&self.named_faces, &before.named_faces, feature)
+            && others_same(&self.modelled_threads, &before.modelled_threads, feature);
         if !same_rest {
             return None;
         }
@@ -5614,6 +5639,7 @@ impl ModelState {
             member_ends: self.member_ends.get(&feature).cloned(),
             named_faces: self.named_faces.get(&feature).cloned(),
             added_threads: Arc::from(added_threads.to_vec()),
+            modelled_threads: self.modelled_threads.get(&feature).cloned(),
             clear_of: Arc::from(clear_boxes),
             clear_read_indices,
             relative: Relative::of(before, self, f, read, clear_checked).map(Arc::new),
@@ -5714,6 +5740,10 @@ impl ModelState {
         let mut next = ModelState { bodies, sketches, body_counter, ..self.clone() };
         if !change.added_threads.is_empty() {
             next.threads.extend(change.added_threads.iter().cloned());
+        }
+        next.modelled_threads.remove(&feature);
+        if let Some(t) = &change.modelled_threads {
+            next.modelled_threads.insert(feature, t.clone());
         }
         next.blend_edges.remove(&feature);
         next.fitted.remove(&feature);
