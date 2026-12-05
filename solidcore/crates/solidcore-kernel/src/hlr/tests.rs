@@ -5208,12 +5208,47 @@ fn a_prepared_bodys_heap_counts_its_curves_and_surfaces() {
     assert!(def.heap_bytes() >= face.trim.heap_bytes() + surface);
 }
 
+/// A straight edge is one segment in the chart and one chord in space, not `trim_samples` of each,
+/// and so is a cylinder's rim on its side, straight in the side's chart; the points along it a
+/// silhouette search starts from are still every sample's, on the boundary. Circles on a plate
+/// keep their chords.
+#[test]
+fn a_straight_edge_is_one_segment_and_one_chord() {
+    let n = Options::default().trim_samples;
+    let def = prepare(&cuboid([0., 0., 0.], [10., 6., 3.]), &Options::default()).unwrap();
+    for face in &def.faces {
+        let trim = &face.trim;
+        // Each edge's two ends, and a joint of no length where one edge ends and the next starts.
+        assert_eq!(
+            (trim.segment_count(), trim.boundary_chords().count()),
+            (8, 4)
+        );
+        let starts = trim.chord_starts();
+        assert_eq!(starts.len(), 4 * n);
+        assert!(starts.iter().all(|p| trim.near(*p, 1e-9)));
+    }
+    assert!(def.heap_bytes() < 64 << 10, "{}", def.heap_bytes());
+    let tube = prepare(&cylinder(5., 20.), &Options::default()).unwrap();
+    let side = tube
+        .faces
+        .iter()
+        .find(|f| !matches!(f.surface, S3::Plane { .. }))
+        .unwrap();
+    assert!(
+        side.trim.segment_count() < 16,
+        "{}",
+        side.trim.segment_count()
+    );
+    let plate = prepare(&holed_plate(4, 10., 3., 2.), &Options::default()).unwrap();
+    assert!(plate.faces[1].trim.boundary_chords().count() > 16 * n);
+}
+
 #[test]
 fn the_chord_grid_finds_what_a_scan_of_every_chord_finds() {
     // The plate's top face: 16 circles and a square, thousands of chords.
     let def = prepare(&holed_plate(4, 10., 3., 2.), &Options::default()).unwrap();
     let trim = &def.faces[1].trim;
-    assert!(trim.chords.len() > 1000);
+    assert!(trim.boundary_chords().count() > 1000);
     let (lo, hi) = (trim.lo, trim.hi);
     let mut checked = [0usize; 2];
     for i in 0..=60 {
@@ -5225,9 +5260,8 @@ fn the_chord_grid_finds_what_a_scan_of_every_chord_finds() {
             );
             for tol in [1e-12, 1e-6, 0.01, 0.3, 2., 50.] {
                 let scan = trim
-                    .chords
-                    .iter()
-                    .any(|(a, b)| p.dist_to_segment(*a, *b) <= tol);
+                    .boundary_chords()
+                    .any(|(a, b)| p.dist_to_segment(a, b) <= tol);
                 assert_eq!(trim.near(p, tol), scan, "point {p:?}, tol {tol}");
                 checked[usize::from(scan)] += 1;
             }

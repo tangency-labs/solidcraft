@@ -109,6 +109,7 @@ pub use equation::MAX_EQUATION_TEXT;
 pub use equation::VariableUnit;
 pub use fonts::DEFAULT_FONT_FAMILY;
 pub use fonts::FontData;
+pub use fonts::SavedFontNote;
 pub use fonts::check_family;
 pub use fonts::fallback;
 pub use fonts::families_in;

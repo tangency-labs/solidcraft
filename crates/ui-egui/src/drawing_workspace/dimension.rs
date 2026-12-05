@@ -160,7 +160,10 @@ struct Preview {
 /// too when the kernel finds the ends of its lines on one circle, to a millionth of one more than
 /// the stroke's span, and none of the lines longer than the radius (`planar::lines_on_circle`): a few lines
 /// meeting at corners are no arc. The engine measures its radius when it bounds a cylinder the
-/// view looks along (`cylinder_edge_projection`), and says why not otherwise.
+/// view looks along (`cylinder_edge_projection`) or keeps to the circle its ends and end
+/// directions give (`end_tangent_circle_projection`), and says why not otherwise. A stroke that
+/// keeps to a circle only more loosely, such as a variable fillet's end (#26625), is no circle
+/// here: a click on it asks the engine ([`measured_round`]).
 pub(crate) fn shape_of(path: &[Seg2]) -> Shape {
     let mut ends: Vec<Vec2> = Vec::new();
     let mut centre = None;
@@ -185,6 +188,32 @@ pub(crate) fn shape_of(path: &[Seg2]) -> Shape {
     let lo = ends.iter().copied().min_by(|p, q| along(p).total_cmp(&along(q))).unwrap_or(first);
     let hi = ends.iter().copied().max_by(|p, q| along(p).total_cmp(&along(q))).unwrap_or(last);
     Shape::Straight([lo, hi])
+}
+
+/// A picked stroke [`shape_of`] finds neither straight nor round, as round when the engine measures
+/// its radius in `view` all the same: the end of a variable fillet (#26625) keeps to the circle its
+/// ends and end directions give only within the tolerance the engine reads that circle to, not the
+/// millionth a stroke is held to on paper. The radius is added on a copy of the session, as the
+/// preview is ([`preview`]), so nothing is added, and nothing the session counts or records (usage,
+/// the crash journal, an edit about to start) sees it. Its centre on paper is [`stroke_centre`]'s:
+/// it only tells which way a dimension between two centres runs.
+fn measured_round(app: &SolveApp, view: u64, picked: &Picked) -> Option<Shape> {
+    let params = json!({"view": ids::encode(view), "kind": {"radial": {"edge": picked.edge()}}});
+    app.session.scratch().execute(COMMAND, &params).ok()?;
+    stroke_centre(&picked.stroke).map(Shape::Round)
+}
+
+/// The centre on paper of the circle through a stroke's start, a point in its middle and its end,
+/// as the engine finds an edge's centre (`edge_circle`). The middle point is where the middle
+/// piece starts, a point the view drew on the curve, or the middle of a stroke drawn as one piece
+/// (a spline the view keeps as one Bézier). `None` for a stroke whose three points lie on one line.
+fn stroke_centre(stroke: &[Seg2]) -> Option<Vec2> {
+    let (first, last) = (stroke.first()?.point_at(0.0), stroke.last()?.point_at(1.0));
+    let middle = match stroke {
+        [only] => only.point_at(0.5),
+        _ => stroke.get(stroke.len() / 2)?.point_at(0.0),
+    };
+    solidcraft_kernel::planar::circumcentre(first.into(), middle.into(), last.into()).map(Into::into)
 }
 
 /// A linear dimension's direction as `drawing.dimension.add` takes it, square to a line running
@@ -517,13 +546,17 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         } else {
             None
         };
-        // A curve that is neither a line nor a circle on paper (a tilted circle, a spline) has no
-        // dimension the engine measures: say so rather than pick it.
+        // A curve that is neither a line nor a circle on paper (a tilted circle, a spline) is
+        // picked as round when the engine measures its radius all the same ([`measured_round`]);
+        // otherwise the tool says it can't be dimensioned rather than pick it.
         let hit = match hit {
-            Some((_, picked)) if picked.shape == Shape::Other && !picked.is_outline() => {
-                app.set_status(tr!("ui.drawing_dimension_tool.curve"), true);
-                None
-            }
+            Some((view, picked)) if picked.shape == Shape::Other && !picked.is_outline() => match measured_round(app, view, &picked) {
+                Some(shape) => Some((view, Picked { shape, ..picked })),
+                None => {
+                    app.set_status(tr!("ui.drawing_dimension_tool.curve"), true);
+                    None
+                }
+            },
             hit => hit,
         };
         match (&mut draft, hit) {
@@ -810,5 +843,30 @@ mod tests {
         let piece = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
         let pieces = [piece((0.0, 0.0), (2.0, 0.0)), piece((5.0, 0.0), (10.0, 0.0))];
         assert_eq!(shape_of(&pieces), Shape::Straight([Vec2::ZERO, Vec2::new(10.0, 0.0)]));
+    }
+
+    /// A stroke the engine reads as round has its centre on paper from its start, a point in its
+    /// middle and its end, however the view drew it (#26625): a quarter circle of radius 3 about
+    /// (123, 192) drawn as 7 short lines, as 8, and as one cubic (whose middle keeps to the circle
+    /// within 0.0008). One straight piece has none.
+    #[test]
+    fn a_strokes_centre_is_the_circles_through_its_start_middle_and_end() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let centre = Vec2::new(123.0, 192.0);
+        let at = |angle: f64| centre + Vec2::new(3.0 * angle.cos(), 3.0 * angle.sin());
+        let lines = |n: usize| -> Vec<Seg2> {
+            let angle = |i: usize| FRAC_PI_2 + FRAC_PI_2 * i as f64 / n as f64;
+            (0..n).map(|i| Seg2::Line { a: at(angle(i)), b: at(angle(i + 1)) }).collect()
+        };
+        for n in [7, 8] {
+            let found = stroke_centre(&lines(n));
+            assert!(found.is_some_and(|c| c.dist(centre) < 1e-9), "{n} lines: {found:?}");
+        }
+        let k = 3.0 * 0.552_284_749_8;
+        let (p0, p3) = (at(FRAC_PI_2), at(PI));
+        let cubic = [Seg2::Cubic { p0, p1: p0 + Vec2::new(-k, 0.0), p2: p3 + Vec2::new(0.0, k), p3 }];
+        let found = stroke_centre(&cubic);
+        assert!(found.is_some_and(|c| c.dist(centre) < 0.01), "one cubic: {found:?}");
+        assert_eq!(stroke_centre(&[Seg2::Line { a: Vec2::ZERO, b: Vec2::new(10.0, 0.0) }]), None);
     }
 }
