@@ -3,7 +3,9 @@
 //! in one weld; the refusals, a direction along the normal and sizes past the model's limit among
 //! them; the sizes ISO 8167 proposes, for measured thicknesses too; and the site of projections
 //! picked on a stack of boxes, with an oval past the face's edge, a projection off the face, and
-//! the sizes the weld refuses.
+//! the sizes the weld refuses; the weld from the picks: as the site's weld on flat sheets, round
+//! projections on lapped cylinder shells as spots at their own sites (following the shells turned,
+//! moved and read back), an oval among them refused.
 
 use std::f64::consts::PI;
 
@@ -299,5 +301,125 @@ fn a_site_refuses_the_sizes_the_weld_refuses() {
     ] {
         let got = site(&[Projection { at: [0.0, 0.0, 2.5], shape }]);
         assert!(matches!(got, Err(ProjectionRefusal::Invalid(_))), "{shape:?}: {got:?}");
+    }
+}
+
+/// A cylinder-shell sector about Z between radii `ri` and `ro`, `z` from -15 to 15, from angle 0
+/// to 1 (radians).
+fn shell(ri: f64, ro: f64) -> Body {
+    let l = |a: [f64; 3], b: [f64; 3]| solidcraft_kernel::profiles::ProfileCurve::Line { start: a, end: b };
+    let p = [
+        l([ri, 0.0, -15.0], [ro, 0.0, -15.0]),
+        l([ro, 0.0, -15.0], [ro, 0.0, 15.0]),
+        l([ro, 0.0, 15.0], [ri, 0.0, 15.0]),
+        l([ri, 0.0, 15.0], [ri, 0.0, -15.0]),
+    ];
+    solidcraft_kernel::profiles::revolve_curves(&p, [0.0; 3], [0.0, 0.0, 1.0], 1.0, true, None).unwrap()
+}
+
+/// The point at radius `r`, angle 0.5 and height `z` on the shells.
+fn on_shell(r: f64, z: f64) -> [f64; 3] {
+    [r * 0.5f64.cos(), r * 0.5f64.sin(), z]
+}
+
+/// On flat, square sheets the weld built from the picks is the site's and weld's: round
+/// projections (on the curved path), and a weld with an oval and a ring among them.
+#[test]
+fn on_flat_sheets_the_weld_from_the_picks_is_the_site_s_weld() {
+    let (lower, upper) = (sheet(0.0, 1.5), sheet(1.5, 1.0));
+    let face = face_at(&upper, [0.0, 0.0, 2.5]);
+    let round = |x: f64| Projection { at: [x, 0.0, 2.5], shape: ProjectionShape::Round { d1: 4.0 } };
+    let mixed = [
+        round(-10.0),
+        Projection { at: [10.0, 0.0, 2.5], shape: ProjectionShape::Elongated { b1: 4.0, l1: 10.0, along: [1.0, 0.0, 0.0] } },
+        Projection { at: [0.0, 10.0, 2.5], shape: ProjectionShape::Ring { d1: 4.0, di: 2.0 } },
+    ];
+    for (picked, dimple) in
+        [(vec![round(-10.0), round(10.0)], Some(SpotSide::Lower)), (vec![round(0.0)], None), (mixed.to_vec(), Some(SpotSide::Upper))]
+    {
+        let s = site(&picked).unwrap();
+        let want = projection_weld(&ProjectionWeld {
+            projections: s.projections,
+            normal: s.normal,
+            thicknesses: s.sheets.iter().map(|x| x.thickness).collect(),
+            dimple,
+        })
+        .unwrap();
+        let got = projection_weld_on(&[&lower, &upper], 1, face, &picked, dimple).unwrap();
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!(g.len(), w.len());
+            for (a, b) in g.iter().zip(w) {
+                assert_eq!((a.zone, a.side), (b.zone, b.side));
+                close(volume(&a.body), volume(&b.body), "from the picks against the site's weld");
+            }
+        }
+    }
+}
+
+/// Two round projections picked on the outside of two lapped cylinder shells (R 50 to 51.5 inside,
+/// 51.5 to 52.5 outside): each is the spot of its diameter at its own site, look A marks on both
+/// outer faces, or the dimple dished on the inner face; every mark outside its sheet. An oval among
+/// them is refused: its marks are drawn flat.
+#[test]
+fn round_projections_on_curved_sheets_are_spots_at_their_own_sites() {
+    let (inner, outer) = (shell(50.0, 51.5), shell(51.5, 52.5));
+    let both: &[&Body] = &[&inner, &outer];
+    let in_dir = [-(0.5f64.cos()), -(0.5f64.sin()), 0.0];
+    let face = outer.face_hits_by_ray(on_shell(60.0, 0.0), in_dir).unwrap()[0].face;
+    let round = |z: f64| Projection { at: on_shell(52.5, z), shape: ProjectionShape::Round { d1: 4.0 } };
+    let picked = [round(-6.0), round(6.0)];
+    let got = projection_weld_on(both, 1, face, &picked, None).unwrap();
+    assert_eq!(got.len(), 2);
+    for (g, p) in got.iter().zip(&picked) {
+        let s = spot_site_curved(both, 1, face, p.at, 4.0).unwrap();
+        let want = spot_weld_on(both, &s, 4.0, SpotStyle { marks: Some(MARKS), ball: None, pin: None }.within(4.0, s.room)).unwrap();
+        assert_eq!(g.len(), 6);
+        for (a, b) in g.iter().zip(&want) {
+            assert_eq!((a.zone, a.side), (b.zone, b.side));
+            close(volume(&a.body), volume(&b.body), "a curved projection's mark");
+            check(&a.body, "a curved projection's mark");
+            for sheet in both {
+                assert!(solidcraft_kernel::boolean(&a.body, sheet, solidcraft_kernel::BoolOp::Intersect).unwrap().is_none(), "a mark inside a sheet");
+            }
+        }
+    }
+    // the dimple on the inner (concave) face: dished there, flat marks on the outer face
+    let dished = projection_weld_on(both, 1, face, &picked[..1], Some(SpotSide::Upper)).unwrap();
+    assert_eq!(dished[0].len(), 6);
+    for a in &dished[0] {
+        check(&a.body, "a dished curved projection's mark");
+    }
+    let oval = Projection { at: on_shell(52.5, 0.0), shape: ProjectionShape::Elongated { b1: 4.0, l1: 10.0, along: [0.0, 0.0, 1.0] } };
+    let got = projection_weld_on(both, 1, face, &[picked[0], oval], None);
+    assert!(matches!(got, Err(ProjectionRefusal::AtProjection { projection: 0, .. })), "{got:?}");
+}
+
+/// T216: round projections on the curved shells follow both shells turned 37° about (1, 2, 3),
+/// moved by (10, -20, 5) and read back from their records.
+#[test]
+fn round_projections_on_curved_sheets_follow_them_turned_and_read_back() {
+    let (inner, outer) = (shell(50.0, 51.5), shell(51.5, 52.5));
+    let m = solidcraft_kernel::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 37f64.to_radians()).unwrap();
+    let m = [m[0], m[1], m[2], [m[3][0] + 10.0, m[3][1] - 20.0, m[3][2] + 5.0, 1.0]];
+    let moved = |b: &Body| Body::from_record(solidcraft_kernel::transform_matrix(b, m).unwrap().record().clone()).unwrap();
+    let at = |p: [f64; 3]| solidcraft_kernel::affine::apply_point(&m, p);
+    let build = |inner: &Body, outer: &Body, at: &dyn Fn([f64; 3]) -> [f64; 3]| {
+        let (o, a) = (at([0.0; 3]), at([-(0.5f64.cos()), -(0.5f64.sin()), 0.0]));
+        let face = outer.face_hits_by_ray(at(on_shell(60.0, 0.0)), [a[0] - o[0], a[1] - o[1], a[2] - o[2]]).unwrap()[0].face;
+        let picked = [Projection { at: at(on_shell(52.5, 4.0)), shape: ProjectionShape::Round { d1: 4.0 } }];
+        projection_weld_on(&[inner, outer], 1, face, &picked, Some(SpotSide::Lower)).unwrap().remove(0)
+    };
+    let here = build(&inner, &outer, &|p| p);
+    let there = build(&moved(&inner), &moved(&outer), &at);
+    assert_eq!(here.len(), there.len());
+    for (h, t) in here.iter().zip(&there) {
+        close(volume(&t.body), volume(&h.body), "a moved mark");
+        // a mark on a curved face is the face thickened by the kernel, a fitted surface: its box
+        // here moved and there is the same to 1.7e-6 mm (measured on Windows), held to 1e-5
+        let (a, b) = (moved(&h.body).exact_bounds().unwrap(), t.body.exact_bounds().unwrap());
+        for (p, q) in [(a.min, b.min), (a.max, b.max)] {
+            assert!((p.x - q.x).abs() < 1e-5 && (p.y - q.y).abs() < 1e-5 && (p.z - q.z).abs() < 1e-5, "{a:?} against {b:?}");
+        }
     }
 }
