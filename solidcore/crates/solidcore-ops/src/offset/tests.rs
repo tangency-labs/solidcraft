@@ -8998,6 +8998,54 @@ fn the_apps_frustum_with_a_hole_through_its_round_moves_its_top_up() {
     assert!(rel(got, want) < 1e-9, "volume {got:.13}, want {want:.13}");
 }
 
+/// #26774: the body the app hands the kernel for the issue's script
+/// (`data/issue_26774_plate_with_touching_bosses_from_the_app.smb`: a closed spline outline
+/// extruded 1, and two R0.24 x 0.48 bosses on its top whose sides come within 1e-5 of each
+/// other, so the top's inner loop runs round both and passes twice through the point between
+/// them). As the app hands it over, ten of its edge uses have no UV trim curve, among them all
+/// of that inner loop's. Its side drafted 3 degrees about the bottom, leaning in: the section of
+/// the plate at height z is the outline moved in by d = z tan 3 degrees, so the plate is
+/// A0 h - L t h^2 / 2 + pi t^2 h^3 / 3 (the closed form of #22809's test above), A0 and L read
+/// off the undrafted body less its bosses (their volume 2 pi r^2 hb, their sides 4 pi r hb of
+/// its area; each boss's top makes up for the hole it leaves in the plate's top), and the
+/// bosses stand as they were. It was refused: the body built failed its check.
+#[test]
+#[allow(clippy::disallowed_methods)] // a face pick, not ops geometry
+fn the_apps_spline_plate_with_touching_bosses_drafts_its_side() {
+    all_fixes();
+    let read = || {
+        Body::from_smb(
+            include_bytes!(
+                "../../tests/data/issue_26774_plate_with_touching_bosses_from_the_app.smb"
+            )
+            .to_vec(),
+            true,
+        )
+        .unwrap()
+    };
+    // measured and picked on a copy: the measures and the face's box read its faces' caches,
+    // which make their UV trim curves, so the body drafted is read untouched
+    let (probe, body) = (read(), read());
+    let (h, r, hb) = (1.0, 0.24, 0.48);
+    let bosses = 2.0 * PI * r * r * hb;
+    let a0 = (volume(&probe) - bosses) / h;
+    let l = (probe.area(1e-10).unwrap() - 2.0 * a0 - 4.0 * PI * r * hb) / h;
+    let o = order(&probe);
+    let side = face(&probe, &o, |bx| {
+        bx.min().z.abs() < 1e-9 && (bx.max().z - h).abs() < 1e-9 && bx.max().x > 499.0
+    });
+    let three = PI / 60.0;
+    super::draft(&body, &o, &[side], [0.0; 3], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], three)
+        .unwrap_or_else(|e| panic!("the side drafts: {e}"));
+    let report = body.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(body.is_manifold_solid().unwrap());
+    let t = det::tan(three);
+    let want = a0 * h - l * t * h * h / 2.0 + PI * t * t * h * h * h / 3.0 + bosses;
+    assert!(rel(want, 160_507.272_948) < 1e-11, "closed form {want}");
+    assert!(rel(volume(&body), want) < 1e-9, "volume {}, want {want}", volume(&body));
+}
+
 /// SolidCraft #24317: a 100 mm cube with an R30 fillet on one edge, a through-hole puncturing
 /// the fillet, and a 10 mm chamfer on the hole rim produces a swapped `ProceduralBlend` chamfer
 /// face (`s` along `v`) meeting a plane, fillet cylinder, and cone chamfer at two 4-face corners.
