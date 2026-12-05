@@ -1194,6 +1194,71 @@ fn live_viewport_previews_are_raw_sparse_and_match_complete_prefixes_while_the_f
     }
 }
 
+/// Steps a job to its last sample, returning the film bits there, the widest submission seen,
+/// the published ordinals and the final PNG.
+fn run_recording_batches(task: &mut Task) -> (Vec<u32>, u32, Vec<u32>, Vec<u8>) {
+    task.preview_enabled = true;
+    let (mut widest, mut ordinals, mut bits) = (1, Vec::new(), None);
+    for _ in 0..20_000 {
+        if task.sample == task.target_samples() && bits.is_none() {
+            let film = task.read_linear().unwrap();
+            bits = Some(film.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>());
+        }
+        let poll = task.step(4096).unwrap();
+        widest = widest.max(task.last_batch);
+        if let Some(raw) = task.take_raw_preview() {
+            ordinals.push(raw.samples_per_pixel);
+        }
+        if let Some(preview) = task.take_preview() {
+            ordinals.push(preview.samples_per_pixel);
+        }
+        if let TaskPoll::Complete(png) = poll {
+            return (bits.expect("the film was read at the target"), widest, ordinals, png);
+        }
+    }
+    panic!("bounded live fixture did not finish")
+}
+
+#[test]
+fn live_jobs_chain_the_samples_between_publications_without_changing_the_film() {
+    let Some(executor) = executor() else { return };
+    let scene = sphere(white());
+    let base = JobOptions { samples: 64, max_depth: 3, seed: 11, ..Default::default() };
+    let mut formal = Task::new(executor.context.clone(), scene.clone(), request(16), base, CancelToken::default()).unwrap();
+    let (formal_film, formal_widest, formal_ordinals, formal_png) = run_recording_batches(&mut formal);
+    assert_eq!(formal_widest, 1, "a formal job previews every pass, so it never batches");
+    assert_eq!(formal_ordinals, (1..64).collect::<Vec<_>>(), "formal jobs keep one preview per sample");
+    let mut live = Task::new(executor.context.clone(), scene, request(16), live_options(base), CancelToken::default()).unwrap();
+    let (live_film, widest, ordinals, live_png) = run_recording_batches(&mut live);
+    assert!(widest > 1, "a cheap live pass must chain the samples between two publications (widest {widest})");
+    assert!(widest <= MAX_BATCH_SAMPLES);
+    for required in [1, 2, 4, 8, 16, 32] {
+        assert!(ordinals.contains(&required), "power-of-two pass {required} is still previewed: {ordinals:?}");
+    }
+    assert_eq!(live_film, formal_film, "batching between live previews cannot change one film bit");
+    assert_eq!(live_png, formal_png, "nor the final PNG");
+}
+
+/// Explicit timing probe: a live job stepped like the image host does, 512x512.
+#[test]
+#[ignore = "manual GPU measurement of live job batching"]
+fn live_job_total_time_probe() {
+    let executor = executor().expect("probe requires an adapter");
+    let samples = std::env::var("SOLIDCRAFT_PATH_BENCH_SAMPLES").ok().map(|s| s.parse::<u32>().unwrap()).unwrap_or(64);
+    let options = live_options(JobOptions { samples, max_depth: 3, seed: 3, ..Default::default() });
+    for round in 0..3 {
+        let mut task = Task::new(executor.context.clone(), sphere(white()), request(512), options, CancelToken::default()).unwrap();
+        let started = Instant::now();
+        let (previews, _) = run_to_end(&mut task);
+        eprintln!(
+            "LIVE_PROBE round={round} total_ms={:.1} previews={} widest_batch={}",
+            started.elapsed().as_secs_f64() * 1000.0,
+            previews.len(),
+            task.last_batch
+        );
+    }
+}
+
 #[test]
 fn live_viewport_falls_back_to_png_previews_for_bloom_and_keeps_every_final_bit() {
     let Some(executor) = executor() else { return };

@@ -2113,8 +2113,17 @@ impl ImageWork for Task {
         if self.sample < self.target_samples() {
             let before = self.sample;
             // A published checkpoint ends every sample the host follows; only a task that publishes
-            // nothing between samples lets submissions carry several.
-            self.dispatch_batch(if self.preview_enabled { 1 } else { MAX_BATCH_SAMPLES })?;
+            // nothing between samples lets submissions carry several. A live job publishes on
+            // power-of-two ordinals or when its interval is due, so it chains the samples in
+            // between, within the time left before that preview.
+            let wanted = if !self.preview_enabled {
+                MAX_BATCH_SAMPLES
+            } else if self.options.live_preview {
+                self.live.chain(self.sample, Instant::now(), self.sample_cost)
+            } else {
+                1
+            };
+            self.dispatch_batch(wanted)?;
             if self.sample == 0
                 && let Some(resources) = self.photons.as_ref().filter(|resources| !resources.ready())
             {

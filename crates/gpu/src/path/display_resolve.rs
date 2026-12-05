@@ -89,6 +89,22 @@ impl Live {
         sample.is_power_of_two() || self.last.is_none_or(|last| now.saturating_duration_since(last) >= PREVIEW_INTERVAL)
     }
 
+    /// How many whole samples a live job may chain in one submission after `sample` completed
+    /// ones without publishing in between: up to the next power of two (always published), and
+    /// no more than the measured per-sample `cost` lets finish inside the time left before the
+    /// interval makes a preview due. Never less than one.
+    pub(super) fn chain(&self, sample: u32, now: Instant, cost: Option<Duration>) -> u32 {
+        let to_power = sample.saturating_add(1).checked_next_power_of_two().unwrap_or(u32::MAX) - sample;
+        let by_time = match (self.last, cost) {
+            (Some(last), Some(cost)) => {
+                let left = PREVIEW_INTERVAL.saturating_sub(now.saturating_duration_since(last));
+                u32::try_from(left.as_nanos() / cost.as_nanos().max(1)).unwrap_or(u32::MAX)
+            }
+            _ => u32::MAX,
+        };
+        to_power.min(by_time).max(1)
+    }
+
     pub(super) fn published(&mut self, now: Instant) {
         self.last = Some(now);
     }
