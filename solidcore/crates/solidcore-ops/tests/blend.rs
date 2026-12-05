@@ -4509,10 +4509,13 @@ fn the_tangent_chain_runs_round_the_slot() {
 /// tangency-labs/solidcore#3540: a stadium, two half circles of radius `R` 5 joined by flat
 /// sides `l` long, extruded 10, its top rim rounded 0.5 as one tangent chain. Each flat side
 /// is a plane strip tangent to both arcs: it lies within `l^2 / 2R` of the arc's cylinder it
-/// leaves, 1e-7 at `l` 0.001. Below about 0.007 the cleanup before the blend took the strip at
+/// leaves, 1e-7 at `l` 0.001. From 0.005 down the cleanup before the blend took the strip at
 /// one side for a split of the cylinder and merged the two faces, so that side's round became
 /// a piece of the arc's torus swept 0.01 degrees, whose net the record could not read back.
 /// At 0.005 the blend refused instead. Both flat sides stay planes, each with its own round.
+/// The block's 6 faces, 12 edges and 8 vertices gain a face per rounded rim edge (10); each
+/// rim edge becomes the round's two edges and each rim vertex two vertices with an edge
+/// across the round between them (12 + 4 + 4 = 20 edges, 4 + 8 = 12 vertices, one shell).
 ///
 /// The volume: the stadium's `10 (pi R^2 + 2 R l)` less the round's section
 /// `s = r^2 (1 - pi/4)` along the two flat sides, `2 l s`, and by Pappus round the half
@@ -4584,7 +4587,13 @@ fn a_stadium_with_sliver_sides_rounds_its_rim_and_keeps_its_flat_sides() {
                 )
             })
             .count();
-        assert_eq!((record.faces.len(), planes), (10, 4), "l {l}");
+        let counts = (
+            record.faces.len(),
+            record.edges.len(),
+            record.vertices.len(),
+            record.shells.len(),
+        );
+        assert_eq!((counts, planes), ((10, 20, 12, 1), 4), "l {l}");
         let back = Body::from_record(&record, true);
         assert!(back.is_ok(), "l {l}: read back: {:?}", back.err());
     }
