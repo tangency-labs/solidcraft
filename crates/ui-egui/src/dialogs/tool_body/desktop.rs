@@ -157,7 +157,9 @@ impl ToolBody for DesktopToolBody<'_> {
 
     fn popup_visible(&mut self, id: &'static str) {
         let ctx = self.ui.ctx();
-        ctx.data_mut(|data| data.insert_temp(egui::Id::unique(id), ctx.cumulative_frame_nr()));
+        // Read the frame before locking the data: the context's lock is not re-entrant (#26708).
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique(id), frame));
     }
 
     fn start_drag<T: Send + Sync + 'static>(&mut self, value: T) {
