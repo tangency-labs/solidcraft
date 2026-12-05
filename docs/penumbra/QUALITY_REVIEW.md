@@ -289,3 +289,10 @@ approach does not give the regular renderer authority to skip old faces.
 The retained real-candidate Radeon check additionally matched 108 ordered
 pair comparisons; regular GPU enumeration and software execution of the
 new exact window path remain unqualified.
+
+The generic CPU fallback reference now validates a captured native BVH and
+finds the exact first event without an input target face. It covered the
+full intersection sets from 186 queries against independent all-geometry
+scans, including 32 new perturbed directions and eight exclusive endpoints.
+Native integration, throughput and individual production tile receipts
+remain pending.

@@ -1128,3 +1128,30 @@ selected the incoming front and 38 selected the earlier prior facet.
 This does not certify whole-BVH candidate enumeration. The new half-open
 window probe did not finish in the 95-second software Vulkan harness; no
 software parity or production cost claim is made for that path.
+
+### Complete BVH enumeration for a CPU fallback
+
+The read-only capture stopped before native passes and retained the actual
+ordered GPU buffers. A new conservative CPU verifier checked 799,032 packed
+triangles and 524,287 nodes: contiguous complete leaf coverage, exactly one
+parent for each non-root node, outward enclosure of every leaf vertex and
+child, and a digest over both immutable buffers. Its exact slab traversal
+uses a half-open far endpoint, keeps touching/zero candidates for source
+ownership, and refuses over-budget work rather than returning a prefix.
+
+Against an independent scan of the same entire retained geometry it
+matched the complete exact intersection set on 186 independent queries:
+54 captured deferrals, 92 chained native rays, 32 perturbed directions not
+in the receipt archive and eight exact finite endpoints. The largest
+candidate packet held 1,452 triangles, but this count is not a timing
+or memory benchmark. In the 54 and 32 exterior groups the exact resolver
+independently agreed with the scan on 35/54 and 20/32 first opaque hits,
+respectively. The remaining 19 and 12 queries refused on exact ownership
+or orientation, rather than committing a later putative front. The API
+takes a ray and certified buffers, not a nominated triangle.
+
+This is a callable offline CPU fallback reference, not the native BVH
+shader or a shipping scheduler connection. A real submission must export
+its immutable BVH and geometry identity, enqueue the deferred ray, and
+validate the corresponding output receipt before continuing. Bonded
+co-hits still require separate optical authority.
