@@ -316,8 +316,9 @@ fn touch_gap(
 /// second derivative ([`has_curvature`]) are not tried, and every evaluation and drop is
 /// at a parameter inside the solve's own range on the source, or inside
 /// `target_interval` on the target, where the solve has evaluated both curves already.
-/// A drop that reports no foot, or derivatives that are not finite, are outcomes of the
-/// geometry (no touch can be shown there), not errors, and keep the range.
+/// A drop that reports no foot (at an end or halfway to one; inside the search it only
+/// rules that point out), or a tangent that vanishes or is not finite, are outcomes of
+/// the geometry (no touch can be shown there), not errors, and keep the range.
 ///
 /// # Errors
 ///
@@ -410,13 +411,30 @@ fn collapse_tangent_touch<S>(
 }
 
 /// Whether `curve` evaluates its second derivative, so a touch on it can be told from a
-/// crossing by curvature: a composite curve has no evaluation of its own (its pieces do)
-/// and a tangent field gives only its first derivative. A range on either stays a range.
+/// crossing by curvature ([`evaluable_derivs`]). A range on any other curve stays a
+/// range.
 fn has_curvature(curve: &Curve) -> bool {
-    !matches!(
-        curve.kind(),
-        CurveKind::Composite(_) | CurveKind::TangentField(_)
-    )
+    evaluable_derivs(curve) >= 2
+}
+
+/// The highest derivative order `curve` evaluates, by its kind and the curves it is
+/// built on: a composite curve has no evaluation of its own (its pieces do), a tangent
+/// field gives its first derivative and a conic its second, an offset curve one fewer
+/// than its base (it takes one more of the base's), and a projected curve, a curve in a
+/// volume and a curve on a surface as many as the curve they carry.
+fn evaluable_derivs(curve: &Curve) -> usize {
+    match curve.kind() {
+        CurveKind::Composite(_) => 0,
+        CurveKind::TangentField(_) => 1,
+        CurveKind::Conic(_) => 2,
+        CurveKind::Offset(c) => c
+            .base_curve()
+            .map_or(0, |base| evaluable_derivs(base).saturating_sub(1)),
+        CurveKind::Projected(c) => evaluable_derivs(c.curve()),
+        CurveKind::CrvInVolume(c) => evaluable_derivs(c.curve()),
+        CurveKind::CrvOnSurf(c) => evaluable_derivs(c.uv_curve()),
+        _ => crate::curve::MAX_EVAL_DERIVS,
+    }
 }
 
 /// The unit tangent and the curvature vector of `curve` at `t`, from the left or the
