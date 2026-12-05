@@ -1392,21 +1392,55 @@ fn cube_with_needle_diamond(h: f64) -> (Vec<Vec3>, Vec<[u32; 3]>) {
         Vec3::new(8., 5., 10.),
         Vec3::new(6., 5. - h, 10.),
     ];
-    // Top facets face up; the others face away from the centre.
-    let oriented = |mut t: [u32; 3]| {
-        let [a, b, c] = t.map(|i| positions[i as usize]);
-        let normal = (b - a).cross(c - a);
-        let outward = if [a, b, c].iter().all(|p| p.z == 10.) { normal.z > 0. } else { normal.dot((a + b + c) / 3. - Vec3::new(5., 5., 5.)) > 0. };
-        if !outward {
-            t.swap(1, 2);
-        }
-        t
-    };
+    // Every triangle runs counterclockwise seen from outside.
     let (a, b, c, d) = (8, 9, 10, 11);
-    let sides = [[0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
-    let top = [[4, a, 7], [4, 5, d], [4, d, a], [5, 6, c], [5, c, d], [7, a, b], [7, b, 6], [6, b, c], [a, b, c], [a, c, d]];
-    let triangles = sides.into_iter().chain(top).map(oriented).collect();
+    let top = [[4, a, 7], [4, 5, d], [4, d, a], [5, 6, c], [5, c, d], [7, a, b], [7, b, 6], [6, b, c], [a, c, b], [a, d, c]];
+    let triangles = CUBE_SIDES.into_iter().chain(top).collect();
     (positions, triangles)
+}
+
+/// The bottom and four walls of the 10 mm cube on corners 0 to 7, counterclockwise seen from outside.
+const CUBE_SIDES: [[u32; 3]; 10] = [[0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+
+/// The 10 mm cube's eight corners and `extra` points after them; its sides, less `without`; and `faces`.
+fn cube_with(extra: &[Vec3], without: &[[u32; 3]], faces: &[[u32; 3]]) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let mut positions = vec![
+        Vec3::ZERO,
+        Vec3::new(10., 0., 0.),
+        Vec3::new(10., 10., 0.),
+        Vec3::new(0., 10., 0.),
+        Vec3::new(0., 0., 10.),
+        Vec3::new(10., 0., 10.),
+        Vec3::new(10., 10., 10.),
+        Vec3::new(0., 10., 10.),
+    ];
+    positions.extend_from_slice(extra);
+    (positions, CUBE_SIDES.iter().filter(|t| !without.contains(t)).chain(faces).copied().collect())
+}
+
+/// A needle left over on sides the kept triangles already close is dropped, as it was before
+/// needles were kept: the cube converts. Each case failed while every leftover needle was kept.
+#[test]
+fn needles_on_closed_sides_are_dropped() {
+    // P is 1e-7 off the top's diagonal 4-6; b is 7e-7 off it; M is 5e-7 above the top edge 4-5.
+    let p = Vec3::new(5., 5. + 1e-7, 10.);
+    let b = Vec3::new(5. - 5e-7, 5. + 5e-7, 10.);
+    let m = Vec3::new(5., 0., 10. + 5e-7);
+    let cases: [(&str, Vec3, &[[u32; 3]], &[[u32; 3]]); 4] = [
+        ("a stray needle", p, &[], &[[4, 5, 6], [4, 6, 7], [4, 6, 8]]),
+        ("a fin pair of needles", p, &[], &[[4, 5, 6], [4, 6, 7], [4, 6, 8], [6, 4, 8]]),
+        // The first copy splits [4, 5, 6] on 4-6; the second finds no triangle left there.
+        ("a needle given twice", b, &[], &[[4, 5, 6], [4, 8, 7], [8, 6, 7], [4, 6, 8], [4, 6, 8]]),
+        // The top and the front wall already run 4-5 through M.
+        ("a stray needle on a split side", m, &[[0, 5, 4]], &[[0, 5, 8], [0, 8, 4], [4, 8, 6], [8, 5, 6], [4, 6, 7], [4, 5, 8]]),
+    ];
+    for (name, point, without, faces) in cases {
+        let (positions, triangles) = cube_with(&[point], without, faces);
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(result.body.face_list().len(), 6, "{name}");
+        assert_volume(&mut k, &mut { result.body }, 1000., 1e-7);
+    }
 }
 
 /// Two needles that share their long side leave no kept triangle on that side to split, so they

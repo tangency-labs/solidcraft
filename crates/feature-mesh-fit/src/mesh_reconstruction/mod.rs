@@ -338,8 +338,8 @@ fn remove_fins(kept: &mut Vec<[u32; 3]>) {
 /// A sliver splits the one kept triangle on its long side. Where that side is instead a short side
 /// of another sliver, no kept triangle runs it until the other has split its own neighbour, so the
 /// sliver waits on the side and is taken again when a split makes it, whatever order they came in.
-/// A needle still waiting at the end, such as one of two needles that share their long side, is
-/// kept as its own triangle: dropping it would open the mesh.
+/// Needles still waiting at the end, such as two that share their long side, are kept as their own
+/// triangles only where that closes the mesh ([`restore_closing_needles`]); the rest are dropped.
 fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32, Option<[u32; 3]>)]) -> Result<()> {
     let edge = |a: u32, b: u32| (a.min(b), a.max(b));
     let sides = |[a, b, c]: [u32; 3]| [(a, b, c), (b, c, a), (c, a, b)];
@@ -380,8 +380,67 @@ fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32, Option<[
             ready.extend(waiting.remove(&side).into_iter().flatten());
         }
     }
-    kept.extend(waiting.into_values().flatten().filter_map(|(.., source)| source));
+    let needles = waiting.into_values().flatten().filter_map(|(.., source)| source).collect();
+    restore_closing_needles(kept, &users, needles);
     Ok(())
+}
+
+/// Keep the waiting needles that close a gap, and drop the rest. Needles that share a side form a
+/// group. A group is kept when every side it touches has at most one kept triangle and ends with
+/// exactly two, at least one of them a kept triangle's: two needles on the long side no kept
+/// triangle runs (#26804). A group on sides the kept triangles already close, such as a stray
+/// needle, a duplicate of one that has split its neighbour, or a fin pair, is dropped as it was
+/// before needles were kept, so a mesh that closed without them converts as it did.
+fn restore_closing_needles(kept: &mut Vec<[u32; 3]>, users: &BTreeMap<(u32, u32), Vec<usize>>, mut needles: Vec<[u32; 3]>) {
+    let edge = |a: u32, b: u32| (a.min(b), a.max(b));
+    let sides = |[a, b, c]: [u32; 3]| [edge(a, b), edge(b, c), edge(c, a)];
+    // The same needle given twice counts once; a fin pair bounds nothing.
+    for needle in &mut needles {
+        if let Some(first) = needle.iter().enumerate().min_by_key(|&(_, &v)| v).map(|(i, _)| i) {
+            needle.rotate_left(first);
+        }
+    }
+    needles.sort_unstable();
+    needles.dedup();
+    remove_fins(&mut needles);
+    let mut on_side = BTreeMap::<(u32, u32), Vec<usize>>::new();
+    for (i, &needle) in needles.iter().enumerate() {
+        for side in sides(needle) {
+            on_side.entry(side).or_default().push(i);
+        }
+    }
+    let mut seen = vec![false; needles.len()];
+    for start in 0..needles.len() {
+        match seen.get_mut(start) {
+            Some(s) if !*s => *s = true,
+            _ => continue,
+        }
+        let mut group = Vec::new();
+        let mut stack = vec![start];
+        while let Some(i) = stack.pop() {
+            let Some(&needle) = needles.get(i) else { continue };
+            group.push(needle);
+            for side in sides(needle) {
+                for &j in on_side.get(&side).into_iter().flatten() {
+                    if let Some(s) = seen.get_mut(j).filter(|s| !**s) {
+                        *s = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        let mut added = BTreeMap::<(u32, u32), usize>::new();
+        for &needle in &group {
+            for side in sides(needle) {
+                *added.entry(side).or_default() += 1;
+            }
+        }
+        let before = |side: &(u32, u32)| users.get(side).map_or(0, Vec::len);
+        let closes = added.iter().all(|(side, &n)| before(side) <= 1 && before(side) + n == 2) && added.keys().any(|side| before(side) == 1);
+        if closes {
+            kept.extend(group);
+        }
+    }
 }
 
 /// What a mesh may hold between the two caps of a [`prism`].
