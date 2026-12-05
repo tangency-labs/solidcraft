@@ -322,12 +322,34 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 /// one of them removes whole is not rounded (the others round what is left of their edges).
 /// Where SMLib refuses the round of a single edge as too large or fails it as an operation, the
 /// concave round whose contact line runs off the flat face it rolls on is built by carrying that
-/// face on ([`concave_overflow_round`]); where that does not apply, SMLib's error.
+/// face on ([`concave_overflow_round`]); where that does not apply, SMLib's error. So is a single
+/// edge's round that SMLib builds by taking one of its faces whole only with lone edge contact
+/// ([`carried_on_without_lone_edge_contact`]): a round past a wall lower than the radius carries
+/// the wall's plane on, and the top face grows to meet it.
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    fillet_removing_with(body, edges, radius, turn, false)
+}
+
+/// [`fillet_removing`] keeping SMLib's round where it takes a face of its edge whole (`fit:
+/// keep_edge`): a concave round past a wall lower than the radius rolls onto the wall's top
+/// edge, tangent to the floor only, and the top face and its edge stay as they are.
+pub fn fillet_keep_edge(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    fillet_removing_with(body, edges, radius, turn, true)
+}
+
+fn fillet_removing_with(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, keep_edge: bool) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
     match crate::blend_smlib::fillet_removing(body, edges, radius, turn) {
-        Ok((b, gone)) => Ok((closed(body, b)?, gone)),
+        Ok((b, gone)) => {
+            let b = closed(body, b)?;
+            match edges {
+                [pick] if !keep_edge && gone.is_empty() && takes_a_face_whole(body, &b, *pick)? => {
+                    Ok((carried_on_without_lone_edge_contact(body, *pick, radius, turn)?.unwrap_or(b), gone))
+                }
+                _ => Ok((b, gone)),
+            }
+        }
         // Just past the largest round that fits, SMLib fails it as an operation (its status 1001)
         // rather than sizing it as too large, as it does the chamfer ([`chamfer_carrying_face`]).
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => match edges {
@@ -342,6 +364,34 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         },
         Err(e) => Err(e),
     }
+}
+
+/// Whether `rounded`, `body` with its edge at `pick` rounded, keeps part of one of the edge's two
+/// faces and nothing of the other, as a round that rolls off that face onto its sharp edge does.
+fn takes_a_face_whole(body: &Body, rounded: &Body, pick: Vec3) -> Result<bool> {
+    use crate::history::FaceOrigin;
+    let Some(h) = rounded.history() else { return Ok(false) };
+    let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(false) };
+    let [e] = picked.as_slice() else { return Ok(false) };
+    let survives = |f: &u32| h.faces.iter().any(|rf| rf.origins.contains(&FaceOrigin::Face { operand: 0, face: *f as usize }));
+    let (kept, taken): (Vec<u32>, Vec<u32>) = Faces::of(body)?.faces_of(*e).into_iter().partition(survives);
+    Ok(kept.len() == 1 && taken.len() == 1)
+}
+
+/// The round of `body`'s edge at `pick` as SMLib built it before #24374, without lone edge contact
+/// ([`solidcore_ops::session::with_lone_edge_contact`]): where SMLib refuses it then, the round
+/// with the face it rolls on carried on ([`concave_overflow_round`], its own round of the carried
+/// body also without lone edge contact, which would otherwise roll onto the carried face's edge).
+/// `None` where SMLib builds it without lone edge contact too, or carrying the face on does not
+/// apply: SMLib's round stands.
+fn carried_on_without_lone_edge_contact(body: &Body, pick: Vec3, radius: f64, turn: FilletTurn) -> Result<Option<Body>> {
+    solidcore_ops::session::with_lone_edge_contact(false, || match crate::blend_smlib::fillet_removing(body, &[pick], radius, turn) {
+        Ok(_) => Ok(None),
+        Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }) => {
+            concave_overflow_round(body, pick, radius, |carried| crate::blend_smlib::fillet(carried, &[pick], radius, turn))
+        }
+        Err(e) => Err(e),
+    })
 }
 
 /// A concave blend (a round or a chamfer) on one straight edge whose contact line runs off the
@@ -2733,9 +2783,16 @@ mod tests {
                 Err(KernelError::TooLarge(_)) if !onto_edge => {}
                 other => panic!("{wedge}°, r {r}: SMLib gave {:?}", other.as_ref().map(|_| ())),
             }
+            // the default keeps that roll only where SMLib makes it without lone edge contact,
+            // the tangency tolerance (10°) its margin: the 60° wedge; in the others it carries the
+            // top on, as 0.54.0 did
             let (out, gone) = fillet_removing(&body, &[WALL_EDGE], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{wedge}°, r {r}: {e}"));
             assert!(gone.is_empty());
-            let full = if onto_edge {
+            let (kept, _) = fillet_keep_edge(&body, &[WALL_EDGE], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{wedge}°, r {r}: {e}"));
+            if let Ok(plain) = &plain {
+                assert_eq!(crate::encode_native_body(&kept).unwrap(), crate::encode_native_body(plain).unwrap(), "{wedge}°, r {r}: keep_edge");
+            }
+            let full = if onto_edge && wedge == 60.0 {
                 let plain = plain.unwrap();
                 assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{wedge}°, r {r}");
                 20.0 * wall_round_on_the_tops_end(wedge, r)
@@ -2784,8 +2841,8 @@ mod tests {
 
     /// With the wall's side leaning back 30° (a wedge of 120°) a blend stands over the wall's
     /// foot, behind the line of the edge, and is whole there: where it runs past the top's end
-    /// it continues the blend SMLib builds below it; the round 12 from the edge rolls on the
-    /// top's sharp end ([`wall_round_on_the_tops_end`]).
+    /// it continues the blend SMLib builds below it; SMLib's own round 12 from the edge rolls on
+    /// the top's sharp end ([`wall_round_on_the_tops_end`]), which only keep_edge keeps.
     #[test]
     fn a_blend_in_a_wedge_wider_than_square_is_whole_over_the_other_face() {
         wall_blends_run_on_past_the_tops_end(120.0);
@@ -2793,8 +2850,8 @@ mod tests {
 
     /// With the wall's side upright, or leaning 30° over the top (wedges of 90° and 60°), no
     /// blend stands behind the line of the edge, and the blends run on past the top's end as
-    /// they did, but for the round 12 from the edge, whose ball rolls on the top's sharp end
-    /// ([`wall_round_on_the_tops_end`]).
+    /// they did, but for the 60° round 12 from the edge, whose ball rolls on the top's sharp end
+    /// ([`wall_round_on_the_tops_end`]); in the 90° wedge only keep_edge keeps that roll.
     #[test]
     fn a_blend_in_a_wedge_up_to_square_runs_on_past_its_face() {
         for wedge in [90.0, 60.0] {

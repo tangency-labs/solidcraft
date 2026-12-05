@@ -846,6 +846,17 @@ end faces: the rail ends where the edge it rolls on ends on the end face, at the
 end (#24374). Tests: `tangent_rollover.rs` `a_round_wider_than_a_strip_rolls_on_the_strip_s_sharp_rim`,
 `wr696_fit_sizes.rs` `a_concave_round_past_a_wall_rolls_on_its_top_edge_and_ends_on_the_end_faces`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
+With `Kernel::lone_edge_contact` off, rolled rounds are built as before #24374: a lone round's
+fan margin is the tangency tolerance, a rail rolled onto an edge is not ended at that edge's end,
+a round apart from the others is not probed for a sharp far edge, the trace is not extended to
+the rails of a round rolled onto an edge only, and the solver's rolled rails take neither the
+pipe's singularity for their domain, the 3D check of a rail's UV end, nor the clamped fan ends.
+Those rounds are refused as before (`wr696_fit_sizes.rs`
+`without_lone_edge_contact_a_concave_round_past_a_wall_fits_where_its_rail_reaches_the_top`).
+SolidCraft's default fillet builds a lone round that takes a face of its edge whole a second
+time with the switch off; where that is refused, it carries the face on, also with the switch
+off, as 0.54.0 did. Its `fit: keep_edge` keeps the edge-contact round
+(`crates/kernel/src/blend.rs`, `fillet_removing`).
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
 that wall by the same construction. Every off-face run's exit and return must cross classified
