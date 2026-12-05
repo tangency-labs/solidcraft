@@ -1324,12 +1324,14 @@ fn a_wide_trace_reaches_the_copper_it_ends_on() {
     let imported = read_kicad(source.as_bytes(), "wide.kicad_pcb", &options, &mut load).unwrap();
     let area = layer_area(&imported, "Copper F.Cu", 0.035);
     // The via's ring, the strip from the ring's edge (a hair inside it) to 18, the pad's ring and
-    // the strip from 20 to the pad's edge at 29.
+    // the strip from 20 to the pad's edge at 29. The trace's free ends at 18 and 20 are round, half
+    // a 1 mm circle each (#26652); where the via and the pad cut it, it stops square.
     let ring = std::f64::consts::PI * (0.6 * 0.6 - 0.3 * 0.3);
     let strip = (18.0 - 10.6) * 1.0;
     let pad = std::f64::consts::PI * (1.0 - 0.6 * 0.6);
     let to_pad = (29.0 - 20.0) * 1.0;
-    let want = ring + strip + pad + to_pad;
+    let ends = std::f64::consts::PI * 0.5 * 0.5;
+    let want = ring + strip + pad + to_pad + ends;
     assert!(area > want - 0.02 && area < want + 0.02, "{area} vs {want}");
 }
 
@@ -1355,9 +1357,10 @@ fn trace_into_a_via_stops_at_its_drill() {
     let area = copper_area(&imported, "Copper F.Cu", 0.035);
     // The via's ring plus the trace from 10.5 (its 0.3 drill plus half the 0.4 stroke) to 16, with
     // nothing over the hole, not even the stroke's corner. They are one copper surface, so the
-    // piece of the strip that lies inside the ring's annulus counts once.
+    // piece of the strip that lies inside the ring's annulus counts once. Its free end at 16 is
+    // round, half a 0.4 mm circle (#26652).
     let ring = std::f64::consts::PI * (0.6 * 0.6 - 0.3 * 0.3);
-    let strip = 5.5 * 0.4;
+    let strip = 5.5 * 0.4 + std::f64::consts::PI * 0.2 * 0.2 / 2.0;
     assert!(area > ring + strip - 0.05 && area < ring + strip + 1e-6, "{area} vs {}", ring + strip);
 }
 
@@ -1372,9 +1375,10 @@ fn a_trace_crossing_a_hole_is_cut_at_the_hole() {
     let imported = read_kicad(source.as_bytes(), "via.kicad_pcb", &options, &mut load).unwrap();
     let area = copper_area(&imported, "Copper F.Cu", 0.035);
     // The ring plus the trace on either side of the hole (6 → 9.5 and 10.5 → 14), each end of the
-    // strip lying inside the ring's annulus counted once because it is one copper surface.
+    // strip lying inside the ring's annulus counted once because it is one copper surface. The free
+    // ends at 6 and 14 are round, half a 0.4 mm circle each (#26652).
     let ring = std::f64::consts::PI * (0.6 * 0.6 - 0.3 * 0.3);
-    let strip = 2.0 * 3.5 * 0.4;
+    let strip = 2.0 * 3.5 * 0.4 + std::f64::consts::PI * 0.2 * 0.2;
     assert!(area > ring + strip - 0.1 && area < ring + strip + 1e-6, "{area} vs {}", ring + strip);
 }
 
@@ -1522,7 +1526,7 @@ fn a_pad_offset_moves_the_copper_off_its_hole() {
 
 #[test]
 fn a_stroke_is_one_outline_with_mitered_corners() {
-    let region = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], 2.0, false).expect("a stroke outline");
+    let region = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], 2.0, false, None).expect("a stroke outline");
     assert!(region.holes.is_empty());
     let outline: Vec<[f64; 2]> = region.outer.polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
     let has = |x: f64, y: f64| outline.iter().any(|p| (p[0] - x).abs() < 1e-9 && (p[1] - y).abs() < 1e-9);
@@ -1534,7 +1538,7 @@ fn a_stroke_is_one_outline_with_mitered_corners() {
     assert_eq!(outline.len(), 6, "{outline:?}");
 
     // A trace that comes back to its start is a ring, mitred at the seam as well.
-    let ring = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], 2.0, true).expect("a ring outline");
+    let ring = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], 2.0, true, None).expect("a ring outline");
     assert_eq!(ring.holes.len(), 1, "the inside of the ring is a hole");
     let outer: Vec<[f64; 2]> = ring.outer.polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
     let inner: Vec<[f64; 2]> = ring.holes[0].polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
@@ -1542,6 +1546,41 @@ fn a_stroke_is_one_outline_with_mitered_corners() {
     assert!(has(&outer, 11.0, 11.0) && has(&outer, -1.0, -1.0), "{outer:?}");
     assert!(has(&inner, 9.0, 9.0) && has(&inner, 1.0, 1.0), "{inner:?}");
     assert_eq!((outer.len(), inner.len()), (4, 4), "{outer:?} {inner:?}");
+}
+
+/// A track has round ends and round outside corners, as KiCad draws it: every point within half its
+/// width of its centre line, and no further (#26652).
+#[test]
+fn a_track_is_round_at_its_ends_and_corners() {
+    let path = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+    let region = stroke_region(&path, 2.0, false, Some([true, true])).expect("a track outline");
+    assert!(region.holes.is_empty());
+    let outline: Vec<[f64; 2]> = region.outer.polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
+    let has = |x: f64, y: f64| outline.iter().any(|p| (p[0] - x).abs() < 1e-9 && (p[1] - y).abs() < 1e-9);
+    // Half a circle beyond each end, and the inside of the corner where the legs' edges cross.
+    assert!(has(-1.0, 0.0) && has(10.0, 11.0), "{outline:?}");
+    assert!(has(9.0, 1.0), "{outline:?}");
+    // No point is further than half the width from the centre line: the outside corner is round,
+    // not a miter's point at (11, -1).
+    let off = |p: [f64; 2]| {
+        let along = |a: [f64; 2], b: [f64; 2]| {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
+        };
+        along(path[0], path[1]).min(along(path[1], path[2]))
+    };
+    assert!(outline.iter().all(|&p| (off(p) - 1.0).abs() < 1e-9), "{outline:?}");
+    // Two 2 x 10 stadiums meeting at a right angle: 2 (20 + pi) less their overlap 1 + 3 pi / 4.
+    let area = region.outer.signed_area().abs();
+    let expected = 39.0 + 1.25 * std::f64::consts::PI;
+    assert!((area - expected).abs() < 1e-3, "{area} against {expected}");
+    // Turning the other way, and a single leg: the same round ends.
+    let left = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, -10.0]], 2.0, false, Some([true, true])).expect("a track outline");
+    assert!((left.outer.signed_area().abs() - expected).abs() < 1e-3);
+    let leg = stroke_region(&[[0.0, 0.0], [30.0, 0.0]], 1.0, false, Some([true, true])).expect("a track outline");
+    let area = leg.outer.signed_area().abs();
+    assert!((area - (30.0 + 0.25 * std::f64::consts::PI)).abs() < 1e-3, "{area}");
 }
 
 #[test]
