@@ -1284,6 +1284,8 @@ crates/ui-egui/src/navigation.rs:snapped_quarter_roll dot
 crates/ui-egui/src/navigation.rs:view_middle distance,dot
 crates/ui-egui/src/navigation.rs:zoom_point dot
 crates/ui-egui/src/occurrence_drag.rs:to dot
+# The wheel measures pointer travel in egui screen points; it does not compute model geometry.
+crates/ui-egui/src/pen_wheel.rs:flick_offset distance
 crates/ui-egui/src/pencil.rs:filter distance
 crates/ui-egui/src/pencil.rs:is_pen_release distance
 crates/ui-egui/src/pick_index.rs:PickIndexes::get triangles

@@ -14,7 +14,7 @@ use egui::{Pos2, Rect, Vec2, vec2};
 
 /// The wheel's slots, clockwise from the top: the ring's eight.
 const SLOTS: usize = 8;
-/// A flick shorter than this lets go in the centre: the wheel stays open for a tap.
+/// Travel shorter than this leaves the wheel open for a tap.
 const DEAD_ZONE: f32 = 36.0;
 /// The ring's hole, where a tap closes the wheel.
 const HOLE: f32 = 56.0;
@@ -24,7 +24,7 @@ pub(crate) const MORE: &str = "ui.penWheelMore";
 /// An open wheel.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Wheel {
-    /// The button that opened it is still down: letting go away from the centre picks.
+    /// The opening button is still down: moving to a wedge and letting go picks it.
     pub flick: bool,
 }
 
@@ -71,6 +71,11 @@ fn slot(offset: Vec2) -> Option<usize> {
     if offset.length() < HOLE { None } else { Menu::marking_sector(offset) }
 }
 
+/// A flick must move from the press, even when the displayed wheel was moved away from an edge.
+fn flick_offset(pointer: Option<Pos2>, press: Pos2, center: Pos2) -> Option<Vec2> {
+    pointer.filter(|p| p.distance(press) >= DEAD_ZONE).map(|p| p - center)
+}
+
 /// What this frame's input does. `offset`: the pointer from the centre. `released`: the opening
 /// button was let go. `tapped`: a tap (a primary press) landed. `slots`: how many wedges there are.
 pub(crate) fn step(wheel: &mut Wheel, offset: Option<Vec2>, released: bool, tapped: bool, slots: usize) -> Step {
@@ -81,7 +86,7 @@ pub(crate) fn step(wheel: &mut Wheel, offset: Option<Vec2>, released: bool, tapp
         }
         wheel.flick = false;
         // Let go near the centre: the wheel stays for a tap.
-        return match offset.filter(|o| o.length() >= DEAD_ZONE).and_then(Menu::marking_sector) {
+        return match offset.and_then(slot) {
             Some(k) => filled(k).map_or(Step::Close, Step::Pick),
             None => Step::Stay,
         };
@@ -97,41 +102,47 @@ pub(crate) fn step(wheel: &mut Wheel, offset: Option<Vec2>, released: bool, tapp
 
 /// Draw the open wheel and act on this frame's input: `Some(item)` was picked.
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[Item]) -> Option<Item> {
+    let id = egui::Id::unique("sc_pen_wheel");
+    if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        Menu::dismiss(ctx, id);
+        crate::context_menu::close(app);
+        return None;
+    }
     let wedges = wedges(list, tr!(app, "ui.app_bar_more"));
     let center = Menu::marking_center(at, ctx.content_rect());
     let pointer = ctx.input(|i| i.pointer.latest_pos());
     let offset = pointer.map(|p| p - center);
-    let hot = offset.and_then(slot).filter(|k| *k < wedges.len());
+    let mut wheel = app.menu.wheel.unwrap_or_default();
+    let choice_offset = if wheel.flick { flick_offset(pointer, at, center) } else { offset.filter(|o| o.length() <= crate::ui_kit::RADIAL_RADIUS) };
+    let hot = choice_offset.and_then(slot).filter(|k| *k < wedges.len());
     let radius = crate::ui_kit::RADIAL_RADIUS + solidcraft_theme::Tokens::get().space_4;
     let ring = Rect::from_center_size(center, vec2(radius * 2.0, radius * 2.0));
-    Container::new(ctx, Surface::Popup)
-        .area(egui::Id::unique("sc_pen_wheel"))
-        .kind(egui::UiKind::Menu)
-        .fixed_pos(ring.min)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
+    let area =
+        Container::new(ctx, Surface::Popup).area(id).kind(egui::UiKind::Menu).fixed_pos(ring.min).order(egui::Order::Foreground).show(ctx, |ui| {
             let _ = ui.allocate_exact_size(ring.size(), egui::Sense::click());
             // Picks come from `step`, so a flick and a tap pick the same way.
             let _ = crate::ui_kit::radial_menu(ui, center, &wedges, hot);
         });
     let (released, tapped) =
         ctx.input(|i| (i.pointer.button_released(egui::PointerButton::Secondary), i.pointer.button_pressed(egui::PointerButton::Primary)));
-    let mut wheel = app.menu.wheel.unwrap_or_default();
-    let step = step(&mut wheel, offset, released, tapped, wedges.len());
+    Menu::record_open(ctx, id, area.response.rect, area.response.layer_id);
+    let step = step(&mut wheel, choice_offset, released, tapped, wedges.len());
     app.menu.wheel = Some(wheel);
     match step {
         Step::Stay => None,
         Step::Close => {
+            Menu::dismiss(ctx, id);
             crate::context_menu::close(app);
             None
         }
         Step::Pick(k) => {
             let item = wedges.get(k).filter(|item| item.enabled).cloned()?;
             if item.id == MORE {
-                // The usual list, at the same point.
+                // Keep menu ownership until the usual list draws on the next frame.
                 app.menu.wheel = None;
                 return None;
             }
+            Menu::dismiss(ctx, id);
             crate::context_menu::close(app);
             Some(item)
         }
@@ -141,6 +152,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::pos2;
 
     fn rows(n: usize) -> Vec<Item> {
         (0..n).map(|i| crate::context_menu::act(&format!("ui.row{i}"), &format!("Row {i}"), "")).collect()
@@ -186,6 +198,28 @@ mod tests {
         assert!(!wheel.flick);
         assert_eq!(step(&mut wheel, Some(up), false, false, 8), Step::Stay);
         assert_eq!(step(&mut wheel, Some(up), false, true, 8), Step::Pick(0));
+    }
+
+    #[test]
+    fn flick_highlight_and_release_share_the_hole_boundary() {
+        for distance in [35.0, 36.0, 45.0, 55.0, 56.0, 100.0] {
+            let offset = vec2(distance, 0.0);
+            let hot = slot(offset);
+            let mut wheel = Wheel { flick: true };
+            assert_eq!(step(&mut wheel, Some(offset), true, false, 8), hot.map_or(Step::Stay, Step::Pick));
+        }
+    }
+
+    #[test]
+    fn a_pen_wheel_clamped_at_an_edge_needs_movement_from_the_press() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        for press in [pos2(1.0, 1.0), pos2(1279.0, 719.0)] {
+            let center = Menu::marking_center(press, screen);
+            assert!(center.distance(press) > DEAD_ZONE);
+            let mut wheel = Wheel { flick: true };
+            assert_eq!(step(&mut wheel, flick_offset(Some(press), press, center), true, false, 8), Step::Stay);
+            assert_eq!(step(&mut wheel, Some(vec2(100.0, 0.0)), false, true, 8), Step::Pick(2));
+        }
     }
 
     #[test]

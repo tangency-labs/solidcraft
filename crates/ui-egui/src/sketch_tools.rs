@@ -1343,6 +1343,13 @@ struct DetachPreview {
     distance_mm: f64,
 }
 
+/// Whether the simulated break-off glyph owns a right-click at `pos`.
+pub fn detach_simulated_hit(app: &SolveApp, pos: Pos2) -> bool {
+    active_sketch(app).is_some()
+        && !app.ui.pick_off.iter().any(|x| x == "constraints")
+        && DETACH_PREVIEW.with(|cell| cell.borrow().as_ref().is_some_and(|preview| preview.glyph_rect.expand(3.0).contains(pos)))
+}
+
 /// If `pos` is over the simulated coincident break-off glyph, detach that curve from the point.
 pub fn detach_simulated_at(app: &mut SolveApp, pos: Pos2) -> bool {
     if active_sketch(app).is_none() || app.ui.pick_off.iter().any(|x| x == "constraints") {

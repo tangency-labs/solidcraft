@@ -5218,6 +5218,86 @@ mod tests {
         assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none(), "a mouse keeps the list");
     }
 
+    #[test]
+    fn an_open_pen_wheel_blocks_delete_and_backspace_from_the_design() {
+        for key in ["Delete", "Backspace"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", json!({"length":20,"width":10,"height":5,"body_name":"Body1"})).unwrap();
+            h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+            h.settle();
+            let at = h.ctx.content_rect().center();
+            crate::pen_wheel::open(&mut h.app, at, Default::default(), false);
+            h.frame();
+            assert!(Menu::any_open(&h.ctx));
+            let before = h.app.session.doc.to_json();
+            let selected = h.app.session.selection.clone();
+            h.step(&json!({"key":key})).unwrap();
+            assert_eq!(h.app.session.doc.to_json(), before, "{key} must belong to the wheel");
+            assert_eq!(h.app.session.selection, selected);
+            assert!(crate::pen_wheel::is_open(&h.app));
+            // Keyboard handling runs before the list draws in the first frame after More.
+            let more = h.at(&json!({"handle":format!("radial:{}", crate::pen_wheel::MORE)})).unwrap();
+            let more = pos2(more[0] as f32, more[1] as f32);
+            let button =
+                |pressed| egui::Event::PointerButton { pos: more, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            h.frame_with(vec![egui::Event::PointerMoved(more), button(true)]);
+            assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none());
+            h.frame_with(vec![
+                button(false),
+                egui::Event::Key {
+                    key: if key == "Delete" { egui::Key::Delete } else { egui::Key::Backspace },
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            assert_eq!(h.app.session.doc.to_json(), before, "{key} must stay with More's list");
+            assert_eq!(h.app.session.selection, selected);
+            assert!(h.app.viewport.context_menu.is_some());
+        }
+    }
+
+    #[test]
+    fn a_pen_wheel_press_leaves_the_simulated_break_off_glyph_its_click() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        use crate::pen_buttons::{PenButton, PenJob};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.pen_buttons.insert(PenButton::Barrel, PenJob::RightClick);
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let line = h.app.run("sketch.line", json!({"points":[[-20,0],[5,5],[5,20]],"connect":false,"infer":false})).unwrap()["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        h.app.session.selection = vec![Sel::SketchCurve { id: line, sketch: None }];
+        h.call("ui.view", json!({"view":"top"}));
+        h.settle();
+        let shared = h.at(&json!({"world":[5,5,0]})).unwrap();
+        let shared = pos2(shared[0] as f32, shared[1] as f32);
+        h.frame_with(vec![egui::Event::PointerMoved(shared)]);
+        h.frames(2);
+        let glyph = (-40..=40)
+            .flat_map(|x| (-40..=40).map(move |y| shared + egui::vec2(x as f32, y as f32)))
+            .find(|p| crate::sketch_tools::detach_simulated_hit(&h.app, *p))
+            .expect("the rendered break-off glyph");
+        let before = h.app.session.doc.to_json();
+        for (phase, pressed, buttons) in [(Phase::Down, true, 2), (Phase::Up, false, 0)] {
+            let mut input = PointerFrame::default();
+            input.push(PointerEvent { buttons, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, phase, glyph, 0.0) });
+            h.frame_with_input(
+                vec![
+                    egui::Event::PointerMoved(glyph),
+                    egui::Event::PointerButton { pos: glyph, button: egui::PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE },
+                ],
+                input,
+            );
+            assert!(!crate::pen_wheel::is_open(&h.app), "the glyph owns the press and release");
+        }
+        assert_ne!(h.app.session.doc.to_json(), before, "the existing right-click handler detaches the endpoint");
+    }
+
     /// #20011: in the browser, Firefox takes a Shift+right-click for itself: it opens its own
     /// menu and never offers the page its context menu event, which no page can stop. SolidCraft
     /// must open no menu of its own under the browser's, and the user is told what to do.

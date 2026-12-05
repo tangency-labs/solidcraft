@@ -11141,6 +11141,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A pen's right-click opens the pen wheel as it presses, so a flick can pick on release.
         let pen_wheel = crate::pen_wheel::wants(app);
         if pen_wheel
+            && !finger_hold
+            && !crate::sketch_tools::detach_simulated_hit(app, p)
             && resp.hovered()
             && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary))
             && !crate::mouse_gesture::took_press(app)
