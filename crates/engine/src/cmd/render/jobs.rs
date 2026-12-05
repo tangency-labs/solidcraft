@@ -659,7 +659,7 @@ pub(crate) fn prepare_with_metadata(
             (request.width, request.height)
         };
         let hdr_samples = environment_info.as_ref().map_or(0, |info| info.samples);
-        let work = budget.estimate_work(trace_w, trace_h, admission.triangles, raytrace, hdr_samples).map_err(job_error)?;
+        let work = budget.estimate_work(trace_w, trace_h, admission.triangle_count(), raytrace, hdr_samples).map_err(job_error)?;
         if let Some(warning) = work.warning(budget) {
             warnings.push(warning);
         }

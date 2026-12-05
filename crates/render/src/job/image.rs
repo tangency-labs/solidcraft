@@ -66,6 +66,12 @@ pub struct Admission {
     pub encoded_limit: u64,
 }
 
+impl Admission {
+    pub fn triangle_count(&self) -> u64 {
+        self.triangles
+    }
+}
+
 fn limit(message: &str) -> JobError {
     JobError::new(ErrorCode::LimitExceeded, message)
 }

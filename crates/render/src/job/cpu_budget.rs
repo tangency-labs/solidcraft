@@ -298,14 +298,20 @@ impl CpuBudget {
             Some(sampling) => pixels.saturating_mul(u64::from(sampling.samples_per_pixel)),
             None => pixels.saturating_mul(u64::from(options.primary_samples)),
         };
-        let (units_per_visit, bvh_overhead) = if triangles == 0 {
+        let active_volume = options.path.is_some() && options.volume.is_some_and(super::volume::HomogeneousVolume::active);
+        let (units_per_visit, bvh_overhead) = if triangles == 0 && !active_volume {
             (3u64, 0u64)
         } else {
-            let leaves = triangles.div_ceil(8).max(1);
-            let depth = u64::from(leaves.ilog2());
-            let leaf_tests = triangles.min(8).div_ceil(2);
-            let primary_ray_cost = 1u64.saturating_add(depth.saturating_mul(2)).saturating_add(leaf_tests).max(4);
-            let shadow_ray_cost = (primary_ray_cost / 2).max(2);
+            let (primary_ray_cost, shadow_ray_cost, bvh_overhead) = if triangles == 0 {
+                (1u64, 1u64, 0u64)
+            } else {
+                let leaves = triangles.div_ceil(8).max(1);
+                let depth = u64::from(leaves.ilog2());
+                let leaf_tests = triangles.min(8).div_ceil(2);
+                let primary_ray_cost = 1u64.saturating_add(depth.saturating_mul(2)).saturating_add(leaf_tests).max(4);
+                let shadow_ray_cost = (primary_ray_cost / 2).max(2);
+                (primary_ray_cost, shadow_ray_cost, triangles.saturating_mul(depth.saturating_add(2)))
+            };
             let dir_lights = options.lights.as_ref().map_or(3u64, |v| v.len() as u64);
             let punctual_lights = options.punctual_lights.as_ref().map_or(0u64, |v| v.len() as u64);
             let area_lights = options.area_lights.as_ref().map_or(0u64, |v| v.len() as u64);
@@ -359,14 +365,21 @@ impl CpuBudget {
                     base_hit
                 }
             };
-            let bvh_overhead = triangles.saturating_mul(depth.saturating_add(2));
             (units_per_visit, bvh_overhead)
         };
         let caustic_overhead = match options.caustics {
-            Some(caustics) => caustics.refresh_work(camera_sampling.map_or(0, |s| s.samples_per_pixel))?.map_or(0, |w| w.max_light_path_events),
+            Some(caustics) => match caustics.refresh_work(camera_sampling.map_or(0, |s| s.samples_per_pixel))? {
+                Some(work) => work.max_light_path_events,
+                None => u64::from(caustics.photons).saturating_mul(u64::from(caustics.max_depth)),
+            },
             None => 0,
         };
-        let denoise_overhead = if options.denoise { pixels.saturating_mul(u64::from(options.denoise_settings.passes)).saturating_mul(2) } else { 0 };
+        let denoise_passes = camera_sampling.map_or(1u64, |s| u64::from(s.samples_per_pixel));
+        let denoise_overhead = if options.denoise {
+            pixels.saturating_mul(u64::from(options.denoise_settings.passes)).saturating_mul(2).saturating_mul(denoise_passes)
+        } else {
+            0
+        };
         let estimated_work_units = camera_visits
             .saturating_mul(units_per_visit)
             .saturating_add(bvh_overhead)
@@ -558,6 +571,42 @@ mod tests {
         // Empty scene and extreme dimensions saturate without overflow.
         let empty = CpuBudget::Compact.estimate_work(640, 480, 0, &base, 64).unwrap();
         assert_eq!(empty.units_per_visit, 3);
+        let volume_only = CpuBudget::Compact.estimate_work(640, 480, 0, &with_path, 16).unwrap();
+        assert!(volume_only.units_per_visit > 3, "{volume_only:?}");
+        let deeper_volume = CpuBudget::Compact
+            .estimate_work(
+                640,
+                480,
+                0,
+                &super::super::RaytraceOptions { path: Some(super::super::CpuPathOptions { max_depth: 12 }), ..with_path.clone() },
+                16,
+            )
+            .unwrap();
+        assert!(deeper_volume.estimated_work_units > volume_only.estimated_work_units);
+
+        // Initial caustic map counts even when refresh_per_pass is false, and scales when true.
+        let progressive = Some(CpuProgressiveOptions { samples_per_pixel: 8, seed: 1 });
+        let prog_base = super::super::RaytraceOptions { progressive, ..base.clone() };
+        let prog_base_est = CpuBudget::Studio.estimate_work(64, 64, 100, &prog_base, 0).unwrap();
+        let caustics_once = super::super::RaytraceOptions {
+            caustics: Some(super::super::CausticOptions { photons: 4_096, max_depth: 8, refresh_per_pass: false, ..Default::default() }),
+            ..prog_base.clone()
+        };
+        let once_est = CpuBudget::Studio.estimate_work(64, 64, 100, &caustics_once, 0).unwrap();
+        assert_eq!(once_est.estimated_work_units - prog_base_est.estimated_work_units, 4_096 * 8);
+        let caustics_refresh = super::super::RaytraceOptions {
+            caustics: Some(super::super::CausticOptions { photons: 4_096, max_depth: 8, refresh_per_pass: true, ..Default::default() }),
+            ..prog_base.clone()
+        };
+        let refresh_est = CpuBudget::Studio.estimate_work(64, 64, 100, &caustics_refresh, 0).unwrap();
+        assert_eq!(refresh_est.estimated_work_units - prog_base_est.estimated_work_units, 8 * 4_096 * 8);
+
+        // Progressive denoise scales with the progressive pass count.
+        let prog_denoise = super::super::RaytraceOptions { denoise: true, ..prog_base.clone() };
+        let denoise_est = CpuBudget::Studio.estimate_work(64, 64, 100, &prog_denoise, 0).unwrap();
+        let single_denoise = 64u64 * 64 * u64::from(prog_denoise.denoise_settings.passes) * 2;
+        assert_eq!(denoise_est.estimated_work_units - prog_base_est.estimated_work_units, 8 * single_denoise);
+
         let huge = CpuBudget::Workstation.estimate_work(u32::MAX, u32::MAX, 1_000_000, &with_path, 64).unwrap();
         assert_eq!(huge.estimated_work_units, u64::MAX);
 
