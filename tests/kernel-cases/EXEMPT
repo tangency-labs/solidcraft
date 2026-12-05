@@ -344,6 +344,7 @@ material.inspect                  materials and their properties
 material.list                     materials and their properties
 material.properties.directional   materials and their properties
 material.properties.validate      materials and their properties
+mesh.image_relief                 a grayscale image raised from a face as a mesh body; tested in crates/feature-image-relief/src/tests.rs and crates/engine/src/tests/mesh_convert.rs::an_image_relief_raises_a_face_follows_its_body_and_reopens
 mesh.reduce                       reduces a mesh without changing the source; tested in crates/engine/src/tests/mesh_convert.rs::reduction_persists_a_separate_mesh_for_conversion_and_undo
 mesh.section_stack                sketches on a row of planes through a mesh body, and slabs between them; crates/engine/src/cmd/mesh_tests.rs
 model.body_features               a listing of the model's timeline per body; crates/engine/src/schema/inspect_tests.rs

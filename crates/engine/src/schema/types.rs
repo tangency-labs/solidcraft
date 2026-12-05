@@ -907,6 +907,14 @@ keyword_param!(
     "Whether the profiles are raised from the face (emboss, the default) or sunk into it (deboss). Any case."
 );
 keyword_param!(
+    /// `mesh.image_relief`'s `mapping`.
+    ReliefMappingParam,
+    "mapping",
+    &["wrap", "project"],
+    "wrap or project",
+    "How the image lies on the face: wrap (the default), along the face like a label, keeping lengths (exactly on planes, cylinders and cones; on other faces scaled at the centre), or project, straight along the face's normal at the centre like a projector, on the part of the face that faces it. Any case."
+);
+keyword_param!(
     /// `solid.dome`'s `shape`.
     DomeShapeParam,
     "shape",

@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use solidcraft_doc::expr::Kind;
-use solidcraft_doc::{FeatureKind, MeshConvertMethod};
+use solidcraft_doc::{FacePick, FeatureKind, MeshConvertMethod, ReliefMapping};
 use solidcraft_geom::PlaneGeom;
 
 use super::{
@@ -12,7 +12,7 @@ use super::{
     not_in_sketch,
 };
 use crate::schema::features::FeatureResult;
-use crate::schema::mesh::{MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, SkippedSection};
+use crate::schema::mesh::{MeshConvertParams, MeshImageReliefParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, SkippedSection};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
     EngineError, Result, Sel, Session,
@@ -22,6 +22,7 @@ use crate::{
 const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::new();
 const MESH_REDUCE_CONTRACT: TypedContract<MeshReduceParams> = TypedContract::new();
 const SECTION_STACK_CONTRACT: TypedContract<MeshSectionStackParams> = TypedContract::new();
+const IMAGE_RELIEF_CONTRACT: TypedContract<MeshImageReliefParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("mesh.convert", "Convert Mesh", crate::checked!("mesh.convert", convert)).begins_edit()
@@ -34,6 +35,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MESH_REDUCE_CONTRACT)
         .output(output_schema_for::<MeshReduceResult>)
         .params("body?: mesh body name (default: selected body); exactly one of triangle_count: positive integer or percentage: retained percent strictly between 0 and 100; name?: feature name. Creates a separate mesh in the source component, preserving the original. Reports actual triangle count and warns when the target cannot be reached."),
+    CommandSpec::new("mesh.image_relief", "Image Relief", crate::checked!("mesh.image_relief", image_relief)).begins_edit()
+        .icon("image_relief")
+        .enabled(not_in_sketch)
+        .contract(&IMAGE_RELIEF_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .from_selection(super::model_selection::body_faces)
+        .params("face: [x,y,z] on a face of a solid (the image's centre), or a face name from model.faces; path: a PNG file (kept in the design; at most 4096 × 4096 pixels); width?: length expr (default 30 mm; the image's height follows its shape); angle?: angle expr (default 0, counter-clockwise seen from outside); height?: length expr (default 1 mm: how far white stands from black); resolution?: length expr (default 0.4 mm: the longest triangle side where the image has a slope); mapping?: wrap (default: along the face, keeping lengths) or project (along the normal at the centre, on the side facing it); engrave?: bool (sink instead of raise); invert?: bool (dark is high); body? (the face's body when the point alone does not say); name?. Adds a copy of the body as a mesh body, \"<body> Relief\", in the body's component, and keeps the body; refused when the relief would fold into itself (naming the height that fits) or need more than 400,000 triangles"),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
@@ -520,6 +528,70 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     result["target_triangles"] = target.into();
     result["achieved_triangles"] = achieved.into();
     Ok(result)
+}
+
+/// `mesh.image_relief` (#26741): a copy of a solid as a mesh body with a grayscale image raised
+/// from (or sunk into) one face, in the body's own component.
+fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "mesh.image_relief";
+    let raw = p.get("face").ok_or_else(|| bad(cmd, "`face` must be a point [x, y, z] on the face or a face name"))?;
+    let face = super::face::face_ref(s, raw, str_(p, "body"), cmd)?;
+    let picked = super::face::faces_body(s, p, std::slice::from_ref(raw), &[face]);
+    let body = match picked.body.clone() {
+        Some(name) => name,
+        None => {
+            let mut on = super::face::bodies_on_boundary(&s.model.state(), face);
+            match on.len() {
+                1 => on.remove(0),
+                0 => return Err(bad(cmd, "the face point is not on a body; pick a face of a solid")),
+                _ => return Err(bad(cmd, format!("the face point is on {}; give `body`", on.join(", ")))),
+            }
+        }
+    };
+    let body = s.own_body_name(&body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
+    let state = s.model.state();
+    let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
+    if source.body.is_mesh() {
+        return Err(bad(cmd, "an image relief needs a face of a solid, not of a mesh body"));
+    }
+    let owner = s.doc.model_body_component(source);
+    if !s.doc.component_within(owner, s.active_component) {
+        let name = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
+        return Err(bad(cmd, format!("activate component '{name}' first")));
+    }
+    let bytes = super::sketch_canvas::image_bytes(p, cmd)?;
+    let image = solidcraft_doc::ReliefImage::new(bytes).map_err(|e| bad(cmd, e.to_string()))?;
+    let length = |key: &str, default: &str| -> Result<solidcraft_doc::expr::Expr> {
+        let e = expr(p, key).unwrap_or_else(|| default.into());
+        check_expr(s, &e, Kind::Length, cmd, key)?;
+        Ok(e)
+    };
+    let (width, height, resolution) = (length("width", "30 mm")?, length("height", "1 mm")?, length("resolution", "0.4 mm")?);
+    let angle = expr(p, "angle").unwrap_or_else(|| "0 deg".into());
+    check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
+    let mapping = match str_(p, "mapping").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("wrap") => ReliefMapping::Wrap,
+        Some("project") => ReliefMapping::Project,
+        Some(m) => return Err(bad(cmd, format!("unknown mapping `{m}` (wrap or project)"))),
+    };
+    let kind = FeatureKind::ImageRelief {
+        body: body.into(),
+        face: FacePick(face),
+        image,
+        width,
+        angle,
+        height,
+        resolution,
+        mapping,
+        engrave: bool_(p, "engrave").unwrap_or(false),
+        invert: bool_(p, "invert").unwrap_or(false),
+    };
+    let active_component = std::mem::replace(&mut s.active_component, owner);
+    let active_occurrence_path = s.active_occurrence_path.take();
+    let result = add_feature(s, p, kind);
+    s.active_component = active_component;
+    s.active_occurrence_path = active_occurrence_path;
+    result.map(|out| picked.warn(out))
 }
 
 #[cfg(test)]

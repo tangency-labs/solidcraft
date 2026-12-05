@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use super::{MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult};
+use super::{MeshConvertParams, MeshImageReliefParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult};
 use crate::Sel;
 use crate::schema::features::FeatureResult;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -183,6 +183,14 @@ fn convert_mesh_replies_with_feature_result() {
         assert_eq!(lists, (&json!(["Mesh"]), &json!([]), &json!([])), "{p}: {r}");
         assert!(s.model.state().body("Mesh").is_some_and(|b| !b.body.is_mesh()), "{p}: still a mesh");
     }
+}
+
+#[test]
+fn image_relief_schema_keys() {
+    assert_keys(
+        input_schema_for::<MeshImageReliefParams>(),
+        &["angle", "body", "engrave", "face", "height", "invert", "mapping", "name", "participants", "path", "resolution", "width"],
+    );
 }
 
 #[test]

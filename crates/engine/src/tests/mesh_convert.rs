@@ -1641,3 +1641,76 @@ fn cut_naming_a_mesh_is_refused_naming_convert_mesh() {
     assert!(error.contains("Convert Mesh"), "{error}");
     assert_eq!(s.doc.to_json(), before);
 }
+
+/// A PNG of `w` × `h` pixels all at grey `level`, in a file of its own: its path.
+fn grey_png(w: u32, h: u32, level: u8) -> String {
+    let picture = image::GrayImage::from_pixel(w, h, image::Luma([level]));
+    let mut bytes = Vec::new();
+    picture.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+    crate::tests::image_file(&bytes)
+}
+
+/// The volume a mesh body encloses (its triangles counter-clockwise seen from outside).
+fn mesh_volume(s: &Session, name: &str) -> f64 {
+    let state = s.model.state();
+    let (p, t) = state.body(name).unwrap().body.triangle_mesh().unwrap();
+    t.iter().map(|t| p[t[0] as usize].dot(p[t[1] as usize].cross(p[t[2] as usize])) / 6.0).sum()
+}
+
+/// Image Relief (#26741) on the top of a box whose side is a parameter: the relief is a closed
+/// mesh body beside the box, which stays. A white image wider than the top raises all of it 1 mm
+/// but the border row of triangles (at most 1.5 × the 0.5 mm asked there wide): the volume added
+/// is between L² − 4L × 0.75 and L² (mm³). Changing L rebuilds it on the new top; undo removes it;
+/// a saved design reopens with it, the image read back from its own part.
+#[test]
+fn an_image_relief_raises_a_face_follows_its_body_and_reopens() {
+    let mut s = Session::new(Document::default());
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": "L", "width": "L", "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    let path = grey_png(40, 40, 255);
+    let reply = run(&mut s, "mesh.image_relief", json!({"face": [10, 10, 10], "path": path, "width": 30, "height": 1, "resolution": 0.5}));
+    let name = reply["created_bodies"][0].as_str().unwrap().to_owned();
+    assert_eq!(name, "Block Relief");
+    let check = |s: &Session, side: f64| {
+        let state = s.model.state();
+        assert!(!state.body("Block").unwrap().body.is_mesh(), "the box is kept");
+        let relief = &state.body(&name).unwrap().body;
+        assert!(relief.is_closed_mesh());
+        let added = mesh_volume(s, &name) - side * side * 10.0;
+        assert!(added <= side * side + 1e-6 && added >= side * side - 4.0 * side * 0.75, "{added}");
+    };
+    check(&s, 20.0);
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "24 mm"}));
+    check(&s, 24.0);
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+    check(&reopened, 24.0);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.state().body(&name).is_none());
+}
+
+/// What Image Relief refuses, leaving the design as it was: no image file, a file that is not a
+/// PNG, a face point on no body, a mapping it does not know, a face of a mesh body, and a relief
+/// that would fold into a bore narrower than its height (naming the height that fits).
+#[test]
+fn an_image_relief_refuses_what_it_cannot_make() {
+    let mut s = Session::new(Document::default());
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [-10, -10, 0], "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 22, "base": [0, 0, -1], "operation": "cut", "targets": ["Block"]}));
+    let white = grey_png(10, 10, 255);
+    let features = s.doc.features.len();
+    for bad in [
+        json!({"face": [0, 0, 20], "path": "/no/such/file.png"}),
+        json!({"face": [0, 0, 20], "path": crate::tests::image_file(b"not a png")}),
+        json!({"face": [50, 50, 50], "path": white}),
+        json!({"face": [0, 5, 20], "path": white, "mapping": "sideways"}),
+    ] {
+        assert!(s.execute("mesh.image_relief", &bad).is_err(), "{bad}");
+    }
+    let refused = s.execute("mesh.image_relief", &json!({"face": [3, 0, 10], "path": white, "width": 10, "height": 5})).unwrap_err().to_string();
+    assert!(refused.contains("fold") && refused.contains("at most"), "{refused}");
+    assert_eq!(s.doc.features.len(), features, "nothing was added");
+    let mut m = imported_box();
+    assert!(m.execute("mesh.image_relief", &json!({"face": [5, 10, 30], "path": white, "body": "Mesh"})).is_err());
+}

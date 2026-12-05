@@ -71,7 +71,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// The image file `path` names. An image is never taken as text in the parameters: a caller
 /// with the bytes in hand writes them to a file and gives its path.
-fn image_bytes(p: &Value, cmd: &str) -> Result<Vec<u8>> {
+pub(super) fn image_bytes(p: &Value, cmd: &str) -> Result<Vec<u8>> {
     if p.get("data").is_some() {
         return Err(bad(cmd, "`data` is not taken: give the image file as `path`"));
     }

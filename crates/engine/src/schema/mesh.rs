@@ -177,6 +177,49 @@ pub struct MeshReduceResult {
     pub achieved_triangles: usize,
 }
 
+/// Raise a grayscale image from a face of a solid, or sink it in (#26741): a copy of the body as a
+/// mesh body, the face moved along its normal by the image's grey levels, light high. The body
+/// itself is kept. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeshImageReliefParams {
+    /// The face: a point [x, y, z] on it, where the image's centre goes, or a face name from
+    /// `model.faces`.
+    pub face: super::types::FaceRef,
+    /// A PNG file. It is kept in the design.
+    pub path: String,
+    /// The image's width on the face; its height follows the picture's shape. Default: 30 mm.
+    #[serde(default)]
+    pub width: Option<LengthExpr>,
+    /// The image turned counter-clockwise, seen from outside the face. Default: 0.
+    #[serde(default)]
+    pub angle: Option<super::types::AngleExpr>,
+    /// How far white stands from black. Default: 1 mm.
+    #[serde(default)]
+    pub height: Option<LengthExpr>,
+    /// The longest triangle side where the image has a slope: smaller is finer and slower.
+    /// Default: 0.4 mm.
+    #[serde(default)]
+    pub resolution: Option<LengthExpr>,
+    #[serde(default)]
+    pub mapping: Option<super::types::ReliefMappingParam>,
+    /// Sink the image into the face instead of raising it. Default: false.
+    #[serde(default)]
+    pub engrave: Option<bool>,
+    /// Dark is high instead of light. Default: false.
+    #[serde(default)]
+    pub invert: Option<bool>,
+    /// The body the face is on. Default: found from the face.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Timeline feature name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Existing participating bodies.
+    #[serde(default)]
+    pub participants: Option<StringList>,
+}
+
 #[cfg(test)]
 #[path = "mesh_tests.rs"]
 mod tests;
