@@ -2973,7 +2973,7 @@ mod tests {
             let started = t.ticks.design;
             if let Some(tick) = tick {
                 t.ticks.design = tick;
-                draft.ticket = Some(t);
+                draft.ticket = Some(Box::new(t));
                 app.issue_report.draft = Some(draft);
                 ctx.run_ui(Default::default(), |ui| show(app, ui.ctx())).drop_without_applying_deltas();
                 app.issue_report.draft = None;
