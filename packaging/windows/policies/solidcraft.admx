@@ -612,5 +612,12 @@
         <text id="DxfTolerance" valueName="DxfTolerance" maxLength="16" required="true" />
       </elements>
     </policy>
+    <policy name="LogFolder" class="Both" displayName="$(string.LogFolder)" explainText="$(string.LogFolder_Explain)" presentation="$(presentation.LogFolder)" key="Software\Policies\SolidCraft">
+      <parentCategory ref="SolidCraft" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_54" />
+      <elements>
+        <text id="LogFolder" valueName="LogFolder" maxLength="4096" required="true" expandable="true" />
+      </elements>
+    </policy>
   </policies>
 </policyDefinitions>
