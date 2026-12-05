@@ -947,6 +947,12 @@ pub trait OffsetExecutive<O> {
     fn note_pending_periodic_mate(&mut self, original: O, other: O) {
         let _ = (original, other);
     }
+    /// Not upstream (#26099): in a local operation, the offset of `original`'s edge closes
+    /// to the point `point`: both its trim points are there (`trim_extended_edge`), so the
+    /// edge is not mated and the gap search squeezes it out. The default ignores it.
+    fn note_closed_edgeuse(&mut self, original: O, point: Point3) {
+        let _ = (original, point);
+    }
     /// `GetCreateExtendedSurface(pBase, rUVDomainOfOffset, rpExtSurface)`: the extension
     /// of `base` cached by the executive (`m_vSurfExtSurf`), created on a miss by
     /// extending `base` exactly ruled by its face's offset reach (not upstream: upstream
@@ -5839,6 +5845,9 @@ impl OffsetGeometryCreation {
             let closed_second = i == 1 && brep.edge_is_closed(base_edge)?;
             let mut found_at = None;
             let mut found_twin = false;
+            // (#26099) the distance from the base vertex of the nearest candidate passed over
+            // as the first trim point again
+            let mut again_dist = BIG_DOUBLE;
             for (ix, sol) in solutions.as_slice().iter().enumerate() {
                 let t = sol.start.param(0)?;
                 let twin = if closed_second {
@@ -5851,6 +5860,12 @@ impl OffsetGeometryCreation {
 
                     // search for the best solution
                     let dist_moved = distance(pnt, base_point);
+                    if open_second
+                        && dist_moved < again_dist
+                        && (are_same(t, trim_ivl.min()) || first_again(t)?)
+                    {
+                        again_dist = dist_moved;
+                    }
                     if dist_moved < found_dist && !are_same(t, trim_ivl.min()) && !first_again(t)? {
                         found_param = t;
                         found_dist = dist_moved;
@@ -5906,6 +5921,19 @@ impl OffsetGeometryCreation {
                 }
             }
 
+            // Not upstream (#26099): in a local operation, an open edge whose second end is
+            // nearest the first trim point (the candidate passed over above) closes to that
+            // point: a face moved to just where a short edge beside it shrinks to nothing (a
+            // wall moved onto the corner of a notch, which both of the edge's neighbours cut
+            // there). The candidate taken instead lies elsewhere on the curve (a closed curve's
+            // other crossing with the same neighbours, on the far side of the face), and an
+            // edge to it would run across the face. The edge is not mated: it is noted, and
+            // the gap search squeezes it out where it stands (`squeeze_edges_closed_at_points`).
+            if found && open_second && executive.is_local_operation() && again_dist < found_dist {
+                let point = curve_of(brep, curve_3d)?.evaluate_point(k, trim_ivl.min())?;
+                executive.note_closed_edgeuse(base_edgeuse, point);
+                return Ok(None);
+            }
             // BadEdge when no trim point was found for this iteration
             if !found {
                 return Ok(None);

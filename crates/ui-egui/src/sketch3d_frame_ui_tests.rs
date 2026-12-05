@@ -407,6 +407,33 @@ fn move_copy_triad_in_a_flat_sketch_moves_in_the_plane_and_follows() {
     assert!((p.x - (10.0 + dx)).abs() < 1e-6 && (p.y - (5.0 + dy)).abs() < 1e-6, "{p:?}");
 }
 
+/// A picked 3D line has the triad too, at its middle, not only its end points (#26629).
+#[test]
+fn move_copy_shows_the_triad_for_a_picked_3d_line() {
+    use solidcraft_engine::Sel;
+    let mut h = crate::scenario::Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Top"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.session.visibility.origin_hidden = Some(true);
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    h.app.run("sketch.line3d", json!({"points":[[0,0,0],[20,10,15]]})).unwrap();
+    let wire = h.app.session.model.state().sketch(sketch).unwrap().sketch.wires[0].id.clone();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    for named in [None, Some(sketch)] {
+        h.step(&json!({"start":"sketch.move"})).unwrap();
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id: wire.clone(), sketch: named }];
+        h.frames(3);
+        for handle in ["x", "y", "z", "ball"] {
+            assert!(has(&mut h, handle), "the triad shows {handle} for a 3D line");
+        }
+        let ball = h.at(&json!({"handle":"move_ball"})).unwrap();
+        let middle = h.at(&json!({"world":[10,5,7.5]})).unwrap();
+        assert!((ball[0] - middle[0]).hypot(ball[1] - middle[1]) < 1.0, "{ball:?} {middle:?}");
+        h.step(&json!({"key":"Escape"})).unwrap();
+    }
+}
+
 /// Shared setup: a box whose top-face vertices sit off the active 3D sketch's XY plane.
 fn box_and_3d_sketch(name: &str) -> (crate::scenario::Harness, u64) {
     let mut h = crate::scenario::Harness::new();

@@ -310,6 +310,10 @@ pub struct OffsetExecutive {
     pub(super) pending_periodic_mates: Vec<(EdgeuseId, EdgeuseId)>,
     /// Source uses whose paired edge curves were successfully installed.
     pub(super) mated_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (#26099): in a local operation, the original edge uses whose offset
+    /// closes to a point, and that point (`trim_extended_edge`); the gap search squeezes
+    /// their offset edges out (`squeeze_edges_closed_at_points`).
+    pub(super) closed_edgeuses: BTreeMap<EdgeuseId, crate::math::Point3>,
     /// Not upstream: the source uses whose mated offset reached no neighbour's offset at
     /// either end (the trim took the drop of both its vertices): where both edges of a
     /// face of two edges are such, the face's offset is empty (`eliminate_empty_lenses`).
@@ -408,6 +412,7 @@ impl OffsetExecutive {
             periodic_pending: false,
             pending_periodic_mates: Vec::new(),
             mated_edgeuses: BTreeSet::new(),
+            closed_edgeuses: BTreeMap::new(),
             unreached_edgeuses: BTreeSet::new(),
             eliminated_lenses: BTreeSet::new(),
             dropped_ends: BTreeSet::new(),
@@ -868,6 +873,7 @@ impl OffsetExecutive {
         self.crossing_edgeuses.clear();
         self.periodic_boundary_ends.clear();
         self.mated_edgeuses.clear();
+        self.closed_edgeuses.clear();
         self.unreached_edgeuses.clear();
         self.wall_extensions.clear();
         self.kept_extension_restored.clear();
