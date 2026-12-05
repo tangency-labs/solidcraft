@@ -387,6 +387,7 @@ mod sketch_rational;
 pub mod sketch_selection;
 mod sketch_store;
 mod socket_reach;
+pub mod state;
 mod surface;
 mod surface_analysis;
 mod surface_boundary;
@@ -690,13 +691,14 @@ impl CommandSpec {
             shortcut: self.shortcut,
             params: self.params,
             enabled: e.is_ok(),
+            state: state::command_state(s, &state::StateOverlay::default(), self.id),
             disabled_reason: e.err(),
             planned: self.planned,
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct CommandInfo {
     pub id: &'static str,
     pub label: &'static str,
@@ -706,6 +708,7 @@ pub struct CommandInfo {
     pub shortcut: Option<&'static str>,
     pub params: &'static str,
     pub enabled: bool,
+    pub state: state::CommandState,
     pub disabled_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planned: Option<&'static str>,
