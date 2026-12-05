@@ -1802,7 +1802,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
         }
         return;
     };
-    if e.sheet.is_none() && window::on(app) {
+    if e.sheet.is_none() && window::shows_window(app, &e) {
         let (done, escaped) = window::show(app, ctx, &mut e, at);
         return settle(app, e, done, escaped);
     }
