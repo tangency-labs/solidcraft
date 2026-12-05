@@ -573,6 +573,44 @@ pub fn project_curve_within(
     crate::prism::read::planar_curves_within(&k, &run, frame, tol, work, nets)
 }
 
+/// The points a native edge's curve over `interval` is read between, from its vertices
+/// `ends` (at the interval's min and max). A vertex the curve's end reaches within the reading's
+/// `tol` is kept. A vertex further off, but within `source_tol`, the tolerance the record gives
+/// the edge and its vertices, gives way to the curve's own end: an edge's curve need only pass
+/// within that tolerance of its vertices (a STEP part's short spline edge started 4e-3 mm from
+/// its vertex, inside its 1e-2 mm edge tolerance), and the reading certifies the curve, whose
+/// ends the caller moves onto the vertices again. `None` where a vertex is further off than
+/// `source_tol`, or the curve does not evaluate there.
+pub fn edge_ends(
+    curve: &Curve,
+    interval: [f64; 2],
+    ends: [Vec3; 2],
+    tol: f64,
+    source_tol: f64,
+) -> Option<[Vec3; 2]> {
+    if !(tol.is_finite() && source_tol.is_finite()) {
+        return None;
+    }
+    let k = crate::Kernel::default();
+    let native = crate::curve::from_parameters::from_parameters(&k, curve, interval).ok()?;
+    let [start, end] = ends;
+    let reached = |t: f64, vertex: Vec3| {
+        let at = native.curve.evaluate_point(&k, t).ok()?;
+        let gap = at.distance(vertex);
+        if gap <= tol {
+            Some(vertex)
+        } else if gap <= source_tol {
+            Some(at)
+        } else {
+            None
+        }
+    };
+    Some([
+        reached(native.interval.min(), start)?,
+        reached(native.interval.max(), end)?,
+    ])
+}
+
 /// The exact circular image of a cylinder boundary viewed along its axis.
 /// Its parameter curve may be a shell's marched spline: every span must still
 /// certify its distance to the supporting circle and its selected traversal.
@@ -775,6 +813,62 @@ mod tests {
         let ends = if forward { ends } else { [ends[1], ends[0]] };
         project_curve(c, interval, forward, ends, frame, 1e-6, &mut 262_144)
     }
+
+    #[test]
+    fn an_edge_curve_off_its_vertex_within_the_edge_tolerance_is_read_between_its_own_ends() {
+        // A short cubic edge, as a STEP part had one: its curve starts 4e-3 mm from its start
+        // vertex, inside the record's 1e-2 mm edge tolerance, far outside the reading's 1e-6.
+        let curve = Curve::Spline {
+            knots: vec![0., 0., 0., 0., 1e-3, 1e-3, 1e-3, 1e-3],
+            points: vec![
+                [0., 0., 0.],
+                [3e-4, 2e-4, 0.],
+                [6e-4, 2e-4, 0.],
+                [1e-3, 0., 0.],
+            ],
+        };
+        let interval = [0., 1e-3];
+        let (start, end) = (at(&curve, 0.), at(&curve, 1e-3));
+        let off = start + Vec3::new(0., 4e-3, 0.);
+        let read = |ends| project_curve(&curve, interval, true, ends, &frame(), 1e-6, &mut 262_144);
+        assert!(
+            read([off, end]).is_none(),
+            "the vertex itself is beyond the reading's tolerance"
+        );
+
+        let ends = edge_ends(&curve, interval, [off, end], 1e-6, 1e-2).unwrap();
+        assert_eq!(
+            ends,
+            [start, end],
+            "the curve's own start replaces the vertex off it"
+        );
+        let pieces = read(ends).expect("the curve is read between its own ends");
+        let [PlanarPiece::Spline(s)] = pieces.as_slice() else {
+            panic!("{pieces:?}")
+        };
+        assert!(
+            s.points
+                .first()
+                .unwrap()
+                .distance(to_local(&frame(), start))
+                < 1e-15
+        );
+        assert!(s.points.last().unwrap().distance(to_local(&frame(), end)) < 1e-15);
+
+        // A vertex the curve reaches within the reading's tolerance is kept as it is.
+        let near = start + Vec3::new(0., 5e-7, 0.);
+        assert_eq!(
+            edge_ends(&curve, interval, [near, end], 1e-6, 1e-2),
+            Some([near, end])
+        );
+        // Beyond the record's tolerance the curve is not this edge's: nothing is read.
+        assert_eq!(edge_ends(&curve, interval, [off, end], 1e-6, 1e-3), None);
+        assert_eq!(
+            edge_ends(&curve, interval, [off, end], 1e-6, f64::INFINITY),
+            None
+        );
+    }
+
     fn projected_curve(s: &PlanarSpline) -> Curve {
         Curve::RationalSpline {
             knots: s.knots.clone(),

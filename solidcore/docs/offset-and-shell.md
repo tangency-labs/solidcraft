@@ -146,7 +146,11 @@ than 1e-9 beside it, and a later cut across the seam puts its vertex on the edge
 edge of a face given its net (its UV trim curve an iso line) gets the net's iso curve along the
 seam, exactly, where that curve runs between the edge's own vertices within its tolerance
 (`seams_onto_iso_curves`, `p1.rs`). The seam lifted from the implicit offset lay up to 8.5e-7 off
-the net's seam line on a thickened closed loft.
+the net's seam line on a thickened closed loft. Where such a seam ends at a closed planar rim
+(the shelled box with a lofted tunnel), the rim's vertex lies that far beside the net's seam too,
+so it moves onto the seam first, when certified bounds keep it within τ_v / 2 of its old point,
+of the rim curve's ends and of the cap plane, and the new seam within the edge's tolerance of the
+old one (`closed_rims_on_seam`, #17608).
 
 ## 4. Folds, collapses and the largest wall
 
@@ -498,7 +502,12 @@ old line, unless the reach proves that the new surfaces, a plane and a quadric, 
 normal section of the edge (`LocalReach::crossing`, `local_extension_reach`). The plane then cuts
 the quadric on both sides of the old edge, about √(2rδ) away for a round of radius r moved by δ,
 so the nearest midpoint decides nothing: the mitre keeps the cut on the curved face's side, where
-the plane is extended past its edge. An edge mated next to such a tangent edge, once that one is
+the plane is extended past its edge. A sphere and a cylinder tangent along a circle (equal
+radii, the centre on the axis line, the axis of unit length exactly) meet, once their radii are
+moved apart with the sphere's the larger, on two circles square to the axis, one on each side of
+the old one (`quadric::Radical::planes`), crossing at an angle; the reach bounds both, and the
+cut is on the sphere's side, where the cylinder runs on along its rulings past its edge, as a
+plane does. A sphere moved inside the cylinder, or a pair not proved coaxial, stays refused. An edge mated next to such a tangent edge, once that one is
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
 
@@ -567,6 +576,16 @@ the move keeps one step. Nor is any closing at or beyond the height where anothe
 a face that stays (a step's lower top raised with the floor reaches the upper top as the chamfer
 closes): moved there first, the two tops would merge and the next pass would carry the upper top
 on.
+
+**A hole the moved face's wall passes through** (#24675). A cone's top raised with a hole in it
+or in its round: the narrowing wall reaches inside the hole on the way, so the hole's rim and the
+top's outer rim cross (`LoopCrossing::Unmerged`), or the put-back round no longer finds its edge.
+The part as modelled, the move made before the hole was drilled, is built instead: the rounds
+taken off, the hole filled (its mouth capped with the plane, the cap run into it), the faces
+moved and the rounds put back, and the hole drilled again along its own wall from its floor up
+past the plane's new place (`offset_faces/holes.rs`). Only a plain hole (one cylinder wall about
+an axis along the plane's normal, one flat floor) and only after the move as it stands refuses;
+that failing too, the first refusal stands.
 
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane parallel to the pull turns about its
 line on the neutral plane until it makes the draft angle with the pull; a cone or cylinder about the
@@ -641,7 +660,15 @@ stitch:
 turns the seam of each cone or cylinder face whose loops are a band and holes about its axis to
 the middle of the widest angle the holes leave free (`offset/shell_seams.rs`): the offset keeps
 each face's loops, so a hole whose offset grows past a seam its rim did not reach would cross an
-edge nothing splits. The faces the shell keeps get their seams back afterwards. Where that shell
+edge nothing splits. One hole whose rim the boolean put through a vertex of the seam (its wall
+within the tolerance of the seam line) is part of the seam's loop, touching it at that vertex;
+where its rim's edges close up among themselves and meet the seam there only, the seam is
+turned clear of it as of an inner loop. The faces the shell keeps get their seams back
+afterwards. A turn stands only where the turned face passes the trimming check of its loops
+(`check_face`): put back through such a touching hole, the seam runs within the rim's tolerance
+along a short stretch, the seam's completion splits the rim at both its ends, and the piece
+between, on the seam, gets its trim on the hole's side, so its loop jumps a period in UV; that
+face keeps the turned seam. Where that shell
 is refused, the shell is made again with more seams turned (#18285). A notch cut into such a
 band's rim then counts as a hole: the rim's pieces are the loop's edges on one parallel (a circle
 about the axis), and the seam is turned clear of every other edge of the loop and its vertices

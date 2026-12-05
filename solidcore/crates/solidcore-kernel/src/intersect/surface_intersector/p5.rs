@@ -71,6 +71,11 @@
 //!   pass through after the tangent nodes are added (`super::singular_splits`); the
 //!   SolidCraft fork's tangency-labs/smlib@3c9d1d3. Always on (once the opt-in
 //!   `ssi_split_curves_at_singular_points`).
+//! - **Ends at singular points (not upstream, #25935).** Before the split, a crossing curve
+//!   that stopped inside both domains short of a singular point is made to end on it
+//!   (`super::singular_splits::end_curves_at_singular_points`): a marcher cannot step onto
+//!   the point, and the boolean found no vertex where the curve and the branch through it
+//!   meet.
 //! - **Tangential curves (WR-75, #395).** After the interior curves, the SolidCraft fork's
 //!   tangential curve pass traces the curves along which the surfaces touch and the crossing
 //!   branches through their contact points (`super::tangent_curves`); always on (once the
@@ -880,9 +885,23 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
             &mut deviations,
         )?;
 
-        // not upstream (WR-77; the fork's sm_SplitCurvesAtSingularPoints): split crossing
+        // not upstream (#25935): end crossing curves that stopped short of a singular point
+        // on it, then (WR-77; the fork's sm_SplitCurvesAtSingularPoints) split crossing
         // curves at singular points (parallel normals) they pass through
         if !self.base.doing_self_intersection {
+            super::singular_splits::end_curves_at_singular_points(
+                k,
+                self.base.surface(SrfIndex::First),
+                self.base.surface(SrfIndex::Second),
+                self.base.this_approx_tol_3d,
+                self.base.uv_domains,
+                crate::math::min2(root1.size().length(), root2.size().length()),
+                &mut curves_3d,
+                &mut surface1_uv_curves,
+                &mut surface2_uv_curves,
+                &curve_types,
+                &mut deviations,
+            )?;
             super::singular_splits::split_curves_at_singular_points(
                 k,
                 self.base.surface(SrfIndex::First),

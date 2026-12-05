@@ -1022,6 +1022,39 @@ impl Document {
         crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|path, o| poses.as_ref().map_or(o.transform, |p| p.local(path, o)))
     }
 
+    /// The paths that place `component`, by walking up through its parents. The paths alone
+    /// suffice for naming a body's copies. An incomplete traversal leaves naming to the full
+    /// placement walk.
+    pub fn component_placement_paths(&self, component: u64) -> Option<Vec<Vec<u64>>> {
+        let mut parents: std::collections::HashMap<u64, Vec<_>> = std::collections::HashMap::new();
+        for occurrence in self.active_occurrences() {
+            parents.entry(occurrence.component).or_default().push(occurrence);
+        }
+        let mut paths = Vec::new();
+        let mut pending = vec![(component, Vec::new())];
+        let mut visited = 0;
+        while let Some((owner, mut path)) = pending.pop() {
+            if owner == 0 {
+                path.reverse();
+                paths.push(path);
+                continue;
+            }
+            if path.len() > MAX_PLACEMENT_DEPTH {
+                return None;
+            }
+            for occurrence in parents.get(&owner).into_iter().flatten() {
+                visited += 1;
+                if visited > MAX_PLACEMENTS || path.contains(&occurrence.id) {
+                    return None;
+                }
+                let mut next = path.clone();
+                next.push(occurrence.id);
+                pending.push((occurrence.parent, next));
+            }
+        }
+        Some(paths)
+    }
+
     /// [`Self::placements`] with every occurrence where the design has it: without the poses
     /// flexible occurrences of linked subassemblies have. What evaluation places bodies by, so
     /// that what a feature builds does not depend on where a joint stands.
@@ -1099,6 +1132,14 @@ impl Document {
         self.body_frames_with_source(st).into_iter().map(|(world, _, component, path, matrix)| (world, component, path, matrix)).collect()
     }
 
+    /// World frame of `body` when its owning component is placed at `placement`.
+    pub fn placed_body_frame(&self, body: &crate::ModelBody, placement: &Mat) -> Mat {
+        match self.model_body_offset(body) {
+            Some(o) => mat_mul(placement, o),
+            None => *placement,
+        }
+    }
+
     /// Body frames with explicit definition names; callers must not infer them from labels.
     pub fn body_frames_with_source(&self, st: &crate::ModelState) -> Vec<(String, String, u64, Vec<u64>, Mat)> {
         let mut out = Vec::new();
@@ -1111,10 +1152,7 @@ impl Document {
         for (comp, path, m) in self.placements() {
             for b in by_component.get(&comp).into_iter().flatten().copied() {
                 let name = names.name(&b.name, comp, &path);
-                let w = match self.model_body_offset(b) {
-                    Some(o) => mat_mul(&m, o),
-                    None => m,
-                };
+                let w = self.placed_body_frame(b, &m);
                 out.push((name, b.definition_name().to_string(), comp, path.clone(), w));
             }
         }

@@ -156,12 +156,9 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
     })
 }
 
-/// Emboss (`depth > 0`) or deboss (`depth < 0`) `regions` onto face `face` of `body`, `at` a
-/// point on it. Each region is cut out of a slab between offsets of the face, so the raised or
-/// sunk cap follows the face at `depth`, then joined to or cut from the body. On a cylinder
-/// (either side) each region is laid on the wall at its centroid's arc length from the sketch;
-/// on any other face it is projected along the sketch normal.
-pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
+/// Build the solid pieces that [`emboss_project_face`] joins to or cuts from `body`, without
+/// applying the final boolean so callers can track each boolean step's kernel lineage.
+pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Vec<Body>> {
     body.require_brep("emboss")?;
     if !depth.is_finite() || depth.abs() < 1e-6 || depth.abs() > 1e6 || regions.is_empty() || regions.len() > 4096 {
         return Err(refuse("needs finite nonzero depth and 1..4096 profiles"));
@@ -320,8 +317,21 @@ pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, re
             };
             return Err(refuse(&format!("{NOT_FITTING} ({which} off it)")));
         }
-        apply_pieces(body, pieces, depth)
+        if pieces.is_empty() {
+            return Err(refuse("the profile does not meet the selected face"));
+        }
+        Ok(pieces)
     })
+}
+
+/// Emboss (`depth > 0`) or deboss (`depth < 0`) `regions` onto face `face` of `body`, `at` a
+/// point on it. Each region is cut out of a slab between offsets of the face, so the raised or
+/// sunk cap follows the face at `depth`, then joined to or cut from the body. On a cylinder
+/// (either side) each region is laid on the wall at its centroid's arc length from the sketch;
+/// on any other face it is projected along the sketch normal.
+pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
+    let pieces = emboss_project_pieces(body, face, at, plane, regions, depth)?;
+    guard("emboss", || apply_pieces(body, pieces, depth))
 }
 
 /// Resolve separate crossings by distance to the exact picked face point.
