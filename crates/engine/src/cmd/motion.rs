@@ -13,7 +13,7 @@ use solidcraft_geom::{Aabb3, Bvh};
 use solidcraft_kernel::Body;
 
 use super::CommandSpec;
-use super::joints::{cannot_move, effective_values, joint_id, occurrence_id, place_holding, value};
+use super::joints::{cannot_move, effective_values, joint_id, occurrence_id, place_grounded, value};
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
 use crate::schema::motion::{
     ContactCheck, ContactCollision, ContactCreateParams, ContactEditParams, ContactEnableParams, ContactNoParams, ContactSetChange,
@@ -729,7 +729,9 @@ fn drive_with_contact_within(
                 j.values = q;
             }
         }
-        place_holding(s, &held)
+        // A drive moves nothing in a joined group nothing fixed reaches (#26373): the solve places
+        // the group's parts, but the trial keeps them where the design has them.
+        place_grounded(s, &held)
     };
     // With contact sets enabled, place at t = 0 before building contact geometry. Otherwise skip
     // the t = 0 solve unless the target pose has conflicts and needs to distinguish pre-existing

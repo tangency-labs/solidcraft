@@ -442,6 +442,16 @@ pub struct ViewportState {
     /// window (`focused == false`), modifiers may arrive on the focus-gaining frame (#20352),
     /// so the mode is resolved again once the window has focus.
     pub(crate) button_nav: Option<ButtonNav>,
+    /// A chord's second button has been held during the middle drag under way, so letting it go
+    /// switches the drag to the preset's release mode (CATIA: zoom, #14589) until it is pressed
+    /// again. Cleared when the middle button is let go.
+    pub(crate) chord_latched: bool,
+    /// The middle button is down and no chord button has joined it yet, so its release may still be
+    /// a middle click (which centres the view, CATIA) rather than a turn or a zoom.
+    pub(crate) chord_press: bool,
+    /// The point a CATIA middle click centred the view on: orbits turn about it until another
+    /// middle click or a view change (Home, Fit, a standard view) lets it go (#14589).
+    pub(crate) centred_pivot: Option<Vec3>,
     /// What a click would pick now (after the active command's filter).
     pub hover: Option<Hit>,
     /// The dialog's pick prefers the profile behind the face under the pointer.
@@ -11010,7 +11020,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
             && crate::dim_view::accept_outside_click(app);
+        // A left click while the middle button is held is the preset's middle + left chord, not a
+        // pick: CATIA's quick tap of the left button switches the middle drag to zoom (#14589).
+        let left_chord = ui.input(|i| i.pointer.middle_down()) && crate::prefs::nav_chord(app, crate::prefs::NavButton::Left).is_some();
         if resp.clicked()
+            && !left_chord
             && !finish_tap
             && !ink_color_pick
             && !held

@@ -3,7 +3,9 @@
 //! past the end, input refused); the domes on a T joint, a thin stem, a butt joint and a tube
 //! standing on a plate against their volumes (the tube's tack meeting it along its length), the
 //! parts unchanged; picked points moved onto the joint or refused; free-form and broken paths
-//! refused; and the tack's weld symbol.
+//! refused; tacks on a joint found between two parts (as on its drawn path, and following the
+//! parts turned, moved and read back; a joint naming a third part refused); and the tack's weld
+//! symbol.
 
 use std::f64::consts::PI;
 
@@ -12,6 +14,7 @@ use solidcraft_kernel::{box_solid, cylinder};
 
 use super::*;
 use crate::weld::WeldSettings;
+use crate::weld_joints::{DEFAULT_REACH_MM, find_joints};
 
 const L: f64 = 20.0;
 
@@ -214,4 +217,76 @@ fn a_tack_s_symbol_is_the_basic_symbol_with_tack_after_the_process() {
     assert_eq!((symbol.arrow_side, symbol.other_side, symbol.tail.as_deref()), (None, None, Some("135/tack")));
     settings.process = None;
     assert_eq!(settings.symbol().unwrap().tail.as_deref(), Some("tack"));
+}
+
+/// The joint `find_joints` finds between the two parts along `side` (its run's middle).
+fn found_at(parts: [&Body; 2], side: [f64; 3]) -> FoundJoint {
+    find_joints(parts, DEFAULT_REACH_MM)
+        .unwrap()
+        .into_iter()
+        .find(|j| {
+            let m = [0, 1, 2].map(|i| (j.path[0][i] + j.path[1][i]) / 2.0);
+            (0..3).all(|i| (m[i] - side[i]).abs() < 1e-6)
+        })
+        .unwrap()
+}
+
+#[test]
+fn tacks_on_a_joint_found_between_two_parts_are_those_on_its_drawn_path() {
+    let (plate, stem, path) = tee(8.0);
+    let given = TackJoint { path, faces: [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))] };
+    let found = TackJoint::found([&plate, &stem], &found_at([&plate, &stem], [0.0, -4.0, 0.0])).unwrap();
+    let placement = TackPlacement::Count { count: 3, length: L };
+    let (a, b) = (tack_weld(&given, &placement).unwrap(), tack_weld(&found, &placement).unwrap());
+    assert_eq!(b.bodies.len(), 3);
+    for (x, y) in a.bodies.iter().zip(&b.bodies) {
+        near(vol(y), quarter(L), "a found tack");
+        near(vol(x), vol(y), "the drawn path's tack");
+    }
+    // a butt joint found between two plates: half a dome across the seam
+    let (l, r) = (bx([-50.0, -30.0, -8.0], [0.0, 30.0, 0.0]), bx([0.0, -30.0, -8.0], [50.0, 30.0, 0.0]));
+    let butt = TackJoint::found([&l, &r], &found_at([&l, &r], [0.0, 0.0, 0.0])).unwrap();
+    near(vol(&tack_weld(&butt, &TackPlacement::Count { count: 1, length: L }).unwrap().bodies[0]), 2.0 * quarter(L), "a found butt's tack");
+}
+
+/// T216: the tacks on the joint found between a stem and a plate, both turned 37° about (1, 2, 3),
+/// moved by (10, -20, 5) and read back from their records, are the tacks here moved.
+#[test]
+fn tacks_on_a_found_joint_follow_the_parts_turned_and_read_back() {
+    let (plate, stem, _) = tee(8.0);
+    let m = solidcraft_kernel::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 37f64.to_radians()).unwrap();
+    let m = [m[0], m[1], m[2], [m[3][0] + 10.0, m[3][1] - 20.0, m[3][2] + 5.0, 1.0]];
+    let moved = |b: &Body| Body::from_record(solidcraft_kernel::transform_matrix(b, m).unwrap().record().clone()).unwrap();
+    let at = |p: [f64; 3]| solidcraft_kernel::affine::apply_point(&m, p);
+    let placement = TackPlacement::Pitch { length: L, pitch: 50.0 };
+    let here = tack_weld(&TackJoint::found([&plate, &stem], &found_at([&plate, &stem], [0.0, -4.0, 0.0])).unwrap(), &placement).unwrap();
+    let (p2, s2) = (moved(&plate), moved(&stem));
+    let there = tack_weld(&TackJoint::found([&p2, &s2], &found_at([&p2, &s2], at([0.0, -4.0, 0.0]))).unwrap(), &placement).unwrap();
+    assert_eq!(here.bodies.len(), 4);
+    assert_eq!(there.bodies.len(), here.bodies.len());
+    for (h, t) in here.bodies.iter().zip(&there.bodies) {
+        near(vol(t), vol(h), "a moved tack");
+        let (a, b) = (moved(h).exact_bounds().unwrap(), t.exact_bounds().unwrap());
+        for (p, q) in [(a.min, b.min), (a.max, b.max)] {
+            assert!((p.x - q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6 && (p.z - q.z).abs() < 1e-6, "{a:?} against {b:?}");
+        }
+    }
+}
+
+#[test]
+fn a_found_joint_naming_a_third_part_is_refused() {
+    let (plate, stem, _) = tee(8.0);
+    let mut joint = found_at([&plate, &stem], [0.0, -4.0, 0.0]);
+    joint.faces[1].part = 2;
+    assert!(matches!(TackJoint::found([&plate, &stem], &joint), Err(TackRefusal::Invalid(_))));
+}
+
+#[test]
+fn a_found_joint_with_a_gap_is_refused_naming_it() {
+    // the stem lifted 1 off the plate: the joint is found within reach, its run off the plate
+    let plate = bx([-100.0, -30.0, -8.0], [100.0, 30.0, 0.0]);
+    let stem = bx([-100.0, -4.0, 1.0], [100.0, 4.0, 41.0]);
+    let joint = found_at([&plate, &stem], [0.0, -4.0, 1.0]);
+    let got = TackJoint::found([&plate, &stem], &joint);
+    assert!(matches!(got, Err(TackRefusal::Gap { gap }) if (gap - 1.0).abs() < 1e-9), "{:?}", got.map(|j| j.path));
 }
