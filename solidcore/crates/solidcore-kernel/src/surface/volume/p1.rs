@@ -176,12 +176,14 @@ fn at(a: &[Vec3], i: usize, operation: &'static str) -> Result<Vec3> {
         .ok_or_else(|| SolidError::invalid_input(operation, "evaluation array too short"))
 }
 
-/// Refuse a point that is not defined (§7.7: "NaN refuses"). A comparison
-/// with NaN fails, so an undefined point would otherwise test as inside
-/// every box.
-fn check_defined_point(point: Point3, operation: &'static str) -> Result<()> {
-    if point.is_undef() {
-        return Err(SolidError::invalid_input(operation, "undefined point"));
+/// Refuse a point with a non-finite coordinate (§7.7: "NaN refuses"). A
+/// comparison with NaN fails, so a non-finite point would otherwise test
+/// as inside every box. Only non-finite coordinates are refused: the
+/// kernel's UNDEF sentinel is a finite double that internal paths use as
+/// a "no value" marker, and it must keep flowing through domain checks.
+fn check_finite_point(point: Point3, operation: &'static str) -> Result<()> {
+    if !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite() {
+        return Err(SolidError::invalid_input(operation, "non-finite point"));
     }
     Ok(())
 }
@@ -1380,9 +1382,9 @@ impl Volume {
     /// # Errors
     ///
     /// [`SolidError::Unported`] for the unported kinds.
-    /// [`SolidError::InvalidInput`] for an undefined parameter point.
+    /// [`SolidError::InvalidInput`] for a non-finite parameter point.
     pub fn is_point_in_param_domain_simple(&self, param_point: Point3) -> Result<bool> {
-        check_defined_point(param_point, OP_POINT_IN_PARAM_DOMAIN_SIMPLE)?;
+        check_finite_point(param_point, OP_POINT_IN_PARAM_DOMAIN_SIMPLE)?;
         match &self.kind {
             VolumeKind::Twist(t) => Ok(t.is_point_in_param_domain_simple()),
             VolumeKind::Unbend(u) => Ok(u.is_point_in_param_domain_simple()),
@@ -1407,10 +1409,10 @@ impl Volume {
     /// # Errors
     ///
     /// [`SolidError::Unported`] for the unported kinds.
-    /// [`SolidError::InvalidInput`] for an undefined line endpoint.
+    /// [`SolidError::InvalidInput`] for a non-finite line endpoint.
     pub fn is_line_in_param_domain_simple(&self, start: Point3, end: Point3) -> Result<bool> {
-        check_defined_point(start, OP_LINE_IN_PARAM_DOMAIN_SIMPLE)?;
-        check_defined_point(end, OP_LINE_IN_PARAM_DOMAIN_SIMPLE)?;
+        check_finite_point(start, OP_LINE_IN_PARAM_DOMAIN_SIMPLE)?;
+        check_finite_point(end, OP_LINE_IN_PARAM_DOMAIN_SIMPLE)?;
         match &self.kind {
             VolumeKind::Twist(t) => Ok(t.is_line_in_param_domain_simple()),
             VolumeKind::Unbend(u) => Ok(u.is_line_in_param_domain_simple(start, end)),

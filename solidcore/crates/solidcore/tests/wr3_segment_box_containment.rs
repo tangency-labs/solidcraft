@@ -109,3 +109,18 @@ fn non_finite_inputs_are_refused() {
         .is_point_in_param_domain_simple(Vec3::new(2.0, 0.5, 0.5))
         .unwrap());
 }
+
+/// #16459 (narrowed): the finite UNDEF sentinel is not refused. Internal
+/// paths feed it to domain checks when an evaluation fails (a failed
+/// evaluation writes nothing, so the placeholder stays UNDEF), and the
+/// goldens bless that flow; only non-finite coordinates are refused (§7.7).
+/// Before the narrowing this returns `Err(SolidError::InvalidInput)`.
+#[test]
+fn undef_sentinel_is_not_refused() {
+    let volume = unit_volume().unwrap();
+    // UNDEF's coordinates (1.23456e-61) lie inside the unit box.
+    assert!(volume.is_point_in_param_domain_simple(Vec3::UNDEF).unwrap());
+    assert!(volume
+        .is_line_in_param_domain_simple(Vec3::UNDEF, Vec3::new(0.5, 0.5, 0.5))
+        .unwrap());
+}
