@@ -13,7 +13,7 @@ pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
 mod core;
 mod film;
 mod hdr_environment;
-pub use film::{FilmPlan, render_linear_scanlines, render_tiled_linear_scanlines, tiled_final_host};
+pub use film::{FilmPlan, render_linear_scanlines, render_tiled_linear_scanlines, tiled_final_host, tiled_final_host_with_fixed_origin};
 mod preview_capture;
 mod prism;
 mod textured;
@@ -985,6 +985,10 @@ fn optical_body_error(error: JobError, name: &str, index: usize) -> JobError {
 }
 
 fn optical_volumes(scene: &ProductScene, request: &ImageRequest, o: JobOptions, workload: Workload) -> Result<Vec<OpticalVolume>> {
+    optical_volumes_at(scene,request,o,workload,request.camera.target)
+}
+
+fn optical_volumes_at(scene: &ProductScene, request: &ImageRequest, o: JobOptions, workload: Workload, origin: Vec3) -> Result<Vec<OpticalVolume>> {
     if !scene.has_transmission() {
         return Ok(Vec::new());
     }
@@ -1006,7 +1010,7 @@ fn optical_volumes(scene: &ProductScene, request: &ImageRequest, o: JobOptions, 
     let volumes = candidates
         .into_iter()
         .map(|index| {
-            optical_volume(scene, index, request, o, workload)
+            optical_volume(scene, index, request, o, workload, origin)
                 .map_err(|error| optical_body_error(error, &scene.meshes[index].name, index))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1015,7 +1019,7 @@ fn optical_volumes(scene: &ProductScene, request: &ImageRequest, o: JobOptions, 
     }
     Ok(volumes)
 }
-fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o: JobOptions, workload: Workload) -> Result<OpticalVolume> {
+fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o: JobOptions, workload: Workload, origin: Vec3) -> Result<OpticalVolume> {
     let b = &scene.meshes[index];
     let dielectric = b.transmission.ok_or_else(|| scene_error("missing whole-body optics"))?;
     let valid_surface = |surface: OpaqueSurface| surface.clear_coat().is_none() && !surface.has_flakes() && surface.metallic() == 0.0;
@@ -1065,9 +1069,8 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         ));
     }
     let bounds = b.mesh.bounds();
-    let target = request.camera.target;
-    let lo = bounded(bounds.min - target)?;
-    let hi = bounded(bounds.max - target)?;
+    let lo = bounded(bounds.min - origin)?;
+    let hi = bounded(bounds.max - origin)?;
     for (j, other) in scene.meshes.iter().enumerate() {
         if index == j || other.mesh.triangles.is_empty() {
             continue;
@@ -1077,8 +1080,8 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         }
         let other_bounds = other.mesh.bounds();
         // Certify separation in exactly the coordinate system/precision the GPU traverses.
-        let other_lo = bounded(other_bounds.min - target)?;
-        let other_hi = bounded(other_bounds.max - target)?;
+        let other_lo = bounded(other_bounds.min - origin)?;
+        let other_hi = bounded(other_bounds.max - origin)?;
         let exact_mesh_gate = workload.exact_mesh_separation() && mesh
             && (other.transmission.is_none() || other.mesh.triangles.len() >= 13);
         let absorber_gate = workload.ideal_contact() && other.transmission.is_none();
@@ -1090,7 +1093,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
     Ok(OpticalVolume {
         body: index,
         attenuation_ior: [r, g, b, ior as f32],
-        eye: bounded(request.camera.eye() - target)?,
+        eye: bounded(request.camera.eye() - origin)?,
         indices,
         alpha: (model.roughness * model.roughness) as f32,
         lo,
@@ -1500,6 +1503,10 @@ mod rectangle_clearance_tests {
 }
 
 fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3, sun_rgb: V3, glass: &[OpticalVolume], film: [u32; 4]) -> Result<Vec<u8>> {
+    camera_window_at(request,o,studio,sun,sun_rgb,glass,film,request.camera.target)
+}
+
+fn camera_window_at(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3, sun_rgb: V3, glass: &[OpticalVolume], film: [u32; 4], origin: Vec3) -> Result<Vec<u8>> {
     if glass.iter().any(|g| g.straight_shadow) && (!studio.lights.is_empty() || !sun_rgb.iter().any(|c| *c > 0.0)) {
         return Err(invalid("Penumbra straight-shadow compatibility is directional only; rectangular emitters need a non-overlapping estimator"));
     }
@@ -1527,7 +1534,7 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
     if !(0.00001..=10_000.0).contains(&half_vertical) || !(0.00001..=10_000.0).contains(&half_horizontal) {
         return Err(invalid("camera projection outside experimental Render v2 limits"));
     }
-    let eye = bounded(c.eye() - c.target)?;
+    let eye = bounded(c.eye() - origin)?;
     let right = vec(right * half_horizontal);
     let up = vec(up * half_vertical);
     let back = vec(back);
@@ -1598,74 +1605,14 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
         }
     }
     for value in film { b.extend_from_slice(&value.to_le_bytes()); }
-    let aging = if o.aging.active() { o.aging.gpu_layers([c.target.x,c.target.y,c.target.z])? } else { [[0.0;20]; solidcraft_render::job::aging::MAX_AGING_LAYERS] };
+    let aging = if o.aging.active() { o.aging.gpu_layers([origin.x,origin.y,origin.z])? } else { [[0.0;20]; solidcraft_render::job::aging::MAX_AGING_LAYERS] };
     for value in aging.into_iter().flatten() { b.extend_from_slice(&value.to_le_bytes()); }
     for value in [shadow_slots[1],u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)),0,0] { b.extend_from_slice(&value.to_le_bytes()); }
     Ok(b)
 }
 
-impl ImageExecutor for Executor {
-    fn supports_aging(&self) -> bool { self.brush.is_empty() && self.caustic.is_none() }
-
-    fn supports_linear_exr(&self) -> bool {
-        true
-    }
-    fn supports_glass_models(&self) -> bool {
-        self.caustic.as_ref().is_none_or(|f| f.allows_glass()) && !self.workload.opaque_only()
-    }
-    fn preview_samples(&self, o: JobOptions) -> Option<u32> {
-        (o.samples > 3).then_some(o.samples)
-    }
-    fn sparse_preview_passes(&self, o: JobOptions) -> Option<[u32; 2]> {
-        self.preview_samples(o).map(|samples| [3, if samples > 12 { 12 } else { 0 }])
-    }
-    fn preview_unavailable_reason(&self, o: JobOptions) -> Option<&'static str> {
-        (o.samples <= 3).then_some("Penumbra needs more than three samples for a provisional image")
-    }
-    fn memory_limit_bytes(&self) -> u64 {
-        if self.workload == Workload::TiledFinal {
-            // One coherent limit: film admission additionally accounts for
-            // the full-resolution RGBA, band and encoded master.
-            film::TILED_WORK_LIMIT
-        } else if self.workload.larger_budget() {
-            LARGE_GEOMETRY_BENCHMARK_BYTES
-        } else if self.layout.as_ref().is_some_and(|(_, enabled)| *enabled) {
-            LIMITS.max_scratch_bytes - core::LAYOUT_RESERVE_BYTES
-        } else {
-            LIMITS.max_scratch_bytes
-        }
-    }
-    fn descriptor(&self) -> Result<ExecutorDescriptor> {
-        Ok(ExecutorDescriptor {
-            id: ExecutorId::new(EXECUTOR_ID).map_err(|e| invalid(e.to_string()))?,
-            availability: if self.gpu.available() {
-                Availability::Available
-            } else {
-                Availability::Unavailable { reason: "experimental Render v2 device is unavailable".into() }
-            },
-            limits: RenderLimits {
-                max_pixels: if self.workload.large_atlas() || self.workload.enlarged_meshes() { BENCHMARK_MAX_PIXELS } else { LIMITS.max_pixels },
-                max_scratch_bytes: self.memory_limit_bytes(),
-                ..LIMITS
-            },
-            profiles: [RenderMode::Preview, RenderMode::Final]
-                .into_iter()
-                .map(|mode| RenderProfile {
-                    mode,
-                    operation: RenderOperation::Image,
-                    formats: vec![RenderFormat::Png],
-                    features: {
-                        let mut features=vec![RenderFeature::Progressive, RenderFeature::Pbr];
-                        if self.supports_glass_models() { features.push(RenderFeature::Refraction); }
-                        if self.caustic.is_none() && self.gpu.supports_hdr_storage(false) { features.push(RenderFeature::Hdri); }
-                        features
-                    },
-                })
-                .collect(),
-            scratch: ScratchLayout { sample_scale: 1, sample_bytes_per_pixel: 192 + core::PATH_EXTRA_BYTES, output_bytes_per_pixel: 20, encoding_bytes_per_pixel: 24 },
-        })
-    }
-    fn admit(&self, scene: &ProductScene, request: &ImageRequest, o: JobOptions) -> Result<Admission> {
+impl Executor {
+    fn admit_at(&self, scene: &ProductScene, request: &ImageRequest, o: JobOptions, origin: Vec3) -> Result<Admission> {
         if !self.gpu.available() {
             return Err(device_error("experimental Render v2 device is unavailable"));
         }
@@ -1861,7 +1808,7 @@ impl ImageExecutor for Executor {
             if self.caustic.is_some() || !self.workload.maps_allowed() {
                 return Err(invalid("Penumbra planar maps are only admitted on experimental hosts with planar-map storage"));
             }
-            textured::validate(&self.gpu,maps,scene,request.camera.target,o,self.workload.atlas_for(maps))?
+            textured::validate(&self.gpu,maps,scene,origin,o,self.workload.atlas_for(maps))?
         } else {0};
         let hdr_bytes = if let Some(environment)=request.environment.as_deref() {
             if self.caustic.is_some() || glass_has_straight_shadow(scene) {
@@ -1889,6 +1836,72 @@ impl ImageExecutor for Executor {
             estimated_total_bytes,
             encoded_limit,
         })
+    }
+}
+
+impl ImageExecutor for Executor {
+    fn supports_aging(&self) -> bool { self.brush.is_empty() && self.caustic.is_none() }
+
+    fn supports_linear_exr(&self) -> bool {
+        true
+    }
+    fn supports_glass_models(&self) -> bool {
+        self.caustic.as_ref().is_none_or(|f| f.allows_glass()) && !self.workload.opaque_only()
+    }
+    fn preview_samples(&self, o: JobOptions) -> Option<u32> {
+        (o.samples > 3).then_some(o.samples)
+    }
+    fn sparse_preview_passes(&self, o: JobOptions) -> Option<[u32; 2]> {
+        self.preview_samples(o).map(|samples| [3, if samples > 12 { 12 } else { 0 }])
+    }
+    fn preview_unavailable_reason(&self, o: JobOptions) -> Option<&'static str> {
+        (o.samples <= 3).then_some("Penumbra needs more than three samples for a provisional image")
+    }
+    fn memory_limit_bytes(&self) -> u64 {
+        if self.workload == Workload::TiledFinal {
+            // One coherent limit: film admission additionally accounts for
+            // the full-resolution RGBA, band and encoded master.
+            film::TILED_WORK_LIMIT
+        } else if self.workload.larger_budget() {
+            LARGE_GEOMETRY_BENCHMARK_BYTES
+        } else if self.layout.as_ref().is_some_and(|(_, enabled)| *enabled) {
+            LIMITS.max_scratch_bytes - core::LAYOUT_RESERVE_BYTES
+        } else {
+            LIMITS.max_scratch_bytes
+        }
+    }
+    fn descriptor(&self) -> Result<ExecutorDescriptor> {
+        Ok(ExecutorDescriptor {
+            id: ExecutorId::new(EXECUTOR_ID).map_err(|e| invalid(e.to_string()))?,
+            availability: if self.gpu.available() {
+                Availability::Available
+            } else {
+                Availability::Unavailable { reason: "experimental Render v2 device is unavailable".into() }
+            },
+            limits: RenderLimits {
+                max_pixels: if self.workload.large_atlas() || self.workload.enlarged_meshes() { BENCHMARK_MAX_PIXELS } else { LIMITS.max_pixels },
+                max_scratch_bytes: self.memory_limit_bytes(),
+                ..LIMITS
+            },
+            profiles: [RenderMode::Preview, RenderMode::Final]
+                .into_iter()
+                .map(|mode| RenderProfile {
+                    mode,
+                    operation: RenderOperation::Image,
+                    formats: vec![RenderFormat::Png],
+                    features: {
+                        let mut features=vec![RenderFeature::Progressive, RenderFeature::Pbr];
+                        if self.supports_glass_models() { features.push(RenderFeature::Refraction); }
+                        if self.caustic.is_none() && self.gpu.supports_hdr_storage(false) { features.push(RenderFeature::Hdri); }
+                        features
+                    },
+                })
+                .collect(),
+            scratch: ScratchLayout { sample_scale: 1, sample_bytes_per_pixel: 192 + core::PATH_EXTRA_BYTES, output_bytes_per_pixel: 20, encoding_bytes_per_pixel: 24 },
+        })
+    }
+    fn admit(&self, scene: &ProductScene, request: &ImageRequest, o: JobOptions) -> Result<Admission> {
+        self.admit_at(scene,request,o,request.camera.target)
     }
     fn validate_prepared(&self, scene: &ProductScene, request: &ImageRequest, o: JobOptions, cancel: &CancelToken) -> Result<()> {
         cancel.check()?;

@@ -147,8 +147,10 @@ fn hosted(
 }
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().collect();
-    if !(args.len() == 2 || args.len() == 3 && (args[2] == "uhd" || args[2] == "raw-8k")) {
-        return Err("usage: penumbra_tiled_image_host OUT_DIR [uhd|raw-8k]".into());
+    if !(args.len() == 2
+        || args.len() == 3 && (args[2] == "uhd" || args[2] == "raw-8k" || args[2] == "anchor"))
+    {
+        return Err("usage: penumbra_tiled_image_host OUT_DIR [uhd|raw-8k|anchor]".into());
     }
     let out = Path::new(&args[1]);
     fs::create_dir(out)?;
@@ -172,6 +174,55 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     let tiled = wavefront::tiled_final_host()?;
+    if args.get(2).is_some_and(|v| v == "anchor") {
+        assert!(
+            wavefront::tiled_final_host_with_fixed_origin(Vec3::new(f64::NAN, 0., 0.)).is_err()
+        );
+        let fixed = wavefront::tiled_final_host_with_fixed_origin(Vec3::new(32., -16., 13.))?;
+        let options = JobOptions {
+            samples: 4,
+            max_depth: 2,
+            linear_exr: true,
+            supersampling: 2,
+            seed: 37,
+            lighting: Some(serde_json::from_value(serde_json::json!({
+                "environment":[0.04,0.07,0.10],
+                "area_lights":[{"center":[-20.,10.,46.],"u":[12.,0.,0.],
+                                "v":[0.,-13.,0.],"radiance":[12.,8.,5.]}]
+            }))?),
+            ..Default::default()
+        };
+        let mut r = request(287, 151);
+        r.camera.yaw = 0.;
+        r.camera.pitch = std::f64::consts::FRAC_PI_2;
+        r.camera.fov = 0.;
+        for (i, key, target) in [(1, "a", Vec3::ZERO), (2, "b", Vec3::new(7., -4., 0.))] {
+            r.camera.target = target;
+            hosted(
+                &tiled,
+                i,
+                &out.join(format!("{key}-target")),
+                &geometry,
+                &r,
+                options,
+            )?;
+            hosted(
+                &fixed,
+                i,
+                &out.join(format!("{key}-fixed")),
+                &geometry,
+                &r,
+                options,
+            )?;
+        }
+        let bytes = |key: &str| fs::read(out.join(key));
+        assert_ne!(
+            bytes("a-fixed.png")?,
+            bytes("b-fixed.png")?,
+            "freezing trace origin also froze the camera"
+        );
+        return Ok(());
+    }
     let standard = wavefront::host()?;
     let mut opt = JobOptions {
         samples: 4,

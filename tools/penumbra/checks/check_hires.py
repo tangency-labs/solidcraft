@@ -145,10 +145,34 @@ def large(path, size):
                 "bytes": m.info.st_size, "sha256": digest}
 
 
+def fixed_origin(directory):
+    """Compare two native camera poses, each with and without a frozen origin."""
+    views = {}
+    for key in ("a", "b"):
+        with Master(directory / f"{key}-target.exr") as legacy, Master(directory / f"{key}-fixed.exr") as fixed:
+            require((legacy.w, legacy.h) == (fixed.w, fixed.h), "anchor changed the output dimensions")
+            maximum = 0.
+            for old, new in zip(legacy.rows(), fixed.rows(), strict=True):
+                require(np.array_equal(old[:,3], new[:,3]), "fixed origin changed camera coverage")
+                maximum = max(maximum, float(np.max(np.abs(old[:,:3].astype(np.float64)-new[:,:3]))))
+            require(maximum <= 2e-6, "fixed origin changed linear lighting")
+            legacy.assert_unchanged()
+            fixed.assert_unchanged()
+        require(filecmp.cmp(directory / f"{key}-target.png", directory / f"{key}-fixed.png", shallow=False),
+                "fixed origin changed the display image")
+        views[key] = {"max_rgb_error": maximum, "alpha_and_png_exact": True}
+    require(not filecmp.cmp(directory / "a-fixed.png", directory / "b-fixed.png", shallow=False),
+            "fixed origin cancelled the camera movement")
+    return {"two_view_checks": views, "camera_moved": True}
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("path", type=Path)
-    p.add_argument("--large", choices=["4k", "8k"])
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--large", choices=["4k", "8k"])
+    mode.add_argument("--fixed-origin", action="store_true")
     a = p.parse_args()
     size = {"4k": (3840, 2160), "8k": (7680, 4320)}
-    print(json.dumps(large(a.path, size[a.large]) if a.large else small(a.path), indent=2))
+    result = large(a.path, size[a.large]) if a.large else fixed_origin(a.path) if a.fixed_origin else small(a.path)
+    print(json.dumps(result, indent=2))

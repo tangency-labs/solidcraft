@@ -131,6 +131,7 @@ fn render_scanlines(
         plan,
         workload == Workload::TiledFinal,
         cancel,
+        request.camera.target,
     )?;
     let [fw, fh] = plan.sampled_size();
     let [width, height] = plan.output;
@@ -203,8 +204,9 @@ fn prepare_trace_inputs(
     plan: FilmPlan,
     raw_only: bool,
     cancel: &CancelToken,
+    origin: Vec3,
 ) -> Result<FilmTraceInputs> {
-    let limits = executor.admit(scene, tile_request, options)?;
+    let limits = executor.admit_at(scene, tile_request, options, origin)?;
     if raw_only {
         // Keep the conservative base tile's encoded allowance. Only a
         // reusable scanline band and encoder row are added; no full film.
@@ -219,13 +221,13 @@ fn prepare_trace_inputs(
     }
     let (studio, sun, rgb) = benchmark_lighting(
         image_lighting_options(options, request),
-        request.camera.target,
+        origin,
         &executor.gpu,
     )?;
-    let mut glass = optical_volumes(scene, tile_request, options, executor.workload)?;
+    let mut glass = optical_volumes_at(scene, tile_request, options, executor.workload, origin)?;
     let geometry = lower_scene_profile(
         scene,
-        request.camera.target,
+        origin,
         limits.triangles as usize,
         options.metal_energy_compensation,
         &mut glass,
@@ -237,7 +239,7 @@ fn prepare_trace_inputs(
     }
     let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
     let [fw, fh] = plan.sampled_size();
-    let camera = camera_window(
+    let camera = camera_window_at(
         tile_request,
         options,
         &studio,
@@ -245,6 +247,7 @@ fn prepare_trace_inputs(
         rgb,
         &glass,
         [fw, fh, 0, 0],
+        origin,
     )?;
     cancel.check()?;
     let environment = request
@@ -274,6 +277,7 @@ fn prepare_run(
     plan: FilmPlan,
     raw_only: bool,
     cancel: &CancelToken,
+    origin: Vec3,
 ) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
     let [tw, th] = plan.sampled_tile_size();
     let FilmTraceInputs {
@@ -294,6 +298,7 @@ fn prepare_run(
         plan,
         raw_only,
         cancel,
+        origin,
     )?;
     let textures = request
         .textures
@@ -303,7 +308,7 @@ fn prepare_run(
                 &executor.gpu,
                 maps,
                 scene.meshes.len(),
-                request.camera.target,
+                origin,
                 cancel,
                 executor.workload.atlas_for(maps),
             )
@@ -338,6 +343,24 @@ const _: () = assert!(super::LIMITS.max_dimension <= 8192);
 /// registered interactive executor or the document's renderer selection.
 #[doc(hidden)]
 pub fn tiled_final_host() -> Result<ImageHost> {
+    tiled_final_host_from(None)
+}
+
+/// Opt-in host for a caller-provided immutable world origin. Use the same
+/// origin for every frame in a sequence. It does not repair thin triangles,
+/// move geometry or turn an optical refusal into a successful job.
+#[doc(hidden)]
+pub fn tiled_final_host_with_fixed_origin(origin: Vec3) -> Result<ImageHost> {
+    if [origin.x, origin.y, origin.z]
+        .into_iter()
+        .any(|v| !v.is_finite())
+    {
+        return Err(invalid("Penumbra fixed origin must be finite"));
+    }
+    tiled_final_host_from(Some(origin))
+}
+
+fn tiled_final_host_from(origin: Option<Vec3>) -> Result<ImageHost> {
     let gpu = Arc::new(Device::open_tiled_final().map_err(device_error)?);
     let base = Executor {
         gpu,
@@ -346,12 +369,17 @@ pub fn tiled_final_host() -> Result<ImageHost> {
         brush: Vec::new(),
         layout: None,
     };
-    ImageHost::with_executor(Arc::new(TiledExecutor { base }))
+    ImageHost::with_executor(Arc::new(TiledExecutor { base, origin }))
 }
 struct TiledExecutor {
     base: Executor,
+    origin: Option<Vec3>,
 }
 impl TiledExecutor {
+    fn trace_origin(&self, request: &ImageRequest) -> Vec3 {
+        self.origin.unwrap_or(request.camera.target)
+    }
+
     fn layout(
         request: &ImageRequest,
         mut options: JobOptions,
@@ -406,7 +434,9 @@ impl ImageExecutor for TiledExecutor {
         options: JobOptions,
     ) -> Result<Admission> {
         let (plan, tile, options) = Self::layout(request, options)?;
-        let mut a = self.base.admit(scene, &tile, options)?;
+        let mut a = self
+            .base
+            .admit_at(scene, &tile, options, self.trace_origin(request))?;
         let pixels = u64::from(request.width) * u64::from(request.height);
         let full_exr = if options.linear_exr {
             solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)?
@@ -440,7 +470,17 @@ impl ImageExecutor for TiledExecutor {
         self.admit(scene, request, options)?;
         // Exercise the same CPU preparation with the reserved work lease.
         // GPU texture resources and pipeline setup remain execution-only.
-        prepare_trace_inputs(&self.base, scene, request, &tile, options, plan, false, cancel)?;
+        prepare_trace_inputs(
+            &self.base,
+            scene,
+            request,
+            &tile,
+            options,
+            plan,
+            false,
+            cancel,
+            self.trace_origin(request),
+        )?;
         cancel.check()
     }
     fn begin(
@@ -452,6 +492,7 @@ impl ImageExecutor for TiledExecutor {
     ) -> Result<Box<dyn ImageWork>> {
         let (plan, tile, local_options) = Self::layout(&request, options)?;
         self.admit(&scene, &request, options)?;
+        let origin = self.trace_origin(&request);
         let (run, studio, sun, rgb, glass) = prepare_run(
             &self.base,
             &scene,
@@ -461,6 +502,7 @@ impl ImageExecutor for TiledExecutor {
             plan,
             false,
             &cancel,
+            origin,
         )?;
         drop(scene);
         let display = Presentation {
@@ -499,6 +541,7 @@ impl ImageExecutor for TiledExecutor {
             sun,
             rgb,
             glass,
+            origin,
             plan,
             request,
             tile,
@@ -552,6 +595,7 @@ struct TiledWork {
     sun: V3,
     rgb: V3,
     glass: Vec<OpticalVolume>,
+    origin: Vec3,
     plan: FilmPlan,
     request: ImageRequest,
     tile: ImageRequest,
@@ -580,7 +624,7 @@ impl TiledWork {
     fn reset_tile(&mut self, w: u32, h: u32) -> Result<()> {
         [self.tile.width, self.tile.height] = [w * self.plan.scale, h * self.plan.scale];
         let [fw, fh] = self.plan.sampled_size();
-        let camera = camera_window(
+        let camera = camera_window_at(
             &self.tile,
             self.options,
             &self.studio,
@@ -588,6 +632,7 @@ impl TiledWork {
             self.rgb,
             &self.glass,
             [fw, fh, self.x * self.plan.scale, self.y * self.plan.scale],
+            self.origin,
         )?;
         self.run
             .as_mut()
