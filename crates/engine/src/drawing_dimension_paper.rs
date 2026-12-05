@@ -542,7 +542,7 @@ fn baseline(
     nearest_first.into_iter().enumerate().map(member).collect()
 }
 
-/// An ordinate set: the origin (the first of `points`), shown as 0, and each target, each with a
+/// An ordinate set: the origin (the first of `points`), shown as 0, and each nonzero target, each with a
 /// leader out to one line `offset` past the outermost point on its side, or past its view's
 /// `outline` there when that reaches further (at least [`SHORTEST_SET_MM`]: an offset under it, 0
 /// included, draws the line there), and its number past the leader's end, reading along it.
@@ -568,8 +568,15 @@ fn ordinate(
 ) -> Option<()> {
     let (origin, targets) = points.split_first()?;
     let coords = LineCoords::forward(direction, *targets.last()? - *origin)?;
-    let numbers = std::iter::once(Some("0")).chain((0..targets.len()).map(|i| resolved.members.get(i).map(|m| m.text.as_str())));
-    let mut places: Vec<(Vec2, Text)> = points.iter().copied().zip(numbers.map(set)).collect();
+    let mut places = vec![(*origin, set(Some("0")))];
+    // The origin's 0 also covers targets at the same distance along the measured axis.
+    places.extend(
+        targets
+            .iter()
+            .zip(&resolved.members)
+            .filter(|(_, member)| member.measured.value > EPS)
+            .map(|(&target, member)| (target, set(Some(&member.text)))),
+    );
     places.sort_by(|(p, _), (q, _)| coords.along(*p).total_cmp(&coords.along(*q)));
     // Each number's height lies along the set's line: the tallest one's, and a gap, apart.
     let pitch = places.iter().map(|(_, text)| text.half.y * 2.0).fold(0.0, f64::max) + SIZES.gap;

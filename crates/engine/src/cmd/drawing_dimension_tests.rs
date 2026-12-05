@@ -1011,6 +1011,33 @@ fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
     assert_eq!(read(&run(&mut s, ADD, ordinate(&far, json!([h10])))), ["50.00"]);
 }
 
+/// A corner 30 mm above the origin has a zero horizontal ordinate. On paper the origin's
+/// leader and 0 cover that distance, and the corner 80 mm along still gets its own leader.
+#[test]
+fn an_ordinate_set_prints_one_zero_at_its_origin() {
+    use solidcraft_geom::paper::Item;
+
+    let (mut s, view) = front_view();
+    let kind = json!({"ordinate": {"origin": [0, 0, 0], "targets": [[0, 0, 30], [80, 0, 0]], "direction": "horizontal"}});
+    let added = add(&mut s, view, kind);
+    assert_eq!(added["status"].as_str(), Some("ok"), "{added}");
+
+    let sheet = sheet_now(&s);
+    let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    let group = sheet.scene.groups.iter().find(|g| g.object == id).unwrap();
+    let labels: Vec<_> = group
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Text(run) => Some(run.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, ["0", "80.00"]);
+    let (leaders, _, _) = drawn_parts(&sheet, &added);
+    assert_eq!(leaders.len(), 2, "{leaders:?}");
+}
+
 /// Each leader of ordinate set `added` on `sheet`, from its point out: its start, how far that is from
 /// the nearest solid line of a view (exactly), how much of the leader lies within 0.05 mm of one
 /// (sampled every 0.01 mm), and its far end. With the box round the views' solid lines.
