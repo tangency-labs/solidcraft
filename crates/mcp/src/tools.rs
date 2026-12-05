@@ -63,6 +63,12 @@ fn expect_schema() -> Value {
 pub const CORE_TOOLS: &[&str] =
     &["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "pending", "skill_reference"];
 
+/// External-client tools for driving the desktop app's built-in per-tab Assistant.
+/// Unlike CAD commands, these are not in the engine command registry (so `find_commands`
+/// never discovers them); they are listed alongside [`CORE_TOOLS`] when bridged to the
+/// desktop app for external MCP clients.
+pub const ASSISTANT_TOOLS: &[&str] = &["assistant_list", "assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_wait"];
+
 /// Every tool, with its JSON schema, as the server has them by default. The same list serves the
 /// headless and the bridged backend.
 pub fn tool_definitions() -> Vec<Value> {
@@ -670,10 +676,16 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              \"still running:\"), without waiting for it. One still waiting its turn will not run; a design change or \
              export computing off the app's window thread is stopped (Preferences > AI): the design stays as it was, \
              though a stopped export may still write its file. One already applying on the window thread can't be \
-             cancelled: the error says so, and it will still finish. Only \
-             this server's own request can be cancelled. Headless calls always run to their end, so there is nothing to \
-             cancel.",
-            object(json!({}), &[]),
+             cancelled: the error says so, and it will still finish. With `connection` (and `id`) from `running`, \
+             cancels that request of another client of the same app instead (one a lost session left running). \
+             Headless calls always run to their end, so there is nothing to cancel.",
+            object(
+                json!({
+                    "connection": {"type": "integer", "description": "Another client's connection, from `running`"},
+                    "id": {"type": "integer", "description": "That connection's request id, from `running`"}
+                }),
+                &[],
+            ),
             Effect::Edits,
         ),
         tool("undo", "Undo", "Undo the last change to the design.", object(json!({}), &[]), Effect::Edits),
@@ -1485,7 +1497,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         },
         "skill_reference" => crate::skill_reference::read(a),
         "running" => b.call("control.running", json!({})),
-        "cancel" => b.call("control.cancel", json!({})),
+        "cancel" => b.call("control.cancel", pick(a, &["connection", "id"])),
         "documents" => {
             if !b.has_ui() {
                 return Err("documents: needs the desktop app (headless has no design tabs)".into());
@@ -2169,7 +2181,13 @@ impl BatchOutcome {
 /// Commands that write to disk, trigger external actions, or mutate state outside a document
 /// checkpoint, and therefore cannot run inside a `batch` with `dry_run: true`.
 fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String> {
-    let canonical = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
+    let Some(spec) = solidcraft_engine::find_command(id) else {
+        if id.eq_ignore_ascii_case("view.pick") {
+            return None;
+        }
+        return Some(format!("unknown command `{id}` cannot run in a `dry_run` batch"));
+    };
+    let canonical = spec.id;
     if canonical.split('.').next().is_some_and(|area| area.eq_ignore_ascii_case("panel") || area.eq_ignore_ascii_case("layout")) {
         return Some(format!("`{canonical}` changes application layout outside document checkpoints and cannot run in a `dry_run` batch"));
     }
@@ -2180,6 +2198,7 @@ fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String> {
     let always_side_effect = matches!(
         canonical,
         "file.save"
+            | "file.save_all"
             | "file.save_as"
             | "file.save_mesh"
             | "file.stl_to_step"

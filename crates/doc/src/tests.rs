@@ -2328,6 +2328,7 @@ fn box_fillet_cut_timeline() {
     let (mut doc, _) = plate_doc();
     doc.add_feature(
         FeatureKind::Fillet {
+            faces: Vec::new(),
             edges: vec![Position(Vec3::new(0.0, 0.0, 10.0))],
             radius: "3".into(),
             body: None,
@@ -2423,6 +2424,7 @@ fn errors_are_reported_not_fatal() {
     .unwrap();
     doc.add_feature(
         FeatureKind::Fillet {
+            faces: Vec::new(),
             edges: vec![Position(Vec3::new(500.0, 0.0, 0.0))],
             radius: "1".into(),
             body: None,
@@ -3717,6 +3719,7 @@ fn fillet_setbacks_default_to_none_and_round_trip() {
     assert!(setbacks.is_empty());
     assert!(serde_json::to_value(&kind).unwrap().get("setbacks").is_none());
     let set = FeatureKind::Fillet {
+        faces: Vec::new(),
         edges: vec![Position(Vec3::new(30.0, 40.0, 20.0))],
         radius: "5".into(),
         body: None,
@@ -3784,6 +3787,23 @@ fn fillet_turn_defaults_to_mitre_round_trips_and_refuses_unknown_turns() {
     assert!(e.contains("unknown variant `round`") && e.contains("mitre") && e.contains("swept"), "{e}");
 }
 
+/// A fillet saved with `fit: keep_edge`, which an earlier release wrote, reads as the default exact
+/// fit (the exact round builds the same edge-contact round) and saves back without `fit`
+/// (`format/pending/fillet-keep-edge-reads-exact.rs`); the other fits keep their names.
+#[test]
+fn fillet_fit_keep_edge_reads_as_exact_and_saves_without_fit() {
+    let saved = serde_json::json!({"type": "fillet", "edges": [[20.0, 0.0, 10.0]], "radius": "1", "fit": "keep_edge"});
+    let kind: FeatureKind = serde_json::from_value(saved).unwrap();
+    let FeatureKind::Fillet { fit, .. } = &kind else { panic!("{kind:?}") };
+    assert_eq!(*fit, crate::FilletFit::Exact);
+    assert!(serde_json::to_value(&kind).unwrap().get("fit").is_none(), "{kind:?}");
+    for (word, want) in [("exact", crate::FilletFit::Exact), ("reduce", crate::FilletFit::Reduce), ("taper", crate::FilletFit::Taper)] {
+        let read: crate::FilletFit = serde_json::from_value(serde_json::json!(word)).unwrap();
+        assert_eq!(read, want, "{word}");
+    }
+    assert_eq!(serde_json::to_value(crate::FilletFit::Taper).unwrap(), serde_json::json!("taper"));
+}
+
 /// A fillet saved before per-edge radii reads with none and writes no `edge_radii`; one with them
 /// keeps them through a save and an open, each an expression, and evaluates each picked edge at its
 /// own radius. A file whose radii do not match its edges, or that asks for them with another
@@ -3796,6 +3816,7 @@ fn fillet_edge_radii_default_to_none_round_trip_and_are_checked() {
     assert!(edge_radii.is_empty());
     assert!(serde_json::to_value(&kind).unwrap().get("edge_radii").is_none());
     let fillet = |radii: &[&str], tangent_chain: bool, fit: crate::FilletFit| FeatureKind::Fillet {
+        faces: Vec::new(),
         edges: vec![Position(Vec3::new(20.0, 0.0, 10.0)), Position(Vec3::new(20.0, 30.0, 10.0))],
         radius: "1".into(),
         body: None,
@@ -4271,7 +4292,9 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
         None,
     )
     .unwrap();
-    let conversion = doc.add_feature(FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into(), repair: false }, None).unwrap();
+    let conversion = doc
+        .add_feature(FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into(), method: Default::default(), repair: false }, None)
+        .unwrap();
     let mut expected = None;
     for obsolete in [
         serde_json::json!({}),
@@ -7160,9 +7183,9 @@ fn driven_dimension_parameter_drives_another_dimension_of_its_own_sketch() {
     assert!(e.contains("circular reference"), "{e}");
 }
 
-/// #18815: a design with a failing feature still keeps a partial model cache for all valid
-/// upstream and independent features; reopening adopts those cached states, re-evaluates only
-/// the failing feature (`last_recomputed == 1`), and reproduces the exact error and final state.
+/// #18815: a design with a failing feature still keeps a model cache for all valid upstream and
+/// independent features. The failing feature is kept with its error and the state it left:
+/// reopening evaluates nothing (`last_recomputed == 0`) and shows the exact error and final state.
 #[test]
 fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() {
     // Case 1: valid upstream -> failing middle feature -> valid independent downstream feature.
@@ -7194,7 +7217,8 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     let saved = model.saved(&doc).expect("valid features keep a partial model cache");
     let features = saved.records["features"].as_array().unwrap();
     assert!(features[0].get("state").is_some() && features[0].get("errored").is_none());
-    assert!(features[1].get("state").is_none() && features[1].get("errored") == Some(&serde_json::json!(true)));
+    assert!(features[1].get("state").is_some() && features[1].get("errored") == Some(&serde_json::json!(true)));
+    assert_eq!(features[1].get("error").and_then(|e| e.as_str()), model.result(broken).unwrap().error.as_deref());
     assert!(features[2].get("state").is_some() && features[2].get("errored").is_none());
     assert_eq!(saved.final_state().unwrap().bodies.len(), 2);
 
@@ -7204,11 +7228,24 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     assert_eq!(thinned.final_state().unwrap().bodies.len(), 2);
 
     let adopted = Model::adopt(&doc, &saved).expect("partial cache adopts cleanly");
-    assert_eq!(adopted.last_recomputed, 1, "only the failing feature is re-evaluated on open");
+    assert_eq!(adopted.last_recomputed, 0, "the failing feature is taken as it failed, not run again");
     assert_eq!(adopted.result(upstream).unwrap().ms, model.result(upstream).unwrap().ms);
     assert_eq!(adopted.result(downstream).unwrap().ms, model.result(downstream).unwrap().ms);
     assert_eq!(adopted.result(broken).unwrap().error, model.result(broken).unwrap().error);
     same_as_opened(&adopted, &doc, "partial cache around a failing middle feature");
+    // A thinned cache that left the failing feature's state out evaluates it again, as before.
+    let thin_adopted = Model::adopt(&doc, &thinned).expect("a thinned cache adopts cleanly");
+    assert_eq!(thin_adopted.result(broken).unwrap().error, model.result(broken).unwrap().error);
+    same_as_opened(&thin_adopted, &doc, "thinned cache around a failing middle feature");
+    // Its inputs changed: the feature taken as it failed is evaluated again, and now succeeds.
+    let mut fixed = doc.clone();
+    if let Some(FeatureKind::Box { length, .. }) = fixed.feature_mut(broken).map(|f| &mut f.kind) {
+        *length = Expr::new("10");
+    }
+    let mut adopted = adopted;
+    adopted.evaluate(&fixed);
+    assert!(adopted.result(broken).unwrap().error.is_none(), "{:?}", adopted.result(broken));
+    same_as_opened(&adopted, &fixed, "a failing feature taken from the cache, then fixed");
 
     // Case 2: failing feature is the last feature in the timeline.
     let mut tail_doc = Document::new("Tail error");
@@ -7235,7 +7272,7 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     let (tail_thin, _, _) = tail_saved.thinned(&tail_pieces, 0).expect("thinning a tail-error partial cache succeeds");
     assert_eq!(tail_thin.final_state().unwrap().bodies.len(), 1);
     let tail_adopted = Model::adopt(&tail_doc, &tail_saved).expect("tail-error partial cache adopts cleanly");
-    assert_eq!(tail_adopted.last_recomputed, 1, "only the failing tail feature is re-evaluated");
+    assert_eq!(tail_adopted.last_recomputed, 0, "the failing tail feature is taken as it failed");
     assert_eq!(tail_adopted.result(base).unwrap().ms, tail_model.result(base).unwrap().ms);
     assert_eq!(tail_adopted.result(tail_broken).unwrap().error, tail_model.result(tail_broken).unwrap().error);
     same_as_opened(&tail_adopted, &tail_doc, "partial cache before a failing tail feature");

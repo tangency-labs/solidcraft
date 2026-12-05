@@ -1598,6 +1598,12 @@ fn on_closed_seam(
 /// onto it. `None` where `stop` is not on such a seam, where the rest is not traced, or where it
 /// does not run from `stop` to `end`: the curve is then a candidate as it was.
 ///
+/// Not the #21416 case (#26203): a trace that never left the start, because the start lies on
+/// the seam and was taken on the side away from `end` (a split face's edge on a cone's seam,
+/// the trace leaving the domain at once). It has no direction of its own: the rest is traced
+/// from the start along the caller's `start_dir`, on the seam's side `end` lies nearer, and is
+/// the whole curve, with its UV curves on both surfaces (it does not cross the seam).
+///
 /// # Errors
 /// Those of the seam tests, the evaluations, the join and the drop.
 #[allow(clippy::too_many_arguments)]
@@ -1606,6 +1612,7 @@ fn on_across_closed_seam(
     traced: &Curve,
     stop: Point3,
     end: Point3,
+    start_dir: Vec3,
     end_dir: Option<Vec3>,
     surfaces: [(&Surface, &Extent2d); 2],
     ssi_tol: f64,
@@ -1620,11 +1627,17 @@ fn on_across_closed_seam(
         return Ok(None);
     };
     let ivl = traced.natural_interval();
-    let dir = traced
-        .evaluate(k, ivl.max(), 1, true, true)?
-        .get(1)
-        .copied()
-        .ok_or_else(|| defect(OP_SRF_SRF, SHORT_EVALUATION))?;
+    // a trace that stopped where it started has no piece to run on from
+    let from_start = traced.evaluate_point(k, ivl.min())?.distance(stop) < near;
+    let dir = if from_start {
+        start_dir
+    } else {
+        traced
+            .evaluate(k, ivl.max(), 1, true, true)?
+            .get(1)
+            .copied()
+            .ok_or_else(|| defect(OP_SRF_SRF, SHORT_EVALUATION))?
+    };
     let Ok(dir) = dir.unitize() else {
         return Ok(None);
     };
@@ -1673,7 +1686,7 @@ fn on_across_closed_seam(
         *slot = dropped;
     }
     let [uvs1, uvs2] = &uvs;
-    let Some(rest) = ignore_status(surf1.point_based_surface_intersect(
+    let Some(pi) = ignore_status(surf1.point_based_surface_intersect(
         k,
         domain1,
         surf2,
@@ -1685,7 +1698,10 @@ fn on_across_closed_seam(
         Some(ssi_tol),
         Some(PI / 6.0),
     ))?
-    .and_then(|pi| pi.curve_3d) else {
+    else {
+        return Ok(None);
+    };
+    let Some(rest) = pi.curve_3d else {
         return Ok(None);
     };
     let rest_ivl = rest.natural_interval();
@@ -1693,6 +1709,13 @@ fn on_across_closed_seam(
         || rest.evaluate_point(k, rest_ivl.max())?.distance(end) >= near
     {
         return Ok(None);
+    }
+    if from_start {
+        return Ok(Some(SrfSrfCurves {
+            curve_3d: Some(rest),
+            uv_curve1: pi.surface1_uv_curve,
+            uv_curve2: pi.surface2_uv_curve,
+        }));
     }
     joined_across_seam(k, [traced, &rest], crossed, surfaces, approx_tol)
 }
@@ -2172,6 +2195,7 @@ pub fn srf_srf_intersection_with_context(
             // error here just means that it couldn't find a solution), so the intersector's
             // own failures still mean "no curve" and the search goes on below.
             let mut fallback_dir = *dir;
+            let start_dir = *dir;
             let r = ignore_status(two_pnts_intersection(
                 k,
                 start_pnt,
@@ -2236,6 +2260,7 @@ pub fn srf_srf_intersection_with_context(
                             &curve_3d,
                             p2,
                             end_pnt,
+                            start_dir,
                             opt_end_dir,
                             [(surf1, &domain1), (surf2, &domain2)],
                             ssi_tol,
@@ -3406,6 +3431,71 @@ impl FilletBrep {
     /// [`crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS`], then `SM_ERR`; the fork
     /// has no bound).
     #[allow(clippy::too_many_arguments)]
+    /// Not upstream (#23834): the face the rail at `rail_index` lies on (its original face),
+    /// where the corner is a convex round's End on its end face: only there does the rail end
+    /// on the end face's tangent continuation past its side edge
+    /// ([`side_edgeuse_across_end_face_run_on`]). A convex round takes material off up to the
+    /// body's surface, the end face and its continuation; a concave round adds material up to
+    /// its end face's plane, which a face beyond does not bound. A chamfer keeps its End as
+    /// before, and so does a sheet's edge (no material to call it convex). `None` there, and
+    /// where a lookup fails: the run-on is then not taken, the path before #23834.
+    ///
+    /// # Errors
+    /// Only an unported or cancelled step's.
+    ///
+    /// [`side_edgeuse_across_end_face_run_on`]:
+    ///     crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on
+    #[allow(clippy::too_many_arguments)]
+    fn end_face_run_on_rail_face(
+        &self,
+        k: &Kernel,
+        target: &mut Brep,
+        corners: CornerLookup<'_>,
+        corner: FilletCornerId,
+        solvers: &RailSolvers<'_>,
+        g1: FilletGeomId,
+        rail_index: usize,
+    ) -> Result<Option<FaceId>> {
+        let mut find = || -> Result<Option<FaceId>> {
+            let the_corner = corners.corner(corner)?;
+            if !the_corner
+                .blend
+                .is_some_and(crate::blend::blend_corner::BlendCorner::is_end_on_end_face)
+            {
+                return Ok(None);
+            }
+            let geom = self.geom(g1)?;
+            match geom.fillet_solver() {
+                Some(id) if solvers.solver(id)?.chamfer.is_none() => {}
+                _ => return Ok(None),
+            }
+            let Some(eu) = the_corner
+                .solver_eus
+                .as_deref()
+                .and_then(|eus| eus.first().copied())
+            else {
+                return Ok(None);
+            };
+            let Some(e) = eu1::edge(target, eu)? else {
+                return Ok(None);
+            };
+            if !edge::is_manifold(target, e)?
+                || crate::blend::fillet_solver::p5::is_concave_edge(k, target, e)?
+            {
+                return Ok(None);
+            }
+            match geom.rail(rail_index) {
+                Some(rail) => Ok(self.fillet_edge(rail)?.original_face()),
+                None => Ok(None),
+            }
+        };
+        match find() {
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+            Ok(face) => Ok(face),
+        }
+    }
+
     fn calc_rail_int_edgeuse_with_solvers(
         &mut self,
         k: &Kernel,
@@ -3543,7 +3633,6 @@ impl FilletBrep {
             // this on (SER)
             let rail_index = self
                 .rail_index_of_side_eu_resolved(g1, side_eu1, target, &|id| solvers.solver(id))?;
-
             // Not upstream (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): a rail rolled over a smooth far
             // edge of its solver's face, the whole length, lies on the face beyond, which the
             // side edge at the corner does not bound. The rail ends on the next side edge, across
@@ -3721,7 +3810,10 @@ impl FilletBrep {
             // end away from the corner's vertex) is not on the side edge: it is looked for
             // across the cliff's tangent seam there (below). One found behind the corner's
             // vertex stays as any pass takes it.
-            if found && corners.corner(corner)?.roll_over {
+            // Not upstream (#23834): nor is one found there where the end face runs on
+            // tangentially past that far end into a face H (a rib's side into the fillet at its
+            // foot): it is looked for on the edge between the rail's face and H (below).
+            if found && !is_closed {
                 let slack = EFF_ZERO * (1.0 + ivl.length());
                 let far_is_max = edge::start_vertex(target, side_edge)? == cp_vertex;
                 let past_far = if far_is_max {
@@ -3730,7 +3822,28 @@ impl FilletBrep {
                     edgeuse_parameter < ivl.min() - slack
                 };
                 if past_far {
-                    found = false;
+                    let far = if far_is_max {
+                        edge::end_vertex(target, side_edge)?
+                    } else {
+                        edge::start_vertex(target, side_edge)?
+                    };
+                    let tol_deg =
+                        crate::math::rad_to_deg(corners.corner(corner)?.tangency_tol_radians);
+                    let rail_face = self.end_face_run_on_rail_face(
+                        k, target, corners, corner, solvers, g1, rail_index,
+                    )?;
+                    let runs_on = match (far, rail_face) {
+                        (Some(far), Some(rail_face)) => {
+                            crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on(
+                                k, target, side_eu1, far, rail_face, tol_deg,
+                            )?
+                            .is_some()
+                        }
+                        _ => false,
+                    };
+                    if corners.corner(corner)?.roll_over || runs_on {
+                        found = false;
+                    }
                 }
             }
 
@@ -3778,6 +3891,24 @@ impl FilletBrep {
                         };
                     }
                 }
+                // Not upstream (#23834): where the end face runs on tangentially past the side
+                // edge's far end into a face H (a rib's side into the fillet at its foot), the
+                // rail that runs past that end ends on the edge between the rail's face and H
+                let mut run_on = None;
+                if next.is_none() {
+                    let rail_face = self.end_face_run_on_rail_face(
+                        k, target, corners, corner, solvers, g1, rail_index,
+                    )?;
+                    next = match (far, rail_face) {
+                        (Some(far), Some(rail_face)) => {
+                            crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on(
+                                k, target, side_eu1, far, rail_face, tol_deg,
+                            )?
+                        }
+                        _ => None,
+                    };
+                    run_on = next;
+                }
                 if let (Some(next), Some(far)) = (next, far) {
                     if depth >= crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS {
                         return Err(SolidError::blend(
@@ -3787,10 +3918,12 @@ impl FilletBrep {
                             },
                         ));
                     }
-                    self.fillet_vertex_mut(v)?.set_point_class(
+                    let record = self.fillet_vertex_mut(v)?;
+                    record.set_point_class(
                         crate::intersect::point_class::PointClassType::Edgeuse,
                         Some(EntityRef::Edgeuse(next)),
                     );
+                    record.set_end_face_run_on(run_on);
                     return self.calc_rail_int_edgeuse_with_solvers(
                         k,
                         v,

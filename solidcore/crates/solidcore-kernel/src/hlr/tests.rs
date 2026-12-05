@@ -5161,6 +5161,53 @@ fn surface_groups_match_comparing_every_pair_and_preparing_can_be_cancelled() {
     ));
 }
 
+/// A prepared body's heap estimate counts its trims' boundaries, which grow with its holes,
+/// not with its size: sixteen holes hold more than four times what four do, and a box far less.
+#[test]
+fn a_prepared_bodys_heap_grows_with_its_trims() {
+    let bytes = |b: &Brep| prepare(b, &Options::default()).unwrap().heap_bytes();
+    let (box_, four, sixteen) = (
+        bytes(&cuboid([0.; 3], [40., 40., 2.])),
+        bytes(&holed_plate(2, 10., 3., 2.)),
+        bytes(&holed_plate(4, 10., 3., 2.)),
+    );
+    assert!(box_ * 10 < four, "{box_} {four}");
+    assert!(sixteen > 3 * four, "{four} {sixteen}");
+    // Each hole's two rims are sampled at `trim_samples` chords at least, in space and in the chart.
+    let rims = 2 * 16 * Options::default().trim_samples;
+    assert!(sixteen >= rims * size_of::<(Vec3, Vec3)>(), "{sixteen}");
+}
+
+/// A prepared body's heap estimate counts what its curves and surfaces own, not only its trims
+/// (SolidCraft #26295's review): a spline edge's control points and Bézier pieces, and a spline
+/// patch's net and sample grid, on top of the trims and the entries.
+#[test]
+fn a_prepared_bodys_heap_counts_its_curves_and_surfaces() {
+    let n = 1000;
+    let points: Vec<[f64; 4]> = (0..n).map(|i| [i as f64, (i % 7) as f64, 0., 1.]).collect();
+    let mut knots = vec![0.; 4];
+    knots.extend((1..n - 3).map(|i| i as f64));
+    knots.extend([(n - 3) as f64; 4]);
+    let spline = C3::Spline {
+        degree: 3,
+        pieces: spline::pieces(&knots, &points),
+        knots,
+        points,
+    };
+    let C3::Spline { pieces, .. } = &spline else {
+        unreachable!()
+    };
+    assert!(!pieces.is_empty());
+    assert!(
+        spline.heap_bytes() >= n * size_of::<[f64; 4]>() + pieces.len() * 4 * size_of::<[f64; 4]>()
+    );
+    let def = prepare(&twisted_patch(), &Options::default()).unwrap();
+    let face = &def.faces[0];
+    let surface = face.surface.heap_bytes();
+    assert!(matches!(face.surface, S3::Nurbs(_)) && surface > 0);
+    assert!(def.heap_bytes() >= face.trim.heap_bytes() + surface);
+}
+
 #[test]
 fn the_chord_grid_finds_what_a_scan_of_every_chord_finds() {
     // The plate's top face: 16 circles and a square, thousands of chords.
@@ -6938,8 +6985,8 @@ fn a_crowded_cell_finds_what_testing_every_pair_finds() {
             .collect()
     };
     let (mut fine, mut every) = (tracks(), tracks());
-    let (found, tests) = crossings_past(&mut fine, &ctx, CROWDED).unwrap();
-    let (found_every, tests_every) = crossings_past(&mut every, &ctx, usize::MAX).unwrap();
+    let (found, tests) = crossings_past(&mut fine, &ctx, CROWDED, false).unwrap();
+    let (found_every, tests_every) = crossings_past(&mut every, &ctx, usize::MAX, false).unwrap();
     // Each pair of circles crosses twice and each line crosses the twelve circles of its row
     // twice: 216 places, some of them at a chord's end and so met by both chords there.
     assert!(
@@ -7001,8 +7048,11 @@ fn chords_long_for_the_finer_grid_are_tested_as_before() {
             .collect()
     };
     let (mut fine, mut every) = (tracks(), tracks());
-    let found = crossings_past(&mut fine, &ctx, CROWDED).unwrap();
-    assert_eq!(found, crossings_past(&mut every, &ctx, usize::MAX).unwrap());
+    let found = crossings_past(&mut fine, &ctx, CROWDED, false).unwrap();
+    assert_eq!(
+        found,
+        crossings_past(&mut every, &ctx, usize::MAX, false).unwrap()
+    );
     // Every pair of the 201 lines, once.
     assert_eq!(found.1, 201 * 200 / 2);
     let splits = |tracks: &[Track]| -> Vec<Vec<u64>> {
@@ -7014,10 +7064,149 @@ fn chords_long_for_the_finer_grid_are_tested_as_before() {
     assert_eq!(splits(&fine), splits(&every));
 }
 
+/// Curves that lie on each other are not tested against each other (SolidCraft #26049's limit):
+/// thirty circles in one place, as a part stacked thirty deep shows them along its axis, with
+/// two lines across them and a circle that crosses them. Every circle is split where the lines
+/// and the other circle cross it, at the same parameters to the bit as when every pair of chords
+/// is tested; what that testing adds is splits at the circles' own ends, where they close, which
+/// cut nothing. The tests are a small part.
+#[test]
+fn curves_lying_on_each_other_are_split_as_one_curve_is() {
+    let def = prepare(&cuboid([0.; 3], [1.; 3]), &Options::default()).unwrap();
+    let scene = [identity(0, [0.; 3])];
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let defs = [def];
+    let ctx = context(&defs, &scene, &view, &Options::default(), &never).unwrap();
+    let tau = std::f64::consts::TAU;
+    let (r, chords) = (5., 300usize);
+    let circle = |o: Vec3| C3::Arc {
+        o,
+        x: Vec3::new(1., 0., 0.),
+        y: Vec3::new(0., 1., 0.),
+        r: [r, r],
+        range: [0., tau],
+    };
+    let mut curves: Vec<C3> = (0..30).map(|_| circle(Vec3::ZERO)).collect();
+    curves.push(circle(Vec3::new(6., 1., 0.)));
+    curves.push(C3::Line {
+        a: Vec3::new(-8., -1.3, 0.),
+        b: Vec3::new(9., 2.1, 0.),
+    });
+    curves.push(C3::Line {
+        a: Vec3::new(-7., 3.7, 0.),
+        b: Vec3::new(8., -4.4, 0.),
+    });
+    let sag = r * (1. - det::cos(0.5 * tau / chords as f64));
+    let tracks = || -> Vec<Track> {
+        curves
+            .iter()
+            .map(|curve| {
+                let (n, range, sag) = match curve {
+                    C3::Line { .. } => (1, [0., 1.], 0.),
+                    _ => (chords, [0., tau], sag),
+                };
+                Track {
+                    placement: 0,
+                    curve,
+                    range,
+                    source: Source::Edge {
+                        edge: 0,
+                        tangent: false,
+                    },
+                    acc: CurveAccuracy::Analytic,
+                    own: Vec::new(),
+                    bound: 0.,
+                    own_eps: 1e-6,
+                    samples: (0..=n)
+                        .map(|k| range[0] + (range[1] - range[0]) * k as f64 / n as f64)
+                        .map(|t| (t, view.screen(curve.at(t))))
+                        .collect(),
+                    sags: vec![sag; n],
+                    splits: Vec::new(),
+                }
+            })
+            .collect()
+    };
+    let (mut grouped, mut every) = (tracks(), tracks());
+    let (_, tests) = crossings_past(&mut grouped, &ctx, CROWDED, true).unwrap();
+    let (_, tests_every) = crossings_past(&mut every, &ctx, CROWDED, false).unwrap();
+    // A track's splits in order, without those at its own ends.
+    let inner = |t: &Track| -> Vec<u64> {
+        let mut splits: Vec<f64> = t
+            .splits
+            .iter()
+            .copied()
+            .filter(|s| *s != t.range[0] && *s != t.range[1])
+            .collect();
+        splits.sort_by(f64::total_cmp);
+        splits.iter().map(|s| s.to_bits()).collect()
+    };
+    for (g, e) in grouped.iter().zip(&every) {
+        assert_eq!(inner(g), inner(e));
+    }
+    // Each of the thirty circles is crossed twice by each line and twice by the other circle.
+    assert!(
+        grouped.iter().take(30).all(|t| inner(t).len() == 6),
+        "{:?}",
+        inner(&grouped[0])
+    );
+    assert!(tests * 20 < tests_every, "{tests} of {tests_every}");
+}
+
+/// The pair budget counts what the search lists, the chords it then leaves out too (SolidCraft
+/// #26230): 40,000 short lines in two groups that lie on each other, in two places of one cell.
+/// Every line of one group would list every later line of the other before leaving it out,
+/// about 800 million places for no pair tested, and the budget refuses it before the search.
+#[test]
+fn the_pair_budget_counts_the_places_listed() {
+    let def = prepare(&cuboid([0.; 3], [1.; 3]), &Options::default()).unwrap();
+    let scene = [identity(0, [0.; 3])];
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let defs = [def];
+    let ctx = context(&defs, &scene, &view, &Options::default(), &never).unwrap();
+    // One line sets the scene's extent; the two groups lie in the grid's first cell.
+    let mut curves = vec![C3::Line {
+        a: Vec3::ZERO,
+        b: Vec3::new(40., 40., 0.),
+    }];
+    for at in [0.01, 0.03] {
+        curves.extend((0..20_000).map(|_| C3::Line {
+            a: Vec3::new(at, 0.01, 0.),
+            b: Vec3::new(at + 0.001, 0.011, 0.),
+        }));
+    }
+    let mut tracks: Vec<Track> = curves
+        .iter()
+        .map(|curve| Track {
+            placement: 0,
+            curve,
+            range: [0., 1.],
+            source: Source::Edge {
+                edge: 0,
+                tangent: false,
+            },
+            acc: CurveAccuracy::Analytic,
+            own: Vec::new(),
+            bound: 0.,
+            own_eps: 1e-6,
+            samples: vec![
+                (0., view.screen(curve.at(0.))),
+                (1., view.screen(curve.at(1.))),
+            ],
+            sags: vec![0.],
+            splits: Vec::new(),
+        })
+        .collect();
+    assert!(matches!(
+        crossings(&mut tracks, &ctx),
+        Err(HlrError::Budget("crossing pair"))
+    ));
+}
+
 /// What the crossing search tests on shapes that crowd its grid (SolidCraft #25781): a plate of
 /// 256 holes seen from the top, where each hole's two rims lie on each other, and 64 pins seen
 /// from the side, eight behind each other. Before a crowded cell had a grid of its own these
-/// tested 8,180,260 and 15,077,952 pairs of chords, for the same crossings.
+/// tested 8,180,260 and 15,077,952 pairs of chords, for the same pieces.
 #[test]
 fn small_curved_features_do_not_test_every_pair_of_their_chords() {
     let top = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
@@ -7031,7 +7220,8 @@ fn small_curved_features_do_not_test_every_pair_of_their_chords() {
         &never,
     )
     .unwrap();
-    assert_eq!(d.stats.crossings, 1056);
+    // Each of the 512 rims and the 12 edges of the block is one piece.
+    assert_eq!(d.lines.iter().map(|l| l.pieces.len()).sum::<usize>(), 524);
     assert!(
         d.stats.crossing_tests < 5_500_000,
         "{}",
@@ -7042,7 +7232,6 @@ fn small_curved_features_do_not_test_every_pair_of_their_chords() {
         .map(|k| identity(0, [(k % 8) as f64 * 10., (k / 8) as f64 * 10., 0.]))
         .collect();
     let d = hidden_lines(&pin, &pins, &side, &Options::default(), &never).unwrap();
-    assert_eq!(d.stats.crossings, 5888);
     assert!(
         d.stats.crossing_tests < 4_500_000,
         "{}",
@@ -7198,8 +7387,8 @@ fn crossings_past_with_wide_and_collinear_splines_matches_brute_force() {
             .collect()
     };
     let (mut fine, mut every) = (make_tracks(), make_tracks());
-    let (found, _) = crossings_past(&mut fine, &ctx, CROWDED).unwrap();
-    let (found_every, _) = crossings_past(&mut every, &ctx, usize::MAX).unwrap();
+    let (found, _) = crossings_past(&mut fine, &ctx, CROWDED, false).unwrap();
+    let (found_every, _) = crossings_past(&mut every, &ctx, usize::MAX, false).unwrap();
     assert_eq!(found, found_every);
     assert!(
         found >= 24 * 3,
