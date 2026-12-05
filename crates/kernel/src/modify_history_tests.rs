@@ -806,6 +806,10 @@ mod smlib {
                 "a face's offset collapses onto a line or point, as the face curves with a radius of 1.5 mm",
             ),
             (
+                typed(Why::VoidsTouch { face: Some(7), at: [0.0, 0.0, 23.0] }),
+                "the kernel refuses the offset: the wall is exactly half the radius of the dome of face 7: its inset ball, kept as a void of its own above that wall, would touch the main cavity at one point (0.0000, 0.0000, 23.0000)",
+            ),
+            (
                 typed(Why::SeamIncidence { face: Some(2), ends: 1, rims: 1 }),
                 "the kernel refuses the offset: the offset of face 2 loses its surface's seam, which meets the face's boundary at 1 end on 1 rim",
             ),
@@ -891,11 +895,14 @@ mod smlib {
 
     /// The crest above refused in a fast run that the evaluation runs again certified: the
     /// refusal is dropped for the certified run's, so no thinner wall is tried for it (each is a
-    /// whole shell); it is the kernel's own refusal, with the same failure code. Run certified,
-    /// or fast with no certified run after it, the hint is tried and named as before.
+    /// whole shell); it is the kernel's own refusal, with the same failure code, and the run says
+    /// its wording depends on its rigor, so the evaluation runs the certified run whatever the
+    /// refusal's kind. Run certified, or fast with no certified run after it (a preview), the
+    /// hint is tried and named as before; the fast one still says its wording is its rigor's (the
+    /// walls it tried were built fast), so a preview does not keep it as the feature's result.
     #[test]
     fn a_fast_shell_refusal_run_again_certified_tries_no_thinner_wall() {
-        use crate::rigor::{Rigor, with_certified_retry, with_rigor};
+        use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
         use solidcore_record::profile::Seg2;
         let top = 399f64.sqrt();
         let start = top.atan2(1.0);
@@ -910,15 +917,19 @@ mod smlib {
         let b = extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap();
         let hinted = offset_backend::shell(&b, &[], 3.0).unwrap_err();
         let hinted_code = crate::failure::code_for(&hinted);
-        let bare = with_rigor(Rigor::Fast, || with_certified_retry(|| offset_backend::shell(&b, &[], 3.0))).unwrap_err();
+        let retry = CertifiedRetry::follows(true);
+        let bare = with_rigor(Rigor::Fast, || offset_backend::shell(&b, &[], 3.0)).unwrap_err();
+        assert!(retry.worded_by_rigor(), "{bare}");
+        drop(retry);
         let e = bare.to_string();
         assert!(!e.contains("builds") && !e.contains("does not fit"), "{e}");
         assert!(hinted_code.is_some(), "{hinted}");
         assert_eq!(crate::failure::code_for(&bare), hinted_code, "{e}");
-        for e in [
-            with_rigor(Rigor::Certified, || with_certified_retry(|| offset_backend::shell(&b, &[], 3.0))).unwrap_err().to_string(),
-            with_rigor(Rigor::Fast, || offset_backend::shell(&b, &[], 3.0)).unwrap_err().to_string(),
-        ] {
+        for (rigor, retried) in [(Rigor::Certified, true), (Rigor::Fast, false)] {
+            let retry = CertifiedRetry::follows(retried);
+            let e = with_rigor(rigor, || offset_backend::shell(&b, &[], 3.0)).unwrap_err().to_string();
+            assert_eq!(retry.worded_by_rigor(), rigor == Rigor::Fast, "{e}");
+            drop(retry);
             assert!(e.contains("shell: a wall of 3 mm does not fit: an edge of the wall closes to nothing"), "{e}");
             assert!(e.contains("a wall of 1.5 mm builds"), "{e}");
         }

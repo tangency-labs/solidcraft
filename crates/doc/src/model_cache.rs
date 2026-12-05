@@ -742,6 +742,11 @@ impl Writer {
         if !st.member_ends.is_empty() {
             r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
         }
+        // A modelled thread is the body's groove, not a cosmetic marking: keep its record so
+        // `model.threads` lists it after the design is opened again (#26387).
+        if !st.modelled_threads.is_empty() {
+            r["modelled_threads"] = serde_json::to_value(&st.modelled_threads).ok()?;
+        }
         self.states.push(r);
         self.state_index.insert(id, self.states.len() - 1);
         Some(self.states.len() - 1)
@@ -1259,6 +1264,17 @@ impl SavedModel {
                 },
                 construct: serde_json::from_value(field("construct")?).map_err(invalid)?,
                 threads: ids("threads", threads.len())?.into_iter().filter_map(|i| threads.get(i).cloned()).collect(),
+                // Older saved models have none: they were cut before the thread was recorded.
+                modelled_threads: match s.get("modelled_threads") {
+                    Some(v) => {
+                        let map: BTreeMap<u64, Vec<ThreadInfo>> = serde_json::from_value(v.clone()).map_err(invalid)?;
+                        if map.values().any(|threads| threads.len() > MAX_ITEMS) {
+                            return Err(bad("saved model: modelled threads"));
+                        }
+                        map
+                    }
+                    None => BTreeMap::new(),
+                },
                 // Kept since frame trims (#4003); a model saved before keeps no members.
                 frame_members: match s.get("frame_members") {
                     None => Vec::new(),
