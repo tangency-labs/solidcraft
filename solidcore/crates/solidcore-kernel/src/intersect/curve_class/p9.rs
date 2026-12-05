@@ -312,9 +312,12 @@ fn touch_gap(
 /// run together along the range (an overlap), cross at an angle, even twice within the
 /// range, or only come near each other keep it.
 ///
-/// Whether the range is a touch is decided from the geometry alone; every evaluation and
-/// drop is at a parameter inside the solve's own range on the source, or inside
+/// Whether the range is a touch is decided from the geometry alone: curves that have no
+/// second derivative ([`has_curvature`]) are not tried, and every evaluation and drop is
+/// at a parameter inside the solve's own range on the source, or inside
 /// `target_interval` on the target, where the solve has evaluated both curves already.
+/// A drop that reports no foot, or derivatives that are not finite, are outcomes of the
+/// geometry (no touch can be shown there), not errors, and keep the range.
 ///
 /// # Errors
 ///
@@ -329,7 +332,12 @@ fn collapse_tangent_touch<S>(
     tolerance: f64,
     s: &mut Solution<S>,
 ) -> Result<()> {
-    if s.solution_type != SolutionType::RangeOfValues || tolerance.is_nan() || tolerance <= 0.0 {
+    if s.solution_type != SolutionType::RangeOfValues
+        || tolerance.is_nan()
+        || tolerance <= 0.0
+        || !has_curvature(source)
+        || !has_curvature(target)
+    {
         return Ok(());
     }
     let (t0, t1) = (s.start.param(0)?, s.end.param(0)?);
@@ -399,6 +407,16 @@ fn collapse_tangent_touch<S>(
     s.start.solution_value = gap;
     s.end = SolutionEnd::new();
     Ok(())
+}
+
+/// Whether `curve` evaluates its second derivative, so a touch on it can be told from a
+/// crossing by curvature: a composite curve has no evaluation of its own (its pieces do)
+/// and a tangent field gives only its first derivative. A range on either stays a range.
+fn has_curvature(curve: &Curve) -> bool {
+    !matches!(
+        curve.kind(),
+        CurveKind::Composite(_) | CurveKind::TangentField(_)
+    )
 }
 
 /// The unit tangent and the curvature vector of `curve` at `t`, from the left or the
@@ -1777,5 +1795,16 @@ mod tests {
             collapse_tangent_touch(&k, &circle, &secant, &span, 4e-5, &mut s).unwrap();
             assert_eq!(s, before, "a secant at height {h} collapsed to a point");
         }
+        // Below the floor the lens is no deeper than a touch's own gap may be: the curves
+        // stay within 2e-7 of each other between the crossings, and the range is a touch.
+        let h = 2e-7_f64;
+        let shallow = line(Vec3::new(-5., h, 0.), Vec3::new(1., 0., 0.), 10.);
+        let a = det::acos(1. - (h + 4e-5) / 10.);
+        let mut s = range(
+            [on_circle(-a), on_circle(a)],
+            [5. - 10. * det::sin(a), 5. + 10. * det::sin(a)],
+        );
+        collapse_tangent_touch(&k, &circle, &shallow, &span, 4e-5, &mut s).unwrap();
+        assert_eq!(s.solution_type, SolutionType::SingleValue);
     }
 }
