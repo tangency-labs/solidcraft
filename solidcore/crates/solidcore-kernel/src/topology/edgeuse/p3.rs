@@ -2301,6 +2301,21 @@ fn refit_raising_trim(
 /// fc0000, bounds 0.43 and 8.7e-3 for trims 1.2e-6 from their edges by dense samples); raising
 /// the edge to it would leave a body the check refuses, the edit refused with it.
 ///
+/// Not upstream (#23139): where `upstream`'s raise is small (at most [`SMALL_RAISE`] of the
+/// tolerance), the bound gets [`SMALL_RAISE_PIECES`] pieces while it may still be at most half
+/// the tolerance; one they do not close is not enclosed, and the raise is `upstream`'s, as
+/// for any trim that is not enclosed. A sampled distance just below half the tolerance raises
+/// nothing, and `B` is not computed. One just above can save only what `upstream`'s raise
+/// adds, a few percent, and its `B`, where it is below half the tolerance at all, lies about
+/// as close below it: a gap the bisection closes only with pieces that fine. A loft of
+/// 40-point sections cut in three and thickened dropped the trims of its cut edges 4.92e-6
+/// from them at equal parameters (1.5e-6 as sets), sampled as 5.10e-6, for a tolerance of
+/// 1e-5 (the uncut loft's trims: sampled up to 4.96e-6, so none proved). It proved eight of
+/// them within 5e-6, two of those on the offsets' certified nets with 16,352 pieces each, to
+/// keep the edges from 1.02e-5. A bound with an end value above half the tolerance is past
+/// the budget's reach ([`trim_deviation_bound`]'s `budget`) and runs on as without it: the
+/// proved `B` then raises as above.
+///
 /// Not covered: where `upstream` raises nothing, `B` is not computed, and an edge whose trim
 /// lies farther than its tolerance keeps it (as upstream); bounding every refit trim there
 /// is a follow-up. Nor is a trim whose `B` is past the B-rep check's limit: tightening that
@@ -2337,9 +2352,12 @@ pub fn trim_raise_distance(
     // plus its evaluation's slack, as the stitch's cover bounds it: [`line_trim_bound`])
     let over = (crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance()).max(2.0 * upstream);
     let bounds = [0.5 * tol, over];
+    // (a raise of a few percent is not worth a bisection to its limit: above)
+    let small = 2.0 * upstream <= (1.0 + SMALL_RAISE) * tol;
+    let budget = small.then_some(SMALL_RAISE_PIECES);
     let bound = match trim.kind() {
         CurveKind::Line(l) => line_trim_bound(k, b, eu, l, fit, bounds)?,
-        _ => trim_deviation_bound(k, b, eu, trim, fit, bounds, None)?,
+        _ => trim_deviation_bound(k, b, eu, trim, fit, bounds, budget)?,
     };
     let raise_by = match bound {
         Some(bound) if bound.is_finite() => bound,
@@ -2378,6 +2396,16 @@ pub fn trim_raise_distance(
         _ => Ok(upstream),
     }
 }
+
+/// The largest raise, as a share of the edge's tolerance, that [`trim_raise_distance`] takes
+/// from upstream's sampled distance once [`SMALL_RAISE_PIECES`] pieces have not proved the
+/// trim within half the tolerance: three times the 2% by which a dropped trim's sampled
+/// distance was seen to pass half the tolerance (#23139).
+const SMALL_RAISE: f64 = 1.0 / 16.0;
+
+/// The pieces [`trim_raise_distance`] gives the bound of a trim whose raise is small
+/// ([`SMALL_RAISE`]): the bisection's first 32 pieces halved twice (32 + 64 + 128 = 224).
+const SMALL_RAISE_PIECES: usize = 256;
 
 /// Not upstream (#18166): whether the tolerance `lowered` covers the proved distance `bound`
 /// plus the evaluation rounding of `e`'s curve (`sqrt 3` times the larger

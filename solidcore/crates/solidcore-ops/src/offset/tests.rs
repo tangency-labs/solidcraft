@@ -4431,6 +4431,65 @@ fn a_cut_loft_thickens_with_the_uncut_ones_edge_tolerances() {
     assert!(split <= uncut, "cut {split:e} mm, uncut {uncut:e} mm");
 }
 
+/// #23139's loft as a design draws it finer: each section of [`DOME_SECTIONS`] with 40 control
+/// points round its superellipse of exponent 2.6, kept to two decimals. Points 10 and 30 lie
+/// on x = 0 with their neighbours mirrored across it.
+#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
+fn fine_dome() -> Body {
+    // (y, half-width, height above z = 0, height below)
+    let sections = [
+        (0.0, 190.0, 95.0, 75.0),
+        (66.0, 200.0, 100.0, 105.0),
+        (160.0, 190.0, 90.0, 100.0),
+        (240.0, 150.0, 70.0, 80.0),
+    ]
+    .map(|(y, half, above, below)| {
+        let bulge = |v: f64| v.abs().powf(2.0 / 2.6).copysign(v);
+        // (to two decimals; a zero keeps no sign)
+        let kept = |v: f64| (v * 100.0).round() / 100.0 + 0.0;
+        let cvs: Vec<[f64; 2]> = (0..40_u32)
+            .map(|i| {
+                let (sin, cos) = (2.0 * PI * f64::from(i) / 40.0).sin_cos();
+                let height = if sin >= 0.0 { above } else { below };
+                [kept(half * bulge(cos)), kept(height * bulge(sin))]
+            })
+            .collect();
+        closed_spline_section(&cvs, y)
+    });
+    crate::sweep::loft_sheet(&sections, 3).unwrap().0
+}
+
+/// #23139: a dropped UV trim's sampled distance from its edge can land within a few percent
+/// of half the edge's tolerance, on either side. Just above it the edge would be raised by
+/// those few percent, and the proof that the trim is within half the tolerance after all has
+/// only the same few percent to close in: [`fine_dome`] cut in three and thickened proved eight trims
+/// of its cut edges (4.92e-6 mm from them at equal parameters, sampled 5.10e-6, for edges of
+/// 1e-5) with 53,085 bisection pieces, two of the proofs on the offsets' certified nets with
+/// 16,352 pieces each, where the uncut dome's thicken evaluates 3,724 in all. Such a proof now
+/// stops after 256 pieces and the edge takes the raise: 4,921 pieces. The cut dome thickens
+/// three sheets where the uncut one thickens one, so three times the uncut dome's pieces
+/// bound its own; its edges are within the raise a sampled distance may give without a proof
+/// (a sixteenth) of the uncut dome's.
+#[test]
+fn a_cut_lofts_trims_fitted_at_half_their_edges_tolerance_are_not_bisected_to_the_limit() {
+    all_fixes();
+    let whole = fine_dome();
+    let cut = cut_dome(&whole);
+    let pieces = solidcore::kernel::WorkCounters::trim_bisection_pieces;
+    let (thickened, uncut) = session::counted(pieces, || thicken(&whole, -3.2, false));
+    thickened.unwrap();
+    let (thickened, split) = session::counted(pieces, || thicken(&cut, -3.2, false));
+    thickened.unwrap();
+    assert!(cut.check(crate::CheckLevel::All).unwrap().is_valid());
+    assert!(uncut > 0, "the uncut dome's thicken bisects no trim bound");
+    assert!(split <= 3 * uncut, "cut {split} pieces, uncut {uncut}");
+    let (uncut, split) = (largest_edge_tolerance(&whole), largest_edge_tolerance(&cut));
+    assert!(
+        split <= uncut * (1.0 + 1.0 / 16.0),
+        "cut {split:e} mm, uncut {uncut:e} mm"
+    );
+}
+
 /// The offset statuses as the operations' errors: walls that touch, a wall that folds (with
 /// the largest that works), a vertex moved past an edge's other end; others as the kernel's.
 #[test]
@@ -5286,14 +5345,15 @@ const NARROW_ELLIPSE: [[f64; 2]; 16] = [
 ];
 
 /// The closed uniform cubic spline of the control points `cvs` on the plane y = `y`, as one
-/// curve of its 16 Bézier pieces (`knots` 0..16, each inner one triple), the form SolidCraft
-/// lofts. It starts at the spline's point at control point 2, (P1 + 4 P2 + P3) / 6, and runs
+/// curve of its Bézier pieces, one for each control point (`knots` 0 to their count, each
+/// inner one triple), the form SolidCraft lofts. It starts at the spline's point at control point 2, (P1 + 4 P2 + P3) / 6, and runs
 /// towards control point 1, as SolidCraft traced it: the loft's seam runs from there on the
 /// first section to the same point on the second.
-fn closed_spline_section(cvs: &[[f64; 2]; 16], y: f64) -> Vec<crate::sweep::Curve> {
+fn closed_spline_section(cvs: &[[f64; 2]], y: f64) -> Vec<crate::sweep::Curve> {
+    let n = cvs.len();
     // the control points from 2 backwards: q(j) = P(2 - j), periodically
     let q = |j: usize| {
-        let [x, z] = cvs[(18 - j % 16) % 16];
+        let [x, z] = cvs[(n + 2 - j % n) % n];
         [x, y, z]
     };
     let mix = |w: [f64; 3], p: [[f64; 3]; 3]| -> [f64; 4] {
@@ -5302,19 +5362,20 @@ fn closed_spline_section(cvs: &[[f64; 2]; 16], y: f64) -> Vec<crate::sweep::Curv
         [c(0), c(1), c(2), 1.0]
     };
     let mut points = Vec::new();
-    for j in 0..16 {
+    for j in 0..n {
         // piece j between the knots of q(j) and q(j + 1): its first three Bézier points
-        let (before, here, after) = (q(j + 15), q(j), q(j + 1));
+        let (before, here, after) = (q(j + n - 1), q(j), q(j + 1));
         points.push(mix([1.0, 4.0, 1.0], [before, here, after]));
         points.push(mix([0.0, 2.0, 1.0], [before, here, after]));
         points.push(mix([0.0, 1.0, 2.0], [before, here, after]));
     }
     points.push(points[0]);
+    let pieces = u32::try_from(n).unwrap();
     let mut knots = vec![0.0; 4];
-    for i in 1..16 {
+    for i in 1..pieces {
         knots.extend([f64::from(i); 3]);
     }
-    knots.extend([16.0; 4]);
+    knots.extend([f64::from(pieces); 4]);
     vec![crate::sweep::Curve::Nurbs {
         degree: 3,
         points,

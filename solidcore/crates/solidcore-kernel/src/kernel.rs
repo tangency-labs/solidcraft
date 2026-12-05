@@ -294,6 +294,7 @@ pub struct WorkCounters {
     face_intersections: Cell<u64>,
     same_parameter_bisections: Cell<u64>,
     fitted_trim_bisections: Cell<u64>,
+    trim_bisection_pieces: Cell<u64>,
     band_face_solves: Cell<u64>,
     band_edge_solves: Cell<u64>,
     band_pairs_sampled: Cell<u64>,
@@ -722,6 +723,16 @@ impl WorkCounters {
         self.fitted_trim_bisections.get()
     }
 
+    /// Pieces the bisections of the bounds on a trim's distance from its edge evaluated
+    /// (`query::curve_surface_gap`'s `bound_trim_pair`, behind every such bound: a new trim's
+    /// raise, the stitch's and a move's covers, a boolean's carried trims): the work of the
+    /// costly bounds, where [`WorkCounters::fitted_trim_bisections`] counts them. A bound read
+    /// back from a memo evaluates none. Not the fork's (#23139).
+    #[must_use]
+    pub fn trim_bisection_pieces(&self) -> u64 {
+        self.trim_bisection_pieces.get()
+    }
+
     /// Intersections of a convex blend's section with a face of the part, run to learn whether
     /// the blend cuts the part or breaks through it
     /// (`blend::fillet_executive::session::band_cuts`). Not the fork's (#21434).
@@ -874,6 +885,7 @@ impl WorkCounters {
         self.face_intersections.set(0);
         self.same_parameter_bisections.set(0);
         self.fitted_trim_bisections.set(0);
+        self.trim_bisection_pieces.set(0);
         self.band_face_solves.set(0);
         self.band_edge_solves.set(0);
         self.band_pairs_sampled.set(0);
@@ -992,6 +1004,12 @@ impl WorkCounters {
     pub(crate) fn add_fitted_trim_bisection(&self) {
         self.fitted_trim_bisections
             .set(self.fitted_trim_bisections.get().saturating_add(1));
+    }
+
+    /// Counts `pieces` bisection pieces evaluated while bounding a trim's distance from its edge.
+    pub(crate) fn add_trim_bisection_pieces(&self, pieces: u64) {
+        self.trim_bisection_pieces
+            .set(self.trim_bisection_pieces.get().saturating_add(pieces));
     }
 
     /// Counts one edge or vertex asked whether it is a seam or a pole of a face.
