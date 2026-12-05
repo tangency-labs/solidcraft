@@ -1,0 +1,140 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -203,6 +203,14 @@
+ #[doc(hidden)]
+ pub fn opus_rotor_motion_flux_host(flux_watts: Vec<f32>, step: u32) -> Result<ImageHost> {
+     let caustic = Some(caustic_receiver::Fixture::opus_paired(flux_watts, step)?);
++    let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
++}
++
++/// Internal fixture: a time-varying directional beam at authored Opus pose 12.
++#[doc(hidden)]
++pub fn opus_rotor_light_flux_host(flux_watts: Vec<f32>, yaw_deg: i8) -> Result<ImageHost> {
++    let caustic = Some(caustic_receiver::Fixture::opus_moving_light(flux_watts, yaw_deg)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+     ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
+ }
+--- a/crates/gpu/src/wavefront/caustic_receiver.rs
++++ b/crates/gpu/src/wavefront/caustic_receiver.rs
+@@ -117,6 +117,28 @@
+         Self::from_flux(flux_watts, Screen::OpusPairedY { geometry })
+     }
+ 
++    pub(super) fn opus_moving_light(flux_watts: Vec<f32>, yaw_deg: i8) -> Result<Self> {
++        // This fixture owns an independent one-watt beam, at a frozen
++        // certified rotor pose. A keyframe is admissible only with its own map.
++        let approved = match yaw_deg {
++            -6 => ["b26701e08da18f22f0e9e2d6db4f9f0a03ced828ee864ff981cad6b52b7e475d", "9c97a5db9b910265ab568afa409155d320121b3e4e85ac53b46c3f9019652afd"],
++            -3 => ["6ab30f85c970c1def0ea70c32b1887d26780cb89a0b31c141de9f4feafc146e2", "f27e3d30bfc1380cf5b309886d69836447a42408e83f082edf14c9ccc0ea8e2a"],
++            0 => ["eb3b8158028468d10451e1b5b2fe94b22728feb17329a91a16cf97df6bb81130", "dd7564ad59860bbc3da2bdcf8a95db82ec1322ab3296f6953ed7bfa63a2d512d"],
++            3 => ["33a93cc9f6398091c733f588bb2618c40536edfa7bdc354f8130acf348a311cd", "fe35c751a9b5f8523bfc09f5312948323c74a1ada63ca36452ab5b08b35b5a16"],
++            6 => ["e2ffdc6254375958f0b5a9ccfd09127166975829a3f32ea6808e2bfaa3e707e2", "fb5bc1fd3ae2e440bc0d1a130577485af05cc2669f3bece0829563b19312d45a"],
++            _ => return Err(invalid("paired Opus fixture does not certify this beam angle")),
++        };
++        let mut digest=Sha256::new();
++        for v in &flux_watts {digest.update(v.to_le_bytes());}
++        let hash=format!("{:x}",digest.finalize());
++        if !approved.contains(&hash.as_str()) {
++            return Err(invalid("paired Opus fixture requires the flux map for this beam angle"));
++        }
++        Self::from_flux(flux_watts,Screen::OpusPairedY {
++            geometry: "966608cff5618b50d2d7fa24beea0eb47dd729831a3c662f9a73d1750fa1732e",
++        })
++    }
++
+     pub(super) fn allows_glass(&self) -> bool { matches!(self.screen, Screen::OpusPairedY { .. }) }
+ 
+     fn from_flux(flux_watts: Vec<f32>, screen: Screen) -> Result<Self> {
+--- /dev/null
++++ b/crates/gpu/examples/penumbra_opus_light_sweep.rs
+@@ -0,0 +1,89 @@
++//! Native CAD rotor and receiver sharing a calibrated directional flux pass.
++use serde_json::json;
++use solidcraft_engine::{Session, product_scene};
++use solidcraft_gpu::wavefront;
++use solidcraft_render::{ProductScene,job::{CancelToken,ImageRequest,JobId,JobOptions,Phase,ImageHost}};
++use std::{error::Error,fs,path::Path,time::Duration};
++fn map(p:&Path)->Result<Vec<f32>,Box<dyn Error>> {
++    let bytes=fs::read(p)?;
++    if bytes.len()!=128*128*4 {return Err("wrong map size".into());}
++    Ok(bytes.chunks_exact(4).map(|p|f32::from_le_bytes(p.try_into().unwrap())).collect())
++}
++fn make_receiver(y:f64)->Result<ProductScene,Box<dyn Error>>{
++    let mut scene=Session::default();
++    scene.execute("solid.box",&json!({
++        "length":128,"width":0.2,"height":128,"corner":[-6.,y,40.],"body_name":"Opus rotor directional receiver"
++    }))?;
++    scene.execute("appearance.assign",&json!({"bodies":["Opus rotor directional receiver"],"color":"#ffffff","opacity":1}))?;
++    Ok(product_scene::extract(&scene)?)
++}
++fn render(h:&ImageHost,out:&Path,key:&str,i:u64,s:ProductScene,r:&ImageRequest,p:JobOptions)
++    ->Result<(),Box<dyn Error>> {
++    let prepared=h.prepare_submission(s,r.clone(),p,None,CancelToken::default())?;
++    let task=h.submit_prepared(JobId{session:50,serial:i,generation:1},1,prepared)?;
++    let st=task.wait_timeout(Duration::from_secs(60))?;
++    if st.progress.phase!=Phase::Completed{return Err(format!("{key} {:?}",st.error).into());}
++    let frame=task.frame()?.ok_or("no frame")?;
++    fs::write(out.join(format!("{key}.png")),frame.png())?;
++    fs::write(out.join(format!("{key}.exr")),frame.linear_exr().ok_or("no master")?)?;
++    Ok(())
++}
++
++
++
++fn main()->Result<(),Box<dyn Error>> {
++    use solidcraft_geom::MeshGeom;
++    use solidcraft_kernel_api::Vec3;
++    use solidcraft_render::transmission::Transmission;
++    use solidcraft_viewport::surface::OpaqueSurface;
++    let argv:Vec<_>=std::env::args_os().collect();
++    if argv.len()!=5 {return Err("usage: light DESIGN.sc ATLAS_DIR NEW_OUT all|quick".into());}
++    let bytes=fs::read(&argv[1])?;
++    if bytes.len()>64*1024*1024 {return Err("CAD document is too large".into());}
++    let mut solved=Session::new(solidcraft_io::read_design(&bytes)?);
++    solved.execute("motion.play",&json!({"study":"OPUS IV Audit - glass rotor","step":12}))?;
++    let mut authored=product_scene::extract_where(&solved, |m| m.name=="Rotor - twelve facet convex glass")?;
++    assert_eq!(authored.meshes.len(),1);
++    let mut rotor=authored.meshes.pop().unwrap();
++    rotor.color=[255;3];rotor.opacity=1.;
++    rotor.surface=Some(OpaqueSurface::new(Vec3::new(0.,0.,0.),0.,0.5,1.52)?);
++    rotor.transmission=Some(Transmission::new(Vec3::new(0.0008,0.0008,0.0008),None)?);
++    rotor.faces.clear();
++    let mut scene=make_receiver(-18.)?;
++    scene.bounds=scene.bounds.union(&rotor.mesh.bounds());scene.meshes.push(rotor);
++    let request=|yaw:f64,pitch:f64|->Result<ImageRequest,serde_json::Error>{
++        serde_json::from_value(json!({"width":408,"height":312,"transparent_background":false,
++          "background":[16,20,29],"camera":{"target":[58,-35,104],"yaw":yaw,"pitch":pitch,"distance":230.,"fov":0.65}}))
++    };
++    let r=request(0.30,0.15)?;
++    let p:JobOptions=serde_json::from_value(json!({"samples":48,"seed":37,"max_depth":12,"linear_exr":true,"exposure_ev":13.6,
++        "lighting":{"environment":[0,0,0]}}))?;
++    let inp=Path::new(&argv[2]);
++    let out=Path::new(&argv[3]);fs::create_dir(out)?;
++    let angles:Vec<i8>=match argv[4].to_str() {
++        Some("all")=>vec![-6,-3,0,3,6],Some("quick")=>vec![-6,0,6],
++        _=>return Err("unknown evaluation profile".into()),
++    };
++    let load=|a,quality|map(&inp.join(format!("angle-{a:+}-{quality}-total.f32")));
++    let central=load(0,"reference")?;
++    let mut refusals=0;
++    for (i,yaw) in angles.into_iter().enumerate() {
++        let v=f64::from(yaw)/6.;
++        let moved=request(0.30+v*0.10,0.15-v*0.045)?;
++        let data=load(yaw,"reference")?;
++        assert!(wavefront::opus_rotor_light_flux_host(data.clone(),1).is_err());refusals+=1;
++        if yaw!=0 {assert!(wavefront::opus_rotor_light_flux_host(central.clone(),yaw).is_err());refusals+=1;}
++        let h=wavefront::opus_rotor_light_flux_host(data,yaw)?;
++        let n=i as u64*4+1;
++        render(&h,out,&format!("light-{yaw:+}"),n,scene.clone(),&r,p)?;
++        render(&h,out,&format!("combined-{yaw:+}"),n+1,scene.clone(),&moved,p)?;
++        drop(h);
++        let h=wavefront::opus_rotor_light_flux_host(central.clone(),0)?;
++        render(&h,out,&format!("camera-{yaw:+}"),n+2,scene.clone(),&moved,p)?;
++        drop(h);
++        let h=wavefront::opus_rotor_light_flux_host(load(yaw,"low")?,yaw)?;
++        render(&h,out,&format!("low-{yaw:+}"),n+3,scene.clone(),&r,p)?;
++    }
++    fs::write(out.join("negative-count.txt"),refusals.to_string())?;
++    Ok(())
++}

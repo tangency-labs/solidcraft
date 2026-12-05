@@ -35,6 +35,8 @@ mod light_union_tests;
 mod lighting;
 pub mod linear_exr;
 mod linear_exr_decode;
+#[doc(hidden)]
+pub mod master_derivative;
 pub mod looks;
 #[cfg(feature = "raytrace-cpu")]
 pub(crate) mod output;
@@ -404,6 +406,12 @@ pub trait ImageExecutor: Send + Sync {
     fn preview_samples(&self, _options: JobOptions) -> Option<u32> {
         None
     }
+    /// Optional sparse provisional schedule for registered executors.
+    /// Nonzero ordinals must be increasing and below preview_samples();
+    /// zero is trailing padding. None preserves strict successive passes.
+    fn sparse_preview_passes(&self, _options: JobOptions) -> Option<[u32; 2]> {
+        None
+    }
     fn preview_unavailable_reason(&self, _options: JobOptions) -> Option<&'static str> {
         None
     }
@@ -450,6 +458,27 @@ pub trait ImageExecutor: Send + Sync {
     fn validate_prepared(&self, _scene: &crate::ProductScene, _request: &ImageRequest, _options: JobOptions, cancel: &CancelToken) -> Result<()> {
         cancel.check()
     }
+    /// Optional opaque executor preparation carried privately by ImageHost.
+    /// The existing work reservation must cover this state and all execution
+    /// allocations that overlap its lifetime. Do not retain it outside the job.
+    #[doc(hidden)]
+    fn prepare_executor_input(&self, scene: &crate::ProductScene, request: &ImageRequest, options: JobOptions, cancel: &CancelToken) -> Result<Option<Box<dyn std::any::Any + Send>>> {
+        self.validate_prepared(scene, request, options, cancel)?;
+        Ok(None)
+    }
+    #[doc(hidden)]
+    fn begin_prepared(&self, scene: crate::ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken, prepared: Option<Box<dyn std::any::Any + Send>>) -> Result<Box<dyn ImageWork>> {
+        if prepared.is_some() {
+            return Err(JobError::new(ErrorCode::Internal, "unexpected registered executor preparation"));
+        }
+        self.begin(scene, request, options, cancel)
+    }
+    /// Registered work receives the same identity as the published job and
+    /// scene. Preparation can also be used for preflight, without a job.
+    #[doc(hidden)]
+    fn begin_registered(&self, scene: crate::ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken, prepared: Option<Box<dyn std::any::Any + Send>>, _identity: ExecutionIdentity) -> Result<Box<dyn ImageWork>> {
+        self.begin_prepared(scene, request, options, cancel, prepared)
+    }
     fn begin(&self, scene: crate::ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>>;
 }
 
@@ -459,6 +488,15 @@ pub struct JobId {
     pub session: u64,
     pub serial: u64,
     pub generation: u64,
+}
+
+/// Identity captured by ImageHost from the admitted submission, not inferred
+/// from the camera, owner, or current document when the worker begins.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutionIdentity {
+    pub job: JobId,
+    pub scene_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

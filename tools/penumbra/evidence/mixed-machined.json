@@ -1,0 +1,14 @@
+{
+  "radv": {
+    "relative_l1_left_finish": 0.6917007583365574,
+    "relative_l1_right_finish": 0.7839976137521921,
+    "relative_l1_right_rotation": 1.1191346965219717,
+    "exact_left_after_rotation": true
+  },
+  "software": {
+    "relative_l1_left_finish": 0.7066151485551676,
+    "relative_l1_right_finish": 0.8067893564356146,
+    "relative_l1_right_rotation": 1.165025984443419,
+    "exact_left_after_rotation": true
+  }
+}

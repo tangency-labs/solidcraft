@@ -1,0 +1,173 @@
+--- a/crates/gpu/src/wavefront/closed_mesh.rs
++++ b/crates/gpu/src/wavefront/closed_mesh.rs
+@@ -100,18 +100,106 @@
+     Ok((false, exact_pairs))
+ }
+ 
+-/// Plane identity only excludes a numerically re-hit interface after a bounce.
+-/// It does not replace/interpolate any triangle or weld near-coplanar facets.
+-pub(super) fn plane_ids(input: &[[V3;3]]) -> Vec<f32> {
++// Finite f32 values are signed dyadic rationals. Remove trailing zeroes so
++// the common binary lattice is no finer than the shell actually needs.
++fn dyadic(x: f32) -> Option<(i128, i32)> {
++    let bits = x.to_bits();
++    let exp = (bits >> 23) & 0xff;
++    if exp == 255 { return None; }
++    let fraction = bits & 0x7f_ffff;
++    let m = if exp == 0 { fraction } else { fraction | (1 << 23) };
++    if m == 0 { return Some((0, 0)); } // merge +/- zero
++    let shift = m.trailing_zeros();
++    let signed = i128::from(m >> shift) * if bits >> 31 == 0 { 1 } else { -1 };
++    Some((signed, (exp.max(1) as i32) - 150 + shift as i32))
++}
++
++fn lattice_point(p: V3, common_exp: i32) -> Option<[i128; 3]> {
++    let mut out = [0; 3];
++    for (slot, x) in out.iter_mut().zip(p) {
++        let (m, exp) = dyadic(x)?;
++        if m == 0 { continue; }
++        let shift = u32::try_from(exp - common_exp).ok()?;
++        let bits = i128::BITS - m.abs().leading_zeros();
++        if shift > 40 || bits + shift > 40 { return None; }
++        *slot = m << shift;
++    }
++    Some(out)
++}
++
++fn gcd(mut a: i128, mut b: i128) -> i128 {
++    while b != 0 { (a, b) = (b, a % b); }
++    a
++}
++
++fn plane_key(points: [[i128; 3]; 3]) -> Option<[i128; 4]> {
++    let [a, b, c] = points;
++    let u: [i128; 3] = std::array::from_fn(|i| b[i] - a[i]);
++    let v: [i128; 3] = std::array::from_fn(|i| c[i] - a[i]);
++    // With at most 40 coordinate magnitude bits: edge < 2^41,
++    // component of cross < 2^83, constant < 3*2^123. All fit i128.
++    let mut n = [
++        u[1] * v[2] - u[2] * v[1],
++        u[2] * v[0] - u[0] * v[2],
++        u[0] * v[1] - u[1] * v[0],
++        0,
++    ];
++    let lead = *n.iter().find(|v| **v != 0)?;
++    n[3] = -(n[0] * a[0] + n[1] * a[1] + n[2] * a[2]);
++    let divisor = n.iter().fold(0, |d, v| gcd(d, v.abs()));
++    let signed = if lead < 0 { -divisor } else { divisor };
++    Some(n.map(|v| v / signed))
++}
++
++fn lattice_plane_ids(input: &[[V3; 3]], cancel: &CancelToken) -> Result<Option<Vec<f32>>> {
++    let mut common = None;
++    for vertices in input {
++        cancel.check()?;
++        for &x in vertices.iter().flatten() {
++            let Some((m, e)) = dyadic(x) else { return Ok(None) };
++            if m != 0 { common = Some(common.map_or(e, |best: i32| best.min(e))); }
++        }
++    }
++    let mut planes = BTreeMap::new();
++    let mut ids = Vec::with_capacity(input.len());
++    let exp = common.unwrap_or(0);
++    for &[a,b,c] in input {
++        cancel.check()?;
++        let (Some(a), Some(b), Some(c)) = (lattice_point(a,exp), lattice_point(b,exp), lattice_point(c,exp))
++            else { return Ok(None) };
++        let Some(key) = plane_key([a,b,c]) else { return Ok(None) };
++        let next = planes.len() + 1;
++        ids.push(*planes.entry(key).or_insert(next) as f32);
++    }
++    Ok(Some(ids))
++}
++
++fn robust_plane_ids(input: &[[V3;3]], cancel: &CancelToken) -> Result<Vec<f32>> {
+     let point = |p: V3| Coord3D { x:f64::from(p[0]), y:f64::from(p[1]), z:f64::from(p[2]) };
+     let mut planes: Vec<[Coord3D<f64>;3]> = Vec::new();
+-    input.iter().map(|vertices| {
++    let mut ids = Vec::with_capacity(input.len());
++    for vertices in input {
++        cancel.check()?;
+         let v = vertices.map(point);
+         let id = planes.iter().position(|&[a,b,c]| v.iter().all(|&p| orient3d(a,b,c,p)==0.0))
+             .unwrap_or_else(|| { let i=planes.len(); planes.push(v); i });
+-        (id+1) as f32
+-    }).collect()
+-}
++        ids.push((id+1) as f32);
++    }
++    Ok(ids)
++}
++
++/// Exact plane identity only excludes a numerically re-hit interface after a
++/// bounce. Same first-encounter IDs and winding-independent equality as
++/// orient3d. Fall back for the whole shell if the integer lattice does not fit;
++/// never silently split coplanar faces or use a numeric tolerance.
++pub(super) fn plane_ids(input: &[[V3;3]], cancel: &CancelToken) -> Result<Vec<f32>> {
++    cancel.check()?;
++    match lattice_plane_ids(input, cancel)? {
++        Some(ids) => Ok(ids),
++        None => robust_plane_ids(input, cancel),
++    }
++}
++
+ 
+ pub(super) fn certify(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &CancelToken) -> Result<()> {
+     cancel.check()?;
+@@ -236,7 +324,7 @@
+         let coplanar = [[1.0,0.0,-0.0],[1.0,2.0,0.0],[0.0,2.0,0.0]];
+         let mut tilted = coplanar;
+         tilted[1][2] = 0.0000005;
+-        assert_eq!(plane_ids(&[flat,coplanar,tilted]),[1.0,1.0,2.0]);
++        assert_eq!(plane_ids(&[flat,coplanar,tilted], &CancelToken::default()).unwrap(),[1.0,1.0,2.0]);
+     }
+     #[test]
+     fn rejects_interior_camera() {
+@@ -275,4 +363,35 @@
+         assert!(!single_vertex_cycle(&[7,33,90], &[(7,33),(33,90)],&c).unwrap());
+     }
+ 
+-}
++    #[test]
++    fn exact_plane_keys_match_robust_and_keep_first_seen_ids() {
++        let cancel=CancelToken::default();
++        for exponent in [-149, -100, -16, -1, 0, 15, 60] {
++            let scale = (2f64.powi(exponent)) as f32;
++            let make = |x: f32, y: f32, z: f32| [x*scale,y*scale,z*scale];
++            let p = |offset: f32, x: f32, y: f32| make(x,y,offset+x+2.*y);
++            let f = [p(3.,4.,5.),p(3.,5.,5.),p(3.,4.,6.)];
++            let reverse = [p(3.,1.,-9.),p(3.,3.,-7.),p(3.,3.,-9.)];
++            let offset = [p(4.,4.,5.),p(4.,5.,5.),p(4.,4.,6.)];
++            let tris = [offset, f, reverse, offset];
++            assert_eq!(lattice_plane_ids(&tris,&cancel).unwrap().unwrap(),[1.,2.,2.,1.]);
++            assert_eq!(plane_ids(&tris,&cancel).unwrap(),robust_plane_ids(&tris,&cancel).unwrap());
++        }
++    }
++    #[test]
++    fn exact_plane_key_fallback_for_wide_exponent_and_degeneracy() {
++        let cancel=CancelToken::default();
++        let tiny=f32::from_bits(1);
++        let plane=[[0.,0.,0.],[8.,0.,0.],[0.,8.,0.]];
++        let same=[[tiny,1.,-0.],[1.,2.,0.],[0.,2.,0.]];
++        let distant=[[0.,0.,tiny],[8.,0.,tiny],[0.,8.,tiny]];
++        let tris=[plane,same,distant];
++        assert!(lattice_plane_ids(&tris,&cancel).unwrap().is_none());
++        assert_eq!(plane_ids(&tris,&cancel).unwrap(),[1.,1.,2.]);
++        assert!(lattice_plane_ids(&[plane,[plane[0];3]],&cancel).unwrap().is_none());
++        assert_eq!(plane_ids(&[plane,[plane[0];3]],&cancel).unwrap(),[1.,1.]);
++        cancel.cancel();
++        assert!(plane_ids(&tris,&cancel).is_err());
++    }
++
++}
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -588,7 +588,7 @@
+             let vertices: Vec<_> = triangles[start..].iter().map(|t| t.vertices).collect();
+             if glass.mesh {
+                 closed_mesh::certify(&vertices, glass.eye, glass.lo, glass.hi, cancel)?;
+-                for (t, id) in triangles[start..].iter_mut().zip(closed_mesh::plane_ids(&vertices)) {
++                for (t, id) in triangles[start..].iter_mut().zip(closed_mesh::plane_ids(&vertices, cancel)?) {
+                     t.brush[0] = id; // disjoint from the opaque GGX brush lane
+                 }
+             } else if vertices.len() == 8 {

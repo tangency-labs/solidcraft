@@ -1,0 +1,311 @@
+diff --git a/crates/gpu/src/wavefront/wavefront.wgsl b/crates/gpu/src/wavefront/wavefront.wgsl
+--- a/crates/gpu/src/wavefront/wavefront.wgsl
++++ b/crates/gpu/src/wavefront/wavefront.wgsl
+@@ -621,10 +621,15 @@
+     }
+     let incoming_weight=ray.weight.xyz;
+     var ggx=t.b.w;
++    var metallic=select(0.0,1.0,ggx>0.0);
+     var albedo=t.color.xyz;
+     let v=-ray.d.xyz;
+     // PENUMBRA_TEXTURE_SHADE
+     // PENUMBRA_FIXTURE_SHADE
++    let mixed_metal=metallic>0.0 && metallic<1.0;
++    // Keep endpoint programs and RNG draws unchanged. The conductor and
++    // Lambert terms share the final authored normal and geometry gates.
++    if metallic==0.0 {ggx=0.0;}
+     let ms_blend=select(0.0,smoothstep(0.20,0.30,sqrt(ggx)),t.c.w>0.0);
+     var ggx_frame=SurfaceFrame(n,n,n,vec2<f32>(0));
+     if ggx>0.0 {ggx_frame=make_ggx_frame(n,ggx,t.brush);}
+@@ -644,7 +649,7 @@
+         // A glossy isotropic conductor with a reflected mirror ray landing on the
+         // selected rectangle is the narrow regression-tested footprint. Points,
+         // rough/anisotropic/compensated conductors, and off-panel reflections do not change.
+-        if light.rgb.w>0.0 && area>0.0 && ggx>0.0 && ggx<=0.0625 && t.brush.w==0.0 && ms_blend==0.0 {
++        if !mixed_metal && light.rgb.w>0.0 && area>0.0 && ggx>0.0 && ggx<=0.0625 && t.brush.w==0.0 && ms_blend==0.0 {
+             let ideal=reflect(-v,n);
+             if dot(ideal,n)>0.0 && hit_analytic_rect(ray.hit.xyz,ideal,light).w>0.0 {
+                 proposal_weight=0.5;
+@@ -677,7 +682,11 @@
+                 let end=length(segment);
+                 if end>2.0*EPS {
+                     ray.shadow_segment=vec4(segment/end,end-EPS);
+-                    if ggx>0.0 {
++                    if mixed_metal {
++                        let diffuse=albedo*(cs/PI);
++                        let specular=eval_conductor(ggx_frame,v,omega,albedo)+ggx_multiple(ggx_frame,v,omega,albedo,ms_blend);
++                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*mix(diffuse,specular,metallic)*(f32(count)*geometry),0);
++                    } else if ggx>0.0 {
+                         ray.shadow=vec4(incoming_weight*light.rgb.xyz*(eval_conductor(ggx_frame,v,omega,albedo)+ggx_multiple(ggx_frame,v,omega,albedo,ms_blend))*(f32(count)*geometry),0);
+                     } else {
+                         ray.shadow=vec4(ray.weight.xyz*light.rgb.xyz*(f32(count)*geometry*cs/PI),0);
+@@ -690,7 +699,11 @@
+         let cos_sun=max(0.0,dot(n,camera.sun.xyz));
+         if cos_sun>0.0 && (!use_normals || dot(ng,camera.sun.xyz)>0.0) && any(camera.sun_rgb.xyz>vec3<f32>(0)) {
+             ray.shadow_segment=vec4(camera.sun.xyz,FAR);
+-            if ggx>0.0 {
++            if mixed_metal {
++                let diffuse=albedo*(cos_sun/PI);
++                let specular=eval_conductor(ggx_frame,v,camera.sun.xyz,albedo)+ggx_multiple(ggx_frame,v,camera.sun.xyz,albedo,ms_blend);
++                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*mix(diffuse,specular,metallic),0);
++            } else if ggx>0.0 {
+                 ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*(eval_conductor(ggx_frame,v,camera.sun.xyz,albedo)+ggx_multiple(ggx_frame,v,camera.sun.xyz,albedo,ms_blend)),0);
+             } else {
+                 ray.shadow=vec4(ray.weight.xyz*camera.sun_rgb.xyz*(cos_sun/PI),0);
+@@ -699,7 +712,14 @@
+         }
+     }
+     var rng=ray.state.x;
+-    if ggx>0.0 {
++    var sample_conductor=ggx>0.0;
++    if mixed_metal {
++        // Sample the weighted sum by selecting a closure with its own weight
++        // as probability. The selected closure's coefficient cancels its
++        // selection PDF; its internal directional PDF remains unchanged.
++        sample_conductor=random(&rng)<metallic;
++    }
++    if sample_conductor {
+         if ms_blend>0.0 {
+             let ev=ggx_energy(sqrt(ggx),max(0.0,dot(n,v))).x;
+             let p=ms_blend*clamp(1.0-ev,0.03,0.80);
+@@ -729,6 +749,7 @@
+             ray.weight=vec4(incoming_weight*schlick(albedo,dot(v,h))*g1,1);
+         }
+     } else {
++        if mixed_metal {ray.weight=vec4(incoming_weight*albedo,1);}
+         ray.d=vec4(cosine_direction(n,&rng),0);
+     }
+     ray.state.x=rng;
+diff --git a/crates/gpu/src/wavefront/texture_shade.wgsl b/crates/gpu/src/wavefront/texture_shade.wgsl
+--- a/crates/gpu/src/wavefront/texture_shade.wgsl
++++ b/crates/gpu/src/wavefront/texture_shade.wgsl
+@@ -1,8 +1,9 @@
+     let texture_id=texture_record(t.a.w);
+     if texture_id!=0u {
+         let gradients=wavefront_texture_gradients(texture_id,ng,ray.d.xyz,ray.hit.w,primary_hit);
+-        let mapped=texture_surface(texture_id,albedo,select(0.0,1.0,ggx>0.0),sqrt(ggx),ray.hit.xyz,gradients,false);
++        let mapped=texture_surface(texture_id,albedo,metallic,sqrt(ggx),ray.hit.xyz,gradients,false);
+         albedo=mapped.color;
++        metallic=mapped.metallic;
+         if ggx>0.0 && texture_words[texture_id+16u]!=0u {
+             ggx=mapped.roughness*mapped.roughness;
+         }
+diff --git a/crates/gpu/src/wavefront/textured.rs b/crates/gpu/src/wavefront/textured.rs
+--- a/crates/gpu/src/wavefront/textured.rs
++++ b/crates/gpu/src/wavefront/textured.rs
+@@ -25,10 +25,13 @@
+     // can share the film and BVH, but never owns an opaque texture slot.
+     maps.validate_scene(scene)?;
+     for b in maps.bindings() {
+-        if b.metallic.is_some() {
+-            return Err(invalid("Penumbra mixed metallic map transport is not yet supported"));
+-        }
+         let body = &scene.meshes[b.body_index];
++        // The authored conductor supplies the same validated alpha and color
++        // used by the pure-metal lane. Map values blend it with Lambert; a
++        // non-conductor base has no lowerable GGX alpha in this narrow model.
++        if b.metallic.is_some() && (!body.surface.is_some_and(|s| s.metallic() == 1.0) || !body.faces.is_empty()) {
++            return Err(invalid("Penumbra metallic maps require a pure-conductor base without face overrides"));
++        }
+         if b.roughness.is_some() && (!body.surface.is_some_and(|s| s.metallic() == 1.0) || !body.faces.is_empty()) {
+             return Err(invalid("Penumbra roughness maps require a pure conductor without face overrides"));
+         }
+@@ -36,7 +39,7 @@
+         if (p[0] - origin.x).abs() > 10_000.0 || (p[1] - origin.y).abs() > 10_000.0 || (p[2] - origin.z).abs() > 10_000.0 {
+             return Err(scene_error("Penumbra map origin is outside the camera-relative coordinate envelope"));
+         }
+-        for m in [&b.base_color, &b.normal, &b.roughness].into_iter().flatten() {
++        for m in [&b.base_color, &b.normal, &b.roughness, &b.metallic].into_iter().flatten() {
+             if m.dimensions().into_iter().any(|d| d > MAX_DIMENSION) {
+                 return Err(invalid("Penumbra planar maps are limited to 1024 texels per axis"));
+             }
+diff --git a/crates/gpu/examples/penumbra_planar_maps.rs b/crates/gpu/examples/penumbra_planar_maps.rs
+--- a/crates/gpu/examples/penumbra_planar_maps.rs
++++ b/crates/gpu/examples/penumbra_planar_maps.rs
+@@ -80,7 +80,7 @@
+     assert!(white == zero, "zero normal strength changed data");
+     let mut bad = p.clone();
+     bad["raytrace"]["textures"][0]["metallic_linear"] = json!(maps.join("roughness-constant.png"));
+-    rejects(&mut s, &bad, "mixed metallic map transport")?;
++    rejects(&mut s, &bad, "pure-conductor base without face overrides")?;
+     let mut bad = p.clone();
+     bad["raytrace"]["textures"][0]["roughness_linear"] = json!(maps.join("roughness-constant.png"));
+     rejects(&mut s, &bad, "pure conductor without face overrides")?;
+@@ -158,7 +158,7 @@
+         out.join("planar-map-receipt.json"),
+         serde_json::to_vec_pretty(&json!({
+             "base_normal_cache_receipts":measured,"zero_normal_strength_exact":true,
+-            "unsupported_metallic_roughness_and_wrong_identity_rejected":true,
++            "unsupported_matte_metallic_roughness_and_wrong_identity_rejected":true,
+             "distinct_embedded_maps_after_reopen":3,
+         }))?,
+     )?;
+diff --git a/crates/gpu/examples/penumbra_metalness_map.rs b/crates/gpu/examples/penumbra_metalness_map.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/gpu/examples/penumbra_metalness_map.rs
+@@ -0,0 +1,164 @@
++//! Native CAD map qualification without modifying a shipping renderer.
++use serde_json::{Value, json};
++use solidcraft_engine::{
++    Session,
++    render_preparation::{Kind, finish_retained, prepare},
++};
++use solidcraft_gpu::wavefront;
++use solidcraft_render::job::{CancelToken, CpuHost, JobId, Phase};
++use std::{error::Error, fs, path::Path, time::Duration};
++
++fn capture(s: &mut Session, p: &Value, o: &Path, k: &str) -> Result<(Vec<u8>, Vec<u8>), Box<dyn Error>> {
++    let checked = s.execute("render.preflight", p)?;
++    assert_eq!(checked["resolved"]["executor"], wavefront::EXECUTOR_ID);
++    let mut capsule = prepare(s.scratch(), Kind::Start, p.clone(), CancelToken::default())?;
++    let submitted = finish_retained(s, &mut capsule)?;
++    let id: JobId = serde_json::from_value(submitted["job"].clone())?;
++    let h = s.render_job_handle(id)?;
++    let status = h.wait_timeout(Duration::from_secs(120))?;
++    if status.progress.phase != Phase::Completed {
++        return Err(format!("{k}: {:?}", status.error).into());
++    }
++    let frame = h.frame()?.ok_or("missing frame")?;
++    let png = frame.png().to_vec();
++    let exr = frame.linear_exr().ok_or("missing master")?.to_vec();
++    fs::write(o.join(format!("{k}.png")), &png)?;
++    fs::write(o.join(format!("{k}.exr")), &exr)?;
++    fs::write(o.join(format!("{k}.json")), serde_json::to_vec_pretty(&status)?)?;
++    Ok((png, exr))
++}
++fn rejects(s: &mut Session, p: &Value, part: &str) -> Result<(), Box<dyn Error>> {
++    for command in ["render.preflight", "render.start"] {
++        match s.execute(command, p) {
++            Err(e) if e.to_string().contains(part) => (),
++            o => return Err(format!("expected {part} refusal for {command}, got {o:?}").into()),
++        }
++    }
++    Ok(())
++}
++fn bind() -> Value {
++    json!({"body_index":0,"body_name":"Ceramic tile","base_color_mode":"replace",
++           "frame":{"origin":[0,0,4],"u":[40,0,0],"v":[0,40,0]}})
++}
++fn finish(scene: &mut Session, color: &str, metallic: f64, roughness: f64) -> Result<(), Box<dyn Error>> {
++    scene.execute(
++        "appearance.assign",
++        &json!({"bodies":["Ceramic tile"],"color":color,"opacity":1.0,
++        "pbr":{"metallic":metallic,"roughness":roughness,"dielectric_ior":if metallic == 0.0 { 1.0 } else { 1.5 }}}),
++    )?;
++    Ok(())
++}
++fn main() -> Result<(), Box<dyn Error>> {
++    let a: Vec<_> = std::env::args_os().collect();
++    if a.len() != 3 {
++        return Err("usage: penumbra_metalness_map MAP_DIRECTORY NEW_OUTPUT_DIRECTORY".into());
++    }
++    let maps = fs::canonicalize(&a[1])?;
++    fs::create_dir(&a[2])?;
++    let out = fs::canonicalize(&a[2])?;
++    let mut scene = Session::default();
++    scene.set_render_job_host(Some(CpuHost::cooperative()))?;
++    scene.register_render_job_host(wavefront::host()?)?;
++    scene.execute("solid.box", &json!({"length":40,"width":40,"height":4,"body_name":"Ceramic tile"}))?;
++    let color = "#c6a567";
++    let roughness = 0.6;
++    let base = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":24,"max_depth":1,
++        "seed":37,"linear_exr":true,"metal_energy_compensation":true,
++        "lighting":{"environment":[0,0,0],"directional_lights":[{"direction":[0.48,0,0.8772684879],"color":[1,0.9,0.8],"intensity":2.2}]},
++        "settings":{"width":73,"height":73,"camera":{"target":[20,20,4],"yaw":0.0,"pitch":std::f64::consts::FRAC_PI_2,"distance":60,"fov":0.0}}});
++    let binding = |file:&str| {
++        let mut b=bind();
++        b["metallic_linear"]=json!(maps.join(file));
++        b
++    };
++    let mut spatial=base.clone();
++    finish(&mut scene,color,0.0,roughness)?;
++    let matte=capture(&mut scene,&base,&out,"direct-matte")?;
++    let mut rejected=base.clone();
++    rejected["raytrace"]=json!({"textures":[binding("metal50.png")]});
++    rejects(&mut scene,&rejected,"pure-conductor base without face overrides")?;
++    finish(&mut scene,color,1.0,roughness)?;
++    let metal=capture(&mut scene,&base,&out,"direct-metal")?;
++    spatial["raytrace"]=json!({"textures":[binding("metal0.png")]});
++    assert!(capture(&mut scene,&spatial,&out,"direct-zero")?==matte,"zero is not the direct matte endpoint");
++    spatial["raytrace"]=json!({"textures":[binding("metal100.png")]});
++    assert!(capture(&mut scene,&spatial,&out,"direct-one")?==metal,"white is not the direct conductor endpoint");
++    spatial["raytrace"]=json!({"textures":[binding("metal50.png")]});
++    capture(&mut scene,&spatial,&out,"direct-gray")?;
++    spatial["raytrace"]=json!({"textures":[binding("metal-bands.png")]});
++    capture(&mut scene,&spatial,&out,"direct-bands")?;
++
++    let mut environment=base.clone();
++    environment["samples"]=json!(96);
++    environment["max_depth"]=json!(3);
++    environment["settings"]["width"]=json!(57);
++    environment["settings"]["height"]=json!(57);
++    environment["lighting"]=json!({"environment":[0.23,0.36,0.56]});
++    for seed in [37,791,65_539] {
++        environment["seed"]=json!(seed);
++        let mut mapped=environment.clone();
++        finish(&mut scene,color,0.0,roughness)?;
++        let d=capture(&mut scene,&environment,&out,&format!("indirect-{seed}-matte"))?;
++        finish(&mut scene,color,1.0,roughness)?;
++        let c=capture(&mut scene,&environment,&out,&format!("indirect-{seed}-metal"))?;
++        mapped["raytrace"]=json!({"textures":[binding("metal50.png")]});
++        capture(&mut scene,&mapped,&out,&format!("indirect-{seed}-gray"))?;
++        if seed==37 {
++            mapped["raytrace"]=json!({"textures":[binding("metal0.png")]});
++            assert!(capture(&mut scene,&mapped,&out,"indirect-zero")?==d);
++            mapped["raytrace"]=json!({"textures":[binding("metal100.png")]});
++            assert!(capture(&mut scene,&mapped,&out,"indirect-one")?==c);
++        }
++    }
++
++    scene.execute("solid.box",&json!({"length":118,"width":108,"height":3,"corner":[-39,-34,-3],
++        "body_name":"Display surface","operation":"new"}))?;
++    scene.execute("appearance.assign",&json!({"bodies":["Display surface"],"color":"#3f5276","opacity":1.0}))?;
++    finish(&mut scene, "#568fa8", 1.0, 0.43)?;
++    let mut b=bind();
++    let mut imports=serde_json::Map::new();
++    let temp=out.join("imports");
++    fs::create_dir(&temp)?;
++    for (role,file) in [("base_color_srgb","inlay.png"),("normal_opengl","normal-inlay.png"),
++                        ("roughness_linear","roughness-inlay.png"),("metallic_linear","metal-pattern.png")] {
++        let local=temp.join(file);
++        fs::copy(maps.join(file),&local)?;
++        let digest=solidcraft_engine::doc::render_resources::HdrId::of(&fs::read(&local)?);
++        imports.insert(role.into(),json!({"path":local,"expected_sha256":digest}));
++        b[role]=json!(format!("embedded://{digest}"));
++    }
++    let retained=scene.execute("render.surface.import",&json!({
++        "name":"Penumbra four-map metalness study","set":{"width":300,"height":210,"job":{"method":"gpu_path","options":{}}},
++        "body_index":0,"body_name":"Ceramic tile","frame":b["frame"],"maps":imports,
++        "provenance":{"author":"Penumbra fixture","source":"procedural inlay test","license":"CC0-1.0"}
++    }))?;
++    assert_eq!(retained["self_contained"],true);
++    assert_eq!(retained["resources"].as_array().ok_or("missing four retained resources")?.len(),4);
++    let design=solidcraft_io::write_design_container(&scene.doc)?;
++    fs::write(out.join("metalness-study.solidcraft"),&design)?;
++    for file in ["inlay.png","normal-inlay.png","roughness-inlay.png","metal-pattern.png"] {fs::remove_file(temp.join(file))?;}
++    fs::remove_dir(&temp)?;
++    let mut reopened=Session::new(solidcraft_io::read_design(&design)?);
++    reopened.set_render_job_host(Some(CpuHost::cooperative()))?;
++    reopened.register_render_job_host(wavefront::host()?)?;
++    let mut beauty=base.clone();
++    beauty["settings"]=json!({"width":300,"height":210,"camera":{
++        "target":[20,20,2],"yaw":-0.64,"pitch":0.77,"distance":104,"fov":0.52}});
++    beauty["samples"]=json!(96);
++    beauty["max_depth"]=json!(8);
++    beauty["lighting"]=json!({"environment":[0.22,0.25,0.31],"area_lights":[
++       {"center":[-36,-35,62],"u":[0,18,0],"v":[20,0,0],"radiance":[5.8,4.7,4.2]},
++       {"center":[45,35,52],"u":[0,13,0],"v":[14,0,0],"radiance":[3.2,4.1,5.7]},
++       {"center":[43,-25,37],"u":[-16,0,0],"v":[0,1,7],"radiance":[2,3.2,4.8]}
++    ]});
++    beauty["raytrace"]=json!({"textures":[b]});
++    capture(&mut reopened,&beauty,&out,"material-study")?;
++    beauty["raytrace"]["textures"][0].as_object_mut().unwrap().remove("metallic_linear");
++    capture(&mut reopened,&beauty,&out,"material-control-all-metal")?;
++    fs::write(out.join("receipt.json"),serde_json::to_vec_pretty(&json!({
++        "endpoint_png_exr_exact_direct_and_indirect":true,"matte_metalmap_refused_check_and_start":true,
++        "embedded_maps_reopened":4,"indirect_seeds":[37,791,65_539],"base_roughness":roughness,
++        "transport":"existing Lambert + GGX conductor, not a dielectric lobe"
++    }))?)?;
++    Ok(())
++}

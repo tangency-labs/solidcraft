@@ -1,0 +1,63 @@
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -533,6 +533,7 @@
+     intersect: wgpu::ComputePipeline,
+     shade: wgpu::ComputePipeline,
+     shadow: wgpu::ComputePipeline,
++    bounce: Option<wgpu::ComputePipeline>,
+     sum: wgpu::ComputePipeline,
+     depth: u32,
+     pixels: u32,
+@@ -611,6 +612,22 @@
+             let new="    if camera.dims.w<24u {\n        incoming.ids[i]=i;\n        if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}\n    } else {\n        let offset=atomicAdd(&incoming.size,1u);\n        incoming.ids[offset]=i;\n    }";
+             std::borrow::Cow::Owned(s.replace(old,new))
+         }else{source};
++        let fused=caustic_data.is_some() && std::env::var("PENUMBRA_FIXTURE_FUSED").as_deref()==Ok("1");
++        let source = if fused {
++            let mut s=source.into_owned();
++            for entry in ["intersect","shade","shadow"]{
++                let signature=format!("fn {entry}(@builtin(global_invocation_id) id: vec3<u32>)");
++                let handler=format!("fn bounce_{entry}(id: vec3<u32>)");
++                if !s.contains(&signature){return Err("missing bounce fusion stage".into());}
++                s=s.replace(&signature,&handler);
++                let decoration=format!("@compute @workgroup_size(64)\n{handler}");
++                if !s.contains(&decoration){return Err("missing bounce fusion decoration".into());}
++                s=s.replace(&decoration,&handler);
++                s.push_str(&format!("\n@compute @workgroup_size(64)\n{signature} {{bounce_{entry}(id);}}\n"));
++            }
++            s.push_str("\n@compute @workgroup_size(64)\nfn bounce(@builtin(global_invocation_id) id:vec3<u32>) { bounce_intersect(id); bounce_shade(id); bounce_shadow(id); }\n");
++            std::borrow::Cow::Owned(s)
++        }else{source};
+         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+         let module =
+             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wavefront proof"), source: wgpu::ShaderSource::Wgsl(source) });
+@@ -672,10 +689,11 @@
+         let shade = pipe("shade");
+         let shadow = pipe("shadow");
+         let sum = pipe("accumulate");
++        let bounce=fused.then(||pipe("bounce"));
+         if let Some(error) = pollster::block_on(guard.pop()) {
+             return Err(error.into());
+         }
+-        Ok(Self { gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, intersect, shade, shadow, sum, pixels, depth, adaptive, sample: 0 })
++        Ok(Self { gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, intersect, shade, shadow, bounce, sum, pixels, depth, adaptive, sample: 0 })
+     }
+     fn wait(&self, index: wgpu::SubmissionIndex) -> Result<()> {
+         if let Err(error) = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(Duration::from_secs(30)) }) {
+@@ -701,9 +719,13 @@
+         for b in 0..self.depth {
+             let (bind, next) = if b % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) };
+             encoder.clear_buffer(next, 0, Some(4));
+-            dispatch(&mut encoder, bind, &self.intersect);
+-            dispatch(&mut encoder, bind, &self.shade);
+-            dispatch(&mut encoder, bind, &self.shadow);
++            if let Some(bounce)=&self.bounce {
++                dispatch(&mut encoder, bind, bounce);
++            }else{
++                dispatch(&mut encoder, bind, &self.intersect);
++                dispatch(&mut encoder, bind, &self.shade);
++                dispatch(&mut encoder, bind, &self.shadow);
++            }
+         }
+         dispatch(&mut encoder, &self.even, &self.sum);
+         self.wait(queue.submit([encoder.finish()]))?;

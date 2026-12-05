@@ -1,0 +1,51 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -27,6 +27,9 @@
+ const LIMITS: RenderLimits = RenderLimits { max_dimension: 1024, max_pixels: 524_288, max_scratch_bytes: 256 << 20 };
+ const LIMIT_TRIANGLES: u64 = 150_000;
+ const ATLAS_BENCHMARK_TRIANGLES: u64 = 32_768;
++const BENCHMARK_MAX_PIXELS: u64 = 131_072;
++const BENCHMARK_MAX_SAMPLES: u32 = 48;
++const BENCHMARK_MAX_DEPTH: u32 = 12;
+ const COMBINED_BENCHMARK_TRIANGLES: u64 = 400_000;
+ pub const LARGE_GEOMETRY_BENCHMARK_TRIANGLES: u64 = 750_000;
+ const LARGE_GEOMETRY_BENCHMARK_BYTES: u64 = 768 << 20;
+@@ -137,9 +140,8 @@
+     Ok(out)
+ }
+ 
+-/// Keep the special-purpose admission profiles mutually exclusive. In
+-/// particular a constructor cannot accidentally get large-geometry capacity
+-/// together with the original host's optical features.
++/// Choose exactly one qualification profile. A constructor does not enable
++/// the geometry and atlas relaxations through unrelated flags.
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ enum Workload {
+     Standard,
+@@ -654,7 +656,11 @@
+             } else {
+                 Availability::Unavailable { reason: "experimental Render v2 device is unavailable".into() }
+             },
+-            limits: RenderLimits { max_scratch_bytes:self.memory_limit_bytes(),..LIMITS },
++            limits: RenderLimits {
++                max_pixels: if self.workload.large_atlas() { BENCHMARK_MAX_PIXELS } else { LIMITS.max_pixels },
++                max_scratch_bytes: self.memory_limit_bytes(),
++                ..LIMITS
++            },
+             profiles: [RenderMode::Preview, RenderMode::Final]
+                 .into_iter()
+                 .map(|mode| RenderProfile {
+@@ -693,11 +699,11 @@
+             return Err(JobError::new(ErrorCode::LimitExceeded, "experimental Render v2 geometry is empty or over its admission bound"));
+         }
+         let pixels = u64::from(request.width) * u64::from(request.height);
+-        if triangles > LIMIT_TRIANGLES && (pixels > 131_072 || o.samples > 48 || o.max_depth > 12) {
++        if triangles > LIMIT_TRIANGLES && (pixels > BENCHMARK_MAX_PIXELS || o.samples > BENCHMARK_MAX_SAMPLES || o.max_depth > BENCHMARK_MAX_DEPTH) {
+             return Err(JobError::new(ErrorCode::LimitExceeded,
+                 "Penumbra large-geometry benchmark is limited to 131072 pixels, 48 samples, and 12 bounces"));
+         }
+-        if self.workload.large_atlas() && (pixels > 131_072 || o.samples > 48 || o.max_depth > 12
++        if self.workload.large_atlas() && (pixels > BENCHMARK_MAX_PIXELS || o.samples > BENCHMARK_MAX_SAMPLES || o.max_depth > BENCHMARK_MAX_DEPTH
+             || o.lens.is_some() || scene.has_transmission()) {
+             return Err(JobError::new(ErrorCode::LimitExceeded,
+                 "Penumbra large-atlas benchmark requires opaque pinhole work at up to 131072 pixels, 48 samples, and 12 bounces"));

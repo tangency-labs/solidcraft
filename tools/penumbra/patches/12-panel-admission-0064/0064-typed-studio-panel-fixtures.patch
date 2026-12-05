@@ -1,0 +1,190 @@
+--- a/crates/gpu/src/wavefront/core.rs
++++ b/crates/gpu/src/wavefront/core.rs
+@@ -10,7 +10,7 @@
+ pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+ pub(super) type V3 = [f32; 3];
+ const SHADER: &str = concat!(include_str!("wavefront.wgsl"), "\n", include_str!("smooth_interface.wgsl"), "\n", include_str!("rough_interface.wgsl"));
+-const LIGHT_CAP: usize = 16;
++pub(super) const LIGHT_CAP: usize = 16;
+ pub(super) const TRIANGLE_BYTES: u64 = 144;
+ pub(super) const NODE_BYTES: u64 = 32;
+ 
+@@ -352,6 +352,7 @@
+ 
+ pub(super) struct Device {
+     importance_lights: bool,
++    pub(super) benchmark_panels: Option<Box<[solidcraft_render::job::AreaLight]>>,
+     pub(super) info: wgpu::AdapterInfo,
+     healthy: Arc<AtomicBool>,
+     device: wgpu::Device,
+@@ -367,6 +368,14 @@
+     pub(super) fn open_importance_lights() -> Result<Self> {
+         let mut engine=Self::open_normal()?;
+         engine.importance_lights=true;
++        Ok(engine)
++    }
++    pub(super) fn open_panel_benchmark(
++        panels: Box<[solidcraft_render::job::AreaLight]>, weighted: bool,
++    ) -> Result<Self> {
++        let mut engine=Self::open_normal()?;
++        engine.importance_lights=weighted;
++        engine.benchmark_panels=Some(panels);
+         Ok(engine)
+     }
+     pub(super) fn open_optical_fixture() -> Result<Self> {
+@@ -397,7 +406,7 @@
+             lost.store(false, Ordering::Release);
+             log::warn!("experimental Render v2 device lost ({reason:?}): {message}");
+         });
+-        Ok(Self { info: adapter.get_info(), device, queue, healthy, importance_lights: false })
++        Ok(Self { info: adapter.get_info(), device, queue, healthy, importance_lights: false, benchmark_panels: None })
+     }
+     pub(super) fn supports_texture_storage(&self) -> bool {
+         self.device.limits().max_storage_buffers_per_shader_stage>=7
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -55,6 +55,21 @@
+ #[doc(hidden)]
+ pub fn importance_lights_benchmark_host() -> Result<ImageHost> {
+     let gpu=Arc::new(Device::open_importance_lights().map_err(device_error)?);
++    let layout=Arc::new(LayoutCache::default());
++    ImageHost::with_executor(Arc::new(Executor {
++        gpu, caustic: None, workload: Workload::Standard, layout: Some((layout,true)),
++    }))
++}
++
++/// Isolated native benchmark input, not a document or render request option.
++/// The existing 4-light shared CAD schema remains untouched.
++#[doc(hidden)]
++pub fn studio_panels_benchmark_host(panels: Vec<solidcraft_render::job::AreaLight>, weighted: bool) -> Result<ImageHost> {
++    if panels.is_empty() || panels.len()>core::LIGHT_CAP {
++        return Err(invalid("studio benchmark requires 1..16 rectangular panels"));
++    }
++    for panel in &panels {panel.validate()?;}
++    let gpu=Arc::new(Device::open_panel_benchmark(panels.into_boxed_slice(),weighted).map_err(device_error)?);
+     let layout=Arc::new(LayoutCache::default());
+     ImageHost::with_executor(Arc::new(Executor {
+         gpu, caustic: None, workload: Workload::Standard, layout: Some((layout,true)),
+@@ -767,6 +782,20 @@
+         }
+     }
+     Ok(triangles)
++}
++
++fn benchmark_lighting(o:JobOptions, origin:Vec3, gpu:&Device) -> Result<(Studio,V3,V3)> {
++    let Some(panels)=gpu.benchmark_panels.as_deref() else {return lighting(o,origin);};
++    let Some(studio)=o.lighting else {return Err(invalid("panel benchmark needs explicit empty light settings"));};
++    if studio.sun.is_some() || !studio.directional_lights.is_empty() || !studio.punctual_lights.is_empty()
++        || studio.area_lights.iter().next().is_some() || studio.environment!=[0.;3] {
++        return Err(invalid("panel benchmark owns all light and environment settings"));
++    }
++    let lights=panels.iter().map(|l| Ok(Light::Rectangle {
++        position:bounded(Vec3::new(l.center[0],l.center[1],l.center[2])-origin)?,
++        half_u:l.u.map(|v|v as f32),half_v:l.v.map(|v|v as f32),radiance:l.radiance.map(|v|v as f32),
++    })).collect::<Result<Vec<_>>>()?;
++    Ok((Studio{environment:[0.;3],lights,glossy_direct_mis:true},[0.,0.6,0.8],[0.;3]))
+ }
+ 
+ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
+@@ -915,6 +944,10 @@
+             return Err(device_error("experimental Render v2 device is unavailable"));
+         }
+         check_request(request, o)?;
++        if self.gpu.benchmark_panels.is_some() &&
++            (scene.has_transmission() || request.textures.is_some() || o.lens.is_some()) {
++            return Err(invalid("studio benchmark admits only bounded opaque pinhole scenes without maps"));
++        }
+         if let Some(fixture) = &self.caustic {
+             fixture.validate(scene, request, o)?;
+         }
+@@ -1036,7 +1069,7 @@
+         cancel.check()?;
+         let limits = self.admit(scene, request, o)?;
+         if let Some(maps) = request.textures.as_deref() { textured::certify_dielectric_metallic(maps, scene, cancel)?; }
+-        let (studio, d, rgb) = lighting(o, request.camera.target)?;
++        let (studio, d, rgb) = benchmark_lighting(o, request.camera.target, &self.gpu)?;
+         let mut glass = optical_volumes(scene, request, o, self.workload)?;
+         let _ = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+         let _ = lower_scene_profile(scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
+@@ -1047,7 +1080,7 @@
+     fn begin(&self, scene: ProductScene, request: ImageRequest, o: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
+         let limits = self.admit(&scene, &request, o)?;
+         if let Some(maps) = request.textures.as_deref() { textured::certify_dielectric_metallic(maps, &scene, &cancel)?; }
+-        let (studio, d, rgb) = lighting(o, request.camera.target)?;
++        let (studio, d, rgb) = benchmark_lighting(o, request.camera.target, &self.gpu)?;
+         let mut glass = optical_volumes(&scene, &request, o, self.workload)?;
+         let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
+         let geometry = lower_scene_profile(&scene, request.camera.target, limits.triangles as usize, o.metal_energy_compensation,
+--- /dev/null
++++ b/crates/gpu/examples/penumbra_studio_twelve_panel_bench.rs
+@@ -0,0 +1,70 @@
++//! Native multi-panel direct light proposal qualification.
++use serde_json::json;
++use solidcraft_engine::{Session, product_scene};
++use solidcraft_gpu::wavefront;
++use solidcraft_render::{ProductScene,job::{CancelToken,ImageRequest,JobId,JobOptions,Phase,ImageHost}};
++use std::{error::Error,fs,path::Path,time::Duration};
++
++fn capture(h:&ImageHost,out:&Path,key:&str,i:u64,s:ProductScene,r:&ImageRequest,p:JobOptions)
++    ->Result<(),Box<dyn Error>> {
++    let t=std::time::Instant::now();
++    let prepared=h.prepare_submission(s,r.clone(),p,None,CancelToken::default())?;
++    let task=h.submit_prepared(JobId{session:63,serial:i,generation:1},1,prepared)?;
++    let st=task.wait_timeout(Duration::from_secs(60))?;
++    if st.progress.phase!=Phase::Completed{return Err(format!("{key} {:?}",st.error).into());}
++    let frame=task.frame()?.ok_or("no frame")?;
++    fs::write(out.join(format!("{key}.png")),frame.png())?;
++    fs::write(out.join(format!("{key}.exr")),frame.linear_exr().ok_or("no linear master")?)?;
++    fs::write(out.join(format!("{key}.ms")),format!("{:.3}",t.elapsed().as_secs_f64()*1000.))?;
++    Ok(())
++}
++
++fn panels()->Vec<solidcraft_render::job::AreaLight>{
++    (0..12).map(|i|{
++        let p=if i==3 {190.} else if i==10 {25.} else {1.8};
++        solidcraft_render::job::AreaLight {
++            center:[f64::from(i%4)*19.-28.5,f64::from(i/4)*21.-30.,32.+f64::from(i%3)*3.],
++            u:[2.8,0.,0.],v:[0.,-2.8,0.],radiance:[p,p*0.81,p*0.69],
++        }
++    }).collect()
++}
++fn options(n:u32,seed:u32)->Result<JobOptions,serde_json::Error>{
++    serde_json::from_value(json!({"samples":n,"seed":seed,"max_depth":1,"linear_exr":true,
++       "lighting":{"environment":[0,0,0]}}))
++}
++fn main()->Result<(),Box<dyn Error>> {
++    let args:Vec<_>=std::env::args_os().collect();
++    if args.len()!=3{return Err("usage: native-panels NEW_OUTPUT all|quick".into());}
++    let out=Path::new(&args[1]);fs::create_dir(out)?;
++    let hw=args[2]=="all";
++    if !hw && args[2]!="quick" {return Err("unknown evaluation profile".into());}
++    let l=panels();
++    assert!(wavefront::studio_panels_benchmark_host(vec![l[0];17],true).is_err());
++    let mut invalid=l[0];invalid.radiance=[-1.,0.,0.];
++    assert!(wavefront::studio_panels_benchmark_host(vec![invalid],true).is_err());
++    assert!(serde_json::from_value::<JobOptions>(json!({"lighting":{"area_lights":l}})).is_err());
++    let r:ImageRequest=serde_json::from_value(json!({"width":108,"height":80,"transparent_background":true,"background":[0,0,0],
++       "camera":{"target":[0,0,0],"yaw":0.,"pitch":std::f64::consts::FRAC_PI_2,"distance":76,"fov":0.}}))?;
++    let mut design=Session::default();
++    design.execute("solid.box",&json!({"length":128,"width":128,"height":3,"corner":[-64.,-64.,-3.],"body_name":"Receiver"}))?;
++    let base=product_scene::extract(&design)?;
++    let u=wavefront::studio_panels_benchmark_host(l.clone(),false)?;
++    let w=wavefront::studio_panels_benchmark_host(l.clone(),true)?;
++    let mut nonempty=options(3,37)?;
++    nonempty.lighting=serde_json::from_value(json!({"environment":[0.05,0,0]}))?;
++    assert!(w.prepare_submission(base.clone(),r.clone(),nonempty,None,CancelToken::default()).is_err());
++    let mut j=0;
++    for (name,h) in [("uniform",&u),("weighted",&w)] {
++        for seed in if hw{vec![37,211,587,821]}else{vec![37,211]}{
++            j+=1; capture(h,out,&format!("twelve-{name}-{seed}"),j,base.clone(),&r,options(24,seed)?)?;
++        }
++    }
++    drop(u);drop(w);
++    if hw {
++        for (i,panel) in l.into_iter().enumerate(){
++            let h=wavefront::studio_panels_benchmark_host(vec![panel],false)?;
++            j+=1; capture(&h,out,&format!("twelve-panel-{i:02}"),j,base.clone(),&r,options(256,1021+i as u32*7)?)?;
++        }
++    }
++    Ok(())
++}

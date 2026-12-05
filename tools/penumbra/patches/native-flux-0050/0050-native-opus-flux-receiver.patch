@@ -1,0 +1,143 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -183,6 +183,16 @@
+     ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
+ }
+ 
++/// Same exact Opus rotor reference receiver in its original CAD coordinates.
++/// The independent flux pass owns the only illumination and the scene must
++/// not add a camera-traced direct light for the same beam.
++#[doc(hidden)]
++pub fn opus_rotor_flux_receiver_host(flux_watts: Vec<f32>) -> Result<ImageHost> {
++    let caustic = Some(caustic_receiver::Fixture::opus_rotor(flux_watts)?);
++    let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
++}
++
+ /// Explicit capture for the experimental, pinhole matte pilot, not automatic
+ /// denoising. The returned pixels are tied to the supplied immutable snapshot
+ /// and camera. Do not mix with a separate beauty request or geometry revision.
+@@ -866,7 +876,7 @@
+         }
+         check_request(request, o)?;
+         if let Some(fixture) = &self.caustic {
+-            fixture.validate(scene, request)?;
++            fixture.validate(scene, request, o)?;
+         }
+         if scene.meshes.len() > 4096 || (self.caustic.is_some() && scene.has_transmission()) {
+             return Err(scene_error("experimental Render v2 requires a bounded scene; fixture caustics cannot be combined with glass"));
+--- a/crates/gpu/src/wavefront/caustic_receiver.rs
++++ b/crates/gpu/src/wavefront/caustic_receiver.rs
+@@ -1,7 +1,7 @@
+ //! Experimental external optical pass feeding a certified matte CAD receiver.
+ //! Only the named canonical fixture may consume this texture. The two optical
+ //! stages still run outside ImageHost; no scene light is replaced or inferred.
+-use super::{ImageRequest, ProductScene, Result, bounded, core, invalid, scene_error};
++use super::{ImageRequest, JobOptions, ProductScene, Result, bounded, core, invalid, scene_error};
+ 
+ pub(super) const CENTRE_X: f64 = 14.34129;
+ pub(super) const SIDE: f64 = 0.42;
+@@ -9,41 +9,59 @@
+ const NX: usize = 128;
+ const NAME: &str = "Penumbra receiver";
+ const TOLERANCE: f64 = 2e-6;
++const OPUS_CENTRE: [f64;3] = [58.0,-18.0,104.0];
++const OPUS_SIDE: f64 = 128.0;
++const OPUS_NAME: &str = "Opus rotor directional receiver";
++#[derive(Clone,Copy)]
++enum Screen { LegacyX, OpusRotorY }
+ 
+ pub(super) struct Fixture {
+     flux_watts: Box<[f32]>,
++    screen: Screen,
+ }
+ 
+ impl Fixture {
+-    pub(super) fn new(flux_watts: Vec<f32>) -> Result<Self> {
++    pub(super) fn new(flux_watts: Vec<f32>) -> Result<Self> { Self::from_flux(flux_watts,Screen::LegacyX) }
++    pub(super) fn opus_rotor(flux_watts: Vec<f32>) -> Result<Self> { Self::from_flux(flux_watts,Screen::OpusRotorY) }
++    fn from_flux(flux_watts: Vec<f32>, screen: Screen) -> Result<Self> {
+         if flux_watts.len() != NX * NX
+             || flux_watts.iter().any(|f| !f.is_finite() || !(0.0..=1.0).contains(f))
+-            || flux_watts.iter().map(|&x| f64::from(x)).sum::<f64>() > 1.0
++            || flux_watts.iter().map(|&x| f64::from(x)).sum::<f64>() > if matches!(screen,Screen::OpusRotorY) {1.0+1e-8} else {1.0}
+         {
+             return Err(invalid("optical fixture requires a 128×128 photon flux map bounded by 1 watt"));
+         }
+-        Ok(Self { flux_watts: flux_watts.into_boxed_slice() })
++        Ok(Self { flux_watts: flux_watts.into_boxed_slice(), screen })
+     }
+ 
+-    pub(super) fn validate(&self, scene: &ProductScene, request: &ImageRequest) -> Result<()> {
++    pub(super) fn validate(&self, scene: &ProductScene, request: &ImageRequest, opts: JobOptions) -> Result<()> {
++        let opus=matches!(self.screen,Screen::OpusRotorY);
++        if opus && !opts.lighting.is_some_and(|l| l.environment == [0.;3]
++                && l.sun.is_none() && l.punctual_lights.is_empty()
++                && l.area_lights.iter().next().is_none() && l.directional_lights.is_empty()) {
++            return Err(invalid("Opus directional receiver owns all lighting; camera lights must be explicitly empty"));
++        }
+         let [body] = scene.meshes.as_slice() else {
+             return Err(scene_error("optical fixture does not admit multiple CAD bodies"));
+         };
+-        if body.name != NAME
++        if body.name != if opus {OPUS_NAME} else {NAME}
+             || body.opacity != 1.0
+             || body.surface.is_some()
+             || body.transmission.is_some()
+             || !body.faces.is_empty()
+             || body.mesh.positions.is_empty()
+             || body.mesh.triangles.len() != 12
+-            || request.camera.eye().x >= CENTRE_X
++            || if opus { request.camera.eye().y >= OPUS_CENTRE[1] } else { request.camera.eye().x >= CENTRE_X }
+         {
+             return Err(scene_error("optical fixture requires its single matte receiver and a front-side camera"));
+         }
+         // Check the Cartesian box corners and all six literal, outward,
+         // two-triangle faces, including orientation and diagonal coverage.
+-        let min = [CENTRE_X, -SIDE / 2.0, -SIDE / 2.0];
+-        let max = [CENTRE_X + THICKNESS, SIDE / 2.0, SIDE / 2.0];
++        let (min,max)=if opus {
++            ([OPUS_CENTRE[0]-OPUS_SIDE/2.0,OPUS_CENTRE[1],OPUS_CENTRE[2]-OPUS_SIDE/2.0],
++             [OPUS_CENTRE[0]+OPUS_SIDE/2.0,OPUS_CENTRE[1]+THICKNESS,OPUS_CENTRE[2]+OPUS_SIDE/2.0])
++        } else {
++            ([CENTRE_X, -SIDE/2.0, -SIDE/2.0],[CENTRE_X+THICKNESS,SIDE/2.0,SIDE/2.0])
++        };
+         let mut corners = Vec::new();
+         for p in &body.mesh.positions {
+             let mut bits = 0u8;
+@@ -95,10 +113,14 @@
+     }
+ 
+     pub(super) fn pack(&self, request: &ImageRequest) -> Result<Vec<u8>> {
+-        let delta = bounded(super::Vec3::new(CENTRE_X, 0.0, 0.0) - request.camera.target)?;
++        let (p, signed_side)=match self.screen {
++            Screen::LegacyX => ([CENTRE_X,0.0,0.0],SIDE),
++            Screen::OpusRotorY => (OPUS_CENTRE,-OPUS_SIDE),
++        };
++        let delta = bounded(super::Vec3::new(p[0],p[1],p[2]) - request.camera.target)?;
+         let mut bytes = Vec::with_capacity(16 + 4 * NX * NX);
+-        core::vec4(&mut bytes, delta, SIDE as f32);
+-        let area = (SIDE / NX as f64).powi(2);
++        core::vec4(&mut bytes, delta, signed_side as f32);
++        let area = (signed_side / NX as f64).powi(2);
+         // Keep BRDF factor and material application at the camera hit. Only
+         // scalar irradiance is stored here, no pixel-space overlay is applied.
+         for f in &self.flux_watts {
+--- a/crates/gpu/src/wavefront/caustic_receiver_shade.wgsl
++++ b/crates/gpu/src/wavefront/caustic_receiver_shade.wgsl
+@@ -1,10 +1,11 @@
+     // The alternate host validates the only CAD body as the canonical box.
+     // True 3D intersections set ray.hit; atlas addressing never reads pixels.
+-    let side = optical_receiver.centre_side.w;
+-    if side > 0.0 && ggx == 0.0 && t.a.w == 1.0 && unflipped.x < -0.99999 && dot(unflipped, ray.d.xyz) < 0.0 {
++    let y_screen = optical_receiver.centre_side.w < 0.0;
++    let side = abs(optical_receiver.centre_side.w);
++    if side > 0.0 && ggx == 0.0 && t.a.w == 1.0 && select(unflipped.x,unflipped.y,y_screen) < -0.99999 && dot(unflipped, ray.d.xyz) < 0.0 {
+         let local = ray.hit.xyz - optical_receiver.centre_side.xyz;
+-        let uv = local.yz / side + 0.5;
+-        if abs(local.x) < 0.00005 && all(uv >= vec2(0.0)) && all(uv < vec2(1.0)) {
++        let uv = select(local.yz,local.xz,y_screen) / side + 0.5;
++        if abs(select(local.x,local.y,y_screen)) < 0.00005 && all(uv >= vec2(0.0)) && all(uv < vec2(1.0)) {
+             let index = vec2<u32>(uv * 128.0);
+             let e = optical_receiver.irradiance[index.y * 128u + index.x];
+             ray.value = vec4(ray.value.xyz + incoming_weight * t.color.xyz * (e / PI), ray.value.w);

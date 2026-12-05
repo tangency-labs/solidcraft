@@ -1,0 +1,248 @@
+--- a/crates/gpu/src/wavefront/mod.rs
++++ b/crates/gpu/src/wavefront/mod.rs
+@@ -189,6 +189,14 @@
+ #[doc(hidden)]
+ pub fn opus_rotor_flux_receiver_host(flux_watts: Vec<f32>) -> Result<ImageHost> {
+     let caustic = Some(caustic_receiver::Fixture::opus_rotor(flux_watts)?);
++    let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
++    ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
++}
++
++/// Internal fixture only: combine the calibrated authored rotor and screen.
++#[doc(hidden)]
++pub fn opus_rotor_paired_flux_host(flux_watts: Vec<f32>) -> Result<ImageHost> {
++    let caustic = Some(caustic_receiver::Fixture::opus_paired(flux_watts)?);
+     let gpu = Arc::new(Device::open_optical_fixture().map_err(device_error)?);
+     ImageHost::with_executor(Arc::new(Executor { gpu, caustic, workload: Workload::Standard, layout: None }))
+ }
+@@ -823,7 +831,7 @@
+         true
+     }
+     fn supports_glass_models(&self) -> bool {
+-        self.caustic.is_none() && !self.workload.opaque_only()
++        self.caustic.as_ref().is_none_or(|f| f.allows_glass()) && !self.workload.opaque_only()
+     }
+     fn preview_samples(&self, o: JobOptions) -> Option<u32> {
+         (o.samples > 3).then_some(o.samples)
+@@ -862,7 +870,7 @@
+                     mode,
+                     operation: RenderOperation::Image,
+                     formats: vec![RenderFormat::Png],
+-                    features: if self.caustic.is_some() || self.workload.opaque_only() { vec![RenderFeature::Progressive, RenderFeature::Pbr] } else {
++                    features: if !self.supports_glass_models() { vec![RenderFeature::Progressive, RenderFeature::Pbr] } else {
+                         vec![RenderFeature::Progressive, RenderFeature::Pbr, RenderFeature::Refraction]
+                     },
+                 })
+@@ -878,7 +886,7 @@
+         if let Some(fixture) = &self.caustic {
+             fixture.validate(scene, request, o)?;
+         }
+-        if scene.meshes.len() > 4096 || (self.caustic.is_some() && scene.has_transmission()) {
++        if scene.meshes.len() > 4096 || (!self.supports_glass_models() && self.caustic.is_some() && scene.has_transmission()) {
+             return Err(scene_error("experimental Render v2 requires a bounded scene; fixture caustics cannot be combined with glass"));
+         }
+         let mut triangles = 0u64;
+--- a/crates/gpu/src/wavefront/caustic_receiver.rs
++++ b/crates/gpu/src/wavefront/caustic_receiver.rs
+@@ -1,6 +1,7 @@
+ //! Experimental external optical pass feeding a certified matte CAD receiver.
+ //! Only the named canonical fixture may consume this texture. The two optical
+ //! stages still run outside ImageHost; no scene light is replaced or inferred.
++use sha2::{Digest, Sha256};
+ use super::{ImageRequest, JobOptions, ProductScene, Result, bounded, core, invalid, scene_error};
+ 
+ pub(super) const CENTRE_X: f64 = 14.34129;
+@@ -13,7 +14,7 @@
+ const OPUS_SIDE: f64 = 128.0;
+ const OPUS_NAME: &str = "Opus rotor directional receiver";
+ #[derive(Clone,Copy)]
+-enum Screen { LegacyX, OpusRotorY }
++enum Screen { LegacyX, OpusRotorY, OpusPairedY }
+ 
+ pub(super) struct Fixture {
+     flux_watts: Box<[f32]>,
+@@ -23,10 +24,27 @@
+ impl Fixture {
+     pub(super) fn new(flux_watts: Vec<f32>) -> Result<Self> { Self::from_flux(flux_watts,Screen::LegacyX) }
+     pub(super) fn opus_rotor(flux_watts: Vec<f32>) -> Result<Self> { Self::from_flux(flux_watts,Screen::OpusRotorY) }
++    pub(super) fn opus_paired(flux_watts: Vec<f32>) -> Result<Self> {
++        let mut digest = Sha256::new();
++        for v in &flux_watts { digest.update(v.to_le_bytes()); }
++        let hash = format!("{:x}", digest.finalize());
++        let approved = [
++            "eb3b8158028468d10451e1b5b2fe94b22728feb17329a91a16cf97df6bb81130",
++            "c6c177faaa1d6a6f2f9c59d9956fd847a373cedcc400071218cb2f1696e5e1e0",
++        ];
++        if !approved.contains(&hash.as_str()) &&
++            !(flux_watts.len() == NX * NX && flux_watts.iter().all(|v| v.to_bits() == 0)) {
++            return Err(invalid("paired Opus fixture requires an unchanged certified flux map"));
++        }
++        Self::from_flux(flux_watts, Screen::OpusPairedY)
++    }
++
++    pub(super) fn allows_glass(&self) -> bool { matches!(self.screen, Screen::OpusPairedY) }
++
+     fn from_flux(flux_watts: Vec<f32>, screen: Screen) -> Result<Self> {
+         if flux_watts.len() != NX * NX
+             || flux_watts.iter().any(|f| !f.is_finite() || !(0.0..=1.0).contains(f))
+-            || flux_watts.iter().map(|&x| f64::from(x)).sum::<f64>() > if matches!(screen,Screen::OpusRotorY) {1.0+1e-8} else {1.0}
++            || flux_watts.iter().map(|&x| f64::from(x)).sum::<f64>() > if !matches!(screen,Screen::LegacyX) {1.0+1e-8} else {1.0}
+         {
+             return Err(invalid("optical fixture requires a 128×128 photon flux map bounded by 1 watt"));
+         }
+@@ -34,14 +52,41 @@
+     }
+ 
+     pub(super) fn validate(&self, scene: &ProductScene, request: &ImageRequest, opts: JobOptions) -> Result<()> {
+-        let opus=matches!(self.screen,Screen::OpusRotorY);
++        let opus=!matches!(self.screen,Screen::LegacyX);
+         if opus && !opts.lighting.is_some_and(|l| l.environment == [0.;3]
+                 && l.sun.is_none() && l.punctual_lights.is_empty()
+                 && l.area_lights.iter().next().is_none() && l.directional_lights.is_empty()) {
+             return Err(invalid("Opus directional receiver owns all lighting; camera lights must be explicitly empty"));
+         }
+-        let [body] = scene.meshes.as_slice() else {
+-            return Err(scene_error("optical fixture does not admit multiple CAD bodies"));
++        let body = match (self.screen, scene.meshes.as_slice()) {
++            (Screen::OpusPairedY, [receiver, rotor]) => {
++                let t = solidcraft_render::transmission::Transmission::new(
++                    super::Vec3::new(0.0008, 0.0008, 0.0008), None).expect("constant valid transmission");
++                let surface = solidcraft_viewport::surface::OpaqueSurface::new(
++                    super::Vec3::new(0.,0.,0.), 0., 0.5, 1.52).expect("constant valid glass surface");
++                if rotor.name != "Rotor - twelve facet convex glass" || rotor.opacity != 1.0
++                    || rotor.surface != Some(surface) || rotor.transmission != Some(t) || !rotor.faces.is_empty()
++                    || rotor.mesh.positions.len() != 360 || rotor.mesh.triangles.len() != 120
++                    || receiver.color != [255;3] {
++                    return Err(scene_error("paired Opus fixture requires the calibrated rotor and white receiver"));
++                }
++                // Compare exact GPU-coordinate values against the independent
++                // photon input, including triangle order and winding.
++                let mut digest = Sha256::new();
++                for p in &rotor.mesh.positions {
++                    for v in [p.x,p.y,p.z] { digest.update((v as f32).to_le_bytes()); }
++                }
++                for tri in &rotor.mesh.triangles {
++                    for i in tri { digest.update(i.to_le_bytes()); }
++                }
++                let fingerprint = format!("{:x}", digest.finalize());
++                if fingerprint != "966608cff5618b50d2d7fa24beea0eb47dd729831a3c662f9a73d1750fa1732e" {
++                    return Err(scene_error("paired Opus rotor no longer matches flux geometry"));
++                }
++                receiver
++            }
++            (Screen::LegacyX | Screen::OpusRotorY, [receiver]) => receiver,
++            _ => return Err(scene_error("optical fixture does not admit these CAD bodies")),
+         };
+         if body.name != if opus {OPUS_NAME} else {NAME}
+             || body.opacity != 1.0
+@@ -115,7 +160,7 @@
+     pub(super) fn pack(&self, request: &ImageRequest) -> Result<Vec<u8>> {
+         let (p, signed_side)=match self.screen {
+             Screen::LegacyX => ([CENTRE_X,0.0,0.0],SIDE),
+-            Screen::OpusRotorY => (OPUS_CENTRE,-OPUS_SIDE),
++            Screen::OpusRotorY | Screen::OpusPairedY => (OPUS_CENTRE,-OPUS_SIDE),
+         };
+         let delta = bounded(super::Vec3::new(p[0],p[1],p[2]) - request.camera.target)?;
+         let mut bytes = Vec::with_capacity(16 + 4 * NX * NX);
+--- /dev/null
++++ b/crates/gpu/examples/penumbra_opus_paired_caustic.rs
+@@ -0,0 +1,99 @@
++//! Native CAD rotor and receiver sharing a calibrated directional flux pass.
++use serde_json::json;
++use solidcraft_engine::{Session, product_scene};
++use solidcraft_gpu::wavefront;
++use solidcraft_render::{ProductScene,job::{CancelToken,ImageRequest,JobId,JobOptions,Phase,ImageHost}};
++use std::{error::Error,fs,path::Path,time::Duration};
++fn map(p:&Path)->Result<Vec<f32>,Box<dyn Error>> {
++    let bytes=fs::read(p)?;
++    if bytes.len()!=128*128*4 {return Err("wrong map size".into());}
++    Ok(bytes.chunks_exact(4).map(|p|f32::from_le_bytes(p.try_into().unwrap())).collect())
++}
++fn make_receiver(y:f64)->Result<ProductScene,Box<dyn Error>>{
++    let mut scene=Session::default();
++    scene.execute("solid.box",&json!({
++        "length":128,"width":0.2,"height":128,"corner":[-6.,y,40.],"body_name":"Opus rotor directional receiver"
++    }))?;
++    scene.execute("appearance.assign",&json!({"bodies":["Opus rotor directional receiver"],"color":"#ffffff","opacity":1}))?;
++    Ok(product_scene::extract(&scene)?)
++}
++fn render(h:&ImageHost,out:&Path,key:&str,i:u64,s:ProductScene,r:&ImageRequest,p:JobOptions)
++    ->Result<(),Box<dyn Error>> {
++    let prepared=h.prepare_submission(s,r.clone(),p,None,CancelToken::default())?;
++    let task=h.submit_prepared(JobId{session:50,serial:i,generation:1},1,prepared)?;
++    let st=task.wait_timeout(Duration::from_secs(60))?;
++    if st.progress.phase!=Phase::Completed{return Err(format!("{key} {:?}",st.error).into());}
++    let frame=task.frame()?.ok_or("no frame")?;
++    fs::write(out.join(format!("{key}.png")),frame.png())?;
++    fs::write(out.join(format!("{key}.exr")),frame.linear_exr().ok_or("no master")?)?;
++    Ok(())
++}
++
++fn main()->Result<(),Box<dyn Error>>{
++    use solidcraft_geom::MeshGeom;
++    use solidcraft_kernel_api::Vec3;
++    use solidcraft_render::transmission::Transmission;
++    use solidcraft_viewport::surface::OpaqueSurface;
++    use std::sync::Arc;
++    let argv:Vec<_>=std::env::args_os().collect();
++    if argv.len()!=4{return Err("usage: pair MOTION.sc FLUX_DIRECTORY NEW_OUTPUT_DIRECTORY".into());}
++    let (inp,out)=(Path::new(&argv[2]),Path::new(&argv[3]));
++    fs::create_dir(out)?;
++    let anim=fs::read(&argv[1])?;
++    if anim.len()>64*1024*1024 {return Err("motion document too large".into());}
++    let mut solved=Session::new(solidcraft_io::read_design(&anim)?);
++    solved.execute("motion.play",&json!({"study":"OPUS IV Audit - glass rotor","step":12}))?;
++    let mut authored=product_scene::extract_where(&solved, |m| m.name=="Rotor - twelve facet convex glass")?;
++    assert_eq!(authored.meshes.len(),1);
++    let mut rotor=authored.meshes.pop().unwrap();
++    rotor.color=[255;3];
++    rotor.opacity=1.;
++    rotor.surface=Some(OpaqueSurface::new(Vec3::new(0.,0.,0.),0.,0.5,1.52)?);
++    rotor.transmission=Some(Transmission::new(Vec3::new(0.0008,0.0008,0.0008),None)?);
++    rotor.faces.clear();
++    let mut real=make_receiver(-18.)?;
++    real.bounds=real.bounds.union(&rotor.mesh.bounds());
++    real.meshes.push(rotor);
++    let request=|yaw:f64,pitch:f64|->Result<ImageRequest,serde_json::Error>{
++        serde_json::from_value(json!({"width":408,"height":312,"transparent_background":false,
++          "background":[16,20,29],"camera":{"target":[58,-35,104],"yaw":yaw,"pitch":pitch,"distance":230.,"fov":0.65}}))
++    };
++    let r=request(0.30,0.15)?;
++    let r2=request(-0.4,0.27)?;
++    let p:JobOptions=serde_json::from_value(json!({"samples":48,"seed":37,"max_depth":12,"linear_exr":true,"exposure_ev":13.6,
++       "lighting":{"environment":[0,0,0]}}))?;
++    let read=|s:&str|map(&inp.join(format!("-18-{s}.f32")));
++    let d=read("glass-direct")?;
++    let t=read("glass-total")?;
++    let z=vec![0.;128*128];
++    let h=wavefront::opus_rotor_paired_flux_host(t.clone())?;
++    let deny=|scene:ProductScene, req:&ImageRequest, opts:JobOptions, expected:&str| {
++        let error=h.prepare_submission(scene,req.clone(),opts,None,CancelToken::default()).err().expect("expected explicit refusal").to_string();
++        assert!(error.contains(expected),"{error}");
++        error
++    };
++    let mut neg=Vec::new();
++    let mut moved=real.clone();
++    Arc::make_mut(&mut moved.meshes[1].mesh).positions[0].x+=0.1;
++    neg.push(deny(moved,&r,p,"no longer matches flux geometry"));
++    let mut material=real.clone();
++    material.meshes[1].transmission=Some(Transmission::new(Vec3::new(0.001,0.001,0.001),None)?);
++    neg.push(deny(material,&r,p,"requires the calibrated rotor"));
++    let mut wrong_order=real.clone();wrong_order.meshes.swap(0,1);
++    neg.push(deny(wrong_order,&r,p,"requires the calibrated rotor"));
++    let mut unlit=p;unlit.lighting=None;
++    neg.push(deny(real.clone(),&r,unlit,"owns all lighting"));
++    let mut atlas=t.clone();atlas[123]+=1e-8;
++    assert!(wavefront::opus_rotor_paired_flux_host(atlas).is_err());
++    fs::write(out.join("negative-checks.json"),serde_json::to_vec_pretty(&neg)?)?;
++    render(&h,out,"full",1,real.clone(),&r,p)?;
++    render(&h,out,"full-replay",2,real.clone(),&r,p)?;
++    render(&h,out,"alternate",3,real.clone(),&r2,p)?;
++    drop(h);
++    let h=wavefront::opus_rotor_paired_flux_host(d)?;
++    render(&h,out,"without-caustics",4,real.clone(),&r,p)?;
++    drop(h);
++    let h=wavefront::opus_rotor_paired_flux_host(z)?;
++    render(&h,out,"zero",5,real,&r,p)?;
++    Ok(())
++}
