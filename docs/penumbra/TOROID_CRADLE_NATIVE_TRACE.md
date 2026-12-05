@@ -147,3 +147,36 @@ interpenetrating-mesh guard remains enabled: the next step is to
 bind the authorized material to the exact stable support occurrence
 and route the certified interpenetrating events through the tiled
 executor. No replacement material was saved into Opus V.
+
+## Frozen capture identity and explicit support ownership
+
+The wavefront host now has a reusable SHA-256 identity type for the
+immutable camera, packed geometry, BVH and lighting bytes plus the
+unique launch identity. The native contact qualifier computes its
+identity from the actual upload in Rust. An independent host
+implementation stamps the reply; the GPU checks the 64-bit wire tag
+together with the full-film pixel, sample ordinal, epoch, material and
+independently proved geometry. The compact wire words occupy padding
+and do not change the reply size. This detects accidental cross-job or
+cross-input reuse; the full identity belongs to the host, not a claim
+of hostile-shader authentication. The diagnostic has fixed lighting
+and an empty light payload; the ordinary executor must bind actual
+packed lights when it adopts the lease.
+
+The rough lane also checks that the nominated glass and opaque
+support match the exact runtime occurrence pair. No other metal with
+the same roughness can claim the support proof. Controls send the same
+otherwise valid late reply bearing a different launch, material or
+geometry capture, nominate a different support, and reuse a stale
+identity at the subsequent return. No portion of a bad batch may
+install or shade. The probe now links the same `sha2` crate that the GPU
+host already uses. This change qualifies the identity handshake; it
+does not remove the ordinary tiled executor's interpenetrating-
+geometry or original finite-light guards, or render an Opus image.
+
+Radeon and llvmpipe agree in both packing orders. The final three-
+ordinal subset exercises 62 second events and six rough returns per
+backend/order, and all 40 malformed-batch checks reject atomically.
+A focused Rust test checks sensitivity to launch, camera, geometry,
+hierarchy and light changes independently. The boundary suite remains
+at 296 passing tests plus one skip.

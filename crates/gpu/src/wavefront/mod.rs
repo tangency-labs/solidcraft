@@ -10,6 +10,8 @@ pub use bonded_support::{BondHit, BondedSupport, certify_bonded_support};
 mod optical_components;
 mod retained_separation;
 pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
+#[doc(hidden)]
+pub mod contact_capture;
 mod core;
 mod film;
 mod hdr_environment;

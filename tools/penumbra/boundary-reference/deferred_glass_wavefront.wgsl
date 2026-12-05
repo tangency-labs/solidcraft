@@ -24,10 +24,12 @@ struct GlassAnswer {
     proved: u32, // 1 owned glass exit, 2 nominated absorber, 3 nominated mirror, 4 exit after that mirror; 5 physical first exit, 6 rough controlled conductor (mixed diagnostics only)
     source_hi: vec4<f32>, // w: signed travel low word
     source_lo: vec4<f32>, // w: nonnegative travel radius
-    source_radius: vec4<f32>,
+    source_radius: vec3<f32>,
+    capture_low: u32,
     hit_hi: vec4<f32>, // w: separately proved physical travel in mm for mode 2
     hit_lo: vec4<f32>,
-    hit_radius: vec4<f32>,
+    hit_radius: vec3<f32>,
+    capture_high: u32,
 };
 struct GlassHandoff {
     epoch: u32,
@@ -252,7 +254,7 @@ fn deferred_exit_anchor(i: u32, primitive: u32, normal: ShellPoint) -> ShellPoin
         return normal;
     }
     let a = glass_handoff.answers[i];
-    glass_handoff.carry_radius[i] = a.hit_radius;
+    glass_handoff.carry_radius[i] = vec4(a.hit_radius,0.0);
     if a.proved == 4u || a.proved == 5u {
         glass_handoff.support_source[i] = vec4(0u);
         glass_handoff.pending[i].state = 0u;
@@ -291,10 +293,15 @@ fn glass_geometry_agrees(a: GlassAnswer, direction: vec3<f32>, source: Triangle,
            glass_plane_covers(origin,source) && glass_plane_covers(point,exit_face);
 }
 
-fn valid_rough_capture(t: Triangle) -> bool {
+fn valid_rough_capture(t: Triangle, incident_media: f32) -> bool {
     let n_alpha = camera.optical[0].planes[2];
     let k = camera.optical[0].planes[3];
-    return all(n_alpha.xyz >= vec3(.01)) && all(n_alpha.xyz <= vec3(12.0)) &&
+    // The diagnostic's reserved aging vec4 is not used by shading.
+    // These are capture-local IDs, mapped from the nominated roles.
+    let pair = camera.aging[38].xy;
+    return pair.x > 0.0 && pair.y > 0.0 && pair.x != pair.y &&
+           incident_media == pair.x && t.a.w == pair.y &&
+           all(n_alpha.xyz >= vec3(.01)) && all(n_alpha.xyz <= vec3(12.0)) &&
            all(k.xyz >= vec3(.01)) && all(k.xyz <= vec3(20.0)) && k.w == 0.0 &&
            n_alpha.w >= .01 && n_alpha.w <= 1.0 && n_alpha.w == t.b.w;
 }
@@ -304,7 +311,8 @@ fn valid_glass_answer(i: u32) -> bool {
     let answer = glass_handoff.answers[i];
     let physical_first_exit = GLASS_CERTIFY_ALL && answer.proved == 5u;
     let rough_support = GLASS_CERTIFY_ALL && answer.proved == 6u;
-    if parked.state != 1u || answer.proved < 1u || (answer.proved > 4u && !physical_first_exit && !rough_support) ||
+    if (GLASS_CERTIFY_ALL && any(vec2(answer.capture_low,answer.capture_high) != camera.optical_upper.zw)) ||
+       parked.state != 1u || answer.proved < 1u || (answer.proved > 4u && !physical_first_exit && !rough_support) ||
        answer.epoch != parked.epoch || parked.epoch != glass_handoff.epoch ||
        answer.sample != parked.sample || answer.sample != camera.dims.w ||
        answer.pixel != parked.pixel || answer.pixel != full_film_index(full_film_xy(i)) ||
@@ -314,8 +322,8 @@ fn valid_glass_answer(i: u32) -> bool {
        !(answer.t > 0.0 && answer.t < FAR) ||
        !finite_words(answer.source_hi) || !finite_words(answer.source_lo) ||
        !finite_words(answer.hit_hi) || !finite_words(answer.hit_lo) ||
-       !finite_words(answer.source_radius) || !finite_words(answer.hit_radius) ||
-       any(answer.source_radius < vec4(0.0)) || any(answer.hit_radius < vec4(0.0)) ||
+       !finite_words(vec4(answer.source_radius,0.0)) || !finite_words(vec4(answer.hit_radius,0.0)) ||
+       any(answer.source_radius < vec3(0.0)) || any(answer.hit_radius < vec3(0.0)) ||
        !glass_split_normalized(answer.source_hi.xyz,answer.source_lo.xyz,answer.source_radius.xyz) ||
        !glass_split_normalized(answer.hit_hi.xyz,answer.hit_lo.xyz,answer.hit_radius.xyz) ||
        answer.source_lo.w < 0.0 ||
@@ -334,7 +342,7 @@ fn valid_glass_answer(i: u32) -> bool {
         if any(t.glass != vec4(0.0)) || any(t.brush != vec4(0.0)) ||
            t.a.w == ray.medium.w || t.a.w <= 0.0 || facing >= 0.0 ||
            any(t.color.xyz != vec3(0.0)) || t.color.w != 0.0 ||
-           (rough_support && !valid_rough_capture(t)) { return false; }
+           (rough_support && !valid_rough_capture(t,ray.medium.w)) { return false; }
     }
     if answer.proved == 1u {
         if answer.hit_hi.w != 0.0 { return false; }
@@ -423,7 +431,7 @@ fn deferred_support(i: u32, ray: Ray) -> bool {
             return true;
         }
         stopped.d = vec4(direction,1.0);
-        glass_handoff.carry_radius[i] = a.hit_radius;
+        glass_handoff.carry_radius[i] = vec4(a.hit_radius,0.0);
         glass_handoff.support_source[i] = vec4(ray.state.y,bitcast<u32>(ray.medium.w),
                                                  camera.dims.w,glass_handoff.epoch);
         let q = atomicAdd(&outgoing.size,1u);

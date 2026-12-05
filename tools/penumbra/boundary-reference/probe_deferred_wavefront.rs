@@ -32,6 +32,9 @@ fn readback(
     Ok(slice.get_mapped_range()?.to_vec())
 }
 
+#[path = "../../../crates/gpu/src/wavefront/contact_capture.rs"]
+mod contact_capture;
+
 fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
@@ -92,6 +95,19 @@ fn main() -> Result<()> {
     input.read_exact(&mut geometry)?;
     input.read_exact(&mut tree)?;
     input.read_exact(&mut flags)?;
+    if grid_owned {
+        let launch = camera_bytes[7984..8000].try_into()?;
+        if camera_bytes[8008..8016] != [0;8] {
+            return Err("caller supplied a GPU wire tag rather than a launch identity".into());
+        }
+        let capture=contact_capture::ContactCapture::from_frozen_inputs(
+            launch, &camera_bytes, &geometry, &tree, &[],
+        ).ok_or("missing frozen contact identity")?;
+        for (i,key) in capture.wire_words().into_iter().enumerate() {
+            let at=8008+4*i;
+            camera_bytes[at..at+4].copy_from_slice(&key.to_le_bytes());
+        }
+    }
     let armed = !glass && word(&flags, 0) == 1;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,

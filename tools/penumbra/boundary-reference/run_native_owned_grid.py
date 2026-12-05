@@ -1,6 +1,8 @@
 """Execute a certified mixed exit/support batch for actual camera paths."""
 import argparse
 import cmath
+import hashlib
+import secrets
 from collections import Counter
 import json
 import math
@@ -25,7 +27,25 @@ CAP=128
 EPOCH=719
 
 
-def exact_answers(samples,layout,base,paths,parked,rough_support=False):
+def capture_words(camera,geometry,tree):
+    """Independent host side; the native probe recomputes from its upload."""
+    launch=camera[7984:8000]
+    if len(launch)!=16 or launch==bytes(16):
+        raise ValueError("contact submission needs a distinct launch identity")
+    h=hashlib.sha256(b"Penumbra/optical-contact-capture/v1\0"+launch)
+    for payload in (camera,geometry,tree,b""):
+        h.update(struct.pack("<Q",len(payload)))
+        h.update(payload)
+    return struct.unpack("<2I",h.digest()[:8])
+
+
+def tag_answer(raw, tags):
+    # The two scalar words occupy existing vec3 padding slots.
+    struct.pack_into("<I",raw,76,tags[0])
+    struct.pack_into("<I",raw,124,tags[1])
+
+
+def exact_answers(samples,layout,base,paths,parked,tags,rough_support=False):
     answers=bytearray(CAP*128)
     expected={}
     for i,sample in enumerate(samples):
@@ -54,6 +74,7 @@ def exact_answers(samples,layout,base,paths,parked,rough_support=False):
                                            source_slot=source,hit_slot=proof.primitive))
         struct.pack_into("<I",raw,28,mode)
         struct.pack_into("<f",raw,92,mm)
+        tag_answer(raw,tags)
         answers[128*i:128*(i+1)]=raw
         expected[i]=(proof,mm,mode,stop)
     return answers,expected
@@ -169,7 +190,7 @@ def verify_second(samples,paths,geometry,expected,final,ids, *, ior=1.52, sigma=
     return counts
 
 
-def check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sigma,corrupt=False):
+def check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sigma,tags,corrupt=None):
     parked=read_exact(p.stdout,bank)
     answers=bytearray(CAP*128)
     need_return = set(ids) & {i for i,(_,_,mode,_) in expected.items() if mode==6}
@@ -191,13 +212,20 @@ def check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sig
                                        source_slot=source,hit_slot=proof.primitive))
         struct.pack_into("<I",raw,28,4)
         struct.pack_into("<f",raw,92,mm)
+        tag_answer(raw,tags)
         answers[128*i:128*(i+1)]=raw
         return_proofs[i]=(proof,mm,4,None)
     if corrupt:
         if len(return_proofs) < 2:
             raise ValueError("rough-return reject control needs two live support legs")
-        # A stale epoch in the final row must not consume the earlier valid proofs.
-        struct.pack_into("<I",answers,128*max(return_proofs),EPOCH)
+        # Only the last row is wrong. Earlier valid proofs must not commit.
+        late=128*max(return_proofs)
+        if corrupt=="stale-rough-return":
+            struct.pack_into("<I",answers,late,EPOCH)
+        elif corrupt=="wrong-return-capture":
+            struct.pack_into("<I",answers,late+124,tags[1]^1)
+        else:
+            raise ValueError("unrecognized rough-return control")
     p.stdin.write(answers)
     p.stdin.flush()
     claimed=read_exact(p.stdout,bank)
@@ -205,7 +233,7 @@ def check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sig
     if corrupt:
         if claimed!=parked or installed!=final:
             raise ValueError("stale rough-return reply partially modified the batch")
-        return {"stale-rough-return-rejected":1}
+        return {f"{corrupt}-rejected":1}
     if any(struct.unpack_from("<I",claimed,16+32*i)[0]!=2 for i in need_return):
         raise ValueError("rough-return proof was not accepted")
     after=read_exact(p.stdout,len(samples)*PATH_BYTES)
@@ -216,8 +244,10 @@ def check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sig
 
 
 def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, sigma=SIGMA, rough_support=False, follow_return=False, packed_material=None):
-    corrupt_return = corrupt=="stale-rough-return"
+    corrupt_return = corrupt in ("stale-rough-return","wrong-return-capture")
     wrong_finish = corrupt=="wrong-finish"
+    wrong_support = corrupt=="wrong-support"
+    stale_capture = corrupt=="stale-capture"
     samples,body=request(source,(0,0,12,10),ordinal,geometry,tree)
     material=None
     if rough_support:
@@ -231,6 +261,11 @@ def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, si
             only_test=bytearray(body)
             struct.pack_into("<f",only_test,252,material[3]*.5)
             body=bytes(only_test)
+    camera=bytearray(body[:8016])
+    struct.pack_into("<2f",camera,7968,1.,3. if wrong_support else 2.)
+    camera[7984:8000]=secrets.token_bytes(16)
+    tags=capture_words(camera,geometry,tree)
+    body=bytes(camera)+body[8016:]
     n=len(samples)
     base_len=2*n*PATH_BYTES+4*(1+n)
     bank=16+32*CAP
@@ -243,8 +278,8 @@ def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, si
         queue=read_exact(p.stdout,4*struct.unpack("<I",count)[0])
         _,paths=verify_bounce(samples,layout,base,kinds,shaded+count+queue,ior=ior,sigma=sigma)
         parked=read_exact(p.stdout,bank)
-        answers,expected=exact_answers(samples,layout,base,paths,parked,rough_support)
-        if corrupt is not None and not (corrupt_return or wrong_finish):
+        answers,expected=exact_answers(samples,layout,base,paths,parked,tags,rough_support)
+        if corrupt is not None and not (corrupt_return or wrong_finish or wrong_support):
             if len(expected)<2: raise ValueError("control does not exercise a mixed reply")
             # Invalidate the last reply; earlier valid slots must not be used.
             pos=128*max(expected)
@@ -255,9 +290,26 @@ def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, si
                 struct.pack_into("<I",answers,pos+8,pixel+1)
             elif corrupt=="zero-travel":
                 struct.pack_into("<I",answers,pos+92,0)
+            elif stale_capture or corrupt in ("stale-material","stale-geometry"):
+                # The identities, epoch and candidate coordinates are
+                # otherwise unchanged. A late reply from another immutable
+                # byte capture must not authorize this one.
+                other=bytearray(camera)
+                staged_geometry=geometry
+                if stale_capture:
+                    other[7984]^=1
+                elif corrupt=="stale-material":
+                    other[240]^=1
+                else:
+                    alt=bytearray(geometry)
+                    alt[0]^=1
+                    staged_geometry=alt
+                words=capture_words(other,staged_geometry,tree)
+                struct.pack_into("<I",answers,pos+76,words[0])
+                struct.pack_into("<I",answers,pos+124,words[1])
             else:
                 raise ValueError("unknown corrupt reply control")
-        if wrong_finish and not any(mode==6 for _,_,mode,_ in expected.values()):
+        if (wrong_finish or wrong_support) and not any(mode==6 for _,_,mode,_ in expected.values()):
             raise ValueError("material refusal control needs an actual support hit")
         p.stdin.write(answers)
         p.stdin.flush()
@@ -274,7 +326,7 @@ def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, si
         ids=struct.unpack(f"<{count}I",read_exact(p.stdout,4*count))
         counts=verify_second(samples,paths,geometry,expected,final,ids,ior=ior,sigma=sigma,material=material)
         if follow_return:
-            counts.update(check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sigma,corrupt_return))
+            counts.update(check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sigma,tags,corrupt if corrupt_return else None))
         if p.communicate(timeout=10)[0] or p.returncode:
             raise ValueError("unexpected mixed ownership output")
         return counts
@@ -318,19 +370,21 @@ if __name__=="__main__":
             if material is not None:
                 report["controlled_support_model"]=args.support_model
             print(json.dumps(report),flush=True)
-        for corrupt in ("stale","wrong-pixel","zero-travel"):
+        for corrupt in ("stale","wrong-pixel","zero-travel","stale-capture","stale-material","stale-geometry"):
             if launch(args.executable,source,0,geometry,tree,layout,corrupt=corrupt,**optics,rough_support=args.support_roughness is not None):
                 raise ValueError("corrupt witness cannot produce a qualified output")
             print(f"{corrupt} final answer rejected atomically",flush=True)
         if material is not None:
-            rejected=launch(args.executable,source,7,geometry,tree,layout,
-                            corrupt="wrong-finish",rough_support=True,**optics)
-            if rejected:
-                raise ValueError("a materially different reply cannot shade")
-            print("mismatched material roughness rejected atomically",flush=True)
+            for corrupt in ("wrong-finish","wrong-support"):
+                rejected=launch(args.executable,source,7,geometry,tree,layout,
+                                corrupt=corrupt,rough_support=True,**optics)
+                if rejected:
+                    raise ValueError("a mismatched support reply cannot shade")
+                print(f"{corrupt} rejected atomically",flush=True)
         if args.follow_rough_return:
-            rejected=launch(args.executable,source,7,geometry,tree,layout,
-                            corrupt="stale-rough-return",rough_support=True,follow_return=True,**optics)
-            if rejected.get("stale-rough-return-rejected")!=1:
-                raise ValueError("stale third event did not fail atomically")
-            print("stale rough-return final answer rejected atomically",flush=True)
+            for corrupt in ("stale-rough-return","wrong-return-capture"):
+                rejected=launch(args.executable,source,7,geometry,tree,layout,
+                                corrupt=corrupt,rough_support=True,follow_return=True,**optics)
+                if rejected.get(f"{corrupt}-rejected")!=1:
+                    raise ValueError("third event did not fail atomically")
+                print(f"{corrupt} final answer rejected atomically",flush=True)
