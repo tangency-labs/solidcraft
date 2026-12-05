@@ -827,6 +827,11 @@ pub(crate) struct ViewDrag {
 }
 
 impl ViewDrag {
+    /// A drag of this view's is under way: its button still down, or let go this frame.
+    pub(crate) fn active(&self) -> bool {
+        self.button_nav.is_some() || self.primary_nav.is_some() || self.right_drag || self.zoom_shortcut_drag || self.orbit_from.is_some()
+    }
+
     pub(crate) fn swap(&mut self, app: &mut SolveApp) {
         let v = &mut app.viewport;
         std::mem::swap(&mut self.button_nav, &mut v.button_nav);

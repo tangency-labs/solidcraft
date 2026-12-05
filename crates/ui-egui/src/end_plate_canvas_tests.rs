@@ -2,6 +2,7 @@ use super::*;
 use crate::end_plate_geom::{no_room, stayed, stopped, through};
 use serde_json::json;
 use solidcraft_engine::Sel;
+use solidcraft_engine::geom::prelude::*;
 
 /// An IPE 120's section, plate mm: 120 deep, 64 wide, 6.3 flanges, 4.4 web.
 fn ibeam() -> Vec<Vec<[f64; 2]>> {
@@ -855,8 +856,51 @@ fn end_plate_sketch_and_model_view_pan_on_their_own() {
     let at = rect.center();
     h.step(&json!({"drag": [[at.x, at.y], [at.x + 40.0, at.y + 20.0]], "button": "middle", "steps": 6})).unwrap();
     h.frames(3);
-    assert_ne!(canvas(&h, "sketch pan").1.big.cam.unwrap().target, sketch_cam.target, "the middle drag pans the sketch");
+    let panned = canvas(&h, "sketch pan").1.big.cam.unwrap();
+    assert_ne!(panned.target, sketch_cam.target, "the middle drag pans the sketch");
     assert_eq!(h.app.cam, model, "and leaves the model");
+    // A right drag mapped to Pan moves the sketch as far as the same middle drag did, not by the
+    // whole way from the press again on every frame, and leaves the model.
+    assert_eq!(h.call("ui.prefs", json!({"nav_button_map": {"right": "pan"}}))["ok"], true);
+    h.step(&json!({"drag": [[at.x, at.y], [at.x + 40.0, at.y + 20.0]], "button": "right", "steps": 6})).unwrap();
+    h.frames(3);
+    let right = canvas(&h, "right pan").1.big.cam.unwrap();
+    let (step, again) = (panned.target - sketch_cam.target, right.target - panned.target);
+    assert!(
+        again.distance(step) < 1e-6 * panned.target.distance(sketch_cam.target).max(1.0),
+        "the right drag pans steadily: {step:?} then {again:?}"
+    );
+    assert_eq!(h.app.cam, model, "and leaves the model");
+}
+
+/// A second button pressed and let go during a pan in the sketch (a stray click, or a chord's
+/// button) leaves the pan going until its own button is released.
+#[test]
+fn end_plate_sketch_pan_goes_on_through_another_buttons_click() {
+    use egui::{Event, Modifiers, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    let mut h = editor();
+    open_window(&mut h);
+    let rect = canvas(&h, "open").1.big.rect.unwrap();
+    let c = rect.center();
+    let target = |h: &crate::scenario::Harness| canvas(h, "pan").1.big.cam.unwrap().target;
+    h.frame_with(vec![Event::PointerMoved(c)]);
+    h.frame_with(vec![button(c, PointerButton::Middle, true)]);
+    let start = target(&h);
+    for i in 1..=4 {
+        h.frame_with(vec![Event::PointerMoved(c + egui::vec2(5.0 * i as f32, 0.0))]);
+    }
+    let before = target(&h);
+    assert_ne!(before, start, "the middle drag pans the sketch");
+    let at = c + egui::vec2(20.0, 0.0);
+    h.frame_with(vec![button(at, PointerButton::Primary, true)]);
+    h.frame_with(vec![button(at, PointerButton::Primary, false)]);
+    for i in 5..=8 {
+        h.frame_with(vec![Event::PointerMoved(c + egui::vec2(5.0 * i as f32, 0.0))]);
+    }
+    let after = target(&h);
+    assert!((after - before).distance(before - start) < 1e-6 * before.distance(start), "the pan goes on: {start:?} {before:?} {after:?}");
+    h.frame_with(vec![button(c + egui::vec2(40.0, 0.0), PointerButton::Middle, false)]);
 }
 
 /// A pick of an end the type can't take is refused with the reason, and Member Ends stays as

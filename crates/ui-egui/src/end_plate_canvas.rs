@@ -410,12 +410,16 @@ fn fitted(rect: Rect, params: &Value, section: &[Vec<[f64; 2]>], vals: &Vals) ->
 }
 
 /// The shared navigation, moving the sketch's camera: no orbit, nothing to pick. Only the
-/// sketch's own input moves it: a press that began on it, else the pointer over it. It keeps its
-/// own drag (`drag`), and the model view its drag and its idea of where the pointer is.
+/// sketch's own input moves it: its drag under way, a press that began on it, else the pointer
+/// over it. egui forgets where a press began when any button is let go, so a drag of the sketch's
+/// goes on through another button's click, and has its own release frame. It keeps its own drag
+/// (`drag`), and the model view its drag and its idea of where the pointer is.
 fn navigate(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, response: &egui::Response, cam: &mut Camera, drag: &mut crate::navigation::ViewDrag) {
     let shown = rect.intersect(ui.clip_rect());
     let own = ui
-        .input(|i| (i.pointer.any_down() || i.pointer.any_released()).then(|| i.pointer.press_origin().is_some_and(|p| shown.contains(p))))
+        .input(|i| {
+            (i.pointer.any_down() || i.pointer.any_released()).then(|| drag.active() || i.pointer.press_origin().is_some_and(|p| shown.contains(p)))
+        })
         .unwrap_or_else(|| response.contains_pointer());
     if !own {
         *drag = Default::default();
