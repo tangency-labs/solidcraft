@@ -114,10 +114,16 @@ impl Exact {
         let shape = match curve {
             C3::Line { .. } if breaks.len() == 2 => Shape::Segment,
             C3::Arc { o, x, y, r, range } => {
-                let unit = |v: Vec3| (v.len() - 1.).abs() <= 1e-12;
-                let round = (r[0] - r[1]).abs() <= 1e-12 * r[0].abs().max(r[1].abs());
+                // Measured on its circle, an arc must be that circle: both radii the same number
+                // (an ellipse, however round, keeps its chords), and its frame unit and square to
+                // within the rounding of normalising it, so the circle measured is the curve to a
+                // few ulps of its radius.
+                let frame = crate::nurbs::math::gamma(8);
+                let unit = |v: Vec3| (v.len() - 1.).abs() <= frame;
+                #[allow(clippy::float_cmp)]
+                let round = r[0] == r[1];
                 let turn = range[1] - range[0];
-                if !(round && unit(*x) && unit(*y) && x.dot(*y).abs() <= 1e-12)
+                if !(round && unit(*x) && unit(*y) && x.dot(*y).abs() <= frame)
                     || !(r[0] > 0. && r[0].is_finite())
                     || !(0. ..=std::f64::consts::TAU * (1. + 1e-12)).contains(&turn)
                 {
@@ -244,20 +250,39 @@ impl Exact {
             return Vec::new();
         };
         let mut out = Vec::new();
+        let (u, gamma) = (f64::EPSILON * 0.5, crate::nurbs::math::gamma);
+        let size = o.x.abs().max(o.y.abs()).max(o.z.abs());
         for w in self.breaks.windows(2) {
             let (Some(a0), Some(a1)) = (w.first().copied(), w.get(1).copied()) else {
                 continue;
             };
             let step = (a1 - a0) / PIECE_SPLIT as f64;
-            // The arc lies within its sagitta of its chord, so the chord's box grown by it holds it.
-            let sag = r * (1. - det::cos(0.5 * step)) * (1. + 1e-9) + 1e-12 * r;
-            let grow = Vec3::new(sag, sag, sag);
-            for k in 0..PIECE_SPLIT {
-                let from = a0 + step * k as f64;
-                let to = if k + 1 == PIECE_SPLIT {
-                    a1
-                } else {
-                    from + step
+            // Each angle worked out once, so neighbouring pieces meet at the same direction.
+            let angles: Vec<f64> = (0..=PIECE_SPLIT)
+                .map(|k| {
+                    if k == PIECE_SPLIT {
+                        a1
+                    } else {
+                        a0 + step * k as f64
+                    }
+                })
+                .collect();
+            // The arc lies within its sagitta of the chord between its true ends, so that chord's
+            // box grown by it holds the arc. The box is built from computed ends instead, and grown
+            // by what rounding can move them, counted as the standard model's gamma_k:
+            // - an end, `o + x (r cos) + y (r sin)`, is four rounded operations a coordinate over
+            //   at most |o| + 2r: gamma(4) (|o| + 2r); with `sin` and `cos` from the platform's
+            //   libm, within 4 ulps (8u, their values being at most 1) of the true ones, adding 2 r 8u;
+            // - the sagitta, `r (1 - cos(step / 2))`, is off by r 8u from `cos` and gamma(3) r from
+            //   its halving, subtraction and product;
+            // - the box's corners, `end -+ grow`, are one rounding more over |o| + 3r.
+            // gamma(8) (|o| + 3r) + 32 u r covers the sum, with room.
+            let sag = r * (1. - det::cos(0.5 * step));
+            let rounding = gamma(8) * (size + 3. * r) + 32. * u * r;
+            let grow = Vec3::new(sag + rounding, sag + rounding, sag + rounding);
+            for ends in angles.windows(2) {
+                let (Some(from), Some(to)) = (ends.first().copied(), ends.get(1).copied()) else {
+                    continue;
                 };
                 let (s0, c0) = det::sin_cos(from);
                 let (s1, c1) = det::sin_cos(to);
@@ -958,7 +983,28 @@ impl Trim {
 
 #[cfg(test)]
 mod tests {
-    use super::{index, straighten};
+    use super::{index, straighten, Exact};
+    use crate::hlr::curve::C3;
+    use crate::math::Vec3;
+
+    /// Only a circle is measured as one: an ellipse keeps its chords however round it is, and so
+    /// does an arc whose frame is off unit by more than rounding.
+    #[test]
+    fn only_a_circle_is_kept_as_itself() {
+        let arc = |r: [f64; 2], x: Vec3| C3::Arc {
+            o: Vec3::new(0., 0., 0.),
+            x,
+            y: Vec3::new(0., 1., 0.),
+            r,
+            range: [1.5, 1.5 + 1e-6],
+        };
+        let breaks = [1.5, 1.5 + 1e-6];
+        let unit_x = Vec3::new(1., 0., 0.);
+        assert!(Exact::of(0, &arc([1e6, 1e6], unit_x), &breaks, 256, true).is_some());
+        assert!(Exact::of(0, &arc([1e6, 1e6 + 5e-7], unit_x), &breaks, 256, true).is_none());
+        let long_x = Vec3::new(1. + 1e-12, 0., 0.);
+        assert!(Exact::of(0, &arc([1e6, 1e6], long_x), &breaks, 256, true).is_none());
+    }
 
     /// A run straight in the chart is its two ends; a curved one, and one whose points each lie on
     /// the line through their neighbours but not on the run's one segment, keep every point.
