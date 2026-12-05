@@ -2958,6 +2958,44 @@ mod tests {
         assert!(out.files.iter().all(|f| f.kind != "design"));
     }
 
+    /// The model box keeps the person's last choice: ticked on one report, the next starts ticked,
+    /// across restarts too (it is a stored preference); unticked, the next starts unticked. An
+    /// agent's report never starts ticked on it.
+    #[test]
+    fn the_model_box_starts_as_the_person_left_it_on_their_last_report() {
+        let ctx = crate::fonts::test_context();
+        let (mut app, _, _, _) = ticket_app(true, None);
+        app.home.open = false;
+        app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let ticked = |app: &mut SolveApp, tick: Option<bool>| {
+            let mut draft = draft_for(app, None, None);
+            let mut t = ticket::new_ticket(app, &draft, None);
+            let started = t.ticks.design;
+            if let Some(tick) = tick {
+                t.ticks.design = tick;
+                draft.ticket = Some(t);
+                app.issue_report.draft = Some(draft);
+                ctx.run_ui(Default::default(), |ui| show(app, ui.ctx())).drop_without_applying_deltas();
+                app.issue_report.draft = None;
+            }
+            started
+        };
+        assert!(!ticked(&mut app, Some(true)), "unticked until the person first ticks it");
+        assert!(app.preferences.report_include_design, "kept as a preference");
+        assert!(ticked(&mut app, Some(false)), "the next report starts ticked");
+        assert!(!ticked(&mut app, None), "unticked again, the next starts unticked");
+
+        app.preferences.report_include_design = true;
+        let mut draft = draft_for(&app, None, None);
+        draft.agent = Some(tickets::agent::Ask {
+            id: "a1".into(),
+            ticks: payload::Ticks { design: true, ..Default::default() },
+            kind: payload::Kind::Bug,
+            app: "solidcraft".into(),
+        });
+        assert!(!ticket::new_ticket(&mut app, &draft, None).ticks.design, "never on an agent's word");
+    }
+
     /// A failed importer reads a separate file; the report must never suggest the unrelated
     /// design that happens to be open. Keep the filename and explicit importer, but never
     /// expose option values or full local paths in recent steps (#18760).
