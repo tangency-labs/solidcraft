@@ -159,7 +159,8 @@ fn rational_rounded_box_volume_and_area_enclosures() {
 /// round's net has its middle control point moved `MOVE` along z, past the net's certified
 /// bound but inside the face, so its trims, its edges and its definition stay as they were.
 /// Both bodies bound the same volume, so each enclosure, asked `WIDTH` wide, holds it and
-/// the two meet. Read on the nets they are about 1.3e-3 apart, the moved net's swept volume.
+/// the two meet. Read on the nets they are apart by the moved net's swept volume (about
+/// 1.3e-3 for a move of 1e-3, far past `WIDTH` at 1e-2).
 #[test]
 fn a_rounds_enclosure_holds_the_volume_its_definition_bounds_whatever_its_net() {
     use crate::blend::fillet_section::definition_box::definition_enclosable;
@@ -168,8 +169,8 @@ fn a_rounds_enclosure_holds_the_volume_its_definition_bounds_whatever_its_net() 
     use crate::nurbs::b_spline_surface::p1::SurfParamType;
     use crate::surface::surface::SurfaceKind;
     use crate::topology::face;
-    const MOVE: f64 = 1e-3;
-    const WIDTH: f64 = 1e-4;
+    const MOVE: f64 = 1e-2;
+    const WIDTH: f64 = 5e-4;
     let round = |b: &Brep| {
         b.faces()
             .ids()
