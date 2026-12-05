@@ -8941,7 +8941,7 @@ mod glass_tests {
             ..Default::default()
         };
         cloud_cell(&mut segments, &bead);
-        let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 20.0 };
+        let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 20.0, motion: None };
         let empty = Arc::new(Vec::new());
         frame.clouds.push(GpuCloud { id: 1, version: 1, dots: Arc::new(dots), segments: Arc::new(segments), triangles: empty, style });
         let has = |img: &[u8], f: &dyn Fn(&[u8; 4]) -> bool| img.as_chunks::<4>().0.iter().any(f);
@@ -8949,6 +8949,12 @@ mod glass_tests {
         let own = render_frame(&mut renderer, &device, &queue, &frame, true);
         assert!(has(&own, &|p| p[2] > 200 && p[0] < 30), "the dot in its own colour");
         assert!(has(&own, &green), "the bead in its own colour");
+        // A window moving the cloud (#8609): the same records, drawn moved out of the view.
+        frame.clouds[0].style.motion = Some([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1000.0, 0.0, 0.0, 1.0]]);
+        let moved = render_frame(&mut renderer, &device, &queue, &frame, true);
+        assert!(!has(&moved, &|p| p[2] > 200 && p[0] < 30) && !has(&moved, &green), "the motion moves the dot and the bead");
+        frame.clouds[0].style.motion = None;
+        assert!(has(&render_frame(&mut renderer, &device, &queue, &frame, true), &green), "and without it they are back");
         // Values from -1: bit 3 is the label 2, bit 2 the label 1.
         frame.clouds[0].style.filters[1] = CloudFilter::Values { offset: -1, mask: 0b1000 };
         assert!(has(&render_frame(&mut renderer, &device, &queue, &frame, true), &green), "label 2 kept");
@@ -8991,7 +8997,7 @@ mod glass_tests {
             cloud_cell(&mut segments, &bead);
             let mut filters: [CloudFilter; 4] = Default::default();
             filters[0] = CloudFilter::Values { offset: 0, mask };
-            let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters, point_size: 1.0 };
+            let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters, point_size: 1.0, motion: None };
             let empty = Arc::new(Vec::new());
             frame.clouds.push(GpuCloud { id: 1, version, dots: empty.clone(), segments: Arc::new(segments), triangles: empty, style });
             let img = render_frame(&mut renderer, &device, &queue, &frame, true);
@@ -9024,7 +9030,7 @@ mod glass_tests {
         let mut draw = |version: u64, segments: Vec<u8>, triangles: Vec<u8>| {
             let mut frame = test_frame(GpuScene::default(), 1.0);
             frame.view_proj = view_proj;
-            let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 1.0 };
+            let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 1.0, motion: None };
             let dots = Arc::new(Vec::new());
             frame.clouds.push(GpuCloud { id: 1, version, dots, segments: Arc::new(segments), triangles: Arc::new(triangles), style });
             render_frame(&mut renderer, &device, &queue, &frame, true)

@@ -255,6 +255,7 @@ pub fn items(app: &SolveApp, id: u64) -> Vec<Item> {
     vec![
         Item::action("ui.editPointCloud", "Edit Point Cloud", "edit").with(json!({ "cloud": id })),
         Item::action("scan.align", "Align Scan", "align").with(json!({ "cloud": id })),
+        Item::action("ui.movePointCloud", "Move/Copy", "move").with(json!({ "cloud": id })),
         Item::sep(),
         Item::action("pointcloud.delete", "Delete", "delete").with(json!({ "cloud": id })),
         Item::sep(),
