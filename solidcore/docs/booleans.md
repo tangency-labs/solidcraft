@@ -104,11 +104,12 @@ has the copies of that line glued into one edge of four faces, the form the merg
 (`glue_self_touching_edges`, `boolean/api_brep.rs`; WR-754). The record format writes such a line
 as one copy per face pair, and a solid whose two shells touch along it with vertices of each
 shell's own at its ends; those end vertices are glued first, only where two copies need them
-(their distance within both vertices' tolerances, the copies' curves proved within the body's
-tolerance), and the whole glue is all or nothing: the operand is put back as given when the
-copies are not all glued (#15449). Left as copies, the other operand's edge along the line is
-related to one copy only, the face sets flood across the other, and a union filling a notch
-beside the line lost a solid to the outside (refused by the leak check of §8).
+(every two vertices one glue joins within both their tolerances, the copies' curves proved within
+the body's tolerance). The end-vertex glues are all or nothing: when the copies they were for are
+not all glued into one edge, the operand goes back to its state before them, and only the copies
+that already shared both vertices are glued. Left as copies, the other operand's edge along the
+line is related to one copy only, the face sets flood across the other, and a union filling a
+notch beside the line lost a solid to the outside (refused by the leak check of §8).
 
 **The region of a copied face.** `make_faceuse` builds a face only in a region that every edge
 it already shares with A borders. In a difference, where the region found for an unmated face of B

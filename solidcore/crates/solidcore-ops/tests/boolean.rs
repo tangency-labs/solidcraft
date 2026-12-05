@@ -6012,7 +6012,8 @@ fn curved_pockets_touching_along_a_vertical_spline_edge_cut_after_round_trip() {
 /// union related the block's edge along the line to one copy only, its faces flooded across the
 /// other copy, and it was refused: "the union deleted face .. and the solid it bounded merged
 /// into the outside". With the copies' end vertices glued first and then the copies (WR-754), it
-/// is one valid closed solid of 100 + 100 + 50 = 250.
+/// is one valid closed solid of 100 + 100 + 50 = 250: a prism along y over an 8-sided section, 10
+/// faces, 24 edges and 16 vertices.
 #[test]
 fn a_join_filling_a_notch_beside_a_self_touch_line_with_split_ends_is_one_solid() {
     all_fixes();
@@ -6044,6 +6045,9 @@ fn a_join_filling_a_notch_beside_a_self_touch_line_with_split_ends_is_one_solid(
     assert!(report.is_valid(), "{}", report.text);
     assert_eq!(r.solid_count().unwrap(), 1);
     assert!(near(volume(&r), 250.0), "{}", volume(&r));
+    // the section along y, (0, -5) (1, -5) (1, -1) (11, -1) (11, 0) (1, 0) (1, 10) (0, 10): 8 sides
+    // and 2 ends; the wall's and the block's faces x = 0 one face
+    assert_eq!(r.counts().unwrap(), [10, 24, 16]);
 }
 
 /// #15449's vertex glue only joins the ends of two copies of a line: two unit cubes touching at
