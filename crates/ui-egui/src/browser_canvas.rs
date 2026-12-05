@@ -2690,7 +2690,7 @@ mod tests {
         h.frames(6);
         let rect = h.app.viewport.rect.unwrap();
         let proj = crate::viewport::projection(&h.app, rect);
-        let point = proj.to_screen(solidcore_record::Vec3::new(-20.0, 0.0, 0.0)).unwrap();
+        let point = proj.to_screen(solidcraft_kernel::api::Vec3::new(-20.0, 0.0, 0.0)).unwrap();
         h.frame_with(vec![egui::Event::PointerMoved(point)]);
         let distance = h.app.cam.distance;
         let wheel = |modifiers| egui::Event::MouseWheel {
@@ -2715,7 +2715,7 @@ mod tests {
         assert!(restored.app.preferences.trace_tolerance_wheel);
         h.app.preferences.trace_tolerance_wheel = restored.app.preferences.trace_tolerance_wheel;
         let proj = crate::viewport::projection(&h.app, rect);
-        let point = proj.to_screen(solidcore_record::Vec3::new(-20.0, 0.0, 0.0)).unwrap();
+        let point = proj.to_screen(solidcraft_kernel::api::Vec3::new(-20.0, 0.0, 0.0)).unwrap();
         h.frame_with(vec![egui::Event::PointerMoved(point)]);
         let distance = h.app.cam.distance;
         h.frame_with_modifiers(vec![wheel(egui::Modifiers::ALT)], egui::Modifiers::ALT);
