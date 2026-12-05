@@ -532,6 +532,21 @@ pub(crate) fn gap_sample_key(
     fit_gap_surface_key(d, b, f)
 }
 
+/// [`gap_sample_key`] of `curve` over `interval` on `surface`, the edge's curve and interval
+/// and the face's surface as the B-rep holds them (or evaluation copies of them,
+/// [`Curve::clone_for_evaluation`], [`Surface::clone_for_evaluation`], which keep every part the
+/// key reads): the same key.
+pub(crate) fn gap_sample_key_of(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    surface: &Surface,
+) -> Option<ContentId> {
+    let mut d = fit_gap_edge_digest_of(k, curve, interval)?;
+    d.tag(0x5A_3D1E);
+    fit_gap_surface_key_of(d, surface)
+}
+
 /// Maximum number of drops kept by [`UvDropMemo`]; oldest evicted first.
 const UV_DROP_MEMO_CAPACITY: usize = 8192;
 
@@ -618,14 +633,17 @@ fn uv_drop_key(
 /// The edge-side prefix of a [`FitGapMemo`] digest: kernel state, `xsect_tol`, edge
 /// interval, and edge curve. `None` when the memo is off or the curve has no digest.
 fn fit_gap_edge_digest(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Digest>> {
-    // (not the Boolean flag: no evaluation or drop the gap sample makes reads it)
-    let Some(kernel) = crate::curve::curve::p5::CurveMemoKey::of_kernel_outside_boolean(k) else {
-        return Ok(None);
-    };
     let edge = b.edge(e)?;
     let Some(curve) = edge.curve.as_ref() else {
         return Ok(None);
     };
+    Ok(fit_gap_edge_digest_of(k, curve, &edge.interval))
+}
+
+/// [`fit_gap_edge_digest`] of an edge whose curve is `curve` and interval `interval`.
+fn fit_gap_edge_digest_of(k: &Kernel, curve: &Curve, interval: &Extent1d) -> Option<Digest> {
+    // (not the Boolean flag: no evaluation or drop the gap sample makes reads it)
+    let kernel = crate::curve::curve::p5::CurveMemoKey::of_kernel_outside_boolean(k)?;
     let xsect_tol = context_xsect_tol_3d(k, None, SmallTopoType::NormalSize);
     let mut d = Digest::new();
     d.tag(0xF17_6A9);
@@ -633,28 +651,27 @@ fn fit_gap_edge_digest(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Digest>
     let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
     d.f64(k.blend_net_tolerance.get());
     d.f64(xsect_tol);
-    if edge.interval.content(&mut d).is_none() {
-        return Ok(None);
-    }
-    if curve.content(&mut d).is_none() {
-        return Ok(None);
-    }
-    Ok(Some(d))
+    interval.content(&mut d)?;
+    curve.content(&mut d)?;
+    Some(d)
 }
 
 /// Finishes a [`FitGapMemo`] key with `face`'s surface evaluation geometry and face zone
 /// tolerance. `None` when the face has no surface, the surface has no evaluation digest, or
 /// `face_zone_tol_3d` fails (letting `calc_max_edge_face_gap` report any unported error).
-fn fit_gap_surface_key(mut d: Digest, b: &Brep, f: FaceId) -> Result<Option<ContentId>> {
+fn fit_gap_surface_key(d: Digest, b: &Brep, f: FaceId) -> Result<Option<ContentId>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
+    Ok(fit_gap_surface_key_of(d, surface))
+}
+
+/// [`fit_gap_surface_key`] of a face whose surface is `surface`.
+fn fit_gap_surface_key_of(mut d: Digest, surface: &Surface) -> Option<ContentId> {
     let Ok(face_zone_tol) = surface.face_zone_tol_3d() else {
-        return Ok(None);
+        return None;
     };
-    if surface.eval_content(&mut d).is_none() {
-        return Ok(None);
-    }
+    surface.eval_content(&mut d)?;
     match face_zone_tol {
         Some(tol) => {
             d.bool(true);
@@ -662,7 +679,7 @@ fn fit_gap_surface_key(mut d: Digest, b: &Brep, f: FaceId) -> Result<Option<Cont
         }
         None => d.bool(false),
     }
-    Ok(Some(d.finish()))
+    Some(d.finish())
 }
 
 /// Not upstream: the tolerance geometry fitted along the edge `e` is made at (upstream:
