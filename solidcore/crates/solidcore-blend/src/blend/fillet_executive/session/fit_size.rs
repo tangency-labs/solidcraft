@@ -1839,6 +1839,172 @@ fn circle_of(curve: &crate::curve::curve::Curve) -> Option<(Point3, Vec3, f64)> 
     }
 }
 
+/// A convex circular arc on the cap of a perpendicular extrusion has its wall
+/// rail one radius axially below the arc and its cap rail one radius radially
+/// inward. Certify the wall's height from its two circular rims. The cap's
+/// other edges must stay outside the bound swept by its rail, or be straight
+/// supporting lines through the arc's endpoints.
+pub(super) fn unseeded_wall_fit(
+    k: &Kernel,
+    target: &Brep,
+    solver: &SolverObject,
+) -> Result<Option<FaceFit<FaceId>>> {
+    use crate::curve::curve::CurveKind;
+    use crate::nurbs::math::gamma;
+
+    let base = solver.base();
+    if rolls_a_ball(solver) != (true, false) || base.rolled_faces.iter().any(Option::is_some) {
+        return Ok(None);
+    }
+    let (Some(first), Some(second)) = (base.edgeuse(0)?, base.edgeuse(1)?) else {
+        return Ok(None);
+    };
+    let (Some(edge), Some(a), Some(b)) = (
+        eu::edge(target, first)?,
+        eu::face(target, first)?,
+        eu::face(target, second)?,
+    ) else {
+        return Ok(None);
+    };
+    let Some(arc) = edge::evaluation_curve(target, edge)? else {
+        return Ok(None);
+    };
+    let Some((centre, axis, radius)) = circle_of(&arc) else {
+        return Ok(None);
+    };
+    let (wall, wall_origin, wall_axis, wall_radius, cap, cap_origin, cap_normal) =
+        match (support_of(target, a)?, support_of(target, b)?) {
+            (Some(Support::Cylinder(o, d, r)), Some(Support::Plane(p, n))) => (a, o, d, r, b, p, n),
+            (Some(Support::Plane(p, n)), Some(Support::Cylinder(o, d, r))) => (b, o, d, r, a, p, n),
+            _ => return Ok(None),
+        };
+    let roundoff =
+        gamma(32) * (1.0 + centre.length() + wall_origin.length() + cap_origin.length() + radius);
+    let same_axis = |other: Vec3| axis.cross(other).length() <= gamma(32);
+    if !roundoff.is_finite()
+        || !same_axis(wall_axis)
+        || !same_axis(cap_normal)
+        || (centre - wall_origin).cross(axis).length() > roundoff
+        || (centre - cap_origin).dot(axis).abs() > roundoff
+        || (radius - wall_radius).abs() > roundoff
+    {
+        return Ok(None);
+    }
+
+    let (Some(start), Some(end)) = edge::start_end_vertices(target, edge)? else {
+        return Ok(None);
+    };
+    if start == end {
+        return Ok(None);
+    }
+    let wall_edges = crate::topology::face::p4::edges(target, wall, None, false, None)?;
+    if wall_edges.len() != 4 {
+        return Ok(None);
+    }
+    let mut rim = None;
+    let mut axial = Vec::new();
+    for other in wall_edges.into_iter().filter(|&other| other != edge) {
+        let (Some(a), Some(b)) = edge::start_end_vertices(target, other)? else {
+            return Ok(None);
+        };
+        match ([start, end].contains(&a), [start, end].contains(&b)) {
+            (false, false) if rim.is_none() => rim = Some((other, [a, b])),
+            (true, false) => axial.push((other, a, b)),
+            (false, true) => axial.push((other, b, a)),
+            _ => return Ok(None),
+        }
+    }
+    let Some((rim, rim_vertices)) = rim else {
+        return Ok(None);
+    };
+    let [(first, top_a, foot_a), (second, top_b, foot_b)] = axial.as_slice() else {
+        return Ok(None);
+    };
+    if top_a == top_b
+        || foot_a == foot_b
+        || ![foot_a, foot_b]
+            .into_iter()
+            .all(|v| rim_vertices.contains(v))
+    {
+        return Ok(None);
+    }
+    let straight = |curve: &crate::curve::curve::Curve| -> Result<bool> {
+        Ok(match curve.kind() {
+            CurveKind::Line(_) => true,
+            CurveKind::BSpline(spline) => {
+                spline.degree()? == 1 && spline.number_control_points()? == 2
+            }
+            _ => false,
+        })
+    };
+    for seam in [*first, *second] {
+        let Some(line) = edge::evaluation_curve(target, seam)? else {
+            return Ok(None);
+        };
+        let ends = line.ends(k)?;
+        if !straight(&line)? || !(ends.end - ends.start).unitize().is_ok_and(same_axis) {
+            return Ok(None);
+        }
+    }
+    let Some(rim_arc) = edge::evaluation_curve(target, rim)? else {
+        return Ok(None);
+    };
+    let Some((rim_centre, rim_axis, rim_radius)) = circle_of(&rim_arc) else {
+        return Ok(None);
+    };
+    let delta = rim_centre - centre;
+    let height = delta.dot(axis).abs();
+    if !same_axis(rim_axis)
+        || delta.cross(axis).length() > roundoff
+        || (radius - rim_radius).abs() > roundoff
+        || !(height > roundoff && height < radius - roundoff)
+    {
+        return Ok(None);
+    }
+    let midpoint = arc.evaluate_point(k, edge::interval(target, edge)?.evaluate(0.5))?;
+    let rim_midpoint = rim_arc.evaluate_point(k, edge::interval(target, rim)?.evaluate(0.5))?;
+    if (midpoint + delta - rim_midpoint).length() > roundoff {
+        return Ok(None);
+    }
+
+    // The cap rail moves at most the wall height from the chosen arc. A
+    // straight incident boundary is also safe if it supports the whole circle.
+    let mut rail_bound = edge_bounding_box(k, target, edge, false)?;
+    rail_bound.expand_absolute((height + roundoff).next_up());
+    for other in crate::topology::face::p4::edges(target, cap, None, false, None)? {
+        if other == edge
+            || rail_bound.are_disjoint(&edge_bounding_box(k, target, other, false)?, 0.0)
+        {
+            continue;
+        }
+        let ends = edge::start_end_vertices(target, other)?;
+        if ![ends.0, ends.1]
+            .into_iter()
+            .flatten()
+            .any(|v| [start, end].contains(&v))
+        {
+            return Ok(None);
+        }
+        let Some(curve) = edge::evaluation_curve(target, other)? else {
+            return Ok(None);
+        };
+        let ends = curve.ends(k)?;
+        let Ok(direction) = (ends.end - ends.start).unitize() else {
+            return Ok(None);
+        };
+        let distance = (centre - ends.start).cross(direction).length();
+        if !straight(&curve)? || !distance.is_finite() || distance < radius - roundoff {
+            return Ok(None);
+        }
+    }
+    Ok(Some(FaceFit {
+        size: (height - roundoff).next_down(),
+        kind: FitKind::Radius,
+        face: Some(wall),
+        at: Some(rim_midpoint),
+    }))
+}
+
 /// The face's surface when it is a plane or a circular cylinder (a cone that is a cylinder,
 /// or a circle extruded along its normal); `None` for any other kind or no surface.
 fn support_of(target: &Brep, f: FaceId) -> Result<Option<Support>> {

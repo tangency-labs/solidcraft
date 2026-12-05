@@ -2239,6 +2239,12 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
         only: Option<O>,
     ) -> Result<Option<FaceFit<O>>>;
 
+    /// A certified support-face limit for an unseeded round, where its rails can be
+    /// bounded without a trace. Only a live session can inspect the support faces.
+    fn creation_unseeded_wall_fit(&self, _k: &Kernel, _solver: O) -> Result<Option<FaceFit<O>>> {
+        Ok(None)
+    }
+
     /// Not the fork's (#20314): the radius at which the corner `corner` of the constant balls
     /// of solvers `a` and `b`, which roll on one face, leaves that face
     /// (`session::fit_size::corner_leaves_face`). `None` by default, and where no size is
@@ -3273,7 +3279,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         if !radius.is_finite() || access.geometry_blend_adds_material(k, solver)? {
             return Err(failed);
         }
-        let Some(bound) = access.creation_largest_size_on_its_faces(k, solver, None)? else {
+        let Some(bound) = access.creation_unseeded_wall_fit(k, solver)? else {
             return Err(failed);
         };
         if bound.kind != FitKind::Radius
@@ -3293,7 +3299,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             self.error.location = Some(at);
             self.error.no_room_without_site = false;
         }
-        refused
+        refused.map_err(|_| {
+            Failure::new(OP, BlendFailure::NoRoom(NoRoomReason::RailLeavesFace))
+                .caused_by(failed)
+                .into_error()
+        })
     }
 
     /// Judge blends whose rails leave the faces they roll on, after every solver's fillet
