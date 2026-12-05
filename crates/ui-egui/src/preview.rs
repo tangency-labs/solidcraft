@@ -884,7 +884,17 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
         colors.replaced_ghost = false;
         colors.tint_new = false;
     }
+    if app.dialog.as_ref().and_then(|d| d.command()).is_some_and(rounds_edges) {
+        colors.cut_tint = false;
+    }
     colors
+}
+
+/// A fillet or chamfer previews its result as any other feature does, with no removed material
+/// in red: the material it takes off an edge is a thin strip, and drawn red down a long rim it
+/// read as a large broken shape.
+fn rounds_edges(command: &str) -> bool {
+    matches!(command, "solid.fillet" | "solid.chamfer" | "solid.vertex_chamfer")
 }
 
 /// Keep the preview in step with the open dialog: start a computation when its inputs changed,
@@ -3527,6 +3537,37 @@ mod tests {
             assert!((y + 20.0).abs() <= 4.0 + 1e-3 && (30.0 - z) <= 4.0 + 1e-3, "red away from the round at y {y} z {z}");
         }
         assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0, "the rest of the part, and the boss, as themselves");
+    }
+
+    /// Fillet and Chamfer show their result as any other feature does: no removed material in
+    /// red at all (no ghost, nothing seen through the part, no red faces), the round tinted as
+    /// new surface. A shell or a hole keeps its cut faces red, and the preference still turns the
+    /// red off everywhere.
+    #[test]
+    fn fillet_and_chamfer_previews_show_no_removed_material() {
+        use crate::scenario::Harness;
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        for (command, red) in
+            [("solid.fillet", false), ("solid.chamfer", false), ("solid.vertex_chamfer", false), ("solid.shell", true), ("solid.hole", true)]
+        {
+            h.app.start(command);
+            assert!(h.app.dialog.is_some(), "{command} opens its dialog");
+            assert_eq!(super::colors(&h.app).cut_tint, red, "{command}");
+            h.app.dialog = None;
+        }
+        h.app.preferences.cut_preview_tint = false;
+        h.app.start("solid.shell");
+        assert!(!super::colors(&h.app).cut_tint, "the preference turns the red off for every feature");
+        h.app.dialog = None;
+        // The scene the fillet's colours draw: the round as new surface, nothing red.
+        let s = plate();
+        let c = Colors { cut_tint: false, ..colors() };
+        let b = compute(&s, &[("solid.fillet".into(), json!({"edges": [[0, 0, 10]], "radius": 3}))], c).unwrap();
+        assert!(b.scene.ghost.is_empty() && b.scene.xray.is_empty(), "no ghost and nothing through the part");
+        assert_eq!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(c)), 0, "no red faces");
+        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.added) > 0, "the round, tinted as new surface");
+        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0, "the rest as itself");
     }
 
     /// Graphics' Tint new surface in a preview, off: the changed body is drawn as itself, and
