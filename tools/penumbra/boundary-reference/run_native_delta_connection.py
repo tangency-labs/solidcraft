@@ -2,14 +2,17 @@
 import argparse
 import collections
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import numpy as np
 
 from certified_bvh import CertifiedBvh
 from check_retained_delta_connection import find
 from optical_delta_connection import Connection,UnresolvedConnection,connect
+from optical_delta_search import OpticalFacetIndex,discover
 from run_retained_absorber import read_mesh,snapshot
 
 def face(z,slope=(0.,0.),reverse=False):
@@ -74,18 +77,35 @@ def retained_cases(paths):
     panel=glass[np.linspace(0,len(glass)-1,num=min(len(glass),240),dtype=int)].mean(axis=1,dtype=float)
     for reverse in [False,True]:
         layout=CertifiedBvh(*snapshot(glass,support,reverse,ior=1.54,sigma=(.012,.009,.006)))
+        index=OpticalFacetIndex(layout,1)
         for i,light in enumerate(lights):
             if light.get("cone"):
                 continue
             got=find(layout,panel,light,1.54,with_candidate=True)
             if got is None:
-                raise ValueError("the retained point source did not find its previous witness")
-            yield f"retained-point-{int(reverse)}-{i}",got[1]
+                raise ValueError("the retained point source did not find its previous receiver probe")
+            receiver,source,_,_,ior=got[1]
+            # In contrast to the forward probe selecting only a receiver,
+            # discovery sees no nominated facet IDs or path directions.
+            selected=discover(layout,index,receiver,source,ior,directions=96,max_pairs=320)
+            if not selected.connections:
+                selected=discover(layout,index,receiver,source,ior,directions=256,max_pairs=896)
+            if not selected.connections:
+                selected=discover(layout,index,receiver,source,ior,directions=96,max_pairs=384,
+                                  scouts=min(len(index.faces),8192))
+            if not selected.connections:
+                raise ValueError(f"automatic discovery left the actual point unresolved: source {i}, {selected}")
+            path=selected.connections[0]
+            print(f"RETAINED_SEARCH order={int(reverse)} light={i} seeds={selected.seeds} attempts={selected.attempts}",
+                  file=sys.stderr)
+            yield f"retained-point-{int(reverse)}-{i}",(receiver,source,path.entry.vertices,path.exit.vertices,ior)
 
 def main():
     arg=argparse.ArgumentParser(description=__doc__)
     arg.add_argument("executable",type=Path)
     arg.add_argument("retained",type=Path,nargs="*")
+    arg.add_argument("--also-software-icd",type=Path,
+                     help="verify the same discovered packets on a software ICD without repeating search")
     a=arg.parse_args()
     if len(a.retained) not in (0,3):
         arg.error("retained glass, support and saved shot must be supplied together")
@@ -95,14 +115,22 @@ def main():
     cases=[(name,*packet(candidate)) for name,candidate in rows]
     if any((name.startswith(("slab","wedge","retained")) != isinstance(want,Connection)) for name,_,want in cases):
         raise ValueError("the test vector did not exercise the expected CPU branch")
-    result=subprocess.run([a.executable],input=b"".join(row for _,row,_ in cases),
-                          stdout=subprocess.PIPE,timeout=35,check=True)
-    if len(result.stdout)!=len(cases)*64:
-        raise ValueError("invalid native result length")
-    errors=[validate(case,result.stdout[i*64:(i+1)*64]) for i,case in enumerate(cases)]
+    raw=b"".join(row for _,row,_ in cases)
     coverage=collections.Counter(("real" if n.startswith("retained") else
                                    "bounded" if w is not None else "refused") for n,_,w in cases)
-    print(json.dumps({"coverage":coverage,"max_errors":list(map(max,zip(*errors)))},sort_keys=True))
+    def run(env):
+        result=subprocess.run([a.executable],input=raw,stdout=subprocess.PIPE,timeout=35,
+                              check=True,env=env)
+        if len(result.stdout)!=len(cases)*64:
+            raise ValueError("invalid native result length")
+        errors=[validate(case,result.stdout[i*64:(i+1)*64]) for i,case in enumerate(cases)]
+        print(json.dumps({"coverage":coverage,"max_errors":list(map(max,zip(*errors)))},sort_keys=True),flush=True)
+    run(os.environ.copy())
+    if a.also_software_icd:
+        env=os.environ.copy()
+        env.pop("DRI_PRIME",None)
+        env.update(VK_DRIVER_FILES=str(a.also_software_icd),PEN_TEST_REQUIRE_SOFTWARE="1",LP_NUM_THREADS="3")
+        run(env)
 
 if __name__=="__main__":
     main()

@@ -14,6 +14,13 @@ class UnresolvedConnection(ValueError):
     """No unique qualified interior solution for these two facets."""
 
 
+class CandidateFacetMiss(UnresolvedConnection):
+    """The stationary plane path exists but reaches another facet."""
+    def __init__(self, coordinates):
+        self.barycentric=coordinates
+        super().__init__("stationary point is on or outside a candidate triangle")
+
+
 @dataclass(frozen=True)
 class Connection:
     entry: tuple
@@ -118,10 +125,12 @@ def connect(receiver,source,entry_triangle,exit_triangle,ior):
     else:
         raise UnresolvedConnection("optical iteration budget exhausted")
     x,y,u,v,w,chord,k0,k2=data
+    coordinates=[]
     for local,matrix in ((z[:2],bary1),(z[2:],bary2)):
         uv=np.linalg.solve(matrix,local)
-        if min(uv[0],uv[1],1.-sum(uv))<=2e-8:
-            raise UnresolvedConnection("stationary point is on or outside a candidate triangle")
+        coordinates.append((1.-sum(uv),*uv))
+    if any(min(row)<=2e-8 for row in coordinates):
+        raise CandidateFacetMiss(tuple(coordinates))
     ci,cg,eg,eo=(-u@n1,-v@n1,v@n2,w@n2)
     if min(ci,cg,eg,eo)<=1e-8:
         raise UnresolvedConnection("tangent or reversed transmission")

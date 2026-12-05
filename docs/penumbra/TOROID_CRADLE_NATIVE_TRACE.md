@@ -374,3 +374,42 @@ lighting for arbitrary camera pixels. The native producer cannot yet
 find all contributing facet pairs, validate every bent segment against
 the full scene, and weight multiple solutions. The actual Opus V job
 therefore still refuses the original mixed rig.
+
+## Automatic facet discovery and scoped material admission
+
+The delta qualification no longer receives the face IDs from the
+reference. A bounded scout traces from each endpoint, follows Snell
+refraction, and ranks candidate face pairs by their miss distance.
+The stationary solver can also step across the exact adjacent edge
+when its point is outside a candidate triangle. It then projects the
+converged points onto their exact retained planes and checks every
+leg against the complete **test** BVH, including the real support:
+entry and exit must be unique, exactly owned events, and the final
+air segment must be clear. No epsilon crosses a surface. Tests insert
+an opaque blocker independently in each leg and validate refusal.
+A search budget is not proof of no additional physical branches.
+The retained toroid/cradle fixture discovers one exact-visible path
+for each of the five saved point-light positions, independently in
+both BVH orders; the same discovered packets are then sent to the
+Radeon and software Vulkan solver. Batched broad scouts nominate
+faces only; any candidate they miss remains outside the proof.
+The native replay keeps its 96 bounded fixtures, ten retained
+connections and five refused controls. The CPU boundary suite has
+309 passing tests plus one skip.
+
+The curved-contact producer now scopes its homogeneous-finish
+restriction to the two nominated bodies. Texture and aging layers on
+unrelated opaque bodies remain in the job and are evaluated by their
+normal shader passes. An active scene-wide layer, a map or aging
+layer on either contact body, and global metal compensation still
+refuse because the interior contact closure has not qualified those
+material changes. Radeon and llvmpipe both render independent texture
+and aging controls and refuse changed contact-body materials.
+
+This preserves the option to carry the seven body-targeted original
+Opus V aging layers rather than dropping the whole stack to admit a
+contact. It is not a full scene render. The facet scout is an offline
+qualification of freely placed receiver probes with the actual retained
+toroid and its support. Runtime candidate enumeration and weighting for
+authored receivers, other contacts and the mixed original rig are still
+outstanding.

@@ -160,6 +160,15 @@ class CertifiedBvh:
         return Triangle(index,int(raw_owner),"dielectric" if ior>0 else "opaque",
             tuple(tuple(map(float,record[k:k+3])) for k in (0,4,8)))
 
+    def owned_triangles(self, owner, *, limit=8192):
+        """Bounded immutable inventory for one occurrence, not a visibility subset."""
+        if type(owner) is not int or owner<1 or type(limit) is not int or limit<1:
+            raise ValueError("invalid optical occurrence bound")
+        slots=np.flatnonzero(self._geometry[:,3]==owner)
+        if len(slots)>limit:
+            raise CandidateBudgetExceeded("optical inventory exceeds the bounded search")
+        return tuple(self._triangle(int(i)) for i in slots)
+
     def _boundary_candidates(self, ray, continuation, end, max_nodes, max_candidates):
         if continuation is not None and (not isinstance(continuation,Continuation) or
                 continuation.revision!=self.revision or continuation.ray!=ray):

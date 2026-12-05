@@ -6,6 +6,14 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## Automatic delta facet discovery and scoped curved-contact materials
+
+[The qualification](TOROID_CRADLE_NATIVE_TRACE.md#automatic-facet-discovery-and-scoped-material-admission)
+now discovers and verifies candidate facets without reading the forward
+probe's face IDs. The native curved-contact host preserves texture and
+aging on other bodies, while retaining the homogeneous support gate.
+Full native receiver discovery and multi-path weighting are pending.
+
 ## Delta emitters use the native two-facet solver in the certified slab lane
 
 The [native delta solver](TOROID_CRADLE_NATIVE_TRACE.md#native-two-facet-delta-solver)
