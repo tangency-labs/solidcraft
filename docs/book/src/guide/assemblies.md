@@ -249,7 +249,8 @@ two nearest points; a contact sharing less than `min_volume` is listed here at 0
 `unchecked`) and `unchecked` (pairs whose overlap could not be worked out, with the reason and
 the non-boolean minimum `distance_mm` when computable).
 `against` limits the check to pairs with one
-body in `bodies` and the other in `against`, and `skip_within` leaves out pairs inside one
+body in `bodies` and the other in `against` (one body in `bodies` with no `against` makes no pair,
+and the reply's `note` says so), and `skip_within` leaves out pairs inside one
 occurrence (`"occurrence"`) or one placed component, its subcomponents included
 (`"component"`): the parts of a bought component that touch by design. Distances are measured on
 the exact faces and edges; the meshes only rule out pairs that are too far apart, and the pairs
@@ -257,6 +258,9 @@ left are checked in parallel. `inspect.interference` remains for the overlaps al
 pairs whose meshes stay apart without intersecting them, intersects the rest in parallel, and
 returns after `budget_s` seconds (default 240) at most, listing the pairs it had no time for as
 not checked.
+
+In the Interference window, **Copy as CSV** under the results puts the overlapping, too close and
+unchecked pairs on the clipboard, with volume, distance and location in millimetres.
 
 Mesh bodies (STL, 3MF and OBJ imports) are not checked by either command: each is listed in
 `unchecked` as `{a: name, b: null, reason: "mesh body: not checked"}`, so `count: 0` or an empty

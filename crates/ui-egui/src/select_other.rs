@@ -210,6 +210,24 @@ impl By {
     }
 }
 
+/// The tool or dialog that owned a hold when it armed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HoldContext {
+    tool: Option<&'static str>,
+    dialog_open: bool,
+    dialog_command: Option<&'static str>,
+}
+
+impl HoldContext {
+    fn of(app: &SolveApp) -> Self {
+        Self {
+            tool: app.tool.as_ref().map(|tool| tool.cmd),
+            dialog_open: app.dialog.is_some(),
+            dialog_command: app.dialog.as_ref().and_then(crate::dialogs::Dialog::command),
+        }
+    }
+}
+
 /// The last plain click, for cycling.
 #[derive(Clone, Debug)]
 struct Cycle {
@@ -226,8 +244,8 @@ pub struct State {
     /// finger made it.
     hold: Option<(Pos2, f64, Held, By)>,
     /// A pen or a finger held still: where and with which keys. Lifted still, it opens the list
-    /// there; moved on, it box-selects (`area`).
-    armed: Option<(Pos2, Held)>,
+    /// there; moved on, it box-selects (`area`). Its input class and tool or dialog stay with it.
+    armed: Option<(Pos2, Held, By, HoldContext)>,
     /// The armed press moved on: the viewport draws a selection box from it.
     area: bool,
     /// The current press belongs to Select Other (it opened or closed the list): the viewport
@@ -888,9 +906,8 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
 
 /// Follow a left press held still in the viewport; open the list when it has been held long
 /// enough (a pen's or a finger's when it lifts). Returns whether the press belongs to Select
-/// Other (the viewport must not also click, drag or draw with it), and whether it is a pen's or
-/// a finger's moved on after its hold, which the viewport turns into a selection box, in a tool
-/// too.
+/// Other (the viewport must not also click, drag or draw with it), and whether a held pen or
+/// finger moved on to a selection box, in a tool too.
 #[allow(clippy::too_many_arguments)]
 pub fn track_hold(
     app: &mut SolveApp,
@@ -903,7 +920,6 @@ pub fn track_hold(
     navigating: bool,
 ) -> (bool, bool) {
     let consumed = app.viewport.select_other.held;
-    let area = app.viewport.select_other.area;
     let now = ctx.input(|i| i.time);
     // Only a pen holds in a tool: there a finger without a pen is the tool's pointer, and with one
     // it moves the view.
@@ -933,34 +949,40 @@ pub fn track_hold(
             if by == By::Mouse {
                 opened = open_with(app, proj, p0, held);
             } else {
-                app.viewport.select_other.armed = Some((p0, held));
+                app.viewport.select_other.armed = Some((p0, held, by, HoldContext::of(app)));
             }
             app.viewport.select_other.held = true;
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
     }
-    if let Some((p0, held)) = app.viewport.select_other.armed {
-        if !down {
-            if !area && app.tool.is_some() {
+    let mut area = app.viewport.select_other.area;
+    if let Some((p0, held, by, context)) = app.viewport.select_other.armed {
+        if navigating || !free(app, by) || context != HoldContext::of(app) {
+            app.viewport.select_other.armed = None;
+            app.viewport.select_other.area = false;
+            area = false;
+            // The cancelled press stays consumed until it lifts, so a new tool cannot click it.
+        } else {
+            area |= hover.is_some_and(|p| p.distance(p0) > TOUCH_HOLD_SLOP);
+            app.viewport.select_other.area = area;
+            if !down && !area && app.tool.is_some() {
                 // The list doesn't open over a running tool: the lift is the tool's click, as a
                 // tap there would be.
                 crate::tools::on_click(app, proj, p0, held.shift);
-            } else if !area {
+            } else if !down && !area {
                 opened = open_with(app, proj, p0, held);
             }
-        } else if !area && hover.is_some_and(|p| p.distance(p0) > TOUCH_HOLD_SLOP) {
-            app.viewport.select_other.area = true;
         }
     }
     if !down {
         let s = &mut app.viewport.select_other;
         (s.held, s.armed, s.area) = (false, None, false);
     }
-    (consumed || opened || app.viewport.select_other.held, area || app.viewport.select_other.area)
+    (consumed || opened || app.viewport.select_other.held, area)
 }
 
-/// A pen or a finger has been held still and is still down: touchscreen navigation lets it go.
+/// An armed hold owns one pointer's motion; a second finger can still start navigation.
 pub(crate) fn holding(app: &SolveApp) -> bool {
     app.viewport.select_other.armed.is_some()
 }

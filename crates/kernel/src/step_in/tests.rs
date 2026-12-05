@@ -19,6 +19,13 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
             system: String::new(),
             preprocessor: String::new(),
             description: String::new(),
+            author: String::new(),
+            organization: String::new(),
+            authors: Vec::new(),
+            organizations: Vec::new(),
+            file_name: String::new(),
+            time_stamp: String::new(),
+            authorization: String::new(),
         })
     };
     let mut cache = Vec::new();
@@ -581,6 +588,39 @@ fn a_multi_band_cylinder_face_without_an_outer_bound_imports_closed() {
     assert_eq!((m.faces, m.shells), (7, 1));
     assert!(rel(m.volume, 459.0 * PI) < 1e-6, "volume {}", m.volume);
     assert!(rel(m.area, 332.0 * PI) < 1e-6, "area {}", m.area);
+}
+
+/// A capped cone band from r = 3 to r = 5 with height 2 has two +u rims in each STEP face.
+/// The upper rim is either one whole circle or two half-circles. With either winding sign,
+/// repair must enclose one frustum of volume 98π/3 and area (34 + 16√2)π.
+#[test]
+fn a_cone_band_with_two_rims_winding_alike_imports_closed() {
+    use std::f64::consts::{PI, SQRT_2};
+
+    for positive in [
+        include_str!("../../../../tests/step-regressions/cone_band_rims_same_winding.step"),
+        include_str!("../../../../tests/step-regressions/cone_band_split_rim_same_winding.step"),
+    ] {
+        // The conical band owns the first two bounds. Reverse both so the rims now wind in −u.
+        let bounds: Vec<_> = positive.lines().filter(|line| line.contains("=FACE_BOUND(")).take(2).collect();
+        assert_eq!(bounds.len(), 2);
+        let mut negative = positive.to_owned();
+        for bound in bounds {
+            assert!(bound.ends_with(",.T.);"), "{bound}");
+            negative = negative.replace(bound, &bound.replace(",.T.);", ",.F.);"));
+        }
+        for text in [positive, &negative] {
+            let imp = step_import(text).unwrap();
+            assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+            assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+            assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("imported as surfaces")), "{:?}", imp.warnings);
+
+            let m = measure(&imp.bodies[0].body).unwrap();
+            assert_eq!((m.faces, m.shells), (3, 1));
+            assert!(rel(m.volume, 98.0 * PI / 3.0) < 1e-6, "volume {}", m.volume);
+            assert!(rel(m.area, (34.0 + 16.0 * SQRT_2) * PI) < 1e-6, "area {}", m.area);
+        }
+    }
 }
 
 /// A ball of radius 5 and the plane z = 3 written as two faces sharing the plane's circle of
@@ -9995,6 +10035,83 @@ fn a_store_gives_back_a_checked_import_only_for_the_same_bytes() {
     let changed = super::with_import_store(store.clone(), || step_import_shared(&other)).unwrap();
     assert_eq!(store.hits.load(Ordering::SeqCst), 1, "changed bytes are read again");
     assert_ne!(import_fingerprint(&changed), checked);
+}
+
+/// A unit cube whose product definition carries a part number, description, revision and
+/// properties (`drawing_number`, `material`).
+fn product_with_metadata() -> String {
+    let mut t = String::from(HEAD);
+    t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += "#51=PRODUCT('Bracket','Bracket','Wspornik produktu',(#52));\n";
+    t += "#52=PRODUCT_CONTEXT('',#9,'mechanical');\n";
+    t += "#53=PRODUCT_DEFINITION_FORMATION('B','formacja',#51);\n";
+    t += "#50=PRODUCT_DEFINITION('BR-1042','Wspornik',#53,#8);\n";
+    t += "#54=PRODUCT_DEFINITION_SHAPE('','',#50);\n";
+    t += "#70=PROPERTY_DEFINITION('drawing_number','numer rysunku',#54);\n";
+    t += "#71=REPRESENTATION('',(#72),#20);\n";
+    t += "#72=DESCRIPTIVE_REPRESENTATION_ITEM('drawing_number','R-77');\n";
+    t += "#73=PROPERTY_DEFINITION_REPRESENTATION(#70,#71);\n";
+    t += "#74=PROPERTY_DEFINITION('material','material',#54);\n";
+    t += "#75=REPRESENTATION('',(#76),#20);\n";
+    t += "#76=DESCRIPTIVE_REPRESENTATION_ITEM('material','1.4301');\n";
+    t += "#77=PROPERTY_DEFINITION_REPRESENTATION(#74,#75);\n";
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n";
+    t += "#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    t += TAIL;
+    t
+}
+
+#[test]
+fn step_import_reads_product_metadata() {
+    let imp = step_import(&product_with_metadata()).unwrap();
+    let root = imp.tree.first().expect("a root product");
+    assert_eq!(root.metadata.part_number, "BR-1042");
+    assert_eq!(root.metadata.description, "Wspornik");
+    assert_eq!(root.metadata.revision, "B");
+    assert_eq!(root.metadata.material, "1.4301");
+    assert_eq!(root.metadata.properties.get("drawing_number").map(String::as_str), Some("R-77"));
+    assert_eq!(root.metadata.finish, "");
+}
+
+#[test]
+fn step_import_header_metadata() {
+    let text = product_with_metadata()
+        .replace(
+            "FILE_NAME('t','',(''),(''),'','hand','')",
+            "FILE_NAME('bracket.step','2026-12-03T10:00:00',('Jane Doe','Jan Kowalski'),('ACME','SolidCraft'),'2;1','hand','ACME-1')",
+        )
+        .replace("FILE_DESCRIPTION((''),'2;1')", "FILE_DESCRIPTION(('A bracket','for a rig'),'2;1')");
+    let imp = step_import(&text).unwrap();
+    assert_eq!(imp.file_name, "bracket.step");
+    assert_eq!(imp.time_stamp, "2026-12-03T10:00:00");
+    assert_eq!(imp.authors, ["Jane Doe", "Jan Kowalski"]);
+    assert_eq!(imp.organizations, ["ACME", "SolidCraft"]);
+    assert_eq!(imp.authorization, "ACME-1");
+    assert_eq!(imp.author, "Jane Doe; Jan Kowalski");
+    assert_eq!(imp.organization, "ACME; SolidCraft");
+    assert_eq!(imp.description, "A bracket for a rig");
+}
+
+#[test]
+fn step_import_keeps_numeric_part_numbers_and_revisions() {
+    let text = product_with_metadata()
+        .replace("PRODUCT_DEFINITION('BR-1042','Wspornik',", "PRODUCT_DEFINITION('1042','Wspornik',")
+        .replace("PRODUCT_DEFINITION_FORMATION('B','formacja',", "PRODUCT_DEFINITION_FORMATION('2','formacja',");
+    let imp = step_import(&text).unwrap();
+    let root = imp.tree.first().expect("a root product");
+    assert_eq!(root.metadata.part_number, "1042");
+    assert_eq!(root.metadata.revision, "2");
+}
+
+#[test]
+fn step_import_skips_an_oversized_identifier_for_a_valid_fallback() {
+    let long = "x".repeat(5000);
+    let text = product_with_metadata().replace("PRODUCT_DEFINITION('BR-1042','Wspornik',", &format!("PRODUCT_DEFINITION('{long}','Wspornik',"));
+    let imp = step_import(&text).unwrap();
+    let root = imp.tree.first().expect("a root product");
+    assert_eq!(root.metadata.part_number, "Bracket", "the product id is the fallback");
 }
 
 /// A tapered tube, radius 4 at z = 0 and 1 at z = 14, its wall one closed cubic B-spline surface

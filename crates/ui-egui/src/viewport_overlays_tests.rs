@@ -78,6 +78,47 @@ fn thickness_details_edit_each_limit_in_mm() {
 }
 
 #[test]
+fn overhang_details_keep_an_arbitrary_direction_when_the_angle_is_edited() {
+    use crate::ui_kit::DetailValue as V;
+    use solidcraft_engine::SurfaceAnalysis;
+
+    let mut h = Harness::new();
+    h.app.run("inspect.overhang", json!({"direction":[1,-2,3],"angle_tolerance_deg":0.05})).unwrap();
+    let before = h.app.session.analysis.unwrap();
+    let effect = h.app.session.status_items().remove(0);
+    let details = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(details.key.len(), 1);
+    assert!(details.key[0].label.contains("45.05"), "the key uses the effective angle");
+    let params =
+        crate::viewport_details::edit_params(&h.app, &effect, "angle", &V::Number { value: 60.0, min: 0.0, max: 90.0, suffix: "°".into() }).unwrap();
+    h.app.run(&effect.command, params).unwrap();
+    let SurfaceAnalysis::Overhang { direction, .. } = before else { panic!("expected Overhang Analysis") };
+    assert!(
+        matches!(
+            h.app.session.analysis,
+            Some(SurfaceAnalysis::Overhang { direction: after, angle: 60.0, angle_tolerance_deg: 0.05 }) if (after - direction).len() < 1e-12
+        ),
+        "changing the angle keeps the direction and tolerance"
+    );
+
+    let effect = h.app.session.status_items().remove(0);
+    let details = crate::viewport_details::description(&h.app, &effect);
+    let V::Choice { options, .. } = details.settings.into_iter().find(|field| field.id == "direction").unwrap().value else {
+        panic!("expected the six build directions")
+    };
+    let selected = options.iter().position(|option| option == "−Z").unwrap();
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "direction", &V::Choice { options, selected }).unwrap();
+    h.app.run(&effect.command, params).unwrap();
+    assert!(
+        matches!(
+            h.app.session.analysis,
+            Some(SurfaceAnalysis::Overhang { direction, angle: 60.0, angle_tolerance_deg: 0.05 }) if direction == Vec3::new(0.0, 0.0, -1.0)
+        ),
+        "reversing the build direction keeps the angle and tolerance"
+    );
+}
+
+#[test]
 fn section_details_live_fields_reconstruct_arbitrary_plane_without_losing_companions() {
     use crate::ui_kit::DetailValue as V;
     let mut h = Harness::new();
