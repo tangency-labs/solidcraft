@@ -131,13 +131,15 @@ impl Straight {
 /// the same. A run whose points pass every three-point test but stray from its one segment, as a
 /// very flat curve could, keeps all its points.
 fn straighten(pts: &mut Vec<([f64; 2], bool)>, from: usize) {
-    let tail = pts.split_off(from.min(pts.len()));
+    let keep = from.min(pts.len());
+    let tail = pts.get(keep..).unwrap_or_default().to_vec();
+    pts.truncate(keep);
     let tol =
         |a: [f64; 2], b: [f64; 2]| 1e-12 * (1. + a[0].abs() + a[1].abs() + b[0].abs() + b[1].abs());
     // Whether `m` lies on the segment `a`..`b`, within rounding.
     let on = |a: [f64; 2], m: [f64; 2], b: [f64; 2]| point_segment(m, a, b) <= tol(a, b);
     let mut i = 0;
-    let mut kept = Vec::with_capacity(tail.len());
+    let mut kept = Vec::new();
     while let Some(start) = tail.get(i).copied() {
         kept.push(start);
         let mut j = i + 1;
@@ -674,7 +676,7 @@ impl Trim {
     /// sampled as a curved one is ([`Straight`]): the points a search for where a curve meets the
     /// boundary starts from.
     pub fn chord_starts(&self) -> Vec<Vec3> {
-        let mut out = Vec::with_capacity(self.chords.len());
+        let mut out = Vec::new();
         let mut straight = self.straight.iter().peekable();
         for i in 0..=self.chords.len() {
             while let Some(s) = straight.next_if(|s| s.at == i) {
