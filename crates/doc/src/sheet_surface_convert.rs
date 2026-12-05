@@ -1739,12 +1739,19 @@ fn read_surfaces(
         // Faces standing in front of the face that are only the ends of the sheet's own walls
         // (each a rim of a wall with the sheet's thickness behind it), walls whose faces behind
         // run round to the face's other side, are walls bent up from the face (a collar's round
-        // an opening, read from its inside; a tongue's), not material standing on it.
+        // an opening, read from its inside; a tongue's), not material standing on it. A wall that
+        // ends on a floor on both its sides (the face, or a face level with it, facing its way and
+        // not in front of it: the plate's own face inside the walls, or a recess's floor) stands
+        // on the plate, however the others run on; a wall bent up from the face ends on it on one
+        // side only, its other side running on round the bend to the face's other side.
         let other = behind(f).filter(|h| h.2).map(|h| h.1);
+        let floor = |g: usize| g == f || probe(g).and_then(|sg| level_of(&sf, &sg, tol)).is_some_and(|(depth, same)| same && depth > -near);
+        let on_floor = |g: usize| around.get(g).is_some_and(|a| a.iter().any(|h| floor(*h)));
         let walls_of_sheet = || {
             let thick_walls = || walls.iter().copied().filter(|w| thick(*w));
             levels.iter().filter(|(_, depth, _)| *depth < -near).all(|(s, ..)| thick_walls().any(|w| rim(w, *s)))
                 && other.is_some_and(|h| thick_walls().filter_map(&behind).any(|(_, inside, _)| inside == h || touches(inside, h)))
+                && thick_walls().all(|w| !(on_floor(w) && behind(w).is_some_and(|(_, inside, _)| on_floor(inside))))
         };
         if let Some((g, ..)) = levels.iter().find(|(_, depth, _)| *depth < -near).filter(|_| !walls_of_sheet()) {
             let standing = levels.iter().filter(|(_, depth, _)| *depth < -near).map(|x| x.0);

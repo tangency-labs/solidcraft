@@ -34,7 +34,6 @@
   "prefs.context_menu_ring": "Konteksta izvēlne · turiet radiālajai izvēlnei",
   "prefs.cpu": "CPU (programmatūra)",
   "prefs.curved_surfaces": "Izliektas virsmas",
-  "prefs.cut_preview_tint_help": "Priekšskatījums aizpilda materiālu, ko operācija noņem, un formu, ko tā aizstāj, ar sarkanu caurspīdīgu ēnu. Kad izslēgts, šie aizpildījumi ir pilnīgi caurspīdīgi un tiek zīmētas tikai to kontūras.",
   "prefs.dark_parts_shading_help": "Ēnot skatu lineārā gaismā ar maigu debesu apgaismojumu, lai tumšās skaldnes saglabātu gradientu, nevis kļūtu melnas",
   "prefs.design_reopen_views": "Atjaunot modeļa skatus, kad tas tiek atvērts nākamreiz",
   "prefs.design_reopen_views_note": "Modelis atveras ar tiem skatiem, kas tam bija, kad to aizvērāt. Izslēgts: tas atveras tikai ar skatu Modelis.",
