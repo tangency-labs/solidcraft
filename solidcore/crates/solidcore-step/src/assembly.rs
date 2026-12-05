@@ -42,6 +42,7 @@ use crate::topology::swept::Extent;
 use solidcore::math::det;
 
 mod extend;
+mod exterior_voids;
 mod frames;
 mod reseam;
 pub(crate) mod seams;

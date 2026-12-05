@@ -1118,6 +1118,11 @@ impl<'b, 'a> Builder<'b, 'a> {
     fn finish(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
         self.join_vertices()?;
         self.asm.source_bytes = self.ex.source_bytes as u64;
+        if kind == Kind::Voids
+            && let Some(facets) = self.asm.exterior_void_facets(&shells)
+        {
+            return self.asm.finish_exterior_facets(item, name, facets);
+        }
         self.asm.finish(item, name, shells, kind)
     }
 

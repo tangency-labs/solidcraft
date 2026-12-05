@@ -3111,6 +3111,38 @@ fn a_void_of_no_volume_is_left_out() {
     assert!(s.notes.iter().any(|n| n.starts_with("1 voids of no volume left out")), "{:?}", s.notes);
 }
 
+/// A triangulated STEP can label faces below its outer shell as a doubled void. They cannot
+/// bound a cavity. The four faces of the upper tetrahedron and the lower triangle are visible.
+#[test]
+fn an_exterior_doubled_void_keeps_its_facets_as_surfaces() {
+    let mut w = W::default();
+    let points = [[0.0, 0.0, 10.0], [10.0, 0.0, 10.0], [0.0, 10.0, 10.0], [0.0, 0.0, 20.0], [1.0, 1.0, 0.0], [4.0, 1.0, 0.0], [1.0, 5.0, 0.0]];
+    let ids = points.map(|p| w.pt(p));
+    let triangle = |w: &mut W, [a, b, c]: [usize; 3], normal: V| {
+        let loop_id = w.add(format!("POLY_LOOP('',({}))", list(&[ids[a], ids[b], ids[c]])));
+        let bound = w.add(format!("FACE_OUTER_BOUND('',#{loop_id},.T.)"));
+        let plane = w.plane(points[a], normal, sub3(points[b], points[a]));
+        w.add(format!("FACE_SURFACE('',(#{bound}),#{plane},.T.)"))
+    };
+    let outer = [
+        triangle(&mut w, [0, 2, 1], [0.0, 0.0, -1.0]),
+        triangle(&mut w, [0, 1, 3], [0.0, -1.0, 0.0]),
+        triangle(&mut w, [0, 3, 2], [-1.0, 0.0, 0.0]),
+        triangle(&mut w, [1, 2, 3], [1.0, 1.0, 1.0]),
+    ];
+    let lower = [triangle(&mut w, [4, 5, 6], [0.0, 0.0, 1.0]), triangle(&mut w, [4, 6, 5], [0.0, 0.0, -1.0])];
+    let outer = closed_shell(&mut w, &outer);
+    let lower = closed_shell(&mut w, &lower);
+    let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{lower},.F.)"));
+    let file = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
+    let part = one_solid(&w.file(&[file]));
+    let min_z = part.brep.vertices.iter().map(|v| v.point[2]).fold(f64::INFINITY, f64::min);
+    assert_eq!(min_z, 0.0, "the exterior triangle is at z=0");
+    assert!(part.sheet && part.brep.regions.len() == 1, "the facets are open surfaces");
+    assert_eq!(part.brep.faces.len(), 5);
+    solidcore_ops::record_check::validate(&part.brep).unwrap();
+}
+
 #[test]
 fn a_solid_with_a_void() {
     let mut w = W::default();
