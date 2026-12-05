@@ -49,8 +49,11 @@ fn top_relief() -> Relief {
 
 /// A white image wider than the top of a 20 × 20 × 10 box covers all of it: every point inside the
 /// top rises 1 mm, the border stays. The volume added is the top's 400 mm² × 1 mm less the wedge
-/// over the border row of triangles, whose width is at most 1.5 × the 0.5 mm asked there: at
-/// least 400 − 80 mm × 0.75 mm × 1 mm = 340 mm³. The mesh stays closed and the top is at 11 mm.
+/// over the border row of triangles, half its width × 1 mm along the 80 mm border. The image's
+/// slope is its own edge (dark past it), 5 mm outside the top; the border is 4.5 of its 1 mm pixels
+/// from the nearest edge pixel, so the side asked there is 0.5 mm + 0.25 × 4.5 mm, and a side is
+/// at most 1.5 times what is asked before it is split. The mesh stays closed and the top is at
+/// 11 mm.
 #[test]
 fn a_white_image_over_a_whole_flat_face_raises_it_by_the_height() {
     let body = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
@@ -61,7 +64,8 @@ fn a_white_image_over_a_whole_flat_face_raises_it_by_the_height() {
     println!("{} triangles in {:?}", m.triangles.len(), started.elapsed());
     assert!(closed(&m));
     let added = volume(&m) - 4000.0;
-    assert!((340.0..=400.0).contains(&added), "{added}");
+    let border = 1.5 * (r.resolution + GRADE * 4.5);
+    assert!((400.0 - 80.0 * border / 2.0..=400.0).contains(&added), "{added}");
     let top = m.positions.iter().map(|p| p.z).fold(f64::MIN, f64::max);
     assert!((top - 11.0).abs() < 1e-9, "{top}");
 
@@ -294,7 +298,10 @@ fn a_wrapped_image_on_a_sphere_stands_round_its_centre() {
 /// The image's fine triangles stay on the picked face: a plate's bottom, right under an image on
 /// its top, keeps about the plate's own triangles (28 with no image; a hundred or so as its
 /// edges take the sides' nodes), where taking the image's 0.5 mm would be thousands; the sides
-/// are fine only along the top edge.
+/// are fine only along the top edge. The top takes what the image's one step asks: along its
+/// 34 mm, sides of 0.5 mm growing by 0.25 mm a millimetre away on both sides, which is
+/// 34 × 2 / (0.433 × 0.25 × 0.5) ≈ 1260 equilateral triangles; sides up to 1.5 times as long
+/// before they are split cover up to 2.25 times the area, so at least 1260 / 2.25.
 #[test]
 fn the_fine_triangles_stay_on_the_picked_face() {
     let body = box_solid(v(0.0, 0.0, 0.0), v(60.0, 40.0, 8.0)).unwrap();
@@ -308,7 +315,8 @@ fn the_fine_triangles_stay_on_the_picked_face() {
     let top = m.triangles.len() - bottom - sides;
     assert!(bottom <= 200, "{bottom} triangles on the bottom");
     assert!(sides <= 1000, "{sides} triangles on the sides");
-    assert!(top > 10 * (bottom + sides), "{top} on top");
+    let asked = 34.0 * 2.0 / (3f64.sqrt() / 4.0 * GRADE * r.resolution);
+    assert!(top as f64 >= asked / 2.25, "{top} on top, {asked} asked");
 }
 
 /// A disc 2 mm high, its wall steep: the wall's triangles come out finer than with the size the

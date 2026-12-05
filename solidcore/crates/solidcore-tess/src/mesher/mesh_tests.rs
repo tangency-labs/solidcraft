@@ -619,6 +619,45 @@ fn a_size_function_gives_shorter_sides_where_it_asks() {
     assert_closed(&w, "box with a size function");
 }
 
+/// A size function graded as an image relief's is, on the top of a 20 x 20 x 10 mm block: 0.5 mm
+/// 4.5 mm outside the top's edges, 0.25 mm longer for each millimetre inward, nothing asked on the
+/// other faces. The face is seeded on lattices as fine as asked, so a triangle's longest side is
+/// about the side asked at its middle: seeds stand at least 0.8 of the side asked apart (so no
+/// triangle's longest side is shorter, where the side asked changes little across it), and
+/// refinement splits a side longer than 1.5 times it. The median of longest side over side asked
+/// lies between. Seeded at the face's own side and split down instead, it came to 0.65.
+#[test]
+fn a_graded_size_function_is_seeded_at_the_side_it_asks() {
+    let b = record(&make_box([0.0; 3], [20.0, 20.0, 10.0]).expect("block"));
+    let size = (2.0 * det::powi(20f64, 2) + det::powi(10f64, 2)).sqrt();
+    let spec = MeshSpec { chord: 0.025, size: None, min_angle: 25.0 };
+    let top = |p: P| (p.z - 10.0).abs() < 0.5;
+    // 0.5 mm 4.5 mm outside the top's edges, 0.25 mm longer each millimetre inward.
+    let asked_at = |p: P| {
+        let inside = p.x.min(20.0 - p.x).min(p.y).min(20.0 - p.y).max(0.0);
+        0.5 + 0.25 * (4.5 + inside)
+    };
+    let graded = move |p: P| if top(p) { asked_at(p) } else { f64::NAN };
+    let (plan, stats) = meshed(&b, &spec, size, Some(&graded));
+    assert!(stats.over_tolerance.is_empty(), "{:?}", stats.over_tolerance);
+    let m = plan.evaluate().0;
+    let mut ratios: Vec<f64> = m
+        .triangles
+        .iter()
+        .filter_map(|t| {
+            let c = corners(&m, t);
+            let middle = (c[0] + c[1] + c[2]) * (1.0 / 3.0);
+            let longest = (0..3).map(|k| length(sub(c[k], c[(k + 1) % 3]))).fold(0.0, f64::max);
+            (middle.z > 10.0 - 1e-9).then(|| longest / asked_at(middle))
+        })
+        .collect();
+    ratios.sort_by(f64::total_cmp);
+    let median = ratios.get(ratios.len() / 2).copied().unwrap_or(f64::NAN);
+    assert!((0.8..=1.5).contains(&median), "the median longest side is {median} of the side asked ({} triangles)", ratios.len());
+    let (w, _) = plan.welded().unwrap();
+    assert_closed(&w, "block with a graded size function");
+}
+
 /// Faces are planned on as many threads as there are: one thread and eight give the same plan
 /// bit for bit (a plate with four holes, enough curved faces for the pool).
 #[cfg(not(target_arch = "wasm32"))]

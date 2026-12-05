@@ -1671,13 +1671,19 @@ fn an_image_relief_raises_a_face_follows_its_body_and_reopens() {
     let reply = run(&mut s, "mesh.image_relief", json!({"face": [10, 10, 10], "path": path, "width": 30, "height": 1, "resolution": 0.5}));
     let name = reply["created_bodies"][0].as_str().unwrap().to_owned();
     assert_eq!(name, "Block Relief");
+    // The white image, 30 mm wide, is its own slope at its edge (dark past it): the top's border,
+    // (30 − side) / 2 mm inside that edge, is that less half a 0.75 mm pixel from the nearest edge
+    // pixel, so the side asked there is 0.5 mm + 0.25 × that. The border row of triangles, at most
+    // 1.5 times that wide, slopes from the face to the raised top: half its width × the height
+    // along the border is not added.
+    let wedge = |side: f64, height: f64| 4.0 * side * 1.5 * (0.5 + 0.25 * ((30.0 - side) / 2.0 - 0.375)) / 2.0 * height;
     let check = |s: &Session, side: f64| {
         let state = s.model.state();
         assert!(!state.body("Block").unwrap().body.is_mesh(), "the box is kept");
         let relief = &state.body(&name).unwrap().body;
         assert!(relief.is_closed_mesh());
         let added = mesh_volume(s, &name) - side * side * 10.0;
-        assert!(added <= side * side + 1e-6 && added >= side * side - 4.0 * side * 0.75, "{added}");
+        assert!(added <= side * side + 1e-6 && added >= side * side - wedge(side, 1.0), "{added}");
     };
     check(&s, 20.0);
     run(&mut s, "parameters.change", json!({"name": "L", "expression": "24 mm"}));
@@ -1701,7 +1707,7 @@ fn an_image_relief_raises_a_face_follows_its_body_and_reopens() {
     );
     assert_eq!(hash(&s, id), saved);
     let high = mesh_volume(&s, &name) - low;
-    assert!((high - 24.0 * 24.0).abs() < 4.0 * 24.0 * 0.75, "twice the height adds the top's area again: {high}");
+    assert!((high - 24.0 * 24.0).abs() < wedge(24.0, 1.0), "twice the height adds the top's area again: {high}");
     let other = run(&mut s, "mesh.image_relief", json!({"face": [10, 0, 5], "body": "Block", "image_from": id, "width": 8, "resolution": 0.5}));
     assert_eq!(hash(&s, other["feature"].as_u64().unwrap()), saved);
     for _ in 0..4 {
