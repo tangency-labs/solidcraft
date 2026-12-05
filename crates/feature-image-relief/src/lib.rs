@@ -28,7 +28,7 @@ use map::FaceMap;
 pub const DEFAULT_MAX_TRIANGLES: usize = 400_000;
 
 /// The most times finer than the resolution a steep wall's triangles are.
-const FINER: f64 = 4.0;
+const FINER: f64 = 2.0;
 
 /// How fast the asked triangle side grows with the distance from the image's slopes: half a
 /// millimetre more side for each two millimetres farther.
