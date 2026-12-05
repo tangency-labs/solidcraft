@@ -53,7 +53,8 @@ pub(super) enum Of {
 pub(crate) enum Shape {
     /// A line from one end to the other.
     Straight([Vec2; 2]),
-    /// A circle or an arc about its centre.
+    /// A circle or an arc about its centre: drawn as arcs, or as short lines that all lie on one
+    /// circle.
     Round(Vec2),
     /// Neither: a spline, or an ellipse a tilted circle makes.
     Other,
@@ -61,7 +62,14 @@ pub(crate) enum Shape {
 
 /// What a stroke drawn on paper is: one line (its pieces on one line, as hidden-line removal
 /// splits it), a circle or an arc, or something else.
-fn shape_of(path: &[Seg2]) -> Shape {
+///
+/// An edge the kernel holds as a spline is drawn as short lines even where it lies on a circle on
+/// paper, such as where two fillets meet, seen along one fillet's axis (#25975). It is round here
+/// too when the kernel finds the ends of its lines on one circle, to a millionth of one more than
+/// the stroke's span, and none of the lines longer than the radius (`planar::lines_on_circle`): a few lines
+/// meeting at corners are no arc. The engine measures its radius when it bounds a cylinder the
+/// view looks along (`cylinder_edge_projection`), and says why not otherwise.
+pub(crate) fn shape_of(path: &[Seg2]) -> Shape {
     let mut ends: Vec<Vec2> = Vec::new();
     let mut centre = None;
     for seg in path {
@@ -75,11 +83,12 @@ fn shape_of(path: &[Seg2]) -> Shape {
         return if ends.is_empty() { Shape::Round(centre) } else { Shape::Other };
     }
     let (Some(first), Some(last)) = (ends.first().copied(), ends.last().copied()) else { return Shape::Other };
-    let Some(dir) = (last - first).normalized() else { return Shape::Other };
     let len = first.dist(last);
-    if ends.iter().any(|p| (*p - first).cross(dir).abs() > 1e-6 * len.max(1.0)) {
-        return Shape::Other;
-    }
+    let straight = (last - first).normalized().filter(|dir| ends.iter().all(|p| (*p - first).cross(*dir).abs() <= 1e-6 * len.max(1.0)));
+    let Some(dir) = straight else {
+        let lines: Vec<[[f64; 2]; 2]> = ends.as_chunks::<2>().0.iter().map(|[a, b]| [(*a).into(), (*b).into()]).collect();
+        return solidcraft_kernel::planar::lines_on_circle(&lines, 1e-6).map_or(Shape::Other, |(centre, _)| Shape::Round(centre.into()));
+    };
     let along = |p: &Vec2| (*p - first).dot(dir);
     let lo = ends.iter().copied().min_by(|p, q| along(p).total_cmp(&along(q))).unwrap_or(first);
     let hi = ends.iter().copied().max_by(|p, q| along(p).total_cmp(&along(q))).unwrap_or(last);
@@ -100,6 +109,14 @@ impl Picked {
 
     pub(super) fn centre(&self) -> Value {
         json!({"centre": {"body": self.body, "index": self.index()}, "path": self.path})
+    }
+
+    /// Whether the engine finds this edge's centre: it is a circle or an arc in the model. A curve
+    /// round only as the view sees it, such as where two fillets meet (#25975), has a radius the
+    /// engine measures but no centre to measure from.
+    pub(super) fn has_centre(&self, app: &SolveApp) -> bool {
+        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
     }
 
     pub(crate) fn is_outline(&self) -> bool {

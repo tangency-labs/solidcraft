@@ -617,6 +617,44 @@ fn dragging_sketch_geometry_suppresses_hover_highlights() {
     assert!(h.app.viewport.hover.is_some(), "hover should resume after drag release");
 }
 
+/// A sketch point dragged over a floating panel (the Bill of Materials) follows the pointer but
+/// does not snap to geometry hidden under the panel: the release merges nothing (#25872).
+#[test]
+fn a_point_released_over_a_panel_does_not_snap_to_hidden_geometry() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    run(&mut h, "sketch.create", json!({"plane": "XY"}));
+    h.call("ui.start", json!({"command": "assembly.bom"}));
+    h.frames(3);
+    let (o, ux, uy) = (screen(&mut h, 0.0, 0.0), screen(&mut h, 1.0, 0.0), screen(&mut h, 0.0, 1.0));
+    let panel = crate::shell::covered_rects(&h.app)
+        .into_iter()
+        .filter(|r| r.min.x > o.x && r.max.y > o.y - 100.0 && r.min.y < o.y)
+        .min_by(|p, q| p.min.x.total_cmp(&q.min.x))
+        .expect("the Bill of Materials floats right of the origin");
+    let t = egui::pos2(panel.min.x + 60.0, panel.min.y.max(o.y - 100.0) + 20.0);
+    assert!(crate::shell::over_panel(&h.app, t), "the target is under the panel");
+    // Sketch coordinates under `t`, from the screen steps of one unit along x and y.
+    let (ex, ey, d) = (ux - o, uy - o, t - o);
+    let det = (ex.x * ey.y - ex.y * ey.x) as f64;
+    let hidden = Vec2::new((d.x * ey.y - d.y * ey.x) as f64 / det, (ex.x * d.y - ex.y * d.x) as f64 / det);
+    run(&mut h, "sketch.line", json!({"points": [[0, 0], [-10, 0]], "ids": ["moved"], "infer": false}));
+    run(&mut h, "sketch.line", json!({"points": [[hidden.x, hidden.y - 10.0], [hidden.x, hidden.y]], "ids": ["hidden"], "infer": false}));
+    h.settle();
+    let sid = h.app.session.active_sketch.expect("sketch mode");
+    // A snap to a point merges the two points; to a curve it adds a constraint.
+    let constraints = |h: &Harness| h.app.session.doc.sketch(sid).map(|s| (s.points.len(), s.constraints.len()));
+    let before = constraints(&h);
+    let a = screen(&mut h, -10.0, 0.0);
+    let mut path = vec![a];
+    path.extend(steps(a, t, 12));
+    press_and_move(&mut h, &path);
+    assert!(h.app.viewport.point_drag.is_some(), "the drag is under way");
+    release(&mut h, t);
+    assert!(point(&h, "moved.end").dist(hidden) < 0.5, "it followed the pointer: {:?}, {hidden:?}", point(&h, "moved.end"));
+    assert_eq!(constraints(&h), before, "no snap to the hidden line: (points, constraints)");
+}
+
 /// #25717: Horizontal/Vertical accepts a fit-point spline's tangent handle whether picked after
 /// activating the tool (on stored or preview-only handles) or pre-selected alone or with Shift.
 #[test]

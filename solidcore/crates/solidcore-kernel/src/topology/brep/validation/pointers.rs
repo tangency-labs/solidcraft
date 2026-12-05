@@ -40,6 +40,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Vec3, EFF_ZERO, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::nurbs_crv::points_box;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
 use crate::surface::surface::{p5::DropPointOptions, Surface, SurfaceKind};
 use crate::topology::brep::p1;
@@ -1286,23 +1287,122 @@ fn box_distance(bbox: &Extent3d, p: Vec3) -> f64 {
 /// as reaching).
 const CLEARANCE_BOXES: usize = 512;
 
-/// A box that provably holds `surface` over `cell`, or `None` when none is known: a plane's is
-/// that of the cell's corners ([`plane_cell_box`]), any other surface's the box of its own piece
-/// over the cell ([`Surface::certified_bounding_box`]).
-fn surface_cell_box(k: &Kernel, surface: &Surface, cell: &Extent2d) -> Result<Option<Extent3d>> {
-    Ok(match surface.kind() {
-        SurfaceKind::Plane(_) => plane_cell_box(k, surface, cell)?,
-        _ => exclusion_probe(surface.certified_bounding_box(k, cell))?.flatten(),
+/// A surface cell's side lengths in space, across u and along v ([`polygon_lengths`]).
+type SideLengths = (f64, f64);
+
+/// A box that provably holds a surface over a cell, from the cell's points
+/// ([`surface_cell_hull`]): their box grown by their error bound. `None` when it is not defined.
+fn hull_box(rows: &[Vec<Vec3>], slack: f64) -> Option<Extent3d> {
+    let mut found = points_box(rows.iter().flatten().copied())?;
+    found.expand_absolute(slack);
+    Some(found).filter(Extent3d::is_defined)
+}
+
+/// The cells a surface cell is split into when its box is not clear: halved across its longer
+/// side, `lengths` being its sides' lengths in space ([`polygon_lengths`]), or in four where
+/// they are equal or not known. Empty when a side to halve cannot be (not finite, or too
+/// narrow to have a middle).
+///
+/// The sides are measured in space, not in parameters, and not along the axes, so a cell is
+/// split the same way wherever the body sits and however it is turned. A cell long in one
+/// direction and narrow in the other (a strip along a helix, a long tube) is cut along its
+/// length only: halving its narrow side as well would double the cells near the point at each
+/// level for nothing, and turned off the axes such a cell's box stays wide until its length is
+/// cut, so a proof that was within its budget in place would run out of boxes after a rigid
+/// motion.
+fn surface_cell_halves(cell: &Extent2d, lengths: Option<SideLengths>) -> Vec<Extent2d> {
+    let (lo, hi) = (cell.min(), cell.max());
+    let mid = Point2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y));
+    let (split_u, split_v) = match lengths {
+        Some((across_u, along_v)) if across_u.is_finite() && along_v.is_finite() => {
+            (across_u >= along_v, along_v >= across_u)
+        }
+        _ => (true, true),
+    };
+    let finite = [lo.x, lo.y, hi.x, hi.y, mid.x, mid.y]
+        .iter()
+        .all(|c| c.is_finite());
+    let splits = (!split_u || (lo.x < mid.x && mid.x < hi.x))
+        && (!split_v || (lo.y < mid.y && mid.y < hi.y));
+    if !(finite && splits) {
+        return Vec::new();
     }
-    .filter(Extent3d::is_defined))
+    let halves = |split: bool, lo: f64, mid: f64, hi: f64| {
+        if split {
+            vec![(lo, mid), (mid, hi)]
+        } else {
+            vec![(lo, hi)]
+        }
+    };
+    let mut out = Vec::new();
+    for (u0, u1) in halves(split_u, lo.x, mid.x, hi.x) {
+        for &(v0, v1) in &halves(split_v, lo.y, mid.y, hi.y) {
+            out.push(Extent2d::from_bounds(u0, v0, u1, v1));
+        }
+    }
+    out
+}
+
+/// The points that bound `surface` over `cell`, row by row (one row per u index, along v),
+/// and the error bound of their coordinates: a plane's cell corners ([`plane_cell_corners`]),
+/// any other surface's piece's control points ([`Surface::certified_hull`]). `None` when none
+/// are known or the rows are not a grid.
+fn surface_cell_hull(
+    k: &Kernel,
+    surface: &Surface,
+    cell: &Extent2d,
+) -> Result<Option<(Vec<Vec<Vec3>>, f64)>> {
+    Ok(match surface.kind() {
+        SurfaceKind::Plane(_) => {
+            plane_cell_corners(k, surface, cell)?.and_then(|(corners, slack)| {
+                match corners.as_slice() {
+                    [c00, c10, c01, c11] => Some((vec![vec![*c00, *c01], vec![*c10, *c11]], slack)),
+                    _ => None,
+                }
+            })
+        }
+        _ => exclusion_probe(surface.certified_hull(k, cell))?.flatten(),
+    }
+    .filter(|(rows, slack)| {
+        let columns = rows.first().map_or(0, Vec::len);
+        columns > 0 && rows.iter().all(|row| row.len() == columns) && slack.is_finite()
+    }))
+}
+
+/// The lengths of a cell's control polygon ([`surface_cell_hull`]) across u and along v: the
+/// longest polyline through one column of the rows and through one row: how far the piece
+/// reaches in space in each parameter direction. Only the choice of which side to halve reads
+/// them, and they depend only on the points' distances from one another, not on the axes.
+fn polygon_lengths(rows: &[Vec<Vec3>]) -> SideLengths {
+    let polyline = |points: &mut dyn Iterator<Item = Vec3>| {
+        let mut length = 0.0_f64;
+        let mut previous: Option<Vec3> = None;
+        for p in points {
+            if let Some(q) = previous {
+                length += q.distance(p);
+            }
+            previous = Some(p);
+        }
+        length
+    };
+    let along_v = rows
+        .iter()
+        .map(|row| polyline(&mut row.iter().copied()))
+        .fold(0.0_f64, f64::max);
+    let columns = rows.first().map_or(0, Vec::len);
+    let across_u = (0..columns)
+        .map(|j| polyline(&mut rows.iter().filter_map(|row| row.get(j).copied())))
+        .fold(0.0_f64, f64::max);
+    (across_u, along_v)
 }
 
 /// Whether every point of `surface` over `domain` is at least `radius` from `point`, proven by
 /// bounding boxes. The surface's own box comes first; it is the whole control net's, whatever
 /// the domain ([`Surface::calculate_bounding_box`]), so where it is not clear the proof goes on
-/// cell by cell from `domain`: a cell whose box ([`surface_cell_box`], grown by the zone) is
-/// `radius` away is clear, any other is split in four. Running out of boxes, a cell with no box
-/// or a domain that cannot be split proves nothing, so the answer is false.
+/// cell by cell from `domain`: a cell whose box ([`hull_box`] of its points, grown by the zone)
+/// is `radius` away is clear, any other is halved across its longer side
+/// ([`surface_cell_halves`]). Running out of boxes, a cell with no box or a domain that cannot
+/// be split proves nothing, so the answer is false.
 fn surface_clears(
     k: &Kernel,
     surface: &Surface,
@@ -1334,26 +1434,20 @@ fn surface_clears(
             return Ok(false);
         }
         asked += 1;
-        let Some(cell_box) = surface_cell_box(k, surface, &cell)? else {
+        let Some((rows, slack)) = surface_cell_hull(k, surface, &cell)? else {
+            return Ok(false);
+        };
+        let Some(cell_box) = hull_box(&rows, slack) else {
             return Ok(false);
         };
         if clear(cell_box) {
             continue;
         }
-        let (lo, hi) = (cell.min(), cell.max());
-        let mid = Point2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y));
-        let finite = [lo.x, lo.y, hi.x, hi.y, mid.x, mid.y]
-            .iter()
-            .all(|c| c.is_finite());
-        let splits = lo.x < mid.x && mid.x < hi.x && lo.y < mid.y && mid.y < hi.y;
-        if !(finite && splits) {
+        let halves = surface_cell_halves(&cell, Some(polygon_lengths(&rows)));
+        if halves.is_empty() {
             return Ok(false);
         }
-        for (u0, u1) in [(lo.x, mid.x), (mid.x, hi.x)] {
-            for (v0, v1) in [(lo.y, mid.y), (mid.y, hi.y)] {
-                cells.push(Extent2d::from_bounds(u0, v0, u1, v1));
-            }
-        }
+        cells.extend(halves);
     }
     Ok(true)
 }
@@ -1362,7 +1456,7 @@ fn surface_clears(
 /// [`Curve::certified_bounding_box`]; a curve with no such box (a curve on a surface, whose
 /// approximation's gap is sampled, or a curve whose only box would be the base class's sampled
 /// one) proves nothing, so it counts as reaching.
-fn curve_clears(
+pub(crate) fn curve_clears(
     k: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
@@ -1449,49 +1543,62 @@ impl Obstacle<'_> {
         }
     }
 
-    /// A box bounding the entity over `cell`, grown by its zone; `None` proves nothing.
+    /// A box bounding the entity over `cell`, grown by its zone, and for a surface cell bounded
+    /// by its points ([`surface_cell_hull`]) the lengths of its sides ([`polygon_lengths`]),
+    /// which choose how it is split ([`split_cell`]); `None` proves nothing.
     fn cell_box(
         &self,
         k: &Kernel,
         cell: &Cell,
         use_surface_cell_box: bool,
-    ) -> Result<Option<Extent3d>> {
-        let (found, zone) = match (self, cell) {
-            (Self::Face { surface, zone, .. }, Cell::Surface(c)) => (
-                if use_surface_cell_box {
-                    surface_cell_box(k, surface, c)?
+    ) -> Result<Option<(Extent3d, Option<SideLengths>)>> {
+        let (found, lengths, zone) = match (self, cell) {
+            (Self::Face { surface, zone, .. }, Cell::Surface(c)) => {
+                // A plane's box over a cell is the hull of the cell's corners (the plane is
+                // affine); its own bounding box is the whole plane.
+                if use_surface_cell_box || matches!(surface.kind(), SurfaceKind::Plane(_)) {
+                    match surface_cell_hull(k, surface, c)? {
+                        Some((rows, slack)) => {
+                            (hull_box(&rows, slack), Some(polygon_lengths(&rows)), *zone)
+                        }
+                        None => (None, None, *zone),
+                    }
                 } else {
-                    match surface.kind() {
-                        // A plane's box over a cell is the hull of the cell's corners (the plane is
-                        // affine); its own bounding box is the whole plane.
-                        SurfaceKind::Plane(_) => plane_cell_box(k, surface, c)?,
-                        _ => exclusion_probe(surface.calculate_bounding_box(
+                    (
+                        exclusion_probe(surface.calculate_bounding_box(
                             k,
                             c,
                             [true, false, false],
                             true,
                         ))?
                         .and_then(|boxes| boxes.normal_box),
-                    }
-                },
-                *zone,
-            ),
+                        None,
+                        *zone,
+                    )
+                }
+            }
             (Self::Edge { curve, zone, .. }, Cell::Curve(c)) => (
                 exclusion_probe(curve.certified_bounding_box(k, c))?.flatten(),
+                None,
                 *zone,
             ),
-            _ => (None, 0.0),
+            _ => (None, None, 0.0),
         };
         Ok(found.filter(Extent3d::is_defined).map(|mut found| {
             found.expand_absolute(zone);
-            found
+            (found, lengths)
         }))
     }
 }
 
-/// The box of the corners of `cell` on a plane, grown by a few ulps for the rounding of the
-/// evaluations; `None` when a corner cannot be had.
-fn plane_cell_box(k: &Kernel, surface: &Surface, cell: &Extent2d) -> Result<Option<Extent3d>> {
+/// The corners of `cell` on a plane, in the order (lo, lo), (hi, lo), (lo, hi), (hi, hi), and
+/// the few ulps each coordinate may be off by for the rounding of the evaluations: the cell is
+/// the quadrilateral they span. `None` when a corner cannot be had.
+fn plane_cell_corners(
+    k: &Kernel,
+    surface: &Surface,
+    cell: &Extent2d,
+) -> Result<Option<(Vec<Vec3>, f64)>> {
     let (lo, hi) = (cell.min(), cell.max());
     let mut corners = Vec::with_capacity(4);
     for uv in [
@@ -1505,20 +1612,15 @@ fn plane_cell_box(k: &Kernel, surface: &Surface, cell: &Extent2d) -> Result<Opti
             _ => return Ok(None),
         }
     }
-    let mut found =
-        Extent3d::from_point(corners.first().copied().unwrap_or(Vec3::new(0.0, 0.0, 0.0)));
-    for p in corners.iter().skip(1) {
-        found.add_point(*p);
-    }
     let scale = corners.iter().fold(1.0_f64, |m, p| {
         m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
     });
-    found.expand_absolute(scale * 1e-12);
-    Ok(Some(found))
+    Ok(Some((corners, scale * 1e-12)))
 }
 
-/// The two halves of a cell (four quarters of a surface cell), or none when it cannot be split.
-fn split_cell(cell: &Cell) -> Vec<Cell> {
+/// The two halves of a curve cell, or a surface cell's halves ([`surface_cell_halves`], with
+/// its sides' `lengths` where they are known), or none when it cannot be split.
+fn split_cell(cell: &Cell, lengths: Option<SideLengths>) -> Vec<Cell> {
     match cell {
         Cell::Curve(c) => {
             let (lo, hi) = (c.min(), c.max());
@@ -1532,24 +1634,10 @@ fn split_cell(cell: &Cell) -> Vec<Cell> {
                 Vec::new()
             }
         }
-        Cell::Surface(c) => {
-            let (lo, hi) = (c.min(), c.max());
-            let mid = Point2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y));
-            let finite = [lo.x, lo.y, hi.x, hi.y, mid.x, mid.y]
-                .iter()
-                .all(|v| v.is_finite());
-            if finite && lo.x < mid.x && mid.x < hi.x && lo.y < mid.y && mid.y < hi.y {
-                let mut out = Vec::with_capacity(4);
-                for (u0, u1) in [(lo.x, mid.x), (mid.x, hi.x)] {
-                    for (v0, v1) in [(lo.y, mid.y), (mid.y, hi.y)] {
-                        out.push(Cell::Surface(Extent2d::from_bounds(u0, v0, u1, v1)));
-                    }
-                }
-                out
-            } else {
-                Vec::new()
-            }
-        }
+        Cell::Surface(c) => surface_cell_halves(c, lengths)
+            .into_iter()
+            .map(Cell::Surface)
+            .collect(),
     }
 }
 
@@ -1571,7 +1659,7 @@ fn tube_clears_with(
         zone: 0.0,
     };
     if trimmed {
-        let Some(tube_whole) = tube.cell_box(k, &tube.root(), true)? else {
+        let Some((tube_whole, _)) = tube.cell_box(k, &tube.root(), true)? else {
             return Ok(false);
         };
         if let Obstacle::Face {
@@ -1604,7 +1692,7 @@ fn tube_clears_with(
             return Ok(false);
         }
         asked += 1;
-        let (Some(box_a), Some(box_o)) = (
+        let (Some((box_a, lengths_a)), Some((box_o, lengths_o))) = (
             tube.cell_box(k, &a, trimmed)?,
             obstacle.cell_box(k, &o, trimmed)?,
         ) else {
@@ -1615,7 +1703,7 @@ fn tube_clears_with(
         }
         // split the piece with the larger box; when it cannot be split, the other one
         let prefer_a = box_a.size().length() >= box_o.size().length();
-        let (halves_a, halves_o) = (split_cell(&a), split_cell(&o));
+        let (halves_a, halves_o) = (split_cell(&a, lengths_a), split_cell(&o, lengths_o));
         if prefer_a && !halves_a.is_empty() || halves_o.is_empty() && !halves_a.is_empty() {
             pairs.extend(halves_a.into_iter().map(|h| (h, o)));
         } else if !halves_o.is_empty() {
@@ -1687,7 +1775,7 @@ fn uv_box_clears_trims(
             if extents2d_disjoint(uv_box, &eb) {
                 continue;
             }
-            let halves = split_cell(&Cell::Curve(cell));
+            let halves = split_cell(&Cell::Curve(cell), None);
             if halves.is_empty() {
                 return Ok(false);
             }
@@ -3528,6 +3616,113 @@ mod issue_891_tests {
         assert!(surface_clears(&k, &offset, &domain, 1e-5, far, 1.0).unwrap());
     }
 
+    /// A round wall of radius 2 and length 100 about the z axis, and a ball whose centre lies
+    /// 0.01 outside it halfway along: one of radius 0.009 is clear of the wall by 0.001, one of
+    /// 0.011 reaches it. In place the wall's own box proves the first (the centre lies past the
+    /// box's side). Turned 37 degrees about x and moved, the wall and the ball are the same, so
+    /// the proof must give the same answers. Turned, the boxes of cells long along the tube are
+    /// wide until their length is cut; halving each cell across its circumference as well (four
+    /// cells for every one) ran out of boxes, and the clear ball counted as reaching.
+    #[test]
+    fn a_ball_clear_of_a_long_round_wall_stays_clear_when_both_are_turned_and_moved() {
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_cylinder(&mut k, Vec3::ZERO, 2.0, 100.0)
+            .unwrap();
+        let face = b
+            .face_list()
+            .iter()
+            .map(|&f| b.face(f).unwrap())
+            .find(|face| !matches!(face.surface.as_ref().unwrap().kind(), SurfaceKind::Plane(_)))
+            .unwrap();
+        let domain = face.uv_domain;
+        let wall = face
+            .surface
+            .as_ref()
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        let centre = Vec3::new(0.0, 2.01, 50.0);
+        let turn = 37.0_f64.to_radians();
+        let place = crate::geom::axis2_placement::Axis2Placement::new(
+            Vec3::new(12.3, -45.6, 78.9),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, det::cos(turn), det::sin(turn)),
+        );
+        let mut moved = wall.clone();
+        moved.transform(&k, &place, None).unwrap();
+        // The motion is rigid and moves the wall with the centre: each wall point goes where
+        // the placement takes it.
+        let (lo, hi) = (domain.min(), domain.max());
+        for uv in [
+            Point2::new(lo.x, lo.y),
+            Point2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y)),
+            Point2::new(hi.x, hi.y),
+        ] {
+            let there = place.transform_point(wall.evaluate_point(&k, uv).unwrap());
+            assert!(moved.evaluate_point(&k, uv).unwrap().distance(there) < 1e-12);
+        }
+        let moved_centre = place.transform_point(centre);
+        assert!(surface_clears(&k, &wall, &domain, 1e-5, centre, 0.009).unwrap());
+        assert!(!surface_clears(&k, &wall, &domain, 1e-5, centre, 0.011).unwrap());
+        assert!(
+            surface_clears(&k, &moved, &domain, 1e-5, moved_centre, 0.009).unwrap(),
+            "the turned wall is 0.01 from the ball's centre, 0.001 past its radius"
+        );
+        assert!(!surface_clears(&k, &moved, &domain, 1e-5, moved_centre, 0.011).unwrap());
+    }
+
+    /// A flat strip wound `turns` times round the z axis, from radius 3.5 to 4.5, rising `pitch`
+    /// a turn: a cubic B-spline along the turns (16 control points a turn, on the helix through
+    /// them, z rising by the same step each) and linear across. Its domain is the unit square,
+    /// u across and v along. Where the turns are clear of its clamped ends, the strip passes
+    /// angle 0 at the heights of its control points there, `pitch` apart.
+    fn helical_strip(turns: usize, pitch: f64) -> (Surface, Extent2d) {
+        use crate::nurbs::math::{CPoint, NOW};
+        let per_turn = 16_usize;
+        let count = turns * per_turn + 1;
+        let row = |radius: f64| -> Vec<CPoint> {
+            (0..count)
+                .map(|j| {
+                    let a = std::f64::consts::TAU * j as f64 / per_turn as f64;
+                    let z = pitch * j as f64 / per_turn as f64;
+                    CPoint::new(radius * det::cos(a), radius * det::sin(a), z, NOW)
+                })
+                .collect()
+        };
+        let mut v = vec![0.0; 4];
+        let spans = count - 3;
+        v.extend((1..spans).map(|i| i as f64 / spans as f64));
+        v.extend([1.0; 4]);
+        let nurb = crate::nurbs::srf_basic::Surface::new(
+            vec![row(3.5), row(4.5)],
+            1,
+            3,
+            vec![0.0, 0.0, 1.0, 1.0],
+            v,
+        )
+        .unwrap();
+        (
+            Surface::from(BSplineSurface::from_nurb(nurb, false)),
+            Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        )
+    }
+
+    /// The helical strip of [`helical_strip`], 32 turns 0.01 apart and 1 wide, and a ball
+    /// centred at radius 4 halfway between its two middle turns: the strip passes 0.005 below
+    /// and above it (flat to within its rise, 0.01 a turn of 22). A ball of radius 0.004 is
+    /// clear, one of 0.006 reaches. A cell of many turns is far longer along them (some 25 a
+    /// turn) than across (1); cut in four, half its cuts go across, and the cells near the ball
+    /// double at each level until the boxes run out.
+    #[test]
+    fn a_ball_between_the_turns_of_a_helical_strip_is_proved_clear_of_it() {
+        let k = Kernel::default();
+        let pitch = 0.01;
+        let (strip, domain) = helical_strip(32, pitch);
+        let centre = Vec3::new(4.0, 0.0, 16.5 * pitch);
+        assert!(surface_clears(&k, &strip, &domain, 1e-5, centre, 0.004).unwrap());
+        assert!(!surface_clears(&k, &strip, &domain, 1e-5, centre, 0.006).unwrap());
+    }
+
     /// WR-446 (`WR-446`):
     /// the public `validate_pointers` must not make UV trim curves. [`half_disc`]
     /// starts with only the arc's exact trim, so upstream's check evaluates the
@@ -3835,6 +4030,63 @@ mod issue_891_tests {
             !tube_clears_with(&k, &curve, &interval, &obstacle, 10.5, true).unwrap(),
             "10.5 mm tube must reach cylinder wall"
         );
+    }
+
+    /// The tube of a straight edge 2 long, parallel to a round wall of radius 2 and length 100
+    /// and 0.1 outside it halfway along: a tube of radius 0.05 is clear of the wall, one of 0.11
+    /// reaches it. In place the wall's cells lie along the axes and the proof (with the wall's
+    /// own cell boxes, as tolerance healing asks it) clears the first; turned 37 degrees about
+    /// x and moved with the wall, the same pieces of the wall must be halved along its length,
+    /// not across it as well, for the proof to end within its pairs.
+    #[test]
+    fn an_edge_tube_clear_of_a_long_round_wall_stays_clear_when_both_are_turned_and_moved() {
+        use crate::curve::line::Line;
+
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_cylinder(&mut k, Vec3::ZERO, 2.0, 100.0)
+            .unwrap();
+        let face = b
+            .face_list()
+            .iter()
+            .map(|&f| b.face(f).unwrap())
+            .find(|face| !matches!(face.surface.as_ref().unwrap().kind(), SurfaceKind::Plane(_)))
+            .unwrap();
+        let domain = face.uv_domain;
+        let wall = face
+            .surface
+            .as_ref()
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        for turn in [0.0_f64, 37.0] {
+            let t = turn.to_radians();
+            let place = crate::geom::axis2_placement::Axis2Placement::new(
+                Vec3::new(12.3, -45.6, 78.9),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, det::cos(t), det::sin(t)),
+            );
+            let mut moved = wall.clone();
+            moved.transform(&k, &place, None).unwrap();
+            let line = Line::create_line_segment(
+                3,
+                place.transform_point(Vec3::new(0.0, 2.1, 49.0)),
+                place.transform_point(Vec3::new(0.0, 2.1, 51.0)),
+                Some(&interval),
+            )
+            .unwrap();
+            let curve = Curve::from(line);
+            let obstacle = Obstacle::Face {
+                surface: &moved,
+                domain,
+                zone: tol::zone_tol3d(&k, 1e-5),
+            };
+            assert!(
+                tube_clears_with(&k, &curve, &interval, &obstacle, 0.05, true).unwrap(),
+                "turned {turn} degrees, the edge is 0.1 from the wall, 0.05 past the tube"
+            );
+            assert!(!tube_clears_with(&k, &curve, &interval, &obstacle, 0.11, true).unwrap());
+        }
     }
 
     #[test]

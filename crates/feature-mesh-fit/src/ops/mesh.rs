@@ -8,6 +8,8 @@ use solidcore_record::{Vec3, brep::Brep};
 
 use solidcore::SolidError;
 use solidcore_ops::body::Body;
+pub use solidcore_ops::faceted_exchange::repair::RepairReport;
+use solidcore_ops::faceted_exchange::repair::{self, RepairError};
 use solidcore_ops::session::run;
 use solidcore_ops::{Error, Result};
 
@@ -52,6 +54,37 @@ pub fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f
     let kind = body.kind;
     let (body, _) = Body::new(body.body).to_record()?;
     Ok(MeshReconstruction { body, kind })
+}
+
+/// A source mesh repaired toward the closed boundary of a solid, with what was done to it.
+#[derive(Clone, Debug)]
+pub struct MeshRepair {
+    /// The repaired mesh's corners (mm).
+    pub positions: Vec<Vec3>,
+    /// Its triangles over them.
+    pub triangles: Vec<[u32; 3]>,
+    /// What the repair did, and the edges it left open or crowded.
+    pub report: RepairReport,
+}
+
+/// Repair a damaged source mesh (holes, flipped, doubled and stray facets, corners a hair apart,
+/// edges of more than two facets, slivers, folds) keeping its shape (no triangle uses a corner
+/// more than 10 µm from where its own was), under the current cooperative
+/// cancellation context and the stop of the work it runs under (Cancel in the app):
+/// `solidcore_ops::faceted_exchange::repair`. A mesh it cannot close comes back as far as it got;
+/// its report counts what is still open.
+///
+/// # Errors
+/// A malformed or too large mesh, and cancellation.
+pub fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<MeshRepair> {
+    let points: Vec<[f64; 3]> = positions.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let stopped = || solidcore_ops::cancel::is_cancelled() || solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled());
+    let repaired = repair::repair(&points, triangles, &stopped).map_err(|error| match error {
+        RepairError::Cancelled => Error::Cancelled,
+        other => Error::Mesh(other.to_string().into()),
+    })?;
+    let (points, triangles) = repaired.mesh.into_parts();
+    Ok(MeshRepair { positions: points.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect(), triangles, report: repaired.report })
 }
 
 #[cfg(test)]

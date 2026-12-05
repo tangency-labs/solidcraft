@@ -205,6 +205,7 @@ pub(crate) fn traced_records(
         let tree = vec![StepNode {
             name: product.to_string(),
             transform: identity,
+            metadata: Default::default(),
             bodies: (0..bodies.len()).collect(),
             items: Vec::new(),
             left_out: Vec::new(),

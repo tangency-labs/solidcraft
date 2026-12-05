@@ -3,6 +3,7 @@ use solidcraft_engine::doc::drawing::view::SetBy;
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
     dimension::DimensionKind,
+    length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
     table::{Kind, MassFormat, PartsList},
 };
@@ -32,6 +33,10 @@ pub(super) enum Tool {
     Edit(Option<u64>),
     Dimension(Option<u64>),
     Note(Option<u64>),
+    /// A feature control frame: the tool, or the editor of a placed one.
+    Gdt(Option<u64>),
+    /// A datum feature: the tool, or the editor of a placed one.
+    Datum(Option<u64>),
     PartsList(Option<u64>),
     Balloon(Option<u64>),
     RevisionTag(Option<u64>),
@@ -49,6 +54,8 @@ impl Tool {
             Self::Edit(object)
             | Self::Dimension(object)
             | Self::Note(object)
+            | Self::Gdt(object)
+            | Self::Datum(object)
             | Self::PartsList(object)
             | Self::Balloon(object)
             | Self::RevisionTag(object) => object,
@@ -63,6 +70,8 @@ impl Tool {
             "drawing.view.edit" => Some(Self::Edit(None)),
             "drawing.dimension" => Some(Self::Dimension(None)),
             "drawing.note" => Some(Self::Note(None)),
+            "drawing.gdt" => Some(Self::Gdt(None)),
+            "drawing.datum" => Some(Self::Datum(None)),
             "drawing.parts_list" => Some(Self::PartsList(None)),
             "drawing.balloon" => Some(Self::Balloon(None)),
             "drawing.revision.tag.add.planned" => Some(Self::RevisionTag(None)),
@@ -81,6 +90,8 @@ impl Tool {
             Self::Edit(_) => tr!("ui.drawing_panel.edit"),
             Self::Dimension(_) => tr!("ui.drawing_panel.dimension"),
             Self::Note(_) => tr!("ui.drawing_panel.note"),
+            Self::Gdt(_) => tr!("ui.drawing_gdt.frame_title"),
+            Self::Datum(_) => tr!("ui.drawing_gdt.datum_title"),
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
             Self::Balloon(_) => tr!("ui.drawing_panel.balloon"),
             Self::RevisionTag(_) => tr!("ui.drawing_panel.revision_tag"),
@@ -164,7 +175,15 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) -> Option
         Tool::Base | Tool::Projected => base_view(ui, &app.session.doc.name, tool == Tool::Projected),
         Tool::Edit(_) => {}
         Tool::Dimension(selected) => dimension(ui, drawing, sheet, selected),
-        Tool::Note(_) | Tool::Balloon(_) | Tool::RevisionTag(_) | Tool::CentreMark | Tool::Image | Tool::Export | Tool::Detail => {}
+        Tool::Note(_)
+        | Tool::Gdt(_)
+        | Tool::Datum(_)
+        | Tool::Balloon(_)
+        | Tool::RevisionTag(_)
+        | Tool::CentreMark
+        | Tool::Image
+        | Tool::Export
+        | Tool::Detail => {}
         Tool::PartsList(table) => return parts_list(ui, drawing, sheet, table, &app.session.doc.name),
     }
     None
@@ -1160,6 +1179,7 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui_kit::settings_form(ui, t.form_label_width + t.space_24, |ui| {
             sheet_notice(app, ui, &drawing, sheet);
             sheet_fields(app, ui, sheet);
+            length_format_fields(app, ui, &drawing);
 
             next_sheet_section(ui, "ui.drawing_panel.screen");
             ui_kit::row(ui, tr!("ui.sheet_page.colour"), |ui| crate::drawing_sheet_page::colour_choice(app, ui));
@@ -1178,6 +1198,51 @@ fn next_sheet_section(ui: &mut egui::Ui, key: &'static str) {
 fn settings_note(ui: &mut egui::Ui, key: &'static str) {
     let t = Tokens::get();
     ui.add(egui::Label::new(egui::RichText::new(tr(key)).size(t.font_small).color(t.form_dim)).wrap());
+}
+
+/// How the drawing's dimensions write a length: a decimal, or fractional inches rounded to a chosen
+/// fraction. The drawing's own setting, not the sheet's: `drawing.set`, one undo step.
+fn length_format_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing) {
+    next_sheet_section(ui, "ui.drawing_panel.dimension_numbers");
+    let denominator = match drawing.length_format {
+        LengthFormat::FractionalInch { denominator } => Some(denominator),
+        LengthFormat::Decimal => None,
+    };
+    let mut fractional = usize::from(denominator.is_some());
+    let changed = ui_kit::row(ui, tr!("ui.drawing_panel.length_format"), |ui| {
+        ui_kit::segmented(
+            ui,
+            &mut fractional,
+            &[tr!("ui.drawing_panel.length_decimal"), tr!("ui.drawing_panel.length_fraction")],
+            ui_kit::Segments { workspace_accent: true, ..Default::default() },
+        )
+    });
+    if changed {
+        change_drawing(app, "length_format", json!(if fractional == 0 { "decimal" } else { "fractional_inch" }));
+    }
+    if let Some(denominator) = denominator {
+        let labels: Vec<String> = DENOMINATORS.iter().map(|d| format!("1/{d}")).collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let current =
+            DENOMINATORS.iter().position(|d| *d == denominator).or_else(|| DENOMINATORS.iter().position(|d| *d == DEFAULT_DENOMINATOR)).unwrap_or(0);
+        let mut chosen = current;
+        ui_kit::choice_row(ui, tr!("ui.drawing_panel.fraction_round"), "drawing:settings:fraction", &mut chosen, &labels);
+        if chosen != current
+            && let Some(next) = DENOMINATORS.get(chosen)
+        {
+            change_drawing(app, "fraction_denominator", json!(next));
+        }
+    }
+    settings_note(ui, "ui.drawing_settings.length_format_help");
+}
+
+/// One setting of the open drawing, by `drawing.set`: an error is the status line's.
+fn change_drawing(app: &mut SolveApp, key: &str, value: Value) {
+    let mut params = json!({});
+    params[key] = value;
+    if let Err(error) = app.run("drawing.set", params) {
+        app.set_status(error, true);
+    }
 }
 
 fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {

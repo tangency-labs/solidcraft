@@ -19,6 +19,7 @@ pub(crate) mod dimension;
 pub(crate) mod edge_pick;
 pub(crate) mod export;
 mod first_sheet;
+pub(crate) mod gdt;
 pub(crate) mod insert_image;
 pub(crate) mod note;
 mod panels;
@@ -39,6 +40,7 @@ pub struct State {
     placement: Option<placement::Placement>,
     note: Option<note::Draft>,
     revision_tag: Option<revision_tag::Draft>,
+    gdt: Option<gdt::Draft>,
     view_edit: Option<panels::ViewEdit>,
     detail: Option<detail::Draft>,
     export: Option<export::ExportForm>,
@@ -111,6 +113,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.placement = None;
         app.drawing_workspace.note = None;
         app.drawing_workspace.revision_tag = None;
+        app.drawing_workspace.gdt = None;
         app.drawing_workspace.view_edit = None;
         app.drawing_workspace.detail = None;
         app.drawing_workspace.dimension = None;
@@ -327,6 +330,16 @@ pub(crate) fn placing_detail(app: &SolveApp) -> bool {
 
 pub(crate) fn placing_note(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Note(None))
+}
+
+/// Whether a GD&T tool or editor is open: it takes the sheet's clicks while it picks or places.
+pub(crate) fn gdt_takes_clicks(app: &SolveApp) -> bool {
+    matches!(app.drawing_workspace.options, Some(Tool::Gdt(_) | Tool::Datum(_))) && gdt::takes_clicks(app)
+}
+
+/// Whether a GD&T tool or editor is open.
+pub(crate) fn gdt_open(app: &SolveApp) -> bool {
+    matches!(app.drawing_workspace.options, Some(Tool::Gdt(_) | Tool::Datum(_)))
 }
 
 pub(crate) fn placing_dimension(app: &SolveApp) -> bool {
@@ -550,6 +563,8 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         "drawing.view.projected.planned" => "drawing.view.projected",
         "drawing.dimension" => "drawing.dimension.add",
         "drawing.note" => "drawing.note.add",
+        "drawing.gdt" => "drawing.gdt.frame.add",
+        "drawing.datum" => "drawing.gdt.datum.add",
         "drawing.parts_list" => "drawing.table.add",
         "drawing.balloon" => "drawing.balloon.add",
         "drawing.centre_mark" => "drawing.center_mark.add",
@@ -575,6 +590,14 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         "drawing.image" => {
             app.drawing_workspace.options = Some(Tool::Image);
             insert_image::start(app);
+        }
+        "drawing.gdt" => {
+            gdt::start(app, gdt::Kind::Frame, None);
+            app.drawing_workspace.options = Tool::for_command(id);
+        }
+        "drawing.datum" => {
+            gdt::start(app, gdt::Kind::Datum, None);
+            app.drawing_workspace.options = Tool::for_command(id);
         }
         _ if runs_for_the_sheet(id) => run_for_the_sheet(app, id),
         _ => app.drawing_workspace.options = Tool::for_command(id),
@@ -731,6 +754,10 @@ fn editable_kind(drawing: &solidcraft_engine::doc::drawing::Drawing, object: u64
         Some("parts_list")
     } else if drawing.revision_tag(object).is_some() {
         Some("revision_tag")
+    } else if drawing.feature_frame(object).is_some() {
+        Some("feature_frame")
+    } else if drawing.datum_feature(object).is_some() {
+        Some("datum_feature")
     } else {
         None
     }
@@ -744,6 +771,8 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "balloon" => ("drawing.balloon.edit", "balloon"),
         "parts_list" => ("drawing.table.edit", "table"),
         "revision_tag" => ("drawing.revision.tag.edit", "tag"),
+        "feature_frame" => ("drawing.gdt.frame.edit", "frame"),
+        "datum_feature" => ("drawing.gdt.datum.edit", "datum"),
         _ => return,
     };
     let Ok(drawing) = app.session.drawing(command) else { return };
@@ -764,9 +793,16 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "balloon" => Tool::Balloon(Some(object)),
         "revision_tag" => Tool::RevisionTag(Some(object)),
         "parts_list" => Tool::PartsList(Some(object)),
+        "feature_frame" => Tool::Gdt(Some(object)),
+        "datum_feature" => Tool::Datum(Some(object)),
         _ => return,
     };
     close_panel(app);
+    match tool {
+        Tool::Gdt(_) => gdt::start(app, gdt::Kind::Frame, Some(object)),
+        Tool::Datum(_) => gdt::start(app, gdt::Kind::Datum, Some(object)),
+        _ => {}
+    }
     app.drawing_workspace.options = Some(tool);
 }
 
@@ -1478,6 +1514,8 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         note::editor(app, ui, selected);
     } else if let Some(Tool::RevisionTag(selected)) = app.drawing_workspace.options {
         revision_tag::panel(app, ui, selected);
+    } else if let Some(Tool::Gdt(_) | Tool::Datum(_)) = app.drawing_workspace.options {
+        gdt::panel(app, ui);
     } else if let Some(Tool::Edit(view)) = app.drawing_workspace.options {
         if panels::view_editor(app, ui, view) {
             close_panel(app);
@@ -2100,6 +2138,8 @@ mod tests {
             ("DRAWING ANNOTATE", "drawing.dimension", Tool::Dimension(None)),
             ("DRAWING ANNOTATE", "drawing.note", Tool::Note(None)),
             ("DRAWING ANNOTATE", "drawing.centre_mark", Tool::CentreMark),
+            ("DRAWING ANNOTATE", "drawing.gdt", Tool::Gdt(None)),
+            ("DRAWING ANNOTATE", "drawing.datum", Tool::Datum(None)),
             ("DRAWING PARTS", "drawing.parts_list", Tool::PartsList(None)),
             ("DRAWING PARTS", "drawing.balloon", Tool::Balloon(None)),
             ("DRAWING REVIEW", "drawing.revision.tag.add.planned", Tool::RevisionTag(None)),

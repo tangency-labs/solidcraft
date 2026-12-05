@@ -40,6 +40,7 @@
 //! a whole file is bounded (shared shells count each time a solid uses them).
 
 use crate::vec::Vec3Geom as _;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
@@ -262,7 +263,13 @@ pub fn read_solids_with(ex: &Exchange, trims: &dyn Trims) -> Solids {
     read_solids_in(ex, Some(trims))
 }
 
+// Raw EDGE_CURVE endpoints are independent of the reader's units. Index
+// them once, lazily, for all bodies in an exchange. Exact coincidence is
+// still checked in each builder's own geometry context.
+type EdgePartners = OnceCell<HashMap<u64, HashSet<u64>>>;
+
 fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
+    let edge_partners = EdgePartners::new();
     let mut solids: Vec<u64> = ex.entities.iter().filter(|(_, e)| SOLID_ITEMS.contains(&e.name())).map(|(id, _)| *id).collect();
     solids.sort_unstable();
     let mut index = Index::new(ex);
@@ -296,7 +303,7 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
             (Reader::new(ex, c.units), c)
         });
         let context = *context;
-        match read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false) {
+        match read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false, &edge_partners) {
             Ok(mut s) => {
                 s.product = index.product.get(&item).cloned();
                 if s.name.is_empty()
@@ -316,14 +323,14 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
 pub fn read_solid(ex: &Exchange, item: u64, context: units::Context) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false)
+    read_with(ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false, &EdgePartners::new())
 }
 
 /// [`read_solid`], with `trims` making the pcurves of uses that have no closed form.
 pub fn read_solid_with(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), false)
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), false, &EdgePartners::new())
 }
 
 /// [`read_solid_with`] with the faces `left_out` (file face entities: the ADVANCED_FACE or
@@ -333,7 +340,7 @@ pub fn read_solid_with(ex: &Exchange, item: u64, context: units::Context, trims:
 pub fn read_solid_without(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims, left_out: &HashSet<u64>) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), left_out, false)
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), left_out, false, &EdgePartners::new())
 }
 
 /// [`read_solid_with`] as a surface model of open shells (`sheet`) with every face: what a solid
@@ -342,7 +349,7 @@ pub fn read_solid_without(ex: &Exchange, item: u64, context: units::Context, tri
 pub fn read_solid_as_sheets(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), true)
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), true, &EdgePartners::new())
 }
 
 /// The file face a refusal of the reader names first (its "face #id"), if it names one.
@@ -427,16 +434,17 @@ fn read_with<'a>(
     trims: Option<&dyn Trims>,
     left_out: &HashSet<u64>,
     sheets: bool,
+    edge_partners: &EdgePartners,
 ) -> R<Solid> {
     let stated = tolerance(&context);
     let before = *budget;
-    let first = read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets)?;
+    let first = read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners)?;
     let Some(fine) = feature_tolerance(&first.brep, stated) else { return Ok(first) };
     // Read again at the tolerance its own features set; the faces count against the budget once.
     let after = *budget;
     *budget = before;
     let shortest = shortest_edge(&first.brep);
-    match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets) {
+    match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners) {
         // Its edges' own gaps undo the finer read: as the file states it, with a note why.
         Ok(solid) if !fine_read_holds(&solid.brep, shortest) => {
             *budget = after;
@@ -478,10 +486,11 @@ fn read_at<'a>(
     trims: Option<&dyn Trims>,
     left_out: &HashSet<u64>,
     sheets: bool,
+    edge_partners: &EdgePartners,
 ) -> R<Solid> {
     let e = entity(ex, item)?;
     let name = e.params().first().and_then(Param::as_str).unwrap_or("").to_string();
-    let mut b = Builder::new(ex, reader, tol, budget, trims);
+    let mut b = Builder::new(ex, reader, tol, budget, trims, edge_partners);
     b.asm.stated = stated.max(tol);
     // The file's faces, edges, vertices and their geometry read into the builder.
     let (ids, kind) = item_shells(ex, item)?;
@@ -519,13 +528,14 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
     let mut out = Vec::new();
+    let edge_partners = EdgePartners::new();
     for s in shells {
         let (faces, flip) = shell_faces(ex, s)?;
         for f in faces {
             if out.len() >= MAX_FACES {
                 return Err(format!("more than {MAX_FACES} faces"));
             }
-            let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims));
+            let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners);
             let read = b.face(f, 0).and_then(|(face, forward)| b.finish(item, String::new(), vec![vec![(face, forward != flip)]], Kind::Model));
             let named = |m: String| if m.starts_with(&format!("face #{f}")) { m } else { format!("face #{f}: {m}") };
             out.push(match read {
@@ -649,13 +659,24 @@ struct Builder<'b, 'a> {
     vertex_members: HashMap<u32, Vec<u64>>,
     /// Each vertex's VERTEX_POINT.
     vertex_step: HashMap<u32, u64>,
-    /// The other ends of the file's EDGE_CURVEs at each VERTEX_POINT (an edge's own two ends
-    /// are never joined), read at the first join.
-    edge_partners: Option<HashMap<u64, Vec<u64>>>,
+    /// The file's raw EDGE_CURVE partners, shared by all builders of this read.
+    edge_partners: &'b EdgePartners,
+    #[cfg(test)]
+    edge_partner_probes: usize,
+    /// The faces that use each EDGE_CURVE the file gives no curve, read at the first such edge
+    /// ([`Builder::faces_using`]).
+    curveless_edge_faces: Option<HashMap<u64, Vec<u64>>>,
 }
 
 impl<'b, 'a> Builder<'b, 'a> {
-    fn new(ex: &'a Exchange, reader: &'b mut Reader<'a>, tol: f64, budget: &'b mut usize, trims: Option<&'b dyn Trims>) -> Self {
+    fn new(
+        ex: &'a Exchange,
+        reader: &'b mut Reader<'a>,
+        tol: f64,
+        budget: &'b mut usize,
+        trims: Option<&'b dyn Trims>,
+        edge_partners: &'b EdgePartners,
+    ) -> Self {
         Builder {
             ex,
             reader,
@@ -668,7 +689,10 @@ impl<'b, 'a> Builder<'b, 'a> {
             vertex_parent: Vec::new(),
             vertex_members: HashMap::new(),
             vertex_step: HashMap::new(),
-            edge_partners: None,
+            edge_partners,
+            #[cfg(test)]
+            edge_partner_probes: 0,
+            curveless_edge_faces: None,
         }
     }
 
@@ -708,14 +732,23 @@ impl<'b, 'a> Builder<'b, 'a> {
             ve = vs;
         }
         let same_sense = flag(p.get(4), "edge same_sense")?;
-        let curve = self.edge_geometry(rid(p.get(3), "edge geometry")?, 0)?;
         let (ps, pe) = (self.asm.point(vs)?, self.asm.point(ve)?);
         let closed = vs == ve;
         // A full turn when the edge has one vertex, or two at one point. Two vertices apart bound
         // the arc between them, however short: a 20.4 um arc between vertices a 20.5 um uncertainty
         // does not tell apart is that arc, not a turn around its face.
         let full = closed || ps == pe;
-        let mut mapped = map_edge(&curve, ps, pe, same_sense, closed, full, self.asm.tol).map_err(|m| format!("edge #{id}: {m}"))?;
+        let mut mapped = if matches!(p.get(3), Some(Param::Null)) {
+            // Some exporters leave an edge between two faces without its curve (`$`): it is
+            // where the two faces' surfaces meet.
+            if full {
+                return Err(format!("edge #{id}: an edge with no curve that closes on one vertex"));
+            }
+            self.curve_from_faces(id, vs, ve)?
+        } else {
+            let curve = self.edge_geometry(rid(p.get(3), "edge geometry")?, 0)?;
+            map_edge(&curve, ps, pe, same_sense, closed, full, self.asm.tol).map_err(|m| format!("edge #{id}: {m}"))?
+        };
         // A control polygon that turns back on itself within the tolerance is a wiggle of the
         // file's, taken out before anything is measured on the curve.
         if let Some((unfolded, moved)) = unfolded_curve(&mapped.curve, self.asm.tol) {
@@ -760,6 +793,103 @@ impl<'b, 'a> Builder<'b, 'a> {
         });
         self.edge_ids.insert(id, (i, mapped.with_step));
         Ok((i, mapped.with_step))
+    }
+
+    /// The curve of EDGE_CURVE `id`, which the file gives none (`$`), from vertex `vs` to `ve`:
+    /// the intersection of the surfaces of the two faces whose loops use it, traced by the kernel
+    /// from one vertex to the other ([`crate::kernel::intersection_between`], at the solid's
+    /// tolerance; the vertices may lie off the surfaces by their own tolerance and by the
+    /// file's). Refused, with the cause, where other than two faces use the edge, where a face
+    /// has no surface, and where the two surfaces do not meet along the way within the tolerance.
+    fn curve_from_faces(&mut self, id: u64, vs: u32, ve: u32) -> R<Mapped> {
+        let faces = self.faces_using(id);
+        let [fa, fb] = faces.as_slice() else {
+            return Err(match faces.len() {
+                0 => format!("edge #{id}: an edge with no curve that no face uses"),
+                1 => format!("edge #{id}: an edge with no curve that only one face uses, so no curve can be found from its faces"),
+                n => format!("edge #{id}: an edge with no curve that {n} faces use"),
+            });
+        };
+        let (ps, pe) = (self.asm.point(vs)?, self.asm.point(ve)?);
+        let extent = swept::Extent { points: vec![v3(ps), v3(pe)], ..Default::default() };
+        let mut surfaces = Vec::new();
+        for &f in [fa, fb] {
+            let e = entity(self.ex, f)?;
+            if !matches!(e.name(), "ADVANCED_FACE" | "FACE_SURFACE") {
+                return Err(format!("edge #{id}: an edge with no curve on face #{f}, which has no surface to find it from"));
+            }
+            let s = self.reader.surface(rid(e.params().get(2), "face geometry")?).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
+            let (surface, _) = swept::map_surface(&s, &extent, self.asm.tol).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
+            surfaces.push(surface);
+        }
+        let [sa, sb] = surfaces.as_slice() else { return Err(format!("edge #{id}: its faces' surfaces")) };
+        let tol = self.asm.tol;
+        let reach = self.asm.stated.max(tol).max(self.vertex_tolerance(vs)?).max(self.vertex_tolerance(ve)?);
+        let traced = crate::kernel::intersection_between(sa, sb, v3(ps), v3(pe), tol, reach).map_err(|m| format!("edge #{id}: {m}"))?;
+        let (curve, interval) =
+            traced.map_err(|why| format!("edge #{id}: an edge with no curve whose faces do not meet along it (faces #{fa} and #{fb}: {why})"))?;
+        let eval = CurveEval::new(&curve).map_err(|m| format!("edge #{id}: {m}"))?;
+        let start = eval.point(interval[0]).ok_or_else(|| format!("edge #{id}: no point at {}", interval[0]))?;
+        // The traced curve runs from the edge's start or from its end.
+        let with_step = start.dist(v3(ps)) <= start.dist(v3(pe));
+        self.asm.curves_rebuilt += 1;
+        Ok(Mapped { curve, interval, with_step, sense_mismatch: false })
+    }
+
+    /// Vertex `v`'s tolerance as read so far.
+    fn vertex_tolerance(&self, v: u32) -> R<f64> {
+        Ok(self.asm.vertices.get(v as usize).ok_or("vertex reference")?.tolerance)
+    }
+
+    /// The ADVANCED_FACEs and FACE_SURFACEs whose loops use EDGE_CURVE `id` (through their
+    /// bounds, EDGE_LOOPs and ORIENTED_EDGEs), each once, in id order. The file's faces are
+    /// indexed at the first call, for the edges the file gives no curve.
+    fn faces_using(&mut self, id: u64) -> Vec<u64> {
+        if self.curveless_edge_faces.is_none() {
+            let ex = self.ex;
+            let curveless: HashSet<u64> = ex
+                .entities
+                .iter()
+                .filter(|(_, e)| e.name() == "EDGE_CURVE" && matches!(e.params().get(3), Some(Param::Null)))
+                .map(|(id, _)| *id)
+                .collect();
+            let mut index: HashMap<u64, Vec<u64>> = HashMap::new();
+            for (&face, e) in &ex.entities {
+                if !matches!(e.name(), "ADVANCED_FACE" | "FACE_SURFACE") {
+                    continue;
+                }
+                let bounds = e.params().get(1).and_then(Param::as_list).unwrap_or_default();
+                for bound in bounds.iter().filter_map(Param::as_ref_id) {
+                    let Some(lp) = ex.get(bound).and_then(|b| b.params().get(1)).and_then(Param::as_ref_id).and_then(|l| ex.get(l)) else { continue };
+                    if lp.name() != "EDGE_LOOP" {
+                        continue;
+                    }
+                    let uses = lp.params().get(1).and_then(Param::as_list).unwrap_or_default();
+                    for u in uses.iter().filter_map(Param::as_ref_id) {
+                        // Through nested ORIENTED_EDGEs to the EDGE_CURVE.
+                        let mut edge = u;
+                        for _ in 0..=MAX_NESTING {
+                            match ex.get(edge) {
+                                Some(o) if matches!(o.name(), "ORIENTED_EDGE" | "SEAM_EDGE") => match o.params().get(3).and_then(Param::as_ref_id) {
+                                    Some(inner) => edge = inner,
+                                    None => break,
+                                },
+                                _ => break,
+                            }
+                        }
+                        if curveless.contains(&edge) {
+                            index.entry(edge).or_default().push(face);
+                        }
+                    }
+                }
+            }
+            for faces in index.values_mut() {
+                faces.sort_unstable();
+                faces.dedup();
+            }
+            self.curveless_edge_faces = Some(index);
+        }
+        self.curveless_edge_faces.as_ref().and_then(|m| m.get(&id)).cloned().unwrap_or_default()
     }
 
     /// An edge's curve: SURFACE_CURVE and its subtypes by their 3D curve, TRIMMED_CURVE by its
@@ -853,9 +983,10 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// set to one of `other`'s (both roots). An EDGE_CURVE whose two ends are at one point
     /// ([`Builder::at_one_point`]) does not count: its ends are one vertex, not apart.
     fn edge_between(&mut self, small: u32, other: u32) -> bool {
-        if self.edge_partners.is_none() {
+        let index = self.edge_partners;
+        let partners = index.get_or_init(|| {
             let ex = self.ex;
-            let mut partners: HashMap<u64, Vec<u64>> = HashMap::new();
+            let mut partners: HashMap<u64, HashSet<u64>> = HashMap::new();
             for e in ex.entities.values() {
                 if e.name() != "EDGE_CURVE" {
                     continue;
@@ -863,23 +994,48 @@ impl<'b, 'a> Builder<'b, 'a> {
                 let p = e.params();
                 if let (Some(a), Some(z)) = (p.get(1).and_then(Param::as_ref_id), p.get(2).and_then(Param::as_ref_id))
                     && a != z
-                    && !self.at_one_point(a, z)
                 {
-                    partners.entry(a).or_default().push(z);
-                    partners.entry(z).or_default().push(a);
+                    partners.entry(a).or_default().insert(z);
+                    partners.entry(z).or_default().insert(a);
                 }
             }
-            self.edge_partners = Some(partners);
-        }
-        let mut ends = Vec::new();
+            partners
+        });
+        // Intersect the raw partners with the other joined set, walking
+        // whichever is smaller. A STEP vertex shared by many bodies can
+        // have many foreign partners, but a local corner still needs only
+        // its own member count in membership probes. For large joined sets
+        // with low-degree vertices, retain the cheaper partner walk.
+        let mut other_ids = None;
         for id in self.member_ids(small) {
-            for p in self.edge_partners.as_ref().and_then(|m| m.get(&id)).into_iter().flatten() {
-                if let Some(&v) = self.vertex_ids.get(p) {
-                    ends.push(v);
+            let Some(neighbours) = partners.get(&id) else { continue };
+            if neighbours.len() <= self.members(other) {
+                for p in neighbours {
+                    #[cfg(test)]
+                    {
+                        self.edge_partner_probes += 1;
+                    }
+                    if let Some(&v) = self.vertex_ids.get(p)
+                        && self.find(v) == other
+                        && !self.at_one_point(id, *p)
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                let members = other_ids.get_or_insert_with(|| self.member_ids(other));
+                for p in members {
+                    #[cfg(test)]
+                    {
+                        self.edge_partner_probes += 1;
+                    }
+                    if neighbours.contains(p) && !self.at_one_point(id, *p) {
+                        return true;
+                    }
                 }
             }
         }
-        ends.into_iter().any(|v| self.find(v) == other)
+        false
     }
 
     /// Whether vertices `a` and `b` are one: the same vertex, or two whose points coincide

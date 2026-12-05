@@ -1052,6 +1052,18 @@ pub struct TransformParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "factor_schema")]
     pub factor: Option<f64>,
+    /// The width factor, along the sketch's X axis, a number above 1e-9 and below 1e6. Default:
+    /// `factor`. With `scale_x` and `scale_y` apart, a circle becomes an ellipse, an ellipse stays
+    /// one and an arc becomes the exact rational spline the stretch makes of it (the relations
+    /// naming them as curves, and any other the stretch breaks, are let go); texts, groups and
+    /// driving dimensions inside the selection are refused and nothing changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "factor_schema")]
+    pub scale_x: Option<f64>,
+    /// The height factor, along the sketch's Y axis, as `scale_x`. Default: `factor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "factor_schema")]
+    pub scale_y: Option<f64>,
     /// The turn, in degrees (a number). Default: 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "angle_schema")]
@@ -1080,12 +1092,17 @@ impl TransformParams {
             None => None,
             Some(_) => Some(num(p, "factor").filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| "`factor` must be a positive number".to_string())?),
         };
+        let axis = |key: &str| match p.get(key) {
+            None => Ok(None),
+            Some(_) => num(p, key).filter(|k| *k > 1e-9 && *k < 1e6).map(Some).ok_or_else(|| format!("`{key}` must be a positive number")),
+        };
+        let (scale_x, scale_y) = (axis("scale_x")?, axis("scale_y")?);
         let angle = number(p, "angle", "`angle` must be a number (degrees)")?;
         let translate = point(p, "translate", "`translate` must be a move [x, y]")?;
         let entities = names(p, "entities")?;
         let center = point_or_id(p, "center")?;
         let sketch = sketch_of(p)?;
-        Ok(TransformParams { entities, factor, angle, center, translate, sketch })
+        Ok(TransformParams { entities, factor, scale_x, scale_y, angle, center, translate, sketch })
     }
 }
 

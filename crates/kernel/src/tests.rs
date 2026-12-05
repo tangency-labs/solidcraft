@@ -2770,6 +2770,8 @@ fn boolean_identity_on_tangent_primitives() {
     }
 }
 
+/// Repair mesh first stops on Cancel: the stop token of the work it runs under reaches the
+/// repair, which then refuses, saying it was cancelled; without the token it repairs.
 /// #1989: a boolean watched by someone who cancelled (an agent's request cancelled while it
 /// computes off the window thread) does not start, saying so; unwatched, or watched and not
 /// cancelled, it runs as before.

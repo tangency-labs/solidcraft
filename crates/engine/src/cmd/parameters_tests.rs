@@ -1714,6 +1714,52 @@ fn rebuild_diagnostics_include_failed_sketch_solves() {
     assert!(FailedFeature::of(&results).iter().any(|f| f.feature == name && f.error == "sketch solve failed"));
 }
 
+/// #25214: a driven dimension placed without a name is named later, outside sketch editing. The
+/// name then lists it, reads like one given at placement, and one undo takes it back.
+#[test]
+fn an_unnamed_driven_dimension_is_named_later_with_parameters_name_driven() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 40]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 30}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 40}));
+    let driven = run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true}));
+    assert!(driven["param"].is_null(), "no name yet: {driven}");
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch = s.doc.find_feature("Sketch1").map(|f| f.id).unwrap_or_default();
+    let ids = |driven: bool| -> Vec<String> {
+        let sk = s.doc.sketch(sketch).expect("the sketch");
+        sk.constraints.iter().filter(|c| c.kind.is_dimension() && c.driven == driven).map(|c| c.id.clone()).collect()
+    };
+    let (constraint, driving) = (ids(true).remove(0), ids(false).remove(0));
+    assert!(run(&mut s, "parameters.list", json!({"filter": "driven"}))["parameters"].as_array().is_some_and(Vec::is_empty));
+    let before = s.doc.to_json();
+
+    // Refused: blank, invalid, a name in use, an unknown sketch or dimension, and a driving dimension.
+    for name in ["", "  ", "1bad", "sin"] {
+        err(&mut s, "parameters.name_driven", json!({"sketch": sketch, "constraint": constraint, "name": name}));
+    }
+    err(&mut s, "parameters.name_driven", json!({"sketch": 9999, "constraint": constraint, "name": "diag"}));
+    err(&mut s, "parameters.name_driven", json!({"sketch": sketch, "constraint": "nope", "name": "diag"}));
+    err(&mut s, "parameters.name_driven", json!({"sketch": sketch, "constraint": driving, "name": "diag"}));
+    assert_eq!(s.doc.to_json(), before, "refused calls change nothing");
+
+    let named = run(&mut s, "parameters.name_driven", json!({"sketch": sketch, "constraint": constraint, "name": " diag "}));
+    assert_eq!(named["name"], "diag", "{named}");
+    let all = run(&mut s, "parameters.list", json!({}));
+    let diag = row(&all, "diag");
+    assert_eq!(diag["source"], "driven", "{all}");
+    assert_eq!(diag["read_only"], true, "{all}");
+    assert!((diag["value"].as_f64().unwrap_or_default() - 50.0).abs() < 1e-6, "{diag}");
+    assert!(err(&mut s, "parameters.name_driven", json!({"sketch": sketch, "constraint": constraint, "name": "other"})).contains("already named"));
+    let ev = run(&mut s, "expr.evaluate", json!({"expression": "diag * 2"}));
+    assert!((ev["value"].as_f64().unwrap_or_default() - 100.0).abs() < 1e-6, "{ev}");
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+}
+
 /// #14426: a named driven sketch dimension appears as a read-only parameter in `parameters.list`,
 /// drives downstream features and later sketches, updates automatically when upstream geometry
 /// changes, and follows `parameters.rename`. #7040 asked for this: a name of one's own on a driven

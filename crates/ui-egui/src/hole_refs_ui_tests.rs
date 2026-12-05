@@ -307,7 +307,7 @@ fn a_cylinder_is_placed_by_its_distances_from_two_edges() {
     h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
     h.frames(4);
     let labels: Vec<&str> = h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect();
-    assert_eq!(labels, ["Face", "Reference 1", "Reference 2"]);
+    assert_eq!(labels, ["Face", "Reference 1", "Reference 2", "Target Bodies"]);
     assert!(picked_edge(&h, "Reference 1").is_some_and(|p| p.x.abs() < 1e-6), "{:?}", picked_edge(&h, "Reference 1"));
     assert!(picked_edge(&h, "Reference 2").is_some_and(|p| p.y.abs() < 1e-6), "{:?}", picked_edge(&h, "Reference 2"));
     assert_eq!(cylinder_dialog(&h).0, measured);
@@ -393,7 +393,7 @@ fn a_cone_is_placed_by_its_distances_from_two_edges() {
     h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
     h.frames(4);
     let labels: Vec<&str> = h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect();
-    assert_eq!(labels, ["Face", "Reference 1", "Reference 2"]);
+    assert_eq!(labels, ["Face", "Reference 1", "Reference 2", "Target Bodies"]);
     assert!(picked_edge(&h, "Reference 1").is_some_and(|p| p.x.abs() < 1e-6), "{:?}", picked_edge(&h, "Reference 1"));
     assert!(picked_edge(&h, "Reference 2").is_some_and(|p| p.y.abs() < 1e-6), "{:?}", picked_edge(&h, "Reference 2"));
     assert_eq!(cone_dialog(&h).0, measured);

@@ -36,7 +36,7 @@
 //! are chosen: one deleted or renamed later leaves the view as it is, and it draws what is left ([`crate::drawing_view::measured`]).
 //!
 //! The view's settings are `doc::drawing_view::ViewSettings`; its basis, scale and map onto
-//! paper are `geom::drawing_view`'s. Without a scale it takes the largest ISO 5455 scale at
+//! paper are `geom::drawing_view`'s. Without a scale it takes the largest preset scale at
 //! which the view, centred where it goes, lies inside the sheet's drawing border.
 
 use std::collections::BTreeSet;
@@ -68,31 +68,34 @@ use solidcraft_doc::drawing_view::{
     ViewConfiguration, ViewDirection, ViewOverrides,
 };
 use solidcraft_doc::ids;
-use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{DrawingBorderProfile, Sheet};
 use solidcraft_geom::drawing_view::{Invalid, NamedView, PRESETS, ProjectedSide, Scale};
 use solidcraft_geom::paper::{MAX_COORDINATE_MM, MAX_SIDE_MM, Picture};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
+use solidcraft_geom::{Aabb2, EPS};
 use solidcraft_io::paper::MAX_PICTURE_DPI;
 use solidcraft_kernel::hlr::Visibility;
+use solidcraft_kernel::{affine, planar};
 use solidcraft_render::VisualStyle;
 
 use super::CommandSpec;
+use crate::drawing_dimension_paper::{BAND_MM, ROW_MM};
 use crate::drawing_view::{
     CHORD_RANGE, Extents, Filter, LeftOut, LineRequest, Lines, NOTHING_CHOSEN, OnSheet, PreparedBodies, Room, ShownSet, Styles, Unmeasured,
     ViewSessions,
 };
 use crate::params::bad;
 use crate::schema::drawing_view::{
-    AccuracyResult, AlongParam, AngleFromParam, AuxiliaryParams, AxonometryParam, BaseParams, BoxResult, ChoicesResult, ConfigurationParam,
-    ConfigurationResult, CopyParams, CreateResult, DPI_RANGE, DetailBoundaryParam, DetailParams, DrawnJointResult, DrawnRowResult, EditParams,
-    EditResult, ExplodedParam, ExtentsResult, FlatParams, FromResult, HiddenBodyParam, InspectParams, InspectResult, LabelResult, LabelSet,
-    LineResult, LinesStatusResult, MeasureParam, MeasurementResult, MoveParams, OutsideResult, PathSegResult, PictureResult, PieceResult, PlaceParam,
-    PoseParam, PoseResult, ProjectedParams, ProjectionForParams, ProjectionForResult, ScaleResult, SceneResult, SectionParams, SettingResult,
-    SettingsResult, SnapshotParams, SnapshotResult, SourceResult, StandardParams, StandardResult, StudyPoseParam, StudyStepResult, ThreadPieceResult,
-    ThreadResult, ToSheetResult, ViewBodyResult, ViewLineParam, ViewMoveParams, ViewMoveResult, ViewResult, ViewSet,
+    AccuracyResult, AlongParam, AngleFromParam, AuxiliaryMode, AuxiliaryParams, AxonometryParam, BaseParams, BoxResult, ChoicesResult,
+    ConfigurationParam, ConfigurationResult, CopyParams, CreateResult, DPI_RANGE, DetailBoundaryParam, DetailParams, DrawnJointResult,
+    DrawnRowResult, EditParams, EditResult, ExplodedParam, ExtentsResult, FlatParams, FromResult, HiddenBodyParam, InspectParams, InspectResult,
+    LabelResult, LabelSet, LineResult, LinesStatusResult, MeasureParam, MeasurementResult, MoveParams, OutsideResult, PathSegResult, PictureResult,
+    PieceResult, PlaceParam, PoseParam, PoseResult, ProjectedParams, ProjectionForParams, ProjectionForResult, ScaleResult, SceneResult,
+    SectionParams, SettingResult, SettingsResult, SnapshotParams, SnapshotResult, SourceResult, StandardParams, StandardResult, StudyPoseParam,
+    StudyStepResult, ThreadPieceResult, ThreadResult, ToSheetResult, ViewBodyResult, ViewLineParam, ViewMoveParams, ViewMoveResult, ViewResult,
+    ViewSet,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -130,11 +133,23 @@ const SECTION_CONTRACT: TypedContract<SectionParams> = TypedContract::new();
 
 const STANDARD: &str = "drawing.view.standard";
 const STANDARD_CONTRACT: TypedContract<StandardParams> = TypedContract::new();
-/// The most paper gap `drawing.view.standard` takes between views, in millimetres.
+/// The most paper gap `drawing.view.standard` takes round its views, in millimetres.
 const MAX_STANDARD_GAP_MM: f64 = 1000.0;
+/// How much wider the gaps between the standard views are than their gaps to the border and the title
+/// block: two views' dimensions meet between them, one view's beside an edge.
+const BETWEEN_PER_EDGE: f64 = 2.0;
+/// The most of the sheet's width the main view takes when the standard views pick their own scale; chosen by eye
+/// from pictures of every sheet size.
+const MAX_VIEW_SHARE: f64 = 1.0 / 3.0;
+/// How far the standard views shrink, at most, for a row of room to dimension them: down to this share of the scale
+/// at which they fit packed together, never below. Chosen by eye from pictures of every sheet size.
+const ALLOWED_SHRINK: f64 = 2.0 / 3.0;
+/// The gap between the standard views on one axis is at most this many times the gap on the other, so neither
+/// looks much emptier; the room that frees goes to the outside gaps. Chosen by eye from pictures of every sheet size.
+const MAX_GAP_RATIO: f64 = 2.0;
 
 /// How far a new projected view's boundary is from its parent's, in paper millimetres, until a
-/// drawing style gives it.
+/// drawing style gives it; and how far apart the standard views go on a sheet with no room for dimensions.
 const DEFAULT_GAP_MM: f64 = 20.0;
 /// Why an axonometry is refused on a view that isn't pictorial.
 const ONLY_PICTORIAL: &str = "only a pictorial view has an axonometry";
@@ -146,7 +161,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
     .output(output_schema_for::<SnapshotResult>)
     .params(concat!(
         "view?: front (default), back, top, bottom, left, right, iso (= iso_front_right), iso_front_left, iso_back_right, iso_back_left, or {direction, up, origin?}; ",
-        "scale?: \"paper:model\" such as \"1:2\" (default: the largest ISO 5455 scale that fits the sheet's drawing area); ",
+        "scale?: \"paper:model\" such as \"1:2\" (default: the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border); ",
         "position_mm?: [x, y] for the view's centre on the sheet (default the sheet's centre); ",
         "sheet?: {size: {standard: a3} or {custom: {sides_mm: [w, h]}}, orientation?: landscape|portrait, dpi?: 25..2400} (default A3 landscape, 300 dpi); ",
         "visual_style?, reference_style?: visible (default), visible_hidden or shaded (drawn as a picture, without its own lines, and not with scene; shaded_visible and shaded_visible_hidden aren't supported yet); ",
@@ -232,7 +247,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .params(concat!(
             "sheet: id or name; ",
             "view?: as drawing.view.snapshot's (front by default); ",
-            "scale?: \"paper:model\" (default: the largest ISO 5455 preset at which it lies inside the sheet's drawing space and off its title block, centred where it goes, or 1:1 with nothing to measure; saved either way); ",
+            "scale?: \"paper:model\" (default: the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border and title block, centred where it goes, or 1:1 with nothing to measure; saved either way); ",
             "position_mm?: [x, y] for its centre (default the sheet's centre); ",
             "visual_style?, reference_style?, reference_hides_model?, reference_shown_percent?, tangent_edges?, source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (as drawing.view.snapshot's), exploded?: \"assembled\" (default) or an exploded view of the design by its name or id, pose?: \"designed\" (default), [{joint: id or name, values: [as joint.drive takes them]}] or {study: id or name, step: a whole step of its timeline}, configuration?: \"active\" (default) or a row of the design's configuration table by its name or id: settings it sets itself (each left out follows the default) → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?: [it, when its boundary leaves the sheet's drawing space or lies over its title block]}. A view of the drawing's design. One undo step; ",
             "a view of another configuration evaluates a copy of the design; ",
@@ -274,6 +289,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .output(output_schema_for::<CreateResult>)
         .params(concat!(
             "parent: a saved view's id; ",
+            "mode?: folded (default) or along_reference: the view looks along the edge (seen end-on) or square onto the face (at its true shape, whichever way the parent sees them) and saves the direction it looks; toward? then defaults to the side of the parent the view is seen from, and is refused when the view looks along the parent's own axis; ",
             "edge?: a straight edge the parent shows as a line, as drawing.dimension.add takes one (a point on it [x, y, z], {point} or {body, index}, with path?): the view looks square to it, so it shows at its true length; ",
             "face?: a flat face the parent shows edge-on, given as an edge is: the view looks along its normal, so it shows at its true shape (give one of edge and face); ",
             "toward?: [dx, dy], the side of the parent it sits on, a direction on the parent's paper (default: the side away from the middle of what the parent shows); ",
@@ -291,7 +307,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .params(concat!(
             "sheet: id or name; ",
             "body?: a sheet-metal body's name (default the last one made); ",
-            "scale?: \"paper:model\" (default: the largest ISO 5455 preset at which it lies inside the sheet's drawing space and off its title block; saved either way); ",
+            "scale?: \"paper:model\" (default: the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border and title block; saved either way); ",
             "position_mm?: [x, y] for its centre (default the sheet's centre); ",
             "turn?: 0 (default), 90, 180 or 270 degrees counter-clockwise → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?}. The flat pattern as sheet.flat_pattern reports it: its outlines and cut-outs as visible lines, bends up as chain lines (long dash, dot) and bends down as double-chain lines (long dash, two dots), narrow. Refused as sheet.flat_pattern refuses the body. One undo step; ",
             "no model is evaluated.",
@@ -335,8 +351,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .params(concat!(
             "sheet: id or name; ",
             "view?: the main view's direction, as drawing.view.base takes it (front by default); ",
-            "scale?: \"paper:model\" for all of them (default: the largest ISO 5455 preset at which every one lies inside the sheet's drawing space and off its title block); ",
-            "gap_mm?: the paper gap between neighbouring views, 0 to 1000 (default 20); ",
+            "scale?: \"paper:model\" for all of them (default: the largest preset scale at which they keep gap_mm to the sheet's border and title block and twice it between them); ",
+            "gap_mm?: the least paper gap from each view to the border and the title block, 0 to 1000 (default: the room one row of dimensions takes, at the largest preset at which the main view is at most a third of the sheet's width, down to two thirds of the scale at which they fit 20 mm apart; else 20 mm apart, centred, with no room round them); views keep twice it between them, and spare room is shared out evenly; ",
             "iso?: an isometric view in the fourth corner (default true) → {view, top, right, iso?, sheet, scale: {text, factor, fitted}, outside?: [those that leave the sheet's drawing space or lie over its title block at a given scale]}. The main view as a base view, its top and right views projected from it and lined up with it on the sides the drawing's projection puts them (above and right in third angle, below and left in first), and an isometric base view in the corner between them, laid out together. One undo step; ",
             "no model is evaluated.",
         )),
@@ -762,7 +778,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         parent: view.kind.parent().map(ids::encode),
         side: view.kind.beside().map(snake_name),
         toward: match &view.kind {
-            ViewKind::Auxiliary { toward, .. } => Some(*toward),
+            ViewKind::Auxiliary { toward, .. } | ViewKind::Looking { toward, .. } => Some(*toward),
             _ => None,
         },
         axonometry: match &view.kind {
@@ -1440,7 +1456,7 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                 // its own. Its line group is its own only when its chain gave it: else it follows its
                 // new sheet, as a base view copied does. A section view copied alone stays a section of
                 // its parent: its cut is what it shows.
-                ViewKind::Projected { .. } | ViewKind::Pictorial { .. } | ViewKind::Auxiliary { .. } if *old == id => {
+                ViewKind::Projected { .. } | ViewKind::Pictorial { .. } | ViewKind::Auxiliary { .. } | ViewKind::Looking { .. } if *old == id => {
                     view.kind = ViewKind::Base { source: resolved.source, view: looking(&resolved.basis) };
                     view.settings = ViewOverrides {
                         scale: Some(resolved.scale.value),
@@ -1467,6 +1483,9 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 ViewKind::Auxiliary { parent, toward } => {
                     view.kind = ViewKind::Auxiliary { parent: copy_of(*parent).unwrap_or(*parent), toward: *toward }
+                }
+                ViewKind::Looking { parent, toward, look } => {
+                    view.kind = ViewKind::Looking { parent: copy_of(*parent).unwrap_or(*parent), toward: *toward, look: *look }
                 }
                 // A detail copied stays a detail of its parent, as a section does: its region is what
                 // it shows.
@@ -1676,6 +1695,9 @@ fn auxiliary(s: &mut Session, p: &Value) -> Result<Value> {
     let basis = record.resolve_view(parent).map_err(|e| bad(AUXILIARY, e.to_string()))?.basis;
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(AUXILIARY, e.to_string()))?;
     // Every read draws from one set of sessions, so a parent of another configuration is copied once.
+    if request.mode == Some(AuxiliaryMode::AlongReference) {
+        return along_reference(s, &record, (parent, sheet, id), &basis, &request);
+    }
     let mut sessions = ViewSessions::new(s);
     // The edge or the face, exactly, from the model: which way the view looks is a model decision.
     // Read on the session the parent draws from, as a dimension's pick is, so a posed, exploded or
@@ -1724,7 +1746,82 @@ fn auxiliary(s: &mut Session, p: &Value) -> Result<Value> {
     staged.add_views([Arc::new(view.clone())]);
     staged.validate().map_err(|e| bad(AUXILIARY, e.to_string()))?;
     if request.place.is_none() {
-        view.place = ViewPlace::At(unfolded(&mut sessions, &staged, parent, &theirs, id, toward)?);
+        view.place = ViewPlace::At(unfolded(&mut sessions, &staged, parent, &theirs, id, toward, true)?);
+    }
+    s.edit_drawing(AUXILIARY, |d| {
+        d.add_views([Arc::new(view)]);
+        d.give_letter(id).map_err(|e| bad(AUXILIARY, e.to_string()))
+    })?;
+    created(s, AUXILIARY, id, false)
+}
+
+/// The auxiliary view of `drawing.view.auxiliary` in `along_reference` mode: its parent seen along
+/// the picked edge or square onto the picked face, the direction read exactly from the model and
+/// saved ([`ViewKind::Looking`]). It sits on the side of its parent it is seen from (`toward`, or the
+/// image of the way the viewer stands on the parent's paper, flipped in first angle) with its
+/// boundary [`DEFAULT_GAP_MM`] past the parent's, unless placed.
+fn along_reference(
+    s: &mut Session,
+    record: &Drawing,
+    (parent, sheet, id): (u64, u64, u64),
+    basis: &Plane,
+    request: &AuxiliaryParams,
+) -> Result<Value> {
+    let mut sessions = ViewSessions::new(s);
+    let look = {
+        let on = sessions.of_view(record, parent);
+        match (&request.edge, &request.face) {
+            (Some(edge), None) => {
+                let named = on.doc.edge_reference(&on.model, &edge.pick, &edge.path).map_err(|why| bad(AUXILIARY, why.to_string()))?;
+                check_drawn(s, record, parent, [Reference::Edge(&named)], AUXILIARY)?;
+                let [start, end] = on.doc.edge_line(&on.model, &edge.pick, &edge.path).map_err(|why| bad(AUXILIARY, why.to_string()))?;
+                affine::directed_unit([end.x - start.x, end.y - start.y, end.z - start.z])
+            }
+            (None, Some(face)) => {
+                let named = on.doc.face_reference(&on.model, &face.pick, &face.path).map_err(|why| bad(AUXILIARY, why.to_string()))?;
+                check_drawn(s, record, parent, [Reference::Face(&named)], AUXILIARY)?;
+                let (_, normal) = on.doc.face_plane(&on.model, &face.pick, &face.path).map_err(|why| bad(AUXILIARY, why.to_string()))?;
+                affine::directed_unit([-normal.x, -normal.y, -normal.z])
+            }
+            _ => return Err(bad(AUXILIARY, "give the edge or the face to look along: one of them")),
+        }
+    }
+    .ok_or_else(|| bad(AUXILIARY, "the edge or the face has no direction to look along: it isn't finite, or has no length"))?;
+    let theirs = crate::drawing_view::on_sheet_from(&mut sessions, record, parent, AUXILIARY)?;
+    // The side it is seen from: the viewer stands on `-look`, which the parent's paper shows as
+    // `(-look . x, -look . y)`; in first angle the view sits on the other side.
+    let toward = match request.toward {
+        Some(toward) => planar::unit_between([0.0, 0.0], toward),
+        None => {
+            let stands = [-look[0], -look[1], -look[2]];
+            let sign = if record.projection == Projection::First { -1.0 } else { 1.0 };
+            let image = [affine::distance_along([0.0; 3], basis.x.into(), stands), affine::distance_along([0.0; 3], basis.y.into(), stands)];
+            planar::unit_between([0.0, 0.0], [sign * image[0], sign * image[1]])
+        }
+    }
+    .ok_or_else(|| {
+        bad(AUXILIARY, "the view looks along its parent's own axis, or toward has no length: give toward as a direction on the parent's paper")
+    })?;
+    let toward = Vec2::new(toward[0], toward[1]);
+    let parent_centre = record.view_centre(parent).map_err(|e| bad(AUXILIARY, e.to_string()))?;
+    let place = request.place.map_or(ViewPlace::At([parent_centre.x, parent_centre.y]), |place| place.0);
+    let kind = ViewKind::Looking { parent, toward: [toward.x, toward.y], look };
+    let mut view = View {
+        id,
+        sheet,
+        kind,
+        place,
+        settings: ViewOverrides::default(),
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        label: None,
+        rotation: 0.0,
+    };
+    let mut staged = Drawing::clone(record);
+    staged.add_views([Arc::new(view.clone())]);
+    staged.validate().map_err(|e| bad(AUXILIARY, e.to_string()))?;
+    if request.place.is_none() {
+        view.place = ViewPlace::At(unfolded(&mut sessions, &staged, parent, &theirs, id, toward, false)?);
     }
     s.edit_drawing(AUXILIARY, |d| {
         d.add_views([Arc::new(view)]);
@@ -1738,7 +1835,7 @@ fn auxiliary(s: &mut Session, p: &Value) -> Result<Value> {
 /// along the fold line, as its parent unfolds; then along its side `toward` until its boundary is the
 /// gap past its parent's (`theirs`, as [`crate::drawing_view::on_sheet`] gives it) on the first axis
 /// it clears. Layout arithmetic only.
-fn unfolded(sessions: &mut ViewSessions, staged: &Drawing, parent: u64, theirs: &OnSheet, id: u64, toward: Vec2) -> Result<[f64; 2]> {
+fn unfolded(sessions: &mut ViewSessions, staged: &Drawing, parent: u64, theirs: &OnSheet, id: u64, toward: Vec2, lined_up: bool) -> Result<[f64; 2]> {
     let origin = staged.resolve_view(parent).map_err(|e| bad(AUXILIARY, e.to_string()))?.basis.origin;
     // Where a view placed as `placed` shows the shared origin.
     let shows_origin = |view: u64, placed: &OnSheet| -> Result<Vec2> {
@@ -1748,7 +1845,9 @@ fn unfolded(sessions: &mut ViewSessions, staged: &Drawing, parent: u64, theirs: 
         Ok(frame.to_paper(origin))
     };
     let ours = crate::drawing_view::on_sheet_from(sessions, staged, id, AUXILIARY)?;
-    let shift = shows_origin(parent, theirs)? - shows_origin(id, &ours)?;
+    // A view that looks along a reference has no fold line to line up across: it is not shifted to
+    // line up, and starts from its parent's centre before it slides along `toward` below.
+    let shift = if lined_up { shows_origin(parent, theirs)? - shows_origin(id, &ours)? } else { Vec2::new(0.0, 0.0) };
     let (lo, hi) = (ours.boundary.min + shift, ours.boundary.max + shift);
     let (their_lo, their_hi) = (theirs.boundary.min, theirs.boundary.max);
     // How far along `toward` its box clears theirs by the gap on one axis: on an axis it doesn't
@@ -1844,8 +1943,8 @@ pub(super) fn first_standard_views(s: &mut Session, drawing: &Drawing) -> Result
 }
 
 fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> Result<(Drawing, StandardResult)> {
-    let gap = request.gap_mm.unwrap_or(DEFAULT_GAP_MM);
-    if !(gap.is_finite() && (0.0..=MAX_STANDARD_GAP_MM).contains(&gap)) {
+    let floor = request.gap_mm.unwrap_or(ROW_MM);
+    if !(floor.is_finite() && (0.0..=MAX_STANDARD_GAP_MM).contains(&floor)) {
         return Err(bad(STANDARD, format!("gap_mm is 0 to {MAX_STANDARD_GAP_MM} mm")));
     }
     let (sheet, middle) = sheet_named(record, &request.sheet, STANDARD)?;
@@ -1925,39 +2024,13 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
         size[i] = boundary.size();
         off[i] = boundary.center() - centre;
     }
-    let room = Room::on(crate::drawing_view::sheet(&staged, sheet, STANDARD)?, STANDARD)?;
-    // The group as two columns and two rows, the main view's and the sides', in the order the
-    // projection puts them: the centre each view goes to at `factor`, the group put at `anchor`.
-    let place = |factor: f64, anchor: Anchor| -> [Vec2; 4] {
-        let sized = |i: usize| size[i] * factor;
-        let (main_col, side_col) = (sized(0).x.max(sized(1).x), sized(2).x.max(sized(3).x));
-        let (main_row, side_row) = (sized(0).y.max(sized(2).y), sized(1).y.max(sized(3).y));
-        let min = anchor.corner(room.space, Vec2::new(main_col + gap + side_col, main_row + gap + side_row));
-        let (main_x, side_x) = match right_side {
-            ProjectedSide::Left => (min.x + side_col + gap + main_col / 2.0, min.x + side_col / 2.0),
-            _ => (min.x + main_col / 2.0, min.x + main_col + gap + side_col / 2.0),
-        };
-        let (main_y, side_y) = match top_side {
-            ProjectedSide::Below => (min.y + side_row + gap + main_row / 2.0, min.y + side_row / 2.0),
-            _ => (min.y + main_row / 2.0, min.y + main_row + gap + side_row / 2.0),
-        };
-        // The top and right views sit the gap from the main view's row and column, whatever the
-        // isometric view beside them takes: their near edges on the gap, not centred in theirs.
-        let top_y = match top_side {
-            ProjectedSide::Below => min.y + side_row - sized(1).y / 2.0,
-            _ => min.y + main_row + gap + sized(1).y / 2.0,
-        };
-        let right_x = match right_side {
-            ProjectedSide::Left => min.x + side_col - sized(2).x / 2.0,
-            _ => min.x + main_col + gap + sized(2).x / 2.0,
-        };
-        let middles = [Vec2::new(main_x, main_y), Vec2::new(main_x, top_y), Vec2::new(right_x, main_y), Vec2::new(side_x, side_y)];
-        let mut centres = [Vec2::ZERO; 4];
-        for (i, centre) in centres.iter_mut().enumerate() {
-            *centre = middles[i] - off[i] * factor;
-        }
-        centres
-    };
+    let paper = crate::drawing_view::sheet(&staged, sheet, STANDARD)?;
+    let room = Room::on(paper, STANDARD)?;
+    let width = paper.sheet.size_mm().map_err(|e| bad(STANDARD, e.to_string()))?.x;
+    let (side_left, side_below) = (matches!(right_side, ProjectedSide::Left), matches!(top_side, ProjectedSide::Below));
+    let grid = |factor: f64| Grid { size: size.map(|s| s * factor), side_left, side_below };
+    // Each view's centre for its boundary's middle: the boundary's middle is `off` from the centre.
+    let centres = |factor: f64, middles: [Vec2; 4]| -> [Vec2; 4] { std::array::from_fn(|i| middles[i] - off[i] * factor) };
     let holds = |staged: &Drawing| -> Result<bool> {
         for id in made {
             if !room.holds(&crate::drawing_view::on_sheet(s, staged, *id, STANDARD)?.boundary) {
@@ -1967,22 +2040,41 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
         Ok(true)
     };
     let (scale, chosen, fitted) = match request.scale {
-        Some(scale) => (scale.0, stage(views(scale.0, place(scale.0.factor(), Anchor::Middle)))?, false),
+        Some(scale) => {
+            let (factor, grid) = (scale.0.factor(), grid(scale.0.factor()));
+            // A given scale that leaves no room at all is centred, as far apart as asked; `outside` lists it.
+            let middles = spread(&grid, room, 0.0).map_or_else(|| grid.centred(room.space, floor * BETWEEN_PER_EDGE), |(middles, _)| middles);
+            (scale.0, stage(views(scale.0, centres(factor, middles)))?, false)
+        }
         None => {
-            let mut found = None;
-            'scales: for scale in PRESETS.iter().copied() {
-                for anchor in [Anchor::Middle, Anchor::TopLeft, Anchor::TopRight, Anchor::BottomLeft] {
-                    // A place past the record's limits at a large scale isn't one that fits.
-                    let Ok(staged) = stage(views(scale, place(scale.factor(), anchor))) else { continue };
-                    if holds(&staged)? {
-                        found = Some((scale, staged));
-                        break 'scales;
+            // The views at `scale` with their boundaries' middles at `middles`, staged, when they stay in the room. A
+            // place past the record's limits at a large scale isn't one that fits.
+            let place = |scale: Scale, middles: [Vec2; 4]| -> Result<Option<Drawing>> {
+                let Ok(staged) = stage(views(scale, centres(scale.factor(), middles))) else { return Ok(None) };
+                Ok(holds(&staged)?.then_some(staged))
+            };
+            let found = match request.gap_mm {
+                // A caller's own gap_mm is kept or refused, with no cap.
+                Some(_) => {
+                    let mut found = None;
+                    for scale in PRESETS.iter().copied() {
+                        let Some((middles, _)) = spread(&grid(scale.factor()), room, floor) else { continue };
+                        if let Some(staged) = place(scale, middles)? {
+                            found = Some((scale, staged));
+                            break;
+                        }
                     }
+                    found
                 }
-            }
+                None => self_scaled(grid, room, width, place)?,
+            };
             let (scale, staged) = found.ok_or_else(|| {
                 let presets = format!("from {} to {}", PRESETS.first().map(Scale::to_string).unwrap_or_default(), PRESETS.last().map(Scale::to_string).unwrap_or_default());
-                bad(STANDARD, format!("the views fit the sheet's drawing area, off its title block, at no preset scale {presets}: give a scale, a smaller gap or a larger sheet"))
+                let kept = match request.gap_mm {
+                    Some(gap) => format!("{gap} mm from its border and title block and twice that apart"),
+                    None => format!("even {DEFAULT_GAP_MM} mm apart with no room round them"),
+                };
+                bad(STANDARD, format!("the views fit the sheet's drawing area, {kept}, at no preset scale {presets}: give a scale, a smaller gap_mm or a larger sheet"))
             })?;
             (scale, staged, true)
         }
@@ -2001,24 +2093,200 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
     Ok((chosen, reply))
 }
 
-/// Where the group of standard views is anchored in the sheet's drawing space.
-#[derive(Clone, Copy)]
-enum Anchor {
-    Middle,
-    TopLeft,
-    TopRight,
-    BottomLeft,
+/// The standard views at one scale: each one's boundary size on paper, in the order main, top, right and
+/// isometric, and the sides the drawing's projection puts the top and right views on. They sit in two
+/// columns and two rows: the main view's and the sides'.
+struct Grid {
+    size: [Vec2; 4],
+    /// The side column (the right view's) is left of the main view's: first angle.
+    side_left: bool,
+    /// The side row (the top view's) is below the main view's: first angle.
+    side_below: bool,
 }
 
-impl Anchor {
-    fn corner(self, space: Aabb2, total: Vec2) -> Vec2 {
-        match self {
-            Self::Middle => space.center() - total * 0.5,
-            Self::TopLeft => Vec2::new(space.min.x, space.max.y - total.y),
-            Self::TopRight => Vec2::new(space.max.x - total.x, space.max.y - total.y),
-            Self::BottomLeft => space.min,
+impl Grid {
+    /// The main column's and the side column's widths.
+    fn widths(&self) -> (f64, f64) {
+        (self.size[0].x.max(self.size[1].x), self.size[2].x.max(self.size[3].x))
+    }
+
+    /// The main row's and the side row's heights.
+    fn heights(&self) -> (f64, f64) {
+        (self.size[0].y.max(self.size[2].y), self.size[1].y.max(self.size[3].y))
+    }
+
+    /// The columns' widths, left to right.
+    fn cols(&self) -> [f64; 2] {
+        let (main, side) = self.widths();
+        if self.side_left { [side, main] } else { [main, side] }
+    }
+
+    /// The rows' heights, bottom to top.
+    fn rows(&self) -> [f64; 2] {
+        let (main, side) = self.heights();
+        if self.side_below { [side, main] } else { [main, side] }
+    }
+
+    /// Each view's boundary middle with the gaps `gx` (left, between, right) and `gy` (bottom, between, top)
+    /// from `origin`. The top and right views sit on the gap next to the main view, whatever the isometric
+    /// view beside them takes; the isometric view sits in the middle of its corner.
+    fn middles(&self, origin: Vec2, gx: [f64; 3], gy: [f64; 3]) -> [Vec2; 4] {
+        let ((main_col, side_col), (main_row, side_row)) = (self.widths(), self.heights());
+        let (x0, y0) = (origin.x + gx[0], origin.y + gy[0]);
+        let (x1, y1) = (x0 + self.cols()[0] + gx[1], y0 + self.rows()[0] + gy[1]);
+        let (main_x0, side_x0) = if self.side_left { (x1, x0) } else { (x0, x1) };
+        let (main_y0, side_y0) = if self.side_below { (y1, y0) } else { (y0, y1) };
+        let main = Vec2::new(main_x0 + main_col / 2.0, main_y0 + main_row / 2.0);
+        let top_y = if self.side_below { side_y0 + side_row - self.size[1].y / 2.0 } else { side_y0 + self.size[1].y / 2.0 };
+        let right_x = if self.side_left { side_x0 + side_col - self.size[2].x / 2.0 } else { side_x0 + self.size[2].x / 2.0 };
+        [main, Vec2::new(main.x, top_y), Vec2::new(right_x, main.y), Vec2::new(side_x0 + side_col / 2.0, side_y0 + side_row / 2.0)]
+    }
+
+    /// Each view's boundary for its middle.
+    fn boxes(&self, middles: [Vec2; 4]) -> [Aabb2; 4] {
+        std::array::from_fn(|i| Aabb2 { min: middles[i] - self.size[i] / 2.0, max: middles[i] + self.size[i] / 2.0 })
+    }
+
+    /// The views centred in `space`, `between` apart: where a given scale that fits nowhere puts them.
+    fn centred(&self, space: Aabb2, between: f64) -> [Vec2; 4] {
+        let total = Vec2::new(self.cols().iter().sum::<f64>() + between, self.rows().iter().sum::<f64>() + between);
+        self.middles(space.center() - total / 2.0, [0.0, between, 0.0], [0.0, between, 0.0])
+    }
+}
+
+/// The gaps (columns left to right, rows bottom to top) that keep `edge` from every view to `room`'s border
+/// and title block and `BETWEEN_PER_EDGE` times it between the views, with the spare room shared out in the
+/// same proportion; `None` when no gaps do. The views level with the title block move up or down away from
+/// it until they clear it, or, when they can't, sideways away from it.
+fn gaps_for(grid: &Grid, room: Room, edge: f64) -> Option<([f64; 3], [f64; 3])> {
+    let r = BETWEEN_PER_EDGE;
+    let share = |free: f64| -> [f64; 3] { [free / (2.0 + r), free * r / (2.0 + r), free / (2.0 + r)] };
+    let space = room.space;
+    let (free_x, free_y) = (space.size().x - grid.cols().iter().sum::<f64>(), space.size().y - grid.rows().iter().sum::<f64>());
+    let (slack_x, slack_y) = (free_x - (2.0 + r) * edge, free_y - (2.0 + r) * edge);
+    if !(slack_x >= 0.0 && slack_y >= 0.0) {
+        return None;
+    }
+    let Some(clear) = room.inset(edge).block else { return Some((share(free_x), share(free_y))) };
+    let (low, left) = (clear.center().y < space.center().y, clear.center().x < space.center().x);
+    // The gaps with the views pressed to the low (left or bottom) side or the high side: `edge` there, `r * edge`
+    // between, and the slack on the far side.
+    let pressed = |slack: f64, to_low: bool| if to_low { [edge, r * edge, edge + slack] } else { [edge + slack, r * edge, edge] };
+    // The gaps with at least `near` on the low or the high side, and the rest shared r : 1 between and beyond.
+    let settled = |free: f64, near: f64, at_low: bool| {
+        let near = share(free)[0].max(near);
+        let rest = free - near;
+        if at_low { [near, rest * r / (1.0 + r), rest / (1.0 + r)] } else { [rest / (1.0 + r), rest * r / (1.0 + r), near] }
+    };
+    let drawn = |b: &&Aabb2| b.size().x > 0.0 && b.size().y > 0.0;
+    // Up or down: pressed to the block's side, the gap there grows until every view level with it clears it.
+    let boxes = grid.boxes(grid.middles(space.min, share(free_x), pressed(slack_y, low)));
+    let across = boxes.iter().filter(drawn).filter(|b| b.max.x > clear.min.x && b.min.x < clear.max.x);
+    let short = across.map(|b| if low { clear.max.y - b.min.y } else { b.max.y - clear.min.y }).fold(0.0, f64::max);
+    if short <= slack_y {
+        return Some((share(free_x), settled(free_y, edge + short, low)));
+    }
+    // Or sideways: pressed away from the block, the gaps away from it grow only while every view level with it
+    // still clears it.
+    let boxes = grid.boxes(grid.middles(space.min, pressed(slack_x, !left), share(free_y)));
+    let up = boxes.iter().filter(drawn).filter(|b| b.max.y > clear.min.y && b.min.y < clear.max.y);
+    let past = up.map(|b| if left { clear.max.x - b.min.x } else { b.max.x - clear.min.x }).fold(f64::NEG_INFINITY, f64::max);
+    (past <= 0.0).then(|| {
+        let far = share(free_x)[0].min(edge - past / (1.0 + r));
+        let near = free_x - (1.0 + r) * far;
+        let gx = if left { [near, r * far, far] } else { [far, r * far, near] };
+        (gx, share(free_y))
+    })
+}
+
+/// The largest edge gap [`gaps_for`] can keep, and each view's boundary middle with it; `None` when it is
+/// under `floor`. The gap is found by halving: a larger gap fits only where a smaller one does.
+fn spread(grid: &Grid, room: Room, floor: f64) -> Option<([Vec2; 4], f64)> {
+    let (mut fits, mut too_big) = (0.0, room.space.size().x.min(room.space.size().y));
+    gaps_for(grid, room, fits)?;
+    for _ in 0..50 {
+        let mid = (fits + too_big) / 2.0;
+        if gaps_for(grid, room, mid).is_some() {
+            fits = mid;
+        } else {
+            too_big = mid;
         }
     }
+    if fits < floor {
+        return None;
+    }
+    let (gx, gy) = gaps_for(grid, room, fits)?;
+    let (gx, gy) = within_ratio(gx, gy, MAX_GAP_RATIO);
+    Some((grid.middles(room.space.min, gx, gy), fits))
+}
+
+/// The gaps `gx` and `gy` (outside, between, outside) with the gap between the views on each axis at most `ratio`
+/// times the other's. The room that frees on an axis goes to its two outside gaps in their proportion (evenly when
+/// both are 0), so every view moves inward, away from the border and the title block.
+fn within_ratio(gx: [f64; 3], gy: [f64; 3], ratio: f64) -> ([f64; 3], [f64; 3]) {
+    let capped = |g: [f64; 3], between: f64| {
+        let (freed, outside) = ((g[1] - between).max(0.0), g[0] + g[2]);
+        let low = if outside > 0.0 { freed * g[0] / outside } else { freed / 2.0 };
+        [g[0] + low, g[1] - freed, g[2] + freed - low]
+    };
+    (capped(gx, ratio * gy[1]), capped(gy, ratio * gx[1]))
+}
+
+/// The scale the standard views pick for themselves, and what `place` makes of the views at it (it stages them:
+/// `None` when they leave the room or the record's limits). Only the presets at which the main view takes at most
+/// [`MAX_VIEW_SHARE`] of the sheet's `width` are tried. The largest of them at which the views fit packed
+/// [`DEFAULT_GAP_MM`] apart ([`packed`], where they went before they kept any room) sets how small they may go: a
+/// row of dimensions' room ([`ROW_MM`]) round them is kept at the largest preset that holds it, down to
+/// [`ALLOWED_SHRINK`] of that scale; below it they go packed. `None` when they fit nowhere. `grid` gives the views
+/// at a scale factor.
+fn self_scaled<T>(
+    grid: impl Fn(f64) -> Grid,
+    room: Room,
+    width: f64,
+    mut place: impl FnMut(Scale, [Vec2; 4]) -> Result<Option<T>>,
+) -> Result<Option<(Scale, T)>> {
+    let capped = || PRESETS.iter().copied().filter(|scale| grid(scale.factor()).size[0].x <= MAX_VIEW_SHARE * width);
+    let mut tight = None;
+    for scale in capped() {
+        let Some(middles) = packed(&grid(scale.factor()), room, DEFAULT_GAP_MM) else { continue };
+        if let Some(placed) = place(scale, middles)? {
+            tight = Some((scale, placed));
+            break;
+        }
+    }
+    let least = tight.as_ref().map_or(0.0, |(scale, _)| ALLOWED_SHRINK * scale.factor());
+    for scale in capped().take_while(|scale| scale.factor() + EPS >= least) {
+        let Some((middles, _)) = spread(&grid(scale.factor()), room, ROW_MM) else { continue };
+        if let Some(placed) = place(scale, middles)? {
+            return Ok(Some((scale, placed)));
+        }
+    }
+    Ok(tight)
+}
+
+/// The views `between` apart and centred, with no room round them: in the room above or below the title block,
+/// else beside it, or in the whole room with no block; `None` when no such room holds them.
+fn packed(grid: &Grid, room: Room, between: f64) -> Option<[Vec2; 4]> {
+    let group = Vec2::new(grid.cols().iter().sum::<f64>() + between, grid.rows().iter().sum::<f64>() + between);
+    let space = room.space;
+    let rooms = match room.block {
+        None => [Some(space), None],
+        Some(block) => {
+            let (low, left) = (block.center().y < space.center().y, block.center().x < space.center().x);
+            let off_y = if low {
+                Aabb2 { min: Vec2::new(space.min.x, block.max.y), max: space.max }
+            } else {
+                Aabb2 { min: space.min, max: Vec2::new(space.max.x, block.min.y) }
+            };
+            let off_x = if left {
+                Aabb2 { min: Vec2::new(block.max.x, space.min.y), max: space.max }
+            } else {
+                Aabb2 { min: space.min, max: Vec2::new(block.min.x, space.max.y) }
+            };
+            [Some(off_y), Some(off_x)]
+        }
+    };
+    rooms.into_iter().flatten().find(|r| r.size().x >= group.x && r.size().y >= group.y).map(|r| grid.centred(r, between))
 }
 
 fn flat(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2256,10 +2524,12 @@ fn direction(basis: &Plane) -> ViewResult {
 }
 
 /// The largest preset scale at which what a view shows (model mm), placed by the middle of its model at
-/// `position`, lies where `room` says: the room inside the drawing border is twice the distance from
-/// the position to the nearer side, each way, for the box round the model's middle that holds what
-/// shows; that box at a smaller preset, if need be, is off the title block.
+/// `position`, keeps the room its dimensions take ([`BAND_MM`]) to `room`'s border and title block: the
+/// room inside the border, a band in, is twice the distance from the position to the nearer side, each way,
+/// for the box round the model's middle that holds what shows; that box at a smaller preset, if need be, is
+/// a band off the title block.
 fn fit(extents: &Extents, shown: Aabb2, position: Vec2, room: Room, cmd: &str) -> Result<Scale> {
+    let room = room.inset(BAND_MM);
     let border = room.space;
     let off = shown.center() - extents.model.center();
     let size = shown.size() + Vec2::new(off.x.abs(), off.y.abs()) * 2.0;
@@ -2273,11 +2543,11 @@ fn fit(extents: &Extents, shown: Aabb2, position: Vec2, room: Room, cmd: &str) -
     largest.and_then(|largest| PRESETS.iter().copied().filter(|s| s.factor() <= largest.factor()).find(clear)).ok_or_else(|| {
         let name = |s: Option<&Scale>| s.map(|s| s.to_string()).unwrap_or_default();
         let presets = format!("from {} to {}", name(PRESETS.first()), name(PRESETS.last()));
-        let off_block = if room.block.is_some() { ", off its title block," } else { "" };
+        let off_block = if room.block.is_some() { " and title block" } else { "" };
         bad(
             cmd,
             format!(
-                "the view fits the sheet's drawing area{off_block} at no preset scale {presets} here: give a scale, a position or a larger sheet"
+                "the view fits the sheet's drawing area, {BAND_MM} mm from its border{off_block}, at no preset scale {presets} here: give a scale, a position or a larger sheet"
             ),
         )
     })

@@ -22,7 +22,7 @@ use solidcore_ops::affine::{rotation, then, translation};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::{
     blend, make_box, make_cone, make_cylinder, make_sphere, Blend, Body, BooleanOp, CheckLevel,
-    Corners,
+    Corners, Error, FitKind,
 };
 
 /// The pin's seam ruling the subjects are built with (any off the gap's middle), in degrees from
@@ -242,8 +242,56 @@ fn chamfer_0_3_beside_the_pins_seam_equals_its_twin() {
     equals_twin(1.0, Blend::Chamfer, 0.3, SEAM);
 }
 
+/// The distance of `p` from the edge `i` of `b`.
+fn off_edge(b: &Body, i: usize, p: [f64; 3]) -> f64 {
+    let (k, brep) = kernel_copy(b);
+    let q = solidcore::Vec3::new(p[0], p[1], p[2]);
+    solidcore::query::api_queries::edge_closest_point(&k, &brep, brep.edge_list()[i], q)
+        .unwrap()
+        .closest
+        .distance
+}
+
+/// Whether the refusal `got` of the round on edge `e` of `body` is `want`, its twin's on edge
+/// `twin_e` of `twin`: the same `Debug` text, or for a size that fits, the same size, what it
+/// sizes and why, each named at a point on its own edge (the turned seam reparameterises the
+/// opening, so its middle moves along it).
+fn same_refusal(
+    got: &Error,
+    (body, e): (&Body, usize),
+    want: &Error,
+    (twin, twin_e): (&Body, usize),
+) -> bool {
+    match (got, want) {
+        (
+            Error::TooLarge {
+                size,
+                kind,
+                at: Some(p),
+                face,
+                why,
+            },
+            Error::TooLarge {
+                size: size_b,
+                kind: kind_b,
+                at: Some(q),
+                face: face_b,
+                why: why_b,
+            },
+        ) => {
+            size == size_b
+                && kind == kind_b
+                && face == face_b
+                && why == why_b
+                && off_edge(body, e, *p) < 1e-6
+                && off_edge(twin, twin_e, *q) < 1e-6
+        }
+        _ => format!("{got:?}") == format!("{want:?}"),
+    }
+}
+
 /// A round too large for the opening, beside the pin's seam: the blend that takes the turn is
-/// refused as its twin's, which takes none, is (the same `Debug` text), and the body is given
+/// refused as its twin's, which takes none, is ([`same_refusal`]), and the body is given
 /// back as it was: its counts, volume and validity, its seam on its ruling. (The public blend
 /// works on a copy, so this holds with or without the pass's own rollback; that rollback is
 /// `Brep::with_rollback`'s, tested with it.)
@@ -256,10 +304,16 @@ fn a_refused_round_beside_the_pins_seam_refuses_as_its_twin_and_leaves_the_body(
     let at = [20.0 + dx, -9.0, 5.0 + (9.0 - dx * dx).sqrt()];
     let twin_body = cross_hole(pin(), twin, dx);
     assert_eq!(turns(&twin_body, at), 0, "the twin takes no seam turn");
-    let e = edge_near(&twin_body, at);
-    let want = match blend(&twin_body, Blend::Round, &[e], &[3.0], &[], Corners::Filled) {
-        Ok(_) => panic!("the twin's round of 3 builds"),
-        Err(why) => format!("{why:?}"),
+    let twin_e = edge_near(&twin_body, at);
+    let Err(want) = blend(
+        &twin_body,
+        Blend::Round,
+        &[twin_e],
+        &[3.0],
+        &[],
+        Corners::Filled,
+    ) else {
+        panic!("the twin's round of 3 builds")
     };
     let body = cross_hole(pin(), SEAM, dx);
     assert_eq!(turns(&body, at), 1, "the seam at {SEAM} is turned");
@@ -267,7 +321,10 @@ fn a_refused_round_beside_the_pins_seam_refuses_as_its_twin_and_leaves_the_body(
     let e = edge_near(&body, at);
     match blend(&body, Blend::Round, &[e], &[3.0], &[], Corners::Filled) {
         Ok(_) => panic!("the round of 3 builds"),
-        Err(why) => assert_eq!(format!("{why:?}"), want),
+        Err(why) => assert!(
+            same_refusal(&why, (&body, e), &want, (&twin_body, twin_e)),
+            "{why:?} against {want:?}"
+        ),
     }
     assert_eq!(body.counts().unwrap(), counts, "counts");
     assert!(rel(volume(&body), given) < 1e-12, "volume");
@@ -631,6 +688,131 @@ fn a_swept_cut_rounds_at_the_cylinder_seam() {
         }
         assert!(stock_seams > 0, "stock seam at {seam}°");
     }
+}
+
+/// `b`, a cylinder made about +Z, spun about its axis so that its seam is at `seam` degrees from
+/// +X.
+fn seam_at(b: Body, seam: f64) -> Body {
+    let turn = (seam - seam_angle(&b)).to_radians();
+    b.transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap())
+        .unwrap();
+    b
+}
+
+/// The X-pin of #3459's part B: a 20 x 30 x 30 block at (-20, -15, -15), a pin r 2.5 along +X
+/// from (-5, 0, 0), 20 long, joined, and a vertical through hole r 1 at (10, `y`) cut. Half the
+/// pin's wall beside the hole at its thinnest is 0.75 at `y` 0 (on both sides) and 0.35 at `y`
+/// 0.8 (on one). Both seams are turned away from the openings: the pin's to its -Y side, the
+/// hole's to -X.
+fn x_pin(y: f64) -> Body {
+    let block = make_box([-20.0, -15.0, -15.0], [20.0, 30.0, 30.0]).unwrap();
+    // +Z laid onto +X (+X onto -Z, +Y kept): the seam at -Y stays at the pin's -Y side
+    let pin = seam_at(make_cylinder([0.0; 3], 2.5, 20.0).unwrap(), -90.0);
+    let lay = rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap();
+    let map = then(&lay, &translation([-5.0, 0.0, 0.0]).unwrap()).unwrap();
+    pin.transform(&map).unwrap();
+    let joined = boolean(block, pin, BooleanOp::Union).unwrap().unwrap();
+    let hole = seam_at(make_cylinder([0.0, 0.0, -5.0], 1.0, 10.0).unwrap(), 180.0);
+    hole.transform(&translation([10.0, y, 0.0]).unwrap())
+        .unwrap();
+    boolean(joined, hole, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The X-pin's opening edges through the points SolidCraft picks them at, (11, `y`, +-z) on the
+/// pin; each is asserted the whole closed opening.
+fn openings(b: &Body, y: f64, top: bool, bottom: bool) -> Vec<usize> {
+    let z = (6.25 - y * y).sqrt();
+    let mut picked = Vec::new();
+    for (on, z) in [(top, z), (bottom, -z)] {
+        if !on {
+            continue;
+        }
+        let i = edge_near(b, [11.0, y, z]);
+        let (_, brep) = kernel_copy(b);
+        let e = brep.edge_list()[i];
+        assert!(
+            edge::is_closed(&brep, e).unwrap(),
+            "the opening at z {z} is one closed edge"
+        );
+        picked.push(i);
+    }
+    picked
+}
+
+/// A round of `size` on the X-pin's openings: the size named when it is refused as too large.
+fn round_x_pin(y: f64, top: bool, bottom: bool, size: f64) -> Result<f64, String> {
+    let b = x_pin(y);
+    let edges = openings(&b, y, top, bottom);
+    match blend(&b, Blend::Round, &edges, &[size], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            ..
+        }) => Ok(size),
+        Err(e) => Err(format!("{size}: {e:?}")),
+        Ok(_) => Err(format!("{size}: built")),
+    }
+}
+
+/// The X-pin's round of `size` builds a valid solid.
+fn x_pin_builds(y: f64, top: bool, bottom: bool, size: f64) {
+    let b = x_pin(y);
+    let edges = openings(&b, y, top, bottom);
+    blend(&b, Blend::Round, &edges, &[size], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{size} builds: {e:?}"));
+    assert!(
+        b.check(CheckLevel::All).unwrap().is_valid(),
+        "{size}: valid"
+    );
+}
+
+/// Rounds past the off-centre X-pin's fold (its thin wall 0.35 half-thick) are refused as too
+/// large, at the fold less the fit margin, and that size builds. On main the stations miss the
+/// fold, narrower than their spacing, and above the radius where the ball's contacts' offsets
+/// touch no section is found in the plane at the thin wall: 0.36 to 1.0 gave a bare 1001.
+#[test]
+fn rounds_past_an_off_centre_cross_holes_fold_name_the_fold() {
+    all_fixes();
+    let mut named = Vec::new();
+    for size in [0.34, 0.36, 0.5, 1.0] {
+        match round_x_pin(0.8, true, false, size) {
+            Ok(got) if (got - 0.308).abs() < 5e-3 => named.push(got),
+            other => panic!("{size}: {other:?}"),
+        }
+    }
+    assert!(
+        named.iter().all(|got| (got - named[0]).abs() < 1e-6),
+        "one size at every size asked: {named:?}"
+    );
+    x_pin_builds(0.8, true, false, named[0]);
+    x_pin_builds(0.8, true, false, 0.3);
+}
+
+/// The centred X-pin: at 0.7 the scan finds the fold at its thin walls, as on main; past the
+/// radius where the ball's contacts' offsets touch (0.75), main found no section there and gave
+/// a bare 1001. Now every size names what 0.7 names, and that size builds.
+#[test]
+fn rounds_past_a_centred_cross_holes_fold_name_the_fold() {
+    all_fixes();
+    let at_07 = round_x_pin(0.0, true, false, 0.7).unwrap();
+    // main 09703ede111's size, kept to its digits
+    assert!((at_07 - 0.662_843_764_671_733_7).abs() < 1e-12, "{at_07}");
+    for size in [0.76, 1.0, 1.2] {
+        let got = round_x_pin(0.0, true, false, size).unwrap();
+        assert!((got - at_07).abs() < 1e-6, "{size}: {got} against {at_07}");
+    }
+    x_pin_builds(0.0, true, false, at_07);
+    x_pin_builds(0.0, true, false, 0.6);
+}
+
+/// Both openings together are sized as one alone.
+#[test]
+fn both_openings_of_a_cross_hole_name_the_fold() {
+    all_fixes();
+    let centred = round_x_pin(0.0, true, true, 1.0).unwrap();
+    assert!((centred - 0.6628).abs() < 5e-3, "{centred}");
+    let off = round_x_pin(0.8, true, true, 0.5).unwrap();
+    assert!((off - 0.308).abs() < 5e-3, "{off}");
 }
 
 /// A block 40 x 40 x 30 with a bore r 10 along Z, a keyway 3 wide and 3 deep running out from
