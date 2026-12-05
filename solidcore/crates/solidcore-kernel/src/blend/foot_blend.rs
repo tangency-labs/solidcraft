@@ -171,8 +171,8 @@ pub struct FootStation {
     /// The leader's unit tangent there, the station plane's normal.
     pub tangent: Vec3,
     /// The feet on support 1 and support 2: solved to rounding, except a foot taken at the
-    /// edge of its support's domain (`rim_foot`), which is the support's point there, within
-    /// twice `FOOT_ROOT_GAP` (a micrometre) of the foot its equations name.
+    /// edge of its support's domain (`rim_foot`), which is the support's point there, proved
+    /// within twice `FOOT_ROOT_GAP` (a micrometre) of the foot its equations name.
     pub feet: [Point3; 2],
     /// Each foot's parameters on its support.
     pub uv: [Point2; 2],
@@ -828,7 +828,8 @@ impl FootBlend {
                         z,
                         tol,
                     };
-                    if let Some((p, w)) = rim_foot(k, surface, &edge, uv)? {
+                    let support = ProofSupport::of(k, surface)?;
+                    if let Some((p, w)) = rim_foot(k, surface, support.as_ref(), &edge, uv)? {
                         return Ok(Ok((p, w, root_uv)));
                     }
                     miss = Some(MissKind::NoToe);
@@ -966,7 +967,7 @@ impl FootBlend {
                     z,
                     tol,
                 };
-                match rim_foot(k, surface, &edge, uv)? {
+                match rim_foot(k, surface, Some(form), &edge, uv)? {
                     Some((p, w)) if ivl_gap(held, p) <= 1e-8 * size => Ok(Ok((p, w, root_uv))),
                     _ => Ok(Err(off)),
                 }
@@ -3409,26 +3410,33 @@ struct RimEdge<'a> {
 /// root at an end of the edge can lie past the face's end by that much, and its foot with it.
 ///
 /// The point returned is the support's point at `uv` held to the domain. It is not judged by
-/// how nearly it meets the foot's equations but by how far it is from the foot they name:
-/// their Newton correction from that point, as a length on the support (`|S_u su + S_v sv|`),
-/// is that distance to first order, the remainder of the order of its square over the leg.
-/// The point is the foot only where the root is off the support by at most
-/// [`FOOT_ROOT_GAP`], that correction is at most twice the root's gap plus the solve's
-/// tolerance (the gap moves the foot by as much; the factor is the margin for the two not
-/// being parallel), and the point lies on the face's side. So a foot taken here is within
-/// `2 FOOT_ROOT_GAP + tol` of the equations' foot, a bound a caller can rely on
-/// ([`FootStation::feet`]); a foot further past the edge is no toe, as before. Inside the
-/// domain the feet stay solved to rounding: this reads only the edge.
+/// how nearly it meets the foot's equations but by how far it is from the foot they name,
+/// and that distance is enclosed, not estimated: the foot is proved on the support's NURBS
+/// form `support` (whose end pieces go on past the domain, where this foot lies) by
+/// Krawczyk's test about the point's place on the form, which holds the equations' only
+/// foot near the point in a box; the form is enclosed over that box and the distance is the
+/// largest from the point to that enclosure, rounding included. The point is the foot only
+/// where the root is off the support by at most [`FOOT_ROOT_GAP`], that distance is at most
+/// twice the root's gap plus the solve's tolerance (the gap moves the foot by as much; the
+/// factor is the margin for the two not being parallel) plus the enclosure's own spread (the
+/// form's rounding, a few nanometres on a plane's wide net), that distance is at most
+/// `2 FOOT_ROOT_GAP + tol`, and the point lies on the face's side. So a foot taken here is
+/// proved within `2 FOOT_ROOT_GAP + tol` of the equations' foot, a bound a caller can rely
+/// on ([`FootStation::feet`]); a support with no NURBS form, a foot
+/// not proved and a foot further past the edge are no toe, as before. Inside the domain the
+/// feet stay solved to rounding: this reads only the edge.
 ///
 /// # Errors
 ///
-/// Those of the evaluations.
+/// Those of the evaluations and the enclosures.
 fn rim_foot(
     k: &Kernel,
     surface: &Surface,
+    support: Option<&ProofSupport>,
     edge: &RimEdge<'_>,
     uv: Point2,
 ) -> Result<Option<(Point3, Point2)>> {
+    use crate::blend::fillet_section::series::V3;
     let Some(on) = surface
         .evaluate(k, edge.root_uv, 0, 0, EvaluateFlags::default())?
         .first()
@@ -3443,30 +3451,59 @@ fn rim_foot(
     }
     let (lo, hi) = (edge.domain.min(), edge.domain.max());
     let uv = Point2::new(uv.x.max(lo.x).min(hi.x), uv.y.max(lo.y).min(hi.y));
-    let d = surface.evaluate(k, uv, 1, 1, EvaluateFlags::default())?;
-    let (Some(&p), Some(&du), Some(&dv)) = (
-        d.first().and_then(|r| r.first()),
-        d.get(1).and_then(|r| r.first()),
-        d.first().and_then(|r| r.get(1)),
-    ) else {
+    let Some(p) = surface
+        .evaluate(k, uv, 0, 0, EvaluateFlags::default())?
+        .first()
+        .and_then(|r| r.first())
+        .copied()
+    else {
         return Ok(None);
     };
-    // the equations and their Newton step at the point, as [`newton`] takes it
-    let w = p - edge.root;
-    let f1 = w.dot(edge.tangent);
-    let f2 = w.dot(w) - edge.z * edge.z;
-    let (a11, a12) = (du.dot(edge.tangent), dv.dot(edge.tangent));
-    let (a21, a22) = (2.0 * w.dot(du), 2.0 * w.dot(dv));
-    let det = a11 * a22 - a12 * a21;
-    if det.abs() <= f64::EPSILON * (a11.abs() + a12.abs()) * (a21.abs() + a22.abs()) {
+    if (p - edge.root).dot(edge.b) <= 0.0 {
         return Ok(None);
     }
-    let su = (f1 * a22 - f2 * a12) / det;
-    let sv = (a11 * f2 - a21 * f1) / det;
-    // how far the point is from the foot the equations name
-    let off = (du * su + dv * sv).length();
-    let near = off.is_finite() && off <= 2.0 * gap + edge.tol;
-    Ok((near && w.dot(edge.b) > 0.0).then_some((p, uv)))
+    let Some(support) = support else {
+        return Ok(None);
+    };
+    let Some(x0) = support.place(k, p, None)? else {
+        return Ok(None);
+    };
+    // the foot's equations on the form, `w = S − e`: `G₁ = w·e′`, `G₂ = |w|² − z²`
+    let root = V3::<Ivl>::from_vec3(Vec3::new(edge.root.x, edge.root.y, edge.root.z));
+    let tangent = V3::<Ivl>::from_vec3(edge.tangent);
+    let zz = Ivl::from(edge.z) * Ivl::from(edge.z);
+    let two = Ivl::from(2.0);
+    let read = |x: [Ivl; 2]| -> Result<Option<[V3<Ivl>; 3]>> {
+        Ok(support
+            .partials(x, 1)?
+            .map(|s| [isub(s.at(0, 0), root), s.at(1, 0), s.at(0, 1)]))
+    };
+    let value = |x: [Ivl; 2]| -> Result<Option<[Ivl; 2]>> {
+        Ok(read(x)?.map(|[w, _, _]| [idot(w, tangent), idot(w, w) - zz]))
+    };
+    let jacobian = |x: [Ivl; 2]| -> Result<Option<[[Ivl; 2]; 2]>> {
+        Ok(read(x)?.map(|[w, su, sv]| {
+            [
+                [idot(su, tangent), two * idot(w, su)],
+                [idot(sv, tangent), two * idot(w, sv)],
+            ]
+        }))
+    };
+    let Some((held, _)) = krawczyk_about([x0.x, x0.y], &value, &jacobian)? else {
+        return Ok(None);
+    };
+    let Some(foot) = support.partials(held, 0)? else {
+        return Ok(None);
+    };
+    // the largest distance from the point to the foot the equations name, enclosed, and how
+    // wide the form's own enclosure of the foot is (its rounding: a plane's form is a wide net)
+    let foot = foot.at(0, 0);
+    let off = ivl_off(foot, p);
+    let (_, spread) = ivl_mid(foot);
+    let near = off.is_finite()
+        && off <= 2.0 * gap + edge.tol + spread
+        && off <= 2.0 * FOOT_ROOT_GAP + edge.tol;
+    Ok(near.then_some((p, uv)))
 }
 
 /// How far from the root [`FootBlend::of_faces`] steps along a side to read whether the face
@@ -5628,6 +5665,75 @@ mod tests {
         assert!((w.x - 0.3).abs() <= 1e-12 && w.y == 1.5, "{w:?}");
         let w = wrapped(&domain, periodic_u, Point2::new(-0.5, 0.2));
         assert!((w.x - (tau - 0.5)).abs() <= 1e-12, "{w:?}");
+    }
+
+    /// A foot past the edge of its support's domain is taken at the edge only where its
+    /// distance from the foot the equations name is proved within twice the root's gap plus
+    /// the solve's tolerance (and the form's own rounding): a plane whose domain ends `past`
+    /// short of the foot at the leg 5 from a root `gap` above the plane. Taken a tenth of a
+    /// micrometre past with the root as far off, refused with no NURBS form to prove the foot
+    /// on, three times as far past, and with the root off by more than `FOOT_ROOT_GAP`.
+    #[test]
+    fn a_foot_past_the_face_s_edge_is_taken_only_where_it_is_proved_near() {
+        use super::{rim_foot, ProofSupport, RimEdge, FOOT_ROOT_GAP};
+        use crate::geom::vector3d::{Point3, Vec3};
+        use crate::kernel::{Kernel, KernelOptions};
+        use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+        use crate::surface::plane::Plane;
+        use crate::surface::surface::Surface;
+        let k = Kernel::new(&KernelOptions::default());
+        let n = Vec3::new(0.0, 0.0, 1.0);
+        let surface = Surface::from(Plane::from_normal(Point3::ZERO, n));
+        let at = |u: f64, v: f64| {
+            surface
+                .evaluate(&k, Point2::new(u, v), 0, 0, EvaluateFlags::default())
+                .unwrap()[0][0]
+        };
+        let origin = at(0.0, 0.0);
+        let du = at(1.0, 0.0) - origin;
+        let scale = du.length();
+        let b = du.unitize().unwrap();
+        let tangent = n.cross(b);
+        let z = 5.0;
+        let tol = 1e-11 * (1.0 + z);
+        let support = ProofSupport::of(&k, &surface).unwrap();
+        assert!(support.is_some(), "a plane has a NURBS form");
+        let take = |gap: f64, past: f64, support: Option<&ProofSupport>| {
+            let root = origin + n * gap;
+            let reach = (z * z - gap * gap).sqrt();
+            let end = (reach - past) / scale;
+            let domain = Extent2d::from_bounds(-10.0 / scale, -10.0, end, 10.0);
+            let edge = RimEdge {
+                domain: &domain,
+                root,
+                root_uv: Point2::new(0.0, 0.0),
+                tangent,
+                b,
+                z,
+                tol,
+            };
+            let got = rim_foot(&k, &surface, support, &edge, Point2::new(end + 1.0, 0.0)).unwrap();
+            got.map(|(p, uv)| (p, uv, origin + b * reach))
+        };
+        let gap = 1e-7;
+        let Some((p, uv, foot)) = take(gap, gap, support.as_ref()) else {
+            panic!("past by the root's gap: not taken");
+        };
+        assert!(p.distance(foot) <= 2.0 * gap + tol, "{p:?} {foot:?}");
+        assert!(
+            p.distance(foot) <= 2.0 * FOOT_ROOT_GAP + tol,
+            "{p:?} {foot:?}"
+        );
+        assert!(uv.y == 0.0, "{uv:?}");
+        assert!(take(gap, gap, None).is_none(), "no form to prove it on");
+        assert!(
+            take(gap, 3.0 * gap, support.as_ref()).is_none(),
+            "past by more than twice the gap"
+        );
+        assert!(
+            take(2.0 * FOOT_ROOT_GAP, gap, support.as_ref()).is_none(),
+            "the root off the support"
+        );
     }
 
     /// The quarter circle's weight at its middle control point.

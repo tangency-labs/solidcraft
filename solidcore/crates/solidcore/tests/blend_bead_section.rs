@@ -5888,6 +5888,25 @@ fn the_pair_angle_and_the_inside_corners_are_read_without_changing_the_part() {
     assert!(smb(&k, &b) == before, "the sheet changed");
 }
 
+/// A read of the edge's uses that fails is `inside_corners`' error, not "no corner here": a corner
+/// whose face has lost its surface gives back the read's own error ("a face with no surface"),
+/// where a pair refused as invalid input would have left an empty list.
+#[test]
+fn a_failed_read_of_an_edge_use_is_the_inside_corners_error() {
+    let mut k = kernel();
+    let (mut b, at) = corner(&mut k, FRAC_PI_2);
+    let e = pick(&k, &b, at);
+    let corners = inside_corners(&k, &b, e).unwrap();
+    let [face, _] = corners[0];
+    b.face_mut(face).unwrap().surface = None;
+    let err = inside_corners(&k, &b, e).expect_err("a face with no surface read as no corner");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    assert!(
+        err.to_string().contains("a face with no surface"),
+        "not the read's error: {err}"
+    );
+}
+
 mod among {
     //! Beads of one weld on several parts (`beads_among`): a gusset standing on a plate against a
     //! square post, three separate bodies, with a bead on each pair (gusset and plate, gusset and
