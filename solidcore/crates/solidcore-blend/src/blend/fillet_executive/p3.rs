@@ -2242,7 +2242,7 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
     /// A certified support-face limit for an unseeded round, where its rails can be
     /// bounded without a trace. Only a live session can inspect the support faces.
     fn creation_unseeded_wall_fit(
-        &self,
+        &mut self,
         _k: &Kernel,
         _solver: O,
         _margin: f64,

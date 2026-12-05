@@ -5346,7 +5346,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
     }
 
     fn creation_unseeded_wall_fit(
-        &self,
+        &mut self,
         k: &Kernel,
         solver: FilletObject,
         margin: f64,

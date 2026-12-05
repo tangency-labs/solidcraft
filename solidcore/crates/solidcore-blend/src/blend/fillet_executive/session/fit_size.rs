@@ -1846,7 +1846,7 @@ fn circle_of(curve: &crate::curve::curve::Curve) -> Option<(Point3, Vec3, f64)> 
 /// supporting lines through the arc's endpoints.
 pub(super) fn unseeded_wall_fit(
     k: &Kernel,
-    target: &Brep,
+    target: &mut Brep,
     solver: &SolverObject,
     margin: f64,
 ) -> Result<Option<FaceFit<FaceId>>> {
@@ -1967,6 +1967,27 @@ pub(super) fn unseeded_wall_fit(
     let rim_midpoint = rim_arc.evaluate_point(k, edge::interval(target, rim)?.evaluate(0.5))?;
     if (midpoint + delta - rim_midpoint).length() > roundoff {
         return Ok(None);
+    }
+    // Certify the orientation: the cap rail of a hole would move outwards
+    // instead of inwards. The wall's opposite rim must also be inside the cap.
+    let (Ok(radial), Ok(up)) = ((midpoint - centre).unitize(), (-delta).unitize()) else {
+        return Ok(None);
+    };
+    for (face, direction) in [(wall, radial), (cap, up)] {
+        let Some(outside) = crate::topology::face::p2::outer_faceuse(target, face)? else {
+            return Ok(None);
+        };
+        let Some(shell) = target.faceuse(outside)?.shell else {
+            return Ok(None);
+        };
+        if target.shell(shell)?.region != target.infinite_region() {
+            return Ok(None);
+        }
+        match crate::query::api_queries::face_normal_at_edge(k, target, edge, face, outside) {
+            Ok(frame) if frame.normal.value.dot(direction) > 0.5 + frame.normal.bound => {}
+            Err(error) if error.is_unported_or_cancelled() => return Err(error),
+            _ => return Ok(None),
+        }
     }
 
     // The cap rail moves at most the wall height from the chosen arc. A
