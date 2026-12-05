@@ -329,6 +329,23 @@ fn a_round_past_a_low_wall_saved_by_0_54_0_opens_with_its_shape() {
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
 }
 
+/// The same step rounded 2 with `fit: taper`: the round does not fit beside the 1 mm wall
+/// without rolling onto its top edge, so it tapers to the room there, as 0.54.0 built it. 0.54.0
+/// added 4.171806655787 mm3 (its CLI on `tools/low-wall/low-wall-taper.json`); #24737 had taper
+/// take the edge-contact round as fitting and build it whole, 12.0883 mm3.
+#[test]
+fn a_tapered_round_past_a_low_wall_tapers_to_the_room() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 24, "height": 5, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 5], "length": 15, "width": 24, "height": 1, "operation": "join", "targets": ["Body1"]}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 12, 5]], "radius": 2, "tangent_chain": false, "fit": "taper"}));
+    let warning = s.model.results.last().and_then(|res| res.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("tapers to the room on 1 of 1 edges"), "{warning}");
+    let added = volume(&mut s) - before;
+    assert!((added - 4.171_806_655_787).abs() < 1e-4, "{added}");
+}
+
 /// Both edges of a rib in one fillet are
 /// 840 + 2 * 20 * 0.3079642 = 852.3185690 mm3, with the default fit as with keep_edge.
 #[test]

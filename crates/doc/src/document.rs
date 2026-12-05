@@ -4188,9 +4188,9 @@ pub enum FilletStyle {
 /// reduced to the largest that works for all of them (`Reduce`), or tapered along each edge it
 /// doesn't fit to the room there, down to zero where a face closes to a point (`Taper`); a
 /// warning says what was done. A concave round taller than the wall it rises on carries the
-/// wall's plane on, and the top face grows to meet it, except with `KeepEdge`: it ends on the
-/// wall's top edge, tangent to the floor only, so the top face and its edge stay as they are;
-/// every other edge is rounded as usual.
+/// wall's plane on, and the top face grows to meet it; `Taper` tapers it to the room beside the
+/// wall; `KeepEdge` ends it on the wall's top edge, tangent to the floor only, so the top face and
+/// its edge stay as they are, and rounds every other edge as usual.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilletFit {
