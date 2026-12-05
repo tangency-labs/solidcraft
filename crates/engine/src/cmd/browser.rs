@@ -187,7 +187,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&VISIBILITY_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
         .params(
-        "visible: bool; items?: [sketch id or name | body name | construction name | joint name | O|X|Y|Z|XY|XZ|YZ]; \
+        "visible: bool; items?: [sketch id (a number) or name | body name | construction name | joint name | O|X|Y|Z|XY|XZ|YZ] (text is a name first, so a body named 1 is that body; text that names nothing is read as an id); \
          or joints?: [joint id or name] (their glyphs; they still constrain and move parts); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
@@ -571,30 +571,59 @@ enum Shown {
     Joint(u64),
 }
 
+/// One key of `items`: a number is a feature id, as the Browser sends a sketch's eye; text is a
+/// name, as it sends a body's (#26501).
+enum ItemKey {
+    Id(u64),
+    Name(String),
+}
+
+impl std::fmt::Display for ItemKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ItemKey::Id(id) => write!(f, "{id}"),
+            ItemKey::Name(name) => f.write_str(name),
+        }
+    }
+}
+
+/// `items`, checked as `keys` checks them, each key kept a number or text as it was given.
+fn item_keys(p: &Value, cmd: &str) -> Result<Vec<ItemKey>> {
+    let texts = keys(p, "items", cmd)?;
+    let given = p.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    Ok(texts.into_iter().zip(given).map(|(text, v)| v.as_u64().map_or(ItemKey::Name(text), ItemKey::Id)).collect())
+}
+
 /// The item a key names, or `None` when it names none; bodies are looked for in the placed model
 /// `world`.
 ///
-/// The rule, the same for showing and for hiding: an exact name wins over a name that only
-/// matches it by case, so the body called "Back Lid" is not the sketch called "Back lid"
-/// (#6967). Among the exact matches the order is the one there always was: a feature (by id
-/// or by name), then a body, then a joint. With no exact match the key may name a component
-/// origin item by its key; else the name is compared without regard to case, as it always was:
-/// a feature first, then an origin item.
-fn shown_item(s: &Session, world: &solidcraft_doc::ModelState, key: &str) -> Option<Shown> {
+/// A number is a feature's id. With no sketch or construction item of that id it is read as text.
+///
+/// Text is a name, the same rule for showing and for hiding: an exact name wins over a name that
+/// only matches it by case, so the body called "Back Lid" is not the sketch called "Back lid"
+/// (#6967). Among the exact matches a feature comes first, then a body, then a joint. Only then
+/// is text that is a number read as a feature's id, so a body named "1" is the body, not the
+/// feature whose id is 1 (#26501). With no match yet the key may name a component origin item
+/// by its key; else the name is compared without regard to case, as it always was: a feature
+/// first, then an origin item.
+fn shown_item(s: &Session, world: &solidcraft_doc::ModelState, key: &ItemKey) -> Option<Shown> {
+    match key {
+        ItemKey::Id(id) => s.doc.feature(*id).and_then(feature_item).or_else(|| shown_named(s, world, &id.to_string())),
+        ItemKey::Name(name) => shown_named(s, world, name),
+    }
+}
+
+/// The item a name names, by the rule `shown_item` gives for text.
+fn shown_named(s: &Session, world: &solidcraft_doc::ModelState, key: &str) -> Option<Shown> {
     shown_item_exact(s, world, key)
+        .or_else(|| key.parse::<u64>().ok().and_then(|id| s.doc.feature(id)).and_then(|f| shown_feature(world, f, key)))
         .or_else(|| s.origin_geometry(key).map(|_| Shown::Origin(key.to_string())))
         .or_else(|| shown_item_ignore_case(s, world, key))
 }
 
 /// The item a key names exactly: a feature, a body or a joint whose name is the key itself.
 fn shown_item_exact(s: &Session, world: &solidcraft_doc::ModelState, key: &str) -> Option<Shown> {
-    // A feature is found by id or by name, as `find_feature` does, but the name must be the
-    // key itself here.
-    let feature = match key.parse::<u64>() {
-        Ok(id) => s.doc.feature(id).or_else(|| s.doc.features.iter().find(|f| f.name == key)),
-        Err(_) => s.doc.features.iter().find(|f| f.name == key),
-    };
-    if let Some(shown) = feature.and_then(|f| shown_feature(world, f, key)) {
+    if let Some(shown) = s.doc.features.iter().find(|f| f.name == key).and_then(|f| shown_feature(world, f, key)) {
         return Some(shown);
     }
     if world.bodies.iter().any(|b| b.name == key) {
@@ -616,19 +645,22 @@ fn shown_item_ignore_case(s: &Session, world: &solidcraft_doc::ModelState, key: 
 /// (an extrude, a fillet) is not an item of its own, and the key goes on to the next kind. A
 /// sketch that shares its name with a body is the body's (#7206).
 fn shown_feature(world: &solidcraft_doc::ModelState, f: &solidcraft_doc::Feature, key: &str) -> Option<Shown> {
+    // A sketch and a body with exactly the same name, a sketch named after the body it makes
+    // (#7206): the name is the body's. The browser names a sketch by its id and a body only by
+    // its name, so the body could not be reached otherwise.
+    if matches!(f.kind, FeatureKind::Sketch { .. }) && f.name == key && world.bodies.iter().any(|b| b.name == key) {
+        return Some(Shown::Body(key.to_string()));
+    }
+    feature_item(f)
+}
+
+/// The item a feature is in itself: a sketch, or construction geometry by name; none for other
+/// features.
+fn feature_item(f: &solidcraft_doc::Feature) -> Option<Shown> {
     if matches!(f.kind, FeatureKind::Sketch { .. }) {
-        // A sketch and a body with exactly the same name, a sketch named after the body it
-        // makes (#7206): the name is the body's. The browser names a sketch by its id and a
-        // body only by its name, so the body could not be reached otherwise.
-        if f.name == key && world.bodies.iter().any(|b| b.name == key) {
-            return Some(Shown::Body(key.to_string()));
-        }
         return Some(Shown::Sketch(f.id));
     }
-    if f.kind.is_construction() {
-        return Some(Shown::Origin(f.name.clone()));
-    }
-    None
+    f.kind.is_construction().then(|| Shown::Origin(f.name.clone()))
 }
 
 fn find(s: &mut Session, p: &Value) -> Result<Value> {
@@ -693,7 +725,7 @@ fn isolate_bodies(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     if ["folder", "features", "joints"].iter().any(|k| p.get(*k).is_some()) {
         return Err(bad(cmd, "isolate takes `paths` or `items` (bodies)"));
     }
-    let keys = keys(p, "items", cmd)?;
+    let keys = item_keys(p, cmd)?;
     if keys.is_empty() {
         return Err(bad(cmd, "isolate needs `paths` or `items` (bodies)"));
     }
@@ -1084,7 +1116,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (Some(f), None) => return Err(bad(cmd, format!("unknown folder `{f}` (bodies, sketches, construction, origin, joints, all)"))),
         (None, Some(_)) => {
-            let keys = keys(p, "items", cmd)?;
+            let keys = item_keys(p, cmd)?;
             if keys.is_empty() {
                 return Err(bad(cmd, "`items` must list sketches, bodies or construction geometry"));
             }
@@ -4714,6 +4746,67 @@ mod tests {
         assert!(s.visibility.hidden_sketches.is_empty());
         // Nothing uses the sketch: shown again, it is on neither list (#9954).
         assert!(s.visibility.shown_sketches.is_empty() && crate::view::sketch_shown(&s, sketch));
+    }
+
+    /// #26501: a body renamed to a number is found by its name, not as the feature whose id that
+    /// number is. The Browser sends a body's eye as its name and a sketch's as its id (a number),
+    /// so each eye shows and hides its own item, and Isolate, from the command or the selection
+    /// (Ctrl+I), keeps the body. Text that names nothing is still read as an id.
+    #[test]
+    fn a_body_named_with_a_sketchs_id_is_shown_hidden_and_isolated_by_its_name() {
+        let mut s = Session::default();
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.point", json!({"point": [10, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        two_boxes(&mut s);
+        let name = sketch.to_string();
+        run(&mut s, "body.rename", json!({"body": "A", "name": name}));
+        assert_eq!(names(&s), [name.clone(), "B".to_string()]);
+
+        // The body's eye: the body, not the sketch whose id its name is.
+        run(&mut s, "browser.visibility", json!({"items": [name], "visible": false}));
+        assert_eq!(s.visibility.hidden_bodies, [name.as_str()]);
+        assert!(s.visibility.hidden_sketches.is_empty(), "the sketch is not the item that changed");
+        run(&mut s, "browser.visibility", json!({"items": [name], "visible": true}));
+        assert!(s.visibility.hidden_bodies.is_empty());
+
+        // The sketch's eye, its id a number: the sketch, not the body.
+        run(&mut s, "browser.visibility", json!({"items": [sketch], "visible": false}));
+        assert_eq!(s.visibility.hidden_sketches, [sketch]);
+        assert!(s.visibility.hidden_bodies.is_empty(), "the body is not the item that changed");
+        run(&mut s, "browser.visibility", json!({"items": [sketch], "visible": true}));
+        assert!(s.visibility.hidden_sketches.is_empty());
+
+        // Both in one list, as Show/Hide (V) sends a selection: each is its own item.
+        run(&mut s, "browser.visibility", json!({"items": [name, sketch], "visible": false}));
+        assert_eq!(s.visibility.hidden_bodies, [name.as_str()]);
+        assert_eq!(s.visibility.hidden_sketches, [sketch]);
+        run(&mut s, "browser.visibility", json!({"items": [name, sketch], "visible": true}));
+        assert!(s.visibility.hidden_bodies.is_empty() && s.visibility.hidden_sketches.is_empty());
+
+        // Isolate keeps the body, named in the command or selected.
+        run(&mut s, "browser.visibility", json!({"items": [name], "visible": true, "isolate": true}));
+        assert_eq!(s.visibility.hidden_bodies, ["B"]);
+        run(&mut s, "browser.unisolate", json!({}));
+        run(&mut s, "select.set", json!({"items": [{"type": "body", "name": name}]}));
+        run(&mut s, "browser.isolate", json!({}));
+        assert_eq!(s.visibility.hidden_bodies, ["B"]);
+        run(&mut s, "browser.unisolate", json!({}));
+        assert!(s.visibility.hidden_bodies.is_empty());
+
+        // With no body of that name, the id as text is the sketch, as it always was.
+        run(&mut s, "body.rename", json!({"body": name, "name": "A"}));
+        run(&mut s, "browser.visibility", json!({"items": [name], "visible": false}));
+        assert_eq!(s.visibility.hidden_sketches, [sketch]);
+        assert!(s.visibility.hidden_bodies.is_empty());
+        run(&mut s, "browser.visibility", json!({"items": [sketch], "visible": true}));
+
+        // A construction plane renamed to the number: its eye sends its name too, and hides it.
+        let plane = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "WorkPlane"}))["feature"].as_u64().unwrap();
+        run(&mut s, "timeline.rename", json!({"feature": plane, "name": name}));
+        run(&mut s, "browser.visibility", json!({"items": [name], "visible": false}));
+        assert_eq!(s.visibility.hidden_origin, [name.as_str()]);
+        assert!(s.visibility.hidden_sketches.is_empty(), "the sketch is not the item that changed");
     }
 
     /// #2219: hiding is a step of its own, so Ctrl+Z brings the body back instead of undoing the
