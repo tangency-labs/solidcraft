@@ -3,7 +3,8 @@
 Every dimension and feature input is a **model parameter** (`d1`, `d2`, …). **User parameters**
 are ones you add yourself, with a unit, an expression and an optional comment. Change them in
 **Change Parameters** (`parameters.change`). The timeline rebuilds from the first feature that
-uses them.
+uses them. Rest the pointer on a parameter's name to read its comment, even while the table is too
+narrow to show it.
 
 When creating or editing a sketch dimension, its value editor shows its model parameter
 name (`d1`, `d2`, …). Double-click another dimension to edit it: the current value is applied,

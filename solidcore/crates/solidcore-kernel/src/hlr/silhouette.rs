@@ -167,8 +167,8 @@ fn perp(a: Vec3) -> Vec3 {
 fn extent(parts: &[(&S3, &Trim)], p: Vec3, a: Vec3) -> (f64, f64) {
     parts
         .iter()
-        .flat_map(|(_, trim)| trim.chords.iter())
-        .flat_map(|(x, y)| [*x, *y])
+        .flat_map(|(_, trim)| trim.boundary_chords())
+        .flat_map(|(x, y)| [x, y])
         .fold((f64::MAX, f64::MIN), |(lo, hi), q| {
             let t = (q - p).dot(a);
             (lo.min(t), hi.max(t))
@@ -356,10 +356,10 @@ pub(crate) fn inside_ranges(c: &C3, s: &S3, trim: &Trim, slack: f64) -> Vec<[f64
     let near = 0.02 * (trim.hi - trim.lo).len();
     let closest = Closest::new(c);
     ts.extend(
-        trim.chords
+        trim.chord_starts()
             .iter()
             .step_by(4)
-            .filter_map(|(q, _)| closest.param(*q).filter(|t| c.at(*t).dist(*q) <= near)),
+            .filter_map(|q| closest.param(*q).filter(|t| c.at(*t).dist(*q) <= near)),
     );
     ts.retain(|t| *t >= t0 && *t <= t1);
     ts.sort_by(f64::total_cmp);
