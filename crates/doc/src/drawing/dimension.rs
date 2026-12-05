@@ -1028,6 +1028,7 @@ impl Document {
                 cylinder: Cylinder { origin: round.origin, axis, radius: c.radius },
                 body: 0,
                 corners: face_corners(b, frame, faces),
+                faces: faces.clone(),
                 tol,
                 exact: true,
             };
@@ -1247,6 +1248,8 @@ struct OnCylinder {
     /// frame.
     body: usize,
     corners: Vec<[Vec3; 3]>,
+    /// Every face of the body on the cylinder.
+    faces: Vec<usize>,
     /// The kernel's tolerance for faces on one cylinder of the body.
     tol: f64,
     exact: bool,
@@ -1831,7 +1834,8 @@ impl<'a> Lookup<'a> {
         let b = state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
         let axis = apply_vector(&on.frame, first.axis).normalized().ok_or_else(|| Status::lost("its occurrence flattens it"))?;
         let cylinder = Cylinder { origin: apply_point(&on.frame, first.origin), axis, radius: first.radius };
-        Ok(OnCylinder { cylinder, body: on.body, corners: face_corners(b, &on.frame, &on.faces), tol: on.tol, exact: on.exact })
+        let corners = face_corners(b, &on.frame, &on.faces);
+        Ok(OnCylinder { cylinder, body: on.body, corners, faces: on.faces, tol: on.tol, exact: on.exact })
     }
 
     /// The curved surface `face` lies on (or the pieces it was cut into, all on one), with every
@@ -1986,8 +1990,8 @@ impl<'a> Lookup<'a> {
     }
 
     /// The flat face `face` names ([`Lookup::on_plane`]), else the outside of the cylinder it lies
-    /// on ([`Lookup::on_cylinder`]): every face it names faces out of the cylinder, so a bore isn't
-    /// one.
+    /// on ([`Lookup::on_cylinder`]): every face of the body on that cylinder faces out of it, so a
+    /// bore isn't one, nor a cylinder a bore shares with a boss, whose tangent might be the bore's.
     fn bound(&mut self, face: &ModelFace) -> std::result::Result<Bound, Status> {
         let isnt = || Status::Unmeasurable(format!("face `{}` isn't flat or the outside of a cylinder", face.name));
         match self.on_plane(face) {
@@ -1998,8 +2002,7 @@ impl<'a> Lookup<'a> {
         let round = self.on_cylinder(face).map_err(|e| if matches!(e, Status::Unmeasurable(_)) { isnt() } else { e })?;
         let state = Arc::clone(&self.state);
         let b = state.bodies.get(round.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
-        let (named, _) = faces_named(b, &face.name);
-        if named.is_empty() || !named.iter().all(|f| b.body.face_sense(*f) == Some(true)) {
+        if round.faces.is_empty() || !round.faces.iter().all(|f| b.body.face_sense(*f) == Some(true)) {
             return Err(isnt());
         }
         Ok(Bound::Round(round))
