@@ -11893,6 +11893,84 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
     assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 2.0 * 6.0 * 10.0 * 30.0)).abs() < 1e-4);
 }
 
+/// A hole drilled at a position reads only the bodies near its axis line: an edit of a body far
+/// from it does not drill it again, while moving that body onto the axis does, and both give what
+/// a cold evaluation gives. With its position's face name stored (as the command stores it) too.
+/// (The plate is the largest body: the hole's tolerances follow the largest body's size.)
+#[test]
+fn a_hole_is_not_drilled_again_for_an_edit_of_a_body_off_its_axis() {
+    for named in [false, true] {
+        let mut doc = Document::new("hole off axis");
+        doc.set_param("bx", "100 mm", None, None).unwrap();
+        doc.set_param("bh", "6 mm", None, None).unwrap();
+        let plate = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "40".into(),
+                    width: "40".into(),
+                    height: "6".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Plate"),
+            )
+            .unwrap();
+        doc.feature_mut(plate).unwrap().body_names = vec!["Plate".into()];
+        let other = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: [crate::Expr::from("bx"), crate::Expr::from("0"), crate::Expr::from("-20")],
+                    length: "20".into(),
+                    width: "20".into(),
+                    height: "bh".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Other"),
+            )
+            .unwrap();
+        doc.feature_mut(other).unwrap().body_names = vec!["Other".into()];
+        let kind = hole(Vec3::new(10.0, 10.0, 6.0), Vec3::new(0.0, 0.0, -1.0), 3.0);
+        let names = if named {
+            let mut seed = Model::new();
+            seed.evaluate(&doc);
+            let names = face_point_names(&doc, &seed.state(), &kind, 0).unwrap();
+            assert!(names.iter().any(|n| !n.is_empty()), "{names:?}");
+            names
+        } else {
+            Vec::new()
+        };
+        let hole_f = doc.add_feature(kind, Some("Hole1")).unwrap();
+        doc.feature_mut(hole_f).unwrap().face_names = names;
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        // Far from the axis: only the edited body is built again and the hole is taken from the
+        // cache (the plate, before the edit, is neither recomputed nor counted as restored).
+        doc.set_param("bh", "8 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!((model.last_recomputed, model.last_restored), (1, 1), "named: {named}");
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "named: {named}");
+        // Under the hole, which drills through all: the hole cuts it too.
+        doc.set_param("bx", "0 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(model.last_recomputed, 2, "named: {named}");
+        let cold = cold_model(&doc);
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold), "named: {named}");
+        let volume = |m: &Model| kernel::measure(&m.state().body("Other").unwrap().body).unwrap().volume;
+        assert!(volume(&model) < 20.0 * 20.0 * 8.0 - 1.0, "the moved body is drilled: {}", volume(&model));
+        // And back off the axis.
+        doc.set_param("bx", "100 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "named: {named}");
+    }
+}
+
 /// An import's result stays cached while its feature is in the design, whatever the byte budget
 /// of the other changes drops (a design whose imported parts hold more than that budget parsed
 /// some of their STEP text again on every replay); an edited import's earlier result and a
@@ -11929,6 +12007,32 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
     assert_eq!(c.pinned_imports().0, 1, "a live feature keeps its import");
     c.unpin_imports_except(&std::collections::HashSet::new());
     assert_eq!(c.pinned_imports().0, 0, "a deleted feature's import is let go");
+}
+
+/// What an evaluation ahead keeps for the run after it is bounded by bytes as well as by count:
+/// the first result is always kept, then nothing past the byte budget.
+#[test]
+fn kept_results_are_bounded_by_bytes() {
+    use super::CachedEval;
+    let e = CachedEval {
+        error: None,
+        error_code: None,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        ms: 1.0,
+        state: Arc::new(ModelState::default()),
+    };
+    let kept = KeptResults::default();
+    kept.put(1, &e, super::kept_bytes() + 1);
+    assert_eq!(kept.len(), 1, "the first result is always kept");
+    kept.put(2, &e, 1);
+    assert_eq!(kept.len(), 1, "nothing past the byte budget");
+    kept.put(1, &e, 5);
+    assert_eq!((kept.len(), kept.bytes()), (1, 5), "a result kept again is charged anew");
+    kept.put(2, &e, 1);
+    assert_eq!((kept.len(), kept.bytes()), (2, 6));
 }
 
 /// Imported parts that together hold more than the byte budget of cached changes are not parsed
