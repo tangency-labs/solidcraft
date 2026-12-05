@@ -1,0 +1,269 @@
+//! Tests of the lattice templates, the two fields, the mesher's proofs against closed-form
+//! volumes, and hostile input.
+
+#![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
+
+use std::collections::BTreeSet;
+use std::f64::consts::{PI, SQRT_2};
+
+use cad_values::Vec3;
+use solidcraft_math::interval::Ivl;
+
+use crate::trig::Series;
+use crate::*;
+
+fn v(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+fn struts(cell: CellKind, size: f64, radius: f64, side: f64, tolerance: f64) -> LatticeSpec {
+    LatticeSpec { fill: Fill::Struts { cell, size, radius: Grade::Constant { value: radius } }, min: v(0.0, 0.0, 0.0), max: v(side, side, side), tolerance }
+}
+
+/// The volume of one cubic cell of edge `a` cut from the lattice, struts of radius `r < a / 2`:
+/// twelve quarter cylinders along the cell's edges, less what three of them share at each corner.
+/// Two of them overlap at a corner in an eighth of a Steinmetz bicylinder, `(16/3) r³ / 8`, and all
+/// three in an eighth of a tricylinder, `8 (2 - sqrt 2) r³ / 8`; inclusion and exclusion leave
+/// `3 (2/3) r³ - (2 - sqrt 2) r³ = sqrt 2 r³` counted twice at each of the 8 corners.
+fn cubic_cell_volume(a: f64, r: f64) -> f64 {
+    3.0 * PI * r * r * a - 8.0 * SQRT_2 * r * r * r
+}
+
+fn check_proofs(spec: &LatticeSpec, mesh: &LatticeMesh) {
+    assert!(mesh.deviation <= spec.tolerance, "deviation {} over tolerance {}", mesh.deviation, spec.tolerance);
+    assert!(mesh.volume[0] <= mesh.volume[1]);
+    assert!(!mesh.triangles.is_empty());
+    let n = u32::try_from(mesh.positions.len()).unwrap();
+    assert!(mesh.triangles.iter().flatten().all(|&i| i < n));
+}
+
+#[test]
+fn templates_have_their_reduced_strut_counts() {
+    for (cell, count) in [(CellKind::Cubic, 3), (CellKind::BodyCentred, 8), (CellKind::FaceCentred, 12), (CellKind::Octet, 24)] {
+        let s = cell.struts();
+        assert_eq!(s.len(), count, "{cell:?}");
+        let distinct: BTreeSet<_> = s.iter().map(|&[a, b]| if a <= b { (a, b) } else { (b, a) }).collect();
+        assert_eq!(distinct.len(), count, "{cell:?} repeats a strut");
+        assert!(s.iter().flatten().flatten().all(|&c| (0..=2).contains(&c)), "{cell:?} leaves its cell");
+    }
+}
+
+/// The full templates (every strut of a cell, on all six faces) make the same infinite lattice as
+/// the reduced ones: each full strut of cell 0 is a reduced strut of one of the 27 cells around it,
+/// and each reduced strut of cell 0 is a full strut of cell 0. Both sets repeat by whole cells, so
+/// they are equal.
+#[test]
+fn reduced_templates_make_the_full_lattices() {
+    fn corner(bits: usize) -> [i32; 3] {
+        std::array::from_fn(|i| if (bits >> i) & 1 == 1 { 2 } else { 0 })
+    }
+    fn face(axis: usize, upper: bool) -> [i32; 3] {
+        std::array::from_fn(|i| if i == axis { if upper { 2 } else { 0 } } else { 1 })
+    }
+    let key = |a: [i32; 3], b: [i32; 3]| if a <= b { (a, b) } else { (b, a) };
+    let mut fcc = Vec::new();
+    for axis in 0..3 {
+        for upper in [false, true] {
+            for bits in 0..8 {
+                if ((bits >> axis) & 1 == 1) == upper {
+                    fcc.push(key(face(axis, upper), corner(bits)));
+                }
+            }
+        }
+    }
+    let mut octet = fcc.clone();
+    for a in 0..3 {
+        for b in (a + 1)..3 {
+            for ua in [false, true] {
+                for ub in [false, true] {
+                    octet.push(key(face(a, ua), face(b, ub)));
+                }
+            }
+        }
+    }
+    let cubic: Vec<_> =
+        (0..8).flat_map(|bits| (0..3).map(move |axis| (bits, axis))).filter(|(bits, axis)| (bits >> axis) & 1 == 0).map(|(bits, axis)| key(corner(bits), corner(bits | (1 << axis)))).collect();
+    let bcc: Vec<_> = (0..8).map(|bits| key([1, 1, 1], corner(bits))).collect();
+    for (cell, full) in [(CellKind::Cubic, cubic), (CellKind::BodyCentred, bcc), (CellKind::FaceCentred, fcc), (CellKind::Octet, octet)] {
+        let reduced = cell.struts();
+        let mut around = BTreeSet::new();
+        for x in -1..=1 {
+            for y in -1..=1 {
+                for z in -1..=1 {
+                    for &[a, b] in &reduced {
+                        let shift = |p: [i32; 3]| [p[0] + 2 * x, p[1] + 2 * y, p[2] + 2 * z];
+                        around.insert(key(shift(a), shift(b)));
+                    }
+                }
+            }
+        }
+        let full: BTreeSet<_> = full.into_iter().collect();
+        assert!(full.iter().all(|s| around.contains(s)), "{cell:?}: a full strut is missing");
+        let reduced: BTreeSet<(HalfStrutEnd, HalfStrutEnd)> = reduced.iter().map(|&[a, b]| key(a, b)).collect();
+        assert!(reduced.iter().all(|s| full.contains(s)), "{cell:?}: a reduced strut is not in the cell");
+    }
+}
+
+type HalfStrutEnd = [i32; 3];
+
+#[test]
+fn quarter_turn_sines_and_cosines_enclose_their_closed_forms() {
+    let series = Series::new();
+    let half = SQRT_2 / 2.0;
+    for (t, sin, cos) in [(0.0, 0.0, 1.0), (1.0, 1.0, 0.0), (2.0, 0.0, -1.0), (3.0, -1.0, 0.0), (0.5, half, half), (-0.5, -half, half), (4.5, half, half)] {
+        let (s, c) = series.sin_cos(Ivl::from(t)).unwrap();
+        // the closed forms as doubles are within half an ulp; allow one more
+        let near = |e: Ivl, x: f64| e.lo <= x + 1e-16 && x - 1e-16 <= e.hi && e.hi - e.lo < 1e-14;
+        assert!(near(s, sin), "sin of {t} quarter turns: {s:?}");
+        assert!(near(c, cos), "cos of {t} quarter turns: {c:?}");
+    }
+    assert!(series.sin_cos(Ivl::from(f64::NAN)).is_none());
+    assert!(series.sin_cos(Ivl::from(1e300)).is_none());
+}
+
+#[test]
+fn a_cubic_cell_encloses_its_closed_form_volume_and_is_one_closed_piece() {
+    let spec = struts(CellKind::Cubic, 4.0, 0.5, 4.0, 0.25);
+    let mesh = build(&spec, &Limits::default()).unwrap();
+    check_proofs(&spec, &mesh);
+    let exact = cubic_cell_volume(4.0, 0.5);
+    assert!(mesh.volume[0] <= exact && exact <= mesh.volume[1], "{exact} outside {:?}", mesh.volume);
+    assert_eq!(mesh.pieces, 1);
+}
+
+#[test]
+fn a_finer_tolerance_narrows_the_volume() {
+    let coarse = build(&struts(CellKind::Cubic, 4.0, 0.5, 4.0, 0.5), &Limits::default()).unwrap();
+    let fine = build(&struts(CellKind::Cubic, 4.0, 0.5, 4.0, 0.25), &Limits::default()).unwrap();
+    let exact = cubic_cell_volume(4.0, 0.5);
+    assert!(fine.volume[0] <= exact && exact <= fine.volume[1]);
+    assert!(fine.volume[1] - fine.volume[0] < coarse.volume[1] - coarse.volume[0]);
+    assert!(fine.deviation < coarse.deviation);
+}
+
+/// Grid points on the surface itself: with a radius of eight grid edges, points such as
+/// `(1, 0.5, 0)` are exactly a radius from a strut, so intervals cannot decide them and the exact
+/// rationals do. The closed point is inside; a point a grid edge further out is not.
+#[test]
+fn points_on_the_surface_are_decided_exactly() {
+    let spec = struts(CellKind::Cubic, 4.0, 0.5, 4.0, 0.25);
+    let solid = spec.solid();
+    assert!(solid.inside([1.0, 0.5, 0.0]).unwrap());
+    assert!(solid.inside([1.0, 0.0, 0.5]).unwrap());
+    assert!(!solid.inside([1.0, 0.5625, 0.0]).unwrap());
+    // outside the box, even on a strut
+    assert!(!solid.inside([-1.0, 0.0, 0.0]).unwrap());
+}
+
+#[test]
+fn every_cell_kind_meshes_closed() {
+    for &cell in CellKind::ALL {
+        let spec = struts(cell, 4.0, 0.4, 4.0, 0.5);
+        let mesh = build(&spec, &Limits::default()).unwrap_or_else(|e| panic!("{cell:?}: {e}"));
+        check_proofs(&spec, &mesh);
+    }
+}
+
+/// The network gyroid at level 0 fills half of a whole period cube: `p -> (a, a, a) - p` maps the
+/// cube to itself and turns `g` into `-g` (each angle becomes `2π` less itself, which negates its
+/// sine and keeps its cosine), so it swaps `g <= 0` and `g >= 0`, and `g = 0` has no volume.
+#[test]
+fn a_gyroid_period_at_level_zero_encloses_half_the_cube() {
+    let spec = LatticeSpec { fill: Fill::Gyroid { period: 4.0, level: Grade::Constant { value: 0.0 } }, min: v(0.0, 0.0, 0.0), max: v(4.0, 4.0, 4.0), tolerance: 0.25 };
+    let mesh = build(&spec, &Limits::default()).unwrap();
+    check_proofs(&spec, &mesh);
+    assert!(mesh.volume[0] <= 32.0 && 32.0 <= mesh.volume[1], "{:?}", mesh.volume);
+}
+
+/// The gyroid's grid corners at whole quarter turns are decided exactly: at the anchor every sine
+/// is 0, so `g = 0`, on the surface at level 0, and inside the closed solid.
+#[test]
+fn gyroid_points_at_quarter_turns_are_decided_exactly() {
+    let spec = LatticeSpec { fill: Fill::Gyroid { period: 4.0, level: Grade::Constant { value: 0.0 } }, min: v(0.0, 0.0, 0.0), max: v(4.0, 4.0, 4.0), tolerance: 0.25 };
+    let solid = spec.solid();
+    assert!(solid.inside([0.0, 0.0, 0.0]).unwrap());
+    // x one quarter turn on: sin X = 1, cos Y = 1, so g = 1 > 0
+    assert!(!solid.inside([1.0, 0.0, 0.0]).unwrap());
+    // and three quarter turns: sin X = -1, so g = -1
+    assert!(solid.inside([3.0, 0.0, 0.0]).unwrap());
+}
+
+/// A radius graded from `r0` to `r1` lies between the two constant radii everywhere, so the
+/// graded solid lies between theirs and so does its volume.
+#[test]
+fn a_graded_radius_lies_between_its_ends() {
+    let (r0, r1) = (0.3, 0.6);
+    let radius = Grade::Linear { from: v(0.0, 0.0, 0.0), to: v(0.0, 0.0, 4.0), start: r0, end: r1 };
+    let spec = LatticeSpec { fill: Fill::Struts { cell: CellKind::Cubic, size: 4.0, radius }, min: v(0.0, 0.0, 0.0), max: v(4.0, 4.0, 4.0), tolerance: 0.25 };
+    let mesh = build(&spec, &Limits::default()).unwrap();
+    check_proofs(&spec, &mesh);
+    assert!(mesh.volume[0] <= cubic_cell_volume(4.0, r1));
+    assert!(cubic_cell_volume(4.0, r0) <= mesh.volume[1]);
+}
+
+#[test]
+fn hostile_parameters_are_refused_with_their_cause() {
+    let good = struts(CellKind::Octet, 4.0, 0.4, 8.0, 0.5);
+    let refused = |spec: LatticeSpec| match build(&spec, &Limits::default()) {
+        Err(LatticeError::Parameter(why)) => why,
+        other => panic!("{spec:?} gave {other:?}"),
+    };
+    let mut s = good;
+    s.fill = Fill::Struts { cell: CellKind::Octet, size: f64::NAN, radius: Grade::Constant { value: 0.4 } };
+    assert!(refused(s).contains("cell size"));
+    s.fill = Fill::Struts { cell: CellKind::Octet, size: 4.0, radius: Grade::Constant { value: -0.4 } };
+    assert!(refused(s).contains("positive"));
+    s.fill = Fill::Struts { cell: CellKind::Octet, size: 4.0, radius: Grade::Constant { value: 5.0 } };
+    assert!(refused(s).contains("less than half the cell size"));
+    s.fill = Fill::Struts { cell: CellKind::Octet, size: 4.0, radius: Grade::Linear { from: v(0.0, 0.0, 0.0), to: v(0.0, 0.0, 0.0), start: 0.2, end: 0.4 } };
+    assert!(refused(s).contains("apart"));
+    let mut s = good;
+    s.max = v(8.0, -1.0, 8.0);
+    assert!(refused(s).contains("upper corner"));
+    let mut s = good;
+    s.tolerance = 0.0;
+    assert!(refused(s).contains("tolerance"));
+    let mut s = good;
+    s.min = v(f64::INFINITY, 0.0, 0.0);
+    assert!(refused(s).contains("corners"));
+    let mut s = good;
+    s.fill = Fill::Gyroid { period: 4.0, level: Grade::Constant { value: 1.5 } };
+    assert!(refused(s).contains("level"));
+}
+
+#[test]
+fn a_build_past_its_limits_is_refused_not_returned() {
+    let spec = struts(CellKind::Octet, 4.0, 0.4, 8.0, 0.05);
+    match build(&spec, &Limits { max_cells: 10_000, max_vertices: 1_000_000 }) {
+        Err(LatticeError::CellBudget { max: 10_000, .. }) => {}
+        other => panic!("{other:?}"),
+    }
+    let spec = struts(CellKind::Octet, 4.0, 0.4, 8.0, 0.5);
+    match build(&spec, &Limits { max_cells: 100_000_000, max_vertices: 100 }) {
+        Err(LatticeError::VertexBudget { max: 100, .. }) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A gyroid level near the bottom of `g`'s range keeps only small pockets round `g`'s minima. The
+/// box `[1, 1.2]³` with period 4 lies about the point `(π/2, π/2, π/2)` in angle, where `g = 0`,
+/// and `g` changes there by less than 0.7 across it, so it never comes down to -1.49.
+#[test]
+fn a_box_with_no_material_is_refused_as_empty() {
+    let spec = LatticeSpec { fill: Fill::Gyroid { period: 4.0, level: Grade::Constant { value: -1.49 } }, min: v(1.0, 1.0, 1.0), max: v(1.2, 1.2, 1.2), tolerance: 0.05 };
+    assert_eq!(build(&spec, &Limits::default()), Err(LatticeError::Empty));
+}
+
+#[test]
+fn a_spec_goes_to_json_and_back() {
+    let spec = LatticeSpec {
+        fill: Fill::Struts { cell: CellKind::BodyCentred, size: 5.0, radius: Grade::Linear { from: v(0.0, 0.0, 0.0), to: v(0.0, 0.0, 20.0), start: 0.4, end: 0.8 } },
+        min: v(0.0, 0.0, 0.0),
+        max: v(20.0, 20.0, 20.0),
+        tolerance: 0.2,
+    };
+    let json = serde_json::to_string(&spec).unwrap();
+    assert!(json.contains("\"cell\":\"body_centred\""), "{json}");
+    let back: LatticeSpec = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, spec);
+}

@@ -1,0 +1,25 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-feature-lattice"
+description = "SolidCraft lattices: strut lattices and network gyroids in a box, meshed with a proved distance bound and a proved volume"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cad-values = { workspace = true }
+solidcraft-math = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+# Exact rationals, to decide which side of the surface a grid point is on when rounded intervals
+# cannot (a point exactly on the surface, as round numbers give).
+num-bigint = { workspace = true }
+num-rational = { workspace = true }
+num-traits = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -30,6 +30,7 @@ solidcraft-feature-holes = { path = "crates/feature-holes" }
 solidcraft-feature-frames = { path = "crates/feature-frames" }
 solidcraft-feature-route = { path = "crates/feature-route" }
 solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid" }
+solidcraft-feature-lattice = { path = "crates/feature-lattice" }
 solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit" }
 solidcraft-feature-fabrication = { path = "crates/feature-fabrication" }
 solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline" }
@@ -146,6 +147,11 @@ url = "2.5"
 # constrained Delaunay + Ruppert refinement for trimmed faces (MIT OR Apache-2.0).
 spade = { version = "2.15", default-features = false, features = ["std"] }
 rayon = "1.12"
+# Exact rationals for the lattice mesher's points on a surface (crates/feature-lattice); MIT OR
+# Apache-2.0, pure Rust, already in the lock file.
+num-bigint = "0.4"
+num-rational = "0.4"
+num-traits = "0.2"
 # Native render-memory admission; RAM-only queries through a safe MIT-licensed API.
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
 

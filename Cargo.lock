@@ -6529,6 +6529,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-feature-lattice"
+version = "0.56.0"
+dependencies = [
+ "cad-values",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "serde",
+ "serde_json",
+ "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-feature-mesh-fit"
 version = "0.56.0"
 dependencies = [
