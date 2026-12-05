@@ -1879,6 +1879,9 @@ pub fn shutdown(app: &mut SolveApp) {
     for handle in begin_shutdown(app) {
         let _ = handle.join();
     }
+    // Chats disconnected earlier may still be stopping their helpers: wait for those too (#23311).
+    #[cfg(not(target_arch = "wasm32"))]
+    process::finish_cleanups();
     #[cfg(target_arch = "wasm32")]
     {
         end_turn(app);
