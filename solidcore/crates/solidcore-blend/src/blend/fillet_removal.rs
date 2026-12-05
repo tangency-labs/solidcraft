@@ -35,6 +35,13 @@
 //!   B-rep's own surfaces for its intersections and restores it; the port intersects
 //!   evaluation copies of the surfaces with the flag on, leaving the B-rep's surfaces
 //!   alone.
+//! - **Chamfers (not upstream).** [`delete_fillet_face`] also removes a chamfer:
+//!   four-sided ([`chamfer_sides`]), or a ring whose closed rails are not tangent.
+//! - **An end touching a tangent face (not upstream).** Where the end face touches a tangent
+//!   face along their side edge (a box's side in its cylinder's tangent plane), the new
+//!   corner is where that edge's curve crosses the other tangent surface
+//!   (`corner_on_touching_side`), not the srf/srf/srf intersection, which is singular there
+//!   and finds no corner.
 //! - **Ring fillets (not upstream).** [`delete_fillet_face`] hands a ring fillet to
 //!   [`ring::RingFilletRemoval`] (WR-605, the SolidCraft fork's tangency-labs/smlib
 //!   52bfef0; formerly `Kernel::fixes.fillet_removal_takes_ring_fillets`); upstream
@@ -309,6 +316,10 @@ fn curved_side_edge(decided: bool, drop_err: Option<SolidError>) -> SolidError {
 /// is `None`, [`FilletCornerInfo::new_side_edge_param`] is the new corner's parameter on
 /// the side edge's curve, which already reaches it.
 #[derive(Debug, Clone, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "upstream's independent SmFilletCornerInfo members and the not-upstream side tangency"
+)]
 pub struct FilletCornerInfo {
     /// `m_pVertex`.
     pub vertex: Option<VertexId>,
@@ -340,6 +351,10 @@ pub struct FilletCornerInfo {
     pub side_edge: Option<EdgeId>,
     /// `m_bHighEndOfSideEdge`.
     pub high_end_of_side_edge: bool,
+    /// Not upstream: the side edge is a tangent edge, the end face touching the tangent face
+    /// along it (a box's side in its cylinder's tangent plane). The new corner at this end is
+    /// then found on the side edge's curve (`FilletRemoval::corner_on_touching_side`).
+    pub side_edge_tangent: bool,
     /// `m_dNewSideEdgeParam`: the parameter of the srf/srf/srf intersection point on the
     /// side edge's curve.
     pub new_side_edge_param: f64,
@@ -575,9 +590,8 @@ impl FilletRemoval {
         };
         let (e0, e1, e2, e3) = (*e0, *e1, *e2, *e3);
 
-        let tangency_tol_deg = 2.0; // [for fillet1018.smb, Face[5]; was 0.5]
         let tangent =
-            |b: &mut Brep, e: EdgeId| edge::is_tangent_edge(k, b, e, tangency_tol_deg, false);
+            |b: &mut Brep, e: EdgeId| edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false);
 
         if tangent(b, e0)? {
             if tangent(b, e1)? {
@@ -606,7 +620,12 @@ impl FilletRemoval {
             self.tan_edges = [Some(e1), Some(e3)];
             self.end_edges = [Some(e0), Some(e2)];
         } else {
-            return Err(refused(R::NoTangentEdge));
+            let (sides, ends) = match chamfer_sides(k, b, self.face_to_delete, [e0, e1, e2, e3])? {
+                Sides::FirstThird => ([e0, e2], [e1, e3]),
+                Sides::SecondFourth => ([e1, e3], [e0, e2]),
+            };
+            self.tan_edges = sides.map(Some);
+            self.end_edges = ends.map(Some);
         }
 
         // Get the four corner vertices.
@@ -725,6 +744,7 @@ impl FilletRemoval {
                 let vertex_edges = vertex::edges(b, vtx, None)?;
                 let mut side_edge = None;
                 let mut high_end = false;
+                let mut side_tangent = false;
                 if vertex_edges.len() == 3 {
                     let end_edge = self.end_edge(which_end)?;
                     let tan_edge = self.tan_edge(which_side)?;
@@ -736,6 +756,7 @@ impl FilletRemoval {
                         break;
                     }
                     let side = have(side_edge, RemovalInput::SideEdge)?;
+                    side_tangent = tangent(b, side)?;
 
                     // We will also want to know which end of the side edge we're at.
                     let side_vtx = edge::start_vertex(b, side)?;
@@ -761,6 +782,7 @@ impl FilletRemoval {
                 corner.uv_tan_surf_old = uv_tan;
                 corner.side_edge = side_edge;
                 corner.high_end_of_side_edge = high_end;
+                corner.side_edge_tangent = side_tangent;
             } // end inner loop
         } // end double loop on four corners, filling in surface uv and side-edge info
 
@@ -789,7 +811,14 @@ impl FilletRemoval {
     /// `CalcNewCornerVertices(lWhichEnd)`: the srf/srf/srf intersection of the end face
     /// with the two tangent faces at `which_end` (the surfaces evaluated out of bounds,
     /// their domains expanded): the new corner, its tolerance and its UV positions.
+    ///
+    /// Not upstream: where the end face touches one tangent face along their side edge, the
+    /// corner is [`FilletRemoval::corner_on_touching_side`]'s instead.
     fn calc_new_corner_vertices(&mut self, k: &Kernel, b: &Brep, which_end: usize) -> Result<()> {
+        if let Some(touching) = self.touching_side(which_end)? {
+            return self.corner_on_touching_side(k, b, which_end, touching);
+        }
+
         // Find what will be the new ends of the new Edge:
         // on each end, srf/srf/srf intersect the two tangent Faces and the end Face.
         let tan0 = out_of_bounds_copy(b, self.tan_face(0)?)?;
@@ -819,9 +848,125 @@ impl FilletRemoval {
             Err(e) => return Err(stopped_after(RemovalStop::CornerNotSolved, e)),
         };
 
+        self.set_new_corner(
+            k,
+            which_end,
+            [(&end_surf, sol.uv1), (&tan0, sol.uv2), (&tan1, sol.uv3)],
+        )
+    }
+
+    /// Not upstream: the side, if any, where the end face at `which_end` touches the
+    /// tangent face along their side edge: one side only (an end touching both tangent faces
+    /// leaves no corner between them).
+    fn touching_side(&self, which_end: usize) -> Result<Option<usize>> {
+        let touching = [
+            self.corner(which_end, 0)?.side_edge_tangent,
+            self.corner(which_end, 1)?.side_edge_tangent,
+        ];
+        Ok(match touching {
+            [true, false] => Some(0),
+            [false, true] => Some(1),
+            _ => None,
+        })
+    }
+
+    /// Not upstream: the new corner at `which_end` where the end face touches the tangent
+    /// face of side `touching` along their side edge. The three surfaces meet where two of
+    /// them are tangent, so the srf/srf/srf solve's Jacobian is singular at the corner and
+    /// Newton's method finds no root there (the tangential case of surface intersection:
+    /// Patrikalakis and Maekawa, *Shape Interrogation for Computer Aided Design and
+    /// Manufacturing*, 2002, chapter 5). The corner is then where the side
+    /// edge's curve, the curve the two touch along, crosses the other tangent surface, a
+    /// crossing at an angle that a curve/surface solve finds. The point's UV positions on
+    /// the end and touching surfaces are its drops onto them, from the old corner's.
+    fn corner_on_touching_side(
+        &mut self,
+        k: &Kernel,
+        b: &Brep,
+        which_end: usize,
+        touching: usize,
+    ) -> Result<()> {
+        use crate::surface::surface::p4::NoObject;
+        use crate::surface::surface::p5::DropPointOptions;
+
+        let crossed = usize::from(touching == 0);
+        let corner = self.corner(which_end, touching)?;
+        let side = own(corner.side_edge, "a touching side is one with a side edge")?;
+        let (uv_end_old, uv_touching_old) = (corner.uv_end_surf_old, corner.uv_tan_surf_old);
+        let span = edge::interval(b, side)?;
+        let t_guess = if corner.high_end_of_side_edge {
+            span.max()
+        } else {
+            span.min()
+        };
+        let uv_crossed_old = self.corner(which_end, crossed)?.uv_tan_surf_old;
+        let curve = edge_curve(b, side)?;
+
+        // (each surface evaluated out of bounds over its domain expanded, as for the
+        // srf/srf/srf intersection)
+        let grown = |f: FaceId| -> Result<(Surface, Extent2d)> {
+            let s = out_of_bounds_copy(b, f)?;
+            let mut domain = s.natural_uv_domain_with_nurb(k)?;
+            domain.expand_relative(2.0);
+            Ok((s, domain))
+        };
+        let (end_surf, end_dom) = grown(self.end_face(which_end)?)?;
+        let (touching_surf, touching_dom) = grown(self.tan_face(touching)?)?;
+        let (crossed_surf, crossed_dom) = grown(self.tan_face(crossed)?)?;
+
+        let hit = crossed_surf
+            .local_curve_intersect(
+                k,
+                &crossed_dom,
+                curve,
+                &curve.natural_interval(),
+                self.tol_3d,
+                uv_crossed_old,
+                t_guess,
+            )
+            .map_err(|e| stopped_after(RemovalStop::CornerNotSolved, e))?
+            .ok_or_else(|| stopped(RemovalStop::CornerNotSolved))?;
+        let point = curve.evaluate_point(k, hit.t)?;
+        let drop = |s: &Surface, domain: &Extent2d, guess: Point2| -> Result<Point2> {
+            let opts = DropPointOptions {
+                guess_uv: Some(guess),
+                ..DropPointOptions::default()
+            };
+            let dropped = s.drop_point::<NoObject>(k, point, domain, &opts)?;
+            if dropped.success {
+                Ok(dropped.result_uv)
+            } else {
+                Err(stopped(RemovalStop::CornerNotSolved))
+            }
+        };
+        let uv_end = drop(&end_surf, &end_dom, uv_end_old)?;
+        let uv_touching = drop(&touching_surf, &touching_dom, uv_touching_old)?;
+
+        let (uv_tan0, uv_tan1, tan0, tan1) = if touching == 0 {
+            (uv_touching, hit.uv, &touching_surf, &crossed_surf)
+        } else {
+            (hit.uv, uv_touching, &crossed_surf, &touching_surf)
+        };
+        self.set_new_corner(
+            k,
+            which_end,
+            [(&end_surf, uv_end), (tan0, uv_tan0), (tan1, uv_tan1)],
+        )
+    }
+
+    /// The new corner at `which_end` from its UV positions on the end surface and the two
+    /// tangent surfaces (in that order): the UV positions kept, and the vertex at the mean
+    /// of the three surface points, its tolerance their spread, which must be within the
+    /// removal's tolerance.
+    fn set_new_corner(
+        &mut self,
+        k: &Kernel,
+        which_end: usize,
+        at: [(&Surface, Point2); 3],
+    ) -> Result<()> {
+        let [(end_surf, uv_end), (tan0, uv_tan0), (tan1, uv_tan1)] = at;
         // Store the new vtx position and the three surface uv's.
         // Surface uv's first.
-        let (uv_end, uv_tan0, uv_tan1) = (sol.uv1, sol.uv2, sol.uv3);
         if let Some(slot) = self.uv_end_surf_new.get_mut(which_end) {
             *slot = uv_end;
         }
@@ -834,9 +979,9 @@ impl FilletRemoval {
         let point = |s: &Surface, uv: Point2| -> Result<Point3> {
             Ok(ignored(s.evaluate_point(k, uv))?.unwrap_or(Point3::UNDEF))
         };
-        let vtx_pt_end = point(&end_surf, uv_end)?;
-        let vtx_pt_tan0 = point(&tan0, uv_tan0)?;
-        let vtx_pt_tan1 = point(&tan1, uv_tan1)?;
+        let vtx_pt_end = point(end_surf, uv_end)?;
+        let vtx_pt_tan0 = point(tan0, uv_tan0)?;
+        let vtx_pt_tan1 = point(tan1, uv_tan1)?;
 
         let dist00 = vtx_pt_end.distance(vtx_pt_tan0);
         let dist01 = vtx_pt_end.distance(vtx_pt_tan1);
@@ -976,11 +1121,31 @@ impl FilletRemoval {
                 side_edge,
                 "a drop that converged within tolerance was onto the side edge's curve",
             )?;
+            let mut side_edge_extent = edge::interval(b, side)?;
+            let high_end = self.corner(which_end, which_side)?.high_end_of_side_edge;
+            let (t0, t1) = if high_end {
+                (side_edge_extent.min(), crv_param)
+            } else {
+                (crv_param, side_edge_extent.max())
+            };
+            if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
+                return Err(stopped(RemovalStop::SideEdgeDropStopped));
+            }
+            let shortened = if high_end {
+                crv_param < side_edge_extent.max() - EFF_ZERO
+            } else {
+                crv_param > side_edge_extent.min() + EFF_ZERO
+            };
             {
                 let corner = self.corner_mut(which_end, which_side)?;
                 corner.new_side_edge_param = crv_param;
                 // Just to make sure:
                 corner.new_side_edge_extension_3d = None;
+                // Rebuild both UV trims whenever the side edge shortens (in either exact or
+                // non-exact mode) so its pcurves share the shortened interval.
+                if shortened {
+                    corner.rebuild_side_uvs = true;
+                }
             }
 
             // Not upstream (WR-606, exact only): nothing changes before DoRemoval(), which
@@ -990,8 +1155,7 @@ impl FilletRemoval {
                 self.corner_mut(which_end, which_side)?.rebuild_side_uvs = true;
                 return Ok(());
             }
-            let mut side_edge_extent = edge::interval(b, side)?;
-            side_edge_extent.add_value(crv_param);
+            side_edge_extent.set_min_max(t0, t1)?;
             let side_tol = edge::tolerance(b, side)?;
             let uv_end_new = *self
                 .uv_end_surf_new
@@ -1406,8 +1570,18 @@ impl FilletRemoval {
                 self.corner_mut(which_end, which_side)?.side_curve_replaced = true;
             }
 
-            // Curve was long enough: just update the Edge's domain.
-            new_side_edge_domain.add_value(new_side_edge_param);
+            // Curve was long enough: move this end of the Edge's domain to the new corner
+            // (growing when the side edge extends, shrinking when an oblique end face
+            // shortens it back to the sharp corner). Reject collapsed or reversed intervals.
+            let (t0, t1) = if high_end {
+                (new_side_edge_domain.min(), new_side_edge_param)
+            } else {
+                (new_side_edge_param, new_side_edge_domain.max())
+            };
+            if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
+                return Err(stopped(RemovalStop::SideEdgeDropStopped));
+            }
+            new_side_edge_domain.set_min_max(t0, t1)?;
             edge::set_interval(b, side_edge, &new_side_edge_domain)?;
 
             // And the two uv curves: in End face, and Tangent face. (Upstream reads the
@@ -2173,9 +2347,19 @@ pub fn delete_fillet_face(
     // the B-rep, so a face that is no ring reaches the four-sided removal (or its
     // refusal) exactly as it was.
     let mut scratch = b.clone_standing_for_self()?;
-    if ring::RingFilletRemoval::is_ring(k, &mut scratch, Some(fillet_face), 2.0)? {
+    if ring::RingFilletRemoval::is_ring(k, &mut scratch, Some(fillet_face), TANGENCY_TOL_DEG)? {
         let mut removal = ring::RingFilletRemoval::new(fillet_face, tol_3d);
         let r = removal.remove_face(k, b);
+        // (not upstream: the port's cached topology fields, true again for the caller)
+        b.refresh_cached_topology();
+        return r;
+    }
+    // Not upstream: a ring chamfer too, decided and planned on the copy, so the
+    // B-rep is edited only by a planned removal and any other face is left as it was.
+    if let Some(planned) =
+        ring::RingFilletRemoval::planned_chamfer(k, &mut scratch, fillet_face, tol_3d)?
+    {
+        let r = planned.remove(k, b);
         // (not upstream: the port's cached topology fields, true again for the caller)
         b.refresh_cached_topology();
         return r;
@@ -2185,6 +2369,165 @@ pub fn delete_fillet_face(
     // (not upstream: the port's cached topology fields, true again for the caller)
     b.refresh_cached_topology();
     r
+}
+
+/// Tangency, in degrees; [for fillet1018.smb, Face[5]; was 0.5]. The offset's
+/// `TANGENCY_TOL_DEG` is the same; the offset calls the removals, not the reverse.
+const TANGENCY_TOL_DEG: f64 = 2.0;
+
+/// A chamfer edge and the face across it, read for [`pair_meets`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Across {
+    plane_normal: Option<Vec3>,
+    tangent: Vec3,
+    len: f64,
+    straight: bool,
+    /// The edge's middle.
+    at: Point3,
+    /// From the edge's line square to it, to the farthest vertex of the face across.
+    reach: Vec3,
+}
+
+/// Whether two opposite edges of a chamfer face are its sides (the chamfer runs along them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Meet {
+    Yes,
+    No,
+    Unknown,
+}
+
+/// Whether opposite chamfer edges `a` and `b` lie along where their neighbouring planes meet.
+fn pair_meets(a: &Across, b: &Across, tol: f64) -> Meet {
+    let (Some(na), Some(nb)) = (a.plane_normal, b.plane_normal) else {
+        return Meet::Unknown;
+    };
+    if !(a.straight && b.straight) {
+        return Meet::Unknown;
+    }
+    // Planes a sine `s` apart part by `s` per unit length: over the longer edge, within `tol`
+    // of each other, they meet in no line that is decided.
+    let parallel = na.cross(nb).length() * a.len.max(b.len) <= tol;
+    let along_a = a.len * a.tangent.dot(nb).abs() <= tol;
+    let along_b = b.len * b.tangent.dot(na).abs() <= tol;
+    if !parallel
+        && along_a
+        && along_b
+        && past_and_narrower(a, b, nb, tol)
+        && past_and_narrower(b, a, na, tol)
+    {
+        Meet::Yes
+    } else {
+        Meet::No
+    }
+}
+
+/// As the ring chamfer's rules, in the section square to the edges: whether the sharp line,
+/// where the face across `e` meets `other`'s (of normal `other_normal`), lies past `e` on its
+/// face's continuation, and the face between the edges is narrower than the face across `e`
+/// (a heuristic: a face under a chamfer is no chamfer).
+fn past_and_narrower(e: &Across, other: &Across, other_normal: Vec3, tol: f64) -> bool {
+    let reach = e.reach.length();
+    if reach <= tol {
+        return false;
+    }
+    let into = e.reach * (1.0 / reach);
+    let turn = other_normal.dot(into);
+    if turn.abs() <= EFF_ZERO {
+        return false;
+    }
+    let sharp = other_normal.dot(other.at - e.at) / turn;
+    let between = other.at - e.at;
+    let width = (between - e.tangent * between.dot(e.tangent)).length();
+    sharp < -tol && width + tol < reach
+}
+
+/// Which opposite pair of a chamfer's edges are its sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sides {
+    FirstThird,
+    SecondFourth,
+}
+
+/// Decides the sides from each pair's [`Meet`]; neither or both, or an unknown pair, is refused.
+fn decide_sides(m: [Meet; 2]) -> std::result::Result<Sides, R> {
+    match m {
+        [Meet::Yes, Meet::No] => Ok(Sides::FirstThird),
+        [Meet::No, Meet::Yes] => Ok(Sides::SecondFourth),
+        [Meet::Yes, Meet::Yes] => Err(R::ChamferSidesAmbiguous),
+        [Meet::No, Meet::No] => Err(R::NoTangentEdge),
+        _ => Err(R::ChamferSidesUndecided),
+    }
+}
+
+/// Whether edge `e` is a line, or a B-spline within `tol` of its chord (`N_CrvIsLine`).
+fn is_straight(b: &Brep, e: EdgeId, tol: f64) -> Result<bool> {
+    let Some(c) = edge::curve(b, e)? else {
+        return Ok(false);
+    };
+    Ok(match c.kind() {
+        CurveKind::Line(_) => true,
+        CurveKind::BSpline(bs) => bs.nurb_ref()?.is_line(tol),
+        _ => false,
+    })
+}
+
+/// Reads the chamfer `face`'s four edges into [`Across`] and decides its sides.
+fn chamfer_sides(k: &Kernel, b: &Brep, face: FaceId, edges: [EdgeId; 4]) -> Result<Sides> {
+    let mut across = Vec::new();
+    let mut tols = Vec::new();
+    for e in edges {
+        // Read from the 3D curve and the faces alone: deciding makes no UV trim curve, so a
+        // face that is refused is left exactly as it was.
+        let mut across_face = None;
+        for eu in edge::edgeuses(b, e, None, None)? {
+            if let Some(f) = eu1::face(b, eu)?.filter(|&f| f != face) {
+                across_face = Some(f);
+                break;
+            }
+        }
+        let f = across_face.ok_or_else(|| refused(R::EdgeNotBetweenTwoFaces))?;
+        let t = b.edge(e)?.interval.evaluate(0.5);
+        let tangent = curve_tangent(k, edge_curve(b, e)?, t, false)?.unitize_or_z();
+        let tol = edge::tolerance(b, e)?;
+        let planar = face_surface(b, f)?.is_planar(k, tol)?;
+        let plane_normal = planar.is_planar.then(|| planar.normal.unitize_or_z());
+        let verts = edge::vertices(b, e, None)?;
+        let (len, straight) = match verts.as_slice() {
+            [Some(v0), Some(v1)] => {
+                let (p0, p1) = (vertex::point(b, *v0)?, vertex::point(b, *v1)?);
+                (p0.distance(p1), is_straight(b, e, tol)?)
+            }
+            _ => (0.0, false),
+        };
+        let at = edge_curve(b, e)?.evaluate_point(k, t)?;
+        let mut reach = Vec3::ZERO;
+        for other in crate::topology::face::p4::edges(b, f, None, false, None)? {
+            for v in edge::vertices(b, other, None)?.into_iter().flatten() {
+                let to = vertex::point(b, v)? - at;
+                let square = to - tangent * to.dot(tangent);
+                if square.length() > reach.length() {
+                    reach = square;
+                }
+            }
+        }
+        tols.push(tol);
+        across.push(Across {
+            plane_normal,
+            tangent,
+            len,
+            straight,
+            at,
+            reach,
+        });
+    }
+    let ([a0, a1, a2, a3], [t0, t1, t2, t3]) = (across.as_slice(), tols.as_slice()) else {
+        return Err(defect("a chamfer's four edges are read as four"));
+    };
+    let meets = [
+        pair_meets(a0, a2, t0.max(*t2)),
+        pair_meets(a1, a3, t1.max(*t3)),
+    ];
+    decide_sides(meets).map_err(refused)
 }
 
 #[cfg(test)]
@@ -2375,5 +2718,217 @@ mod tests {
         assert_eq!(failed.cause(), Some(&call));
         assert_eq!(failed.root_cause(), &call);
         assert_eq!(curved_side_edge(false, None).cause(), None);
+    }
+
+    fn plane_edge(normal: Vec3, tangent: Vec3, len: f64, at: [f64; 3], reach: [f64; 3]) -> Across {
+        Across {
+            plane_normal: Some(normal),
+            tangent,
+            len,
+            straight: true,
+            at: Point3::new(at[0], at[1], at[2]),
+            reach: Vec3::new(reach[0], reach[1], reach[2]),
+        }
+    }
+
+    /// A box's vertical edge chamfer: its two long sides (8) run along z, its two short ends (1.4) along x.
+    fn box_chamfer() -> [Across; 4] {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let long = 8.0;
+        // between the faces x = 10 (from y = 1) and y = 0 (from x = 9), each 9 wide
+        [
+            plane_edge(x, z, long, [10.0, 1.0, 4.0], [0.0, 9.0, 0.0]),
+            plane_edge(
+                Vec3::new(0.0, 0.0, -1.0),
+                x,
+                1.4,
+                [9.5, 0.5, 0.0],
+                [0.0, 9.0, 0.0],
+            ),
+            plane_edge(
+                Vec3::new(0.0, -1.0, 0.0),
+                z,
+                long,
+                [9.0, 0.0, 4.0],
+                [-9.0, 0.0, 0.0],
+            ),
+            plane_edge(
+                Vec3::new(0.0, 0.0, 1.0),
+                x,
+                1.4,
+                [9.5, 0.5, 8.0],
+                [0.0, 9.0, 0.0],
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_box_edge_chamfer_has_its_first_and_third_edges_as_sides() {
+        let [e0, e1, e2, e3] = box_chamfer();
+        let tol = 1e-6;
+        assert_eq!(pair_meets(&e0, &e2, tol), Meet::Yes);
+        assert_eq!(pair_meets(&e1, &e3, tol), Meet::No);
+        assert_eq!(decide_sides([Meet::Yes, Meet::No]), Ok(Sides::FirstThird));
+    }
+
+    #[test]
+    fn the_same_chamfer_with_its_loop_starting_one_edge_on_has_the_other_pair() {
+        let [e0, e1, e2, e3] = box_chamfer();
+        let tol = 1e-6;
+        let rotated = [e1, e2, e3, e0];
+        let m = [
+            pair_meets(&rotated[0], &rotated[2], tol),
+            pair_meets(&rotated[1], &rotated[3], tol),
+        ];
+        assert_eq!(m, [Meet::No, Meet::Yes]);
+        assert_eq!(decide_sides(m), Ok(Sides::SecondFourth));
+    }
+
+    #[test]
+    fn a_frustum_top_is_ambiguous() {
+        // each opposite pair of a square frustum's top edges runs along the other's neighbour
+        let a = 0.6_f64.sqrt();
+        let b = 0.8_f64.sqrt();
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        // each side runs 3 down its slope from the top's edge
+        let top = [
+            plane_edge(
+                Vec3::new(a, 0.0, b),
+                y,
+                2.0,
+                [1.0, 0.0, 0.0],
+                [3.0 * b, 0.0, -3.0 * a],
+            ),
+            plane_edge(
+                Vec3::new(0.0, a, b),
+                x,
+                2.0,
+                [0.0, 1.0, 0.0],
+                [0.0, 3.0 * b, -3.0 * a],
+            ),
+            plane_edge(
+                Vec3::new(-a, 0.0, b),
+                y,
+                2.0,
+                [-1.0, 0.0, 0.0],
+                [-3.0 * b, 0.0, -3.0 * a],
+            ),
+            plane_edge(
+                Vec3::new(0.0, -a, b),
+                x,
+                2.0,
+                [0.0, -1.0, 0.0],
+                [0.0, -3.0 * b, -3.0 * a],
+            ),
+        ];
+        let tol = 1e-6;
+        let m = [
+            pair_meets(&top[0], &top[2], tol),
+            pair_meets(&top[1], &top[3], tol),
+        ];
+        assert_eq!(m, [Meet::Yes, Meet::Yes]);
+        assert_eq!(decide_sides(m), Err(R::ChamferSidesAmbiguous));
+    }
+
+    #[test]
+    fn a_box_face_has_no_side_pair() {
+        // a box face's four neighbours are the faces beside it: opposite ones are parallel
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let face = [
+            plane_edge(x, y, 10.0, [10.0, 5.0, 0.0], [0.0, 0.0, -10.0]),
+            plane_edge(y, x, 10.0, [5.0, 10.0, 0.0], [0.0, 0.0, -10.0]),
+            plane_edge(-x, y, 10.0, [0.0, 5.0, 0.0], [0.0, 0.0, -10.0]),
+            plane_edge(-y, x, 10.0, [5.0, 0.0, 0.0], [0.0, 0.0, -10.0]),
+        ];
+        let tol = 1e-6;
+        let m = [
+            pair_meets(&face[0], &face[2], tol),
+            pair_meets(&face[1], &face[3], tol),
+        ];
+        assert_eq!(m, [Meet::No, Meet::No]);
+        assert_eq!(decide_sides(m), Err(R::NoTangentEdge));
+    }
+
+    /// The front of a cube (20) under a 2 mm chamfer of its top edge: the bottom and the
+    /// chamfer's plane meet 18 past it, but it is 18 wide and the chamfer 2.8.
+    #[test]
+    fn a_face_under_a_chamfer_is_no_chamfer() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let h = 0.5_f64.sqrt();
+        let bottom = plane_edge(
+            Vec3::new(0.0, 0.0, -1.0),
+            x,
+            20.0,
+            [10.0, 0.0, 0.0],
+            [0.0, 20.0, 0.0],
+        );
+        let chamfer = plane_edge(
+            Vec3::new(0.0, -h, h),
+            x,
+            20.0,
+            [10.0, 0.0, 18.0],
+            [0.0, 2.0, 2.0],
+        );
+        assert_eq!(pair_meets(&bottom, &chamfer, 1e-6), Meet::No);
+        // the chamfer itself, between the top (from y = 2) and the front (from z = 18)
+        let top = plane_edge(
+            Vec3::new(0.0, 0.0, 1.0),
+            x,
+            20.0,
+            [10.0, 2.0, 20.0],
+            [0.0, 18.0, 0.0],
+        );
+        let front = plane_edge(
+            Vec3::new(0.0, -1.0, 0.0),
+            x,
+            20.0,
+            [10.0, 0.0, 18.0],
+            [0.0, 0.0, -18.0],
+        );
+        assert_eq!(pair_meets(&top, &front, 1e-6), Meet::Yes);
+    }
+
+    /// A V groove's flank (from the rim at y = -1 down to the bottom at y = 0, z = -1): the top
+    /// and the other flank meet at the other rim, within the other flank, not past the bottom.
+    #[test]
+    fn a_groove_flank_is_no_chamfer() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let h = 0.5_f64.sqrt();
+        let top = plane_edge(
+            Vec3::new(0.0, 0.0, 1.0),
+            x,
+            20.0,
+            [10.0, -1.0, 0.0],
+            [0.0, -9.0, 0.0],
+        );
+        let other = plane_edge(
+            Vec3::new(0.0, -h, h),
+            x,
+            20.0,
+            [10.0, 0.0, -1.0],
+            [0.0, 1.0, 1.0],
+        );
+        assert_eq!(pair_meets(&top, &other, 1e-6), Meet::No);
+    }
+
+    #[test]
+    fn a_curved_neighbour_is_refused_not_guessed() {
+        let [e0, e1, e2, e3] = box_chamfer();
+        let curved = Across {
+            plane_normal: None,
+            ..e2
+        };
+        let tol = 1e-6;
+        let m = [pair_meets(&e0, &curved, tol), pair_meets(&e1, &e3, tol)];
+        assert_eq!(m, [Meet::Unknown, Meet::No]);
+        assert_eq!(decide_sides(m), Err(R::ChamferSidesUndecided));
+        let not_straight = Across {
+            straight: false,
+            ..e0
+        };
+        assert_eq!(pair_meets(&not_straight, &e2, tol), Meet::Unknown);
     }
 }

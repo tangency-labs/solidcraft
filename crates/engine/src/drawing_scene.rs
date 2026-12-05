@@ -75,19 +75,21 @@
 //! [`title_block_paper`]: solidcraft_doc::drawing::projection_symbol::title_block_paper
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_doc::bom::{Tree, Unlisted};
 use solidcraft_doc::drawing::balloon::{Balloon, RowRead, balloon_rows};
-use solidcraft_doc::drawing::dimension::{self, Dimension};
+use solidcraft_doc::drawing::cutting_line::CuttingLine;
+use solidcraft_doc::drawing::dimension::{self, Dimension, DimensionKind};
 use solidcraft_doc::drawing::note::{Anchor, Note};
-use solidcraft_doc::drawing::view::{FlatOf, ResolvedView, View, ViewKind, ViewPlace};
+use solidcraft_doc::drawing::view::{Cut, FlatOf, ResolvedView, View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing::{Drawing, FillRegionStatus, ResolvedSketchFill, Sheet, SheetSketch, SketchFill, Updates};
 use solidcraft_doc::drawing_view::TangentEdges;
 use solidcraft_doc::{DocError, Document, ModelState, ThreadInfo, expr::ParamDef, ids};
+use solidcraft_feature_drawing::polyline_thin;
 use solidcraft_geom::cell::{Part, Projection};
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame, is_paper_coordinate};
@@ -105,11 +107,12 @@ use solidcraft_render::{FaceAppearance, ProductScene, VisualStyle};
 use solidcraft_sketch::PaperFonts;
 use solidcraft_viewport::surface::OpaqueSurface;
 
+use crate::drawing_dimension_paper::ViewShape;
 use crate::drawing_picture::{PictureRows, over_budget, picture_items, view_parts, view_pictures};
 use crate::drawing_table_paper::SheetTables;
 use crate::drawing_view::{
-    CHORD_MM, Choice, DrawnView, LineRequest, MIN_MODEL_CHORD_MM, PreparedBodies, Shown, ShownSet, Stats, Styles, Unmeasured, ViewSessions, copy_for,
-    drawn_view, paper_lines,
+    CHORD_MM, Choice, DrawnView, LineRequest, MIN_MODEL_CHORD_MM, MeasuredSection, PreparedBodies, Shown, ShownSet, Stats, Styles, Unmeasured,
+    ViewSessions, copy_for, drawn_view, paper_lines,
 };
 use crate::occurrences::DesignHidden;
 use crate::params::bad;
@@ -122,6 +125,8 @@ mod kept;
 use kept::{Kept, KeptFill, KeptLines, KeptSketch};
 pub mod sketch;
 use marks::Mark;
+#[path = "drawing_scene_gdt.rs"]
+pub mod gdt;
 #[path = "drawing_scene_marks.rs"]
 mod marks;
 
@@ -231,6 +236,13 @@ pub struct DimensionState {
     pub drawn: bool,
     /// Why not, when its status doesn't say.
     pub why: Option<String>,
+}
+
+/// Whether `group` has nothing to draw because what it would draw is refused (`why`): a note whose
+/// text can't be set. It is left out of the scene and isn't drawn, so its state never reads drawn
+/// with nothing on paper.
+fn left_blank(group: &Group, why: Option<&str>) -> bool {
+    group.items.is_empty() && why.is_some()
 }
 
 /// One note of a sheet scene: on a view (or what it shows), or on the sheet itself.
@@ -583,6 +595,73 @@ pub fn sheet_id(drawing: &Drawing, named: &str, cmd: &str) -> Result<u64> {
     drawing.sheets.get(at).map(|sheet| sheet.id).ok_or_else(|| bad(cmd, format!("no sheet `{named}`")))
 }
 
+/// View `id` of `d`'s box and lines as its sheet draws them ([`built_sheet`]), centred on the view, and
+/// the boxes of the other views on its sheet from its centre ([`neighbours`]): each as the page last
+/// drew it while it would draw it so now ([`Cache::fresh`]), or else drawn now. What a dimension laid
+/// out alone keeps clear of, as on its sheet ([`ViewShape`]). None when it can't be read.
+pub(crate) fn view_shape_now(s: &Session, d: &Drawing, id: u64) -> Option<ShapeNow> {
+    let (boundary, lines) = drawn_now(s, d, id)?;
+    let sheet = d.view(id)?.sheet;
+    let boxes: Vec<(u64, Vec2, Option<Aabb2>)> = resolved_on(d, sheet)
+        .ok()?
+        .into_iter()
+        .map(|(other, _, centre)| (other, centre, if other == id { boundary } else { drawn_now(s, d, other).and_then(|(b, _)| b) }))
+        .collect();
+    Some(ShapeNow { boundary, lines, neighbours: neighbours(id, &boxes) })
+}
+
+/// View `id` of `d`'s box and lines as [`view_shape_now`] reads them.
+fn drawn_now(s: &Session, d: &Drawing, id: u64) -> Option<(Option<Aabb2>, Option<Arc<Group>>)> {
+    let view = DrawnView::new(s, d.resolve_view(id).ok()?);
+    // As the sheet: the page's lines are of the design as it places its parts, with no move pending.
+    if s.pending_moves.is_empty() && s.drawing_scenes.drawing == Some(d.id) {
+        let cache = &s.drawing_scenes;
+        let state = s.world_state().ok()?;
+        let kept = cache.views.get(&id).filter(|entry| !entry.retold && cache.fresh(id, &state, &view));
+        if let Some(entry) = kept.filter(|_| ViewSessions::new(s).choice(&view).is_placed()) {
+            return Some((entry.drawn.boundary, entry.drawn.group.clone()));
+        }
+    }
+    let copy = (!s.pending_moves.is_empty()).then(|| designed(s));
+    let s = copy.as_ref().unwrap_or(s);
+    let mut sessions = ViewSessions::new(s);
+    let choice = sessions.choice(&view);
+    let drawn = match sessions.drawing(&choice) {
+        Ok((from, failing)) => draw(from, failing, &crate::drawing_view::shown(from), &mut PreparedBodies::default(), None, id, &view),
+        Err(why) => draw(s, &[], &Err(why), &mut PreparedBodies::default(), None, id, &view),
+    };
+    Some((drawn.boundary, drawn.group))
+}
+
+/// A view's box and lines and its neighbours' boxes read by [`view_shape_now`].
+pub(crate) struct ShapeNow {
+    boundary: Option<Aabb2>,
+    lines: Option<Arc<Group>>,
+    neighbours: Vec<Aabb2>,
+}
+
+impl ShapeNow {
+    /// What a dimension on the view keeps clear of; nothing when there is none.
+    pub(crate) fn shape(this: Option<&ShapeNow>) -> ViewShape<'_> {
+        this.map_or_else(ViewShape::default, |now| ViewShape { boundary: now.boundary, lines: now.lines.as_deref(), neighbours: &now.neighbours })
+    }
+}
+
+/// The boxes of the views of `boxes` (each its id, its centre on the sheet and its box from there, or
+/// none) other than `view`, on paper from `view`'s centre, in `boxes`' order: what an ordinate set on
+/// `view` keeps off ([`ViewShape::neighbours`]), as Check Drawing compares them. None when `view` isn't
+/// among them.
+fn neighbours(view: u64, boxes: &[(u64, Vec2, Option<Aabb2>)]) -> Vec<Aabb2> {
+    let Some(&(_, centre, _)) = boxes.iter().find(|(id, ..)| *id == view) else { return Vec::new() };
+    let others = boxes.iter().filter(|(id, ..)| *id != view);
+    others.filter_map(|(_, at, b)| b.filter(|b| !b.is_empty()).map(|b| Aabb2 { min: b.min + (*at - centre), max: b.max + (*at - centre) })).collect()
+}
+
+/// [`neighbours`] of each of the views of `boxes`, by id.
+fn all_neighbours(boxes: &[(u64, Vec2, Option<Aabb2>)]) -> BTreeMap<u64, Vec<Aabb2>> {
+    boxes.iter().map(|(id, ..)| (*id, neighbours(*id, boxes))).collect()
+}
+
 /// The last drawn boundary relative to the view centre, when available for a thumbnail.
 pub fn cached_view_boundary(s: &Session, drawing: u64, view: u64) -> Option<Aabb2> {
     let cache = &s.drawing_scenes;
@@ -597,7 +676,9 @@ pub fn cached_view_boundary(s: &Session, drawing: u64, view: u64) -> Option<Aabb
 /// says why; the sheet is refused only when it can't be drawn at all. This writes nothing to the
 /// provider cache: [`as_shown`] records an automatic drawing's views ([`record_built`]).
 pub fn build(s: &Session, drawing: &Drawing, sheet: u64) -> Result<SheetScene> {
-    Ok(built_sheet(s, drawing, sheet)?.scene)
+    let mut prepared = None;
+    let mut sections = SectionCaches::default();
+    Ok(built_sheet(s, drawing, sheet, false, &mut prepared, &mut sections)?.scene)
 }
 
 /// One view [`build`] drew, in the shape [`finish_view`] keeps it.
@@ -621,9 +702,29 @@ struct BuiltSheet {
     recorded: Vec<RecordedView>,
 }
 
-fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64) -> Result<BuiltSheet> {
+/// [`build`]'s sheet. With `kept`, a view the provider cache holds as it draws now, from the model
+/// as it is, is taken as it was last drawn instead of being drawn again: a command that reads a
+/// sheet the window has drawn projects nothing (#25781). The lines are the ones drawing it again
+/// would give, as a view's job draws as [`build`] does. A view whose reason was replaced since it
+/// was drawn is drawn again, so the read says all that drawing it says.
+fn built_sheet(
+    s: &Session,
+    drawing: &Drawing,
+    sheet: u64,
+    kept: bool,
+    lent_prepared: &mut Option<Box<PreparedBodies>>,
+    lent_sections: &mut SectionCaches,
+) -> Result<BuiltSheet> {
     let record = sheet_of(drawing, sheet)?;
     let on = views_on(s, drawing, sheet)?;
+    // The views kept are of the design as it places its parts, with no move pending.
+    let cache = Some(&s.drawing_scenes).filter(|cache| kept && s.pending_moves.is_empty() && cache.drawing == Some(drawing.id));
+    let standing = cache.and_then(|_| s.world_state().ok());
+    let last_drawn = |id: u64, view: &DrawnView, choice: &Choice| {
+        let (cache, state) = (cache?, standing.as_ref()?);
+        let entry = cache.views.get(&id).filter(|entry| !entry.retold)?;
+        (choice.is_placed() && cache.fresh(id, state, view)).then(|| (entry.drawn.clone(), entry.shows.clone()))
+    };
     // Where the design places its parts, as the provider draws them.
     let from_copy = !s.pending_moves.is_empty();
     let copy = from_copy.then(|| designed(s));
@@ -631,10 +732,11 @@ fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64) -> Result<BuiltSheet>
     // Worked out once for the sheet for each state of the assembly its views draw (#13048): every
     // view of that state draws from the same one, and lends the next the bodies it prepared for exact
     // lines (#13218). Each view's lines are placed as they are drawn, so at most one view's are held
-    // beside the scene.
+    // beside the scene. For placed views, borrow and return the drawing's `PreparedBodies` so a
+    // later scale or style edit reuses prepared bodies and scale-independent HLR drawings.
     let mut sessions = ViewSessions::new(s);
     let mut shown: BTreeMap<Choice, std::result::Result<ShownSet, Unmeasured>> = BTreeMap::new();
-    let mut prepared: BTreeMap<Choice, PreparedBodies> = BTreeMap::new();
+    let mut other_prepared: BTreeMap<Choice, PreparedBodies> = BTreeMap::new();
     // What each view drew its lines from, kept as it is drawn (the lines themselves aren't): the
     // state of the assembly it draws, and its bodies.
     let mut owners = Vec::new();
@@ -644,9 +746,35 @@ fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64) -> Result<BuiltSheet>
         let (lines, shows) = match sessions.drawing(&choice) {
             Ok((from, failing)) => {
                 let shown = shown.entry(choice.clone()).or_insert_with(|| crate::drawing_view::shown(from));
-                (draw(from, failing, shown, prepared.entry(choice.clone()).or_default(), *id, view), SourceKey::of(shown))
+                match last_drawn(*id, view, &choice) {
+                    Some(kept) => kept,
+                    None => {
+                        #[cfg(test)]
+                        built_views::count();
+                        let use_placed = choice.is_placed() && !from_copy;
+                        let drawn = if use_placed {
+                            if let Some(cut) = &view.cut {
+                                let mut scratch = PreparedBodies::default();
+                                if kept {
+                                    let mut section = lent_sections.take(*id, cut);
+                                    let drawn = draw(from, failing, shown, &mut scratch, Some(&mut section), *id, view);
+                                    lent_sections.keep(*id, section);
+                                    drawn
+                                } else {
+                                    draw(from, failing, shown, &mut scratch, None, *id, view)
+                                }
+                            } else {
+                                let placed_prepared = lent_prepared.get_or_insert_with(Box::default);
+                                draw(from, failing, shown, placed_prepared.as_mut(), None, *id, view)
+                            }
+                        } else {
+                            draw(from, failing, shown, other_prepared.entry(choice.clone()).or_default(), None, *id, view)
+                        };
+                        (drawn, SourceKey::of(shown))
+                    }
+                }
             }
-            Err(why) => (draw(s, &[], &Err(why), &mut PreparedBodies::default(), *id, view), None),
+            Err(why) => (draw(s, &[], &Err(why), &mut PreparedBodies::default(), None, *id, view), None),
         };
         owners.extend(lines.owners.clone().map(|of| (*id, choice, of)));
         drawn.push((*id, *centre, lines, shows));
@@ -664,7 +792,13 @@ fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64) -> Result<BuiltSheet>
     let frames: BTreeMap<u64, ViewFrame> = assembly.placed.iter().map(|(view, (frame, _))| (*view, *frame)).collect();
     let wanted = dimensions_on(drawing, on.iter().map(|(id, ..)| *id));
     let group = |view: u64| on.binary_search_by_key(&view, |(id, ..)| *id).ok().and_then(|at| on.get(at)).map(|(_, v, _)| v.line_group.value);
-    let dimensions = draw_dimensions(s, Some(&mut sessions), drawing, &wanted, |view| Some((*frames.get(&view)?, group(view)?)), true);
+    let boxes: Vec<_> = drawn.iter().map(|(id, centre, lines, _)| (*id, *centre, lines.boundary)).collect();
+    let near = all_neighbours(&boxes);
+    let shape = |view: u64| {
+        let neighbours = near.get(&view).map_or(&[][..], Vec::as_slice);
+        drawn.iter().find(|(id, ..)| *id == view).map_or_else(ViewShape::default, |(_, _, lines, _)| lines.shape(neighbours))
+    };
+    let dimensions = draw_dimensions(s, Some(&mut sessions), drawing, &wanted, |view| Some((*frames.get(&view)?, group(view)?)), shape, true);
     assembly.add_dimensions(dimensions.iter());
     // Kept for recording through a view the sheet placed only: another's were read without a frame.
     let mut read: BTreeMap<u64, (Vec<Annotation>, Vec<DrawnDimension>)> = BTreeMap::new();
@@ -684,12 +818,12 @@ fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64) -> Result<BuiltSheet>
     }
     marks.sort_by_key(|mark| (matches!(mark.kind, ObjectKind::CentreLine), mark.object));
     let local_marks = marks.clone();
-    for mut mark in marks {
+    for mark in &mut marks {
         if let (Some(group), Some((_, centre))) = (&mark.group, assembly.placed.get(&mark.view)) {
             mark.group = Some(moved(group, *centre));
         }
-        assembly.add_centre_annotation(mark);
     }
+    assembly.add_centre_annotations(marks);
     assembly.add_labels(&labels);
     // Tables paint in their own band, under the sheet's own notes, so a note placed on one stays readable.
     let tables = assembly.add_tables(&tables);
@@ -749,6 +883,25 @@ fn built_sheet(s: &Session, drawing: &Drawing, sheet: u64) -> Result<BuiltSheet>
     Ok(BuiltSheet { scene, recorded })
 }
 
+/// Counts the views [`built_sheet`] draws on this thread, for tests of what it takes from the cache.
+#[cfg(test)]
+pub(crate) mod built_views {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DRAWN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        DRAWN.with(|drawn| drawn.set(drawn.get() + 1));
+    }
+
+    /// The views drawn since the last ask.
+    pub(crate) fn take() -> usize {
+        DRAWN.with(|drawn| drawn.replace(0))
+    }
+}
+
 /// Keeps what an automatic [`build`] drew in the cache [`standing`] reads, as [`finish_view`] keeps a
 /// view a job drew: its lines, what they show, its centre annotations, and its dimensions and notes.
 /// `drawing.status` stays a read: the views really were drawn from this model, and the sheet page
@@ -768,7 +921,7 @@ fn record_built(s: &mut Session, d: &Drawing, recorded: Vec<RecordedView>) {
             cache.serial = cache.serial.wrapping_add(1);
             let serial = cache.serial;
             let pixels = cache.views.remove(&id).map(|e| e.pixels).unwrap_or_default();
-            cache.views.insert(id, Entry { state: state.clone(), shows, view, drawn, marks, serial, pixels });
+            cache.views.insert(id, Entry { state: state.clone(), shows, view, drawn, marks, serial, pixels, retold: false });
         }
         let Some(view_serial) = cache.views.get(&id).map(|e| e.serial) else { continue };
         cache.serial = cache.serial.wrapping_add(1);
@@ -780,7 +933,29 @@ fn record_built(s: &mut Session, d: &Drawing, recorded: Vec<RecordedView>) {
 /// deferred drawing, what its last [`update`] allows, with what that leaves behind listed.
 pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> {
     if d.updates == Updates::Automatic {
-        let built = built_sheet(s, d, sheet)?;
+        // The cache is brought to the model as it is first, so a view that still shows the same
+        // is read from it and not drawn again.
+        if let (Ok(on), Ok(state)) = (views_on(s, d, sheet), s.world_state()) {
+            catch_up(s, d, on.iter().map(|(id, ..)| *id), &state);
+        }
+        // Borrow the drawing's prepared bodies and scale-independent HLR drawings (and per-section
+        // cut caches) so scale or style edits reuse them instead of re-preparing and re-projecting.
+        let reuse = s.pending_moves.is_empty() && s.drawing_scenes.drawing == Some(d.id);
+        let mut lent_prepared = if reuse { s.drawing_scenes.prepared.take() } else { None };
+        let mut lent_sections = if reuse { std::mem::take(&mut s.drawing_scenes.section_prepared) } else { SectionCaches::default() };
+        if let (Some(prepared), Ok(state)) = (lent_prepared.as_mut(), s.world_state()) {
+            prepared.carry(&state);
+        }
+        let result = built_sheet(s, d, sheet, true, &mut lent_prepared, &mut lent_sections);
+        if reuse {
+            if let Some(mut prepared) = lent_prepared {
+                prepared.rest();
+                s.drawing_scenes.prepared = Some(prepared);
+            }
+            lent_sections.prune(d);
+            s.drawing_scenes.section_prepared = lent_sections;
+        }
+        let built = result?;
         record_built(s, d, built.recorded);
         return Ok(built.scene);
     }
@@ -932,6 +1107,18 @@ struct Drawn {
     why: Option<String>,
     /// A section view's hatching ([`ViewState::hatches`]).
     hatches: Vec<HatchState>,
+    /// Paper chord tolerance (`mm`) used to draw this view's curves, when drawn from model lines.
+    /// Used only if the view or its sheet exceeds [`MAX_RECORDS`] to simplify dense polyline runs
+    /// to the same paper chord bound used for analytic conics.
+    chord_mm: Option<f64>,
+}
+
+impl Drawn {
+    /// What it draws, for its dimensions to keep clear of: its box and its lines, centred on the view,
+    /// with the other views' boxes on its sheet, `neighbours` ([`neighbours`]).
+    fn shape<'a>(&'a self, neighbours: &'a [Aabb2]) -> ViewShape<'a> {
+        ViewShape { boundary: self.boundary, lines: self.group.as_deref(), neighbours }
+    }
 }
 
 /// What drew each item of a view's group: for a stroke, the body (its index among `bodies`) and what
@@ -960,6 +1147,9 @@ struct DrawnDimension {
     /// Whether its text waits for a font to fall back to: [`extract`] reads it again until it doesn't.
     pending: bool,
     layout: crate::drawing_dimension_paper::Layout,
+    /// The other views' boxes an ordinate set was laid out to keep off ([`ViewShape::neighbours`]): when
+    /// they move or change, it is laid out again. None for anything else.
+    neighbours: Vec<Aabb2>,
 }
 
 /// What a view's dimensions path reads: a dimension, a note that moves with the view (and the view),
@@ -1007,29 +1197,31 @@ impl Annotation {
     }
 
     /// Whether what it shows reads the document as well as the model, so it is read again after any
-    /// change to it: a note's text with a field reads the drawing's and the design's fields, and a
+    /// change to it: a note's text with a field reads the drawing's and the design's fields, a hardware callout's its
+    /// drawing's unit and language, and a
     /// balloon's number its parts list and the design's parts.
     fn reads_document(&self) -> bool {
         match self {
             Annotation::Dimension(_) => false,
-            Annotation::Note(note, _) => note.content.0.iter().any(|part| matches!(part, Part::Field { .. })),
+            Annotation::Note(note, _) => note.hardware.is_some() || note.content.0.iter().any(|part| matches!(part, Part::Field { .. })),
             Annotation::Balloon(_) => true,
         }
     }
 }
 
 /// What a drawing's dimensions read and are set in: its units (the design's, when it follows them),
-/// its language and its font. A dimension drawn in other ones is read again.
+/// how it writes a length, its language and its font. A dimension drawn in other ones is read again.
 #[derive(Clone, Debug, PartialEq)]
 struct Lettering {
     units: String,
+    length_format: solidcraft_doc::drawing::length_format::LengthFormat,
     language: String,
     font: String,
 }
 
 impl Lettering {
     fn of(s: &Session, d: &Drawing) -> Lettering {
-        Lettering { units: s.doc.drawing_units(d).to_string(), language: d.language.clone(), font: d.font.clone() }
+        Lettering { units: s.doc.drawing_units(d).to_string(), length_format: d.length_format, language: d.language.clone(), font: d.font.clone() }
     }
 }
 
@@ -1045,6 +1237,7 @@ fn draw(
     failing: &[String],
     shown: &std::result::Result<ShownSet, Unmeasured>,
     prepared: &mut PreparedBodies,
+    section_prepared: Option<&mut SectionPrepared>,
     id: u64,
     view: &DrawnView,
 ) -> Drawn {
@@ -1052,7 +1245,11 @@ fn draw(
         return draw_flat(s, id, view, of);
     }
     // What the view chooses to show ([`crate::drawing_view::measured`]), and its reference parts' reach.
-    let measured = crate::drawing_view::measured(shown, view).map(|(set, extents)| {
+    let (section_hlr, section_measured) = match section_prepared {
+        Some(section) => (Some(section.prepared.as_mut()), Some(&mut section.measured)),
+        None => (None, None),
+    };
+    let measured = crate::drawing_view::measured_with_section(shown, view, section_measured).map(|(set, extents)| {
         let around = crate::drawing_view::shows(&set, &view.drawn(), &extents, view.reference_shown_percent);
         (set, extents, around)
     });
@@ -1069,7 +1266,17 @@ fn draw(
         (Some(state), Some(uncut)) => Some(format!("{state}; {uncut}")),
         (state, uncut) => state.or(uncut),
     };
-    let none = |status| Drawn { group: None, status, stats: None, boundary, frame: None, owners: None, why: why.clone(), hatches: Vec::new() };
+    let none = |status| Drawn {
+        group: None,
+        status,
+        stats: None,
+        boundary,
+        frame: None,
+        owners: None,
+        why: why.clone(),
+        hatches: Vec::new(),
+        chord_mm: None,
+    };
     let styles = Styles::from(&view.view);
     let not_drawable = crate::drawing_view::not_cut_yet(view).or_else(|| crate::drawing_view::not_detailed_yet(view));
     if let Some(why) = not_drawable.or_else(|| crate::drawing_view::not_drawable_apart(view)) {
@@ -1080,9 +1287,17 @@ fn draw(
         Ok(measured) => measured,
         Err(why) => return none(Status::Placeholder(why)),
     };
-    // A section's cut bodies are its own: the sheet's other views keep sharing theirs.
+    // A section's cut bodies are its own: the sheet's other views keep sharing theirs. When a
+    // per-view section cache is lent, carry it onto this cut state so unchanged cut bodies keep
+    // their prepared HLR definitions and scale-independent projections across scale/style edits.
     let mut own = PreparedBodies::default();
-    let prepared = if view.cut.is_some() { &mut own } else { prepared };
+    let prepared = if view.cut.is_some() {
+        let target = section_hlr.unwrap_or(&mut own);
+        target.carry(&set.state);
+        target
+    } else {
+        prepared
+    };
     let tangent_edges = view.tangent_edges.value == TangentEdges::Show;
     // The margin keeps the mesh's chord at or above its floor once divided back by the factor.
     let chord_mm = CHORD_MM.max(MIN_MODEL_CHORD_MM * view.scale.value.factor() * (1.0 + 1e-9));
@@ -1154,6 +1369,9 @@ fn draw(
                 })
                 .collect();
             if group.records() > MAX_RECORDS {
+                group = simplify_view_group(&group, request.chord_mm);
+            }
+            if group.records() > MAX_RECORDS {
                 return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
             }
             let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items }));
@@ -1166,10 +1384,81 @@ fn draw(
                 owners,
                 why: says,
                 hatches,
+                chord_mm: Some(request.chord_mm),
             }
         }
         Err(e) => none(Status::Failed(reason(e))),
     }
+}
+
+/// Simplifies contiguous `Seg2::Line` runs inside a view group's strokes to within `chord_mm`
+/// on paper using iterative Ramer-Douglas-Peucker, preserving exact endpoints, non-line segments,
+/// closed loops, and item indices (so `Owners` stays aligned).
+fn simplify_view_group(group: &Group, chord_mm: f64) -> Group {
+    if !(chord_mm.is_finite() && chord_mm > 0.0) {
+        return group.clone();
+    }
+    let items = group
+        .items
+        .iter()
+        .map(|item| match item {
+            Item::Stroke { path, closed, width_mm, pattern } => {
+                Item::Stroke { path: simplify_stroke_path(path, chord_mm), closed: *closed, width_mm: *width_mm, pattern: pattern.clone() }
+            }
+            other => other.clone(),
+        })
+        .collect();
+    Group { object: group.object, kind: group.kind, items }
+}
+
+/// Simplifies each maximal contiguous run of connected `Seg2::Line` segments in `path` within
+/// `tol` mm, leaving all other segment kinds untouched.
+fn simplify_stroke_path(path: &[Seg2], tol: f64) -> Vec<Seg2> {
+    if path.len() < 2 {
+        return path.to_vec();
+    }
+    let mut out = Vec::with_capacity(path.len());
+    let mut run: Vec<Vec2> = Vec::new();
+    let flush = |run: &mut Vec<Vec2>, out: &mut Vec<Seg2>| {
+        if run.len() >= 2 {
+            let kept = simplify_line_run(run, tol);
+            for w in kept.windows(2) {
+                if let [a, b] = *w {
+                    out.push(Seg2::Line { a, b });
+                }
+            }
+        }
+        run.clear();
+    };
+    for &seg in path {
+        if let Seg2::Line { a, b } = seg {
+            if let Some(&last) = run.last() {
+                if last.dist(a) <= solidcraft_geom::EPS {
+                    run.push(b);
+                } else {
+                    flush(&mut run, &mut out);
+                    run.push(a);
+                    run.push(b);
+                }
+            } else {
+                run.push(a);
+                run.push(b);
+            }
+        } else {
+            flush(&mut run, &mut out);
+            out.push(seg);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// Iterative Ramer-Douglas-Peucker simplification of a polyline `pts` within `tol` mm
+/// ([`polyline_thin::kept`]): keeps the exact first and last points, and a closed loop never
+/// collapses to a single point.
+fn simplify_line_run(pts: &[Vec2], tol: f64) -> Vec<Vec2> {
+    let flat: Vec<[f64; 2]> = pts.iter().map(|p| [p.x, p.y]).collect();
+    polyline_thin::kept(&flat, tol, solidcraft_geom::EPS).into_iter().filter_map(|i| pts.get(i).copied()).collect()
 }
 
 /// A wall on the cutting plane can merge with the surrounding cut face. Draw its lost
@@ -1270,7 +1559,8 @@ fn draw_flat(s: &Session, id: u64, view: &ResolvedView, of: &FlatOf) -> Drawn {
     let flat = crate::drawing_view::flat(s, of, view.rotation, CMD);
     let placing = crate::drawing_view::flat_measured(&flat);
     let boundary = crate::drawing_view::placed(view, placing, Vec2::ZERO, CMD).ok().map(|placed| placed.boundary);
-    let none = |status| Drawn { group: None, status, stats: None, boundary, frame: None, owners: None, why: None, hatches: Vec::new() };
+    let none =
+        |status| Drawn { group: None, status, stats: None, boundary, frame: None, owners: None, why: None, hatches: Vec::new(), chord_mm: None };
     if let Some(why) = crate::drawing_view::not_drawable_flat(view) {
         return none(Status::Failed(why.into()));
     }
@@ -1295,6 +1585,7 @@ fn draw_flat(s: &Session, id: u64, view: &ResolvedView, of: &FlatOf) -> Drawn {
         owners: None,
         why: None,
         hatches: Vec::new(),
+        chord_mm: Some(CHORD_MM),
     }
 }
 
@@ -1328,13 +1619,15 @@ fn view_turn(d: &Drawing, view: u64) -> f64 {
 
 /// The records of `wanted` read once, each by its kind on the session its view draws from
 /// ([`read_with`]), each drawn through its view's frame (`None`: its view isn't drawn), in its line
-/// group, in `wanted`'s order. A record that can't be read says so instead.
-fn draw_dimensions(
+/// group, clear of what its view draws (`shape`, as an ordinate set keeps), in `wanted`'s order. A
+/// record that can't be read says so instead.
+fn draw_dimensions<'a>(
     s: &Session,
     mut sessions: Option<&mut ViewSessions>,
     d: &Drawing,
     wanted: &[Annotation],
     frame: impl Fn(u64) -> Option<(ViewFrame, LineGroup)>,
+    shape: impl Fn(u64) -> ViewShape<'a>,
     wait: bool,
 ) -> Vec<DrawnDimension> {
     let records: Vec<&Arc<Dimension>> = wanted.iter().filter_map(|a| if let Annotation::Dimension(r) = a { Some(r) } else { None }).collect();
@@ -1350,9 +1643,10 @@ fn draw_dimensions(
             // On a view that draws none of the model's edges, it has no place to draw.
             let placed = !d.view(record.view).is_some_and(|view| crate::drawing_view::no_model_edges(view).is_some());
             let rotation = view_turn(d, record.view);
-            let paper = frame(record.view)
-                .filter(|_| placed)
-                .and_then(|(frame, lines)| crate::drawing_dimension_paper::paper_group(record, resolved, &frame, rotation, lines, &lettering));
+            let paper = frame(record.view).filter(|_| placed).and_then(|(frame, lines)| {
+                crate::drawing_dimension_paper::paper_group(record, resolved, &frame, rotation, lines, &lettering, shape(record.view))
+            });
+            let neighbours = if keeps_off_views(record) { shape(record.view).neighbours.to_vec() } else { Vec::new() };
             let drawn = |group, fonts, why, pending, layout| DrawnDimension {
                 dimension: record.id,
                 view: record.view,
@@ -1364,6 +1658,7 @@ fn draw_dimensions(
                 why,
                 pending,
                 layout,
+                neighbours: neighbours.clone(),
             };
             match paper {
                 Some(paper) => drawn(Some(Arc::new(paper.group)), paper.fonts, paper.why, paper.pending, paper.layout),
@@ -1387,6 +1682,7 @@ fn draw_dimensions(
                 why: None,
                 pending: false,
                 layout: Default::default(),
+                neighbours: Vec::new(),
             }
         }
     };
@@ -1403,6 +1699,11 @@ fn draw_dimensions(
         }
     }
     lines
+}
+
+/// Whether `record` is laid out to keep off the other views on its sheet: an ordinate set.
+fn keeps_off_views(record: &Dimension) -> bool {
+    matches!(record.kind, DimensionKind::Ordinate { .. })
 }
 
 /// The dimensions, notes and balloons of `d` a sheet shows as they last were, by id with their kind:
@@ -1449,16 +1750,18 @@ fn drawn_notes(
             why: None,
             pending: false,
             layout: Default::default(),
+            neighbours: Vec::new(),
         };
         // A leader on a view that draws none of the model's edges has no place to end.
         if note.paths().next().is_some() && d.view(view).and_then(crate::drawing_view::no_model_edges).is_some() {
             return DrawnDimension { why: Some(NO_PLACE.to_string()), ..base };
         }
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return base };
-        let text =
-            d.sheet_of(&note.anchor).and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content)).pop()).unwrap_or_default();
-        let tips: Vec<Vec2> =
-            std::iter::once(&resolved.anchor).chain(&resolved.branches).filter_map(|end| end.point).map(|p| frame.to_paper(p)).collect();
+        // A hardware callout says what its hole's record says now; lost, it keeps the text it had.
+        let text = crate::drawing_hardware_callout::text(s, d, note).unwrap_or_else(|| {
+            d.sheet_of(&note.anchor).and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content)).pop()).unwrap_or_default()
+        });
+        let tips = crate::drawing_note_paper::note_tips(s, d, note, resolved, &frame, "drawing.scene");
         // Centred on the view, as its frame is: the scene moves it to the view's centre.
         let paper = crate::drawing_note_paper::note_group(note, &text, &tips, LineKind::Thin.width_mm(group), lettering);
         DrawnDimension { group: Some(Arc::new(paper.group)), fonts: paper.fonts, why: paper.why, pending: paper.pending, ..base }
@@ -1503,6 +1806,7 @@ fn drawn_balloons(
             why,
             pending: false,
             layout: Default::default(),
+            neighbours: Vec::new(),
         };
         // Its leader ends on the model, which a view that draws none of its edges has no place for.
         if d.view(view).and_then(crate::drawing_view::no_model_edges).is_some() {
@@ -1574,7 +1878,7 @@ fn sheet_texts(s: &Session, d: &Drawing, sheet: u64, lettering: &Lettering, wait
     let Some(at) = d.sheets.iter().position(|one| one.id == sheet).filter(|_| !on.is_empty() || !tags.is_empty()) else {
         return (Vec::new(), false);
     };
-    let line_mm = LineKind::Thin.width_mm(d.sheets.get(at).and_then(|one| one.line_group).unwrap_or(d.line_group));
+    let line_mm = sheet_note_line_mm(d, at);
     let fonts = PaperFonts::new(&lettering.font, &lettering.language, wait);
     let mut pending = false;
     let mut set = |object: u64, paper: crate::drawing_dimension_paper::OnPaper| {
@@ -1610,6 +1914,8 @@ struct SetLabel {
     why: Option<String>,
     /// A detail view's mark on its parent: its boundary and its letter.
     mark: Option<DetailMark>,
+    /// A section view's cutting line on its parent: its points, its arrows and its letter.
+    cut: Option<SectionCut>,
 }
 
 /// What a detail view draws on its parent: the outline of its region, thin, and its letter beside
@@ -1626,11 +1932,26 @@ struct DetailMark {
     half: Vec2,
 }
 
+/// What a section view draws on its parent: its cutting line through the parent's plane, an arrow
+/// at each end pointing the arrows' way, and its letter past each arrow (ISO 128-30).
+#[derive(Clone, Debug, PartialEq)]
+struct SectionCut {
+    parent: u64,
+    line: CuttingLine,
+    line_group: LineGroup,
+    letter: Group,
+    fonts: Vec<Font>,
+    half: Vec2,
+}
+
 /// Where a detail's letter sits, from its outline's centre: up and to the right, as a reader looks
 /// for it.
 const MARK_DIRECTION: f64 = std::f64::consts::FRAC_PI_4;
 /// The gap between a detail's outline and its letter, in paper millimetres.
 const MARK_GAP_MM: f64 = 2.0;
+/// The gap between a section's cutting line's arrows and their letters, past the arrows' tips, in
+/// paper millimetres.
+const CUT_GAP_MM: f64 = 2.0;
 
 /// The labels `views` of `d` draw, in their order ([`Drawing::label_text`]), set in `lettering`; and
 /// whether a text waits for a font to fall back to, which only the window's sheet leaves to the
@@ -1648,7 +1969,18 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
         pending |= paper.pending;
         let mark = detail_mark(d, view, &fonts);
         pending |= mark.as_ref().is_some_and(|(_, waits)| *waits);
-        SetLabel { view, group: paper.group, fonts: paper.fonts, half, offset, why: paper.why, mark: mark.map(|(mark, _)| mark) }
+        let cut = section_cut(d, view, &fonts);
+        pending |= cut.as_ref().is_some_and(|(_, waits)| *waits);
+        SetLabel {
+            view,
+            group: paper.group,
+            fonts: paper.fonts,
+            half,
+            offset,
+            why: paper.why,
+            mark: mark.map(|(mark, _)| mark),
+            cut: cut.map(|(cut, _)| cut),
+        }
     };
     let labels = texts.into_iter().map(&mut set).collect();
     (labels, pending)
@@ -1672,6 +2004,19 @@ fn detail_mark(d: &Drawing, view: u64, fonts: &PaperFonts) -> Option<(DetailMark
         half,
     };
     Some((mark, paper.pending))
+}
+
+/// Section view `view`'s cutting line on its parent, its letter set in `fonts`, and whether that text
+/// waits for a font: none for any other view, or one whose letter isn't shown.
+fn section_cut(d: &Drawing, view: u64, fonts: &PaperFonts) -> Option<(SectionCut, bool)> {
+    let record = d.view(view)?;
+    let ViewKind::Section { parent, line } = &record.kind else { return None };
+    let label = record.label.as_ref().filter(|label| label.shown && label.show_letter)?;
+    let resolved = d.resolve_view(view).ok()?;
+    let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, fonts);
+    let cut =
+        SectionCut { parent: *parent, line: line.clone(), line_group: resolved.line_group.value, letter: paper.group, fonts: paper.fonts, half };
+    Some((cut, paper.pending))
 }
 
 /// Where a label `half` in size sits from its view's centre: at its `offset`, else centred over the
@@ -1701,7 +2046,7 @@ fn label_place(offset: Option<Vec2>, half: Vec2, boundary: Option<Aabb2>, beside
 /// view's own annotations, drawn here through the view's frame, each on its session in `sessions`, as
 /// the sheet draws them.
 pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, id: u64, placed: &crate::drawing_view::OnSheet) -> Option<Aabb2> {
-    let lettering = Lettering { units: String::new(), language: d.language.clone(), font: d.font.clone() };
+    let lettering = Lettering { units: String::new(), length_format: d.length_format, language: d.language.clone(), font: d.font.clone() };
     let (labels, _) = view_labels(d, d.view(id).into_iter(), &lettering, false);
     let label = labels.into_iter().find(|label| !label.group.items.is_empty())?;
     let centre = d.view_centre(id).ok()?;
@@ -1709,7 +2054,11 @@ pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, i
     let beside = match d.resolve_view(id) {
         Ok(view) if !wanted.is_empty() => {
             let frame = crate::drawing_view::view_frame(&view, &placed.extents.model, Vec2::ZERO, CMD).ok();
-            let drawn = draw_dimensions(s, Some(sessions), d, &wanted, |_| Some((frame?, view.line_group.value)), false);
+            // An ordinate set keeps clear of the view's lines, as on the sheet: read only for one.
+            let ordinate = |a: &Annotation| matches!(a, Annotation::Dimension(r) if matches!(r.kind, DimensionKind::Ordinate { .. }));
+            let lines = if wanted.iter().any(ordinate) { view_shape_now(s, d, id) } else { None };
+            let shape = |_| ShapeNow::shape(lines.as_ref());
+            let drawn = draw_dimensions(s, Some(sessions), d, &wanted, |_| Some((frame?, view.line_group.value)), shape, false);
             drawn.iter().filter_map(|one| Some(group_bounds(one.group.as_deref()?, &one.fonts))).collect()
         }
         _ => Vec::new(),
@@ -1717,6 +2066,12 @@ pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, i
     let boundary = Aabb2 { min: placed.boundary.min - centre, max: placed.boundary.max - centre };
     let at = centre + label_place(label.offset, label.half, Some(boundary), &beside);
     Some(group_bounds(&moved(&label.group, at), &label.fonts))
+}
+
+/// How wide a note or a revision tag on sheet `at` of `d` draws its lines: its sheet's line group's
+/// thin lines, or the drawing's.
+pub(crate) fn sheet_note_line_mm(d: &Drawing, at: usize) -> f64 {
+    LineKind::Thin.width_mm(d.sheets.get(at).and_then(|one| one.line_group).unwrap_or(d.line_group))
 }
 
 /// The dimensions, the notes and the balloons of `views` of `d`, by view and id.
@@ -1753,8 +2108,7 @@ struct Assembly {
     dimensions: Vec<DimensionState>,
     notes: Vec<NoteState>,
     annotation_failures: Vec<AnnotationFailure>,
-    gap_obstacles: solidcraft_features_drawing::drawing_centre_mark::GapObstacles,
-    gap_checks: usize,
+    gap_obstacles: solidcraft_feature_drawing::drawing_centre_mark::GapObstacles,
     balloons: Vec<BalloonState>,
     tags: Vec<TagState>,
     sketches: Vec<SketchState>,
@@ -1803,6 +2157,8 @@ impl Assembly {
             let mut drawn = false;
             match (self.placed.get(&one.view).map(|(_, centre)| *centre), &one.group) {
                 (None, _) => why = Some(NOT_DRAWN.into()),
+                // Nothing of it can be drawn, and it says why: it isn't in the scene.
+                (Some(_), Some(group)) if left_blank(group, why.as_deref()) => {}
                 (Some(centre), Some(group)) => match self.add(group, &one.fonts, centre, DrawnFor::View) {
                     Ok(bounds_mm) => {
                         drawn = true;
@@ -1843,20 +2199,21 @@ impl Assembly {
         for one in texts {
             let mut why = one.why.clone();
             let kind = one.group.kind;
-            let drawn = match self.add(&one.group, &one.fonts, Vec2::ZERO, DrawnFor::Sheet) {
-                Ok(bounds_mm) => {
-                    self.objects.extend(SheetObject::on_paper(one.object, kind, bounds_mm, None).map(banded(DrawnFor::Sheet)));
-                    true
-                }
-                Err(LeftOut::TooManyRecords) => {
-                    why = Some(format!("with its text the sheet is more than a paper scene's {MAX_RECORDS} records"));
-                    false
-                }
-                Err(LeftOut::Invalid(e)) => {
-                    why = Some(e);
-                    false
-                }
-            };
+            let drawn = !left_blank(&one.group, why.as_deref())
+                && match self.add(&one.group, &one.fonts, Vec2::ZERO, DrawnFor::Sheet) {
+                    Ok(bounds_mm) => {
+                        self.objects.extend(SheetObject::on_paper(one.object, kind, bounds_mm, None).map(banded(DrawnFor::Sheet)));
+                        true
+                    }
+                    Err(LeftOut::TooManyRecords) => {
+                        why = Some(format!("with its text the sheet is more than a paper scene's {MAX_RECORDS} records"));
+                        false
+                    }
+                    Err(LeftOut::Invalid(e)) => {
+                        why = Some(e);
+                        false
+                    }
+                };
             match kind {
                 ObjectKind::RevisionTag => self.tags.push(TagState { tag: one.object, drawn, why }),
                 _ => self.notes.push(NoteState { note: one.object, view: None, status: dimension::Status::Ok, drawn, why }),
@@ -1864,23 +2221,26 @@ impl Assembly {
         }
     }
 
+    /// Add the sheet's centre annotations after the dimensions have supplied their obstacles.
+    fn add_centre_annotations(&mut self, marks: impl IntoIterator<Item = Mark>) {
+        let mut marks = marks.into_iter().peekable();
+        if marks.peek().is_none() {
+            return;
+        }
+        let obstacles = std::mem::take(&mut self.gap_obstacles);
+        let mut gaps = solidcraft_feature_drawing::drawing_centre_mark::GapCutter::new(&obstacles, 1.0);
+        for mark in marks {
+            self.add_centre_annotation(mark, &mut gaps);
+        }
+    }
+
     /// Adds an annotation independently, retaining its failure without rejecting other content.
-    fn add_centre_annotation(&mut self, mark: Mark) {
+    fn add_centre_annotation(&mut self, mark: Mark, gaps: &mut solidcraft_feature_drawing::drawing_centre_mark::GapCutter<'_>) {
         let mut why = mark.why;
         if let Some(group) = mark.group {
-            let obstacles = self.gap_obstacles.lines.len().saturating_add(self.gap_obstacles.boxes.len());
-            let checks = group.items.len().saturating_mul(obstacles);
-            self.gap_checks = self.gap_checks.saturating_add(checks);
-            if self.gap_checks > 1_000_000 {
-                self.annotation_failures.push(AnnotationFailure {
-                    object: mark.object,
-                    view: mark.view,
-                    kind: mark.kind,
-                    reason: "centre annotation gap work exceeds the sheet limit".into(),
-                });
-                return;
-            }
-            let group = match marks::cut_gaps(group, &self.gap_obstacles) {
+            // A frame or a datum box is never cut: its lines cross nothing it must clear.
+            let gdt = matches!(mark.kind, ObjectKind::FeatureFrame | ObjectKind::DatumFeature);
+            let group = match if gdt { Ok(group) } else { marks::cut_gaps(group, gaps) } {
                 Ok(group) => group,
                 Err(reason) => {
                     self.annotation_failures.push(AnnotationFailure { object: mark.object, view: mark.view, kind: mark.kind, reason });
@@ -1914,10 +2274,13 @@ impl Assembly {
                 state.label = Some(drawn);
             }
         }
-        // Every view is placed by now: each detail's mark on its parent.
+        // Every view is placed by now: each detail's mark and each section's cutting line on its parent.
         for label in labels {
             if let Some(mark) = &label.mark {
                 self.add_mark(label.view, mark);
+            }
+            if let Some(cut) = &label.cut {
+                self.add_cut_mark(label.view, cut);
             }
         }
     }
@@ -1955,6 +2318,51 @@ impl Assembly {
         items.extend(moved(&mark.letter, anchor + Vec2::new(out.x * mark.half.x, out.y * mark.half.y)).items);
         let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
         let _ = self.add(&group, &mark.fonts, centre, DrawnFor::View);
+    }
+
+    /// Adds section view `view`'s `cut` on its parent, where the parent is drawn: the cutting line
+    /// through its points, an arrow at each end pointing the arrows' way (the side the section keeps
+    /// and sees), and its letter past each arrow. Nothing is drawn while the parent isn't on the
+    /// sheet.
+    fn add_cut_mark(&mut self, view: u64, cut: &SectionCut) {
+        let Some((frame, centre)) = self.placed.get(&cut.parent).copied() else { return };
+        let map = frame.paper_map();
+        let points: Vec<Vec2> = cut.line.points().iter().map(|p| map.apply(*p)).collect();
+        let (Some(first), Some(last)) = (points.first(), points.last()) else { return };
+        let width_mm = LineKind::Thin.width_mm(cut.line_group);
+        let path: Vec<Seg2> = points.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
+        let mut items = vec![Item::Stroke { path, closed: false, width_mm, pattern: None }];
+        // The arrows' way on paper: the line's own arrows' way, carried through the parent's map,
+        // a unit vector by hand (the paper's own arithmetic, no kernel geometry). Nothing to point
+        // when the map folds the way onto a point.
+        let (_, arrows) = cut.line.first_way();
+        let Some(first_model) = cut.line.points().first() else { return };
+        let delta = map.apply(*first_model + arrows) - *first;
+        let size = (delta.x * delta.x + delta.y * delta.y).sqrt();
+        if !(size > 0.0) {
+            return;
+        }
+        let way = Vec2::new(delta.x / size, delta.y / size);
+        // An arrow at each end, its base on the line's end and its tip the arrows' way: both point
+        // the same way, to the side the section keeps and sees.
+        let arrow = |at: Vec2| {
+            crate::drawing_dimension_paper::ARROW
+                .place(at + way * crate::drawing_dimension_paper::ARROW_LEN_MM, at, width_mm)
+                .map(|(items, _)| items)
+                .unwrap_or_default()
+        };
+        items.extend(arrow(*first));
+        items.extend(arrow(*last));
+        // The letter past each arrow's tip, its middle a half its size further on, so its
+        // nearest corner meets the gap: the cutting line's arrows carry the section's letter at
+        // both ends, as its own label reads the letter twice about a dash.
+        let gap = crate::drawing_dimension_paper::ARROW_LEN_MM + CUT_GAP_MM;
+        for end in [*first, *last] {
+            let anchor = end + way * gap;
+            items.extend(moved(&cut.letter, anchor + Vec2::new(way.x * cut.half.x, way.y * cut.half.y)).items);
+        }
+        let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
+        let _ = self.add(&group, &cut.fonts, centre, DrawnFor::View);
     }
 
     /// Adds the sheet's `tables`, each already where it stands on the sheet, in their own paint band
@@ -2126,13 +2534,27 @@ fn assemble<D: Borrow<Drawn>>(
         fills,
         annotation_failures: Vec::new(),
         gap_obstacles: Default::default(),
-        gap_checks: 0,
     };
+    let views: Vec<(u64, Vec2, D)> = views.collect();
+    // Only when the sheet's views would exceed `MAX_RECORDS` do we decimate over-sampled polyline
+    // runs (such as 720-segment torus silhouettes or collinear spline chords) to each view's paper
+    // chord tolerance. Sheets that already fit within `MAX_RECORDS` stay byte-for-byte identical.
+    let total_records =
+        views.iter().filter_map(|(_, _, d)| d.borrow().group.as_ref().map(|g| g.records())).fold(assembly.records, usize::saturating_add);
+    let compact_sheet = total_records > MAX_RECORDS;
     for (view, centre, drawn) in views {
         let drawn: &Drawn = drawn.borrow();
         let mut status = drawn.status.clone();
         let mut lines = None;
         if let Some(group) = &drawn.group {
+            let compacted;
+            let group = match drawn.chord_mm.filter(|_| compact_sheet) {
+                Some(chord_mm) => {
+                    compacted = simplify_view_group(group, chord_mm);
+                    &compacted
+                }
+                None => group.as_ref(),
+            };
             match assembly.add(group, &[], centre, DrawnFor::View) {
                 Ok(bounds) => {
                     lines = Some(bounds);
@@ -2178,19 +2600,23 @@ fn assemble_with_sketches<D: Borrow<Drawn>, K: Borrow<DrawnSketch>>(
 /// The box round what `group` draws: along its lines' paths and its text's outlines, in `fonts`,
 /// and round its pictures.
 pub(crate) fn group_bounds(group: &Group, fonts: &[Font]) -> Aabb2 {
+    group.items.iter().fold(Aabb2::EMPTY, |bounds, item| bounds.union(&item_bounds(item, fonts)))
+}
+
+/// The box round what one item of a group paints, as [`group_bounds`] counts it: a text by its glyphs'
+/// outlines in `fonts`, empty when its font isn't among them.
+pub(crate) fn item_bounds(item: &Item, fonts: &[Font]) -> Aabb2 {
     let mut bounds = Aabb2::EMPTY;
-    for item in &group.items {
-        let mut add = |path: &[Seg2]| path.iter().for_each(|seg| bounds = bounds.union(&seg.bounds()));
-        match item {
-            Item::Stroke { path, .. } => add(path),
-            Item::Fill { region } => region.loops().for_each(|ring| add(&ring.segs)),
-            Item::Text(run) => {
-                if let Some(font) = font_in(fonts, &run.font) {
-                    run.outlines(font).for_each(|ring| add(&ring.segs));
-                }
+    let mut add = |path: &[Seg2]| path.iter().for_each(|seg| bounds = bounds.union(&seg.bounds()));
+    match item {
+        Item::Stroke { path, .. } => add(path),
+        Item::Fill { region } => region.loops().for_each(|ring| add(&ring.segs)),
+        Item::Text(run) => {
+            if let Some(font) = font_in(fonts, &run.font) {
+                run.outlines(font).for_each(|ring| add(&ring.segs));
             }
-            Item::Picture(picture) => bounds = bounds.union(&picture.rect),
         }
+        Item::Picture(picture) => bounds = bounds.union(&picture.rect),
     }
     bounds
 }
@@ -2357,6 +2783,14 @@ pub struct Cache {
     context: Option<(Arc<Drawing>, Arc<SketchContext>)>,
     /// The shown set of the world state views were last drawn from, worked out once for it.
     shown: Option<(Arc<ModelState>, std::result::Result<ShownSet, Unmeasured>)>,
+    /// The bodies the views out of date have prepared for their exact lines, and the meshes they
+    /// drew the others from, lent from each view's job to the next while views wait, so a sheet's
+    /// views prepare each body once (#25781). Once no view waits the meshes go
+    /// ([`PreparedBodies::rest`]); the rest serves a view drawn again from the same model state, at
+    /// another scale or in another style, until the model changes.
+    prepared: Option<Box<PreparedBodies>>,
+    /// Recently drawn sections' prepared cut bodies and scale-independent HLR drawings.
+    section_prepared: SectionCaches,
     last: Option<Assembled>,
     /// The world state a deferred drawing may draw from: its last [`update`].
     updated: Option<Arc<ModelState>>,
@@ -2386,6 +2820,65 @@ pub struct Cache {
     /// Picture bands drawn, for tests: a step draws as many as its budget allows.
     #[cfg(test)]
     bands: usize,
+}
+
+struct SectionPrepared {
+    cut: Cut,
+    measured: Option<MeasuredSection>,
+    prepared: Box<PreparedBodies>,
+    retained: (usize, usize),
+}
+
+// Each entry also holds its cut model state, even if it prepared no exact lines.
+const MAX_CACHED_SECTIONS: usize = 16;
+
+#[derive(Default)]
+struct SectionCaches {
+    recent: VecDeque<(u64, SectionPrepared)>,
+}
+
+impl SectionCaches {
+    fn take(&mut self, id: u64, cut: &Cut) -> SectionPrepared {
+        self.remove(id).filter(|section| section.cut == *cut).unwrap_or_else(|| SectionPrepared {
+            cut: cut.clone(),
+            measured: None,
+            prepared: Box::default(),
+            retained: (0, 0),
+        })
+    }
+
+    fn remove(&mut self, id: u64) -> Option<SectionPrepared> {
+        let index = self.recent.iter().position(|(view, _)| *view == id)?;
+        self.recent.remove(index).map(|(_, section)| section)
+    }
+
+    fn keep(&mut self, id: u64, mut section: SectionPrepared) {
+        let _ = self.remove(id);
+        section.prepared.rest();
+        let (bytes, lines) = section.prepared.retained_hlr();
+        if bytes > PreparedBodies::KEPT_BYTES || lines > PreparedBodies::KEPT_LINES {
+            return;
+        }
+        section.retained = (bytes, lines);
+        self.recent.push_front((id, section));
+        let (mut bytes, mut lines) = (0usize, 0usize);
+        let count = self
+            .recent
+            .iter()
+            .take(MAX_CACHED_SECTIONS)
+            .take_while(|(_, section)| {
+                let (next_bytes, next_lines) = section.retained;
+                bytes = bytes.saturating_add(next_bytes);
+                lines = lines.saturating_add(next_lines);
+                bytes <= PreparedBodies::KEPT_BYTES && lines <= PreparedBodies::KEPT_LINES
+            })
+            .count();
+        self.recent.truncate(count);
+    }
+
+    fn prune(&mut self, drawing: &Drawing) {
+        self.recent.retain(|(id, _)| drawing.views.iter().any(|view| view.id == *id));
+    }
 }
 
 #[derive(PartialEq)]
@@ -2494,6 +2987,10 @@ struct Entry {
     serial: u64,
     /// Its pictures' pixels, by source, carried over from its last drawing until drawn again.
     pixels: BTreeMap<u64, Pixels>,
+    /// Its reason was replaced when it took a model state that shows the same
+    /// ([`keep_what_shows_the_same`]): what drawing it said besides (a section's uncut parts, a
+    /// hatch left out) is no longer in it, so a command's read draws it again for its words.
+    retold: bool,
 }
 
 /// One picture's pixels as [`step`] drew them, centred on its view as its lines are, or why it
@@ -2627,6 +3124,10 @@ struct Inputs {
     dimensions: Vec<(u64, u64)>,
     marks: Vec<Arc<solidcraft_doc::drawing::centre_mark::CentreMark>>,
     lines: Vec<Arc<solidcraft_doc::drawing::centre_line::CentreLine>>,
+    /// The GD&T frames and datum features in the views, and the standard they are drawn in.
+    frames: Vec<Arc<solidcraft_doc::drawing::gdt::FeatureFrame>>,
+    datums: Vec<Arc<solidcraft_doc::drawing::gdt::DatumFeature>>,
+    gdt_standard: solidcraft_geom::gdt::Standard,
     /// Views whose centre references cannot be read from the host design.
     centre_foreign_views: Vec<u64>,
     /// Views whose flat pattern has no model edges for centre references.
@@ -2707,6 +3208,7 @@ impl Cache {
     /// `view_serial`, from before the close, never matches its view's new one either). A held drawing
     /// draws neither, so it shows them as they were.
     fn take_kept(&mut self, drawing: u64) {
+        self.section_prepared = SectionCaches::default();
         let Kept { views, dimensions, sketches, fills } = self.kept.take(drawing);
         for (id, mut entry) in views {
             self.serial += 1;
@@ -2744,6 +3246,12 @@ impl Cache {
         }
     }
 
+    /// Each view of `on` with its centre and its box from there as the cache last drew it, or none: what
+    /// [`neighbours`] reads.
+    fn boxes(&self, on: &[(u64, DrawnView, Vec2)]) -> Vec<(u64, Vec2, Option<Aabb2>)> {
+        on.iter().map(|(id, _, centre)| (*id, *centre, self.views.get(id).and_then(|e| e.drawn.boundary))).collect()
+    }
+
     /// Whether view `id`, drawing as `view` now, was last drawn so, from `state`.
     fn fresh(&self, id: u64, state: &Arc<ModelState>, view: &DrawnView) -> bool {
         self.views.get(&id).is_some_and(|e| Arc::ptr_eq(&e.state, state) && e.view == *view)
@@ -2755,6 +3263,8 @@ impl Cache {
         let ids: BTreeSet<_> = on.iter().map(|(id, _, _)| *id).collect();
         let marks = d.centre_marks.iter().filter(|mark| ids.contains(&mark.view)).cloned().collect();
         let lines = d.centre_lines.iter().filter(|line| ids.contains(&line.view)).cloned().collect();
+        let frames = d.feature_frames.iter().filter(|f| ids.contains(&f.view)).cloned().collect();
+        let datums = d.datum_features.iter().filter(|x| ids.contains(&x.view)).cloned().collect();
         let automatic =
             d.views.iter().filter(|view| ids.contains(&view.id)).filter_map(|view| view.centre_marks.clone().map(|rule| (view.id, rule))).collect();
         let images = crate::drawing_pictures::groups(d, record.id);
@@ -2777,6 +3287,9 @@ impl Cache {
             fills,
             marks,
             lines,
+            frames,
+            datums,
+            gdt_standard: d.gdt_standard_in_use(),
             centre_foreign_views,
             centre_flat_views,
             automatic,
@@ -2880,9 +3393,20 @@ impl Cache {
     ) -> Vec<Annotation> {
         let fresh = on.iter().filter(|(id, view, _)| self.fresh(*id, state, view));
         let serials: BTreeMap<u64, u64> = fresh.filter_map(|(id, ..)| self.views.get(id).map(|e| (*id, e.serial))).collect();
+        // An ordinate set laid out to keep off other views that have moved or changed since is read again.
+        let near = all_neighbours(&self.boxes(on));
         let current = |record: &Annotation, serial: u64| {
-            let read_now =
-                |e: &&DimensionEntry| e.record.is(record) && Arc::ptr_eq(&e.state, state) && e.view_serial == serial && e.lettering == *lettering;
+            let kept_off = match record {
+                Annotation::Dimension(r) if keeps_off_views(r) => near.get(&r.view).map_or(&[][..], Vec::as_slice),
+                _ => &[][..],
+            };
+            let read_now = |e: &&DimensionEntry| {
+                e.record.is(record)
+                    && Arc::ptr_eq(&e.state, state)
+                    && e.view_serial == serial
+                    && e.lettering == *lettering
+                    && e.drawn.neighbours == kept_off
+            };
             self.dimensions.get(&record.id()).filter(read_now).filter(|e| !record.reads_document() || e.revision == revision)
         };
         let mut found = dimensions_on(d, serials.keys().copied());
@@ -2961,7 +3485,11 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     let on = views_on(s, &d, sheet)?;
     let handed_back = set_waiting_dimensions(s, &d, &on, &state, &lettering);
     let revision = s.revision;
-    let has_marks = !d.centre_marks.is_empty() || !d.centre_lines.is_empty() || d.views.iter().any(|v| v.centre_marks.is_some());
+    let has_marks = !d.centre_marks.is_empty()
+        || !d.centre_lines.is_empty()
+        || !d.feature_frames.is_empty()
+        || !d.datum_features.is_empty()
+        || d.views.iter().any(|v| v.centre_marks.is_some());
     let reference_statuses: Vec<_> =
         if has_marks { s.model.results.iter().map(|r| (r.id, r.skipped, r.error.clone())).collect() } else { Vec::new() };
     let designs: Vec<Option<Arc<DesignHidden>>> = on.iter().map(|(_, view, _)| view.design.clone()).collect();
@@ -3023,7 +3551,12 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                     && last.labels == labels
                     && last.tables == tables
                     && last.reference_statuses == reference_statuses
-                    && ((inputs.marks.is_empty() && inputs.lines.is_empty() && inputs.automatic.is_empty()) || Arc::ptr_eq(&last.state, &state)) =>
+                    && ((inputs.marks.is_empty()
+                        && inputs.lines.is_empty()
+                        && inputs.frames.is_empty()
+                        && inputs.datums.is_empty()
+                        && inputs.automatic.is_empty())
+                        || Arc::ptr_eq(&last.state, &state)) =>
             {
                 let answer = last.answer;
                 (
@@ -3051,9 +3584,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 assembly.add_dimensions(inputs.dimensions.iter().filter_map(|(id, _)| cache.dimensions.get(id).map(|e| &e.drawn)));
                 // Resolve centre marks against the accepted view frames before sheet content joins.
                 let (mark_groups, fresh_marks) = provider_marks(s, &d, &on, &state, &assembly.placed, &assembly.states);
-                for mark in mark_groups {
-                    assembly.add_centre_annotation(mark);
-                }
+                assembly.add_centre_annotations(mark_groups);
                 let cache = &mut s.drawing_scenes;
                 for (view, marks) in fresh_marks {
                     if let Some(entry) = cache.views.get_mut(&view) {
@@ -3164,7 +3695,12 @@ fn provider_marks(
     };
     let resolved = marks::groups(s, d, &frames, automatic.then_some(&shown));
     let owner = |object| {
-        d.centre_mark(object).map(|m| m.view).or_else(|| d.centre_line(object).map(|l| l.view)).or_else(|| d.view(object).map(|view| view.id))
+        d.centre_mark(object)
+            .map(|m| m.view)
+            .or_else(|| d.centre_line(object).map(|l| l.view))
+            .or_else(|| d.feature_frame(object).map(|f| f.view))
+            .or_else(|| d.datum_feature(object).map(|x| x.view))
+            .or_else(|| d.view(object).map(|view| view.id))
     };
     let mut by_view: BTreeMap<u64, Vec<Mark>> = BTreeMap::new();
     for group in resolved {
@@ -3244,7 +3780,8 @@ fn step_within(s: &mut Session, spent: &mut dyn FnMut() -> bool) -> bool {
     };
     match work {
         Next::View(id, view) => {
-            let done = job_for(s, &d, id, view.clone(), state.clone()).run();
+            let near = neighbours(id, &s.drawing_scenes.boxes(&on));
+            let done = job_for(s, &d, id, view.clone(), state.clone(), near).run();
             finish_view(s, done);
         }
         Next::Dimensions(stale) => step_dimensions(s, &d, &on, &state, stale),
@@ -3354,6 +3891,11 @@ fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)],
     if let Some((id, view, _)) = on.iter().find(|(id, view, _)| !s.drawing_scenes.fresh(*id, state, view)) {
         return Some(Next::View(*id, view));
     }
+    // No view left to draw: the meshes go, and what a view drawn again can still use stays.
+    if let Some(prepared) = &mut s.drawing_scenes.prepared {
+        prepared.rest();
+    }
+    s.drawing_scenes.section_prepared.prune(d);
     let stale = s.drawing_scenes.stale_dimensions(d, on, state, &Lettering::of(s, d), s.revision);
     if !stale.is_empty() {
         return Some(Next::Dimensions(stale));
@@ -3425,6 +3967,16 @@ struct ViewJob {
     ticket: Ticket,
     /// The cache's shown set, reused when it is for the copy's world state.
     shown: Option<ShownFor>,
+    /// The bodies earlier views of that world state prepared for their exact lines, when the view
+    /// draws the design as it places its parts; else none, and its own aren't kept. Boxed: a job
+    /// moves between threads.
+    prepared: Option<Box<PreparedBodies>>,
+    /// For a placed section view, its own cut bodies' prepared cache, kept apart from `prepared`.
+    /// Boxed: a job moves between threads.
+    section_prepared: Option<Box<SectionPrepared>>,
+    /// The boxes of the other views on its sheet as the cache last drew them, from its centre: what its
+    /// ordinate sets keep off ([`neighbours`]).
+    neighbours: Vec<Aabb2>,
 }
 
 /// What a job was asked from: its request, the view as it resolved, and the session's world state,
@@ -3451,12 +4003,16 @@ struct ViewDone {
     marks: Vec<Mark>,
     /// The shown set of the design as it places its parts, for the cache; none from another state.
     shown: Option<ShownFor>,
+    /// The bodies prepared for exact lines, this view's too, for the cache; none from another state.
+    prepared: Option<Box<PreparedBodies>>,
+    /// For a placed section view, its updated per-view prepared cache.
+    section_prepared: Option<Box<SectionPrepared>>,
 }
 
 impl ViewJob {
     /// Works the view's lines, dimensions and notes out: the one long piece of work, on any thread.
     fn run(self) -> ViewDone {
-        let ViewJob { copy, refused, later, placed, drawing, ticket, shown } = self;
+        let ViewJob { copy, refused, later, placed, drawing, ticket, shown, mut prepared, mut section_prepared, neighbours } = self;
         // A view of another configuration: its copy, made here ([`copy_for`]). A panic while it is made
         // fails the view, as `Session::execute` fails a command, and the view is then up to date: its
         // job isn't asked for again until the design changes.
@@ -3484,8 +4040,10 @@ impl ViewJob {
             (None, Some((was, shown))) if Arc::ptr_eq(&was, &state) => shown,
             _ => crate::drawing_view::shown(&copy),
         };
-        // One view a job, so nothing it prepares is lent to another.
-        let mut drawn = draw(&copy, &failing, &shown, &mut PreparedBodies::default(), ticket.view, &ticket.resolved);
+        // What the sheet's earlier views prepared is lent to this one, and what it prepares to the next.
+        let mut scratch_prepared = PreparedBodies::default();
+        let active_prepared = prepared.as_deref_mut().unwrap_or(&mut scratch_prepared);
+        let mut drawn = draw(&copy, &failing, &shown, active_prepared, section_prepared.as_deref_mut(), ticket.view, &ticket.resolved);
         if panicked {
             drawn.status = Status::Failed(COPY_PANICKED.into());
         }
@@ -3495,7 +4053,7 @@ impl ViewJob {
         let dimensions = dimensions_on(&drawing, std::iter::once(ticket.view));
         // `copy` is the session the view draws from (its row's copy, or the design when the row can't be
         // put on it), so its records are read on it.
-        let lines = draw_dimensions(&copy, None, &drawing, &dimensions, |_| frame, false);
+        let lines = draw_dimensions(&copy, None, &drawing, &dimensions, |_| frame, |_| drawn.shape(&neighbours), false);
         let frames = drawn.frame.map(|frame| BTreeMap::from([(ticket.view, (frame, Vec2::ZERO))])).unwrap_or_default();
         let marks = if drawn.frame.is_some() {
             marks::groups(&copy, &drawing, &frames, Some(&shown))
@@ -3503,7 +4061,9 @@ impl ViewJob {
             marks::unframed(&drawing, ticket.view, &drawn.status)
         };
         let shown = placed.then_some((state, shown));
-        ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown }
+        let prepared = placed.then_some(prepared).flatten();
+        let section_prepared = placed.then_some(section_prepared).flatten();
+        ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown, prepared, section_prepared }
     }
 }
 
@@ -3549,7 +4109,10 @@ pub(crate) mod copy_panics {
 pub fn begin(s: &mut Session) -> Option<Job> {
     let (d, on, state) = drawable(s)?;
     match next(s, &d, &on, &state)? {
-        Next::View(id, view) => Some(Job(Work::View(job_for(s, &d, id, view.clone(), state)))),
+        Next::View(id, view) => {
+            let near = neighbours(id, &s.drawing_scenes.boxes(&on));
+            Some(Job(Work::View(job_for(s, &d, id, view.clone(), state, near))))
+        }
         Next::PictureSetup(waiting) => picture_job(s, waiting, &state).map(|job| Job(Work::Picture(job))),
         Next::Dimensions(_) | Next::Fills | Next::Sketches | Next::Bands => None,
     }
@@ -3557,7 +4120,7 @@ pub fn begin(s: &mut Session) -> Option<Job> {
 
 /// Asks for view `id` of drawing `d`, resolved as `view`, of the world `state`: the latest request
 /// from now on.
-fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: Arc<ModelState>) -> ViewJob {
+fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: Arc<ModelState>, neighbours: Vec<Aabb2>) -> ViewJob {
     let request = REQUEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     s.drawing_scenes.requested = Some(request);
     let lettering = Lettering::of(s, d);
@@ -3573,8 +4136,24 @@ fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: A
             Err(why) => (designed(s), Some(why), None, None),
         }
     };
+    // What was prepared of another world state serves this one as far as its bodies are the same
+    // ([`PreparedBodies::carry`]). A section view borrows its own per-view cache and leaves the
+    // sheet's uncut prepared bodies for other views; a view of another state of the design borrows
+    // none.
+    let (prepared, section_prepared) = if placed {
+        if let Some(cut) = &view.cut {
+            let sp = s.drawing_scenes.section_prepared.take(id, cut);
+            (None, Some(Box::new(sp)))
+        } else {
+            let mut prepared = s.drawing_scenes.prepared.take().unwrap_or_default();
+            prepared.carry(&state);
+            (Some(prepared), None)
+        }
+    } else {
+        (None, None)
+    };
     let ticket = Ticket { request, drawing: d.id, view: id, resolved: view, state, revision: s.revision, lettering };
-    ViewJob { copy, refused, later, placed, drawing: d.clone(), ticket, shown }
+    ViewJob { copy, refused, later, placed, drawing: d.clone(), ticket, shown, prepared, section_prepared, neighbours }
 }
 
 /// Takes a job's work into the cache when it is for its latest request and nothing it was asked from
@@ -3607,7 +4186,7 @@ pub fn finish(s: &mut Session, done: Done) -> bool {
 /// [`finish`] for a view's lines: nothing they were asked from has changed, the drawing, the model
 /// and the view as it resolves.
 fn finish_view(s: &mut Session, done: ViewDone) -> bool {
-    let ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown } = done;
+    let ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown, prepared, section_prepared } = done;
     if s.drawing_scenes.requested != Some(ticket.request) {
         return false;
     }
@@ -3624,11 +4203,17 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     if shown.is_some() {
         cache.shown = shown;
     }
+    if prepared.is_some() {
+        cache.prepared = prepared;
+    }
+    if let Some(sp) = section_prepared {
+        cache.section_prepared.keep(ticket.view, *sp);
+    }
     cache.serial = cache.serial.wrapping_add(1);
     let serial = cache.serial;
     // Its last pictures show, stale, until they are drawn again.
     let pixels = cache.views.remove(&ticket.view).map(|e| e.pixels).unwrap_or_default();
-    let entry = Entry { state: ticket.state.clone(), shows, view: ticket.resolved, drawn, marks, serial, pixels };
+    let entry = Entry { state: ticket.state.clone(), shows, view: ticket.resolved, drawn, marks, serial, pixels, retold: false };
     cache.views.insert(ticket.view, entry);
     cache.keep_dimensions(dimensions, lines, &ticket.state, serial, &ticket.lettering, ticket.revision);
     #[cfg(test)]
@@ -3666,7 +4251,9 @@ fn step_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, Vec2)], 
     let entry = s.drawing_scenes.views.get(&view);
     let frame = entry.and_then(|e| Some((e.drawn.frame?, e.view.line_group.value)));
     let view_serial = entry.map_or(0, |e| e.serial);
-    let lines = draw_dimensions(s, Some(&mut ViewSessions::new(s)), d, &these, |_| frame, false);
+    let near = neighbours(view, &s.drawing_scenes.boxes(on));
+    let shape = |_| entry.map_or_else(ViewShape::default, |e| e.drawn.shape(&near));
+    let lines = draw_dimensions(s, Some(&mut ViewSessions::new(s)), d, &these, |_| frame, shape, false);
     let cache = &mut s.drawing_scenes;
     cache.serial = cache.serial.wrapping_add(1);
     cache.keep_dimensions(these, lines, state, view_serial, &lettering, revision);
@@ -3711,7 +4298,12 @@ fn set_waiting_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, V
     }
     let cache = &s.drawing_scenes;
     let frame = |view: u64| cache.views.get(&view).and_then(|e| Some((e.drawn.frame?, e.view.line_group.value)));
-    let lines = draw_dimensions(s, Some(&mut ViewSessions::new(s)), d, &waiting, frame, false);
+    let near = all_neighbours(&cache.boxes(on));
+    let shape = |view: u64| {
+        let neighbours = near.get(&view).map_or(&[][..], Vec::as_slice);
+        cache.views.get(&view).map_or_else(ViewShape::default, |e| e.drawn.shape(neighbours))
+    };
+    let lines = draw_dimensions(s, Some(&mut ViewSessions::new(s)), d, &waiting, frame, shape, false);
     let set: Vec<(Annotation, DrawnDimension)> = waiting.into_iter().zip(lines).filter(|(_, drawn)| !drawn.pending).collect();
     let cache = &mut s.drawing_scenes;
     for (record, drawn) in set {
@@ -3767,7 +4359,7 @@ fn keep_what_shows_the_same(s: &mut Session, on: impl Iterator<Item = u64> + Clo
             // A new reason is a new drawing of the view, so the sheet is assembled again.
             if entry.drawn.why != why {
                 cache.serial += 1;
-                (entry.serial, entry.drawn.why) = (cache.serial, why);
+                (entry.serial, entry.drawn.why, entry.retold) = (cache.serial, why, true);
             }
         }
     }

@@ -102,7 +102,8 @@
 //! - **Destructors.** The topology arenas are append-only, so `~SmFilletVertex` and
 //!   `~SmFilletEdge` ([`FilletBrep::delete_fillet_vertex`],
 //!   [`FilletBrep::delete_fillet_edge`]) unlink the deleted uses from their owners'
-//!   lists (`SmTopology::~SmTopology`), drop the fillet side-table entries, and for an
+//!   lists (`SmTopology::~SmTopology`) and from every fillet geometry's referenced and
+//!   side edge uses (not upstream, #16936), drop the fillet side-table entries, and for an
 //!   edge drop its curve and remove it from [`FilletBrep::edge_list`]; the unlinked
 //!   topology records stay in the arenas, unreferenced. As upstream, a deleted vertex's
 //!   edge uses keep their (dangling) vertex use id.
@@ -662,6 +663,11 @@ pub struct FilletVertex {
     /// `m_bTangentEnd` (the fork's tangency-labs/smlib@856b54e, WR-600): a rail's tangent
     /// end, where it crosses a tangent seam into the end face.
     pub tangent_end: bool,
+    /// Not upstream (#23834): the edge use N the rail's search took past its side edge's far
+    /// end, where the end face runs on tangentially into a face H
+    /// (`side_edgeuse_across_end_face_run_on`); `None` where it took no such step. The End
+    /// sends a rail end on N to the global merge.
+    pub end_face_run_on: Option<EdgeuseId>,
 }
 
 impl FilletVertex {
@@ -677,6 +683,7 @@ impl FilletVertex {
             status: FilStatus::Unprocessed,
             corner,
             tangent_end: false,
+            end_face_run_on: None,
         }
     }
 
@@ -689,6 +696,19 @@ impl FilletVertex {
     /// `SetTangentEnd` (the fork's tangency-labs/smlib@856b54e).
     pub fn set_tangent_end(&mut self, tangent_end: bool) {
         self.tangent_end = tangent_end;
+    }
+
+    /// Not upstream (#23834): the edge use the rail's search took across an end face's
+    /// run-on ([`FilletVertex::end_face_run_on`]).
+    #[must_use]
+    pub const fn end_face_run_on(&self) -> Option<EdgeuseId> {
+        self.end_face_run_on
+    }
+
+    /// Not upstream (#23834): records the edge use the rail's search took across an end
+    /// face's run-on, or `None`.
+    pub fn set_end_face_run_on(&mut self, eu: Option<EdgeuseId>) {
+        self.end_face_run_on = eu;
     }
 
     /// `CopyPointClass`.
@@ -2067,6 +2087,19 @@ impl FilletBrep {
 
     // ---- SmFilletEdge ---------------------------------------------------------------
 
+    /// Drops edge use `eu`'s fillet record and takes it off every geometry's referenced and
+    /// side edge uses: a use re-pointed to another geometry stays listed by the first
+    /// ([`FilletBrep::set_edgeuse_fillet_geom`] only adds), so every list is searched.
+    /// Not upstream: `~SmFilletEdgeuse` leaves the deleted use in `m_vRefEUs` and
+    /// `m_vSideEUs`, which `SmFilletGeom::TopologySplit` then reads (#16936).
+    fn drop_fillet_edgeuse(&mut self, eu: EdgeuseId) {
+        self.edgeuses.remove(&eu);
+        for geom in &mut self.geoms {
+            geom.ref_eus.retain(|&x| x != eu);
+            geom.side_eus.retain(|&x| x != eu);
+        }
+    }
+
     /// `SmFilletEdge::~SmFilletEdge`: deletes the curve classification, every edge use
     /// of the edge and its vertex use (unlinked from the vertex, `SmVertex::Remove`),
     /// then (`~SmEdge`, `~SmTopology`) the edge's curve and its place in the edge
@@ -2097,7 +2130,7 @@ impl FilletBrep {
             self.brep.vertex_mut(v)?.vertexuses.retain(|&x| x != vu);
             // delete pEU (~SmTopology: unlinked from the edge's list)
             self.brep.edge_mut(e)?.edgeuses.retain(|&x| x != eu);
-            self.edgeuses.remove(&eu);
+            self.drop_fillet_edgeuse(eu);
             // delete pVU
             self.vertexuses.remove(&vu);
         }
@@ -2138,7 +2171,7 @@ impl FilletBrep {
         self.brep.set_editing_enabled(inner_editing);
         deleted?;
         for eu in uses {
-            self.edgeuses.remove(&eu);
+            self.drop_fillet_edgeuse(eu);
         }
         for vu in vus {
             if self.brep.vertexuse(vu).is_err() {
@@ -5071,10 +5104,22 @@ mod tests {
         assert_eq!(fb.fillet_vertex(v1).unwrap().mate(0), None);
         assert!(fb.brep().vertex(v0).unwrap().vertexuses.is_empty());
 
+        // a use re-pointed to another geometry stays listed by the first (AddUnique only),
+        // and a side use is listed by its geometry: the deleted uses leave every list
+        let g2 = fb.add_geom(FilletGeom::new(&k, None, FilletGeomType::Blends).unwrap());
+        fb.set_edgeuse_fillet_geom(eu1, Some(g2)).unwrap();
+        fb.geom_mut(g2).unwrap().add_side_fillet_edgeuse(eu2);
+        assert_eq!(fb.geom(g).unwrap().ref_eus, vec![eu1]);
+        assert_eq!(fb.geom(g2).unwrap().ref_eus, vec![eu1]);
+
         fb.delete_fillet_edge(e).unwrap();
         assert!(fb.edge_list().is_empty());
         assert!(fb.fillet_edge(e).is_err());
         assert!(fb.brep().vertex(v1).unwrap().vertexuses.is_empty());
+        for geom in [g, g2] {
+            assert!(fb.geom(geom).unwrap().ref_eus.is_empty(), "{geom:?}");
+            assert!(fb.geom(geom).unwrap().side_eus.is_empty(), "{geom:?}");
+        }
         // SmFilletBrep() made the infinite region: the edge use is owned by its first
         // shell (an artifact shell vertex when the region had none)
         let eu = fb.new_fillet_edgeuse().unwrap();
@@ -5091,6 +5136,39 @@ mod tests {
             fb.brep().edgeuse(eu).unwrap().owner,
             EdgeuseOwner::Shell(Some(shell))
         );
+    }
+
+    /// `delete_wire_fillet_edge` (an End's wire edge, `SmBrep::DeleteEdge`): its edge uses
+    /// leave the lists of every geometry that named them, as `delete_fillet_edge`'s do; a
+    /// geometry split later reads its referenced uses' records (`TopologySplit`).
+    #[test]
+    fn a_deleted_wire_edge_s_uses_leave_every_geometry() {
+        let mut k = Kernel::default();
+        let mut fb = FilletBrep::new();
+        let v0 = fb
+            .brep_mut()
+            .add_vertex(Point3::new(0.0, 0.0, 0.0))
+            .unwrap();
+        let v1 = fb
+            .brep_mut()
+            .add_vertex(Point3::new(1.0, 0.0, 0.0))
+            .unwrap();
+        fb.insert_fillet_vertex(v0, FilletVertex::new(&k, None));
+        fb.insert_fillet_vertex(v1, FilletVertex::new(&k, None));
+        let e = fb.make_fillet_edge(Some(v0), Some(v1), None).unwrap();
+        let prim = primary_edgeuse(fb.brep(), e).unwrap().unwrap();
+        let mate_eu = mate(fb.brep(), prim).unwrap().unwrap();
+        let g = fb.add_geom(FilletGeom::new(&k, None, FilletGeomType::Blends).unwrap());
+        let g2 = fb.add_geom(FilletGeom::new(&k, None, FilletGeomType::Blends).unwrap());
+        fb.set_edgeuse_fillet_geom(prim, Some(g)).unwrap();
+        fb.set_edgeuse_fillet_geom(prim, Some(g2)).unwrap();
+        fb.geom_mut(g2).unwrap().add_side_fillet_edgeuse(mate_eu);
+        fb.delete_wire_fillet_edge(&mut k, e).unwrap();
+        assert!(fb.fillet_edge(e).is_err());
+        for geom in [g, g2] {
+            assert!(fb.geom(geom).unwrap().ref_eus.is_empty(), "{geom:?}");
+            assert!(fb.geom(geom).unwrap().side_eus.is_empty(), "{geom:?}");
+        }
     }
 
     #[test]

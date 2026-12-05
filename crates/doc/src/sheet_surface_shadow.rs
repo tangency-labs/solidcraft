@@ -22,14 +22,13 @@
 //! chamfered face edge, a drill point, a recess, a cut that stops inside a bend), walls that reach
 //! the sheet's outline, and walls whose shapes in the flat overlap.
 
-use solidcraft_develop::prelude::*;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
 use solidcore_record::brep::{Face as RecordFace, Loop as Bounds, Shell};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
-use solidcraft_develop::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
+use solidcraft_feature_sheet_metal::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
 use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
@@ -1203,7 +1202,7 @@ fn nest(loops: Vec<Loop2>) -> Result<Vec<Region2>, String> {
 #[cfg(test)]
 mod tests {
     use solidcore_record::{Loop2, Region2, Vec2, Vec3};
-    use solidcraft_develop::{Query, Rigid3, Surface};
+    use solidcraft_feature_sheet_metal::{Query, Rigid3, Surface};
 
     use super::{Edge, Folded, Kind, Reader, Slab, components, reached, shadow, within};
     use crate::DocError;

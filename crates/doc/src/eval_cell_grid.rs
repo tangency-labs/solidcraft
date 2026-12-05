@@ -4,7 +4,7 @@
 //! set of target bodies they meet, so a cell joins only the bodies it touches.
 
 use super::*;
-use solidcore_record::cell_grid::CellGridSpec;
+use solidcraft_feature_cell_grid::data::CellGridSpec;
 
 /// The most cells one grid cuts. The cut still takes time that grows faster than the cell count
 /// (release, i7-8809G, square cells through a 3 mm plate: 256 cells 6 s, 506 cells 22 s, 992 cells
@@ -91,7 +91,7 @@ pub(crate) fn tools(
         f,
     )?;
     let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
-    let defaults = solidcraft_kernel::default_cell_grid();
+    let defaults = solidcraft_feature_cell_grid::route::default_cell_grid();
     let sides = match sides {
         Some(e) => {
             let n = val(vals, e, Kind::Unitless)?;
@@ -163,7 +163,7 @@ pub(crate) fn tools(
     };
     let loops: Vec<solidcore_record::Loop2> = regions.iter().flat_map(|r| r.loops().cloned()).collect();
     let plan = match cell_sketch {
-        None => solidcraft_kernel::plan_cell_grid(&loops, &spec),
+        None => solidcraft_feature_cell_grid::route::plan_cell_grid(&loops, &spec),
         Some(id) => {
             let origin = match (cell_origin_x, cell_origin_y) {
                 (Some(x), Some(y)) => Some(Vec2::new(val(vals, x, Kind::Length)?, val(vals, y, Kind::Length)?)),
@@ -174,7 +174,7 @@ pub(crate) fn tools(
                 Some(e) => val(vals, e, Kind::Length),
                 None => Err(DocError::Invalid(format!("a sketched cell needs `{what}`"))),
             };
-            let cell = solidcore_record::cell_grid::SketchCell {
+            let cell = solidcraft_feature_cell_grid::data::SketchCell {
                 profile: cell_profile(
                     st.sketch(id.0).ok_or_else(|| DocError::Unknown(format!("cell sketch {id} (it must come earlier in the timeline)")))?,
                 )?,
@@ -191,7 +191,7 @@ pub(crate) fn tools(
                 },
                 flip: *flip,
             };
-            solidcraft_kernel::plan_sketch_cell_grid(&loops, &cell, &spec)
+            solidcraft_feature_cell_grid::route::plan_sketch_cell_grid(&loops, &cell, &spec)
         }
     }
     .map_err(refused)?;
@@ -232,7 +232,7 @@ pub(crate) fn tools(
     extrude_within_reach([lo, hi])?;
     let mut tools: Vec<Traced> = Vec::new();
     for cell in &plan.cells {
-        let pieces = solidcraft_kernel::cell_regions(cell).map_err(refused)?;
+        let pieces = solidcraft_feature_cell_grid::route::cell_regions(cell).map_err(refused)?;
         for region in &pieces {
             tools.extend(centered_extrude(&ss.plane, region, lo, hi, None, None, CapRoles::ByHeight, None)?);
         }

@@ -13,10 +13,14 @@ workspace = true
 [features]
 # Tests only: preserve frozen legacy DXF byte/error baselines during migration.
 dxf-legacy-baseline-tests = []
+# Tests only: simulate a Document Portal runtime directory for an export.
+test-support = []
 # Tests only: trust a model cache even when the build has no git commit.
 trust-unknown-source = []
 
 [dependencies]
+solidcraft-feature-holes = { workspace = true }
+solidcraft-feature-weld = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
@@ -42,10 +46,6 @@ chardetng = { workspace = true }
 encoding_rs = { workspace = true }
 # FreeCAD, Rhino, OpenUSD and IGES import read through crates/cadmpeg (RFC 0021).
 solidcraft-cadmpeg = { workspace = true }
-# FreeCAD and Rhino import (pure Rust, so the browser build has it too).
-cadmpeg-core = { workspace = true }
-cadmpeg-ir = { workspace = true }
-cadmpeg-registry = { workspace = true }
 # Sheet PNGs (src/paper/png.rs).
 png = { workspace = true }
 tiny-skia = { workspace = true }

@@ -1897,6 +1897,77 @@ fn delete_vertex_in(
     Ok(())
 }
 
+/// Not upstream: deletes the vertex loops of `v` that lie on a face whose own edge loops
+/// already run through `v`, with their loop uses and vertex uses; `v` and its edges stay.
+/// Such a loop marks a point of the face's boundary, which it adds nothing to (a protrusion
+/// cut off its support where its corner touched the support's edge leaves one there). The
+/// number of loops deleted.
+///
+/// # Errors
+///
+/// `SM_ERR` with [`TopologyFailure::EditingDisabled`] when editing is not enabled; a
+/// [`TopologyFailure::Defect`] where a link of the B-rep's own is missing;
+/// [`SolidError::InvalidInput`] for a vertex loop use without its mate.
+pub fn delete_redundant_vertex_loops(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut DeleteEnv<'_>,
+    v: VertexId,
+) -> Result<usize> {
+    const OP: &str = OP_DELETE_VERTEX;
+    if !b.editing_enabled() {
+        return Err(SolidError::topology(OP, TopologyFailure::EditingDisabled));
+    }
+    // the faces whose edge loops run through `v`
+    let mut edge_faces = Vec::new();
+    for vu in vertex::vertexuses(b, v)? {
+        if let VertexuseOwner::Edgeuse(Some(eu)) = b.vertexuse(vu)?.owner {
+            if let Some(f) = eu1::face(b, eu)? {
+                edge_faces.push(f);
+            }
+        }
+    }
+    let mut deleted = 0;
+    // each vertex loop use found takes its mate with it: look again after each
+    loop {
+        let mut found = None;
+        for vu in vertex::vertexuses(b, v)? {
+            let VertexuseOwner::Loopuse(Some(lu)) = b.vertexuse(vu)?.owner else {
+                continue;
+            };
+            let fu = deref(loopuse::faceuse(b, lu)?, OP)?;
+            let f = broken_link(eu1::faceuse_face(b, fu)?, OP, FU_NO_FACE)?;
+            if edge_faces.contains(&f) {
+                found = Some((vu, lu, fu, f));
+                break;
+            }
+        }
+        let Some((vu1, lu1, fu1, f)) = found else {
+            return Ok(deleted);
+        };
+        let lu2 = loopuse::other_loopuse(b, lu1)?
+            .ok_or_else(|| SolidError::invalid_input(OP, "vertex loop use without its mate"))?;
+        let vu2 = loopuse::vertexuse(b, lu2)?
+            .ok_or_else(|| SolidError::invalid_input(OP, "vertex loop use without its vertex"))?;
+        ignore_status(face_notify(k, b, env, f, NotifyOperation::PreEdit, None))?;
+        faceuse_remove(b, fu1, lu1, OP)?;
+        let fu2 = deref(loopuse::faceuse(b, lu2)?, OP)?;
+        faceuse_remove(b, fu2, lu2, OP)?;
+        if let Some(l) = loopuse::loop_(b, lu1)? {
+            b.remove_loop_record(l)?;
+        }
+        loopuse::set_loop(b, lu1, None)?;
+        b.remove_loopuse_record(lu1)?;
+        b.remove_loopuse_record(lu2)?;
+        vertex_remove(b, v, vu1, OP)?;
+        vertex_remove(b, v, vu2, OP)?;
+        b.remove_vertexuse_record(vu1)?;
+        b.remove_vertexuse_record(vu2)?;
+        ignore_status(face_notify(k, b, env, f, NotifyOperation::PostEdit, None))?;
+        deleted = deleted.saturating_add(1);
+    }
+}
+
 // ---- StitchFaces ---------------------------------------------------------------------------
 
 /// The outputs of [`stitch_faces`].

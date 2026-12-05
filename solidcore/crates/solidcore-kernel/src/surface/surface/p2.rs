@@ -250,10 +250,8 @@ use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::{Curve, CurvePropertyType};
 use crate::curve::line::Line;
 use crate::error::surface::SurfaceFailure;
-use crate::error::{
-    ignore_status, native_failure, EntityRef, Failure, Result, SolidError, SM_ERR,
-    SM_ERR_NOT_WITHIN_TOLERANCE, SM_ERR_OUTSIDE_OF_DOMAIN,
-};
+use crate::error::topology::DropStop;
+use crate::error::{ignore_status, native_failure, EntityRef, Failure, Result, SolidError, SM_ERR};
 use crate::geom::a_object::{self, AObject, CacheStore};
 use crate::geom::assert_array::labels::DERIV_SURF_DEFINITION_TYPE;
 use crate::geom::assert_array::{AssertArray, AssertReport, ObjectKey, ReportSpec};
@@ -301,7 +299,7 @@ use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::corner::CornerDefinition;
 use crate::surface::procedural_blend::exact::ExactRound;
 use crate::surface::procedural_blend::{
-    BlendRef, KeptDefinition, NetScope, ProceduralBlend, PROCEDURAL_BLEND_TYPE,
+    BlendRef, KeptDefinition, ProceduralBlend, PROCEDURAL_BLEND_TYPE,
 };
 use crate::surface::procedural_sweep::{DefinitionRef, ProceduralSweep, SweepRef};
 use crate::surface::sphere::Sphere;
@@ -314,7 +312,7 @@ use crate::surface::surface::p3::SingularitiesMemo;
 use crate::surface::surface::p6::ContinuityMemo;
 use crate::surface::surface::p8::BoundaryMemo;
 use crate::surface::surface::p8::FaceSolveCache;
-use crate::surface::surface_cache::p1::{SolveModes, SurfaceCache};
+use crate::surface::surface_cache::p1::{PolarMemo, SolveModes, SurfaceCache};
 use crate::surface::torus::Torus;
 use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::topology::database_io::DatabaseReader;
@@ -1403,6 +1401,33 @@ impl Surface {
         }
     }
 
+    /// Proves the offset sheet's net built with "Certify geometry" off against its definition
+    /// ([`OffsetDefinition::prove_in_place`]); `None` for a surface that is no such sheet (none
+    /// kept, or one proved already).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`OffsetDefinition::prove_in_place`].
+    pub fn prove_offset_in_place(
+        &mut self,
+        k: &Kernel,
+    ) -> Result<Option<crate::surface::procedural_blend::Proof>> {
+        if !self
+            .offset_definition()
+            .is_some_and(OffsetDefinition::is_uncertified)
+        {
+            return Ok(None);
+        }
+        let SurfaceKind::BSpline(net) = self.kind() else {
+            return Ok(None);
+        };
+        let net = net.clone();
+        match self.definition.as_deref_mut() {
+            Some(KeptDefinition::Offset(offset)) => offset.prove_in_place(k, &net).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     /// The certified bound of the net from the definition it keeps, 0 when it keeps none.
     #[must_use]
     pub fn certified_bound(&self) -> f64 {
@@ -1730,6 +1755,13 @@ impl Surface {
     /// `ContinuityMemo`).
     pub(crate) const fn continuity_memo(&self) -> &ContinuityMemo {
         &self.continuity_memo
+    }
+
+    /// The memo of the polar boxes the surface's caches build (see `PolarMemo`): kept in the
+    /// continuity memo, which an exact copy shares, a [`Clone`] starts afresh and an edit
+    /// replaces, as this memo needs, and which `Debug` does not print.
+    pub(crate) const fn polar_memo(&self) -> &PolarMemo {
+        self.continuity_memo.polar()
     }
 
     /// The concrete kind: once a `const` query made a cone's, sphere's, torus's or
@@ -2410,7 +2442,9 @@ impl Surface {
             }
             // SmProceduralBlend::Evaluate writes its array only once it succeeds
             SurfaceKind::ProceduralBlend(s) => {
-                if NetScope::is_active(k) {
+                // (the net where it answers the scope, as `ProceduralBlend::evaluate` takes it:
+                // a scope asking for a tolerance below the net's bound is answered by S)
+                if s.net_answers(k) {
                     s.net()
                         .evaluate_ignoring_status(uv, highest_u_deriv, highest_v_deriv, flags)
                 } else if flags.only_upper_half && highest_u_deriv != highest_v_deriv {
@@ -3020,17 +3054,22 @@ impl Surface {
 
     /// Whether an analytic [`Self::step_inversion`] answered
     /// (`SmSurface::STEPInversionAnswered`, the SolidCraft fork's tangency-labs/smlib
-    /// dfc7cb6): it succeeded, or returned `SM_ERR_NOT_WITHIN_TOLERANCE` (the point is off the surface) or
-    /// `SM_ERR_OUTSIDE_OF_DOMAIN` (outside a surface of revolution's sweep). Any other
-    /// status is a failure.
+    /// dfc7cb6): it succeeded, or failed with an answer's cause: the point is off the
+    /// surface ([`SurfaceFailure::PointOffSurface`]) or outside a surface of revolution's
+    /// sweep ([`SurfaceFailure::PointOutsideSweep`]), or their phrase forms. Any other
+    /// cause is a failure.
     #[must_use]
     pub fn step_inversion_answered<T>(status: &Result<T>) -> bool {
         match status {
             Ok(_) => true,
-            // the status, not the variant: a typed failure that replaced the `Upstream` (#13790)
             Err(e) => matches!(
-                e.upstream_status(),
-                Some(SM_ERR_NOT_WITHIN_TOLERANCE | SM_ERR_OUTSIDE_OF_DOMAIN)
+                e.surface_failure(),
+                Some(
+                    SurfaceFailure::PointOffSurface
+                        | SurfaceFailure::OffSurface(_)
+                        | SurfaceFailure::PointOutsideSweep
+                        | SurfaceFailure::OutsideDomain(_)
+                )
             ),
         }
     }
@@ -3798,6 +3837,32 @@ impl Surface {
             }
             SurfaceKind::OffsetSurface(s) => s.swap_uv_notifying(k, notify),
         }
+    }
+
+    /// Not upstream (#22596): whether this surface keeps a definition it is the net of (a
+    /// blend's, an offset's or a sweep's): a move transforms it with its net, and
+    /// [`Surface::restore_kind`] does not set it back.
+    pub(crate) fn keeps_definition(&self) -> bool {
+        self.definition.is_some()
+    }
+
+    /// Not upstream (#22596): this surface's geometry set back to `kind`, a copy of its kind from
+    /// before a temporary move away, in place of the move back
+    /// ([`crate::topology::brep::p5::transform_temporarily`]), clearing what a transform clears
+    /// (the made kind, the memos and the stored trimmed-surface cache); the owners and identity
+    /// stay. `false`, and nothing changed, for a surface with a kept definition, which moves with
+    /// its net.
+    pub(crate) fn restore_kind(&mut self, kind: &SurfaceKind) -> bool {
+        if self.keeps_definition() {
+            return false;
+        }
+        self.take_made_kind_for_edit();
+        self.boundary_memo = BoundaryMemo::new();
+        self.singularities_memo = SingularitiesMemo::new();
+        self.continuity_memo = ContinuityMemo::new();
+        delete_stored_trim_cache(&self.cache_slot);
+        self.kind = kind.clone();
+        true
     }
 
     /// Scales about the origin (optional) then rotates and moves (`Transform`).
@@ -6102,7 +6167,11 @@ fn eval_second_derivatives_with_output(
                     Err(error) => {
                         // SmCone::Evaluate leaves the inherited NURB derivatives in
                         // the caller's buffer when zero-tangent correction fails.
-                        let values = if !step && error.upstream_status() == Some(SM_ERR) {
+                        let values = if !step
+                            && matches!(
+                                error.surface_failure(),
+                                Some(SurfaceFailure::NurbEvaluationFailed)
+                            ) {
                             cone.rev().base().evaluate_with_partial_output(uv, flags).1
                         } else {
                             Vec::new()
@@ -6748,6 +6817,56 @@ pub use crate::error::SM_UNSURE as UNSURE;
 /// `SM_ERR_UNKNOWN` (`SmMessages.h`): the status of an unused failure record.
 pub use crate::error::SM_ERR_UNKNOWN;
 
+/// What a curve drop left on its failure record ([`DropCurveFail`]; upstream's
+/// `m_sFailStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DropOutcome {
+    /// The drop succeeded (`SM_SUCCESS`).
+    Dropped,
+    /// No drop has written the record ([`SM_ERR_UNKNOWN`], upstream's uninitialised member).
+    Unset,
+    /// The drop gave up, and why.
+    Stopped(DropStop),
+}
+
+impl DropOutcome {
+    /// The outcome an upstream status names: `SM_SUCCESS` dropped, [`SM_ERR_UNKNOWN`]
+    /// unset, any other status a stop ([`DropStop::from_status`]).
+    #[must_use]
+    pub const fn from_status(status: i32) -> Self {
+        match status {
+            SM_ERR_UNKNOWN => Self::Unset,
+            _ => match DropStop::from_status(status) {
+                Some(stop) => Self::Stopped(stop),
+                None => Self::Dropped,
+            },
+        }
+    }
+
+    /// The upstream status of this outcome (the inverse of [`DropOutcome::from_status`]),
+    /// which the goldens record while they record statuses.
+    #[must_use]
+    pub const fn status(self) -> i32 {
+        match self {
+            Self::Dropped => crate::error::SM_SUCCESS,
+            Self::Unset => SM_ERR_UNKNOWN,
+            Self::Stopped(stop) => stop.status(),
+        }
+    }
+
+    /// The stop a caller reads from the record as a failure: `None` for a drop that
+    /// succeeded, [`DropStop::Unrecorded`] for a record no drop wrote.
+    #[must_use]
+    pub const fn stop(self) -> Option<DropStop> {
+        match self {
+            Self::Dropped => None,
+            Self::Unset => Some(DropStop::Unrecorded),
+            Self::Stopped(stop) => Some(stop),
+        }
+    }
+}
+
 /// `SM_SS_NONE` (`SmTypes.h`): no singular sides.
 pub const SS_NONE: u64 = 0;
 
@@ -6850,8 +6969,8 @@ impl CreateUvTrimCurvePathType {
 /// keeps pointers to (they are never dereferenced).
 #[derive(Debug, Clone)]
 pub struct DropCurveFail<O> {
-    /// `m_sFailStatus`: the failing status ([`SM_ERR_UNKNOWN`] when unused).
-    pub fail_status: i32,
+    /// `m_sFailStatus`: how the drop ended ([`DropOutcome::Unset`] when unused).
+    pub outcome: DropOutcome,
     /// `m_lFromCall`: 0 unused, 1 `DropCurve`, 2 `DropAndTrimCurve`, 3
     /// `CreateUVTrimCurve`.
     pub from_call: u64,
@@ -6918,7 +7037,7 @@ pub struct DropCurveFail<O> {
 #[derive(Debug, Clone)]
 pub struct DropCurveFailArgs<'a, O> {
     /// arg 1, `sFailStatus`.
-    pub fail_status: i32,
+    pub outcome: DropOutcome,
     /// arg 2, `lFromCall`.
     pub from_call: u64,
     /// arg 3, `eCreatePathType`.
@@ -6980,7 +7099,7 @@ pub struct DropCurveFailArgs<'a, O> {
 impl<O> Default for DropCurveFailArgs<'_, O> {
     fn default() -> Self {
         Self {
-            fail_status: SM_ERR_UNKNOWN,
+            outcome: DropOutcome::Unset,
             from_call: 0,
             create_path_type: CreateUvTrimCurvePathType::Unknown,
             has_context: false,
@@ -7017,7 +7136,7 @@ impl<O: SolutionObject> Default for DropCurveFail<O> {
     /// `SmDropCurveFail()`: [`DropCurveFail::un_init`] with no B-rep.
     fn default() -> Self {
         let mut s = Self {
-            fail_status: SM_ERR_UNKNOWN,
+            outcome: DropOutcome::Unset,
             from_call: 0,
             create_path_type: CreateUvTrimCurvePathType::Unknown,
             has_context: false,
@@ -7056,7 +7175,7 @@ impl<O: SolutionObject> Default for DropCurveFail<O> {
 impl<O: SolutionObject> DropCurveFail<O> {
     /// Resets to the unused state (`UnInit`); the B-rep is kept.
     pub fn un_init(&mut self) {
-        self.fail_status = SM_ERR_UNKNOWN; // mem 1
+        self.outcome = DropOutcome::Unset; // mem 1
         self.from_call = 0;
         self.create_path_type = CreateUvTrimCurvePathType::Unknown; // mem 3
 
@@ -7099,13 +7218,13 @@ impl<O: SolutionObject> DropCurveFail<O> {
     /// Whether the record is unused (`IsUnInit`).
     #[must_use]
     pub const fn is_un_init(&self) -> bool {
-        self.fail_status == SM_ERR_UNKNOWN
+        matches!(self.outcome, DropOutcome::Unset)
     }
 
     /// Records a failure (`Set`): every member from `args`; the arrays are copied
     /// (the UV curves only with a context); the B-rep is kept.
     pub fn set(&mut self, args: &DropCurveFailArgs<'_, O>) {
-        self.fail_status = args.fail_status;
+        self.outcome = args.outcome;
         self.from_call = args.from_call;
         self.create_path_type = args.create_path_type;
         // DropCurve(Input args)
@@ -9484,13 +9603,40 @@ mod tests {
         );
     }
 
+    /// An outcome gives back the status it was made from, for every number a goldens runner
+    /// writes into a drop record (0 to 1100), the named statuses, both sides of them and the
+    /// extremes; a record no drop wrote reads as the stop `Unrecorded`, a dropped one as no
+    /// stop (RFC 0024 §8.4).
+    #[test]
+    fn a_drop_outcome_gives_back_the_status_it_was_made_from() {
+        for status in (-2..=1200).chain([i32::MIN, i32::MAX]) {
+            let outcome = DropOutcome::from_status(status);
+            assert_eq!(outcome.status(), status, "{outcome:?}");
+            assert_eq!(
+                outcome.stop().map(DropStop::status),
+                (status != crate::error::SM_SUCCESS).then_some(status),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(
+            DropOutcome::from_status(crate::error::SM_SUCCESS),
+            DropOutcome::Dropped
+        );
+        assert_eq!(DropOutcome::from_status(SM_ERR_UNKNOWN), DropOutcome::Unset);
+        assert_eq!(
+            DropOutcome::from_status(crate::error::SM_ERR_OUTSIDE_OF_DOMAIN),
+            DropOutcome::Stopped(DropStop::OutsideDomain)
+        );
+        assert_eq!(DropOutcome::Unset.stop(), Some(DropStop::Unrecorded));
+    }
+
     #[test]
     fn drop_curve_fail_record() {
         let mut f: DropCurveFail<ObjectRef2> = DropCurveFail::default();
         assert!(f.is_un_init());
         let knots = [0.0, 1.0];
         f.set(&DropCurveFailArgs {
-            fail_status: 1001,
+            outcome: DropOutcome::Stopped(DropStop::Step(1001)),
             from_call: 1,
             knots: Some(&knots),
             ..DropCurveFailArgs::default()
@@ -9499,7 +9645,7 @@ mod tests {
         assert_eq!(f.knots, knots.to_vec());
         let mut g = DropCurveFail::default();
         g.assign(&f);
-        assert_eq!(g.fail_status, 1001);
+        assert_eq!(g.outcome, DropOutcome::Stopped(DropStop::Step(1001)));
         f.un_init();
         assert!(f.is_un_init() && f.knots.is_empty());
     }
@@ -9547,27 +9693,35 @@ mod tests {
         }
     }
 
-    /// #13790: a typed `SM_ERR_NOT_WITHIN_TOLERANCE` or `SM_ERR_OUTSIDE_OF_DOMAIN` that
-    /// replaced an analytic inversion's `Upstream` is the same answer.
+    /// An analytic inversion answers with its cause: the point is off the surface, or
+    /// outside a surface of revolution's sweep. A failure of another cause that records
+    /// the same status is no answer.
     #[test]
-    fn step_inversion_answered_reads_the_status_of_a_typed_failure() {
-        use crate::error::replaced_upstream_samples::{native_failures, replaced_upstream};
-        for code in [SM_ERR_NOT_WITHIN_TOLERANCE, SM_ERR_OUTSIDE_OF_DOMAIN] {
-            let upstream: Result<()> = Err(SolidError::Upstream {
-                operation: "surface::x",
-                code,
-                entity: None,
-            });
-            assert!(Surface::step_inversion_answered(&upstream));
-            for typed in replaced_upstream("surface::x", code, None) {
-                assert!(Surface::step_inversion_answered::<()>(&Err(typed)));
-            }
-            for native in native_failures("surface::x", code) {
-                assert!(!Surface::step_inversion_answered::<()>(&Err(native)));
-            }
+    fn step_inversion_answered_matches_the_inversions_answer() {
+        use crate::error::intersect::IntersectFailure;
+        use crate::error::primitive::PrimitiveFailure;
+        for answer in [
+            SurfaceFailure::PointOffSurface,
+            SurfaceFailure::PointOutsideSweep,
+        ] {
+            let e = SolidError::surface("surface::x", answer);
+            assert!(Surface::step_inversion_answered::<()>(&Err(e)));
         }
-        for other in replaced_upstream("surface::x", SM_ERR, None) {
-            assert!(!Surface::step_inversion_answered::<()>(&Err(other)));
+        let same_status = [
+            SolidError::intersect("surface::x", IntersectFailure::SeamJumpNotSnapped),
+            SolidError::primitive(
+                "surface::x",
+                PrimitiveFailure::HelixDeviates {
+                    deviation: 1e-3,
+                    tolerance: 1e-6,
+                },
+            ),
+        ];
+        for other in same_status {
+            assert!(
+                !Surface::step_inversion_answered::<()>(&Err(other.clone())),
+                "{other:?}"
+            );
         }
     }
 }
