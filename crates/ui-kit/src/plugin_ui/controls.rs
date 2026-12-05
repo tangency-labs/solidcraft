@@ -156,13 +156,13 @@ pub static CONTROLS: &[Control] = &[
             });
             let (mut enter, mut browse) = (false, None);
             let response = row(ui, &label, |ui| {
-                if !out.can_browse() {
+                let Some(words) = out.browse_words() else {
                     let (pressed, response) = text_field_reserving(ui, &mut path, "", 0.0);
                     enter = pressed;
                     return response;
-                }
+                };
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    browse = Some(button(ui, solidcraft_ui_text::tr("ui.plugin_dialog_browse"), Button::Normal));
+                    browse = Some(button(ui, words, Button::Normal));
                     let (pressed, response) = text_field_reserving(ui, &mut path, "", 0.0);
                     enter = pressed;
                     response
@@ -187,7 +187,7 @@ pub static CONTROLS: &[Control] = &[
             }
             if node.text("grant", out) == "read" {
                 let key = format!("{}:read-once", out.handle(node));
-                let note = text(ui, solidcraft_ui_text::tr("ui.plugin_panel_file_read_once"), Text::Note(&key));
+                let note = text(ui, out.read_once_words(), Text::Note(&key));
                 solidcraft_ui_registry::publish_rect(&key, note.rect);
             }
         },

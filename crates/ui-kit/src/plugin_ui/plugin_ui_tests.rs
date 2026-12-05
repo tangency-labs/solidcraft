@@ -85,7 +85,7 @@ fn a_tree_outside_the_vocabulary_is_refused_by_name() {
 fn a_drawn_tree_sends_presses_and_changes_by_node_id() {
     let ctx = context();
     let tree = panel();
-    let host = Host { prefix: "plugin-panel:drill:main", data: &data, browse: true };
+    let host = Host { prefix: "plugin-panel:drill:main", data: &data, browse: Some("Browse…"), read_once: "Read once." };
     let mut fired = Vec::new();
     let mut step = |events: Vec<egui::Event>| {
         frame(&ctx, events, |ui| fired.extend(draw(ui, &tree, &host, &declared).unwrap().fired));
@@ -114,7 +114,7 @@ fn a_drawn_tree_sends_presses_and_changes_by_node_id() {
 fn a_refused_tree_draws_nothing_and_sends_nothing() {
     let ctx = context();
     let tree = json!({"control": "column", "id": "a", "children": [{"control": "iframe", "id": "b"}]});
-    let host = Host { prefix: "plugin-panel:x:y", data: &data, browse: true };
+    let host = Host { prefix: "plugin-panel:x:y", data: &data, browse: Some("Browse…"), read_once: "Read once." };
     let mut result = None;
     frame(&ctx, Vec::new(), |ui| result = Some(draw(ui, &tree, &host, &declared)));
     assert_eq!(result, Some(Err(Refusal::UnknownControl { control: "iframe".into() })));
@@ -168,7 +168,7 @@ fn a_file_control_sends_a_typed_path_and_asks_the_host_to_browse() {
     let ctx = context();
     let tree = file(json!({"extensions": "STL,obj", "grant": "read", "value": {"bind": "/mesh"}}));
     let mesh = |path: &str| -> Option<Value> { (path == "/mesh").then(|| json!("/old/part.stl")) };
-    let host = Host { prefix: "plugin-panel:mesher:main", data: &mesh, browse: true };
+    let host = Host { prefix: "plugin-panel:mesher:main", data: &mesh, browse: Some("Browse…"), read_once: "Read once." };
     let step = |events: Vec<egui::Event>| {
         let mut drawn = Drawn::default();
         frame(&ctx, events, |ui| drawn = draw(ui, &tree, &host, &declared).unwrap());
@@ -205,7 +205,7 @@ fn two_file_controls_side_by_side_each_keep_their_own_typing() {
     let mut second = file(json!({}));
     second["id"] = json!("other");
     let tree = json!({"control": "column", "id": "files", "children": [file(json!({})), second]});
-    let host = Host { prefix: "plugin-panel:two:main", data: &data, browse: false };
+    let host = Host { prefix: "plugin-panel:two:main", data: &data, browse: None, read_once: "Read once." };
     let step = |events: Vec<egui::Event>| {
         let mut drawn = Drawn::default();
         frame(&ctx, events, |ui| drawn = draw(ui, &tree, &host, &declared).unwrap());
@@ -225,7 +225,7 @@ fn two_file_controls_side_by_side_each_keep_their_own_typing() {
 fn a_file_control_without_a_file_dialog_or_grant_has_no_browse_and_no_note() {
     let ctx = context();
     let tree = file(json!({}));
-    let host = Host { prefix: "plugin-panel:plain:main", data: &data, browse: false };
+    let host = Host { prefix: "plugin-panel:plain:main", data: &data, browse: None, read_once: "Read once." };
     frame(&ctx, Vec::new(), |ui| assert_eq!(draw(ui, &tree, &host, &declared), Ok(Drawn::default())));
     assert!(solidcraft_ui_registry::rect_of("plugin-panel:plain:main:mesh").is_some());
     assert!(solidcraft_ui_registry::rect_of("plugin-panel:plain:main:mesh:browse").is_none());

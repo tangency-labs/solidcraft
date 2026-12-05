@@ -661,7 +661,9 @@ fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::Cont
     let prefix = format!("plugin-panel:{}:{}", panel.plugin, panel.panel.id);
     let data = |path: &str| panel.data.get(path).map(ui_value_json);
     // The browser build has no file dialog.
-    let host = plugin_ui::Host { prefix: &prefix, data: &data, browse: !cfg!(target_arch = "wasm32") };
+    let browse = (!cfg!(target_arch = "wasm32")).then(|| tr!("ui.plugin_dialog_browse"));
+    let read_once = tr!("ui.plugin_panel_file_read_once");
+    let host = plugin_ui::Host { prefix: &prefix, data: &data, browse, read_once };
     // Every `on_*` prop was checked against the manifest's command entries at install.
     match plugin_ui::draw(ui, &controls.root, &host, &|_| true) {
         Ok(drawn) => {

@@ -311,8 +311,11 @@ pub struct Host<'a> {
     pub prefix: &'a str,
     /// The panel's data at a slash path, as JSON.
     pub data: &'a dyn Fn(&str) -> Option<Value>,
-    /// The host has a file dialog, so a `file` control offers Browse. The browser build has none.
-    pub browse: bool,
+    /// The words of a `file` control's Browse… button, when the host has a file dialog; the browser
+    /// build has none, so its `file` controls have no Browse. The host reads them from its catalogs.
+    pub browse: Option<&'a str>,
+    /// The note under a `file` control with `grant: "read"`, from the host's catalogs.
+    pub read_once: &'a str,
 }
 
 /// An event a drawn tree sent: the node, the kind, the entry its prop names and the new value.
@@ -422,7 +425,7 @@ struct Draft {
 /// How long a draft the plugin didn't take stays on screen.
 const DRAFT_SECONDS: f64 = 1.0;
 
-impl Out<'_> {
+impl<'a> Out<'a> {
     fn draft_id(ui: &egui::Ui, node: &Node<'_>) -> egui::Id {
         ui.scope_id().with(("plugin-ui-draft", node.id))
     }
@@ -474,9 +477,14 @@ impl Out<'_> {
         self.fire(node, EventKind::Change, Some(value));
     }
 
-    /// Whether the host can open a file dialog.
-    pub fn can_browse(&self) -> bool {
+    /// The Browse… button's words, when the host can open a file dialog.
+    pub fn browse_words(&self) -> Option<&'a str> {
         self.host.browse
+    }
+
+    /// The note under a `file` control that grants read access.
+    pub fn read_once_words(&self) -> &'a str {
+        self.host.read_once
     }
 
     /// Ask the host for its file dialog, for this node's change.
