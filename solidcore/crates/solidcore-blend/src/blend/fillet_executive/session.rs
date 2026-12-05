@@ -5349,6 +5349,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         &self,
         k: &Kernel,
         solver: FilletObject,
+        margin: f64,
     ) -> Result<Option<crate::blend::fillet_executive::p3::FaceFit<FilletObject>>> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
@@ -5359,7 +5360,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
             .and_then(Option::as_ref)
             .ok_or_else(|| invalid("solver is not live in this session"))?;
         Ok(
-            fit_size::unseeded_wall_fit(k, self.target, current)?.map(|f| {
+            fit_size::unseeded_wall_fit(k, self.target, current, margin)?.map(|f| {
                 crate::blend::fillet_executive::p3::FaceFit {
                     size: f.size,
                     kind: f.kind,

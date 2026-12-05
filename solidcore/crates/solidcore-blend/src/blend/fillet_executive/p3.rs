@@ -2241,7 +2241,12 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
 
     /// A certified support-face limit for an unseeded round, where its rails can be
     /// bounded without a trace. Only a live session can inspect the support faces.
-    fn creation_unseeded_wall_fit(&self, _k: &Kernel, _solver: O) -> Result<Option<FaceFit<O>>> {
+    fn creation_unseeded_wall_fit(
+        &self,
+        _k: &Kernel,
+        _solver: O,
+        _margin: f64,
+    ) -> Result<Option<FaceFit<O>>> {
         Ok(None)
     }
 
@@ -3279,7 +3284,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         if !radius.is_finite() || access.geometry_blend_adds_material(k, solver)? {
             return Err(failed);
         }
-        let Some(bound) = access.creation_unseeded_wall_fit(k, solver)? else {
+        let Some(bound) = access.creation_unseeded_wall_fit(k, solver, fit.fit_margin)? else {
             return Err(failed);
         };
         if bound.kind != FitKind::Radius

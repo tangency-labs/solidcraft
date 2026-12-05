@@ -1848,6 +1848,7 @@ pub(super) fn unseeded_wall_fit(
     k: &Kernel,
     target: &Brep,
     solver: &SolverObject,
+    margin: f64,
 ) -> Result<Option<FaceFit<FaceId>>> {
     use crate::curve::curve::CurveKind;
     use crate::nurbs::math::gamma;
@@ -1879,8 +1880,9 @@ pub(super) fn unseeded_wall_fit(
             _ => return Ok(None),
         };
     let roundoff =
-        gamma(32) * (1.0 + centre.length() + wall_origin.length() + cap_origin.length() + radius);
-    let same_axis = |other: Vec3| axis.cross(other).length() <= gamma(32);
+        gamma(8) * (1.0 + centre.length() + wall_origin.length() + cap_origin.length() + radius);
+    let clearance = 4.0 * roundoff;
+    let same_axis = |other: Vec3| axis.cross(other).length() <= gamma(8);
     if !roundoff.is_finite()
         || !same_axis(wall_axis)
         || !same_axis(cap_normal)
@@ -1957,7 +1959,7 @@ pub(super) fn unseeded_wall_fit(
     if !same_axis(rim_axis)
         || delta.cross(axis).length() > roundoff
         || (radius - rim_radius).abs() > roundoff
-        || !(height > roundoff && height < radius - roundoff)
+        || !(height - margin > 2.0 * clearance && height < 0.5 * radius)
     {
         return Ok(None);
     }
@@ -1970,7 +1972,7 @@ pub(super) fn unseeded_wall_fit(
     // The cap rail moves at most the wall height from the chosen arc. A
     // straight incident boundary is also safe if it supports the whole circle.
     let mut rail_bound = edge_bounding_box(k, target, edge, false)?;
-    rail_bound.expand_absolute((height + roundoff).next_up());
+    rail_bound.expand_absolute((height + clearance).next_up());
     for other in crate::topology::face::p4::edges(target, cap, None, false, None)? {
         if other == edge
             || rail_bound.are_disjoint(&edge_bounding_box(k, target, other, false)?, 0.0)
@@ -1998,7 +2000,7 @@ pub(super) fn unseeded_wall_fit(
         }
     }
     Ok(Some(FaceFit {
-        size: (height - roundoff).next_down(),
+        size: (height - clearance).next_down(),
         kind: FitKind::Radius,
         face: Some(wall),
         at: Some(rim_midpoint),
