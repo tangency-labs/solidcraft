@@ -70,6 +70,21 @@ pub fn member_pivot(doc: &Document, st: &ModelState, member: &Member) -> Result<
     crate::eval::frame_member::member_pivot(doc, &doc.evaluation_values(), source, st, &member.line)
 }
 
+/// A point inside planar face `index` of `body`, decided on the face by the kernel: its first
+/// edge's middle, moved a little across the edge onto whichever side the face lies. Each failed
+/// round tries a quarter as far, for a narrow face. The kernel's frame on the face's normal and
+/// that edge ([`kernel::affine::frame_axes`]) gives the way across: its x is edge × normal.
+pub fn face_inside_point(body: &kernel::Body, index: usize) -> Option<solidcraft_kernel::api::record::Vec3> {
+    let normal = body.planar_face(index)?.normal();
+    let edge = body.face_edge_polylines(index).into_iter().next()?;
+    let (a, b) = (*edge.first()?, *edge.get(1)?);
+    let [x, _] = kernel::affine::frame_axes(normal.into(), (b - a).into()).ok()?;
+    let across = -solidcraft_kernel::api::record::Vec3::from(x);
+    let mid = (a + b) / 2.0;
+    std::iter::successors(Some((body.size() * 1e-3).max(1e-4)), |s| Some(s * 0.25).filter(|s| *s >= 1e-5))
+        .find_map(|step| [across, -across].iter().find_map(|d| body.point_lies_on_face(index, mid + *d * step, step * 0.5).ok().flatten()))
+}
+
 fn length(v: f64, what: &str, min: f64) -> Result<f64> {
     if !v.is_finite() || v > 1e6 || v < min {
         return Err(invalid(format!("the end cap's {what} must be a length from {min} to 1e6 mm")));

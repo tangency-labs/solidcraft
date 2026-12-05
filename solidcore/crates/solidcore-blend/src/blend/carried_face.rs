@@ -21,8 +21,14 @@
 
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::knots::Side as KnotSide;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::face::p2::outer_faceuse;
+use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, vertex, EdgeId, FaceId};
 use crate::{Brep, Kernel, Point3, Result, SolidError, Vec3};
 
@@ -337,6 +343,176 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
         });
     }
     Ok(out)
+}
+
+/// Outward unit normal of `face` at `p` (within `accept` of its surface), or `None` when the
+/// face has no surface, no outer face use, no drop point within `accept`, or a degenerate
+/// normal.
+fn face_normal_at(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    p: Point3,
+    accept: f64,
+) -> Result<Option<Vec3>> {
+    let Some(surface) = b.face(face)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let Some(fu) = outer_faceuse(b, face)? else {
+        return Ok(None);
+    };
+    let sign = if b.faceuse(fu)?.orientation == OrientType::Same {
+        1.0
+    } else {
+        -1.0
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let dropped = surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
+    if !dropped.success || dropped.gap > accept {
+        return Ok(None);
+    }
+    let normal = surface.evaluate_normal(k, dropped.result_uv, KnotSide::Left, KnotSide::Left)?;
+    let len = normal.length();
+    if !(len > 0.0 && len.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some(normal * (sign / len)))
+}
+
+/// Whether `b` holds a planar face on the plane through `origin` with outward unit normal along
+/// `along` × `across` (matching the unit normal within `1 - 1e-6`, and a vertex of its first
+/// edge within `1e-4` of the plane).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for non-finite frame vectors or collinear `along` and
+/// `across`; the topology and surface queries' errors.
+pub fn plane_face_survives(
+    k: &Kernel,
+    b: &Brep,
+    origin: Point3,
+    along: Vec3,
+    across: Vec3,
+) -> Result<bool> {
+    const SURVIVES_OP: &str = "blend::carried_face::plane_face_survives";
+    if ![
+        origin.x, origin.y, origin.z, along.x, along.y, along.z, across.x, across.y, across.z,
+    ]
+    .iter()
+    .all(|x| x.is_finite())
+    {
+        return Err(SolidError::invalid_input(
+            SURVIVES_OP,
+            "the origin and plane axes are finite",
+        ));
+    }
+    let raw = along.cross(across);
+    let len = raw.length();
+    if !(len > 0.0 && len.is_finite()) {
+        return Err(SolidError::invalid_input(
+            SURVIVES_OP,
+            "along and across span a plane",
+        ));
+    }
+    let n = raw * (1.0 / len);
+    let tol = b.tolerance().max(1e-9);
+    for &f in b.face_list() {
+        let Some(nat) = plane_normal(k, b, f, tol)? else {
+            continue;
+        };
+        let Some(fu) = outer_faceuse(b, f)? else {
+            continue;
+        };
+        let sign = if b.faceuse(fu)?.orientation == OrientType::Same {
+            1.0
+        } else {
+            -1.0
+        };
+        if (nat * sign).dot(n) <= 1.0 - 1e-6 {
+            continue;
+        }
+        let Some(first_edge) = face_p4::edges(b, f, None, false, None)?.into_iter().next() else {
+            continue;
+        };
+        let Some(v) = edge::start_vertex(b, first_edge)? else {
+            continue;
+        };
+        let p = vertex::point(b, v)?;
+        if (p - origin).dot(n).abs() < 1e-4 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Midpoint and blend-face outward normal for each `(face, edge)` candidate in `rounded` whose
+/// edge tangent at its middle aligns with `along` (`|dir · along| > 0.99`).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a non-finite or zero `along`; the topology and surface
+/// queries' errors.
+pub fn rolled_edge_samples(
+    k: &Kernel,
+    rounded: &Brep,
+    candidates: &[(FaceId, EdgeId)],
+    along: Vec3,
+) -> Result<Vec<(Point3, Vec3)>> {
+    const SAMPLES_OP: &str = "blend::carried_face::rolled_edge_samples";
+    let len = along.length();
+    if !(len > 0.0 && len.is_finite()) {
+        return Err(SolidError::invalid_input(
+            SAMPLES_OP,
+            "along is finite and non-zero",
+        ));
+    }
+    let along = along * (1.0 / len);
+    let mut out = Vec::new();
+    for &(bf, ue) in candidates {
+        let Some(curve) = edge::curve(rounded, ue)? else {
+            continue;
+        };
+        let mid_t = rounded.edge(ue)?.interval.evaluate(0.5);
+        let Ok(pv) = curve.evaluate(k, mid_t, 1, true, false) else {
+            continue;
+        };
+        let [pos, deriv, ..] = pv.as_slice() else {
+            continue;
+        };
+        let dlen = deriv.length();
+        if !(dlen > 0.0 && dlen.is_finite()) {
+            continue;
+        }
+        let dir = *deriv * (1.0 / dlen);
+        if dir.dot(along).abs() <= 0.99 {
+            continue;
+        }
+        let p = Point3::new(pos.x, pos.y, pos.z);
+        if let Some(bn) = face_normal_at(k, rounded, bf, p, 1e-2)? {
+            out.push((p, bn));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether any `(point, normal)` in `samples` meets `face` on `body` at an angle past half the
+/// kernel's angle tolerance from `face`'s outward normal at `point` (`0.25°`).
+///
+/// # Errors
+/// Those of the topology and surface queries.
+pub fn any_sample_tilted_from_face(
+    k: &Kernel,
+    body: &Brep,
+    face: FaceId,
+    samples: &[(Point3, Vec3)],
+) -> Result<bool> {
+    let cos_bound = crate::math::det::cos(0.25_f64.to_radians());
+    for &(p, bn) in samples {
+        if let Some(on) = face_normal_at(k, body, face, p, 1e-2)? {
+            if bn.dot(on) < cos_bound {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

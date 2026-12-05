@@ -236,7 +236,10 @@ fn typed(e: &SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> O
 fn by_kind(kind: ErrorKind) -> Option<Error> {
     match kind {
         ErrorKind::OffsetWallsTouch => Some(Error::WallsTouch),
-        ErrorKind::OffsetFolds => Some(Error::WallFolds { largest: None }),
+        ErrorKind::OffsetFolds => Some(Error::WallFolds {
+            largest: None,
+            at: None,
+        }),
         ErrorKind::OffsetEdgeVanishes => Some(Error::OffsetRefused {
             face: None,
             why: OffsetRefusal::EdgeVanishes,
@@ -265,13 +268,14 @@ fn offset_refused(
         _ => None,
     };
     let why = match o {
-        OffsetFailure::Folds { largest, .. } => {
+        OffsetFailure::Folds { largest, at, .. } => {
             return Error::WallFolds {
                 largest: Some(largest),
+                at,
             };
         }
         // a rounded offset's tube that folds (#13685): the wall is the tube's radius
-        OffsetFailure::TubeFolds { largest, .. } => return Error::WallFolds { largest },
+        OffsetFailure::TubeFolds { largest, .. } => return Error::WallFolds { largest, at: None },
         OffsetFailure::WallsTouch { .. } => return Error::WallsTouch,
         OffsetFailure::EdgeVanishes { .. } => OffsetRefusal::EdgeVanishes,
         // (the kernel's fold kind also covers an offset not certified regular, which is no
@@ -321,6 +325,13 @@ fn offset_refused(
         OffsetFailure::ShellFeatureOverhangsRound { at } => {
             OffsetRefusal::FeatureOverhangsOpening { at }
         }
+        OffsetFailure::PeriodicSeamIncidence {
+            face, ends, rims, ..
+        } => OffsetRefusal::SeamIncidence {
+            face: face_index(index(EntityRef::Face(face))),
+            ends,
+            rims,
+        },
         OffsetFailure::Unsound { what } => match unsound(what, index) {
             Some(what) => OffsetRefusal::Unsound { what },
             None => unnamed(&o),

@@ -301,32 +301,45 @@ impl Document {
         for (name, e, _) in self.all_param_exprs() {
             refs_map.insert(name, expr::references(&e));
         }
+        // For each name, the latest driven dimension it reaches: `(owner feature index, driven
+        // name, owner name)`. Found once for all names, from the latest sketch back, so a check
+        // is one lookup: walking the references again for every input of every feature took
+        // minutes on a long chain of parameters (#23823).
+        let mut readers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (name, refs) in &refs_map {
+            for r in refs {
+                readers.entry(r.as_str()).or_default().push(name.as_str());
+            }
+        }
+        let mut latest_first: Vec<(&str, usize, &str)> = driven_owner.iter().map(|(name, &(idx, owner))| (*name, idx, owner)).collect();
+        latest_first.sort_by_key(|&(_, idx, _)| std::cmp::Reverse(idx));
+        let mut reaches: BTreeMap<&str, (usize, &str, &str)> = BTreeMap::new();
+        for (driven, idx, owner) in latest_first {
+            let mut pending = vec![driven];
+            while let Some(cur) = pending.pop() {
+                if reaches.contains_key(cur) {
+                    continue;
+                }
+                reaches.insert(cur, (idx, driven, owner));
+                pending.extend(readers.get(cur).into_iter().flatten().copied());
+            }
+        }
         // `own`: a driven dimension of the feature itself is allowed (a sketch's planar
         // dimensions, #11138; `own_driven_problem` refuses the loops).
         let first_bad_in = |start: &[String], feat_idx: usize, own: bool| -> Option<String> {
-            let mut stack: Vec<String> = start.to_vec();
-            let mut seen: BTreeSet<String> = BTreeSet::new();
-            while let Some(cur) = stack.pop() {
-                if !seen.insert(cur.clone()) || seen.len() > 10_000 {
-                    continue;
+            start.iter().rev().find_map(|name| {
+                let &(owner_idx, driven, owner_name) = reaches.get(name.as_str())?;
+                if owner_idx < feat_idx || (own && owner_idx == feat_idx) {
+                    return None;
                 }
-                if let Some(&(owner_idx, owner_name)) = driven_owner.get(cur.as_str())
-                    && owner_idx >= feat_idx
-                    && !(own && owner_idx == feat_idx)
-                {
-                    return Some(if owner_idx == feat_idx {
-                        format!("circular reference: driven dimension `{cur}` cannot be used in the sketch `{owner_name}` that defines it")
-                    } else {
-                        format!(
-                            "forward reference: driven dimension `{cur}` (from `{owner_name}`) cannot be used before `{owner_name}` in the timeline"
-                        )
-                    });
-                }
-                if let Some(next) = refs_map.get(&cur) {
-                    stack.extend(next.iter().cloned());
-                }
-            }
-            None
+                Some(if owner_idx == feat_idx {
+                    format!("circular reference: driven dimension `{driven}` cannot be used in the sketch `{owner_name}` that defines it")
+                } else {
+                    format!(
+                        "forward reference: driven dimension `{driven}` (from `{owner_name}`) cannot be used before `{owner_name}` in the timeline"
+                    )
+                })
+            })
         };
         let first_bad = |start: &[String], feat_idx: usize| first_bad_in(start, feat_idx, false);
         let mut param_errors: BTreeMap<String, String> = BTreeMap::new();
@@ -552,12 +565,26 @@ impl Document {
     /// for 25.4 mm in an inch design. Kept to the micrometre, as a millimetre value would be, so
     /// a dimension that restates the geometry moves nothing. Returns (unit, expression).
     pub fn design_length(&self, mm: f64) -> (String, String) {
+        self.design_length_to(mm, 6)
+    }
+
+    /// [`Document::design_length`] for a measured value that must not move its geometry (Auto
+    /// Constrain, #26188): kept to a picometre, which only drops floating-point noise.
+    pub fn measured_length(&self, mm: f64) -> (String, String) {
+        self.design_length_to(mm, 12)
+    }
+
+    /// `mm` as an expression in the design's units, to `places` decimal places of a millimetre.
+    fn design_length_to(&self, mm: f64, places: i32) -> (String, String) {
         let u = self.units.trim();
         let per_unit = match expr::unit_info(u) {
             Some((Kind::Length, s)) if u != "mm" && s.is_finite() && s > 0.0 => s,
-            _ => return ("mm".into(), format!("{} mm", (mm * 1e6).round() / 1e6)),
+            _ => {
+                let scale = 10f64.powi(places);
+                return ("mm".into(), format!("{} mm", (mm * scale).round() / scale));
+            }
         };
-        let decimals = (-(1e-6 / per_unit).log10()).ceil().clamp(0.0, 12.0) as usize;
+        let decimals = (f64::from(places) + per_unit.log10()).ceil().clamp(0.0, 18.0) as usize;
         let text = format!("{:.*}", decimals, mm / per_unit);
         let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
         let text = if text == "-0" { "0" } else { text };
@@ -686,27 +713,57 @@ impl Document {
 
     /// [`Document::param_rows`], using live evaluated driven dimension values when provided (#14426).
     pub fn param_rows_with(&self, live_driven: Option<&BTreeMap<String, Value>>) -> Vec<ParamRow> {
+        self.param_rows_inner(live_driven, true)
+    }
+
+    /// Lighter [`Document::param_rows_with`] for expression completions: skips reference and
+    /// `used_by` analysis across all features, which completion suggestions never read (#24011).
+    pub fn param_completion_rows_with(&self, live_driven: Option<&BTreeMap<String, Value>>) -> Vec<ParamRow> {
+        self.param_rows_inner(live_driven, false)
+    }
+
+    fn param_rows_inner(&self, live_driven: Option<&BTreeMap<String, Value>>, with_usage: bool) -> Vec<ParamRow> {
         let (vals, errs) = self.param_values_with(live_driven);
-        let all = self.all_param_exprs();
-        let refs: BTreeMap<String, Vec<String>> = all.iter().map(|(n, e, _)| (n.clone(), expr::references(e))).collect();
-        // Who uses each name, in name order: one pass over the references (a design an agent
-        // built names every feature input, so a search per row was quadratic).
-        let mut users: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-        for (k, r) in &refs {
-            for x in r {
-                users.entry(x.as_str()).or_default().push(k.clone());
+        let (refs, users, text_readers): (BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>) = if with_usage
+        {
+            let all = self.all_param_exprs();
+            let refs: BTreeMap<String, Vec<String>> = all.iter().map(|(n, e, _)| (n.clone(), expr::references(e))).collect();
+            // Who uses each name, in name order: one pass over the references (a design an agent
+            // built names every feature input, so a search per row was quadratic).
+            let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (k, r) in &refs {
+                for x in r {
+                    users.entry(x.clone()).or_default().push(k.clone());
+                }
             }
-        }
-        // A feature that reads a parameter itself (a sketch point at `a`) is one of its users
-        // too, named as `parameters.graph` names it (#12293).
-        let rules = self.rule_reads();
-        let reads: Vec<(String, BTreeSet<String>)> =
-            self.features.iter().map(|f| (format!("Feature:{}", f.name), Self::feature_reads(f, &rules))).collect();
-        for (feature, names) in &reads {
-            for n in names {
-                users.entry(n.as_str()).or_default().push(feature.clone());
+            // A feature that reads a parameter itself (a sketch point at `a`) is one of its users
+            // too, named as `parameters.graph` names it (#12293).
+            let rules = self.rule_reads();
+            let reads: Vec<(String, BTreeSet<String>)> =
+                self.features.iter().map(|f| (format!("Feature:{}", f.name), Self::feature_reads(f, &rules))).collect();
+            for (feature, names) in &reads {
+                for n in names {
+                    users.entry(n.clone()).or_default().push(feature.clone());
+                }
             }
-        }
+            // The sketches whose texts' words read each name, in timeline order, found in one pass
+            // over the features. Asking for each text parameter's readers in turn walked every
+            // feature once per text parameter.
+            let mut text_readers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for f in &self.features {
+                let mut names = BTreeSet::new();
+                if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+                    names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
+                }
+                names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
+                for n in names {
+                    text_readers.entry(n).or_default().push(format!("Feature:{}", f.name));
+                }
+            }
+            (refs, users, text_readers)
+        } else {
+            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+        };
         let used_by = |n: &str| -> Vec<String> { users.get(n).cloned().unwrap_or_default() };
         let value = |n: &str, k: Kind| {
             vals.get(n).and_then(|v| v.to_kind(k).ok()).map(|x| if k == Kind::Angle { x.to_degrees() } else { x }).map(expr::round_reported)
@@ -719,20 +776,6 @@ impl Document {
         let mut units: BTreeMap<&str, &str> = BTreeMap::new();
         for p in &self.params {
             units.entry(p.name.as_str()).or_insert(p.unit.as_str());
-        }
-        // The sketches whose texts' words read each name, in timeline order, found in one pass
-        // over the features. Asking for each text parameter's readers in turn walked every
-        // feature once per text parameter.
-        let mut text_readers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for f in &self.features {
-            let mut names = BTreeSet::new();
-            if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-                names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
-            }
-            names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
-            for n in names {
-                text_readers.entry(n).or_default().push(format!("Feature:{}", f.name));
-            }
         }
         let mut rows = Vec::new();
         for p in &self.params {
@@ -1836,20 +1879,24 @@ impl Document {
     pub fn features_using_param(&self, name: &str) -> Vec<u64> {
         let defs = self.param_defs();
         let mut affected: BTreeSet<String> = BTreeSet::from([name.to_string()]);
-        let propagate = |affected: &mut BTreeSet<String>| {
-            for _ in 0..defs.len().min(MAX_PARAMS * 2) {
-                let before = affected.len();
-                for d in &defs {
-                    if expr::references(&d.expr).iter().any(|r| affected.contains(r)) {
-                        affected.insert(d.name.clone());
+        // Each parameter's readers, so a change walks only the parameters it reaches: one pass
+        // over the list per round took minutes on a long chain of parameters (#23823).
+        let mut readers: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for d in &defs {
+            for r in expr::references(&d.expr) {
+                readers.entry(r).or_default().push(&d.name);
+            }
+        }
+        let propagate = |affected: &mut BTreeSet<String>, mut pending: Vec<String>| {
+            while let Some(changed) = pending.pop() {
+                for reader in readers.get(&changed).into_iter().flatten() {
+                    if affected.insert((*reader).to_string()) {
+                        pending.push((*reader).to_string());
                     }
-                }
-                if affected.len() == before {
-                    break;
                 }
             }
         };
-        propagate(&mut affected);
+        propagate(&mut affected, vec![name.to_string()]);
         let mut out = Vec::new();
         for f in &self.features {
             // A rule that uses it changes every sheet metal (or plastic) feature: the evaluation
@@ -1874,15 +1921,9 @@ impl Document {
                 out.push(f.id);
                 // Any driven dimension exposed by an affected sketch also propagates downstream (#14426).
                 if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-                    let mut added = false;
-                    for dp in sketch.driven_dimension_params() {
-                        if affected.insert(dp.clone()) {
-                            added = true;
-                        }
-                    }
-                    if added {
-                        propagate(&mut affected);
-                    }
+                    let added: Vec<String> =
+                        sketch.driven_dimension_params().into_iter().filter(|dp| affected.insert((*dp).clone())).cloned().collect();
+                    propagate(&mut affected, added);
                 }
             }
         }
@@ -2002,22 +2043,68 @@ fn name_words(name: &str) -> Vec<Vec<char>> {
 
 /// Parameters whose definitions depend on each other in a loop.
 pub fn cycles(list: &[(String, String, Kind)]) -> BTreeSet<String> {
-    let refs: BTreeMap<&str, Vec<String>> = list.iter().map(|(n, e, _)| (n.as_str(), expr::references(e))).collect();
-    let mut bad = BTreeSet::new();
-    for (start, _, _) in list {
-        // Depth-first from `start`; reaching it again is a cycle.
-        let mut stack: Vec<(String, usize)> = refs.get(start.as_str()).map(|r| r.iter().map(|x| (x.clone(), 1)).collect()).unwrap_or_default();
-        let mut seen = BTreeSet::new();
-        while let Some((n, d)) = stack.pop() {
-            if &n == start {
-                bad.insert(start.clone());
-                break;
+    // The loops are the groups of parameters that reach each other, found in one pass over the
+    // references (Tarjan's algorithm, without recursion): a walk from every parameter took
+    // minutes on a long chain of them (#23823).
+    let ids: BTreeMap<&str, usize> = list.iter().enumerate().map(|(i, (n, _, _))| (n.as_str(), i)).collect();
+    let reads: Vec<Vec<usize>> = list
+        .iter()
+        .enumerate()
+        .map(|(i, (n, e, _))| {
+            if ids.get(n.as_str()) == Some(&i) {
+                expr::references(e).iter().filter_map(|r| ids.get(r.as_str()).copied()).collect()
+            } else {
+                Vec::new()
             }
-            if d > 10_000 || !seen.insert(n.clone()) {
+        })
+        .collect();
+    const UNSEEN: usize = usize::MAX;
+    let mut order = vec![UNSEEN; list.len()];
+    let mut low = vec![0usize; list.len()];
+    let mut open = vec![false; list.len()];
+    let mut group: Vec<usize> = Vec::new();
+    let mut walk: Vec<(usize, usize)> = Vec::new();
+    let mut next = 0usize;
+    let mut bad = BTreeSet::new();
+    for &root in ids.values() {
+        if order[root] != UNSEEN {
+            continue;
+        }
+        walk.push((root, 0));
+        while let Some(&(node, at)) = walk.last() {
+            if at == 0 {
+                order[node] = next;
+                low[node] = next;
+                next += 1;
+                group.push(node);
+                open[node] = true;
+            }
+            if let Some(&to) = reads[node].get(at) {
+                if let Some(top) = walk.last_mut() {
+                    top.1 += 1;
+                }
+                if order[to] == UNSEEN {
+                    walk.push((to, 0));
+                } else if open[to] {
+                    low[node] = low[node].min(order[to]);
+                }
                 continue;
             }
-            if let Some(r) = refs.get(n.as_str()) {
-                stack.extend(r.iter().map(|x| (x.clone(), d + 1)));
+            walk.pop();
+            if let Some(&(parent, _)) = walk.last() {
+                low[parent] = low[parent].min(low[node]);
+            }
+            if low[node] != order[node] {
+                continue;
+            }
+            // `node` closes a group: a loop when it has several members or reads itself.
+            let from = group.iter().rposition(|&m| m == node).unwrap_or(0);
+            let looped = group.len() - from > 1 || reads[node].contains(&node);
+            for member in group.drain(from..) {
+                open[member] = false;
+                if looped && let Some((name, _, _)) = list.get(member) {
+                    bad.insert(name.clone());
+                }
             }
         }
     }

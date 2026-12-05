@@ -579,7 +579,7 @@ pub fn distance_bound(form: &BSplineSurface, a: &Implicit, delta: [f64; 2]) -> R
 /// # Errors
 ///
 /// `SM_ERR` without NURB data; those of the Bézier decomposition.
-pub(crate) fn off_surface_bound(
+pub fn off_surface_bound(
     form: &BSplineSurface,
     a: &Implicit,
     source: &BSplineSurface,
@@ -1116,8 +1116,9 @@ fn net_size(net: &crate::nurbs::srf_basic::Surface, origin: Vec3) -> Option<(f64
 /// `ρ_P ≥ √(R_min² − below s_max²)`, `R_min` the least `|R|` over the heights (`R` linear
 /// in `s`, of one sign over them, so reached at an end) and `s_max` the largest `|s|`. The
 /// heights lie between the Euclidean points' (the patch is in their convex hull, `s`
-/// linear), widened by their rounding as [`clear_of_apex`]'s. `None` where `R` changes
-/// sign over them, the floor is not positive, or a value is not a number.
+/// linear), widened by their rounding as [`clear_of_apex`]'s ([`radius_at_height_ends`]).
+/// `None` where `R` changes sign over them, the floor is not positive, or a value is not a
+/// number.
 fn radius_floor<'a>(
     points: impl Iterator<Item = &'a crate::nurbs::math::CPoint>,
     origin: Vec3,
@@ -1126,6 +1127,33 @@ fn radius_floor<'a>(
     tan_angle: f64,
     below: f64,
 ) -> Option<f64> {
+    let (r_lo, r_hi, s_max) = radius_at_height_ends(points, origin, axis, radius, tan_angle, 0.0)?;
+    let r_min = if r_lo.lo > 0.0 && r_hi.lo > 0.0 {
+        r_lo.lo.min(r_hi.lo)
+    } else if r_lo.hi < 0.0 && r_hi.hi < 0.0 {
+        (-r_lo.hi).min(-r_hi.hi)
+    } else {
+        return None;
+    };
+    let floor2 = Ivl::from(r_min) * Ivl::from(r_min)
+        - Ivl::from(below) * Ivl::from(s_max) * Ivl::from(s_max);
+    let floor = floor2.sqrt().lo;
+    (floor > 0.0 && floor.is_finite()).then_some(floor)
+}
+
+/// The cone's `R = r + t |a| s` enclosed at the least and at the largest height `s` along
+/// its unit axis of the homogeneous points `points`, and the largest `|s|` there: the
+/// heights of their Euclidean points, widened by their rounding as [`clear_of_apex`]'s and
+/// by `moved`, how far each point may lie from the one it stands for. `None` where a weight
+/// is not positive or a value is not a number.
+fn radius_at_height_ends<'a>(
+    points: impl Iterator<Item = &'a crate::nurbs::math::CPoint>,
+    origin: Vec3,
+    axis: Vec3,
+    radius: f64,
+    tan_angle: f64,
+    moved: f64,
+) -> Option<(Ivl, Ivl, f64)> {
     let length = axis.length();
     if !(length > 0.0 && length.is_finite()) {
         return None;
@@ -1144,8 +1172,11 @@ fn radius_floor<'a>(
         hi = hi.max(s);
         size = size.max(x.x.abs().max(x.y.abs()).max(x.z.abs()));
     }
+    // (a point moved by `moved` moves its height along the unit axis, of length within a
+    // few ε of 1, by at most that)
     let spread =
-        32.0 * f64::EPSILON * (size + origin.x.abs().max(origin.y.abs()).max(origin.z.abs()));
+        32.0 * f64::EPSILON * (size + origin.x.abs().max(origin.y.abs()).max(origin.z.abs()))
+            + moved * (1.0 + 4.0 * f64::EPSILON);
     let (lo, hi) = (lo - spread, hi + spread);
     if !(lo <= hi && spread.is_finite()) {
         return None;
@@ -1157,19 +1188,83 @@ fn radius_floor<'a>(
             length * (1.0 + 4.0 * f64::EPSILON),
         );
     let r_at = |s: f64| Ivl::from(radius) + slope * Ivl::from(s);
-    let (r_lo, r_hi) = (r_at(lo), r_at(hi));
-    let r_min = if r_lo.lo > 0.0 && r_hi.lo > 0.0 {
-        r_lo.lo.min(r_hi.lo)
-    } else if r_lo.hi < 0.0 && r_hi.hi < 0.0 {
-        (-r_lo.hi).min(-r_hi.hi)
-    } else {
-        return None;
+    Some((r_at(lo), r_at(hi), lo.abs().max(hi.abs())))
+}
+
+/// Not upstream (solidcore#3472): a lower bound of the cone `a`'s radius function
+/// `R = r + t |a| s` over every point of the surface `form`, `s` the point's height along
+/// `a`'s unit axis, `source` the net `form` was cut from (or `form` itself) as
+/// [`off_surface_bound`] takes it. Positive where all of `form` stands at heights of the
+/// cone's own nappe (the half where `R` is its radius, not the other half through its
+/// apex), and at least the bound in radius from the apex. `None` for an `a` that is not a
+/// cone, a weight that is not positive, or a value that is not a number.
+///
+/// PROVEN: `R` is linear in `s`, and the surface lies in the convex hull of its Euclidean
+/// control points (its weights positive), so over the surface `R` lies between its values
+/// at the least and at the largest of their heights ([`radius_at_height_ends`]). Each
+/// height is widened by its rounding and by how far a control point of a net cut from
+/// `source` may lie from the exact one: [`off_surface_bound`]'s slack
+/// `2 γ A (1 / W₀ + (1 + γ) W_max / (W₀ (W₀ − γ W_max)))`, `γ = γ_{8L+16}` of the net's
+/// degrees, which counts the extraction's knot insertions and more.
+///
+/// # Errors
+///
+/// `SM_ERR` without NURB data.
+pub fn cone_radius_floor(
+    form: &BSplineSurface,
+    a: &Implicit,
+    source: &BSplineSurface,
+) -> Result<Option<f64>> {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *a
+    else {
+        return Ok(None);
     };
-    let s_max = lo.abs().max(hi.abs());
-    let floor2 = Ivl::from(r_min) * Ivl::from(r_min)
-        - Ivl::from(below) * Ivl::from(s_max) * Ivl::from(s_max);
-    let floor = floor2.sqrt().lo;
-    (floor > 0.0 && floor.is_finite()).then_some(floor)
+    let nurb = form.gw_nurb().ok_or_else(|| {
+        Failure::new(OP, SurfaceFailure::NoNurb)
+            .with_status(SM_ERR)
+            .into_error()
+    })?;
+    let Some(net) = source.gw_nurb() else {
+        return Ok(None);
+    };
+    let (Some(from), Some(own)) = (net_size(net, origin), net_size(nurb, origin)) else {
+        return Ok(None);
+    };
+    let (absolute, wmax) = (from.0.max(own.0), from.1.max(own.1));
+    // the least weight (a weight not a number fails the test below, which `min` would not)
+    let mut w0 = f64::INFINITY;
+    for c in nurb.rows().flatten() {
+        let w = if c.w == NOW { 1.0 } else { c.w };
+        if w.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            return Ok(None);
+        }
+        w0 = w0.min(w);
+    }
+    let (p, q) = nurb.degrees();
+    let g = gamma(rounding_index(p, q));
+    // (the true weight is at least `W₀ − γ W_max`)
+    let low = w0 - g * wmax;
+    if !(low > 0.0 && low.is_finite()) {
+        return Ok(None);
+    }
+    let slack = 2.0 * g * absolute * (1.0 / w0 + (1.0 + g) * wmax / (w0 * low));
+    let Some((r_lo, r_hi, _)) = radius_at_height_ends(
+        nurb.rows().flatten(),
+        origin,
+        axis,
+        radius,
+        tan_angle,
+        slack,
+    ) else {
+        return Ok(None);
+    };
+    let least = r_lo.lo.min(r_hi.lo);
+    Ok(least.is_finite().then_some(least))
 }
 
 /// Whether every height `s` of the Bézier patch with homogeneous points `points` along
@@ -2109,27 +2204,18 @@ impl AnalyticSupport {
         // the form is about the support's axis), which must be this one, take the form as its
         // NURB and evaluate as the form at the form's own parameters
         let surface = self.on_form(k, &form, Reading::Recognised);
-        if let Ok(surface) = &surface {
-            if implicit_ok && evaluates_as(k, surface, &form)? {
+        match &surface {
+            Ok(surface) if implicit_ok && evaluates_as(k, surface, &form)? => {
                 return Ok(surface.clone());
             }
+            Err(e) if e.is_unported_or_cancelled() => return surface,
+            _ => {}
         }
         // a cylinder or cone the recognised parametrisation does not prove, read again off
         // the form about the support's own axis (#3383, #3381)
-        if implicit_ok && self.reads_about_axis() {
-            match self.on_form(k, &form, Reading::AboutAxis) {
-                Ok(about) if evaluates_as(k, &about, &form)? => return Ok(about),
-                Ok(mut about) => {
-                    if let SurfaceKind::Cone(c) = about.kind_mut() {
-                        match exact_form_converter(c, &form) {
-                            Ok(true) if evaluates_as(k, &about, &form)? => return Ok(about),
-                            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                            _ => {}
-                        }
-                    }
-                }
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                _ => {}
+        if implicit_ok {
+            if let Some(about) = self.proved_about_axis(k, &form)? {
+                return Ok(about);
             }
         }
         surface?;
@@ -2143,16 +2229,16 @@ impl AnalyticSupport {
     }
 
     /// This cone, cylinder or plane on `form`: a cone or cylinder keeps the form's sweep and
-    /// generator and this support's axis, radius and semi-angle; a plane keeps this support's
-    /// placement and parameter scales when the form's control points lie on that plane and
-    /// match its affine parametrisation. A short sweep or a wide planar patch keeps the exact
-    /// analytic numbers it was built with.
+    /// generator and this support's axis, radius and semi-angle, proved to evaluate as `form`
+    /// ([`evaluates_as`]); a plane keeps this support's placement and parameter scales when the
+    /// form's control points lie on that plane and match its affine parametrisation. A short
+    /// sweep or a wide planar patch keeps the exact analytic numbers it was built with.
     ///
     /// # Errors
     ///
     /// `InvalidInput` where the placement is not orthonormal, `form` is off this support,
-    /// its parametrisation disagrees (for a plane), or the kernel recognises no cone in `form`;
-    /// those of the recogniser and [`lies_on`].
+    /// its parametrisation disagrees with `form`, or the kernel recognises no cone in `form`;
+    /// those of the recogniser, [`lies_on`] and [`evaluates_as`].
     pub(crate) fn place_on(&self, k: &Kernel, form: &BSplineSurface) -> Result<Surface> {
         if !matches!(
             self,
@@ -2196,11 +2282,50 @@ impl AnalyticSupport {
                 form.copy(),
             )));
         }
-        self.on_form(k, form, Reading::Recognised)
+        // Check that the recognised parametrisation actually evaluates as `form`; if recognition
+        // chose a different x-axis or sweep convention than `self`'s placement (or failed on a
+        // short arc), rebuild the conventions and polar converter directly about `self`'s own
+        // axis (as `build` does).
+        let surface = self.on_form(k, form, Reading::Recognised);
+        match &surface {
+            Ok(surface) if evaluates_as(k, surface, form)? => return Ok(surface.clone()),
+            Err(e) if e.is_unported_or_cancelled() => return surface,
+            _ => {}
+        }
+        if let Some(about) = self.proved_about_axis(k, form)? {
+            return Ok(about);
+        }
+        surface?;
+        Err(not_form())
     }
 
-    /// Whether [`Self::build`] reads this support's parametrisation off its form about its
-    /// own axis where the recognised one does not prove it: a cylinder or a cone.
+    /// A cylinder or cone read off `form` about this support's own axis ([`Reading::AboutAxis`]),
+    /// trying [`exact_form_converter`] when unequal interior double knots cause the uniform polar
+    /// converter to miss [`evaluates_as`]. Returns `Ok(None)` when this support is not a cylinder
+    /// or cone, or neither reading proves [`evaluates_as`].
+    fn proved_about_axis(&self, k: &Kernel, form: &BSplineSurface) -> Result<Option<Surface>> {
+        if !self.reads_about_axis() {
+            return Ok(None);
+        }
+        match self.on_form(k, form, Reading::AboutAxis) {
+            Ok(about) if evaluates_as(k, &about, form)? => Ok(Some(about)),
+            Ok(mut about) => {
+                if let SurfaceKind::Cone(c) = about.kind_mut() {
+                    match exact_form_converter(c, form) {
+                        Ok(true) if evaluates_as(k, &about, form)? => return Ok(Some(about)),
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        _ => {}
+                    }
+                }
+                Ok(None)
+            }
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Whether [`Self::build`] and [`Self::place_on`] read this support's parametrisation off its
+    /// form about its own axis where the recognised one does not prove it: a cylinder or a cone.
     const fn reads_about_axis(&self) -> bool {
         matches!(self, Self::Cylinder { .. } | Self::Cone { .. })
     }
@@ -4266,6 +4391,83 @@ mod tests {
         assert_eq!(off_surface_bound(&form, &sphere, &form).unwrap(), None);
     }
 
+    /// solidcore#3472: [`cone_radius_floor`] of the frustum r 50 at z 0 to r 30 at z 100
+    /// against its own equation is its least radius 30, less only its roundings (PROVEN:
+    /// at most 30, the floor encloses it). Cut at half the generator's span (`net_cut`),
+    /// each half's floor is its own least radius, 40 below and 30 above (whichever end the
+    /// generator starts at), the 40 less what the cut reaches past the half: `net_cut` cuts
+    /// a box widened by `2e-8 (1 + |bound|)` past the extraction's snapping (MEASURED
+    /// 39.9999998). Against the same cone narrowed by 40 (radii 10 to −10) the
+    /// frustum runs through the apex onto the other nappe, and the floor is negative,
+    /// about −10. A sphere's equation is not a cone (`None`).
+    #[test]
+    fn a_cone_radius_floor_is_the_least_radius_over_the_net() {
+        use crate::boolean::topology_intersector::curved_strip::net_cut;
+        let k = Kernel::default();
+        let s =
+            Surface::from(ap::create_cone_surface(&k, Point3::ZERO, 50.0, 30.0, 100.0).unwrap());
+        let (form, own) = form_and_equation(&k, &s);
+        let near = |got: f64, want: f64| want - 1e-9 <= got && got <= want;
+        let whole = cone_radius_floor(&form, &own, &form).unwrap().unwrap();
+        assert!(near(whole, 30.0), "{whole}");
+        // the generator runs along v unless the parameters are swapped: cut its span in two
+        // and find the halves' floors 40 and 30 in some order
+        let dom = form.natural_uv_domain();
+        let halves = [(0.0, 0.5), (0.5, 1.0)].map(|(a, b)| {
+            [
+                Extent2d::from_bounds(
+                    dom.min().x,
+                    dom.v_interval().evaluate(a),
+                    dom.max().x,
+                    dom.v_interval().evaluate(b),
+                ),
+                Extent2d::from_bounds(
+                    dom.u_interval().evaluate(a),
+                    dom.min().y,
+                    dom.u_interval().evaluate(b),
+                    dom.max().y,
+                ),
+            ]
+        });
+        let floors = |i: usize| {
+            let mut got = halves.map(|h| {
+                let cut = BSplineSurface::from_nurb(net_cut(&form, &h[i]).unwrap(), true);
+                cone_radius_floor(&cut, &own, &form).unwrap().unwrap()
+            });
+            got.sort_by(f64::total_cmp);
+            got
+        };
+        let [low, high] = [floors(0), floors(1)]
+            .into_iter()
+            .find(|f| f[1] > 35.0)
+            .unwrap();
+        // (the cut half reaches past the middle by the widening, where the radius is lower)
+        let past = |got: f64, want: f64| want - 1e-6 <= got && got <= want;
+        assert!(near(low, 30.0) && past(high, 40.0), "{low} {high}");
+        let Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } = own
+        else {
+            panic!("{own:?}");
+        };
+        let narrowed = Implicit::Cone {
+            origin,
+            axis,
+            radius: radius - 40.0,
+            tan_angle,
+        };
+        let through = cone_radius_floor(&form, &narrowed, &form).unwrap().unwrap();
+        assert!(near(through, -10.0), "{through}");
+        let sphere = Implicit::Sphere {
+            centre: Vec3::ZERO,
+            radius: 50.0,
+        };
+        assert_eq!(cone_radius_floor(&form, &sphere, &form).unwrap(), None);
+    }
+
     /// A homogeneous point and the length of the longest chain of
     /// [`CPoint::combine2`](crate::nurbs::math::CPoint::combine2) levels behind it.
     type Tracked = (crate::nurbs::math::CPoint, usize);
@@ -4638,6 +4840,74 @@ mod tests {
             assert!(
                 support.build(&k, moved).is_err(),
                 "Moebius reparametrisation c={c} must be refused"
+            );
+        }
+    }
+
+    /// SolidCraft #26082: `place_on` must verify `evaluates_as` and fall back to
+    /// `Reading::AboutAxis` when a stored cylinder or cone placement's `x_axis` is rotated by a
+    /// quarter turn (90°, 180°, 270°) from the form's first meridian, rather than returning a
+    /// `Cone` whose STEP points and NURBS `base` normals disagree by that rotation. A non-quarter
+    /// rotation must be refused.
+    #[test]
+    fn place_on_handles_quarter_rotated_placement_and_refuses_turned_frame() {
+        use crate::kernel::KernelOptions;
+        use crate::nurbs::knots::Side;
+        let k = Kernel::new(&KernelOptions::default());
+        let origin = Point3::new(18.8, 5.55, 1.75);
+        let radius = 0.85_f64;
+        let height = 3.0_f64;
+        let axis_z = Point3::new(0.0, 1.0, 0.0);
+        let x0 = Point3::new(0.0, 0.0, 1.0);
+        let y0 = axis_z.cross(x0);
+
+        // Sweep from 90° to 270° in `(x0, y0)`: the form's first meridian lies along `y0`,
+        // 90° from `placement.x_axis()` (`x0`), matching the cylinder support in SolidCraft #26082.
+        for &(start_deg, end_deg) in &[(90.0_f64, 270.0_f64), (180.0, 360.0), (270.0, 360.0)] {
+            let mut cyl = Cone::new_cylinder_bounded(
+                origin, x0, y0, radius, start_deg, end_deg, height, false, false, false,
+            );
+            cyl.make_nurb(&k).unwrap();
+            let form = cyl.rev.base().copy();
+            let support = AnalyticSupport::Cylinder {
+                placement: cyl.rev.position,
+                radius,
+            };
+            let placed = support.place_on(&k, &form).unwrap();
+            assert_eq!(AnalyticSupport::of(&placed), Some(support));
+            let dom = form.natural_uv_domain();
+            for fu in [0.1, 0.5, 0.9] {
+                for fv in [0.2, 0.8] {
+                    let uv = dom.evaluate(fu, fv);
+                    let got_p = placed.evaluate_point(&k, uv).unwrap();
+                    let want_p = form.evaluate_point(uv).unwrap();
+                    assert!(
+                        (got_p - want_p).length() < 1e-11,
+                        "sweep ({start_deg}, {end_deg}) point mismatch: {}",
+                        (got_p - want_p).length()
+                    );
+                    let got_n = placed
+                        .evaluate_normal(&k, uv, Side::Right, Side::Right)
+                        .unwrap();
+                    let radial = (got_p - origin) - axis_z * (got_p - origin).dot(axis_z);
+                    let want_n = radial / radial.length();
+                    assert!(
+                        got_n.dot(want_n).abs() > 0.999_999,
+                        "sweep ({start_deg}, {end_deg}) normal dot {} (expected ~1)",
+                        got_n.dot(want_n)
+                    );
+                }
+            }
+
+            // A non-quarter frame rotation must be refused by `place_on`.
+            let (ct, st) = (det::cos(0.1_f64), det::sin(0.1_f64));
+            let turned = AnalyticSupport::Cylinder {
+                placement: Axis2Placement::new(origin, x0 * ct + y0 * st, -x0 * st + y0 * ct),
+                radius,
+            };
+            assert!(
+                turned.place_on(&k, &form).is_err(),
+                "sweep ({start_deg}, {end_deg}): turned frame must be refused by place_on"
             );
         }
     }

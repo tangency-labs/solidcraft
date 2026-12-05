@@ -313,3 +313,47 @@ fn external_edge_and_vertex_preselection_applies_and_undoes_once() {
     assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
     assert!(h.app.tool.as_ref().unwrap().picks.is_empty(), "failed external model edge seed must clear instead of staying trapped");
 }
+
+/// A selected line middle starts Coincident as its first pick, and the next line clicked takes
+/// that middle onto it; the middle and a line selected together go to Coincident at once (#26244).
+#[test]
+fn a_selected_line_middle_is_coincidents_point() {
+    let two = || {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[30,10]],"infer":false,"connect":false})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[35,15],[35,40]],"infer":false,"connect":false})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h
+    };
+    let check = |h: &Harness| {
+        assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+        let state = h.app.session.world_state().unwrap();
+        let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Collinear { .. })));
+        let p = sk.constraints.iter().find_map(|c| match c.kind {
+            ConstraintKind::Midpoint { p, l: 0 } => Some(p),
+            _ => None,
+        });
+        let p = sk.point(p.expect("l1's middle is a point")).unwrap();
+        let (c, d) = (sk.point(sk.resolve_point("l2.start").unwrap()).unwrap(), sk.point(sk.resolve_point("l2.end").unwrap()).unwrap());
+        assert!((p - c).cross((d - c).normalized().unwrap()).abs() < 1e-6, "l1's middle is on l2");
+    };
+    // Middle first, then the tool, then the line.
+    let mut h = two();
+    h.app.session.selection = vec![Sel::SketchMidpoint { id: "l1".into() }];
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().picks, vec![json!({"midpoint":"l1"}).to_string()]);
+    h.step(&json!({"click":{"sketch":[35,20]}})).unwrap();
+    check(&h);
+    // The middle and the line selected, then the tool.
+    let mut h = two();
+    h.app.session.selection = vec![Sel::SketchMidpoint { id: "l1".into() }, Sel::SketchCurve { id: "l2".into(), sketch: None }];
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    check(&h);
+    // The line first, the middle second.
+    let mut h = two();
+    h.app.session.selection = vec![Sel::SketchCurve { id: "l2".into(), sketch: None }, Sel::SketchMidpoint { id: "l1".into() }];
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    check(&h);
+}
