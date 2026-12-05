@@ -49,6 +49,48 @@ fn face(b: &Body, order: &Order, pick: impl Fn(&Extent3d) -> bool) -> usize {
         .unwrap()
 }
 
+/// #22792's 10 s part: a ball r 20 cut flat at z = 12 (the flat r 16), a notch r 2 from z = 0
+/// up through the flat's rim, its axis 3 along the rim from the sphere's seam on either side
+/// (10.742 degrees), shelled 1.6 inward with the flat open. The sphere's offset loses its seam,
+/// which meets the face's boundary at one end only (the notch's wall cuts the rim beside it),
+/// and the boundary is rebuilt only where a seam meets one closed rim at two ends: refused,
+/// naming the face, the seam and how it meets the boundary (it read "periodic rim needs exactly
+/// two boundary ends", which named none of them).
+#[test]
+#[allow(clippy::disallowed_methods)] // the notch's placement, not ops geometry
+fn a_cut_sphere_notched_beside_its_seam_names_how_the_seam_meets_its_boundary() {
+    all_fixes();
+    for deg in [10.742_f64, -10.742] {
+        let sphere = make_sphere([0.0; 3], 20.0).unwrap();
+        let cut = crate::boolean::boolean(
+            sphere,
+            make_box([-30.0, -30.0, 12.0], [60.0, 60.0, 20.0]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let (s, c) = deg.to_radians().sin_cos();
+        let b = crate::boolean::boolean(
+            cut,
+            make_cylinder([16.0 * c, 16.0 * s, 0.0], 2.0, 12.0).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let o = order(&b);
+        let flat = face(&b, &o, |bx| {
+            (bx.min().z - 12.0).abs() < 1e-9 && (bx.max().z - 12.0).abs() < 1e-9
+        });
+        let before = volume(&b);
+        let e = shell(&b, &o, &[flat], -1.6).unwrap_err().to_string();
+        assert!(
+            e.contains("loses its surface's seam") && e.contains("at 1 end on 1 rim:"),
+            "{deg}: {e}"
+        );
+        assert!(rel(volume(&b), before) < 1e-12, "{deg}");
+    }
+}
+
 /// The block's top, `z = 10`, by its record index.
 fn top(b: &Body, order: &Order) -> usize {
     face(b, order, |bx| {
@@ -7876,9 +7918,15 @@ fn a_boss_crossing_a_rounds_edge_on_the_open_face_shells_to_its_closed_form() {
 /// cusp, so the lump would touch the walls only along that curve. That is refused by name,
 /// before anything is offset (`offset_executive/overhang.rs`); it was refused as an end of the
 /// tangent step off its edge. x = 17.5999 is stress corpus S9698's (its side 0.0001 inside the
-/// original rim). A boss over the circle by 0.00001 (x = 13.60001) is not this shape: the union
-/// takes an overhang within the tolerance as touching and leaves no underside face, so the
-/// part has the touching boss's six faces.
+/// original rim).
+///
+/// A boss over the circle by 0.00001, 0.0001 or 0.01 (x = 13.60001, 13.6001, 13.61) is the same
+/// shape with an underside of no width: the round under it falls away from the top's plane by
+/// at most 0.01^2 / 8, within the tolerance, so the union leaves no underside face (the part has
+/// the touching boss's six faces) and the boss's foot rests on the round along an edge on the
+/// top's plane. The lump would be held along that edge, so it is refused by name as well; it
+/// was refused as a step along the tangent edge carried on past an edge, not built yet. The
+/// boss touching the circle at one point (x = 13.6) rests on no such edge and builds.
 ///
 /// The bosses on the opening build as before, to the same closed form at each x:
 /// - the part: the cylinder, pi 400 60, less the round's corner swept about the axis,
@@ -7905,6 +7953,9 @@ fn a_boss_standing_on_the_open_face_over_a_round_is_refused_by_name() {
         (13.5999, true),
         (13.59999, true),
         (13.6, true),
+        (13.60001, false),
+        (13.6001, false),
+        (13.61, false),
         (14.0, false),
         (15.0, false),
         (17.5999, false),
@@ -7947,12 +7998,58 @@ fn a_boss_standing_on_the_open_face_over_a_round_is_refused_by_name() {
                 "{at:?}"
             );
             assert!(e.to_string().contains("overhangs a round"), "{e}");
+            // (one sentence, its source lines joined without their indent)
+            assert!(!e.to_string().contains("  "), "{e}");
             assert!(
                 rel(volume(&b), before) < 1e-12,
                 "boss at x = {x}: the part is left as it was"
             );
         }
     }
+}
+
+/// The box 0 <= x <= 20, 0 <= y <= 10, 0 <= z <= 10, its top split at x = 10 into two faces on
+/// one plane, shelled 1 inward open at the left half. The right half is the open face's
+/// neighbour on its plane, its normal the open face's, and its edge with the front face lies
+/// on that plane: the overhang check's shape, but with no round and no feature standing on the
+/// top, so it is not refused as an overhang (the right half has no vertex off the top's plane).
+///
+/// Closed form: the box, 20 10 10, less the cavity, the inset walls 1 <= x <= 19, 1 <= y <= 9
+/// from z = 1, up to the opening at z = 10 under the left half (1 <= x <= 10), 9 8 9, and up to
+/// the right half's inset at z = 9 under it (10 <= x <= 19), 9 8 8: 2000 - 648 - 576 = 776.
+#[test]
+fn a_box_whose_open_top_is_split_from_its_other_half_on_one_plane_is_no_overhang() {
+    all_fixes();
+    let whole = make_box([0.0, 0.0, 0.0], [20.0, 10.0, 10.0]).unwrap();
+    let o = order(&whole);
+    let top = face(&whole, &o, |bx| (bx.min().z - 10.0).abs() < 1e-9);
+    let x10 = crate::split::Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [10.0, 0.0, 0.0],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-5.0, 15.0], [-5.0, 15.0]],
+    };
+    let (b, made) = crate::split::split_faces(&whole, &o, &[top], &[x10])
+        .unwrap()
+        .unwrap();
+    assert!(!made.is_empty(), "the top is split");
+    let o = order(&b);
+    let left = face(&b, &o, |bx| {
+        (bx.min().z - 10.0).abs() < 1e-9 && (bx.max().x - 10.0).abs() < 1e-9
+    });
+    let r = shell(&b, &o, &[left], -1.0);
+    if let Err(Error::OffsetRefused {
+        why: crate::OffsetRefusal::FeatureOverhangsOpening { at },
+        ..
+    }) = &r
+    {
+        panic!("refused as an overhang at {at:?}");
+    }
+    r.unwrap_or_else(|e| panic!("{e:?}"));
+    let got = volume(&b);
+    assert!(rel(got, 776.0) < 1e-9, "{got} vs 776");
 }
 
 /// solidcraft#17882 (seed 12's shape): the box 0 <= x <= 24, |y| <= 7, 0 <= z <= 11, its top edge
