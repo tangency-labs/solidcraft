@@ -2926,7 +2926,7 @@
   "forms.soft.radius": "영향 반경",
   "forms.soft.sharp": "날카롭게",
   "forms.soft.smooth": "부드럽게",
-  "forms.soft.trim_wall": "파생된 절단 벽이 있는 폼에서는 소프트 선택을 사용할 수 없습니다. 폼을 편집하려면 끄세요.",
+  "forms.soft.trim_wall": "소프트 선택 범위가 트림 벽의 가장자리에 닿습니다. 가장자리에서 더 먼 점을 선택하거나 반경을 줄이거나 소프트 선택을 끄세요.",
   "forms.translation_snap.enabled": "이동 스냅",
   "forms.translation_snap.help": "드래그 시작점부터 활성 축이나 평면을 따라 증분의 배수로 이동합니다. 소프트 선택 전에 적용되며 Shift 돌출에도 적용됩니다. Ctrl/Cmd로 스냅을 해제하며 기존 조작기 설정이 켜져 있으면 Alt로도 해제합니다. 회전, 크기 조절 및 수치 변환은 각 설정을 유지합니다.",
   "forms.translation_snap.increment": "이동 증분",

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "browser.split_piece": "{name} ({number})"
+  },
+  "ar": {
+    "browser.split_piece": "{name} ({number})"
+  },
+  "he": {
+    "browser.split_piece": "{name} ({number})"
+  },
+  "ja": {
+    "browser.split_piece": "{name}（{number}）"
+  },
+  "vi": {
+    "browser.split_piece": "{name} ({number})"
+  },
+  "zh": {
+    "browser.split_piece": "{name}（{number}）"
+  },
+  "de": {
+    "browser.split_piece": "{name} ({number})"
+  },
+  "ko": {
+    "browser.split_piece": "{name} ({number})"
+  }
+}

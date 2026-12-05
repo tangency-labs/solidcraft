@@ -179,15 +179,15 @@ use crate::surface::surface_point_solve::p2::with_out_of_bounds_enabled;
 use crate::topology::ObjectHandle;
 
 use super::boundary_moves::MoveBound;
-use super::clamped_sliver::{is_clamped_sliver, restored_pole, Span};
+use super::clamped_sliver::{gap_bound, is_clamped_sliver, restored_pole, Span};
 use super::knot_lines::{derivative_jumps, KnotLine, KnotLines};
 use super::p1::{
     remove_duplicate_drop_point_solutions, DropFailRecord, DropPt, SM_ERR_OUTSIDE_OF_DOMAIN,
     SM_SUCCESS,
 };
 use super::p2::{
-    add_span_with_policy, add_to_curve_with_policy, flush_curve_with_policy, seam_uv_tols,
-    BoundaryPolicy, DropOffset, PointOutcome, SM_ERR_NOT_WITHIN_TOLERANCE, SS_NONE,
+    add_span_with_policy, add_to_curve_with_policy, flush_curve_with_policy, near_pole_polygon,
+    seam_uv_tols, BoundaryPolicy, DropOffset, PointOutcome, SM_ERR_NOT_WITHIN_TOLERANCE, SS_NONE,
 };
 
 /// `SM_ERR_NOT_CONVERGING` (`SmMessages.h`).
@@ -1471,6 +1471,61 @@ fn uv_curve_gap(
     Ok(gap.map_or((0.0, 0.0), |g| (g.max_dist, g.max_dev)))
 }
 
+/// Prove a proposed near-pole edit using the exact input curve, including the
+/// ends. The control hull must lie in the domain for the gap enclosure to apply.
+fn pole_span_gap(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    domain: &Extent2d,
+    polygon: [Point2; 4],
+    (from, to): (f64, f64),
+    tol: f64,
+) -> Result<Option<f64>> {
+    if !polygon.iter().all(|&p| domain.contains_point(p, 0.0)) {
+        return Ok(None);
+    }
+    gap_bound(k, surface, curve, domain, polygon, from, to, tol)
+}
+
+/// Whether a straightened pole `polygon` for the span from `start` to `end` can be emitted
+/// as it is: the straightening moves its pole end along the side in UV, so a moved end may
+/// only be an end of the curve. A moved start must begin a new curve (`starts_curve`), and a
+/// moved end must be the interval's end (`ends_interval`). Elsewhere the next or previous
+/// span would meet it off that point and split the drop into pieces that don't span the
+/// interval.
+fn pole_polygon_fits(
+    polygon: &[Point2; 4],
+    start: &DropPt,
+    end: &DropPt,
+    starts_curve: bool,
+    ends_interval: bool,
+) -> bool {
+    (polygon[0] == start.uv_pd[0] || starts_curve) && (polygon[3] == end.uv_pd[0] || ends_interval)
+}
+
+/// The proved gap of a straightened pole span whose last knot runs on from its own end to
+/// `to`, the curve's end at `curve_end`: its end as emitted, `S(polygon[3])`, within `tol`
+/// of `curve_end`, and its polygon re-proved over `(from, to)` (the proof compares the
+/// surface image and the curve at the same parameter, so a longer range re-parameterizes
+/// the span). `None` where either fails.
+#[allow(clippy::too_many_arguments)] // the geometry, the polygon, the range and the end
+fn pole_tail_gap(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    domain: &Extent2d,
+    polygon: [Point2; 4],
+    range: (f64, f64),
+    curve_end: Point3,
+    tol: f64,
+) -> Result<Option<f64>> {
+    if surface.evaluate_point(k, polygon[3])?.distance(curve_end) >= tol {
+        return Ok(None);
+    }
+    pole_span_gap(k, surface, curve, domain, polygon, range, tol)
+}
+
 /// Not upstream: whether, on an analytic sphere, the surface image of the UV Hermite span
 /// [`DropPt::test_span_accuracy`] builds from `start` to `end` is proved farther than
 /// `approx_tol_3d` from the 3D Hermite span of the curve's drop at some parameter
@@ -2712,27 +2767,57 @@ impl Surface {
                                 // (not upstream: a stretched last span runs on to the end only
                                 // where its stretch is proved over the longer range, else it
                                 // ends where it was proved; see `clamped_sliver`)
-                                let proved = end_gap_length < approx_tol_3d
-                                    && match last_span {
-                                        Some(s)
-                                            if s.stretched
-                                                && knots.last() == Some(&s.end.t)
-                                                && s.end.t < s_interval.max() =>
-                                        {
-                                            s.stretch(
-                                                k,
-                                                this,
-                                                curve,
-                                                &s_uv_domain,
-                                                s.start.t,
-                                                s_interval.max(),
-                                                (uv_tol_x, uv_tol_y),
-                                                approx_tol_3d,
-                                            )?
-                                            .is_some()
+                                // (a straightened pole span was proved over its own range at
+                                // the same parameter, so running its knot on to the end
+                                // re-parameterizes it: it is proved again over the longer
+                                // range, from the end it emits, and the gap counted)
+                                let pole_tail = match last_span {
+                                    Some(s)
+                                        if knots.last() == Some(&s.end.t)
+                                            && s.end.t < s_interval.max() =>
+                                    {
+                                        s.pole_polygon.map(|p| (s.start.t, p))
+                                    }
+                                    _ => None,
+                                };
+                                let proved = if let Some((from, polygon)) = pole_tail {
+                                    let gap = pole_tail_gap(
+                                        k,
+                                        this,
+                                        curve,
+                                        &s_uv_domain,
+                                        polygon,
+                                        (from, s_interval.max()),
+                                        curve_end,
+                                        approx_tol_3d,
+                                    )?;
+                                    if let Some(gap) = gap {
+                                        max_approx_dev = max_approx_dev.max(gap);
+                                    }
+                                    gap.is_some()
+                                } else {
+                                    end_gap_length < approx_tol_3d
+                                        && match last_span {
+                                            Some(s)
+                                                if s.stretched
+                                                    && knots.last() == Some(&s.end.t)
+                                                    && s.end.t < s_interval.max() =>
+                                            {
+                                                s.stretch(
+                                                    k,
+                                                    this,
+                                                    curve,
+                                                    &s_uv_domain,
+                                                    s.start.t,
+                                                    s_interval.max(),
+                                                    (uv_tol_x, uv_tol_y),
+                                                    approx_tol_3d,
+                                                )?
+                                                .is_some()
+                                            }
+                                            _ => true,
                                         }
-                                        _ => true,
-                                    };
+                                };
                                 if proved {
                                     if let Some(last) = knots.last_mut() {
                                         *last = s_interval.max();
@@ -2971,44 +3056,87 @@ impl Surface {
                             );
                         }
 
-                        // test the span
-                        let acc = start.test_span_accuracy(
-                            k,
-                            this,
-                            &s_uv_domain,
-                            curve,
-                            &end,
-                            approx_tol_3d,
-                            uv_tol_x,
-                            uv_tol_y,
-                            true,
-                        )?;
-                        let mut span_passes = acc.passes;
-                        let drop_to_surf = acc.max_drop_to_surf;
-                        let approx_dev = acc.max_approx_dev;
+                        // Test the polynomial that will be emitted. On a nearly collapsed
+                        // side the original Hermite jet can send a control far out of the
+                        // domain. Use the straightened polygon only with a whole-span
+                        // proof, and leave the remainder of the tolerance for the flush.
+                        let pole_polygon = if !preserve_uv
+                            && move_bound.is_some()
+                            && matches!(this.kind(), SurfaceKind::BSpline(_))
+                        {
+                            // The straightened end moves along the side in UV, so it may
+                            // only be an end of the curve: a moved start must begin a new
+                            // curve, a moved end must be the interval's end. Elsewhere the
+                            // next span would start off it and split the drop into pieces
+                            // that don't span the interval.
+                            near_pole_polygon(k, this, &s_uv_domain, &start, &end, approx_tol_3d)?
+                                .filter(|p| {
+                                    pole_polygon_fits(
+                                        p,
+                                        &start,
+                                        &end,
+                                        knots.is_empty() && lead.is_none(),
+                                        end.t >= s_interval.max(),
+                                    )
+                                })
+                        } else {
+                            None
+                        };
+                        let (span_passes, drop_to_surf, approx_dev) =
+                            if let Some(polygon) = pole_polygon {
+                                match pole_span_gap(
+                                    k,
+                                    this,
+                                    curve,
+                                    &s_uv_domain,
+                                    polygon,
+                                    (start.t, end.t),
+                                    approx_tol_3d,
+                                )? {
+                                    Some(gap) => (true, gap, gap),
+                                    None => (false, 0.0, 0.0),
+                                }
+                            } else {
+                                // test the span
+                                let acc = start.test_span_accuracy(
+                                    k,
+                                    this,
+                                    &s_uv_domain,
+                                    curve,
+                                    &end,
+                                    approx_tol_3d,
+                                    uv_tol_x,
+                                    uv_tol_y,
+                                    true,
+                                )?;
+                                let mut span_passes = acc.passes;
+                                let drop_to_surf = acc.max_drop_to_surf;
+                                let approx_dev = acc.max_approx_dev;
 
-                        // accept very short spans
-                        let crosses_closed_seam = ((srf_closure == SurfParamType::U
-                            || srf_closure == SurfParamType::Both)
-                            && (end.uv_pd[0].x - start.uv_pd[0].x).abs()
-                                > srf_nat_domain.u_interval().length() / 2.0)
-                            || ((srf_closure == SurfParamType::V
-                                || srf_closure == SurfParamType::Both)
-                                && (end.uv_pd[0].y - start.uv_pd[0].y).abs()
-                                    > srf_nat_domain.v_interval().length() / 2.0);
-                        if !span_passes
-                            && !crosses_closed_seam
-                            && (end.t - start.t).abs() < s_interval.length() / 8000.0
-                        {
-                            span_passes = true;
-                        }
-                        // (not upstream: a span whose image is proved off the curve fails,
-                        // however short, see `span_proved_off`)
-                        if span_passes
-                            && span_proved_off(k, this, curve, &start, &end, approx_tol_3d)?
-                        {
-                            span_passes = false;
-                        }
+                                // accept very short spans
+                                let crosses_closed_seam = ((srf_closure == SurfParamType::U
+                                    || srf_closure == SurfParamType::Both)
+                                    && (end.uv_pd[0].x - start.uv_pd[0].x).abs()
+                                        > srf_nat_domain.u_interval().length() / 2.0)
+                                    || ((srf_closure == SurfParamType::V
+                                        || srf_closure == SurfParamType::Both)
+                                        && (end.uv_pd[0].y - start.uv_pd[0].y).abs()
+                                            > srf_nat_domain.v_interval().length() / 2.0);
+                                if !span_passes
+                                    && !crosses_closed_seam
+                                    && (end.t - start.t).abs() < s_interval.length() / 8000.0
+                                {
+                                    span_passes = true;
+                                }
+                                // (not upstream: a span whose image is proved off the curve fails,
+                                // however short, see `span_proved_off`)
+                                if span_passes
+                                    && span_proved_off(k, this, curve, &start, &end, approx_tol_3d)?
+                                {
+                                    span_passes = false;
+                                }
+                                (span_passes, drop_to_surf, approx_dev)
+                            };
 
                         if span_passes {
                             if max_drop_to_surf < drop_to_surf {
@@ -3092,6 +3220,7 @@ impl Surface {
                                     &s2.start,
                                     &s2.end,
                                     s2.tangent_scale,
+                                    s2.pole_polygon,
                                     &mut ctrl_poly,
                                     &mut knots,
                                     approx_tol_3d,
@@ -3107,7 +3236,8 @@ impl Surface {
                                 // stretched back over it where it is proved within the
                                 // tolerance of the curve, else the first span is added back
                                 // ahead of it
-                                let this_span = Span::new(start, end);
+                                let mut this_span = Span::new(start, end);
+                                this_span.pole_polygon = pole_polygon;
                                 let spans = match lead.take() {
                                     Some((from, to)) => {
                                         let stretch = if to.t == start.t && end.t > start.t {
@@ -3155,6 +3285,7 @@ impl Surface {
                                         &span.start,
                                         &span.end,
                                         span.tangent_scale,
+                                        span.pole_polygon,
                                         &mut ctrl_poly,
                                         &mut knots,
                                         approx_tol_3d,
@@ -5278,5 +5409,348 @@ mod tests {
             }
         }
         assert!(worst.0 <= tol, "{} off the curve at {}", worst.0, worst.1);
+    }
+
+    /// A rational patch that runs out to a point: cubic in u over `[0, 1]`, a rational
+    /// quadratic in v over `[0, 1]`, its column at `u = 0` collapsed to `(0, 0, 5)` but for
+    /// a spread of `2 * spread` across v (the rounding a fillet that runs out to a point
+    /// keeps in its control points), so its first v derivative there is tiny but not zero.
+    /// Its side `v = 0` is the straight line `(2 u, -u, 5)` from the collapsed side.
+    fn run_out_patch(spread: f64) -> Surface {
+        let w = 0.8;
+        let net: Vec<Vec<CPoint>> = (0..4)
+            .map(|i| {
+                let s = f64::from(i) / 3.0;
+                let x = 2.0 * s;
+                let (a, h) = if i == 0 { (spread, 0.0) } else { (s, 0.3 * s) };
+                vec![
+                    CPoint::new(x, -a, 5.0, 1.0),
+                    CPoint::new(x * w, 0.0, (5.0 + h) * w, w),
+                    CPoint::new(x, a, 5.0, 1.0),
+                ]
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let v = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let nurb = crate::nurbs::srf_basic::Surface::new(net, 3, 2, u, v).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// A trim edge into a collapsed side that is not exactly one point (B13). The side
+    /// `v = 0` of [`run_out_patch`], as the straight line from the collapsed point
+    /// `(0, 0, 5)` to `(2, -1, 5)`, is dropped both ways. At the collapsed side every v is
+    /// the same point within the spread, and the v component of the UV tangent there is
+    /// unbounded (`S_v` is about the spread), so a span's Hermite polygon at that end ran
+    /// hundreds of domains out in v while only its ends were clamped. Every control point
+    /// of the dropped UV curve lies in the domain, and the curve maps onto the line within
+    /// the tolerance.
+    #[test]
+    fn a_drop_from_a_nearly_collapsed_side_keeps_its_polygon_in_the_domain() {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        let k = Kernel::default();
+        let tol = 1e-6;
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let pole = Point3::new(0.0, 0.0, 5.0);
+        let far = Point3::new(2.0, -1.0, 5.0);
+        let surface = run_out_patch(2e-12);
+        for (what, a, b) in [("from the side", pole, far), ("into the side", far, pole)] {
+            let line = Curve::from(
+                BSplineCurve::create_canonical(&CanonicalData {
+                    dim: 3,
+                    degree: 1,
+                    control_points: &[a, b],
+                    form: BSplineCurveForm::Unspecified,
+                    knot_multiplicities: &[2, 2],
+                    knots: &[0.0, 1.0],
+                    knot_type: KnotType::Unspecified,
+                    weights: None,
+                    trim: None,
+                })
+                .unwrap(),
+            );
+            let dropped = surface
+                .drop_curve::<NoObject>(&k, &domain, &line, &interval, tol, true, None, true)
+                .unwrap();
+            assert!(!dropped.uv_curves.is_empty(), "{what}: {dropped:?}");
+            for uv in &dropped.uv_curves {
+                let crate::curve::curve::CurveKind::BSpline(bsp) = uv.kind() else {
+                    panic!("{what}: {uv:?}");
+                };
+                for p in bsp.control_points().unwrap() {
+                    let w = if p.w == NOW { 1.0 } else { p.w };
+                    let (u, v) = (p.x / w, p.y / w);
+                    assert!(
+                        (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v),
+                        "{what}: control point ({u}, {v}) outside the domain"
+                    );
+                }
+                let (t0, t1) = {
+                    let (knots, _) = uv.knots(&k, None).unwrap();
+                    (knots[0], knots[knots.len() - 1])
+                };
+                for i in 0..=1000 {
+                    let t = t0 + (t1 - t0) * f64::from(i) / 1000.0;
+                    let q = uv.evaluate_point(&k, t).unwrap();
+                    let s = surface.evaluate_point(&k, Point2::new(q.x, q.y)).unwrap();
+                    // distance to the segment a b
+                    let ab = b - a;
+                    let f = ((s - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0);
+                    let off = s.distance(a + ab * f);
+                    assert!(off <= tol, "{what}: {off} off the line at t = {t} ({q:?})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accepted_pole_span_stays_within_the_tested_tolerance_after_emission() {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+
+        use super::super::p2::{add_to_curve_bounded, flush_curve_bounded};
+
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let eps = 2e-12;
+        let tol = 1e-6;
+
+        // S(u,v)=(u,(eps+u)*v,0), so the u=0 side is nearly collapsed.
+        let net = [0.0, 0.5, 1.0]
+            .map(|u| {
+                [0.0, 0.5, 1.0]
+                    .map(|v| CPoint::new(u, (eps + u) * v, 0.0, 1.0))
+                    .to_vec()
+            })
+            .to_vec();
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let nurbs = crate::nurbs::srf_basic::Surface::new(net, 2, 2, knots.clone(), knots).unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(nurbs, false));
+
+        // u(t)=t and v(t) has cubic Bézier controls [0.5, -0.05, 0.4, 0.5].
+        // The curve stays inside: B0+B3 >= 0.25 and B1 <= 4/9.
+        // Multiply v(t) by (eps+t) in Bernstein form to make its exact 3D image.
+        let v = [0.5, -0.05, 0.4, 0.5];
+        let points = [0_usize, 1, 2, 3, 4].map(|i| {
+            let t = i as f64 / 4.0;
+            let left = v.get(i).copied().unwrap_or(0.0) * (1.0 - t) * eps;
+            let right = i.checked_sub(1).map_or(0.0, |j| v[j] * t * (1.0 + eps));
+            Vec3::new(t, left + right, 0.0)
+        });
+        let curve = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 4,
+                control_points: &points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[5, 5],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+
+        let drop_point = |t: f64, y: f64, dy: f64| {
+            let mut point = DropPt::new(t, Some(false));
+            point.uv_pd = [Point2::new(t, y), Vec2::new(1.0, dy)];
+            point.on_pole = Some(false);
+            point
+        };
+        let start = drop_point(0.0, v[0], 3.0 * (v[1] - v[0]));
+        let end = drop_point(1.0, v[3], 3.0 * (v[3] - v[2]));
+        let tested = start
+            .test_span_accuracy(&k, &surface, &domain, &curve, &end, tol, 1e-9, 1e-9, true)
+            .unwrap();
+        assert!(tested.passes);
+        let candidate = near_pole_polygon(&k, &surface, &domain, &start, &end, tol)
+            .unwrap()
+            .unwrap();
+        assert_eq!(candidate.map(|p| p.y), [0.5, 0.4, 0.4, 0.5]);
+        assert!(
+            pole_span_gap(&k, &surface, &curve, &domain, candidate, (0.0, 1.0), tol)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut polygon = Vec::new();
+        let mut knots = Vec::new();
+        let mut curves = Vec::new();
+        let mut changed = false;
+        let bound = MoveBound::of(&k, &surface, tol - tested.max_approx_dev).unwrap();
+        add_to_curve_bounded(
+            &k,
+            &surface,
+            &domain,
+            &start,
+            &end,
+            &mut polygon,
+            &mut knots,
+            tol,
+            1e-9,
+            1e-9,
+            &mut curves,
+            &mut changed,
+            Some(&bound),
+        )
+        .unwrap();
+        assert_eq!(polygon.len(), 4);
+        if let Err(error) = flush_curve_bounded(
+            &domain,
+            &mut polygon,
+            &mut knots,
+            1e-9,
+            1e-9,
+            &mut curves,
+            &mut changed,
+            Some((&k, &bound)),
+        ) {
+            assert!(bound.refused(), "{error}");
+            assert!(curves.is_empty());
+            return;
+        }
+        assert_eq!(curves.len(), 1);
+        let emitted = Curve::from(curves.pop().unwrap());
+        let midpoint = emitted.evaluate_point(&k, 0.5).unwrap();
+        let mapped = surface
+            .evaluate_point(&k, Point2::new(midpoint.x, midpoint.y))
+            .unwrap();
+        let expected = curve.evaluate_point(&k, 0.5).unwrap();
+        let error = mapped.distance(expected);
+        assert!(
+            error <= tol,
+            "{error} mm off the input curve with a {tol} mm tolerance"
+        );
+    }
+
+    /// `S(u, v) = (u, (eps + u) v, 0)` over `[0, 1]^2`: its side `u = 0` is collapsed to a
+    /// point within `eps` but not to one point.
+    fn nearly_collapsed_sheet(eps: f64) -> Surface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        let net = [0.0, 0.5, 1.0]
+            .map(|u| {
+                [0.0, 0.5, 1.0]
+                    .map(|v| CPoint::new(u, (eps + u) * v, 0.0, 1.0))
+                    .to_vec()
+            })
+            .to_vec();
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let nurbs = crate::nurbs::srf_basic::Surface::new(net, 2, 2, knots.clone(), knots).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurbs, false))
+    }
+
+    /// A span starting on the nearly collapsed side whose tangent runs out of the domain
+    /// gets a straightened polygon that moves its start along the side, from v = 0.3 to
+    /// v = 0.5. That polygon is emitted only where its start begins a new curve: after
+    /// another span, the previous span would end at v = 0.3 and this one start at v = 0.5,
+    /// so the flush would split a single-piece drop at that point.
+    /// Its end is not moved, so where the interval goes on past it doesn't matter.
+    #[test]
+    fn a_straightened_pole_start_is_kept_only_where_it_begins_a_curve() {
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let surface = nearly_collapsed_sheet(2e-12);
+        let drop_point = |t: f64, uv: (f64, f64), d: (f64, f64)| {
+            let mut point = DropPt::new(t, Some(false));
+            point.uv_pd = [Point2::new(uv.0, uv.1), Vec2::new(d.0, d.1)];
+            point.on_pole = Some(false);
+            point
+        };
+        // p2 = p1 + d / 3 = (1/3, 0.3 - 1): below the domain, beside the collapsed side
+        let start = drop_point(0.0, (0.0, 0.3), (1.0, -3.0));
+        let end = drop_point(1.0, (1.0, 0.5), (1.0, 0.0));
+        let polygon = near_pole_polygon(&k, &surface, &domain, &start, &end, 1e-6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(polygon.map(|p| p.y), [0.5, 0.5, 0.5, 0.5]);
+        assert_eq!(
+            polygon[0],
+            Point2::new(0.0, 0.5),
+            "the start moved along the side"
+        );
+        assert_eq!(polygon[3], end.uv_pd[0], "the end is where it was dropped");
+        assert!(
+            !pole_polygon_fits(&polygon, &start, &end, false, true),
+            "after a span"
+        );
+        assert!(
+            !pole_polygon_fits(&polygon, &start, &end, false, false),
+            "mid-curve"
+        );
+        assert!(
+            pole_polygon_fits(&polygon, &start, &end, true, false),
+            "a new curve"
+        );
+        assert!(
+            pole_polygon_fits(&polygon, &start, &end, true, true),
+            "the whole curve"
+        );
+    }
+
+    /// A straightened pole span runs its knot on to the curve's end at a short-tail exit
+    /// only where it is proved again over the longer range. The
+    /// curve runs in from `S(0.5, 0.5)` to `S(0, 0.5)` over `t` in `[0, 1/2]`, then along the
+    /// nearly collapsed side to `S(0, 0.9)` over `[1/2, 1]`: that tail is `0.4 eps` long, so
+    /// its end is within the tolerance of the span's emitted end, which was all the old
+    /// check asked. The span's polygon is the exact first half. Over its own range its
+    /// image is on the curve, while run on to `t = 1` it is compared with the curve at
+    /// twice the parameter: at its middle `S(0.25, 0.5)` against `C(1/2) = S(0, 0.5)`,
+    /// 0.25 mm apart, far past the tolerance, so the knot is not run on.
+    #[test]
+    fn a_straightened_pole_span_is_proved_again_before_its_knot_runs_on() {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let eps = 2e-12;
+        let tol = 1e-6;
+        let surface = nearly_collapsed_sheet(eps);
+        let at = |u: f64, v: f64| surface.evaluate_point(&k, Point2::new(u, v)).unwrap();
+        let points = [at(0.5, 0.5), at(0.0, 0.5), at(0.0, 0.9)];
+        let curve = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[2, 1, 2],
+                knots: &[0.0, 0.5, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        // u from 0.5 to 0 at v = 0.5, linear in its parameter: the first half exactly
+        let polygon = [0.5, 1.0 / 3.0, 1.0 / 6.0, 0.0].map(|u| Point2::new(u, 0.5));
+        let own = pole_tail_gap(
+            &k,
+            &surface,
+            &curve,
+            &domain,
+            polygon,
+            (0.0, 0.5),
+            curve.evaluate_point(&k, 0.5).unwrap(),
+            tol,
+        )
+        .unwrap();
+        assert!(own.is_some_and(|gap| gap <= tol), "{own:?}");
+        let curve_end = curve.evaluate_point(&k, 1.0).unwrap();
+        let end_gap = at(0.0, 0.5).distance(curve_end);
+        assert!(end_gap < tol, "the old check passes: {end_gap}");
+        let run_on = pole_tail_gap(
+            &k,
+            &surface,
+            &curve,
+            &domain,
+            polygon,
+            (0.0, 1.0),
+            curve_end,
+            tol,
+        )
+        .unwrap();
+        assert_eq!(run_on, None);
     }
 }

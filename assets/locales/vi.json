@@ -2952,7 +2952,7 @@
   "forms.soft.radius": "Bán kính ảnh hưởng",
   "forms.soft.sharp": "Gắt",
   "forms.soft.smooth": "Mượt",
-  "forms.soft.trim_wall": "Không thể dùng chọn mềm trên hình có thành cắt xén được tạo từ bề mặt. Tắt chế độ chọn mềm để chỉnh sửa hình.",
+  "forms.soft.trim_wall": "Phạm vi chọn mềm chạm tới mép thành cắt xén. Hãy chọn các điểm xa mép hơn, giảm bán kính hoặc tắt chế độ chọn mềm.",
   "forms.translation_snap.enabled": "Bắt bước tịnh tiến",
   "forms.translation_snap.help": "Di chuyển theo bội số của bước dịch chuyển tính từ điểm bắt đầu kéo, dọc theo trục hoặc mặt phẳng đang dùng. Áp dụng trước chế độ chọn mềm và cả khi giữ Shift để đùn. Giữ Ctrl/Cmd để tạm bỏ bắt bước. Alt cũng có tác dụng nếu đã bật tùy chọn tương ứng của bộ điều khiển. Xoay, đổi tỷ lệ và biến đổi bằng số vẫn dùng thiết lập riêng.",
   "forms.translation_snap.increment": "Bước dịch chuyển",
