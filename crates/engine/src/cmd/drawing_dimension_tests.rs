@@ -1179,6 +1179,28 @@ fn drawn_box(sheet: &crate::drawing_scene::SheetScene, added: &Value) -> Aabb2 {
     crate::drawing_scene::group_bounds(group, &sheet.scene.fonts)
 }
 
+/// A block ends 11 mm below the top of the paper. The usual 10 mm offset leaves too little
+/// room for the extension lines and text. The other side fits, while an explicit offset
+/// still puts the dimension where it was requested.
+#[test]
+fn a_default_linear_dimension_uses_the_side_inside_the_drawing_space() {
+    let (mut s, view) = front_view();
+    let record = &s.drawing("test").unwrap().sheets[0];
+    let paper = record.sheet.size_mm().unwrap();
+    let space = record.drawing_space().unwrap();
+    let view = ids::encode(view);
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"place": {"at": [200.0, paper.y - 15.0 - 11.0]}}}));
+    let kind = json!({"linear": {"a": [0, 0, 30], "b": [80, 0, 30], "direction": "horizontal"}});
+    let automatic = run(&mut s, ADD, json!({"view": view, "kind": kind}));
+    let manual = run(&mut s, ADD, json!({"view": view, "kind": kind, "offset_mm": 10.0}));
+    let sheet = sheet_now(&s);
+    let bounds = drawn_box(&sheet, &automatic);
+    assert!(space.contains(bounds.min) && space.contains(bounds.max), "the default dimension {bounds:?} leaves {space:?}");
+    assert_eq!(automatic["record"]["offset_mm"], json!(-10.0));
+    assert_eq!(manual["record"]["offset_mm"], json!(10.0));
+    assert!(drawn_box(&sheet, &manual).max.y > paper.y);
+}
+
 /// An ordinate set moved out past its view's outline keeps off the next view. The block from the front,
 /// and from the top 15 mm above it, as standard views stand about 20 mm apart: a set along the block's
 /// top corners, 10 above, would put its 60.00 over the top view. It goes 10 below instead, where
