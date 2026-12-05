@@ -372,9 +372,8 @@ fn the_chamfer_of_the_rim_is_one_solid_with_its_chord_at_each_sides_middle() {
 /// corner face (the faces the session logs, `blend::definition_check`): each joint is the
 /// Turn's Mitre, not a patch. The rounds mitre at the joints there too.
 ///
-/// Not checked here: whether those faces are definitions. A round of one arc of this rim, where
-/// no corner is classified, makes bare B-spline faces too; that is the loft's walls, not the
-/// joints.
+/// Not checked here: whether those faces are definitions. A round of one arc of this rim is
+/// [`one_arc_of_the_rim_rounds_and_ends_square_at_its_joints`].
 #[test]
 fn the_rims_blends_make_only_their_faces_with_every_fix() {
     for (xsect, size, kind) in [(1, 0.5, "round"), (1, 2.0, "round"), (0, 1.0, "chamfer")] {
@@ -401,5 +400,92 @@ fn the_rims_blends_make_only_their_faces_with_every_fix() {
             .collect();
         assert_eq!(made, [kind; 4], "section {xsect} {size}: faces made");
         mitred_in(&k, &b, size);
+    }
+}
+
+/// One arc of the rim rounded on its own (#26569), every fix on as SolidCraft runs them
+/// ([`common::all_fixes`]): it ends at each joint at a smooth vertex, where the next arc runs on
+/// tangent to it, so the round is cut square to its edge there (`docs/generic-blend.md` §3.2,
+/// the End): the plane through the z axis at 45 degrees from the arc's middle, which holds the
+/// loft's side edge. Its rails end on that plane, at the disc and on the side edge, and its cap
+/// is the plane's face between them and the joint. The loft's 6 faces, 12 edges and 8 vertices
+/// so become 9 faces (the round and two caps), 19 edges (the arc gone; the two rails, the two
+/// end ribs, the caps' traces across the disc, and each side edge split at its rail's end) and
+/// 12 vertices (the four rails' ends). At the arc's middle the round is the rim's round there,
+/// as in [`the_round_of_the_rim_is_one_solid_with_the_balls_section_at_each_sides_middle`];
+/// the other three arcs and the rim past the joints keep their corner. Radii 0.4 to 0.75 were
+/// refused (`RailMissesEndSurface`), 0.25 and 1 up built.
+#[test]
+fn one_arc_of_the_rim_rounds_and_ends_square_at_its_joints() {
+    common::all_fixes();
+    let k = inset();
+    let n = (k * k + 1.0).sqrt();
+    let s37 = 37.0_f64.sqrt();
+    // 0.01 inside the rim and below the disc, at `deg` degrees from the arc's middle
+    let under_rim = |deg: f64| {
+        let (s, c) = det::sin_cos(deg.to_radians());
+        [9.99 * c, 9.99 * s, 29.99]
+    };
+    for r in [0.4, 0.5, 0.75, 2.0] {
+        let b = loft_body();
+        let arc = edge_at(&b, [10.0, 0.0, 30.0]);
+        if let Err(e) = blend(&b, Blend::Round, &[arc], &[r], &[], Corners::Filled) {
+            panic!("r {r}: {e}");
+        }
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
+        assert_eq!(
+            b.counts().unwrap(),
+            [9, 19, 12],
+            "r {r}: faces, edges, vertices"
+        );
+        let v = volume(&b);
+        let loft = loft_volume();
+        assert!(v < loft && loft - v < band(r), "r {r}: {v}");
+
+        // the round is kept as its definition
+        let (_, made) = kernel_copy(&b);
+        let rounds = made
+            .face_list()
+            .iter()
+            .filter(|&&f| {
+                let s = made.face(f).unwrap().surface.as_ref().unwrap();
+                s.procedural_blend().is_some()
+            })
+            .count();
+        assert_eq!(rounds, 1, "r {r}: rounds as definitions");
+
+        // the arc's middle: the ball's section between the disc and the middle ruling
+        let c = [10.0 - k * r, 0.0, 30.0 - r];
+        let along = |t: f64| [c[0] + t * r * k / n, 0.0, c[2] + t * r / n];
+        let m = along(1.0);
+        let d = to_nearest_surface(&b, m);
+        assert!(d < 1e-4 * r, "r {r}: the section's middle {d}");
+        let class = |p: [f64; 3]| b.classify_point(p).unwrap();
+        let wall = [c[0] + 6.0 * r / s37, 0.0, c[2] + r / s37];
+        assert_eq!(
+            class([c[0], 0.0, 30.0]),
+            PointClass::OnBoundary,
+            "r {r}: disc's rail"
+        );
+        assert_eq!(class(wall), PointClass::OnBoundary, "r {r}: wall's rail");
+        assert_eq!(
+            class(along(0.5)),
+            PointClass::Inside,
+            "r {r}: inside the ball"
+        );
+        let corner = [(m[0] + 10.0) / 2.0, 0.0, (m[2] + 30.0) / 2.0];
+        assert_eq!(class(corner), PointClass::Outside, "r {r}: section to rim");
+
+        // the corner under the arc is taken up to each joint, and kept past it and under the
+        // other arcs
+        for deg in [-40.0, 40.0] {
+            let got = class(under_rim(deg));
+            assert_eq!(got, PointClass::Outside, "r {r}: under the arc at {deg}");
+        }
+        for deg in [-50.0, 50.0, 90.0, 180.0, 270.0] {
+            let got = class(under_rim(deg));
+            assert_eq!(got, PointClass::Inside, "r {r}: under the rim at {deg}");
+        }
     }
 }
