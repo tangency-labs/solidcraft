@@ -135,3 +135,7 @@ nine storyboard/framing tests, and 21 Workspace tests. The eight read-only
 Radeon anchor queries in the [boundary record](BOUNDARY_EVENTS.md) confirmed
 the expected first positive face. This does not close the unbiased origin,
 media handling or full-region product gates.
+The four already identified glass re-entry witnesses also continued through
+native shading after guarded anchor injection. All four failures cleared
+and the diagnostic tile completed cleanly; production must still generate
+those anchors rather than replaying them from a capture.

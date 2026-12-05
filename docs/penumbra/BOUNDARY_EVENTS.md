@@ -936,3 +936,16 @@ the archived control. An origin-high-only control selected the same eight
 triangles on these witnesses. This proves root-cause direction on these
 inputs, not that the live renderer can construct or transport these
 anchors for every ray, or that any production 8K region is qualified.
+
+In a separate guarded Radeon run, the four exact reconstructed re-entry
+anchors were allowed to continue through the ordinary native shading path,
+not just the side query. The test only substituted the origin for the four
+captured sample/previous-face/direction packets. All four expected entry
+faces were selected. The full 32,768-pixel diagnostic tile accumulated
+2,097,152 observations (64 per pixel), all four prior optical failures
+cleared, and the other 32,764 sample audit records were byte-identical to
+the unmodified control. The native raw film independently passed readback;
+no image was exported. The earlier path through the opaque carrier was not
+regenerated. This is a replay of externally reconstructed anchors for four
+known rays, not a general in-renderer origin fix or a production-qualified
+region.
