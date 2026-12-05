@@ -558,3 +558,10 @@ The pending-work optimization reproduced the hard probe's staged EXR
 byte-for-byte in both body orders. On Radeon the complete two-order
 fixture took 54.45 s including both renders and output writes; this is
 an intentionally slow diagnostic, not a practical full-frame solver.
+
+The final pending-work build subsequently reproduced both body orders
+for all five probes, with the same per-probe EXRs as the initial staged
+run and no Radeon reset or ring timeout. Two-order end-to-end fixture
+times ranged from 4.00 s to 54.45 s. The synthetic slab, curved glass,
+occluders and off-cone spot also passed on Radeon and llvmpipe; slab mean linear RGB
+error remained below 1.4e-8.
