@@ -16948,3 +16948,34 @@ fn plugin_panel_button_sends_the_picked_row_beside_tables_without_selection() {
     let rows: Vec<_> = actions.iter().map(|(_, event)| event.row.clone()).collect();
     assert_eq!(rows, vec![None, Some("tool-0".to_owned())], "no row before a pick, the picked one after it");
 }
+
+#[test]
+fn assistant_header_follow_opened_tabs_toggles_pref_and_pressed_state() {
+    let mut h = production_content_harness(false, true);
+    assert!(h.app.preferences.agent_follow_opened_tabs, "defaults to true");
+    let action_id = ControlId::new("follow-opened-tabs").unwrap();
+    let pres = production::Product::Assistant.presentation(&h.app);
+    let binding = pres.actions.iter().find(|a| a.id == action_id).expect("follow-opened-tabs in Assistant header");
+    assert_eq!(binding.pressed, Some(true));
+
+    let control = h
+        .app
+        .universal_panel_frame()
+        .unwrap()
+        .controls
+        .iter()
+        .find(|c| c.target == HostControlTarget::Pointer(HostPointerTarget::HeaderAction { instance: id("assistant"), action: action_id.clone() }))
+        .expect("follow-opened-tabs header button is rendered in Assistant panel")
+        .clone();
+    let at = egui::pos2(control.bounds.origin.x + control.bounds.size.width / 2.0, control.bounds.origin.y + control.bounds.size.height / 2.0);
+    h.step(&serde_json::json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(!h.app.preferences.agent_follow_opened_tabs, "clicking header icon toggles follow-opened-tabs off");
+    let pres = production::Product::Assistant.presentation(&h.app);
+    let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
+    assert_eq!(binding.pressed, Some(false));
+
+    h.step(&serde_json::json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(h.app.preferences.agent_follow_opened_tabs, "clicking header icon again toggles follow-opened-tabs back on");
+}
