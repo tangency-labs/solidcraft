@@ -949,3 +949,24 @@ no image was exported. The earlier path through the opaque carrier was not
 regenerated. This is a replay of externally reconstructed anchors for four
 known rays, not a general in-renderer origin fix or a production-qualified
 region.
+
+### Computing the continuation anchor on the GPU
+
+The diagnostic shader in `tools/penumbra/boundary-reference/transport_anchor_probe.wgsl`
+reconstructs the incident point from the selected triangle, compensated
+local ray and two-word travel quotient. A Radeon side pass reconstructed
+all eight authentic anchors (four glass exits and four opaque reflections)
+from live incident data without supplying the CPU coordinates to the shader.
+The largest per-coordinate difference from the reference CPU two-word
+point was 5.69e-14 mm. Original tape and audit were unchanged in this pass.
+
+A separate guarded replay carried four of those GPU-computed anchors into
+the ordinary next intersection and shading pass. All four expected entry
+faces were selected, and all four prior optical failures cleared. The raw
+film independently passed all 32,768 pixels at 64 observed samples each;
+the other 32,764 audit records were unchanged. This used the authentic
+capture to select already verified source faces but did **not** inject CPU
+anchor positions or a target face. It remains a non-exporting compatibility
+diagnostic: the general renderer still needs source/candidate certification,
+condition/error bounds, and separate shadow state for all paths. This test
+does not certify the full image, original Opus compatibility or denoising.

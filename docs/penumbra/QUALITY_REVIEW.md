@@ -142,3 +142,9 @@ The four already identified glass re-entry witnesses also continued through
 native shading after guarded anchor injection. All four failures cleared
 and the diagnostic tile completed cleanly; production must still generate
 those anchors rather than replaying them from a capture.
+
+Subsequent native proof rebuilt the eight anchors **inside the Radeon
+shader**, and the guarded continuation successfully shaded the four known
+re-entry paths with no injected CPU coordinates. The full diagnostic tile
+was clean again. General source ownership admission and broad controls are
+still required before a native region can qualify.
