@@ -822,3 +822,27 @@ triangles 25 and 45. The error now names the owning body while
 preserving the failure code and geometry checks. No archived bytes
 changed. The separate raw-only 8K stream was validated on a synthetic
 fixture and does not change this original-scene refusal.
+
+### Copy-only clearance witness for the toroid cradle
+
+A separate private derivative of the existing M2 connectivity copy tests
+whether the curved toroid and cradle require transverse-contact handling.
+The original thoroughly audited glass and the diagnostic M2 filter are
+unchanged. An exact rational clipping test finds the portion of the
+toroid below the original cradle top (including the intended clearance
+margin). A top-access rectangular pocket was cut only in the 12-triangle
+opaque cradle. The resulting 92-triangle support is consistently wound,
+closed and retains the original envelope. An independent signed-volume
+check accounts for all removed material (6.77% of the cradle). The
+pocket has an intentional 0.05 mm construction clearance; this is a
+gapped comparator, not a reconstruction of the authored glass–metal
+interface.
+
+Both Vulkan backends reopened the 511-body private derivative with its
+saved master and no material or lighting substitutions. Native
+preflight advanced beyond the toroid and stopped at the separate S2
+phase plate and upper carrier shared interface (zero-based indices
+284 and 285). This is not a successful full render. Preserve the
+authored S2 bond rather than using the same clearance treatment for it;
+the actual optical contact response remains a transport milestone. The
+original archive and the earlier M2 candidate were unchanged.
