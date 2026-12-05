@@ -3367,8 +3367,10 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut long_jobs = crate::space_mouse::button_long_jobs(app, &device);
     let mut numbers: std::collections::BTreeSet<u8> = jobs.keys().copied().collect();
     numbers.extend(app.space_mouse.seen.iter());
-    // A measured device lists all its keys from the start, also those without a job yet.
-    numbers.extend(crate::space_mouse::known_buttons(&device));
+    // A measured device lists all its keys from the start, also those without a job yet, in
+    // printed order; any other button follows by number.
+    let known = crate::space_mouse::known_buttons(&device);
+    numbers.extend(known.iter().copied());
     // Readers with long-press reports offer a held job for every button; others only
     // where a held job is saved or a long press has been seen.
     let held_everywhere = device.starts_with("smed ");
@@ -3376,6 +3378,7 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     numbers.extend(long_numbers.iter().copied());
     let held = |number: u8| held_everywhere || long_numbers.contains(&number);
     let any_held = numbers.iter().any(|&number| held(number));
+    let numbers: Vec<u8> = known.iter().copied().chain(numbers.into_iter().filter(|number| !known.contains(number))).collect();
     let (mut changed, mut long_changed) = (false, false);
     let lock = app.space_mouse.lock;
     ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
@@ -7263,6 +7266,12 @@ mod tests {
         for key in ["V1", "V3", "1", "12"] {
             assert!(h.widget(key).is_some(), "smed: the row {key}");
         }
+        // In printed order, not by number: 11 and 12 (77, 78) right after 10, before Esc (23).
+        // The lowest widget with that text: the Buttons table ends the page, and a "1" or "11" can
+        // also be a value further up.
+        let y = |key: &str| h.widgets(key).iter().map(|centre| centre[1]).fold(f64::NAN, f64::max);
+        let ys: Vec<(&str, f64)> = ["V3", "1", "10", "11", "12", "Esc"].into_iter().map(|key| (key, y(key))).collect();
+        assert!(ys.windows(2).all(|pair| pair[0].1 < pair[1].1), "the rows in this order: {ys:?}");
         assert!(h.widget("Create Sketch").is_some(), "key 1's command");
         let h = space_mouse_buttons_page("hid 046d:c62b", None);
         assert!(h.widget("4").is_some(), "the Pro's key 4, which has no job");
