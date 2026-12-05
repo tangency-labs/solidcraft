@@ -298,3 +298,35 @@ both on the named shot and on an in-memory copy reduced by a common
 factor. It asserts the durable design stays byte-identical and does
 not start a render. This keeps lighting, camera, geometry and
 materials out of the list of variables changed by the test.
+
+### Adaptive exact-sign evidence for convex supports
+
+Normal Tiled Final now also diagnoses rejected pairs against a small
+closed convex support, without requiring the box to be axis-aligned.
+The existing closed-shell checker rejects open seams, reversed winding,
+non-manifold vertices and self-contact. Each support triangle is then
+checked as an outward supporting half-space: all actual vertices lie on
+the nonnegative side and at least one lies strictly inside. Signs use
+[Shewchuk’s adaptive orientation predicate](https://www.cs.cmu.edu/~quake/robust.html)
+in the bounded retained-coordinate domain, not the sign of a rounded
+normal/dot product, an AABB surrogate, or a scene-specific tolerance.
+
+A facet containing both a strict interior and a strict exterior point
+must cross the certified hull. A representable edge midpoint may
+provide the interior witness when all three vertices are outside; an
+error-free sum check refuses a rounded midpoint that could leave the
+edge. Coplanar contact is counted separately using the existing exact
+triangle predicate, and touching, a missing witness, unresolved ownership,
+or a work budget never change the normal refusal. The result is a
+geometric property of the packed data, not a certificate for the
+authored CAD boundary, the material, or which plane owns a corner hit.
+
+Controls include an oblique tetrahedron, translated and reordered
+facets, coplanar disjoint versus touching, grazing, crossing with all
+vertices outside, unrepresentable midpoint, malformed support and
+cancellation. Strict side tests also cover 2^-120 mm in the supported
+predicate domain; that is not an interval guarantee or a promise to
+represent that gap in arbitrary GPU scene coordinates. The existing
+fast axial box path still reports 66 facets for the real toroid. This
+slice does not guess the cradle’s complex optical index or enable
+finite-emitter caustics in the full authored shot.

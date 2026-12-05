@@ -241,6 +241,22 @@ pub(super) fn transverse_box_evidence(
     Ok(crossing)
 }
 
+// Last-resort explanation after the production gate has already refused.
+fn add_convex_diagnosis(error: JobError, shell: &[Triangle], opaque: &[Triangle], cancel: &CancelToken) -> JobError {
+    match super::convex_contact::inspect(shell, opaque, cancel) {
+        Ok(Some(w)) if w.straddling_facets != 0 || w.coplanar_touch_facets != 0 => JobError {
+            message: format!(
+                "{}; certified convex support in packed geometry ({} inside-to-outside facets, {} coplanar touching facets); single-interface transport not qualified",
+                error.message, w.straddling_facets, w.coplanar_touch_facets
+            ),
+            code: error.code,
+        },
+        Err(refusal) if refusal.code == ErrorCode::Cancelled => refusal,
+        // Missing evidence never proves separation or changes the original gate.
+        _ => error,
+    }
+}
+
 fn add_transverse_diagnosis(
     error: JobError,
     shell: &[Triangle],
@@ -249,8 +265,11 @@ fn add_transverse_diagnosis(
     bounds: ([f64; 3], [f64; 3]),
     cancel: &CancelToken,
 ) -> JobError {
-    if error.code != ErrorCode::InvalidScene || opaque.len() != 12 {
+    if error.code != ErrorCode::InvalidScene {
         return error;
+    }
+    if opaque.len() != 12 {
+        return add_convex_diagnosis(error, shell, opaque, cancel);
     }
     let to_packed = |t: &Triangle| t.map(|p| p.map(|x| x as f32));
     let support: Vec<_> = opaque.iter().map(to_packed).collect();
@@ -270,7 +289,7 @@ fn add_transverse_diagnosis(
             code: error.code,
         },
         Err(refusal) if refusal.code != ErrorCode::InvalidScene => refusal,
-        Err(_) => error,
+        Err(_) => add_convex_diagnosis(error, shell, opaque, cancel),
     }
 }
 
@@ -462,6 +481,23 @@ mod tests {
                 .code,
             ErrorCode::Cancelled
         );
+    }
+
+    #[test]
+    fn convex_evidence_extends_diagnostics_without_extending_admission() {
+        let c = CancelToken::default();
+        let support = tetra(0.0, 1.0);
+        let transform = |[x, y, z]: [f64; 3]| [x - y + 32., x + y - 16., z + 4.];
+        let support = support.map(|t| t.map(transform));
+        let facet = [[[1., 1., 1.], [-1., 1., 1.], [1., 2., 1.]]].map(|t| t.map(transform));
+        let error = scene_error("unchanged production gate");
+        let witnessed = add_transverse_diagnosis(
+            error.clone(), &facet, &support, [0.;3], ([0.;3],[0.;3]), &c,
+        );
+        assert_eq!(witnessed.code, error.code);
+        assert!(witnessed.message.starts_with(&error.message));
+        assert!(witnessed.message.contains("1 inside-to-outside facets"));
+        assert!(witnessed.message.contains("transport not qualified"));
     }
 
     #[test]

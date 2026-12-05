@@ -411,6 +411,13 @@ pub fn certify_placed_optical_shell(input: &[[Vec3; 3]], cancel: &CancelToken) -
     }),input[0][0],true,cancel).map(|_| ())
 }
 
+// A caller has already checked the bounded predicate domain and face count.
+pub(super) fn certify_small_contact_support(input: &[[Vec3; 3]], cancel: &CancelToken) -> Result<()> {
+    let first = input.first().ok_or_else(|| invalid("empty contact support"))?;
+    certify_retained_topology(input.len(), input.iter().copied().map(Ok), first[0], true, cancel)
+        .map(|_| ())
+}
+
 fn certify_retained_topology(
     count:usize, input:impl Iterator<Item=Result<[Vec3;3]>>, center:Vec3, audit:bool, cancel:&CancelToken,
 )->Result<(f64,ContactResult)> {
