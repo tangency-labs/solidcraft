@@ -5565,13 +5565,16 @@ fn round_of_every_edge(doc: &mut Document, body: &kernel::Body, radius: &str) ->
     doc.add_feature(kind, None).unwrap()
 }
 
-/// With "Certify geometry" off a refused feature is run again certified, and that run's refusal
-/// is the one reported. A live preview shows the fast run's refusal instead (T-4536: the second
-/// run doubled every refused preview, on every edge picked and every radius typed), and keeps it
-/// out of the cache its copies share, so the feature's OK on the design still runs it certified.
+/// With "Certify geometry" off a feature that fails is run again certified, and that run's result
+/// is the one reported, unless the failure is one the proofs cannot change: a round too large for
+/// the faces beside its edges is refused from the fit's exact geometry, so the certified run
+/// refused it again word for word and doubled the refusal's time (fillet audit of 2026-12-04).
+/// It is reported as the fast run gives it. A live preview shows the fast run's refusal too
+/// (T-4536), and since nothing would run it again it is the feature's result, cached as any
+/// other: the feature's OK on the design reads it from the cache the preview shares.
 /// The round is the one of [`a_refused_round_that_names_no_radius_to_try_does_not_search_for_one`].
 #[test]
-fn a_preview_shows_the_fast_refusal_and_leaves_the_certified_run_to_ok() {
+fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
     kernel::rigor::following_designs(|| {
         let mut doc = Document::new("ball-trimmed block");
         block(&mut doc, "Part", Vec3::new(-30.0, -20.0, 0.0), [60.0, 40.0, 25.0]);
@@ -5595,18 +5598,24 @@ fn a_preview_shows_the_fast_refusal_and_leaves_the_certified_run_to_ok() {
             edge_radii: Vec::new(),
         };
         let fillet = doc.add_feature(kind, None).unwrap();
+        // Evaluated apart from the preview (no shared cache): the fast run alone.
+        let mut apart = Model::new();
+        let work = counted(|| apart.evaluate(&doc));
+        let error = apart.result(fillet).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
+        assert_eq!(work.blends, 1, "no certified run of a round too large: {work:?}");
         // The preview, on a copy sharing the model's cache: the fast run alone.
         let mut preview = model.clone();
         preview.set_preview(true);
         let work = counted(|| preview.evaluate(&doc));
-        let error = preview.result(fillet).and_then(|r| r.error.clone()).unwrap_or_default();
-        assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
+        let shown = preview.result(fillet).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert_eq!(shown, error);
         assert_eq!(work.blends, 1, "the preview runs the round once: {work:?}");
-        // OK: not taken from the preview's cache, the fast run and the certified run.
+        // OK: the preview's refusal, from the cache.
         let work = counted(|| model.evaluate(&doc));
-        let error = model.result(fillet).and_then(|r| r.error.clone()).unwrap_or_default();
-        assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
-        assert_eq!(work.blends, 2, "OK runs the refused round again certified: {work:?}");
+        let ok = model.result(fillet).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert_eq!(ok, error);
+        assert_eq!(work.blends, 0, "OK takes the preview's refusal: {work:?}");
     });
 }
 
@@ -11893,6 +11902,84 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
     assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 2.0 * 6.0 * 10.0 * 30.0)).abs() < 1e-4);
 }
 
+/// A hole drilled at a position reads only the bodies near its axis line: an edit of a body far
+/// from it does not drill it again, while moving that body onto the axis does, and both give what
+/// a cold evaluation gives. With its position's face name stored (as the command stores it) too.
+/// (The plate is the largest body: the hole's tolerances follow the largest body's size.)
+#[test]
+fn a_hole_is_not_drilled_again_for_an_edit_of_a_body_off_its_axis() {
+    for named in [false, true] {
+        let mut doc = Document::new("hole off axis");
+        doc.set_param("bx", "100 mm", None, None).unwrap();
+        doc.set_param("bh", "6 mm", None, None).unwrap();
+        let plate = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "40".into(),
+                    width: "40".into(),
+                    height: "6".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Plate"),
+            )
+            .unwrap();
+        doc.feature_mut(plate).unwrap().body_names = vec!["Plate".into()];
+        let other = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: [crate::Expr::from("bx"), crate::Expr::from("0"), crate::Expr::from("-20")],
+                    length: "20".into(),
+                    width: "20".into(),
+                    height: "bh".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Other"),
+            )
+            .unwrap();
+        doc.feature_mut(other).unwrap().body_names = vec!["Other".into()];
+        let kind = hole(Vec3::new(10.0, 10.0, 6.0), Vec3::new(0.0, 0.0, -1.0), 3.0);
+        let names = if named {
+            let mut seed = Model::new();
+            seed.evaluate(&doc);
+            let names = face_point_names(&doc, &seed.state(), &kind, 0).unwrap();
+            assert!(names.iter().any(|n| !n.is_empty()), "{names:?}");
+            names
+        } else {
+            Vec::new()
+        };
+        let hole_f = doc.add_feature(kind, Some("Hole1")).unwrap();
+        doc.feature_mut(hole_f).unwrap().face_names = names;
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        // Far from the axis: only the edited body is built again and the hole is taken from the
+        // cache (the plate, before the edit, is neither recomputed nor counted as restored).
+        doc.set_param("bh", "8 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!((model.last_recomputed, model.last_restored), (1, 1), "named: {named}");
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "named: {named}");
+        // Under the hole, which drills through all: the hole cuts it too.
+        doc.set_param("bx", "0 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(model.last_recomputed, 2, "named: {named}");
+        let cold = cold_model(&doc);
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold), "named: {named}");
+        let volume = |m: &Model| kernel::measure(&m.state().body("Other").unwrap().body).unwrap().volume;
+        assert!(volume(&model) < 20.0 * 20.0 * 8.0 - 1.0, "the moved body is drilled: {}", volume(&model));
+        // And back off the axis.
+        doc.set_param("bx", "100 mm", None, None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "named: {named}");
+    }
+}
+
 /// An import's result stays cached while its feature is in the design, whatever the byte budget
 /// of the other changes drops (a design whose imported parts hold more than that budget parsed
 /// some of their STEP text again on every replay); an edited import's earlier result and a
@@ -11929,6 +12016,32 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
     assert_eq!(c.pinned_imports().0, 1, "a live feature keeps its import");
     c.unpin_imports_except(&std::collections::HashSet::new());
     assert_eq!(c.pinned_imports().0, 0, "a deleted feature's import is let go");
+}
+
+/// What an evaluation ahead keeps for the run after it is bounded by bytes as well as by count:
+/// the first result is always kept, then nothing past the byte budget.
+#[test]
+fn kept_results_are_bounded_by_bytes() {
+    use super::CachedEval;
+    let e = CachedEval {
+        error: None,
+        error_code: None,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        ms: 1.0,
+        state: Arc::new(ModelState::default()),
+    };
+    let kept = KeptResults::default();
+    kept.put(1, &e, super::kept_bytes() + 1);
+    assert_eq!(kept.len(), 1, "the first result is always kept");
+    kept.put(2, &e, 1);
+    assert_eq!(kept.len(), 1, "nothing past the byte budget");
+    kept.put(1, &e, 5);
+    assert_eq!((kept.len(), kept.bytes()), (1, 5), "a result kept again is charged anew");
+    kept.put(2, &e, 1);
+    assert_eq!((kept.len(), kept.bytes()), (2, 6));
 }
 
 /// Imported parts that together hold more than the byte budget of cached changes are not parsed
