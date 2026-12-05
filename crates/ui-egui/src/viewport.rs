@@ -9926,8 +9926,11 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
             if let Some(b) = st.body(body).filter(|_| app.display_opacity(body) > 0.0) {
                 // Lit over the drawn edges (finer away from Normal display quality). The edge under
                 // the pointer is drawn at the width Preferences › Appearance sets (#22042).
-                let (lit, w) =
-                    if lights_hovered_edge(app) { (lit_edge_colours(&mut feedback, &t), LIT_EDGE_W) } else { (hover_edge, crate::prefs::hover_edge_width(&app.preferences)) };
+                let (lit, w) = if lights_hovered_edge(app) {
+                    (lit_edge_colours(&mut feedback, &t), LIT_EDGE_W)
+                } else {
+                    (hover_edge, crate::prefs::hover_edge_width(&app.preferences))
+                };
                 let m = drawn(b);
                 // Measure measures the piece picked of an edge a seam splits: light that piece.
                 let pieces = if measuring_mesh_edges(app) { m.circular_rim(*index) } else { edge_pieces(b, &m, *index) };
