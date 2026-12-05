@@ -424,8 +424,8 @@ fn round_the_slanted_chain(b: &Body, r: f64) -> Result<Blended> {
     blend(b, Blend::Round, &edges, &[r; 3], &[], Corners::Filled)
 }
 
-/// T-4583: the ball of radius r on the top edge, at its point with y = y_e, touches the strip's
-/// plane at y_e - r / sqrt 2 (its section square to the edge, which runs along (-1, 1, 0), is
+/// T-4583: the ball of radius r on the top edge, at its point with y = `y_e`, touches the strip's
+/// plane at `y_e` - r / sqrt 2 (its section square to the edge, which runs along (-1, 1, 0), is
 /// the right-angle corner of the slanted face and the strip). It touches the strip itself
 /// (y >= 90) somewhere along the edge only while 100 - r / sqrt 2 >= 90: r <= 10 sqrt 2. Past
 /// that the round's rail lies past the strip's smooth edge with the 90 round all along, over the
