@@ -213,6 +213,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::PatternRect { spacing, spacing2, extent, extent2, .. } => vec![spacing, spacing2, extent, extent2],
         D::OffsetPlane { offset } | D::Section { offset, .. } => vec![offset],
         D::OffsetFaces { distance } => vec![distance],
+        D::Stretch { distance_x, at_x, distance_y, at_y, distance_z, at_z, .. } => vec![distance_x, at_x, distance_y, at_y, distance_z, at_z],
         // An empty Distance 2 or 3 stands for Distance and stays so.
         D::VertexChamfer { distance, distance2, distance3 } => {
             [distance, distance2, distance3].into_iter().filter(|text| !text.trim().is_empty()).collect()

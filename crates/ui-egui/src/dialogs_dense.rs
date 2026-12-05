@@ -1816,6 +1816,27 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
         }
         Kind::EditInk(edit) => edit.fields(app, host),
+        // Stretch (#20512): per axis X, Y, Z its direction, distance (empty: that axis is left
+        // alone) and cut (empty: where the body keeps one section longest), and Edit sketch.
+        Kind::Stretch { .. } => {
+            for (axis, (direction, distance, cut)) in
+                [("X direction", "X distance", "X cut at"), ("Y direction", "Y distance", "Y cut at"), ("Z direction", "Z distance", "Z cut at")]
+                    .into_iter()
+                    .enumerate()
+            {
+                let Some((sign, length, at)) = d.kind.stretch_row_mut(axis) else { continue };
+                let signs = crate::dialogs::STRETCH_SIGNS.get(axis).copied().unwrap_or(["+", "-"]);
+                enter |= render(
+                    host,
+                    [
+                        Field::choice(direction, direction, sign, &signs),
+                        Field::expr(distance, distance, length, "none"),
+                        Field::expr(cut, cut, at, "auto"),
+                    ],
+                );
+            }
+            extra_options(host, "stretch_options", &mut d.extra, &[("Edit sketch", "edit_sketch")]);
+        }
         Kind::Thread { designation, length, suggested, of, options, side, .. } => {
             let mut modeled = d.extra.get("modeled").and_then(Value::as_bool).unwrap_or(false);
             let before = modeled;

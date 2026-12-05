@@ -24,6 +24,7 @@ usage-stats = ["dep:getrandom", "solidcraft-engine/usage-stats"]
 mas = ["solidcraft-engine/mas"]
 
 [dependencies]
+solidcraft-feature-stretch = { workspace = true }
 # Security-scoped bookmarks of opened files and linked designs (Mac App Store build, #26091);
 # does nothing in any other build.
 solidcraft-bookmarks = { workspace = true }

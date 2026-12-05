@@ -1424,3 +1424,47 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
 pub fn regions_overlap(a: &Region2, b: &Region2, eps: f64) -> Option<bool> {
     kp::regions_overlap(&convert::region2(a), &convert::region2(b), eps)
 }
+
+/// What crosses a slab that keeps it from being a prism along a direction
+/// ([`solidcore::prism::band::Crossing`]).
+pub use solidcore::prism::band::Crossing;
+
+/// Whether the slab of `body` from level `lo` to `hi` along `normal` is a prism along it, its
+/// caps read within `eps` ([`solidcore::prism::band::band`]): `None` when it is, else what crosses
+/// and a point on that face.
+///
+/// # Errors
+/// The kernel's for a direction with no length; those of the session and the kernel, reading
+/// the faces.
+pub fn band(
+    body: &Body,
+    normal: [f64; 3],
+    lo: f64,
+    hi: f64,
+    eps: f64,
+) -> Result<Option<(Crossing, [f64; 3])>> {
+    read_body("prism band", body, |_, b| {
+        solidcore::prism::band::band(b, normal, lo, hi, eps)
+    })
+}
+
+/// The middle of the longest run of `body` along `normal` where it keeps one section, from
+/// `from` or from its least level along the normal
+/// ([`solidcore::prism::band::longest_run_middle`]). `None` for a body with no length along it.
+///
+/// # Errors
+/// The kernel's for a direction with no length; those of the session and the kernel, reading
+/// the faces.
+pub fn longest_run_middle(
+    body: &Body,
+    normal: [f64; 3],
+    from: Option<[f64; 3]>,
+) -> Result<Option<f64>> {
+    read_body("prism longest_run_middle", body, |k, b| {
+        solidcore::prism::band::longest_run_middle(k, b, normal, from)
+    })
+}
+
+#[cfg(test)]
+#[path = "prism_band_tests.rs"]
+mod band_tests;
