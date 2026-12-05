@@ -4943,6 +4943,12 @@ impl<'a> SspIntersectEnfo<'a> {
 pub struct SsiNormalizeEnfo<'a> {
     /// Caller context retained by evaluation callbacks.
     pub kernel: &'a Kernel,
+    /// Per-evaluator test sink; indices are requested derivative orders.
+    #[cfg(test)]
+    pub(super) request_sink: Option<&'a std::cell::Cell<[usize; 3]>>,
+    /// Test-only baseline order, absent from production builds.
+    #[cfg(test)]
+    pub(super) request_order: usize,
 
     /// `m_crSurface`.
     pub surface: &'a Surface,
@@ -4969,6 +4975,10 @@ impl<'a> SsiNormalizeEnfo<'a> {
     ) -> Self {
         Self {
             kernel: k,
+            #[cfg(test)]
+            request_sink: None,
+            #[cfg(test)]
+            request_order: 1,
             surface,
             other_surface,
             squared_tolerance,

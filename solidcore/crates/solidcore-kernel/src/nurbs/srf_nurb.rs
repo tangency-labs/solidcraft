@@ -2721,6 +2721,34 @@ mod tests {
     }
 
     #[test]
+    fn ssi_derivative_order_bitwise_equality() {
+        // The normalization solver consumes only these three entries. Its
+        // proposed order reduction requires exact bits, including signed zero.
+        for rational in [false, true] {
+            for (p, q, n, m) in [(3, 2, 5, 5), (1, 1, 3, 3), (5, 2, 7, 4)] {
+                let s = spline(p, q, n, m, rational);
+                for u in [0.0, 0.25, 0.37, 0.5, 0.75, 1.0] {
+                    for v in [0.0, 0.25, 0.61, 0.75, 1.0] {
+                        for side in [Side::Left, Side::Right] {
+                            let first = s.derivs(u, v, side, side, true, 1, 1).unwrap();
+                            let second = s.derivs(u, v, side, side, true, 2, 2).unwrap();
+                            for (i, j) in [(0, 0), (1, 0), (0, 1)] {
+                                let a = first[i][j];
+                                let b = second[i][j];
+                                assert_eq!(
+                                    [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                                    [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                                    "rational={rational}, degree=({p},{q}), uv=({u},{v}), side={side:?}, entry=({i},{j})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn first_derivs_into_matches_derivs_bit_for_bit() {
         let surfaces = [
             spline(3, 1, 6, 4, false),

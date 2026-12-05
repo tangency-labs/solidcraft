@@ -1308,6 +1308,34 @@ mod tests {
     use crate::surface::plane::Plane;
     use crate::surface::twist_volume::TwistVolume;
 
+    #[test]
+    fn ssi_derivative_order_bitwise_equality() {
+        let k = Kernel::default();
+        let plane = Plane::from_normal(Vec3::ZERO, Vec3::Z);
+        let volume = TwistVolume::create(Vec3::ZERO, Vec3::Z, Vec3::X, 4.0, 1e-3);
+        let surface = SrfInVolume::new(&k, Surface::from(plane), true, volume, 0, 3).unwrap();
+        for u in [0.0, 0.3, 0.75, 1.0] {
+            for v in [0.0, 0.7, 1.0] {
+                for side in [Side::Left, Side::Right] {
+                    let flags = EvaluateFlags {
+                        u_side: side, v_side: side, only_upper_half: true,
+                        non_zero_tangents: true,
+                    };
+                    let uv = Point2::new(u, v);
+                    let a = surface.evaluate(&k, uv, 1, 1, flags).unwrap();
+                    let b = surface.evaluate(&k, uv, 2, 2, flags).unwrap();
+                    for (i, j) in [(0, 0), (1, 0), (0, 1)] {
+                        let a = a[i][j];
+                        let b = b[i][j];
+                        assert_eq!([a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                            [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                            "surface in volume uv={uv:?}, entry=({i},{j})");
+                    }
+                }
+            }
+        }
+    }
+
     /// `Evaluate(uv, 0, 0, .., bOnlyUpperHalf = FALSE)` runs the second-derivative
     /// branch, writes `Duv` past the requested matrix (skipped here) and succeeds.
     #[test]
