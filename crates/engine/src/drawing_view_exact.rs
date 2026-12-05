@@ -123,14 +123,6 @@ struct FoundOf {
     opts: String,
 }
 
-/// The lines `hlr` drew that are kept at most, over all the scenes kept: the oldest scene goes first.
-pub(super) const KEPT_LINES: usize = 400_000;
-/// The heap the bodies kept prepared may hold at most once no view waits, as
-/// [`hlr::Prepared::heap_bytes`] estimates it ([`PreparedBodies::rest`]). A face's trim is sampled
-/// whatever the face's size, so the faces alone don't say: a 2,244-body assembly whose faces were
-/// well under a count of 200,000 kept about 7.5 GB.
-pub(super) const KEPT_BYTES: usize = 256 << 20;
-
 /// Which meshes a view's mesh projection draws from: the shown bodies, by their index among the
 /// state's bodies and in the shown set's order, at a chord (model millimetres, its bits), with the
 /// tangent edges drawn or not.
@@ -142,6 +134,14 @@ pub(super) struct MeshesOf {
 }
 
 impl PreparedBodies {
+    /// The lines `hlr` drew that are kept at most, over all the scenes kept: the oldest scene goes first.
+    pub(crate) const KEPT_LINES: usize = 400_000;
+    /// The heap the bodies kept prepared may hold at most once no view waits, as
+    /// [`hlr::Prepared::heap_bytes`] estimates it ([`Self::rest`]). A face's trim is sampled
+    /// whatever the face's size, so the faces alone don't say: a 2,244-body assembly whose faces were
+    /// well under a count of 200,000 kept about 7.5 GB.
+    pub(crate) const KEPT_BYTES: usize = 256 << 20;
+
     /// Whether these are, or can now become, the bodies of `state`.
     fn serves(&mut self, state: &Arc<ModelState>) -> bool {
         Arc::ptr_eq(self.state.get_or_insert_with(|| state.clone()), state)
@@ -169,11 +169,11 @@ impl PreparedBodies {
     }
 
     /// Lets go of what only a view still to draw is worth keeping for: the meshes, and the prepared
-    /// bodies when they hold more than [`KEPT_BYTES`]. What stays serves the next view of this model
+    /// bodies when they hold more than [`Self::KEPT_BYTES`]. What stays serves the next view of this model
     /// state without preparing a body again or asking `hlr` for a scene it drew: a view whose scale
     /// or style changes, or a view added to the sheet.
     pub fn rest(&mut self) {
-        self.rest_within(KEPT_BYTES);
+        self.rest_within(Self::KEPT_BYTES);
     }
 
     /// [`PreparedBodies::rest`], keeping the prepared bodies while they hold at most `most` bytes.
@@ -186,18 +186,18 @@ impl PreparedBodies {
     }
 
     /// Retained HLR work, counted across the section caches as well as within each one.
-    pub(super) fn retained_hlr(&self) -> (usize, usize) {
+    pub(crate) fn retained_hlr(&self) -> (usize, usize) {
         let bytes = self.defs.iter().map(hlr::Prepared::heap_bytes).fold(0, usize::saturating_add);
         let lines = self.found.iter().map(|(_, drawing)| drawing.lines.len()).fold(0, usize::saturating_add);
         (bytes, lines)
     }
 
-    /// Keeps `drawing` as what `hlr` drew for `of`, within [`KEPT_LINES`].
+    /// Keeps `drawing` as what `hlr` drew for `of`, within [`Self::KEPT_LINES`].
     fn keep_found(found: &mut Vec<(FoundOf, Arc<hlr::Drawing>)>, of: FoundOf, drawing: Arc<hlr::Drawing>) {
         found.retain(|(kept, _)| *kept != of);
         found.push((of, drawing));
         let mut lines = found.iter().map(|(_, d)| d.lines.len()).fold(0usize, usize::saturating_add);
-        while lines > KEPT_LINES && found.len() > 1 {
+        while lines > Self::KEPT_LINES && found.len() > 1 {
             lines -= found.remove(0).1.lines.len();
         }
     }
@@ -974,7 +974,7 @@ mod tests {
         };
         let mut small = prepare_once();
         let bytes = small.defs.iter().map(hlr::Prepared::heap_bytes).sum::<usize>();
-        assert!(bytes > 0 && bytes < KEPT_BYTES, "{bytes}");
+        assert!(bytes > 0 && bytes < PreparedBodies::KEPT_BYTES, "{bytes}");
         small.rest();
         assert_eq!((small.defs.len(), small.bodies.len()), (1, 2));
         let mut past = prepare_once();

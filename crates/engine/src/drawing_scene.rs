@@ -2629,9 +2629,11 @@ struct SectionCaches {
 
 impl SectionCaches {
     fn take(&mut self, id: u64, cut: &Cut) -> SectionPrepared {
-        self.remove(id)
-            .filter(|section| section.cut == *cut)
-            .unwrap_or_else(|| SectionPrepared { cut: cut.clone(), prepared: Box::default(), retained: (0, 0) })
+        self.remove(id).filter(|section| section.cut == *cut).unwrap_or_else(|| SectionPrepared {
+            cut: cut.clone(),
+            prepared: Box::default(),
+            retained: (0, 0),
+        })
     }
 
     fn remove(&mut self, id: u64) -> Option<SectionPrepared> {
@@ -2640,12 +2642,10 @@ impl SectionCaches {
     }
 
     fn keep(&mut self, id: u64, mut section: SectionPrepared) {
-        use crate::drawing_view_exact::{KEPT_BYTES, KEPT_LINES};
-
         let _ = self.remove(id);
         section.prepared.rest();
         let (bytes, lines) = section.prepared.retained_hlr();
-        if bytes > KEPT_BYTES || lines > KEPT_LINES {
+        if bytes > PreparedBodies::KEPT_BYTES || lines > PreparedBodies::KEPT_LINES {
             return;
         }
         section.retained = (bytes, lines);
@@ -2659,7 +2659,7 @@ impl SectionCaches {
                 let (next_bytes, next_lines) = section.retained;
                 bytes = bytes.saturating_add(next_bytes);
                 lines = lines.saturating_add(next_lines);
-                bytes <= KEPT_BYTES && lines <= KEPT_LINES
+                bytes <= PreparedBodies::KEPT_BYTES && lines <= PreparedBodies::KEPT_LINES
             })
             .count();
         self.recent.truncate(count);
