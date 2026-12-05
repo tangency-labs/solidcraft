@@ -1547,6 +1547,22 @@ mod byte_regressions {
         ("tray-arcs-etch-bends-true-single.dxf", 41076, "95df5164371ee7765b8cc08d4ab2275b3d6fd0df1bd1c805fc39fc63381819e6"),
     ];
 
+    // The same files under macOS's math functions on Apple Silicon (macOS 15, aarch64), captured
+    // there the same way: exact pairs, as above.
+    const MACOS_AARCH64_MATH_OUTPUTS: &[ExpectedOutput] = &[
+        ("cubic-spline-arcs.dxf", 13553, "f7da22b3058918033ec888279dc2581a03db59fb4e52d7eadae4822e091849c8"),
+        ("degree-nine-arcs.dxf", 14320, "44868d54ff9d521867d6f9dbb69a4cd4a3cad186f93272a9126e3650a989fdfc"),
+        ("tray-arcs-cut-bends-true-roles.dxf", 42626, "bb84bba36c9ec7317c8a0cc40ca69a35206cb35768090c3f08ac974aab997aec"),
+        ("tray-arcs-cut-bends-true-single.dxf", 41076, "e75c7d46d3acdf457e8ed5348b06b3c1559df5654438ce21b4747a31502e494b"),
+        ("tray-arcs-cut-bends-false-roles.dxf", 42104, "232a2491cca6e383e0d847628a345dc450047851c4ab14e89e100356b33f2a11"),
+        ("tray-arcs-cut-bends-false-single.dxf", 40580, "b3e390aaa3203d3dea9ef0d460b8e4e191d17eca65af9de3f1a65af3ba68bc71"),
+        ("tray-arcs-etch-bends-true-roles.dxf", 42626, "516d488b761ce35f36cb1b471fb0a62c3d591d4bd3b20356a791aeeaafa39b80"),
+        ("tray-arcs-etch-bends-true-single.dxf", 41076, "e75c7d46d3acdf457e8ed5348b06b3c1559df5654438ce21b4747a31502e494b"),
+        ("tray-arcs-etch-bends-false-roles.dxf", 42104, "803655f658cb93ea37c5cd6e9d947a13b3dc86147a95676bc7f2ffc08139fe01"),
+        ("tray-arcs-etch-bends-false-single.dxf", 40580, "b3e390aaa3203d3dea9ef0d460b8e4e191d17eca65af9de3f1a65af3ba68bc71"),
+        ("pocket-and-engraved-text-arcs.dxf", 39082, "d4a3d48aba5e8d90112a8a6c5772ac231cee48795c8216efa896b8a29da31202"),
+    ];
+
     struct BytePins {
         expected: &'static [ExpectedOutput; 53],
         next: usize,
@@ -1566,8 +1582,10 @@ mod byte_regressions {
             assert_eq!(name, expected_name, "original-output case {} changed order or name", self.next + 1);
             let actual_sha256 = format!("{:x}", Sha256::digest(bytes));
             let primary_matches = bytes.len() == expected_len && actual_sha256 == expected_sha256;
-            let platform_matches =
-                UBUNTU_MATH_OUTPUTS.iter().any(|&(case, len, digest)| case == name && bytes.len() == len && actual_sha256 == digest);
+            let platform_matches = UBUNTU_MATH_OUTPUTS
+                .iter()
+                .chain(MACOS_AARCH64_MATH_OUTPUTS)
+                .any(|&(case, len, digest)| case == name && bytes.len() == len && actual_sha256 == digest);
             if !(primary_matches || platform_matches) {
                 self.changed.push(format!("(\"{name}\", {}, \"{actual_sha256}\"),", bytes.len()));
             }
