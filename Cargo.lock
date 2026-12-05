@@ -5979,9 +5979,9 @@ dependencies = [
 
 [[package]]
 name = "smed-client"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ef216dcf6e2ab7d25902a43d617796dfeedc685b8a96bfb2fc413a6e18cc6e7"
+checksum = "48d484882aa2419e465510f51911e41782d1a4e0420e2173282a41e80b3ee770"
 dependencies = [
  "base64 0.23.1",
  "serde",
