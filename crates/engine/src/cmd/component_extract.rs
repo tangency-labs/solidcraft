@@ -1682,6 +1682,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A joint on the end of a tube that butts against another (a clip on a weldment: 53 such joints
+    /// broke when the weldment was linked). The edge the joint is on lies on the other tube's face,
+    /// and that tube comes first among the linked bodies: the joint keeps its own tube's edge and
+    /// face, and still resolves.
+    #[test]
+    fn extract_keeps_a_joint_on_the_body_it_was_picked_on_where_two_bodies_meet() {
+        let dir = folder("touching-bodies");
+        let mut s = Session::default();
+        let frame_occ = run(&mut s, "component.create", json!({"name": "Frame"}))["occurrence"].as_u64().unwrap();
+        // The rail first; then a post whose end butts against the rail's back face, below its top.
+        run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Rail"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 60, "height": 16, "corner": [40, 20, 2], "body_name": "Post"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let clip_occ = run(&mut s, "component.create", json!({"name": "Clip", "grounded": false}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [0, 300, 0], "body_name": "ClipBody"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        // On the post's top face, at its end against the rail: the edge at y 20, z 18.
+        let at = Vec3::new(50.0, 20.0, 18.0);
+        run(
+            &mut s,
+            "joint.create",
+            json!({"name": "On post", "type": "rigid", "a": {"occurrence": frame_occ, "edge": [50, 20, 18], "on": [50, 40, 18]},
+                   "b": {"occurrence": clip_occ, "face": [5, 305, 0]}}),
+        );
+        let out = run(&mut s, "component.extract", json!({"component": "Frame", "path": dir.join("frame.solidcraft")}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        let joint = run(&mut s, "joint.inspect", json!({"joint": "On post"}));
+        assert_eq!(joint["joints"][0]["errors"], json!([]), "{joint}");
+        let solidcraft_doc::joints::Snap::Edge { edge: Some(edge), face: Some(face), .. } = &s.doc.assembly.joints[0].a.snap else {
+            panic!("not an edge snap with its edge and face: {:?}", s.doc.assembly.joints[0].a.snap);
+        };
+        let st = s.model.state();
+        let post = st.bodies.iter().find(|b| b.name == "Post").expect("the linked post");
+        assert!(solidcraft_doc::naming::face_on_body(post, face, at).is_some(), "the face `{face}` is the post's");
+        assert!(solidcraft_doc::naming::find_edge(post, edge, at).is_ok(), "the edge `{edge}` is the post's");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A part design: a box sized by a parameter `w`, saved at `path`.
     fn save_part(path: &Path, w: &str) {
         let mut part = Session::default();
