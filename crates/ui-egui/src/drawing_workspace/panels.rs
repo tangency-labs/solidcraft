@@ -224,6 +224,10 @@ pub(super) struct ViewEdit {
     tangent: TangentEdges,
     /// The state of its assembly it sets itself; none: its parent's.
     exploded: Option<Exploded>,
+    /// The view's scale, visual style, tangent edges and assembly state the fields above were read
+    /// from. When an Apply, an undo or another command changes them, the fields are read again, so
+    /// OK never writes back a value the view no longer has.
+    read: (Scale, VisualStyle, TangentEdges, Option<Exploded>),
     /// The components and bodies the view's source places, each ticked when the view draws it
     /// (#22107). Read once as the panel opens, and again when what it was read from changes.
     bodies: Option<Bodies>,
@@ -399,12 +403,14 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         .map(|drawing| solidcraft_engine::drawing_hardware_callout::holes(&app.session, drawing, view))
         .unwrap_or_default();
     let mut callout = None;
-    let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view).unwrap_or_else(|| ViewEdit {
+    let read = (scale, style, tangent, exploded);
+    let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| ViewEdit {
         view,
         scale: scale.to_string(),
         style,
         tangent,
         exploded,
+        read,
         bodies: None,
         inherited: false,
         shows: ShowsChoice::All,

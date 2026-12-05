@@ -1899,7 +1899,7 @@ mod tests {
 
     /// A view's panel has a Tangent edges tick (#26524). It shows the view's value, which a projected
     /// view takes from its parent; OK saves only that setting, as one undo step, and the views that
-    /// follow the view draw it too.
+    /// follow the view draw it too. An undo after Apply reads the tick again.
     #[test]
     fn a_views_panel_shows_tangent_edges() {
         use serde_json::json;
@@ -1940,6 +1940,21 @@ mod tests {
         h.step(&json!({"key":"Z", "cmd": true})).unwrap();
         h.settle();
         assert_eq!(tangent(&h, right), (Show, None, false), "one undo step: it follows again");
+        // An undo after Apply reads the tick again, so OK doesn't write the undone value back.
+        let steps = h.app.session.undo.len();
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "Tangent edges"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Apply"})).unwrap();
+        h.frames(2);
+        assert_eq!(tangent(&h, base), (Hide, Some(Hide), false), "Apply unticks it");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(tangent(&h, base), (Show, Some(Show), false), "OK keeps what the undo put back");
+        assert_eq!(h.app.session.undo.len(), steps, "and adds no undo step");
     }
 
     /// A view of an assembly with an exploded view offers it in the view's panel: picking it and OK
