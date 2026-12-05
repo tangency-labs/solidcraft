@@ -2499,11 +2499,11 @@ fn assemble<D: Borrow<Drawn>>(
         first.items.extend(text.frame.iter().cloned().map(Item::Text));
     }
     let fonts = text.fonts.clone();
-    // The border's groups are one object, measured before the images painted with them join them:
-    // an image isn't one of the objects a sheet's commands pick.
+    // Keep the border's bounds separate from each image's placed rectangle.
     let bounds_mm = border.iter().map(|group| group_bounds(group, &[])).fold(Aabb2::EMPTY, |all, one| all.union(&one));
-    let objects: Vec<(u8, SheetObject)> =
-        SheetObject::on_paper(record.id, ObjectKind::DrawingBorder, bounds_mm, None).map(banded(DrawnFor::Sheet)).into_iter().collect();
+    let border_object = SheetObject::on_paper(record.id, ObjectKind::DrawingBorder, bounds_mm, None);
+    let image_objects = images.iter().filter_map(|group| SheetObject::on_paper(group.object, group.kind, group_bounds(group, &[]), None));
+    let objects = border_object.into_iter().chain(image_objects).map(banded(DrawnFor::Sheet)).collect();
     border.extend_from_slice(images);
     border.extend(block);
     let records = border.iter().map(Group::records).fold(0usize, usize::saturating_add);

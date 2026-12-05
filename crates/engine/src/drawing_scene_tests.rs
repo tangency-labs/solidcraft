@@ -3278,6 +3278,37 @@ fn todays_sheets_paint_every_kind_in_the_same_order() {
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built.scene));
 }
 
+/// Each placement is picked within its saved rectangle. Overlap follows the shared hit rule:
+/// the smaller box wins, then the image painted last, even when both use the same file.
+#[test]
+fn sheet_image_hits_follow_the_placement_rectangle_and_paint_order() {
+    let (mut s, sheet, _) = front_and_top();
+    let folder = crate::tests::Folder::new("pick-sheet-images");
+    let file = folder.path("red-blue.png");
+    std::fs::write(&file, crate::drawing_pictures::tests::red_blue()).unwrap();
+    let mut add =
+        |rect: [i32; 4]| id_in(run(&mut s, "drawing.image.add", json!({"sheet": ids::encode(sheet), "file": file, "rect_mm": rect})), "image");
+    let big = add([30, 50, 90, 90]);
+    let first = add([40, 60, 65, 75]);
+    let second = add([40, 60, 65, 75]);
+    let built = built(&s, sheet);
+    let cached = settled(&mut s, sheet);
+    assert_eq!(&*cached.objects, built.objects.as_slice());
+    let painted: Vec<_> = built.scene.groups.iter().filter(|group| group.kind == ObjectKind::SheetImage).map(|g| g.object).collect();
+    let objects: Vec<_> = built.objects.iter().filter(|object| object.kind == ObjectKind::SheetImage).collect();
+    assert_eq!(objects.iter().map(|one| one.object).collect::<Vec<_>>(), painted);
+    assert_eq!(objects.len(), 3);
+    for one in objects {
+        let expected = if one.object == big { ([30., 50.], [90., 90.]) } else { ([40., 60.], [65., 75.]) };
+        assert_eq!(one.bounds_mm, Aabb2 { min: Vec2::from(expected.0), max: Vec2::from(expected.1) });
+    }
+    let top = *painted.iter().rev().find(|id| **id == first || **id == second).unwrap();
+    let pick = |x, y| hit(&built.objects, Vec2::new(x, y), 0.0).map(|object| object.object);
+    assert_eq!(pick(41.0, 61.0), Some(top));
+    assert_eq!(pick(35.0, 55.0), Some(big));
+    assert_eq!(pick(29.0, 55.0), None);
+}
+
 /// Groups paint by their band, not by when they join (#4890): a sheet's note that joins before a
 /// view's dimension and note still paints after them, so the scene is `build`'s, byte for byte, and
 /// the sheet's objects are listed in the same order, as `hit` reads them.
