@@ -38,6 +38,7 @@ pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
         groove: GROOVES.get(state.groove).copied().unwrap_or("v").into(),
         penetration: if state.partial_penetration { "partial" } else { "full" }.into(),
         face: match state.face {
+            Face::Standard => "standard",
             Face::Flat => "flat",
             Face::Convex => "convex",
             Face::Concave => "concave",

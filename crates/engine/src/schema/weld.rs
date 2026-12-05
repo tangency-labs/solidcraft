@@ -88,6 +88,7 @@ mod tests {
                 "merge_crossing",
                 "ndt",
                 "overlap",
+                "passes",
                 "passes_shown",
                 "penetration",
                 "penetration_shown",
@@ -166,7 +167,8 @@ pub struct WeldCreateParams {
     /// Type-specific positive sizes: a,z,z1,z2,h,s,d,w,t,l,e (length expressions), n (unitless positive integer).
     #[serde(default)]
     pub size: Option<BTreeMap<String, LengthExpr>>,
-    /// Face: flat, convex or concave. Default: flat for butt/plug, convex otherwise.
+    /// Face: standard (no surface finish given), flat, convex or concave. Default: flat for
+    /// butt/plug, convex otherwise.
     #[serde(default)]
     pub face: Option<String>,
     /// size by leg. Default: false.
@@ -208,6 +210,9 @@ pub struct WeldCreateParams {
     /// passes shown. Default: false.
     #[serde(default)]
     pub passes_shown: Option<bool>,
+    /// Passes per layer, root first, shown with passes_shown. Default: one pass.
+    #[serde(default)]
+    pub passes: Option<Vec<u32>>,
     /// penetration shown. Default: false.
     #[serde(default)]
     pub penetration_shown: Option<bool>,

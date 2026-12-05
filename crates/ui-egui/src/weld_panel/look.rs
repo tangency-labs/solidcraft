@@ -17,6 +17,7 @@ const PROCESSES: &[(&str, &str, &str)] = &[
     ("ui.weld.process.laser", "52", "ui.weld.process.group.beam"),
     ("ui.weld.process.21", "21", "ui.weld.process.group.resistance"),
     ("ui.weld.process.22", "22", "ui.weld.process.group.resistance"),
+    ("ui.weld.process.23", "23", "ui.weld.process.group.resistance"),
     ("ui.weld.process.41", "41", "ui.weld.process.group.solid"),
     ("ui.weld.process.42", "42", "ui.weld.process.group.solid"),
     ("ui.weld.process.fsw", "43", "ui.weld.process.group.solid"),
@@ -31,8 +32,8 @@ pub(in crate::weld_panel) fn numbers(kind: WeldType) -> &'static [&'static str] 
         WeldType::Butt => &["111", "121", "131", "135", "136", "138", "141", "311", "51", "52", "42", "43", "185"],
         WeldType::Edge => &["141", "131", "135", "311", "15", "52"],
         WeldType::Plug | WeldType::Tack => &["111", "131", "135", "141"],
-        WeldType::Spot => &["21", "52", "51", "41", "135", "141"],
-        WeldType::Seam => &["22", "52", "51", "41", "43"],
+        WeldType::Spot => &["21", "23", "52", "51", "41", "135", "141"],
+        WeldType::Seam => &["22", "23", "52", "51", "41", "43", "135", "141"],
         WeldType::Stud => &["78"],
         WeldType::Surfacing => &["111", "121", "131", "135", "136", "138", "141", "15", "52", "441"],
     }
@@ -70,7 +71,30 @@ pub(super) fn process(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         if let Some(number) = chosen {
             state.process = number;
         }
+        if let Some(id) = builds_as(state.weld_type, &state.process) {
+            render(sink, [Field::hint("builds_as", tr(id))]);
+        }
     });
+}
+
+/// What a spot or seam builds as for its ISO 4063 process (T293's dispatch): 23 projection;
+/// 1x arc, 51 electron beam and 52 laser a fusion weld (a fusion seam over a web: stake);
+/// 2x resistance.
+fn builds_as(kind: WeldType, process: &str) -> Option<&'static str> {
+    if !matches!(kind, WeldType::Spot | WeldType::Seam) {
+        return None;
+    }
+    let seam = kind == WeldType::Seam;
+    let group = process.split(['+', '-']).next().unwrap_or("").trim();
+    Some(if group == "23" {
+        "ui.weld.builds_as.projection"
+    } else if group.starts_with('1') || group.starts_with("51") || group.starts_with("52") {
+        if seam { "ui.weld.builds_as.fusion_seam" } else { "ui.weld.builds_as.fusion" }
+    } else if group.is_empty() || group.starts_with('2') {
+        "ui.weld.builds_as.resistance"
+    } else {
+        "ui.weld.builds_as.none"
+    })
 }
 
 fn texture_index(number: &str) -> Option<usize> {
@@ -122,6 +146,12 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                     Field::toggle("penetration", tr!("ui.weld.penetration"), &mut state.penetration_shown),
                 ],
             );
+            if state.passes_shown {
+                render(
+                    sink,
+                    [Field::text("passes_layout", tr!("ui.weld.passes_layout"), &mut state.passes_layout, tr!("ui.weld.passes_layout.hint"))],
+                );
+            }
         }
     });
 }

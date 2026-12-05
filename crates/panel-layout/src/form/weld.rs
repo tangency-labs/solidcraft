@@ -1,8 +1,10 @@
 //! Weld geometry and independently editable dimension values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Face {
-    Flat,
+    /// No surface finish given (the default): the bead is drawn with its type's usual contour.
     #[default]
+    Standard,
+    Flat,
     Convex,
     Concave,
 }

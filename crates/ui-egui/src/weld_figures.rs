@@ -209,7 +209,7 @@ impl Drawing<'_> {
         use crate::weld_panel::Face;
         let normal = unit(vec2(b.y - a.y, a.x - b.x));
         let bulge = match self.state.face {
-            Face::Flat => 0.,
+            Face::Standard | Face::Flat => 0.,
             Face::Convex => 8.,
             Face::Concave => -8.,
         };

@@ -51,7 +51,9 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
     ] {
         use crate::weld_panel::WeldType;
         let visible = match p.weld_type {
-            WeldType::Fillet => key == if p.size_by_leg { "z" } else { "a" } || matches!(key, "z1" | "z2" | "s"),
+            WeldType::Fillet => {
+                key == if p.size_by_leg { "z" } else { "a" } || matches!(key, "z1" | "z2" | "s") || (key == "h" && matches!(p.face, Face::Convex | Face::Concave))
+            }
             WeldType::Butt => key != "s" || p.partial_penetration,
             WeldType::Tack => key == "l" || (key == "e" && p.tack_mode == 0) || (key == "n" && p.tack_mode == 1),
             WeldType::Seam | WeldType::Surfacing | WeldType::Plug | WeldType::Stud | WeldType::Spot | WeldType::Edge => true,
@@ -62,7 +64,7 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
     }
     let ends = ["square", "tapered", "rounded"].get(p.ends).copied();
     let spot_look = ["marks", "ball", "marks_ball", "marks_pin", "pin", "dent"].get(p.spot_look).copied();
-    let root = ["as_welded", "melt_through", "backing_run"].get(p.root).copied().unwrap_or("as_welded");
+    let root = solidcraft_engine::doc::weld::ROOTS.get(p.root).copied().unwrap_or("as_welded");
     let tack_mode = ["pitch", "count", "points"].get(p.tack_mode).copied().unwrap_or("pitch");
     let mut result = json!({
         "weld_type":weld_type, "picks":{}, "size":size,
@@ -73,7 +75,7 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
         "tack_mode":tack_mode,
         "root_gap":(!p.root_gap.trim().is_empty()).then_some(&p.root_gap),
         "add_fillet":p.add_fillet,
-        "face":match p.face {Face::Flat=>"flat",Face::Convex=>"convex",Face::Concave=>"concave"},
+        "face":match p.face {Face::Standard=>"standard",Face::Flat=>"flat",Face::Convex=>"convex",Face::Concave=>"concave"},
         "size_by_leg":p.size_by_leg,
         "blend_toes":p.blend_toes,
         "sheet_picked":p.sheet_picked,
@@ -90,6 +92,7 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
         "field_weld":p.field_weld,
         "all_around":p.all_around,
         "passes_shown":p.passes_shown,
+        "passes":passes(p)?,
         "penetration_shown":p.penetration_shown,
         "side":if p.side == 1 {"other"} else {"arrow"},
         "ends":ends,
@@ -104,6 +107,20 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
         object.retain(|key, value| key == "symbol" || !value.is_null());
     }
     Ok(result)
+}
+
+/// Passes per layer as typed ("1, 2, 3", root first); empty: none given (one pass).
+fn passes(p: &WeldPanelState) -> Result<Option<Vec<u32>>, String> {
+    if !p.passes_shown || p.passes_layout.trim().is_empty() {
+        return Ok(None);
+    }
+    p.passes_layout
+        .split([',', ' ', ';'])
+        .filter(|t| !t.is_empty())
+        .map(|t| t.parse::<u32>().ok().filter(|&n| n > 0))
+        .collect::<Option<Vec<u32>>>()
+        .map(Some)
+        .ok_or_else(|| tr!("ui.weld.passes_layout.invalid").to_string())
 }
 
 /// Handle the same events for the live host and headless lifecycle tests.

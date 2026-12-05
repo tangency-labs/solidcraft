@@ -46,13 +46,13 @@ macro_rules! types {
 }
 types! {
     Butt, "butt", "weld_type_groove", Line, true, false, false, 0;
-    Edge, "edge", "weld_type_edge", Line, false, true, false, 0;
-    Plug, "plug", "weld_type_plug_slot", Hole, false, true, false, 1;
+    Edge, "edge", "weld_type_edge", Line, true, false, false, 0;
+    Plug, "plug", "weld_type_plug_slot", Hole, true, false, false, 1;
     Spot, "spot", "weld_type_spot", Point, true, false, false, 2;
-    Seam, "seam", "weld_type_resistance_seam", Line, false, true, false, 0;
-    Stud, "stud", "weld_type_stud", Ring, false, true, false, 3;
-    Surfacing, "surfacing", "weld_type_overlay", Area, false, true, false, 4;
-    Tack, "tack", "weld_flag_tack", Line, true, true, false, 0;
+    Seam, "seam", "weld_type_resistance_seam", Line, true, false, false, 0;
+    Stud, "stud", "weld_type_stud", Ring, true, false, false, 3;
+    Surfacing, "surfacing", "weld_type_overlay", Area, true, false, false, 4;
+    Tack, "tack", "weld_flag_tack", Line, true, false, false, 0;
 }
 
 impl WeldType {
@@ -204,6 +204,8 @@ pub struct WeldPanelState {
     pub process_search: String,
     pub spot_look: usize,
     pub passes_shown: bool,
+    /// Passes per layer, root first, as typed ("1, 2, 3"); empty: one pass.
+    pub passes_layout: String,
     pub penetration_shown: bool,
     pub advanced_open: bool,
     pub density: String,
@@ -232,7 +234,7 @@ impl Default for WeldPanelState {
             size: SizeValues::default(),
             size_by_leg: false,
             side: 0,
-            face: Face::Convex,
+            face: Face::Standard,
             blend_toes: false,
             sheet_picked: false,
             tangent_chain: false,
@@ -252,6 +254,7 @@ impl Default for WeldPanelState {
             process_search: String::new(),
             spot_look: 0,
             passes_shown: false,
+            passes_layout: String::new(),
             penetration_shown: false,
             advanced_open: false,
             density: String::new(),
@@ -298,10 +301,8 @@ impl WeldPanelState {
                 self.size.e = "40".into();
             }
         }
-        self.face = match weld_type {
-            WeldType::Butt | WeldType::Plug => Face::Flat,
-            _ => Face::Convex,
-        };
+        // "Standard" (no surface finish given) is every type's default (30 Nov, weld playground).
+        self.face = Face::Standard;
         self.process = match weld_type {
             WeldType::Edge => "141",
             WeldType::Spot => "21",

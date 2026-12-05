@@ -201,8 +201,8 @@ fn face(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         return;
     }
     group(host, "face", |sink| {
-        let faces = [Face::Flat, Face::Convex, Face::Concave];
-        let count = if state.weld_type == WeldType::Butt { 2 } else { 3 };
+        let faces = [Face::Standard, Face::Flat, Face::Convex, Face::Concave];
+        let count = if state.weld_type == WeldType::Butt { 3 } else { 4 };
         let current = faces.iter().position(|face| *face == state.face).unwrap_or(0);
         let mut selected = current;
         render(
@@ -212,8 +212,8 @@ fn face(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 Control::Icons {
                     leading: None,
                     label: tr!("ui.weld.section.face"),
-                    labels: &["ui.weld.face.flat_flush", "ui.weld.convex", "ui.weld.concave"][..count],
-                    icons: &["weld_face_flat", "weld_face_convex", "weld_face_concave"][..count],
+                    labels: &["ui.weld.face.standard", "ui.weld.face.flat_flush", "ui.weld.convex", "ui.weld.concave"][..count],
+                    icons: &["weld_face_standard", "weld_face_flat", "weld_face_convex", "weld_face_concave"][..count],
                     selected: &mut selected,
                 },
             )],
@@ -406,6 +406,7 @@ fn advanced(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
                 state.focus_dimension = None;
             }
             let was_below = state.face == Face::Concave;
+            let before = if was_below { Face::Standard } else { state.face };
             let mut below = was_below;
             render(
                 sink,
@@ -415,13 +416,19 @@ fn advanced(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
                         "root",
                         tr!("ui.weld.root"),
                         &mut state.root,
-                        &[tr!("ui.weld.root.as_welded"), tr!("ui.weld.root.melt_through"), tr!("ui.weld.root.backing_run")],
+                        &[
+                            tr!("ui.weld.root.as_welded"),
+                            tr!("ui.weld.root.melt_through"),
+                            tr!("ui.weld.root.backing_run"),
+                            tr!("ui.weld.root.backing_permanent"),
+                            tr!("ui.weld.root.backing_removable"),
+                        ],
                     ),
                     Field::toggle("concave_below", tr!("ui.weld.butt.concave_below"), &mut below),
                 ],
             );
             if below != was_below {
-                state.face = if below { Face::Concave } else { Face::Flat };
+                state.face = if below { Face::Concave } else { before };
             }
             if below {
                 render(sink, [Field::warning("concave_warning", tr!("ui.weld.butt.concave_warning"))]);

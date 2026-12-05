@@ -268,11 +268,13 @@ impl WeldSettings {
             size,
             length_mm: spans.map(|s| s.length_mm),
             intermittent: spans.and_then(|s| u16::try_from(s.count).ok().map(|count| Intermittent { count: Some(count), pitch_mm: s.pitch_mm })),
-            contour: Some(match self.face.as_str() {
-                "flat" => Contour::Flush,
-                "concave" => Contour::Concave,
-                _ => Contour::Convex,
-            }),
+            // "standard": no surface finish given, so the symbol shows no contour.
+            contour: match self.face.as_str() {
+                "standard" => None,
+                "flat" => Some(Contour::Flush),
+                "concave" => Some(Contour::Concave),
+                _ => Some(Contour::Convex),
+            },
         };
         let (arrow_side, other_side) = if self.both_sides {
             (Some(side.clone()), Some(side))
@@ -290,7 +292,7 @@ impl WeldSettings {
         if !TYPES.contains(&self.weld_type.as_str()) {
             return Err("unknown weld type".into());
         }
-        if !["flat", "convex", "concave"].contains(&self.face.as_str()) {
+        if !["standard", "flat", "convex", "concave"].contains(&self.face.as_str()) {
             return Err("unknown weld face".into());
         }
         if self.size.is_empty()

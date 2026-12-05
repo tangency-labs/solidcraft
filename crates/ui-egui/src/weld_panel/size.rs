@@ -42,6 +42,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         let mut rows = Vec::new();
         let values = &mut state.size;
         let by_leg = state.size_by_leg;
+        let face = state.face;
         let before = (state.weld_type == WeldType::Fillet).then(|| if by_leg { values.z.clone() } else { values.a.clone() });
         let figure = match state.weld_type {
             WeldType::Fillet => {
@@ -49,6 +50,10 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                     rows.push(SizeRow { name: "z", value: &mut values.z, hint: None });
                 } else {
                     rows.push(SizeRow { name: "a", value: &mut values.a, hint: None });
+                }
+                // Convex height / concave depth, always editable (30 Nov, weld playground).
+                if matches!(face, Face::Convex | Face::Concave) {
+                    rows.push(SizeRow { name: "h", value: &mut values.h, hint: None });
                 }
                 SizeFigure::Fillet
             }
