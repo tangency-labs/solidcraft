@@ -7,7 +7,7 @@ use solidcraft_engine::doc::drawing::{
     measure::{LinearDirection, Reading},
     table::{Kind, MassFormat, PartsList},
 };
-use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows};
+use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows, TangentEdges};
 use solidcraft_engine::drawing_view::Filter;
 
 use super::view_bodies::{Bodies, Row};
@@ -1147,6 +1147,7 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
             sheet_notice(app, ui, &drawing, sheet);
             sheet_fields(app, ui, sheet);
             length_format_fields(app, ui, &drawing);
+            tangent_edges_field(app, ui, &drawing);
 
             next_sheet_section(ui, "ui.drawing_panel.screen");
             ui_kit::row(ui, tr!("ui.sheet_page.colour"), |ui| crate::drawing_sheet_page::colour_choice(app, ui));
@@ -1201,6 +1202,25 @@ fn length_format_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing
         }
     }
     settings_note(ui, "ui.drawing_settings.length_format_help");
+}
+
+/// Whether the drawing's views draw tangent edges unless a view chooses: the drawing's own setting,
+/// which a template carries. `drawing.set`, one undo step.
+fn tangent_edges_field(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing) {
+    next_sheet_section(ui, "ui.drawing_panel.views_section");
+    let mut shown = usize::from(drawing.tangent_edges.unwrap_or_default() == TangentEdges::Show);
+    let changed = ui_kit::row(ui, tr!("ui.drawing_panel.tangent"), |ui| {
+        ui_kit::segmented(
+            ui,
+            &mut shown,
+            &[tr!("ui.drawing_panel.hide"), tr!("ui.drawing_panel.show")],
+            ui_kit::Segments { workspace_accent: true, ..Default::default() },
+        )
+    });
+    if changed {
+        change_drawing(app, "tangent_edges", json!(if shown == 1 { "show" } else { "hide" }));
+    }
+    settings_note(ui, "ui.drawing_settings.tangent_edges_help");
 }
 
 /// One setting of the open drawing, by `drawing.set`: an error is the status line's.

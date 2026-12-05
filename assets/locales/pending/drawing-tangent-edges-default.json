@@ -1,0 +1,6 @@
+{
+  "en": {
+    "ui.drawing_panel.views_section": "Views",
+    "ui.drawing_settings.tangent_edges_help": "Whether views draw the lines where faces meet smoothly, such as sheet metal bends and the corners of rounded tube. A view can choose its own. Saved in a template, it applies to every drawing made from it."
+  }
+}
