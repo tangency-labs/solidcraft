@@ -84,7 +84,8 @@ use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
 use crate::display_units::unit_scale;
 use crate::format::MAX_REAL;
-use solidcraft_kernel::{FaceSurface, PointClass, edge_circle, face_surface};
+use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
+use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
 
 use crate::appearance::face_index_at;
 use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
@@ -919,8 +920,10 @@ impl Document {
     /// of body `body`, placed through `path`, on the view through `basis`, rounded corners included:
     /// a dimension between the two flat faces that bound it, each found by name, so it is the
     /// `faces` kind. Exact: the faces are the body's planar faces square to the view's axis, and the
-    /// body's exact box must reach no farther than the two (a rounded side, whose bulge a flat face
-    /// doesn't bound, is refused).
+    /// body's exact box must reach no farther than the two. A body no two flat faces bound there,
+    /// such as a shaft or a disc, takes the diameter of the round that does
+    /// ([`Document::overall_round`], #25951); a side bounded by a flat face at one end and a round
+    /// at the other is refused.
     pub fn overall_kind(&self, model: &Model, body: &str, path: &[u64], basis: &Plane, vertical: bool) -> Result<DimensionKind> {
         let state = model.state();
         let b = state
@@ -942,25 +945,98 @@ impl Document {
             }
         }
         let way = if vertical { "height" } else { "width" };
-        let by_offset = |p: &&(usize, f64), q: &&(usize, f64)| p.1.total_cmp(&q.1);
-        let (Some(low), Some(high)) = (square.iter().min_by(by_offset), square.iter().max_by(by_offset)) else {
-            return Err(DocError::Invalid(format!(
-                "body `{body}` has no flat face square to the view's {way}: its overall {way} is not between two faces"
-            )));
-        };
-        let gap = high.1 - low.1;
-        require(gap > tol, || {
-            format!("body `{body}`'s flat faces square to the view's {way} are one plane: there is no overall {way} between them")
-        })?;
         let extent = body_extent_in_view(b, &frame, basis, vertical)?;
-        require((extent - gap).abs() <= tol * 10.0, || {
-            format!(
-                "body `{body}` reaches {:.3} mm past its two flat faces along the view's {way}: dimension what bounds it there (silhouettes), or turn the view square to the part",
-                (extent - gap).abs()
-            )
-        })?;
-        let face = |f: usize| self.face_reference(model, &EdgePick::Index { body: body.to_string(), index: f }, path);
-        Ok(DimensionKind::Faces { a: face(low.0)?, b: face(high.0)?, direction: LinearDirection::Aligned })
+        let by_offset = |p: &&(usize, f64), q: &&(usize, f64)| p.1.total_cmp(&q.1);
+        let between_faces = match (square.iter().min_by(by_offset), square.iter().max_by(by_offset)) {
+            (Some(low), Some(high)) => {
+                let gap = high.1 - low.1;
+                if gap <= tol {
+                    // One flat side and a round across from it, such as a shaft with one flat.
+                    Err(format!(
+                        "body `{body}` has a flat face square to the view's {way} on one side only, and no whole cylinder or circle whose diameter is its overall {way} ({extent:.3} mm): dimension what bounds it there (silhouettes)"
+                    ))
+                } else if (extent - gap).abs() > tol * 10.0 {
+                    Err(format!(
+                        "body `{body}` reaches {:.3} mm past its two flat faces along the view's {way}: dimension what bounds it there (silhouettes), or turn the view square to the part",
+                        (extent - gap).abs()
+                    ))
+                } else {
+                    Ok((low.0, high.0))
+                }
+            }
+            _ => Err(format!(
+                "body `{body}` has no flat face square to the view's {way}, and no whole cylinder or circle whose diameter is its overall {way} ({extent:.3} mm): dimension what bounds it there (silhouettes)"
+            )),
+        };
+        match between_faces {
+            Ok((low, high)) => {
+                let face = |f: usize| self.face_reference(model, &EdgePick::Index { body: body.to_string(), index: f }, path);
+                Ok(DimensionKind::Faces { a: face(low)?, b: face(high)?, direction: LinearDirection::Aligned })
+            }
+            Err(why) => self.overall_round(model, b, &frame, path, basis, vertical, extent).ok_or(DocError::Invalid(why)),
+        }
+    }
+
+    /// The overall width or height of body `b` (placed by `frame`, through `path`) on the view
+    /// through `basis`, as [`Document::overall_kind`] measures it, when a round bounds the body
+    /// there on both sides: the diameter of a whole cylinder whose axis runs square to that way, on
+    /// a view that doesn't look along it (its two silhouettes are then the body's extremes), or the
+    /// diameter of a circle the view sees face on, whose arcs on the body reach both extremes. The
+    /// diameter must be the body's `extent` that way, from its exact box. None when no round
+    /// bounds it.
+    #[allow(clippy::too_many_arguments)]
+    fn overall_round(
+        &self,
+        model: &Model,
+        b: &ModelBody,
+        frame: &Mat,
+        path: &[u64],
+        basis: &Plane,
+        vertical: bool,
+        extent: f64,
+    ) -> Option<DimensionKind> {
+        let tol = surface_tolerance(b);
+        let fits = |radius: f64| (2.0 * radius - extent).abs() <= tol * 10.0;
+        // Worked in the body's own frame, which the occurrence carries rigidly to the design's.
+        let local = |d: Vec3| solidcraft_kernel::affine::line_in_frame(frame, [0.0; 3], d.into()).ok().map(|(_, d)| d);
+        let way = local(if vertical { basis.y } else { basis.x })?;
+        let view = local(basis.normal())?;
+        // How nearly `a` runs along `b`, either way (the kernel's cosine).
+        let along = |a: Vec3, b: [f64; 3]| solidcraft_kernel::direction_cosine(a.into(), b).map(f64::abs);
+        let pick = |index: usize| EdgePick::Index { body: b.name.clone(), index };
+        let mut lookup = Lookup::new(self, model);
+        for f in 0..b.body.face_count() {
+            let Some(FaceSurface::Cylinder { axis, radius, .. }) = face_surface(&b.body, f) else { continue };
+            let axis = Vec3::from(axis);
+            let square = along(axis, way).is_some_and(|c| c <= EDGE_ON) && along(axis, view).is_some_and(|c| c <= SAME_WAY);
+            if !fits(radius) || !square {
+                continue;
+            }
+            // Read as the dimension will be: both silhouettes on the body's faces on that cylinder.
+            let Ok(face) = self.face_reference(model, &pick(f), path) else { continue };
+            if lookup.cylinder(&face, basis).is_ok() {
+                return Some(DimensionKind::Cylinder { face });
+            }
+        }
+        let circles: Vec<(usize, EdgeCircle)> = (0..b.body.edge_count())
+            .filter_map(|e| edge_circle(&b.body, e).map(|c| (e, c)))
+            .filter(|(_, c)| fits(c.radius) && along(Vec3::from(c.axis), view).is_some_and(|c| c > SAME_WAY))
+            .collect();
+        let arcs: Vec<CircleArc> = circles
+            .iter()
+            .map(|(_, c)| CircleArc { center: c.center, axis: Vec3::from(c.axis), radius: c.radius, start: c.start, angle: c.angle })
+            .collect();
+        for (i, (e, _)) in circles.iter().enumerate() {
+            // Both extremes of the circle that way lie on the body's arcs of it.
+            if !arcs_span_across(&arcs, i, Vec3::from(way), tol) {
+                continue;
+            }
+            let Ok(edge) = self.edge_reference(model, &pick(*e), path) else { continue };
+            if lookup.whole_arc(&edge, basis).is_ok() {
+                return Some(DimensionKind::Radial { edge, diameter: true });
+            }
+        }
+        None
     }
 
     /// How far body `body` (placed through `path`) reaches along the unit vector `axis` of the design's
