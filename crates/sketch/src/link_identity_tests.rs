@@ -1766,3 +1766,35 @@ fn a_rebuilt_link_of_many_held_holes_drops_nothing() {
     assert!(update.dropped.is_empty(), "{} dropped", update.dropped.len());
     assert!(ids.iter().all(|id| sk.curve_index(id).is_some()));
 }
+
+#[test]
+fn a_saved_face_arc_keeps_its_two_curve_ids_when_read_whole() {
+    let mut sketch = Sketch::new();
+    let center = Vec2::new(0.0, 0.0);
+    let start = Vec2::new(5.0, 0.0);
+    let join = Vec2::new(-5.0, 0.0);
+    let end = Vec2::new(0.0, -5.0);
+    let chord = LinkGeom::Line(end, start);
+    let saved = [LinkGeom::Arc { c: center, a: start, b: join }, LinkGeom::Arc { c: center, a: join, b: end }, chord.clone()];
+    let link = sketch.add_link(LinkKind::Project, face(), &saved).unwrap();
+    let ids = |sketch: &Sketch| sketch.link_curves(&link).iter().map(|index| sketch.curves[*index].id.clone()).collect::<Vec<_>>();
+    let before = ids(&sketch);
+    let mut changed_arc = sketch.clone();
+
+    let fresh = [LinkGeom::Arc { c: center, a: start, b: end }, chord];
+    sketch.update_link(&link, &fresh).unwrap();
+    assert_eq!(ids(&sketch), before);
+    let profiles = crate::find_profiles(&sketch);
+    assert_eq!(profiles.len(), 1);
+    let major_area = 12.5 * (3.0 * std::f64::consts::FRAC_PI_2 + 1.0);
+    assert!((profiles[0].area - major_area).abs() < 1e-9);
+
+    // Swapping the ends gives the complementary arc. The saved split is outside it.
+    let other = [LinkGeom::Arc { c: center, a: end, b: start }, LinkGeom::Line(start, end)];
+    changed_arc.update_link(&link, &other).unwrap();
+    assert_eq!(ids(&changed_arc).len(), 2);
+    let profiles = crate::find_profiles(&changed_arc);
+    assert_eq!(profiles.len(), 1);
+    let minor_area = 12.5 * (std::f64::consts::FRAC_PI_2 - 1.0);
+    assert!((profiles[0].area - minor_area).abs() < 1e-9);
+}

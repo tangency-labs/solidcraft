@@ -103,6 +103,8 @@ pub struct Stats {
     pub segments: usize,
     /// Bodies the view prepared for its exact lines; an earlier view of its sheet lent it the rest.
     pub prepared: usize,
+    /// Scenes the view had `hlr` draw for its exact lines; it took the rest as drawn before.
+    pub scenes: usize,
     pub prepare_ms: f64,
     pub projection_ms: f64,
     pub occlusion_ms: f64,
@@ -170,6 +172,7 @@ fn lines_with(
     let mut stats = Stats {
         bodies: placed.len(),
         prepared: drawn.prepared,
+        scenes: drawn.scenes,
         prepare_ms: drawn.prepare_ms,
         projection_ms: drawn.projection_ms,
         occlusion_ms: drawn.occlusion_ms,
@@ -198,7 +201,7 @@ fn lines_with(
             let body = owner.placement as usize;
             from_mesh.get(body) == Some(&true) || matches!(owner.origin, Origin::Edge(edge) if split.contains(&(body, edge as usize)))
         };
-        let meshed = meshed(s, shown, frame, request, model_chord_mm, &keep, cmd)?;
+        let meshed = meshed(s, shown, frame, request, model_chord_mm, &keep, prepared, cmd)?;
         out.extend(meshed.lines);
         covered += meshed.covered;
         stats = Stats {
@@ -223,7 +226,9 @@ fn lines_with(
 
 /// The lines the mesh projection draws whose owners `keep` takes, each tested against every shown
 /// body's mesh, with what was covered and what it cost. `model_chord_mm` is the chord the meshes
-/// are asked for.
+/// are asked for; they come from `prepared` when the view before asked for the same ones, and stay
+/// there for the next.
+#[allow(clippy::too_many_arguments)]
 fn meshed(
     s: &Session,
     shown: &ShownSet,
@@ -231,13 +236,20 @@ fn meshed(
     request: &LineRequest,
     model_chord_mm: f64,
     keep: &dyn Fn(Owner) -> bool,
+    prepared: &mut PreparedBodies,
     cmd: &str,
 ) -> Result<Lines> {
     let LineRequest { shows, hidden, reference_hidden, reference_hides_model, tangent_edges, .. } = *request;
     let started = web_time::Instant::now();
     let names: BTreeSet<&str> = shown.bodies.iter().filter_map(|b| shown.body(b)).map(|b| b.name.as_str()).collect();
-    let placed = mesh_lines::placed(s, &shown.state, |b| names.contains(b.name.as_str()), cmd)?;
-    let mut scene = mesh_lines::prepare_placed(&placed, cmd, model_chord_mm, Ask { tangent_edges, sources: true, tangent_joins: true }, refused)?;
+    let of = exact::MeshesOf { bodies: shown.bodies.iter().map(|b| b.index).collect(), chord: model_chord_mm.to_bits(), tangent_edges };
+    let (mut scene, index) = prepared.meshes(&shown.state, of, |kept| {
+        let placed = mesh_lines::placed(s, &shown.state, |b| names.contains(b.name.as_str()), cmd)?;
+        let ask = Ask { tangent_edges, sources: true, tangent_joins: true };
+        let scene = mesh_lines::prepare_placed_kept(&placed, cmd, model_chord_mm, ask, refused, kept)?;
+        let index = mesh_lines::index_kept(&scene, &[], &mut kept.index).map_err(|e| bad(cmd, refused(e)))?;
+        Ok((scene, index))
+    })?;
     let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
     if scene.placements.len() != shown.bodies.len() {
         return Err(bad(cmd, ONE_NAME));
@@ -264,7 +276,9 @@ fn meshed(
     scene.reference_hides_model = reference_hides_model;
     let has_model = shown.bodies.iter().any(|b| !b.reference);
     let is_reference = |owner: Owner| shown.bodies.get(owner.placement as usize).is_some_and(|b| b.reference);
-    let drawing = mesh_lines::drawing(&scene, &[], &View::orthographic(&frame.basis())).map_err(|e| bad(cmd, refused(e)))?;
+    // Hidden pieces only when some are drawn: an assembly's are most of its pieces.
+    let drawing = mesh_lines::drawing_from(&scene, &index, &[], &View::orthographic(&frame.basis()), hidden || reference_hidden)
+        .map_err(|e| bad(cmd, refused(e)))?;
     let mut by_owner: BTreeMap<Owner, Vec<(Vec2, Vec2, bool)>> = BTreeMap::new();
     let mut covered = 0;
     for line in &drawing.lines {
@@ -640,12 +654,20 @@ fn chain(stretches: &[(Vec2, Vec2, bool)], join: f64) -> Vec<(bool, Vec<Vec2>)> 
 }
 
 const SIMPLIFY_VIEW: &str = "show fewer parts in the view or use a simpler model";
+/// What to do when a view's hidden lines are most of its pieces.
+const WITHOUT_HIDDEN: &str = "set the view's visual style to visible edges only, or show fewer parts in the view";
 
 /// What a refusal of a view's lines says on a drawing, with what to do about it there.
 fn refused(e: Refused) -> String {
     match e {
         Refused::Cancelled => "drawing the view was cancelled".into(),
-        Refused::Work | Refused::MeshBuffers(_) | Refused::MeshTriangles(_) | Refused::ViewNodes(_) | Refused::SketchPoints(_) => {
+        Refused::Pieces { most, hidden } if hidden > most / 2 => format!("{e}: {WITHOUT_HIDDEN}"),
+        Refused::Work
+        | Refused::Pieces { .. }
+        | Refused::MeshBuffers(_)
+        | Refused::MeshTriangles(_)
+        | Refused::ViewNodes(_)
+        | Refused::SketchPoints(_) => {
             format!("{e}: {SIMPLIFY_VIEW}")
         }
         Refused::EyePlane | Refused::Invalid(_) => e.to_string(),
@@ -668,6 +690,15 @@ mod tests {
             assert_eq!(refused(error), format!("{reason}: show fewer parts in the view or use a simpler model"));
         }
         assert_eq!(refused(Refused::Cancelled), "drawing the view was cancelled");
+        // Too many pieces, most of them hidden: drawing the view without them is what helps.
+        assert_eq!(
+            refused(Refused::Pieces { most: 1_000_000, hidden: 997_301 }),
+            "the lines are cut into more than 1000000 pieces, 997301 of them hidden: set the view's visual style to visible edges only, or show fewer parts in the view"
+        );
+        assert_eq!(
+            refused(Refused::Pieces { most: 1_000_000, hidden: 2_700 }),
+            "the lines are cut into more than 1000000 pieces, 2700 of them hidden: show fewer parts in the view or use a simpler model"
+        );
         assert_eq!(refused(Refused::EyePlane), Refused::EyePlane.to_string());
         let invalid = Refused::Invalid("the model contains invalid coordinates");
         assert_eq!(refused(invalid), invalid.to_string());
@@ -950,7 +981,7 @@ mod tests {
     fn both_ways(s: &Session, view: solidcraft_geom::drawing_view::NamedView, tangent_edges: bool) -> (Lines, Lines) {
         let (set, frame, request) = asked(s, view, tangent_edges);
         let exact = lines(s, &set, &frame, &request, &mut PreparedBodies::default(), "test").unwrap();
-        let mesh = meshed(s, &set, &frame, &request, CHORD_MM, &|_| true, "test").unwrap();
+        let mesh = meshed(s, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
         (exact, mesh)
     }
 
@@ -978,7 +1009,7 @@ mod tests {
         let refused = lines_with(&s, &set, &frame, &request, &budget, &mut PreparedBodies::default(), "test").unwrap();
         assert_eq!((refused.made.exact, refused.made.provenance()), (0, "mesh_projection"), "{:?}", refused.made);
         assert_eq!(refused.made.from_mesh, BTreeMap::from([(Fallback::Refused, 1)]));
-        let mesh = meshed(&s, &set, &frame, &request, CHORD_MM, &|_| true, "test").unwrap();
+        let mesh = meshed(&s, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
         assert_eq!((refused.lines.len(), edges(&refused, None)), (mesh.lines.len(), edges(&mesh, None)));
     }
 

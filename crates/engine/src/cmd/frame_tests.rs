@@ -1053,6 +1053,32 @@ fn an_extrude_to_a_tube_face_follows_the_tube_when_the_frame_is_resized() {
     assert!(rel(grown, tubes + 200.0 * 20.0 * 22.1) < 1e-3, "{grown} vs {}", tubes + 200.0 * 20.0 * 22.1);
 }
 
+/// The saved-baseline workflow of #23812: reopen before changing the frame dimensions.
+#[test]
+fn a_saved_extrude_to_a_tube_face_survives_reopening_and_resizing() {
+    let mut s = Session::default();
+    resizable_frame(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [-20, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Panel"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, -10], "p1": [300, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Panel", "to": [957.9, 200, 0], "operation": "join", "name": "Panel"}));
+    assert_eq!(errors(&s), Vec::<(String, String)>::new());
+    let v = total_volume(&mut s);
+    // CLI eval opens the saved baseline before changing its parameters. Face naming and
+    // the extrusion's end reference must survive that round trip together.
+    let saved = s.doc.to_json();
+    let mut s = Session::new(solidcraft_doc::format::read(&saved).unwrap());
+    assert_eq!(errors(&s), Vec::<(String, String)>::new());
+    assert!(rel(total_volume(&mut s), v) < 1e-9);
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "1000 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "490 mm"}));
+    assert_eq!(errors(&s), Vec::<(String, String)>::new());
+    // The panel, 200 × 20 in section, now runs 22.1 further, to the right tube's inner side at x = 980.
+    let grown = total_volume(&mut s) - v;
+    let tubes = tube_area() * 2.0 * (22.1 + 20.1);
+    assert!(rel(grown, tubes + 200.0 * 20.0 * 22.1) < 1e-3, "{grown} vs {}", tubes + 200.0 * 20.0 * 22.1);
+}
+
 /// #23812, the issue's shape: a sketch on a tube's outer side, extruded (Join) to the same tube's inner side. The
 /// top tube moves 20.1 when the frame is resized; the sketch stays on its face and the extrude stops at its face.
 #[test]
@@ -9228,8 +9254,9 @@ fn separate_curves_and_point_pairs_keep_none_member_identity_and_analytic_volume
 
 #[test]
 fn frame_member_refusals_keep_their_geometry_data_and_session_failure_code() {
+    use solidcraft_feature_frames::frames_api::{PathFailure, PathRefusal};
+    use solidcraft_feature_frames::frames_route::{orient_stock, stock_line};
     use solidcraft_kernel::runtime::{ErrorClass, FailureCode, take_failure_code};
-    use solidcraft_kernel::{PathFailure, PathRefusal, orient_stock, stock_line};
 
     let expected_code = FailureCode { call: "frame_member", kind: FailureCode::OPS, operation: "FrameMember", class: ErrorClass::Unclassed };
     let origin = solidcore_record::Vec3::ZERO;
@@ -10662,21 +10689,33 @@ fn plane_of(e: &solidcraft_doc::frame_corners::EndCut) -> ([f64; 3], [f64; 3]) {
     }
 }
 
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+/// Whether `a` and `b` are the same point or vector, to `tol` in each coordinate.
+fn close3(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() < tol)
 }
-
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-const RECTANGLE_CORNERS: [[f64; 3]; 4] = [[0.0, 0.0, 0.0], [600.0, 0.0, 0.0], [600.0, 400.0, 0.0], [0.0, 400.0, 0.0]];
 
 #[test]
 fn a_mitred_rectangle_records_each_end_on_its_corners_bisector() {
-    // Each corner is 90°, so its mitre plane holds the corner and its normal bisects the two lines: in the sketch
-    // plane, 45° to each line (|n·x| = |n·y| = 1/√2). A weld gap g sets each plane back g/2 into its own member.
-    for gap in [0.0, 4.0] {
+    use std::f64::consts::{FRAC_1_SQRT_2 as H, SQRT_2 as R};
+    // The rectangle (0, 0)-(600, 400) has four 90° corners. Each mitre plane holds the corner's inner bisector, so its
+    // normal is (±1, ±1, 0)/√2, pointing into the member it cuts. A weld gap g sets each plane back g/2 along that
+    // normal: with g = 4, the corner plus 2·(±1/√2, ±1/√2) = (±√2, ±√2). Each member's pair, by hand:
+    // bottom (0, 0)-(600, 0), right (600, 0)-(600, 400), top (600, 400)-(0, 400), left (0, 400)-(0, 0).
+    let normals: [[[f64; 3]; 2]; 4] =
+        [[[H, -H, 0.0], [-H, -H, 0.0]], [[H, H, 0.0], [H, -H, 0.0]], [[-H, H, 0.0], [H, H, 0.0]], [[-H, -H, 0.0], [-H, H, 0.0]]];
+    let at_0: [[[f64; 3]; 2]; 4] = [
+        [[0.0, 0.0, 0.0], [600.0, 0.0, 0.0]],
+        [[600.0, 0.0, 0.0], [600.0, 400.0, 0.0]],
+        [[600.0, 400.0, 0.0], [0.0, 400.0, 0.0]],
+        [[0.0, 400.0, 0.0], [0.0, 0.0, 0.0]],
+    ];
+    let at_4: [[[f64; 3]; 2]; 4] = [
+        [[R, -R, 0.0], [600.0 - R, -R, 0.0]],
+        [[600.0 + R, R, 0.0], [600.0 + R, 400.0 - R, 0.0]],
+        [[600.0 - R, 400.0 + R, 0.0], [R, 400.0 + R, 0.0]],
+        [[-R, 400.0 - R, 0.0], [-R, R, 0.0]],
+    ];
+    for (gap, origins) in [(0.0, at_0), (4.0, at_4)] {
         let mut s = Session::default();
         rectangle_frame(&mut s);
         run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": tube(), "corner": "mitre", "gap": gap}));
@@ -10687,51 +10726,47 @@ fn a_mitred_rectangle_records_each_end_on_its_corners_bisector() {
         let mut want = names.clone();
         want.sort();
         assert_eq!(recorded, want, "one record per body");
-        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let mut matched = Vec::new();
         for e in &ends {
-            let com = measured(&mut s, &e.body).4;
-            let mut at = Vec::new();
-            for end in &e.ends {
-                let (o, n) = plane_of(end);
-                assert!((dot3(n, n) - 1.0).abs() < 1e-12 && n[2].abs() < 1e-12, "{e:?}");
-                assert!((n[0].abs() - h).abs() < 1e-12 && (n[1].abs() - h).abs() < 1e-12, "{e:?}");
-                // The corner lies g/2 behind the plane, on the side cut away; the member's middle on the side kept.
-                let k = RECTANGLE_CORNERS.iter().position(|c| (dot3(sub3(*c, o), n) + gap / 2.0).abs() < 1e-9).unwrap_or_else(|| panic!("{e:?}"));
-                assert!(dot3(sub3(com, o), n) > 0.0, "{e:?}");
-                at.push(k);
-            }
-            assert_ne!(at[0], at[1], "{e:?}: its two ends are at two corners");
+            let planes = [plane_of(&e.ends[0]), plane_of(&e.ends[1])];
+            let is = |m: usize, k: usize, (o, n): ([f64; 3], [f64; 3])| close3(o, origins[m][k], 1e-9) && close3(n, normals[m][k], 1e-12);
+            // Either end may be the record's start: the rectangle's lines run either way round.
+            let m = (0..4)
+                .find(|&m| (is(m, 0, planes[0]) && is(m, 1, planes[1])) || (is(m, 1, planes[0]) && is(m, 0, planes[1])))
+                .unwrap_or_else(|| panic!("gap {gap}: {e:?}"));
+            matched.push(m);
         }
+        matched.sort();
+        assert_eq!(matched, [0, 1, 2, 3], "gap {gap}: each member once");
     }
 }
 
 #[test]
 fn a_butted_rectangle_records_square_plane_ends() {
     // Butt: the 600 tubes run out to the 400s' outer faces, planes x = -20 and x = 620 square to their lines; the 400s
-    // stop at the 600s' near faces, y = 20 and y = 380, square to theirs.
+    // stop at the 600s' near faces, y = 20 and y = 380, square to theirs. Each normal points into its member.
+    let long = [(0, -20.0, [1.0, 0.0, 0.0]), (0, 620.0, [-1.0, 0.0, 0.0])];
+    let short = [(1, 20.0, [0.0, 1.0, 0.0]), (1, 380.0, [0.0, -1.0, 0.0])];
     let mut s = Session::default();
     rectangle_frame(&mut s);
     run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": tube(), "corner": "butt"}));
     let ends = member_ends(&s);
     assert_eq!(ends.len(), 4, "{ends:?}");
+    let mut kinds = Vec::new();
     for e in &ends {
-        let b = measured(&mut s, &e.body);
-        let long = b.3[0] - b.2[0] > b.3[1] - b.2[1];
-        let (axis, at): (usize, [f64; 2]) = if long { (0, [-20.0, 620.0]) } else { (1, [20.0, 380.0]) };
-        let mut found: Vec<f64> = e
-            .ends
-            .iter()
-            .map(|end| {
-                let (o, n) = plane_of(end);
-                assert!((n[axis].abs() - 1.0).abs() < 1e-12, "{e:?}");
-                // n points into the member, towards its centre of mass.
-                assert!(dot3(sub3(b.4, o), n) > 0.0, "{e:?}");
-                o[axis]
-            })
-            .collect();
-        found.sort_by(f64::total_cmp);
-        assert!((found[0] - at[0]).abs() < 1e-9 && (found[1] - at[1]).abs() < 1e-9, "{e:?}: {found:?} vs {at:?}");
+        let planes = [plane_of(&e.ends[0]), plane_of(&e.ends[1])];
+        let is = |(axis, at, normal): (usize, f64, [f64; 3]), (o, n): ([f64; 3], [f64; 3])| (o[axis] - at).abs() < 1e-9 && close3(n, normal, 1e-12);
+        let pair = |w: [(usize, f64, [f64; 3]); 2]| (is(w[0], planes[0]) && is(w[1], planes[1])) || (is(w[1], planes[0]) && is(w[0], planes[1]));
+        kinds.push(if pair(long) {
+            "long"
+        } else if pair(short) {
+            "short"
+        } else {
+            panic!("{e:?}")
+        });
     }
+    kinds.sort_unstable();
+    assert_eq!(kinds, ["long", "long", "short", "short"]);
 }
 
 #[test]
@@ -10751,14 +10786,22 @@ fn coped_auto_and_none_frames_record_coped_fitted_and_square_ends() {
         run(&mut s, "frame.member", params.clone());
         let ends = member_ends(&s);
         assert_eq!(ends.len(), 4, "{params}: {ends:?}");
+        // The 600s' ends: planes square to X, x = -20 with normal +X and x = 620 with -X (as the butt above).
+        let through = |end: &EndCut| matches!(end, EndCut::Plane { normal, .. } if (normal.x.abs() - 1.0).abs() < 1e-12 && normal.y.abs() < 1e-12);
+        let mut kinds = Vec::new();
         for e in &ends {
-            let b = measured(&mut s, &e.body);
-            let long = b.3[0] - b.2[0] > b.3[1] - b.2[1];
             match short {
                 None => assert_eq!(e.ends, [EndCut::Square; 2], "{params}: {e:?}"),
-                Some(_) if long => e.ends.iter().for_each(|end| assert!((plane_of(end).1[0].abs() - 1.0).abs() < 1e-12, "{params}: {e:?}")),
-                Some(finish) => assert_eq!(e.ends, [finish; 2], "{params}: {e:?}"),
+                Some(finish) if e.ends == [finish; 2] => kinds.push("short"),
+                Some(_) => {
+                    assert!(e.ends.iter().all(through), "{params}: {e:?}");
+                    kinds.push("long");
+                }
             }
+        }
+        if short.is_some() {
+            kinds.sort_unstable();
+            assert_eq!(kinds, ["long", "long", "short", "short"], "{params}");
         }
     }
 }
@@ -10766,30 +10809,31 @@ fn coped_auto_and_none_frames_record_coped_fitted_and_square_ends() {
 #[test]
 fn an_angled_butt_records_the_long_tubes_square_end_and_the_short_one_on_it() {
     // Auto at 20° from in line (30° or less): an angled butt. The long tube is cut square to its own line at the
-    // corner, the short one on that same plane, keeping its own side: two planes through the corner, normals
-    // opposite, one along a line (|n·d| = 1), the other at 20° to its own (|n·d| = cos 20°).
-    let a = 20f64.to_radians();
-    let (mut s, r) = polyline_frame(json!([[-300, 0], [0, 0], [300.0 * a.cos(), 300.0 * a.sin()]]), "auto");
+    // corner, the short one on that same plane, keeping its own side: one plane through the corner, the two normals
+    // opposite. The second line runs at 20°: (cos 20°, sin 20°) = (0.9396926207859084, 0.3420201433256687), so its far
+    // end is 300 times that. Either tube may be the long one: square to the first line, the normals are ∓X; square
+    // to the second, ∓(cos 20°, sin 20°), each pointing into its own tube.
+    const C: f64 = 0.939_692_620_785_908_4;
+    const S: f64 = 0.342_020_143_325_668_7;
+    let (mut s, r) = polyline_frame(json!([[-300, 0], [0, 0], [300.0 * C, 300.0 * S]]), "auto");
     r.unwrap();
     let ends = member_ends(&s);
     assert_eq!(ends.len(), 2, "{ends:?}");
-    let dirs = [[1.0, 0.0, 0.0], [a.cos(), a.sin(), 0.0]];
-    let mut at_corner = Vec::new();
+    // (first line's normal, second line's normal), by which line is cut square.
+    let cases = [([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]), ([-C, -S, 0.0], [C, S, 0.0])];
+    let mut at_corner = [None, None];
     for e in &ends {
-        let b = measured(&mut s, &e.body);
-        let d = if b.4[1] > 1.0 { dirs[1] } else { dirs[0] };
+        // The second tube's centre of mass lies above the X axis, the first's on it.
+        let second = measured(&mut s, &e.body).4[1] > 1.0;
         let planes: Vec<_> = e.ends.iter().filter(|end| matches!(end, solidcraft_doc::frame_corners::EndCut::Plane { .. })).map(plane_of).collect();
         assert_eq!(planes.len(), 1, "{e:?}: the free end stays square");
         assert!(e.ends.contains(&solidcraft_doc::frame_corners::EndCut::Square), "{e:?}");
         let (o, n) = planes[0];
-        assert!(o.iter().all(|c| c.abs() < 1e-9), "{e:?}");
-        at_corner.push((n, dot3(n, d).abs()));
+        assert!(close3(o, [0.0; 3], 1e-9), "{e:?}");
+        at_corner[usize::from(second)] = Some(n);
     }
-    let (n0, n1) = (at_corner[0].0, at_corner[1].0);
-    assert!((dot3(n0, n1) + 1.0).abs() < 1e-12, "{at_corner:?}");
-    let mut c: Vec<f64> = at_corner.iter().map(|x| x.1).collect();
-    c.sort_by(f64::total_cmp);
-    assert!((c[0] - a.cos()).abs() < 1e-12 && (c[1] - 1.0).abs() < 1e-12, "{c:?}");
+    let [Some(first), Some(second)] = at_corner else { panic!("{ends:?}: one end on each line") };
+    assert!(cases.iter().any(|(a, b)| close3(first, *a, 1e-12) && close3(second, *b, 1e-12)), "{first:?} {second:?}");
 }
 
 #[test]
@@ -11099,4 +11143,496 @@ fn a_member_trimmed_past_its_middle_is_fitted_to_only_where_it_remains() {
     let crossing = |x: f64| bs.iter().filter(|b| b.0.starts_with("Cross") && (b.4[0] - x).abs() < 30.0).count();
     assert_eq!(crossing(100.0), 1, "nothing is left of the bar at x = 100 to split it: {bs:?}");
     assert_eq!(crossing(300.0), 2, "the bar at x = 300 splits it: {bs:?}");
+}
+
+/// `Post` (a 40 tube, from `capped_post`) and `Post2` of `profile`, 300 mm up Z at x = 200.
+fn two_posts(profile: Value) -> Session {
+    let mut s = capped_post(tube());
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Post2 path"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[200, 0, 0], [200, 0, 300]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Post2 path", "name": "Post2 member", "body_name": "Post2", "profile": profile}));
+    s
+}
+
+/// The 80 x 80 plate a 40 tube gets by default, `t` thick.
+fn end_plate_80(t: f64) -> Value {
+    json!({"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": t})
+}
+
+/// The names of the bodies that aren't the posts, in the order the model has them.
+fn plate_names(s: &mut Session) -> Vec<String> {
+    bodies(s).into_iter().map(|b| b.0).filter(|n| !n.starts_with("Post")).collect()
+}
+
+#[test]
+fn end_plate_on_both_tube_ends_defaults_to_section_plus_twenty() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [top, bottom]}));
+    assert_eq!(r["created_bodies"], json!(["EP-1.1", "EP-1.2"]), "{r}");
+    assert_eq!(r["left_out"], json!([]), "{r}");
+    for name in ["EP-1.1", "EP-1.2"] {
+        let plate = measured(&mut s, name);
+        assert!(rel(plate.1, 80.0 * 80.0 * 10.0) < 1e-9, "{plate:?}");
+        assert!((plate.3[0] - plate.2[0] - 80.0).abs() < 1e-6 && (plate.3[1] - plate.2[1] - 80.0).abs() < 1e-6, "{plate:?}");
+    }
+    // Inward by default: the post is cut back 10 at each end, and the plates stand where its ends were.
+    let post = measured(&mut s, "Post");
+    assert!((post.2[2] - 10.0).abs() < 1e-6 && (post.3[2] - 290.0).abs() < 1e-6, "{post:?}");
+    let top = measured(&mut s, "EP-1.1");
+    assert!((top.2[2] - 290.0).abs() < 1e-6 && (top.3[2] - 300.0).abs() < 1e-6, "{top:?}");
+    let solidcraft_doc::FeatureKind::FrameEndPlate { mark, ends, bolt, direction, .. } = &s.doc.features.last().unwrap().kind else { panic!() };
+    assert_eq!(mark, "EP-1");
+    assert_eq!(ends.iter().map(|e| e.number).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(&**bolt, "16 mm");
+    assert_eq!(*direction, solidcraft_doc::end_cap::Direction::Inward);
+}
+
+#[test]
+fn ends_of_another_profile_are_left_out_with_the_reason() {
+    let mut s = two_posts(json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7}));
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let beam = measured(&mut s, "Post2");
+    let mid = [(beam.2[0] + beam.3[0]) / 2.0, (beam.2[1] + beam.3[1]) / 2.0, 300.0];
+    let beam_top = face_pick(&s, "Post2", mid, [0.0, 0.0, 1.0]);
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [top.clone(), beam_top.clone()]}));
+    assert_eq!(r["created_bodies"], json!(["EP-1.1"]), "{r}");
+    assert_eq!(r["left_out"][0]["index"], json!(1), "{r}");
+    let reason = r["left_out"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("I-Beam") && reason.contains("Rect Tube"), "{reason}");
+    // The first end sets the type: picked first, the beam makes it a beam's and the tube is left out.
+    run(&mut s, "edit.undo", json!({}));
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [beam_top, top]}));
+    assert_eq!(r["created_bodies"], json!(["EP-1.1"]), "{r}");
+    assert_eq!(r["left_out"][0]["index"], json!(1), "{r}");
+    // None fitting is refused with the first reason.
+    run(&mut s, "edit.undo", json!({}));
+    let side = face_pick(&s, "Post", [20.0, 0.0, 150.0], [1.0, 0.0, 0.0]);
+    let before = s.doc.to_json();
+    let e = s.execute("frame.end_plate", &json!({"faces": [side]})).unwrap_err().to_string();
+    assert!(e.contains("not an end of the member"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// The editor asks before adding a picked end: one that the type's ends rule out says why.
+#[test]
+fn end_plate_refusal_says_why_a_pick_would_be_left_out() {
+    let mut s = two_posts(json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7}));
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let beam = measured(&mut s, "Post2");
+    let beam_top = face_pick(&s, "Post2", [(beam.2[0] + beam.3[0]) / 2.0, (beam.2[1] + beam.3[1]) / 2.0, 300.0], [0.0, 0.0, 1.0]);
+    let side = face_pick(&s, "Post", [20.0, 0.0, 150.0], [1.0, 0.0, 0.0]);
+    let refusal = |s: &Session, feature, picked: &[Value], pick: &Value| crate::cmd::end_plate_refusal(s, feature, picked, pick);
+    // A new type: the first end fits, and sets the type.
+    assert_eq!(refusal(&s, None, &[], &top), None);
+    assert_eq!(refusal(&s, None, std::slice::from_ref(&top), &bottom), None);
+    let other = refusal(&s, None, std::slice::from_ref(&top), &beam_top).unwrap();
+    assert!(other.contains("I-Beam") && other.contains("Rect Tube"), "{other}");
+    assert!(refusal(&s, None, &[], &side).unwrap().contains("not an end of the member"));
+    assert!(refusal(&s, None, std::slice::from_ref(&top), &top).unwrap().contains("picked twice"));
+    // In one pass (Apply to N), each pick that fits counts as picked for the ones after it.
+    let all = crate::cmd::end_plate_refusals(&s, None, &[], &[top.clone(), bottom.clone(), top.clone(), beam_top.clone()]);
+    assert_eq!(all[..2], [None, None], "{all:?}");
+    assert!(all[2].as_deref().is_some_and(|w| w.contains("picked twice")), "{all:?}");
+    assert!(all[3].as_deref().is_some_and(|w| w.contains("I-Beam")), "{all:?}");
+    // An end another type has; the type being edited may take its own ends again.
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [top.clone()], "direction": "outward"}))["feature"].as_u64().unwrap();
+    assert!(refusal(&s, None, &[], &top).unwrap().contains("already has EP-1"));
+    assert_eq!(refusal(&s, Some(id), &[], &top), None);
+    // Edited, the type keeps its own profile: the beam is refused with no other pick.
+    assert!(refusal(&s, Some(id), &[], &beam_top).unwrap().contains("I-Beam"));
+}
+
+#[test]
+fn end_plate_inspect_lists_the_free_ends_that_fit() {
+    // A tube post and an I-beam post; EP-1 on the tube's top.
+    let mut s = two_posts(json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7}));
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [top]}));
+    let id = r["feature"].as_u64().unwrap();
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    // The tube's bottom only: not its top (EP-1 has it) nor the beam's ends (another profile).
+    let fitting = r["fitting"].as_array().unwrap();
+    assert_eq!(fitting.len(), 1, "{r}");
+    assert_eq!(fitting[0]["body"], "Post", "{r}");
+    assert!(fitting[0]["point"][2].as_f64().unwrap().abs() < 1e-6, "{r}");
+    // The listed face is a pick the command takes.
+    let pick = json!({"body": fitting[0]["body"], "index": fitting[0]["index"], "face": fitting[0]["point"]});
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [pick]}));
+    assert_eq!(r["left_out"], json!([]), "{r}");
+}
+
+#[test]
+fn an_end_another_type_has_is_refused() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    run(&mut s, "frame.end_plate", json!({"faces": [top.clone()]}));
+    // The post's end is cut back to 290 now: that end is EP-1's.
+    let cut = face_pick(&s, "Post", [18.5, 0.0, 290.0], [0.0, 0.0, 1.0]);
+    let before = s.doc.to_json();
+    let e = s.execute("frame.end_plate", &json!({"faces": [cut]})).unwrap_err().to_string();
+    assert!(e.contains("already has EP-1"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    // An outward plate leaves the end where it was: picked again, it is still EP-1's.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "frame.end_plate", json!({"faces": [top.clone()], "direction": "outward"}));
+    let e = s.execute("frame.end_plate", &json!({"faces": [top.clone()]})).unwrap_err().to_string();
+    assert!(e.contains("already has EP-1"), "{e}");
+    // One end picked twice is one plate.
+    run(&mut s, "edit.undo", json!({}));
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [top.clone(), top]}));
+    assert_eq!(r["created_bodies"], json!(["EP-1.1"]), "{r}");
+    assert!(r["left_out"][0]["reason"].as_str().unwrap().contains("picked twice"), "{r}");
+}
+
+/// An end pick and the ends other types have compare in one frame: a type made in a component
+/// turned over (180° about X) and one made from the top level each take one end of the same member.
+#[test]
+fn end_plates_from_two_components_take_the_two_ends_of_a_turned_member() {
+    let mut s = Session::default();
+    let c = run(&mut s, "component.create", json!({"name": "Turned", "grounded": false}))["component"].as_u64().unwrap();
+    let o = s.doc.occurrence_of(c).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": o, "axis": [1, 0, 0], "angle": "180 deg", "capture": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Post path"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 300]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Post path", "body_name": "Post", "profile": tube()}));
+    // The post's two ends, picked where the view shows them: the planar faces across its
+    // longest world extent, at a point inside each.
+    let st = s.model.state();
+    let path = s.doc.first_path(c);
+    let post = s.doc.world_body_name(&st, "Post", c, &path);
+    let b = st.body("Post").unwrap();
+    let frame = solidcraft_doc::EmbossFace::component_frame(&s.doc, c, &path).unwrap();
+    let frame = s.doc.model_body_offset(b).map_or(frame, |o| solidcraft_doc::mat_mul(&frame, o));
+    let (lo, hi) = (measured(&mut s, "Post").2, measured(&mut s, "Post").3);
+    let k = (0..3).max_by(|&i, &j| (hi[i] - lo[i]).total_cmp(&(hi[j] - lo[j]))).unwrap();
+    let ends: Vec<Value> = (0..b.body.face_count())
+        .filter(|&i| {
+            b.body.planar_face(i).is_some_and(|pl| {
+                let n = solidcraft_doc::apply_vector(&frame, pl.normal());
+                [n.x, n.y, n.z][k].abs() > 0.999
+            })
+        })
+        .map(|i| {
+            let p = solidcraft_doc::apply_point(&frame, solidcraft_doc::end_cap::face_inside_point(&b.body, i).unwrap());
+            json!({"face": [p.x, p.y, p.z], "body": post, "index": i})
+        })
+        .collect();
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    // The member runs across the turn: not along X, its frame and the world's differ.
+    assert_ne!(k, 0);
+    let (top, bottom) = (ends[0].clone(), ends[1].clone());
+    // EP-1 made in the turned component, its pick in that component's frame.
+    run(&mut s, "component.activate", json!({"component": c}));
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [top.clone()], "direction": "outward"}));
+    let ep1 = s.doc.features.last().unwrap();
+    assert_eq!(ep1.component, c);
+    assert_eq!(r["left_out"], json!([]), "{r}");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [bottom], "direction": "outward"}));
+    assert_eq!(r["left_out"], json!([]), "{r}");
+    // The top is still EP-1's.
+    let e = s.execute("frame.end_plate", &json!({"faces": [top]})).unwrap_err().to_string();
+    assert!(e.contains("already has EP-1"), "{e}");
+}
+
+#[test]
+fn redefine_updates_every_plate_and_keeps_names() {
+    let mut s = two_posts(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let top2 = face_pick(&s, "Post2", [218.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [top.clone(), bottom.clone(), top2.clone()], "name": "Plates"}));
+    assert_eq!(r["created_bodies"], json!(["EP-1.1", "EP-1.2", "EP-1.3"]), "{r}");
+    let params = json!({"faces": [top, top2.clone()], "plate": end_plate_80(12.0)});
+    run(&mut s, "timeline.redefine", json!({"feature": "Plates", "command": "frame.end_plate", "params": params}));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.3"]);
+    for name in ["EP-1.1", "EP-1.3"] {
+        let plate = measured(&mut s, name);
+        assert!(rel(plate.1, 80.0 * 80.0 * 12.0) < 1e-9 && (plate.3[2] - 300.0).abs() < 1e-6, "{plate:?}");
+    }
+    let ends = |s: &Session| match &s.doc.features.iter().find(|f| f.name == "Plates").unwrap().kind {
+        solidcraft_doc::FeatureKind::FrameEndPlate { mark, ends, .. } => (mark.clone(), ends.iter().map(|e| e.number).collect::<Vec<_>>()),
+        _ => panic!(),
+    };
+    assert_eq!(ends(&s), ("EP-1".to_string(), vec![1, 3]));
+    // A renamed plate keeps its name when another end goes, and a new end is numbered past every
+    // number the type has had.
+    run(&mut s, "body.rename", json!({"body": "EP-1.3", "name": "Brace plate"}));
+    let params = json!({"faces": [bottom, top2], "plate": end_plate_80(12.0)});
+    run(&mut s, "timeline.redefine", json!({"feature": "Plates", "command": "frame.end_plate", "params": params}));
+    assert_eq!(plate_names(&mut s), ["EP-1.4", "Brace plate"]);
+    assert_eq!(ends(&s), ("EP-1".to_string(), vec![4, 3]));
+    let brace = measured(&mut s, "Brace plate");
+    assert!((brace.2[0] - 160.0).abs() < 1e-6 && (brace.3[2] - 300.0).abs() < 1e-6, "{brace:?}");
+}
+
+#[test]
+fn end_plate_rename_sticks_through_an_edit_and_undo() {
+    // Three ends and no face plate: the plates' names are in slots 0, 2 and 4.
+    let mut s = two_posts(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let top2 = face_pick(&s, "Post2", [218.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    run(&mut s, "frame.end_plate", json!({"faces": [top, bottom, top2], "name": "Plates"}));
+    run(&mut s, "body.rename", json!({"body": "EP-1.3", "name": "Brace plate"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Plates", "set": {"plate.thickness": "12 mm"}}));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2", "Brace plate"]);
+    assert!(rel(measured(&mut s, "Brace plate").1, 80.0 * 80.0 * 12.0) < 1e-9);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2", "Brace plate"]);
+    // Undoing the rename: the designs alone say which body it renamed, the plate in slot 4.
+    let renamed = s.doc.clone();
+    let made: std::collections::BTreeMap<u64, (Vec<String>, Vec<usize>)> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| s.model.result(f.id).map(|r| (f.id, r)))
+        .map(|(id, r)| {
+            (id, (r.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect(), r.state.pattern_left_out(id).to_vec()))
+        })
+        .collect();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2", "EP-1.3"]);
+    let inferred = s.doc.body_rename_from(&renamed, |id| made.get(&id).cloned().unwrap_or_default());
+    assert_eq!(inferred, Some(("Brace plate".to_string(), "EP-1.3".to_string())));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2", "Brace plate"]);
+}
+
+#[test]
+fn inspect_lists_section_and_checks() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let holes = json!([{"x": -30, "y": -30}, {"x": 30, "y": -30}, {"x": -30, "y": 30}, {"x": 30, "y": 30}]);
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [top, bottom], "holes": holes}))["feature"].clone();
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    assert_eq!(r["mark"], "EP-1");
+    assert_eq!(r["variant"], "Rect Tube 40x40x3, square cut");
+    assert_eq!(r["ends"], json!([{"number": 1, "body": "EP-1.1"}, {"number": 2, "body": "EP-1.2"}]));
+    // The tube's outline and its hole, 40 across about the centre.
+    let section = r["section"].as_array().unwrap();
+    assert_eq!(section.len(), 2, "{r}");
+    let xs: Vec<f64> = section[0].as_array().unwrap().iter().map(|q| f(&q[0])).collect();
+    let (lo, hi) = (xs.iter().cloned().fold(f64::INFINITY, f64::min), xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
+    assert!((lo + 20.0).abs() < 1e-6 && (hi - 20.0).abs() < 1e-6, "{lo} {hi}");
+    // M16 holes 10 from the edges: under 1.5d.
+    let checks = r["checks"].as_array().unwrap();
+    assert!(checks.iter().any(|c| c["level"] == "warn" && c["text"].as_str().unwrap().contains("edge")), "{checks:?}");
+    assert_eq!(checks.last().unwrap()["text"], "These checks are placeholders; the standards rules come later");
+    let e = s.execute("frame.end_plate.inspect", &json!({"feature": "Post member"})).unwrap_err().to_string();
+    assert!(e.contains("not an Endplate Connector"), "{e}");
+    // An L of tubes mitred at (600, 0): the member along x ends in a 45° cut about the profile's y.
+    let (mut s, r) = polyline_frame(json!([[0, 0], [600, 0], [600, 400]]), "mitre");
+    r.unwrap();
+    let along_x = bodies(&mut s).into_iter().find(|b| b.2[0] < 1.0).unwrap().0;
+    let n = std::f64::consts::FRAC_1_SQRT_2;
+    let mitre = face_pick(&s, &along_x, [618.5, -18.5, 0.0], [n, n, 0.0]);
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [mitre]}))["feature"].clone();
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    assert_eq!(r["variant"], "Rect Tube 40x40x3, 45.0° about y");
+}
+
+/// The Hole Edge Limit is the plate's own, saved with it and reported by the checks; it changes no
+/// geometry.
+#[test]
+fn end_plate_edge_limit_is_saved_and_checked() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let plate = json!({"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 10, "edge_limit": "15 mm"});
+    let holes = json!([{"x": 30, "y": 0}, {"x": 0, "y": 0}]);
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [top], "plate": plate, "holes": holes}))["feature"].clone();
+    let solidcraft_doc::FeatureKind::FrameEndPlate { plate, face, .. } = &s.doc.features.last().unwrap().kind else { panic!() };
+    assert_eq!(plate.edge_limit.as_deref(), Some("15 mm"));
+    assert!(face.is_none());
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    let texts: Vec<&str> = r["checks"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect();
+    // Ø 18 at x 30 on a plate to x 40: its edge is 1 from the side; the middle hole's is 31.
+    assert!(texts.contains(&"Hole 1 is 1 mm from the edge, under the 15 mm limit"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.starts_with("Hole 2 is")), "{texts:?}");
+    // The plate is the same solid as without the limit.
+    let plate = measured(&mut s, "EP-1.1");
+    assert!(rel(plate.1, 80.0 * 80.0 * 10.0 - 2.0 * std::f64::consts::PI * 81.0 * 10.0) < 1e-3, "{plate:?}");
+}
+
+#[test]
+fn end_plate_redefine_fits_ends_to_the_types_variant() {
+    // A redefine that lists an end of another profile first keeps the type's profile: the tube
+    // ends stay, the beam's is left out and the reply says why.
+    let mut s = two_posts(json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7}));
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let beam = measured(&mut s, "Post2");
+    let mid = [(beam.2[0] + beam.3[0]) / 2.0, (beam.2[1] + beam.3[1]) / 2.0, 300.0];
+    let beam_top = face_pick(&s, "Post2", mid, [0.0, 0.0, 1.0]);
+    run(&mut s, "frame.end_plate", json!({"faces": [top.clone(), bottom.clone()], "name": "Plates"}));
+    let params = json!({"faces": [beam_top, top, bottom], "plate": end_plate_80(12.0)});
+    let r = run(&mut s, "timeline.redefine", json!({"feature": "Plates", "command": "frame.end_plate", "params": params}));
+    assert_eq!(r["left_out"][0]["index"], json!(0), "{r}");
+    assert!(r["left_out"][0]["reason"].as_str().unwrap().contains("I-Beam"), "{r}");
+    assert_eq!(r["left_out"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2"]);
+    assert!(rel(measured(&mut s, "EP-1.2").1, 80.0 * 80.0 * 12.0) < 1e-9);
+}
+
+#[test]
+fn end_plate_redefine_never_reuses_a_removed_ends_number() {
+    let mut s = two_posts(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let top2 = face_pick(&s, "Post2", [218.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    run(&mut s, "frame.end_plate", json!({"faces": [top.clone(), bottom.clone(), top2.clone()], "name": "Plates"}));
+    // The highest end goes, then an end comes back: it is a new plate, not EP-1.3 again.
+    let redefine = |s: &mut Session, faces: Value| {
+        run(s, "timeline.redefine", json!({"feature": "Plates", "command": "frame.end_plate", "params": {"faces": faces}}))
+    };
+    redefine(&mut s, json!([top.clone(), bottom.clone()]));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2"]);
+    redefine(&mut s, json!([top, bottom, top2]));
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2", "EP-1.4"]);
+}
+
+/// The mark of Endplate Connector `id`.
+fn end_plate_mark(s: &Session, id: u64) -> String {
+    match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::FrameEndPlate { mark, .. } => mark.clone(),
+        k => panic!("{k:?}"),
+    }
+}
+
+#[test]
+fn a_pasted_end_plate_takes_the_next_mark_and_can_be_redefined() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [top], "name": "Plates"}))["feature"].clone();
+    run(&mut s, "timeline.copy", json!({"features": [id]}));
+    let copy = run(&mut s, "timeline.paste", json!({}))["pasted"][0]["id"].as_u64().unwrap();
+    // Picked now: the plates have cut the post back, so its faces are numbered afresh.
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    assert_eq!((end_plate_mark(&s, id.as_u64().unwrap()), end_plate_mark(&s, copy)), ("EP-1".to_string(), "EP-2".to_string()));
+    // Redefined with its own mark, as the editor once sent it: the copy's mark is its own.
+    let params = json!({"faces": [bottom], "mark": end_plate_mark(&s, copy)});
+    run(&mut s, "timeline.redefine", json!({"feature": copy, "command": "frame.end_plate", "params": params}));
+    assert_eq!(end_plate_mark(&s, copy), "EP-2");
+}
+
+#[test]
+fn a_cloned_end_plate_takes_the_next_mark() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Post path"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 300]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Post path", "name": "Post member", "body_name": "Post", "profile": tube()}));
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    run(&mut s, "frame.end_plate", json!({"faces": [top]}));
+    let new = run(&mut s, "component.paste_new", json!({"component": part, "translate": [100, 0, 0]}))["component"].as_u64().unwrap();
+    let marks: Vec<(u64, String)> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::FrameEndPlate { mark, .. } => Some((f.component, mark.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(marks, [(part, "EP-1".to_string()), (new, "EP-2".to_string())]);
+}
+
+#[test]
+fn end_plate_timeline_edit_leaves_mark_variant_and_ends_to_redefine() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [top]}))["feature"].clone();
+    for set in [json!({"mark": "EP-9"}), json!({"ends": []})] {
+        let before = s.doc.to_json();
+        let e = s.execute("timeline.edit", &json!({"feature": id, "set": set})).unwrap_err().to_string();
+        assert!(e.contains("timeline.redefine"), "{set}: {e}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"plate.thickness": "12 mm"}}));
+}
+
+#[test]
+fn an_end_plate_on_a_coped_ends_set_back_face_is_refused() {
+    // v's coped bottom end sits on h's flat at y = 20, its slivers reaching down to y = 14 in h's
+    // radii: the flat is set back from the member's end, so no plate goes there. v's plain top
+    // end takes one.
+    let mut s = coped_or_not(true, true);
+    let st = s.model.state();
+    let v = st.body("V").unwrap();
+    let on = solidcraft_doc::appearance::faces_within(v, solidcraft_kernel::api::Vec3::new(218.5, 20.0, 0.0), 1e-6);
+    let index = on.iter().copied().find(|i| v.body.planar_face(*i).is_some_and(|pl| pl.normal().y < -0.999));
+    let index = index.unwrap_or_else(|| panic!("no flat face at the coped end: {on:?}"));
+    let step = json!({"body": "V", "index": index, "face": [218.5, 20.0, 0.0]});
+    let before = s.doc.to_json();
+    let e = s.execute("frame.end_plate", &json!({"faces": [step]})).unwrap_err().to_string();
+    assert!(e.contains("not an end of the member"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    let top = face_pick(&s, "V", [218.5, 100.0, 0.0], [0.0, 1.0, 0.0]);
+    let r = run(&mut s, "frame.end_plate", json!({"faces": [top]}));
+    assert_eq!(r["left_out"], json!([]), "{r}");
+}
+
+#[test]
+fn end_plate_hostile_params_never_panic() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let plate = |t: Value| json!({"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": t});
+    let hundred: Vec<Value> = (0..100).map(|i| json!({"x": i, "y": 0})).collect();
+    let (mut one, mut also_one) = (top.clone(), bottom.clone());
+    one["number"] = json!(1);
+    also_one["number"] = json!(1);
+    let bad = [
+        json!({}),
+        json!({"faces": []}),
+        json!({"faces": vec![top.clone(); 300]}),
+        json!({"faces": [top.clone()], "plate": plate(json!("NaN"))}),
+        json!({"faces": [top.clone()], "plate": plate(json!(1e308))}),
+        json!({"faces": [top.clone()], "plate": plate(json!("1e308 mm"))}),
+        json!({"faces": [top.clone()], "plate": plate(json!(-5))}),
+        json!({"faces": [top.clone()], "plate": plate(json!(0))}),
+        json!({"faces": [top.clone()], "holes": hundred}),
+        json!({"faces": [top.clone()], "bogus": 1}),
+        json!({"faces": [top.clone()], "plate": {"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 10, "bogus": 1}}),
+        json!({"faces": [top.clone()], "bolt": "wide"}),
+        json!({"faces": [top.clone()], "bolt": -16, "holes": [{"x": 0, "y": 30}]}),
+        json!({"faces": [top.clone()], "holes": [{"x": 1e308, "y": 0}]}),
+        json!({"faces": [top.clone()], "holes": [{"x": 0, "y": 0}, {"x": 1, "y": 0}]}),
+        json!({"faces": [top.clone()], "mark": ""}),
+        json!({"faces": [top.clone()], "mark": "M".repeat(65)}),
+        json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "number": 0})]}),
+        json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "number": 1_000_001})]}),
+        json!({"faces": [top.clone()], "direction": "sideways"}),
+        json!({"faces": [{"face": [1e308, 0, 0], "body": "Post", "index": 0}]}),
+        json!({"faces": [{"face": [0, 0, 300], "body": "Post", "index": u64::MAX}]}),
+        json!({"faces": [one, also_one]}),
+        json!({"faces": [top.clone()], "face_plate": {"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 1e308}}),
+        json!({"faces": [top.clone()], "plate": {"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 10, "edge_limit": -1}}),
+        json!({"faces": [top.clone()], "plate": {"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 10, "edge_limit": "NaN"}}),
+        json!({"faces": [top.clone()], "face_plate": {"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 10, "edge_limit": "-2 mm"}}),
+    ];
+    for p in bad {
+        let before = s.doc.to_json();
+        match s.execute("frame.end_plate", &p) {
+            Err(crate::EngineError::Internal(..)) | Ok(_) => panic!("{p} should be refused, not panic or pass"),
+            Err(_) => {}
+        }
+        assert_eq!(s.doc.to_json(), before, "{p} changed the design");
+    }
+    for p in [json!({}), json!({"feature": "nothing"}), json!({"feature": 1e308}), json!({"feature": "Post member", "plate": "both"})] {
+        match s.execute("frame.end_plate.inspect", &p) {
+            Err(crate::EngineError::Internal(..)) | Ok(_) => panic!("{p} should be refused"),
+            Err(_) => {}
+        }
+    }
 }

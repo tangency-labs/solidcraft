@@ -608,13 +608,26 @@ impl EvalNFunctions for SsiNormalizeEnfo<'_> {
         let uv2 = Point2::new(u2, v2);
         let plane_norm = self.plane_normal;
 
-        // get surface 3d points - with 2nd derivatives
-        let d1 = evaluate_2nd_derivatives(k, self.surface, uv, Side::Left, Side::Left)?;
-        let d2 = evaluate_2nd_derivatives(k, self.other_surface, uv2, Side::Left, Side::Left)?;
-        let mut srf_point = d1.point;
-        let srf_point2 = d2.point;
-        let (du, dv) = (d1.du, d1.dv);
-        let (du2, dv2) = (d2.du, d2.dv);
+        // Count only requests made by this residual, including finite-difference
+        // residuals. Internal zero-tangent repairs are not solver requests.
+        let derivatives = |surface: &Surface, uv| {
+            #[cfg(test)]
+            if let Some(sink) = self.request_sink {
+                let mut counts = sink.get();
+                counts[self.request_order] += 1;
+                sink.set(counts);
+            }
+            // Retain the old request only in tests, to measure both orders through
+            // the same residual and finite-difference Jacobian implementation.
+            #[cfg(test)]
+            if self.request_order == 2 {
+                let d = evaluate_2nd_derivatives(k, surface, uv, Side::Left, Side::Left)?;
+                return Ok((d.point, d.du, d.dv));
+            }
+            evaluate_1st_derivatives(k, surface, uv, Side::Left, Side::Left)
+        };
+        let (mut srf_point, du, dv) = derivatives(self.surface, uv)?;
+        let (srf_point2, du2, dv2) = derivatives(self.other_surface, uv2)?;
 
         // if we have a zero length tangent then we must fail
         if du.length_squared() < EFF_ZERO_SQ
@@ -1924,6 +1937,21 @@ impl Surface {
             }
         }
 
+        // Not upstream: an intersection with a cone or cylinder whose whole unbounded surface
+        // the point lies farther from than the tolerance, by a closed-form lower bound on that
+        // distance ([`super::super::cone::Cone::misses_by`]), has no solution, and is answered
+        // at once. The solvers below accept only a surface point within the tolerance
+        // (`SurfPtGlobalSolver::solve`'s `loose_tol`), and every point they evaluate is on
+        // that surface, so they could only find none; on a classification near a cone face
+        // (a chamfer's section, a boolean's point) they searched the face's grid for it.
+        if op == SolverOperation::Intersect && opt_target_distance.is_none() {
+            if let SurfaceKind::Cone(cone) = self.kind() {
+                if cone.misses_by(test_point, src_zone_tol_3d) {
+                    return Ok(EmptyAnswer::Unproved);
+                }
+            }
+        }
+
         // arrive here when DropPointFast wasn't appropriate or didn't work.
         // m_bUseNewPointSolvers is always TRUE; the new solvers are not used for
         // MAXIMIZE, but always for DIRECTED.
@@ -2637,6 +2665,40 @@ mod tests {
             Vec3::new(0.0, 0.0, 0.0),
             Vec3::new(0.0, 0.0, 1.0),
         ))
+    }
+
+    #[test]
+    fn ssi_derivative_request_counts() {
+        use std::cell::Cell;
+        let k = Kernel::default();
+        let s0 = plane();
+        let s1 = Surface::from(Plane::from_normal(Point3::new(0.0, 0.0, 3.0), Vec3::Z));
+        let mut results = Vec::new();
+        for order in [2, 1] {
+            let counts = Cell::new([0; 3]);
+            let mut evaluator = SsiNormalizeEnfo::new(&k, &s0, &s1, 1e-12, Vec3::X, 0.0);
+            evaluator.request_order = order;
+            evaluator.request_sink = Some(&counts);
+            let mut f = [0.0; 4];
+            let mut jac = Matrix::new(4, 4);
+            evaluator
+                .evaluate(&[0.3, 0.4, 0.6, 0.7], &mut f, Some(&mut jac))
+                .unwrap();
+            assert_eq!(counts.get()[order], 18);
+            assert_eq!(counts.get().iter().sum::<usize>(), 18);
+            eprintln!(
+                "SSI order={order}: surface derivative requests={:?}",
+                counts.get()
+            );
+            let mut bits = f.map(f64::to_bits).to_vec();
+            for row in 0..4 {
+                for col in 0..4 {
+                    bits.push(jac.at(row, col).unwrap().to_bits());
+                }
+            }
+            results.push(bits);
+        }
+        assert_eq!(results[0], results[1]);
     }
 
     #[test]
