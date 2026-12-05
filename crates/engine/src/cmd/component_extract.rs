@@ -639,6 +639,11 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
 /// and the joints among them. The component itself and its own placements stay.
 fn clear_history(s: &mut Session, sc: &Scope) {
     let d = s.doc_mut();
+    // An inserted import owns the component tree. Detach the root's import before deleting its
+    // history so the component, its placements and their joints survive.
+    for f in d.features.iter_mut().filter(|f| f.inserted && f.component == sc.comp && sc.inside.contains(&f.id)) {
+        f.inserted = false;
+    }
     for id in &sc.inside {
         // A sketch's own features went with it already.
         let _ = d.delete_feature(*id);
@@ -664,6 +669,8 @@ fn clear_history(s: &mut Session, sc: &Scope) {
             .is_none_or(|(c, folder)| !children.contains(&c) && (c != comp || folder == "bodies"))
     });
     let a = &mut d.assembly;
+    // The groups owned by the extracted tree held placements that leave this design.
+    a.rigid_groups.retain(|g| !sc.subtree.contains(&g.component));
     a.joints.retain(|j| !inner.contains(&j.a.occurrence) && !inner.contains(&j.b.occurrence));
     let joints: BTreeSet<u64> = a.joints.iter().map(|j| j.id).collect();
     a.links.retain(|l| joints.contains(&l.a) && joints.contains(&l.b));
