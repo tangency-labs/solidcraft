@@ -124,6 +124,8 @@ fn a_join_picked_by_hand_is_evaluated_ahead_for_ok() {
     if let Some(Kind::Extrude { distance, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
         *distance = "5 mm".into();
     }
+    checked(&mut h);
+    assert_eq!(op(&mut h), JOIN, "the window chooses Join for the block touching the cube");
     pick(&mut h, NEW);
     checked(&mut h);
     assert_eq!(op(&mut h), NEW);

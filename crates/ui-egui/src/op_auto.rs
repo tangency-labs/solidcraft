@@ -15,8 +15,9 @@
 //! - A Join the window does not choose (picked by hand, or with the preference off) is evaluated
 //!   ahead the same way, so OK takes it rather than running the boolean then (T-4536). An edit
 //!   is not.
-//! - The check starts once the inputs stand still for [`QUIET_MS`] (the first at once), and a
-//!   check for inputs since changed is asked to stop rather than run to its end (T-4536).
+//! - A check for inputs since changed is asked to stop rather than run to its end, and the new
+//!   inputs start once they stand still for [`QUIET_MS`] (T-4536). Inputs that change while
+//!   nothing runs start at once.
 //! - A window with Target Bodies takes the bodies the box shows, hidden or not
 //!   ([`crate::dialogs::targets`]). An Emboss with no Target Face takes only shown bodies: when
 //!   some bodies are hidden, the window names the shown ones as its `targets` ([`scope_targets`]).
@@ -97,9 +98,9 @@ pub fn start_new_body(app: &SolveApp, d: &mut Dialog) {
 /// What a check found, with the Join it evaluated when the material joins.
 type Found = (Option<Addition>, Option<solidcraft_engine::Evaluated>);
 
-/// How long a window's inputs stand still before its check starts, once they changed (T-4536):
-/// a value typed digit by digit costs one Join, not one per digit. The window's first inputs
-/// start at once.
+/// How long a window's inputs stand still before their check starts, when they changed while the
+/// check of the inputs before them still ran (T-4536): a value typed digit by digit costs one
+/// Join, not one per digit. Inputs that change while nothing runs start at once.
 const QUIET_MS: f64 = 250.0;
 
 /// How many checks for inputs since changed may still run, asked to stop (T-4536). Beyond them,
@@ -129,7 +130,7 @@ pub struct OpCheck {
     joined: Option<(Vec<(String, Value)>, u64, solidcraft_engine::Evaluated)>,
     /// Checks for inputs since changed, asked to stop: dropped once they end ([`DETACHED`]).
     detached: Vec<std::sync::mpsc::Receiver<Found>>,
-    /// The inputs last asked for and when they changed to them (ms), for [`QUIET_MS`].
+    /// Inputs waiting to stand still and when they changed to them (ms), for [`QUIET_MS`].
     inputs: Option<(u64, f64)>,
     /// Inputs are waiting to stand still before their check starts.
     waiting: bool,
@@ -197,9 +198,9 @@ impl OpCheck {
     }
 
     /// The finished check of `cmds` (`key`), or None while it runs or waits; one is started when
-    /// none runs and the inputs stood still for [`QUIET_MS`] (the window's first at once). A
-    /// check for older inputs is asked to stop and left behind (T-4536); with [`DETACHED`] of
-    /// them still running, it runs to its end first, and the latest inputs go next.
+    /// none runs. A check for older inputs is asked to stop and left behind, and the latest
+    /// inputs then wait to stand still for [`QUIET_MS`] (T-4536); with [`DETACHED`] of them
+    /// still running, the running one goes to its end first, and the latest inputs go next.
     fn result(
         &mut self,
         key: u64,
@@ -215,18 +216,23 @@ impl OpCheck {
         {
             return Some(result);
         }
-        let quiet = match self.inputs {
-            Some((k, since)) if k == key => now - since >= QUIET_MS,
-            // Inputs other than the last ones seen: the wait starts again. The window's first
-            // inputs don't wait.
-            previous => {
-                self.inputs = Some((key, now));
-                previous.is_none()
-            }
-        };
+        // Inputs that changed while their check still ran (a value being typed): that check is
+        // left behind, and the new inputs wait to stand still. Inputs that changed again while
+        // waiting wait again. Otherwise they start at once.
         if self.running.as_ref().is_some_and(|(k, ..)| *k != key) {
             self.detach();
+            if self.inputs.is_none_or(|(k, _)| k != key) {
+                self.inputs = Some((key, now));
+            }
         }
+        let quiet = match self.inputs {
+            Some((k, since)) if k == key => now - since >= QUIET_MS,
+            Some((_, since)) if now - since < QUIET_MS => {
+                self.inputs = Some((key, now));
+                false
+            }
+            _ => true,
+        };
         if self.running.is_none() {
             if quiet {
                 self.start(key, ahead(), cmds, revision, check);
