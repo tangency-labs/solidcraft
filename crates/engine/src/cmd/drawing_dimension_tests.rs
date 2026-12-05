@@ -1209,6 +1209,57 @@ fn an_ordinate_set_keeps_off_the_view_beside_its_own() {
     assert!(findings.iter().all(|f| f["kind"] != "overlapping_views"), "{check}");
 }
 
+/// An ordinate set is laid out among the views of its own sheet, so a view on another sheet leaves it
+/// as it is: the drawing's standing, which reads every sheet's views at once, still has it current.
+#[test]
+fn an_ordinate_set_kept_off_its_sheets_views_stays_current_beside_another_sheet() {
+    let (mut s, front, _) = the_block_beside(&[(NamedView::Top, [200.0, 195.0])]);
+    let kind = json!({"ordinate": {"origin": [0.0, 0.0, 20.0], "targets": [[60.0, 0.0, 20.0]], "direction": "horizontal"}});
+    let set = run(&mut s, ADD, json!({"view": ids::encode(front), "kind": kind, "offset_mm": 10.0}));
+    let set = ids::decode(set["dimension"].as_str().unwrap()).unwrap();
+    let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let stale = |s: &mut Session| {
+        let d = s.drawing("test").unwrap().clone();
+        crate::drawing_scene::standing(s, &d).annotations
+    };
+    run(&mut s, "drawing.scene", json!({"sheet": first}));
+    assert!(!stale(&mut s).contains(&set), "the set is out of date on its own sheet");
+    let other = run(&mut s, "drawing.sheet.add", json!({"name": "Other"}))["sheet"].clone();
+    run(&mut s, "drawing.view.base", json!({"sheet": other, "view": "right", "scale": "1:1", "position_mm": [200, 150]}));
+    run(&mut s, "drawing.scene", json!({"sheet": other}));
+    run(&mut s, "drawing.scene", json!({"sheet": first}));
+    assert!(!stale(&mut s).contains(&set), "a view on another sheet put the set out of date");
+}
+
+/// A set moved to keep off another view never leaves the paper: where no place on it is clear, it stays
+/// where it was and Check Drawing lists the view it is over. The block from the front 15 mm above the
+/// paper's bottom edge, with its top view 15 mm above it: 10 below, the set's numbers would run off the
+/// paper, and nearer above they still reach into the top view, so it stays 10 above.
+#[test]
+fn an_ordinate_set_kept_off_another_view_never_leaves_the_paper() {
+    let (mut s, front, others) = the_block_beside(&[(NamedView::Top, [200.0, 70.0])]);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"place": {"at": [200.0, 25.0]}}}));
+    let kind = json!({"ordinate": {"origin": [0.0, 0.0, 20.0], "targets": [[60.0, 0.0, 20.0]], "direction": "horizontal"}});
+    let set = run(&mut s, ADD, json!({"view": ids::encode(front), "kind": kind, "offset_mm": 10.0}));
+    let sheet = sheet_now(&s);
+    let (block, top) = (view_boundary(&sheet, front), view_boundary(&sheet, others[0]));
+    assert!((block.min.y - 15.0).abs() < 1e-6 && (top.min.y - block.max.y - 15.0).abs() < 1e-6, "{block:?} {top:?}");
+    let size = s.drawing("test").unwrap().sheets[0].sheet.size_mm().unwrap();
+    let paper = Aabb2 { min: Vec2::ZERO, max: size };
+    let drawn = drawn_box(&sheet, &set);
+    assert!(paper.contains(drawn.min) && paper.contains(drawn.max), "the set {drawn:?} leaves the paper {paper:?}");
+    let (leaders, _) = leaders_by_the_outline(&sheet, &set);
+    assert_eq!(leaders.len(), 2, "{leaders:?}");
+    for (start, _, _, end) in &leaders {
+        assert!((start.y - (block.max.y + GAP_MM)).abs() < 1e-6 && (end.y - (block.max.y + 10.0)).abs() < 1e-6, "{start:?} to {end:?}");
+    }
+    let check = run(&mut s, "drawing.check", json!({}));
+    let findings = check["findings"].as_array().cloned().unwrap_or_default();
+    assert!(findings.iter().all(|f| f["kind"] != "outside_sheet"), "{check}");
+    let over: Vec<_> = findings.iter().filter(|f| f["kind"] == "overlapping_views").map(|f| f["object"]["id"].clone()).collect();
+    assert_eq!(over, [set["dimension"].clone()], "{check}");
+}
+
 /// Where no place keeps a set off the views round its own, it stays where it was and Check Drawing lists
 /// it over the view it overlaps. The block from the front, with views 8 mm above it (from the top) and
 /// below it (from the bottom): 10 out on either side its line runs inside one, and even at 7 out (the
@@ -1625,7 +1676,7 @@ fn turned_plate(lobe: Option<f64>) -> (Session, u64) {
 /// about Y, drawn along its face normal, is 40 wide and 30 high, as the dimension picked between
 /// its end faces reads. Its box in the design's frame reaches 1.5 mm farther along the view's width
 /// than its end faces, which refused the width as a rounded side would be. A disc joined to one
-/// end, which does reach 5 mm past it, is still refused, by that 5 mm.
+/// end reaches 5 mm past it, to its arc's tangent.
 #[test]
 fn an_overall_size_reads_a_plate_turned_in_the_model_on_a_view_square_to_it() {
     let (mut s, view) = turned_plate(None);
@@ -1638,9 +1689,56 @@ fn an_overall_size_reads_a_plate_turned_in_the_model_on_a_view_square_to_it() {
     let height = add(&mut s, view, json!({"overall": {"body": "Box", "direction": "vertical"}}));
     reads(&height, 30.0, "30.00");
 
+    // The disc's arc, seen end-on, bounds it there: 20 + 20 + 5.
     let (mut lobed, view) = turned_plate(Some(5.0));
-    let e = refused(&mut lobed, json!({"view": ids::encode(view), "kind": {"overall": {"body": "Box"}}}));
-    assert!(e.contains("reaches 5.000 mm past"), "{e}");
+    let width = add(&mut lobed, view, json!({"overall": {"body": "Box"}}));
+    reads(&width, 45.0, "45.00");
+}
+
+/// An 80 x 40 x 10 mm plate along X, Y and Z from the origin, called Box, with a disc of radius 20
+/// joined at the middle of its +X end (a full-round end), and with `both` another at its -X end
+/// (a slot's outline); and a drawing of it, open, with its view from `named` at 1:1.
+fn round_ended_plate(both: bool, named: NamedView) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 10, "body_name": "Box"}));
+    let ends: &[f64] = if both { &[80.0, 0.0] } else { &[80.0] };
+    for x in ends {
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "base": [x, 20, 0], "operation": "join"}));
+    }
+    drawn_from(s, named)
+}
+
+/// An overall size goes to the tangent of a round where a round bounds the body (ASME Y14.5
+/// dimensions an overall size to the tangents of arcs): the plate with one full-round end is 100
+/// wide from its flat end to its arc's tangent, seen end-on from the top or as a silhouette from the
+/// front, and with both ends round 120 between the two arcs' tangents. It is saved as a `faces`
+/// dimension measured along the view's width, by the faces' names, and reads exactly. Its height
+/// in the top view is between its flat sides, as before. A shaft of radius 20 with a flat at
+/// x = 12 is 32 across from the flat to its arc's tangent.
+#[test]
+fn an_overall_size_reads_to_the_tangent_of_a_round_end() {
+    for (both, named, wide) in
+        [(false, NamedView::Top, 100.0), (false, NamedView::Front, 100.0), (true, NamedView::Top, 120.0), (true, NamedView::Front, 120.0)]
+    {
+        let (mut s, view) = round_ended_plate(both, named);
+        let width = add(&mut s, view, json!({"overall": {"body": "Box"}}));
+        reads(&width, wide, &format!("{wide:.2}"));
+        let saved = &width["record"]["kind"]["faces"];
+        assert_eq!((saved["direction"].clone(), width["exact"].clone()), (json!("horizontal"), json!(true)), "{both} {named:?}: {width}");
+        // It reads the same again, as the drawing finds it.
+        reads(&run(&mut s, INSPECT, json!({"dimension": width["dimension"]})), wide, &format!("{wide:.2}"));
+    }
+    let (mut s, view) = round_ended_plate(false, NamedView::Top);
+    let height = add(&mut s, view, json!({"overall": {"body": "Box", "direction": "vertical"}}));
+    reads(&height, 40.0, "40.00");
+    assert_eq!(height["record"]["kind"]["faces"]["direction"], json!("aligned"), "{height}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Shaft"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 60, "height": 12, "corner": [12, -30, -1], "operation": "cut", "targets": ["Shaft"]}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let across = add(&mut s, view, json!({"overall": {"body": "Shaft"}}));
+    reads(&across, 32.0, "32.00");
 }
 
 /// A length whose edge stops short of its body, where a corner is rounded, says so and where the

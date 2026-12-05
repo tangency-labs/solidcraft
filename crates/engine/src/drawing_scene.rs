@@ -602,9 +602,10 @@ pub fn sheet_id(drawing: &Drawing, named: &str, cmd: &str) -> Result<u64> {
     drawing.sheets.get(at).map(|sheet| sheet.id).ok_or_else(|| bad(cmd, format!("no sheet `{named}`")))
 }
 
-/// View `id` of `d`'s box and lines as its sheet draws them ([`built_sheet`]), centred on the view, and
-/// the boxes of the other views on its sheet from its centre ([`neighbours`]): each as the page last
-/// drew it while it would draw it so now ([`Cache::fresh`]), or else drawn now. What a dimension laid
+/// View `id` of `d`'s box and lines as its sheet draws them ([`built_sheet`]), centred on the view, as
+/// the page last drew them while it would draw them so now ([`Cache::fresh`]), or else drawn now; and
+/// the boxes of the other views on its sheet from its centre ([`neighbours`]), as the page last drew
+/// them ([`last_box`]). What a dimension laid
 /// out alone keeps clear of, as on its sheet ([`ViewShape`]). None when it can't be read.
 pub(crate) fn view_shape_now(s: &Session, d: &Drawing, id: u64) -> Option<ShapeNow> {
     let (boundary, lines) = drawn_now(s, d, id)?;
@@ -612,9 +613,18 @@ pub(crate) fn view_shape_now(s: &Session, d: &Drawing, id: u64) -> Option<ShapeN
     let boxes: Vec<(u64, Vec2, Option<Aabb2>)> = resolved_on(d, sheet)
         .ok()?
         .into_iter()
-        .map(|(other, _, centre)| (other, centre, if other == id { boundary } else { drawn_now(s, d, other).and_then(|(b, _)| b) }))
+        .map(|(other, _, centre)| (other, centre, if other == id { boundary } else { last_box(s, d, other) }))
         .collect();
-    Some(ShapeNow { boundary, lines, neighbours: neighbours(id, &boxes) })
+    Some(ShapeNow { boundary, lines, neighbours: neighbours(d, id, &boxes) })
+}
+
+/// View `id` of `d`'s box as the page last drew it, whether or not it would draw it so now: another
+/// view's, for a dimension laid out alone to keep off ([`neighbours`]). Never drawn here: drawing every
+/// view of a sheet for one dimension costs as much as the sheet. None when the page hasn't drawn it; the
+/// sheet lays the dimension out again among the boxes it draws.
+fn last_box(s: &Session, d: &Drawing, id: u64) -> Option<Aabb2> {
+    let cache = &s.drawing_scenes;
+    (cache.drawing == Some(d.id)).then(|| cache.views.get(&id).and_then(|entry| entry.drawn.boundary)).flatten()
 }
 
 /// View `id` of `d`'s box and lines as [`view_shape_now`] reads them.
@@ -655,18 +665,40 @@ impl ShapeNow {
 }
 
 /// The boxes of the views of `boxes` (each its id, its centre on the sheet and its box from there, or
-/// none) other than `view`, on paper from `view`'s centre, in `boxes`' order: what an ordinate set on
-/// `view` keeps off ([`ViewShape::neighbours`]), as Check Drawing compares them. None when `view` isn't
-/// among them.
-fn neighbours(view: u64, boxes: &[(u64, Vec2, Option<Aabb2>)]) -> Vec<Aabb2> {
+/// none) other than `view` and on its sheet of `d`, on paper from `view`'s centre, in `boxes`' order,
+/// and then the paper's surroundings ([`off_paper`]): what an ordinate set on `view` keeps off
+/// ([`ViewShape::neighbours`]), as Check Drawing compares views and holds dimensions to the paper.
+/// None when `view` isn't among them.
+fn neighbours(d: &Drawing, view: u64, boxes: &[(u64, Vec2, Option<Aabb2>)]) -> Vec<Aabb2> {
     let Some(&(_, centre, _)) = boxes.iter().find(|(id, ..)| *id == view) else { return Vec::new() };
-    let others = boxes.iter().filter(|(id, ..)| *id != view);
-    others.filter_map(|(_, at, b)| b.filter(|b| !b.is_empty()).map(|b| Aabb2 { min: b.min + (*at - centre), max: b.max + (*at - centre) })).collect()
+    let sheet = d.view(view).map(|v| v.sheet);
+    let others = boxes.iter().filter(|(id, ..)| *id != view && d.view(*id).map(|v| v.sheet) == sheet);
+    let mut out: Vec<Aabb2> = others
+        .filter_map(|(_, at, b)| b.filter(|b| !b.is_empty()).map(|b| Aabb2 { min: b.min + (*at - centre), max: b.max + (*at - centre) }))
+        .collect();
+    out.extend(sheet.and_then(|sheet| off_paper(d, sheet, centre)).into_iter().flatten());
+    out
+}
+
+/// How far past the paper's edges [`off_paper`]'s boxes reach: further than any sheet.
+const PAST_PAPER_MM: f64 = 1e5;
+
+/// Four boxes round sheet `sheet`'s paper, on paper from `centre`: off them, a thing lies on the paper,
+/// as Check Drawing holds a dimension to it. None when the sheet or its size can't be read.
+fn off_paper(d: &Drawing, sheet: u64, centre: Vec2) -> Option<[Aabb2; 4]> {
+    let size = crate::drawing_view::sheet(d, sheet, "drawing.scene").ok()?.sheet.size_mm().ok()?;
+    let (lo, hi, far) = (-centre, size - centre, PAST_PAPER_MM);
+    Some([
+        Aabb2 { min: Vec2::new(lo.x - far, lo.y - far), max: Vec2::new(lo.x, hi.y + far) },
+        Aabb2 { min: Vec2::new(hi.x, lo.y - far), max: Vec2::new(hi.x + far, hi.y + far) },
+        Aabb2 { min: Vec2::new(lo.x, lo.y - far), max: Vec2::new(hi.x, lo.y) },
+        Aabb2 { min: Vec2::new(lo.x, hi.y), max: Vec2::new(hi.x, hi.y + far) },
+    ])
 }
 
 /// [`neighbours`] of each of the views of `boxes`, by id.
-fn all_neighbours(boxes: &[(u64, Vec2, Option<Aabb2>)]) -> BTreeMap<u64, Vec<Aabb2>> {
-    boxes.iter().map(|(id, ..)| (*id, neighbours(*id, boxes))).collect()
+fn all_neighbours(d: &Drawing, boxes: &[(u64, Vec2, Option<Aabb2>)]) -> BTreeMap<u64, Vec<Aabb2>> {
+    boxes.iter().map(|(id, ..)| (*id, neighbours(d, *id, boxes))).collect()
 }
 
 /// The last drawn boundary relative to the view centre, when available for a thumbnail.
@@ -841,7 +873,7 @@ fn built_sheet(
     let wanted = dimensions_on(drawing, on.iter().map(|(id, ..)| *id));
     let group = |view: u64| on.binary_search_by_key(&view, |(id, ..)| *id).ok().and_then(|at| on.get(at)).map(|(_, v, _)| v.line_group.value);
     let boxes: Vec<_> = drawn.iter().map(|(id, centre, lines, _)| (*id, *centre, lines.boundary)).collect();
-    let near = all_neighbours(&boxes);
+    let near = all_neighbours(drawing, &boxes);
     let shape = |view: u64| {
         let neighbours = near.get(&view).map_or(&[][..], Vec::as_slice);
         drawn.iter().find(|(id, ..)| *id == view).map_or_else(ViewShape::default, |(_, _, lines, _)| lines.shape(neighbours))
@@ -3601,8 +3633,9 @@ impl Cache {
     ) -> Vec<Annotation> {
         let fresh = on.iter().filter(|(id, view, _)| self.fresh(*id, state, view));
         let serials: BTreeMap<u64, u64> = fresh.filter_map(|(id, ..)| self.views.get(id).map(|e| (*id, e.serial))).collect();
-        // An ordinate set laid out to keep off other views that have moved or changed since is read again.
-        let near = all_neighbours(&self.boxes(on));
+        // An ordinate set laid out to keep off other views that have moved or changed since, or among a
+        // paper of another size, is read again: its own sheet's (`on` may hold several sheets').
+        let near = all_neighbours(d, &self.boxes(on));
         let current = |record: &Annotation, serial: u64| {
             let kept_off = match record {
                 Annotation::Dimension(r) if keeps_off_views(r) => near.get(&r.view).map_or(&[][..], Vec::as_slice),
@@ -3988,7 +4021,7 @@ fn step_within(s: &mut Session, spent: &mut dyn FnMut() -> bool) -> bool {
     };
     match work {
         Next::View(id, view) => {
-            let near = neighbours(id, &s.drawing_scenes.boxes(&on));
+            let near = neighbours(&d, id, &s.drawing_scenes.boxes(&on));
             let done = job_for(s, &d, id, view.clone(), state.clone(), near).run();
             finish_view(s, done);
         }
@@ -4318,7 +4351,7 @@ pub fn begin(s: &mut Session) -> Option<Job> {
     let (d, on, state) = drawable(s)?;
     match next(s, &d, &on, &state)? {
         Next::View(id, view) => {
-            let near = neighbours(id, &s.drawing_scenes.boxes(&on));
+            let near = neighbours(&d, id, &s.drawing_scenes.boxes(&on));
             Some(Job(Work::View(job_for(s, &d, id, view.clone(), state, near))))
         }
         Next::PictureSetup(waiting) => picture_job(s, waiting, &state).map(|job| Job(Work::Picture(job))),
@@ -4459,7 +4492,7 @@ fn step_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, Vec2)], 
     let entry = s.drawing_scenes.views.get(&view);
     let frame = entry.and_then(|e| Some((e.drawn.frame?, e.view.line_group.value)));
     let view_serial = entry.map_or(0, |e| e.serial);
-    let near = neighbours(view, &s.drawing_scenes.boxes(on));
+    let near = neighbours(d, view, &s.drawing_scenes.boxes(on));
     let shape = |_| entry.map_or_else(ViewShape::default, |e| e.drawn.shape(&near));
     let lines = draw_dimensions(s, Some(&mut ViewSessions::new(s)), d, &these, |_| frame, shape, false);
     let cache = &mut s.drawing_scenes;
@@ -4506,7 +4539,7 @@ fn set_waiting_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, V
     }
     let cache = &s.drawing_scenes;
     let frame = |view: u64| cache.views.get(&view).and_then(|e| Some((e.drawn.frame?, e.view.line_group.value)));
-    let near = all_neighbours(&cache.boxes(on));
+    let near = all_neighbours(d, &cache.boxes(on));
     let shape = |view: u64| {
         let neighbours = near.get(&view).map_or(&[][..], Vec::as_slice);
         cache.views.get(&view).map_or_else(ViewShape::default, |e| e.drawn.shape(neighbours))

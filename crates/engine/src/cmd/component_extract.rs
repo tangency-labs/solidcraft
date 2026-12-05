@@ -2117,11 +2117,12 @@ mod tests {
         run(&mut s, "component.create", json!({"name": "Taller"}));
         run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 13}));
         run(&mut s, "component.activate", json!({"component": 0}));
-        // Nothing is grounded, so OnCopy floats until PinHold, the first joint, goes with Plate's
-        // history: then the copy holds still and Other is placed on it
+        // Nothing is grounded, and the solver places the copy's joint chain either way (holding
+        // one of its own where the design has it): OnCopy places Other before PinHold goes with
+        // Plate's history as it does after, so the swap moves nothing and warns of nothing (#26373).
         let out = run(&mut s, "component.extract", json!({"component": "Plate", "path": dir.join("plate.solidcraft")}));
         assert_eq!(out["copies"], json!([{"component": copy, "name": s.doc.components.iter().find(|c| c.id == copy).unwrap().name}]), "{out}");
-        assert!(out["warnings"].to_string().contains("the joints now place Other"), "{out}");
+        assert_eq!(out["warnings"], json!([]), "{out}");
         assert_eq!(run(&mut s, "component.copies", json!({"component": plate}))["copies"], out["copies"]);
         let shapes_before = shapes(&s);
 

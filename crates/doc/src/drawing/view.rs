@@ -585,6 +585,7 @@ pub struct ResolvedView {
     pub visual_style: Setting<VisualStyle>,
     pub reference_style: Setting<VisualStyle>,
     pub reference_hides_model: Setting<bool>,
+    /// Whether it draws tangent edges: the chain's, else the drawing's, else the default (hide).
     pub tangent_edges: Setting<TangentEdges>,
     /// The subtrees it draws: every body when None.
     pub occurrences: Setting<Option<OccurrencePaths>>,
@@ -1092,7 +1093,10 @@ impl Drawing {
             visual_style: or_default(&chain, |s| s.visual_style, defaults.visual_style),
             reference_style: or_default(&chain, |s| s.reference_style, defaults.reference_style),
             reference_hides_model: or_default(&chain, |s| s.reference_hides_model, defaults.reference_hides_model),
-            tangent_edges: or_default(&chain, |s| s.tangent_edges, defaults.tangent_edges),
+            tangent_edges: inherited(&chain, |s| s.tangent_edges).unwrap_or(match self.tangent_edges {
+                Some(value) => Setting { value, set_by: SetBy::Drawing },
+                None => Setting { value: defaults.tangent_edges, set_by: SetBy::Default },
+            }),
             occurrences: or_default(&chain, |s| s.occurrences.clone().map(Some), None),
             hide: or_default(&chain, |s| s.hide.clone().map(Some), None),
             hide_bodies: or_default(&chain, |s| s.hide_bodies.clone().map(Some), None),
