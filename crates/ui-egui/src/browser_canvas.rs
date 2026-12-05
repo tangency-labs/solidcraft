@@ -1766,11 +1766,11 @@ mod tests {
         assert!(super::hint_text_for_platform(&panel, false).contains("Ctrl+click"));
         panel.picked_both = true;
         assert_eq!(super::hint(&panel), "browser.trace_picked");
-        // The hint explains how to add and reactivate selections.
-        panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
-        assert!(super::hint_text(&panel).contains("2"), "{}", super::hint_text(&panel));
-        assert!(super::hint_text_for_platform(&panel, true).contains("Cmd+click"));
-        assert!(super::hint_text_for_platform(&panel, false).contains("Ctrl+click"));
+        for (mac, modifier) in [(true, "Cmd"), (false, "Ctrl")] {
+            let hint = super::hint_text_for_platform(&panel, mac);
+            assert!(hint.contains(&format!("{modifier}+click adds or removes a region")), "{hint}");
+            assert!(hint.contains("Shift follows the selection settings"), "{hint}");
+        }
     }
 
     #[test]
