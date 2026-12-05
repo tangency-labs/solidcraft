@@ -2,6 +2,8 @@
 
 This draft PR tracks development on an experimental branch. Penumbra is an opt-in image renderer. Switching the application default is a later migration milestone. The product goal is one image-rendering engine for stills and sequences, with the interactive CAD viewport remaining separate. Cycles and Substance are quality references, not parity claims for this draft.
 
+The [ordered delivery checklist](DELIVERY_BACKLOG.md) reflects the latest obligations, measured evidence, and release dependencies.
+
 ### Implemented / verified / pending
 
 | Area | Implemented | Verified | Pending |
