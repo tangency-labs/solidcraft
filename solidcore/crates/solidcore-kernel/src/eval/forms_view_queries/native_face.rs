@@ -1045,33 +1045,29 @@ impl PreparedFace {
         remaining: &mut usize,
         visible_box: &mut impl FnMut([[f64; 2]; 3], &mut usize) -> Result<bool>,
     ) -> Result<bool> {
-        if !region.crossing() || region.vertices().len() != 0 {
+        if !region.crossing() || region.vertices().next().is_some() {
             return Ok(false);
         }
         let rect = region.rect_bounds();
-        let screen_axis = match (rect[0] == rect[2], rect[1] == rect[3]) {
-            (true, false) => 0,
-            (false, true) => 1,
+        let (vertical, coordinate, along) = match (rect[0] == rect[2], rect[1] == rect[3]) {
+            (true, false) => (true, rect[0], [rect[1], rect[3]]),
+            (false, true) => (false, rect[1], [rect[0], rect[2]]),
             _ => return Ok(false),
         };
         screen::validate(region, remaining)?;
         self.qualify_join_bands(proj, region, remaining)?;
         for tile in &self.tiles {
-            for axis in 0..2 {
+            let [du, dv] = tile.degree;
+            for (along_u, degree, across) in [(true, du, dv), (false, dv, du)] {
                 spend(remaining, 1)?;
-                if tile.degree[axis] != 1 {
+                if degree != 1 {
                     continue;
                 }
-                spend(
-                    remaining,
-                    8 * tile.controls.len() * (tile.degree[1 - axis] + 2),
-                )?;
-                let mut local = [0.5; 2];
-                local[axis] = 0.0;
-                let a = enclosed_tile_value(tile, local)?;
-                local[axis] = 1.0;
-                let b = enclosed_tile_value(tile, local)?;
-                let level = |h| screen::line_level(proj, screen_axis, rect[screen_axis], h);
+                spend(remaining, 8 * tile.controls.len() * (across + 2))?;
+                let local = |t| if along_u { [t, 0.5] } else { [0.5, t] };
+                let a = enclosed_tile_value(tile, local(0.0))?;
+                let b = enclosed_tile_value(tile, local(1.0))?;
+                let level = |h| screen::line_level(proj, vertical, coordinate, h);
                 let (fa, fb) = (level(a), level(b));
                 if !((fa.hi < 0. && fb.lo > 0.) || (fb.hi < 0. && fa.lo > 0.)) {
                     continue;
@@ -1087,13 +1083,19 @@ impl PreparedFace {
                 let Some(box_) = screen::project_bounds(proj, std::iter::once(h))? else {
                     continue;
                 };
-                let other = 1 - screen_axis;
-                if box_[other] < rect[other] || box_[other + 2] > rect[other + 2] {
+                let footprint = if vertical {
+                    [box_[1], box_[3]]
+                } else {
+                    [box_[0], box_[2]]
+                };
+                if footprint[0] < along[0] || footprint[1] > along[1] {
                     continue;
                 }
-                let params = std::array::from_fn::<_, 2, _>(|i| {
-                    let [lo, hi] = tile.uv[i].map(Interval::point);
-                    pair(lo, hi, if i == axis { t } else { Interval::point(0.5) })
+                let half = Interval::point(0.5);
+                let weights = if along_u { [t, half] } else { [half, t] };
+                let params = zip(tile.uv, weights, |range, weight| {
+                    let [lo, hi] = range.map(Interval::point);
+                    pair(lo, hi, weight)
                 });
                 if params.iter().any(|r| !r.is_finite())
                     || !self.trim_clear(params.map(Interval::pair), remaining)?

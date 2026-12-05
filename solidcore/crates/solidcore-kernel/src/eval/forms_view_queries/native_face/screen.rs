@@ -94,27 +94,40 @@ pub fn project_hull(
     Ok(Some(result))
 }
 
-fn clip_coordinate(proj: &Proj, world: [Interval; 4], row: usize) -> Interval {
+fn clip_coordinate(proj: &Proj, world: [Interval; 4], row: impl Fn([f64; 4]) -> f64) -> Interval {
     world
         .into_iter()
         .zip(proj.matrix)
-        .fold(Interval::ZERO, |s, (v, column)| s.add(v.scale(column[row])))
+        .fold(Interval::ZERO, |s, (v, column)| s.add(v.scale(row(column))))
 }
 
 // Homogeneous numerator of (screen[axis] - coordinate). A zero with positive
 // clip weight is exactly on the user's line, regardless of perspective.
 pub(super) fn line_level(
     proj: &Proj,
-    axis: usize,
+    vertical: bool,
     coordinate: f64,
     world: [Interval; 4],
 ) -> Interval {
-    let half = f64::from(proj.size[axis]) * 0.5;
-    let centre = Interval::point(f64::from(proj.origin[axis])).sub(Interval::point(-half));
+    let (size, origin, clip) = if vertical {
+        (
+            proj.size[0],
+            proj.origin[0],
+            clip_coordinate(proj, world, |c| c[0]),
+        )
+    } else {
+        (
+            proj.size[1],
+            proj.origin[1],
+            clip_coordinate(proj, world, |c| c[1]),
+        )
+    };
+    let half = f64::from(size) * 0.5;
+    let centre = Interval::point(f64::from(origin)).sub(Interval::point(-half));
     centre
         .sub(Interval::point(coordinate))
-        .mul(clip_coordinate(proj, world, 3))
-        .add(clip_coordinate(proj, world, axis).scale(if axis == 0 { half } else { -half }))
+        .mul(clip_coordinate(proj, world, |c| c[3]))
+        .add(clip.scale(if vertical { half } else { -half }))
 }
 
 /// Positive clip weights make the projection of the rational patch a convex
@@ -138,9 +151,9 @@ pub(super) fn project_bounds(
         if world.iter().any(|v| !v.is_finite()) || world[3].lo < f64::MIN_POSITIVE {
             return Err("invalid Form surface projection coefficients".into());
         }
-        let cx = clip_coordinate(proj, world, 0);
-        let cy = clip_coordinate(proj, world, 1);
-        let cw = clip_coordinate(proj, world, 3);
+        let cx = clip_coordinate(proj, world, |c| c[0]);
+        let cy = clip_coordinate(proj, world, |c| c[1]);
+        let cw = clip_coordinate(proj, world, |c| c[3]);
         let near = world[3].scale(1e-9);
         if cw.hi <= near.lo {
             behind = true;
