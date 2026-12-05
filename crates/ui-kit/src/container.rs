@@ -255,10 +255,11 @@ impl BackingTooltipExt for egui::Response {
         let mut tip = egui::Tooltip::for_enabled(&self);
         let style = self.ctx.global_style();
         let font = egui::TextStyle::Body.resolve(&style);
-        let long = tip.popup.is_open() && self.ctx.fonts_mut(|fonts| {
-            let line_height = fonts.row_height(&font);
-            fonts.layout(text.text().to_owned(), font, style.visuals.text_color(), style.spacing.tooltip_width).size().y > 2.0 * line_height
-        });
+        let long = tip.popup.is_open()
+            && self.ctx.fonts_mut(|fonts| {
+                let line_height = fonts.row_height(&font);
+                fonts.layout(text.text().to_owned(), font, style.visuals.text_color(), style.spacing.tooltip_width).size().y > 2.0 * line_height
+            });
         // Paragraphs below a form row can obscure its footer. Prefer the space above
         // the field, then its sides; retain native placement for short hints.
         if long {
