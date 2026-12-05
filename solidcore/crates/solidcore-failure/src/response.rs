@@ -15,7 +15,10 @@ pub enum Response {
     Sized,
     /// The caller stopped the work: cancelled, or out of the fuel it gave.
     Stopped,
-    /// Not classed. The caller shows the message and offers nothing.
+    /// Not classed: the kind gives no guidance on what to do. A kernel caller asks the error
+    /// first, whether it is a port failure and what its causes are: a solve that asks its
+    /// caller to prepare geometry is one to act on, not to show. An ordinary unclassed error is
+    /// shown with no way out offered.
     Unclassed,
 }
 

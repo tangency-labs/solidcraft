@@ -759,14 +759,12 @@ mod tests {
         }
         assert_eq!(in_use, PINNED.len(), "every kind has its row");
         // the enum as written, so a kind left out of the pinned table (and so out of the
-        // registry) fails too
-        let body = include_str!("kind.rs")
-            .split_once("pub enum ErrorKind {")
-            .and_then(|(_, rest)| rest.split_once("\n}\n"))
-            .expect("the enum")
-            .0;
-        let written: Vec<(&str, u16)> = body
+        // registry) fails too; read by lines, so a CRLF checkout reads the same
+        let written: Vec<(&str, u16)> = include_str!("kind.rs")
             .lines()
+            .skip_while(|l| l.trim_end() != "pub enum ErrorKind {")
+            .skip(1)
+            .take_while(|l| l.trim_end() != "}")
             .map(str::trim)
             .filter(|l| !l.starts_with("//"))
             .filter_map(|l| l.strip_suffix(',')?.split_once(" = "))
