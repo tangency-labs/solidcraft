@@ -494,10 +494,11 @@ pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool 
 
 /// Draw the dialog when it is open. Called once per frame.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
-    // Completions are offered only under a focused text box; gathering them evaluates every
-    // parameter, so a design changing command after command (an agent building over MCP)
-    // does not pay for it on every change while nobody is typing.
-    if app.params.is_some() || ctx.memory(|m| m.focused().is_some()) {
+    // Completions are offered only when the Parameters dialog is open or a focused expression
+    // box actually wants suggestions (not when a viewport pick focuses a numeric+unit box like
+    // `2 mm`, #24011), so picking or agent commands do not evaluate every parameter unnecessarily.
+    let requested = ctx.data(|d| d.get_temp::<u64>(needs_completions_id())).is_some_and(|frame| frame == ctx.cumulative_frame_nr());
+    if app.params.is_some() || requested {
         publish(app, ctx);
     }
     let Some(mut d) = app.params.take() else { return };
@@ -1765,7 +1766,9 @@ pub struct Suggestion {
 
 #[derive(Clone, Default)]
 struct Cache {
-    revision: u64,
+    doc: std::sync::Weak<solidcraft_engine::doc::Document>,
+    doc_revision: u64,
+    state: std::sync::Weak<solidcraft_engine::doc::ModelState>,
     all: Arc<Vec<Suggestion>>,
     /// How many parameters Down arrow lists (`Prefs::parameter_list_rows`).
     every: usize,
@@ -1775,15 +1778,113 @@ fn cache_id() -> egui::Id {
     egui::Id::unique("sc_param_completions")
 }
 
+fn needs_completions_id() -> egui::Id {
+    egui::Id::unique("sc_param_completions_needed")
+}
+
+/// Ask [`show`] to publish completions at the end of this frame for a focused expression box
+/// that actually wants suggestions (#24011). Requests a repaint when the cache is not yet built.
+pub(crate) fn request_completions(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(needs_completions_id(), frame));
+    if ctx.data(|d| d.get_temp::<Cache>(cache_id())).is_none() {
+        ctx.request_repaint();
+    }
+}
+
+fn cache_current(app: &SolveApp, ctx: &egui::Context) -> bool {
+    let doc_revision = app.session.doc_revision();
+    let doc_weak = Arc::downgrade(&app.session.doc);
+    let state = app.session.model.state();
+    let state_weak = Arc::downgrade(&state);
+    let every =
+        usize::from(app.preferences.parameter_list_rows.clamp(*crate::prefs::PARAMETER_LIST_ROWS.start(), *crate::prefs::PARAMETER_LIST_ROWS.end()));
+    ctx.data(|d| d.get_temp::<Cache>(cache_id())).is_some_and(|c| {
+        c.doc_revision == doc_revision
+            && c.every == every
+            && std::sync::Weak::ptr_eq(&c.doc, &doc_weak)
+            && std::sync::Weak::ptr_eq(&c.state, &state_weak)
+    })
+}
+
+/// Evict any stale completion cache before dialogs run, and populate it early when a focused text
+/// box receives identifier-editing or caret-moving input (`Text`, `ImeEvent::Commit`, `Paste`,
+/// `Ctrl+Space`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `Backspace`, `Delete`),
+/// so a cold cache still opens its popup on that very frame and never misses a next-frame `Tab`
+/// or `Enter` completion (#24011).
+pub(crate) fn publish_if_typing(app: &mut SolveApp, ctx: &egui::Context) {
+    let (popup_open, popup_accepting) = crate::expression_complete::open_state(ctx);
+    if !cache_current(app, ctx) {
+        if popup_accepting {
+            // Keep the displayed list through this frame so an accepted Tab/Enter applies the
+            // exact row the user saw; `publish_if_requested` refreshes it after the editor runs.
+            return;
+        } else if popup_open {
+            publish(app, ctx);
+        } else {
+            ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+        }
+    }
+    if ctx.memory(|m| m.focused().is_none()) {
+        return;
+    }
+    let typing = crate::expression_complete::explicit_open(ctx)
+        || ctx.input(|i| {
+            i.raw.events.iter().any(|e| match e {
+                egui::Event::Text(t) | egui::Event::Ime(egui::ImeEvent::Commit(t)) => t.chars().any(|c| c.is_alphabetic() || c == '_'),
+                egui::Event::Paste(_) => true,
+                egui::Event::Key { key: egui::Key::Space, pressed: true, modifiers, .. } if modifiers.ctrl => true,
+                egui::Event::Key {
+                    key:
+                        egui::Key::ArrowDown
+                        | egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight
+                        | egui::Key::Home
+                        | egui::Key::End
+                        | egui::Key::Backspace
+                        | egui::Key::Delete,
+                    pressed: true,
+                    ..
+                } => true,
+                _ => false,
+            })
+        });
+    if typing {
+        publish(app, ctx);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod publish_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
+}
+
 /// Keep the completion list (parameters, functions, constants, units) for this revision of the
 /// design where expression boxes can reach it. Called once per frame.
 pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
-    let rev = app.session.revision;
-    let every =
-        usize::from(app.preferences.parameter_list_rows.clamp(*crate::prefs::PARAMETER_LIST_ROWS.start(), *crate::prefs::PARAMETER_LIST_ROWS.end()));
-    if ctx.data(|d| d.get_temp::<Cache>(cache_id())).is_some_and(|c| c.revision == rev && c.every == every) {
+    if cache_current(app, ctx) {
         return;
     }
+    let doc_revision = app.session.doc_revision();
+    let doc_weak = Arc::downgrade(&app.session.doc);
+    let state = app.session.model.state();
+    let state_weak = Arc::downgrade(&state);
+    let every =
+        usize::from(app.preferences.parameter_list_rows.clamp(*crate::prefs::PARAMETER_LIST_ROWS.start(), *crate::prefs::PARAMETER_LIST_ROWS.end()));
+    #[cfg(test)]
+    publish_count::record();
     let mut all: Vec<Suggestion> = Vec::new();
     // Every name (no prefix), then the units, which are offered only after a letter is typed:
     // once for each letter a unit starts with.
@@ -1808,7 +1909,9 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
     }
-    ctx.data_mut(|d| d.insert_temp(cache_id(), Cache { revision: rev, all: Arc::new(all), every }));
+    ctx.data_mut(|d| {
+        d.insert_temp(cache_id(), Cache { doc: doc_weak, doc_revision, state: state_weak, all: Arc::new(all), every });
+    });
 }
 
 /// The identifier being typed before `cursor` (chars) and where it starts.
@@ -1872,10 +1975,10 @@ pub(crate) fn exact_token(ctx: &egui::Context, word: &str) -> bool {
     all.iter().any(|s| s.text == word)
 }
 
-/// Is `word` a unit (`mm`, `in`, `deg`, ...)?
-pub(crate) fn unit_token(ctx: &egui::Context, word: &str) -> bool {
-    let all = ctx.data(|d| d.get_temp::<Cache>(cache_id())).map(|c| c.all).unwrap_or_default();
-    all.iter().any(|s| s.kind == "unit" && s.text == word)
+/// Is `word` a unit (`mm`, `in`, `deg`, ...)? Checked directly against the static unit table so
+/// numeric+unit boxes (`2 mm`) never need the parameter completion cache to recognise their unit.
+pub(crate) fn unit_token(_ctx: &egui::Context, word: &str) -> bool {
+    !word.is_empty() && expr::UNITS.iter().any(|(u, _, _)| *u == word)
 }
 
 /// Offer keyboard and pointer completions under a focused expression box, and step a plain
@@ -4544,5 +4647,91 @@ mod tests {
         let after_visible: Vec<&Row> = after.iter().collect();
         let after_sections = sections(&after_visible, ui_kit::Sort::Listed);
         assert!(after_sections.groups.iter().any(|(g, m)| *g == "Sketch1" && m.iter().any(|r| r.name == demoted.name)));
+    }
+
+    /// #24011: opening Fillet and focusing its default `2 mm` Radius box after a viewport click,
+    /// and changing selection/visibility/active component without changing the document, must not
+    /// rebuild the full parameter completion list.
+    #[test]
+    fn fillet_pick_and_view_changes_do_not_rebuild_parameter_completions() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name": "wall", "expression": "3 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"})).unwrap();
+        h.app.run("component.create", json!({"name": "Sub"})).unwrap();
+        h.settle();
+        let _ = publish_count::take();
+
+        // Open Fillet (whose Radius box holds `2 mm`) and pick an edge via a real viewport click.
+        h.step(&json!({"start": "solid.fillet"})).unwrap();
+        h.settle();
+        h.step(&json!({"click": {"world": [20.0, 0.0, 20.0]}})).unwrap();
+        h.frames(3);
+        let picked = h.app.dialog.as_ref().map_or(0, |d| d.inputs.first().map_or(0, |i| i.items.len()));
+        assert_eq!(picked, 1, "viewport click must pick the top-front edge for Fillet");
+        assert_eq!(
+            publish_count::take(),
+            0,
+            "picking an edge for Fillet and focusing its default `2 mm` Radius box must not rebuild parameter completions"
+        );
+
+        // Moving the caret inside an existing expression (`2 * i |` -> Left exposes `i`, which is
+        // not a registered unit) on a cold cache must populate completions before dialogs run so
+        // next-frame Tab accepts `inner` and produces the valid expression `2 * inner `.
+        h.app.run("parameters.add", json!({"name": "inner", "expression": "4 mm"})).unwrap();
+        if let Some(d) = h.app.dialog.as_mut() {
+            if let crate::dialogs::Kind::Fillet { radius, .. } = &mut d.kind {
+                *radius = "2 * i ".to_string();
+            }
+            d.restore_value_focus = true;
+        }
+        h.frames(2);
+        h.step(&json!({"key": "End"})).unwrap();
+        h.ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+        let _ = publish_count::take();
+        h.step(&json!({"key": "ArrowLeft"})).unwrap();
+        assert_eq!(publish_count::take(), 1, "caret movement inside a focused expression builds completions on a cold cache");
+        h.step(&json!({"key": "Tab"})).unwrap();
+        h.frames(1);
+        let after_caret = h.app.dialog.as_ref().and_then(|d| match &d.kind {
+            crate::dialogs::Kind::Fillet { radius, .. } => Some(radius.clone()),
+            _ => None,
+        });
+        assert_eq!(after_caret.as_deref(), Some("2 * inner "), "next-frame Tab after ArrowLeft on a cold cache must accept `inner`");
+
+        // Reset the cache and verify typing a prefix into a cold-cache Radius box and pressing Tab
+        // on the very next frame completes `wall` (no dropped first completion on cold cache, #24011).
+        h.ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+        if let Some(d) = h.app.dialog.as_mut() {
+            if let crate::dialogs::Kind::Fillet { radius, .. } = &mut d.kind {
+                radius.clear();
+            }
+            d.restore_value_focus = true;
+        }
+        h.frames(2);
+        let _ = publish_count::take();
+        h.step(&json!({"text": "wa"})).unwrap();
+        assert_eq!(publish_count::take(), 1, "typing an identifier builds completions once");
+        assert!(suggestions(&h.ctx, "wa").iter().any(|s| s.text == "wall"));
+        h.step(&json!({"key": "Tab"})).unwrap();
+        h.frames(1);
+        let radius = h.app.dialog.as_ref().and_then(|d| match &d.kind {
+            crate::dialogs::Kind::Fillet { radius, .. } => Some(radius.as_str()),
+            _ => None,
+        });
+        assert_eq!(radius, Some("wall"), "next-frame Tab must accept the first completion even from a cold cache");
+
+        // Bumping session.revision via active component / visibility changes must keep the cached list.
+        h.app.run("component.activate", json!({"component": "Sub"})).unwrap();
+        h.frames(3);
+        h.app.run("browser.visibility", json!({"items": ["Block"], "visible": false})).unwrap();
+        h.frames(3);
+        assert_eq!(publish_count::take(), 0, "activation and visibility changes must not invalidate the parameter completion cache");
+
+        // Changing the document's parameters must invalidate the cache on the next completion request.
+        h.app.run("parameters.add", json!({"name": "width_new", "expression": "5 mm"})).unwrap();
+        h.frames(3);
+        assert_eq!(publish_count::take(), 1, "document edit invalidates completion cache for an active query");
+        assert!(suggestions(&h.ctx, "width_n").iter().any(|s| s.text == "width_new"));
     }
 }

@@ -129,6 +129,9 @@ fn connect_assistants() -> Vec<String> {
         return vec!["solidcraft-cli was not found next to SolidCraft; run `solidcraft-cli mcp setup` from a terminal.".into()];
     };
     let cli = cli.canonicalize().unwrap_or(cli).to_string_lossy().trim_start_matches(r"\\?\").to_owned();
+    let Some(cli) = setup::lasting_cli(&cli) else {
+        return vec![setup::NO_LASTING_CLI.into()];
+    };
     match setup::setup(&[], &setup::Env::from_process(), &cli) {
         Ok((lines, _)) => lines,
         Err(e) => vec![e],
