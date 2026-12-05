@@ -11,9 +11,9 @@
 #        packaging/macos/package.sh --build-only <rust-target>
 #
 # --build-only builds just that target (aarch64-apple-darwin or x86_64-apple-darwin) and stops,
-# so the release workflow can build the two halves of the universal binary on separate runners;
-# a later `--arch universal --skip-build` run joins the binaries it finds under
-# $CARGO_TARGET_DIR/<target>/release/ and packages them.
+# so the release workflow can build each architecture on its own runner; a later
+# `--arch <arch> --skip-build` run (or `--arch universal`, which joins both) packages the binaries it
+# finds under $CARGO_TARGET_DIR/<target>/release/.
 #
 # Signing: with --sign, MACOS_SIGN_IDENTITY (a "Developer ID Application: ..." name or its SHA-1
 # hash, found in the keychain) signs the app, the CLI and the DMG with the hardened runtime and a

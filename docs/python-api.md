@@ -223,7 +223,7 @@ Windows. Its `python` job ([releasing.md](releasing.md#python-packages)) makes:
 - **The CLI archives the client downloads**: each platform's released `solidcraft-cli` alone, taken
   from its package rather than rebuilt (the same, signed bytes), with the licence files:
   `solidcraft-cli-<version>-linux-<arch>.tar.gz`, `-freebsd-x86_64.tar.gz`,
-  `-windows-<arch>.zip`. macOS has its notarized `solidcraft-cli-<version>-macos-universal.zip`
+  `-windows-<arch>.zip`. macOS has its notarized `solidcraft-cli-<version>-macos-<arch>.zip`
   already. They are release assets, so `SHA256SUMS.txt` lists them.
 - **Versions** follow PEP 440: `0.52.0`, `0.52.0rc1`, and `0.52.0.dev<date><run><attempt>` for a
   nightly. The bindings keep the release's own version (`RELEASE` in `_generated`), which names the
