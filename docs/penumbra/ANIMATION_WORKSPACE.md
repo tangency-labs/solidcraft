@@ -26,3 +26,48 @@ The initial Opus output preset is one minute at 24 fps and 3840 × 2160, or 1,44
 Run `node --test tools/penumbra/animation_workspace.test.mjs`. The transport-neutral model in `tools/penumbra/animation_workspace.mjs` uses exact integer frame/fps pairs and a half-open sequence. Explode-open ends at full separation; open-and-return requires an even frame count, reaches full separation at its exact middle frame, and omits the duplicate assembled endpoint. The model rejects a stale document/track/render revision, ambiguous selections and unnecessary Final export. The Final qualification record is an adapter seam, **not** a new RPC or a capability request: the trusted adapter must obtain the scoped grant from actual native preflight. It is not safe to accept the record from untrusted input. The separate receipt check refuses partial, misordered, wrong-revision, wrong-format or hash-mismatched sequences.
 
 There is no new workspace registration, timeline widget, document serialization, motion evaluator adapter, encoder, or delivered video in this slice. Native pose/lights integration, per-frame job binding, disk/renderer preflight and real cancellation need desktop wiring and an authentic short Opus proof before the 4K run. Keep image quality gates separate from storyboard checks.
+
+
+## Opus storyboard frame binding
+
+`tools/penumbra/animation_opus_frames.py ORIGINAL.json OPUS-V.sc NATIVE-READBACK.json`
+reuses the authored-scene and storyboard audits. Each sample has an exact
+frame/time pair and SHA-256 identity over its evaluated camera, light and
+occurrence-motion payload. The clip binds the captured scene, complete saved
+settings, sampled timeline and frame rate. The command emits only aggregate
+evidence; it never saves, stages or submits a project.
+
+A camera/light-only sample lowers to the existing inline `settings` form
+of `render.preflight` and `render.start`. It changes only the frame's
+dimensions, saved camera orbit/target and the selected rectangular light's
+`center` and `radiance`. The gain is applied to linear RGB radiance, not
+sent as an extra RPC field. Other lights, materials, aging, coatings and raw
+EXR options are preserved. Samples requiring object motion explicitly refuse
+this direct path until the native scene adapter can stage them. Vehicle motion
+carries the perimeter route's chassis position and full local axes, bound to
+nine stable target records. The seven rotor candidates carry phase only:
+their pivot and final transforms are a native staging task, not part of this
+qualification.
+
+In the 701-body private M2 diagnostic/archive readback, all 1,440 4K samples
+bind deterministically, 504 lower to an ordinary camera/light-only request,
+and 936 refuse direct submission because they require occurrence staging.
+These are not results for the latest expanded Opus V or an animation render.
+
+Run `python3 tools/penumbra/animation_opus_frames_tests.py` for direct
+frame-lowering tests, including wrong-light, stale payload and accidental
+static-motion submission controls.
+
+### First authentic native preflight
+
+The Radeon tiled Final host received frame 310 through
+`Session::execute("render.preflight", ...)` using the inline saved job.
+The named reference fails at the existing glass/opaque intersection
+(indices 233/238), as do the light-only, orbit-only and 4K-dimensions-only
+controls. Changing the camera target alone fails at both 1280 × 720 and
+3840 × 2160 on retained chassis triangle 1027
+(`Chassis - graphite ceramic`). The changed target is therefore a
+separate capture-representation problem to investigate, not a reason to
+ignore bad triangles or to move the camera away from the problem.
+No geometry edits or occurrence transforms were applied, no job was
+started, and the archive bytes and in-memory document identity were unchanged.
