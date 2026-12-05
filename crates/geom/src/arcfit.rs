@@ -5,12 +5,14 @@
 //! keeps smooth curves this way with far fewer pieces than a chord polyline of the same
 //! tolerance: a biarc's error falls with the cube of its length, a chord's with the square.
 //!
-//! Each fit is proved, not sampled: on every candidate span the curve's homogeneous Bernstein
-//! controls bound, over the whole span, how far it lies from each arc's circle (|B - c|^2 - r^2 is
-//! a polynomial in the curve's parameter) and on which side of each arc's end rays it lies, cell
-//! by cell in parameter order; the pieces are accepted only when they start and end where the
-//! curve does, every cell is within the tolerance of the piece it is given, and the cells take
-//! the pieces in order (`certified`).
+//! Each candidate span is checked one of two ways, as the caller asks. Sampled (`fit_arcs`, and
+//! `fit_arcs_within` with `certify` off, what Certify Geometry off asks for): the span's samples
+//! near the pieces and the pieces' quarter points near the span. Proved (`certify` on): the
+//! curve's homogeneous Bernstein controls bound, over the whole span, how far it lies from each
+//! arc's circle (|B - c|^2 - r^2 is a polynomial in the curve's parameter) and on which side of each
+//! arc's end rays it lies, cell by cell in parameter order; the pieces are accepted only when they
+//! start and end where the curve does, every cell is within the tolerance of the piece it is
+//! given, and the cells take the pieces in order (`certified`).
 
 use crate::prelude::*;
 use std::f64::consts::{PI, TAU};
@@ -22,13 +24,12 @@ use solidcraft_math::MAX_BEZIER_DEGREE;
 pub const MAX_FIT_PIECES: usize = 2048;
 /// Deepest subdivision of one segment.
 const MAX_DEPTH: u32 = 30;
-/// Samples inside a span read for its size ([`Span::span_extent`]).
+/// Samples inside each candidate span that must lie within the tolerance when the fit is sampled.
 const SAMPLES: usize = 12;
 /// Deepest halving of a span's parameter while proving its pieces ([`certified`]).
 const MAX_CELL_DEPTH: u32 = 12;
 
 /// Distance from `p` to a line or arc segment (other segments: to their closest point).
-#[cfg(test)]
 fn dist_to(s: &Seg2, p: Vec2) -> f64 {
     match *s {
         Seg2::Line { a, b } => {
@@ -135,12 +136,15 @@ pub trait Seg2ArcFit {
     /// Lines and circular arcs that follow the segment within `tol` (mm), in order, the first
     /// starting at the segment's start and the last ending at its end; consecutive pieces share
     /// their end points and tangents. Lines and arcs come back unchanged. `None` when the
-    /// segment is not finite or would need more than [`MAX_FIT_PIECES`] pieces.
+    /// segment is not finite or would need more than [`MAX_FIT_PIECES`] pieces. Checked by sampling
+    /// ([`Seg2ArcFit::fit_arcs_within`] with `certify` off).
     fn fit_arcs(&self, tol: f64) -> Option<Vec<Seg2>>;
-    /// [`Seg2ArcFit::fit_arcs`] with at most `cap` pieces, or with no limit for `None`: a fit
-    /// that must never be refused for its size (a weld along a long, wiggly sketch spline) takes
-    /// `None`. `None` comes back only for a segment that is not finite or cannot be fitted at all.
-    fn fit_arcs_within(&self, tol: f64, cap: Option<usize>) -> Option<Vec<Seg2>>;
+    /// [`Seg2ArcFit::fit_arcs`] with at most `cap` pieces, or with no limit for `None` (a fit that
+    /// must never be refused for its size, a weld along a long, wiggly sketch spline), each span
+    /// proved within `tol` when `certify` is on (Certify Geometry: the kernel's rigor is
+    /// certified) and sampled when it is off. `None` comes back only for a segment that is not
+    /// finite, cannot be fitted at all, or needs more than `cap` pieces.
+    fn fit_arcs_within(&self, tol: f64, cap: Option<usize>, certify: bool) -> Option<Vec<Seg2>>;
 }
 
 impl Seg2ArcFit for Seg2 {
@@ -148,9 +152,9 @@ impl Seg2ArcFit for Seg2 {
         matches!(self, Seg2::Line { .. } | Seg2::Arc { .. })
     }
     fn fit_arcs(&self, tol: f64) -> Option<Vec<Seg2>> {
-        self.fit_arcs_within(tol, Some(MAX_FIT_PIECES))
+        self.fit_arcs_within(tol, Some(MAX_FIT_PIECES), false)
     }
-    fn fit_arcs_within(&self, tol: f64, cap: Option<usize>) -> Option<Vec<Seg2>> {
+    fn fit_arcs_within(&self, tol: f64, cap: Option<usize>, certify: bool) -> Option<Vec<Seg2>> {
         if self.is_line_or_arc() {
             return Some(vec![*self]);
         }
@@ -176,7 +180,7 @@ impl Seg2ArcFit for Seg2 {
                 continue;
             }
             let fit = match (self.tangent_out(t0, t1), self.tangent_in(t0, t1)) {
-                (Some(d0), Some(d1)) => biarc(p0, d0, p1, d1).filter(|arcs| self.within(arcs, t0, t1, tol)),
+                (Some(d0), Some(d1)) => biarc(p0, d0, p1, d1).filter(|arcs| self.within(arcs, t0, t1, tol, certify)),
                 _ => None,
             };
             match fit {
@@ -195,7 +199,7 @@ impl Seg2ArcFit for Seg2 {
                     // Too fine to split further (a cusp): the chord is within the tolerance
                     // here or nothing is.
                     let chord = [Seg2::Line { a: p0, b: p1 }];
-                    if !self.within(&chord, t0, t1, tol) {
+                    if !self.within(&chord, t0, t1, tol, certify) {
                         return None;
                     }
                     out.push(chord[0]);
@@ -221,8 +225,11 @@ trait Span {
     fn tangent_in(&self, t0: f64, t1: f64) -> Option<Vec2>;
     /// Largest distance of the span's sample points from its start (a loop's size).
     fn span_extent(&self, t0: f64, t1: f64) -> f64;
-    /// Do `pieces` follow the span `t0..t1` within `tol` both ways? Proved ([`certified`]).
-    fn within(&self, pieces: &[Seg2], t0: f64, t1: f64, tol: f64) -> bool;
+    /// Do `pieces` follow the span `t0..t1` within `tol` both ways? Proved ([`certified`]) when
+    /// `certify` is on, sampled when it is off.
+    fn within(&self, pieces: &[Seg2], t0: f64, t1: f64, tol: f64, certify: bool) -> bool;
+    /// Distance from `q` to the span `t0..t1` (closest sample, then Newton steps).
+    fn dist_on_span(&self, q: Vec2, t0: f64, t1: f64, samples: &[Vec2]) -> f64;
 }
 
 impl Span for Seg2 {
@@ -236,11 +243,45 @@ impl Span for Seg2 {
         let p0 = self.point_at(t0);
         (1..=SAMPLES).map(|i| self.point_at(t0 + (t1 - t0) * i as f64 / (SAMPLES + 1) as f64).dist(p0)).fold(0.0, f64::max)
     }
-    fn within(&self, pieces: &[Seg2], t0: f64, t1: f64, tol: f64) -> bool {
+    fn within(&self, pieces: &[Seg2], t0: f64, t1: f64, tol: f64, certify: bool) -> bool {
         if pieces.iter().any(|p| matches!(p, Seg2::Arc { sweep, .. } if sweep.abs() > PI)) {
             return false;
         }
-        homogeneous(self).is_some_and(|c| certified(&restricted(&c, t0, t1), pieces, tol))
+        if certify {
+            return homogeneous(self).is_some_and(|c| certified(&restricted(&c, t0, t1), pieces, tol));
+        }
+        let samples: Vec<Vec2> = (0..=SAMPLES + 1).map(|i| self.point_at(t0 + (t1 - t0) * i as f64 / (SAMPLES + 1) as f64)).collect();
+        // The curve near the pieces...
+        if samples.iter().any(|p| pieces.iter().map(|s| dist_to(s, *p)).fold(f64::INFINITY, f64::min) > tol) {
+            return false;
+        }
+        // ...and the pieces near the curve (their quarter points against the curve's closest
+        // point on the span).
+        pieces.iter().all(|s| {
+            [0.25, 0.5, 0.75].iter().all(|f| {
+                let q = s.point_at(*f);
+                self.dist_on_span(q, t0, t1, &samples) <= tol
+            })
+        })
+    }
+    fn dist_on_span(&self, q: Vec2, t0: f64, t1: f64, samples: &[Vec2]) -> f64 {
+        let n = samples.len().saturating_sub(1).max(1);
+        let (k, mut best) = samples.iter().enumerate().map(|(i, p)| (i, p.dist(q))).fold((0, f64::INFINITY), |a, b| if b.1 < a.1 { b } else { a });
+        let mut t = t0 + (t1 - t0) * k as f64 / n as f64;
+        for _ in 0..12 {
+            let (p, d) = (self.point_at(t), self.derivative(t));
+            let dd = d.dot(d);
+            if !(dd > 1e-300) {
+                break;
+            }
+            let nt = (t - (p - q).dot(d) / dd).clamp(t0, t1);
+            best = best.min(self.point_at(nt).dist(q));
+            if (nt - t).abs() < 1e-15 {
+                break;
+            }
+            t = nt;
+        }
+        best
     }
 }
 
@@ -412,15 +453,21 @@ pub trait Loop2ArcFit {
     /// The loop with every free-form segment fitted by lines and arcs (see
     /// [`Seg2::fit_arcs`]). `None` when a segment cannot be fitted.
     fn fit_arcs(&self, tol: f64) -> Option<Loop2>;
+    /// [`Loop2ArcFit::fit_arcs`] with each segment proved when `certify` is on
+    /// ([`Seg2ArcFit::fit_arcs_within`]).
+    fn fit_arcs_within(&self, tol: f64, certify: bool) -> Option<Loop2>;
     /// Only lines and arcs?
     fn is_line_arc(&self) -> bool;
 }
 
 impl Loop2ArcFit for Loop2 {
     fn fit_arcs(&self, tol: f64) -> Option<Loop2> {
+        self.fit_arcs_within(tol, false)
+    }
+    fn fit_arcs_within(&self, tol: f64, certify: bool) -> Option<Loop2> {
         let mut segs = Vec::with_capacity(self.segs.len());
         for s in &self.segs {
-            segs.extend(s.fit_arcs(tol)?);
+            segs.extend(s.fit_arcs_within(tol, Some(MAX_FIT_PIECES), certify)?);
             if segs.len() > MAX_FIT_PIECES * 8 {
                 return None;
             }
@@ -593,12 +640,12 @@ mod tests {
         // An S curve at 1e-6 mm needs far more than eight pieces: capped at eight it is refused,
         // uncapped it fits, proved, with every piece chained.
         let s = Seg2::Cubic { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(1.0, 3.0), p2: Vec2::new(2.0, -3.0), p3: Vec2::new(3.0, 0.0) };
-        let all = s.fit_arcs_within(1e-6, None).unwrap();
+        let all = s.fit_arcs_within(1e-6, None, true).unwrap();
         assert!(all.len() > 8, "{} pieces", all.len());
-        assert!(s.fit_arcs_within(1e-6, Some(8)).is_none());
+        assert!(s.fit_arcs_within(1e-6, Some(8), true).is_none());
         assert!(max_dev(&s, &all) <= 1.01e-6, "{}", max_dev(&s, &all));
         chained(&s, &all);
-        // The default cap is the old one.
-        assert_eq!(s.fit_arcs(1e-3), s.fit_arcs_within(1e-3, Some(MAX_FIT_PIECES)));
+        // fit_arcs is the sampled fit with the old cap.
+        assert_eq!(s.fit_arcs(1e-3), s.fit_arcs_within(1e-3, Some(MAX_FIT_PIECES), false));
     }
 }

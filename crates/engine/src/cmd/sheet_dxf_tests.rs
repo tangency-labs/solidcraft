@@ -1629,6 +1629,44 @@ mod byte_regressions {
     }
 
     #[test]
+    #[ignore = "bench for #25225: arc-fitted DXF export and the flat pattern, sampled against proved fits"]
+    fn bench_arc_fit_sampled_against_proved() {
+        use solidcraft_kernel::rigor::Rigor;
+        let median = |mut ms: Vec<f64>| {
+            ms.sort_by(f64::total_cmp);
+            ms[ms.len() / 2]
+        };
+        let mut spline = plate_with(&[
+            ("sketch.spline.fit_point", json!({"points": [[20, 15], [40, 45], [65, 40], [85, 20]]})),
+            ("sketch.line", json!({"points": [[85, 20], [20, 15]]})),
+        ]);
+        let mut text = plate_with(&[("sketch.text", json!({"text": "AB", "at": [30, 20], "height": 12}))]);
+        let mut nine = g4_plate();
+        for (what, s) in [("cubic spline", &mut spline), ("degree nine", &mut nine), ("text AB", &mut text)] {
+            for (op, flat) in [("DXF export (arcs)", false), ("flat pattern", true)] {
+                let mut line = format!("BENCH {what}, {op}:");
+                for (name, rigor) in [("sampled", Rigor::Fast), ("proved", Rigor::Certified)] {
+                    let mut once = || {
+                        let t = std::time::Instant::now();
+                        solidcraft_kernel::with_rigor(rigor, || {
+                            if flat {
+                                run(s, "sheet.flat_pattern", json!({}));
+                            } else {
+                                export(s, json!({"curves": "arcs"}));
+                            }
+                        });
+                        t.elapsed().as_secs_f64() * 1e3
+                    };
+                    once();
+                    let ms = median((0..11).map(|_| once()).collect());
+                    line.push_str(&format!(" {name} {ms:.3} ms"));
+                }
+                println!("{line}");
+            }
+        }
+    }
+
+    #[test]
     fn flat_export_preserves_original_bytes() {
         let mut capture = BytePins::new(&EXPECTED_OUTPUTS);
 
