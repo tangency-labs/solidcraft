@@ -105,6 +105,11 @@ pub struct ModelBody {
     /// out once. Shared by snapshots of this geometry; the body's shape and split lines, all it
     /// is worked out from, guard direct replacement.
     running_on: Arc<OnceLock<(Body, Arc<kernel::RunningOn>)>>,
+    /// The body's edges as fine polylines ([`ModelBody::blend_edge_lines`]), worked out once:
+    /// a fillet or chamfer remembers where its picked edges sat from them, on every preview of
+    /// every pick and size (T-4536: over half a second each on a spline rim). Shared by
+    /// snapshots of this geometry; the body's shape guards direct replacement.
+    blend_edge_lines: Arc<OnceLock<(Body, Option<Arc<Vec<kernel::EdgeInfo>>>)>>,
     /// For a mirrored copy: its faces as a world state shows them, a rigid move of the source's
     /// [`placed_mesh::OppositeHand`]. Display only: the model reads the copy's own triangles.
     mirrored_mesh: Option<Arc<placed_mesh::PlacedMesh>>,
@@ -358,6 +363,7 @@ impl ModelBody {
             cam_mesh: Arc::new(OnceLock::new()),
             edge_lines: Arc::new(OnceLock::new()),
             running_on: Arc::new(OnceLock::new()),
+            blend_edge_lines: Arc::new(OnceLock::new()),
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
             plan: Arc::new(Default::default()),
@@ -591,6 +597,18 @@ impl ModelBody {
         let work = || Arc::new(kernel::RunningOn::of(&self.body));
         let (body, points) = self.running_on.get_or_init(|| (self.body.clone(), work()));
         if placed_mesh::same_triangles(body, &self.body) { points.clone() } else { work() }
+    }
+
+    /// The body's edges as polylines with a chord of a thousandth of its size (at least 1 µm),
+    /// the ones [`edge_refs`] finds a blend's picked edges on; `None` when the kernel cannot draw
+    /// them. Worked out once and shared by the snapshots of this geometry.
+    pub fn blend_edge_lines(&self) -> Option<Arc<Vec<kernel::EdgeInfo>>> {
+        let work = || {
+            let size = self.body.size();
+            self.body.edges((size * 1e-3).max(1e-3)).ok().map(Arc::new)
+        };
+        let (body, lines) = self.blend_edge_lines.get_or_init(|| (self.body.clone(), work()));
+        if placed_mesh::same_triangles(body, &self.body) { lines.clone() } else { work() }
     }
 
     /// The display edges that are one edge to the user with display edge `edge`, sorted, `edge`
@@ -2731,6 +2749,9 @@ pub struct Model {
     /// `evaluate` returns without waiting for the SMLib checks of its last features still running
     /// ([`Model::set_background_checks`]).
     background_checks: bool,
+    /// A live preview's evaluation ([`Model::set_preview`]): a feature that fails with "Certify
+    /// geometry" off is not run again certified, and that refusal is not cached.
+    preview: bool,
     /// The checks the last `evaluate` left running ([`Model::settle_feature_checks`]).
     feature_checks: Option<Arc<overlap::Pending>>,
     /// A check refusal settled after its evaluation returned, for the next `evaluate` to fail the
@@ -7092,6 +7113,15 @@ impl Model {
         self.background_checks = on;
     }
 
+    /// Evaluate for a live preview (T-4536): a feature that fails with "Certify geometry" off
+    /// shows the fast run's refusal, worded in full, instead of being run again certified, which
+    /// took as long again on every pick and radius a dialog tried. The refusal is held out of the
+    /// cache the model shares with its copies, so the feature's OK still runs it again certified
+    /// and reports that run. A result that builds is the same either way, and is cached as before.
+    pub fn set_preview(&mut self, on: bool) {
+        self.preview = on;
+    }
+
     /// The SMLib checks the last evaluation left running have not been settled yet
     /// ([`Model::settle_feature_checks`]).
     pub fn checking_features(&self) -> bool {
@@ -7857,14 +7887,11 @@ impl Model {
         let previous_context = self.context;
         let mut rolled_results = std::mem::take(&mut self.rolled_results);
         // Bodies already held by the session before this evaluation keep their kernel forms
-        // untouched while a scratch copy evaluates (#19629).
-        let kept_before: std::collections::HashSet<usize> = self
-            .results
-            .iter()
-            .map(|r| &r.state)
-            .chain(rolled_results.values().map(|(_, _, r)| &r.state))
-            .flat_map(|s| s.bodies.iter().map(|b| b.body.solid_id()))
-            .collect();
+        // untouched while a scratch copy evaluates (#19629). Built lazily only when a feature
+        // actually supersedes a body in this pass, avoiding an O(features × bodies) scan on
+        // every incremental edit (#24011).
+        let rolled_states: Vec<Arc<ModelState>> = rolled_results.values().map(|(_, _, r)| r.state.clone()).collect();
+        let mut kept_before: Option<std::collections::HashSet<usize>> = None;
         self.context = base_ctx;
         let prev_import_digests = std::mem::take(&mut self.import_digests);
         self.import_digests = ImportDigests::of(doc, &prev_import_digests, heal);
@@ -8363,6 +8390,8 @@ impl Model {
                 // Capture the code only if the returned error matches the failed call.
                 // A recovered failure earlier in this feature is not the feature's error.
                 let mut kernel_error_code = None;
+                // A fast run's refusal a preview did not run again certified: not cached.
+                let mut unretried = false;
                 let mut r = match frame_error.or(bad_param) {
                     _ if cached.is_some() => Ok(()),
                     Some(e) => Err(kernel::KernelError::Failed(e)),
@@ -8383,7 +8412,9 @@ impl Model {
                         let first = feature_rigor(doc, f);
                         // The notes it starts with: the state it starts from is made again only
                         // for a retry, not copied ahead of every feature.
-                        let retry = (first == kernel::rigor::Rigor::Fast).then(|| warning.clone());
+                        // A preview shows the fast run's refusal ([`Model::set_preview`]).
+                        let retry = (first == kernel::rigor::Rigor::Fast && !self.preview).then(|| warning.clone());
+                        unretried = first == kernel::rigor::Rigor::Fast && self.preview;
                         let mut at = first;
                         loop {
                             // A fast run's refusal is dropped for the certified run: it need not be
@@ -8578,26 +8609,40 @@ impl Model {
                         if let Some(s) = stepper.as_mut() {
                             s.advance(&mut resolved_joints, vals, f, &before, &state);
                         }
-                        // Release kernel forms of bodies newly built in this pass once a later
-                        // feature supersedes them so long timelines do not keep every intermediate
+                        // Release kernel forms of bodies superseded by this feature (and not already
+                        // kept by an earlier pass) so long timelines do not keep every intermediate
                         // SMLib/ops form live simultaneously.
-                        // The solids the model holds now, gathered once (on the first body not
-                        // held before this evaluation), not searched for every earlier body.
-                        let mut held_now: Option<std::collections::HashSet<usize>> = None;
-                        for prev in &before.bodies {
-                            let mut cur = Some(&prev.body);
-                            while let Some(body) = cur {
-                                let id = body.solid_id();
-                                if !kept_before.contains(&id)
-                                    && !held_now.get_or_insert_with(|| state.bodies.iter().map(|b| b.body.solid_id()).collect()).contains(&id)
-                                {
-                                    body.release_kernel_form();
-                                    // A check still running may make this form again: see `let_go`.
-                                    if checks.running() {
-                                        let_go.push((id, body.kernel_forms()));
+                        // Nothing to release when this feature kept every earlier body in place.
+                        let unchanged_prefix = state.bodies.len() >= before.bodies.len()
+                            && before.bodies.iter().zip(&state.bodies).all(|(a, b)| a.body.solid_id() == b.body.solid_id());
+                        if !unchanged_prefix {
+                            // The solids the model holds now, gathered once, not searched for every earlier body.
+                            let held_now: std::collections::HashSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
+                            for prev in &before.bodies {
+                                let mut cur = Some(&prev.body);
+                                while let Some(body) = cur {
+                                    let id = body.solid_id();
+                                    if !held_now.contains(&id) {
+                                        let kept = kept_before.get_or_insert_with(|| {
+                                            #[cfg(test)]
+                                            cost_tests::count(|c| c.kept_before_scanned += self.results.len());
+                                            self.results
+                                                .iter()
+                                                .map(|r| &r.state)
+                                                .chain(rolled_states.iter())
+                                                .flat_map(|s| s.bodies.iter().map(|b| b.body.solid_id()))
+                                                .collect()
+                                        });
+                                        if !kept.contains(&id) {
+                                            body.release_kernel_form();
+                                            // A check still running may make this form again: see `let_go`.
+                                            if checks.running() {
+                                                let_go.push((id, body.kernel_forms()));
+                                            }
+                                        }
                                     }
+                                    cur = body.rounds().map(|(earlier, _, _)| earlier);
                                 }
-                                cur = body.rounds().map(|(earlier, _, _)| earlier);
                             }
                         }
                         // A window opening the design can show what is built so far.
@@ -8622,7 +8667,7 @@ impl Model {
                 let lost_projections = lost_projections.filter(|_| error.is_some());
                 // A panic is no result to reuse: the kernel was replaced after it. Work its watcher
                 // stopped may have been cut short (a boolean that gave up): it is not kept either.
-                if !self.no_cache && !watched.cancelled() && !internal {
+                if !self.no_cache && !watched.cancelled() && !internal && !(unretried && error.is_some()) {
                     let whole = CachedEval {
                         error: error.clone(),
                         error_code: error_code.clone(),
@@ -12169,13 +12214,12 @@ fn picked_bodies(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
 /// References for edges picked at `pts` on the bodies a blend would go on (the state before it).
 pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<EdgeRef> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
-    let mut seen: BTreeMap<usize, Option<(Vec<kernel::EdgeInfo>, solidcraft_geom::Aabb3)>> = BTreeMap::new();
+    let mut seen: BTreeMap<usize, Option<(Arc<Vec<kernel::EdgeInfo>>, solidcraft_geom::Aabb3)>> = BTreeMap::new();
     let mut out = Vec::with_capacity(pts.len());
     for (p, ti) in pts.iter().zip(on) {
         let found = seen.entry(ti).or_insert_with(|| {
             let mb = st.bodies.get(ti)?;
-            let size = mb.body.size();
-            Some((mb.body.edges((size * 1e-3).max(1e-3)).ok()?, mb.mesh().bounds()))
+            Some((mb.blend_edge_lines()?, mb.mesh().bounds()))
         });
         let Some((edges, bb)) = found else { return Vec::new() };
         let e = edges.iter().min_by(|x, y| {
@@ -25190,6 +25234,7 @@ fn eval_feature_kind(
         | FeatureKind::SheetPerforate { .. }
         | FeatureKind::SheetFold { .. }
         | FeatureKind::SheetPath { .. }
+        | FeatureKind::SheetJog { .. }
         | FeatureKind::SheetTab { .. }
         | FeatureKind::SheetBead { .. }
         | FeatureKind::SheetUnfold { .. }
@@ -27238,19 +27283,24 @@ fn eval_sketch(
     lost_names: crate::project::LostNames,
 ) -> Result<()> {
     let anchor = crate::face_anchor::plane_face_anchor(plane);
-    let anchor_only = |anchor: &crate::FaceAnchor| {
-        !plane_outer_reads_geometry(plane)
-            && !sketch.wire_constraints.iter().any(|c| c.kind.model_plane().is_some())
-            && sketch.links.iter().all(|l| {
-                link_reads_own_frames(l)
-                    || (l.auto_face
-                        && l.placement.is_none()
-                        && l.sketch_placements.is_empty()
-                        && matches!(&l.source, solidcraft_sketch::LinkSource::Face { body, .. } if *body == anchor.target.body))
-            })
+    let link_named: Vec<&str> = sketch.links.iter().filter(|l| !l.frozen).flat_map(|l| l.source.bodies()).collect();
+    let link_bodies_known = |l: &solidcraft_sketch::Link| {
+        link_reads_own_frames(l)
+            || match &l.source {
+                solidcraft_sketch::LinkSource::Edge { body, .. }
+                | solidcraft_sketch::LinkSource::Face { body, .. }
+                | solidcraft_sketch::LinkSource::Body { body }
+                | solidcraft_sketch::LinkSource::Vertex { body, .. } => !body.is_empty(),
+                solidcraft_sketch::LinkSource::Origin => true,
+                _ => false,
+            }
     };
+    let anchor_bodies_only = !plane_outer_reads_geometry(plane)
+        && !sketch.wire_constraints.iter().any(|c| c.kind.model_plane().is_some())
+        && sketch.links.iter().all(link_bodies_known)
+        && link_named.iter().all(|name| !name.is_empty() && st.body(name).is_some());
     let fst = match anchor {
-        Some(anchor) if anchor_only(anchor) => crate::anchor_frame::state_for_face_anchor_only(doc, st, anchor, f.component)?,
+        Some(anchor) if anchor_bodies_only => crate::anchor_frame::state_for_face_anchor_bodies(doc, st, anchor, f.component, &link_named)?,
         Some(anchor) => crate::state_in_face_anchor_frame(doc, st, anchor, f.component)?,
         // A sketch that reads no geometry (a fixed plane, no projections) needs no other
         // component's bodies moved into its frame: placing every body of a large
@@ -27264,7 +27314,7 @@ fn eval_sketch(
         }
         None => state_in_frame(doc, st, f.component)?,
     };
-    // A further placement a link reads is placed in its frame too (#9957).
+    // A further placement a link (or 3D wire constraint) reads is placed in its frame too (#9957).
     let named = sketch.linked_bodies();
     let fst = match anchor.map(|anchor| anchor.author_frame(doc, f.component)) {
         _ if named.is_empty() => fst,
@@ -28065,6 +28115,19 @@ pub fn state_in_frame_pinned_to<'a>(
     state_in_frame_pinned(doc, st, comp, doc.component_transform(comp), pins)
 }
 
+/// Relative transform placing `body` into `comp`'s frame `frame` (with precomputed inverse `inv`
+/// and optional pinned placements `pins`), including any body offset. Shared by
+/// [`state_in_frame_pinned`] and [`crate::anchor_frame::state_for_face_anchor_bodies`].
+pub(crate) fn body_frame_in(doc: &Document, comp: u64, frame: &Mat, inv: &Mat, pins: &[crate::PickedPlacement], body: &ModelBody) -> Mat {
+    let c = doc.model_body_component(body);
+    let pinned = if c == comp { None } else { pins.iter().find(|p| p.component == c) };
+    let m = match pinned {
+        Some(p) => p.placement,
+        None => crate::mat_mul(inv, &if c == comp { *frame } else { doc.component_transform(c) }),
+    };
+    doc.model_body_offset(body).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
+}
+
 fn state_in_frame_pinned<'a>(
     doc: &Document,
     st: &'a ModelState,
@@ -28078,26 +28141,15 @@ fn state_in_frame_pinned<'a>(
     }
     let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
     let comp_of_feature = |id: u64| doc.feature(id).map(|f| f.component).unwrap_or(0);
-    let rel = |c: u64, body: Option<&str>| {
+    let rel = |c: u64| {
         let pinned = if c == comp { None } else { pins.iter().find(|p| p.component == c) };
-        let m = match pinned {
+        match pinned {
             Some(p) => p.placement,
             None => crate::mat_mul(&inv, &if c == comp { frame } else { doc.component_transform(c) }),
-        };
-        match body.and_then(|b| doc.body_offsets.get(b)) {
-            Some(o) => crate::mat_mul(&m, o),
-            None => m,
         }
     };
-    let body_m: Vec<Mat> = st
-        .bodies
-        .iter()
-        .map(|b| {
-            let m = rel(doc.model_body_component(b), None);
-            doc.model_body_offset(b).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
-        })
-        .collect();
-    let sketch_m: Vec<Mat> = st.sketches.iter().map(|s| rel(comp_of_feature(s.feature), None)).collect();
+    let body_m: Vec<Mat> = st.bodies.iter().map(|b| body_frame_in(doc, comp, &frame, &inv, pins, b)).collect();
+    let sketch_m: Vec<Mat> = st.sketches.iter().map(|s| rel(comp_of_feature(s.feature))).collect();
     let world_wires_need_mapping = !crate::is_identity(&inv)
         && st.sketches.iter().any(|sketch| sketch.sketch.wires.iter().any(|wire| wire.space == solidcraft_sketch::WireSpace::World));
     if body_m.iter().chain(&sketch_m).all(crate::is_identity) && !world_wires_need_mapping {

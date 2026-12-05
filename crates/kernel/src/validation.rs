@@ -329,6 +329,19 @@ fn test_names(text: &str) -> Option<Vec<&str>> {
 /// Whole test names: other tests of the same classes (a cusp, a kink) say something about the shape.
 const STORAGE_TESTS: &[&str] = &["SmBSplineCurve::Test #15 Bad Repeated CPts", "SmPolarConversion::Test #3 Angles"];
 
+/// Imported STEP/IGES solids frequently carry a tight fillet/trim spline that trips SMLib's
+/// curvature-cusp warning (`Test #13` / `Test #14 Bad CurveCusp`) on untouched faces far from
+/// the user's edit. Unlike [`STORAGE_TESTS`], these are NEVER waived by string match alone:
+/// [`inherited_untouched_curve_cusps`] accepts them ONLY when (1) every operand's check succeeds,
+/// (2) the result's cusp count does not exceed the operands' total cusp count, and (3)
+/// [`failing_check_local`] proves zero failures on every face and edge created or modified by the
+/// operation according to its [`crate::history::History`].
+const INHERITED_CURVE_CUSP_TESTS: &[&str] = &["SmBSplineCurve::Test #13 Bad CurveCusp", "SmBSplineCurve::Test #14 Bad CurveCusp"];
+
+fn matches_named_test(name: &str, list: &[&str]) -> bool {
+    list.iter().any(|t| name.strip_prefix(t).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')))
+}
+
 /// Whether `detail`, the check of a step's result, fails only [`STORAGE_TESTS`] an operand's check
 /// (`operands`, as [`refuses`] takes them) fails too. A boolean, round or shell that carries
 /// the curves of such a part over untouched makes a result that fails the same tests, which says
@@ -339,8 +352,85 @@ pub(crate) fn inherited(detail: &str, operands: &[solidcraft_smlib::Result<solid
     let Some(names) = test_names(detail).filter(|n| !n.is_empty()) else { return false };
     let Ok(checks) = operands.iter().map(|c| c.as_ref()).collect::<std::result::Result<Vec<_>, _>>() else { return false };
     let had: Vec<&str> = checks.iter().filter_map(|c| test_names(&c.text)).flatten().collect();
-    let storage = |n: &str| STORAGE_TESTS.iter().any(|t| n.strip_prefix(t).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')));
-    names.iter().all(|n| storage(n) && had.contains(n))
+    names.iter().all(|n| matches_named_test(n, STORAGE_TESTS) && had.contains(n))
+}
+
+/// Whether `detail` fails only [`STORAGE_TESTS`] and [`INHERITED_CURVE_CUSP_TESTS`] with at least
+/// one curve-cusp test, every operand check ran cleanly, and no curve-cusp test appears more times
+/// in `detail` than across `operands` (i.e. zero new cusps were introduced).
+pub(crate) fn inherited_curve_cusps_only(detail: &str, operands: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> bool {
+    let Some(names) = test_names(detail).filter(|n| !n.is_empty()) else { return false };
+    let Ok(checks) = operands.iter().map(|c| c.as_ref()).collect::<std::result::Result<Vec<_>, _>>() else { return false };
+    let had: Vec<&str> = checks.iter().filter_map(|c| test_names(&c.text)).flatten().collect();
+    let mut saw_cusp = false;
+    let mut result_cusp_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for &n in &names {
+        if matches_named_test(n, STORAGE_TESTS) {
+            if !had.contains(&n) {
+                return false;
+            }
+        } else if matches_named_test(n, INHERITED_CURVE_CUSP_TESTS) {
+            saw_cusp = true;
+            *result_cusp_counts.entry(n).or_insert(0) += 1;
+        } else {
+            return false;
+        }
+    }
+    if !saw_cusp {
+        return false;
+    }
+    for (cusp_name, count) in result_cusp_counts {
+        let operand_count = had.iter().filter(|&&h| h == cusp_name).count();
+        if count > operand_count {
+            return false;
+        }
+    }
+    true
+}
+
+/// Faces and edges created or modified by the operation that built `body`, from its
+/// [`crate::history::History`]. Returns `None` when `body` carries no exact history.
+fn changed_entities_from_history(body: &Body) -> Option<(Vec<usize>, Vec<usize>)> {
+    use crate::history::{Change, EdgeOrigin};
+    let h = body.history()?;
+    let mut changed_faces = Vec::new();
+    let mut changed_face_set = std::collections::HashSet::new();
+    for (fi, f) in h.faces.iter().enumerate() {
+        if f.change != Change::Kept {
+            changed_faces.push(fi);
+            changed_face_set.insert(fi);
+        }
+    }
+    let mut changed_edges = Vec::new();
+    for (ei, e) in h.edges.iter().enumerate() {
+        let touches_changed_face = e.faces.iter().any(|f| changed_face_set.contains(f));
+        let single_kept_edge = matches!(e.origins.as_slice(), [EdgeOrigin::Edge { .. }]);
+        if touches_changed_face || !single_kept_edge {
+            changed_edges.push(ei);
+        }
+    }
+    Some((changed_faces, changed_edges))
+}
+
+/// Locality-verified waiver for pre-existing `Bad CurveCusp` warnings carried over on untouched
+/// faces/edges of an imported operand: returns `true` only when [`inherited_curve_cusps_only`]
+/// holds AND [`failing_check_local`] confirms zero check failures on every face and edge created
+/// or modified by the operation.
+pub(crate) fn inherited_untouched_curve_cusps(
+    body: &Body,
+    detail: &str,
+    operands: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>],
+) -> bool {
+    if !inherited_curve_cusps_only(detail, operands) {
+        return false;
+    }
+    let Some((changed_faces, changed_edges)) = changed_entities_from_history(body) else {
+        return false;
+    };
+    if changed_faces.is_empty() && changed_edges.is_empty() {
+        return true;
+    }
+    matches!(failing_check_local(body, &changed_faces, &changed_edges), Ok(None))
 }
 
 /// Whether `err` is a step refusal caused solely by SMLib's check rejecting the result while
@@ -358,20 +448,25 @@ pub fn check_kept(body: &Body) -> Result<()> {
         return Ok(());
     }
     match body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
-        Some((u, operands)) => verdict(&u.what, check_imported(&u.what, body), &operands),
-        None if body.held_body().is_some() => verdict("SMLib", check_imported("SMLib", body), &[]),
-        None => verdict("SMLib", body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)), &[]),
+        Some((u, operands)) => verdict(&u.what, Some(body), check_imported(&u.what, body), &operands),
+        None if body.held_body().is_some() => verdict("SMLib", Some(body), check_imported("SMLib", body), &[]),
+        None => verdict(
+            "SMLib",
+            Some(body),
+            body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)),
+            &[],
+        ),
     }
 }
 
 /// What [`check_kept`] makes of SMLib's check of what step `what` made of `operands`.
-fn verdict(what: &str, check: Result<DecodedCheck>, operands: &[Operand]) -> Result<()> {
+fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operands: &[Operand]) -> Result<()> {
     match check? {
         DecodedCheck::Valid => Ok(()),
         DecodedCheck::Refused(detail) => {
             let checks: Vec<_> =
                 operands.iter().map(|o| solidcraft_smlib::Brep::from_record(o.record(), true).and_then(|s| s.check_owned(CheckLevel::All))).collect();
-            if inherited(&detail, &checks) {
+            if inherited(&detail, &checks) || body.is_some_and(|b| inherited_untouched_curve_cusps(b, &detail, &checks)) {
                 return Ok(());
             }
             Err(KernelError::Failed(format!("{what}: {}: {detail}", refuses(checks.into_iter()))))
@@ -544,10 +639,13 @@ impl Kept {
         match self {
             Kept::Nothing => Ok(()),
             // Both branches own the SMLib form they check: the work's token stops them.
-            Kept::Step { what, body, operands } => verdict(&what, check_imported(&what, &body), &operands),
-            Kept::Copy(copy) => {
-                verdict("SMLib", (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)), &[])
-            }
+            Kept::Step { what, body, operands } => verdict(&what, Some(&body), check_imported(&what, &body), &operands),
+            Kept::Copy(copy) => verdict(
+                "SMLib",
+                None,
+                (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)),
+                &[],
+            ),
         }
     }
 }
@@ -946,5 +1044,62 @@ mod tests {
         let single_err = refuses([check_err()].into_iter());
         assert_eq!(single_err, "SMLib's check refuses the result (the input could not be checked)");
         assert!(!is_result_only_check_refusal(&as_kernel_err(single_err)));
+    }
+
+    #[test]
+    fn inherited_curve_cusps_only_accepts_non_increasing_cusp_counts_and_refuses_new_or_other_defects() {
+        let report = |text: &str| solidcraft_smlib::CheckReport { failures: text.lines().count(), text: text.to_string() };
+        let detail = |text: &str| format!("{} failed tests:\n{text}", text.lines().count());
+        let cusp14 = "SmBSplineCurve::Test #14 Bad CurveCusp: 3D BSplineCurve Warning: Extremely small radius of curvature (radius= 1e-09) [owner SmBSplineCurve]";
+        let cusp13 = "SmBSplineCurve::Test #13 Bad CurveCusp: 2D BSplineCurve Warning: Extremely small radius of curvature (radius= 1e-09) [owner SmBSplineCurve]";
+        let spline = "SmBSplineCurve::Test #15 Bad Repeated CPts: BSplineCurve has Internal Coincident ControlPoints (tolerance= 1e-06) [owner SmBSplineCurve]";
+        let edge = "SmEdge::Test #7 Bad Edge Length: less than edge tolerance (offset=0, tolerance=1e-6) [owner SmEdge]";
+
+        // Pre-existing cusp carried over with equal or lower count -> eligible for locality check.
+        assert!(inherited_curve_cusps_only(&detail(cusp14), &[Ok(report(cusp14)), Ok(report(""))]));
+        assert!(inherited_curve_cusps_only(&detail(&format!("{cusp14}\n{spline}")), &[Ok(report(&format!("{cusp14}\n{spline}"))), Ok(report(""))]));
+        assert!(inherited_curve_cusps_only(&detail(cusp13), &[Ok(report(&format!("{cusp13}\n{cusp13}"))), Ok(report(""))]));
+
+        // A NEW cusp (count 2 vs operand count 1, or 1 vs 0) -> strictly refused.
+        assert!(!inherited_curve_cusps_only(&detail(&format!("{cusp14}\n{cusp14}")), &[Ok(report(cusp14)), Ok(report(""))]));
+        assert!(!inherited_curve_cusps_only(&detail(cusp14), &[Ok(report("")), Ok(report(""))]));
+
+        // Any structural/non-cusp defect alongside a cusp -> strictly refused.
+        assert!(!inherited_curve_cusps_only(&detail(&format!("{cusp14}\n{edge}")), &[Ok(report(&format!("{cusp14}\n{edge}"))), Ok(report(""))]));
+
+        // Storage test alone (no cusp) -> handled by `inherited`, not `inherited_curve_cusps_only`.
+        assert!(!inherited_curve_cusps_only(&detail(spline), &[Ok(report(spline))]));
+
+        // Operand check failure -> strictly refused.
+        assert!(!inherited_curve_cusps_only(&detail(cusp14), &[Ok(report(cusp14)), Err(solidcraft_smlib::Error::Argument)]));
+    }
+
+    #[test]
+    fn inherited_untouched_curve_cusps_requires_clean_local_check_on_modified_entities() {
+        use solidcore_record::Vec3;
+        let report = |text: &str| solidcraft_smlib::CheckReport { failures: text.lines().count(), text: text.to_string() };
+        let detail = |text: &str| format!("{} failed tests:\n{text}", text.lines().count());
+        let cusp14 = "SmBSplineCurve::Test #14 Bad CurveCusp: 3D BSplineCurve Warning: Extremely small radius of curvature (radius= 1e-09) [owner SmBSplineCurve]";
+
+        // Clean boolean of two valid boxes: history marks the modified faces/edges and
+        // `failing_check_local` passes with 0 failures on all modified entities.
+        let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let b = crate::box_solid(Vec3::new(15.0, 5.0, 5.0), Vec3::new(30.0, 15.0, 15.0)).unwrap();
+        let joined = crate::boolean(&a, &b, crate::BoolOp::Union).unwrap().unwrap();
+        assert!(
+            inherited_untouched_curve_cusps(&joined, &detail(cusp14), &[Ok(report(cusp14)), Ok(report(""))]),
+            "untouched pre-existing cusp with clean modified faces/edges must be accepted"
+        );
+        // Without history, locality cannot be proven -> refused.
+        let no_hist = joined.clone().without_history();
+        assert!(
+            !inherited_untouched_curve_cusps(&no_hist, &detail(cusp14), &[Ok(report(cusp14)), Ok(report(""))]),
+            "without exact history, inherited cusp must not be waived blindly"
+        );
+        // If a NEW cusp was introduced (operand had 0 cusps) -> refused even with clean history.
+        assert!(
+            !inherited_untouched_curve_cusps(&joined, &detail(cusp14), &[Ok(report("")), Ok(report(""))]),
+            "new cusp not present on operands must be refused"
+        );
     }
 }
