@@ -782,6 +782,30 @@ pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &e
     input
 }
 
+/// Run `navigate` with `cam` as the camera it moves (a 2D page's: the drawing sheet, the
+/// Endplate Connector's sketch), flat and with the design camera's animation, pending fit,
+/// requested camera, free orbit and spin set aside, then give the design camera back. `cam`
+/// takes what the navigation did.
+pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Camera, navigate: impl FnOnce(&mut SolveApp)) {
+    let design = std::mem::replace(&mut app.cam, *cam);
+    let perspective = std::mem::replace(&mut app.ui.perspective, false);
+    let up = app.ui.up_axis;
+    let animation = app.cam_anim.take();
+    let pending = app.pending_fit.take();
+    let request = app.session.camera.take();
+    let free = app.viewport.orbit_free.take();
+    let spin = std::mem::replace(&mut app.viewport.spin, false);
+    navigate(app);
+    *cam = std::mem::replace(&mut app.cam, design);
+    app.ui.perspective = perspective;
+    app.ui.up_axis = up;
+    app.cam_anim = animation;
+    app.pending_fit = pending;
+    app.session.camera = request;
+    app.viewport.orbit_free = free;
+    app.viewport.spin = spin;
+}
+
 /// Navigation runs before tool dialogs. Keep a middle press's clipboard side effects out of
 /// their focused editors, including on release after the pointer has crossed a field.
 fn consume_middle_paste(app: &SolveApp, ui: &egui::Ui, rect: Rect, resp: &egui::Response) {
@@ -926,9 +950,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     let pen = app.pen_seen || app.preferences.pencil_mode;
     let touch_enabled = (app.preferences.touchscreen_navigation || app.preferences.pencil_mode)
         && (pen || (app.tool.is_none() && app.dialog.is_none()))
-        && app.viewport.context_menu.is_none()
-        // A finger held still selects from then on (`select_other::track_hold`), not orbits.
-        && !crate::select_other::holding(app);
+        && app.viewport.context_menu.is_none();
     let had_touch = app.viewport.touch.owned;
     // Pencil mode's palms (a touch that landed while the pen tip was down) stay out of the
     // gesture; palms that a second finger turned into a gesture join it where they are now.
@@ -947,7 +969,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             }))
         });
     }
-    let sources = TouchSources { ignore: &ignore, promote: &app.viewport.fingers.promote_now };
+    let sources = TouchSources { ignore: &ignore, promote: &app.viewport.fingers.promote_now, holding: crate::select_other::holding(app) };
     let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, sources);
 
     // ---- navigation ----
@@ -1823,6 +1845,40 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     } else {
         orbit_camera_styled(app, dx, dy, free_style);
     }
+    let pivot = if around_cursor {
+        match app.preferences.orbit_around {
+            crate::prefs::OrbitAround::Origin => Some(Vec3::ZERO),
+            _ => app.viewport.orbit_pivot,
+        }
+    } else {
+        None
+    };
+    snap_orbit_with_pivot(app, displayed, previous_free, snap, free_style, pivot);
+}
+
+/// Orbit drag for the custom Navigation Cube: rotates about `Origin` when configured, otherwise
+/// about the model's visible center (`kept_view_middle`) so the object turns in place (#26176).
+pub(crate) fn orbit_custom_gizmo(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, snap: bool) {
+    let free_style = app.preferences.free_orbit;
+    let displayed = app.cam;
+    let previous_free = app.viewport.orbit_free.take();
+    if let Some(free) = previous_free {
+        app.cam = free;
+    }
+    let (pivot, kept) = match app.preferences.orbit_around {
+        crate::prefs::OrbitAround::Origin => (Some(Vec3::ZERO), (Some(Vec3::ZERO), None)),
+        crate::prefs::OrbitAround::ViewCentre | crate::prefs::OrbitAround::Cursor => {
+            let (p, chosen_at) = kept_view_middle(app, rect, app.viewport.orbit_pivot_at.map(|s| (app.viewport.orbit_pivot, s)));
+            (p, (p, chosen_at))
+        }
+    };
+    (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
+    app.viewport.orbit_mark = orbit_mark(app, pivot);
+    apply_orbit_with_pivot(app, rect, dx, dy, pivot, free_style);
+    snap_orbit_with_pivot(app, displayed, previous_free, snap, free_style, pivot);
+}
+
+fn snap_orbit_with_pivot(app: &mut SolveApp, displayed: Camera, previous_free: Option<Camera>, snap: bool, free_style: bool, pivot: Option<Vec3>) {
     let free = app.cam;
     app.viewport.orbit_free = Some(free);
     if !snap {
@@ -1843,16 +1899,6 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     if free_style {
         target = snapped_quarter_roll(target, free);
     }
-    // The cursor, origin and view-centre pivots stay still. The axis gizmo uses the origin when selected;
-    // otherwise it orbits about the camera target, see `axis_view`.
-    let pivot = if around_cursor {
-        match app.preferences.orbit_around {
-            crate::prefs::OrbitAround::Origin => Some(Vec3::ZERO),
-            _ => app.viewport.orbit_pivot,
-        }
-    } else {
-        None
-    };
     app.cam = target;
     if let Some(p) = pivot {
         app.cam.place(p, displayed.frame_coords(p));
@@ -1904,6 +1950,10 @@ fn orbit_styled(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64, press: O
     let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at), press.unwrap_or(rect.center()));
     (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
     app.viewport.orbit_mark = orbit_mark(app, pivot);
+    apply_orbit_with_pivot(app, rect, dx, dy, pivot, free_style);
+}
+
+fn apply_orbit_with_pivot(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64, pivot: Option<Vec3>, free_style: bool) {
     if free_style {
         app.viewport.orbit_from = None;
         match pivot {
@@ -2101,6 +2151,9 @@ fn orbit_about_styled(app: &mut SolveApp, _rect: egui::Rect, dx: f64, dy: f64, p
     app.cam.place(pivot, coords);
 }
 
+/// Single-finger motion beyond this distance starts navigation, in screen points.
+pub(crate) const TOUCH_DRAG_SLOP: f32 = 6.0;
+
 /// Touch contacts owned by one camera view, adapted from the touch part of PR #2412.
 /// Contact ids include the device; a gesture cannot join fingers from different screens.
 #[derive(Default)]
@@ -2135,14 +2188,15 @@ fn finite_screen_vector(vector: [f64; 2]) -> Option<egui::Vec2> {
     (vector.iter().all(|coordinate| coordinate.is_finite()) && narrowed.is_finite()).then_some(narrowed)
 }
 
-/// What the platform's input says about this frame's touches beyond egui's events
-/// (`pencil::filter` reads it from `input_sources`).
+/// The contacts a view can navigate with, and whether a hold owns one pointer's motion.
 #[derive(Clone, Copy, Default)]
 struct TouchSources<'a> {
     /// Touches to leave out: palms.
     ignore: &'a [(egui::TouchDeviceId, egui::TouchId)],
     /// Touches left out until now that join the gesture this frame, where each is now.
     promote: &'a [(egui::TouchDeviceId, egui::TouchId, Pos2)],
+    /// A hold owns one pointer. Keep tracking contacts so a second finger can still navigate.
+    holding: bool,
 }
 
 impl TouchNavigation {
@@ -2274,12 +2328,13 @@ impl TouchNavigation {
                 self.multiple = true;
                 self.mode = Some(NavMode::Pan);
             } else if !self.multiple
+                && !sources.holding
                 && let Some(origin) = self.origin
             {
                 let distance =
                     point_distance([f64::from(origin.x), f64::from(origin.y), 0.0], [current_summary.centroid[0], current_summary.centroid[1], 0.0]);
                 match distance {
-                    Ok(distance) if distance.value > 6.0 => {
+                    Ok(distance) if distance.value > f64::from(TOUCH_DRAG_SLOP) => {
                         self.mode = Some(if orbit { NavMode::Orbit } else { NavMode::Pan });
                     }
                     Ok(_) => {}
@@ -4165,6 +4220,68 @@ mod tests {
         assert!(offenders.is_empty(), "camera input outside navigation::handle; call it instead:\n{}", offenders.join("\n"));
     }
 
+    /// The right and middle buttons are the camera's and the context menu's: a handle in the
+    /// view moves only by the primary button (owner, 12-04: "right clicking on a handle should
+    /// NOT EVER move it"). egui gives a drag to the widget under the press whichever button made
+    /// it, so every handle in these files that senses drags is made by `motion::handle`, which
+    /// takes the other buttons' drags out; the view's own canvas starts a drag only by the
+    /// primary button.
+    #[test]
+    fn view_handles_drag_only_by_the_primary_button() {
+        const HANDLE_FILES: [&str; 18] = [
+            "body_gizmo.rs",
+            "brush_3d.rs",
+            "canvas.rs",
+            "dim_view.rs",
+            "drag_extrude.rs",
+            "gizmo.rs",
+            "insert_handles.rs",
+            "joint_drag.rs",
+            "joint_handles.rs",
+            "loft_handles.rs",
+            "occurrence_drag.rs",
+            "place_gizmo.rs",
+            "place_gizmo/frame_anchor.rs",
+            "plane_resize.rs",
+            "sketch3d.rs",
+            "sketch_text_handles.rs",
+            "sketch_transform_ui.rs",
+            "viewport.rs",
+        ];
+        const DRAG_SENSES: [&str; 4] = ["Sense::drag()", "Sense::DRAG", "Sense::click_and_drag()", "Sense::CLICK_AND_DRAG"];
+        // A press blocker that moves nothing (the frame anchor's own area), the view's canvas,
+        // whose right and middle drags are the camera's, and a sense chosen for a handle made
+        // further down.
+        const ALLOWED: [&str; 3] = ["sc_frame_anchor_owned", "ui.scope_id().with(\"viewport\")", "let sense = "];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        for file in HANDLE_FILES {
+            let path = src.join(file);
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file}: {e}")).replace("\r\n", "\n");
+            let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default();
+            let lines: Vec<&str> = code.lines().collect();
+            for (n, line) in lines.iter().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                // The statement the sense is in: its line and the few before it.
+                let statement = lines[n.saturating_sub(4)..=n].join("\n");
+                let unfiltered = DRAG_SENSES.iter().any(|s| line.contains(s))
+                    && !statement.contains("motion::handle(")
+                    && !ALLOWED.iter().any(|a| statement.contains(a));
+                let canvas_start = line.contains("resp.drag_started()") || line.contains("resp.dragged()");
+                if unfiltered || canvas_start {
+                    offenders.push(format!("{file}:{}: {}", n + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a handle that any button drags; make it with motion::handle, or start the canvas's drag with drag_started_by(Primary):\n{}",
+            offenders.join("\n")
+        );
+    }
+
     /// Reverse zoom must affect mouse drags as well as the wheel (#10354).
     #[test]
     fn drag_zoom_respects_reverse_on_every_canvas() {
@@ -5378,7 +5495,7 @@ mod tests {
         let mut time = 0.0;
         let mut touch = super::TouchNavigation::default();
         let palm = [(egui::TouchDeviceId(1), egui::TouchId(1))];
-        let sources = super::TouchSources { ignore: &palm, promote: &[] };
+        let sources = super::TouchSources { ignore: &palm, promote: &[], ..Default::default() };
         touch_motion_frame_with(&mut touch, &ctx, vec![finger(1, Start, 300.0, 300.0)], &mut time, rect, sources);
         for step in 1..6 {
             let x = 300.0 + 20.0 * step as f32;
@@ -5404,7 +5521,7 @@ mod tests {
             vec![finger(1, Start, 300.0, 300.0)],
             &mut time,
             rect,
-            super::TouchSources { ignore: &palm, promote: &[] },
+            super::TouchSources { ignore: &palm, promote: &[], ..Default::default() },
         );
         let promote = [(egui::TouchDeviceId(1), egui::TouchId(1), egui::pos2(300.0, 300.0))];
         touch_motion_frame_with(
@@ -5413,7 +5530,7 @@ mod tests {
             vec![finger(2, Start, 400.0, 300.0)],
             &mut time,
             rect,
-            super::TouchSources { ignore: &[], promote: &promote },
+            super::TouchSources { ignore: &[], promote: &promote, ..Default::default() },
         );
         assert_eq!(touch.contacts.len(), 2);
         let motion = touch_motion_frame(&mut touch, &ctx, vec![finger(1, Move, 280.0, 310.0), finger(2, Move, 440.0, 310.0)], &mut time, rect);
@@ -5878,11 +5995,11 @@ mod tests {
         assert!(h.app.preferences.touchscreen_navigation_set_by_user);
         let mut next_launch = crate::SolveApp::new(Default::default(), Default::default());
         next_launch.load_prefs(&h.app.prefs());
-        next_launch.raw_input_hook_with_pointers(&mut egui::RawInput::default(), pen(Phase::Down));
+        next_launch.raw_input_hook_with_pointers(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Down));
         assert!(!next_launch.preferences.touchscreen_navigation, "and in the next launch, on the desktop too");
 
         let mut desktop = crate::SolveApp::new(Default::default(), Default::default());
-        desktop.raw_input_hook_with_pointers(&mut egui::RawInput::default(), pen(Phase::Enter));
+        desktop.raw_input_hook_with_pointers(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Enter));
         assert!(desktop.preferences.touchscreen_navigation, "a pen on the desktop");
     }
 

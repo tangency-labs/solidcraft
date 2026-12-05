@@ -75,8 +75,9 @@ pub struct DocSlot {
 
 /// What a design was doing when its tab was left, with the "Keep dialogs and tools open when
 /// switching designs" preference (`keep_work_on_tab_switch`, #9360): the open dialog with its
-/// picks and values, the tool, and the toolbar tab. They act on that design's session, which
-/// waits in the same slot, so showing the tab again picks up exactly where it was left.
+/// picks and values, the Parameters and Design Properties windows with what was typed in them
+/// (#26352), the tool, and the toolbar tab. They act on that design's session, which waits in
+/// the same slot, so showing the tab again picks up exactly where it was left.
 #[derive(Default)]
 struct DocWork {
     /// Shared panel content belongs to the design, independently of its current placement.
@@ -93,12 +94,19 @@ struct DocWork {
     tab: Option<(String, Option<String>, Option<String>)>,
 }
 
-/// Take the active design's dialog, tool and toolbar tab, to keep with its tab. A feature still
-/// computing after OK can't wait (its result belongs to the window thread): that dialog is
-/// cancelled, as without the preference. Without the preference the toolbar tab is still kept
-/// (`remember_toolbar_tab`), once the dialog and tool are gone, so it is a tab they leave behind.
+/// Take the active design's dialog, Parameters and Design Properties windows, tool and toolbar
+/// tab, to keep with its tab. A feature still computing after OK can't wait (its result belongs
+/// to the window thread): that dialog is cancelled, as without the preference. Without the
+/// preference the toolbar tab is still kept (`remember_toolbar_tab`), once the dialog and tool
+/// are gone, so it is a tab they leave behind.
 fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
     let bom = app.bom.take();
+    // Parameters and Design Properties hold no part of a feature still computing, so they follow
+    // the preference alone. Without it they close as their close buttons close them: what was
+    // typed and not applied goes.
+    let keep_windows = presenting || app.preferences.keep_work_on_tab_switch;
+    let params = app.params.take().filter(|_| keep_windows);
+    let design_properties = app.design_properties.take().filter(|_| keep_windows);
     if !presenting && (!app.preferences.keep_work_on_tab_switch || app.applying.is_some()) {
         crate::dialogs::cancel(app);
         // A sketch still open for a New Sketch stays, as any open sketch does.
@@ -106,12 +114,12 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
         app.tool = None;
         crate::drawing_workspace::close_panel(app);
         let tab = app.preferences.remember_toolbar_tab.then(|| (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.sketch_return_tab.clone()));
-        return DocWork { bom, tab, ..DocWork::default() };
+        return DocWork { bom, params, design_properties, tab, ..DocWork::default() };
     }
     DocWork {
         bom,
-        params: presenting.then(|| app.params.take()).flatten(),
-        design_properties: presenting.then(|| app.design_properties.take()).flatten(),
+        params,
+        design_properties,
         dialog: app.dialog.take(),
         inline_sketch: app.inline_sketch.take(),
         editing_state: app.editing_state.take(),
@@ -2673,6 +2681,11 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
     app.docs.closing = None;
     let closing_tab = if i == app.docs.active { app.docs.current_tab() } else { app.docs.slots[i].as_ref().map_or(0, |slot| slot.tab) };
     let closing_uid = if i == app.docs.active { Some(app.session.uid) } else { app.docs.slots[i].as_ref().map(|slot| slot.session.uid) };
+    let closing_id = if i == app.docs.active {
+        Some(app.session.document_id.clone())
+    } else {
+        app.docs.slots[i].as_ref().map(|slot| slot.session.document_id.clone())
+    };
     remember_views(app, i);
     if let Some(uid) = closing_uid {
         crate::render_workspace::prepare::document_closing(app, uid);
@@ -2723,6 +2736,7 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
         app.edit_in_place = Default::default();
         app.home.open = app.preferences.show_home_on_startup;
         crate::plugin_events::observe(app);
+        release_panels(app, closing_id.as_deref());
         return;
     }
     if app.preferences.agent_shared_session && !app.agent_chat.following_document && app.agent_chat.is_busy_on_tab(closing_tab) {
@@ -2743,6 +2757,16 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
     }
     if app.docs.active > i {
         app.docs.active -= 1;
+    }
+    release_panels(app, closing_id.as_deref());
+}
+
+/// The closed design's Browser, History and other panel content are let go, so the panels keep
+/// room for the designs opened after it (#25366).
+fn release_panels(app: &mut SolveApp, closed: Option<&str>) {
+    let (Some(closed), Some(runtime)) = (closed, app.panel_runtime.as_mut()) else { return };
+    if let Err(e) = runtime.release_document(closed) {
+        log::warn!("panels: the closed design's content was not released: {e}");
     }
 }
 
@@ -2800,6 +2824,25 @@ pub(crate) fn disconnect_background_chats(app: &mut SolveApp, wait: bool) {
         slot.agent_chat.disconnect_document(&mut slot.session, wait);
         slot.jobs.chat_jobs.cancel_all();
     }
+}
+
+/// Begin shutting down every hidden conversation concurrently and return join handles to wait on
+/// during app exit (#25422).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn disconnect_background_chats_async(app: &mut SolveApp) -> Vec<std::thread::JoinHandle<()>> {
+    let mut handles = Vec::new();
+    if let Some(chat) = app.docs.parked_agent_chat.as_mut()
+        && let Some(handle) = chat.disconnect_document_async(&mut app.session)
+    {
+        handles.push(handle);
+    }
+    for slot in app.docs.background_mut() {
+        if let Some(handle) = slot.agent_chat.disconnect_document_async(&mut slot.session) {
+            handles.push(handle);
+        }
+        slot.jobs.chat_jobs.cancel_all();
+    }
+    handles
 }
 
 /// Stop only the hidden conversations whose endpoint permission was revoked.
@@ -8104,6 +8147,39 @@ mod tests {
         switch(&mut a, 1);
         switch(&mut a, 0);
         assert!(a.dialog.is_none() && a.ui.tab == "MODEL");
+    }
+
+    /// Parameters and Design Properties have places of their own beside the dialog. With "Keep
+    /// dialogs and tools open when switching designs" they stay with their design, as Config
+    /// Table does, with what was typed in them; without it a switch closes them.
+    #[test]
+    fn parameters_and_design_properties_stay_with_their_design_with_the_preference() {
+        let mut a = app();
+        a.preferences.keep_work_on_tab_switch = true;
+        a.run("solid.box", json!({"length": 3, "width": 4, "height": 12})).unwrap();
+        a.run("parameters.add", json!({"name": "width", "expression": "80 mm"})).unwrap();
+        let saved = a.session.doc.param("width").map(|p| p.expr.clone());
+        crate::params_dialog::open(&mut a);
+        a.params.as_mut().unwrap().editing.insert("width".into(), "90 mm".into());
+        crate::design_properties::open(&mut a);
+        *a.design_properties.as_mut().unwrap().fields.first_mut().unwrap() = "Typed, not saved".into();
+        new_design(&mut a);
+        assert!(a.params.is_none() && a.design_properties.is_none(), "both windows stay with the first design");
+        switch(&mut a, 0);
+        let held = a.params.as_ref().and_then(|d| d.editing.get("width")).map(String::as_str);
+        assert_eq!(held, Some("90 mm"), "Parameters is open again with its held edit");
+        let typed = a.design_properties.as_ref().and_then(|d| d.fields.first()).map(String::as_str);
+        assert_eq!(typed, Some("Typed, not saved"), "Design Properties is open again with what was typed");
+        assert_eq!(a.session.doc.param("width").map(|p| p.expr.clone()), saved, "the held edit is not applied");
+        switch(&mut a, 1);
+        assert!(a.params.is_none() && a.design_properties.is_none());
+        // Without the preference a switch closes them, as before.
+        a.preferences.keep_work_on_tab_switch = false;
+        switch(&mut a, 0);
+        assert!(a.params.is_some() && a.design_properties.is_some(), "kept windows come back");
+        switch(&mut a, 1);
+        switch(&mut a, 0);
+        assert!(a.params.is_none() && a.design_properties.is_none());
     }
 
     /// Without the preference (the default), a switch cancels the dialog and the tool, as before

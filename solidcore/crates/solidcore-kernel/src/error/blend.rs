@@ -281,6 +281,12 @@ pub enum BlendFailure {
         /// The crossings found.
         crossings: usize,
     },
+    /// The step of the fillet executive that computes a corner's edges failed ("Fillet Corner
+    /// Error: Corner Edge Computation Failure" in its error info): [`Self::ExecutiveStepFailed`]
+    /// of that step, named apart so a caller can tell it by its kind
+    /// ([`ErrorKind::CornerEdgesNotComputed`]), neither a defect nor a refusal on its own, so
+    /// the kept cause decides; status `SM_ERR`.
+    CornerEdgesNotComputed,
     /// A fillet corner step is given a corner, or a pseudo-B-rep, that is not as the corner
     /// topology makes it: `input` names what it lacks or holds otherwise, `entity` the
     /// entity it is about (of the pseudo-B-rep, of the target body, or the corner's vertex)
@@ -1463,6 +1469,7 @@ impl BlendFailure {
             Self::ClosedCliffWouldNotSplit { .. } => SM_ERR,
             Self::CornerCurvesDoNotMeet => SM_ERR,
             Self::CornerCurvesMeetMoreThanOnce { .. } => SM_ERR,
+            Self::CornerEdgesNotComputed => SM_ERR,
             Self::CornerInputInvalid { input, .. } => input.upstream_status(),
             Self::CornerPatchFaceNotFound { .. } => SM_ERR_NULL_POINTER,
             Self::CornerPatchNotMade(miss) => miss.upstream_status(),
@@ -1642,6 +1649,7 @@ impl BlendFailure {
             Self::ClosedCliffWouldNotSplit { .. } => ErrorKind::Failed,
             Self::CornerCurvesDoNotMeet => ErrorKind::NotFound,
             Self::CornerCurvesMeetMoreThanOnce { .. } => ErrorKind::Unsupported,
+            Self::CornerEdgesNotComputed => ErrorKind::CornerEdgesNotComputed,
             Self::CornerInputInvalid { .. } => ErrorKind::InvalidInput,
             Self::CornerPatchFaceNotFound { .. } => ErrorKind::NotFound,
             Self::CornerPatchNotMade(miss) => miss.class(),
@@ -1834,6 +1842,7 @@ impl BlendFailure {
             Self::ClosedCliffWouldNotSplit { .. } => true,
             Self::CornerCurvesDoNotMeet => true,
             Self::CornerCurvesMeetMoreThanOnce { .. } => true,
+            Self::CornerEdgesNotComputed => true,
             Self::CornerInputInvalid { .. } => true,
             Self::CornerPatchFaceNotFound { .. } => true,
             Self::CornerPatchNotMade(_) => true,
@@ -2078,6 +2087,12 @@ impl core::fmt::Display for BlendFailure {
             Self::CornerCurvesMeetMoreThanOnce { crossings } => write!(
                 f,
                 "{}: the corner's two intersection curves cross {crossings} times, not once",
+                self.class()
+            ),
+            Self::CornerEdgesNotComputed => write!(
+                f,
+                "{}: the fillet executive could not compute the edges of a corner (the error info \
+                 says which)",
                 self.class()
             ),
             Self::CornerInputInvalid { input, .. } => {
@@ -4879,6 +4894,11 @@ mod tests {
             ),
             (BlendFailure::CornerRefused, ErrorKind::Failed, SM_ERR),
             (BlendFailure::ExecutiveStepFailed, ErrorKind::Failed, SM_ERR),
+            (
+                BlendFailure::CornerEdgesNotComputed,
+                ErrorKind::CornerEdgesNotComputed,
+                SM_ERR,
+            ),
         ];
         for (cause, class, status) in rows {
             assert!(!cause.is_phrase(), "{cause:?}");
@@ -5324,6 +5344,7 @@ mod tests {
     fn the_kept_feature_and_crease_trim_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
         for (stop, class) in [
+            (KeepStop::BossOnCurvedFace, ErrorKind::Unsupported),
             (KeepStop::WallsNotUpright, ErrorKind::Unsupported),
             (KeepStop::WallsNotAllCopied, ErrorKind::Failed),
             (KeepStop::WallMeetsNoRound, ErrorKind::NotFound),

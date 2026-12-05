@@ -182,6 +182,50 @@ fn inserted_design_carries_its_part_properties_into_the_bom() {
 }
 
 #[test]
+fn insert_design_copies_root_properties() {
+    let dir = scratch("insert-design-properties");
+    let source = dir.join("plate.solidcraft");
+    let mut part = Session::default();
+    run(&mut part, "component.create", json!({"name": "Plate"}));
+    run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 3}));
+    run(&mut part, "component.metadata.set", json!({"component": "Plate", "properties": {"drawing_number": "R-77", "supplier": "ACME"}}));
+    run(&mut part, "file.save", json!({"path": source}));
+
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": source, "name": "Plate"}));
+    let component = inserted["component"].as_u64().unwrap();
+    let props = run(&mut s, "component.metadata", json!({"component": component}));
+    assert_eq!(props["properties"], json!({"drawing_number": "R-77", "supplier": "ACME"}), "{props}");
+    let bom = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(bom["rows"][0]["properties"]["drawing_number"], "R-77", "{bom}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn update_links_copies_root_properties() {
+    let dir = scratch("update-links-properties");
+    let source = dir.join("plate.solidcraft");
+    let mut part = Session::default();
+    run(&mut part, "component.create", json!({"name": "Plate"}));
+    run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 3}));
+    run(&mut part, "component.metadata.set", json!({"component": "Plate", "properties": {"drawing_number": "R-77"}}));
+    run(&mut part, "file.save", json!({"path": source}));
+
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": source, "name": "Plate"}));
+    let component = inserted["component"].as_u64().unwrap();
+    assert_eq!(run(&mut s, "component.metadata", json!({"component": component}))["properties"]["drawing_number"], "R-77");
+
+    run(&mut part, "component.metadata.set", json!({"component": "Plate", "properties": {"drawing_number": "R-78", "supplier": "ACME"}}));
+    run(&mut part, "file.save", json!({"path": source}));
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["Plate"]), "{updated}");
+    let props = run(&mut s, "component.metadata", json!({"component": component}));
+    assert_eq!(props["properties"], json!({"drawing_number": "R-77", "supplier": "ACME"}), "{props}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn csv_quotes_every_field_and_json_writes_the_rows() {
     let dir = scratch("export");
     let mut s = assembly();
