@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn native_pcurve_knot_insertion_preserves_a_constant_subnormal_coordinate() {
         let s = f64::from_bits(1);
-        let curve = solidcore_record::brep::Curve2::Spline {
+        let curve = Curve2::Spline {
             knots: vec![0., 0., 0., 0.5, 1., 1., 1.],
             points: [0., 0.25, 0.75, 1.].map(|y| [s, y]).to_vec(),
         };

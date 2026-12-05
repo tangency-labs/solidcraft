@@ -325,8 +325,7 @@ fn surface_tiles(
                         return Err("invalid Form surface coefficients".into());
                     }
                     let uv = [u.parameter, v.parameter];
-                    let bounds =
-                        super::enclosure::ChartSpan::new(net, uv)?.controls(uv, remaining)?;
+                    let bounds = enclosure::ChartSpan::new(net, uv)?.controls(uv, remaining)?;
                     tiles.push(Tile {
                         degree,
                         uv,
