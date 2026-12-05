@@ -35,3 +35,31 @@ byte-identical native PNG and linear EXR from automatic and explicit
 document frames, with 822 pixels covered. A focused Rust test confirms a
 truly degenerate source does not initiate a retry. The full Opus V shot
 does not yet produce an image.
+
+## Audit any saved design
+
+Run `cargo run -p solidcraft-gpu --example penumbra_mesh_precision_audit -- DESIGN SHOT`.
+It captures native placed geometry once, then checks every triangle in
+the saved camera-target frame and at the document origin. It reports
+invalid source data, float packing loss, cyclic arithmetic recovery and
+oriented area-vector drift above the existing 12.5% relative repair
+bound. The drift category is informational, not an admission failure or
+proof of a visible defect. Captured geometry is double precision;
+"below area bound" means it fails the engine criterion, not that an
+exact predicate proved all such facets are collinear. Samples are capped
+at 24, with failures preferred over warnings; coordinates are not emitted.
+The tool does not launch GPU work, classify optical ownership, or write
+to the source.
+
+| Saved design | Facets | Camera-frame issues | Document-frame issues |
+| --- | ---: | --- | --- |
+| Opus V Story | 1,204,191 | 184 below the packed area bound, 54 cross cancellations that cycling could not recover, 4,139 area warnings | 22 recoverable cross cancellations, 2,370 area warnings; no unrecoverable packing failures |
+| Earlier Opus V | 799,032 | 12 recoverable cross cancellations, 2,927 area warnings | 22 recoverable cross cancellations, 2,370 area warnings |
+| Wood Cut Study | 12 | None | None |
+
+Do not choose the document origin globally because it helps one model:
+the earlier Opus V variant has fewer arithmetic cancellations in its
+existing camera frame. Persist the actual chosen origin with each work
+lease; for animation with an explicitly locked origin keep it fixed.
+The remaining nonfatal warnings should inform future conditioning or
+instance-local packing work, not silently rewrite mesh coordinates.

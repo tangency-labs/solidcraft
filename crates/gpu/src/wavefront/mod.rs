@@ -8,6 +8,8 @@ pub use bond_probe::{BondProbe, BondOpticsProbe, probe_bonded_native_hits, probe
 #[doc(hidden)]
 pub use bonded_support::{BondHit, BondedSupport, certify_bonded_support};
 mod optical_components;
+#[doc(hidden)]
+pub mod packing_audit;
 mod retained_separation;
 pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
 #[doc(hidden)]
