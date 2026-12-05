@@ -9050,6 +9050,27 @@ fn a_shaded_detail_view_draws_its_picture_cut_to_its_region() {
             });
         assert!(mark, "its mark on the parent");
     }
+    // With its border (#25423), the round one draws its window's thin outline, 10 mm round (300, 100),
+    // over its picture: none before, one after.
+    let outlines = |s: &Session| {
+        let scene = built(s, sheet);
+        let ours: Vec<Item> =
+            scene.scene.groups.iter().filter(|g| g.object == round && g.kind == ObjectKind::View).flat_map(|g| g.items.clone()).collect();
+        let picture = ours.iter().position(|item| matches!(item, Item::Picture(_)));
+        let thin = LineKind::Thin.width_mm(LineGroup::DEFAULT);
+        let on_window = |path: &[Seg2]| path.iter().all(|seg| ((seg.start() - Vec2::new(300.0, 100.0)).len() - 10.0).abs() < 1e-9);
+        let at: Vec<usize> = ours
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| matches!(item, Item::Stroke { path, closed: true, width_mm, pattern: None } if *width_mm == thin && on_window(path)))
+            .map(|(at, _)| at)
+            .collect();
+        assert!(at.iter().all(|at| picture.is_some_and(|p| p < *at)), "over its picture: {ours:?}");
+        at.len()
+    };
+    assert_eq!(outlines(&s), 0, "no border yet");
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(round), "set": {"border": true}}));
+    assert_eq!(outlines(&s), 1, "its border");
     let reply = run(&mut s, CMD, json!({"sheet": "Sheet 1"}));
     assert!(reply["scene"].to_string().contains("\"clip\":"), "the reply has the pictures' clips");
     let schema = output_schema_for::<SheetSceneResult>();
