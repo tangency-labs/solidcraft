@@ -512,6 +512,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || crate::place_gizmo::frame_anchor::contains_pointer(app, p)
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
         || app.dialog.as_ref().is_some_and(|d| crate::loft_handles::owns_pointer(d, p))
+        || app.dialog.as_ref().and_then(|d| d.path_plane_grip).is_some_and(|g| egui::Rect::from_center_size(g, vec2(20.0, 20.0)).contains(p))
         || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
 }
 
@@ -705,6 +706,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         && let Some(bs) = proj.to_screen(base)
     {
         draw(app, ui, painter, proj, &mut d, base, bs, dir);
+    } else if matches!(d.kind, Kind::PathPlane { .. }) {
+        // A path the box has no anchor for (a 3D sketch wire) still gets its handle (#26900).
+        let focus = take_focus(ui.ctx(), &mut d);
+        draw_path_plane(app, ui, painter, proj, &mut d, None, focus);
     }
     app.dialog = Some(d);
     // The placement handles (a Single hole's among them), over the depth arrow's stem: a press
@@ -1027,7 +1032,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // Plane Along Path: a handle on the path slides the plane along it, and the position box
     // stays beside it for typing an exact value (#26900).
     if matches!(d.kind, Kind::PathPlane { .. }) {
-        draw_path_plane(app, ui, painter, proj, d, bs, focus);
+        draw_path_plane(app, ui, painter, proj, d, Some(bs), focus);
         return;
     }
     // A box is placed after all arrows are drawn, so it clears the other direction too.
@@ -3595,14 +3600,16 @@ fn draw_angle_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, 
 /// How many even steps of position a Plane Along Path's handle samples its path in.
 const PATH_PLANE_STEPS: u32 = 64;
 
-/// The samples a Plane Along Path's handle stands on, kept for one path, chain and model in
-/// the dialog's only slot, so memory stays bounded. The model is held weakly: it is not kept
-/// alive for this, and while the slot holds it no later model can take its place in memory and
-/// match by chance. A path that gave no samples is kept too.
+/// The samples a Plane Along Path's handle stands on, kept for one path, chain, component and
+/// model in one slot for the window, so memory stays bounded. The model is held weakly: it is
+/// not kept alive for this, and while the slot holds it no later model can take its place in
+/// memory and match by chance. A path that gave no samples is kept too.
 #[derive(Clone)]
 struct PathPlaneSamples {
     path: solidcraft_engine::doc::construct::GeoRef,
     chain: bool,
+    /// The component of the plane edited, whose frame a saved edge's point is in.
+    component: u64,
     world: std::sync::Weak<solidcraft_engine::doc::ModelState>,
     samples: Option<std::sync::Arc<Vec<(f64, Vec3)>>>,
 }
@@ -3625,19 +3632,20 @@ fn path_plane_samples(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option
         Sel::SketchCurve { id, sketch: named } => GeoRef::SketchCurve { sketch: named.or(*sketch)?, curve: id.clone() },
         _ => return None,
     };
+    let component = d.editing.and_then(|(id, _)| app.session.doc.feature(id)).map_or(0, |f| f.component);
     let world = crate::open_meshing::session_world(&app.session);
     let slot = egui::Id::unique("sc_path_plane_samples");
     if let Some(kept) = ctx.data(|m| m.get_temp::<PathPlaneSamples>(slot))
         && kept.path == path
         && kept.chain == *chain
-        && std::ptr::eq(kept.world.as_ptr(), std::sync::Arc::as_ptr(&world))
+        && kept.component == component
+        && std::sync::Weak::ptr_eq(&kept.world, &std::sync::Arc::downgrade(&world))
     {
         return kept.samples;
     }
     // The saved edge's point is in its plane's component's frame, and the handle reads the
     // model placed in the world.
     let mut found = path.clone();
-    let component = d.editing.and_then(|(id, _)| app.session.doc.feature(id)).map_or(0, |f| f.component);
     if saved.is_some()
         && component != 0
         && let GeoRef::Edge { at, .. } = &mut found
@@ -3649,7 +3657,7 @@ fn path_plane_samples(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option
         .ok()
         .filter(|s| s.len() > 1)
         .map(std::sync::Arc::new);
-    let kept = PathPlaneSamples { path, chain: *chain, world: std::sync::Arc::downgrade(&world), samples: samples.clone() };
+    let kept = PathPlaneSamples { path, chain: *chain, component, world: std::sync::Arc::downgrade(&world), samples: samples.clone() };
     ctx.data_mut(|m| m.insert_temp(slot, kept));
     samples
 }
@@ -3676,12 +3684,10 @@ fn path_position_near(screen: &[(f64, Pos2)], pointer: Pos2) -> Option<f64> {
     let mut best: Option<(f32, f64)> = None;
     for w in screen.windows(2) {
         let [(a, pa), (b, pb)] = w else { continue };
-        let seg = *pb - *pa;
-        let len2 = seg.length_sq();
-        let u = if len2 > f32::EPSILON { ((pointer - *pa).dot(seg) / len2).clamp(0.0, 1.0) } else { 0.0 };
-        let gap = (*pa + seg * u).distance_sq(pointer);
+        // The screen helpers the other handles find the pointer on a segment with.
+        let gap = to_segment(pointer, *pa, *pb);
         if best.is_none_or(|(old, _)| gap < old) {
-            best = Some((gap, a + (b - a) * f64::from(u)));
+            best = Some((gap, a + (b - a) * f64::from(crate::view_pick::seg_param(pointer, *pa, *pb))));
         }
     }
     best.map(|(_, t)| t)
@@ -3689,15 +3695,15 @@ fn path_position_near(screen: &[(f64, Pos2)], pointer: Pos2) -> Option<f64> {
 
 /// Plane Along Path: the handle that slides the plane along its path (#26900). The path is drawn
 /// faintly so its run is seen; dragging the handle moves it to the point of the path nearest
-/// the pointer, in steps of 0.01 unless the manipulators run free. The position box stays
-/// beside the path for typing an exact value.
-fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, bs: Pos2, focus: bool) {
+/// the pointer, in steps of 0.01 unless the manipulators run free. The position box sits beside
+/// the handle (beside the pick at `bs` while there is none) for typing an exact value.
+fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, bs: Option<Pos2>, focus: bool) {
     let samples = path_plane_samples(app, ui.ctx(), d);
     let Kind::PathPlane { t, .. } = &mut d.kind else { return };
     let before = t.clone();
-    let box_at = bs + vec2(16.0, -30.0);
     let mut handle = None;
-    let now = crate::length_input::eval(&app.session.doc, t, ValueKind::Unitless).ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+    // A position the plane refuses (outside 0 to 1) shows no handle.
+    let now = crate::length_input::eval(&app.session.doc, t, ValueKind::Unitless).ok().filter(|v| (0.0..=1.0).contains(v));
     if let (Some(samples), Some(now)) = (samples, now) {
         let screen: Vec<(f64, Pos2)> =
             samples.iter().filter_map(|(s, p)| proj.to_screen(*p).filter(|q| q.x.is_finite() && q.y.is_finite()).map(|q| (*s, q))).collect();
@@ -3720,18 +3726,18 @@ fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             if hot {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
+            if response.dragged() {
+                // A handle drag, not a click: its release picks nothing and it is one undo step.
+                crate::tool_modifiers::set_manipulator_dragging(true);
+            }
+            // Only a moved pointer writes: a press that has not moved keeps what was typed.
             if response.dragged()
+                && response.drag_delta() != egui::Vec2::ZERO
                 && let Some(pointer) = response.interact_pointer_pos()
-                && let Some(mut moved) = path_position_near(&screen, pointer).filter(|m| m.is_finite())
+                && let Some(moved) = path_position_near(&screen, pointer)
             {
-                if !crate::tool_modifiers::manipulator_free() {
-                    moved = (moved * 100.0).round() / 100.0;
-                }
-                let text = format!("{:.3}", moved.clamp(0.0, 1.0));
-                *t = text.trim_end_matches('0').trim_end_matches('.').to_string();
-                if t.is_empty() {
-                    *t = "0".into();
-                }
+                let digits: usize = if crate::tool_modifiers::manipulator_free() { 5 } else { 2 };
+                *t = format!("{moved:.digits$}").trim_end_matches('0').trim_end_matches('.').to_string();
             }
             handle = Some(at);
         }
@@ -3742,7 +3748,10 @@ fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         place.handles = Some(egui::Rect::from_center_size(end, vec2(28.0, 28.0)));
     }
     let dragging = *t != before;
-    value_box(ui, "Position (0 to 1)", t, box_at, focus || dragging, place);
+    if let Some(box_at) = handle.or(bs) {
+        value_box(ui, "Position (0 to 1)", t, box_at + vec2(16.0, -30.0), focus || dragging, place);
+    }
+    d.path_plane_grip = handle;
 }
 
 fn revolve_convention(d: &Dialog) -> solidcraft_engine::doc::RevolveConvention {
