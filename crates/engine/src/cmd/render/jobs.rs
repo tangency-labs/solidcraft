@@ -607,7 +607,7 @@ pub(crate) fn prepare_with_metadata(
     } else {
         None
     };
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     if input.integrator == Integrator::Raytrace
         && environment.is_none()
         && settings.stage.is_empty()
@@ -623,8 +623,9 @@ pub(crate) fn prepare_with_metadata(
         })
         && scene.has_fully_metallic_surface()
     {
-        warnings
-            .push("Fully metallic surfaces can look dark without an environment or added lights. Add an environment or a light to show reflections.");
+        warnings.push(
+            "Fully metallic surfaces can look dark without an environment or added lights. Add an environment or a light to show reflections.".into(),
+        );
     }
     // Live plugin screens show their pictures in a ray-traced image; the raster executor takes no maps.
     let textures = if input.integrator == Integrator::Raytrace { crate::render_screens::apply(s, &mut scene, textures, command)? } else { textures };
@@ -649,6 +650,20 @@ pub(crate) fn prepare_with_metadata(
     submission.select_image_mode(settings.mode).map_err(job_error)?;
     let request = submission.request();
     let mut admission = submission.admission();
+    if input.integrator == Integrator::Raytrace {
+        let defaults = RaytraceOptions::default();
+        let raytrace = request.raytrace.as_ref().unwrap_or(&defaults);
+        let (trace_w, trace_h) = if raytrace.supersampling == 2 {
+            solidcraft_render::job::supersampled_dimensions(request.width, request.height, raytrace.supersampling).map_err(job_error)?
+        } else {
+            (request.width, request.height)
+        };
+        let hdr_samples = environment_info.as_ref().map_or(0, |info| info.samples);
+        let work = budget.estimate_work(trace_w, trace_h, admission.triangles, raytrace, hdr_samples).map_err(job_error)?;
+        if let Some(warning) = work.warning(budget) {
+            warnings.push(warning);
+        }
+    }
     let retained_lights = request.raytrace.as_ref().map_or(Ok(0), |o| o.retained_bytes()).map_err(job_error)?;
     let retained_environment =
         if environment_info.is_some() { std::mem::size_of::<solidcraft_render::lighting::environment_input::EnvironmentInfo>() as u64 } else { 0 };
