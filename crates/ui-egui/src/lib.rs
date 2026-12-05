@@ -76,6 +76,7 @@ pub mod dialogs_constrain;
 pub mod dialogs_coupling;
 pub mod dialogs_dogbone;
 pub mod dialogs_end_cap;
+pub mod dialogs_end_plate;
 pub mod dialogs_frame;
 pub mod dialogs_frame_plate;
 pub mod dialogs_generator;
@@ -115,6 +116,8 @@ pub mod drag_snap;
 pub mod easyprint_ui;
 pub mod edit_clipboard;
 pub mod edit_in_place;
+pub mod end_plate_canvas;
+mod end_plate_geom;
 mod feature_edit;
 mod finish_field;
 #[cfg(test)]
@@ -305,6 +308,7 @@ pub mod parts_library;
 pub(crate) mod pattern_components;
 mod pattern_skip;
 pub mod pen_buttons;
+pub mod pen_detection;
 pub mod pen_offer;
 pub mod pencil;
 pub mod personal_sheet_rules;
@@ -364,6 +368,7 @@ mod revolve_manipulator_tests;
 pub use solidcraft_ui_kit::ribbon;
 #[cfg(test)]
 mod round_pick_tests;
+mod row_rename;
 mod rule_editor;
 #[cfg(test)]
 mod rule_editor_tests;
@@ -466,6 +471,7 @@ pub mod tool_modifiers;
 pub mod toolbar;
 pub mod toolbar_custom;
 pub mod tools;
+mod touch_keyboard;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
 mod ui_kit_guard_tests;
@@ -1218,6 +1224,8 @@ pub struct SolveApp {
     pub pointers: input_sources::Pointers,
     /// What the pen's buttons with a job are doing (`pen_buttons`).
     pub(crate) pen_buttons: pen_buttons::State,
+    /// Optional platform permission request for the pen descriptor.
+    pub pen_detector: pen_detection::Detector,
     /// Pen-tip release positions from the platform, for this frame and for a held click.
     pen_release: Option<egui::Pos2>,
     /// Touchscreen navigation as the last frame left it (`pencil::pen_turns_on_touch`).
@@ -1266,6 +1274,10 @@ pub struct SolveApp {
     pub ai_connect: ai_connect::State,
     /// The window's screenshots in flight: control requests' and the issue report's.
     shots: solidcraft_control_egui::screenshot::Shots,
+    /// Per-token `(authorized_document_id, caller_scope)` for confined `ui.screenshot` requests so
+    /// switching tabs or saving the active design outside the caller's folders before capture or
+    /// collection refuses the screenshot rather than capturing another design (#26031).
+    shot_guards: std::collections::HashMap<u64, (String, solidcraft_engine::io::vfs::PathScope)>,
     styled: bool,
     fitted: bool,
     /// A framing to settle once the viewport's layout is known: the camera to frame from, the
@@ -1560,6 +1572,7 @@ impl SolveApp {
             held_click: Vec::new(),
             control_click: control_click::ControlClick::default(),
             pointers: input_sources::Pointers::default(),
+            pen_detector: pen_detection::Detector::default(),
             tip_pressing: None,
             click_dist_before_pen: None,
             pen_buttons: pen_buttons::State::default(),
@@ -1586,6 +1599,7 @@ impl SolveApp {
             plugin_workspaces: Default::default(),
             agent: Default::default(),
             shots: solidcraft_control_egui::screenshot::Shots::new("no frame was presented (window hidden?); use ui.render"),
+            shot_guards: std::collections::HashMap::new(),
             styled: false,
             fitted: false,
             pending_fit: None,
@@ -2153,6 +2167,9 @@ impl SolveApp {
         }
         if id == "document.close" {
             return documents::close_clean(self, &params);
+        }
+        if id == "file.save_all" {
+            return save_job::run_save_all(self, &params);
         }
         if matches!(id, "view.next_tab" | "view.previous_tab") && self.agent_chat.following_document && !self.preferences.agent_shared_session {
             return Err(documents::per_tab_cycle_refusal(id));
@@ -2895,6 +2912,10 @@ impl SolveApp {
             let Some(path) = path else { return };
             if solidcraft_engine::io::is_design_path(&path) {
                 dialogs_insert_design::open(app, &path, None);
+            } else if matches!(solidcraft_engine::plugin::importer_for(&app.session, &path, None), Ok(Some(_)))
+                && !solidcraft_engine::io::is_step_path(&path)
+            {
+                app.insert_design_async(&path, None, &[]);
             } else {
                 app.insert_path_async(&path);
             }
@@ -3142,6 +3163,10 @@ impl SolveApp {
         if self.file_load_holds() || self.file_picker.is_some() {
             return;
         }
+        if id == "file.save_all" {
+            toolbar::save_all(self);
+            return;
+        }
         if matches!(id, "drawing.sheet_sketch" | "drawing.sketch.create")
             || (id == "sketch.create" && self.docs.views.active().kind == solidcraft_views::ViewKind::Sheet)
         {
@@ -3343,6 +3368,8 @@ impl SolveApp {
                 | "view.previous_tab"
                 | "tab.view.open"
                 | "tab.view.reopen"
+                | "browser.expand_all"
+                | "browser.collapse_all"
         ) {
             let _ = self.run(id, json!({}));
             return;
@@ -5419,6 +5446,8 @@ impl SolveApp {
             if !self.preferences.workspace_follows_view || workspace::focused_sketch(self).is_some() {
                 sketch_construction::claim_typed_length(self, ctx);
             }
+            // The Endplate Connector sketch's keys, while the pointer is over it.
+            end_plate_canvas::claim_keys(self, ctx);
             if !self.embedded {
                 toolbar::shortcuts(self, ctx);
             }
@@ -5520,11 +5549,12 @@ impl SolveApp {
 
     /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
     /// web app only; then the usual hook. The desktop app calls this before each frame.
-    pub fn raw_input_hook_with_pointers(&mut self, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+    pub fn raw_input_hook_with_pointers(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
         let _ = self.pointers.begin_frame(input, &raw.events);
+        pencil::pen_hold_menu(self, ctx, raw);
         self.raw_input_hook(raw);
     }
 
@@ -5532,6 +5562,7 @@ impl SolveApp {
     /// down): Pencil mode first keeps a finger in the view from clicking there.
     pub fn raw_input_hook_with_taps(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, taps: pencil::PlatformTaps) {
         pencil::filter(self, ctx, raw, &taps);
+        pencil::pen_hold_menu(self, ctx, raw);
         self.raw_input_hook_with_pen(raw, taps.pen_release);
     }
 
@@ -5746,6 +5777,7 @@ impl SolveApp {
         documents::sync_views(self);
         documents::sync_window_title(self, ui.ctx());
         plugin_events::tick(self, ui.ctx());
+        touch_keyboard::hold(self, ui.ctx());
         self.view_windows.opening_host(opening_host);
     }
 
@@ -5845,6 +5877,9 @@ impl SolveApp {
                 return;
             }
         }
+        // Populate expression completions before dialogs/editors draw only when a focused box is
+        // actively receiving identifier-editing input (#24011).
+        params_dialog::publish_if_typing(self, ui.ctx());
         self.universal_workspace_ui(ui);
         semantic_content::finalize(self, ui.ctx());
         browser::editors(self, ui);
@@ -6121,13 +6156,44 @@ impl SolveApp {
                 }
                 let _ = reply.send(v);
             }
-            control::Outcome::Screenshot { path } => self.shots.request(ctx, path, reply, req.chat_turn, now_ms()),
+            control::Outcome::Screenshot { path } => {
+                let guard = control::confined_request_scope(&self.session, &req);
+                if let Some(token) = self.shots.request_token(ctx, path, reply, req.chat_turn, now_ms())
+                    && let Some(scope) = guard
+                {
+                    self.shot_guards.insert(token, (self.session.document_id.clone(), scope));
+                }
+            }
             control::Outcome::Deferred => {}
         }
         ctx.request_repaint();
     }
 
+    /// Refuse any pending confined screenshot whose active design changed or moved outside its
+    /// caller's folders since the request was accepted (#26031).
+    pub(crate) fn refuse_out_of_scope_shots(&mut self) {
+        if self.shot_guards.is_empty() {
+            return;
+        }
+        let doc_id = &self.session.document_id;
+        let path = self.session.path.as_deref();
+        let guards = &mut self.shot_guards;
+        self.shots.refuse_matching(|token| {
+            let (authorized_id, scope) = guards.get(&token)?;
+            let changed = authorized_id != doc_id || path.is_some_and(|p| scope.check(p).is_err());
+            if changed {
+                guards.remove(&token);
+                Some(json!({"ok": false, "error": control::OUTSIDE_ACTIVE_DESIGN_ERR}))
+            } else {
+                None
+            }
+        });
+        let pending = &self.shots.pending;
+        self.shot_guards.retain(|token, _| pending.iter().any(|(t, ..)| t == token));
+    }
+
     fn issue_screenshots(&mut self, ctx: &egui::Context) {
+        self.refuse_out_of_scope_shots();
         // A view that just moved is drawn with fewer AO samples and coarser instanced edges:
         // shoot the full-quality frame that follows (#7165), or after half a second a view that
         // keeps moving (an animation, a motion study) as it is, rather than never.
@@ -6136,6 +6202,7 @@ impl SolveApp {
     }
 
     fn collect_screenshots(&mut self, ctx: &egui::Context) {
+        self.refuse_out_of_scope_shots();
         let report = issue_report::pending(self);
         let shots = self.shots.collect(ctx, now_ms(), report, control::save_screenshot);
         for (token, image) in shots {
@@ -6324,11 +6391,9 @@ impl egui::Plugin for LogicPassInput {
     fn output_hook(&mut self, ctx: &egui::Context, _output: &mut egui::FullOutput) {
         let id = self.stack.pop().unwrap_or_else(|| ctx.viewport_id());
         self.fresh.remove(&id);
-        // Clear processed events and dropped files once the pass finishes, but leave `i.raw.events`
-        // intact so post-pass callers inspecting the raw frame input (e.g. pen/touch filters) see
-        // what the pass received; `fresh_input` already gates every logic-only pass consumer.
         ctx.input_mut_for(id, |i| {
             i.events.clear();
+            i.raw.events.clear();
             i.raw.dropped_files.clear();
         });
     }

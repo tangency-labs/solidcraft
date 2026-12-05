@@ -142,6 +142,8 @@ pub struct Harness {
     pub opened: Vec<String>,
     /// The last frame's painted shapes.
     pub shapes: Vec<egui::epaint::ClippedShape>,
+    /// The last frame's `raw.events` as seen inside the pass before `end_pass` clears them.
+    pub last_raw_events: Vec<egui::Event>,
     /// Files the scenario saves and opens live here; file pickers answer from it.
     pub dir: PathBuf,
     /// The file the next Open picker returns (a `choose_file` step).
@@ -195,6 +197,7 @@ impl Harness {
             output: Default::default(),
             opened: Vec::new(),
             shapes: Vec::new(),
+            last_raw_events: Vec::new(),
             dir: scratch_dir(),
             next_file: Rc::new(RefCell::new(None)),
             queue: None,
@@ -293,10 +296,13 @@ impl Harness {
     /// Run one frame of prepared input.
     fn run_raw(&mut self, raw: egui::RawInput) {
         let app = &mut self.app;
+        let mut last_raw_events = Vec::new();
         let mut out = self.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
+            last_raw_events = ui.ctx().input(|i| i.raw.events.clone());
         });
+        self.last_raw_events = last_raw_events;
         // Nothing is painted: drop the frame's texture changes.
         out.textures_delta.clear();
         self.opened.extend(out.platform_output.commands.iter().filter_map(|c| match c {

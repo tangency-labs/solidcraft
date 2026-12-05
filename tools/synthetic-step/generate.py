@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Generate the synthetic STEP corpus: parts written entity by entity from formulas.
 
-    python3 generate.py OUT_DIR [--count N] [--only NAME ...]
+    python3 generate.py OUT_DIR [--count N] [--seed S] [--only NAME ...]
     python3 generate.py OUT_DIR --tier TIER.toml     only the tier's files; exit 1 unless each
                                                      file's sha256 is the one the tier pins
 
 writes OUT_DIR/step/<name>.step, OUT_DIR/truth.json (each body's closed-form values) and
 OUT_DIR/manifest.toml (every file with its sha256; `dir` is relative to the manifest). The sweep is
-deterministic: the same count writes the same bytes on any machine. Plain Python 3.11+, standard
-library only.
+deterministic: the same count and seed write the same bytes on any machine. Plain Python 3.11+,
+standard library only.
 
 Names are generated: `cr_<family>_<NNNN>` for a file and `<file>_bNN` for its bodies.
 """
@@ -174,25 +174,25 @@ def grid(mixes: dict | None = None) -> list[dict]:
     return g
 
 
-def cases(count: int | None = None) -> list[dict]:
+def cases(count: int | None = None, seed: int = 0) -> list[dict]:
     g = grid()
     out = []
     for i in range(len(g) if count is None else count):
         c = dict(g[i % len(g)])
-        c["seed"] = i
+        c["seed"] = seed + i
         c["name"] = f"cr_{c['family']}_{i:04d}"
         out.append(c)
     return out
 
 
-def generate(out: Path, count: int | None = None, only: set[str] | None = None) -> dict:
+def generate(out: Path, count: int | None = None, only: set[str] | None = None, seed: int = 0) -> dict:
     (out / "step").mkdir(parents=True, exist_ok=True)
     truth, lines = {}, ["# Synthetic STEP corpus: every file written entity by entity from formulas",
                         "# (tools/synthetic-step/generate.py). MIT OR Apache-2.0.", "",
                         "[[source]]", 'name = "synthetic"', 'dir = "step"',
                         'licence = "MIT OR Apache-2.0"', ""]
     total = 0
-    for c in cases(count):
+    for c in cases(count, seed=seed):
         if only and c["name"] not in only:
             continue
         text, t = build(c)
@@ -212,13 +212,14 @@ if __name__ == "__main__":
     if not args or args[0].startswith("-"):
         sys.exit(__doc__)
     n = int(args[args.index("--count") + 1]) if "--count" in args else None
+    seed = int(args[args.index("--seed") + 1]) if "--seed" in args else 0
     only = set(args[args.index("--only") + 1:]) if "--only" in args else None
     pinned = {}
     if "--tier" in args:
         import tomllib
         pinned = {f["name"]: f["sha256"] for f in tomllib.loads(Path(args[args.index("--tier") + 1]).read_text())["file"]}
         only = set(pinned)
-    print(json.dumps(generate(Path(args[0]), n, only)))
+    print(json.dumps(generate(Path(args[0]), n, only, seed=seed)))
     if pinned:
         made = {f.split('"')[1]: f.split('sha256 = "')[1].split('"')[0]
                 for f in (Path(args[0]) / "manifest.toml").read_text().split("[[file]]")[1:]}

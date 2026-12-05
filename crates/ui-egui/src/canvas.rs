@@ -1685,9 +1685,10 @@ pub(crate) fn boxes_shown(ctx: &egui::Context) -> bool {
 
 /// Whether the command's value box takes the keyboard this frame: as the window opens, and after
 /// a pick. Without boxes in the view, it is left for the command window's value field (#9479).
-/// Only the window that shows the command has value boxes (see [`ToolWindow`]).
+/// Only the window that shows the command has value boxes (see [`ToolWindow`]). A required pick
+/// still missing keeps the keyboard from every value box (#25925).
 fn take_focus(ctx: &egui::Context, d: &mut Dialog) -> bool {
-    boxes_shown(ctx) && TOOL_WINDOW.get() && std::mem::take(&mut d.focus)
+    boxes_shown(ctx) && TOOL_WINDOW.get() && !d.awaits_required_pick() && std::mem::take(&mut d.focus)
 }
 
 thread_local! {
@@ -1695,14 +1696,16 @@ thread_local! {
     static TOOL_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
-/// While it lives, value boxes are drawn only if the window being drawn shows the open command.
-/// The keyboard is in that window. Views of the design in other windows draw the manipulator
-/// alone: their box would share its field's text state, and its keyboard, with the real one.
+/// While it lives, value boxes are drawn only if the window being drawn shows the open command,
+/// and there only in its focused view. The keyboard is in that view. Views of the design in other
+/// windows, and the unfocused views tiled beside it (cards), draw the manipulator alone: their box
+/// would share its field's text state, and its keyboard, with the real one, so each key would go
+/// in once per view (#25029).
 struct ToolWindow;
 
 impl ToolWindow {
     fn enter(app: &SolveApp) -> ToolWindow {
-        TOOL_WINDOW.set(crate::view_windows::shows_tool(app));
+        TOOL_WINDOW.set(crate::view_windows::shows_tool(app) && !app.viewport.card);
         ToolWindow
     }
 }
@@ -2130,6 +2133,19 @@ fn past_arrow(from: Pos2, ts: Pos2, size: egui::Vec2) -> egui::Rect {
     rect
 }
 
+/// Take a press that lands on a newly registered handle before egui has its rectangle.
+/// A finger or a pen without hover first supplies its position with the press itself.
+fn take_press(ui: &egui::Ui, r: egui::Response, hit: bool) -> egui::Response {
+    let fresh = ui.input(|i| i.pointer.primary_pressed() && i.pointer.primary_down());
+    let origin_visible =
+        ui.input(|i| i.pointer.press_origin()).is_some_and(|p| ui.clip_rect().contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()));
+    if !hit || !origin_visible || !r.enabled() || r.dragged() || !fresh || ui.ctx().dragged_id().is_some() || !ui.rect_contains_pointer(r.rect) {
+        return r;
+    }
+    ui.ctx().set_dragged_id(r.id);
+    ui.ctx().read_response(r.id).unwrap_or(r)
+}
+
 /// The distance from `p` to the segment from `a` to `b` on screen.
 pub(crate) fn to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let v = b - a;
@@ -2331,7 +2347,8 @@ struct ArrowLine {
 /// Whether the window is a Fillet or Chamfer of one size, which its main arrow drags (a variable
 /// or spline fillet has several radii).
 fn one_size_blend(d: &Dialog) -> bool {
-    matches!(d.kind, Kind::Fillet { .. }) && !matches!(d.extra.get("type").and_then(serde_json::Value::as_str), Some("variable" | "spline"))
+    matches!(d.kind, Kind::Fillet { .. })
+        && !matches!(d.extra.get("type").and_then(serde_json::Value::as_str), Some("variable" | "spline" | "two_distance"))
 }
 
 /// The most the main arrow of a Fillet or Chamfer window may be dragged to: the largest size
@@ -2405,13 +2422,19 @@ fn drag_arrow_to(
     } else {
         on_stem.map_or(at_tip, |p| egui::Rect::from_center_size(p, vec2(2.0 * ARROW_STEM_REACH, 2.0 * ARROW_STEM_REACH)))
     };
-    let r = ui.interact(area, id, egui::Sense::DRAG);
+    let press_on_stem = ui
+        .input(|i| i.pointer.press_origin())
+        .is_some_and(|p| !crate::place_gizmo::drawn_at(p) && !at_tip.contains(p) && to_segment(p, start(ts), ts) <= ARROW_STEM_REACH);
+    let r = take_press(ui, ui.interact(area, id, egui::Sense::DRAG), on_stem.is_some() && press_on_stem);
     let double = r.contains_pointer() && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
     // How far along the arrow the press was short of its end: the drag keeps that gap.
     let grab = id.with("stem grab");
+    let moved = id.with("stem moved");
     if r.drag_started() {
-        let gap = on_stem.zip(r.interact_pointer_pos()).and_then(|(_, p)| along(proj, p, base, n)).map(|v| v - l);
+        let press = ui.input(|i| i.pointer.press_origin()).or(r.interact_pointer_pos());
+        let gap = press.filter(|p| !at_tip.contains(*p)).and_then(|p| along(proj, p, base, n)).map(|v| v - l);
         ui.data_mut(|d| {
+            d.insert_temp(moved, false);
             if let Some(g) = gap.filter(|g| g.is_finite()) {
                 d.insert_temp(grab, g);
             } else {
@@ -2421,8 +2444,10 @@ fn drag_arrow_to(
     }
     if r.dragged()
         && let Some(p) = r.interact_pointer_pos()
+        && (ui.input(|i| i.pointer.press_origin() != Some(p)) || ui.data(|d| d.get_temp::<bool>(moved)).unwrap_or(false))
         && let Some(v) = along(proj, p, base, n)
     {
+        ui.data_mut(|d| d.insert_temp(moved, true));
         crate::tool_modifiers::set_manipulator_dragging(true);
         let v = v - ui.data(|d| d.get_temp::<f64>(grab)).unwrap_or(0.0);
         let free = crate::tool_modifiers::manipulator_free();
@@ -3764,6 +3789,54 @@ pub(crate) fn arrow_wide(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_new_handle_takes_only_an_unclaimed_press_on_its_own_layer() {
+        for (pressed, hit, claimed, clipped, disabled, takes) in [
+            (true, true, false, false, false, true),
+            (false, true, false, false, false, false),
+            (true, false, false, false, false, false),
+            (true, true, true, false, false, false),
+            (true, true, false, true, false, false),
+            (true, true, false, false, true, false),
+        ] {
+            let ctx = egui::Context::default();
+            let rect = egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+            let p = egui::pos2(400.0, 300.0);
+            let id = egui::Id::unique("test arrow");
+            let other = egui::Id::unique("other drag");
+            ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |_| {}).textures_delta.clear();
+            let mut events = vec![egui::Event::PointerMoved(p)];
+            if pressed {
+                events.push(egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
+                if claimed {
+                    ctx.set_dragged_id(other);
+                }
+                if disabled {
+                    ui.disable();
+                }
+                if clipped {
+                    ui.set_clip_rect(egui::Rect::from_min_max(Pos2::ZERO, egui::pos2(100.0, 100.0)));
+                }
+                let response = ui.interact(egui::Rect::from_center_size(p, vec2(12.0, 12.0)), id, egui::Sense::DRAG);
+                let response = take_press(ui, response, hit);
+                assert_eq!(response.drag_started(), takes, "pressed={pressed}, hit={hit}, claimed={claimed}, clipped={clipped}, disabled={disabled}");
+                assert_eq!(ctx.is_being_dragged(id), takes);
+                if claimed {
+                    assert!(ctx.is_being_dragged(other), "the existing drag keeps ownership");
+                }
+            })
+            .textures_delta
+            .clear();
+        }
+    }
+
     /// "1" and "2" never cover each other or the distance (#11833): ends on one spot (two faces
     /// measured at their shared corner, a distance of 0), a few pixels apart, and a line long
     /// enough that both keep their own place past their ends.
@@ -4143,6 +4216,55 @@ mod tests {
         assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")));
         assert_eq!(dropped(&h.ctx), None, "not dragged");
         assert!((main_box(&h).min - first.min).length() < 0.5);
+    }
+
+    /// #25029: with a second view open (Ctrl+T), a value typed in a command's box goes in once,
+    /// with the views in sub-tabs or side by side. Every tile draws the manipulator, but only the
+    /// focused one has the box: a second box would share the field's id and take each key again.
+    #[test]
+    fn a_value_box_types_once_with_a_second_view_open() {
+        use solidcraft_engine::doc::naming;
+        // The top face's middle, and the edge along the top's front.
+        let (top, front) = (Vec3::new(20.0, 15.0, 20.0), Vec3::new(20.0, 0.0, 20.0));
+        let cases = [("solid.offset_face", "-5"), ("solid.fillet", "3"), ("solid.extrude", "-5")];
+        let mut doubled = Vec::new();
+        for ((cmd, typed), tiled) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", serde_json::json!({"length": 40, "width": 30, "height": 20})).unwrap();
+            h.app.run("tab.view.open", serde_json::json!({"kind": "model"})).unwrap();
+            if tiled {
+                crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide);
+            }
+            h.settle();
+            let case = format!("{cmd}, {}", if tiled { "side by side" } else { "in sub-tabs" });
+            assert_eq!(h.app.viewport.cards.len(), usize::from(tiled), "{case}: the other view is a card beside the focused one when tiled");
+            let state = h.app.session.model.state();
+            let body = state.body("Body1").unwrap();
+            h.app.session.selection = if cmd == "solid.fillet" {
+                let m = body.mesh();
+                let index = m.edges.iter().position(|e| e.windows(2).any(|w| front.dist_to_segment(w[0], w[1]) < 1e-9)).unwrap();
+                vec![Sel::Edge { body: "Body1".into(), index, point: front }]
+            } else {
+                let name = naming::face_name_at_body(body, top).unwrap();
+                let (index, _) = naming::face_on_body(body, &name, top).unwrap();
+                vec![Sel::Face { body: "Body1".into(), index, point: top }]
+            };
+            h.step(&serde_json::json!({"start": cmd})).unwrap();
+            h.frames(6);
+            if h.ctx.memory(|m| m.focused()) != Some(egui::Id::unique("sc_canvas_value")) {
+                doubled.push(format!("{case}: the box does not take the keyboard"));
+                continue;
+            }
+            h.step(&serde_json::json!({"text": typed})).unwrap();
+            h.frames(2);
+            let d = h.app.dialog.as_mut().expect("the command window");
+            let value = d.primary().map(|(_, _, v)| v.clone());
+            if value.as_deref() != Some(typed) {
+                doubled.push(format!("{case}: typed {typed:?}, got {value:?}"));
+            }
+        }
+        assert!(doubled.is_empty(), "each key goes in once: {doubled:#?}");
     }
 
     /// #25902: a distance box that overlaps a small handle stays next to that handle. It must

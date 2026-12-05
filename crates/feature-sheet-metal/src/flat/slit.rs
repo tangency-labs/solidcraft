@@ -13,12 +13,13 @@
 //! | [`tear_slit`]          | `sheet_surface_convert::tear_slits`               |
 //! | [`inside_corner_slit`] | `sheet_surface_features::slit_inside_corners`     |
 //! | [`stretch_through`]    | `sheet_surface_features::slit_edge`               |
+//! | [`opening_corner_slit`] | `sheet_surface_convert::cut_opening_corners`     |
 //! | [`slit_side_across`]   | `sheet_surface_convert::cut_opening_corners`      |
 //! | [`wall_beyond_slit`]   | `sheet_surface_convert::cut_opening_corners`      |
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::{Anchor, Rigid2};
+use super::{Anchor, Bend, Rigid2};
 use cad_values::Vec2;
 use cad_values::{Loop2, Seg2};
 use solidcraft_kernel::affine::loop_holds;
@@ -103,6 +104,40 @@ pub fn inside_corner_slit(outer: &Loop2, holes: &[Loop2], corner: Vec2, a: Vec2,
     let clear = wide / 2.0 * cos / sin + gap;
     let side = into.perp() * (wide / 2.0);
     Some([corner - into * clear - side, corner + into * long - side, corner + into * long + side, corner - into * clear + side])
+}
+
+/// Where two walls standing round a panel's opening meet at one of its corners (#11903), and the
+/// slit that parts them there. The walls bend from the panel along the lines `a` and `b` on it,
+/// each its anchor on the panel and its bend, running the bend's length from the anchor's origin;
+/// the lines end at one point, within `near`: the corner. The slit is [`inside_corner_slit`]'s, the
+/// sheet's `gap` wide and wider by as much as either wall lies further out laid flat than unfolded
+/// about its sharp (its bend's allowance less twice its setback, the sheet `t` thick with K-factor
+/// `k`), reaching the deeper setback and `t` into the panel past the corner. The corner, the slit,
+/// and for each line whether the corner lies at its end (else at its origin). `None` where the
+/// lines share no end, or the panel's material fills the corner.
+#[must_use]
+pub fn opening_corner_slit(
+    outer: &Loop2,
+    holes: &[Loop2],
+    a: (&Anchor, &Bend),
+    b: (&Anchor, &Bend),
+    t: f64,
+    k: f64,
+    gap: f64,
+    near: f64,
+) -> Option<(Vec2, [Vec2; 4], bool, bool)> {
+    // Each line's two ends, with its other end and whether it is the line's end.
+    let ends = |(an, bend): (&Anchor, &Bend)| {
+        let far = an.origin + an.dir * bend.length;
+        [(an.origin, far, false), (far, an.origin, true)]
+    };
+    let (corner, far_a, end_a, far_b, end_b) = ends(a)
+        .into_iter()
+        .find_map(|(ca, fa, ea)| ends(b).into_iter().find(|(cb, ..)| ca.dist(*cb) <= near).map(|(_, fb, eb)| (ca, fa, ea, fb, eb)))?;
+    let spread = [a.1, b.1].iter().map(|bend| bend.allowance(t, k) - 2.0 * bend.setback(t)).fold(0.0, f64::max);
+    let depth = a.1.setback(t).max(b.1.setback(t)) + t;
+    let slit = inside_corner_slit(outer, holes, corner, far_a, far_b, gap, spread, depth)?;
+    Some((corner, slit, end_a, end_b))
 }
 
 /// Where the side of the slit `slit` (its corners as [`inside_corner_slit`] gives them) that
@@ -278,6 +313,43 @@ mod tests {
         // No width or depth.
         assert_eq!(inside_corner_slit(&outer, &holes, Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0), 0.0, 0.0, 3.0), None);
         assert_eq!(inside_corner_slit(&outer, &holes, Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0), 1.0, 0.0, f64::NAN), None);
+    }
+
+    #[test]
+    fn two_walls_whose_lines_end_at_a_corner_of_the_hole_are_parted_by_its_slit() {
+        use super::super::{Datum, Relief, Tail, ZoneEnds};
+        let (outer, holes) = holed();
+        let bend = |length: f64| Bend {
+            angle: std::f64::consts::FRAC_PI_2,
+            radius: 1.0,
+            toward_material: false,
+            datum: Datum::Sharp,
+            length,
+            ends: ZoneEnds { near: (0.0, length), far: (0.0, length) },
+            tails: (Tail::Keep, Tail::Keep),
+            relief: (Relief::None, Relief::None),
+        };
+        let (b10, (t, k, gap)) = (bend(10.0), (1.0, 0.44, 0.5));
+        // The hole's corner at (0, 0): one wall's line along its bottom edge from it, the other's
+        // along its left edge, run down to it, so the corner is at that line's end.
+        let bottom = Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X };
+        let left = Anchor { panel: 0, origin: Vec2::new(0.0, 10.0), dir: Vec2::new(0.0, -1.0) };
+        let (corner, slit, end_a, end_b) = opening_corner_slit(&outer, &holes, (&bottom, &b10), (&left, &b10), t, k, gap, 1e-9).unwrap();
+        assert!(corner.dist(Vec2::ZERO) < 1e-12 && !end_a && end_b, "{corner:?} {end_a} {end_b}");
+        // The slit is the one the bends' allowance and setback ask for: a bend away from the
+        // material, R 1, its setback R tan 45° = 1, so it lies BA − 2 = 0.261 further out.
+        let spread = b10.allowance(t, k) - 2.0 * b10.setback(t);
+        let want =
+            inside_corner_slit(&outer, &holes, Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0), gap, spread, b10.setback(t) + t).unwrap();
+        assert_eq!(slit, want);
+        // Lines that end apart, or at a corner the plate's material fills, have none.
+        let apart = Anchor { panel: 0, origin: Vec2::new(0.0, 12.0), dir: Vec2::new(0.0, -1.0) };
+        assert_eq!(opening_corner_slit(&outer, &holes, (&bottom, &b10), (&apart, &b10), t, k, gap, 1e-9), None);
+        let outside = (
+            Anchor { panel: 0, origin: Vec2::new(-20.0, -20.0), dir: Vec2::X },
+            Anchor { panel: 0, origin: Vec2::new(-20.0, -10.0), dir: Vec2::new(0.0, -1.0) },
+        );
+        assert_eq!(opening_corner_slit(&outer, &holes, (&outside.0, &b10), (&outside.1, &b10), t, k, gap, 1e-9), None);
     }
 
     #[test]
