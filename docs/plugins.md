@@ -1507,6 +1507,32 @@ Rust plugins can build the tree with the generated `panel!` macro in
 [crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). Up to 512 nodes and
 16 levels.
 
+#### File controls and read access to one file
+
+With `"ui_version": 3`, a `file` control is a file's path in a labelled row. On a desktop host its
+**Browse…** button opens the system's file dialog; the browser build has no Browse, and the path is
+typed or pasted. `extensions` lists what the dialog offers, comma-separated without dots (1 to 32,
+each 1 to 16 letters or digits). It only filters the dialog: a typed path of another kind is sent
+as it is. A chosen path, or a typed one confirmed with Enter or by leaving the field, is sent once
+as the control's `change`, with the full path as its value.
+
+```json
+{"control": "file", "id": "mesh", "label": "Mesh", "extensions": "stl,obj", "grant": "read",
+ "value": {"bind": "/mesh"}, "on_change": "load-mesh"}
+```
+
+With `"grant": "read"` and the `folders@0.1` capability, the entry the change runs may read that
+one file, for that run. The control says so under the field. The path must name an existing regular
+file, and the app looks the control up in the approved `plugin.json`, never in the event. Nothing is
+remembered. Read the file with the `folders` functions, with the control's id as `grant` and `""`
+as `path`: `folders.size("mesh", "")`, then `folders.read("mesh", "", offset, len)` in parts of up
+to 1 MiB. Any other path is refused, so the grant never reaches the other files in its folder.
+
+Scripts, the CLI and MCP have no file dialog and so give no consent: there, the file is read only
+when it lies in a folder that already has read approval. Without `grant`, the control only sends
+the path. A string property with `"format": "file"` in an entry's input schema stays a plain text
+field and grants nothing.
+
 ## Live screens on a face
 
 A plugin with the `screen@0.1` capability draws pictures frame by frame, and SolidCraft shows them

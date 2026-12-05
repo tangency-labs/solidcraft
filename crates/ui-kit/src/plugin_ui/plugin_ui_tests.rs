@@ -1,9 +1,9 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::test_support::{context, frame, pointer};
+use crate::test_support::{context, frame, key, pointer};
 
-const ENTRIES: &[&str] = &["post", "set-peck", "set-depth"];
+const ENTRIES: &[&str] = &["post", "set-peck", "set-depth", "set-mesh"];
 
 fn declared(name: &str) -> bool {
     ENTRIES.contains(&name)
@@ -85,10 +85,10 @@ fn a_tree_outside_the_vocabulary_is_refused_by_name() {
 fn a_drawn_tree_sends_presses_and_changes_by_node_id() {
     let ctx = context();
     let tree = panel();
-    let host = Host { prefix: "plugin-panel:drill:main", data: &data };
+    let host = Host { prefix: "plugin-panel:drill:main", data: &data, browse: true };
     let mut fired = Vec::new();
     let mut step = |events: Vec<egui::Event>| {
-        frame(&ctx, events, |ui| fired.extend(draw(ui, &tree, &host, &declared).unwrap()));
+        frame(&ctx, events, |ui| fired.extend(draw(ui, &tree, &host, &declared).unwrap().fired));
     };
     step(Vec::new());
     for id in ["title", "peck", "depth", "post"] {
@@ -114,9 +114,120 @@ fn a_drawn_tree_sends_presses_and_changes_by_node_id() {
 fn a_refused_tree_draws_nothing_and_sends_nothing() {
     let ctx = context();
     let tree = json!({"control": "column", "id": "a", "children": [{"control": "iframe", "id": "b"}]});
-    let host = Host { prefix: "plugin-panel:x:y", data: &data };
+    let host = Host { prefix: "plugin-panel:x:y", data: &data, browse: true };
     let mut result = None;
     frame(&ctx, Vec::new(), |ui| result = Some(draw(ui, &tree, &host, &declared)));
     assert_eq!(result, Some(Err(Refusal::UnknownControl { control: "iframe".into() })));
     assert!(solidcraft_ui_registry::rect_of("plugin-panel:x:y:a").is_none());
+}
+
+fn file(props: Value) -> Value {
+    let mut node = json!({"control": "file", "id": "mesh", "label": "Mesh", "on_change": "set-mesh"});
+    if let (Some(node), Some(props)) = (node.as_object_mut(), props.as_object()) {
+        node.extend(props.clone());
+    }
+    node
+}
+
+#[test]
+fn a_file_control_lists_its_extensions_and_asks_for_read_access_only_by_name() {
+    assert_eq!(check(&file(json!({})), &declared), Ok(()));
+    let thirty_two = (0..32).map(|i| format!("e{i}")).collect::<Vec<_>>().join(",");
+    for good in [
+        json!({"extensions": "stl"}),
+        json!({"extensions": "STL,obj,3mf"}),
+        json!({"extensions": "a".repeat(16)}),
+        json!({"extensions": thirty_two}),
+        json!({"grant": "read"}),
+        json!({"grant": "none"}),
+    ] {
+        assert_eq!(check(&file(good.clone()), &declared), Ok(()), "{good}");
+    }
+    assert_eq!(extensions("STL,obj"), Some(vec!["stl".into(), "obj".into()]), "lower case, without dots");
+    let thirty_three = (0..33).map(|i| format!("e{i}")).collect::<Vec<_>>().join(",");
+    for bad in ["", ".stl", "stl,", ",stl", "st l", "a/b", "stl;obj", "é", &"a".repeat(17), &thirty_three] {
+        let refused = check(&file(json!({"extensions": bad})), &declared);
+        assert!(matches!(refused, Err(Refusal::BadValue { ref prop, .. }) if prop == "extensions"), "{bad:?}: {refused:?}");
+        assert_eq!(extensions(bad), None, "{bad:?}");
+    }
+    assert_eq!(
+        check(&file(json!({"grant": "write"})), &declared),
+        Err(Refusal::UnknownValue { control: "file".into(), prop: "grant".into(), value: "write".into() })
+    );
+    // What the file grants and what Browse offers shape the control, so neither comes from data.
+    for fixed in ["grant", "extensions"] {
+        let refused = check(&file(json!({fixed: {"bind": "/x"}})), &declared);
+        assert!(matches!(refused, Err(Refusal::BadValue { .. })), "{fixed}: {refused:?}");
+    }
+    assert!(check(&file(json!({"label": null})), &declared).is_err());
+    assert_eq!(control("file").map(|control| control.since), Some(3));
+}
+
+#[test]
+fn a_file_control_sends_a_typed_path_and_asks_the_host_to_browse() {
+    let ctx = context();
+    let tree = file(json!({"extensions": "STL,obj", "grant": "read", "value": {"bind": "/mesh"}}));
+    let mesh = |path: &str| -> Option<Value> { (path == "/mesh").then(|| json!("/old/part.stl")) };
+    let host = Host { prefix: "plugin-panel:mesher:main", data: &mesh, browse: true };
+    let step = |events: Vec<egui::Event>| {
+        let mut drawn = Drawn::default();
+        frame(&ctx, events, |ui| drawn = draw(ui, &tree, &host, &declared).unwrap());
+        drawn
+    };
+    step(Vec::new());
+    let field = solidcraft_ui_registry::rect_of("plugin-panel:mesher:main:mesh").expect("the field publishes its handle");
+    let browse = solidcraft_ui_registry::rect_of("plugin-panel:mesher:main:mesh:browse").expect("Browse publishes its handle");
+    let note = solidcraft_ui_registry::rect_of("plugin-panel:mesher:main:mesh:read-once").expect("the read-once note is shown");
+    assert!(browse.left() >= field.right() - 1.0 && (browse.center().y - field.center().y).abs() < 2.0, "Browse sits right of the field");
+    assert!(note.top() >= field.bottom() - 1.0, "the note sits under the field");
+    assert_eq!(step(pointer(browse.center(), true)), Drawn::default());
+    let browsed = Browse { id: "mesh".into(), label: "Mesh".into(), extensions: vec!["stl".into(), "obj".into()] };
+    assert_eq!(step(pointer(browse.center(), false)), Drawn { fired: Vec::new(), browse: Some(browsed) }, "nothing is sent until a file is chosen");
+    // Typing sends nothing until Enter; then one change with the path.
+    let click = field.left_center() + egui::vec2(8.0, 0.0);
+    let mut typing = Drawn::default();
+    for events in [pointer(click, true), pointer(click, false), key(egui::Key::End), vec![egui::Event::Text("x".into())]] {
+        let drawn = step(events);
+        typing.fired.extend(drawn.fired);
+        typing.browse = typing.browse.or(drawn.browse);
+    }
+    assert_eq!(typing, Drawn::default(), "no change while typing");
+    let entered = step(key(egui::Key::Enter));
+    assert_eq!(
+        entered.fired,
+        vec![Fired { id: "mesh".into(), kind: EventKind::Change, entry: "set-mesh".into(), value: Some(json!("/old/part.stlx")) }]
+    );
+}
+
+#[test]
+fn two_file_controls_side_by_side_each_keep_their_own_typing() {
+    let ctx = context();
+    let mut second = file(json!({}));
+    second["id"] = json!("other");
+    let tree = json!({"control": "column", "id": "files", "children": [file(json!({})), second]});
+    let host = Host { prefix: "plugin-panel:two:main", data: &data, browse: false };
+    let step = |events: Vec<egui::Event>| {
+        let mut drawn = Drawn::default();
+        frame(&ctx, events, |ui| drawn = draw(ui, &tree, &host, &declared).unwrap());
+        drawn
+    };
+    step(Vec::new());
+    let click = solidcraft_ui_registry::rect_of("plugin-panel:two:main:mesh").expect("the first field").left_center() + egui::vec2(8.0, 0.0);
+    // The second control, drawn after the first, must not clear what is typed in the first.
+    for events in [pointer(click, true), pointer(click, false), vec![egui::Event::Text("a".into())], vec![egui::Event::Text("b".into())]] {
+        assert_eq!(step(events), Drawn::default());
+    }
+    let entered = step(key(egui::Key::Enter));
+    assert_eq!(entered.fired, vec![Fired { id: "mesh".into(), kind: EventKind::Change, entry: "set-mesh".into(), value: Some(json!("ab")) }]);
+}
+
+#[test]
+fn a_file_control_without_a_file_dialog_or_grant_has_no_browse_and_no_note() {
+    let ctx = context();
+    let tree = file(json!({}));
+    let host = Host { prefix: "plugin-panel:plain:main", data: &data, browse: false };
+    frame(&ctx, Vec::new(), |ui| assert_eq!(draw(ui, &tree, &host, &declared), Ok(Drawn::default())));
+    assert!(solidcraft_ui_registry::rect_of("plugin-panel:plain:main:mesh").is_some());
+    assert!(solidcraft_ui_registry::rect_of("plugin-panel:plain:main:mesh:browse").is_none());
+    assert!(solidcraft_ui_registry::rect_of("plugin-panel:plain:main:mesh:read-once").is_none());
 }

@@ -1,0 +1,13 @@
+{
+  "ar": { "ui.plugin_panel_file_read_once": "يتيح اختيار ملف أو لصقه لهذه الإضافة قراءة هذا الملف وحده لهذا التشغيل فقط. لحفظ الإذن، وافق على مجلده في التفضيلات › الإضافات." },
+  "de": { "ui.plugin_panel_file_read_once": "Durch Auswählen oder Einfügen einer Datei darf diese Erweiterung nur diese eine Datei lesen, nur für diesen Durchlauf. Für dauerhaften Zugriff genehmigen Sie ihren Ordner unter Einstellungen › Plugins." },
+  "en": { "ui.plugin_panel_file_read_once": "Choosing or pasting a file lets this plugin read that one file, for this run only. To remember access, approve its folder in Preferences › Plugins." },
+  "en-GB": { "ui.plugin_panel_file_read_once": "Choosing or pasting a file lets this plugin read that one file, for this run only. To remember access, approve its folder in Preferences › Plugins." },
+  "es": { "ui.plugin_panel_file_read_once": "Elegir o pegar un archivo permite a este plugin leer solo ese archivo, únicamente durante esta ejecución. Para recordar el acceso, aprueba su carpeta en Preferencias › Complementos." },
+  "he": { "ui.plugin_panel_file_read_once": "בחירה או הדבקה של קובץ מאפשרת לתוסף הזה לקרוא את הקובץ הזה בלבד, בהרצה זו בלבד. כדי לשמור את ההרשאה, יש לאשר את התיקייה שלו בהעדפות › תוספים." },
+  "ja": { "ui.plugin_panel_file_read_once": "ファイルを選択または貼り付けると、この実行に限り、このプラグインはそのファイルだけを読み取れます。アクセス許可を保存するには、設定 › プラグインでそのフォルダーを承認してください。" },
+  "ko": { "ui.plugin_panel_file_read_once": "파일을 선택하거나 붙여 넣으면 이번 실행에 한해 이 플러그인이 그 파일 하나만 읽을 수 있습니다. 접근 권한을 저장하려면 환경 설정 › 플러그인에서 그 폴더를 승인하세요." },
+  "uk": { "ui.plugin_panel_file_read_once": "Вибір або вставлення файлу дозволяє цьому плагіну читати лише цей файл і лише під час цього запуску. Щоб зберегти дозвіл, схваліть його теку в Налаштуваннях › Плагіни." },
+  "vi": { "ui.plugin_panel_file_read_once": "Chọn hoặc dán một tệp cho phép phần bổ trợ này chỉ đọc tệp đó, và chỉ trong lần chạy này. Để lưu quyền truy cập, hãy phê duyệt thư mục chứa tệp trong Tùy chọn › Phần bổ trợ." },
+  "zh": { "ui.plugin_panel_file_read_once": "选择或粘贴文件后，此插件仅在本次运行中可以读取该文件，且只能读取这一个文件。要记住访问权限，请在“首选项 › 插件”中批准其所在的文件夹。" }
+}

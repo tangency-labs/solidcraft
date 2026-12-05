@@ -12,7 +12,8 @@ mod controls;
 pub use controls::{CONTROLS_SINCE, ControlsSpec, MAX_DEPTH as CONTROLS_MAX_DEPTH, event_prop};
 
 /// 2 adds the `controls` widget: a tree of the app's own UI kit controls.
-pub const UI_VERSION: u32 = 2;
+/// 3 adds the `file` control.
+pub const UI_VERSION: u32 = 3;
 pub const MAX_PANELS: usize = 8;
 pub const MAX_WIDGETS: usize = 512;
 pub const MAX_PANEL_BYTES: usize = 1024 * 1024;
@@ -48,6 +49,15 @@ pub struct PanelSpec {
     #[serde(default = "shown", skip_serializing_if = "is_shown")]
     pub initially_visible: bool,
     pub layout: Layout,
+}
+impl PanelSpec {
+    /// The `controls` node with this id, in any of the panel's `controls` widgets.
+    pub fn control_node(&self, id: &str) -> Option<&serde_json::Map<String, Value>> {
+        self.layout.nodes.iter().find_map(|node| match &node.widget {
+            Widget::Controls(controls) => controls.node(id),
+            _ => None,
+        })
+    }
 }
 fn shown() -> bool {
     true
@@ -489,6 +499,10 @@ impl Declarations {
     }
     pub fn panel(&self, id: &str) -> Option<&PanelSpec> {
         self.panels.iter().find(|panel| panel.id == id)
+    }
+    /// The declared `controls` node with this id in a panel.
+    pub fn control_node(&self, panel: &str, id: &str) -> Option<&serde_json::Map<String, Value>> {
+        self.panel(panel)?.control_node(id)
     }
     /// Resolve an action only through the declaration, never a plugin-supplied command id.
     pub fn action_command(&self, plugin: &str, node: u32, event: &UiEvent) -> Result<String> {

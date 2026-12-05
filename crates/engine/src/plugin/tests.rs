@@ -2874,6 +2874,7 @@ mod native {
             approval: approval.as_str().unwrap().into(),
             entry: "make".into(),
             folders: Vec::new(),
+            files: Vec::new(),
         });
         assert!(!prepared.is_current(&s), "changed folder consent invalidates the worker's execution context");
         s.plugin_state.user.dialog_folders = None;
@@ -5174,6 +5175,7 @@ mod importers {
             approval: package.approval,
             entry: "convert".into(),
             folders: vec![FileGrant { name: "library".into(), folder: folders::directory(&library).unwrap(), read: true, write: false }],
+            files: Vec::new(),
         });
         session.execute("file.import", &json!({"path":file,"options":options})).unwrap();
         assert_eq!(user_storage::load(&root.join("settings"), "smp").unwrap()["hinge"], json!(42));
@@ -5345,6 +5347,7 @@ mod importers {
             approval: package.approval,
             entry: "convert".into(),
             folders: vec![FileGrant { name: "library".into(), folder: library, read: true, write: false }],
+            files: Vec::new(),
         });
         assert!(import_file(&mut s, &importer, &file, &params).is_ok());
         assert!(s.plugin_state.user.dialog_folders.is_none() && s.plugin_state.grants.is_empty());
@@ -7570,13 +7573,19 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
     let params = json!({"use_library":true,"library":library});
     assert!(folders::for_entry(&s, &package, "make", &params, None).is_err(), "a field value grants nothing");
     let grant = FileGrant { name: "library".into(), folder: library.clone(), read: true, write: false };
-    let consent = folders::DialogFolders { plugin: "sample".into(), approval: "reviewed".into(), entry: "make".into(), folders: vec![grant.clone()] };
+    let consent = folders::DialogFolders {
+        plugin: "sample".into(),
+        approval: "reviewed".into(),
+        entry: "make".into(),
+        folders: vec![grant.clone()],
+        files: Vec::new(),
+    };
     let host = SolidCraftHost {
         messages: Vec::new(),
         usage: None,
         user_data: None,
         session: Session::default(),
-        input_folders: vec![grant.clone()],
+        input_folders: vec![InputGrant::Folder(grant.clone())],
         transaction: None,
         sketch_exits: Vec::new(),
         view: None,
@@ -7617,6 +7626,154 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
     let scoped = solidcraft_io::vfs::PathScope::new([root.join("other")]);
     solidcraft_io::vfs::scoped(Some(scoped), || assert!(folders::for_entry(&s, &package, "make", &params, Some(&consent)).is_err()));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_panel_file_control_grants_its_one_chosen_file_with_bound_ui_consent_or_a_read_approval_of_its_folder() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-panel-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("meshes")).unwrap();
+    std::fs::write(root.join("meshes/part.stl"), b"solid part").unwrap();
+    std::fs::write(root.join("meshes/notes.txt"), b"other").unwrap();
+    let meshes = std::fs::canonicalize(root.join("meshes")).unwrap();
+    let part = meshes.join("part.stl");
+    let notes = meshes.join("notes.txt");
+    let package = |tree: Value| {
+        let manifest = parse_manifest(
+            json!({"id":"sample","name":"Sample","version":"1","capabilities":["commands@0.2","folders@0.1","ui@0.1"],
+            "runtime":{"module":"plugin.wasm","commands":[],"entries":[{"name":"make","input_schema":{"type":"object"}},{"name":"other","input_schema":{"type":"object"}}],
+                "permissions":{"files":[{"name":"work","read":true,"write":false}]},
+                "ui":{"ui_version":2,"panels":[{"id":"tools","title":"Tools","zones":["right"],
+                    "layout":{"root":0,"nodes":[{"widget":{"controls":{"root":tree}}}]}}],"workspaces":[]}}})
+            .to_string()
+            .as_bytes(),
+            "sample",
+        )
+        .unwrap();
+        Package { requested_limits: None, manifest, approval: "reviewed".into(), component: Vec::new() }
+    };
+    let control = json!({"control":"file","id":"mesh","label":"Mesh","extensions":"stl","grant":"read","on_change":"make"});
+    let granted = package(control.clone());
+    let event = |path: &Path| ui::UiEvent {
+        panel: "tools".into(),
+        event: ui::EventKind::Change,
+        path: "mesh".into(),
+        row: None,
+        value: Some(ui::UiValue::Text(path.to_string_lossy().into())),
+    };
+    let mut s = Session::default();
+    let chosen = event(&part);
+    let refused = folders::for_panel_event(&s, &granted, "make", Some(&chosen), None).unwrap_err();
+    assert!(refused.to_string().contains("the option mesh needs read approval for its folder"), "{refused}");
+    let grant = FileGrant { name: "mesh".into(), folder: part.clone(), read: true, write: false };
+    let consent = folders::DialogFolders {
+        plugin: "sample".into(),
+        approval: "reviewed".into(),
+        entry: "make".into(),
+        folders: Vec::new(),
+        files: vec![grant.clone()],
+    };
+    assert_eq!(folders::for_panel_event(&s, &granted, "make", Some(&chosen), Some(&consent)).unwrap(), vec![grant.clone()]);
+    // The extensions only filter the file dialog: a chosen file of another kind is the one granted.
+    let other = FileGrant { folder: notes.clone(), ..grant.clone() };
+    let other_consent = folders::DialogFolders { files: vec![other.clone()], ..consent.clone() };
+    assert_eq!(folders::for_panel_event(&s, &granted, "make", Some(&event(&notes)), Some(&other_consent)).unwrap(), vec![other]);
+    // Consent for one file is not consent for its neighbour, its folder, another run or plugin, or
+    // a folder field of the same name.
+    for changed in [
+        folders::DialogFolders { files: vec![FileGrant { folder: meshes.clone(), ..grant.clone() }], ..consent.clone() },
+        folders::DialogFolders { plugin: "another".into(), ..consent.clone() },
+        folders::DialogFolders { approval: "changed".into(), ..consent.clone() },
+        folders::DialogFolders { entry: "other".into(), ..consent.clone() },
+        folders::DialogFolders { folders: vec![grant.clone()], files: Vec::new(), ..consent.clone() },
+    ] {
+        assert!(folders::for_panel_event(&s, &granted, "make", Some(&chosen), Some(&changed)).is_err(), "{changed:?}");
+    }
+    assert!(folders::for_panel_event(&s, &granted, "make", Some(&event(&notes)), Some(&consent)).is_err());
+    // A file control takes a file.
+    let error = folders::for_panel_event(&s, &granted, "make", Some(&event(&meshes)), Some(&consent)).unwrap_err();
+    assert!(error.to_string().contains("not a file"), "{error}");
+    // Only a declared `file` control asking for the grant, on the entry its change runs, grants;
+    // everything else about the event grants nothing and is left to the entry.
+    let none = |package: &Package, entry: &str, event: &ui::UiEvent| {
+        assert_eq!(folders::for_panel_event(&s, package, entry, Some(event), Some(&consent)).unwrap(), Vec::new(), "{event:?}");
+    };
+    none(&package(json!({"control":"file","id":"mesh","label":"Mesh","on_change":"make"})), "make", &chosen);
+    none(&package(json!({"control":"file","id":"mesh","label":"Mesh","grant":"none","on_change":"make"})), "make", &chosen);
+    none(&package(json!({"control":"file","id":"mesh","label":"Mesh","grant":"read","on_change":"other"})), "make", &chosen);
+    none(&package(json!({"control":"checkbox","id":"mesh","label":"Mesh","on_change":"make"})), "make", &chosen);
+    none(&granted, "other", &chosen);
+    none(&granted, "make", &ui::UiEvent { path: "elsewhere".into(), ..chosen.clone() });
+    none(&granted, "make", &ui::UiEvent { panel: "other".into(), ..chosen.clone() });
+    none(&granted, "make", &ui::UiEvent { event: ui::EventKind::Press, ..chosen.clone() });
+    none(&granted, "make", &ui::UiEvent { value: Some(ui::UiValue::Text(String::new())), ..chosen.clone() });
+    none(&granted, "make", &ui::UiEvent { value: Some(ui::UiValue::Number(1.0)), ..chosen.clone() });
+    none(&granted, "make", &ui::UiEvent { value: None, ..chosen.clone() });
+    assert_eq!(folders::for_panel_event(&s, &granted, "make", None, Some(&consent)).unwrap(), Vec::new());
+    for path in [Path::new("relative.stl"), Path::new("/missing-file-for-plugin-test.stl")] {
+        assert!(folders::chosen(path, folders::Chosen::File).is_err(), "{}", path.display());
+    }
+    assert!(folders::chosen(&part, folders::Chosen::Folder).is_err());
+    assert!(folders::check_chosen_path(Path::new("relative.stl"), folders::Chosen::File).unwrap_err().to_string().contains("file path"));
+    // The runtime asks again for each path it opens: only the chosen file is covered, and it is
+    // handed over as a file, not a folder.
+    let host = SolidCraftHost {
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+        session: Session::default(),
+        input_folders: vec![InputGrant::File(grant.clone())],
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::new(),
+        file_folders: Vec::new(),
+        file_read_folders: Vec::new(),
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+    };
+    assert_eq!(host.granted_input_files(), vec![grant.clone()]);
+    assert!(host.granted_input_folders().is_empty());
+    assert!(host.authorize_input_file_path(&part).is_ok());
+    assert!(host.authorize_input_file_path(&notes).is_err(), "a neighbour is not covered");
+    assert!(host.authorize_file_path(&part, false).is_err(), "legacy file reads gain nothing");
+    assert!(s.plugin_state.grants.is_empty(), "one-run consent never persists");
+    // Scripts and agents: a read approval of the file's folder covers it, and nothing else does.
+    let approved = FileGrant { name: "work".into(), folder: meshes.clone(), read: true, write: false };
+    s.plugin_state.grants.insert("sample".into(), Grants { package_hash: Some("reviewed".into()), folders: vec![approved], ..Default::default() });
+    assert_eq!(folders::for_panel_event(&s, &granted, "make", Some(&chosen), None).unwrap(), vec![grant]);
+    s.plugin_state.grants.get_mut("sample").unwrap().folders[0].read = false;
+    assert!(folders::for_panel_event(&s, &granted, "make", Some(&chosen), None).is_err(), "write approval cannot imply read");
+    let scoped = solidcraft_io::vfs::PathScope::new([root.join("elsewhere")]);
+    solidcraft_io::vfs::scoped(Some(scoped), || assert!(folders::for_panel_event(&s, &granted, "make", Some(&chosen), Some(&consent)).is_err()));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_host_hands_a_chosen_file_to_the_plugin_as_a_file_and_an_input_folder_as_a_folder() {
+    let grant = |name: &str| FileGrant { name: name.into(), folder: std::path::PathBuf::from(name), read: true, write: false };
+    let host = SolidCraftHost {
+        user_data: None,
+        session: Session::default(),
+        input_folders: vec![InputGrant::Folder(grant("work")), InputGrant::File(grant("mesh"))],
+        transaction: None,
+        sketch_exits: vec![],
+        view: None,
+        groups: BTreeSet::new(),
+        file_folders: vec![],
+        file_read_folders: vec![],
+        evaluation: None,
+        forms: vec![],
+        form_source: None,
+        messages: vec![],
+        usage: None,
+    };
+    let names = |grants: Vec<FileGrant>| grants.into_iter().map(|g| g.name).collect::<Vec<_>>();
+    // The runtime opens a file grant's parent folder for that one file only; a folder handed over
+    // as a file would open its parent instead.
+    assert_eq!(names(host.granted_input_folders()), ["work"]);
+    assert_eq!(names(host.granted_input_files()), ["mesh"]);
 }
 
 #[test]

@@ -20,7 +20,10 @@ mod tests;
 pub use controls::CONTROLS;
 
 /// The vocabulary's version: the plugin UI version the newest control or prop arrived in.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+/// The most extensions a `file` control's `extensions` lists, and the longest one.
+pub const MAX_EXTENSIONS: usize = 32;
+pub const MAX_EXTENSION_LEN: usize = 16;
 pub const MAX_NODES: usize = 512;
 pub const MAX_DEPTH: usize = 16;
 pub const MAX_PROPS: usize = 32;
@@ -34,6 +37,8 @@ pub enum Kind {
     Number,
     /// One of the listed values.
     Choice(&'static [&'static str]),
+    /// File extensions, comma-separated without dots: `stl,obj`.
+    Extensions,
 }
 
 /// A prop's value when the node leaves it out.
@@ -71,6 +76,9 @@ impl Prop {
         Self::new(name, Kind::Number, Fallback::Number(0.0), doc)
     }
     /// A choice; its first value is the default.
+    pub const fn extensions(name: &'static str, doc: &'static str) -> Self {
+        Self::new(name, Kind::Extensions, Fallback::Text(""), doc)
+    }
     pub const fn choice(name: &'static str, values: &'static [&'static str], doc: &'static str) -> Self {
         let first = match values {
             [first, ..] => *first,
@@ -261,6 +269,14 @@ fn bind_path(value: &Value) -> Option<&str> {
     object.get("bind")?.as_str().filter(|path| path.starts_with('/') && path.len() <= 1024)
 }
 
+/// A `file` control's extensions, lower case: 1 to [`MAX_EXTENSIONS`] names of 1 to
+/// [`MAX_EXTENSION_LEN`] letters or digits, comma-separated, without dots.
+pub fn extensions(text: &str) -> Option<Vec<String>> {
+    let list: Vec<String> = text.split(',').map(str::to_ascii_lowercase).collect();
+    let name = |name: &String| (1..=MAX_EXTENSION_LEN).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric());
+    (list.len() <= MAX_EXTENSIONS && list.iter().all(name)).then_some(list)
+}
+
 /// Text a prop may show: at most [`MAX_TEXT`] characters, none of them control characters.
 pub fn printable(text: &str) -> bool {
     text.chars().count() <= MAX_TEXT && !text.chars().any(char::is_control)
@@ -275,6 +291,9 @@ fn check_value(control: &Control, prop: &Prop, id: &str, value: &Value) -> Resul
         Kind::Text => value.as_str().filter(|text| printable(text)).map(|_| ()).ok_or(bad("text")),
         Kind::Flag => value.as_bool().map(|_| ()).ok_or(bad("true or false")),
         Kind::Number => value.as_f64().filter(|number| number.is_finite()).map(|_| ()).ok_or(bad("a number")),
+        Kind::Extensions => {
+            value.as_str().and_then(extensions).map(|_| ()).ok_or(bad("1 to 32 extensions of 1 to 16 letters or digits, comma-separated"))
+        }
         Kind::Choice(values) => {
             let text = value.as_str().ok_or(bad("one of its choices"))?;
             if values.contains(&text) {
@@ -292,6 +311,8 @@ pub struct Host<'a> {
     pub prefix: &'a str,
     /// The panel's data at a slash path, as JSON.
     pub data: &'a dyn Fn(&str) -> Option<Value>,
+    /// The host has a file dialog, so a `file` control offers Browse. The browser build has none.
+    pub browse: bool,
 }
 
 /// An event a drawn tree sent: the node, the kind, the entry its prop names and the new value.
@@ -301,6 +322,23 @@ pub struct Fired {
     pub kind: EventKind,
     pub entry: String,
     pub value: Option<Value>,
+}
+
+/// A `file` control's Browse was pressed: the host opens its file dialog with the control's label
+/// and extensions, and sends the chosen path as the control's change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Browse {
+    pub id: String,
+    pub label: String,
+    /// Lower case, without dots; empty offers any file.
+    pub extensions: Vec<String>,
+}
+
+/// What one drawn frame of a tree asks of the host.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Drawn {
+    pub fired: Vec<Fired>,
+    pub browse: Option<Browse>,
 }
 
 /// One node while it is drawn: its props, read through the control's marker.
@@ -369,6 +407,7 @@ impl<'a> Node<'a> {
 pub struct Out<'a> {
     host: &'a Host<'a>,
     fired: Vec<Fired>,
+    browse: Option<Browse>,
 }
 
 /// A value the user is editing, kept until the plugin's value changes or, if the plugin keeps
@@ -434,6 +473,17 @@ impl Out<'_> {
     pub fn change(&mut self, node: &Node<'_>, value: Value) {
         self.fire(node, EventKind::Change, Some(value));
     }
+
+    /// Whether the host can open a file dialog.
+    pub fn can_browse(&self) -> bool {
+        self.host.browse
+    }
+
+    /// Ask the host for its file dialog, for this node's change.
+    pub fn browse(&mut self, node: &Node<'_>) {
+        let extensions = extensions(&node.text("extensions", self)).unwrap_or_default();
+        self.browse = Some(Browse { id: node.id.into(), label: node.text("label", self), extensions });
+    }
 }
 
 fn draw_node(ui: &mut egui::Ui, value: &Value, depth: usize, out: &mut Out<'_>) {
@@ -449,9 +499,9 @@ fn draw_node(ui: &mut egui::Ui, value: &Value, depth: usize, out: &mut Out<'_>) 
 
 /// Check `root` and draw it, returning the events the user sent this frame. A refused tree draws
 /// the refusal instead, in the panel's note style, and sends nothing.
-pub fn draw(ui: &mut egui::Ui, root: &Value, host: &Host<'_>, entry: &dyn Fn(&str) -> bool) -> Result<Vec<Fired>, Refusal> {
+pub fn draw(ui: &mut egui::Ui, root: &Value, host: &Host<'_>, entry: &dyn Fn(&str) -> bool) -> Result<Drawn, Refusal> {
     check(root, entry)?;
-    let mut out = Out { host, fired: Vec::new() };
+    let mut out = Out { host, fired: Vec::new(), browse: None };
     draw_node(ui, root, 0, &mut out);
-    Ok(out.fired)
+    Ok(Drawn { fired: out.fired, browse: out.browse })
 }

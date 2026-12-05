@@ -459,6 +459,12 @@ pub trait PluginHost {
     fn granted_input_folders(&self) -> Vec<FileGrant> {
         Vec::new()
     }
+    /// One file each, chosen in a panel `file` control with `grant: read` for the entry its change
+    /// runs, already authorised by the app for this call. Names are control ids; each `folder` is
+    /// the file's path. No grants by default.
+    fn granted_input_files(&self) -> Vec<FileGrant> {
+        Vec::new()
+    }
     /// Apply the caller's scope to a file beneath an input folder. Separate from the legacy
     /// files interface so an input grant cannot widen any other host operation.
     fn authorize_input_file_path(&self, path: &Path) -> Result<()> {
