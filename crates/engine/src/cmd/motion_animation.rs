@@ -3,6 +3,9 @@
 //! installed ([`crate::capture`]) and written as an animated GIF or a folder of PNG frames. Sampled
 //! on a copy, as a trace is: the design is not changed, nor its placements.
 
+#[path = "motion_animation/lights.rs"]
+mod lights;
+
 use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Map, Value};

@@ -131,9 +131,89 @@ fn camera_samples(s: &mut Session) {
     );
 }
 
+fn light_samples() {
+    use solidcraft_render::job::{
+        AreaLight, AreaLights, PunctualLightOptions, PunctualLights, SpotConeOptions,
+    };
+    let spot = PunctualLightOptions {
+        position_mm: [0.0, 0.0, 10.0],
+        color: [0.5, 0.25, 1.0],
+        intensity: 4.0,
+        reference_distance_mm: 100.0,
+        minimum_distance_mm: 2.0,
+        cone: Some(SpotConeOptions {
+            emitted_axis: [0.0, 0.0, -1.0],
+            inner_half_angle_radians: 0.1,
+            outer_half_angle_radians: 0.5,
+        }),
+    };
+    let point = PunctualLightOptions {
+        cone: None,
+        intensity: 1.0,
+        ..spot
+    };
+    let rect = AreaLight {
+        center: [0.0, 2.0, 4.0],
+        u: [1.0, 0.0, 0.0],
+        v: [0.0, 2.0, 0.0],
+        radiance: [4.0, 5.0, 6.0],
+    };
+    let rig = PunctualLights::new(&[spot, point]).unwrap();
+    let area = AreaLights::new(&[rect]).unwrap();
+    let tracks = json!([
+        {"kind":"punctual", "slot":0, "keys":[{"at":0, "easing":"ease_in"},
+            {"at":1, "position_mm":[16,0,10], "output":[0,0,0]}]},
+        {"kind":"area", "slot":0, "keys":[{"at":0.25, "easing":"step"},
+            {"at":0.75, "position_mm":[0,10,4], "output":[1,2,3]}]},
+    ]);
+    let run = |t: &Value, n, r| Session::sample_animation_lights(rig, area, t, n, r);
+    let frames = run(&tracks, 5, 0..5).unwrap();
+    assert_eq!(frames[0], (rig, area));
+    assert_eq!(
+        frames[1].0.iter().next().unwrap().position_mm,
+        [1.0, 0.0, 10.0]
+    );
+    assert_eq!(frames[2].1.iter().next(), Some(&rect));
+    assert_eq!(frames[3].1.iter().next().unwrap().radiance, [1.0, 2.0, 3.0]);
+    assert_eq!(frames[4].1.iter().next().unwrap().center, [0.0, 10.0, 4.0]);
+    assert_eq!(frames[4].1.iter().next().unwrap().v, rect.v);
+    for (i, (p, _)) in frames.iter().enumerate() {
+        let actual = p.iter().next().unwrap();
+        assert_eq!(actual.cone, spot.cone);
+        assert_eq!(actual.reference_distance_mm, spot.reference_distance_mm);
+        assert_eq!(
+            actual.color.map(|c| c * actual.intensity),
+            [2.0, 1.0, 4.0].map(|c| c * (1.0 - (i as f64 / 4.0).powi(2)))
+        );
+        assert_eq!(p.iter().nth(1), Some(&point));
+    }
+    assert_eq!(run(&tracks, 5, 2..4).unwrap(), frames[2..4]);
+    assert_eq!(run(&json!([]), 5, 2..3).unwrap(), vec![(rig, area)]);
+    assert_eq!(run(&tracks, 1441, 0..1440).unwrap().len(), 1440);
+    assert!(run(&tracks, 3602, 0..2).is_err());
+    assert!(run(&tracks, 5, 3..6).is_err());
+    for invalid in [
+        json!([tracks[0].clone(), tracks[0].clone()]),
+        json!([{"kind":"punctual","slot":2,"keys":[{"at":0}]}]),
+        json!([{"kind":"area","slot":0,"keys":[{"at":0.5},{"at":0.5}]}]),
+        json!([{"kind":"area","slot":0,"keys":[{"at":0,"easing":"bogus"}]}]),
+        json!([{"kind":"punctual","slot":0,"keys":[{"at":0,"output":[65,0,0]}]}]),
+        json!([{"kind":"punctual","slot":0,"keys":[{"at":0,"position_mm":[0,0,1e10]}]}]),
+        json!([{"kind":"area","slot":0,"keys":[{"at":0,"output":[-1,2,3]}]}]),
+        json!([{"kind":"area","slot":0,"keys":[{"at":0,"orientation":[0,1,1]}]}]),
+        json!([{"kind":"area","slot":0,"keys":vec![json!({"at":0});257]}]),
+    ] {
+        assert!(run(&invalid, 5, 0..1).is_err(), "{invalid}");
+    }
+    println!(
+        "native light evidence: point/spot and area snapshots, easing and dwell, RGB energy, immutable untargeted lights, exact seek and 1440 half-open frames, nine invalid track refusals"
+    );
+}
+
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut s = rail();
     camera_samples(&mut s);
+    light_samples();
     run(&mut s, "contact.create", json!({"occurrences":["A","B"]}));
     let study = run(
         &mut s,
@@ -190,6 +270,12 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     );
     run(&mut s, "explode.show", json!({"view":"Apart"}));
     assert!((at(&s) - apart[2].1).abs() < 1e-8);
+    let view_only = json!({"view":view["view"]});
+    let (open_only, _) = read(&s, &view_only, 48, 47..48);
+    let (wrong_extra_seam, _) = read(&s, &view_only, 49, 47..48);
+    assert_eq!(open_only, [(47, apart[2].1)]);
+    assert!(wrong_extra_seam[0].1 < open_only[0].1);
+
     let (still, _) = read(&s, &json!({}), 1441, 1439..1440);
     assert_eq!(still, [(1439, 30.0)]);
     assert!((at(&s) - 60.0).abs() < 1e-8); // Existing UI pose stays visible.

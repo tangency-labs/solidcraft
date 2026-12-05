@@ -190,8 +190,24 @@ editor timeline, preview connection or production Opus export.
 
 The headless Workspace clock adapter reconciles half-open clip export
 with the native inclusive pose/camera API: for N display frames it
-requests an N+1 evaluator grid and never displays the duplicate seam.
+normally requests an N+1 evaluator grid and never displays the duplicate seam.
+An open-only explosion instead requests N evaluator frames, so the final stored
+frame is fully open in the native pose, not just in the UI preview.
 Camera, light and pose receipts cannot join unless the clip, capture
 generation, requested frame/range, grid, frame rate and targets match.
-The adapter does not evaluate native light motion or connect a desktop
-timeline; those remain separate steps.
+The adapter does not invoke native evaluators or connect a desktop timeline.
+
+### Native finite-light sampling
+
+The read-only engine sampler also accepts an immutable set of actual renderer
+point/spot and rectangle light inputs, and a clip's per-light key lists. The
+returned rig for each frame is directly usable as typed renderer options; it
+uses the same integer frame grid, easing, and key-boundary behavior as the
+camera sampler. RGB output is scene-linear (point/spot colour multiplied by
+intensity, or rectangle radiance). A key can independently change it or the
+light's world-mm position; an omitted field takes the base rig's value.
+Untargeted lights remain unchanged. Slots are local to the frozen rig
+revision, so UI rig edits must invalidate the binding. No interpolation
+creates, removes or rotates a light, or animates the environment. This is
+native sampling only: authoring, timeline/tool wiring, submitting the combined
+camera/CAD/light state and exporting a rendered Opus clip remain open.

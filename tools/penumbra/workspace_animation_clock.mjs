@@ -1,16 +1,16 @@
-// Adapter contract for the existing native SolidCraft pose and camera APIs.
+// Adapter contract for the native SolidCraft pose, camera and light samplers.
 // This headless module does not dispatch the solver, evaluate animated light
 // values, edit a project or submit a render.
 import {previewFrame} from './animation_workspace.mjs';
 import {isDeepStrictEqual} from 'node:util';
 
 export function nativeFrameBatch(clip, current, first=0, end=clip.frames) {
-  // Native visit_animation_poses and sample_animation_cameras use the same
-  // inclusive grid, u = index/(frames - 1). The extra seam is not displayed.
+  // The native evaluators use u = index/(frames - 1). An open-only explosion
+  // needs the final stored frame at u=1; looping clips omit the duplicate seam.
+  if (end <= first) throw new RangeError('Animation batch must not be empty');
   const start = previewFrame(clip, first, current);
   previewFrame(clip, end - 1, current);
-  if (end <= first) throw new RangeError('Animation batch must not be empty');
-  const nativeFrames = clip.frames + 1;
+  const nativeFrames = clip.frames + (clip.explode === 'open' ? 0 : 1);
   const channels = {
     camera: clip.targets.camera,
     light: clip.targets.light,
