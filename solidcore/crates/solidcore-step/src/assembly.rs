@@ -337,6 +337,9 @@ pub struct Assembly<'t> {
     pub(crate) sense_mismatches: usize,
     /// Line edges whose vertices lie off their line, read as the segment between the vertices.
     pub(crate) lines_between_vertices: usize,
+    /// Straight B-spline edges (control points on one line) whose vertices lie off their curve,
+    /// read as the segment between the vertices, as a line edge is.
+    pub(crate) straight_splines_between_vertices: usize,
     /// Edges the file gives no curve, their curve traced where their two faces' surfaces meet.
     pub(crate) curves_rebuilt: usize,
     /// Inner loops written running the way the outer loop runs, run the other way.
@@ -384,6 +387,7 @@ impl<'t> Assembly<'t> {
             faces: Vec::new(),
             sense_mismatches: 0,
             lines_between_vertices: 0,
+            straight_splines_between_vertices: 0,
             curves_rebuilt: 0,
             inner_loops_turned: 0,
             loops_joined: 0,
@@ -1077,6 +1081,12 @@ impl<'t> Assembly<'t> {
         }
         if self.lines_between_vertices > 0 {
             notes.push(format!("{} line edges whose vertices lie off their LINE read as the segment between them", self.lines_between_vertices));
+        }
+        if self.straight_splines_between_vertices > 0 {
+            notes.push(format!(
+                "{} straight B-spline edges whose vertices lie off their curve read as the segment between them",
+                self.straight_splines_between_vertices
+            ));
         }
         if self.edges_turned > 0 {
             notes.push(format!("{} edges whose vertices lie at the other ends of their intervals turned round", self.edges_turned));
