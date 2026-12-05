@@ -37,6 +37,9 @@ pub(crate) struct Counts {
     pub moved: usize,
     pub digested: usize,
     pub imports_read: usize,
+    /// Imported files handed to worker threads to be read ahead of the timeline
+    /// ([`super::parallel::prefetch_imports`]), counted on the thread that hands them out.
+    pub imports_prefetched: usize,
     pub cam_meshes: usize,
     pub mesh_digested: usize,
     pub joint_faces: usize,
@@ -86,6 +89,7 @@ thread_local! {
             moved: 0,
             digested: 0,
             imports_read: 0,
+            imports_prefetched: 0,
             cam_meshes: 0,
             mesh_digested: 0,
             joint_faces: 0,
@@ -193,6 +197,7 @@ pub(crate) fn add(delta: Counts) {
         moved,
         digested,
         imports_read,
+        imports_prefetched,
         cam_meshes,
         mesh_digested,
         joint_faces,
@@ -233,6 +238,7 @@ pub(crate) fn add(delta: Counts) {
         c.moved += moved;
         c.digested += digested;
         c.imports_read += imports_read;
+        c.imports_prefetched += imports_prefetched;
         c.cam_meshes += cam_meshes;
         c.mesh_digested += mesh_digested;
         c.joint_faces += joint_faces;
@@ -661,6 +667,26 @@ fn a_boundary_surface_keeps_its_result_when_another_sketch_changes() {
     assert_eq!(model.last_recomputed, 2, "the square and the patch");
     assert!(model.result(patch).unwrap().error.is_none());
     assert!(model.state().bodies[0].body.size() > size, "the patch reaches the moved corner");
+}
+
+/// A sketch's own colour (#18115): a design saved without one reads and saves as before, and a
+/// colour given to one sketch is read back from the file on that sketch only.
+#[test]
+fn a_sketch_colour_is_saved_only_when_set() {
+    let mut doc = Document::new("Colours");
+    let first = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(10.0, 1.0)), None).unwrap();
+    let second = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XZ".into() }, Vec2::new(5.0, 2.0)), None).unwrap();
+    let plain = doc.to_json();
+    assert!(!plain.contains("\"color\""), "a design without sketch colours saves no colour key");
+    let old = Document::from_json(&plain).unwrap();
+    assert_eq!((old.sketch_color(first), old.sketch_color(second)), (None, None));
+    assert_eq!(old.to_json(), plain, "a file without colours saves unchanged");
+
+    let given = crate::component_color::PALETTE[4];
+    doc.sketch_mut(first).unwrap().view.color = Some(given);
+    let saved = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(saved.sketch_color(first), Some(given));
+    assert_eq!(saved.sketch_color(second), None, "only the sketch given a colour has one");
 }
 
 /// Construction geometry can follow another part in a sketch while the whole boundary extruded
@@ -12119,6 +12145,55 @@ fn an_edit_before_large_imports_does_not_read_them_again() {
     doc.remove_component_tree(*parts.last().unwrap()).unwrap();
     model.evaluate(&doc);
     assert_eq!(model.cache.lock().unwrap().pinned_imports().0, 2);
+}
+
+/// Inserting a part reads its own file and no other (#26726). An insert files the new bodies
+/// under their component (`body_components`), which every feature reads, so the parts inserted
+/// before are evaluated in a new context. Their imports are held for their features and reused
+/// there; the work done in parallel ahead of the timeline looked only among the other cached
+/// changes, read every earlier part's file again, and each insert took longer than the one
+/// before. A part whose component has a feature after its import is evaluated ahead as a chain
+/// of its own: there only the new part, which nothing holds yet, reads its file.
+#[test]
+fn inserting_a_part_reads_only_its_own_file() {
+    for with_feature in [false, true] {
+        let mut doc = Document::new("inserted parts");
+        let mut model = Model::new();
+        for i in 0..6 {
+            let x = 20.0 * i as f64;
+            let body = format!("Block{i}");
+            let (comp, _) = add_imported_part(&mut doc, &format!("Part{i}"), &body, x, 10.0);
+            doc.body_components.insert(body, comp);
+            if with_feature {
+                let corner = point_expr(Vec3::new(x, 30.0, 0.0));
+                let kind = FeatureKind::Box {
+                    corner,
+                    length: "5".into(),
+                    width: "5".into(),
+                    height: "5".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                };
+                let id = doc.add_feature(kind, None).unwrap();
+                let f = doc.feature_mut(id).unwrap();
+                f.component = comp;
+                f.body_names = vec![format!("Peg{i}")];
+                doc.body_components.insert(format!("Peg{i}"), comp);
+            }
+            let (_, work) = measure(|| model.evaluate(&doc));
+            assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+            assert_eq!(model.state().bodies.len(), (i + 1) * (1 + usize::from(with_feature)));
+            assert_eq!(model.cache.lock().unwrap().pinned_imports().0, i + 1);
+            // Two parts with a feature each are the fewest evaluated ahead as chains; with one core
+            // (or on wasm) nothing is evaluated ahead and the timeline reads the new file itself.
+            let ahead = usize::from(with_feature && i > 0 && super::parallel::available_cores() > 1);
+            assert_eq!((work.imports_read, work.imports_prefetched), (1, ahead), "insert {i} (feature {with_feature}): {work:?}");
+        }
+        let mut fresh = Model::new();
+        fresh.evaluate(&doc);
+        assert_eq!(import_snapshot(&model), import_snapshot(&fresh), "feature {with_feature}");
+    }
 }
 
 /// Appending a sketch on a face and projecting one edge of another body must not scan every

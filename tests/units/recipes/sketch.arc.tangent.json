@@ -1,0 +1,253 @@
+[
+  {
+    "call": {
+      "command": "sketch.arc.tangent",
+      "params": {
+        "end": [
+          "$V",
+          0
+        ],
+        "start": "l1.end"
+      }
+    },
+    "field": ".end<ArcEnd>",
+    "read": {
+      "path": "curves.1.end_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 76.2,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.arc.tangent): invalid parameters for `sketch.arc.tangent`: `end` must be a point [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "1 in",
+              "1 in"
+            ],
+            [
+              "3 in",
+              "1 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.arc.tangent",
+      "params": {
+        "end": [
+          100,
+          0
+        ],
+        "start": [
+          "$V",
+          0
+        ]
+      }
+    },
+    "field": ".start<SketchPoint>",
+    "note": "the point must be an existing curve end point by id; coordinates (even the exact mm position) are refused, so a coordinate form of this field cannot be exercised",
+    "read": {
+      "path": "curves.1.start_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.arc.tangent): invalid parameters for `sketch.arc.tangent`: `start` must be the end point of a line or arc"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "1 in",
+              "1 in"
+            ],
+            [
+              "3 in",
+              "1 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.arc.tangent",
+      "params": {
+        "end": [
+          100,
+          0
+        ],
+        "start": {
+          "at": [
+            "$V",
+            0
+          ]
+        }
+      }
+    },
+    "field": ".start<SketchPoint>.at",
+    "note": "the point must be an existing curve end point by id; coordinates (even the exact mm position) are refused, so a coordinate form of this field cannot be exercised",
+    "read": {
+      "path": "curves.1.start_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.arc.tangent): invalid parameters for `sketch.arc.tangent`: a point must be [x, y], a point id like \"l1.end\", or {at, ref}"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "1 in",
+              "1 in"
+            ],
+            [
+              "3 in",
+              "1 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.arc.tangent",
+      "params": {
+        "end": [
+          100,
+          0
+        ],
+        "start": [
+          "$V",
+          0
+        ]
+      }
+    },
+    "field": ".start<SketchPoint>[]",
+    "note": "the point must be an existing curve end point by id; coordinates (even the exact mm position) are refused, so a coordinate form of this field cannot be exercised",
+    "read": {
+      "path": "curves.1.start_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.arc.tangent): invalid parameters for `sketch.arc.tangent`: `start` must be the end point of a line or arc"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "1 in",
+              "1 in"
+            ],
+            [
+              "3 in",
+              "1 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

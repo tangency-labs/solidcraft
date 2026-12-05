@@ -210,6 +210,7 @@ use crate::error::blend::{BlendFailure, FilletSetUp, SolverFailure};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::line_line_closest_point;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::tol::{approx_tol3d, zone_tol3d, ANG_TOL_RAD};
@@ -5492,6 +5493,22 @@ impl FilletBrep {
         target: &mut Brep,
         corners: &[FilletCorner],
     ) -> Result<()> {
+        self.update_edge_split_face_apart_from(k, e, orig_face, new_face, target, corners, None)
+    }
+
+    /// [`Self::update_edge_split_face`] with a proved box holding the split-off face:
+    /// a rail apart from it stays on its original face without classifying a point.
+    /// A saving only; not upstream (#2811).
+    pub(crate) fn update_edge_split_face_apart_from(
+        &mut self,
+        k: &Kernel,
+        e: EdgeId,
+        orig_face: Option<FaceId>,
+        new_face: Option<FaceId>,
+        target: &mut Brep,
+        corners: &[FilletCorner],
+        new_face_box: Option<&Extent3d>,
+    ) -> Result<()> {
         let rail_face = self.fillet_edge(e)?.original_face();
         if rail_face == orig_face {
             // This FilletEdge was in the Face that got split.
@@ -5499,7 +5516,8 @@ impl FilletBrep {
             let (Some(orig), Some(new)) = (orig_face, new_face) else {
                 return Err(SolidError::blend(OP_SPLIT, BlendFailure::SplitFaceNotGiven));
             };
-            let swap = self.should_swap_faces(k, e, orig, new, target, corners)?;
+            let swap =
+                self.should_swap_faces_apart_from(k, e, orig, new, target, corners, new_face_box)?;
             if swap {
                 let fe = self.fillet_edge_mut(e)?;
                 fe.set_original_face(Some(new));
