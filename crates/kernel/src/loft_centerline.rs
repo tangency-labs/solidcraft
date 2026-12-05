@@ -1,0 +1,68 @@
+//! A loft that follows a centerline (#20229): between its sections the loft is carried along a
+//! chain of lines and arcs like a sweep along its path, each in-between section square to the
+//! centerline where the drawn sections are, while it blends from one profile to the next. The
+//! centerline only has to cross (or end on) the plane of every section; it need not pass
+//! through the profiles.
+//!
+//! The geometry is solidcore's ([`solidcore_ops::sweep::centerline`]). Here the centerline's
+//! segments become its pieces, and the sections are paired as a plain loft pairs them, but as
+//! they would lie were the centerline pulled straight: along a bent centerline two sections
+//! can face each other, or stand at right angles, and which way each is wound and where each
+//! starts is decided in the frame that travels along the centerline, not in space.
+
+use solidcore_ops::sweep::centerline::straightened_planes;
+use solidcore_ops::sweep::controlled::Piece;
+use solidcore_record::{Loop2, Plane};
+use solidcraft_geom::prelude::*;
+
+use crate::body::Body;
+use crate::build::PathSeg;
+use crate::{KernelError, Result};
+
+/// A centerline segment as solidcore's path piece: a line, or an arc turning the positive way
+/// about its axis. Splines wait for the kernel's frame along a spline.
+fn piece(seg: &PathSeg) -> Result<Piece> {
+    match *seg {
+        PathSeg::Line { a, b } => Ok(Piece::Line { a: a.into(), b: b.into() }),
+        PathSeg::Arc { a, center, axis, angle } => {
+            let (axis, angle) = if angle < 0.0 { (axis * -1.0, -angle) } else { (axis, angle) };
+            Ok(Piece::Arc { centre: center.into(), axis: axis.into(), start: a.into(), angle })
+        }
+        PathSeg::Curve { .. } | PathSeg::Bezier(_) => {
+            Err(KernelError::Invalid("not supported yet: a spline in a loft's centerline (it takes lines and arcs)".into()))
+        }
+    }
+}
+
+/// A loft through `sections` (2…50 closed loops, in order) that follows `centerline`, a chain
+/// of lines and arcs meeting tangent that crosses the plane of every section once, in the
+/// sections' order.
+pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "loft_along_centerline");
+    if centerline.is_empty() || centerline.len() > 1000 {
+        return Err(KernelError::Invalid("a loft's centerline needs 1…1000 curves".into()));
+    }
+    let pieces = centerline.iter().map(piece).collect::<Result<Vec<_>>>()?;
+    let planes: Vec<Plane> = sections.iter().map(|(p, _)| *p).collect();
+    // A section is at the crossing of its plane nearest its middle (the two ends of a U bend
+    // lie in one plane).
+    let middles: Vec<[f64; 3]> = sections.iter().map(|(p, l)| p.to_world(l.centroid()).into()).collect();
+    let straight = straightened_planes(&pieces, &planes, &middles).map_err(|e| KernelError::Invalid(e.to_string()))?;
+    if straight.len() != sections.len() {
+        return Err(KernelError::Invalid("loft sections".into()));
+    }
+    let laid: Vec<(Plane, Loop2)> = straight.into_iter().zip(sections).map(|(p, (_, l))| (p, l.clone())).collect();
+    let (plan, first) = crate::build::loft_plan(&laid)?;
+    // The plan is in the loft's canonical order, which may run from the section given last:
+    // each matched section goes back on the plane it was drawn on.
+    let last = plan.len().saturating_sub(1);
+    let matched = plan
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, section))| {
+            let given = if first == 0 { i } else { last.saturating_sub(i) };
+            planes.get(given).map(|p| (*p, section)).ok_or_else(|| KernelError::Invalid("loft sections".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    crate::smlib_sweeps::loft_centerline(&matched, first, &pieces)
+}

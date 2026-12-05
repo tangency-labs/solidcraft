@@ -2,7 +2,8 @@
 //! dimensions}` with the real ids of what it added, so a script can dimension and constrain the
 //! new geometry right away; ids are never reused after a delete.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_sketch::{CurveKind, Sketch};
 
 use crate::Session;
@@ -45,7 +46,11 @@ fn check(s: &mut Session, cmd: &str, r: &Value, before: &Sketch) -> Value {
         assert_ne!(id, "origin", "{cmd}");
     }
     for id in strs(&c["constraints"]).iter().chain(&strs(&c["dimensions"])) {
-        assert!(sk.constraints.iter().any(|k| &k.id == id), "{cmd}: constraint {id} not in the sketch");
+        // 3D constraints (#10608) are constraints too.
+        assert!(
+            sk.constraints.iter().any(|k| &k.id == id) || sk.wire_constraints.iter().any(|k| &k.id == id),
+            "{cmd}: constraint {id} not in the sketch"
+        );
     }
     for id in strs(&c["dimensions"]) {
         assert!(sk.constraints.iter().any(|k| k.id == id && k.kind.is_dimension()), "{cmd}: {id} is not a dimension");

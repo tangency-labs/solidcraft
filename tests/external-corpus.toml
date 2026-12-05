@@ -17,6 +17,10 @@
 # automated download.
 #
 # Expected values are recorded by --bless; until a file has them the run only records.
+#
+# `roundtrip = true` also exports the imported file with our STEP writer and imports that again:
+# the result must have the same bodies, closed, the same faces and edges, and the same volume
+# and area to 1e-6 (#13792). Nothing else is recorded for it: the reference is our own import.
 
 [[source]]
 name = "nist-pmi"
@@ -41,6 +45,7 @@ bodies = 1
 volume_mm3 = 14643075.947
 area_mm2 = 807956.848
 blessed = "2026-10-25: initial recording: NIST PMI corpus, first run on upstream/main 7e24f0e3"
+roundtrip = true
 
 [[file]]
 name = "nist_ctc_02_ap203"
@@ -48,9 +53,9 @@ source = "nist-pmi"
 path = "NIST-PMI-STEP-Files/AP203 geometry only/nist_ctc_02_asme1_rc.stp"
 sha256 = "e6df6d0ed68fd8a91bd3f8360c7047f2af3d61068b89050d84423fe8ddb93bcf"
 bodies = 2
-volume_mm3 = 48296408.737
-area_mm2 = 2486223.950
-blessed = "2026-10-25: initial recording: NIST PMI corpus, first run on upstream/main 7e24f0e3"
+volume_mm3 = 47101618.350
+area_mm2 = 2486257.386
+blessed = "2026-12-03: #10788: the file's own validation property states volume 4.710152747498E7 mm3; this import agrees to 1.9e-6, the 2026-10-25 value did not"
 
 [[file]]
 name = "nist_ctc_03_ap203"
@@ -68,9 +73,9 @@ source = "nist-pmi"
 path = "NIST-PMI-STEP-Files/AP203 geometry only/nist_ctc_04_asme1_rd.stp"
 sha256 = "cdb59a085a3364941b881f96b511265a7cb5f6e94180c4426bdc3025481f405a"
 bodies = 4
-volume_mm3 = 21304707.061
-area_mm2 = 1072273.103
-blessed = "2026-10-25: initial recording: NIST PMI corpus, first run on upstream/main 7e24f0e3"
+volume_mm3 = 17519087.928
+area_mm2 = 1072286.459
+blessed = "2026-12-03: #10788: of the 4 bodies only 1 is a solid (MANIFOLD_SOLID_BREP); the other 3 are open SHELL_BASED_SURFACE_MODELs. The AP242 export of the same part (nist_ctc_04_ap242_e1) gives 17519780 mm3 and passes, agreeing to 4e-5"
 
 [[file]]
 name = "nist_ctc_05_ap203"
@@ -78,9 +83,9 @@ source = "nist-pmi"
 path = "NIST-PMI-STEP-Files/AP203 geometry only/nist_ctc_05_asme1_rd.stp"
 sha256 = "5140b8f41fa1d0a069ea978e28c92a597f47220d0a11e667b79ff5f7c7243b86"
 bodies = 2
-volume_mm3 = 12836438.150
-area_mm2 = 862844.712
-blessed = "2026-10-25: initial recording: NIST PMI corpus, first run on upstream/main 7e24f0e3"
+volume_mm3 = 12694908.879
+area_mm2 = 862855.814
+blessed = "2026-12-03: #10788: the file's own validation property states 774.6912251592 in3 = 12694914.69 mm3; this import agrees to 4.6e-7, the 2026-10-25 value did not"
 
 [[file]]
 name = "nist_ftc_06_ap203"
@@ -155,6 +160,7 @@ bodies = 1
 volume_mm3 = 14644830.531
 area_mm2 = 807074.879
 blessed = "2026-10-25: initial recording: NIST PMI corpus, first run on upstream/main 7e24f0e3"
+roundtrip = true
 
 [[file]]
 name = "nist_ctc_02_ap242_e2"
@@ -162,9 +168,9 @@ source = "nist-pmi"
 path = "NIST-PMI-STEP-Files/nist_ctc_02_asme1_ap242-e2.stp"
 sha256 = "99a0a2079ddeb64d05c2432cbe931fa17c89da60d8b0bcb0b11bd0ed94fa2e68"
 bodies = 3
-volume_mm3 = 44375748.567
-area_mm2 = 2490680.661
-blessed = "2026-10-25: initial recording: NIST PMI corpus, first run on upstream/main 7e24f0e3"
+volume_mm3 = 47106806.932
+area_mm2 = 2490716.311
+blessed = "2026-12-03: #10788: the file's own validation property states volume 47106788.032 mm3; this import agrees to 4.0e-7. The file holds 1 solid and 2 surface models (Fill.1, Split.1)"
 
 [[file]]
 name = "nist_ctc_04_ap242_e1"
@@ -212,9 +218,9 @@ source = "nist-pmi"
 path = "NIST-PMI-STEP-Files/nist_ftc_09_asme1_ap242-e1.stp"
 sha256 = "f1215fe15a78085a9fa78dd81714caf774b59071be92580b04ebfdc19f52a1bd"
 bodies = 6
-volume_mm3 = 138057.658
-area_mm2 = 96761.979
-blessed = "2026-10-25: initial recording: NIST PMI corpus, first run on upstream/main 7e24f0e3"
+volume_mm3 = 136445.105
+area_mm2 = 96761.245
+blessed = "2026-12-03: #10788: equals the volume the AP203 export of the same part states (8.326391158987 in3 = 136445.105 mm3) and nist_ftc_09_ap203, which passes"
 
 [[file]]
 name = "nist_stc_06_ap242_e3"
@@ -222,9 +228,9 @@ source = "nist-pmi"
 path = "NIST-PMI-STEP-Files/nist_stc_06_asme1_ap242-e3.stp"
 sha256 = "71777c28da76da0e8a667e4cbe792d5f72c09b5c56440c9744d3d50ca96ecc8d"
 bodies = 1
-volume_mm3 = 1790506.036
-area_mm2 = 98796.999
-blessed = "2026-10-25: initial recording: NIST PMI corpus, first run on upstream/main 7e24f0e3"
+volume_mm3 = 3323540.520
+area_mm2 = 283414.452
+blessed = "2026-12-03: #10788: the volume agrees with the volume nist_ftc_06 states (3323556.505 mm3) to 4.8e-6, and the area with nist_ftc_06_ap203's import (283412.727 mm2) to 6.1e-6; the 2026-10-25 read lost faces (area 98797 mm2)"
 
 [[file]]
 name = "nist_stc_07_ap242_e3"

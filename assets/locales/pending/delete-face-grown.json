@@ -1,0 +1,34 @@
+{
+  "en": {
+    "diagnostic.delete_face_grew_enclosed": "Delete Face: also removed {count} faces (the faces closed in by the pick)",
+    "diagnostic.delete_face_grew_enclosed_one": "Delete Face: also removed 1 face (the face closed in by the pick)"
+  },
+  "de": {
+    "diagnostic.delete_face_grew_enclosed": "Fläche löschen: {count} weitere Flächen entfernt (die von der Auswahl eingeschlossenen Flächen)",
+    "diagnostic.delete_face_grew_enclosed_one": "Fläche löschen: 1 weitere Fläche entfernt (die von der Auswahl eingeschlossene Fläche)"
+  },
+  "ar": {
+    "diagnostic.delete_face_grew_enclosed": "حذف وجه: أُزيلت أيضًا {count} وجوه (الوجوه التي يحيط بها الاختيار)",
+    "diagnostic.delete_face_grew_enclosed_one": "حذف وجه: أُزيل أيضًا وجه واحد (الوجه الذي يحيط به الاختيار)"
+  },
+  "he": {
+    "diagnostic.delete_face_grew_enclosed": "מחיקת פאה: הוסרו גם {count} פאות (הפאות שהבחירה סוגרת עליהן)",
+    "diagnostic.delete_face_grew_enclosed_one": "מחיקת פאה: הוסרה גם פאה אחת (הפאה שהבחירה סוגרת עליה)"
+  },
+  "ja": {
+    "diagnostic.delete_face_grew_enclosed": "面を削除: さらに {count} 個の面を削除しました (選択に囲まれた面)",
+    "diagnostic.delete_face_grew_enclosed_one": "面を削除: さらに 1 個の面を削除しました (選択に囲まれた面)"
+  },
+  "vi": {
+    "diagnostic.delete_face_grew_enclosed": "Xóa mặt: đã xóa thêm {count} mặt (các mặt bị vùng chọn bao quanh)",
+    "diagnostic.delete_face_grew_enclosed_one": "Xóa mặt: đã xóa thêm 1 mặt (mặt bị vùng chọn bao quanh)"
+  },
+  "zh": {
+    "diagnostic.delete_face_grew_enclosed": "删除面：另外删除了 {count} 个面（被所选面围住的面）",
+    "diagnostic.delete_face_grew_enclosed_one": "删除面：另外删除了 1 个面（被所选面围住的面）"
+  },
+  "ko": {
+    "diagnostic.delete_face_grew_enclosed": "면 삭제: 면 {count}개를 추가로 삭제함 (선택에 둘러싸인 면)",
+    "diagnostic.delete_face_grew_enclosed_one": "면 삭제: 면 1개를 추가로 삭제함 (선택에 둘러싸인 면)"
+  }
+}

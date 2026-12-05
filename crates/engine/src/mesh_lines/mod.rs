@@ -7,28 +7,54 @@
 //! tolerance, no closer.
 //!
 //! When the lines can't be made, [`Refused`] says what happened, and each caller adds what to do
-//! about it in its own terms: a DXF's tolerance and camera, a drawing view's chord and scale.
+//! about it in its own terms: a DXF's tolerance and camera, or the parts shown by a drawing view.
+mod coincide;
 mod meshes;
 mod progress;
 mod projection;
 mod scene;
 
-pub(crate) use meshes::{Ask, Scene, WORKERS, prepare};
+pub(crate) use coincide::sketch_off_lines;
+pub(crate) use meshes::Ask;
+pub(crate) use meshes::EdgeClip;
+pub(crate) use meshes::Placed;
+pub(crate) use meshes::Scene;
+pub(crate) use meshes::WORKERS;
+pub(crate) use meshes::drawn_edges;
+pub(crate) use meshes::placed;
+pub(crate) use meshes::prepare;
+pub(crate) use meshes::prepare_placed;
 pub(crate) use progress::Stage;
-pub(crate) use projection::{Origin, Owner, Part, Path, View, clip};
+pub(crate) use projection::Origin;
+pub(crate) use projection::Owner;
+pub(crate) use projection::Part;
+pub(crate) use projection::Path;
+pub(crate) use projection::View;
+pub(crate) use projection::clip;
+pub(crate) use scene::Index;
 pub(crate) use scene::drawing;
+pub(crate) use scene::drawing_from;
+pub(crate) use scene::index;
 
 /// Why a view's lines weren't made, as what happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum Refused {
     #[error("cancelled")]
     Cancelled,
-    /// The occlusion work, or the lines and segments it makes, past their limits.
+    /// The occlusion work, or the segments it projects or the spans it covers, past their limits.
     #[error("the lines take more work than the limit allows")]
     Work,
-    /// The meshes or the sketch points past their memory limit.
-    #[error("the meshes take more memory than the limit allows")]
-    Memory,
+    /// The lines cut into more pieces than `most`, `hidden` of them hidden when the limit was met.
+    #[error("the lines are cut into more than {most} pieces, {hidden} of them hidden")]
+    Pieces { most: usize, hidden: usize },
+    #[error("the mesh buffers exceed the {0} MiB limit")]
+    MeshBuffers(usize),
+    #[error("the meshes contain more than {0} triangles before placement")]
+    MeshTriangles(usize),
+    #[error("the projected mesh index exceeds the {0} MiB limit")]
+    ViewNodes(usize),
+    #[error("the shown sketches contain more than {0} sampled points")]
+    SketchPoints(usize),
     /// Part of the model is behind a perspective camera's eye.
     #[error("the model crosses the camera's eye plane")]
     EyePlane,

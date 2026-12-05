@@ -6,7 +6,8 @@
 //! with its own dialog, and nothing here changes.
 
 use super::{
-    AXES, AXIS_PICKS, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, fits, planar_face, selection, takes_as_axis,
+    AXES, AXIS_PICKS, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, fits, one_line_angle_plane, planar_face,
+    selection, takes_as_axis,
 };
 use crate::SolveApp;
 use crate::viewport::Hit;
@@ -49,13 +50,13 @@ impl Auto {
 
 /// The line over the form: that the method was chosen from the picks, or what to pick.
 pub(super) fn hint(a: &Auto) -> String {
-    solidcraft_ui_text::tr(if a.picks.is_empty() { "ui.construct_auto.pick" } else { "ui.construct_auto.chosen" }).to_owned()
+    (if a.picks.is_empty() { tr!("ui.construct_auto.pick") } else { tr!("ui.construct_auto.chosen") }).to_owned()
 }
 
 /// Why OK does nothing while no method takes the picks.
 pub(super) fn refusal(d: &Dialog) -> String {
     let none = d.auto.as_ref().is_none_or(|a| a.picks.is_empty());
-    solidcraft_ui_text::tr(if none { "ui.construct_auto.select" } else { "ui.construct_auto.no_fit" }).to_owned()
+    (if none { tr!("ui.construct_auto.select") } else { tr!("ui.construct_auto.no_fit") }).to_owned()
 }
 
 /// What a hit picks for the tool.
@@ -66,7 +67,7 @@ pub(super) fn candidate(s: &Session, h: &Hit) -> Option<Sel> {
 /// The tool's window, with the selection as its first picks.
 pub(super) fn start(app: &SolveApp, tool: &str) -> Option<Dialog> {
     let tool = solidcraft_engine::find_command(tool)?.id;
-    let picks: Vec<Sel> = app.session.selection.iter().filter(|sel| fits(PICKS, sel)).take(MAX).cloned().collect();
+    let picks: Vec<Sel> = app.session.selected_items().unwrap_or_default().into_iter().filter(|sel| fits(PICKS, sel)).take(MAX).collect();
     Some(choose(app, tool, picks, None))
 }
 
@@ -87,8 +88,11 @@ pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
         }
     }
     let tool = a.tool;
-    let was = std::mem::replace(d, Dialog::new(Kind::ConstructAuto { command: tool }, Vec::new()));
+    let mut was = std::mem::replace(d, Dialog::new(Kind::ConstructAuto { command: tool }, Vec::new()));
+    let undo = std::mem::take(&mut was.drag_undo);
     *d = choose(app, tool, picks, Some(&was));
+    // The same window, chosen again: its drags and picks still go back with Undo.
+    d.drag_undo = undo;
 }
 
 /// Whether `inp` can hold `sel` too, as a pre-selection fills it.
@@ -127,8 +131,11 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
     let s = &app.session;
     let mut chosen = None;
     if !picks.is_empty() {
-        let complete = |d: &Dialog| apply_commands(app, d).is_ok();
-        let builds = |d: &Dialog| apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok());
+        // Plane at Angle builds from a sketch line alone at its default angle (#17274), but one sketch
+        // line keeps choosing Plane Along Path, as it did: the engine's `construct.plane` takes Plane
+        // at Angle only when an angle is given. A body edge alone is chosen as #20233 left it.
+        let complete = |d: &Dialog| !one_line_angle_plane(s, d) && apply_commands(app, d).is_ok();
+        let builds = |d: &Dialog| !one_line_angle_plane(s, d) && apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok());
         let methods = solidcraft_engine::cmd::construct_methods(tool);
         'tries: for good in [&builds as &dyn Fn(&Dialog) -> bool, &complete] {
             for spec in &methods {
@@ -158,6 +165,8 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
     if let Some(w) = was {
         d.collapsed = w.collapsed;
         d.preview_enabled = w.preview_enabled;
+        // The same window, chosen again for its picks: it stays where it was dragged.
+        d.opened = w.opened;
     }
     d.advance();
     d.focus = true;

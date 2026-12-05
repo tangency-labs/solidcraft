@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.solid.cam": "Lift Cam"
+  },
+  "ar": {
+    "cmd.solid.cam": "حدبة رفع"
+  },
+  "de": {
+    "cmd.solid.cam": "Hubkurvenscheibe"
+  },
+  "he": {
+    "cmd.solid.cam": "פיקה להרמה"
+  },
+  "ja": {
+    "cmd.solid.cam": "リフトカム"
+  },
+  "ko": {
+    "cmd.solid.cam": "리프트 캠"
+  },
+  "vi": {
+    "cmd.solid.cam": "Cam nâng"
+  },
+  "zh": {
+    "cmd.solid.cam": "升程凸轮"
+  }
+}

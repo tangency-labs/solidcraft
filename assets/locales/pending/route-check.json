@@ -1,0 +1,23 @@
+{
+  "ar": {
+    "cmd.route_check": "فحص المسار"
+  },
+  "de": {
+    "cmd.route_check": "Routenprüfung"
+  },
+  "en": {
+    "cmd.route_check": "Route Check"
+  },
+  "he": {
+    "cmd.route_check": "בדיקת מסלול"
+  },
+  "ja": {
+    "cmd.route_check": "経路チェック"
+  },
+  "vi": {
+    "cmd.route_check": "Kiểm tra tuyến"
+  },
+  "zh": {
+    "cmd.route_check": "路径检查"
+  }
+}

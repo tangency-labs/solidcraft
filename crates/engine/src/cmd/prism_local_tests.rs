@@ -2,7 +2,8 @@
 //! it (a chamfer or a round elsewhere): the 2D route in a column cut round the tool
 //! (`solidcraft_kernel`'s `prism_local`). The B-rep boolean finds no result on these.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use std::f64::consts::PI;
 
 use crate::Session;

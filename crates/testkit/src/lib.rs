@@ -16,7 +16,7 @@
 #![forbid(unsafe_code)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A deterministic xorshift64 stream.
 struct Rng(u64);
@@ -237,22 +237,68 @@ fn count_panics() {
     });
 }
 
-/// The time any one reader call may take on a mutated file (a debug build on a loaded machine:
-/// generous, but far below what unbounded work on a lying count would take).
+/// The CPU time any one reader call may take on a mutated file (generous for a debug build, but
+/// far below what unbounded work on a lying count would take).
 pub const BUDGET: Duration = Duration::from_secs(2);
+
+/// The CPU time the calling thread spends from [`CpuClock::start`], for a test that bounds how
+/// long work takes. A machine busy with other tests stretches wall-clock time many times over
+/// (a 2.5 s bound saw 10 s, a 10 s one 70 s, with every test binary running at once), but not the
+/// time the work itself spends on a CPU. Work handed to other threads is not counted. Where the
+/// thread's CPU time can't be read (Windows, wasm) it is wall-clock time.
+pub struct CpuClock(Mark);
+
+impl CpuClock {
+    pub fn start() -> Self {
+        Self(mark())
+    }
+
+    /// The CPU time spent since [`CpuClock::start`].
+    pub fn elapsed(&self) -> Duration {
+        since(&self.0)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+type Mark = Duration;
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn mark() -> Mark {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    Duration::new(u64::try_from(t.tv_sec).unwrap_or(0), u32::try_from(t.tv_nsec).unwrap_or(0))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn since(start: &Mark) -> Duration {
+    mark().saturating_sub(*start)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+type Mark = std::time::Instant;
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn mark() -> Mark {
+    std::time::Instant::now()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn since(start: &Mark) -> Duration {
+    start.elapsed()
+}
 
 /// Run `read` over `inputs`: no panic, within [`BUDGET`], and `read`'s count (triangles,
 /// entities, …) at most `cap`. `read` returns `None` for an error. Panics (the test fails) naming
 /// the first case that breaks a rule.
-// Failing the calling test is this function's job; it only ever runs inside tests.
-#[allow(clippy::panic)]
+// Failing the calling test is this function's job, and its summary line is test output; it only
+// ever runs inside tests.
+#[allow(clippy::panic, clippy::print_stderr)]
 pub fn survives(what: &str, inputs: &[Vec<u8>], cap: usize, mut read: impl FnMut(&[u8]) -> Option<usize>) {
     count_panics();
     let mut slowest = (Duration::ZERO, 0);
     let mut read_ok = 0;
     for (i, input) in inputs.iter().enumerate() {
         let before = PANICS.with(std::cell::Cell::get);
-        let t = Instant::now();
+        let t = CpuClock::start();
         let r = catch_unwind(AssertUnwindSafe(|| read(input)));
         let took = t.elapsed();
         let head = String::from_utf8_lossy(&input[..input.len().min(120)]).into_owned();

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Eraser</title>
+  <path d="M29.5 53L54 53" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M10.2 38.4L36.8 10.4Q39.2 7.9 41.7 10.3L54.4 22.4Q56.9 24.8 54.5 27.3L30 53L24.4 53Q22.5 53 21.1 51.7L10.3 41.9Q8.5 40.2 10.2 38.4Z" fill="#e2e8ef"/>
+  <path d="M22.4 25.6L36.8 10.4Q39.2 7.9 41.7 10.3L54.4 22.4Q56.9 24.8 54.5 27.3L40.3 42.2Z" fill="#b9ddf8"/>
+  <path d="M10.2 38.4L36.8 10.4Q39.2 7.9 41.7 10.3L54.4 22.4Q56.9 24.8 54.5 27.3L30 53L24.4 53Q22.5 53 21.1 51.7L10.3 41.9Q8.5 40.2 10.2 38.4ZM22.4 25.6L40.3 42.2" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,286 @@
+//! Moving a part its rigid joints hold, with the joints kept (#24112): `occurrence.move`'s
+//! `keep_joints`, `joint.edit`'s `translate_world` and the `offset_axis_world` of `joint.list`.
+
+use serde_json::Value;
+use solidcraft_derive::json;
+use solidcraft_doc::apply_point;
+use solidcraft_doc::joints;
+
+use crate::{Session, Vec3};
+
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    match s.execute(id, &p) {
+        Ok(v) => v,
+        Err(e) => panic!("{id} {p}: {e}"),
+    }
+}
+
+fn part(s: &mut Session, name: &str, grounded: bool) -> u64 {
+    let made = run(s, "component.create", json!({"name": name, "grounded": grounded}));
+    run(s, "component.activate", json!({"component": "root"}));
+    made["occurrence"].as_u64().unwrap()
+}
+
+/// Side `o` of a joint: a frame at the origin with z along `z` and x along the X axis.
+fn frame(o: u64, z: [f64; 3]) -> Value {
+    json!({"occurrence": o, "frame": {"origin": [0, 0, 0], "z": z, "x": [1, 0, 0]}})
+}
+
+/// A grounded part and a free one, held by the rigid joint `Hold` whose frames have z along `z`.
+/// The ids of the grounded part (side a) and the free one (side b).
+fn held(z: [f64; 3]) -> (Session, u64, u64) {
+    let mut s = Session::default();
+    let a = part(&mut s, "HoldA", true);
+    let b = part(&mut s, "HoldB", false);
+    let r = run(&mut s, "joint.create", json!({"type": "rigid", "name": "Hold", "a": frame(a, z), "b": frame(b, z), "flip": true}));
+    assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(0), "{r}");
+    (s, a, b)
+}
+
+fn at(s: &Session, occurrence: u64) -> Vec3 {
+    apply_point(&joints::occurrence_world(&s.doc, occurrence), Vec3::ZERO)
+}
+
+fn near(got: Vec3, want: [f64; 3]) -> bool {
+    [got.x - want[0], got.y - want[1], got.z - want[2]].iter().all(|d| d.abs() < 1e-6)
+}
+
+fn shifted(from: Vec3, by: [f64; 3]) -> [f64; 3] {
+    [from.x + by[0], from.y + by[1], from.z + by[2]]
+}
+
+fn listed(s: &mut Session) -> Vec<Value> {
+    run(s, "joint.list", json!({}))["joints"].as_array().unwrap().clone()
+}
+
+fn number(v: &Value) -> f64 {
+    v.as_f64().unwrap()
+}
+
+/// The joint's `offset` and `offset_xy`.
+fn pose(joint: &Value) -> [f64; 3] {
+    [number(&joint["offset_xy"][0]), number(&joint["offset_xy"][1]), number(&joint["offset"])]
+}
+
+fn reverted(r: &Value) -> bool {
+    r.get("reverted").and_then(Value::as_bool) == Some(true)
+}
+
+const VECTORS: [[f64; 3]; 3] = [[0.0, 0.0, 25.0], [10.0, 0.0, 0.0], [3.0, -4.0, 5.0]];
+const AXES: [[f64; 3]; 2] = [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]];
+
+#[test]
+fn keep_joints_moves_the_part_and_keeps_the_joint_whole() {
+    for z in AXES {
+        for by in VECTORS {
+            let (mut s, a, b) = held(z);
+            let before = at(&s, b);
+            let was = listed(&mut s);
+            let dof = run(&mut s, "joint.solve", json!({}))["dof"].clone();
+            let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": by, "space": "world", "keep_joints": true}));
+            assert!(!reverted(&r), "{r}");
+            assert!(near(at(&s, b), shifted(before, by)), "z {z:?} by {by:?}: {:?}", at(&s, b));
+            let now = listed(&mut s);
+            assert_eq!(now.len(), 1);
+            for key in ["id", "name", "type", "a", "b"] {
+                assert_eq!(now[0][key], was[0][key], "{key}");
+            }
+            assert_eq!((now[0]["a"].as_u64(), now[0]["b"].as_u64()), (Some(a), Some(b)));
+            let solved = run(&mut s, "joint.solve", json!({}));
+            assert_eq!(solved["conflicts"].as_array().map(Vec::len), Some(0), "{solved}");
+            assert_eq!(solved["errors"].as_array().map(Vec::len), Some(0), "{solved}");
+            assert_eq!(solved["dof"], dof);
+            // The joint, not a pending move, holds it there.
+            assert!(near(at(&s, b), shifted(before, by)));
+            assert_ne!(pose(&now[0]), pose(&was[0]), "the joint's pose encodes the move");
+        }
+    }
+}
+
+#[test]
+fn a_move_along_the_offset_axis_changes_the_offset_alone() {
+    let (mut s, _, b) = held([0.0, 1.0, 0.0]);
+    run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 0, 25], "space": "world", "keep_joints": true}));
+    let off_axis = pose(&listed(&mut s)[0]);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 25, 0], "space": "world", "keep_joints": true}));
+    let along = listed(&mut s)[0].clone();
+    let axis = &along["offset_axis_world"];
+    assert!((number(&axis[1]) - 1.0).abs() < 1e-9, "{axis}");
+    // Along the axis only the offset changes; off it the lateral offsets change.
+    assert!((number(&along["offset"]).abs() - 25.0).abs() < 1e-6 && along["offset_xy"] == json!([0.0, 0.0]), "{along}");
+    assert!(off_axis[2].abs() < 1e-6 && (off_axis[0].abs() + off_axis[1].abs() - 25.0).abs() < 1e-6, "{off_axis:?}");
+}
+
+#[test]
+fn without_keep_joints_the_joints_still_put_the_part_back() {
+    let (mut s, _, b) = held([0.0, 0.0, 1.0]);
+    let before = at(&s, b);
+    let was = listed(&mut s);
+    for key in [json!({}), json!({"keep_joints": false})] {
+        let mut p = json!({"occurrence": b, "translate": [0, 0, 25], "space": "world"});
+        p.as_object_mut().unwrap().extend(key.as_object().unwrap().clone());
+        let r = run(&mut s, "occurrence.move", p);
+        assert!(reverted(&r), "{r}");
+        assert!(near(at(&s, b), shifted(before, [0.0; 3])));
+        assert_eq!(listed(&mut s), was);
+    }
+}
+
+#[test]
+fn a_part_on_the_a_side_moves_and_its_joint_follows() {
+    let mut s = Session::default();
+    let a = part(&mut s, "Free", false);
+    let b = part(&mut s, "Fixed", true);
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Hold", "a": frame(a, [0.0, 1.0, 0.0]), "b": frame(b, [0.0, 1.0, 0.0]), "flip": true}),
+    );
+    let before = at(&s, a);
+    let by = [7.0, 8.0, 9.0];
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": a, "translate": by, "space": "world", "keep_joints": true}));
+    assert!(!reverted(&r), "{r}");
+    assert!(near(at(&s, a), shifted(before, by)), "{:?}", at(&s, a));
+    let now = listed(&mut s);
+    assert_eq!((now[0]["name"].as_str(), now[0]["a"].as_u64(), now[0]["b"].as_u64()), (Some("Hold"), Some(a), Some(b)));
+    let solved = run(&mut s, "joint.solve", json!({}));
+    assert_eq!(solved["conflicts"].as_array().map(Vec::len), Some(0), "{solved}");
+    assert!(near(at(&s, a), shifted(before, by)));
+}
+
+#[test]
+fn translate_world_shifts_the_joint_as_the_move_does() {
+    for z in AXES {
+        for by in VECTORS {
+            let (mut moved, _, b) = held(z);
+            let (mut edited, _, eb) = held(z);
+            let before = at(&edited, eb);
+            run(&mut moved, "occurrence.move", json!({"occurrence": b, "translate": by, "space": "world", "keep_joints": true}));
+            run(&mut edited, "joint.edit", json!({"joint": "Hold", "translate_world": by}));
+            assert!(near(at(&edited, eb), shifted(before, by)), "z {z:?} by {by:?}: {:?}", at(&edited, eb));
+            let (m, e) = (listed(&mut moved), listed(&mut edited));
+            let (pm, pe) = (pose(&m[0]), pose(&e[0]));
+            assert!(pm.iter().zip(pe).all(|(x, y)| (x - y).abs() < 1e-9), "{pm:?} {pe:?}");
+            assert_eq!(m[0]["name"], e[0]["name"]);
+        }
+    }
+}
+
+#[test]
+fn one_undo_reverts_each_operation() {
+    let (mut s, _, b) = held([0.0, 1.0, 0.0]);
+    let before = at(&s, b);
+    let was = listed(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [3, -4, 5], "space": "world", "keep_joints": true}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(near(at(&s, b), shifted(before, [0.0; 3])), "{:?}", at(&s, b));
+    assert_eq!(listed(&mut s), was);
+    run(&mut s, "joint.edit", json!({"joint": "Hold", "translate_world": [3, -4, 5]}));
+    assert!(near(at(&s, b), shifted(before, [3.0, -4.0, 5.0])));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(near(at(&s, b), shifted(before, [0.0; 3])));
+    assert_eq!(listed(&mut s), was);
+}
+
+#[test]
+fn only_plain_rigid_joints_can_be_kept_or_shifted() {
+    let mut s = Session::default();
+    let a = part(&mut s, "Base", true);
+    let b = part(&mut s, "Knob", false);
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Hinge", "a": frame(a, [0.0, 0.0, 1.0]), "b": frame(b, [0.0, 0.0, 1.0]), "flip": true}),
+    );
+    let before = s.doc.clone();
+    let e = s.execute("occurrence.move", &json!({"occurrence": b, "translate": [1, 0, 0], "space": "world", "keep_joints": true})).unwrap_err();
+    assert!(e.to_string().contains("plain rigid"), "{e}");
+    let e = s.execute("joint.edit", &json!({"joint": "Hinge", "translate_world": [1, 0, 0]})).unwrap_err();
+    assert!(e.to_string().contains("plain rigid"), "{e}");
+    assert_eq!(s.doc, before, "a refused call changes nothing");
+}
+
+#[test]
+fn translate_world_is_refused_with_the_offsets_it_would_fight() {
+    let (mut s, _, _) = held([0.0, 0.0, 1.0]);
+    for key in ["offset", "offset_x", "offset_y"] {
+        let e = s.execute("joint.edit", &json!({"joint": "Hold", "translate_world": [1, 2, 3], key: 4})).unwrap_err();
+        assert!(e.to_string().contains("translate_world"), "{e}");
+    }
+}
+
+#[test]
+fn offset_axis_world_gives_the_direction_and_sign_of_the_offset() {
+    let (mut s, _, b) = held([0.0, 1.0, 0.0]);
+    let before = at(&s, b);
+    let joint = listed(&mut s)[0].clone();
+    let axis = [number(&joint["offset_axis_world"][0]), number(&joint["offset_axis_world"][1]), number(&joint["offset_axis_world"][2])];
+    assert!(axis[0].abs() < 1e-9 && (axis[1] - 1.0).abs() < 1e-9 && axis[2].abs() < 1e-9, "{axis:?}");
+    assert_eq!(joint["offset_axis_world"], joint["frame_a"]["z"]);
+    run(&mut s, "joint.edit", json!({"joint": "Hold", "offset": 5}));
+    assert!(near(at(&s, b), shifted(before, [axis[0] * 5.0, axis[1] * 5.0, axis[2] * 5.0])), "{:?}", at(&s, b));
+    let inspected = run(&mut s, "joint.inspect", json!({"joint": "Hold"}));
+    assert_eq!(inspected["joints"][0]["offset_axis_world"], joint["offset_axis_world"]);
+}
+
+/// A plate held to the ground, a screw rigidly jointed to it and a lid hinged on it.
+fn plate_with_carried_parts() -> (Session, [u64; 3]) {
+    let mut s = Session::default();
+    let ground = part(&mut s, "Ground", true);
+    let plate = part(&mut s, "Plate", false);
+    let screw = part(&mut s, "Screw", false);
+    let lid = part(&mut s, "Lid", false);
+    let z = [0.0, 0.0, 1.0];
+    for (kind, name, a, b) in [("rigid", "Hold", ground, plate), ("rigid", "Fix", plate, screw), ("revolute", "Hinge", plate, lid)] {
+        let r = run(&mut s, "joint.create", json!({"type": kind, "name": name, "a": frame(a, z), "b": frame(b, z), "flip": true}));
+        assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(0), "{r}");
+    }
+    (s, [plate, screw, lid])
+}
+
+fn joint<'a>(joints: &'a [Value], name: &str) -> &'a Value {
+    joints.iter().find(|j| j["name"] == name).unwrap()
+}
+
+#[test]
+fn parts_the_moved_part_carries_follow_it_and_keep_their_joints() {
+    let (mut s, [plate, screw, lid]) = plate_with_carried_parts();
+    let (p0, s0, l0) = (at(&s, plate), at(&s, screw), at(&s, lid));
+    let was = listed(&mut s);
+    let by = [4.0, 5.0, 6.0];
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": plate, "translate": by, "space": "world", "keep_joints": true}));
+    assert!(!reverted(&r), "{r}");
+    assert!(near(at(&s, plate), shifted(p0, by)));
+    assert!(near(at(&s, screw), shifted(s0, by)), "{:?}", at(&s, screw));
+    assert!(near(at(&s, lid), shifted(l0, by)), "{:?}", at(&s, lid));
+    let now = listed(&mut s);
+    for name in ["Fix", "Hinge"] {
+        assert_eq!(joint(&now, name)["offset"], joint(&was, name)["offset"], "{name}");
+        assert_eq!(joint(&now, name)["offset_xy"], joint(&was, name)["offset_xy"], "{name}");
+        assert_eq!(joint(&now, name)["a"], joint(&was, name)["a"], "{name}");
+        assert_eq!(joint(&now, name)["b"], joint(&was, name)["b"], "{name}");
+    }
+    assert_ne!(pose(joint(&now, "Hold")), pose(joint(&was, "Hold")));
+    let solved = run(&mut s, "joint.solve", json!({}));
+    assert_eq!(solved["conflicts"].as_array().map(Vec::len), Some(0), "{solved}");
+}
+
+#[test]
+fn a_pair_with_nothing_grounded_keeps_its_joint_as_the_solver_fixes_side_a() {
+    let mut s = Session::default();
+    let a = part(&mut s, "LooseA", false);
+    let b = part(&mut s, "LooseB", false);
+    for o in [a, b] {
+        run(&mut s, "occurrence.ground", json!({"occurrence": o, "grounded": false}));
+    }
+    let z = [0.0, 0.0, 1.0];
+    run(&mut s, "joint.create", json!({"type": "rigid", "name": "Hold", "a": frame(a, z), "b": frame(b, z), "flip": true}));
+    let (a0, b0) = (at(&s, a), at(&s, b));
+    let by = [0.0, 0.0, 25.0];
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": by, "space": "world", "keep_joints": true}));
+    assert!(!reverted(&r), "{r}");
+    assert!(near(at(&s, b), shifted(b0, by)), "{:?}", at(&s, b));
+    assert!(near(at(&s, a), shifted(a0, [0.0; 3])), "{:?}", at(&s, a));
+    assert_ne!(pose(&listed(&mut s)[0]), [0.0; 3]);
+}

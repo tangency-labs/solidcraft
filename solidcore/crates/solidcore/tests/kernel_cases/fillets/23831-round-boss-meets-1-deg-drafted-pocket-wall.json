@@ -1,0 +1,387 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b11": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b14": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b4": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b8": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 8.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                30.0,
+                -20.0,
+                0.0
+              ],
+              "start": [
+                -30.0,
+                -20.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                30.0,
+                20.0,
+                0.0
+              ],
+              "start": [
+                30.0,
+                -20.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -30.0,
+                20.0,
+                0.0
+              ],
+              "start": [
+                30.0,
+                20.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -30.0,
+                -20.0,
+                0.0
+              ],
+              "start": [
+                -30.0,
+                20.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          -0.0,
+          -0.0,
+          -1.0
+        ],
+        "distance": 3.0,
+        "draft": 0.017453292519943295,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                20.0,
+                -12.0,
+                8.0
+              ],
+              "start": [
+                -20.0,
+                -12.0,
+                8.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                20.0,
+                12.0,
+                8.0
+              ],
+              "start": [
+                20.0,
+                -12.0,
+                8.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -20.0,
+                12.0,
+                8.0
+              ],
+              "start": [
+                20.0,
+                12.0,
+                8.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -20.0,
+                -12.0,
+                8.0
+              ],
+              "start": [
+                -20.0,
+                12.0,
+                8.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b5",
+        "b4"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 3.5,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                12.0,
+                -3.5
+              ],
+              "end": 6.283185307179586,
+              "radius": 5.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b8",
+        "b11"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b12"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [
+        "b14"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b15"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b15"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b16"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b16"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b17"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  -5.0,
+                  12.0,
+                  8.0
+                ],
+                [
+                  -4.999725781117916,
+                  11.947634805215348,
+                  5.0
+                ]
+              ],
+              "index": 22
+            }
+          ],
+          "points": [
+            [
+              -4.999862890558958,
+              11.973817402607674,
+              6.5
+            ]
+          ],
+          "tolerance": 3.628671429443411
+        },
+        "kind": "round",
+        "sizes": [
+          0.5
+        ],
+        "turn": "auto"
+      }
+    }
+  ],
+  "case": "23831-round-boss-meets-1-deg-drafted-pocket-wall",
+  "expected": {
+    "bbox": {
+      "max": [
+        30,
+        20,
+        8
+      ],
+      "min": [
+        -30,
+        -20,
+        0
+      ]
+    },
+    "body_count": 1,
+    "method": "Block 60x40x8 = 19200. The pocket narrows by t = tan 1 deg per mm of depth s: integral over s in [0,3] of (40-2st)(24-2st) = 2880 - 9t*64 + (4/3)27t^2 = 2869.9568511. The boss puts back the part of the R5 circle (centred on the wall's top line) below the drawn-in wall, a circular segment at distance st from the centre: integral of 25 acos(st/5) - st sqrt(25-(st)^2) over s in [0,3] = 117.0242538. The round: the 2D fillet section in the right-angle corner between the R5 circle and a line through its centre, with an R0.5 ball centred at (-sqrt(30), -0.5): A = sqrt(30)/4 - 0.125 acos(1/11) - 12.5 asin(1/11) = 0.0464015 mm2 (triangle centre-tangent-ball centre, less the ball sector and the boss sector) along the 3 mm edge, 0.1392044; the wall's 1 degree tilt changes the corner angle by at most 1 degree, which moves the round's section by under 0.1 percent (tolerance below). V = 19200 - 2869.9568511 + 117.0242538 + 0.1392044 = 16447.2066071 mm3.",
+    "outcome": "solid",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#23831"
+    ],
+    "tolerance": {
+      "abs_mm": 0.01
+    },
+    "volume_mm3": 16447.2066071,
+    "what": "an R0.5 round on the edge where an R5 boss, centred on a 3 mm deep pocket's long wall, meets that wall when the pocket has 1 degree of draft (the reported case: the round's exact form needed rational weights past the limit, and the long arc of the cylinder-plane ellipse was taken for the spine)"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 33,
+      "faces": 14,
+      "vertices": 22
+    }
+  },
+  "records": "23831-round-boss-meets-1-deg-drafted-pocket-wall.bodies.json.gz",
+  "result": [
+    {
+      "body": "Block",
+      "made": "b17"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 6793.654868283158,
+      "body_count": 1,
+      "edges": 33,
+      "faces": 14,
+      "vertices": 22,
+      "volume_mm3": 16447.205008737088
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#23831"
+  ],
+  "traced_ops": [
+    "extrude",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "copy",
+    "tagged",
+    "blend_dropping"
+  ],
+  "ungraded": [],
+  "what": "an R0.5 round on the edge where an R5 boss, centred on a 3 mm deep pocket's long wall, meets that wall when the pocket has 1 degree of draft (the reported case: the round's exact form needed rational weights past the limit, and the long arc of the cylinder-plane ellipse was taken for the spine)",
+  "why_not": []
+}

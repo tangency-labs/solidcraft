@@ -2,16 +2,18 @@
 //! circle's centre) goes to that point, as a Multiple pick of the same point does (#657), and
 //! follows it when the sketch changes (#2110); a pick
 //! away from sketch points, or near one off the face under the cursor, stays where it was clicked.
+//! A sketch point with no face under the cursor turns a new Single hole to Multiple and is taken
+//! there, and a Hole opened on selected sketch points (no face) starts in Multiple at them (#3634).
 //! Only points the sketch shows are snapped to (not lettering's outline points), and Select Other
 //! looks the face up once for every point near the cursor.
 
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{CurveKind, LinkKind, SPoint};
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 
 use crate::dialogs::Kind;
 use crate::scenario::Harness;
@@ -28,6 +30,13 @@ fn personal_preset_harness() -> Harness {
     h.step(&json!({"click":{"handle":"dialog:section:hole_presets.title"}})).unwrap();
     h.frames(2);
     h
+}
+
+/// A preset rename or failed recall may update the preset picker and its message.
+fn hole_draft(h: &Harness) -> String {
+    let mut dialog = h.app.dialog.clone().unwrap();
+    dialog.personal_presets = None;
+    format!("{dialog:?}")
 }
 
 fn preset_name(h: &mut Harness, name: &str) {
@@ -194,13 +203,13 @@ fn hole_presets_name_prompt_cancel_duplicate_invalid_and_prefilled_rename_leave_
     save_preset(&mut h, "Workshop");
     let bank = serde_json::to_value(&h.app.preferences.hole_presets).unwrap();
     let document = serde_json::to_value(&*h.app.session.doc).unwrap();
-    let form = format!("{:?}", h.app.dialog);
+    let form = hole_draft(&h);
     for action in ["Save new", "Rename"] {
         h.step(&json!({"widget":action})).unwrap();
         preset_name(&mut h, "Discard this");
         h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
         assert_eq!(serde_json::to_value(&h.app.preferences.hole_presets).unwrap(), bank);
-        assert_eq!(format!("{:?}", h.app.dialog), form);
+        assert_eq!(hole_draft(&h), form);
     }
     h.step(&json!({"widget":"Save new"})).unwrap();
     h.step(&json!({"key":"Escape"})).unwrap();
@@ -224,7 +233,7 @@ fn hole_presets_name_prompt_cancel_duplicate_invalid_and_prefilled_rename_leave_
     assert!(h.app.dialog.is_some(), "Enter confirms the name, never applies the Hole");
     assert_eq!(serde_json::to_value(&h.app.preferences.hole_presets).unwrap()[0]["name"], "Renamed");
     assert_eq!(serde_json::to_value(&*h.app.session.doc).unwrap(), document);
-    assert_eq!(format!("{:?}", h.app.dialog), form);
+    assert_eq!(hole_draft(&h), form);
 }
 
 #[test]
@@ -297,9 +306,9 @@ fn hole_presets_unknown_options_refuse_automatic_recall_without_changing_any_hol
         *diameter = "9 mm".into();
     }
     let before = serde_json::to_value(&*h.app.session.doc).unwrap();
-    let form = format!("{:?}", h.app.dialog);
+    let form = hole_draft(&h);
     choose_preset(&mut h, "Future");
-    assert_eq!(format!("{:?}", h.app.dialog), form, "unsupported options must not partially change the draft");
+    assert_eq!(hole_draft(&h), form, "unsupported options must not partially change the draft");
     assert_eq!(serde_json::to_value(&*h.app.session.doc).unwrap(), before);
     h.step(&json!({"expect":{"shown":"This preset uses thread options that this version cannot recall."}})).unwrap();
     h.step(&json!({"widget":"Rename"})).unwrap();
@@ -545,6 +554,95 @@ fn a_single_hole_picked_near_a_sketch_point_off_the_face_under_it_stays_where_it
         assert!(position.dist(raw) < 1e-9, "the hole stays where it was clicked {raw:?}, not at {position:?}");
         assert!((position.z - 20.0).abs() < 1e-9 && position.dist(Vec3::new(centre.x, centre.y, 20.0)) > 0.1, "{position:?}");
     }
+}
+
+#[test]
+fn a_single_hole_picked_on_a_sketch_point_with_no_face_under_it_goes_to_multiple_placement() {
+    // The circle 20 mm above the block's top face, seen from the iso view: no face is under its
+    // centre on screen, so Single has no face place to take there. The click used to be ignored
+    // without a word (#3634); now the hole switches to Multiple and takes the centre.
+    let (mut h, centre) = block_and_circle_on(json!({"plane": "XY", "offset": 40}), [20.0, 15.0]);
+    assert!(centre.dist(Vec3::new(20.0, 15.0, 40.0)) < 1e-9, "{centre:?}");
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.settle();
+    let click = screen(&mut h, centre);
+    let hits = hits_at(&h, click);
+    assert!(matches!(hits.first(), Some(Hit::SketchPoint { .. })), "the click reaches the centre: {hits:?}");
+    assert!(!hits.iter().any(|x| matches!(x, Hit::Face { .. })), "no face is under the centre: {hits:?}");
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    h.step(&json!({"move": click})).unwrap();
+    assert!(
+        matches!(&h.app.viewport.hover, Some(Hit::SketchPoint { .. })),
+        "the centre lights up as what the pick takes: {:?}",
+        h.app.viewport.hover
+    );
+    h.step(&json!({"click": click})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(&d.kind, Kind::Hole { opts, .. } if opts.multiple), "the hole switched to Multiple placement: {:?}", d.kind);
+    assert!(matches!(d.inputs[0].items.as_slice(), [Sel::SketchPoint { .. }]), "the centre is picked: {:?}", d.inputs[0].items);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let (id, _, at_points) = hole(&h);
+    assert!(at_points, "the hole is at the sketch point");
+    assert!(h.app.session.model.result(id).is_some_and(|r| r.error.is_none() && r.warning.is_none()));
+    // The bore (5 mm across, 10 mm deep) goes down from the top face (z 20) under the centre.
+    assert!(!solid_at(&h, Vec3::new(20.0, 15.0, 17.0)) && !solid_at(&h, Vec3::new(22.4, 15.0, 17.0)), "the bore is empty");
+    assert!(solid_at(&h, Vec3::new(22.6, 15.0, 17.0)) && solid_at(&h, Vec3::new(20.0, 15.0, 5.0)), "the wall and floor are solid");
+
+    // A Single hole that has its face place already keeps it: the click on the centre changes nothing.
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let top = screen(&mut h, Vec3::new(30.0, 8.0, 20.0));
+    h.step(&json!({"click": top})).unwrap();
+    assert_eq!(face_places(&h).len(), 1, "the top face is picked");
+    h.step(&json!({"click": click})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(&d.kind, Kind::Hole { opts, .. } if !opts.multiple), "still Single: {:?}", d.kind);
+    assert_eq!(face_places(&h).len(), 1, "the face place stays the only pick");
+}
+
+/// The first sketch's feature id and the id of its circle's centre point.
+fn circle_centre_id(h: &Harness) -> (u64, String) {
+    let st = h.app.session.world_state().unwrap();
+    let ss = st.sketches.first().unwrap();
+    let id = ss
+        .sketch
+        .curves
+        .iter()
+        .find_map(|c| match c.kind {
+            CurveKind::Circle { c, .. } => Some(ss.sketch.points[c].id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    (ss.feature, id)
+}
+
+#[test]
+fn a_hole_opened_on_a_selected_sketch_point_starts_in_multiple_placement_at_it() {
+    let (mut h, centre) = block_with_circle();
+    let (sketch, id) = circle_centre_id(&h);
+    // The centre selected, as a click on it with no command open selects it.
+    h.app.session.selection = vec![Sel::ExternalSketchPoint { sketch, id: id.clone() }];
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(&d.kind, Kind::Hole { opts, .. } if opts.multiple), "the hole opens in Multiple placement: {:?}", d.kind);
+    let point = Sel::SketchPoint { id: format!("{sketch}:{id}") };
+    assert_eq!(d.inputs[0].items, vec![point], "the selected centre is the hole's point");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let (id, _, at_points) = hole(&h);
+    assert!(at_points, "the hole is at the sketch point");
+    assert!(h.app.session.model.result(id).is_some_and(|r| r.error.is_none() && r.warning.is_none()));
+    let down = Vec3::new(0.0, 0.0, 5.0);
+    assert!(!solid_at(&h, centre - down) && solid_at(&h, centre - down + Vec3::new(2.6, 0.0, 0.0)), "the bore is at the centre {centre:?}");
+
+    // With a face selected too, the hole keeps Single placement on the face, as before.
+    let (mut h, _) = block_with_circle();
+    let (sketch, id) = circle_centre_id(&h);
+    h.app.session.selection =
+        vec![Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(30.0, 8.0, 20.0) }, Sel::ExternalSketchPoint { sketch, id }];
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(&d.kind, Kind::Hole { opts, .. } if !opts.multiple), "a selected face keeps Single placement: {:?}", d.kind);
 }
 
 #[test]
@@ -931,9 +1029,9 @@ fn combined_recessed_point_presets_keep_partial_depth_across_units_and_legacy_de
         let mut future = stored;
         future[0]["thread_options"]["starts"] = json!(2);
         h.app.preferences.hole_presets = serde_json::from_value(future).unwrap();
-        let draft = format!("{:?}", h.app.dialog);
+        let draft = hole_draft(&h);
         choose_preset(&mut h, "Combined point");
-        assert_eq!(format!("{:?}", h.app.dialog), draft, "unknown options must refuse before changing any bottom/thread field");
+        assert_eq!(hole_draft(&h), draft, "unknown options must refuse before changing any bottom/thread field");
     }
 }
 

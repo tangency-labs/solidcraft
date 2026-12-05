@@ -42,6 +42,14 @@ Visibility is an independent view setting for exact placements. Hide a path and 
 
 `visible:true` removes that path's own hide setting. A hidden ancestor still hides its descendants. Add `isolate:true` to a visible path list to hide other branches. Show the bodies folder to clear occurrence hides. Selection and activation paths are session state. Visibility is saved with the design (hidden bodies, placements, sketches and origin items) and is an undo step of its own, so undo brings a hidden body or placement back; the saved document also retains occurrence IDs and transforms. Undo follows the existing behavior of clearing selection.
 
+Display opacity is a view setting too, for exact placements and for bodies. `browser.opacity` sets it in whole percent:
+
+```json
+{"percent":40,"paths":[[2,4]],"bodies":["Cover"]}
+```
+
+A body's percentage, the percentage of each placement above it and the opacity of its appearance multiply. 100 removes the setting, and the body is drawn as its appearance says. The appearance, colour and material never change. At 0 the body is not drawn and clicks pass through it, but it is not hidden: the Browser shows it as shown and modelling commands use it. Edges fade as well, and more strongly than the faces, because the see-through faces are drawn over them. Renders and exports read appearances only. Display opacity is saved with the design, is an undo step of its own and adds no feature. In the app, use **Opacity** under **Show/Hide** in the menu of a body or component.
+
 Paths are checked for missing links, repeated IDs, component mismatches and a maximum depth of 64. Descendant expansion rejects more than 100,000 placements or bodies instead of returning incomplete results. Computed body names normally retain their readable occurrence labels; collisions use full occurrence IDs so visibility and body commands still address the correct source.
 
 Placed bodies retain their definition identity separately from display names. Body materials and appearances remain shared, with body overrides taking precedence over component overrides and material colors. Face overrides follow the placed geometry, including pending positions, and painted exports retain these colors.
@@ -59,6 +67,8 @@ Create Components from Bodies and Move Bodies to Component now add ownership-tra
 Transfers preserve the body's world pose through rotated or translated parents. Pending positions on the involved source and destination paths are captured atomically with the transfer so save/reopen retains that pose; unrelated pending positions remain pending. Undo and checkpoint restoration recover the original pending positions as well as the feature history; redo restores the captured transfer. The operation requires one source and one destination placement. Shared instance definitions with several placements are rejected because a single ownership change cannot preserve several different world poses. A component that supplies transfer history outside its subtree cannot be deleted until that dependent history is removed.
 
 When the bodies of a new-body Extrude or Revolve are transferred into their source sketch's component through the same frame, the profile uses that recorded frame. Moving the component and capturing its position then moves the bodies once, matching the preview, even when the source sketch was moved into the component separately. Other cross-component sketch references continue to follow their live placements.
+
+A constructor made in a component from a sketch of another one (an Extrude, a Revolve, a Sweep) captures its own component's frame when it is made. The body it builds then moves with that component when the component is moved and the position captured, while the sketch's own component still carries it and an edit of the sketch still changes it. A design made before this frame was captured keeps its previous behaviour.
 
 Older files without transfer features keep their saved assignment and offset behavior. No transfer timestamp is inferred from their final ownership map. Paste New freezes externally authored geometry after its successful entry transfer and remaps internal transfers, then replays later modifiers once. All transfer commands validate and evaluate on a scratch document before adoption.
 
@@ -90,6 +100,15 @@ The dialog starts with the
 component's current family, size and actual length, including a non-catalogue
 length. Choose a size and, for parts with a length, a length, then confirm with OK.
 Cancel leaves the design unchanged.
+
+A part with a metric thread also has a **Modeled thread** checkbox, in Insert Part and here.
+Unticked (the default), the thread is cosmetic: it is recorded on the face and the shank stays a
+plain cylinder. That is quick, and enough for drawings and the parts list. Ticked, the thread is
+cut into the body over the standard's thread length from the tip, with the start chamfered. It is
+slower to build, and right for a section view, a render or a print. A thread of more than 80
+turns is refused; leave that part's thread cosmetic. The live preview always shows a cosmetic
+thread; OK cuts a modeled one. In scripts, `parts.insert` and `parts.resize` take
+`thread: cosmetic | modeled`.
 
 Resizing regenerates the standard part, replacing any extra features added inside
 that component. The dialog warns about this before applying the change.

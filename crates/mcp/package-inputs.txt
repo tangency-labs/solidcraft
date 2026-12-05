@@ -1,0 +1,10 @@
+skills/solidcraft-checking/SKILL.md
+skills/solidcraft-checking/reference/porting.md
+skills/solidcraft-editing/SKILL.md
+skills/solidcraft-mechanisms/SKILL.md
+skills/solidcraft-mechanisms/reference.md
+skills/solidcraft-modeling/SKILL.md
+skills/solidcraft-modeling/reference.md
+skills/solidcraft-reporting/SKILL.md
+skills/solidcraft-reporting/reference/report-template.md
+skills/solidcraft-sheetmetal/SKILL.md

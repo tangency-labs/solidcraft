@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "thread.interleaved_grooves": "الأخاديد المتداخلة"
+  },
+  "de": {
+    "thread.interleaved_grooves": "Gangzahl"
+  },
+  "en": {
+    "thread.interleaved_grooves": "Interleaved Grooves"
+  },
+  "he": {
+    "thread.interleaved_grooves": "חריצים משולבים"
+  },
+  "ja": {
+    "thread.interleaved_grooves": "条数"
+  },
+  "ko": {
+    "thread.interleaved_grooves": "나사 줄 수"
+  },
+  "vi": {
+    "thread.interleaved_grooves": "Số rãnh xen kẽ"
+  },
+  "zh": {
+    "thread.interleaved_grooves": "螺纹线数"
+  }
+}

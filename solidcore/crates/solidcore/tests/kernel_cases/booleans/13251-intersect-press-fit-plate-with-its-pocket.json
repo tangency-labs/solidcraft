@@ -1,0 +1,668 @@
+{
+  "area": "booleans",
+  "bodies": {
+    "b10": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b16": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b17": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b21": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b22": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b26": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b27": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b30": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b31": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b4": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b9": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 22.15,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                15.0,
+                -15.0,
+                0.0
+              ],
+              "start": [
+                -15.0,
+                -15.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                15.0,
+                15.0,
+                0.0
+              ],
+              "start": [
+                15.0,
+                -15.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -15.0,
+                15.0,
+                0.0
+              ],
+              "start": [
+                15.0,
+                15.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -15.0,
+                -15.0,
+                0.0
+              ],
+              "start": [
+                -15.0,
+                15.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 14.6,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                6.7,
+                -5.200000000000003,
+                0.0
+              ],
+              "start": [
+                -6.7,
+                -5.200000000000003,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                6.7,
+                5.1999999999999975,
+                0.0
+              ],
+              "start": [
+                6.7,
+                -5.200000000000003,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -6.7,
+                5.1999999999999975,
+                0.0
+              ],
+              "start": [
+                6.7,
+                5.1999999999999975,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -6.7,
+                -5.200000000000003,
+                0.0
+              ],
+              "start": [
+                -6.7,
+                5.1999999999999975,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b5",
+        "b4"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b8"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 4.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                14.6
+              ],
+              "end": 6.896285307179586,
+              "radius": 4.2,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b10",
+        "b9"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b11"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b13"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 1.6,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                6.75,
+                -5.25,
+                0.0
+              ],
+              "start": [
+                -6.75,
+                -5.25,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                6.75,
+                5.25,
+                0.0
+              ],
+              "start": [
+                6.75,
+                -5.25,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -6.75,
+                5.25,
+                0.0
+              ],
+              "start": [
+                6.75,
+                5.25,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -6.75,
+                -5.25,
+                0.0
+              ],
+              "start": [
+                -6.75,
+                5.25,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b15"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 9.8,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                2.0,
+                -2.0,
+                1.6
+              ],
+              "start": [
+                -2.0,
+                -2.0,
+                1.6
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                2.0,
+                2.0,
+                1.6
+              ],
+              "start": [
+                2.0,
+                -2.0,
+                1.6
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -2.0,
+                2.0,
+                1.6
+              ],
+              "start": [
+                2.0,
+                2.0,
+                1.6
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -2.0,
+                -2.0,
+                1.6
+              ],
+              "start": [
+                -2.0,
+                2.0,
+                1.6
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b16",
+        "b17"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b18"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b20"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 3.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                6.5,
+                -5.0,
+                11.4
+              ],
+              "start": [
+                -6.5,
+                -5.0,
+                11.4
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                6.5,
+                5.0,
+                11.4
+              ],
+              "start": [
+                6.5,
+                -5.0,
+                11.4
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -6.5,
+                5.0,
+                11.4
+              ],
+              "start": [
+                6.5,
+                5.0,
+                11.4
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -6.5,
+                -5.0,
+                11.4
+              ],
+              "start": [
+                -6.5,
+                5.0,
+                11.4
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b21",
+        "b22"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b23"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b25"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 4.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                14.4
+              ],
+              "end": 6.896285307179586,
+              "radius": 4.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b26",
+        "b27"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b28"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [
+        "b30",
+        "b31"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b32"
+      ],
+      "params": {
+        "op": "intersect"
+      }
+    }
+  ],
+  "case": "13251-intersect-press-fit-plate-with-its-pocket",
+  "expected": {
+    "body_count": 2,
+    "faces": 23,
+    "method": "The part meets the block only in the plate's 0.05 frame round the pocket: (13.5 * 10.5 - 13.4 * 10.4) * 1.6 = 3.824; the block is kept: 30*30*22.15 - 13.4*10.4*14.6 - pi 4.2^2 4 = 17678.673222. V = 3.824 + 17678.673222 = 17682.497222 over the two bodies. Faces: the frame's top, bottom and 4 + 4 walls = 10; the block's 6, the pocket's 4 walls and ceiling, the hole's wall and top = 13; 23 in all.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#13251"
+    ],
+    "tolerance": {
+      "rel": 1e-6
+    },
+    "volume_mm3": 17682.497222362705,
+    "what": "a block (30 x 30 x 22.15, a 13.4 x 10.4 x 14.6 pocket up from its bottom and a d 8.4 x 4 hole above it) and a part inside the pocket (a 13.5 x 10.5 x 1.6 plate 0.05 larger than the pocket on every side, a 4 x 4 column, a 13 x 10 x 3 block, a d 8 cylinder rising into the d 8.4 hole without touching it): the part intersected with the block, keeping the block. 0.30 refused it as 'the intersection is empty'"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 51,
+      "faces": 23,
+      "vertices": 34
+    }
+  },
+  "records": "13251-intersect-press-fit-plate-with-its-pocket.bodies.json.gz",
+  "result": [
+    {
+      "body": "Caja",
+      "made": "b11"
+    },
+    {
+      "body": "Traba",
+      "made": "b32"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 5416.257513160619,
+      "body_count": 2,
+      "edges": 51,
+      "faces": 23,
+      "vertices": 34,
+      "volume_mm3": 17682.49722236271
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#13251"
+  ],
+  "traced_ops": [
+    "extrude",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "boolean_tagged"
+  ],
+  "ungraded": [],
+  "what": "a block (30 x 30 x 22.15, a 13.4 x 10.4 x 14.6 pocket up from its bottom and a d 8.4 x 4 hole above it) and a part inside the pocket (a 13.5 x 10.5 x 1.6 plate 0.05 larger than the pocket on every side, a 4 x 4 column, a 13 x 10 x 3 block, a d 8 cylinder rising into the d 8.4 hole without touching it): the part intersected with the block, keeping the block. 0.30 refused it as 'the intersection is empty'",
+  "why_not": []
+}

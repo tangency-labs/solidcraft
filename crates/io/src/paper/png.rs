@@ -2,9 +2,9 @@
 //!
 //! - **Geometry** is the scene on the nanometre grid ([`Prepared::on_grid`]), the one SVG writes, so
 //!   both draw the same joints, closures and merges. Curves are flattened within 1/8 px
-//!   ([`paper::flatten`]) and tiny-skia is given lines only: its own flattening stops at 64 lines a
+//!   ([`flatten`]) and tiny-skia is given lines only: its own flattening stops at 64 lines a
 //!   curve, more than a pixel off on a large arc at a high dpi.
-//! - **Paint** as the scene says: black or a coloured paper's ink, strokes with butt caps and miter joins (limit 4), fills
+//! - **Paint** as the scene says: black or a coloured paper's ink, strokes with round caps and round joins, fills
 //!   even-odd, text as its glyphs' outlines (the scene's, as SVG draws them) filled nonzero. Each
 //!   line is stroked once, then filled band by band; a line under a pixel wide is drawn as
 //!   tiny-skia's hairline instead, its coverage scaled by its width, so it never vanishes.
@@ -14,9 +14,10 @@
 //! - **Bands:** the sheet is drawn [`BAND_BYTES`] of pixels at a time, with a row above and below
 //!   that isn't written, and streamed into the file, so an A0 sheet at 1200 dpi (1.6 billion
 //!   pixels) needs no more memory than an A4 one, and no band leaves a seam: where a band cuts a
-//!   shape tiny-skia may cover an edge pixel one sixteenth differently (in black and white, put it
-//!   on the other side of the threshold), so the bytes can differ with the band's height, by that
-//!   at most, at a few edge pixels (text's outlines show it, #4890 B2b).
+//!   shape tiny-skia may cover an edge pixel one sixteenth differently for each edge through it
+//!   (two where a round cap's outline crosses its line's; in black and white, put it on the other
+//!   side of the threshold), so the bytes can differ with the band's height, by that at most, at a
+//!   few edge pixels (text's outlines and round caps show it, #4890 B2b).
 //! - **Pixels** are the sheet's pixel grid ([`PixelGrid::sheet`]): anchored at its top-left corner
 //!   and rounded outward, so nothing is clipped (210 mm at 300 dpi is 2481 px) and a side over
 //!   [`MAX_SIDE_PX`] is refused.
@@ -29,14 +30,15 @@
 use std::io::Write;
 use std::ops::RangeInclusive;
 
-use solidcore_record::Vec2;
-use solidcraft_geom::paper::{self, Clip, Grid, GridDashes, GridItem, GridPath, GridReport, Picture, Pictures, Prepared};
+use solidcraft_geom::paper::{Clip, GridDashes, GridItem, GridPath, GridReport, Picture, Pictures, Prepared};
 use solidcraft_geom::pixel_grid::{GridWindow, MAX_SIDE_PX, PixelGrid, PixelGridError};
+use solidcraft_kernel::api::record::Vec2;
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PremultipliedColorU8, Stroke, StrokeDash, Transform};
 
 use solidcraft_doc::drawing::{DEFAULT_DPI, MAX_DPI, MIN_DPI};
 
-use super::PaperColour;
+use super::flatten::flatten;
+use super::{NANOMETRES, PaperColour};
 use crate::{IoError, Result};
 
 /// The resolutions a sheet PNG may have, in dots per inch: a sheet's.
@@ -48,7 +50,7 @@ pub const MAX_PICTURE_DPI: f64 = 1200.0;
 /// The resolutions a picture may be embedded at (SVG, PDF), in dots per inch.
 pub const PICTURE_DPI: RangeInclusive<f64> = *DPI.start()..=MAX_PICTURE_DPI;
 /// The pixels drawn at a time, as RGBA bytes.
-const BAND_BYTES: usize = 16 << 20;
+pub(super) const BAND_BYTES: usize = 16 << 20;
 /// Rows drawn above and below each band and not written: tiny-skia starts an edge a little
 /// differently where a clip cuts it, so no written row sits on a cut (the edge below the cut can
 /// still cover a pixel one sixteenth differently: the module's notes).
@@ -107,7 +109,7 @@ fn write(scene: &Prepared, options: PngOptions, pictures: &dyn Pictures, out: im
     // exactly k × k of the sheet's, since both are anchored at the sheet's top-left corner.
     let k = (dpi / MAX_PICTURE_DPI).ceil().max(1.0) as u32;
     let asked = if k == 1 { grid } else { sheet_grid(scene.size_mm(), dpi / f64::from(k))? };
-    let on = scene.on_grid(Grid::NANOMETRE).map_err(|e| IoError::Invalid(e.to_string()))?;
+    let on = scene.on_grid(NANOMETRES.grid()?).map_err(|e| IoError::Invalid(e.to_string()))?;
     let px = dpi / 25.4e6; // pixels a nanometre
     let pixels = [grid.width, grid.height];
     let mut sheet = Sheet { px, height: on.size.y as f64, tolerance: 0.125 / px, points: 0 };
@@ -126,8 +128,8 @@ fn write(scene: &Prepared, options: PngOptions, pictures: &dyn Pictures, out: im
                 let stroke = Stroke {
                     width: if colour == PngColour::BlackWhite { width.max(1.0) } else { width },
                     miter_limit: 4.0,
-                    line_cap: LineCap::Butt,
-                    line_join: LineJoin::Miter,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
                     dash: None,
                 };
                 // A line under a pixel wide is drawn as tiny-skia's hairline, its coverage scaled by its
@@ -253,7 +255,7 @@ fn encoder<W: Write>(out: W, pixels: [u32; 2], format: (png::ColorType, png::Bit
 
 /// Picture `source`'s pixels in `window` of `grid`, from `pictures`, refused unless they are
 /// exactly the size asked for.
-fn ask(pictures: &dyn Pictures, source: u64, grid: &PixelGrid, window: GridWindow) -> Result<Vec<u8>> {
+pub(super) fn ask(pictures: &dyn Pictures, source: u64, grid: &PixelGrid, window: GridWindow) -> Result<Vec<u8>> {
     let rgba = pictures.rows(source, grid, window).map_err(|e| IoError::Invalid(format!("picture {source}: {e}")))?;
     let expected = window.x1.saturating_sub(window.x0) as usize * window.y1.saturating_sub(window.y0) as usize * 4;
     if rgba.len() != expected {
@@ -435,7 +437,7 @@ impl Sheet {
 
     /// `path` onto `builder` in pixels, closed when it is.
     fn trace(&mut self, builder: &mut PathBuilder, path: &GridPath) -> Result<()> {
-        let points = paper::flatten(path, self.tolerance).map_err(|e| IoError::Invalid(e.to_string()))?;
+        let points = flatten(path, self.tolerance).map_err(|e| IoError::Invalid(e.to_string()))?;
         self.count(points.len())?;
         let at = |p: Vec2| ((p.x * self.px) as f32, ((self.height - p.y) * self.px) as f32);
         for (i, p) in points.into_iter().enumerate() {

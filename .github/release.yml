@@ -1,0 +1,46 @@
+# How GitHub groups the "What's Changed" list it writes for a release: the release workflow asks
+# for that list with `gh release create --generate-notes` (.github/workflows/release.yml), and
+# GitHub reads this file to order it. A merged pull request is listed under the first category
+# whose label it carries, so these are the repository's own labels, in the order someone reading
+# a release looks for them: the `area:*` labels the triage bot gives from changed paths, and the
+# labels triage never gives — `area:assemblies`, because assembly code has no path of its own, and
+# the `accessibility`, `documentation`, `ci` and dependency labels, which a person or Dependabot
+# sets. Nothing is left out: the last category takes every pull request that carries none of the
+# labels named above, so a change no one labelled still appears.
+changelog:
+  categories:
+    - title: Sketcher and constraints
+      labels:
+        - "area:sketch"
+    - title: Kernel, booleans and blends
+      labels:
+        - "area:kernel"
+    - title: Assemblies, joints and fasteners
+      labels:
+        - "area:assemblies"
+    - title: Import and export
+      labels:
+        - "area:io"
+    - title: Timeline, components and parameters
+      labels:
+        - "area:doc"
+    - title: Viewport and rendering
+      labels:
+        - "area:render"
+    - title: Interface
+      labels:
+        - "area:ui"
+        - "accessibility"
+    - title: Documentation, CI and tooling
+      labels:
+        - "documentation"
+        - "area:infra"
+        - "ci"
+    - title: Dependencies
+      labels:
+        - "dependencies"
+        - "rust"
+        - "python"
+    - title: Other changes
+      labels:
+        - "*"

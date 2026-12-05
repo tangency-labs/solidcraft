@@ -1,8 +1,14 @@
-//! Display normals at a pole of higher order: a boundary node where the kernel's evaluator has
-//! no normal ([`EvalError::Degenerate`]: `S_u × S_v` and its first-order limit vanish there).
+//! Display normals at a pole with no one normal.
 //!
-//! The planner's layout is kept as it is. The plan names each such node ([`PoleNode`]) with the
-//! normal it gets:
+//! A collapsed side whose limit normal turns with the direction into it (a cone's apex) has no
+//! one normal either, though the evaluator gives one: right along one direction only. There the
+//! plan gives each incident triangle its own boundary node, at the triangle's own point of the
+//! pole ([`split_turning`]), so the evaluator (here or on a GPU) gives it that normal.
+//!
+//! At a boundary node where the kernel's evaluator has no normal ([`EvalError::Degenerate`]:
+//! `S_u × S_v` and its first-order limit vanish there, a pole of higher order) the planner's
+//! layout is kept as it is. The plan names each such node ([`PoleNode`]) with the normal it
+//! gets:
 //!
 //! - [`PoleRule::Limit`]: the node is emitted once per incident triangle, and each copy gets the
 //!   kernel's exact limit normal ([`EvalSurface::normal_along`]) at the triangle's own point of
@@ -14,6 +20,8 @@
 //!   node is named in [`crate::PlanStats::averaged_poles`] with the kernel's reason.
 //!
 //! Either is a display normal and decides nothing a model depends on.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore::eval::{EvalError, EvalSurface};
 use solidcore_record::Vec3;
@@ -128,11 +136,47 @@ pub(crate) fn limit_normal(
         .map_err(crate::eval_message)
 }
 
-/// The pole nodes of face `fi`'s plan `f` on `s`, with `reach` the face's: its boundary nodes
-/// where the evaluator has no normal, each with the limit rule where the kernel gives every
-/// incident triangle its limit normal, else the averaged one, named with the kernel's reason.
-/// A boundary node the evaluator refuses otherwise is left to [`crate::TessPlan::evaluate`],
-/// which refuses the face there.
+/// How far (rad, as the length of the difference of two unit normals) a limit normal is from
+/// the node's own before it is another normal: well above the rounding of either, well below
+/// what shading shows.
+const TURN: f64 = 1e-6;
+
+/// The boundary nodes of `f` at a collapsed side where the evaluator gives a normal, at those
+/// points where some incident triangle's limit normal is another one: every node of the face
+/// at such a point. A collapsed side has a node at each of its ends, so only nodes sharing
+/// their point with another are classified. A point the classifier or the limit refuses keeps
+/// the evaluator's normals.
+fn turning(s: &EvalSurface, f: &FacePlan, reach: f64) -> Vec<u32> {
+    let key = |p: &Vec3| [p.x, p.y, p.z].map(f64::to_bits);
+    let mut shared = BTreeMap::<[u64; 3], Vec<u32>>::new();
+    for (k, p) in (0u32..).zip(&f.fixed) {
+        shared.entry(key(p)).or_default().push(k);
+    }
+    let mut out = Vec::new();
+    for nodes in shared.values().filter(|n| n.len() > 1) {
+        let at: Vec<(u32, usize, Vec3)> = nodes
+            .iter()
+            .filter_map(|&k| {
+                let q = *f.uv.get(k as usize)?;
+                let along = pole_dir(s, q, reach).ok().flatten()?;
+                let (_, n) = s.eval(q[0], q[1]).ok()?;
+                Some((k, along, solidcore_convert::record_vec3(n)))
+            })
+            .collect();
+        let names: Vec<u32> = at.iter().map(|(k, ..)| *k).collect();
+        let turns = at.iter().any(|&(k, along, n)| {
+            f.triangles.iter().filter(|t| t.contains(&k)).any(|t| {
+                limit_normal(s, f, k, t, along, &names, reach)
+                    .is_ok_and(|limit| (limit - n).len() > TURN)
+            })
+        });
+        if turns {
+            out.extend(names);
+        }
+    }
+    out
+}
+
 /// The first direction (u, then v) `s` is collapsed along at `q` to within `reach`, as the
 /// kernel's classifier says; its refusal as its message.
 fn pole_dir(s: &EvalSurface, q: [f64; 2], reach: f64) -> Result<Option<usize>, String> {
@@ -144,6 +188,82 @@ fn pole_dir(s: &EvalSurface, q: [f64; 2], reach: f64) -> Result<Option<usize>, S
     Ok(None)
 }
 
+/// Gives every triangle of `f` meeting a pole whose normal turns ([`turning`]) a boundary node
+/// of its own there: the pole point, at the parameters of the triangle's own point of the pole
+/// ([`foot`]). The new nodes follow the old boundary nodes; the interior ones move up.
+pub(crate) fn split_turning(s: &EvalSurface, f: &mut FacePlan, reach: f64) {
+    let poles = turning(s, f, reach);
+    if poles.is_empty() {
+        return;
+    }
+    let domain = solidcore::eval::uv::domain(s);
+    let (n_fixed, n_nodes) = (f.fixed.len(), f.uv.len());
+    let mut first = BTreeSet::new();
+    let (mut uv, mut points) = (Vec::new(), Vec::new());
+    let mut triangles = f.triangles.clone();
+    for t in &mut triangles {
+        let corners = *t;
+        for (c, &k) in t.iter_mut().zip(&corners) {
+            if !poles.contains(&k) {
+                continue;
+            }
+            let (Some(&q), Some(&p)) = (f.uv.get(k as usize), f.fixed.get(k as usize)) else {
+                continue;
+            };
+            let Ok(Some(along)) = pole_dir(s, q, reach) else {
+                continue;
+            };
+            let others: Vec<[f64; 2]> = corners
+                .iter()
+                .filter(|j| !poles.contains(j))
+                .filter_map(|&j| f.uv.get(j as usize).copied())
+                .collect();
+            let period = domain.period.get(along).copied().flatten();
+            let Some((mut at, _)) = foot(q, along, period, &others) else {
+                continue;
+            };
+            // A mean across the seam of a closed surface can lie outside its interval.
+            let range = domain.range.get(along).copied().flatten();
+            if let (Some((lo, hi)), Some(per), Some(x)) = (range, period, at.get_mut(along))
+                && !(lo..=hi).contains(x)
+            {
+                *x = lo + (*x - lo).rem_euclid(per);
+            }
+            if first.insert(k) {
+                if let Some(slot) = f.uv.get_mut(k as usize) {
+                    *slot = at;
+                }
+            } else if let Ok(new) = u32::try_from(n_nodes + uv.len()) {
+                uv.push(at);
+                points.push(p);
+                *c = new;
+            }
+        }
+    }
+    // Put the new nodes, numbered past every node so far, after the old boundary nodes.
+    let added = uv.len();
+    for i in triangles.iter_mut().flatten() {
+        let k = *i as usize;
+        let to = if k < n_fixed {
+            k
+        } else if k < n_nodes {
+            k + added
+        } else {
+            n_fixed + (k - n_nodes)
+        };
+        *i = u32::try_from(to).unwrap_or(u32::MAX);
+    }
+    f.uv.splice(n_fixed..n_fixed, uv);
+    f.fixed.extend(points);
+    f.triangles = triangles;
+}
+
+/// The pole nodes of face `fi`'s plan `f` on `s`, with `reach` the face's: its boundary nodes
+/// where the evaluator has no normal, or at a point where its normal is not the limit of
+/// every incident triangle ([`turning`]), each with the limit rule where the kernel gives every
+/// incident triangle its limit normal, else the averaged one, named with the kernel's reason.
+/// A boundary node the evaluator refuses otherwise is left to [`crate::TessPlan::evaluate`],
+/// which refuses the face there.
 pub(crate) fn plan_poles(
     fi: usize,
     s: &EvalSurface,

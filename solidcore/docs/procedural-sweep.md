@@ -55,7 +55,8 @@ The rules that follow from it, decided on [#2572](https://github.com/tangency-la
 | along lines and arcs, piece by piece (`sweep::segments`) | each piece the linear or rotational sweep's exact surface | out: exact without a definition |
 | along a general path (`curve_sweep`), path of lines and circular arcs | `ProceduralSweep`, `Motion::Path`, exact net (§4) | **in** |
 | along a general path, any other span | fitted net, no definition: ledger `path-spline` | **in** (open, §9) |
-| along a closed path | fitted net, no definition: ledger `path-closed` | **in** (open) |
+| along a closed path of lines and arcs whose transported frame closes | exact net and definition, as for an open path | **in** |
+| along any other closed path | fitted net, no definition: ledger `path-closed` | **in** (open) |
 | translational (`translational_sweep`) | the exact S(u) + T(v), its net its own definition: ledger `path-translational` | ledger |
 | scaled along the path | sections no rigid images of the profile: ledger `path-scaled` | ledger |
 | screw (`sweep::screw`: threads, coils) | `ProceduralSweep`, `Motion::Screw`, certified net (§6) | **in** |
@@ -88,8 +89,10 @@ screw motion for the frame (§6).
 ### 3.1 The path
 
 The path is the B-spline `curve_sweep` sweeps along, copied into the definition. It must be a 3D
-curve, open (first and last control points more than 10⁻⁹ (1 + |P₀|) apart), and G1 at every
-interior knot (the unit tangents from both sides within 10⁻⁸). Each knot span is classified once
+curve and G1 at every interior knot (the unit tangents from both sides within 10⁻⁸).
+When its ends coincide within 10⁻⁹ (1 + |P₀|), its transported tangent and normal must also
+return to their start within 10⁻⁸. A frame that does not close still needs the fitted sweep's
+closure correction and keeps no definition. Each knot span is classified once
 (`classify`) as one of:
 
 | span | test | frame on it |
@@ -162,9 +165,14 @@ There are two nets:
   itself (§4). Its parameter across the sweep is the path's t; the nodes are the path's joints,
   mapped to themselves.
 - **Fitted** (`PathMotion::create`): the net `sweep_scale` skinned. Its parameter across the sweep
-  is the skin's chord length: piece k's sections at k + their averaged normalised chord lengths
-  (`find_nodes`, `chord_parameters`, replaying the skin's `interp_params`). A net whose domain is
-  not [0, piece count] has no definition rather than a loose one.
+  is the skin's chord length: piece k's sections at the end of the pieces before it + their
+  averaged normalised chord lengths (`find_nodes`, `chord_parameters`, replaying the skin's
+  `interp_params`). A piece along which the profile's first or last control point stays within
+  `MODEL_TOL` (a horn bend, where the profile's end sits on the arc's centre) has no chord
+  length to rescale G1 derivatives by, so `sweep_scale` skins it at the path's parameters with
+  C1 derivatives instead, and `SweepTrace::path_parameters` says so; its nodes are its path
+  parameters, shifted to follow the piece before. A net whose domain does not end where the
+  pieces do has no definition rather than a loose one.
 
 `curve_sweep` (`primitive/primitive_creation/p3/construct.rs`) tries the exact net first and keeps
 it when its bound is at most `ZONE_TOL_3D`; otherwise it keeps the fitted net, with a definition
@@ -200,6 +208,15 @@ along a line gives the exact NURBS cylinder; along an arc, the exact NURBS torus
 stays a B-spline carrying its definition; `tests/general_path_sweep.rs` checks the definition's
 points at RADIUS from the axis or the arc's circle to 10⁻¹² and the net within the bound
 (`a_circle_along_a_line_is_the_exact_cylinder`, `a_circle_along_an_arc_is_the_exact_torus`).
+
+**Horn bends keep poles on face boundaries.** When the profile reaches an arc's centre,
+its inner rail collapses to a point. After the continuity partition, the face builder splits
+at any interior knot iso curve whose positive-weight control points coincide within the
+B-rep tolerance. This leaves the pole on the resulting faces' boundaries, whatever the
+closed profile's seam. A patch whose isos collapse at every knot in a direction, its ends
+included, is thinner than the tolerance there rather than pinched, and stays whole. The exact natural UV trims are retained with `keep_exact_pcurves`,
+so reprojection cannot choose another parameter at that pole. The rounded-rectangle
+regression checks both profile seams, with and without caps, against analytic area and volume.
 
 **General splines get a fitted net and a ledger entry.** A path with any span that is neither a
 line nor an arc keeps the fitted net and no definition (`path-spline`). The certified enclosure
@@ -312,8 +329,27 @@ offset) strays.
 until λ E_l and the law's term meet the tolerance asked. A wall is cut at the law's angles, and at
 every half turn when any profile line runs along the axis, since that line sweeps an exact
 cylinder face (`cylinder_piece`) that cannot turn on itself; that cylinder keeps no definition
-(`screw-cylinder`). The stations are the wall's knots across the turns: double inside, triple at
+(`screw-cylinder`). A profile curve on the axis sweeps no face: its wall is left out, and the walls
+and caps beside it meet along the axis (#23809). A profile that crosses the axis on a plane through it is refused (`refuse_crossing`): its two sides' coils meet along the axis alone where the sweep starts and ends, which no solid holds. The stations are the wall's knots across the turns: double inside, triple at
 the ends. A wall's first and last stations are the caps' points by construction.
+
+**Turns that meet** (`sweep::screw::overlap`, `sweep_meeting_turns`). When the section is wider
+than the pitch, a turn passes through its neighbours, so the walls of the turns cannot all be
+complete sheets. The section is compared with its own copies moved by whole pitches along the
+axis. The crossings of its boundary with each copy's boundary are found in the section's half-plane
+(2D curve against curve, each crossing polished to rounding), and each stretch between crossings
+is classed against each copy as outside it, inside its material, or on its boundary with the
+material on the same side or on opposite sides. A stretch of one turn is part of the union's
+boundary when no copy in the turns before or after it covers it; where two turns share a stretch
+with the material on one side, the earlier turn owns it. The union's walls are these exposed
+stretches, cut into slabs at the two cap half-planes (the angles whole multiples of a turn from
+either end), so each slab's walls are the same surface as its whole-turn shifts and the helix
+edges meet across slabs with no T-junction. Each exposed stretch is one face (a cylinder piece for
+an axial line), and the caps are the stretches that bound the union at each end. A sweep with a
+radial law whose turns meet is refused with that reason. A section whose turns touch along a line
+(no overlap, a coincident boundary with a third sheet on one side only) is refused: it is not a
+solid. The walls of the union keep the index of the profile curve their stretch comes from
+(`screw_sweep_walls`). Nothing is clipped and no boolean runs inside the sweep.
 
 **Offsets from the definition ([#2724](https://github.com/tangency-labs/solidcore/issues/2724),
 open).** A screw motion moves a screw surface onto itself and an offset along the normal commutes
@@ -381,7 +417,7 @@ A reviewer can check each of these against the code and the tests.
    (`the_definitions_partials_at_a_faces_ends_are_its_own_sides`).
 9. A scale that is not uniform drops the definition and keeps the B-spline; so do a piece that is
    not a B-spline, an extension, a mirror and an offset (`carry_definition`, the module docs).
-10. A closed path, a span neither line nor arc, a vanishing tangent, a joint that is not G1, an
+10. A closed path whose frame does not close, a span neither line nor arc, a vanishing tangent, a joint that is not G1, an
     arc span of half a turn or more, a net whose sections are not the profile's control points and
     a bound not finite are refused with `InvalidInput`; hostile definitions are refused, never a
     panic (`hostile_definitions_are_refused`).
@@ -409,7 +445,7 @@ a block's rim lies flush on it and the union builds where the fitted net crossed
 
 | issue | topic |
 |---|---|
-| [#2572](https://github.com/tangency-labs/solidcore/issues/2572) | the rotation-minimizing frame of a general spline path with a certified enclosure; the closed path; the tolerance guard (a sweep that misses its tolerance refuses with the bound it reached, a join gap above the zone tolerance refused) |
+| [#2572](https://github.com/tangency-labs/solidcore/issues/2572) | the rotation-minimizing frame of a general spline path with a certified enclosure; closed paths whose transported frame does not close; the tolerance guard (a sweep that misses its tolerance refuses with the bound it reached, a join gap above the zone tolerance refused) |
 | [#2724](https://github.com/tangency-labs/solidcore/issues/2724) | offsetting a screw wall on its definition; walls meeting along a helix; the thread's definition in the record; one wall per thread |
 
 Known limits of what is merged:
@@ -423,16 +459,16 @@ Known limits of what is merged:
   given path's own rotation-minimizing frame.
 - **The ops layer's note is about the fit.** `solidcore_ops::sweep::sweep_placed` routes lines
   and arcs through the exact linear, rotational or piecewise sweeps first; what reaches the
-  curve sweep with `SweepFrame::Follow` is a path of other curves, a corner or a closed path, which
-  has no definition today.
+  curve sweep with `SweepFrame::Follow` is a path of other curves, a corner or a closed path.
+  Closed paths of lines and arcs have a definition when their transported frame closes.
 
 ## 10. If you're stuck
 
 - **A wall has no definition.** Find its kind in the ledger first. If it should have one, check in
-  order: is the path closed (`open_path_spans`), is every span a line or an arc (`classify`), is
+  order: does a closed path's frame close (`path_spans`), is every span a line or an arc (`classify`), is
   every joint G1 (`spans_of`), is the sweep scaled or translational (`curve_sweep`'s match on
   `prepared.scale`), did the exact net's bound pass `ZONE_TOL_3D`, does the fitted net's domain end
-  at the piece count (`find_nodes`). Each refusal is an `InvalidInput` with its reason; call
+  where its pieces do (`find_nodes`). Each refusal is an `InvalidInput` with its reason; call
   `ProceduralSweep::create_path_exact` or `PathMotion::create` in a test to read it.
 - **The bound is far larger than the gap.** For a path, the cell budget may be spent (raise
   nothing; find why the second-order terms are large: a path span whose |T″| bound from its

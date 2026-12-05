@@ -3,7 +3,8 @@
 //! component, metres as millimetres, Y up turned to Z up (unless `up: z`), and the materials as
 //! the bodies' appearances. Every file here is built by the test.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::run;
 use crate::*;
@@ -144,10 +145,11 @@ fn a_gltf_node_tree_comes_in_as_components_with_instances() {
 
     // Rigid until unlocked.
     let robot = id("robot");
-    assert_eq!(s.contents_joints(robot).len(), 5, "one for each placement");
+    let group = s.doc.rigid_group_of(robot).expect("one rigid group holds the robot's parts");
+    assert_eq!(s.doc.rigid_group_members(group).len(), 5, "it holds each placement");
     let r = run(&mut s, "component.unlock", json!({"component": "robot"}));
-    assert_eq!(r["joints"].as_array().unwrap().len(), 5, "{r}");
-    assert!(s.contents_joints(robot).is_empty());
+    assert!(r["rigid_group"].is_u64(), "{r}");
+    assert!(!s.contents_held(robot));
     run(&mut s, "edit.undo", json!({}));
 
     // Saved and opened again, it is the same (nothing new is saved for glTF).

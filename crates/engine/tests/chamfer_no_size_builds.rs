@@ -1,0 +1,31 @@
+//! solidcore#3328: a chamfer refused as too large whose search for a smaller size builds
+//! nothing, the smallest size failing in SMLib, was still refused as "larger than the faces
+//! beside its edges allow", which sends users after smaller sizes that fail too.
+//!
+//! The part: a 20 mm cube with r 2 rounds on two top edges meeting at a corner, and a chamfer on
+//! the upright edge below that corner, ending in the rounds' corner patch.
+use serde_json::{Value, json};
+use solidcraft_engine::Session;
+
+fn run(s: &mut Session, id: &str, p: Value) {
+    if let Err(e) = s.execute(id, &p) {
+        panic!("{id} {p}: {e}");
+    }
+}
+
+fn cube_with_a_rounded_corner() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "operation": "new", "body_name": "B"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 20], [20, 10, 20]], "radius": 2}));
+    s
+}
+
+#[test]
+fn a_chamfer_no_size_of_which_builds_says_why_not_too_large() {
+    let mut s = cube_with_a_rounded_corner();
+    let e = s.execute("solid.chamfer", &json!({"edges": [[20, 0, 10]], "distance": 4})).expect_err("built").to_string();
+    assert!(!e.contains("larger than the faces"), "{e}");
+    assert!(!e.contains("not supported yet"), "{e}");
+    assert!(e.contains("no distance tried builds ("), "{e}");
+    assert!(e.contains("(status 1001)"), "{e}");
+}

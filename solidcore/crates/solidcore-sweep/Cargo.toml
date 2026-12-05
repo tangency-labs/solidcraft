@@ -1,0 +1,20 @@
+[package]
+name = "solidcore-sweep"
+description = "solidcore's sweep layer: sweeps, lofts, skins, screw sweeps and prisms"
+edition.workspace = true
+license.workspace = true
+# The kernel's crates are released together under one version.
+version = "1.0.1"
+rust-version.workspace = true
+
+[features]
+profile = ["solidcore-kernel/profile"]
+
+[dependencies]
+solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
+
+[dev-dependencies]
+solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel", features = ["test-support"] }
+
+[lints]
+workspace = true

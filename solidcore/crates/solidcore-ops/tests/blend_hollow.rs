@@ -3,11 +3,12 @@
 //! `NoRoomReason::BreaksThrough` refuses them as [`Error::TooLarge`] with
 //! [`RoomReason::BreaksThrough`].
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
+use solidcore::math::det;
 
 mod common;
 
 use solidcore::boolean::api_brep::boolean_difference;
-use solidcore::primitive::api_primitives::create_box;
+use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::Vec3;
 
 use common::*;
@@ -76,6 +77,7 @@ fn breaks_through(r: Result<f64>, limit: f64, mid: [f64; 3]) {
             kind: FitKind::Radius,
             at: Some(at),
             why: Some(RoomReason::BreaksThrough),
+            ..
         }) => {
             assert!(size < limit && limit - size < 0.011, "{size} vs {limit}");
             assert!(
@@ -149,22 +151,459 @@ fn a_round_past_an_inside_round_is_refused_as_breaking_through() {
     }
 }
 
-/// SolidCraft builds these (its `rounds_into_hollow` counts the inside edge's concave round,
-/// made in the same fillet, as material the outer round runs over: the rig's
-/// 1668-fillet-both-sides-of-thin-wall-r7, 39509.938); the kernel's `BreaksThrough` judges the
-/// outer round against the body before the inside round is added and refuses them. Measured
-/// in notes, not yet the kernel's: ignored until `BreaksThrough` counts concave rounds of the
-/// same blend.
+/// The inside edge's concave round, made in the same fillet, fills the hollow's corner the
+/// outer round runs over, so `BreaksThrough` counts it as material and both build (the rig's
+/// 1668-fillet-both-sides-of-thin-wall-r7). Closed form: the outer round takes the corner
+/// square less the quarter disc, (1 - pi/4) 49, along 104, and the inside round adds it
+/// along 100, all of what the outer one takes inside the hollow lying in what the inside one
+/// adds: 39552 - 4 (1 - pi/4) 49.
 #[test]
-#[ignore = "BreaksThrough judges a round before the concave rounds of the same blend add material"]
 fn an_inside_round_holds_the_wall_an_outer_round_runs_over() {
     all_fixes();
     let wall = thin_walled();
     let top = edge_at(&wall, [0.0, 32.0, 42.0]);
     let inside = edge_at(&wall, [0.0, 30.0, 40.0]);
-    close(
-        round(&wall, &[top, inside], &[7.0]).unwrap(),
-        39_509.938_040_025_9,
+    for (sizes, want) in [
+        (&[7.0, 7.0], 39_509.938_040_025_9),
+        // the outer arc's closest approach to the inside round's centre (23, 33) is
+        // 13.8 - 4.8 sqrt2 = 7.0118: 0.012 of wall between the two rounds, and the same
+        // closed form, 39552 - (1 - pi/4) (13.8^2 104 - 49 100)
+        (&[13.8, 7.0], 36_353.196_528_043),
+    ] {
+        let c = wall.copy().unwrap();
+        blend(
+            &c,
+            Blend::Round,
+            &[top, inside],
+            sizes,
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        close(volume(&c), want);
+        assert!(c.check(CheckLevel::All).unwrap().is_valid(), "{sizes:?}");
+    }
+}
+
+/// A concave round of the same fillet too small to fill what the outer round takes inside
+/// the hollow is no fill: R8 outside with R1 inside is still refused for breaking through.
+/// The outer arc (centre (24, 34)) runs through the hollow at 41.4 to 48.6 degrees; at 45
+/// it is (29.657, 39.657), 0.929 from the inside round's centre (29, 39), inside its ball
+/// and so not in what that round adds. The fit is where the outer arc's closest approach
+/// to (29, 39), r - sqrt2 (r - 3), is 1: r = (3 sqrt2 - 1) / (sqrt2 - 1) = 7.828, above the
+/// 6.828 of the outer round alone (the fit counts the fill).
+#[test]
+fn an_inside_round_too_small_to_fill_the_hollow_is_still_refused() {
+    all_fixes();
+    let wall = thin_walled();
+    let top = edge_at(&wall, [0.0, 32.0, 42.0]);
+    let inside = edge_at(&wall, [0.0, 30.0, 40.0]);
+    let s2 = std::f64::consts::SQRT_2;
+    breaks_through(
+        round(&wall, &[top, inside], &[8.0, 1.0]),
+        (3.0 * s2 - 1.0) / (s2 - 1.0),
+        [0.0, 32.0, 42.0],
     );
-    assert!(round(&wall, &[top, inside], &[13.8, 7.0]).is_ok());
+}
+
+/// The inside round counts as a fill only where it ends alone: with the inside roof edge
+/// at the end (x = 50) rounded in the same fillet, a corner patch replaces the inside round
+/// at their shared vertex, so the R7 outer round is judged against the part alone and
+/// refused with the fit of the outer round alone, 4 + 2 sqrt2.
+#[test]
+fn an_inside_round_meeting_another_round_is_no_fill() {
+    all_fixes();
+    let wall = thin_walled();
+    let top = edge_at(&wall, [0.0, 32.0, 42.0]);
+    let inside = edge_at(&wall, [0.0, 30.0, 40.0]);
+    let end = edge_at(&wall, [50.0, 0.0, 40.0]);
+    breaks_through(
+        round(&wall, &[top, inside, end], &[7.0]),
+        4.0 + 2.0 * std::f64::consts::SQRT_2,
+        [0.0, 32.0, 42.0],
+    );
+}
+
+/// #1668's box with its hollow stepped short of the end: [-50, 48.6] as before, and
+/// [48.6, 50] with the +y wall 1.5 thick (its inside face at y = 30.5).
+fn stepped_hollow() -> Body {
+    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    built(|k| {
+        let outer = create_box(k, v([-52.0, -32.0, 0.0]), 104.0, 64.0, 42.0)?;
+        let a = create_box(k, v([-50.0, -30.0, -1.0]), 98.6, 60.0, 41.0)?;
+        let b = create_box(k, v([48.6, -30.0, -1.0]), 1.4, 60.5, 41.0)?;
+        let part = boolean_difference(k, outer, a)?;
+        boolean_difference(k, part, b)
+    })
+}
+
+/// The inside round counts as a fill only where both ends of its edge are closed square. With
+/// the hollow stepped short of its end (`stepped_hollow`), the inside corner edge (30, 40)
+/// stops at x = 48.6, on a step face 0.5 wide that does not close the round's corner, and
+/// the hollow runs on past it to x = 50 with its corner at (30.5, 40). There, between the
+/// 32 steps (47.125 and 50.375), the outer round's arc (centre (32 - r, 42 - r)) uncovers
+/// that corner at (r - 1.5)^2 + (r - 2)^2 = r^2: r = 3.5 + sqrt6 = 5.949. The outer round
+/// is judged in every stretch where the section meets the part alike, so R7 (with the
+/// inside round R7, or alone) is refused with that fit, not the 6.828 of the steps only.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_hollow_running_on_past_the_inside_round_is_refused() {
+    all_fixes();
+    let wall = stepped_hollow();
+    let top = edge_at(&wall, [0.0, 32.0, 42.0]);
+    let inside = edge_at(&wall, [0.0, 30.0, 40.0]);
+    let limit = 3.5 + 6.0_f64.sqrt();
+    breaks_through(
+        round(&wall, &[top, inside], &[7.0]),
+        limit,
+        [0.0, 32.0, 42.0],
+    );
+    breaks_through(round(&wall, &[top], &[7.0]), limit, [0.0, 32.0, 42.0]);
+}
+
+/// `stepped_hollow` with a blind hole r1 drilled up into its roof from the hollow, at
+/// (0, 20), z 39 to 40.5: a cylinder face 5.5 from the outer round's arc, which changes no
+/// section's meets.
+fn stepped_hollow_with_a_blind_hole() -> Body {
+    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    built(|k| {
+        let outer = create_box(k, v([-52.0, -32.0, 0.0]), 104.0, 64.0, 42.0)?;
+        let a = create_box(k, v([-50.0, -30.0, -1.0]), 98.6, 60.0, 41.0)?;
+        let b = create_box(k, v([48.6, -30.0, -1.0]), 1.4, 60.5, 41.0)?;
+        let hole = create_cylinder(k, v([0.0, 20.0, 39.0]), 1.0, 1.5)?;
+        let part = boolean_difference(k, outer, a)?;
+        let part = boolean_difference(k, part, b)?;
+        boolean_difference(k, part, hole)
+    })
+}
+
+/// A curved face near the band leaves its events unknown in closed form only where it
+/// meets the band itself. On `stepped_hollow` the outer round R6.5 alone keeps hollow A's
+/// corner (30, 40) inside its ball (6.364 from the centre (25.5, 35.5)) but uncovers hollow
+/// B's (30.5, 40) (6.727), between the 32 steps; a blind hole in the roof 5.5 from the arc
+/// does not change that: refused with the fit against B's corner, 3.5 + sqrt6.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_curved_face_clear_of_the_band_leaves_its_stretches_judged() {
+    all_fixes();
+    let limit = 3.5 + 6.0_f64.sqrt();
+    for wall in [stepped_hollow(), stepped_hollow_with_a_blind_hole()] {
+        let top = edge_at(&wall, [0.0, 32.0, 42.0]);
+        breaks_through(round(&wall, &[top], &[6.5]), limit, [0.0, 32.0, 42.0]);
+    }
+}
+
+/// #1668's box with its hollow turned 0.02 rad (as its tangent) about z: the inside corner
+/// edge runs skew to the outer top edge, the wall thinning from 3 to 1 along it, and the
+/// hollow's ends stay square to that edge.
+#[allow(clippy::disallowed_methods)] // the test's own placement, not ops computing geometry
+fn tapered_hollow() -> Body {
+    use solidcore_ops::boolean::boolean;
+    let hollow = make_box([-50.0, -30.0, -1.0], [100.0, 60.0, 41.0]).unwrap();
+    let a = det::atan(0.02_f64);
+    let (c, s) = (det::cos(a), det::sin(a));
+    hollow
+        .transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    let outer = make_box([-52.0, -32.0, 0.0], [104.0, 64.0, 42.0]).unwrap();
+    boolean(outer, hollow, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// An inside round counts as a fill only along the band it runs beside: on `tapered_hollow`
+/// its edge is skew to the outer round's, so it is no fill and the R7 pair is refused for
+/// breaking through, as the outer round alone is.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own placement, not ops computing geometry
+fn an_inside_round_skew_to_the_outer_one_is_no_fill() {
+    all_fixes();
+    let wall = tapered_hollow();
+    let top = edge_at(&wall, [0.0, 32.0, 42.0]);
+    // the turned wall y = 30 meets x = 0 at y = 30 / cos a = 30 sqrt(1 + 0.02^2)
+    let inside = edge_at(&wall, [0.0, 30.0 * 1.0004_f64.sqrt(), 40.0]);
+    for edges in [&[top][..], &[top, inside][..]] {
+        match round(&wall, edges, &[7.0]) {
+            Err(Error::TooLarge {
+                why: Some(RoomReason::BreaksThrough),
+                ..
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// #1668's box with the hollow's +x end cut oblique, on the plane x - 0.1 y = 46 (square to
+/// neither wall's corner edge).
+#[allow(clippy::disallowed_methods)] // the test's own placement, not ops computing geometry
+fn oblique_end() -> Body {
+    use solidcore_ops::boolean::boolean;
+    let hollow = make_box([-50.0, -30.0, -1.0], [110.0, 60.0, 41.0]).unwrap();
+    let cut = make_box([0.0, -100.0, -10.0], [100.0, 200.0, 70.0]).unwrap();
+    // turned about z so that its x = 0 face has normal (1, -0.1, 0), then moved to x = 46
+    let a = det::atan(-0.1_f64);
+    let (c, s) = (det::cos(a), det::sin(a));
+    // (rows are the images of x, y, z and the move, as `Body::transform` reads them)
+    cut.transform(&[
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [46.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let hollow = boolean(hollow, cut, BooleanOp::Subtract).unwrap().unwrap();
+    let outer = make_box([-52.0, -32.0, 0.0], [104.0, 64.0, 42.0]).unwrap();
+    boolean(outer, hollow, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The inside round counts as a fill only where both ends of its edge are closed by a plane
+/// square to it. On `oblique_end` the inside corner edge (30, 40) ends at x = 49 on the
+/// oblique end face, so the inside round is no fill and the R7 outer round is refused with the
+/// fit of the outer round alone, 4 + 2 sqrt2.
+#[test]
+fn an_inside_round_ending_on_an_oblique_face_is_no_fill() {
+    all_fixes();
+    let wall = oblique_end();
+    // 104 64 42 less the hollow's 40 high (96 + 0.1 y) over y in [-30, 30]
+    close(volume(&wall), 279_552.0 - 40.0 * 96.0 * 60.0);
+    let top = edge_at(&wall, [0.0, 32.0, 42.0]);
+    let inside = edge_at(&wall, [0.0, 30.0, 40.0]);
+    breaks_through(
+        round(&wall, &[top, inside], &[7.0]),
+        4.0 + 2.0 * std::f64::consts::SQRT_2,
+        [0.0, 32.0, 42.0],
+    );
+}
+
+/// What a session on #1668's box with the top and inside edges rounded R7 says, with `setup`
+/// run on it first: whether it built, the error code it noted, and its no-room reason.
+fn session_on_thin_wall(
+    setup: impl FnOnce(
+        &mut solidcore::blend::fillet_executive::session::FilletSession,
+        solidcore::topology::VertexId,
+    ),
+) -> (
+    bool,
+    i32,
+    Option<solidcore::blend::fillet_executive::p3::NoRoomReason>,
+) {
+    use solidcore::blend::fillet_executive::session::FilletSession;
+    let wall = thin_walled();
+    let picks = [
+        edge_at(&wall, [0.0, 32.0, 42.0]),
+        edge_at(&wall, [0.0, 30.0, 40.0]),
+    ];
+    let end = vertex_at(&wall, [50.0, 30.0, 40.0]);
+    let (mut k, mut brep) = kernel_copy(&wall);
+    let edges: Vec<solidcore::EdgeId> = picks.iter().map(|&i| brep.edge_list()[i]).collect();
+    let end = brep.vertex_list()[end];
+    let mut session = FilletSession::new(&mut k, &mut brep).unwrap();
+    session
+        .prepare_constant_radius_edges(&mut k, &edges, 7.0, 1, 1, 1.0)
+        .unwrap();
+    setup(&mut session, end);
+    let done = session.do_fillet(&mut k);
+    let info = session.error_info();
+    (done.is_ok(), info.code, info.no_room_reason())
+}
+
+/// The inside round counts as a fill neither in the Roll-over's second pass (whose concave
+/// overflow across a cliff is accepted and trimmed, so its rounds need not add their whole
+/// section) nor where an end of its edge is a set-back vertex (a set-back patch replaces the
+/// round there). On the session that builds #1668's R7 pair, each refuses it for breaking
+/// through. The set-back's other door, a set-back fill asked at that end, never reaches the
+/// judgement: the corners step refuses a fill asked at a vertex with one blend first, so the
+/// pair is refused, but not for breaking through.
+#[test]
+fn an_inside_round_is_no_fill_in_a_roll_over_pass_or_at_a_set_back_end() {
+    use solidcore::blend::fillet_executive::p3::NoRoomReason;
+    use solidcore::blend::fillet_geom::p1::FilletErrorType;
+    all_fixes();
+    let no_room = FilletErrorType::NoRoom as i32;
+    assert_eq!(session_on_thin_wall(|_, _| {}), (true, 0, None));
+    assert_eq!(
+        session_on_thin_wall(|s, end| s.set_roll_over_pass(vec![end])),
+        (false, no_room, Some(NoRoomReason::BreaksThrough))
+    );
+    assert_eq!(
+        session_on_thin_wall(|s, end| {
+            s.add_set_back_vertex(end);
+        }),
+        (false, no_room, Some(NoRoomReason::BreaksThrough))
+    );
+    assert_eq!(
+        session_on_thin_wall(|s, end| s.set_set_back_fill(end, 3.0, 0.0, false)),
+        (false, FilletErrorType::CornerUnsupported as i32, None)
+    );
+}
+
+/// A round whose solver the session allocated (offsets and a circular generator) but never
+/// loaded is never built, so it fills nothing: #1668's R7 on the top edge alone, with such a
+/// solver R7 on the inside edge, is refused for breaking through, as without it.
+#[test]
+fn an_inside_round_never_loaded_is_no_fill() {
+    use solidcore::blend::fillet_executive::p3::NoRoomReason;
+    use solidcore::blend::fillet_executive::session::FilletSession;
+    use solidcore::blend::fillet_solver::p1::FilletSurfaceGenerator;
+    all_fixes();
+    let wall = thin_walled();
+    let top = edge_at(&wall, [0.0, 32.0, 42.0]);
+    let inside = edge_at(&wall, [0.0, 30.0, 40.0]);
+    let (mut k, mut brep) = kernel_copy(&wall);
+    let (top, inside) = (brep.edge_list()[top], brep.edge_list()[inside]);
+    let mut session = FilletSession::new(&mut k, &mut brep).unwrap();
+    session
+        .prepare_constant_radius_edges(&mut k, &[top], 7.0, 1, 1, 1.0)
+        .unwrap();
+    let generator = session
+        .add_surface_generator(FilletSurfaceGenerator::circular(
+            false, 1.0e-3, false, false,
+        ))
+        .unwrap();
+    let edgeuse = session.blend_edgeuse(&k, inside).unwrap().unwrap();
+    let tol = session.target().tolerance();
+    let degree = std::f64::consts::PI / 180.0;
+    let solver = session
+        .new_constant_radius_solver(&k, edgeuse, 7.0, tol, 30.0 * degree, 2.0 * degree)
+        .unwrap();
+    session.set_solver_generator(solver, generator).unwrap();
+    assert!(session.do_fillet(&mut k).is_err());
+    assert_eq!(
+        session.error_info().no_room_reason(),
+        Some(NoRoomReason::BreaksThrough)
+    );
+}
+
+/// A box `size` at `lo` hollowed `wall` to a closed void (no face open), less the box `notch`
+/// (its corner and size): S8496's plate and #19696's block.
+fn hollowed_and_notched(lo: [f64; 3], size: [f64; 3], wall: f64, notch: [[f64; 3]; 2]) -> Body {
+    let outer = make_box(lo, size).unwrap();
+    let order = outer.own_order();
+    shell(&outer, &order, &[], -wall).unwrap();
+    let notch = make_box(notch[0], notch[1]).unwrap();
+    boolean::boolean(outer, notch, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The volume a mitred round `r` of a top face's outline takes off past its faces where the
+/// top is a slab `d` < r thick over the hollow, along a run of length `a` (the notch's back
+/// edge) and its two inner corners. Over a top point at plan distance t from the outline the
+/// round drops the top by g(t) = r - sqrt(r^2 - (r - t)^2), the slab's depth `d` where
+/// g(t) > d, t < t0 = r - u0, u0 = sqrt(r^2 - c^2), c = r - d. The level sets there have
+/// length a + 4t (the back edge and, at each inner corner, the max-norm square's two sides),
+/// so the round's own integral takes E = integral of (g - d)(a + 4t) over [0, t0] more than
+/// the slab holds: with u = r - t and A = a + 4r,
+/// E = c A (r - u0) - 2 c^3 - A (r^2 asin(c / r) - u0 c) / 2 + 4 c^3 / 3.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn past_the_slab(r: f64, d: f64, a: f64) -> f64 {
+    let c = r - d;
+    let u0 = (r * r - c * c).sqrt();
+    let big_a = a + 4.0 * r;
+    c * big_a * (r - u0) - 2.0 * c.powi(3) - big_a * (r * r * (c / r).asin() - u0 * c) / 2.0
+        + 4.0 * c.powi(3) / 3.0
+}
+
+/// The volume a mitred round `r` takes off a top face's outline of length `l0` with six
+/// convex and two reflex right-angled corners, every wall under it upright and deep
+/// (s3267's): L(t) = l0 - 8t, so L0 r^2 (1 - pi/4) - 8 r^3 (5/6 - pi/4).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn mitred_outline(r: f64, l0: f64) -> f64 {
+    l0 * r * r * QUARTER - 8.0 * r.powi(3) * (5.0 / 6.0 - std::f64::consts::FRAC_PI_4)
+}
+
+/// The top loop's eight edges by their middles, rounded `r` with mitred turns: the volume,
+/// and the face count.
+fn round_top_loop(b: &Body, middles: &[[f64; 3]; 8], r: f64) -> (f64, usize) {
+    let edges: Vec<usize> = middles.iter().map(|&p| edge_at(b, p)).collect();
+    let options = BlendOptions {
+        turn: Turn::Mitre,
+        ..BlendOptions::default()
+    };
+    blend_with(b, Blend::Round, &edges, &[r], &[], Corners::Filled, options).unwrap();
+    (volume(b), b.counts().unwrap()[0])
+}
+
+fn within(v: f64, want: f64, rel: f64) {
+    assert!((v - want).abs() <= rel * want, "{v} vs {want}");
+}
+
+/// #19696: a 60 x 40 x 25 block hollowed to 2.4 mm walls, a 4.8 x 4.8 notch 12.5 deep
+/// centred on its top's +Y edge (through the wall into the hollow), the top's outer loop
+/// rounded 2.8 with mitred turns, scaled by s. The notch's back edge and its two inner
+/// corners lie over the hollow, under a 2.4 slab: the round runs past the slab's underside
+/// there and its pieces past it are trimmed off at the creases. The shape is the same at
+/// every scale, so it builds at every scale: at half size and below a piece's probe point
+/// came within the trim's tolerance of the piece's own crease and was refused as lying on
+/// the body's boundary away from its creases. V0 = 60 40 25 - 55.2 35.2 20.2 - 4.8 2.4 12.5
+/// (the notch takes only the wall), less s3267's mitred outline (L0 = 204.8), plus what
+/// the slab does not hold ([`past_the_slab`]); each scaled by s^3. Faces: bottom, top, five
+/// outer sides, the notch's sides and floor (its back is rounded away), eight rounds, the
+/// hollow's six = 23.
+#[test]
+fn a_round_past_a_slab_over_a_hollow_builds_at_every_scale() {
+    all_fixes();
+    let v0 = 60.0 * 40.0 * 25.0 - 55.2 * 35.2 * 20.2 - 4.8 * 2.4 * 12.5;
+    let want = v0 - mitred_outline(2.8, 204.8) + past_the_slab(2.8, 2.4, 4.8);
+    for s in [2.0, 1.0, 0.75, 0.7, 0.5, 0.1] {
+        let b = hollowed_and_notched(
+            [-30.0 * s, -20.0 * s, 0.0],
+            [60.0 * s, 40.0 * s, 25.0 * s],
+            2.4 * s,
+            [[-2.4 * s, 17.6 * s, 12.5 * s], [4.8 * s, 4.8 * s, 12.5 * s]],
+        );
+        let top = 25.0 * s;
+        let middles = [
+            [0.0, -20.0 * s, top],
+            [30.0 * s, 0.0, top],
+            [-30.0 * s, 0.0, top],
+            [-16.2 * s, 20.0 * s, top],
+            [16.2 * s, 20.0 * s, top],
+            [0.0, 17.6 * s, top],
+            [-2.4 * s, 18.8 * s, top],
+            [2.4 * s, 18.8 * s, top],
+        ];
+        let (v, faces) = round_top_loop(&b, &middles, 2.8 * s);
+        within(v, want * s * s * s, 1e-9);
+        assert_eq!(faces, 23, "scale {s}");
+    }
+}
+
+/// #19696, S8496: a 1000 x 200 x 1 plate hollowed to 0.24 mm walls, a 0.48 x 0.48 notch
+/// 0.5 deep centred on its top's +Y edge, the top's outer loop rounded 0.28 with mitred
+/// turns: the block's corner at a tenth of its size (the slab 0.24, the notch reaching 0.24
+/// into the top, r 0.28) on a part 1000 long. V0 = 1000 200 1 - 999.52 199.52 0.52 - 0.48
+/// 0.24 0.5, less the mitred outline (L0 = 2400.48), plus [`past_the_slab`]. Faces as the
+/// block's: 23.
+#[test]
+fn a_round_past_a_slab_over_a_hollow_builds_on_a_long_thin_plate() {
+    all_fixes();
+    let b = hollowed_and_notched(
+        [-500.0, -100.0, 0.0],
+        [1000.0, 200.0, 1.0],
+        0.24,
+        [[-0.24, 99.76, 0.5], [0.48, 0.48, 0.5]],
+    );
+    let middles = [
+        [0.0, -100.0, 1.0],
+        [500.0, 0.0, 1.0],
+        [-500.0, 0.0, 1.0],
+        [-250.0, 100.0, 1.0],
+        [250.0, 100.0, 1.0],
+        [0.0, 99.76, 1.0],
+        [-0.24, 99.88, 1.0],
+        [0.24, 99.88, 1.0],
+    ];
+    let v0 = 1000.0 * 200.0 * 1.0 - 999.52 * 199.52 * 0.52 - 0.48 * 0.24 * 0.5;
+    let want = v0 - mitred_outline(0.28, 2400.48) + past_the_slab(0.28, 0.24, 0.48);
+    let (v, faces) = round_top_loop(&b, &middles, 0.28);
+    within(v, want, 1e-9);
+    assert_eq!(faces, 23);
 }

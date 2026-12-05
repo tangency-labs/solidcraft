@@ -9,6 +9,11 @@
 //! should improve over time, so expectations are re-recorded with a reason:
 //! `--bless "why"` rewrites the expected values in the manifest. A file whose hash no longer
 //! matches upstream is reported as "source changed" and never counted as our failure.
+//!
+//! An entry with `roundtrip = true` also goes through our own writer: the file is imported,
+//! exported as STEP and imported again, and the second import must agree with the first on
+//! body count, closedness, face and edge counts, and volume and area to `ROUNDTRIP_REL_TOL`
+//! (#13792). The reference is what our own import read, so no outside value is involved.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -28,6 +33,11 @@ const DEFAULT_VOLUME_REL_TOL: f64 = 0.001; // the issue: volume within ~0.1 %
 const DEFAULT_AREA_REL_TOL: f64 = 0.005; // area drifts more than volume as healing improves
 const DEFAULT_SECONDS_MAX: u64 = 300;
 const DEFAULT_MEMORY_MB_MAX: u64 = 8192;
+
+/// The export writes what the import read, so the second import agrees far more closely than
+/// the manifest's tolerances for a file from another exporter (a round trip of nist_ctc_01
+/// moves its volume by 1e-12 of itself).
+const ROUNDTRIP_REL_TOL: f64 = 1e-6;
 
 #[derive(Deserialize)]
 struct Source {
@@ -55,6 +65,8 @@ struct Entry {
     area_rel_tol: Option<f64>,
     seconds_max: Option<u64>,
     memory_mb_max: Option<u64>,
+    /// Export what was imported and import that again: the result must be the same solid.
+    roundtrip: Option<bool>,
     #[allow(dead_code)] // written by --bless so a reviewer can see why the numbers moved
     blessed: Option<String>,
 }
@@ -68,6 +80,9 @@ struct Manifest {
 /// What one file's import produced, for the report and for --bless.
 struct Measured {
     bodies: i64,
+    faces: i64,
+    edges: i64,
+    all_closed: bool,
     volume_mm3: f64,
     area_mm2: f64,
     seconds: f64,
@@ -146,6 +161,17 @@ pub fn run(root: &Path, rest: &[&str]) -> Result<(), String> {
                 }
             }
             Err(e) => failed.push(format!("{}: {e}", entry.name)),
+        }
+        if entry.roundtrip == Some(true)
+            && let Some(first) = measured.get(&entry.name)
+        {
+            match export_and_reimport(&cli, &cache, entry, &file, first) {
+                Ok(again) => println!(
+                    "  round  {:<27} re-import {:>14.3} mm3, {:>14.3} mm2, {} faces, {} edges, closed",
+                    entry.name, again.volume_mm3, again.area_mm2, again.faces, again.edges
+                ),
+                Err(e) => failed.push(format!("{}: round trip: {e}", entry.name)),
+            }
         }
     }
 
@@ -247,35 +273,117 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 /// Import the file and measure the result in one headless CLI run; returns what was measured.
 /// Err means the import itself failed (a crash, a command error, unparsable output).
 fn import_and_measure(cli: &[String], cache: &Path, entry: &Entry, file: &Path) -> Result<Measured, String> {
-    let work = cache.join("_work");
-    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    let work = work_dir(cache)?;
     let script = work.join(format!("{}.json", entry.name));
     let out = work.join(format!("{}.out.json", entry.name));
     let steps = json!([
         {"command": "file.insert_step", "params": {"path": file.display().to_string()}},
         {"command": "inspect.measure", "params": {}}
     ]);
-    std::fs::write(&script, serde_json::to_string(&steps).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", script.display()))?;
-
     // GNU time, when present, reports the child's peak resident set; without it the memory
     // budget is not measured (the time budget still is).
     let gnu_time = gnu_time();
     let mem_file = work.join(format!("{}.mem", entry.name));
-    let mut cmd = match &gnu_time {
-        Some(t) => {
-            let mut c = Command::new(t);
-            c.args(["-f", "%M", "-o"]).arg(&mem_file);
+    let limit = Duration::from_secs(entry.seconds_max.unwrap_or(DEFAULT_SECONDS_MAX));
+    let seconds = run_cli_script(cli, gnu_time.as_deref().map(|t| (t, mem_file.as_path())), &script, &steps, &out, limit)?;
+    let results = read_results(&out)?;
+    let mut measured = read_measure(&results, 0, 1)?;
+    measured.seconds = seconds;
+    measured.memory_mb = if gnu_time.is_some() {
+        std::fs::read_to_string(&mem_file).ok().and_then(|t| t.trim().parse::<f64>().ok()).map(|kb| kb / 1024.0)
+    } else {
+        None
+    };
+    Ok(measured)
+}
+
+/// The round trip of one entry: import the file, export it with our STEP writer, import what
+/// was written, and compare that second import with the first. Returns the second import;
+/// Err names what differs.
+fn export_and_reimport(cli: &[String], cache: &Path, entry: &Entry, file: &Path, first: &Measured) -> Result<Measured, String> {
+    let work = work_dir(cache)?;
+    let exported = work.join(format!("{}.roundtrip.step", entry.name));
+    let limit = Duration::from_secs(entry.seconds_max.unwrap_or(DEFAULT_SECONDS_MAX));
+
+    let write_script = work.join(format!("{}.export.json", entry.name));
+    let write_out = work.join(format!("{}.export.out.json", entry.name));
+    let write_steps = json!([
+        {"command": "file.insert_step", "params": {"path": file.display().to_string()}},
+        {"command": "file.export", "params": {"path": exported.display().to_string(), "format": "step"}}
+    ]);
+    run_cli_script(cli, None, &write_script, &write_steps, &write_out, limit)?;
+    let written = read_results(&write_out)?;
+    for (i, what) in [(0, "file.insert_step"), (1, "file.export")] {
+        let step = written.get(i).ok_or_else(|| format!("no result {i} in {}", write_out.display()))?;
+        if let Some(err) = step.get("error") {
+            return Err(format!("{what}: {err}"));
+        }
+    }
+
+    // The exported file is read again from scratch, not from the saved-model cache.
+    let read_script = work.join(format!("{}.reimport.json", entry.name));
+    let read_out = work.join(format!("{}.reimport.out.json", entry.name));
+    let read_steps = json!([
+        {"command": "file.insert_step", "params": {"path": exported.display().to_string(), "reuse_import": false}},
+        {"command": "inspect.measure", "params": {}}
+    ]);
+    run_cli_script(cli, None, &read_script, &read_steps, &read_out, limit).map_err(|e| format!("the exported file does not import again: {e}"))?;
+    let again = read_measure(&read_results(&read_out)?, 0, 1).map_err(|e| format!("the exported file does not import again: {e}"))?;
+
+    let problems = roundtrip_problems(first, &again);
+    if problems.is_empty() { Ok(again) } else { Err(problems.join("; ")) }
+}
+
+/// What the second import must share with the first; empty means the round trip held.
+fn roundtrip_problems(first: &Measured, again: &Measured) -> Vec<String> {
+    let mut problems = Vec::new();
+    if again.bodies != first.bodies {
+        problems.push(format!("{} bodies after the round trip, {} before", again.bodies, first.bodies));
+    }
+    if !again.all_closed {
+        problems.push("a body is no longer closed".into());
+    }
+    if again.faces != first.faces {
+        problems.push(format!("{} faces after the round trip, {} before", again.faces, first.faces));
+    }
+    if again.edges != first.edges {
+        problems.push(format!("{} edges after the round trip, {} before", again.edges, first.edges));
+    }
+    for (what, unit, before, after) in [("volume", "mm3", first.volume_mm3, again.volume_mm3), ("area", "mm2", first.area_mm2, again.area_mm2)] {
+        let rel = (after - before).abs() / before.abs();
+        if rel > ROUNDTRIP_REL_TOL {
+            problems.push(format!("{what} {after:.3} {unit} after the round trip, {before:.3} before ({:+.6} %)", (after / before - 1.0) * 100.0));
+        }
+    }
+    problems
+}
+
+fn work_dir(cache: &Path) -> Result<PathBuf, String> {
+    let work = cache.join("_work");
+    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    Ok(work)
+}
+
+/// Run `steps` as a command script through the headless CLI, results written to `out`, and
+/// return the seconds it took. `memory` is GNU time's path and the file it writes the peak
+/// resident set to. Err: it failed to start, outlived `limit`, or exited with an error.
+fn run_cli_script(cli: &[String], memory: Option<(&str, &Path)>, script: &Path, steps: &Value, out: &Path, limit: Duration) -> Result<f64, String> {
+    std::fs::write(script, serde_json::to_string(steps).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", script.display()))?;
+    let mut cmd = match memory {
+        Some((time, mem_file)) => {
+            let mut c = Command::new(time);
+            c.args(["-f", "%M", "-o"]).arg(mem_file).args(cli);
             c
         }
-        None => Command::new(&cli[0]),
+        None => {
+            let mut c = Command::new(&cli[0]);
+            c.args(&cli[1..]);
+            c
+        }
     };
-    if gnu_time.is_some() {
-        cmd.args(&cli[1..]);
-    }
     let started = Instant::now();
-    cmd.args(["run"]).arg(&script).args(["--results", "--json-out"]).arg(&out).stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.args(["run"]).arg(script).args(["--results", "--json-out"]).arg(out).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("{}: failed to spawn: {e}", cli.join(" ")))?;
-    let limit = Duration::from_secs(entry.seconds_max.unwrap_or(DEFAULT_SECONDS_MAX));
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break status;
@@ -299,14 +407,22 @@ fn import_and_measure(cli: &[String], cache: &Path, entry: &Entry, file: &Path) 
             stderr.map(|s| if s.is_empty() { String::new() } else { format!(": {s}") }).unwrap_or_default()
         ));
     }
-    let raw = std::fs::read_to_string(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let results: Value = serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", out.display()))?;
-    let step = |i: usize| -> Result<&Value, String> { results.get(i).ok_or_else(|| format!("no result {i} in {}", out.display())) };
-    let inserted = step(0)?;
-    if let Some(err) = inserted.get("error") {
+    Ok(seconds)
+}
+
+fn read_results(out: &Path) -> Result<Value, String> {
+    let raw = std::fs::read_to_string(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", out.display()))
+}
+
+/// The `file.insert_step` result at `inserted` and the `inspect.measure` result at `measured`
+/// in a run's results, as a `Measured` (time and memory not set).
+fn read_measure(results: &Value, inserted: usize, measure: usize) -> Result<Measured, String> {
+    let step = |i: usize| -> Result<&Value, String> { results.get(i).ok_or_else(|| format!("no result {i}")) };
+    if let Some(err) = step(inserted)?.get("error") {
         return Err(format!("file.insert_step: {err}"));
     }
-    let measured = step(1)?;
+    let measured = step(measure)?;
     if let Some(err) = measured.get("error") {
         return Err(format!("inspect.measure: {err}"));
     }
@@ -316,16 +432,14 @@ fn import_and_measure(cli: &[String], cache: &Path, entry: &Entry, file: &Path) 
     }
     let volume_mm3 = measured["total"]["volume_mm3"].as_f64().ok_or("inspect.measure: no total volume")?;
     let area_mm2 = measured["total"]["area_mm2"].as_f64().ok_or("inspect.measure: no total area")?;
+    let faces = measured["total"]["faces"].as_i64().ok_or("inspect.measure: no total faces")?;
+    let edges = measured["total"]["edges"].as_i64().ok_or("inspect.measure: no total edges")?;
     // A solid measures with positive volume; a non-closed shell measures zero or negative.
     if volume_mm3 <= 0.0 {
         return Err(format!("not a closed solid: total volume {volume_mm3} mm3"));
     }
-    let memory_mb = if gnu_time.is_some() {
-        std::fs::read_to_string(&mem_file).ok().and_then(|t| t.trim().parse::<f64>().ok()).map(|kb| kb / 1024.0)
-    } else {
-        None
-    };
-    Ok(Measured { bodies, volume_mm3, area_mm2, seconds, memory_mb })
+    let all_closed = measured["bodies"].as_array().is_some_and(|bodies| bodies.iter().all(|b| b["closed"].as_bool() == Some(true)));
+    Ok(Measured { bodies, faces, edges, all_closed, volume_mm3, area_mm2, seconds: 0.0, memory_mb: None })
 }
 
 /// The checks against the manifest's expectations; empty means the file passed.
@@ -463,7 +577,36 @@ fn rewrite_expected(text: &str, measured: &BTreeMap<String, Measured>, stamp: &s
 
 #[cfg(test)]
 mod tests {
-    use super::civil_from_days;
+    use super::{Measured, ROUNDTRIP_REL_TOL, civil_from_days, roundtrip_problems};
+
+    fn solid() -> Measured {
+        Measured {
+            bodies: 1,
+            faces: 139,
+            edges: 384,
+            all_closed: true,
+            volume_mm3: 14_642_817.647,
+            area_mm2: 807_968.554,
+            seconds: 0.0,
+            memory_mb: None,
+        }
+    }
+
+    #[test]
+    fn a_round_trip_that_keeps_the_solid_has_no_problem() {
+        let mut again = solid();
+        again.volume_mm3 *= 1.0 + ROUNDTRIP_REL_TOL / 10.0;
+        assert!(roundtrip_problems(&solid(), &again).is_empty());
+    }
+
+    #[test]
+    fn a_round_trip_that_changes_the_solid_names_each_difference() {
+        let again = Measured { bodies: 2, faces: 138, edges: 383, all_closed: false, volume_mm3: 14_000_000.0, area_mm2: 800_000.0, ..solid() };
+        let problems = roundtrip_problems(&solid(), &again);
+        for what in ["2 bodies", "no longer closed", "138 faces", "383 edges", "volume", "area"] {
+            assert!(problems.iter().any(|p| p.contains(what)), "{what} in {problems:?}");
+        }
+    }
 
     #[test]
     fn epoch_days_to_civil_dates() {

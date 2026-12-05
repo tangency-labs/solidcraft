@@ -10,11 +10,12 @@
 //!   side in third angle, from the side away from it in first ([`projected_basis`]); its frame
 //!   lines up with the parent's ([`ViewFrame::aligned`]).
 //! - A **[`Scale`]** is a ratio of two numbers from 0.000001 to 1000000, written `"1:2"` (paper :
-//!   model), from 1:100000 to 1000:1. [`Scale::fit`] picks the largest of ISO 5455's preset
-//!   scales at which a view fits a space.
+//!   model), from 1:100000 to 1000:1. [`Scale::fit`] picks the largest of the preset scales
+//!   ([`PRESETS`]: ISO 5455's, with a few steps between 2:1 and 1:10) at which a view fits a space.
 //! - A **[`ViewFrame`]** places a view on paper: the point of the view's plane at `centre` lands at
 //!   `position_mm`, everything scaled by the scale. Its [`ViewFrame::paper_map`] moves the view's
-//!   curves ([`Seg2Geom::similar`]) and their accuracy ([`CurveAccuracy::scaled`]) onto paper.
+//!   curves ([`Seg2Geom::similar`]) onto paper; their accuracy follows by the kernel adapter's
+//!   `hlr::accuracy_on_paper`.
 
 use crate::prelude::*;
 use std::fmt;
@@ -24,7 +25,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::cell::Projection;
 use crate::paper::MAX_SIDE_MM;
-use crate::section::{CurveAccuracy, MAX_NUMBER, validate_plane};
+use crate::section::{MAX_NUMBER, validate_plane};
 use crate::{Aabb2, Similarity2};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 
@@ -47,8 +48,9 @@ pub(crate) fn require(condition: bool, message: &'static str) -> Result<()> {
     if condition { Ok(()) } else { Err(Invalid(message)) }
 }
 
-/// Two directions closer to parallel than this (the sine of their angle) give no view.
-pub(crate) const PARALLEL: f64 = 1e-9;
+/// Two directions closer to parallel than this (the sine of their angle) give no view. Drawing
+/// measurement (`solidcraft_doc::drawing::measure`) tests a line against the view's plane by it too.
+pub const PARALLEL: f64 = 1e-9;
 
 /// A view with a name: the six principal views and the isometric views from the four upper
 /// corners. Each looks at the model from where its name says; `iso` reads as the front-right one.
@@ -203,16 +205,22 @@ pub struct Scale {
     model: f64,
 }
 
-/// ISO 5455's recommended scales, largest first: enlargements, full size, then reductions.
+/// The preset scales, largest first: ISO 5455's recommended enlargements, full size and reductions, with 1.5:1,
+/// 1:3, 1:4, 1:6 and 1:8 added, where ISO 5455's steps halve or more and a view would jump past the size that fits.
 pub const PRESETS: &[Scale] = &[
     Scale { paper: 50.0, model: 1.0 },
     Scale { paper: 20.0, model: 1.0 },
     Scale { paper: 10.0, model: 1.0 },
     Scale { paper: 5.0, model: 1.0 },
     Scale { paper: 2.0, model: 1.0 },
+    Scale { paper: 1.5, model: 1.0 },
     Scale { paper: 1.0, model: 1.0 },
     Scale { paper: 1.0, model: 2.0 },
+    Scale { paper: 1.0, model: 3.0 },
+    Scale { paper: 1.0, model: 4.0 },
     Scale { paper: 1.0, model: 5.0 },
+    Scale { paper: 1.0, model: 6.0 },
+    Scale { paper: 1.0, model: 8.0 },
     Scale { paper: 1.0, model: 10.0 },
     Scale { paper: 1.0, model: 20.0 },
     Scale { paper: 1.0, model: 50.0 },
@@ -274,7 +282,7 @@ impl FromStr for Scale {
     type Err = Invalid;
 
     fn from_str(text: &str) -> Result<Scale> {
-        let parts = text.split_once(':').and_then(|(p, m)| Some((decimal(p)?, decimal(m)?)));
+        let parts = text.split_once(':').and_then(|(p, m)| Some((decimal(p.trim())?, decimal(m.trim())?)));
         let (paper, model) = parts.ok_or(Invalid("a scale is written paper:model, such as 1:2"))?;
         Scale::new(paper, model)
     }
@@ -364,11 +372,6 @@ impl ViewFrame {
     /// A curve of the view's plane (in plane coordinates, as [`Self::paper_map`]'s), on paper.
     pub fn seg_to_paper(&self, seg: &Seg2) -> Seg2 {
         seg.similar(&self.map)
-    }
-
-    /// A curve's accuracy on paper: its deviation scaled as the curve is.
-    pub fn accuracy_on_paper(&self, accuracy: CurveAccuracy) -> CurveAccuracy {
-        accuracy.scaled(self.map.scale())
     }
 }
 

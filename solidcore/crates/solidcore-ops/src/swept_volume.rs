@@ -1,0 +1,771 @@
+//! The swept volume of a solid under a rigid motion: everything the solid passes through as it
+//! slides along a straight line, turns about a fixed axis or is screwed along one (the kernel's
+//! `solidcore::sweep::swept_volume`, which holds the geometry and its derivation).
+//!
+//! The workflow, as kernel calls:
+//! 1. each face is cut where the motion's characteristic crosses it (the kernel's tools, by
+//!    [`split_faces`]), so every face then moves out of the solid, into it, or along itself;
+//! 2. each face is sorted by the kernel's [`Side`] at an interior point and its outward normal;
+//! 3. the envelope shell is put together: the faces that are not front faces as they are, the
+//!    front faces from a copy of the cut body moved to the motion's end (the body's own
+//!    transform), and on each edge between a front face and one that is not, the kernel's wall
+//!    of that edge, bounded by the edge, its moved copy and the kernel's paths of its two
+//!    vertices. Where the kernel does not certify that shell embedded, the solid is united
+//!    instead with each front face's prism, put together the same way.
+//!
+//! Ops sequences the kernel's calls and puts the record together; it computes nothing.
+
+use std::collections::BTreeMap;
+
+use solidcore::sweep::swept_volume::{self as kernel, Characteristic, Reach, Refusal, Side};
+use solidcore_record::brep::{
+    Brep as Record, Curve2, Edge, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface,
+};
+
+use crate::body::Body;
+use crate::split::{split_faces, Tool};
+use crate::{Error, Result};
+
+pub use solidcore::sweep::swept_volume::Motion;
+
+/// The most tools the cut takes in turn before it is refused.
+const MAX_CUTS: usize = 256;
+
+fn refused(r: Refusal) -> Error {
+    Error::Unsupported(r.reason())
+}
+
+#[allow(clippy::needless_pass_by_value)] // a `map_err` callback
+fn invalid(e: solidcore_record::brep::Invalid) -> Error {
+    Error::Record(e.to_string())
+}
+
+/// The swept volume of `body` under `motion`: the solid of every point the body passes
+/// through. `body` is unchanged.
+///
+/// The result is exact: the envelope shell (the body's faces that do not leave it, the faces that
+/// do moved to the motion's end, and the walls the edges between them sweep) where the kernel
+/// certifies it embedded, otherwise the body united with each front face's prism.
+///
+/// # Errors
+/// - [`Error::Unsupported`] with the reason: a motion that moves nothing, a turn of a whole
+///   revolution, a screw past the kernel's bounds, a face whose characteristic has no exact form yet (a B-spline face, a torus
+///   slid aslant, a surface of revolution turned about a skew axis), a vertex on a turn's axis,
+///   a face whose prism the motion may carry across itself;
+/// - [`Error::Record`] for geometry the record refuses;
+/// - those of [`split_faces`], [`Body::to_record`], [`Body::from_record_bare`], the body's
+///   transform and [`crate::boolean::union_all`].
+pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
+    let motion = motion.checked().map_err(refused)?;
+    let cut = cut_at_characteristics(body, &motion)?;
+    let sorted = sort(&cut, &motion)?;
+    if !sorted.front.contains(&true) {
+        return Err(Error::Exception);
+    }
+    if envelope_embeds(&cut, &sorted, &motion)? {
+        // the envelope shell bounds the swept volume
+        let kept: Vec<bool> = sorted.front.iter().map(|f| !f).collect();
+        return assemble(&sorted, &motion, &kept, false, &sorted.front, false);
+    }
+    // otherwise the solid united with the prism of each front face
+    let mut bodies = vec![cut.copy()?];
+    for (fi, &is_front) in sorted.front.iter().enumerate() {
+        if !is_front {
+            continue;
+        }
+        let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
+        let surface = solidcore_convert::surface(&face.surface).map_err(invalid)?;
+        let edges = face_curves(&sorted.record, face)?;
+        if !kernel::prism_embeds(&surface, &motion, &edges) {
+            return Err(Error::Unsupported(
+                "swept volume: a face this motion may carry across itself is not swept yet",
+            ));
+        }
+        let mut mark = vec![false; sorted.front.len()];
+        if let Some(m) = mark.get_mut(fi) {
+            *m = true;
+        }
+        bodies.push(assemble(&sorted, &motion, &mark, true, &mark, true)?);
+    }
+    crate::boolean::union_all(bodies)
+}
+
+/// Whether the envelope shell of the cut body is certified embedded: a convex solid slid, or
+/// turned where each circle meets it once ([`kernel::turn_meets_once`]).
+fn envelope_embeds(cut: &Body, s: &Sorted, motion: &Motion) -> Result<bool> {
+    if !convex(cut, s)? {
+        return Ok(false);
+    }
+    match motion {
+        Motion::Slide { .. } => Ok(true),
+        Motion::Screw { .. } => Ok(false),
+        Motion::Turn { .. } => {
+            let surfaces = s
+                .record
+                .faces
+                .iter()
+                .map(|f| solidcore_convert::surface(&f.surface).map_err(invalid))
+                .collect::<Result<Vec<_>>>()?;
+            let points: Vec<[f64; 3]> = s.record.vertices.iter().map(|v| v.point).collect();
+            Ok(kernel::turn_meets_once(&surfaces, &points, motion))
+        }
+    }
+}
+
+/// Whether the cut body is certified convex: one lump of one shell, every face bulging out
+/// ([`kernel::bulges_out`]), and every edge between two faces convex at its middle and turning
+/// the same all along ([`kernel::edge_turn_constant`], [`kernel::edge_convex`]). A closed,
+/// connected set that is locally convex everywhere is convex.
+fn convex(cut: &Body, s: &Sorted) -> Result<bool> {
+    let record = &s.record;
+    if record.regions.len() != 2 || record.shells.len() != 1 {
+        return Ok(false);
+    }
+    for (face, &(p, n)) in record.faces.iter().zip(&s.inside) {
+        let surface = solidcore_convert::surface(&face.surface).map_err(invalid)?;
+        if !kernel::bulges_out(&surface, p, n) {
+            return Ok(false);
+        }
+    }
+    let order = &s.order;
+    for edge in &record.edges {
+        let [a, b] = edge.uses.as_slice() else {
+            return Ok(false);
+        };
+        if a.face == b.face {
+            continue;
+        }
+        let (fa, fb) = (
+            record.faces.get(a.face as usize).ok_or(Error::Exception)?,
+            record.faces.get(b.face as usize).ok_or(Error::Exception)?,
+        );
+        // an edge inside one surface (a seam, a characteristic cut) is smooth
+        if fa.surface == fb.surface {
+            continue;
+        }
+        let label = solidcore_convert::curve(&edge.curve).map_err(invalid)?;
+        let sa = solidcore_convert::surface(&fa.surface).map_err(invalid)?;
+        let sb = solidcore_convert::surface(&fb.surface).map_err(invalid)?;
+        if !kernel::edge_turn_constant(&label, [&sa, &sb]) {
+            return Ok(false);
+        }
+        let along = solidcore_convert::curve(edge.nurbs.as_ref().unwrap_or(&edge.curve))
+            .map_err(invalid)?;
+        let Some((p, t)) = kernel::edge_point(&along, edge.interval) else {
+            return Ok(false);
+        };
+        let normal = |f: u32| -> Result<Option<[f64; 3]>> {
+            Ok(cut
+                .face_normal_at_point(order, f as usize, p)?
+                .map(|n| n.value))
+        };
+        let (Some(na), Some(nb)) = (normal(a.face)?, normal(b.face)?) else {
+            return Ok(false);
+        };
+        let forward = match fa.loops.get(a.r#loop as usize) {
+            Some(Loop::Edges { edges }) => {
+                edges
+                    .get(a.position as usize)
+                    .ok_or(Error::Exception)?
+                    .forward
+            }
+            _ => return Ok(false),
+        };
+        let &(_, face_forward) = s
+            .shell_side
+            .get(&(a.face as usize))
+            .ok_or(Error::Exception)?;
+        if !kernel::edge_convex(na, nb, t, forward == face_forward) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The tools that cut each face of `record` at its characteristic, the face's index with each.
+fn tools(record: &Record, motion: &Motion) -> Result<Vec<(Tool, usize)>> {
+    let points: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
+    let surfaces = record
+        .faces
+        .iter()
+        .map(|f| solidcore_convert::surface(&f.surface).map_err(invalid))
+        .collect::<Result<Vec<_>>>()?;
+    let reach = Reach {
+        points: &points,
+        bulge: kernel::bulge(&surfaces),
+    };
+    let mut out = Vec::new();
+    for (i, surface) in surfaces.iter().enumerate() {
+        match kernel::characteristic(surface, motion, reach).map_err(refused)? {
+            Characteristic::None | Characteristic::Along => {}
+            Characteristic::Cut(cuts) => {
+                for (s, domain) in cuts {
+                    let surface = solidcore_convert::record_surface(s).map_err(invalid)?;
+                    out.push((Tool { surface, domain }, i));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A copy of `body` with every face cut along its characteristic: each tool in turn on the
+/// faces that need it, until no face needs one it has not had.
+fn cut_at_characteristics(body: &Body, motion: &Motion) -> Result<Body> {
+    let mut current = body.copy()?;
+    let mut done: Vec<Surface> = Vec::new();
+    for _ in 0..MAX_CUTS {
+        let (record, order) = current.to_record()?;
+        let wanted = tools(&record, motion)?;
+        let Some((next, _)) = wanted.iter().find(|(t, _)| !done.contains(&t.surface)) else {
+            return Ok(current);
+        };
+        let next = next.clone();
+        let faces: Vec<usize> = wanted
+            .iter()
+            .filter(|(t, _)| t.surface == next.surface)
+            .map(|&(_, f)| f)
+            .fold(Vec::new(), |mut v, f| {
+                if !v.contains(&f) {
+                    v.push(f);
+                }
+                v
+            });
+        done.push(next.surface.clone());
+        if let Some((split, _)) = split_faces(&current, &order, &faces, &[next])? {
+            current = split;
+        }
+    }
+    Err(Error::Unsupported(
+        "swept volume: more characteristic cuts than the limit",
+    ))
+}
+
+/// The curves of `face`'s edges, each in its own parameter (its NURBS form when it has one).
+fn face_curves(record: &Record, face: &Face) -> Result<Vec<solidcore::eval::geometry::Curve>> {
+    face_edges(face)
+        .map(|oe| {
+            let edge = record.edges.get(oe.edge as usize).ok_or(Error::Exception)?;
+            solidcore_convert::curve(edge.nurbs.as_ref().unwrap_or(&edge.curve)).map_err(invalid)
+        })
+        .collect()
+}
+
+/// A straight pcurve from `a` to `b` over `[t0, t1]`.
+fn segment(t: [f64; 2], a: [f64; 2], b: [f64; 2]) -> Curve2 {
+    Curve2::Spline {
+        knots: vec![t[0], t[0], t[1], t[1]],
+        points: vec![a, b],
+    }
+}
+
+/// A cut body sorted by the way each face moves.
+struct Sorted {
+    /// The cut body's record.
+    record: Record,
+    /// The same body moved to the motion's end, in the same order.
+    moved: Record,
+    /// Whether each face leaves the solid.
+    front: Vec<bool>,
+    /// Each face's shell and side in it.
+    shell_side: BTreeMap<usize, (usize, bool)>,
+    /// A point inside each face, and the outward normal there.
+    inside: Vec<([f64; 3], [f64; 3])>,
+    /// The record's order of the cut body's entities.
+    order: solidcore_convert::brep::Order,
+}
+
+/// `cut` (every face moving one way) sorted under `motion`.
+fn sort(cut: &Body, motion: &Motion) -> Result<Sorted> {
+    let (record, order) = cut.to_record()?;
+    let moved_body = cut.copy()?;
+    moved_body.transform(&motion.end_matrix())?;
+    let (moved, _) = moved_body.to_record()?;
+    if moved.faces.len() != record.faces.len()
+        || moved.edges.len() != record.edges.len()
+        || moved.vertices.len() != record.vertices.len()
+    {
+        return Err(Error::Exception);
+    }
+    // each face's side, at an interior point by its outward normal
+    let points = cut.face_internal_points(&order)?;
+    let shell_side = face_sides(&record);
+    let mut front = Vec::new();
+    let mut inside = Vec::new();
+    for (i, p) in points.iter().enumerate() {
+        // the outward normal at the interior point; none where the point is singular (a cone's
+        // apex)
+        let normal = cut.face_normal_at_point(&order, i, *p).ok().flatten();
+        let mut side = normal
+            .as_ref()
+            .map_or(Side::Along, |n| motion.side(*p, n.value));
+        if side == Side::Along {
+            // the interior point may lie on the characteristic (a pole on it): unless the whole
+            // surface moves along itself, look inside the face for a point off it
+            let face = record.faces.get(i).ok_or(Error::Exception)?;
+            let surface = solidcore_convert::surface(&face.surface).map_err(invalid)?;
+            if kernel::characteristic(
+                &surface,
+                motion,
+                Reach {
+                    points: &[],
+                    bulge: 0.0,
+                },
+            ) != Ok(Characteristic::Along)
+            {
+                let &(_, outward) = shell_side.get(&i).ok_or(Error::Exception)?;
+                side = side_inside(cut, &order, i, face, outward, motion)?;
+            }
+        }
+        let n = normal.map_or([0.0; 3], |n| n.value);
+        front.push(side == Side::Front);
+        inside.push((*p, n));
+    }
+    Ok(Sorted {
+        record,
+        moved,
+        front,
+        shell_side,
+        inside,
+        order,
+    })
+}
+
+/// The side of face `i` of `cut` at the first point of a grid over its parameters that lies
+/// inside it and off the characteristic.
+///
+/// # Errors
+/// [`Error::Unsupported`] when no point of the grid is.
+fn side_inside(
+    cut: &Body,
+    order: &solidcore_convert::brep::Order,
+    i: usize,
+    face: &Face,
+    outward: bool,
+    motion: &Motion,
+) -> Result<Side> {
+    let id = *order.faces.get(i).ok_or(Error::Exception)?;
+    let surface = solidcore_convert::surface(face.nurbs.as_ref().unwrap_or(&face.surface))
+        .map_err(invalid)?;
+    let grid = kernel::grid(face.domain);
+    let found = crate::session::with_body("swept_volume::side", cut, |k, b| {
+        for &uv in &grid {
+            {
+                let class = solidcore::query::api_queries::face_classify_uv(
+                    k,
+                    b,
+                    id,
+                    solidcore::math::Point2::new(uv[0], uv[1]),
+                )?;
+                if class != solidcore::intersect::point_class::PointClassType::Face {
+                    continue;
+                }
+                match kernel::side_at(motion, &surface, uv, outward) {
+                    Some(Side::Along) | None => {}
+                    Some(side) => return Ok(Some(side)),
+                }
+            }
+        }
+        Ok(None)
+    })?;
+    found.ok_or(Error::Unsupported(
+        "swept volume: no point of a face tells which way it moves",
+    ))
+}
+
+/// The oriented edges of `face`'s edge loops.
+fn face_edges(face: &Face) -> impl Iterator<Item = &OrientedEdge> {
+    face.loops.iter().flat_map(|l| match l {
+        Loop::Edges { edges } => edges.as_slice(),
+        Loop::Vertex { .. } => &[],
+    })
+}
+
+/// The shell put together from `s`: the faces `kept` where they are (turned over when `flip`),
+/// the faces `carried` at the motion's end, and a wall on each boundary edge of a carried face.
+/// `one_shell`: all of them in one closed shell (a prism); otherwise in the body's own shells
+/// (the envelope).
+fn assemble(
+    s: &Sorted,
+    motion: &Motion,
+    kept: &[bool],
+    flip: bool,
+    carried: &[bool],
+    one_shell: bool,
+) -> Result<Body> {
+    let record = &s.record;
+    let moved = &s.moved;
+    let ne = record.edges.len();
+    let nv = record.vertices.len();
+    let (mut edge_kept, mut edge_carried) = (vec![false; ne], vec![false; ne]);
+    let (mut vertex_kept, mut vertex_carried) = (vec![false; nv], vec![false; nv]);
+    for (fi, face) in record.faces.iter().enumerate() {
+        for (use_it, edges, vertices) in [
+            (
+                kept.get(fi) == Some(&true),
+                &mut edge_kept,
+                &mut vertex_kept,
+            ),
+            (
+                carried.get(fi) == Some(&true),
+                &mut edge_carried,
+                &mut vertex_carried,
+            ),
+        ] {
+            if !use_it {
+                continue;
+            }
+            for l in &face.loops {
+                match l {
+                    Loop::Edges { edges: list } => {
+                        for oe in list {
+                            let e = oe.edge as usize;
+                            *edges.get_mut(e).ok_or(Error::Exception)? = true;
+                            let edge = record.edges.get(e).ok_or(Error::Exception)?;
+                            for v in edge.vertices {
+                                *vertices.get_mut(v as usize).ok_or(Error::Exception)? = true;
+                            }
+                        }
+                    }
+                    Loop::Vertex { vertex } => {
+                        *vertices.get_mut(*vertex as usize).ok_or(Error::Exception)? = true;
+                    }
+                }
+            }
+        }
+    }
+    // the walls: on each edge the carried faces use once (a seam, or an edge between two
+    // carried faces, is used twice), with that use
+    let mut carried_uses: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
+    for (fi, face) in record.faces.iter().enumerate() {
+        if carried.get(fi) == Some(&true) {
+            for oe in face_edges(face) {
+                carried_uses
+                    .entry(oe.edge as usize)
+                    .or_default()
+                    .push((fi, oe.forward));
+            }
+        }
+    }
+    let walled: Vec<(usize, (usize, bool))> = carried_uses
+        .iter()
+        .filter_map(|(&e, uses)| match uses.as_slice() {
+            [one] => Some((e, *one)),
+            _ => None,
+        })
+        .collect();
+    let mut on_wall = vec![false; nv];
+    for &(e, _) in &walled {
+        for v in record.edges.get(e).ok_or(Error::Exception)?.vertices {
+            *on_wall.get_mut(v as usize).ok_or(Error::Exception)? = true;
+        }
+    }
+
+    let mut out = Record {
+        version: record.version,
+        tolerance: record.tolerance,
+        regions: record.regions.clone(),
+        shells: Vec::new(),
+        faces: Vec::new(),
+        edges: Vec::new(),
+        vertices: Vec::new(),
+    };
+    let index = |n: usize| u32::try_from(n).map_err(|_| Error::Exception);
+    let mut kept_vertex = vec![None; nv];
+    let mut moved_vertex = vec![None; nv];
+    for (map, marks, source) in [
+        (&mut kept_vertex, &vertex_kept, record),
+        (&mut moved_vertex, &vertex_carried, moved),
+    ] {
+        for ((slot, &mark), vertex) in map.iter_mut().zip(marks).zip(&source.vertices) {
+            if mark {
+                *slot = Some(index(out.vertices.len())?);
+                out.vertices.push(vertex.clone());
+            }
+        }
+    }
+    let lookup = |map: &[Option<u32>], i: u32| -> Result<u32> {
+        map.get(i as usize)
+            .copied()
+            .flatten()
+            .ok_or(Error::Exception)
+    };
+    let mut kept_edge = vec![None; ne];
+    let mut moved_edge = vec![None; ne];
+    for (marks, source, edge_map, vertex_map) in [
+        (&edge_kept, record, &mut kept_edge, &kept_vertex),
+        (&edge_carried, moved, &mut moved_edge, &moved_vertex),
+    ] {
+        for ((slot, &mark), source_edge) in edge_map.iter_mut().zip(marks).zip(&source.edges) {
+            if mark {
+                let mut edge = source_edge.clone();
+                let [a, b] = edge.vertices;
+                edge.vertices = [lookup(vertex_map, a)?, lookup(vertex_map, b)?];
+                edge.uses.clear();
+                *slot = Some(index(out.edges.len())?);
+                out.edges.push(edge);
+            }
+        }
+    }
+    let mut path_edge = vec![None; nv];
+    for (v, ((slot, &on), vertex)) in path_edge
+        .iter_mut()
+        .zip(&on_wall)
+        .zip(&record.vertices)
+        .enumerate()
+    {
+        if on {
+            let path = kernel::path(motion, vertex.point, record.tolerance, record.tolerance)
+                .map_err(refused)?;
+            let curve = solidcore_convert::record_curve(path).map_err(invalid)?;
+            *slot = Some(index(out.edges.len())?);
+            out.edges.push(Edge {
+                curve,
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [
+                    lookup(&kept_vertex, index(v)?)?,
+                    lookup(&moved_vertex, index(v)?)?,
+                ],
+                tolerance: vertex.tolerance.max(record.tolerance),
+                uses: Vec::new(),
+            });
+        }
+    }
+    // faces: kept, then carried, then the walls; each with its shell and side
+    let mut placed: Vec<(usize, OrientedFace)> = Vec::new();
+    for (pass, marks) in [(false, kept), (true, carried)] {
+        for (fi, face) in record.faces.iter().enumerate() {
+            if marks.get(fi) != Some(&true) {
+                continue;
+            }
+            let (source, edge_map, vertex_map) = if pass {
+                (
+                    moved.faces.get(fi).ok_or(Error::Exception)?,
+                    &moved_edge,
+                    &moved_vertex,
+                )
+            } else {
+                (face, &kept_edge, &kept_vertex)
+            };
+            let mut f = source.clone();
+            for l in &mut f.loops {
+                match l {
+                    Loop::Edges { edges } => {
+                        for oe in edges {
+                            oe.edge = lookup(edge_map, oe.edge)?;
+                        }
+                    }
+                    Loop::Vertex { vertex } => *vertex = lookup(vertex_map, *vertex)?,
+                }
+            }
+            let &(shell, forward) = s.shell_side.get(&fi).ok_or(Error::Exception)?;
+            let turned = !pass && flip;
+            placed.push((
+                shell,
+                OrientedFace {
+                    face: index(out.faces.len())?,
+                    forward: forward != turned,
+                },
+            ));
+            out.faces.push(f);
+        }
+    }
+    let mut flat: Vec<u32> = Vec::new();
+    for &(e, (fi, forward)) in &walled {
+        let source = record.edges.get(e).ok_or(Error::Exception)?;
+        let &(shell, face_forward) = s.shell_side.get(&fi).ok_or(Error::Exception)?;
+        let along = solidcore_convert::curve(source.nurbs.as_ref().unwrap_or(&source.curve))
+            .map_err(invalid)?;
+        let t = source.interval;
+        let unit = [0.0, 1.0];
+        let wall = kernel::wall(motion, &along, t, record.tolerance).map_err(refused)?;
+        // a flat wall is the plane it lies in, its trims the kernel's
+        let (surface, domain) = match kernel::flat_wall(&wall, [t, unit]) {
+            Some((plane, domain)) => {
+                flat.push(index(out.faces.len())?);
+                (plane, domain)
+            }
+            None => (wall, [t, unit]),
+        };
+        let surface = solidcore_convert::record_surface(surface).map_err(invalid)?;
+        let [start, end] = source.vertices;
+        let edges = vec![
+            OrientedEdge {
+                edge: lookup(&kept_edge, index(e)?)?,
+                forward: true,
+                pcurve: segment(t, [t[0], 0.0], [t[1], 0.0]),
+            },
+            OrientedEdge {
+                edge: lookup(&path_edge, end)?,
+                forward: true,
+                pcurve: segment(unit, [t[1], 0.0], [t[1], 1.0]),
+            },
+            OrientedEdge {
+                edge: lookup(&moved_edge, index(e)?)?,
+                forward: false,
+                pcurve: segment(t, [t[0], 1.0], [t[1], 1.0]),
+            },
+            OrientedEdge {
+                edge: lookup(&path_edge, start)?,
+                forward: false,
+                pcurve: segment(unit, [t[0], 0.0], [t[0], 1.0]),
+            },
+        ];
+        // the wall takes the front face's place along the edge, so it runs the edge the same
+        // way seen from outside
+        placed.push((
+            shell,
+            OrientedFace {
+                face: index(out.faces.len())?,
+                forward: forward == face_forward,
+            },
+        ));
+        out.faces.push(Face {
+            surface,
+            nurbs: None,
+            domain,
+            loops: vec![Loop::Edges { edges }],
+        });
+    }
+    if one_shell {
+        out.shells.push(Shell::Faces {
+            faces: placed.into_iter().map(|(_, of)| of).collect(),
+            wires: Vec::new(),
+        });
+        out.regions = vec![
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+        ];
+    } else {
+        for (si, shell) in record.shells.iter().enumerate() {
+            let Shell::Faces { wires, .. } = shell else {
+                return Err(Error::Unsupported(
+                    "swept volume: a body with wire or vertex shells is not swept",
+                ));
+            };
+            if !wires.is_empty() {
+                return Err(Error::Unsupported(
+                    "swept volume: a body with wire edges is not swept",
+                ));
+            }
+            out.shells.push(Shell::Faces {
+                faces: placed
+                    .iter()
+                    .filter(|(s, _)| *s == si)
+                    .map(|(_, of)| *of)
+                    .collect(),
+                wires: Vec::new(),
+            });
+        }
+    }
+    let part = out.canonical().map_err(invalid)?;
+    // the flat walls' uses go without pcurves: the kernel trims each in its plane
+    let mut bare = Vec::new();
+    for (now, was) in part.faces.iter().enumerate() {
+        if flat.contains(was) {
+            let face = part.brep.faces.get(now).ok_or(Error::Exception)?;
+            for (l, lp) in face.loops.iter().enumerate() {
+                if let Loop::Edges { edges } = lp {
+                    for p in 0..edges.len() {
+                        bare.push((index(now)?, index(l)?, index(p)?));
+                    }
+                }
+            }
+        }
+    }
+    bare.sort_unstable();
+    let (body, _) = Body::from_record_bare(&part.brep, false, &bare)?;
+    Ok(body)
+}
+
+/// Each face's shell and side in it: `(shell, forward)`.
+fn face_sides(record: &Record) -> BTreeMap<usize, (usize, bool)> {
+    let mut out = BTreeMap::new();
+    for (si, shell) in record.shells.iter().enumerate() {
+        if let Shell::Faces { faces, .. } = shell {
+            for of in faces {
+                out.entry(of.face as usize).or_insert((si, of.forward));
+            }
+        }
+    }
+    out
+}
+
+/// One piece of a tool path ([`swept_volume_along`]): the body slides without turning.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PathPiece {
+    /// A straight slide by `by`.
+    Line {
+        /// The move.
+        by: [f64; 3],
+    },
+    /// A slide round an arc: the body's own line (it is a solid of revolution about a line along
+    /// `axis`) carried by `angle` radians right-handed about the line through `center` along
+    /// `axis`, the body never turning.
+    Arc {
+        /// A point on the arc's axis.
+        center: [f64; 3],
+        /// The arc's axis.
+        axis: [f64; 3],
+        /// The angle, radians, in `(0, 2π)`.
+        angle: f64,
+    },
+}
+
+/// The swept volume of `body` along a tool path of straight slides and arcs, end to end, the body
+/// never turning: each piece's swept volume ([`swept_volume`]) from where the last one ended,
+/// united. An arc is swept exactly as the turn about its centre, which fills the same sets for a
+/// solid of revolution about a line along the arc's axis ([`kernel::slides_round_as_turned`]);
+/// an arc of any other body is refused by name. `body` is unchanged.
+///
+/// # Errors
+/// [`Error::Argument`] for no piece; [`Error::Unsupported`] for an arc of a body that is not such
+/// a solid of revolution; those of [`swept_volume`] and [`crate::boolean::union_all`].
+pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
+    if path.is_empty() {
+        return Err(Error::Argument);
+    }
+    let at = body.copy()?;
+    let mut pieces = Vec::new();
+    for piece in path {
+        // where the body's reference point goes: for an arc, its own line's point, so the body is
+        // moved (never turned) to where the turn leaves it, its faces as they were
+        let mut reference = [0.0; 3];
+        let motion = match *piece {
+            PathPiece::Line { by } => Motion::Slide { by },
+            PathPiece::Arc {
+                center,
+                axis,
+                angle,
+            } => {
+                let (record, _) = at.to_record()?;
+                let surfaces = record
+                    .faces
+                    .iter()
+                    .map(|f| solidcore_convert::surface(&f.surface).map_err(invalid))
+                    .collect::<Result<Vec<_>>>()?;
+                reference = kernel::slides_round_as_turned(&surfaces, axis).ok_or(
+                    Error::Unsupported(
+                        "swept volume: a body slid round an arc that is not a solid of revolution about a line along the arc's axis is not swept yet",
+                    ),
+                )?;
+                Motion::Turn {
+                    point: center,
+                    axis,
+                    angle,
+                }
+            }
+        };
+        let checked = motion.checked().map_err(refused)?;
+        pieces.push(swept_volume(&at, &checked)?);
+        at.transform(&crate::affine::translation(checked.shift(reference))?)?;
+    }
+    crate::boolean::union_all(pieces)
+}

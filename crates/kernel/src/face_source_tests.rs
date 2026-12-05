@@ -356,3 +356,131 @@ fn hollow_tool_booleans_keep_planar_support_certificates() {
         assert_exact_planes(&r);
     }
 }
+
+/// A certified block (40 by 40 by 10) joined with an open cone surface (radius 6 at z 0, 10 at
+/// z 100) that stands on the block's bottom and crosses its top (#15570). The union is two
+/// shells: the block, its top split along the circle where the cone crosses it (radius 6.4), and
+/// the cone above the top, whose cut edge lies on that circle. The top's halves share the block's
+/// source, but that circle is where the cone meets the block, not a construction split: it stays
+/// an edge. By hand: the block's 6 faces, 12 edges and 8 corners, the top's inner disc with its
+/// circle and the circle's one vertex, the cone's wall with its cut edge, its seam, its rim and
+/// their two vertices: 8 faces, 16 edges, 11 vertices.
+#[test]
+fn union_with_a_surface_crossing_a_certified_face_keeps_the_circle_it_meets_it_along() {
+    use std::f64::consts::TAU;
+    let block = crate::box_solid(Vec3::new(-20., -20., 0.), Vec3::new(20., 20., 10.)).unwrap().with_box_certificate(42).unwrap();
+    let ring = |radius: f64| vec![Seg2::Arc { center: Vec2::ZERO, radius, start: 0., sweep: TAU }];
+    let top = Plane::new(Vec3::new(0., 0., 100.), Vec3::X, Vec3::Y).unwrap();
+    let cone = crate::loft_sheet(&[(Plane::XY, ring(6.)), (top, ring(10.))]).unwrap();
+    let r = crate::boolean(&block, &cone, crate::BoolOp::Union).unwrap().unwrap();
+    assert_eq!((r.shell_count(), r.face_count(), r.edge_count(), r.vertex_count()), (2, 8, 16, 11));
+    let top_faces = (0..r.face_count())
+        .filter(|i| {
+            matches!(
+                r.face_sources().and_then(|s| s.get(*i)).and_then(Option::as_ref),
+                Some(FaceSource::Box { producer: Some(42), axis: 2, high: true, .. })
+            )
+        })
+        .count();
+    assert_eq!(top_faces, 2, "the block's top, split along the circle the cone crosses it in");
+    // The cone's piece above the block is kept (it reaches z 100), and the split is where the
+    // cone crosses z 10: radius 6 + (10 - 6) * 10 / 100 = 6.4. That circle has two vertices (the
+    // split's and the cone's cut edge's), the rim at z 100 one (radius 10); each within its own
+    // tolerance.
+    assert!((r.exact_bounds().unwrap().max.z - 100.).abs() <= r.record().tolerance, "{:?}", r.exact_bounds());
+    let on = |z: f64, radius: f64| {
+        r.record()
+            .vertices
+            .iter()
+            .filter(|v| (v.point[2] - z).abs() <= v.tolerance && (v.point[0].hypot(v.point[1]) - radius).abs() <= v.tolerance)
+            .count()
+    };
+    assert_eq!((on(10., 6.4), on(100., 10.)), (2, 1), "{:?}", r.record().vertices);
+}
+
+#[test]
+fn imported_face_sources_follow_booleans_without_leaking_from_cut_tools_or_merges() {
+    let digest = "a".repeat(64);
+    let raw_plate = crate::box_solid(Vec3::ZERO, Vec3::new(60., 40., 10.)).unwrap();
+    let plate_step = crate::step_export(&[&raw_plate], "plate fixture").unwrap();
+    let plate = crate::step_import(&plate_step).unwrap().bodies.remove(0).body.with_import_certificate(&digest, 7).unwrap();
+    let top_source = (0..plate.face_count())
+        .find_map(|i| {
+            let p = plate.planar_face(i)?;
+            (p.normal().z > 0.999 && (p.origin.z - 10.).abs() < 1e-9).then(|| plate.face_sources().unwrap()[i].clone())
+        })
+        .flatten()
+        .expect("imported plate top source");
+    assert!(matches!(top_source, FaceSource::Imported { producer: Some(7), .. }));
+
+    // 1. Cut a hole through the plate: all 6 imported faces keep their identity, hole wall gets None.
+    let hole = crate::cylinder(Vec3::new(45., 20., -1.), Vec3::Z, 3., 12.).unwrap();
+    let holed = crate::boolean(&plate, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+    let holed_sources = holed.face_sources().expect("imported sources after hole");
+    let top_matches: Vec<usize> = (0..holed.face_count()).filter(|&i| holed_sources[i].as_ref() == Some(&top_source)).collect();
+    assert_eq!(top_matches.len(), 1, "top face should keep its imported identity after a hole");
+    assert_eq!(
+        holed_sources.iter().filter(|s| matches!(s, Some(FaceSource::Imported { producer: Some(7), .. }))).count(),
+        6,
+        "all 6 original imported faces survive a through-hole"
+    );
+    assert!(holed_sources.iter().any(Option::is_none), "the new cylindrical hole wall has no imported source");
+
+    // 2. Cutting a native box with an imported tool must never leak the tool's imported identity.
+    let native = crate::box_solid(Vec3::new(50., -5., -5.), Vec3::new(80., 45., 15.)).unwrap().with_box_certificate(9).unwrap();
+    let carved = crate::boolean(&native, &plate, crate::BoolOp::Cut).unwrap().unwrap();
+    let leaked = carved.face_sources().into_iter().flatten().any(|s| matches!(s, Some(FaceSource::Imported { .. })));
+    assert!(!leaked, "cut cavity walls must never inherit the cutting tool's imported identity");
+
+    // 3. Union with a native boss sitting on the top face keeps both the imported top and box faces.
+    let boss = crate::box_solid(Vec3::new(40., 15., 10.), Vec3::new(50., 25., 20.)).unwrap().with_box_certificate(11).unwrap();
+    let with_boss = crate::boolean(&plate, &boss, crate::BoolOp::Union).unwrap().unwrap();
+    let boss_sources = with_boss.face_sources().expect("sources after union");
+    assert!(boss_sources.iter().any(|s| s.as_ref() == Some(&top_source)), "imported top survives a boss union");
+    assert!(
+        boss_sources.iter().any(|s| matches!(s, Some(FaceSource::Box { producer: Some(11), .. }))),
+        "native boss faces keep their box certificate"
+    );
+
+    // 4. Union with an adjacent coplanar box that merges their z=10 top faces must drop the merged face's imported identity.
+    let extension = crate::box_solid(Vec3::new(60., 0., 0.), Vec3::new(80., 40., 10.)).unwrap().with_box_certificate(12).unwrap();
+    let extended = crate::boolean(&plate, &extension, crate::BoolOp::Union).unwrap().unwrap();
+    let ext_sources = extended.face_sources().unwrap_or(&[]);
+    for i in 0..extended.face_count() {
+        if let Some(p) = extended.planar_face(i)
+            && p.normal().z > 0.999
+            && (p.origin.z - 10.).abs() < 1e-9
+        {
+            let h = extended.history().unwrap();
+            if h.faces[i].origins.len() > 1 {
+                assert!(ext_sources.get(i).and_then(Option::as_ref).is_none(), "merged coplanar face must not keep imported source");
+            }
+        }
+    }
+
+    // 5. Split by plane preserves imported faces on both halves while the new split cap gets None.
+    let halves = crate::split_by_plane(&plate, &Plane::from_normal(Vec3::new(30., 0., 0.), Vec3::X).unwrap()).unwrap();
+    assert_eq!(halves.len(), 2);
+    for half in &halves {
+        let hs = half.face_sources().expect("imported sources after split");
+        assert!(hs.iter().any(|s| s.as_ref() == Some(&top_source)), "each split half keeps the imported top face");
+        let cap_none = (0..half.face_count())
+            .filter(|&i| half.planar_face(i).is_some_and(|p| p.normal().x.abs() > 0.999 && (p.origin.x - 30.).abs() < 1e-9))
+            .all(|i| hs[i].is_none());
+        assert!(cap_none, "the new split face has no imported source");
+    }
+
+    // 6. Curved imported face (STEP cylinder) keeps its imported identity after a cross-hole cut.
+    let raw_cyl = crate::cylinder(Vec3::ZERO, Vec3::Z, 10., 20.).unwrap();
+    let cyl_step = crate::step_export(&[&raw_cyl], "cyl fixture").unwrap();
+    let cyl = crate::step_import(&cyl_step).unwrap().bodies.remove(0).body.with_import_certificate(&digest, 8).unwrap();
+    let curved_sources: Vec<FaceSource> =
+        (0..cyl.face_count()).filter(|&i| cyl.planar_face(i).is_none()).filter_map(|i| cyl.face_sources().unwrap()[i].clone()).collect();
+    assert!(!curved_sources.is_empty());
+    let cross_hole = crate::cylinder(Vec3::new(-15., 0., 10.), Vec3::X, 2., 30.).unwrap();
+    let holed_cyl = crate::boolean(&cyl, &cross_hole, crate::BoolOp::Cut).unwrap().unwrap();
+    let hc_sources = holed_cyl.face_sources().expect("imported sources on holed cylinder");
+    for orig in &curved_sources {
+        assert!(hc_sources.iter().any(|s| s.as_ref() == Some(orig)), "curved imported face lost after cross-hole");
+    }
+}

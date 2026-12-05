@@ -82,7 +82,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let out_dir = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)).cloned();
     let report = args.iter().position(|a| a == "--report").and_then(|i| args.get(i + 1)).cloned();
     let minimise = args.iter().any(|a| a == "--minimise");
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::program()?;
     if let Some(d) = &out_dir {
         std::fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;
     }

@@ -2,8 +2,8 @@
 //! arcs (#4064): solved numerically and by construction, measured, drawn between the edge points
 //! that face each other, saved, and refused on other kinds of curve.
 
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 
 use crate::tests::v;
 use crate::*;

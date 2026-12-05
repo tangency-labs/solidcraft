@@ -1,7 +1,8 @@
 //! Random sequences of sketch commands: nothing panics, every sketch stays evaluable, and the
 //! design survives a save/load round trip.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::{EngineError, Session};
 

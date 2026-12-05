@@ -1,0 +1,826 @@
+//! Recognize Sheet Metal (#6748): a body that is sheet metal already becomes the rule's sheet
+//! with no picks, its own thickness and modelled bends measured exactly from its faces; a body of
+//! two thicknesses, and a surface body, are no sheet to recognize.
+
+use solidcraft_derive::json;
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
+
+use super::*;
+
+/// An L 2 thick drawn as a sheet metal model draws it: outer lines 40 and 60 from the corner at
+/// the origin, its corner rounded R 2 inside and R 4 outside, 100 long.
+fn modelled_l(s: &mut Session) {
+    bent_section(s, &[(0.0, 40.0), (0.0, 0.0), (60.0, 0.0)], 2.0, 2.0, 100.0);
+}
+
+/// The L measures 2 thick with one bend of inside radius 2. Its two sides' legs are as large
+/// (36 and 56 by 100 each, between the bend's tangent lines and their ends), and its outside is
+/// the larger by its bend's (π/2)·4 against (π/2)·2 by 100: the sheet's surface is the outside,
+/// y = 0.
+#[test]
+fn a_modelled_l_measures_its_thickness_and_bend_radius() {
+    let mut s = Session::default();
+    modelled_l(&mut s);
+    let m = run(&mut s, "sheet.measure_body", json!({"body": "Section"}));
+    assert!((m["thickness_mm"].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-9, "{m}");
+    let radii: Vec<f64> = m["bend_radii_mm"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+    assert!(radii.len() == 1 && radii.iter().all(|r| (r - 2.0).abs() < 1e-9), "{m}");
+    assert!(m["surface"][1].as_f64().is_some_and(|y| y.abs() < 1e-9), "{m}");
+}
+
+/// `new_rule` makes a rule of the body's 2 mm and R 2, its K-factor the active rule's (0.44),
+/// and the sheet takes it: the body comes back as it was, its volume unchanged, and its flat is
+/// the outside lengths less one deduction, 40 + 60 − (2·4·tan 45° − (π/2)(2 + 0.44·2)), 100
+/// wide.
+#[test]
+fn a_new_rule_from_the_body_gives_the_body_back() {
+    let mut s = Session::default();
+    rule(&mut s, "Test", 3.0, 0.44, 5.0, 0.5);
+    modelled_l(&mut s);
+    let before = volume(&mut s);
+    run(&mut s, "sheet.recognize", json!({"body": "Section", "new_rule": "From the L"}));
+    let made = s.doc.sheet.rules.iter().find(|r| r.name == "From the L").cloned();
+    assert!(made.as_ref().is_some_and(|r| r.thickness == "2 mm" && r.bend_radius == "2 mm" && r.k_factor == "0.44"), "{made:?}");
+    assert!((volume(&mut s) - before).abs() < 1e-6 * before, "{} vs {before}", volume(&mut s));
+    let across = 100.0 - deduction(FRAC_PI_2, 2.0, 2.0, 0.44);
+    assert!(same_size(flat_size(&mut s), (across, 100.0), 1e-6), "{:?} vs {across}", flat_size(&mut s));
+    // A rule of that name is there now; `rule` and `new_rule` together are refused.
+    let mut again = Session::default();
+    modelled_l(&mut again);
+    rule(&mut again, "Taken", 2.0, 0.44, 2.0, 0.5);
+    for bad in [json!({"body": "Section", "new_rule": "Taken"}), json!({"body": "Section", "rule": "Taken", "new_rule": "Other"})] {
+        assert!(again.execute("sheet.recognize", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(again.doc.sheet.rules.len(), 1, "a refused call makes no rule");
+}
+
+/// The rule wins over the body: a 3 mm rule of R 3 recognizes the 2 mm L as its own sheet, the
+/// rule's thickness taken in from the outside, bent R 3 at the outside's virtual sharp: 40 + 60
+/// less 2·6·tan 45° − (π/2)(3 + 0.44·3).
+#[test]
+fn a_recognized_body_takes_the_rules_thickness_and_radius() {
+    let mut s = Session::default();
+    rule(&mut s, "Thick", 3.0, 0.44, 3.0, 0.5);
+    modelled_l(&mut s);
+    run(&mut s, "sheet.recognize", json!({"body": "Section"}));
+    assert!((flat(&mut s)["thickness"].as_f64().unwrap_or(0.0) - 3.0).abs() < 1e-9);
+    let across = 100.0 - deduction(FRAC_PI_2, 3.0, 3.0, 0.44);
+    assert!(same_size(flat_size(&mut s), (across, 100.0), 1e-6), "{:?} vs {across}", flat_size(&mut s));
+}
+
+/// An L whose leg is 2 thick and whose wall is 3 is no one sheet: Recognize refuses it, naming
+/// both thicknesses. A surface body has no thickness at all: Recognize refuses it, and Convert
+/// takes it.
+#[test]
+fn a_body_of_two_thicknesses_or_none_is_no_sheet_to_recognize() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Two"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 2], [3, 2], [3, 30], [0, 30]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Two", "distance": 100, "body_name": "Two"}));
+    for id in ["sheet.recognize", "sheet.measure_body"] {
+        let e = s.execute(id, &json!({"body": "Two"})).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("2.000 and 3.000 mm thick"), "{id}: {e}");
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Open"}));
+    let made = run(&mut s, "sketch.line", json!({"points": [[200, 40], [200, 0], [260, 0], [260, 30]]}));
+    let curves = made["created"]["curves"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Open", "curves": curves, "distance": 100, "body_name": "Open"}));
+    let e = s.execute("sheet.recognize", &json!({"body": "Open"})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("not sheet metal") && e.contains("Convert takes its surfaces"), "{e}");
+    assert!(s.model.state().surface_sheets.is_empty(), "nothing recognized");
+    run(&mut s, "sheet.convert", json!({"body": "Open", "bends": [[200, 0, 50], [260, 0, 50]]}));
+    assert_eq!(s.model.state().surface_sheets.len(), 1);
+}
+
+/// A face picked on a placed component is read where the component shows it: the command's
+/// picks go into the body's own frame before it runs (`frames::to_local`), and the body is read
+/// there. The L of `a_modelled_l_measures_its_thickness_and_bend_radius` in a component moved 50
+/// along x: the pick at (80, 2, 50) is its long leg's inside face, y = 2 (x 54 … 110 as shown, 4 …
+/// 60 in the component). Read from that face, the sheet's surface is the inside, y = 2 (unpicked,
+/// the outside, y = 0), 2 thick with one bend of inside radius 2; Recognize with the same pick and
+/// `new_rule` makes the rule of the body's 2 mm and R 2, and the sheet.
+#[test]
+fn a_face_picked_on_a_placed_component_is_read_where_it_is_shown() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    modelled_l(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0]}));
+    let m = run(&mut s, "sheet.measure_body", json!({"body": "Section", "face": [80, 2, 50]}));
+    assert!((m["thickness_mm"].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-9, "{m}");
+    let radii: Vec<f64> = m["bend_radii_mm"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+    assert!(radii.len() == 1 && radii.iter().all(|r| (r - 2.0).abs() < 1e-9), "{m}");
+    assert!(m["surface"][1].as_f64().is_some_and(|y| (y - 2.0).abs() < 1e-9), "{m}");
+    run(&mut s, "sheet.recognize", json!({"body": "Section", "face": [80, 2, 50], "new_rule": "From the L"}));
+    let made = s.doc.sheet.rules.iter().find(|r| r.name == "From the L").cloned();
+    assert!(made.as_ref().is_some_and(|r| r.thickness == "2 mm" && r.bend_radius == "2 mm"), "{made:?}");
+    assert_eq!(s.model.state().surface_sheets.len(), 1);
+}
+
+/// A list of faces given as anything but a list is refused, the design left as it was: Convert's
+/// `faces`, `skip` and `engrave`, and Recognize's `skip`. A face name given alone as `faces` was
+/// dropped, and with no face picked Convert took the whole body.
+#[test]
+fn a_list_of_faces_given_as_anything_else_is_refused() {
+    let mut s = Session::default();
+    modelled_l(&mut s);
+    for (id, key) in [("sheet.convert", "faces"), ("sheet.convert", "skip"), ("sheet.convert", "engrave"), ("sheet.recognize", "skip")] {
+        let before = s.doc.to_json();
+        let mut p = json!({"body": "Section"});
+        p[key] = json!("F1:top");
+        let e = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(&format!("`{key}` must list faces")), "{id} {key}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{id} {key}");
+        assert!(s.model.state().surface_sheets.is_empty(), "{id} {key}");
+    }
+}
+
+/// A `length` x `width` channel `t` thick (R = T, K 0.5) with two inside walls `height` high on
+/// its long edges, made with this build's sheet metal; with `holes` (centres, diameter `d`) cut
+/// through its base in the flat and folded again. Written to STEP and inserted into a new design
+/// as a plain solid, with the same rule `T` active.
+fn channel_read_back(length: f64, width: f64, t: f64, height: f64, holes: &[[f64; 2]], d: f64) -> Session {
+    let rule = json!({"name": "T", "thickness": format!("{t} mm"), "active": true, "bend_radius": format!("{t} mm"), "k_factor": 0.5});
+    let mut a = Session::default();
+    run(&mut a, "sheet.manage_rules", rule.clone());
+    run(&mut a, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut a, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [length, width]}));
+    run(&mut a, "sketch.finish", json!({}));
+    run(&mut a, "sheet.flange", json!({"type": "base", "sketch": "Base"}));
+    let edges = json!([[length / 2.0, 0, t], [length / 2.0, width, t]]);
+    run(&mut a, "sheet.flange", json!({"type": "edge", "height": height, "angle": 90, "position": "inside", "edges": edges}));
+    if !holes.is_empty() {
+        run(&mut a, "sheet.unfold", json!({}));
+        run(&mut a, "sketch.create", json!({"plane": "XY", "name": "Holes"}));
+        for c in holes {
+            run(&mut a, "sketch.circle.center", json!({"center": c, "diameter": d}));
+        }
+        run(&mut a, "sketch.finish", json!({}));
+        run(&mut a, "solid.extrude", json!({"sketch": "Holes", "through_all": true, "direction": "symmetric", "operation": "cut"}));
+        run(&mut a, "sheet.refold", json!({}));
+    }
+    let path = std::env::temp_dir().join(format!("solidcraft-channel-read-back-{}-{}.step", holes.len(), std::process::id()));
+    run(&mut a, "file.export", json!({"path": path.to_string_lossy()}));
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path);
+    run(&mut s, "sheet.manage_rules", rule);
+    s
+}
+
+/// `a`'s difference from `b`, relative to `b`.
+fn rel(a: f64, b: f64) -> f64 {
+    (a - b).abs() / b.abs()
+}
+
+/// Recognizes the first body under rule `T`, with no face and no bends picked.
+fn recognize_by_itself(s: &mut Session) {
+    let body = s.model.state().bodies.first().map(|b| b.name.clone()).unwrap_or_default();
+    run(s, "sheet.recognize", json!({"body": body, "rule": "T"}));
+}
+
+/// The bends' lengths, longest first.
+fn bend_lengths(s: &mut Session) -> Vec<f64> {
+    let mut bends: Vec<f64> = flat(s)["bends"].as_array().into_iter().flatten().map(|b| b["length"].as_f64().unwrap_or(f64::NAN)).collect();
+    bends.sort_by(|x, y| y.total_cmp(x));
+    bends
+}
+
+/// #7582 (#7531): a 120 x 90 channel with two 30 mm inside walls (T 1, R 1, K 0.5), written to
+/// STEP, inserted as a plain solid and recognized with only the body and the rule: both
+/// modelled bends are found by themselves, each 120 long. Each bend starts R + T = 2 in from the
+/// base's edge, BA = (π/2)(R + K T) = 0.75π, each wall's straight leg 30 − (R + T) = 28. Flat:
+/// 120 x (90 − 4) of base, 2 x 120 x BA of bend, 2 x 120 x 28 of wall = 17605.486678 mm²,
+/// 120 by 86 + 2(BA + 28) across. With K = 0.5 the folded volume is the flat area times T.
+#[test]
+fn a_channel_read_back_from_step_finds_its_bends_by_itself() {
+    let (t, r) = (1.0, 1.0);
+    let (ba, leg) = (FRAC_PI_2 * (r + 0.5 * t), 30.0 - (r + t));
+    let area = 120.0 * (90.0 - 2.0 * (r + t)) + 2.0 * 120.0 * (ba + leg);
+    let mut s = channel_read_back(120.0, 90.0, t, 30.0, &[], 0.0);
+    recognize_by_itself(&mut s);
+    assert!(rel(volume(&mut s), area * t) < 1e-9, "{} vs {}", volume(&mut s), area * t);
+    let across = 90.0 - 2.0 * (r + t) + 2.0 * (ba + leg);
+    assert!(same_size(flat_size(&mut s), (120.0, across), 1e-6), "{:?} vs 120 x {across}", flat_size(&mut s));
+    let (got, _) = flat_area_and_bends(&mut s);
+    assert!(rel(got, area) < 1e-9, "{got} vs {area}");
+    let bends = bend_lengths(&mut s);
+    assert!(bends.len() == 2 && bends.iter().all(|b| (b - 120.0).abs() < 1e-6), "{bends:?}");
+}
+
+/// #8512 (#7531): a 300 x 200 channel 1.5 thick with two 40 mm inside walls (R 1.5, K 0.5) and
+/// 459 holes of 5 mm cut through its base in the flat, a 27 x 17 grid at a 10 mm pitch from
+/// (20, 20), folded again, written to STEP and recognized with its bends found by themselves: a
+/// body of many faces. Flat: the base 300 x (200 − 2(R + T)), the bends 2 x 300 x BA with
+/// BA = (π/2)(R + K T) = 1.125π, the walls 2 x 300 x (40 − (R + T)), less 459 x π 2.5²:
+/// 73508.131116 mm², 300 by 194 + 2(BA + 37) across. With K = 0.5 the folded volume is the flat
+/// area times T. Both bends, 300 long, and every hole as a circle of R 2.5 come back.
+#[test]
+fn a_perforated_channel_read_back_from_step_finds_its_bends_and_holes() {
+    let (t, r) = (1.5, 1.5);
+    let (ba, leg) = (FRAC_PI_2 * (r + 0.5 * t), 40.0 - (r + t));
+    let area = 300.0 * (200.0 - 2.0 * (r + t)) + 2.0 * 300.0 * (ba + leg) - 459.0 * std::f64::consts::PI * 2.5 * 2.5;
+    let holes: Vec<[f64; 2]> = (0..27).flat_map(|i| (0..17).map(move |j| [20.0 + 10.0 * f64::from(i), 20.0 + 10.0 * f64::from(j)])).collect();
+    let mut s = channel_read_back(300.0, 200.0, t, 40.0, &holes, 5.0);
+    recognize_by_itself(&mut s);
+    assert!(rel(volume(&mut s), area * t) < 1e-6, "{} vs {}", volume(&mut s), area * t);
+    let across = 200.0 - 2.0 * (r + t) + 2.0 * (ba + leg);
+    assert!(same_size(flat_size(&mut s), (300.0, across), 1e-6), "{:?} vs 300 x {across}", flat_size(&mut s));
+    let bends = bend_lengths(&mut s);
+    assert!(bends.len() == 2 && bends.iter().all(|b| (b - 300.0).abs() < 1e-6), "{bends:?}");
+    let shapes = flat(&mut s)["cutout_shapes"].as_array().cloned().unwrap_or_default();
+    let round = shapes.iter().filter(|c| c["circle"]["radius"].as_f64().is_some_and(|d| (d - 2.5).abs() < 1e-6)).count();
+    assert!(shapes.len() == 459 && round == 459, "{} cut-outs, {round} of them circles of R 2.5", shapes.len());
+}
+
+/// #9682 (#9644): an L section 60 x 40 x 100, 2 thick, its bend modelled (inside R 2, outside
+/// R 4), with a slot cut through the bend between 200° and 220° round its axis, 20 long, and
+/// recognized under a rule of T 2, R 2, K 0.44: the slot is a cut-out of the bend zone, not lost.
+/// The rule's radius is the modelled one, so the solid is kept: (56·2 + 36·2 + (π/4)(4² − 2²))
+/// x 100 = 19342.477796, less the slot, a 20° wedge of the bend between r 2 and 4, 20 long:
+/// 20·π(4² − 2²)·20/360 = 41.887902. Flat: BA = (π/2)(R + K T) = 1.44π, the legs 60 − 4 and
+/// 40 − 4, so 100 x (56 + 36 + BA) less the slot's 20/90 of the zone across, 20 long:
+/// 20·BA·20/90 = 20.106193, 9632.283149 mm², 56 + 36 + BA by 100. Unfolded, the sheet is that
+/// flat drawn T deep.
+#[test]
+fn a_slot_through_a_modelled_bend_stays_a_cut_out_when_the_body_is_recognized() {
+    let (t, ba) = (2.0, FRAC_PI_2 * (2.0 + 0.44 * 2.0));
+    let pi = std::f64::consts::PI;
+    let solid = (56.0 * 2.0 + 36.0 * 2.0 + pi / 4.0 * 12.0) * 100.0 - 20.0 * pi * 12.0 * 20.0 / 360.0;
+    let area = 100.0 * (56.0 + 36.0 + ba) - 20.0 * ba * 20.0 / 90.0;
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Rule", "thickness": "2.0 mm", "active": true, "bend_radius": "2.0 mm", "k_factor": 0.44}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 40], [0, 4]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [4, 4], "start": [0, 4], "end": [4, 0]}));
+    run(&mut s, "sketch.line", json!({"points": [[4, 0], [60, 0], [60, 2], [4, 2]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [4, 4], "start": [2, 4], "end": [4, 2]}));
+    run(&mut s, "sketch.line", json!({"points": [[2, 4], [2, 40], [0, 40]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "L", "distance": 100, "body_name": "Angle"}));
+    // The wedge from the bend's axis (4, 4) out past r 8, at 200° and 220°.
+    let at = |deg: f64| [4.0 + 8.0 * deg.to_radians().cos(), 4.0 + 8.0 * deg.to_radians().sin()];
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Slot"}));
+    run(&mut s, "sketch.line", json!({"points": [[4, 4], at(200.0), at(220.0)], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 20, "operation": "cut"}));
+    run(&mut s, "sheet.recognize", json!({"body": "Angle", "rule": "Rule"}));
+    assert!(rel(volume(&mut s), solid) < 1e-6, "{} vs {solid}", volume(&mut s));
+    assert!(same_size(flat_size(&mut s), (56.0 + 36.0 + ba, 100.0), 1e-6), "{:?} vs {} x 100", flat_size(&mut s), 56.0 + 36.0 + ba);
+    let shapes = flat(&mut s)["cutout_shapes"].as_array().cloned().unwrap_or_default();
+    assert_eq!(shapes.len(), 1, "{shapes:?}");
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!(rel(volume(&mut s) / t, area) < 1e-6, "flat {} vs {area}", volume(&mut s) / t);
+}
+
+/// A 60 x 20 plate whose lower edge steps 0.2 µm halfway along, as a part drawn in another CAD
+/// tool can, is recognized as its sheet and flattens to its own outline. Its planar regions are
+/// read at a millionth of the part's size, so the step was within the loop tolerance and was
+/// taken for the outline passing one point twice ("a loop whose turning its area does not
+/// decide").
+#[test]
+fn a_plate_with_a_step_under_a_micron_in_one_edge_is_recognized() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 0.0002], [60, 0.0002], [60, 20], [0, 20]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 1.6, "body_name": "Plate"}));
+    let before = volume(&mut s);
+    eprintln!("DBG {before} {}", run(&mut s, "inspect.measure", json!({})));
+    run(&mut s, "sheet.recognize", json!({"body": "Plate", "new_rule": "Plate"}));
+    assert!((volume(&mut s) - before).abs() < 1e-6 * before, "{} vs {before}", volume(&mut s));
+    assert!(same_size(flat_size(&mut s), (60.0, 20.0), 1e-3), "{:?}", flat_size(&mut s));
+}
+
+/// #24461: the 60 x 20 plate widened at its end by a 20 x 10 pad 1.6 thick that sits 0.2 µm
+/// higher, as a pad drawn from a sketch a hair off the plate's face does. Both faces of the sheet
+/// step 0.2 µm across the thickness at x = 60. It is one sheet 1.6 thick: recognized, it
+/// flattens to the 70 x 20 outline of the same part with no step (60·20 + 10·10 = 1300 mm²), with
+/// no pocket where the pad stands off.
+#[test]
+fn a_plate_widened_by_a_pad_a_hair_off_its_faces_is_recognized() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 1.6, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 1.6, "corner": [50, 5, 0.0002], "operation": "join"}));
+    run(&mut s, "sheet.recognize", json!({"body": "Plate", "new_rule": "Plate"}));
+    assert!(same_size(flat_size(&mut s), (70.0, 20.0), 1e-6), "{:?}", flat_size(&mut s));
+    let (area, bends) = flat_area_and_bends(&mut s);
+    assert!((area - 1300.0).abs() < 1e-6 && bends.is_empty(), "{area} {bends:?}");
+    let pockets = flat(&mut s)["pockets"].as_array().map_or(0, Vec::len);
+    assert_eq!(pockets, 0);
+}
+
+/// #24461: a 60 x 20 plate 1.6 thick with a 20 x 10 patch of its top 0.2 µm proud, a pad joined
+/// inside its outline a hair off its faces: one face of the sheet steps up and down again across
+/// four edges round the patch, the other is flat. The patch is 1.6002 thick, the same sheet to
+/// a millionth of the part's size: recognized, it flattens to the plate, 60 x 20 and 1200 mm²,
+/// with no cut-out and no pocket.
+#[test]
+fn a_patch_a_hair_proud_of_a_plate_is_recognized() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 1.6, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 1.6, "corner": [20, 5, 0.0002], "operation": "join"}));
+    run(&mut s, "sheet.recognize", json!({"body": "Plate", "new_rule": "Plate"}));
+    assert!(same_size(flat_size(&mut s), (60.0, 20.0), 1e-6), "{:?}", flat_size(&mut s));
+    let (area, _) = flat_area_and_bends(&mut s);
+    assert!((area - 1200.0).abs() < 1e-6, "{area}");
+    let f = flat(&mut s);
+    let count = |k: &str| f[k].as_array().map_or(0, Vec::len);
+    assert_eq!((count("cutouts"), count("pockets")), (0, 0), "{f}");
+}
+
+/// #24461: a 60 x 30 plate with a 30 mm wall bent up at x = 60 (T 1.524, R 1.778, K 0.34), the
+/// wall's outside above z 15 cut back 0.2 µm, written to STEP and recognized from the body. The
+/// outside steps across the wall at z 15; the wall below the step runs on round the bend into
+/// the plate, the wall above it lies 0.2 µm off the plane it runs on in. It is one sheet, and
+/// flattens as the same part with no step does: same outline, same bend.
+#[test]
+fn a_bent_wall_cut_back_a_hair_above_its_bend_is_recognized() {
+    let rule = json!({"name": "T", "thickness": "1.524 mm", "active": true, "bend_radius": "1.778 mm", "k_factor": 0.34});
+    let read_back = |step: f64| {
+        let mut a = Session::default();
+        run(&mut a, "sheet.manage_rules", rule.clone());
+        run(&mut a, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut a, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 30]}));
+        run(&mut a, "sketch.finish", json!({}));
+        run(&mut a, "sheet.flange", json!({"type": "base", "sketch": "Base"}));
+        run(&mut a, "sheet.flange", json!({"type": "edge", "height": 30, "angle": 90, "edges": [[60, 15, 1.524]]}));
+        if step > 0.0 {
+            run(&mut a, "solid.box", json!({"length": 10, "width": 40, "height": 20, "corner": [60.0 - step, -5, 15], "operation": "cut"}));
+        }
+        let path = std::env::temp_dir().join(format!("solidcraft-stepped-wall-{step}-{}.step", std::process::id()));
+        run(&mut a, "file.export", json!({"path": path.to_string_lossy()}));
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let _ = std::fs::remove_file(&path);
+        run(&mut s, "sheet.manage_rules", rule.clone());
+        recognize_by_itself(&mut s);
+        let size = flat_size(&mut s);
+        let (area, bends) = flat_area_and_bends(&mut s);
+        let pockets = flat(&mut s)["pockets"].as_array().map_or(0, Vec::len);
+        (size, area, bends, pockets)
+    };
+    let (want_size, want_area, want_bends, _) = read_back(0.0);
+    let (size, area, bends, pockets) = read_back(0.0002);
+    assert!(same_size(size, want_size, 1e-6), "{size:?} vs {want_size:?}");
+    assert!((area - want_area).abs() < 1e-6 * want_area, "{area} vs {want_area}");
+    assert!(bends.len() == 1 && want_bends.len() == 1 && (bends[0] - want_bends[0]).abs() < 1e-6, "{bends:?} vs {want_bends:?}");
+    assert_eq!(pockets, 0);
+}
+
+/// A 100 x 60 plate 2 thick with a 27 x 24 opening (x 30 … 57, y −12 … 12), and a tongue 20 wide
+/// bent up 90° from the opening's left edge, its bend modelled (inside R 2, outside R 4 about the
+/// axis x 30, z 4), its leg 20 high, 2 mm slots beside it: #11903's tongue as a solid.
+fn modelled_tongue(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [0, -30, 0], "length": 100, "width": 60, "height": 2, "body_name": "Part"}));
+    run(s, "solid.box", json!({"corner": [30, -12, -1], "length": 27, "width": 24, "height": 4, "operation": "cut"}));
+    run(s, "sketch.create", json!({"plane": "XZ", "name": "Tongue"}));
+    run(s, "sketch.line", json!({"points": [[34, -4], [34, -24], [32, -24], [32, -4]]}));
+    run(
+        s,
+        "sketch.arc.three_point",
+        json!({"start": [32, -4], "end": [30, -2], "through": [30.0 + 2.0 * FRAC_1_SQRT_2, -4.0 + 2.0 * FRAC_1_SQRT_2]}),
+    );
+    run(s, "sketch.line", json!({"points": [[30, -2], [30, 0]]}));
+    run(s, "sketch.arc.three_point", json!({"start": [30, 0], "end": [34, -4], "through": [30.0 + 4.0 * FRAC_1_SQRT_2, -4.0 + 4.0 * FRAC_1_SQRT_2]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Tongue", "distance": 20, "direction": "symmetric", "operation": "join"}));
+}
+
+/// #11903's Recognize route: a bend modelled on the edge of an opening is read as a bend, the
+/// plate running on to its sharp into the opening as it does along its outline (refused before:
+/// "meets a modelled bend along an edge that is not on a line of its outline"). Under a rule of
+/// its own T 2 and R 2 (K 0.44, reliefs 2 x 1) the solid is kept, but for the rule's bend reliefs
+/// behind the bend's ends, where the plate runs on past them along the opening's edge, as it does
+/// past a bend on its outline: 2 x 2 x 1 x T. One bend, 90°, 20 long, BA = (π/2)(R + K T), and
+/// one shell. The flat is the plate, 100 x 60, with one cut-out, the opening less the tongue laid
+/// flat in it, 20 x (20 + BA), and the reliefs.
+#[test]
+fn a_tongue_bent_up_from_an_opening_is_recognized() {
+    let mut s = Session::default();
+    let rule = json!({"name": "Tongue", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": 0.44, "relief_width": "2 mm", "relief_depth": "1 mm", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    modelled_tongue(&mut s);
+    let pi = std::f64::consts::PI;
+    let solid = 100.0 * 60.0 * 2.0 - 27.0 * 24.0 * 2.0 + pi / 4.0 * (4.0 * 4.0 - 2.0 * 2.0) * 20.0 + 2.0 * 20.0 * 20.0;
+    assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
+    run(&mut s, "sheet.recognize", json!({"body": "Part", "rule": "Tongue"}));
+    let reliefs = 2.0 * 2.0 * 1.0 * 2.0;
+    assert!(rel(volume(&mut s), solid - reliefs) < 1e-9, "{} vs {}", volume(&mut s), solid - reliefs);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
+    let ba = FRAC_PI_2 * (2.0 + 0.44 * 2.0);
+    let f = flat(&mut s);
+    let bends = f["bends"].as_array().cloned().unwrap_or_default();
+    let num = |b: &Value, k: &str| b[k].as_f64().unwrap_or(f64::NAN);
+    assert!(
+        bends.len() == 1
+            && (num(&bends[0], "length") - 20.0).abs() < 1e-6
+            && (num(&bends[0], "angle_deg") - 90.0).abs() < 1e-9
+            && (num(&bends[0], "radius") - 2.0).abs() < 1e-9
+            && (num(&bends[0], "allowance") - ba).abs() < 1e-9,
+        "{bends:?}"
+    );
+    assert!(same_size(flat_size(&mut s), (100.0, 60.0), 1e-6), "{:?}", flat_size(&mut s));
+    assert_eq!(f["cutout_shapes"].as_array().map_or(0, Vec::len), 1, "{f}");
+    let area = 100.0 * 60.0 - 27.0 * 24.0 + 20.0 * (20.0 + ba) - 2.0 * 2.0 * 1.0;
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!(rel(volume(&mut s) / 2.0, area) < 1e-9, "flat {} vs {area}", volume(&mut s) / 2.0);
+}
+
+/// A tongue with a rounded end, bent up from the edge of an opening (#11903): a 70 x 110 plate 2
+/// thick with a 40 x 55 opening, and a tongue 36 wide bent up 90° (R 2) from the opening's edge,
+/// 40 high, its top corners rounded R 13. Under a rule of its own T 2 and R 2 (K 0.44, reliefs
+/// 2 x 1) it folds back up where the body has it, as the same tongue with square corners does: the
+/// solid is kept but for the rule's two reliefs (2 x 1 x T each), one bend, 90°, 36 long, standing
+/// 40 high, and the flat is the plate, 70 x 110, with one cut-out, the opening less the tongue laid
+/// flat in it, 36 x (36 + BA) less its rounded corners. The rounds put the tongue's face before
+/// the plate's in the body's faces, so the tongue is the bend's `a` panel; read off it by how far
+/// the plate reaches (on past the tongue's face both ways round the opening, furthest beyond it),
+/// the bend turned away from the material, and Recognize refused: "the sheet folds face 1
+/// 5.215e2 mm from where the body has it".
+#[test]
+fn a_tongue_with_a_rounded_end_bent_up_from_an_opening_is_recognized() {
+    let mut s = Session::default();
+    let rule = json!({"name": "Tab", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": 0.44, "relief_width": "2 mm", "relief_depth": "1 mm", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "solid.box", json!({"corner": [-35, 0, 0], "length": 70, "width": 110, "height": 2, "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, 40, -1], "length": 40, "width": 55, "height": 4, "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Tongue"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40, 4], "start": [40, 0], "end": [44, 4]}));
+    run(&mut s, "sketch.line", json!({"points": [[44, 4], [44, 40], [42, 40], [42, 4]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40, 4], "start": [40, 2], "end": [42, 4]}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 2], [40, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Tongue", "distance": 36, "direction": "symmetric", "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[-18, 43, 40], [18, 43, 40]], "radius": 13, "body": "Part", "tangent_chain": false}));
+    let pi = std::f64::consts::PI;
+    let corner = 13.0 * 13.0 * (1.0 - pi / 4.0);
+    let solid = 70.0 * 110.0 * 2.0 - 40.0 * 55.0 * 2.0 + pi / 4.0 * (4.0 * 4.0 - 2.0 * 2.0) * 36.0 + 2.0 * 36.0 * 36.0 - 2.0 * 2.0 * corner;
+    assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
+    run(&mut s, "sheet.recognize", json!({"body": "Part", "rule": "Tab"}));
+    let reliefs = 2.0 * 2.0 * 1.0 * 2.0;
+    assert!(rel(volume(&mut s), solid - reliefs) < 1e-9, "{} vs {}", volume(&mut s), solid - reliefs);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
+    let (lo, hi) = bbox(&mut s);
+    assert!(lo[2].abs() < 1e-6 && (hi[2] - 40.0).abs() < 1e-6, "{lo:?} {hi:?}");
+    let ba = FRAC_PI_2 * (2.0 + 0.44 * 2.0);
+    let f = flat(&mut s);
+    let bends = f["bends"].as_array().cloned().unwrap_or_default();
+    let num = |b: &Value, k: &str| b[k].as_f64().unwrap_or(f64::NAN);
+    assert!(
+        bends.len() == 1
+            && (num(&bends[0], "length") - 36.0).abs() < 1e-6
+            && (num(&bends[0], "angle_deg") - 90.0).abs() < 1e-9
+            && (num(&bends[0], "radius") - 2.0).abs() < 1e-9
+            && (num(&bends[0], "allowance") - ba).abs() < 1e-9,
+        "{bends:?}"
+    );
+    assert!(same_size(flat_size(&mut s), (70.0, 110.0), 1e-6), "{:?}", flat_size(&mut s));
+    assert_eq!(f["cutout_shapes"].as_array().map_or(0, Vec::len), 1, "{f}");
+    let area = 70.0 * 110.0 - 40.0 * 55.0 + 36.0 * (36.0 + ba) - 2.0 * corner - 2.0 * 2.0 * 1.0;
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!(rel(volume(&mut s) / 2.0, area) < 1e-9, "flat {} vs {area}", volume(&mut s) / 2.0);
+}
+
+/// A 1 mm plate jogged up 8 by a hat of four 90° bends (R 1) running 100 across it, drawn along
+/// (0, 0), (30, 0), (30, 8), (50, 8), (50, 0), (80, 0); four slits 2 wide cut across the jog (x 26 …
+/// 54, 2 into each plate past its bends) part it into five strips, 20 and 18 wide, as a row of
+/// lanced offsets on a shelf's back. Each strip joins the plates through its own four bends, so the
+/// plates are joined five ways: rings of bends. Laid out through one strip, the far plate lands
+/// where each other strip puts it, as they are bent alike: the rings close and lie flat as a tree
+/// of panels does, and the body is recognized (refused before: "closes a ring of bends and
+/// seams"). The solid is kept, in one shell, with twenty 90° bends of R 1; the flat is the jog laid
+/// out, L = 84 + 4 BA long (each outside bend 2 (R + T) − BA short of its sharps, each inside one
+/// 2 R − BA), by 100, less the four slits, 2 by L − 52 each: 92 L + 416. It folds back as it was.
+#[test]
+fn strips_jogged_alike_between_two_plates_close_their_rings_and_are_recognized() {
+    let mut s = Session::default();
+    let rule = json!({"name": "Jog", "thickness": "1 mm", "bend_radius": "1 mm", "k_factor": 0.44, "relief_width": "1 mm", "relief_depth": "0.5 mm", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    bent_section(&mut s, &[(0.0, 0.0), (30.0, 0.0), (30.0, 8.0), (50.0, 8.0), (50.0, 0.0), (80.0, 0.0)], 1.0, 1.0, 100.0);
+    for z in [20, 40, 60, 80] {
+        run(&mut s, "solid.box", json!({"corner": [26, -1, z], "length": 28, "width": 12, "height": 2, "operation": "cut"}));
+    }
+    let solid = volume(&mut s);
+    run(&mut s, "sheet.recognize", json!({"body": "Section", "rule": "Jog"}));
+    assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
+    let f = flat(&mut s);
+    let bends = f["bends"].as_array().cloned().unwrap_or_default();
+    let num = |b: &Value, k: &str| b[k].as_f64().unwrap_or(f64::NAN);
+    assert!(bends.iter().all(|b| (num(b, "angle_deg") - 90.0).abs() < 1e-6 && (num(b, "radius") - 1.0).abs() < 1e-9), "{bends:?}");
+    let mut lengths: Vec<f64> = bends.iter().map(|b| num(b, "length")).collect();
+    lengths.sort_by(f64::total_cmp);
+    let want: Vec<f64> = [18.0; 16].into_iter().chain([20.0; 4]).collect();
+    assert!(lengths.len() == 20 && lengths.iter().zip(&want).all(|(l, w)| (l - w).abs() < 1e-6), "{lengths:?}");
+    assert_eq!(f["cutout_shapes"].as_array().map_or(0, Vec::len), 4, "{f}");
+    let ba = FRAC_PI_2 * (1.0 + 0.44 * 1.0);
+    let long = 84.0 + 4.0 * ba;
+    let area = 92.0 * long + 416.0;
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!(rel(volume(&mut s), area) < 1e-9, "flat {} vs {area}", volume(&mut s));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
+}
+
+/// #11903's tongue read from the plate's inside face, the face it bends up from (the face its
+/// bend's inside runs on from): the tongue's leg ends in a face level with the plate's and in
+/// front of it, which Recognize took for material standing on the plate ("the face at … is raised
+/// at …: not a plate of even thickness"). That face is only the end of a wall of the sheet (a rim
+/// between the leg's two sides, 2 apart), and the leg's faces run round its bend to the plate's
+/// other side: the tongue is read as from the plate's outside face, with the same values as
+/// `a_tongue_bent_up_from_an_opening_is_recognized`: the solid kept but for the rule's two
+/// reliefs, one shell, one bend of 90°, R 2, 20 long, BA = (π/2)(R + K T), and the flat 100 x 60,
+/// its area the plate's less the opening, plus the tongue laid flat, 20 x (20 + BA), less the
+/// reliefs.
+#[test]
+fn a_tongue_is_recognized_from_the_face_it_bends_up_from() {
+    let mut s = Session::default();
+    let rule = json!({"name": "Tongue", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": 0.44, "relief_width": "2 mm", "relief_depth": "1 mm", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    modelled_tongue(&mut s);
+    let pi = std::f64::consts::PI;
+    let solid = 100.0 * 60.0 * 2.0 - 27.0 * 24.0 * 2.0 + pi / 4.0 * (4.0 * 4.0 - 2.0 * 2.0) * 20.0 + 2.0 * 20.0 * 20.0;
+    run(&mut s, "sheet.recognize", json!({"body": "Part", "face": [10, 0, 2], "rule": "Tongue"}));
+    let reliefs = 2.0 * 2.0 * 1.0 * 2.0;
+    assert!(rel(volume(&mut s), solid - reliefs) < 1e-9, "{} vs {}", volume(&mut s), solid - reliefs);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
+    let ba = FRAC_PI_2 * (2.0 + 0.44 * 2.0);
+    let f = flat(&mut s);
+    let bends = f["bends"].as_array().cloned().unwrap_or_default();
+    let num = |b: &Value, k: &str| b[k].as_f64().unwrap_or(f64::NAN);
+    assert!(
+        bends.len() == 1
+            && (num(&bends[0], "length") - 20.0).abs() < 1e-6
+            && (num(&bends[0], "angle_deg") - 90.0).abs() < 1e-9
+            && (num(&bends[0], "radius") - 2.0).abs() < 1e-9
+            && (num(&bends[0], "allowance") - ba).abs() < 1e-9,
+        "{bends:?}"
+    );
+    assert!(same_size(flat_size(&mut s), (100.0, 60.0), 1e-6), "{:?}", flat_size(&mut s));
+    let area = 100.0 * 60.0 - 27.0 * 24.0 + 20.0 * (20.0 + ba) - 2.0 * 2.0 * 1.0;
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!(rel(volume(&mut s) / 2.0, area) < 1e-9, "flat {} vs {area}", volume(&mut s) / 2.0);
+}
+
+/// A collar modelled as a plain solid, as #11903's B_SOLID: a 200 x 150 plate 2 thick with a
+/// 100 x 80 opening, and a wall 2 thick and 22 high standing on each edge of the opening, on the
+/// plate's side, the walls closed where they meet at its corners, every bend sharp. Read from the
+/// plate's outside face (the opening there 100 x 80, its edges at the bends' sharps; the rule T 2,
+/// R 1, K 0.44, its gap the default, T), each bend's zone runs from 3 (the outside setback, R + T)
+/// short of its sharp for 2.953 (the allowance, BA = (π/2)(R + K T)), wholly on the plate's side
+/// of the opening's edge. Laid flat in the opening, the walls would run into each other at its
+/// corners: each corner is cut on its diagonal, as Convert cuts a ring of walls. A wall lies no
+/// further out laid flat than unfolded about its sharp (BA − 2 (R + T) < 0), so the slit is the
+/// gap wide and each bend ends a = 2 / √2 = √2 from its corner: 100 − 2 √2 = 97.171573 and
+/// 80 − 2 √2 = 77.171573 long. Each wall's end is cut at 45° from there up its 22, giving up
+/// 8 T (22 a + 22² / 2) = 4369.803 mm³, as the note says. One shell; laid flat, (π/2) T² (½ − K)
+/// of the bends' length less, 131.451635 mm³; it folds back as it was. Before, it was refused
+/// ("run into each other when laid flat"), and earlier still built in pieces (8 shells, 54049 mm³)
+/// with no warning.
+#[test]
+fn a_collar_closed_at_its_corners_is_recognized_with_its_corners_cut_on_the_diagonal() {
+    let mut s = Session::default();
+    let rule = json!({"name": "Collar", "thickness": "2 mm", "bend_radius": "1 mm", "k_factor": 0.44, "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "solid.box", json!({"corner": [-100, -75, 0], "length": 200, "width": 150, "height": 2, "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"corner": [-50, -40, -1], "length": 100, "width": 80, "height": 4, "operation": "cut"}));
+    for (corner, length, width) in [([-52, -42, 0], 104, 2), ([-52, 40, 0], 104, 2), ([-52, -42, 0], 2, 84), ([50, -42, 0], 2, 84)] {
+        run(&mut s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": 22, "operation": "join"}));
+    }
+    // The plate less the opening, and the walls' 104 x 84 less 100 x 80 above it, 20 high.
+    let solid = 200.0 * 150.0 * 2.0 - 100.0 * 80.0 * 2.0 + (104.0 * 84.0 - 100.0 * 80.0) * 20.0;
+    assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
+    let bends = json!([[0, -40, 0], [0, 40, 0], [-50, 0, 0], [50, 0, 0]]);
+    let r = run(&mut s, "sheet.recognize", json!({"body": "Part", "face": [-80, 0, 0], "bends": bends, "rule": "Collar"}));
+    let note = r["warning"].as_str().unwrap_or_default();
+    assert!(note.contains("4 corners where walls round an opening meet") && note.contains("4369.803 mm³ less"), "{r}");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
+    let folded = volume(&mut s);
+    let f = flat(&mut s);
+    let num = |b: &Value, k: &str| b[k].as_f64().unwrap_or(f64::NAN);
+    let made = f["bends"].as_array().cloned().unwrap_or_default();
+    assert!(made.iter().all(|b| (num(b, "angle_deg") - 90.0).abs() < 1e-6 && (num(b, "radius") - 1.0).abs() < 1e-9), "{made:?}");
+    let mut lengths: Vec<f64> = made.iter().map(|b| num(b, "length")).collect();
+    lengths.sort_by(f64::total_cmp);
+    let want = [77.171572875254, 77.171572875254, 97.171572875254, 97.171572875254];
+    assert!(lengths.len() == 4 && lengths.iter().zip(want).all(|(l, w)| (l - w).abs() < 1e-6), "{lengths:?}");
+    run(&mut s, "sheet.unfold", json!({}));
+    let laid = volume(&mut s);
+    assert!((folded - laid - 131.451635014).abs() < 1e-6, "folded {folded}, flat {laid}");
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((volume(&mut s) - folded).abs() < 1e-6, "{} vs {folded}", volume(&mut s));
+}
+
+/// #25155's collar (see `a_collar_closed_at_its_corners_is_recognized_with_its_corners_cut_on_the_diagonal`)
+/// read from the plate's inside face, the one its walls stand on, each wall's foot there picked as
+/// its bend (on the walls' outsides, 104 x 84 round). The walls' tops are level with that face and
+/// in front of it, and Recognize took the walls for material standing on the plate: "the bend at
+/// … is not between two faces of the sheet". The tops are only the walls' ends (rims 2 wide), and
+/// the walls' insides run on through the opening to the plate's outside face: the walls are read
+/// as walls of the sheet. From this face a bend's sharp is its inside one, R tan 45° = 1 from its
+/// tangent line, so a wall lies BA − 2 R = 0.953097 further out laid flat than unfolded about it
+/// (BA = (π/2)(R + K T) = 2.953097), and each corner's slit, the gap (T) and 2 · 0.953097 · cos 45°
+/// wide, crosses each bend a = 2 / √2 + 0.953097 = 2.367311 from the corner: the bends are
+/// 104 − 2 a = 99.265379 and 84 − 2 a = 79.265379 long. Each wall's end, 20 high above this face,
+/// gives up 20 a + 20² / 2 of its area: 8 T (20 a + 200) = 3957.539 mm³, as the note says. One
+/// shell; laid flat, (π/2) T² (½ − K) of the bends' length less, 134.609020 mm³; it folds back as
+/// it was.
+#[test]
+fn a_collar_closed_at_its_corners_is_recognized_from_the_face_its_walls_stand_on() {
+    let mut s = Session::default();
+    let rule = json!({"name": "Collar", "thickness": "2 mm", "bend_radius": "1 mm", "k_factor": 0.44, "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "solid.box", json!({"corner": [-100, -75, 0], "length": 200, "width": 150, "height": 2, "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"corner": [-50, -40, -1], "length": 100, "width": 80, "height": 4, "operation": "cut"}));
+    for (corner, length, width) in [([-52, -42, 0], 104, 2), ([-52, 40, 0], 104, 2), ([-52, -42, 0], 2, 84), ([50, -42, 0], 2, 84)] {
+        run(&mut s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": 22, "operation": "join"}));
+    }
+    let bends = json!([[0, -42, 2], [0, 42, 2], [-52, 0, 2], [52, 0, 2]]);
+    let r = run(&mut s, "sheet.recognize", json!({"body": "Part", "face": [-80, 0, 2], "bends": bends, "rule": "Collar"}));
+    let note = r["warning"].as_str().unwrap_or_default();
+    assert!(note.contains("4 corners where walls round an opening meet") && note.contains("3957.539 mm³ less"), "{r}");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
+    let folded = volume(&mut s);
+    let f = flat(&mut s);
+    let num = |b: &Value, k: &str| b[k].as_f64().unwrap_or(f64::NAN);
+    let made = f["bends"].as_array().cloned().unwrap_or_default();
+    assert!(made.iter().all(|b| (num(b, "angle_deg") - 90.0).abs() < 1e-6 && (num(b, "radius") - 1.0).abs() < 1e-9), "{made:?}");
+    let mut lengths: Vec<f64> = made.iter().map(|b| num(b, "length")).collect();
+    lengths.sort_by(f64::total_cmp);
+    let want = [79.265378686505, 79.265378686505, 99.265378686505, 99.265378686505];
+    assert!(lengths.len() == 4 && lengths.iter().zip(want).all(|(l, w)| (l - w).abs() < 1e-6), "{lengths:?}");
+    run(&mut s, "sheet.unfold", json!({}));
+    let laid = volume(&mut s);
+    assert!((folded - laid - 134.609019793).abs() < 1e-6, "folded {folded}, flat {laid}");
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((volume(&mut s) - folded).abs() < 1e-6, "{} vs {folded}", volume(&mut s));
+}
+
+/// Material standing on a plate stays refused from the face it stands on, whatever its faces in
+/// front of the plate: a block (its top no wall's end), and a hollow square tube 0.8 thick on a
+/// plate (its top only the ends of walls of the plate's thickness, but the walls' insides end on
+/// the plate's own face, not its other side). So is the tube over an opening as long as its inside
+/// but narrower: its long walls' insides run on through the opening to the plate's other side, but
+/// its short walls' end on the strips of the plate's face left inside the tube. None is a sheet
+/// bent up from the plate; the body is left as it was.
+#[test]
+fn material_standing_on_a_plate_is_not_read_as_walls_bent_up_from_it() {
+    let mut s = Session::default();
+    let rule = json!({"name": "P2", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": 0.44, "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "solid.box", json!({"corner": [-50, -50, 0], "length": 100, "width": 100, "height": 2, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, 2], "length": 20, "width": 20, "height": 10, "operation": "join"}));
+    let solid = volume(&mut s);
+    let e = s.execute("sheet.recognize", &json!({"body": "Plate", "face": [-40, 0, 2], "rule": "P2"})).unwrap_err().to_string();
+    assert!(e.contains("is raised at"), "{e}");
+    assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
+
+    for opening in [None, Some(json!({"corner": [-50, -30, -1], "length": 100, "width": 60, "height": 4, "operation": "cut"}))] {
+        let mut s = Session::default();
+        let rule = json!({"name": "GI_0.8T", "thickness": "0.8", "bend_radius": "0.5", "k_factor": "0.44", "gap": "0.5", "active": true});
+        run(&mut s, "sheet.manage_rules", rule);
+        run(&mut s, "solid.box", json!({"corner": [-100, -75, 0], "length": 200, "width": 150, "height": 0.8, "body_name": "Tube"}));
+        if let Some(opening) = opening.clone() {
+            run(&mut s, "solid.box", opening);
+        }
+        run(&mut s, "solid.box", json!({"corner": [-50.8, -40.8, 0.8], "length": 101.6, "width": 81.6, "height": 20, "operation": "join"}));
+        run(&mut s, "solid.box", json!({"corner": [-50, -40, 0.8], "length": 100, "width": 80, "height": 30, "operation": "cut"}));
+        let solid = volume(&mut s);
+        let bends = json!([[0, -40.8, 0.8], [0, 40.8, 0.8], [-50.8, 0, 0.8], [50.8, 0, 0.8]]);
+        let pick = json!({"body": "Tube", "face": [-80, 0, 0.8], "bends": bends, "rule": "GI_0.8T"});
+        let e = s.execute("sheet.recognize", &pick).unwrap_err().to_string();
+        assert!(e.contains("is not between two faces of the sheet"), "{opening:?}: {e}");
+        assert!(rel(volume(&mut s), solid) < 1e-9, "{opening:?}: {} vs {solid}", volume(&mut s));
+    }
+}
+
+/// STEP text of a solid with flat faces, each given as its outward normal and its corners in
+/// order round it; edges shared by two faces written once.
+fn polyhedron_step(faces: &[([f64; 3], Vec<[f64; 3]>)]) -> String {
+    let mut s = Step::default();
+    let mut edges: Vec<((usize, usize), usize, usize)> = Vec::new();
+    let mut ids = Vec::new();
+    for (normal, corners) in faces {
+        let n = corners.len();
+        let newell = (0..n).fold([0.0; 3], |acc, i| {
+            let (p, q) = (corners[i], corners[(i + 1) % n]);
+            [acc[0] + (p[1] - q[1]) * (p[2] + q[2]), acc[1] + (p[2] - q[2]) * (p[0] + q[0]), acc[2] + (p[0] - q[0]) * (p[1] + q[1])]
+        });
+        let mut ring = corners.clone();
+        if newell[0] * normal[0] + newell[1] * normal[1] + newell[2] * normal[2] < 0.0 {
+            ring.reverse();
+        }
+        let mut walk = Vec::new();
+        for i in 0..n {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            let (va, vb) = (s.vertex([a[0], a[1]], a[2]), s.vertex([b[0], b[1]], b[2]));
+            let key = (va.min(vb), va.max(vb));
+            let (e, start) = match edges.iter().find(|(k, ..)| *k == key) {
+                Some((_, e, start)) => (*e, *start),
+                None => {
+                    let e = s.line(a, b, va, vb);
+                    edges.push((key, e, va));
+                    (e, va)
+                }
+            };
+            walk.push((e, start == va));
+        }
+        let lp = s.edge_loop(&walk);
+        let bound = s.add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+        let (a, b) = (ring[0], ring[1]);
+        let l = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+        let x = [(b[0] - a[0]) / l, (b[1] - a[1]) / l, (b[2] - a[2]) / l];
+        let frame = s.frame(a, *normal, x);
+        let plane = s.add(format!("PLANE('',#{frame})"));
+        ids.push(format!("#{}", s.add(format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"))));
+    }
+    let shell = s.add(format!("CLOSED_SHELL('',({}))", ids.join(",")));
+    let brep = s.add(format!("MANIFOLD_SOLID_BREP('Plate',#{shell})"));
+    s.add(format!("SHAPE_REPRESENTATION('',(#{brep}),$)"));
+    format!(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('plate','',(''),(''),'','hand','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));\nENDSEC;\nDATA;\n{}\nENDSEC;\nEND-ISO-10303-21;\n",
+        s.lines.join("\n")
+    )
+}
+
+/// #24489: a 300 x 200 plate 1.524 thick whose edge y = 0 is widened over x 100..300 by a strip
+/// 1.9018 out, reaching 0.5 back under the plate and standing 0.2 µm lower, as a sheet-metal wall
+/// widened by a pad a hair off its faces is read back from STEP. The plate's edge face runs on
+/// over the strip as a band 0.2 µm high between the plate's top and the strip's, the only face
+/// joining them, and the strip's sides each have an edge 0.2 µm long: both under the part's
+/// tolerance. It is one sheet: recognized, it keeps the strip, flattening to 300 x 201.9018 and
+/// 300·200 + 200·1.9018 mm², its volume as it was.
+#[test]
+fn a_plate_widened_by_a_strip_a_hair_off_its_faces_keeps_the_strip() {
+    let (t, d, out, back) = (1.524, 0.0002, -1.9018, 0.5);
+    let rect = |n: [f64; 3], p: [[f64; 3]; 4]| (n, p.to_vec());
+    let faces = vec![
+        rect([0.0, 0.0, 1.0], [[0.0, 0.0, t], [300.0, 0.0, t], [300.0, 200.0, t], [0.0, 200.0, t]]),
+        ([0.0, 0.0, -1.0], vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, back, 0.0], [300.0, back, 0.0], [300.0, 200.0, 0.0], [0.0, 200.0, 0.0]]),
+        ([0.0, -1.0, 0.0], vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 0.0, t - d], [300.0, 0.0, t - d], [300.0, 0.0, t], [0.0, 0.0, t]]),
+        (
+            [1.0, 0.0, 0.0],
+            vec![
+                [300.0, out, -d],
+                [300.0, back, -d],
+                [300.0, back, 0.0],
+                [300.0, 200.0, 0.0],
+                [300.0, 200.0, t],
+                [300.0, 0.0, t],
+                [300.0, 0.0, t - d],
+                [300.0, out, t - d],
+            ],
+        ),
+        (
+            [-1.0, 0.0, 0.0],
+            vec![[100.0, out, -d], [100.0, back, -d], [100.0, back, 0.0], [100.0, 0.0, 0.0], [100.0, 0.0, t - d], [100.0, out, t - d]],
+        ),
+        rect([-1.0, 0.0, 0.0], [[0.0, 0.0, 0.0], [0.0, 200.0, 0.0], [0.0, 200.0, t], [0.0, 0.0, t]]),
+        rect([0.0, 1.0, 0.0], [[0.0, 200.0, 0.0], [300.0, 200.0, 0.0], [300.0, 200.0, t], [0.0, 200.0, t]]),
+        rect([0.0, 0.0, 1.0], [[100.0, out, t - d], [300.0, out, t - d], [300.0, 0.0, t - d], [100.0, 0.0, t - d]]),
+        rect([0.0, 0.0, -1.0], [[100.0, out, -d], [300.0, out, -d], [300.0, back, -d], [100.0, back, -d]]),
+        rect([0.0, 1.0, 0.0], [[100.0, back, -d], [300.0, back, -d], [300.0, back, 0.0], [100.0, back, 0.0]]),
+        rect([0.0, -1.0, 0.0], [[100.0, out, -d], [300.0, out, -d], [300.0, out, t - d], [100.0, out, t - d]]),
+    ];
+    let path = std::env::temp_dir().join(format!("solidcraft-strip-edge-{}.step", std::process::id()));
+    std::fs::write(&path, polyhedron_step(&faces)).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path);
+    let before = volume(&mut s);
+    run(&mut s, "sheet.recognize", json!({"body": "Plate", "new_rule": "Plate"}));
+    assert!((volume(&mut s) - before).abs() < 1e-6 * before, "{} vs {before}", volume(&mut s));
+    assert!(same_size(flat_size(&mut s), (300.0, 200.0 - out), 1e-3), "{:?}", flat_size(&mut s));
+    let (area, bends) = flat_area_and_bends(&mut s);
+    assert!((area - (300.0 * 200.0 - 200.0 * out)).abs() < 1e-3 && bends.is_empty(), "{area} {bends:?}");
+}
+
+/// #24489: the modelled L's 40 mm wall widened at its end z = 0 by a strip 1.9018 out, reaching
+/// 0.5 back over the wall, from 0.19 above its bend to its top, the strip standing `d` in from the
+/// wall's outside. Off by 0.2 µm, the outside's strip is joined to the wall only by the band of
+/// the wall's end face it leaves uncovered, 0.2 µm high: recognized, it flattens as the L with the
+/// strip flush does, the strip kept, its volume as it was.
+#[test]
+fn a_bent_wall_widened_by_a_strip_a_hair_off_its_faces_keeps_the_strip() {
+    let recognized = |d: f64| {
+        let mut s = Session::default();
+        modelled_l(&mut s);
+        run(&mut s, "solid.box", json!({"length": 2, "width": 35.81, "height": 2.4018, "corner": [d, 4.19, -1.9018], "operation": "join"}));
+        let before = volume(&mut s);
+        run(&mut s, "sheet.recognize", json!({"body": "Section", "new_rule": "L"}));
+        assert!((volume(&mut s) - before).abs() < 1e-6 * before, "{d}: {} vs {before}", volume(&mut s));
+        (flat_size(&mut s), flat_area_and_bends(&mut s))
+    };
+    let (size, (area, bends)) = recognized(0.0002);
+    let (flush_size, (flush_area, flush_bends)) = recognized(0.0);
+    assert!(same_size(size, flush_size, 1e-3), "{size:?} vs {flush_size:?}");
+    assert!((area - flush_area).abs() < 1e-2 && bends.len() == 1 && flush_bends.len() == 1, "{area} {bends:?} vs {flush_area} {flush_bends:?}");
+}

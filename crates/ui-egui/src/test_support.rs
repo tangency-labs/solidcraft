@@ -31,6 +31,7 @@ pub(crate) const KIT_COMPONENTS: &[&str] = &[
     "nav_bar_layout.rs",
     "nav_bar_tests.rs",
     "navigation_bar.rs",
+    "panel_runtime",
     "prefs_window.rs",
     "prefs_window_tests.rs",
     "ribbon.rs",
@@ -78,7 +79,10 @@ pub(crate) fn guard_file(name: &str) -> std::path::PathBuf {
         return kit_src().join(if kit == "mod.rs" { "lib.rs" } else { kit });
     }
     if KIT_COMPONENTS.iter().any(|component| name.starts_with(component)) {
-        return kit_src().join(name);
+        let kit_path = kit_src().join(name);
+        if kit_path.exists() {
+            return kit_path;
+        }
     }
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name)
 }
@@ -163,4 +167,81 @@ pub(crate) fn is_two_colour(id: &str) -> bool {
 pub(crate) fn tab_fixture(base: &str) -> crate::theme_files::ThemeFile {
     let catalog: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/theme-tabs.json")).unwrap();
     crate::theme_files::from_value(&catalog[base]).unwrap()
+}
+
+/// What lights up with the pointer at `p` ([`crate::viewport::follow_pointer_without_frame`]
+/// compares it).
+pub(crate) fn lit(h: &Harness, p: egui::Pos2) -> String {
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.expect("the viewport was laid out"));
+    crate::viewport::hover_drawn(&crate::viewport::candidate(&h.app, &crate::viewport::pick(&h.app, &proj, p)).map(|(hit, _)| hit))
+}
+
+/// Points around `at`, from 10 to 160 screen points away, that light up what `at` does and that
+/// `skip` leaves.
+pub(crate) fn lit_alike_around(h: &Harness, at: egui::Pos2, skip: impl Fn(egui::Pos2) -> bool) -> Vec<egui::Pos2> {
+    let want = lit(h, at);
+    (10..=160)
+        .step_by(6)
+        .flat_map(|r| (0..24).map(move |k| at + egui::Vec2::angled(k as f32 * std::f32::consts::TAU / 24.0) * r as f32))
+        .filter(|p| !skip(*p) && lit(h, *p) == want)
+        .collect()
+}
+
+thread_local! {
+    /// How far [`skip_wall_clock`] moved this test's wall clock on.
+    static WALL_CLOCK_SKIPPED_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// Move the wall clock ([`crate::now_ms`]) on by `ms` for this test's thread, as a machine so
+/// loaded that `ms` go by between two frames.
+pub(crate) fn skip_wall_clock(ms: f64) {
+    WALL_CLOCK_SKIPPED_MS.with(|s| s.set(s.get() + ms));
+}
+
+/// How far this test's wall clock was moved on ([`crate::now_ms`] adds it).
+pub(crate) fn wall_clock_skipped_ms() -> f64 {
+    WALL_CLOCK_SKIPPED_MS.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// The status clock of the scenario harness running on this test's thread, in ms.
+    static HARNESS_STATUS_CLOCK_MS: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets the harness's status clock, which an app without its own ([`crate::SolveApp::status_clock_ms`]
+/// is `None` until its first frame) ages its status message on.
+pub(crate) fn set_harness_status_clock(ms: f64) {
+    HARNESS_STATUS_CLOCK_MS.with(|c| c.set(Some(ms)));
+}
+
+/// The harness's status clock on this thread, if a harness has run.
+pub(crate) fn harness_status_clock() -> Option<f64> {
+    HARNESS_STATUS_CLOCK_MS.with(std::cell::Cell::get)
+}
+
+/// Save the complete native panel, including its feature footer, for requested visual evidence.
+pub(crate) fn capture_tool_panel(app: &mut SolveApp, path: std::ffi::OsString) {
+    capture_tool_panel_with_card(app, path, None);
+}
+
+pub(crate) fn capture_tool_panel_with_card(app: &mut SolveApp, path: std::ffi::OsString, open_card: Option<&str>) {
+    let ctx = crate::fonts::test_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 3200.0));
+    let mut textures = Default::default();
+    for index in 0..7 {
+        let mut events = Vec::new();
+        if let Some(title) = open_card.filter(|_| matches!(index, 3 | 4)) {
+            let pos = crate::scenario::handle_at(&format!("dialog:card_header:{title}")).unwrap();
+            events.push(egui::Event::PointerMoved(pos));
+            events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: index == 3, modifiers: Default::default() });
+        } else if index == 5 {
+            events.push(egui::Event::PointerGone);
+        }
+        let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| crate::dialogs::show(app, ui.ctx()));
+        crate::ui_kit::test_textures_update(&mut textures, &frame.textures_delta);
+        if index == 6 {
+            let rect = crate::scenario::rect_of("dialog:header").unwrap().union(crate::scenario::rect_of("dialog:footer").unwrap());
+            crate::ui_kit::test_raster(&ctx, frame.shapes, frame.pixels_per_point, rect.expand(5.0), &textures).save(&path).unwrap();
+        }
+    }
 }

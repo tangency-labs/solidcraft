@@ -7,8 +7,8 @@ use crate::{
     },
     surface_patterns::ShadingSurface,
 };
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::record::Vec3;
 use solidcraft_viewport::surface::{OpaqueSurface, srgb8_to_linear};
 
 fn invalid(message: &'static str) -> job::JobError {
@@ -114,6 +114,11 @@ fn apply(
         let clear = solidcraft_viewport::clear_coat::ClearCoat::new(clear.weight() * (1.0 - weight), clear.roughness(), clear.ior())
             .map_err(|_| invalid("invalid CPU aged clear coat"))?;
         result = result.with_clear_coat(clear);
+    }
+    // The aged layer covers the flakes as it covers the coat.
+    if let Some(flakes) = surface.flakes() {
+        let flakes = flakes.with_coverage(flakes.coverage() * (1.0 - weight)).map_err(|_| invalid("invalid CPU aged flakes"))?;
+        result = result.with_flakes(flakes);
     }
     Ok(result)
 }

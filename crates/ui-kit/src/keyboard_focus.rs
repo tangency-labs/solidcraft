@@ -6,6 +6,8 @@
 //!   ([`install_keyboard_focus`]); egui's own `DragValue` already selects on focus.
 //! - Tables move the keyboard between cells: Enter commits a cell and goes to the one below in the
 //!   same column, Shift+Enter to the one above ([`cell_key`], [`land_in_cell`], [`landing`]).
+//! - A word being composed with an input method stays through the app's logic-only updates, which
+//!   paint no text box ([`install_keyboard_focus`], #24656).
 use egui::text::{CCursor, CCursorRange};
 use std::collections::HashMap;
 
@@ -24,6 +26,70 @@ pub fn install_keyboard_focus(ctx: &egui::Context) {
         ctx.add_plugin(TabSelects::default());
         ctx.data_mut(|d| d.insert_temp(installed, true));
     }
+    keep_input_method(ctx);
+}
+
+/// What the main window's last pass asked of the input method, and whether a pass is running.
+#[derive(Default)]
+struct KeptInputMethod {
+    in_pass: bool,
+    painted: Option<egui::output::IMEOutput>,
+}
+
+impl egui::Plugin for KeptInputMethod {
+    fn debug_name(&self) -> &'static str {
+        "solidcraft_kept_input_method"
+    }
+
+    fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
+        if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+            self.in_pass = true;
+        }
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx();
+        if ctx.viewport_id() == egui::ViewportId::ROOT {
+            self.in_pass = false;
+            self.painted = ctx.output(|o| o.ime);
+        }
+    }
+}
+
+/// In logic run without a pass (a control request wakes one, on either window runner), ask the
+/// input method for what the last pass asked. That logic paints no text box, so its output asks
+/// for none, and the window runner would turn the input method off, dropping a word being
+/// composed every few seconds while the assistant or a tool is connected (#24656).
+fn keep_input_method(ctx: &egui::Context) {
+    let plugin = ctx.plugin_or_default::<KeptInputMethod>();
+    let (in_pass, painted) = {
+        let kept = plugin.lock();
+        (kept.in_pass, kept.painted)
+    };
+    if in_pass || ctx.viewport_id() != egui::ViewportId::ROOT {
+        return;
+    }
+    if let Some(ime) = painted {
+        // A composition the pass interrupted is not interrupted again.
+        ctx.output_mut(|o| o.ime = o.ime.or(Some(egui::output::IMEOutput { should_interrupt_composition: false, ..ime })));
+    }
+}
+
+fn text_escape_id(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique("sc_text_edit_owned_escape").with(viewport)
+}
+
+/// Escape belonged to a text editor before egui cleared its focus. Keep the
+/// ownership for every layout pass of the same frame, but not the next press.
+pub fn text_edit_owned_escape(ctx: &egui::Context) -> bool {
+    text_edit_escape_owner(ctx).is_some()
+}
+
+/// The particular editor that owned Escape before egui removed its focus.
+pub fn text_edit_escape_owner(ctx: &egui::Context) -> Option<egui::Id> {
+    let frame = ctx.cumulative_frame_nr();
+    let id = text_escape_id(ctx.viewport_id());
+    ctx.data(|d| d.get_temp::<(u64, egui::Id)>(id)).filter(|(f, _)| *f == frame).map(|(_, owner)| owner)
 }
 
 fn focused_text_id() -> egui::Id {
@@ -53,7 +119,20 @@ impl egui::Plugin for TabSelects {
     }
 
     // Raw input, before any widget consumes the key.
-    fn input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+    fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        // The preceding pass still knows which editor had focus. Focus::begin_pass
+        // will clear it before the app can ask egui_wants_keyboard_input().
+        let escape = input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, modifiers, .. } if !modifiers.any()));
+        if escape
+            && let Some(id) = self.last.get(&input.viewport_id).copied().flatten()
+            && egui::text_edit::TextEditState::load(ctx, id).is_some()
+        {
+            let frame = ctx.cumulative_frame_nr_for(input.viewport_id);
+            ctx.data_mut(|d| d.insert_temp(text_escape_id(input.viewport_id), (frame, id)));
+        }
         self.tab_pressed |= input.events.iter().any(|event| {
             matches!(event, egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. }
                 if !modifiers.any() || modifiers.shift_only())

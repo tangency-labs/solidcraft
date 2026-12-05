@@ -18,7 +18,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::Vec3;
+use solidcraft_kernel_api::record::Vec3;
 
 use solidcraft_viewport::surface::{MIN_ROUGHNESS, OpaqueSurface, SurfaceError, unit_direction};
 

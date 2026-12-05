@@ -1,0 +1,523 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b14": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b5": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b6": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b9": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 28.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        -4.993595976083248,
+        29.0,
+        0.0
+       ],
+       "start": [
+        20.9,
+        29.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "arc": {
+       "axis": [
+        -0.0,
+        -0.0,
+        -1.0
+       ],
+       "center": [
+        -9.899999999999626,
+        29.962912017836103,
+        0.0
+       ],
+       "end": 0.3805063771123639,
+       "radius": 4.999999999999595,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.1937931365549159
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -12.9,
+        9.0,
+        0.0
+       ],
+       "start": [
+        -5.257616545573703,
+        28.10595863606574,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        12.9,
+        9.0,
+        0.0
+       ],
+       "start": [
+        -12.9,
+        9.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        20.9,
+        29.0,
+        0.0
+       ],
+       "start": [
+        12.9,
+        9.0,
+        0.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 20.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        -4.9,
+        29.96291201783626,
+        0.0
+       ],
+       "start": [
+        -4.9,
+        65.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "arc": {
+       "axis": [
+        -0.0,
+        -0.0,
+        -1.0
+       ],
+       "center": [
+        -9.899999999999284,
+        29.962912017836143,
+        0.0
+       ],
+       "end": 0.1937931365549367,
+       "radius": 4.999999999999274,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": -2.3453461395206432e-14
+      }
+     },
+     {
+      "line": {
+       "end": [
+        20.9,
+        29.0,
+        0.0
+       ],
+       "start": [
+        -4.993595976083248,
+        29.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        20.9,
+        65.0,
+        0.0
+       ],
+       "start": [
+        20.9,
+        29.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -4.9,
+        65.0,
+        0.0
+       ],
+       "start": [
+        20.9,
+        65.0,
+        0.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b5",
+    "b6"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b7"
+   ],
+   "params": {
+    "op": "union"
+   }
+  },
+  {
+   "inputs": [
+    "b9"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b10"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b10"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b11"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b11"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b12"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         10.0,
+         -4.993595976083254,
+         29.0
+        ],
+        [
+         10.0,
+         20.9,
+         29.0
+        ]
+       ],
+       "index": 19
+      }
+     ],
+     "points": [
+      [
+       10.0,
+       7.953202011958373,
+       29.0
+      ]
+     ],
+     "tolerance": 3.558541285775894
+    },
+    "kind": "chamfer",
+    "sizes": [
+     4.0
+    ],
+    "turn": "mitre"
+   }
+  },
+  {
+   "inputs": [
+    "b14"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b15"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b15"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b16"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b16"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b17"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         14.0,
+         -5.257616545573703,
+         28.10595863606574
+        ],
+        [
+         14.0,
+         -12.9,
+         9.0
+        ]
+       ],
+       "index": 3
+      },
+      {
+       "at": [
+        [
+         14.0,
+         -5.257616545573703,
+         28.10595863606574
+        ],
+        [
+         14.0,
+         -4.993595976083249,
+         29.0
+        ]
+       ],
+       "index": 2
+      },
+      {
+       "at": [
+        [
+         14.0,
+         -4.993595976083249,
+         29.0
+        ],
+        [
+         13.03708798216373,
+         -4.9,
+         29.96291201783626
+        ]
+       ],
+       "index": 33
+      },
+      {
+       "at": [
+        [
+         10.0,
+         -4.9,
+         33.0
+        ],
+        [
+         13.03708798216373,
+         -4.9,
+         29.96291201783626
+        ]
+       ],
+       "index": 32
+      },
+      {
+       "at": [
+        [
+         14.0,
+         20.9,
+         29.0
+        ],
+        [
+         14.0,
+         -4.993595976083249,
+         29.0
+        ]
+       ],
+       "index": 1
+      }
+     ],
+     "points": [
+      [
+       14.0,
+       -9.078808272786851,
+       18.552979318032868
+      ],
+      [
+       14.0,
+       -5.1256062608284765,
+       28.552979318032868
+      ],
+      [
+       13.518543991081865,
+       -4.946797988041625,
+       29.48145600891813
+      ],
+      [
+       11.518543991081865,
+       -4.9,
+       31.48145600891813
+      ],
+      [
+       14.0,
+       7.953202011958375,
+       29.0
+      ]
+     ],
+     "tolerance": 3.558541285775894
+    },
+    "kind": "round",
+    "sizes": [
+     1.0,
+     1.0,
+     1.0,
+     1.0,
+     1.0
+    ],
+    "turn": "auto"
+   }
+  }
+ ],
+ "case": "23831-round-fold-and-cove-chain-meet-where-the-cove-is-split",
+ "expected": {
+  "bbox": {
+   "max": [
+    14,
+    20.9,
+    65
+   ],
+   "min": [
+    -14,
+    -12.9,
+    9
+   ]
+  },
+  "body_count": 1,
+  "method": "Section and base as 23831-chamfer-chain-folds-onto-a-step-over-a-cove: 33231.9035468 mm3. The R1 rolling-ball round of the convex edges keeps a point exactly where a ball of radius 1 inside the part reaches it: with the part's faces at the round's ends carried on (the bottom z=9, the far side and the step's end x=10 cap it), the ball centres are C = {x <= 13, x + z <= 43 - sqrt2, (y, z) at least 1 inside the section's left side (the slanted line, the cove at radius 6, the wall at y=-3.9)}. C is closed under +y, so along each line in y the round takes [y_side(z), y*) with y* = min over zq of y_C(zq) - sqrt(1 - dx(zq)^2 - (z - zq)^2), and the whole line where no ball reaches (the fold's corner: the kite between x=13, x+z=43-sqrt2, x=14, x+z=43 less the unit disc, 0.0215 mm2 along the fold); integrated over x in [10,14], z in [9,43-x] (adaptive Gauss-Kronrod): 6.2882081. The corner where the three rounds meet is the kernel's vertex blend, not the ball's sphere; it lies between that sphere (most taken) and the three rounds meeting without a corner blend (each pair's ball alone, united: 6.2141009 taken). V is the middle of the two, 33225.6523923 mm3, within half their span (0.0370536). The same integral gives the fold round alone (0.5567241 taken) and the four chain edges without the fold (5.6737644 taken) as the kernel builds them, to 2e-8 and 1e-4 mm3.",
+  "outcome": "solid",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#23831"
+  ],
+  "tolerance": {
+   "abs_mm": 0.038
+  },
+  "volume_mm3": 33225.6523923,
+  "what": "an R1 round, tangent chain on, on a part's side chain (a slanted edge and an R5 cove on the x=14 side face, the cove again and the wall on a 45 degree step face) and the 135 degree fold between the side face and the step: three rounds meet at the fold's end, on a cove split at z=29 between the lower block and the upper one (before: 'Fillet Solver Error: Unable to Process Rollover')"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "outcome": {
+  "ran": true,
+  "raw_counts": {
+   "edges": 48,
+   "faces": 20,
+   "vertices": 30
+  }
+ },
+ "result": [
+  {
+   "body": "Body1",
+   "made": "b17"
+  }
+ ],
+ "rig": {
+  "error": null,
+  "known_failing": null,
+  "measured": {
+   "area_mm2": 6923.32884701104,
+   "body_count": 1,
+   "edges": 45,
+   "faces": 19,
+   "vertices": 28,
+   "volume_mm3": 33225.680948615256
+  },
+  "refused_with": null,
+  "status": "pass"
+ },
+ "sources": [
+  "tangency-labs/solidcraft#23831"
+ ],
+ "traced_ops": [
+  "extrude",
+  "extrude",
+  "boolean_tagged",
+  "copy",
+  "tagged",
+  "blend_dropping",
+  "copy",
+  "tagged",
+  "blend_dropping"
+ ],
+ "ungraded": [],
+ "what": "an R1 round, tangent chain on, on a part's side chain (a slanted edge and an R5 cove on the x=14 side face, the cove again and the wall on a 45 degree step face) and the 135 degree fold between the side face and the step: three rounds meet at the fold's end, on a cove split at z=29 between the lower block and the upper one (before: 'Fillet Solver Error: Unable to Process Rollover')",
+ "why_not": [],
+ "records": "23831-round-fold-and-cove-chain-meet-where-the-cove-is-split.bodies.json.gz"
+}

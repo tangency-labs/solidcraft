@@ -147,7 +147,7 @@ fn pick_teeth(s: &Session, pick: &CombPick, density: usize) -> Result<Vec<(Strin
             let world = s.world_state()?;
             let (body, face) = iso_face_at(s, &world, *at).ok_or_else(|| bad(cmd, "no face there"))?;
             let mut out = Vec::new();
-            for (k, line) in body.iso_lines(face, *count)?.iter().enumerate() {
+            for (k, line) in body.iso_lines(face, *count, solidcraft_doc::display_quality::current())?.iter().enumerate() {
                 out.push((format!("face@{},{},{}#{k}", at.x, at.y, at.z), teeth_exact(&crate::kernel::iso_comb(&body.body, face, line, density)?)));
             }
             Ok(out)
@@ -417,7 +417,7 @@ fn isocurves(s: &mut Session, p: &Value) -> Result<Value> {
     for v in faces {
         let at = vec3(v).ok_or_else(|| bad(cmd, "`faces` must list points [x,y,z] on faces"))?;
         let (body, face) = iso_face_at(s, &st, at).ok_or_else(|| bad(cmd, "no face there"))?;
-        let lines = body.iso_lines(face, count)?;
+        let lines = body.iso_lines(face, count, solidcraft_doc::display_quality::current())?;
         let along_u = lines.iter().filter(|l| l.along_u).count();
         shown.push(IsoFace { body: body.name.clone(), face, count, u_curves: along_u, v_curves: lines.len() - along_u });
         curves.extend(lines.iter().map(|l| l.points.iter().map(|q| [q.x, q.y, q.z]).collect::<Vec<_>>()));
@@ -441,10 +441,11 @@ fn isocurves(s: &mut Session, p: &Value) -> Result<Value> {
 
 impl Session {
     /// The curves Isocurve Analysis shows, for the viewport to draw: those of each face in
-    /// [`Session::isocurves`] of a visible body, found again from its picked point (worked out
-    /// once per face and count, [`solidcraft_doc::ModelBody::iso_lines`]). A pick whose body or
-    /// face is gone shows nothing.
-    pub fn isocurve_lines(&self) -> Vec<std::sync::Arc<[crate::kernel::IsoLine]>> {
+    /// [`Session::isocurves`] of a visible body drawn at all ([`Session::display_opacity`]), found
+    /// again from its picked point (worked out once per face and count,
+    /// [`solidcraft_doc::ModelBody::iso_lines`]), at display quality `quality` (the one the
+    /// viewport's window draws at). A pick whose body or face is gone shows nothing.
+    pub fn isocurve_lines(&self, quality: solidcraft_doc::display_quality::DisplayQuality) -> Vec<std::sync::Arc<[crate::kernel::IsoLine]>> {
         if self.isocurves.is_empty() {
             return Vec::new();
         }
@@ -452,9 +453,9 @@ impl Session {
         self.isocurves
             .iter()
             .filter_map(|k| {
-                let b = st.body(&k.body).filter(|b| self.body_visible(&b.name))?;
+                let b = st.body(&k.body).filter(|b| self.body_visible(&b.name) && self.display_opacity(&b.name) > 0.0)?;
                 let face = solidcraft_doc::appearance::face_index_at(b, k.at)?;
-                b.iso_lines(face, k.count).ok()
+                b.iso_lines(face, k.count, quality).ok()
             })
             .collect()
     }
@@ -471,12 +472,20 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
     // Each body's exact mass properties, as `inspect.measure` takes them: a body that encloses no
     // volume (a surface body, an open mesh) or that cannot be measured has no centre of mass.
     for b in st.bodies.iter().filter(|b| names.is_empty() || names.contains(&b.name)) {
-        if !super::inspect::encloses_volume(&b.body) {
+        if !b.is_closed() {
             skipped.push(SkippedBody { body: b.name.clone(), reason: "it encloses no volume".into() });
             continue;
         }
-        let m = match b.measure() {
-            Ok(m) if m.volume.is_finite() && m.centroid.is_finite() => m,
+        // Volume and centre alone: the topology counts a full measure adds are not wanted here,
+        // and on curved faces counting them can take as long as the integration (#24991). A
+        // full measure already worked out is read back.
+        let measured = if b.has_cached_measure() {
+            b.measure().map(|m| (m.volume, m.centroid))
+        } else {
+            solidcraft_kernel::measure_mass(&b.body).map(|m| (m.volume, m.centroid))
+        };
+        let (volume, centroid) = match measured {
+            Ok((v, c)) if v.is_finite() && c.is_finite() => (v, c),
             Ok(_) => {
                 skipped.push(SkippedBody { body: b.name.clone(), reason: "its measure is not finite".into() });
                 continue;
@@ -486,9 +495,9 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
         };
-        vol += m.volume;
-        moment += m.centroid * m.volume;
-        out.push(BodyCenter { body: b.name.clone(), center: m.centroid.into(), volume: m.volume });
+        vol += volume;
+        moment += centroid * volume;
+        out.push(BodyCenter { body: b.name.clone(), center: centroid.into(), volume });
     }
     if out.is_empty() {
         return Err(bad(
@@ -694,6 +703,24 @@ mod tests {
     }
 
     #[test]
+    fn center_of_mass_reads_the_same_with_or_without_a_full_measure() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"corner": [1, 2, 3], "length": 10, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+        // Volume and centre alone, nothing measured before.
+        let first = s.execute("inspect.center_of_mass", &json!({"bodies": ["Block"]})).unwrap();
+        // By hand: the corner plus half of each side, and 10 × 20 × 30.
+        for (k, want) in [6.0, 12.0, 18.0].into_iter().enumerate() {
+            assert!((first["center"][k].as_f64().unwrap() - want).abs() < 1e-9, "{k}: {first}");
+        }
+        assert!((first["volume"].as_f64().unwrap() - 6000.0).abs() < 1e-9, "{first}");
+        // After a full measure (with the topology counts) the centre reads that measure back: the
+        // same numbers, bit for bit.
+        s.execute("inspect.measure", &json!({"bodies": ["Block"]})).unwrap();
+        let again = s.execute("inspect.center_of_mass", &json!({"bodies": ["Block"]})).unwrap();
+        assert_eq!(first, again);
+    }
+
+    #[test]
     fn minimum_radius_and_center_of_mass() {
         let mut s = Session::default();
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
@@ -757,7 +784,7 @@ mod tests {
         let face = &r["faces"][0];
         assert_eq!((face["u_curves"].as_u64(), face["v_curves"].as_u64()), (Some(5), Some(5)), "{face}");
         assert_eq!(s.isocurves.len(), 1);
-        assert_eq!(s.isocurve_lines().iter().map(|l| l.len()).sum::<usize>(), 10);
+        assert_eq!(s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().map(|l| l.len()).sum::<usize>(), 10);
         // A hole of radius 3 through it along X, at half height.
         s.execute("solid.cylinder", &json!({"radius": 3, "height": 30, "base": [-15, 0, 20], "axis": "X", "operation": "cut"})).unwrap();
         let r = s.execute("inspect.isocurve", &json!({"faces": [[0, 10, 20]], "count": 9})).unwrap();
@@ -791,7 +818,7 @@ mod tests {
         assert_eq!(s.isocurves.last().map(|k| k.count), Some(4));
         let before = s.doc.clone();
         s.execute("inspect.isocurve", &json!({"clear": true})).unwrap();
-        assert!(s.isocurves.is_empty() && s.isocurve_lines().is_empty());
+        assert!(s.isocurves.is_empty() && s.isocurve_lines(solidcraft_doc::display_quality::current()).is_empty());
         assert!(std::sync::Arc::ptr_eq(&before, &s.doc), "view state only: the design is untouched");
         // Hostile counts and picks.
         for count in [json!(0), json!(-3), json!(2.5), json!(101), json!(1e300), json!("8"), json!([4])] {

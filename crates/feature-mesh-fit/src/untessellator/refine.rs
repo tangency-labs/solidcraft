@@ -1,0 +1,2334 @@
+//! Giving boundary facets back (not in the studio).
+//!
+//! Painting can end a group a strip too far: on gear40mm, 4 of 80 identical tooth flanks took one facet strip of
+//! the neighbouring face along with them, and no surface fitted them any more. A group without an exact surface
+//! (none within the tolerance (Mesh::exact)) gives back the facets on its boundary that a neighbour's surface holds
+//! as closely as its own facets (every vertex within that, or the bar; the facet facing along it), up to LAYERS
+//! deep; when what is left then fits one surface exactly, the facets go to that neighbour and the group takes the
+//! surface. A group its exact neighbours' surfaces cover entirely is given away to them (on gallery part
+//! 00006241_002, two pieces of a cylinder with a few facets of their fillet's edge, painted as spheres).
+
+use super::fit::fit_region_as;
+use super::geom::*;
+use super::mesh::Mesh;
+use super::paint::Group;
+use super::par::par_map;
+use super::supergroup::{fit_on, holds, worst_distance};
+use super::surface::{Kind, Surface};
+use super::watch::Watch;
+use std::collections::BTreeMap;
+
+/// How many facets deep a group gives back from its boundary.
+const LAYERS: usize = 2;
+/// A group gives back at most this share of its facets: more is a different group, not a boundary fix.
+const AT_MOST: f64 = 0.25;
+
+/// The simplest surface of `kinds` holding `tris` within `tol`, every facet facing along it.
+fn holding(tris: &[usize], mesh: &Mesh, tol: f64, kinds: &[Kind]) -> Option<Surface> {
+    kinds.iter().find_map(|&k| {
+        let s = fit_region_as(k, tris, mesh)?.surface;
+        holds(tris, mesh, &s, tol).then_some(s)
+    })
+}
+
+/// A group's surface holds facet t: every vertex within `near`, the facet facing along it. The surface is its
+/// analytic fit or, without one, its fitted freeform surface (an extrusion); a group with neither holds nothing.
+fn holds_facet(g: &Group, t: usize, mesh: &Mesh, near: f64) -> bool {
+    if let Some(fit) = g.fit {
+        return holds(&[t], mesh, &fit.surface, near);
+    }
+    let Some(s) = g.freeform.as_ref().and_then(|f| f.surface.as_ref()) else {
+        return false;
+    };
+    let cos = super::grow::tolerances(mesh).1;
+    let sin = (1.0 - cos * cos).max(0.0).sqrt();
+    (mesh.degenerate[t] || s.faces_along(mesh.normals[t], sin)) && (0..3).all(|k| s.distance(mesh.corner(t, k)) <= near)
+}
+
+/// The groups but the empty ones, numbered in order, with `owner` following.
+fn renumber(groups: &mut Vec<Group>, owner: &mut [i64]) {
+    groups.retain(|g| !g.tris.is_empty());
+    for (id, g) in groups.iter_mut().enumerate() {
+        g.id = id;
+        for &t in &g.tris {
+            owner[t] = id as i64;
+        }
+    }
+}
+
+/// A group has a surface: an analytic fit, or a fitted freeform surface.
+fn has_surface(g: &Group) -> bool {
+    g.fit.is_some() || g.freeform.as_ref().is_some_and(|f| f.surface.is_some())
+}
+
+/// The facets of group `gi` its neighbours' surfaces spread over from its boundary, up to `layers` deep, each with
+/// the neighbour taking it: a facet on a neighbour's surface (every vertex within that neighbour's own deviation, or
+/// the exact bar; facing along it), next to that neighbour or to a facet already going to it. With `exact_only`,
+/// only neighbours on an exact surface spread.
+fn spread(mesh: &Mesh, groups: &[Group], owner: &[i64], gi: usize, layers: usize, exact_only: bool) -> BTreeMap<usize, usize> {
+    let tol = mesh.exact();
+    let mut give: BTreeMap<usize, usize> = BTreeMap::new();
+    for _ in 0..layers {
+        let mut next: Vec<(usize, usize)> = Vec::new();
+        for &t in &groups[gi].tris {
+            if give.contains_key(&t) {
+                continue;
+            }
+            for e in &mesh.adjacency[t] {
+                let n = e.neighbor;
+                let h = if owner[n] == gi as i64 {
+                    match give.get(&n) {
+                        Some(&h) => h,
+                        None => continue,
+                    }
+                } else if owner[n] >= 0 {
+                    owner[n] as usize
+                } else {
+                    continue;
+                };
+                let hg = &groups[h];
+                if !has_surface(hg) || (exact_only && !(hg.max_deviation <= tol)) {
+                    continue;
+                }
+                // as close as the neighbour's own facets (at least the exact bar)
+                let near = tol.max(hg.max_deviation);
+                if holds_facet(hg, t, mesh, near) {
+                    next.push((t, h));
+                    break;
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        give.extend(next);
+    }
+    give
+}
+
+/// Moves facets to the neighbours taking them, refitting each neighbour's deviation on its own surface.
+fn hand_over(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], give: &BTreeMap<usize, usize>) {
+    let mut touched: Vec<usize> = Vec::new();
+    for (&t, &h) in give {
+        groups[h].tris.push(t);
+        owner[t] = h as i64;
+        touched.push(h);
+    }
+    touched.sort_unstable();
+    touched.dedup();
+    for h in touched {
+        let hg = &mut groups[h];
+        hg.tris.sort_unstable();
+        if let Some(f) = hg.fit {
+            let (fit, max_deviation) = fit_on(&hg.tris, mesh, &f.surface);
+            hg.fit = Some(fit);
+            hg.max_deviation = max_deviation;
+        } else if let Some(s) = hg.freeform.as_ref().and_then(|f| f.surface.as_ref()) {
+            hg.max_deviation =
+                hg.tris.iter().flat_map(|&t| (0..3).map(move |k| (t, k))).map(|(t, k)| s.distance(mesh.corner(t, k))).fold(0.0, f64::max);
+        }
+    }
+}
+
+/// Gives facets of groups without an exact surface back to the neighbours they lie on: all of a group when its
+/// exact neighbours' surfaces spread over the whole of it (a piece of a cylinder and its fillet's edge, painted as
+/// a sphere), or its boundary facets up to LAYERS deep when what is left then fits one surface exactly. A
+/// neighbour's surface is its analytic fit or its fitted freeform surface (run again once the freeform forms are
+/// fitted, an extrusion takes back what a flank took of it). Without `dissolve`, no group is given away entirely,
+/// and groups in a supergroup keep their facets: ids stay as they are. Returns the groups (a group given away
+/// entirely gone, the rest renumbered) and how many groups were refined. `owner` follows.
+pub fn give_back(mesh: &Mesh, mut groups: Vec<Group>, owner: &mut [i64], dissolve: bool, watch: &Watch) -> (Vec<Group>, usize) {
+    let tol = mesh.exact();
+    let exact = |g: &Group| has_surface(g) && g.max_deviation <= tol;
+    let mut refined = 0;
+    for gi in 0..groups.len() {
+        if watch.cancelled() {
+            break;
+        }
+        if exact(&groups[gi]) || groups[gi].tris.is_empty() || (!dissolve && groups[gi].supergroup.is_some()) {
+            continue;
+        }
+        let all = spread(mesh, &groups, owner, gi, usize::MAX, true);
+        if dissolve && all.len() == groups[gi].tris.len() {
+            hand_over(mesh, &mut groups, owner, &all);
+            groups[gi].tris.clear();
+            refined += 1;
+            continue;
+        }
+        if groups[gi].tris.len() < 4 {
+            continue;
+        }
+        let give = spread(mesh, &groups, owner, gi, LAYERS, false);
+        if give.is_empty() || give.len() as f64 > AT_MOST * groups[gi].tris.len() as f64 {
+            continue;
+        }
+        let rest: Vec<usize> = groups[gi].tris.iter().copied().filter(|t| !give.contains_key(t)).collect();
+        let Some(surface) = holding(&rest, mesh, tol, &Kind::ALL) else {
+            continue;
+        };
+        let (fit, max_deviation) = fit_on(&rest, mesh, &surface);
+        let g = &mut groups[gi];
+        g.tris = rest;
+        g.kind = Some(surface.kind());
+        g.fit = Some(fit);
+        g.max_deviation = max_deviation;
+        g.freeform = None;
+        g.typed_by = "refined: boundary facets given to the neighbours they lie on";
+        hand_over(mesh, &mut groups, owner, &give);
+        refined += 1;
+    }
+    renumber(&mut groups, owner);
+    (groups, refined)
+}
+
+/// A sliver (at most validate::SLIVER facets) whose every vertex lies on a larger neighbour's exact analytic
+/// surface joins that neighbour, when its facets face along that surface within twice growth's angle tolerance. A
+/// coarse mesh's chord facet at a cylinder's end (00009988_002: a 30 degree chord, its corners on the cylinder, its
+/// normal 15.0 degrees off it) misses the usual facing check by a hair and stays a one-facet plane; a flat cap facet
+/// with its corners on the rim faces 90 degrees off and stays out. Returns the groups (renumbered) and how many
+/// slivers joined a neighbour. `owner` follows.
+pub fn adopt_slivers(mesh: &Mesh, mut groups: Vec<Group>, owner: &mut [i64], watch: &Watch) -> (Vec<Group>, usize) {
+    use super::supergroup::worst_distance;
+    let tol = mesh.exact();
+    let cos = (2.0 * super::grow::tolerances(mesh).1.acos()).cos();
+    let mut adopted = 0;
+    for gi in 0..groups.len() {
+        if watch.cancelled() {
+            break;
+        }
+        let n = groups[gi].tris.len();
+        if n == 0 || n > super::validate::SLIVER {
+            continue;
+        }
+        let near = next_to(mesh, owner, &groups[gi].tris, gi);
+        let tris = &groups[gi].tris;
+        let best = near
+            .into_iter()
+            .filter_map(|h| {
+                let hg = &groups[h];
+                let fit = hg.fit?;
+                if hg.tris.len() <= n || !(hg.max_deviation <= tol) {
+                    return None;
+                }
+                let d = worst_distance(tris, mesh, &fit.surface, tol);
+                let facing = tris.iter().all(|&t| mesh.degenerate[t] || dot(mesh.normals[t], fit.surface.normal(mesh.centroids[t])).abs() >= cos);
+                (d <= tol && facing).then_some((d, h))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let Some((_, h)) = best else { continue };
+        let Some(surface) = groups[h].fit.map(|f| f.surface) else { continue };
+        let moved = std::mem::take(&mut groups[gi].tris);
+        let hg = &mut groups[h];
+        hg.tris.extend(&moved);
+        hg.tris.sort_unstable();
+        let (fit, max_deviation) = fit_on(&hg.tris, mesh, &surface);
+        hg.fit = Some(fit);
+        hg.max_deviation = max_deviation;
+        for &t in &moved {
+            owner[t] = h as i64;
+        }
+        adopted += 1;
+    }
+    renumber(&mut groups, owner);
+    (groups, adopted)
+}
+
+/// Every group takes the simplest type holding it exactly (every vertex within the tolerance (Mesh::exact), every
+/// facet facing along it), of a plausible size when its own is, when that is simpler than its own: a piece of a
+/// cylinder painted on its own can fit a torus closely too, and then never joins the rest of its cylinder. Returns
+/// how many groups changed type.
+pub fn simplest_types(mesh: &Mesh, groups: &mut [Group], watch: &Watch) -> usize {
+    let tol = mesh.exact();
+    let found = par_map(groups.len(), |i| {
+        if watch.cancelled() {
+            return None;
+        }
+        let g = &groups[i];
+        let own = g.kind?.rank();
+        // a supergroup's members keep its surface's type
+        if own == 0 || g.tris.len() < 3 || g.supergroup.is_some() {
+            return None;
+        }
+        // of a plausible size (implausible) when its own is: a narrow strip of a surface is held by a simpler one
+        // wider than the part too, tilted and further off. A group already on a surface that large (a real arc wider
+        // than the part) may still take a simpler one
+        let at = mesh.centroids[g.tris[0]];
+        let plausible_own = g.fit.is_some_and(|f| !implausible(&f.surface, at, mesh.diagonal));
+        Kind::ALL[..own].iter().find_map(|&k| {
+            let s = fit_region_as(k, &g.tris, mesh)?.surface;
+            (holds(&g.tris, mesh, &s, tol) && !(plausible_own && implausible(&s, at, mesh.diagonal))).then_some(s)
+        })
+    });
+    let mut changed = 0;
+    for (g, s) in groups.iter_mut().zip(found) {
+        let Some(s) = s else { continue };
+        let (fit, max_deviation) = fit_on(&g.tris, mesh, &s);
+        g.kind = Some(s.kind());
+        g.fit = Some(fit);
+        g.max_deviation = max_deviation;
+        g.typed_by = "simplest: the simplest type holding it exactly";
+        changed += 1;
+    }
+    changed
+}
+
+/// A surface no CAD face of the part is likely on: a radius past the part's diagonal (a cylinder, a sphere, either
+/// radius of a torus) or a cone's apex further than that from `at`. Fitted to a few facets or to a coarse mesh, a
+/// torus or cone can bend that little and hold them closely: 00002498_000's octagonal holes of radius 6.35, painted
+/// as tori of radii 1360 and 1354.
+fn implausible(s: &Surface, at: V3, diagonal: f64) -> bool {
+    match *s {
+        Surface::Plane { .. } => false,
+        Surface::Cylinder { radius, .. } | Surface::Sphere { radius, .. } => radius > diagonal,
+        Surface::Torus { major, minor, .. } => major > diagonal || minor > diagonal,
+        Surface::Cone { apex, .. } => norm(sub(apex, at)) > diagonal,
+    }
+}
+
+/// Every group on an implausible surface takes the simplest plausible type, simpler than its own, holding it within the tolerance
+/// (Mesh::exact), its facets facing along it as a coarse mesh of it does, though the implausible one held it
+/// closer: a cylinder of the hole's radius rather than a torus of a thousand. Only types change, no facet moves.
+/// Groups in a supergroup keep its surface. Returns how many groups changed type.
+pub fn plausible_types(mesh: &Mesh, groups: &mut [Group]) -> usize {
+    use super::supergroup::{faces_along_coarse, worst_distance};
+    let tol = mesh.exact();
+    let found = par_map(groups.len(), |i| {
+        let g = &groups[i];
+        let fit = g.fit?;
+        if g.supergroup.is_some() || g.tris.len() < 3 {
+            return None;
+        }
+        let at = mesh.centroids[g.tris[0]];
+        if !implausible(&fit.surface, at, mesh.diagonal) {
+            return None;
+        }
+        // only a simpler type: a real arc may be wider than the part (00008022_013: cylinders of radius 228 on a
+        // diagonal of 211), and no torus is a better account of it
+        Kind::ALL[..fit.surface.kind().rank()].iter().find_map(|&k| {
+            let s = fit_region_as(k, &g.tris, mesh)?.surface;
+            (!implausible(&s, at, mesh.diagonal) && worst_distance(&g.tris, mesh, &s, tol) <= tol && faces_along_coarse(&g.tris, mesh, &s))
+                .then_some(s)
+        })
+    });
+    let mut changed = 0;
+    for (g, s) in groups.iter_mut().zip(found) {
+        let Some(s) = s else { continue };
+        let (fit, max_deviation) = fit_on(&g.tris, mesh, &s);
+        g.kind = Some(s.kind());
+        g.fit = Some(fit);
+        g.max_deviation = max_deviation;
+        g.typed_by = "plausible: the simplest type of a plausible size holding it";
+        changed += 1;
+    }
+    changed
+}
+
+/// The simplest analytic surface holding all of `tris` but a few facets exactly (fitted to all, then again without
+/// the facets that stick out), and those facets: at most AT_MOST of them, and at least one.
+fn all_but_a_few(tris: &[usize], mesh: &Mesh, tol: f64) -> Option<(Surface, Vec<usize>)> {
+    let off = |s: &Surface| -> Vec<usize> { tris.iter().copied().filter(|&t| !holds(&[t], mesh, s, tol)).collect() };
+    let most = (AT_MOST * tris.len() as f64) as usize;
+    Kind::ALL.into_iter().find_map(|k| {
+        let first = fit_region_as(k, tris, mesh)?.surface;
+        let out = off(&first);
+        if out.is_empty() || out.len() > most {
+            return None;
+        }
+        let rest: Vec<usize> = tris.iter().copied().filter(|t| !out.contains(t)).collect();
+        let s = fit_region_as(k, &rest, mesh)?.surface;
+        let out = off(&s);
+        (!out.is_empty() && out.len() <= most).then_some((s, out))
+    })
+}
+
+/// A group without an exact surface that is one exact surface but for a few facets, which belong to a neighbouring
+/// extrusion (gear50mm: a flank that took a strip of the root face past the end of the root's profile), gives them
+/// to it: the neighbour, refitted with them, is still an extrusion holding every vertex exactly, and the group takes
+/// its surface. Groups in a supergroup are left alone; ids do not change. Returns how many groups were refined.
+pub fn give_to_extrusions(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], watch: &Watch) -> usize {
+    use super::freeform::{FreeformKind, extrusion};
+    let tol = mesh.exact();
+    let mut refined = 0;
+    for gi in 0..groups.len() {
+        if watch.cancelled() {
+            break;
+        }
+        let g = &groups[gi];
+        if (has_surface(g) && g.max_deviation <= tol) || g.supergroup.is_some() || g.tris.len() < 4 {
+            continue;
+        }
+        // only an extrusion next to it can take facets: without one, nothing to fit
+        let next_to_one = g.tris.iter().any(|&t| {
+            mesh.adjacency[t].iter().any(|e| {
+                let h = owner[e.neighbor];
+                h >= 0 && h as usize != gi && groups[h as usize].freeform.as_ref().is_some_and(|f| f.kind == FreeformKind::Extrusion)
+            })
+        });
+        if !next_to_one {
+            continue;
+        }
+        let Some((surface, out)) = all_but_a_few(&g.tris, mesh, tol) else {
+            continue;
+        };
+        // neighbouring extrusions next to those facets
+        let near =
+            next_to(mesh, owner, &out, gi).into_iter().filter(|&h| groups[h].freeform.as_ref().is_some_and(|f| f.kind == FreeformKind::Extrusion));
+        for h in near {
+            let mut tris = groups[h].tris.clone();
+            tris.extend(&out);
+            tris.sort_unstable();
+            let Some((f, worst)) = extrusion(&tris, mesh) else {
+                continue;
+            };
+            if !(worst <= tol) {
+                continue;
+            }
+            let rest: Vec<usize> = groups[gi].tris.iter().copied().filter(|t| !out.contains(t)).collect();
+            let (fit, max_deviation) = fit_on(&rest, mesh, &surface);
+            let g = &mut groups[gi];
+            g.tris = rest;
+            g.kind = Some(surface.kind());
+            g.fit = Some(fit);
+            g.max_deviation = max_deviation;
+            g.freeform = None;
+            g.typed_by = "refined: facets given to the extrusion they belong to";
+            for &t in &out {
+                owner[t] = h as i64;
+            }
+            let hg = &mut groups[h];
+            hg.tris = tris;
+            hg.freeform = Some(f);
+            hg.max_deviation = worst;
+            refined += 1;
+            break;
+        }
+    }
+    refined
+}
+
+/// A region is regrown into at most this many pieces, each at least PIECE_SHARE of its area and PIECE_MIN facets,
+/// together at least REGROWN of it; anything else is a freeform face, left alone.
+const MAX_PIECES: usize = 3;
+const PIECE_SHARE: f64 = 0.03;
+const PIECE_MIN: usize = 8;
+const REGROWN: f64 = 0.95;
+/// The patches (facets round a seed) a piece's candidate surfaces are fitted to.
+const PATCHES: [usize; 3] = [4, 8, 16];
+/// Refit-and-grow rounds of a piece.
+const GROW_ROUNDS: usize = 4;
+/// Seeds whose patches give no piece a region may have before it is left as it is.
+const MISSES: usize = 2;
+/// Directions round an axis closer than this (degrees) are one.
+const ANGLE_STEP: f64 = 0.2;
+/// A cylinder, cone or torus piece needs vertices in this many directions round its axis (determined).
+const MIN_DIRECTIONS: usize = 6;
+/// The directions a cylinder of a radius the part already has needs (determined): four lines, one more than a circle
+/// needs, so the fit is checked.
+const KNOWN_DIRECTIONS: usize = 4;
+
+/// `n` facets of `free` round `seed`, grown smoothest edge first: the facet across the gentlest edge from the patch
+/// joins next, so on a coarse cylinder the patch runs along its strips before it crosses into a chamfer.
+fn patch(mesh: &Mesh, seed: usize, free: &[bool], n: usize) -> Vec<usize> {
+    let mut out = vec![seed];
+    while out.len() < n {
+        let next = out
+            .iter()
+            .flat_map(|&t| mesh.adjacency[t].iter())
+            .filter(|e| free[e.neighbor] && !out.contains(&e.neighbor))
+            .min_by(|a, b| a.angle.total_cmp(&b.angle).then(a.neighbor.cmp(&b.neighbor)));
+        match next {
+            Some(e) => out.push(e.neighbor),
+            None => break,
+        }
+    }
+    out
+}
+
+/// How many distinct directions round the axis of `s` (cylinder, cone, torus) the vertices of `piece` lie in, to
+/// ANGLE_STEP; None for a surface with no axis.
+fn around_axis(mesh: &Mesh, piece: &[usize], s: &Surface) -> Option<usize> {
+    let (axis, at) = match *s {
+        Surface::Cylinder { axis, point, .. } => (axis, point),
+        Surface::Cone { axis, apex, .. } => (axis, apex),
+        Surface::Torus { axis, center, .. } => (axis, center),
+        _ => return None,
+    };
+    let (u, v) = (perp(axis), cross(axis, perp(axis)));
+    let mut ang: Vec<f64> = piece
+        .iter()
+        .flat_map(|&t| (0..3).map(move |k| mesh.corner(t, k)))
+        .map(|q| {
+            let d = sub(q, at);
+            dot(d, v).atan2(dot(d, u))
+        })
+        .collect();
+    ang.sort_by(f64::total_cmp);
+    let step = ANGLE_STEP.to_radians();
+    let mut n = 0;
+    let mut last = f64::NEG_INFINITY;
+    for &a in &ang {
+        if a - last > step {
+            n += 1;
+        }
+        last = a;
+    }
+    // round the circle: the first and last directions one where they meet across the atan2 seam at ±180°
+    if n > 1 && ang[0] + std::f64::consts::TAU - last <= step {
+        n -= 1;
+    }
+    Some(n)
+}
+
+/// A piece pins its surface down: a cylinder, cone or torus needs vertices in at least MIN_DIRECTIONS directions
+/// round its axis. A gear's flank a few facets wide has three to five, and a circle through them fits exactly
+/// whatever the flank's shape; a coarse hole has one per facet strip. A cylinder of a radius the part's own pinned
+/// cylinders have (`radii`, known_radii) needs only KNOWN_DIRECTIONS: a short arc of a radius used elsewhere on the
+/// part is that radius again, not a circle that happens to fit.
+fn determined(mesh: &Mesh, piece: &[usize], s: &Surface, radii: &[f64], tol: f64) -> bool {
+    around_axis(mesh, piece, s).is_none_or(|n| {
+        n >= MIN_DIRECTIONS
+            || (n >= KNOWN_DIRECTIONS && matches!(*s, Surface::Cylinder { radius, .. } if radii.iter().any(|r| (r - radius).abs() <= tol)))
+    })
+}
+
+/// The radii of the exact cylinders the part has, each pinned down by its own facets (MIN_DIRECTIONS round its axis).
+fn known_radii(mesh: &Mesh, groups: &[Group], tol: f64) -> Vec<f64> {
+    groups
+        .iter()
+        .filter(|g| g.max_deviation <= tol)
+        .filter_map(|g| match g.fit?.surface {
+            s @ Surface::Cylinder { radius, .. } if around_axis(mesh, &g.tris, &s).is_some_and(|n| n >= MIN_DIRECTIONS) => Some(radius),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The facets of `free` joined to `seed` through facets `s` holds exactly.
+fn held_piece(mesh: &Mesh, s: &Surface, seed: usize, free: &[bool], tol: f64) -> Vec<usize> {
+    let mut piece = vec![seed];
+    let mut seen = std::collections::HashSet::from([seed]);
+    let mut i = 0;
+    while i < piece.len() {
+        for e in &mesh.adjacency[piece[i]] {
+            let n = e.neighbor;
+            if free[n] && seen.insert(n) && holds(&[n], mesh, s, tol) {
+                piece.push(n);
+            }
+        }
+        i += 1;
+    }
+    piece.sort_unstable();
+    piece
+}
+
+/// Splits a region into a few exact pieces, or None. From the largest facet not yet placed, every type is fitted to
+/// the patches round it; the fit holding the largest connected piece through the seed takes it, refitted to it and
+/// grown again while that holds it and grows (GROW_ROUNDS). A seed whose best piece is too small (PIECE_SHARE, PIECE_MIN) is passed over, and more
+/// than MISSES of them, or too many pieces, end the attempt, so a freeform face costs a few fits. Returns the
+/// pieces and the facets left.
+fn split_exact(
+    mesh: &Mesh,
+    region: &[usize],
+    around: &[Surface],
+    radii: &[f64],
+    tol: f64,
+    cover: f64,
+    max_misses: usize,
+    watch: &Watch,
+) -> Option<(Vec<(Vec<usize>, Surface)>, Vec<usize>)> {
+    let area = |p: &[usize]| p.iter().map(|&t| mesh.areas[t]).sum::<f64>();
+    let total = area(region);
+    let mut free = vec![false; mesh.count];
+    for &t in region {
+        free[t] = true;
+    }
+    let mut order = region.to_vec();
+    order.sort_by(|&a, &b| mesh.areas[b].total_cmp(&mesh.areas[a]).then(a.cmp(&b)));
+    let mut pieces: Vec<(Vec<usize>, Surface)> = Vec::new();
+    let mut covered = 0.0;
+    let mut misses = 0;
+    for &seed in &order {
+        if watch.cancelled() {
+            return None;
+        }
+        if !free[seed] {
+            continue;
+        }
+        // past REGROWN the region is settled: pieces still found are kept, the attempt no longer fails
+        let settled = covered >= cover * total;
+        if pieces.len() == MAX_PIECES {
+            if settled {
+                break;
+            }
+            return None;
+        }
+        let mut best: Option<(f64, Vec<usize>, Surface)> = None;
+        // a neighbouring face's surface: a sliver of it painted with the region
+        for s in around {
+            if holds(&[seed], mesh, s, tol) {
+                let piece = held_piece(mesh, s, seed, &free, tol);
+                if !determined(mesh, &piece, s, radii, tol) {
+                    continue;
+                }
+                let a = area(&piece);
+                if best.as_ref().is_none_or(|(b, _, _)| a > b * (1.0 + 1e-9)) {
+                    best = Some((a, piece, *s));
+                }
+            }
+        }
+        for n in PATCHES {
+            let p = patch(mesh, seed, &free, n);
+            if p.len() < n {
+                continue;
+            }
+            // a torus only on the largest patch: fitted to a few facets it holds them whatever the face
+            let kinds = if n == PATCHES[PATCHES.len() - 1] { &Kind::ALL[..] } else { &Kind::ALL[..4] };
+            for &k in kinds {
+                let Some(f) = fit_region_as(k, &p, mesh) else {
+                    continue;
+                };
+                if !holds(&p, mesh, &f.surface, tol) {
+                    continue;
+                }
+                let piece = held_piece(mesh, &f.surface, seed, &free, tol);
+                if !determined(mesh, &piece, &f.surface, radii, tol) {
+                    continue;
+                }
+                let a = area(&piece);
+                if best.as_ref().is_none_or(|(b, _, _)| a > b * (1.0 + 1e-9)) {
+                    best = Some((a, piece, f.surface));
+                }
+            }
+        }
+        let Some((a, piece, s)) = best.filter(|(a, p, _)| p.len() >= PIECE_MIN && (settled || *a >= PIECE_SHARE * total)) else {
+            // the seed may sit where two faces meet: the next one, a few times
+            misses += 1;
+            if misses > max_misses {
+                if settled {
+                    break;
+                }
+                return None;
+            }
+            continue;
+        };
+        // refitted to the piece and grown again while it grows: a patch's fit reaches only so far
+        let (mut a, mut piece, mut s) = (a, piece, s);
+        for _ in 0..GROW_ROUNDS {
+            let Some(r) = fit_region_as(s.kind(), &piece, mesh).map(|f| f.surface) else {
+                break;
+            };
+            if !holds(&piece, mesh, &r, tol) {
+                break;
+            }
+            let more = held_piece(mesh, &r, seed, &free, tol);
+            s = r;
+            if more.len() <= piece.len() {
+                break;
+            }
+            a = area(&more);
+            piece = more;
+        }
+        for &t in &piece {
+            free[t] = false;
+        }
+        covered += a;
+        pieces.push((piece, s));
+    }
+    if covered < cover * total {
+        return None;
+    }
+    let left: Vec<usize> = region.iter().copied().filter(|&t| free[t]).collect();
+    Some((pieces, left))
+}
+
+/// The groups with an exact analytic surface next to `tris` (of group `gi`).
+fn exact_near(mesh: &Mesh, groups: &[Group], owner: &[i64], tris: &[usize], gi: usize) -> Vec<usize> {
+    let tol = mesh.exact();
+    let mut near = next_to(mesh, owner, tris, gi);
+    near.retain(|&h| groups[h].fit.is_some() && groups[h].max_deviation <= tol);
+    near
+}
+
+/// The groups owning a facet next to `tris`, but `gi`, in order.
+pub(crate) fn next_to(mesh: &Mesh, owner: &[i64], tris: &[usize], gi: usize) -> Vec<usize> {
+    let mut near: Vec<usize> = tris
+        .iter()
+        .flat_map(|&t| mesh.adjacency[t].iter().map(|e| owner[e.neighbor]))
+        .filter(|&o| o >= 0 && o as usize != gi)
+        .map(|o| o as usize)
+        .collect();
+    near.sort_unstable();
+    near.dedup();
+    near
+}
+
+/// Each facet of `part` (of group `gi`) on the surface of an exact analytic neighbour: the neighbour taking it, found
+/// from the neighbours across the part (a facet next to a neighbour, or to a facet of the part already going to
+/// it); None unless every facet has one. Where a ball joins two tubes, the facets round the corner lie one on each
+/// of the three surfaces, and no one of them holds them all.
+fn facet_by_facet(mesh: &Mesh, groups: &[Group], owner: &[i64], part: &[usize], gi: usize, tol: f64) -> Option<BTreeMap<usize, usize>> {
+    let near = exact_near(mesh, groups, owner, part, gi);
+    let mut taker: BTreeMap<usize, usize> = BTreeMap::new();
+    loop {
+        let before = taker.len();
+        for &t in part {
+            if taker.contains_key(&t) {
+                continue;
+            }
+            let h = mesh.adjacency[t].iter().find_map(|e| {
+                let n = e.neighbor;
+                let h = match taker.get(&n) {
+                    Some(&h) => h,
+                    None if owner[n] >= 0 && near.contains(&(owner[n] as usize)) => owner[n] as usize,
+                    None => return None,
+                };
+                groups[h].fit.is_some_and(|f| holds(&[t], mesh, &f.surface, tol)).then_some(h)
+            });
+            if let Some(h) = h {
+                taker.insert(t, h);
+            }
+        }
+        if taker.len() == part.len() {
+            return Some(taker);
+        }
+        if taker.len() == before {
+            return None;
+        }
+    }
+}
+
+/// Groups with no surface (no analytic fit, no fitted freeform surface) are painted again from their edges: each
+/// facet on the surface of an exact analytic neighbour goes to it, growing inwards from the neighbours (a facet next
+/// to a neighbour, or to a facet already going to it), and only the facets none takes stay with the group. A face
+/// growth left with no surface is often its neighbours' facets and a little no surface holds. Groups in a
+/// supergroup keep theirs; a group given away entirely is left empty, for the caller to drop. Returns how many
+/// groups gave facets away.
+pub fn repaint_patches(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], watch: &Watch) -> usize {
+    let tol = mesh.exact();
+    let mut repainted = 0;
+    for gi in 0..groups.len() {
+        if watch.cancelled() {
+            break;
+        }
+        let g = &groups[gi];
+        if g.fit.is_some() || g.freeform.as_ref().is_some_and(|f| f.surface.is_some()) || g.supergroup.is_some() || g.tris.is_empty() {
+            continue;
+        }
+        let part = g.tris.clone();
+        let near = exact_near(mesh, groups, owner, &part, gi);
+        let mut taker: BTreeMap<usize, usize> = BTreeMap::new();
+        loop {
+            let before = taker.len();
+            for &t in &part {
+                if taker.contains_key(&t) {
+                    continue;
+                }
+                let h = mesh.adjacency[t].iter().find_map(|e| {
+                    let n = e.neighbor;
+                    let h = match taker.get(&n) {
+                        Some(&h) => h,
+                        None if owner[n] >= 0 && near.contains(&(owner[n] as usize)) => owner[n] as usize,
+                        None => return None,
+                    };
+                    groups[h].fit.is_some_and(|f| holds(&[t], mesh, &f.surface, tol)).then_some(h)
+                });
+                if let Some(h) = h {
+                    taker.insert(t, h);
+                }
+            }
+            if taker.len() == before {
+                break;
+            }
+        }
+        if taker.is_empty() {
+            continue;
+        }
+        hand_over(mesh, groups, owner, &taker);
+        groups[gi].tris.retain(|t| !taker.contains_key(t));
+        // what stays may be one surface of its own, its neighbours' facets now gone: the simplest that holds it
+        let rest = &groups[gi].tris;
+        if let Some(&at) = rest.first() {
+            let at = mesh.centroids[at];
+            let fit = Kind::ALL.iter().find_map(|&k| {
+                let f = fit_region_as(k, rest, mesh)?;
+                (holds(rest, mesh, &f.surface, tol) && !implausible(&f.surface, at, mesh.diagonal) && determined(mesh, rest, &f.surface, &[], tol))
+                    .then_some(f.surface)
+            });
+            if let Some(surface) = fit {
+                let (fit, max_deviation) = fit_on(rest, mesh, &surface);
+                let g = &mut groups[gi];
+                (g.kind, g.fit, g.max_deviation, g.freeform) = (Some(surface.kind()), Some(fit), max_deviation, None);
+                g.typed_by = "painted again: what its neighbours did not take is one surface";
+            }
+        }
+        repainted += 1;
+    }
+    repainted
+}
+
+/// SURFACES NOT PINNED DOWN, GIVEN BACK. A curved group whose vertices lie in too few directions round its axis
+/// (determined) is exact on a circle that only happens to fit them: across a coarse thin rib with a fillet on each
+/// edge, a wide cylinder through the outer chords of both fillets and the strip of the top between them holds them
+/// all exactly. When its exact neighbours' surfaces hold every one of its facets, growing in from them (a facet next
+/// to a neighbour, or to a facet already going to it, its corners on the neighbour's surface and facing across it as
+/// a coarse mesh's facets do), it is given to them whole; otherwise it keeps them all. Groups in a supergroup keep
+/// theirs. Returns how many groups were given away (left empty, for the caller to drop).
+pub fn give_back_undetermined(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], watch: &Watch) -> usize {
+    use super::supergroup::faces_along_coarse;
+    let tol = mesh.exact();
+    let radii = known_radii(mesh, groups, tol);
+    let mut given = 0;
+    for gi in 0..groups.len() {
+        if watch.cancelled() {
+            break;
+        }
+        let g = &groups[gi];
+        let Some(s) = g.fit.map(|f| f.surface) else { continue };
+        if g.supergroup.is_some()
+            || g.tris.is_empty()
+            || !matches!(s, Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Torus { .. })
+            || determined(mesh, &g.tris, &s, &radii, tol)
+        {
+            continue;
+        }
+        let part = g.tris.clone();
+        let mut near = next_to(mesh, owner, &part, gi);
+        near.retain(|&h| groups[h].fit.is_some() && groups[h].max_deviation <= tol && !groups[h].tris.is_empty());
+        let mut taker: BTreeMap<usize, usize> = BTreeMap::new();
+        loop {
+            let before = taker.len();
+            for &t in &part {
+                if taker.contains_key(&t) {
+                    continue;
+                }
+                let h = mesh.adjacency[t].iter().find_map(|e| {
+                    let n = e.neighbor;
+                    let h = match taker.get(&n) {
+                        Some(&h) => h,
+                        None if owner[n] >= 0 && near.contains(&(owner[n] as usize)) => owner[n] as usize,
+                        None => return None,
+                    };
+                    groups[h]
+                        .fit
+                        .is_some_and(|f| worst_distance(&[t], mesh, &f.surface, tol) <= tol && faces_along_coarse(&[t], mesh, &f.surface))
+                        .then_some(h)
+                });
+                if let Some(h) = h {
+                    taker.insert(t, h);
+                }
+            }
+            if taker.len() == before {
+                break;
+            }
+        }
+        if taker.len() < part.len() {
+            continue;
+        }
+        hand_over(mesh, groups, owner, &taker);
+        groups[gi].tris.clear();
+        given += 1;
+    }
+    given
+}
+
+/// FILLETS. CAD meshes a small fillet with a few chords of its arc, and its vertices on a few lines along it pin no
+/// cylinder down by themselves: three lines lie on some circle whatever their shape (determined). The faces it
+/// joins do: the arc is tangent to both, so its axis runs along both planes, its centre lies on the line midway
+/// between them, and only its radius is left, which every vertex of it gives. A group with no surface is split into
+/// its flat strips (connected facets facing one way, each on its plane) and, between any two faces round or in it
+/// (its strips, or exact planes beside it), the facets facing between them that reach both: when one radius puts
+/// every vertex of those on the cylinder tangent to both faces, and some vertex lies off both faces (so they are no
+/// single chamfer), they become that cylinder. The strips left become planes. Returns how many groups were split.
+pub fn fillet_patches(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64], watch: &Watch) -> usize {
+    let tol = mesh.exact();
+    let mut split = 0;
+    for gi in 0..groups.len() {
+        if watch.cancelled() {
+            break;
+        }
+        let g = &groups[gi];
+        if g.fit.is_some() || g.freeform.as_ref().is_some_and(|f| f.surface.is_some()) || g.supergroup.is_some() || g.tris.len() < 4 {
+            continue;
+        }
+        let Some(pieces) = fillet_pieces(mesh, groups, owner, gi, tol) else {
+            continue;
+        };
+        let painted = groups[gi].painted;
+        for (k, (tris, s)) in pieces.into_iter().enumerate() {
+            let (fit, max_deviation) = fit_on(&tris, mesh, &s);
+            let typed_by = match s {
+                Surface::Cylinder { .. } => "fillet: chords of an arc tangent to the faces it joins",
+                _ => "fillet: a flat strip beside a fillet",
+            };
+            let id = if k == 0 { gi } else { groups.len() };
+            for &t in &tris {
+                owner[t] = id as i64;
+            }
+            let group = Group { id, tris, painted, kind: Some(s.kind()), fit: Some(fit), max_deviation, typed_by, supergroup: None, freeform: None };
+            if k == 0 {
+                groups[gi] = group;
+            } else {
+                groups.push(group);
+            }
+        }
+        split += 1;
+    }
+    split
+}
+
+/// chord_fillets: a group of at most this many facets beside a strip may be an end of its fillet...
+const CHORD_END: usize = 6;
+/// ... and at most this many such groups, beside it or beside each other.
+const CHORD_GROUPS: usize = 8;
+
+/// A FILLET OF ONE CHORD. A mesher may cut a long small fillet with a single chord along its whole length, its arc
+/// showing only at its ends, where a few facets (some cut across the chords) take a vertex in the middle of the arc:
+/// painted, the chord is a flat strip (a plane group, perhaps in a supergroup with another chord it happens to be
+/// coplanar with), and its ends are a few facets of their own, with no surface or a wrong one. The strip's two lines
+/// alone are any chamfer's. The faces it joins pin the fillet down as for fillet_patches: an exact plane group facing
+/// one way, between two exact planes beside it that it touches, becomes the cylinder tangent to both that holds every
+/// vertex of it and of one of the small groups (at most CHORD_END facets, CHORD_GROUPS of them beside it or beside each
+/// other) with some vertex off both planes, and takes the facets of those groups that lie on that cylinder facing as
+/// it does, reached from the strip through each other. A group left with facets keeps its surface; groups that change
+/// type leave their supergroups (`supergroup` None, for the caller); those emptied are left for the caller to drop.
+/// Returns how many fillets were found.
+pub fn chord_fillets(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], watch: &Watch) -> usize {
+    let tol = mesh.exact();
+    let same = (0.1f64).to_radians().cos();
+    let facing = |f: &[usize]| f.iter().fold([0.0; 3], |a, &t| add(a, scale(mesh.normals[t], mesh.areas[t])));
+    // an exact plane group's plane, its normal facing as its facets do
+    let wall = |g: &Group| match g.fit.map(|f| f.surface) {
+        Some(Surface::Plane { origin, normal }) if g.max_deviation <= tol => {
+            Some((origin, if dot(normal, facing(&g.tris)) < 0.0 { scale(normal, -1.0) } else { normal }))
+        }
+        _ => None,
+    };
+    let mut found = 0;
+    for si in 0..groups.len() {
+        if watch.cancelled() {
+            break;
+        }
+        let g = &groups[si];
+        if g.tris.len() <= CHORD_END {
+            continue;
+        }
+        let (Some((_, sn)), Some(&t0)) = (wall(g), g.tris.first()) else { continue };
+        if g.tris.iter().any(|&t| !mesh.degenerate[t] && dot(mesh.normals[t], mesh.normals[t0]) < same) {
+            continue;
+        }
+        // the small groups beside it, and those beside them
+        let small = |h: usize| h != si && !groups[h].tris.is_empty() && groups[h].tris.len() <= CHORD_END;
+        let mut ends: Vec<usize> = next_to(mesh, owner, &g.tris, si).into_iter().filter(|&h| small(h)).collect();
+        if ends.is_empty() {
+            continue;
+        }
+        let mut i = 0;
+        while i < ends.len() && ends.len() <= CHORD_GROUPS {
+            for h in next_to(mesh, owner, &groups[ends[i]].tris, ends[i]) {
+                if small(h) && !ends.contains(&h) {
+                    ends.push(h);
+                }
+            }
+            i += 1;
+        }
+        if ends.len() > CHORD_GROUPS {
+            continue;
+        }
+        // the faces it joins: exact planes beside it, the widest pair first
+        let walls: Vec<(usize, V3, V3)> = next_to(mesh, owner, &g.tris, si)
+            .into_iter()
+            .filter(|h| !ends.contains(h))
+            .filter_map(|h| wall(&groups[h]).map(|(o, n)| (h, o, n)))
+            .collect();
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+        for a in 0..walls.len() {
+            for b in a + 1..walls.len() {
+                let angle = dot(walls[a].2, walls[b].2).clamp(-1.0, 1.0).acos();
+                if angle > FILLET_ANGLE && angle < std::f64::consts::PI - FILLET_ANGLE {
+                    pairs.push((angle, a, b));
+                }
+            }
+        }
+        pairs.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+        let mut fillet: Option<Surface> = None;
+        for (angle, a, b) in pairs {
+            let ((_, oa, na), (_, ob, nb)) = (walls[a], walls[b]);
+            let axis = normalize(cross(na, nb));
+            // the strip runs along the axis, facing between the two
+            let (x, y) = (dot(na, sn).clamp(-1.0, 1.0).acos(), dot(sn, nb).clamp(-1.0, 1.0).acos());
+            if dot(sn, axis).abs() > FILLET_TILT.sin() || !(x > FILLET_ANGLE / 2.0 && y > FILLET_ANGLE / 2.0 && x + y <= angle + FILLET_ANGLE / 2.0) {
+                continue;
+            }
+            fillet = ends.iter().find_map(|&h| {
+                let mut facets = groups[si].tris.clone();
+                facets.extend(groups[h].tris.iter().copied());
+                tangent_cylinder(mesh, &facets, (oa, na), (ob, nb), axis, tol)
+            });
+            if fillet.is_some() {
+                break;
+            }
+        }
+        let Some(s) = fillet else { continue };
+        // the ends' facets on it facing as the strip does, reached from the strip through each other
+        let mut taken: Vec<usize> = Vec::new();
+        let mut stack = groups[si].tris.clone();
+        let mut seen: BTreeMap<usize, ()> = stack.iter().map(|&t| (t, ())).collect();
+        while let Some(t) = stack.pop() {
+            for e in &mesh.adjacency[t] {
+                let u = e.neighbor;
+                let o = owner[u];
+                if seen.contains_key(&u) || o < 0 || !ends.contains(&(o as usize)) {
+                    continue;
+                }
+                seen.insert(u, ());
+                if on_cylinder(mesh, &[t0, u], &s, tol) {
+                    taken.push(u);
+                    stack.push(u);
+                }
+            }
+        }
+        let mut tris = groups[si].tris.clone();
+        tris.extend(taken.iter().copied());
+        tris.sort_unstable();
+        for &h in &ends {
+            let rest: Vec<usize> = groups[h].tris.iter().copied().filter(|t| tris.binary_search(t).is_err()).collect();
+            if rest.len() == groups[h].tris.len() {
+                continue;
+            }
+            let g = &mut groups[h];
+            if rest.is_empty() {
+                g.supergroup = None;
+            } else if let Some(f) = g.fit {
+                (g.fit, g.max_deviation) = {
+                    let (fit, dev) = fit_on(&rest, mesh, &f.surface);
+                    (Some(fit), dev)
+                };
+            }
+            g.tris = rest;
+        }
+        for &t in &tris {
+            owner[t] = si as i64;
+        }
+        let (fit, max_deviation) = fit_on(&tris, mesh, &s);
+        let g = &mut groups[si];
+        (g.tris, g.kind, g.fit, g.max_deviation, g.freeform, g.supergroup) = (tris, Some(Kind::Cylinder), Some(fit), max_deviation, None, None);
+        g.typed_by = "fillet: one chord along it, its arc showing at its ends";
+        found += 1;
+    }
+    found
+}
+
+/// coaxial_cylinders: a group exact on a surface of its own (a flat face whose edges happen to lie on the circle)
+/// may be a piece of a coarse cylinder only with at most this many facets...
+const COAXIAL_FACETS: usize = 8;
+/// ... whose vertices lie on at least this many lines round the axis (two are any flat chord's), apart by more
+/// than COAXIAL_APART radians.
+const COAXIAL_LINES: usize = 3;
+const COAXIAL_APART: f64 = std::f64::consts::PI / 180.0;
+
+/// A COARSE CYLINDER ON A KNOWN AXIS. A small hole meshed with a handful of uneven chords (some cut across them)
+/// pins no cylinder down by itself, and is painted as a few planes or a wrong torus. A hole is often coaxial with a
+/// cylinder that was found (a counterbore, a boss round it): that axis leaves only the radius, which every vertex
+/// gives. Groups with no surface or only doubtful on theirs, and small exact ones (at most COAXIAL_FACETS facets),
+/// whose every vertex lies at one distance from an exact cylinder's axis, joined to each other, become one cylinder on that axis when each facet faces across it, all one
+/// way, and their vertices lie on at least COAXIAL_LINES lines round it. The first group takes the rest, left empty
+/// for the caller to drop; groups that change type leave their supergroups (`supergroup` None). Returns how many
+/// cylinders were found.
+pub fn coaxial_cylinders(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], watch: &Watch) -> usize {
+    let tol = mesh.exact();
+    // the exact cylinders' axes, each once
+    let mut axes: Vec<(V3, V3)> = Vec::new();
+    for g in groups.iter() {
+        let Some(Surface::Cylinder { axis, point, .. }) = g.fit.map(|f| f.surface) else { continue };
+        if g.max_deviation > tol || g.tris.is_empty() {
+            continue;
+        }
+        let same = |&(a, p): &(V3, V3)| {
+            let d = sub(point, p);
+            dot(a, axis).abs() >= 1.0 - 1e-9 && norm(sub(d, scale(a, dot(d, a)))) <= tol
+        };
+        if !axes.iter().any(same) {
+            axes.push((axis, point));
+        }
+    }
+    let corners = |tris: &[usize]| -> Vec<V3> { tris.iter().flat_map(|&t| (0..3).map(move |k| mesh.corner(t, k))).collect() };
+    let mut found = 0;
+    for (axis, point) in axes {
+        if watch.cancelled() {
+            break;
+        }
+        let across = |v: V3| {
+            let d = sub(v, point);
+            sub(d, scale(axis, dot(d, axis)))
+        };
+        // the small groups at one distance from the axis, with that distance
+        // an exact cylinder on this axis is one of its own
+        let on_axis = |g: &Group| {
+            matches!(g.fit.map(|f| f.surface), Some(Surface::Cylinder { axis: a, point: p, .. })
+                if g.max_deviation <= tol && dot(a, axis).abs() >= 1.0 - 1e-9 && norm(across(p)) <= tol)
+        };
+        let mut radius: BTreeMap<usize, f64> = BTreeMap::new();
+        for (h, g) in groups.iter().enumerate() {
+            // a group exact on a surface of its own is a piece only when small; one with none, or only doubtful on
+            // its surface, has no face to lose
+            let exact = g.fit.is_some() && g.max_deviation <= tol;
+            if g.tris.is_empty() || (exact && g.tris.len() > COAXIAL_FACETS) || on_axis(g) {
+                continue;
+            }
+            let (lo, hi) = corners(&g.tris).into_iter().map(|v| norm(across(v))).fold((f64::INFINITY, 0.0f64), |(lo, hi), r| (lo.min(r), hi.max(r)));
+            if hi - lo <= tol && lo > tol {
+                radius.insert(h, 0.5 * (lo + hi));
+            }
+        }
+        // joined to each other at one distance: each set one cylinder, when its facets face across it
+        let mut done: BTreeMap<usize, ()> = BTreeMap::new();
+        let keys: Vec<usize> = radius.keys().copied().collect();
+        for h0 in keys {
+            if done.contains_key(&h0) {
+                continue;
+            }
+            let r0 = radius[&h0];
+            let mut set = vec![h0];
+            done.insert(h0, ());
+            let mut i = 0;
+            while i < set.len() {
+                for h in next_to(mesh, owner, &groups[set[i]].tris, set[i]) {
+                    if !done.contains_key(&h) && radius.get(&h).is_some_and(|&r| (r - r0).abs() <= tol) {
+                        done.insert(h, ());
+                        set.push(h);
+                    }
+                }
+                i += 1;
+            }
+            let mut tris: Vec<usize> = set.iter().flat_map(|&h| groups[h].tris.iter().copied()).collect();
+            tris.sort_unstable();
+            let verts = corners(&tris);
+            let (lo, hi) = verts.iter().map(|&v| norm(across(v))).fold((f64::INFINITY, 0.0f64), |(lo, hi), r| (lo.min(r), hi.max(r)));
+            let s = Surface::Cylinder { axis, point, radius: 0.5 * (lo + hi) };
+            if !on_cylinder(mesh, &tris, &s, tol) {
+                continue;
+            }
+            let mut lines: Vec<V3> = Vec::new();
+            for v in verts {
+                let u = normalize(across(v));
+                if !lines.iter().any(|&w| dot(u, w) >= COAXIAL_APART.cos()) {
+                    lines.push(u);
+                }
+            }
+            if lines.len() < COAXIAL_LINES {
+                continue;
+            }
+            set.sort_unstable();
+            let Some((&first, rest)) = set.split_first() else { continue };
+            for &h in rest {
+                groups[h].tris.clear();
+                groups[h].supergroup = None;
+            }
+            for &t in &tris {
+                owner[t] = first as i64;
+            }
+            let (fit, max_deviation) = fit_on(&tris, mesh, &s);
+            let g = &mut groups[first];
+            (g.tris, g.kind, g.fit, g.max_deviation, g.freeform, g.supergroup) = (tris, Some(Kind::Cylinder), Some(fit), max_deviation, None, None);
+            g.typed_by = "a coarse cylinder on the axis of a cylinder found";
+            found += 1;
+        }
+    }
+    found
+}
+
+/// continue_fillets: rounds of continuing (each piece found is continued in the next).
+const SPINE_ROUNDS: usize = 8;
+/// continued_torus: the bends and the radii (from just over the tube's to SPINE_REACH x it) its search starts from.
+const SPINE_BENDS: usize = 24;
+const SPINE_RADII: usize = 24;
+const SPINE_REACH: f64 = 1000.0;
+/// A torus continued needs this many facets and rows of vertices round its spine (fewer fit any bend).
+const SPINE_FACETS: usize = 3;
+/// A torus continued takes its facets this far (x its tube radius) off the piece it goes on from, at least.
+const SPINE_OFF: f64 = 0.5;
+/// continue_from: rings of loose facets round an end the torus is fitted to, at most.
+const SPINE_RINGS: usize = 6;
+/// ... and its rows reach this far round the tube (radians): a fillet's span its arc, while the facets beside a wide
+/// tube's rim, any narrow band, fit some gentle bend of it.
+const SPINE_SPAN: f64 = std::f64::consts::PI / 6.0;
+const SPINE_TYPED: &str = "fillet: continued along its spine from the piece beside it";
+
+/// A FILLET CONTINUED ALONG ITS SPINE. A fillet keeps its radius along its path, and the line of its centres (its
+/// spine) runs on smoothly from one piece to the next: a straight run is a cylinder, a bend a torus with that tube
+/// radius. A mesher may cut a small fillet with two or three rows across it, too few for a torus to be fitted by
+/// itself, and its bends are painted as patches, small planes and cones, while its straight runs are found. Where an
+/// exact cylinder or torus (more than COAXIAL_FACETS facets) meets such small or surfaceless groups at an end (the
+/// edges between them all at one point of its spine, within its radius), the torus going on from it passes through
+/// that point along the spine's direction with the same tube radius: only which way it bends and how far are left,
+/// found from those facets (their centres, one radius in from each, lie on its spine). When every vertex of the
+/// facets at the end lies on that torus, facing as it does, the facets on it reached from there (and any group all of
+/// whose facets lie on it: a ring meshed with one chord across, which a cone holds exactly) become that torus, a
+/// new group; the groups that gave facets keep their surfaces (empty ones are left for the caller to drop; those that
+/// change leave their supergroups). Facets of groups with no surface lying on the piece's own surface count as the
+/// piece's, and join it when a torus goes on from it. Each torus found
+/// is continued in turn. Where no torus goes on smoothly, one whose spine crosses the piece's at that point at an angle
+/// (two fillets meeting at a kink) is tried. Returns how many were found.
+pub fn continue_fillets(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64], watch: &Watch) -> usize {
+    let tol = mesh.exact();
+    let mut found = 0;
+    for _ in 0..SPINE_ROUNDS {
+        let mut more = 0;
+        let mut ki = 0;
+        while ki < groups.len() {
+            if watch.cancelled() {
+                return found;
+            }
+            if continue_from(mesh, groups, owner, ki, tol, watch) {
+                more += 1;
+            } else {
+                ki += 1;
+            }
+            if more > groups.len() {
+                break;
+            }
+        }
+        if more == 0 {
+            break;
+        }
+        found += more;
+    }
+    found
+}
+
+/// The point of a fillet piece's spine nearest `v`, and the spine's direction there.
+fn spine_at(s: &Surface, v: V3) -> Option<(V3, V3)> {
+    match *s {
+        Surface::Cylinder { axis, point, .. } => Some((add(point, scale(axis, dot(sub(v, point), axis))), axis)),
+        Surface::Torus { axis, center, major, .. } => {
+            let q = sub(v, center);
+            let r = sub(q, scale(axis, dot(q, axis)));
+            (norm(r) > 0.0).then(|| {
+                let u = normalize(r);
+                (add(center, scale(u, major)), normalize(cross(axis, u)))
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Every vertex of facet `t` within `tol` of `s`, the facet facing as `s` does on the side `side` (±1).
+fn on_facing(mesh: &Mesh, t: usize, s: &Surface, tol: f64, side: f64) -> bool {
+    !mesh.degenerate[t]
+        && (0..3).all(|k| s.distance(mesh.corner(t, k)).abs() <= tol)
+        && side * dot(mesh.normals[t], s.normal(mesh.centroids[t])) >= std::f64::consts::FRAC_1_SQRT_2
+}
+
+/// The torus of tube radius `rho` whose spine passes through `j` along `t` nearest every vertex of `facets` (the
+/// largest distance least), its centre `side` x the normal from each facet, with that distance; None if none.
+fn continued_torus(mesh: &Mesh, facets: &[usize], j: V3, t: V3, rho: f64, side: f64) -> Option<(Surface, f64)> {
+    let u = perp(t);
+    let w = cross(t, u);
+    let mut verts: Vec<V3> = facets.iter().flat_map(|&f| (0..3).map(move |k| mesh.corner(f, k))).collect();
+    verts.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2])));
+    verts.dedup();
+    let torus = |phi: f64, ln_r: f64| {
+        let n = add(scale(u, phi.cos()), scale(w, phi.sin()));
+        let major = ln_r.exp();
+        Surface::Torus { axis: normalize(cross(t, n)), center: add(j, scale(n, major)), major, minor: rho }
+    };
+    let worst = |s: &Surface| verts.iter().map(|&v| s.distance(v).abs()).fold(0.0, f64::max);
+    // where the facets' centres put the spine (`side` x the radius along each normal) says which way it bends;
+    // a coarse grid of bends and radii round that, then the best refined
+    let mut across = [0.0; 3];
+    for &f in facets {
+        let d = sub(add(mesh.centroids[f], scale(mesh.normals[f], side * rho)), j);
+        across = add(across, sub(d, scale(t, dot(d, t))));
+    }
+    let phi0 = if norm(across) > 0.0 { dot(across, w).atan2(dot(across, u)) } else { 0.0 };
+    let (mut phi, mut ln_r, mut best) = (phi0, (2.0 * rho).ln(), f64::INFINITY);
+    for a in 0..SPINE_BENDS {
+        let p = phi0 + std::f64::consts::TAU * a as f64 / SPINE_BENDS as f64;
+        for r in 0..SPINE_RADII {
+            let l = (1.05 * rho).ln() + (SPINE_REACH.ln() * r as f64 / (SPINE_RADII - 1) as f64);
+            let c = worst(&torus(p, l));
+            if c < best {
+                (phi, ln_r, best) = (p, l, c);
+            }
+        }
+    }
+    let mut step = std::f64::consts::TAU / SPINE_BENDS as f64;
+    let mut it = 0;
+    while it < 400 && step > 1e-10 {
+        it += 1;
+        let mut improved = false;
+        for (dp, dl) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let (p, l) = (phi + dp * step, ln_r + dl * step);
+            let c = worst(&torus(p, l));
+            if c < best {
+                (phi, ln_r, best) = (p, l, c);
+                improved = true;
+            }
+        }
+        if !improved {
+            step *= 0.5;
+        }
+    }
+    (ln_r.exp() > rho).then(|| (torus(phi, ln_r), best))
+}
+
+/// The torus of tube radius `rho` whose spine crosses the piece's (through `j` along `t`) in any direction (a fillet
+/// meeting the piece at a kink; where the two cross slides along the piece's spine, `j` being only near it) nearest
+/// every vertex of `facets` (the largest distance least), with that distance: the circle through `j` nearest the
+/// facets' centres (`side` x the radius along each normal) to start from, then refined; None if none.
+fn kinked_torus(mesh: &Mesh, facets: &[usize], j: V3, t: V3, rho: f64, side: f64) -> Option<(Surface, f64)> {
+    let pts: Vec<V3> = facets.iter().map(|&f| sub(add(mesh.centroids[f], scale(mesh.normals[f], side * rho)), j)).collect();
+    if pts.len() < 3 {
+        return None;
+    }
+    // the plane through j nearest them, and the circle in it through j nearest them: |p|^2 = 2 p.c
+    let mut m = [0.0; 6];
+    for p in &pts {
+        m = [m[0] + p[0] * p[0], m[1] + p[0] * p[1], m[2] + p[0] * p[2], m[3] + p[1] * p[1], m[4] + p[1] * p[2], m[5] + p[2] * p[2]];
+    }
+    let (_, vectors) = eigen3(m);
+    let a0 = normalize(vectors[0]);
+    let (u0, w0) = (perp(a0), cross(a0, perp(a0)));
+    let (mut sxx, mut sxy, mut syy, mut bx, mut by) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for p in &pts {
+        let (x, y) = (dot(*p, u0), dot(*p, w0));
+        let q = 0.5 * (x * x + y * y);
+        (sxx, sxy, syy, bx, by) = (sxx + x * x, sxy + x * y, syy + y * y, bx + q * x, by + q * y);
+    }
+    let det = sxx * syy - sxy * sxy;
+    if !(det.abs() > 0.0) {
+        return None;
+    }
+    let (cx, cy) = ((bx * syy - by * sxy) / det, (by * sxx - bx * sxy) / det);
+    let c0 = add(scale(u0, cx), scale(w0, cy));
+    if !(norm(c0) > rho) {
+        return None;
+    }
+    let mut verts: Vec<V3> = facets.iter().flat_map(|&f| (0..3).map(move |k| mesh.corner(f, k))).collect();
+    verts.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2])));
+    verts.dedup();
+    // the axis tilted by (p, q) off a0, the centre at angle r round it from c0's direction, the radius e^l, the
+    // crossing o x the tube's radius along the piece's spine from j
+    let torus = |x: [f64; 5]| {
+        let j = add(j, scale(t, x[4] * rho));
+        let axis = normalize(add(a0, add(scale(u0, x[0]), scale(w0, x[1]))));
+        let d0 = normalize(sub(c0, scale(axis, dot(c0, axis))));
+        let n = add(scale(d0, x[2].cos()), scale(cross(axis, d0), x[2].sin()));
+        let major = x[3].exp();
+        Surface::Torus { axis, center: add(j, scale(n, major)), major, minor: rho }
+    };
+    let worst = |s: &Surface| verts.iter().map(|&v| s.distance(v).abs()).fold(0.0, f64::max);
+    let mut x = [0.0, 0.0, 0.0, norm(c0).ln(), 0.0];
+    let mut best = worst(&torus(x));
+    let mut step = 0.1;
+    let mut it = 0;
+    while it < 800 && step > 1e-10 {
+        it += 1;
+        let mut improved = false;
+        for k in 0..5 {
+            for sign in [1.0, -1.0] {
+                let mut y = x;
+                y[k] += sign * step;
+                let c = worst(&torus(y));
+                if c < best {
+                    (x, best) = (y, c);
+                    improved = true;
+                }
+            }
+        }
+        if !improved {
+            step *= 0.5;
+        }
+    }
+    // least squares from there: the search on the largest distance stalls with five unknowns this coupled
+    let resid = |y: &[f64], out: &mut [f64]| {
+        let s = torus([y[0], y[1], y[2], y[3], y[4]]);
+        for (o, &v) in out.iter_mut().zip(&verts) {
+            *o = s.distance(v);
+        }
+    };
+    if let Some((y, _)) = super::fit::levenberg_marquardt(&x, verts.len(), &resid, &[1e-7; 5], 200)
+        && let [a, b, c, d, e] = y[..]
+    {
+        let c = worst(&torus([a, b, c, d, e]));
+        if c < best {
+            (x, best) = ([a, b, y[2], d, e], c);
+        }
+    }
+    (x[3].exp() > rho).then(|| (torus(x), best))
+}
+
+/// continue_fillets from group `ki`, at the first of its ends where a torus goes on; whether one did.
+fn continue_from(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64], ki: usize, tol: f64, watch: &Watch) -> bool {
+    let k = &groups[ki];
+    let Some(piece) = k.fit.map(|f| f.surface) else { return false };
+    let rho = match piece {
+        Surface::Cylinder { radius, .. } => radius,
+        Surface::Torus { minor, .. } => minor,
+        _ => return false,
+    };
+    if k.max_deviation > tol || k.tris.len() <= COAXIAL_FACETS || !(rho > tol) {
+        return false;
+    }
+    // the side of the facets the spine is on
+    let side_sum: f64 =
+        k.tris.iter().filter_map(|&f| spine_at(&piece, mesh.centroids[f]).map(|(p, _)| dot(mesh.normals[f], sub(p, mesh.centroids[f])))).sum();
+    let side = if side_sum >= 0.0 { 1.0 } else { -1.0 };
+    // the groups it may take facets from: small ones, and those with no surface or only doubtful on theirs (never a
+    // freeform face with a surface of its own)
+    let loose = |groups: &[Group], h: usize| {
+        let g = &groups[h];
+        let freeform = g.freeform.as_ref().is_some_and(|f| f.surface.is_some());
+        h != ki
+            && !g.tris.is_empty()
+            && g.typed_by != SPINE_TYPED
+            && !freeform
+            && (g.fit.is_none() || g.max_deviation > tol || g.tris.len() <= COAXIAL_FACETS)
+    };
+    // the facets of those with no surface lying on the piece's own surface count as the piece's (they join it when a
+    // torus goes on from it)
+    let piece_side = |t: usize| side * dot(mesh.normals[t], piece.normal(mesh.centroids[t])) <= 0.0;
+    let mut joined: Vec<usize> = Vec::new();
+    let mut stack = groups[ki].tris.clone();
+    while let Some(t) = stack.pop() {
+        for e in &mesh.adjacency[t] {
+            let u = e.neighbor;
+            let o = owner[u];
+            if o < 0 || o as usize == ki || !loose(groups, o as usize) || groups[o as usize].fit.is_some() || joined.contains(&u) {
+                continue;
+            }
+            let on = (0..3).all(|c| piece.distance(mesh.corner(u, c)).abs() <= tol)
+                && dot(mesh.normals[u], piece.normal(mesh.centroids[u])).abs() >= std::f64::consts::FRAC_1_SQRT_2;
+            if on && piece_side(u) == piece_side(t) {
+                joined.push(u);
+                stack.push(u);
+            }
+        }
+    }
+    joined.sort_unstable();
+    let in_piece = |f: usize| owner[f] == ki as i64 || joined.binary_search(&f).is_ok();
+    // its ends: the loose facets beside it, in pieces sharing edges
+    let beside: Vec<usize> = groups[ki]
+        .tris
+        .iter()
+        .chain(joined.iter())
+        .flat_map(|&t| mesh.adjacency[t].iter().map(|e| e.neighbor))
+        .filter(|&u| !in_piece(u) && owner[u] >= 0 && loose(groups, owner[u] as usize))
+        .collect::<std::collections::BTreeSet<usize>>()
+        .into_iter()
+        .collect();
+    let mut seen: BTreeMap<usize, ()> = BTreeMap::new();
+    for &c0 in &beside {
+        if watch.cancelled() {
+            return false;
+        }
+        if seen.contains_key(&c0) {
+            continue;
+        }
+        let mut end = vec![c0];
+        seen.insert(c0, ());
+        let mut i = 0;
+        while i < end.len() {
+            for e in &mesh.adjacency[end[i]] {
+                if beside.binary_search(&e.neighbor).is_ok() && !seen.contains_key(&e.neighbor) {
+                    seen.insert(e.neighbor, ());
+                    end.push(e.neighbor);
+                }
+            }
+            i += 1;
+        }
+        // where they meet the piece: one point of its spine
+        let mut at: Vec<(V3, V3)> = Vec::new();
+        for &f in &end {
+            for e in &mesh.adjacency[f] {
+                if !in_piece(e.neighbor) {
+                    continue;
+                }
+                for a in 0..3 {
+                    let v = mesh.corner(f, a);
+                    if (0..3).any(|b| mesh.corner(e.neighbor, b) == v)
+                        && let Some(p) = spine_at(&piece, v)
+                    {
+                        at.push(p);
+                    }
+                }
+            }
+        }
+        let Some(&(_, t0)) = at.first() else { continue };
+        let j = scale(at.iter().fold([0.0; 3], |s, (p, _)| add(s, *p)), 1.0 / at.len() as f64);
+        if at.iter().any(|(p, _)| norm(sub(*p, j)) > rho) {
+            continue;
+        }
+        let t = normalize(at.iter().fold([0.0; 3], |s, (_, d)| add(s, if dot(*d, t0) < 0.0 { scale(*d, -1.0) } else { *d })));
+        // the torus going on: fitted to the loose facets within SPINE_RINGS rings of the end, the facet furthest from
+        // the best fit dropped while none holds them (a smooth continuation first, else one at a kink)
+        let mut near = end.clone();
+        let mut from = 0;
+        for _ in 0..SPINE_RINGS {
+            let till = near.len();
+            for i in from..till {
+                for e in &mesh.adjacency[near[i]] {
+                    let o = owner[e.neighbor];
+                    if o >= 0 && !in_piece(e.neighbor) && loose(groups, o as usize) && !near.contains(&e.neighbor) {
+                        near.push(e.neighbor);
+                    }
+                }
+            }
+            from = till;
+        }
+        let mut got = None;
+        while near.len() >= SPINE_FACETS && !watch.cancelled() {
+            let smooth = continued_torus(mesh, &near, j, t, rho, side);
+            let fit = match smooth {
+                Some((s, w)) if w <= tol => Some((s, w)),
+                _ => {
+                    let kinked = kinked_torus(mesh, &near, j, t, rho, side);
+                    match (smooth, kinked) {
+                        (Some(a), Some(b)) => Some(if b.1 < a.1 { b } else { a }),
+                        (a, b) => a.or(b),
+                    }
+                }
+            };
+            let Some((s, w)) = fit else { break };
+            if w <= tol {
+                got = Some(s);
+                break;
+            }
+            let far = |f: usize| (0..3).map(|c| s.distance(mesh.corner(f, c)).abs()).fold(0.0, f64::max);
+            let Some(k) = (0..near.len()).max_by(|&a, &b| far(near[a]).total_cmp(&far(near[b]))) else { break };
+            near.remove(k);
+        }
+        let Some(torus) = got else {
+            continue;
+        };
+        let facing = if dot(mesh.normals[c0], torus.normal(mesh.centroids[c0])) >= 0.0 { 1.0 } else { -1.0 };
+        if !end.iter().all(|&f| on_facing(mesh, f, &torus, tol, facing)) {
+            continue;
+        }
+        // the facets on it reached from the end, and whole groups lying on it
+        let mut region: Vec<usize> = end.clone();
+        let mut whole: BTreeMap<usize, bool> = BTreeMap::new();
+        let mut i = 0;
+        while i < region.len() {
+            for e in &mesh.adjacency[region[i]] {
+                let u = e.neighbor;
+                let o = owner[u];
+                if o < 0 || in_piece(u) || region.contains(&u) {
+                    continue;
+                }
+                let h = o as usize;
+                if loose(groups, h) {
+                    if on_facing(mesh, u, &torus, tol, facing) {
+                        region.push(u);
+                    }
+                } else if !matches!(groups[h].fit.map(|f| f.surface), Some(Surface::Cylinder { .. } | Surface::Torus { .. }))
+                    && *whole.entry(h).or_insert_with(|| groups[h].tris.iter().all(|&f| on_facing(mesh, f, &torus, tol, facing)))
+                {
+                    let add: Vec<usize> = groups[h].tris.iter().copied().filter(|f| !region.contains(f)).collect();
+                    region.extend(add);
+                }
+            }
+            i += 1;
+        }
+        // a bend leaving the piece's surface (by SPINE_OFF x its radius: a narrow band beside a wide tube's rim stays near
+        // it, fitting some gentle bend of it), on enough facets and rows across the tube to pin the bend down
+        let off = region.iter().flat_map(|&f| (0..3).map(move |c| mesh.corner(f, c))).map(|v| piece.distance(v).abs()).fold(0.0, f64::max);
+        if region.len() < SPINE_FACETS || off < SPINE_OFF * rho {
+            continue;
+        }
+        let mut rows: Vec<V3> = Vec::new();
+        for &f in &region {
+            for c in 0..3 {
+                let v = mesh.corner(f, c);
+                if let Some((p, _)) = spine_at(&torus, v) {
+                    let r = normalize(sub(v, p));
+                    if !rows.iter().any(|&q| dot(q, r) >= COAXIAL_APART.cos()) {
+                        rows.push(r);
+                    }
+                }
+            }
+        }
+        let span = rows.iter().flat_map(|&a| rows.iter().map(move |&b| dot(a, b).clamp(-1.0, 1.0).acos())).fold(0.0, f64::max);
+        if rows.len() < SPINE_FACETS || span < SPINE_SPAN {
+            continue;
+        }
+        region.sort_unstable();
+        let painted = groups[owner[c0] as usize].painted;
+        if !joined.is_empty() {
+            give(mesh, groups, owner, &joined, ki);
+            for &f in &joined {
+                owner[f] = ki as i64;
+            }
+            let mut tris = groups[ki].tris.clone();
+            tris.extend(joined.iter().copied());
+            tris.sort_unstable();
+            let (fit, max_deviation) = fit_on(&tris, mesh, &piece);
+            let g = &mut groups[ki];
+            (g.tris, g.fit, g.max_deviation, g.supergroup) = (tris, Some(fit), max_deviation, None);
+        }
+        let id = groups.len();
+        give(mesh, groups, owner, &region, id);
+        let (fit, max_deviation) = fit_on(&region, mesh, &torus);
+        for &f in &region {
+            owner[f] = id as i64;
+        }
+        groups.push(Group {
+            id,
+            tris: region,
+            painted,
+            kind: Some(Kind::Torus),
+            fit: Some(fit),
+            max_deviation,
+            typed_by: SPINE_TYPED,
+            supergroup: None,
+            freeform: None,
+        });
+        return true;
+    }
+    false
+}
+
+/// Facets `taken` (sorted) leave the groups holding them for group `to`: a group left with facets keeps its surface,
+/// refitted to them; one left empty, or changed, leaves its supergroup.
+fn give(mesh: &Mesh, groups: &mut [Group], owner: &[i64], taken: &[usize], to: usize) {
+    let mut from: Vec<usize> = taken.iter().filter_map(|&f| usize::try_from(owner[f]).ok()).filter(|&h| h != to).collect();
+    from.sort_unstable();
+    from.dedup();
+    for h in from {
+        let Some(g) = groups.get_mut(h) else { continue };
+        g.tris.retain(|f| !taken.contains(f));
+        g.supergroup = None;
+        if !g.tris.is_empty()
+            && let Some(f) = g.fit
+        {
+            let (fit, dev) = fit_on(&g.tris, mesh, &f.surface);
+            (g.fit, g.max_deviation) = (Some(fit), dev);
+        }
+    }
+}
+
+/// A ROUND THAT GOES ON STRAIGHT. A fillet that runs round a corner and along a straight edge is a torus that goes on
+/// as a cylinder: where they meet, the cylinder's axis is the tangent of the torus's centre circle and its radius the
+/// torus's tube radius. A ball end that goes on as a rod is a sphere that goes on as a cylinder: its axis runs through
+/// the sphere's centre, along the planes of the rod's facets and across the circle where they meet, and its radius is
+/// the sphere's. Either pins the cylinder down entirely, so a small round whose straight run was meshed with a few
+/// chords, each painted as a plane, is found from the exact torus or sphere beside it: the plane groups next to one
+/// whose every vertex lies on the cylinder going on from it (and whose facets face across it) are joined, with those
+/// beside them on the same cylinder, into one group on it. Planes in a supergroup keep theirs. Returns how many
+/// groups were joined into others (left empty, for the caller to drop).
+pub fn round_continuations(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], watch: &Watch) -> usize {
+    let tol = mesh.exact();
+    let free_plane =
+        |g: &Group| g.supergroup.is_none() && g.max_deviation <= tol && g.fit.is_some_and(|f| matches!(f.surface, Surface::Plane { .. }));
+    // each plane beside a torus or sphere that lies on the cylinder going on from it
+    let mut on: BTreeMap<usize, Surface> = BTreeMap::new();
+    for ti in 0..groups.len() {
+        if watch.cancelled() {
+            break;
+        }
+        let t = &groups[ti];
+        let Some(round) = t.fit.map(|f| f.surface).filter(|s| matches!(s, Surface::Torus { .. } | Surface::Sphere { .. })) else { continue };
+        if t.max_deviation > tol || t.tris.is_empty() {
+            continue;
+        }
+        for h in next_to(mesh, owner, &t.tris, ti) {
+            if on.contains_key(&h) || !free_plane(&groups[h]) {
+                continue;
+            }
+            let Some(Surface::Plane { normal, .. }) = groups[h].fit.map(|f| f.surface) else { continue };
+            // a facet of the plane against the round, and the cylinders going on from it at its vertices
+            let Some(&f) = groups[h].tris.iter().find(|&&f| mesh.adjacency[f].iter().any(|e| owner[e.neighbor] == ti as i64)) else { continue };
+            let candidates = (0..3).filter_map(|k| {
+                let p = &mesh.positions[9 * f + 3 * k..9 * f + 3 * k + 3];
+                let v = [p[0], p[1], p[2]];
+                match round {
+                    Surface::Torus { axis, center, major, minor } => {
+                        let d = sub(v, center);
+                        let radial = sub(d, scale(axis, dot(d, axis)));
+                        (norm(radial) > 0.0).then(|| {
+                            let rn = normalize(radial);
+                            Surface::Cylinder { axis: normalize(cross(axis, rn)), point: add(center, scale(rn, major)), radius: minor }
+                        })
+                    }
+                    Surface::Sphere { center, radius } => {
+                        let along = cross(normal, sub(v, center));
+                        (norm(along) > 0.0).then(|| Surface::Cylinder { axis: normalize(along), point: center, radius })
+                    }
+                    _ => None,
+                }
+            });
+            for s in candidates {
+                if on_cylinder(mesh, &groups[h].tris, &s, tol) {
+                    on.insert(h, s);
+                    break;
+                }
+            }
+        }
+    }
+    // joined: the planes found, each with those beside it on the same cylinder
+    let mut joined = 0;
+    let mut done: BTreeMap<usize, ()> = BTreeMap::new();
+    let found: Vec<(usize, Surface)> = on.into_iter().collect();
+    for (h0, s) in found {
+        if done.contains_key(&h0) {
+            continue;
+        }
+        let mut set = vec![h0];
+        done.insert(h0, ());
+        let mut i = 0;
+        while i < set.len() {
+            for h in next_to(mesh, owner, &groups[set[i]].tris, set[i]) {
+                if !done.contains_key(&h) && free_plane(&groups[h]) && on_cylinder(mesh, &groups[h].tris, &s, tol) {
+                    done.insert(h, ());
+                    set.push(h);
+                }
+            }
+            i += 1;
+        }
+        let mut tris: Vec<usize> = set.iter().flat_map(|&h| groups[h].tris.iter().copied()).collect();
+        tris.sort_unstable();
+        let (fit, max_deviation) = fit_on(&tris, mesh, &s);
+        for &h in &set[1..] {
+            groups[h].tris.clear();
+            joined += 1;
+        }
+        for &t in &tris {
+            owner[t] = h0 as i64;
+        }
+        let g = &mut groups[h0];
+        (g.tris, g.kind, g.fit, g.max_deviation, g.freeform) = (tris, Some(Kind::Cylinder), Some(fit), max_deviation, None);
+        g.typed_by = "a round going on straight: the cylinder the torus or sphere beside it pins down";
+    }
+    joined
+}
+
+/// Every vertex of `tris` within `tol` of cylinder `s`, and every facet facing across it (its normal within 45
+/// degrees of the radial direction, all one way).
+fn on_cylinder(mesh: &Mesh, tris: &[usize], s: &Surface, tol: f64) -> bool {
+    let Surface::Cylinder { axis, point, .. } = *s else { return false };
+    if worst_distance(tris, mesh, s, tol) > tol {
+        return false;
+    }
+    let facing: Vec<f64> = tris
+        .iter()
+        .filter(|&&t| !mesh.degenerate[t])
+        .map(|&t| {
+            let d = sub(mesh.centroids[t], point);
+            let radial = sub(d, scale(axis, dot(d, axis)));
+            if norm(radial) > 0.0 { dot(normalize(radial), mesh.normals[t]) } else { 0.0 }
+        })
+        .collect();
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    !facing.is_empty() && (facing.iter().all(|&c| c >= half) || facing.iter().all(|&c| c <= -half))
+}
+
+/// fillet_pieces: at most this many strips (a group of more is no handful of flats and chords), faces this nearly
+/// parallel are no fillet's (radians), and the largest tilt off the axis of a fillet's facet (meshers cut across
+/// the chords now and then).
+const FILLET_STRIPS: usize = 64;
+const FILLET_ANGLE: f64 = std::f64::consts::PI / 180.0;
+const FILLET_TILT: f64 = std::f64::consts::PI / 12.0;
+
+/// A face a fillet may join: a strip of the group, or an exact plane beside it; its plane faces as its facets do.
+#[derive(Clone, Copy, PartialEq)]
+enum Wall {
+    Strip(usize),
+    Beside(usize),
+}
+
+/// fillet_patches' split of group `gi`: its fillets, each a cylinder, and its other strips, each a plane, covering
+/// the group; None unless at least one fillet is found.
+fn fillet_pieces(mesh: &Mesh, groups: &[Group], owner: &[i64], gi: usize, tol: f64) -> Option<Vec<(Vec<usize>, Surface)>> {
+    let tris = &groups[gi].tris;
+    let mut strip_of: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut strips: Vec<Vec<usize>> = Vec::new();
+    let same = (0.1f64).to_radians().cos();
+    for &t in tris {
+        if strip_of.contains_key(&t) || mesh.degenerate[t] {
+            continue;
+        }
+        let id = strips.len();
+        let mut strip = vec![t];
+        strip_of.insert(t, id);
+        let mut i = 0;
+        while i < strip.len() {
+            for e in &mesh.adjacency[strip[i]] {
+                let n = e.neighbor;
+                if owner[n] == gi as i64 && !mesh.degenerate[n] && !strip_of.contains_key(&n) && dot(mesh.normals[n], mesh.normals[t]) >= same {
+                    strip_of.insert(n, id);
+                    strip.push(n);
+                }
+            }
+            i += 1;
+        }
+        strips.push(strip);
+        if strips.len() > FILLET_STRIPS {
+            return None;
+        }
+    }
+    if strips.len() < 2 {
+        return None;
+    }
+    let facing = |f: &[usize]| f.iter().fold([0.0; 3], |a, &t| add(a, scale(mesh.normals[t], mesh.areas[t])));
+    let oriented = |s: Surface, f: &[usize]| match s {
+        Surface::Plane { origin, normal } => Some((origin, if dot(normal, facing(f)) < 0.0 { scale(normal, -1.0) } else { normal })),
+        _ => None,
+    };
+    // each strip on its plane
+    let mut planes: Vec<(V3, V3)> = Vec::new();
+    for strip in &strips {
+        let s = fit_region_as(Kind::Plane, strip, mesh)?.surface;
+        if worst_distance(strip, mesh, &s, tol) > tol {
+            return None;
+        }
+        planes.push(oriented(s, strip)?);
+    }
+    // a degenerate facet goes with a strip next to it whose plane holds it
+    for &t in tris {
+        if strip_of.contains_key(&t) {
+            continue;
+        }
+        let k = mesh.adjacency[t].iter().find_map(|e| {
+            let k = *strip_of.get(&e.neighbor)?;
+            let (origin, normal) = planes[k];
+            (worst_distance(&[t], mesh, &Surface::Plane { origin, normal }, tol) <= tol).then_some(k)
+        })?;
+        strip_of.insert(t, k);
+        strips[k].push(t);
+    }
+    // the faces: the strips and the exact planes beside the group
+    let mut walls: Vec<(Wall, V3, V3)> = (0..strips.len()).map(|k| (Wall::Strip(k), planes[k].0, planes[k].1)).collect();
+    for h in next_to(mesh, owner, tris, gi) {
+        let g = &groups[h];
+        if g.max_deviation <= tol
+            && let Some(f) = g.fit
+            && let Some((origin, normal)) = oriented(f.surface, &g.tris)
+        {
+            walls.push((Wall::Beside(h), origin, normal));
+        }
+    }
+    let touches = |t: usize, w: Wall| {
+        mesh.adjacency[t].iter().any(|e| match w {
+            Wall::Strip(k) => strip_of.get(&e.neighbor) == Some(&k),
+            Wall::Beside(h) => owner[e.neighbor] == h as i64,
+        })
+    };
+    // the pairs of faces, the widest angle first
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for a in 0..walls.len() {
+        for b in a + 1..walls.len() {
+            let angle = dot(walls[a].2, walls[b].2).clamp(-1.0, 1.0).acos();
+            if angle > FILLET_ANGLE && angle < std::f64::consts::PI - FILLET_ANGLE {
+                pairs.push((angle, a, b));
+            }
+        }
+    }
+    pairs.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+    let mut taken = vec![false; strips.len()];
+    let mut fillets: Vec<(Vec<usize>, Surface)> = Vec::new();
+    for (angle, a, b) in pairs {
+        let ((wa, oa, na), (wb, ob, nb)) = (walls[a], walls[b]);
+        if [wa, wb].iter().any(|w| matches!(w, Wall::Strip(k) if taken[*k])) {
+            continue;
+        }
+        let axis = normalize(cross(na, nb));
+        // the strips facing between the two faces, about the axis
+        let between = |n: V3| {
+            let p = sub(n, scale(axis, dot(n, axis)));
+            let l = norm(p);
+            if l <= 0.0 || dot(n, axis).abs() > FILLET_TILT.sin() {
+                return false;
+            }
+            let p = scale(p, 1.0 / l);
+            let (x, y) = (dot(na, p).clamp(-1.0, 1.0).acos(), dot(p, nb).clamp(-1.0, 1.0).acos());
+            x > FILLET_ANGLE / 2.0 && y > FILLET_ANGLE / 2.0 && x + y <= angle + FILLET_ANGLE / 2.0
+        };
+        let cand: Vec<usize> = (0..strips.len())
+            .filter(|&k| !taken[k] && wa != Wall::Strip(k) && wb != Wall::Strip(k) && strips[k].iter().all(|&t| between(mesh.normals[t])))
+            .collect();
+        // connected sets of them reaching both faces
+        let mut seen: BTreeMap<usize, ()> = BTreeMap::new();
+        for &k0 in &cand {
+            if seen.contains_key(&k0) {
+                continue;
+            }
+            let mut set = vec![k0];
+            seen.insert(k0, ());
+            let mut i = 0;
+            while i < set.len() {
+                for &t in &strips[set[i]] {
+                    for e in &mesh.adjacency[t] {
+                        if let Some(&k) = strip_of.get(&e.neighbor)
+                            && !seen.contains_key(&k)
+                            && cand.contains(&k)
+                        {
+                            seen.insert(k, ());
+                            set.push(k);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let facets: Vec<usize> = set.iter().flat_map(|&k| strips[k].iter().copied()).collect();
+            if !(facets.iter().any(|&t| touches(t, wa)) && facets.iter().any(|&t| touches(t, wb))) {
+                continue;
+            }
+            let Some(s) = tangent_cylinder(mesh, &facets, (oa, na), (ob, nb), axis, tol) else {
+                continue;
+            };
+            for &k in &set {
+                taken[k] = true;
+            }
+            let mut facets = facets;
+            facets.sort_unstable();
+            fillets.push((facets, s));
+        }
+    }
+    if fillets.is_empty() {
+        return None;
+    }
+    let mut pieces = fillets;
+    for (k, strip) in strips.iter().enumerate() {
+        if !taken[k] {
+            let mut f = strip.clone();
+            f.sort_unstable();
+            let (origin, normal) = planes[k];
+            pieces.push((f, Surface::Plane { origin, normal }));
+        }
+    }
+    Some(pieces)
+}
+
+/// The cylinder along `axis` tangent to planes `a` and `b` (origin, normal) that every vertex of `facets` lies on
+/// within `tol`, with some vertex off both planes; None if there is none. Its centre is r along w from the planes'
+/// line, w the direction as far from each (±1) as each other; each vertex, d off that line across the axis, gives
+/// the radii r with |d - r w| = r: (|w|^2 - 1) r^2 - 2 (d.w) r + |d|^2 = 0.
+fn tangent_cylinder(mesh: &Mesh, facets: &[usize], a: (V3, V3), b: (V3, V3), axis: V3, tol: f64) -> Option<Surface> {
+    let ((oa, na), (ob, nb)) = (a, b);
+    let c = dot(na, nb);
+    let (da, db) = (dot(na, oa), dot(nb, ob));
+    let den = dot(na, cross(nb, axis));
+    if den.abs() < 1e-12 {
+        return None;
+    }
+    let p0 = scale(add(scale(cross(nb, axis), da), scale(cross(axis, na), db)), 1.0 / den);
+    let mut verts: Vec<V3> = facets
+        .iter()
+        .flat_map(|&t| {
+            (0..3).map(move |k| {
+                let p = &mesh.positions[9 * t + 3 * k..9 * t + 3 * k + 3];
+                [p[0], p[1], p[2]]
+            })
+        })
+        .collect();
+    verts.sort_by(|x, y| x[0].total_cmp(&y[0]).then(x[1].total_cmp(&y[1])).then(x[2].total_cmp(&y[2])));
+    verts.dedup();
+    let across = |v: V3| {
+        let d = sub(v, p0);
+        sub(d, scale(axis, dot(d, axis)))
+    };
+    // some vertex off both faces: no single chamfer
+    if !verts.iter().any(|&v| dot(sub(v, oa), na).abs() > tol && dot(sub(v, ob), nb).abs() > tol) {
+        return None;
+    }
+    let qa = (1.0 - c) / (1.0 + c);
+    let step = (verts.len() / 32).max(1);
+    let mut best: Option<(f64, Surface)> = None;
+    for sign in [-1.0, 1.0] {
+        let w = scale(add(na, nb), sign / (1.0 + c));
+        for &v in verts.iter().step_by(step) {
+            let d = across(v);
+            let (bw, dd) = (dot(d, w), dot(d, d));
+            let disc = bw * bw - qa * dd;
+            if disc < 0.0 {
+                continue;
+            }
+            for r in [(bw - disc.sqrt()) / qa, (bw + disc.sqrt()) / qa] {
+                if !(r.is_finite() && r > tol) {
+                    continue;
+                }
+                let s = Surface::Cylinder { axis, point: add(p0, scale(w, r)), radius: r };
+                let worst = verts.iter().map(|&v| (norm(sub(across(v), scale(w, r))) - r).abs()).fold(0.0, f64::max);
+                if worst <= tol && best.as_ref().is_none_or(|(b, _)| worst < *b) {
+                    best = Some((worst, s));
+                }
+            }
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+/// A group splits into at most this many groups (pieces and parts not joining a neighbour).
+const SPLIT_GROUPS: usize = 3;
+/// Seeds whose patches give no piece a split of a patch may have (split_patches) before it stops looking.
+const SPLIT_MISSES: usize = 8;
+
+/// Splits a freeform group with no surface (no B-spline form holds it), or an analytic group only doubtful on its
+/// surface, into exact analytic pieces and a freeform rest: a gear tooth's flank painted with the cylinder at its
+/// root is a patch; apart they are a cylinder and a ruled flank, as on the other teeth. Every facet is tried as a
+/// seed (split_exact, no share of the area required, up to SPLIT_MISSES seeds without a piece). Each connected part of the rest goes to the first that holds
+/// it: an exact analytic neighbour, as it is; a neighbouring ruled or extruded group, refitted with it; a piece,
+/// refitted with it; smaller than a piece, the simplest analytic type (bevelgear: the small face between a root
+/// and a flank, a 2 or 3 facet cone on the other teeth); a freeform face of its own (for a facet or two, any
+/// extrusion: the last resort). Nothing holding a part, the group stays as it was. A piece on an exact neighbour's
+/// surface joins that neighbour; the others are new groups, after the rest (ids stay as they are), at most
+/// SPLIT_GROUPS of them with the group itself. Returns how many
+/// groups were split. A group all of whose pieces joined neighbours is left empty, for the caller to drop.
+pub fn split_patches(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64], watch: &Watch) -> usize {
+    use super::freeform::{Freeform, FreeformKind, describe};
+    let tol = mesh.exact();
+    let simple = |f: &Freeform, worst: f64| f.kind != FreeformKind::Patch && f.surface.is_some() && worst <= tol;
+    // freeform groups with no surface, and analytic groups only doubtful on theirs
+    let patches: Vec<usize> = (0..groups.len())
+        .filter(|&g| {
+            let g = &groups[g];
+            let patch = g.freeform.as_ref().is_some_and(|f| f.surface.is_none());
+            let doubtful = g.fit.is_some() && !(g.max_deviation <= tol);
+            (patch || doubtful) && g.supergroup.is_none() && g.tris.len() >= 2 * PIECE_MIN
+        })
+        .collect();
+    // each group's split, from its facets and its exact neighbours' surfaces: found in parallel, found again for a
+    // group whose neighbours an earlier split changed
+    let inputs = |groups: &[Group], owner: &[i64], gi: usize| {
+        let around: Vec<Surface> =
+            exact_near(mesh, groups, owner, &groups[gi].tris, gi).iter().filter_map(|&h| groups[h].fit.map(|f| f.surface)).collect();
+        (groups[gi].tris.clone(), around)
+    };
+    let radii = known_radii(mesh, groups, tol);
+    let mut found = par_map(patches.len(), |i| {
+        let (tris, around) = inputs(groups, owner, patches[i]);
+        let f = split_exact(mesh, &tris, &around, &radii, tol, 0.0, SPLIT_MISSES, watch);
+        (tris, around, f)
+    });
+    let mut split = 0;
+    for (i, &gi) in patches.iter().enumerate() {
+        if watch.cancelled() {
+            break;
+        }
+        let (tris, around) = inputs(groups, owner, gi);
+        let f = if (&tris, &around) == (&found[i].0, &found[i].1) {
+            found[i].2.take()
+        } else {
+            split_exact(mesh, &tris, &around, &radii, tol, 0.0, SPLIT_MISSES, watch)
+        };
+        let Some((mut pieces, rest)) = f else {
+            continue;
+        };
+        if pieces.is_empty() {
+            continue;
+        }
+        // where each part of the rest goes: a neighbouring freeform group (refitted), a group of its own, a piece
+        let mut joins: BTreeMap<usize, (Vec<usize>, Freeform, f64)> = BTreeMap::new();
+        let mut own: Vec<(Vec<usize>, Freeform, f64)> = Vec::new();
+        let mut ok = true;
+        let mut give: BTreeMap<usize, usize> = BTreeMap::new();
+        for part in mesh.parts(&rest) {
+            // an exact analytic neighbour's surface holding it
+            let on =
+                exact_near(mesh, groups, owner, &part, gi).into_iter().find(|&h| groups[h].fit.is_some_and(|f| holds(&part, mesh, &f.surface, tol)));
+            if let Some(h) = on {
+                give.extend(part.iter().map(|&t| (t, h)));
+                continue;
+            }
+            let mut next = next_to(mesh, owner, &part, gi);
+            next.retain(|&h| groups[h].supergroup.is_none() && groups[h].freeform.as_ref().is_some_and(|f| simple(f, groups[h].max_deviation)));
+            let joined = next.iter().find_map(|&h| {
+                let mut tris = joins.get(&h).map_or_else(|| groups[h].tris.clone(), |j| j.0.clone());
+                tris.extend(&part);
+                tris.sort_unstable();
+                let (f, worst) = describe(&tris, mesh);
+                simple(&f, worst).then_some((h, (tris, f, worst)))
+            });
+            if let Some((h, j)) = joined {
+                joins.insert(h, j);
+                continue;
+            }
+            // a piece's surface, refitted with it, holding both
+            let refit = pieces.iter().enumerate().find_map(|(k, p)| {
+                let mut tris = p.0.clone();
+                tris.extend(&part);
+                let f = fit_region_as(p.1.kind(), &tris, mesh)?;
+                holds(&tris, mesh, &f.surface, tol).then_some((k, tris, f.surface))
+            });
+            if let Some((k, tris, s)) = refit {
+                pieces[k] = (tris, s);
+                continue;
+            }
+            // each facet on an exact analytic neighbour's surface, though no one of them holds it all
+            if let Some(each) = facet_by_facet(mesh, groups, owner, &part, gi, tol) {
+                give.extend(each);
+                continue;
+            }
+            // a face of its own: smaller than a piece, the simplest analytic type holding it; else freeform (a
+            // facet or two fits any extrusion: only the last resort for a small part)
+            if part.len() < PIECE_MIN
+                && let Some(s) = holding(&part, mesh, tol, &Kind::ALL)
+            {
+                pieces.push((part, s));
+                continue;
+            }
+            let (f, worst) = describe(&part, mesh);
+            if simple(&f, worst) {
+                own.push((part, f, worst));
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        if !ok {
+            continue;
+        }
+        // a few faces, or it stays as it was: a doubtful helicoid (wormgear) cut into many small pieces only makes
+        // the outlines longer
+        let held: Vec<bool> = pieces
+            .iter()
+            .map(|(tris, _)| {
+                exact_near(mesh, groups, owner, tris, gi).iter().any(|&h| groups[h].fit.is_some_and(|f| holds(tris, mesh, &f.surface, tol)))
+            })
+            .collect();
+        let alone = held.iter().filter(|h| !**h).count();
+        // with no part of its own the group keeps its first piece, held by a neighbour or not: a group too
+        let kept_held = own.is_empty() && held.first() == Some(&true);
+        if alone + own.len() + usize::from(kept_held) > SPLIT_GROUPS {
+            continue;
+        }
+        let painted = groups[gi].painted;
+        hand_over(mesh, groups, owner, &give);
+        for (h, (tris, f, worst)) in joins {
+            for &t in &tris {
+                owner[t] = h as i64;
+            }
+            let hg = &mut groups[h];
+            hg.tris = tris;
+            hg.max_deviation = worst;
+            hg.typed_by = super::freeform::typed_by(f.kind);
+            hg.freeform = Some(f);
+        }
+        // the group keeps its largest part (or, with none, its largest piece)
+        own.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
+        let mut kept = false;
+        for (tris, f, worst) in own {
+            let typed_by = super::freeform::typed_by(f.kind);
+            if !kept {
+                let g = &mut groups[gi];
+                g.tris = tris;
+                g.max_deviation = worst;
+                g.typed_by = typed_by;
+                g.freeform = Some(f);
+                g.kind = None;
+                g.fit = None;
+                kept = true;
+                continue;
+            }
+            let id = groups.len();
+            for &t in &tris {
+                owner[t] = id as i64;
+            }
+            groups.push(Group { id, tris, painted, kind: None, fit: None, max_deviation: worst, typed_by, supergroup: None, freeform: Some(f) });
+        }
+        if !kept {
+            groups[gi].tris.clear();
+        }
+        for (mut tris, s) in pieces {
+            tris.sort_unstable();
+            // on an exact neighbour's surface: that neighbour's, though it leaves the group empty (paint.rs drops it:
+            // 00004361_022's patch, all of it on its cylinder, was a cone of its own)
+            let near = exact_near(mesh, groups, owner, &tris, gi);
+            let on = near.iter().find(|&&h| groups[h].fit.is_some_and(|f| holds(&tris, mesh, &f.surface, tol)));
+            if let Some(&h) = on {
+                let give: BTreeMap<usize, usize> = tris.iter().map(|&t| (t, h)).collect();
+                hand_over(mesh, groups, owner, &give);
+                continue;
+            }
+            let (fit, max_deviation) = fit_on(&tris, mesh, &s);
+            let (kind, typed_by) = (Some(s.kind()), "split: an exact piece of a freeform patch");
+            if groups[gi].tris.is_empty() {
+                // the group itself becomes its first piece
+                for &t in &tris {
+                    owner[t] = gi as i64;
+                }
+                let g = &mut groups[gi];
+                (g.tris, g.kind, g.fit, g.max_deviation, g.typed_by, g.freeform) = (tris, kind, Some(fit), max_deviation, typed_by, None);
+                continue;
+            }
+            let id = groups.len();
+            for &t in &tris {
+                owner[t] = id as i64;
+            }
+            groups.push(Group { id, tris, painted, kind, fit: Some(fit), max_deviation, typed_by, supergroup: None, freeform: None });
+        }
+        split += 1;
+    }
+    split
+}
+
+/// Regrows the regions without a surface (connected facets of groups with no fit) as a few exact faces: a freeform
+/// group is often simple faces painting merged (a hole's cylinder and the cones of its chamfers, coarsely
+/// tessellated: no two neighbouring facets fit a plane, so growth found no surface). A region is replaced only when
+/// split_exact finds it to be at most MAX_PIECES large exact pieces; the rest stays as it was. Returns the groups
+/// (renumbered) and how many regions were regrown. `owner` follows.
+pub fn regrow_freeform(mesh: &Mesh, groups: Vec<Group>, owner: &mut [i64], watch: &Watch) -> (Vec<Group>, usize) {
+    let tol = mesh.exact();
+    let no_fit: Vec<bool> = groups.iter().map(|g| g.fit.is_none()).collect();
+    let free_tri = |t: usize| owner[t] >= 0 && no_fit[owner[t] as usize];
+    let radii = known_radii(mesh, &groups, tol);
+    // connected regions of facets without a surface
+    let free: Vec<usize> = (0..mesh.count).filter(|&t| free_tri(t)).collect();
+    let regions = mesh.parts(&free);
+    let found = par_map(regions.len(), |i| {
+        let region = &regions[i];
+        // the exact surfaces of the groups round it
+        let around: Vec<Surface> = next_to(mesh, owner, region, usize::MAX)
+            .into_iter()
+            .filter(|&h| !no_fit[h] && groups[h].max_deviation <= tol)
+            .filter_map(|h| groups[h].fit.map(|f| f.surface))
+            .collect();
+        split_exact(mesh, region, &around, &radii, tol, REGROWN, MISSES, watch)
+    });
+    let regrown = found.iter().filter(|f| f.is_some()).count();
+    if regrown == 0 {
+        return (groups, 0);
+    }
+    // the regrown regions' facets leave their groups
+    let mut out: Vec<Group> = groups;
+    let mut new_groups: Vec<Group> = Vec::new();
+    for (i, f) in found.into_iter().enumerate() {
+        let Some((pieces, left)) = f else { continue };
+        let painted = out[owner[regions[i][0]] as usize].painted;
+        for t in &regions[i] {
+            owner[*t] = -2;
+        }
+        for (tris, s) in pieces {
+            let (fit, max_deviation) = fit_on(&tris, mesh, &s);
+            new_groups.push(Group {
+                id: 0,
+                tris,
+                painted,
+                kind: Some(s.kind()),
+                fit: Some(fit),
+                max_deviation,
+                typed_by: "regrown: an exact piece of a freeform region",
+                supergroup: None,
+                freeform: None,
+            });
+        }
+        if !left.is_empty() {
+            let mut tris = left;
+            tris.sort_unstable();
+            new_groups.push(Group {
+                id: 0,
+                tris,
+                painted,
+                kind: None,
+                fit: None,
+                max_deviation: f64::NAN,
+                typed_by: "freeform (no surface fits it exactly)",
+                supergroup: None,
+                freeform: None,
+            });
+        }
+    }
+    for g in out.iter_mut() {
+        g.tris.retain(|&t| owner[t] != -2);
+    }
+    out.extend(new_groups);
+    renumber(&mut out, owner);
+    (out, regrown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Directions are counted round the circle: two 0.1° apart across ±180° are one, however the axis' frame
+    /// falls.
+    #[test]
+    fn directions_across_the_seam_are_one() {
+        let s = Surface::Cylinder { axis: [0.0, 0.0, 1.0], point: [0.0; 3], radius: 1.0 };
+        // the frame's zero direction, to place the angles in it
+        let (u, v) = (perp([0.0, 0.0, 1.0]), cross([0.0, 0.0, 1.0], perp([0.0, 0.0, 1.0])));
+        let at = |deg: f64, z: f64| {
+            let a = deg.to_radians();
+            add(add(scale(u, a.cos()), scale(v, a.sin())), [0.0, 0.0, z])
+        };
+        let degs = [-179.95, 179.95, -90.0, 0.0, 90.0, 135.0];
+        let mut p = Vec::new();
+        for &d in &degs {
+            for q in [at(d, 0.0), at(d + 0.01, 1.0), at(d, 1.0)] {
+                p.extend(q);
+            }
+        }
+        let mesh = Mesh::new(p).unwrap();
+        let piece: Vec<usize> = (0..mesh.count).collect();
+        assert_eq!(around_axis(&mesh, &piece, &s), Some(5));
+    }
+
+    /// A quarter of a rod of radius 1 along x, its ball end a quarter of a sphere, the rod meshed with two chords
+    /// (vertices at 0, 45 and 90 degrees round it) painted as two planes: they become one cylinder, the one the
+    /// sphere pins down. A plane beside the rod that is no chord of it stays a plane.
+    #[test]
+    fn a_rod_going_on_from_its_ball_end() {
+        let ring = |a: f64| (a.to_radians().cos(), a.to_radians().sin());
+        let mut p: Vec<f64> = Vec::new();
+        let mut quad = |q: [V3; 4]| {
+            for t in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                for v in t {
+                    p.extend(v);
+                }
+            }
+        };
+        let angles = [0.0, 45.0, 90.0];
+        // the sphere: x from 0 down to -1 in 8 rings
+        let at = |phi: f64, a: f64| {
+            let (c, s) = ring(a);
+            let r = phi.to_radians().cos();
+            [-phi.to_radians().sin(), r * c, r * s]
+        };
+        for i in 0..8 {
+            let (p0, p1) = (90.0 * i as f64 / 8.0, 90.0 * (i + 1) as f64 / 8.0);
+            for w in angles.windows(2) {
+                quad([at(p1, w[0]), at(p0, w[0]), at(p0, w[1]), at(p1, w[1])]);
+            }
+        }
+        // the rod's two chords, x from 0 to 5
+        for w in angles.windows(2) {
+            let ((c0, s0), (c1, s1)) = (ring(w[0]), ring(w[1]));
+            quad([[0.0, c0, s0], [5.0, c0, s0], [5.0, c1, s1], [0.0, c1, s1]]);
+        }
+        // a flat wall beside the first chord, at y = 1, going on from it out to z = -1
+        quad([[0.0, 1.0, -1.0], [5.0, 1.0, -1.0], [5.0, 1.0, 0.0], [0.0, 1.0, 0.0]]);
+        let mesh = Mesh::new(p).unwrap();
+        let sphere: Vec<usize> = (0..32).collect();
+        let pieces: [(Vec<usize>, Surface); 4] = [
+            (sphere, Surface::Sphere { center: [0.0; 3], radius: 1.0 }),
+            (vec![32, 33], fit_region_as(Kind::Plane, &[32, 33], &mesh).unwrap().surface),
+            (vec![34, 35], fit_region_as(Kind::Plane, &[34, 35], &mesh).unwrap().surface),
+            (vec![36, 37], fit_region_as(Kind::Plane, &[36, 37], &mesh).unwrap().surface),
+        ];
+        let mut owner = vec![-1i64; mesh.count];
+        let mut groups: Vec<Group> = Vec::new();
+        for (id, (tris, s)) in pieces.into_iter().enumerate() {
+            let (fit, max_deviation) = fit_on(&tris, &mesh, &s);
+            for &t in &tris {
+                owner[t] = id as i64;
+            }
+            groups.push(Group {
+                id,
+                tris,
+                painted: Some(s.kind()),
+                kind: Some(s.kind()),
+                fit: Some(fit),
+                max_deviation,
+                typed_by: "",
+                supergroup: None,
+                freeform: None,
+            });
+        }
+        assert_eq!(round_continuations(&mesh, &mut groups, &mut owner, &Watch::none()), 1);
+        let Some(Surface::Cylinder { axis, radius, .. }) = groups[1].fit.map(|f| f.surface) else { panic!("{:?}", groups[1].kind) };
+        assert_eq!(groups[1].tris, vec![32, 33, 34, 35]);
+        assert!(groups[2].tris.is_empty());
+        assert!(dot(axis, [1.0, 0.0, 0.0]).abs() > 1.0 - 1e-9 && (radius - 1.0).abs() < 1e-9);
+        assert_eq!(groups[3].kind, Some(Kind::Plane));
+    }
+}
