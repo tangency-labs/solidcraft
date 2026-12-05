@@ -33,6 +33,8 @@ mod gallery_pit;
 mod gallery_rock_faces;
 #[path = "gallery_wood_detail.rs"]
 mod gallery_wood_detail;
+#[path = "gallery_track_story.rs"]
+mod gallery_track_story;
 #[path = "gallery_wood_scatter.rs"]
 mod gallery_wood_scatter;
 
@@ -1092,6 +1094,7 @@ pub(super) fn build(kind: &str, id: &str) -> R<Vec<ProductMesh>> {
         "oak" => wood(id, true),
         "walnut" => wood(id, false),
         "wood_exhibit" => gallery_wood_detail::detail(id),
+        "pit_story" => gallery_track_story::pit_incident(id),
         "wood_scraps" => gallery_wood_scatter::scraps(id),
         "rock_faces" => gallery_rock_faces::relief(id),
         "forest" => gallery_forest::trees(id),

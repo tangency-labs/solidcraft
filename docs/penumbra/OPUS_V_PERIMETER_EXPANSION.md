@@ -103,3 +103,36 @@ triangle scene at 1536 × 864 and 12 samples per pixel in 40.3 seconds
 (render and export). This saved both PNG and raw linear EXR. The diagnostic
 uses opaque stand-ins for thirty glass appearances and omits the native
 aging effects; it is not the final optical render or an 8K qualification.
+
+## Trackside story, zoned illumination and chase camera
+
+The dropped crate and startled pit robot occupy a measured clear verge.
+Five of the already budgeted wood offcuts form the scatter ahead of the
+crate. The lamp housings are geometry and the two separate rectangular
+emitters under the lenses are real lights. Both counts (256 wood scraps,
+512 FDM trees) remain unchanged. Generators reserve sightline clearings
+rather than removing trees. Two rubber finishes form irregular skid
+streaks clipped to the actual triangulated and banked track surface,
+without adding marks to airborne sections or changing the route.
+
+The saved **Opus V Story** shot uses a warm workshop light, a cold
+industrial light and the two localized verge lamps. The eighth punctual
+slot contains a narrow source aimed at the actual chicane lens center.
+Its power rises and falls with the chase frame; this configuration does
+not certify a visible participating-medium shaft or refractive caustics.
+The original Opus IV saved rig is unchanged.
+
+**Opus V Chase** and the accompanying `story-cameras.json` record 29
+camera poses tied to the existing vehicle telemetry, with no synthetic
+interpolated vehicle frames. Roof sightlines and framing were tested for
+the pose sequence; the pit and guitarist are separate cutaways. The
+`render-story` example command exports those angles and three chase
+keyframes; `render-chase` attempts the whole diagnostic sequence at reduced
+resolution. Both commands use opaque glass stand-ins and do not write
+the source project or claim an optics master.
+
+The reopened story derivative contains 981 bodies and 1,204,191
+triangles, preserving the 511 stable Opus IV body records. The full audit
+still measures 3.85 mm minimum static track clearance and 8.00 mm minimum
+across the 344 sampled car-envelope intervals. The complete checked
+example passed all 22 CPU tests.

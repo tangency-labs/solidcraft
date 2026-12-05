@@ -1,5 +1,7 @@
 //! Opus V: four additive benchmarks and a private native derivative of Opus IV.
 //! Builds and renders additions without presenting their previews as the full scene.
+#[path = "penumbra_opus_v/gallery_chase.rs"]
+mod gallery_chase;
 #[path = "penumbra_opus_v/stations.rs"]
 mod stations;
 #[path = "penumbra_opus_v/vehicle.rs"]
@@ -547,6 +549,32 @@ fn open_scatter_site(
     };
     let x = left + 40. + 700. * u.clamp(0., 1.);
     let y = bottom + 40. + 620. * v.clamp(0., 1.);
+    if kind.grove
+        && [
+            (-620., -491., 164., 85.),
+            (40., -569., 207., 96.),
+            (-1240., -635., 105., 74.),
+        ]
+        .into_iter()
+        .any(|(cx, cy, a, b)| {
+            ((x - cx) / (a + kind.radius)).powi(2) + ((y - cy) / (b + kind.radius)).powi(2) < 1.
+        })
+    {
+        return None;
+    } // sightline openings for the road, guitarist and forecourt
+    reserve_scatter_site(x, y, kind, floor, ordinal, occupied, swept, centerline)
+}
+
+fn reserve_scatter_site(
+    x: f64,
+    y: f64,
+    kind: ScatterKind,
+    floor: f64,
+    ordinal: usize,
+    occupied: &[BoundsPair],
+    swept: &[BoundsPair],
+    centerline: &[(f64, f64, f64)],
+) -> Option<(ScatterSite, BoundsPair)> {
     let r = kind.radius;
     let bounds = (
         [x - r, y - r, floor],
@@ -571,11 +599,54 @@ fn scatter_plan(
     occupied: &mut Vec<BoundsPair>,
     swept: &[BoundsPair],
     centerline: &[(f64, f64, f64)],
+    spill: Option<([f64; 3], f64)>,
 ) -> R<(Vec<ScatterSite>, Vec<BoundsPair>, Vec<usize>)> {
     let mut sites = Vec::with_capacity(kind.extra);
     let mut boxes = Vec::with_capacity(kind.extra);
     let mut histogram = vec![0; SCATTER_SECTORS];
     let mut attempt = [0_u64; SCATTER_SECTORS];
+    if let Some((origin, scale)) = spill {
+        let mut ground_count = 0;
+        // A handful of existing offcut ordinals become the spill in front
+        // of the open crate. Every placement still goes through clearance.
+        let mut candidates = vec![
+            (25., -63.),
+            (63., -49.),
+            (-15., -77.),
+            (46., -106.),
+            (85., -79.),
+            (-58., -107.),
+            (21., -143.),
+            (81., -138.),
+        ];
+        candidates.extend((0..380u64).map(|k| {
+            (
+                20. + 230. * (scatter_sample(0x6a09e667 + 2 * k) - 0.5),
+                -45. - 155. * scatter_sample(0xbb67ae85 + 2 * k + 1),
+            )
+        }));
+        for (dx, dy) in candidates {
+            let x = origin[0] + dx * scale;
+            let y = origin[1] + dy * scale;
+            if let Some((site, bounds)) =
+                reserve_scatter_site(x, y, kind, floor, sites.len(), occupied, swept, centerline)
+            {
+                sites.push(site);
+                boxes.push(bounds);
+                occupied.push(bounds);
+                ground_count += 1;
+            }
+            if ground_count == 5 {
+                break;
+            }
+        }
+        if ground_count < 4 {
+            return Err(format!(
+                "crate at {origin:?} has {ground_count} clear offcuts, needs four"
+            )
+            .into());
+        }
+    }
     // Districts can occupy an entire ground sector. Distribute their unused
     // quotas in round-robin passes rather than weakening clearance.
     for pass in 0..=SCATTER_SECTORS {
@@ -662,6 +733,78 @@ fn verify_scatter(meshes: &[ProductMesh], sites: &[ScatterSite], kind: ScatterKi
     Ok(())
 }
 
+const PIT_STORY_NAME: &str = "The dropped crate";
+
+fn story_lighting(
+    v: &Value,
+    gallery: &Value,
+    floor: f64,
+    original: &Value,
+    lens_power: f64,
+) -> R<Value> {
+    let station = |name| -> R<([f64; 3], f64)> {
+        let row = gallery
+            .as_array()
+            .ok_or("missing story stations")?
+            .iter()
+            .find(|row| row["station"] == name)
+            .ok_or("missing story light anchor")?;
+        Ok((
+            serde_json::from_value(row["origin_mm"].clone())?,
+            row["scale"].as_f64().ok_or("missing story station scale")?,
+        ))
+    };
+    let (pit, scale) = station(PIT_STORY_NAME)?;
+    let (wood, _) = station("Hardwood works")?;
+    let (works, _) = station("Industrial district")?;
+    // The four rectangular slots are independent in this story shot; the
+    // input Opus IV rig and the existing saved views are not rewritten.
+    let lamp = |sign: f64| {
+        json!({
+            "center":[pit[0]+sign*42.*scale,pit[1]+22.*scale,pit[2]+62.*scale],
+            "u":[6.5*scale,0.,0.],"v":[0.,-5.*scale,6.*scale],
+            "radiance":[19.,15.,11.]
+        })
+    };
+    let rects = [
+        json!({"center":[wood[0]+30.,wood[1]-140.,floor+510.],"u":[270.,0.,0.],
+               "v":[0.,-155.,88.],"radiance":[4.2,2.9,1.8]}),
+        json!({"center":[works[0]+175.,works[1]-145.,floor+930.],"u":[370.,0.,0.],
+               "v":[0.,-225.,100.],"radiance":[1.85,3.0,4.35]}),
+        lamp(-1.),
+        lamp(1.),
+    ];
+    let [x, y, z]: [f64; 3] = serde_json::from_value(v["optic_markers"][1]["center_mm"].clone())?;
+    let lens = Vec3::new(x, y, z) + race_translation(v, floor);
+    let lamp_origin = lens + Vec3::new(0., -153., 32.);
+    let axis = (lens - lamp_origin)
+        .normalized()
+        .ok_or("invalid lens spotlight axis")?;
+    let mut lights = original["punctual_lights"]
+        .as_array()
+        .cloned()
+        .ok_or("missing inherited punctual lights")?;
+    if lights.len() != 7 {
+        return Err("story light rig expects seven inherited punctual lights".into());
+    }
+    lights.push(
+        json!({"position_mm":[lamp_origin.x,lamp_origin.y,lamp_origin.z],
+        "color":[0.69,0.82,1.],"intensity":lens_power,"reference_distance_mm":200.,
+        "minimum_distance_mm":10.,"cone":{"emitted_axis":[axis.x,axis.y,axis.z],
+            "inner_half_angle_radians":0.08,"outer_half_angle_radians":0.17}}),
+    );
+    let rig = json!({"area_lights":rects,"punctual_lights":lights,"environment":[0.33,0.35,0.40]});
+    let _: JobOptions = serde_json::from_value(json!({"lighting":&rig}))?;
+    Ok(rig)
+}
+
+fn story_spot_power(frame: usize, first: usize, last: usize) -> f64 {
+    let center = (first as f64 + last as f64) * 0.5;
+    let width = (last - first).max(1) as f64 * 0.21;
+    let distance = (frame as f64 - center) / width;
+    0.9 + 7.0 * (-0.5 * distance * distance).exp()
+}
+
 /// Near-track placements are compact; outer stations are larger. Neither
 /// class can occupy the sampled track corridor or another saved body.
 fn perimeter_gallery(
@@ -730,9 +873,11 @@ fn perimeter_gallery(
         ("wood_scraps","Pipe district spillover",[1494.,839.],0.97,false),
         ("wood_scraps","Forest clearing abandoned boards",[-1444.,-745.],1.06,false),
         ("robot","Solo robot",[-80.,-702.],1.18,false),
+        ("pit_story",PIT_STORY_NAME,[-306.,-565.],1.03,false),
     ];
     let mut meshes=Vec::new();
     let mut receipt=Vec::new();
+    let mut pit_origin=None;
     for (kind,name,preferred,base_scale,inside) in plan {
         let raw=stations::perimeter_props_at(kind,&format!("Opus V | {name}"),phase)?;
         let (lo,hi)=bounds_from_points(raw.iter().flat_map(|b| b.mesh.positions.iter().copied()));
@@ -771,23 +916,24 @@ fn perimeter_gallery(
         let Some((bounds,base,scale,gap,swept_gap))=selected else {
             return Err(format!("no clear display footprint for {name} in requested zone").into());
         };
+        if kind=="pit_story" { pit_origin=Some((base,scale)); }
         let delta=Vec3::new(base[0],base[1],base[2]);
         for mut b in raw {
             for p in &mut std::sync::Arc::make_mut(&mut b.mesh).positions { *p=*p*scale+delta; }
             meshes.push(b);
         }
         occupied.push(bounds);
-        receipt.push(json!({"station":name,"inside":inside,"center_mm":[base[0],base[1]],
+        receipt.push(json!({"station":name,"inside":inside,"center_mm":[base[0],base[1]],"origin_mm":base,
             "scale":scale,"sampled_centerline_gap_mm":gap,"sampled_swept_car_gap_mm":swept_gap}));
     }
-    let (wood,mut scatter_bounds,woods_per_sector) = scatter_plan(WOOD_SCATTER,floor,&mut occupied,&swept,&centerline)?;
-    let (trees,tree_bounds,trees_per_sector) = scatter_plan(TREE_SCATTER,floor,&mut occupied,&swept,&centerline)?;
+    let (wood,mut scatter_bounds,woods_per_sector) = scatter_plan(WOOD_SCATTER,floor,&mut occupied,&swept,&centerline,pit_origin)?;
+    let (trees,tree_bounds,trees_per_sector) = scatter_plan(TREE_SCATTER,floor,&mut occupied,&swept,&centerline,None)?;
     scatter_bounds.extend(tree_bounds);
     let (w,t) = stations::scatter_materials(&wood,&trees)?;
     verify_scatter(&w,&wood,WOOD_SCATTER)?;
     verify_scatter(&t,&trees,TREE_SCATTER)?;
     let triangles = |meshes: &[ProductMesh]| meshes.iter().map(|m| m.mesh.triangles.len()).sum::<usize>();
-    let stats = json!({"sectors":woods_per_sector.len(),"wood":{"preserved":WOOD_SCATTER.preserved,"added":wood.len(),"total":WOOD_SCATTER.preserved+wood.len(),"per_sector_added":woods_per_sector,"triangles_added":triangles(&w)},
+    let stats = json!({"sectors":woods_per_sector.len(),"wood":{"preserved":WOOD_SCATTER.preserved,"added":wood.len(),"total":WOOD_SCATTER.preserved+wood.len(),"pit_spill":wood.len()-woods_per_sector.iter().sum::<usize>(),"per_sector_added":woods_per_sector,"triangles_added":triangles(&w)},
         "fdm_trees":{"preserved":TREE_SCATTER.preserved,"added":trees.len(),"total":TREE_SCATTER.preserved+trees.len(),"per_sector_added":trees_per_sector,"triangles_added":triangles(&t)}});
     Ok(PerimeterAssembly {
         stations:vehicle::scene(meshes), batches:vehicle::scene(w.into_iter().chain(t).collect()),
@@ -1093,6 +1239,33 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
         low["camera"]=serde_json::to_value(cam)?;
         derivative.execute("render.settings.set",&json!({"name":"Opus V Trackside","set":low}))?;
     }
+    if ground_route(v) {
+        let scene=solidcraft_engine::product_scene::extract(&derivative)?;
+        let chase=gallery_chase::chase(v,race_translation(v,floor_z),floor_z,&scene)?;
+        let (first,_) = chase.first().ok_or("missing chase camera path")?;
+        let (last,_) = chase.last().ok_or("missing chase camera path end")?;
+        let spot=|frame| story_spot_power(frame,*first,*last);
+        let mut lit=setup.clone();
+        let base=&setup["job"]["options"]["lighting"];
+        lit["job"]["options"]["lighting"]=story_lighting(v,&gallery_audit,floor_z,base,spot((*first+*last)/2))?;
+        derivative.execute("render.settings.set",&json!({"name":"Opus V Story","set":lit}))?;
+        let mut low=lit.clone();
+        low["camera"]=serde_json::to_value(chase[chase.len()/2].1)?;
+        derivative.execute("render.settings.set",&json!({"name":"Opus V Chase","set":low}))?;
+        let story_camera=|name:&str,d:f64,yaw:f64,offset:f64|->R<Camera> {
+            let item=gallery_audit.as_array().ok_or("missing gallery")?.iter()
+                .find(|row|row["station"]==name).ok_or("missing cutaway anchor")?;
+            let [x,y,z]:[f64;3]=serde_json::from_value(item["origin_mm"].clone())?;
+            Ok(Camera{target:Vec3::new(x+offset,y-15.,z+40.),distance:d,yaw,pitch:0.43,
+                      fov:0.65,..Default::default()})
+        };
+        let pit=story_camera(PIT_STORY_NAME,295.,-0.30,10.)?;
+        let guitar=story_camera("Solo robot",343.,0.22,-8.)?;
+        let path=chase.iter().map(|(frame,cam)| json!({"frame":frame,"camera":cam,"lens_spot_power":spot(*frame)})).collect::<Vec<_>>();
+        fs::write(out.join("story-cameras.json"),serde_json::to_vec_pretty(&json!({
+            "floor_mm":floor_z,"path":path,"cutaways":{"pit":pit,"guitarist":guitar},"composition_note":"The recorded camera and spotlight match authored vehicle frame indices."
+        }))?)?;
+    }
     derivative.execute("render.settings.set", &json!({"name":"Opus V","set":setup}))?;
     let bytes = solidcraft_io::write_design_container(&derivative.doc)?;
     let mut reopen = Session::new(solidcraft_io::read_design(&bytes)?);
@@ -1149,6 +1322,159 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     )?;
     Ok(())
 }
+/// Render a small storyboard from the saved scene. An explicit diagnostic
+/// mode uses opaque stand-ins and never writes a replacement project.
+fn render_story(v: &Value, input: &Path, out: &Path, motion: bool) -> R<()> {
+    let source = fs::read(input)?;
+    let mut saved = Session::new(solidcraft_io::read_design(&source)?);
+    let mut visual = solidcraft_engine::product_scene::extract(&saved)?;
+    let camera_path = input
+        .parent()
+        .ok_or("story design has no parent")?
+        .join("story-cameras.json");
+    let plan: Value = serde_json::from_slice(&fs::read(camera_path)?)?;
+    let path = plan["path"]
+        .as_array()
+        .filter(|v| v.len() >= 3)
+        .ok_or("invalid story camera path")?;
+    let floor = plan["floor_mm"]
+        .as_f64()
+        .ok_or("missing story ground plane")?;
+    let mut proxy_count = 0;
+    for m in &mut visual.meshes {
+        if m.transmission.take().is_some() || m.opacity != 1. {
+            m.opacity = 1.;
+            proxy_count += 1;
+        }
+        for f in &mut m.faces {
+            f.transmission = None;
+            f.opacity = 1.;
+        }
+    }
+    let trial =
+        saved.execute("render.settings.get", &json!({"name":"Opus V Story"}))?["setup"].clone();
+    let mut settings = trial["job"]["options"].clone();
+    settings
+        .as_object_mut()
+        .ok_or("missing story job")?
+        .remove("aging");
+    let mut opts: JobOptions = serde_json::from_value(settings.clone())?;
+    opts.samples = 8;
+    let host = wavefront::tiled_final_host()?;
+    let mut request = req(serde_json::from_value(trial["camera"].clone())?, 1152, 648);
+    request.background = serde_json::from_value(trial["background"].clone())?;
+    let car_names = vehicle::story_car(
+        v,
+        path[0]["frame"].as_u64().ok_or("missing chase start")? as usize,
+    )?;
+    let is_race_car = |m: &ProductMesh| car_names.iter().any(|name| m.name.ends_with(&name.name));
+    let car_count = visual.meshes.iter().filter(|m| is_race_car(m)).count();
+    if car_count != car_names.len() {
+        return Err(format!(
+            "expected {} saved car parts, found {car_count}",
+            car_names.len()
+        )
+        .into());
+    }
+    let mut cutaways = Vec::new();
+    for (serial, name) in ["pit", "guitarist"]
+        .into_iter()
+        .enumerate()
+        .filter(|_| !motion)
+    {
+        let camera = serde_json::from_value(plan["cutaways"][name].clone())?;
+        let mut shot = req(camera, 1040, 650);
+        shot.background = request.background;
+        let result = export(
+            &host,
+            out,
+            &format!("Opus V Story - {name} diagnostic"),
+            980 + serial as u64,
+            visual.clone(),
+            shot,
+            opts,
+        );
+        cutaways.push(
+            json!({"name":name,"native":result.is_ok(),"issue":result.err().map(|e|e.to_string())}),
+        );
+    }
+    let wide = (!motion).then(|| {
+        export(
+            &host,
+            out,
+            "Opus V Story - Wide diagnostic",
+            992,
+            visual.clone(),
+            request,
+            opts,
+        )
+    });
+    visual.meshes.retain(|m| !is_race_car(m));
+    let samples: Vec<_> = if motion {
+        (0..path.len()).collect()
+    } else {
+        vec![path.len() / 5, path.len() / 2, 4 * path.len() / 5]
+    };
+    let mut outcomes = Vec::new();
+    for (serial, j) in samples.into_iter().enumerate() {
+        let row = &path[j];
+        let attempt = (|| -> R<()> {
+            let frame = row["frame"].as_u64().ok_or("missing chase frame")? as usize;
+            let mut view = visual.clone();
+            view.meshes.extend(
+                vehicle::story_car(v, frame)?
+                    .into_iter()
+                    .map(|m| vehicle::translate(m, race_translation(v, floor))),
+            );
+            let (width, height) = if motion { (640, 360) } else { (960, 540) };
+            let mut request = req(
+                serde_json::from_value(row["camera"].clone())?,
+                width,
+                height,
+            );
+            request.background = serde_json::from_value(trial["background"].clone())?;
+            let mut controls = settings.clone();
+            let spots = controls["lighting"]["punctual_lights"]
+                .as_array_mut()
+                .ok_or("missing spot list")?;
+            spots.last_mut().ok_or("missing lens spotlight")?["intensity"] =
+                row["lens_spot_power"].clone();
+            let mut options: JobOptions = serde_json::from_value(controls)?;
+            options.samples = if motion { 2 } else { 6 };
+            let identifier = if motion {
+                format!("chase-{frame:03}")
+            } else {
+                format!("Opus V Story - Chase {frame:03} diagnostic")
+            };
+            export(
+                &host,
+                out,
+                &identifier,
+                993 + serial as u64,
+                view,
+                request,
+                options,
+            )
+        })();
+        outcomes.push(json!({"frame":row["frame"],"native":attempt.is_ok(),
+            "issue":attempt.as_ref().err().map(|e|e.to_string())}));
+    }
+    fs::write(
+        out.join("story-diagnostic.json"),
+        serde_json::to_vec_pretty(&json!({
+            "opaque_stand_ins":proxy_count,"aging_omitted":true,"caustics_qualified":false,"chase":outcomes,
+            "cutaways":cutaways,"wide":wide.map(|wide|json!({"native":wide.is_ok(),"issue":wide.err().map(|e|e.to_string())}))
+        }))?,
+    )?;
+    if source != fs::read(input)? {
+        return Err("saved scene was modified by storyboard rendering".into());
+    }
+    if motion && outcomes.iter().any(|r| r["native"] != true) {
+        return Err("one or more diagnostic motion frames did not complete".into());
+    }
+    Ok(())
+}
+
 fn main() -> R<()> {
     let a: Vec<_> = std::env::args_os().collect();
     if a.len()==4 && a[1]=="render-gallery" {
@@ -1158,7 +1484,7 @@ fn main() -> R<()> {
         return render_gallery_detail(kind,out);
     }
     if !(a.len() == 4 || a.len() == 5) {
-        return Err("usage: penumbra_opus_v render VEHICLE_JSON NEW_DIR | compose VEHICLE_JSON NEW_DIR OPUS_IV.sc | render-gallery KIND NEW_DIR".into());
+        return Err("usage: penumbra_opus_v render VEHICLE_JSON NEW_DIR | compose VEHICLE_JSON NEW_DIR OPUS_IV.sc | render-story VEHICLE_JSON NEW_DIR OPUS_V.sc | render-chase VEHICLE_JSON NEW_DIR OPUS_V.sc | render-gallery KIND NEW_DIR".into());
     }
     let v: Value = serde_json::from_slice(&fs::read(&a[2])?)?;
     let output = Path::new(&a[3]);
@@ -1168,6 +1494,9 @@ fn main() -> R<()> {
     }
     if a[1] == "compose" && a.len() == 5 {
         return add_extension(Path::new(&a[4]), &v, output);
+    }
+    if (a[1] == "render-story" || a[1] == "render-chase") && a.len() == 5 {
+        return render_story(&v,Path::new(&a[4]),output,a[1]=="render-chase");
     }
     Err("invalid Opus V command".into())
 }

@@ -229,6 +229,131 @@ fn at(p: Road, y: f64, z: f64) -> Vec3 {
 fn ribbon(m: &mut Part, a: Road, b: Road, y0: f64, y1: f64, z: f64) {
     m.quad([at(a, y0, z), at(b, y0, z), at(b, y1, z), at(a, y1, z)]);
 }
+// The road top is triangulated on its (0,0) to (1,1) diagonal.
+// Clip the rubber footprint to those same faces instead of elevating a
+// straight quad above the bank. This stays flush on twisted road sections.
+const RUBBER_SURFACE_OFFSET: f64 = 0.21;
+fn skid_patch(dst: &mut Part, a: Road, b: Road, outer: f64, poly: [[f64; 2]; 4]) {
+    let v00 = at(a, -outer, 0.);
+    let v10 = at(b, -outer, 0.);
+    let v11 = at(b, outer, 0.);
+    let v01 = at(a, outer, 0.);
+    for sign in [1., -1.] {
+        let side = |[u, w]: [f64; 2]| sign * (u - w);
+        let mut clipped = Vec::with_capacity(5);
+        for (start, end) in poly.into_iter().zip(poly.into_iter().cycle().skip(1)) {
+            let (d0, d1) = (side(start), side(end));
+            if d0 >= 0. {
+                clipped.push(start);
+            }
+            if (d0 < 0. && d1 > 0.) || (d0 > 0. && d1 < 0.) {
+                let t = d0 / (d0 - d1);
+                let r = start[0] + (end[0] - start[0]) * t;
+                clipped.push([r, r]);
+            }
+        }
+        let world = |[u, w]: [f64; 2]| {
+            let top = if sign > 0. {
+                v00 * (1. - u) + v10 * (u - w) + v11 * w
+            } else {
+                v00 * (1. - w) + v11 * u + v01 * (w - u)
+            };
+            top + (a.z * (1. - u) + b.z * u) * RUBBER_SURFACE_OFFSET
+        };
+        for j in 1..clipped.len().saturating_sub(1) {
+            dst.tri([world(clipped[0]), world(clipped[j]), world(clipped[j + 1])]);
+        }
+    }
+}
+
+fn rubber_deposits(
+    source: &[Value],
+    data: &[Road],
+    outer: f64,
+    drying: f64,
+) -> R<Vec<ProductMesh>> {
+    // Relative positions within an authored phase, not fixed point indices.
+    let mut rich = Part::default();
+    let mut worn = Part::default();
+    let mut first = 0;
+    while first < data.len() {
+        let phase = source[first]["phase"].as_str().unwrap_or("");
+        let end = first
+            + source[first..]
+                .iter()
+                .take_while(|p| p["phase"].as_str().unwrap_or("") == phase)
+                .count();
+        let windows: &[(f64, f64)] = match phase {
+            "optical_chicane" => &[(0.20, 0.47), (0.54, 0.82)],
+            "sunset_banked_turn" => &[(0.32, 0.60)],
+            "midnight_banked_turn" => &[(0.51, 0.80)],
+            _ => &[],
+        };
+        let count = end - first;
+        for &(from, to) in windows {
+            let shape = |q: f64, sign: f64| {
+                let q = q.clamp(0., 1.);
+                let drift = (q - 0.5) * 4.0 + (q * std::f64::consts::PI).sin() * 2.4;
+                // The toy car's wheel contact planes are +/-22 mm on the
+                // nominal 62 mm road. Each trace drifts gently from that.
+                let y = outer * (sign * 22. + drift) / 31.;
+                let half_width = 0.48 + 1.65 * (q * std::f64::consts::PI).sin();
+                let uv = |lateral| 0.5 + lateral / (2. * outer);
+                [uv(y - half_width), uv(y + half_width)]
+            };
+            for i in first..end.saturating_sub(1) {
+                let (a, b) = (data[i], data[i + 1]);
+                if !a.grounded
+                    || !b.grounded
+                    || a.z.z < 0.72
+                    || b.z.z < 0.72
+                    || !(1e-5..=150.).contains(&(b.p - a.p).len())
+                {
+                    continue;
+                }
+                let base = i - first;
+                let start = (count as f64 * from - base as f64).max(0.);
+                let stop = (count as f64 * to - base as f64).min(1.);
+                if stop - start < 0.12 {
+                    continue;
+                }
+                let q = |u| ((base as f64 + u) / count as f64 - from) / (to - from);
+                for (j, sign) in [-1., 1.].into_iter().enumerate() {
+                    let pause = (base + j * 3) % 7;
+                    // Independent gaps and frayed ends in the two trails.
+                    let u0 = if pause == 2 { start.max(0.42) } else { start };
+                    let u1 = if pause == 5 { stop.min(0.56) } else { stop };
+                    if u1 - u0 < 0.10 {
+                        continue;
+                    }
+                    let (l, r) = (shape(q(u0), sign), shape(q(u1), sign));
+                    let dst = if pause == 3 || !(0.14..=0.86).contains(&q((u0 + u1) * 0.5)) {
+                        &mut worn
+                    } else {
+                        &mut rich
+                    };
+                    skid_patch(
+                        dst,
+                        a,
+                        b,
+                        outer,
+                        [[u0, l[0]], [u1, r[0]], [u1, r[1]], [u0, l[1]]],
+                    );
+                }
+            }
+        }
+        first = end;
+    }
+    [
+        (rich, "Road rubber deposits fresh", [29, 27, 28], 0.69),
+        (worn, "Road rubber deposits worn", [45, 40, 40], 0.81),
+    ]
+    .into_iter()
+    .filter(|(p, ..)| !p.0.triangles.is_empty())
+    .map(|(p, name, color, roughness)| p.finish(name, color, roughness + 0.03 * drying, 0.))
+    .collect()
+}
+
 fn guard(m: &mut Part, a: Road, b: Road, sign: f64, width: f64) {
     let inside = sign * (width * 0.5 - 2.);
     let outside = sign * (width * 0.5 + 0.9);
@@ -370,6 +495,10 @@ fn track(v: &Value, support_floor: Option<f64>, drying: f64) -> R<(Vec<ProductMe
         [&mut road, &mut rails, &mut lines, &mut truss],
         drying,
     )?;
+    if split {
+        let source = v["track"].as_array().ok_or("missing closed road")?;
+        parts.extend(rubber_deposits(source, &data, width * 0.5, drying)?);
+    }
     for p in &parts {
         bounds = bounds.union(&p.mesh.bounds());
     }
@@ -575,6 +704,12 @@ fn car(v: &Value, index: usize) -> R<(Vec<ProductMesh>, Vec3, Basis)> {
         f,
     ))
 }
+/// Return only moving meshes so a cinematic may exchange a car pose
+/// without rebuilding or mutating its saved static race track.
+pub fn story_car(v: &Value, index: usize) -> R<Vec<ProductMesh>> {
+    car(v, index).map(|(meshes, _, _)| meshes)
+}
+
 pub fn station(v: &Value, index: usize, overview: bool, backdrop: bool) -> R<Stage> {
     station_on_floor(v, index, overview, backdrop, None)
 }
@@ -643,6 +778,81 @@ pub fn station_on_floor_weather(
 #[cfg(test)]
 mod wet_surface_tests {
     use super::*;
+    #[test]
+    fn rubber_clips_to_both_road_faces_and_remains_above_every_bank() {
+        let a = Road {
+            p: Vec3::new(0., 0., 0.),
+            y: Vec3::Y,
+            z: Vec3::Z,
+            grounded: true,
+        };
+        let b = Road {
+            p: Vec3::new(18., 2., 1.),
+            y: Vec3::new(0., 0.8, 0.6),
+            z: Vec3::new(0., -0.6, 0.8),
+            grounded: true,
+        };
+        let mut mesh = Part::default();
+        skid_patch(
+            &mut mesh,
+            a,
+            b,
+            31.,
+            [[0.10, 0.35], [0.85, 0.32], [0.85, 0.56], [0.10, 0.59]],
+        );
+        assert_eq!(mesh.0.triangles.len(), 4);
+        let lower = at(a, -31., 0.);
+        let diagonal = at(b, 31., 0.) - lower;
+        let planes = [
+            (at(b, -31., 0.) - lower)
+                .cross(diagonal)
+                .normalized()
+                .unwrap(),
+            diagonal.cross(at(a, 31., 0.) - lower).normalized().unwrap(),
+        ];
+        for (i, face) in mesh.0.triangles.iter().enumerate() {
+            let normal = planes[i / 2];
+            for index in face {
+                let d = (mesh.0.positions[*index as usize] - lower).dot(normal);
+                assert!((0.10..0.22).contains(&d), "{i} lifted {d} mm");
+                assert!(mesh.0.normals[*index as usize].dot(normal) > 0.99);
+            }
+        }
+    }
+
+    #[test]
+    fn rubber_deposits_are_bounded_and_absent_on_airborne_track() {
+        let source = vec![json!({"phase":"optical_chicane"}); 48];
+        let make = |grounded| {
+            (0..source.len())
+                .map(|i| Road {
+                    p: Vec3::new(i as f64 * 8., 0., 0.),
+                    y: Vec3::Y,
+                    z: Vec3::Z,
+                    grounded,
+                })
+                .collect::<Vec<_>>()
+        };
+        let road = make(true);
+        let marks = rubber_deposits(&source, &road, 31., 0.5).unwrap();
+        assert_eq!(marks.len(), 2);
+        let count = marks.iter().map(|m| m.mesh.triangles.len()).sum::<usize>();
+        assert!((20..280).contains(&count), "{count} triangles");
+        assert!(
+            marks
+                .iter()
+                .flat_map(|m| &m.mesh.positions)
+                .all(|p| p.y.abs() >= 14.
+                    && p.y.abs() <= 29.
+                    && (p.z - RUBBER_SURFACE_OFFSET).abs() < 1e-12)
+        );
+        assert!(
+            rubber_deposits(&source, &make(false), 31., 0.5)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn wet_to_dry_changes_material_without_changing_track_identity() {
         assert!(wet_fraction(1, 0.) > wet_fraction(4, 0.));
