@@ -30,7 +30,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui_kit::settings_section(ui, "units", tr!(app, "prefs.units_precision"), |ui| {
             ui_kit::settings_form(ui, label_width, |ui| {
                 let locked = app.policy.locks("default_units");
-                ui_kit::row(ui, tr!(app, "ui.units_of_new_designs"), |ui| {
+                ui_kit::settings_row_help(ui, tr!(app, "ui.units_of_new_designs"), tr!(app, "prefs.units_of_new_designs_note"), |ui| {
                     let mut selected = UNITS.iter().position(|u| *u == app.preferences.default_units).unwrap_or(0);
                     crate::policy::row(ui, locked, |ui| {
                         ui_kit::segmented(
