@@ -152,21 +152,33 @@ fn a_split_sphere_notched_across_its_seam_shells_closed() {
     assert_eq!(b.counts().unwrap(), [8, 17, 12]);
 }
 
-/// The same with the notch blind, from `z = 0`: the notch's seam ends on its own floor, so the
-/// branches through the two seams do not end on one floor's rims and the construction does
-/// not apply. Still refused by name, the body unchanged.
+/// The same with the notch blind, from `z = 0`: the notch's seam now runs up from its own
+/// floor to the edge it shares with the sphere, and the two seams again lie in the offset
+/// notch's slot, so the same edge breaks and the same rims are cut. The offsets meet at sharp
+/// corners: the notch's wall offset (r 235) meets the cavity's floor (`z = -120`), where the
+/// notch floor's offset lies in the floor's plane. So the cavity is the through notch's, and
+/// the shell is this body (by the same sections: the ball `-240 <= z <= 720` less the notch's
+/// lens for `z >= 0`) 3909245488.78918 less 2327296568.12595: 1581948920.66323. Counts: the
+/// body's five faces (sphere, top, floor, the notch's wall and floor) and the cavity's four;
+/// ten edges outside (two top arcs, the notch's top arc, three sphere-notch edges, two seams,
+/// the floor circle and the notch's floor circle) and the cavity's seven; seven vertices
+/// outside and five in the cavity.
 #[test]
-fn a_split_sphere_with_a_blind_notch_across_its_seam_stays_refused_by_name() {
+fn a_split_sphere_with_a_blind_notch_across_its_seam_shells_closed() {
     all_fixes();
     let b = split_sphere((0.0, 720.0));
-    let before = volume(&b);
+    assert!(rel(volume(&b), 3_909_245_488.789_178) < 1e-9);
     let o = order(&b);
-    let e = shell(&b, &o, &[], -120.0).unwrap_err().to_string();
+    shell(&b, &o, &[], -120.0).unwrap();
     assert!(
-        e.contains("loses its surface's seam") && e.contains("at 1 end on 1 rim:"),
-        "{e}"
+        rel(volume(&b), 1_581_948_920.663_231) < 1e-9,
+        "{}",
+        volume(&b)
     );
-    assert!(rel(volume(&b), before) < 1e-12);
+    assert!(b.is_manifold_solid().unwrap());
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    assert_eq!(b.solid_count().unwrap(), 1);
+    assert_eq!(b.counts().unwrap(), [9, 17, 12]);
 }
 
 /// The block's top, `z = 10`, by its record index.
