@@ -1269,124 +1269,152 @@ fn centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
 /// and the unit direction of travel there, exact on the curve itself. A picked edge runs from the
 /// end its drawn polyline starts at.
 fn along(ctx: &Ctx, g: &GeoRef, t: f64, chain: bool) -> Result<(Vec3, Vec3)> {
-    let refused = |e: kernel::KernelError| worded(Asked::AlongPath { t }, e);
-    match g {
-        GeoRef::Edge { at, name } => {
-            let (b, i, pts) = edge_pick(ctx.st, *at, name)?;
-            let procedural = b.body.record().edges.get(i).is_some_and(|e| matches!(e.parameters(), Curve::SurfaceIntersection { .. }));
-            if chain && !procedural && (0.0..=1.0).contains(&t) {
-                if let Some(found) = along_chain(b, i, &pts, t)? {
-                    return Ok(found);
-                }
-            }
-            if procedural {
-                // An intersection edge has no exact curve: it runs along its drawn points.
-                let last = (pts.len() - 1) as f64;
-                let points = pts.iter().map(|p| (*p).into()).collect();
-                return kernel::datum::point_along_curves(&[(Curve::Polyline { points }, [0.0, last])], t).map_err(refused);
-            }
-            let [first, ..] = pts.as_slice() else { return Err(bad("pick an edge or sketch curve as the path")) };
-            // The drawn edge sets which way t runs.
-            let start = kernel::datum::point_along_edge(&b.body, i, 0.0).map_err(refused)?.0;
-            let end = kernel::datum::point_along_edge(&b.body, i, 1.0).map_err(refused)?.0;
-            if end.dist(*first) < start.dist(*first) {
-                let (p, tangent) = kernel::datum::point_along_edge(&b.body, i, 1.0 - t).map_err(refused)?;
-                Ok((p, tangent * -1.0))
-            } else {
-                kernel::datum::point_along_edge(&b.body, i, t).map_err(refused)
-            }
-        }
-        GeoRef::SketchCurve { sketch, curve } => kernel::datum::point_along_curves(&sketch_curves(ctx.st, *sketch, curve)?, t).map_err(refused),
-        _ => Err(bad("pick an edge or sketch curve as the path")),
-    }
+    path_at(&resolve_path(ctx, g, chain)?, t)
 }
 
-/// One edge of a chain as it is walked: its index, whether it runs against its own direction,
-/// and its exact length.
+/// A path resolved once (its edge picked, its chain walked), to be read at any position.
+enum PathRun<'a> {
+    /// A picked edge, or with Tangent chain its whole chain: the body's edges in walking order.
+    Edges { b: &'a ModelBody, pieces: Vec<ChainEdge> },
+    /// Record curves read by length from the first's start: an intersection edge's drawn
+    /// points, or sketch curves.
+    Curves(Vec<(Curve, [f64; 2])>),
+}
+
+/// One edge of a path as it is walked: its index, whether it runs against its own direction,
+/// and its exact length (only read when the path has more than one edge).
 struct ChainEdge {
     edge: usize,
     reversed: bool,
     length: f64,
 }
 
-/// The point and tangent a fraction `t` (0…1) of the way along the tangent chain of edge `i` of
-/// `b` ([`kernel::tangent_chain_edges`], the walk Fillet's Tangent chain takes), by exact arc
-/// length. The chain runs the way edge `i` is drawn (`pts`, its picked polyline, gives only that
-/// direction) and starts at the far end of the chain behind it; a closed chain starts where
-/// edge `i` starts. `None` when the chain is edge `i` alone, so the caller keeps its own walk.
-fn along_chain(b: &ModelBody, i: usize, pts: &[Vec3], t: f64) -> Result<Option<(Vec3, Vec3)>> {
-    let refused = |e: kernel::KernelError| worded(Asked::AlongPath { t }, e);
+/// Resolve `g` as a path: pick its edge once and, with `chain`, walk the edge's tangent chain
+/// once ([`path_at`] reads it at a position).
+fn resolve_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, chain: bool) -> Result<PathRun<'a>> {
+    match g {
+        GeoRef::Edge { at, name } => {
+            let (b, i, pts) = edge_pick(ctx.st, *at, name)?;
+            if b.body.record().edges.get(i).is_some_and(|e| matches!(e.parameters(), Curve::SurfaceIntersection { .. })) {
+                // An intersection edge has no exact curve: it runs along its drawn points.
+                let last = pts.len().saturating_sub(1) as f64;
+                let points = pts.iter().map(|p| (*p).into()).collect();
+                return Ok(PathRun::Curves(vec![(Curve::Polyline { points }, [0.0, last])]));
+            }
+            let [first, ..] = pts.as_slice() else { return Err(bad("pick an edge or sketch curve as the path")) };
+            // The drawn edge sets which way the path runs.
+            let refused = |e: kernel::KernelError| worded(Asked::AlongPath { t: 0.0 }, e);
+            let start = kernel::datum::point_along_edge(&b.body, i, 0.0).map_err(refused)?.0;
+            let end = kernel::datum::point_along_edge(&b.body, i, 1.0).map_err(refused)?.0;
+            let flip = end.dist(*first) < start.dist(*first);
+            let order = if chain { chain_order(b, i)? } else { None };
+            let mut order = order.unwrap_or_else(|| vec![(i, false)]);
+            if flip {
+                order = order.into_iter().rev().map(|(e, r)| (e, !r)).collect();
+            }
+            let pieces = if order.len() == 1 {
+                order.into_iter().map(|(edge, reversed)| ChainEdge { edge, reversed, length: 0.0 }).collect()
+            } else {
+                let record = b.body.record();
+                let mut pieces = Vec::with_capacity(order.len());
+                for (edge, reversed) in order {
+                    let e = record.edges.get(edge).ok_or_else(|| bad("an edge of the chain is gone"))?;
+                    let length = kernel::route::curves::arc_length(e.parameters(), Some(e.interval))
+                        .ok()
+                        .filter(|l| l.is_finite() && *l >= 0.0)
+                        .ok_or_else(|| bad("an edge of the chain has no length"))?;
+                    pieces.push(ChainEdge { edge, reversed, length });
+                }
+                pieces
+            };
+            Ok(PathRun::Edges { b, pieces })
+        }
+        GeoRef::SketchCurve { sketch, curve } => Ok(PathRun::Curves(sketch_curves(ctx.st, *sketch, curve)?)),
+        _ => Err(bad("pick an edge or sketch curve as the path")),
+    }
+}
+
+/// The edges of edge `i`'s tangent chain ([`kernel::tangent_chain_edges`], the walk Fillet's
+/// Tangent chain takes) in walking order, each with whether it runs against its own direction:
+/// from the far end of the chain behind `i`, through `i` the way it runs, to the far end ahead.
+/// A closed chain starts where `i` starts. `None` when the chain is `i` alone or holds an
+/// intersection edge, which has no exact curve to measure.
+fn chain_order(b: &ModelBody, i: usize) -> Result<Option<Vec<(usize, bool)>>> {
+    let refused = |e: kernel::KernelError| worded(Asked::AlongPath { t: 0.5 }, e);
     let mid = kernel::datum::point_along_edge(&b.body, i, 0.5).map_err(refused)?.0;
     let members = kernel::tangent_chain_edges(&b.body, &[mid])?;
-    if members.len() < 2 || !members.contains(&i) {
+    let record = b.body.record();
+    if members.len() < 2
+        || !members.contains(&i)
+        || members.iter().any(|&e| record.edges.get(e).is_none_or(|x| matches!(x.parameters(), Curve::SurfaceIntersection { .. })))
+    {
         return Ok(None);
     }
-    let record = b.body.record();
     let ends = |e: usize| record.edges.get(e).map(|x| x.vertices);
+    let mut at_vertex: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for &e in &members {
+        if let Some([a, z]) = ends(e) {
+            at_vertex.entry(a).or_default().push(e);
+            if z != a {
+                at_vertex.entry(z).or_default().push(e);
+            }
+        }
+    }
+    let mut taken = vec![false; record.edges.len()];
+    let mut take = |e: usize| taken.get_mut(e).is_some_and(|t| !std::mem::replace(t, true));
+    take(i);
     let Some([start, end]) = ends(i) else { return Ok(None) };
-    // Walk on from `from` through the members not yet taken, each edge entered at the vertex it
-    // shares with the one before.
-    let walk = |from: u32, taken: &mut Vec<usize>| -> Vec<(usize, bool)> {
+    // Walk on from a vertex through the members not yet taken, each edge entered at the vertex
+    // it shares with the one before. Each step takes an edge, so a walk ends within the chain.
+    let mut walk = |from: u32| -> Vec<(usize, bool)> {
         let mut out = Vec::new();
         let mut at = from;
-        while let Some((e, reversed)) = members.iter().filter(|e| !taken.contains(e)).find_map(|&e| match ends(e) {
-            Some([a, _]) if a == at => Some((e, false)),
-            Some([_, z]) if z == at => Some((e, true)),
-            _ => None,
-        }) {
-            taken.push(e);
+        while let Some(e) = at_vertex.get(&at).and_then(|es| es.iter().copied().find(|&e| take(e))) {
+            let Some([a, z]) = ends(e) else { break };
+            let reversed = a != at;
             out.push((e, reversed));
-            at = match ends(e) {
-                Some([a, z]) => if reversed { a } else { z },
-                None => break,
-            };
+            at = if reversed { a } else { z };
         }
         out
     };
-    let mut taken = vec![i];
-    let ahead = walk(end, &mut taken);
-    let behind = walk(start, &mut taken);
+    let ahead = walk(end);
+    let behind = walk(start);
     let mut order: Vec<(usize, bool)> = behind.into_iter().rev().map(|(e, r)| (e, !r)).collect();
     order.push((i, false));
     order.extend(ahead);
-    // The drawn edge sets which way t runs, as for a single edge.
-    let first = pts.first().copied().ok_or_else(|| bad("pick an edge or sketch curve as the path"))?;
-    let (from, to) = (
-        kernel::datum::point_along_edge(&b.body, i, 0.0).map_err(refused)?.0,
-        kernel::datum::point_along_edge(&b.body, i, 1.0).map_err(refused)?.0,
-    );
-    if to.dist(first) < from.dist(first) {
-        order = order.into_iter().rev().map(|(e, r)| (e, !r)).collect();
-    }
-    let mut pieces = Vec::with_capacity(order.len());
-    for (e, reversed) in order {
-        let edge = record.edges.get(e).ok_or_else(|| bad("an edge of the chain is gone"))?;
-        if matches!(edge.parameters(), Curve::SurfaceIntersection { .. }) {
-            return Ok(None);
-        }
-        let length = kernel::route::curves::arc_length(edge.parameters(), Some(edge.interval))
-            .map_err(|_| bad("an edge of the chain has no length"))?;
-        if !length.is_finite() || length < 0.0 {
-            return Err(bad("an edge of the chain has no length"));
-        }
-        pieces.push(ChainEdge { edge: e, reversed, length });
+    Ok(Some(order))
+}
+
+/// The point and unit tangent a fraction `t` (0…1) of the way along `path`: by exact arc length
+/// over its edges, each read on its own curve ([`kernel::datum::point_along_edge`]).
+fn path_at(path: &PathRun, t: f64) -> Result<(Vec3, Vec3)> {
+    let refused = |e: kernel::KernelError| worded(Asked::AlongPath { t }, e);
+    let (b, pieces) = match path {
+        PathRun::Curves(curves) => return kernel::datum::point_along_curves(curves, t).map_err(refused),
+        PathRun::Edges { b, pieces } => (b, pieces),
+    };
+    let read = |piece: &ChainEdge, local: f64| -> Result<(Vec3, Vec3)> {
+        let (p, tangent) =
+            kernel::datum::point_along_edge(&b.body, piece.edge, if piece.reversed { 1.0 - local } else { local }).map_err(refused)?;
+        Ok((p, if piece.reversed { tangent * -1.0 } else { tangent }))
+    };
+    let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else { return Err(bad("pick an edge or sketch curve as the path")) };
+    // One edge, or a position past an end (which the edge refuses in the usual words).
+    if pieces.len() == 1 || !(0.0..=1.0).contains(&t) {
+        return read(first, t);
     }
     let total: f64 = pieces.iter().map(|p| p.length).sum();
     if !(total.is_finite() && total > 0.0) {
         return Err(bad("the chain has no length"));
     }
     let mut left = t * total;
-    let last = pieces.len().saturating_sub(1);
-    for (n, piece) in pieces.iter().enumerate() {
-        if left <= piece.length || n == last {
-            let local = if piece.length > 0.0 { (left / piece.length).clamp(0.0, 1.0) } else { 0.0 };
-            let along = if piece.reversed { 1.0 - local } else { local };
-            let (p, tangent) = kernel::datum::point_along_edge(&b.body, piece.edge, along).map_err(refused)?;
-            return Ok(Some((p, if piece.reversed { tangent * -1.0 } else { tangent })));
+    for piece in pieces {
+        if left <= piece.length {
+            return read(piece, if piece.length > 0.0 { (left / piece.length).clamp(0.0, 1.0) } else { 0.0 });
         }
         left -= piece.length;
     }
-    Ok(None)
+    read(last, 1.0)
 }
 
 /// What a tangent plane touches: a surface of one of the analytic kinds, or a face of any other
