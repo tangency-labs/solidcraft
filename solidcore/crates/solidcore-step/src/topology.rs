@@ -738,16 +738,17 @@ impl<'b, 'a> Builder<'b, 'a> {
         // the arc between them, however short: a 20.4 um arc between vertices a 20.5 um uncertainty
         // does not tell apart is that arc, not a turn around its face.
         let full = closed || ps == pe;
-        let mut mapped = if matches!(p.get(3), Some(Param::Null)) {
+        let (mut mapped, from_spline) = if matches!(p.get(3), Some(Param::Null)) {
             // Some exporters leave an edge between two faces without its curve (`$`): it is
             // where the two faces' surfaces meet.
             if full {
                 return Err(format!("edge #{id}: an edge with no curve that closes on one vertex"));
             }
-            self.curve_from_faces(id, vs, ve)?
+            (self.curve_from_faces(id, vs, ve)?, false)
         } else {
             let curve = self.edge_geometry(rid(p.get(3), "edge geometry")?, 0)?;
-            map_edge(&curve, ps, pe, same_sense, closed, full, self.asm.tol).map_err(|m| format!("edge #{id}: {m}"))?
+            let mapped = map_edge(&curve, ps, pe, same_sense, closed, full, self.asm.tol).map_err(|m| format!("edge #{id}: {m}"))?;
+            (mapped, matches!(curve, Curve::BSpline(_)))
         };
         // A control polygon that turns back on itself within the tolerance is a wiggle of the
         // file's, taken out before anything is measured on the curve.
@@ -780,7 +781,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 curve = BCurve::Line { start: self.asm.point(a)?, end: self.asm.point(z)? };
                 interval = [0.0, 1.0];
                 gaps = [0.0; 2];
-                if line {
+                if line && !from_spline {
                     self.asm.lines_between_vertices += 1;
                 } else {
                     self.asm.straight_splines_between_vertices += 1;
@@ -1850,38 +1851,6 @@ pub(crate) fn straight_spline(c: &BCurve, tol: f64) -> bool {
     })
 }
 
-/// An edge between two vertices that both lie past the same end of straight spline `curve`
-/// ([`straight_spline`]), read as a LINE through its points reads them: the whole spline, running
-/// the way the vertices go along its line. Both vertices project to that one end of the spline,
-/// so their parameters on it do not tell them apart; along the line they are apart, and the
-/// edge's gaps then read it as the segment between them, as a LINE's are. `None` when either
-/// vertex lies within the spline's span, or the two are one point along its line (a degenerate
-/// edge, refused as on a LINE).
-fn past_straight_spline(curve: &BCurve, ps: P3, pe: P3, same_sense: bool) -> R<Option<Mapped>> {
-    let Natural::Range(a, b) = curve.natural() else { return Ok(None) };
-    if !(a < b) {
-        return Ok(None);
-    }
-    let eval = CurveEval::new(curve).map_err(|e| e.to_string())?;
-    let (pa, pb) = (eval.point(a).ok_or("spline start")?, eval.point(b).ok_or("spline end")?);
-    let d = pb - pa;
-    let m2 = d.dot(d);
-    if !(m2 > 0.0) {
-        return Ok(None);
-    }
-    let m = m2.sqrt();
-    // Where along the spline's line a vertex lies: 0 at the spline's start, 1 at its end.
-    let param = |p: P3| (v3(p) - pa).dot(d) / m2;
-    let (ts, te) = (param(ps), param(pe));
-    let past = (ts <= 0.0 && te <= 0.0) || (ts >= 1.0 && te >= 1.0);
-    // Apart along the line by the measure an edge on a LINE is ([`map_edge`]).
-    if !past || !((te - ts).abs() * m > 1e-12 * (1.0 + ts.abs().max(te.abs()) * m)) {
-        return Ok(None);
-    }
-    let with_step = ts < te;
-    Ok(Some(Mapped { curve: curve.clone(), interval: [a, b], with_step, sense_mismatch: with_step != same_sense }))
-}
-
 /// A spline curve whose control polygon turns back on itself by no more than `tol`, with those
 /// steps taken out ([`unfold_line`]), and how many control points were moved; `None` when none
 /// was. Its ends stay where they are.
@@ -2135,27 +2104,30 @@ fn turn(x: f64) -> f64 {
     if r >= TAU { 0.0 } else { r }
 }
 
+/// Place the vertices on the support line and retain the segment between their projections.
+fn map_line(origin: P3, direction: P3, magnitude: f64, ps: P3, pe: P3, same_sense: bool, closed: bool) -> R<Mapped> {
+    if closed {
+        return Err("a closed edge on a line".into());
+    }
+    let m = magnitude;
+    let param = |p: P3| dot(sub(p, origin), direction) / m;
+    let (ts, te) = (param(ps), param(pe));
+    if !((te - ts).abs() * m > 1e-12 * (1.0 + ts.abs().max(te.abs()) * m)) {
+        return Err("a degenerate edge on a line".into());
+    }
+    let with_step = ts < te;
+    let (lo, hi) = if with_step { (ts, te) } else { (te, ts) };
+    let start = crate::geom::add(origin, scale(direction, lo * m));
+    let end = crate::geom::add(start, scale(direction, m));
+    Ok(Mapped { curve: BCurve::Line { start, end }, interval: [0.0, hi - lo], with_step, sense_mismatch: with_step != same_sense })
+}
+
 /// The edge from `ps` to `pe` on `curve`: its schema curve and interval (min → max) and which
 /// way it runs. `closed`: the same vertex at both ends; `full`: the ends are one point (a full
 /// turn on a periodic curve).
 fn map_edge(curve: &Curve, ps: P3, pe: P3, same_sense: bool, closed: bool, full: bool, tol: f64) -> R<Mapped> {
     match curve {
-        Curve::Line { origin, direction, magnitude } => {
-            if closed {
-                return Err("a closed edge on a line".into());
-            }
-            let m = *magnitude;
-            let param = |p: P3| dot(sub(p, *origin), *direction) / m;
-            let (ts, te) = (param(ps), param(pe));
-            if !((te - ts).abs() * m > 1e-12 * (1.0 + ts.abs().max(te.abs()) * m)) {
-                return Err("a degenerate edge on a line".into());
-            }
-            let with_step = ts < te;
-            let (lo, hi) = if with_step { (ts, te) } else { (te, ts) };
-            let start = crate::geom::add(*origin, scale(*direction, lo * m));
-            let end = crate::geom::add(start, scale(*direction, m));
-            Ok(Mapped { curve: BCurve::Line { start, end }, interval: [0.0, hi - lo], with_step, sense_mismatch: with_step != same_sense })
-        }
+        Curve::Line { origin, direction, magnitude } => map_line(*origin, *direction, *magnitude, ps, pe, same_sense, closed),
         Curve::Circle { position, radius } => {
             conic(BCurve::Circle { frame: frame(position), radius: *radius }, position, [*radius; 2], ps, pe, same_sense, full)
         }
@@ -2168,16 +2140,7 @@ fn map_edge(curve: &Curve, ps: P3, pe: P3, same_sense: bool, closed: bool, full:
         // round face are in closed form.
         Curve::BSpline(b) => match circle_edge(b, ps, pe, same_sense, full) {
             Some(m) => Ok(m),
-            None => {
-                let curve = map_bspline_curve(b)?;
-                if !closed
-                    && straight_spline(&curve, tol)
-                    && let Some(m) = past_straight_spline(&curve, ps, pe, same_sense)?
-                {
-                    return Ok(m);
-                }
-                open_or_closed(curve, ps, pe, same_sense, closed, tol)
-            }
+            None => open_or_closed(map_bspline_curve(b)?, ps, pe, same_sense, closed, tol),
         },
         Curve::Polyline(points) => {
             if points.windows(2).any(|w| w.first() == w.get(1)) {
@@ -2378,6 +2341,14 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
     let eps = 1e-9 * (b - a);
     if !curve_closed {
         if !((te - ts).abs() > eps) {
+            // Projection onto a bounded spline may snap two separated vertices to one end.
+            // A straight spline has the same support line as a LINE, whose projection is unbounded.
+            let chord = pb - pa;
+            let length = chord.len();
+            if length.is_finite() && length > tol && straight_spline(&curve, tol) {
+                let direction = chord * (1.0 / length);
+                return map_line([pa.x, pa.y, pa.z], [direction.x, direction.y, direction.z], length, ps, pe, same_sense, false);
+            }
             return Err("a degenerate edge on a spline".into());
         }
         let with_step = ts < te;

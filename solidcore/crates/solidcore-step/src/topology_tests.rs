@@ -3039,9 +3039,9 @@ fn a_straight_spline_edge_whose_vertices_lie_off_it_is_the_segment_between_them(
         let solid = w.add(format!("MANIFOLD_SOLID_BREP('block',#{shell})"));
         read_solids(&w.file_with_uncertainty(&[solid], 1e-5))
     };
-    // From vertex to vertex; shorter than the edge, a vertex past each end; past the end vertex's
-    // end of the spline, written from the start vertex's side and from the other; past its start.
-    for span in [[0.0, 1.0], [0.2, 0.8], [1.2, 1.6], [1.6, 1.2], [-0.6, -0.2]] {
+    // Include a vertex barely inside either end, where bounded projection can still snap it
+    // to the same end as the other vertex. The edge runs 25 mm along the spline's support line.
+    for span in [[0.0, 1.0], [0.2, 0.8], [1.2, 1.6], [1.6, 1.2], [-0.6, -0.2], [1.0 - 8e-8, 1.4], [1.0 - 8e-11, 1.4], [-0.4, 8e-11]] {
         let r = block(0.0, span);
         assert!(r.failures.is_empty(), "{span:?}: {:?}", r.failures);
         assert_eq!(r.solids.len(), 1, "{span:?}");
