@@ -384,3 +384,14 @@ The run captured the next event and deliberately refused image export.
 This establishes that the new ABI can carry a correct anchor through the
 live path. It does not construct general anchors inside the production
 renderer or correct an interpenetrating design.
+
+The live negative control deliberately supplied a wrong prior primitive
+and was refused without replacing the origin. Independently, the same CAD
+procedure succeeded on an isolated private curved glass/metal pair cloned
+from retained scene geometry. The imported closed glass and opaque meshes
+were initially marked unchecked; converted solid measurements matched the
+retained signed mesh volumes to within 1.3e-11 relative in that pair.
+The native cut reduced one checked interference to zero while retaining
+the full opaque carrier and keeping the source mesh document unchanged.
+This verifies an initial curved-case CAD partition but not matching
+renderer tessellation, material transfers, or a full design derivative.
