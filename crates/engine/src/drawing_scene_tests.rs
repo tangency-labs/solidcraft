@@ -3300,7 +3300,7 @@ fn a_sheet_note_paints_over_view_annotations_whatever_order_they_join_in() {
     let frames: BTreeMap<_, _> = assembly.placed.iter().map(|(view, (frame, _))| (*view, *frame)).collect();
     let line_group = |view: u64| on.iter().find(|(id, ..)| *id == view).map(|(_, v, _)| v.line_group.value);
     let wanted = dimensions_on(&d, on.iter().map(|(id, ..)| *id));
-    let dimensions = draw_dimensions(&s, None, &d, &wanted, |view| Some((*frames.get(&view)?, line_group(view)?)), true);
+    let dimensions = draw_dimensions(&s, None, &d, &wanted, |view| Some((*frames.get(&view)?, line_group(view)?)), |_| ViewShape::default(), true);
     // The other way round from `build`: the sheet's note joins first.
     assembly.add_sheet_texts(&notes);
     assembly.add_dimensions(dimensions.iter());
@@ -3440,6 +3440,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         why: None,
         pending: false,
         layout: Default::default(),
+        neighbours: Vec::new(),
     };
     let too_many = dimension(1, vec![stroke(Vec2::X); MAX_RECORDS + 1]);
     let off_paper = dimension(2, vec![stroke(Vec2::new(1e9, 0.0))]);
@@ -3451,6 +3452,103 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
     assert!(states[2].drawn && states[2].why.is_none(), "{:?}", states[2]);
     assert!(scene.groups.iter().any(|g| g.object == 3) && !scene.groups.iter().any(|g| g.object == 1 || g.object == 2));
     assert!(objects.iter().any(|o| o.object == 3 && o.kind == ObjectKind::Dimension));
+}
+
+/// A plate's projected rims leave enough room on the sheet for all its diameter callouts.
+#[test]
+fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
+    use solidcraft_doc::drawing::dimension::{LabelKind, ModelEdge, Resolved, TextPlace};
+    use solidcraft_kernel::api::Vec3;
+
+    const HOLES: usize = 1_500;
+    let (s, sheet, [front, top]) = front_and_top();
+    let drawing = s.drawing("test").unwrap();
+    let record = sheet_of(drawing, sheet).unwrap();
+    let frame = ViewFrame::new(Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+    let centre = |i: usize| Vec2::new(2.0 + 2.0 * (i % 39) as f64, 2.0 + 2.0 * (i / 39) as f64);
+    let view = |id, items| Drawn {
+        group: Some(Arc::new(Group { object: id, kind: ObjectKind::View, items })),
+        status: Status::Drawn,
+        stats: None,
+        boundary: None,
+        frame: Some(frame),
+        owners: None,
+        why: None,
+        hatches: Vec::new(),
+        chord_mm: None,
+    };
+    let stroke = |path| Item::Stroke { path, closed: true, width_mm: 0.5, pattern: None };
+    let circles = (0..HOLES).map(|i| stroke(vec![Seg2::Arc { center: centre(i), radius: 0.5, start: 0.0, sweep: std::f64::consts::TAU }])).collect();
+    let ellipses = (0..HOLES)
+        .map(|i| {
+            let at = |j| {
+                let a = std::f64::consts::TAU * f64::from(j % 38) / 38.0;
+                centre(i) + Vec2::new(0.5 * a.cos(), 0.3 * a.sin())
+            };
+            stroke((0..38).map(|j| Seg2::Line { a: at(j), b: at(j + 1) }).collect())
+        })
+        .collect();
+    let views = [(top, Vec2::new(70.0, 70.0), view(top, circles)), (front, Vec2::new(190.0, 70.0), view(front, ellipses))];
+    let mut assembly = assemble(record, drawing.projection, &labels(record), &[], &[], views.into_iter()).unwrap();
+    assert!(assembly.states.iter().all(|view| matches!(view.status, Status::Drawn)));
+    let view_records = assembly.records;
+    let lettering = PaperFonts::new(&drawing.font, &drawing.language, true);
+    let dimensions: Vec<_> = (0..HOLES)
+        .map(|i| {
+            let id = 10_000 + i as u64;
+            let dimension = Dimension {
+                id,
+                view: top,
+                kind: DimensionKind::Radial {
+                    edge: ModelEdge { body: "Plate".into(), origin_feature: 1, name: format!("rim {i}"), path: vec![] },
+                    diameter: true,
+                },
+                offset_mm: 10.0,
+                text: TextPlace::Centred,
+                decimals: 2,
+                override_text: None,
+                last_good: None,
+                from_model: None,
+            };
+            let at = |x| Vec3::new(centre(i).x + x, centre(i).y, 0.0);
+            let resolved = Resolved {
+                status: dimension::Status::Ok,
+                measured: None,
+                text: Some("Ø1.00 THRU".into()),
+                number: Some("Ø1.00".into()),
+                label: Some(LabelKind::Diameter),
+                members: vec![],
+                exact: true,
+                points: vec![at(0.0), at(0.5), at(-0.5), at(0.5)],
+            };
+            let paper =
+                crate::drawing_dimension_paper::paper_group(&dimension, &resolved, &frame, 0.0, LineGroup::DEFAULT, &lettering, Default::default())
+                    .unwrap();
+            DrawnDimension {
+                dimension: id,
+                view: top,
+                kind: ObjectKind::Dimension,
+                row: None,
+                status: resolved.status,
+                group: Some(Arc::new(paper.group)),
+                fonts: paper.fonts,
+                why: paper.why,
+                pending: paper.pending,
+                layout: paper.layout,
+                neighbours: vec![],
+            }
+        })
+        .collect();
+
+    let dimension_records: usize = dimensions.iter().map(|dim| dim.group.as_ref().unwrap().records()).sum();
+    assembly.add_dimensions(dimensions.iter());
+    let records = assembly.records;
+    let (scene, _, _, states, _, _) = assembly.finish().unwrap();
+    let drawn = states.iter().filter(|state| state.drawn).count();
+    eprintln!("placed {drawn}/{HOLES}, views and border {view_records} records, dimensions {dimension_records}, admitted {records}");
+    assert_eq!(drawn, HOLES, "views and border {view_records} records, dimensions {dimension_records}, admitted {records}");
+    assert!(records <= MAX_RECORDS);
+    scene.prepare().unwrap();
 }
 
 /// Two dimensions' text shares one font table holding the glyphs of both, a dimension left out adds
@@ -3494,6 +3592,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
             why: None,
             pending: false,
             layout: Default::default(),
+            neighbours: Vec::new(),
         }
     };
     let glyphs = |one: &DrawnDimension| one.fonts[0].glyphs.len();
@@ -5246,7 +5345,7 @@ fn centre_annotations_follow_accepted_jobs_and_ignore_cancelled_or_reordered_res
         let draw_front = |s: &mut Session| {
             let (d, views, state) = drawable(s).unwrap();
             let (_, view, _) = views.into_iter().find(|(id, ..)| *id == front).unwrap();
-            Job(Work::View(job_for(s, &d, front, view, state))).run()
+            Job(Work::View(job_for(s, &d, front, view, state, Vec::new()))).run()
         };
         let earlier = draw_front(&mut s);
         run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:4"}}));

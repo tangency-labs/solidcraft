@@ -1566,7 +1566,8 @@ pub struct ListedOrigin {
     pub occurrence: u64,
 }
 
-/// Joints joined to nothing grounded, which the solver places none of.
+/// Joints joined to nothing grounded, which the solver holds afloat: it keeps one of their parts
+/// where the design has it and places the rest, so driving them moves nothing.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FloatingChain {
     /// The chain's occurrences, by name.
