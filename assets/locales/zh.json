@@ -2952,7 +2952,7 @@
   "forms.soft.radius": "影响半径",
   "forms.soft.sharp": "锐利",
   "forms.soft.smooth": "平滑",
-  "forms.soft.trim_wall": "包含派生修剪壁的形状不支持软选择。请关闭软选择以编辑形状。",
+  "forms.soft.trim_wall": "软选择范围触及修剪壁的边缘。请选择离边缘更远的点、减小半径或关闭软选择。",
   "forms.translation_snap.enabled": "移动吸附",
   "forms.translation_snap.help": "沿当前轴或平面，从拖动起点按增量的整数倍移动。在软选择之前应用，也适用于 Shift 拉伸。Ctrl/Cmd 暂时关闭吸附；若现有操纵器设置允许，Alt 也可关闭。旋转、缩放和数值变换保留各自设置。",
   "forms.translation_snap.increment": "移动增量",

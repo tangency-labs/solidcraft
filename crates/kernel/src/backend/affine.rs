@@ -218,6 +218,10 @@ impl Affine for Solidcore {
         solidcore_ops::line_split::points_along_segment(a, b, points, tol)
     }
 
+    fn opposed_segment_splits(&self, support: [Vec2; 2], mate: [Vec2; 2], existing: &[f64], tol: f64) -> Option<([Vec2; 2], [Option<f64>; 2])> {
+        solidcore_ops::line_split::opposed_segment_splits(support, mate, existing, tol)
+    }
+
     fn segment_distance(&self, seg: &Seg2, p: Vec2) -> Option<f64> {
         prism::segment_distance(seg, p)
     }
