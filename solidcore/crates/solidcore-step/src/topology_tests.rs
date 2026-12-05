@@ -6360,10 +6360,16 @@ fn a_measured_gap_smaller_than_source_uncertainty_keeps_its_pcurve_allowance() {
 /// its middle, so the loop has five uses and the proof of a whole patch (three or four sides,
 /// `measure_boundary_edges`) is not asked: every gap is the kernel's.
 fn shifted_trims_patch(shift: f64) -> (Result<crate::assembly::Solid, String>, usize) {
+    trims_patch(|knots, points| Curve2::Spline { knots: knots.to_vec(), points: points.iter().map(|p| [p[0] / 10.0 + shift, p[1] / 10.0]).collect() })
+}
+
+/// The patch of [`shifted_trims_patch`], with the kernel's pcurve of each side made by `pcurve`
+/// from the side's knots and points; the second value counts the pcurves made.
+fn trims_patch(pcurve: impl Fn(&[f64], &[[f64; 3]]) -> Curve2) -> (Result<crate::assembly::Solid, String>, usize) {
     use crate::assembly::{Assembly, Bound, Kind};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Shifted(AtomicUsize, f64);
-    impl Trims for Shifted {
+    struct Made<F>(AtomicUsize, F);
+    impl<F: Fn(&[f64], &[[f64; 3]]) -> Curve2> Trims for Made<F> {
         fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
             let mut out = Vec::new();
             for l in &face.loops {
@@ -6376,15 +6382,14 @@ fn shifted_trims_patch(shift: f64) -> (Result<crate::assembly::Solid, String>, u
                     self.0.fetch_add(1, Ordering::Relaxed);
                     let e = face.edges.get(u.edge as usize).ok_or("edge")?;
                     let BCurve::Spline { knots, points } = e.curve else { return Err(format!("{:?}", e.curve)) };
-                    let points = points.iter().map(|p| [p[0] / 10.0 + self.1, p[1] / 10.0]).collect();
-                    pcs.push(Curve2::Spline { knots: knots.clone(), points });
+                    pcs.push((self.1)(knots, points));
                 }
                 out.push(pcs);
             }
             Ok(out)
         }
     }
-    let trims = Shifted(AtomicUsize::new(0), shift);
+    let trims = Made(AtomicUsize::new(0), pcurve);
     let mut a = Assembly::new(1e-5, Some(&trims));
     let points = [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 1.0], [0.0, 10.0, 0.0]];
     let vs: Vec<u32> = points.iter().map(|&p| a.add_vertex(p).unwrap()).collect();
@@ -6443,6 +6448,55 @@ fn an_edge_gap_the_full_margin_would_refuse_still_reads() {
     for e in &s.brep.edges {
         assert!(e.tolerance > 0.39 * 1.5 && e.tolerance <= 1.0, "1.5 times the gap: {}", e.tolerance);
     }
+}
+
+/// #17740: the reader measured an edge's pcurve gap at 17 evenly spaced parameters (multiples of
+/// 1/16), so a pcurve that strays only between two of them kept the file's tolerance. The patch
+/// of [`shifted_trims_patch`] with each side's exact pcurve given knots at 1/64, 2/64 and 3/64
+/// (inserted on the side, then mapped as the exact pcurve is) and its third control point moved
+/// 1e-4 along u. That point's basis function is 0 outside (0, 3/64), so the pcurve is exact at
+/// every sample, and 3/4 at 1.5/64 = 24/1024. The patch is linear in u with dS/du = (10, 0, v), so
+/// there the pcurve's image is 7.5e-4 sqrt(1 + v^2 / 100) >= 7.5e-4 mm off its edge, 75 times the
+/// 1e-5 mm the file states.
+#[test]
+fn an_edge_tolerance_covers_a_pcurve_gap_between_its_samples() {
+    let (s, made) = trims_patch(|knots, points| {
+        let mut side = BCurve::Spline { knots: knots.to_vec(), points: points.to_vec() };
+        for t in [1.0, 2.0, 3.0] {
+            side = solidcore_ops::curve_knots::insert_knot(&side, t / 64.0).unwrap();
+        }
+        let BCurve::Spline { knots, points } = side else { panic!("a spline") };
+        let mut points: Vec<[f64; 2]> = points.iter().map(|p| [p[0] / 10.0, p[1] / 10.0]).collect();
+        points[2][0] += 1e-4;
+        Curve2::Spline { knots, points }
+    });
+    let s = s.unwrap();
+    assert_eq!(made, 5, "the kernel makes every pcurve");
+    assert_eq!([s.brep.shells.len(), s.brep.faces.len(), s.brep.edges.len(), s.brep.vertices.len()], [1, 1, 5, 5]);
+    // The proof closes a piece at a thousandth of its end values or at its floor, a fraction of
+    // the file's 1e-5 mm, and the largest gap is at most 7.5e-4 sqrt(1.01) mm (v <= 1): twice
+    // that is the most the tolerance may be.
+    let most = 2.0 * (7.5e-4 * 1.01f64.sqrt() * (1.0 + 1e-3) + crate::assembly::GAP_PROOF_FLOOR * 1e-5);
+    let f = &s.brep.faces[0];
+    let surface = SurfaceEval::new(f.parameters()).unwrap();
+    let Loop::Edges { edges } = &f.loops[0] else { panic!("edge loop") };
+    for u in edges {
+        let e = &s.brep.edges[u.edge as usize];
+        assert!(e.tolerance <= most, "the tolerance {} is twice the proved gap, at most {most}", e.tolerance);
+        let curve = CurveEval::new(e.parameters()).unwrap();
+        let gap = |t: f64| {
+            let q = solidcore_ops::pcurve::eval(&u.pcurve, t).unwrap();
+            surface.point(q).unwrap().dist(curve.point(t).unwrap())
+        };
+        let sampled = (0..=16).map(|k| gap(f64::from(k) / 16.0)).fold(0.0, f64::max);
+        assert!(sampled < 1e-12, "the pcurve is exact at the samples: {sampled}");
+        let worst = (0..=1024).map(|k| gap(f64::from(k) / 1024.0)).fold(0.0, f64::max);
+        assert!(worst >= 7.5e-4 * (1.0 - 1e-9), "the pcurve is as made: {worst}");
+        assert!(0.5 * e.tolerance >= worst, "the zone tolerance {} covers the gap {worst}", 0.5 * e.tolerance);
+    }
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
 }
 
 /// A cubic rational spline with 101 control points 10 mm apart along a 1000 mm line, weights
@@ -6857,9 +6911,13 @@ fn a_patch_that_does_not_qualify_is_read_as_before() {
     assert_eq!(patch_lines(&s.brep).0.len(), 4);
     let top: Vec<f64> = s.brep.edges.iter().filter(|e| e.tolerance > 2e-5).map(|e| e.tolerance).collect();
     assert_eq!(top.len(), 4);
-    // solidcore#3388: the kernel's 20 micrometre gap is past half the file's 10, so it is covered
-    // three times over, as a proof's is, and the record check, which takes half, passes.
-    assert!(top.iter().all(|t| (t - 6e-5).abs() < 1e-8), "{top:?}: 3 times the 20 micrometres the pcurves are measured off");
+    // solidcore#3388: the kernel's 20 micrometre gap is past half the file's 10, so it is covered,
+    // and the record check, which takes half, passes. #17740: the gap is proved at every
+    // parameter, so the tolerance is twice the bound: at least twice the gap, and at most twice
+    // the gap with the bisection's closing allowance (a thousandth of it, plus its floor, a
+    // fraction of the file's 1e-5 mm, `GAP_PROOF_FLOOR`).
+    let most = 2.0 * (2e-5 * (1.0 + 1e-3) + crate::assembly::GAP_PROOF_FLOOR * 1e-5);
+    assert!(top.iter().all(|t| (4e-5..=most).contains(t)), "{top:?}: twice the 20 micrometres the pcurves are proved off");
     assert!(!read_solids(&rational).failures.is_empty(), "no kernel, no pcurves");
     // The same gap on a polynomial patch is proved: no kernel, and 3 times the gap.
     let proved = block_under_a_patch([2e-5; 4], [false; 4], false);
