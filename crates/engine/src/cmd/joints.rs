@@ -405,7 +405,7 @@ fn solution(s: &Session, held: &joints::Held, analysis: joints::Analysis) -> joi
 /// Solves the joints with `held` kept, with the report `analysis` asks for, and moves the design
 /// to the solution. The design and its revision change only when something moved.
 /// Applies the solve. A part it moves loses its move not captured, which would hide where the
-/// joints put it; an exploded view's placement stays shown.
+/// joints put it; a shown exploded view's placement of a moved part follows it (#25873).
 fn resolve_with_analysis(s: &mut Session, held: &joints::Held, analysis: joints::Analysis, adjust_base: bool) -> joints::Solution {
     let sol = solution(s, held, analysis);
     // `placed`: the copies flexible occurrences of linked subassemblies have of their parts.
@@ -413,6 +413,11 @@ fn resolve_with_analysis(s: &mut Session, held: &joints::Held, analysis: joints:
         let mut next = (*s.doc).clone();
         if next.apply_joint_solution(&sol) {
             let mut moved = BTreeSet::new();
+            // A part an exploded view shows apart that the joints move keeps being shown apart:
+            // the view's own shift, its shown placement over the design's in the parent's frame,
+            // carries onto the part's new placement (#25873). Both maps move together, so the
+            // entry still reads as the view's display-only one (#9736).
+            let mut follow = Vec::new();
             for (n, o) in next.occurrences.iter_mut().zip(&s.doc.occurrences) {
                 if n.id == o.id && n.transform != o.transform {
                     if adjust_base {
@@ -420,12 +425,24 @@ fn resolve_with_analysis(s: &mut Session, held: &joints::Held, analysis: joints:
                         n.adjust_base_for_direct_move(&o.transform, &next_transform);
                     }
                     moved.insert(n.id);
+                    if let Some(m) = s.exploded.get(&n.id).filter(|m| s.pending_moves.get(&n.id) == Some(m)) {
+                        follow.push((n.id, *m, o.transform, n.transform));
+                    }
                 } else if n.id != o.id {
                     moved.insert(n.id);
                 }
             }
             *s.doc_mut() = next;
             s.revision += 1;
+            for (id, shown, before, after) in follow {
+                let placed = solidcraft_doc::mat_inverse(&before)
+                    .map(|inv| solidcraft_doc::mat_mul(&solidcraft_doc::mat_mul(&shown, &inv), &after))
+                    .filter(solidcraft_doc::is_placement);
+                if let Some(placed) = placed {
+                    s.pending_moves.insert(id, placed);
+                    s.exploded.insert(id, placed);
+                }
+            }
             let exploded = &s.exploded;
             s.pending_moves.retain(|id, m| !moved.contains(id) || exploded.get(id) == Some(m));
             s.pending_move_records.retain(|r| !moved.contains(&r.occurrence));
