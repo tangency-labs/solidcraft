@@ -1,9 +1,10 @@
 //! The pen wheel: a pen's right-click in the view opens the view's menu as a ring of big wedges
 //! round the pen tip instead of a list, when Preferences > Pen & Touch says so (the default).
 //!
-//! The wedges are the menu's own rows ([`crate::context_menu::items`]), so the wheel offers what
-//! the menu offers. Rows that open a flyout, and rows past the seventh, sit behind a More wedge
-//! that opens the usual list at the same point. Two ways to choose: press, move toward a wedge and
+//! By default the wedges are the menu's own rows ([`crate::context_menu::items`]). Flyouts and
+//! overflow sit behind More, which opens the usual list at the same point. Preferences can
+//! replace seven positions with fixed commands; customized wheels reserve the eighth for More.
+//! Two ways to choose: press, move toward a wedge and
 //! let go (a flick), or let go first and tap a wedge. A tap outside the ring or in its centre
 //! closes it, and so does Esc. A mouse or a finger keeps the menu as it was.
 
@@ -14,6 +15,8 @@ use egui::{Pos2, Rect, Vec2, vec2};
 
 /// The wheel's slots, clockwise from the top: the ring's eight.
 const SLOTS: usize = 8;
+/// Customized layouts reserve the eighth sector for the full menu.
+pub(crate) const EDITABLE_SLOTS: usize = SLOTS - 1;
 /// Travel shorter than this leaves the wheel open for a tap.
 const DEAD_ZONE: f32 = 36.0;
 /// The ring's hole, where a tap closes the wheel.
@@ -66,6 +69,45 @@ pub(crate) fn wedges(list: &[Item], more: &str) -> Vec<Item> {
     runs
 }
 
+/// Resolve saved slots against this selection. An untouched layout retains the original wheel,
+/// including its variable number of wedges. Custom layouts always keep seven positions and More.
+fn configured_wedges(app: &SolveApp, list: &[Item], more: &str) -> Vec<Item> {
+    let slots = &app.preferences.pen_wheel_slots;
+    if slots.iter().all(Option::is_none) {
+        return wedges(list, more);
+    }
+    let selection = wedges(list, more);
+    let mut result: Vec<Item> = slots
+        .iter()
+        .enumerate()
+        .map(|(position, command)| match command {
+            Some(id) => fixed_wedge(app, id),
+            None => selection
+                .get(position)
+                .filter(|item| item.id != MORE)
+                .cloned()
+                .unwrap_or_else(|| crate::context_menu::act("ui.penWheelEmpty", tr!(app, "prefs.pen.wheel_selection"), "").on(false)),
+        })
+        .collect();
+    result.push(crate::context_menu::act(MORE, more, "dots"));
+    result
+}
+
+/// Fixed commands use the same registry availability and labels as toolbar buttons.
+fn fixed_wedge(app: &SolveApp, id: &str) -> Item {
+    let Some(command) = solidcraft_engine::find_command(id) else {
+        return crate::context_menu::act(id, id, "").on(false);
+    };
+    crate::context_menu::cmd(app, id, command.label)
+}
+
+/// Move a saved slot one position without accepting out-of-range indices from callers.
+pub(crate) fn reorder(slots: &mut [Option<String>; EDITABLE_SLOTS], from: usize, to: usize) {
+    if from < slots.len() && to < slots.len() && from.abs_diff(to) == 1 {
+        slots.swap(from, to);
+    }
+}
+
 /// The slot under `offset` from the centre, on the ring or past it in its direction.
 fn slot(offset: Vec2) -> Option<usize> {
     if offset.length() < HOLE { None } else { Menu::marking_sector(offset) }
@@ -108,7 +150,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
         crate::context_menu::close(app);
         return None;
     }
-    let wedges = wedges(list, tr!(app, "ui.app_bar_more"));
+    let wedges = configured_wedges(app, list, tr!(app, "ui.app_bar_more"));
     let center = Menu::marking_center(at, ctx.content_rect());
     let pointer = ctx.input(|i| i.pointer.latest_pos());
     let offset = pointer.map(|p| p - center);
@@ -144,6 +186,10 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
             }
             Menu::dismiss(ctx, id);
             crate::context_menu::close(app);
+            if let Some(command) = app.preferences.pen_wheel_slots.get(k).cloned().flatten() {
+                app.start(&command);
+                return None;
+            }
             Some(item)
         }
     }
@@ -156,6 +202,77 @@ mod tests {
 
     fn rows(n: usize) -> Vec<Item> {
         (0..n).map(|i| crate::context_menu::act(&format!("ui.row{i}"), &format!("Row {i}"), "")).collect()
+    }
+
+    #[test]
+    fn default_slots_preserve_every_original_wedge() {
+        let app = SolveApp::new(Default::default(), Default::default());
+        for n in [0, 1, 7, 8, 9, 20] {
+            let mut list = rows(n);
+            for extra in [None, Some(Item::action("ui.off", "Off", "").on(false)), Some(Item::submenu("ui.group", "Group", "", rows(2)))] {
+                if let Some(extra) = extra {
+                    list.push(extra);
+                }
+                let actual = configured_wedges(&app, &list, "More");
+                let expected = wedges(&list, "More");
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_slot_uses_its_command_and_keeps_more_and_positions() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.preferences.pen_wheel_slots[0] = Some("view.perspective".into());
+        let result = configured_wedges(&app, &rows(2), "More");
+        assert_eq!(result.len(), 8);
+        assert_eq!(result[0].id, "view.perspective");
+        assert!(result[0].enabled);
+        assert_eq!(result[1].id, "ui.row1");
+        assert!(!result[2].enabled);
+        assert_eq!(result[7].id, MORE);
+        assert!(result[7].enabled);
+    }
+
+    #[test]
+    fn fixed_command_unavailable_for_selection_stays_visible_and_disabled() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.preferences.pen_wheel_slots[0] = Some("sketch.line".into());
+        app.preferences.pen_wheel_slots[1] = Some("future.unknown".into());
+        let result = configured_wedges(&app, &[], "More");
+        assert_eq!(result[0].id, "sketch.line");
+        assert!(!result[0].enabled);
+        assert_eq!(result[1].id, "future.unknown");
+        assert!(!result[1].enabled);
+    }
+
+    #[test]
+    fn saved_slots_reorder_in_both_directions_and_ignore_invalid_moves() {
+        let mut slots: [Option<String>; EDITABLE_SLOTS] = Default::default();
+        let mut prefs = crate::prefs::Prefs::default();
+        prefs.pen_wheel_slots[0] = Some("edit.undo".into());
+        slots.clone_from(&prefs.pen_wheel_slots);
+        reorder(&mut slots, 0, 1);
+        assert_eq!(slots[1].as_deref(), Some("edit.undo"));
+        assert_eq!(slots[0], None);
+        reorder(&mut slots, 1, 0);
+        assert_eq!(slots, prefs.pen_wheel_slots);
+        reorder(&mut slots, 0, usize::MAX);
+        reorder(&mut slots, usize::MAX, 0);
+        reorder(&mut slots, 0, 6);
+        assert_eq!(slots, prefs.pen_wheel_slots);
+    }
+
+    #[test]
+    fn old_preferences_load_with_original_wheel_and_slots_roundtrip() {
+        let prefs: crate::prefs::Prefs = serde_json::from_value(serde_json::json!({"pen_wheel":false,"touchscreen_navigation":true})).unwrap();
+        assert!(!prefs.pen_wheel);
+        assert!(prefs.touchscreen_navigation);
+        assert!(prefs.pen_wheel_slots.iter().all(Option::is_none));
+        let mut saved = prefs;
+        saved.pen_wheel_slots[3] = Some("edit.undo".into());
+        let loaded: crate::prefs::Prefs = serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        assert_eq!(loaded, saved);
     }
 
     #[test]

@@ -8,6 +8,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         ui_kit::settings_heading(ui, tr!(app, "prefs.structure.pen"), tr!(app, "prefs.structure.pen_note"));
         device(app, ui);
+        if app.preferences.pen_wheel {
+            ui_kit::settings_section(ui, "pen_wheel", tr!(app, "prefs.pen.right_click_wheel"), |ui| wheel(app, ui));
+        }
         reports(app, ui);
         touch(app, ui);
         ui_kit::settings_section(ui, "pen_buttons", tr!(app, "ui.3d_mouse_buttons"), |ui| buttons(app, ui));
@@ -84,6 +87,74 @@ fn right_click(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         });
     });
+}
+
+/// Seven clockwise overrides and a reserved More wedge, using the button jobs' command picker.
+fn wheel(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let (_, jobs) = button_job_entries(app, false);
+    let mut entries = vec![("selection".to_string(), tr!(app, "prefs.pen.wheel_selection").to_string())];
+    entries.extend(jobs.into_iter().filter(|(value, _)| value.starts_with("cmd:")));
+    ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
+        hint_under_controls(ui, tr!(app, "prefs.pen.wheel_hint"), "pen_wheel_hint");
+        for position in 0..crate::pen_wheel::EDITABLE_SLOTS {
+            let name = tr!(app, "prefs.pen.wheel_slot", number = &(position + 1).to_string()).to_string();
+            ui_kit::row(ui, &name, |ui| {
+                ui.horizontal(|ui| {
+                    let t = Tokens::get();
+                    let width =
+                        (ui.available_width() - 2.0 * (t.form_close_size - t.space_4) - 2.0 * ui.spacing().item_spacing.x).max(t.control_height);
+                    let current = app.preferences.pen_wheel_slots.get(position).cloned().flatten();
+                    let choice = ui
+                        .allocate_ui_with_layout(egui::vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            wheel_picker(ui, position, current.as_deref(), &entries)
+                        })
+                        .inner;
+                    if let Some(choice) = choice
+                        && let Some(slot) = app.preferences.pen_wheel_slots.get_mut(position)
+                    {
+                        *slot = choice;
+                    }
+                    for (glyph, label, side, target) in [
+                        (ui_kit::MOVE_UP, tr!(app, "prefs.pen.wheel_up"), "up", position.checked_sub(1)),
+                        (
+                            ui_kit::MOVE_DOWN,
+                            tr!(app, "prefs.pen.wheel_down"),
+                            "down",
+                            (position + 1 < crate::pen_wheel::EDITABLE_SLOTS).then_some(position + 1),
+                        ),
+                    ] {
+                        let response = ui_kit::compact_button(ui, glyph, label, target.is_some(), false);
+                        crate::scenario::publish_target(&format!("prefs:pen_wheel_{side}:{position}"), response.rect);
+                        if response.clicked()
+                            && let Some(target) = target
+                        {
+                            crate::pen_wheel::reorder(&mut app.preferences.pen_wheel_slots, position, target);
+                        }
+                    }
+                });
+            });
+        }
+        ui_kit::row(ui, "", |ui| {
+            let reset = ui_kit::button(ui, tr!(app, "ui.reset"), ui_kit::Button::Normal);
+            crate::scenario::publish_target("prefs:pen_wheel_reset", reset.rect);
+            if reset.clicked() {
+                app.preferences.pen_wheel_slots = Default::default();
+            }
+        });
+    });
+}
+
+/// The same command entries, disambiguated labels and searchable widget as the 3D mouse picker.
+fn wheel_picker(ui: &mut egui::Ui, position: usize, current: Option<&str>, entries: &[(String, String)]) -> Option<Option<String>> {
+    let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: Some(value) }).collect();
+    let filter_id = egui::Id::unique(("sc_pen_wheel_filter", position));
+    let mut filter: String = ui.data_mut(|data| data.get_temp(filter_id).unwrap_or_default());
+    let value = current.map_or_else(|| "selection".to_string(), |id| format!("cmd:{id}"));
+    let shown = picked_label(entries, &value, || current.unwrap_or_default().to_string());
+    let id = format!("sc_pen_wheel_slot_{position}");
+    let chosen = ui_kit::searchable_dropdown(ui, &id, &shown, &mut filter, &options, None, None);
+    ui.data_mut(|data| data.insert_temp(filter_id, filter));
+    chosen.map(|value| value.strip_prefix("cmd:").map(str::to_string))
 }
 
 /// The platform supplies this only where descriptor detection is available.
@@ -306,6 +377,14 @@ fn button_bits(buttons: u16) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pen_page_reset_restores_selection_slots() {
+        let mut prefs = super::Prefs::default();
+        prefs.pen_wheel_slots[2] = Some("edit.undo".into());
+        super::super::reset_preferences(&mut prefs, super::PAGE_PEN);
+        assert!(prefs.pen_wheel_slots.iter().all(Option::is_none));
+    }
+
     /// The pen buttons' picker tells the sketch and the solid Fillet apart, as the 3D mouse's does
     /// (#25978).
     #[test]
