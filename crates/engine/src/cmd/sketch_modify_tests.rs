@@ -4706,6 +4706,131 @@ fn offset_driver_edits_reopens_and_undoes_without_moving_sources() {
     check(&reopened, 3.0);
 }
 
+/// A fixed line from (0, 0) to (40, 0) and a fixed arc tangent to it round (40, 12), offset
+/// 3 mm toward (20, 5) as l2 and a2, and the offset's dimension.
+fn tangent_chain_offset() -> (Session, String) {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40, 12], "start": [40, 0], "end": [52, 12], "clockwise": false}));
+    run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "a1"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1", "fixed": true}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "a1", "fixed": true}));
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1", "a1"], "distance": 3, "chain": false, "side": [20, 5]}));
+    assert_eq!(ids(&o["curves"]), ["l2", "a2"], "{o}");
+    let dimension = offset_dimension(&sketch(&s));
+    (s, dimension)
+}
+
+fn offset_dimension(sk: &solidcraft_sketch::Sketch) -> String {
+    sk.constraints.iter().find(|c| matches!(c.kind, ConstraintKind::OffsetDistance { .. })).map(|c| c.id.clone()).unwrap()
+}
+
+/// l2's height and a2's radius, once they are checked to be still one offset of l1 and a1:
+/// l2 level from x = 0, a2 round a1's own centre, the two meeting tangent at x = 40.
+fn chain_offset(sk: &solidcraft_sketch::Sketch) -> (f64, f64) {
+    let at = |p: usize| sk.points[p].pos;
+    let CurveKind::Line { a, b } = sk.curves[sk.curve_index("l2").unwrap()].kind else { panic!("l2 is a line") };
+    let CurveKind::Arc { c, a: start, b: end } = sk.curves[sk.curve_index("a2").unwrap()].kind else { panic!("a2 is an arc") };
+    let CurveKind::Arc { c: centre, .. } = sk.curves[sk.curve_index("a1").unwrap()].kind else { panic!("a1 is an arc") };
+    assert_eq!(c, centre, "a2 keeps a1's centre");
+    assert!(close(at(c).x, 40.0) && close(at(c).y, 12.0));
+    let (a, b, start, end) = (at(a), at(b), at(start), at(end));
+    let r = start.dist(at(c));
+    assert!(close(a.y, b.y) && close(a.x, 0.0) && close(b.x, 40.0), "l2 runs level from x = 0 to 40: {a:?} {b:?}");
+    assert!(close(b.dist(start), 0.0), "l2 ends where a2 starts");
+    assert!(close(end.dist(at(c)), r) && close(end.x, 40.0 + r) && close(end.y, 12.0), "a2 ends level with its centre: {end:?}");
+    assert!(close(12.0 - r, a.y), "l2 touches a2 at x = 40");
+    (a.y, r)
+}
+
+fn driven_value(sk: &solidcraft_sketch::Sketch, id: &str) -> f64 {
+    let c = sk.constraints.iter().find(|c| c.id == id).unwrap();
+    assert!(c.driven, "{id} is driven");
+    c.kind.value().unwrap()
+}
+
+#[test]
+fn an_offsets_distance_turns_driven_and_other_constraints_set_it() {
+    let (mut s, k) = tangent_chain_offset();
+    assert_eq!(chain_offset(&sketch(&s)), (3.0, 9.0));
+    let t = run(&mut s, "sketch.toggle_driven", json!({"constraint": k, "driven": true}));
+    assert_eq!(t["sketch"]["dof"], 1, "nothing sets the distance yet: {t}");
+    assert_eq!(chain_offset(&sketch(&s)), (3.0, 9.0));
+    assert!(close(driven_value(&sketch(&s), &k), 3.0));
+    run(&mut s, "sketch.line", json!({"points": [[0, 8], [40, 8]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l3", "fixed": true}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["l2", "l3"], "type": "distance", "value": 3}));
+    assert_eq!(d["sketch"]["dof"], 0, "{d}");
+    let (y, r) = chain_offset(&sketch(&s));
+    assert!(close(y, 5.0) && close(r, 7.0), "{y} {r}");
+    assert!(close(driven_value(&sketch(&s), &k), 5.0));
+    run(&mut s, "parameters.change", json!({"name": d["param"], "expression": "2 mm"}));
+    let (y, r) = chain_offset(&sketch(&s));
+    assert!(close(y, 6.0) && close(r, 6.0), "{y} {r}");
+    assert!(close(driven_value(&sketch(&s), &k), 6.0));
+    assert!(close(sketch(&s).offset_distance("l2").unwrap().abs(), 6.0), "the association keeps the distance it was solved for");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.active_sketch = s.active_sketch;
+    let (y, r) = chain_offset(&sketch(&reopened));
+    assert!(close(y, 6.0) && close(r, 6.0), "{y} {r}");
+    assert!(close(driven_value(&sketch(&reopened), &k), 6.0));
+
+    // Tangent to a fixed circle of radius 1 round (20, 9).
+    let (mut s, k) = tangent_chain_offset();
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 9], "radius": 1}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+    run(&mut s, "sketch.toggle_driven", json!({"constraint": k, "driven": true}));
+    let t = run(&mut s, "sketch.constraint.tangent", json!({"a": "l2", "b": "c1"}));
+    assert_eq!(t["sketch"]["dof"], 0, "{t}");
+    let (y, r) = chain_offset(&sketch(&s));
+    assert!(close(y, 8.0) && close(r, 4.0), "{y} {r}");
+    // Driving again, it holds the distance it measured.
+    let (mut free, k) = tangent_chain_offset();
+    run(&mut free, "sketch.toggle_driven", json!({"constraint": k, "driven": true}));
+    let t = run(&mut free, "sketch.toggle_driven", json!({"constraint": k, "driven": false}));
+    assert_eq!(t["sketch"]["dof"], 0, "{t}");
+    assert_eq!(chain_offset(&sketch(&free)), (3.0, 9.0));
+
+    // A driving offset still refuses a second distance.
+    let (mut s, _) = tangent_chain_offset();
+    run(&mut s, "sketch.line", json!({"points": [[0, 8], [40, 8]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l3", "fixed": true}));
+    let e = s.execute("sketch.dimension", &json!({"entities": ["l2", "l3"], "type": "distance", "value": 3})).unwrap_err().to_string();
+    assert!(e.contains("over-constrain"), "{e}");
+}
+
+#[test]
+fn a_projected_outlines_offset_takes_its_distance_from_a_dimension_across_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 5, "operation": "new", "name": "block"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [15, 10, 5]}, "name": "around"}));
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": 2, "chain": false, "side": [-50, -50]}));
+    let outputs = ids(&o["curves"]);
+    let k = offset_dimension(&sketch(&s));
+    let t = run(&mut s, "sketch.toggle_driven", json!({"constraint": k, "driven": true}));
+    assert_eq!(t["sketch"]["dof"], 1, "{t}");
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [outputs[0], outputs[2]], "type": "distance", "value": 36}));
+    assert_eq!(d["sketch"]["dof"], 0, "{d}");
+    let sk = sketch(&s);
+    let ends: Vec<Vec2> =
+        outputs.iter().flat_map(|id| sk.segs(sk.curve_index(id).unwrap())).flat_map(|s| [s.point_at(0.0), s.point_at(1.0)]).collect();
+    let (lo, hi) = ends.iter().fold((Vec2::new(f64::MAX, f64::MAX), Vec2::new(f64::MIN, f64::MIN)), |(lo, hi), p| {
+        (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y)))
+    });
+    assert!(close(hi.x - lo.x, 36.0) && close(hi.y - lo.y, 26.0), "the outline grows 3 mm each side: {lo:?} {hi:?}");
+    assert!(close(driven_value(&sk, &k), 3.0));
+}
+
+#[test]
+fn a_splines_offset_keeps_its_distance_driving() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, 0], [30, 5]], "connect": false}));
+    run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": 1, "side": [10, 0]}));
+    let k = offset_dimension(&sketch(&s));
+    let e = s.execute("sketch.toggle_driven", &json!({"constraint": k, "driven": true})).unwrap_err().to_string();
+    assert!(e.contains("can have a driven distance"), "{e}");
+}
+
 #[test]
 fn an_offset_leaves_its_source_lines_free_to_turn() {
     // #4464: the Parallel between each source line and its offset line pinned the source to the
