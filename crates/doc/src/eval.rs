@@ -2523,6 +2523,12 @@ impl EvalCache {
         self.hits += usize::from(r.is_some());
         r
     }
+    /// The change [`EvalCache::change`] finds under `key`, among the cached changes or the imports
+    /// held for their features, without counting a hit or marking the entry used: for the work
+    /// done ahead of the timeline, which must skip what the timeline will reuse.
+    fn peek_change(&self, key: u64) -> Option<&CachedEval<Change>> {
+        self.changes.map.get(&key).map(|s| &s.value).or_else(|| self.imports.values().find(|p| p.key == key).map(|p| &p.change))
+    }
 }
 
 impl SolvedSketch {
@@ -15442,6 +15448,12 @@ fn hole_tools_reaching(
                     .into_iter()
                     .map(|tool| (crate::lineage::part_tool(tool, "csink"), None)),
             );
+            // The cone's seam is where its profile was revolved from (`rp`'s x axis). The bore's
+            // circle starts there too, so where the cone meets the bore is one circle edge with
+            // one vertex, not two at different angles (#14424). `disc` adds its step first.
+            let cone_seam = solidcraft_kernel::affine::signed_unit_angle(plane.normal().into(), plane.x.into(), rp.x.into())
+                .map_err(|_| DocError::Invalid("hole axis".into()))?;
+            seam.set(cone_seam - 0.613);
             tools.extend(bore(tip_angle.as_ref())?);
         }
     }
