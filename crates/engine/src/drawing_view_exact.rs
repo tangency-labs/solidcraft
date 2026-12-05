@@ -989,6 +989,49 @@ mod tests {
         assert_eq!(past.bodies.into_values().collect::<Vec<_>>(), [Err(Fallback::MeshBody)]);
     }
 
+    #[test]
+    fn scaling_a_view_reuses_hlr_after_its_prepared_bodies_are_evicted() {
+        use solidcraft_geom::drawing_view::NamedView;
+
+        let mut s = crate::Session::default();
+        s.execute("solid.box", &serde_json::json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"})).unwrap();
+        let shown = crate::drawing_view::shown(&s).unwrap();
+        let placed = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
+        let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
+        let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
+        let draw = |view: NamedView, scale: &str, prepared: &mut PreparedBodies| {
+            let basis = view.basis();
+            let extents = crate::drawing_view::measure(&shown, &basis).unwrap();
+            let frame = ViewFrame::new(basis, scale.parse().unwrap(), extents.model.center(), Vec2::ZERO).unwrap();
+            let request = LineRequest {
+                shows: extents.model,
+                hidden: true,
+                reference_hidden: false,
+                reference_hides_model: false,
+                tangent_edges: false,
+                chord_mm: super::super::CHORD_MM,
+            };
+            super::lines(&placed, &shown, &frame, &request, &options(), &edges, prepared).unwrap()
+        };
+
+        let mut prepared = PreparedBodies::default();
+        let first = draw(NamedView::IsoFrontRight, "1:1", &mut prepared);
+        assert_eq!((first.prepared, first.scenes), (1, 1));
+        // Use a small retention budget to exercise the same eviction as a large imported body.
+        prepared.rest_within(0);
+        assert!(prepared.defs.is_empty());
+        let scaled = draw(NamedView::IsoFrontRight, "1:2", &mut prepared);
+        assert_eq!((scaled.prepared, scaled.scenes), (0, 0), "scaling should do no HLR preparation or solve");
+        let fresh = draw(NamedView::IsoFrontRight, "1:2", &mut PreparedBodies::default());
+        assert_eq!(scaled.drawn, fresh.drawn);
+        assert_eq!((scaled.split, scaled.covered, scaled.uncertain), (fresh.split, fresh.covered, fresh.uncertain));
+
+        // A different projection still needs the evicted definition and a fresh solve.
+        let top = draw(NamedView::Top, "1:2", &mut prepared);
+        assert_eq!((top.prepared, top.scenes), (1, 1));
+        assert_eq!(top.drawn, draw(NamedView::Top, "1:2", &mut PreparedBodies::default()).drawn);
+    }
+
     /// A view's meshes are made once for the views of one state that ask for the same ones (#25781):
     /// the next view draws from them, a view at another chord makes its own, which are then the
     /// ones kept, and a view of another state makes its own and leaves the kept ones alone.
