@@ -335,6 +335,42 @@ within 4e-12 mm in both BVH orders; the finite on-axis receiver probes
 are qualification geometry, not authored receivers. The two spot
 cones miss the toroid's enclosing sphere on a direct path; that does
 not exclude illumination elsewhere or indirect transport. The renderer
-still needs candidate enumeration, complete visibility, sampling
-weights, and a native implementation before the full original shot
-can be qualified.
+still needs candidate enumeration, complete visibility, and sampling
+weights before the full original shot can be qualified.
+
+## Native two-facet delta solver
+
+The same numerical problem now runs in WGSL: bounded stationary
+optical-length iterations, a positive-definite Cholesky solve, an
+implicit source-area Jacobian, and Fresnel transmission with the
+polarization bases rotated between interfaces. The final Hessian
+factorization is shared between both Jacobian columns. A stationary
+point on or outside the nominated triangle, invalid ownership sides,
+or ill-conditioned Jacobian is refused, not clipped to a facet edge.
+
+The production shader uses this core for point and spot transport in
+the existing prequalified finite planar slab lane. The two parallel
+faces and unobstructed footprint are certified by that lane before
+dispatch. The cone evaluates the final outgoing direction toward the
+light, not the straight source-to-receiver direction. The finite slab
+lane alone enables a static shader specialization, so unrelated
+ordinary jobs do not compile that compute path into their hot shader.
+
+A separate native probe extracts the exact production solver. Radeon
+and llvmpipe qualify 96 controlled paths and 10 retained paths (five
+original light positions in each of two packing orders); both refuse
+the five invalid cases, including a stationary point on a facet edge.
+Across the batch, maximum anchor discrepancy is below 1.2e-5 mm and
+the relative source-Jacobian discrepancy is below 1.1e-6 against the
+independent f64 reference. The finite slab renderer separately checks
+point, spot, outside-cone, rectangle, mixed and index-matched output.
+The independent finite-slab radiance oracle agrees to within 5.2e-9
+mean linear RGB for the point and 4.2e-8 for the spot across the two
+adapters. An emitter outside its cone contributes exactly zero.
+
+The retained toroid validation uses nominated candidate triangle pairs
+and isolated receiver probes. It is not integrated curved point/spot
+lighting for arbitrary camera pixels. The native producer cannot yet
+find all contributing facet pairs, validate every bent segment against
+the full scene, and weight multiple solutions. The actual Opus V job
+therefore still refuses the original mixed rig.

@@ -826,6 +826,17 @@ impl Run {
             let hdr=include_str!("hdr_environment.wgsl").replace("HDR_BINDING",&binding.to_string());
             std::borrow::Cow::Owned(source.replace(stub,&hdr).replace(switch,"const HDR_ENABLED: bool = true;"))
         } else {source};
+        // Camera.optical_meta.y is the immutable feature word; bit 2 is
+        // emitted only by the separately certified finite slab producer.
+        let feature_at = super::CAMERA_OPTICAL_FEATURES_OFFSET;
+        let finite_slab = camera.get(feature_at..feature_at+4).is_some_and(|word| {
+            u32::from_le_bytes([word[0],word[1],word[2],word[3]]) & super::OPTICAL_FINITE_SLAB_BIT != 0
+        });
+        let source = if finite_slab {
+            let switch = "const FINITE_THROUGH_SLAB: bool = false;";
+            if !source.contains(switch) { return Err("missing finite slab shader switch".into()); }
+            std::borrow::Cow::Owned(source.replace(switch, "const FINITE_THROUGH_SLAB: bool = true;"))
+        } else {source};
         let source = if aging {
             let switch = "const AGING_ENABLED: bool = false;";
             if !source.contains(switch) { return Err("missing aging support switch".into()); }

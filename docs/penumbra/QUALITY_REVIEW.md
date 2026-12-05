@@ -6,6 +6,14 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## Delta emitters use the native two-facet solver in the certified slab lane
+
+The [native delta solver](TOROID_CRADLE_NATIVE_TRACE.md#native-two-facet-delta-solver)
+now renders point/spot refraction through certified parallel glass.
+The same shader agrees with the CPU on all five retained Opus V point
+paths in both packing orders when supplied their facet pairs. This is
+not general curved scene candidate enumeration, visibility or sampling.
+
 ## Finite glass lighting: saved rectangles run; delta integration pending
 
 The actual toroid/support fragment renders through the four unchanged

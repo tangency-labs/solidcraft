@@ -1010,6 +1010,8 @@ struct OpticalVolume {
 const NORMAL_OPTICAL_VOLUME_CAP: usize = 4;
 const LEGACY_OPTICAL_ARRAY_CAP: usize = 32;
 const OPTICAL_VOLUME_CAP: usize = 50;
+const CAMERA_OPTICAL_FEATURES_OFFSET: usize = 132;
+const OPTICAL_FINITE_SLAB_BIT: u32 = 1 << 2;
 // Each slot gets six IDs in the analytic-hit range, below the emitter and miss IDs.
 const _: () = assert!(OPTICAL_VOLUME_CAP <= 64 && 0xffff_fe00_u32 + 6 * OPTICAL_VOLUME_CAP as u32 <= 0xffff_fff0_u32);
 fn optical_body_error(error: JobError, name: &str, index: usize) -> JobError {
@@ -1615,7 +1617,7 @@ fn camera_window_at(request: &ImageRequest, o: JobOptions, studio: &Studio, sun:
         glass.len() as u32,
         u32::from(glass.iter().any(|g| g.indices[0] != g.indices[2]))
             | (u32::from(glass.iter().any(|g| g.mesh && g.alpha > 0.0)) << 1)
-            | (u32::from(glass.iter().any(|g| g.finite_slab)) << 2),
+            | if glass.iter().any(|g| g.finite_slab) { OPTICAL_FINITE_SLAB_BIT } else { 0 },
         glass.iter().filter(|g| g.mesh).count() as u32,
         shadow_slots[0],
     ] {

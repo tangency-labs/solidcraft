@@ -43,7 +43,7 @@ def direct_cone_excludes_bounds(glass, light):
     return margin>1e-8
 
 
-def find(layout,panel,light,ior):
+def find(layout,panel,light,ior,*,with_candidate=False):
     origin=np.asarray(light["position_mm"],dtype=float)
     cone=light.get("cone")
     cone_axis=unit(cone["emitted_axis"]) if cone else None
@@ -78,6 +78,8 @@ def find(layout,panel,light,ior):
                                         reference_mm=light["reference_distance_mm"],**kwargs)
             if not min(weight)>0.:
                 raise ArithmeticError("qualified cone returned zero transport")
+            if with_candidate:
+                return error,(receiver,origin,exit.hits[0].triangle.vertices,entry.hits[0].triangle.vertices,ior)
             return error
         except (Unresolved,ValueError):
             continue

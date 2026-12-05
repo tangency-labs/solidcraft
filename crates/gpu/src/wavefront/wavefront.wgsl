@@ -1173,6 +1173,178 @@ fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,s
     return result;
 }
 
+
+// BEGIN PENUMBRA DELTA CONNECTION
+// Stationary length through two nominated retained glass facets. The
+// caller owns facet enumeration and segment visibility. The native slab
+// caller has a geometric certificate for those two plane crossings.
+struct DeltaFrame { p:vec3<f32>, axes:mat2x3<f32>, normal:vec3<f32>, width:f32, span:vec2<f32> };
+struct DeltaState {
+    loss:f32, grad:vec4<f32>, h:mat4x4<f32>,
+    x:vec3<f32>, y:vec3<f32>, u:vec3<f32>, v:vec3<f32>, w:vec3<f32>, lengths:vec3<f32>,
+};
+struct DeltaSolve { valid:bool, x:vec4<f32> };
+struct DeltaFactor { valid:bool, rows:array<vec4<f32>,4> };
+struct DeltaConnection { valid:bool, entry:vec3<f32>, exit:vec3<f32>,
+    u:vec3<f32>, w:vec3<f32>, chord:f32, geometry:f32, transmission:f32 };
+
+fn delta_frame(a:vec3<f32>,b:vec3<f32>,c:vec3<f32>) -> DeltaFrame {
+    let edge=b-a;
+    let width=length(edge);
+    let u=edge/max(width,1e-10);
+    let nn=cross(u,c-a);
+    let norm=length(nn);
+    let n=nn/max(norm,1e-10);
+    let v=cross(n,u);
+    return DeltaFrame(a,mat2x3(u,v),n,width,vec2(dot(c-a,u),norm));
+}
+fn delta_project(d:vec3<f32>,l:f32,x:vec3<f32>,y:vec3<f32>)->f32 {
+    return (dot(x,y)-dot(x,d)*dot(y,d))/l;
+}
+fn delta_state(a:DeltaFrame,b:DeltaFrame,end:vec3<f32>,eta:f32,z:vec4<f32>)->DeltaState {
+    let x=a.p+a.axes*z.xy;
+    let y=b.p+b.axes*z.zw;
+    let raw0=x;
+    let raw1=y-x;
+    let raw2=end-y;
+    let l=vec3(length(raw0),length(raw1),length(raw2));
+    let safe=max(l,vec3(1e-9));
+    let u=raw0/safe.x;
+    let v=raw1/safe.y;
+    let w=raw2/safe.z;
+    let z3=vec3(0.0);
+    let d0=array(a.axes[0],a.axes[1],z3,z3);
+    let d1=array(-a.axes[0],-a.axes[1],b.axes[0],b.axes[1]);
+    let d2=array(z3,z3,-b.axes[0],-b.axes[1]);
+    var h:mat4x4<f32>;
+    var g:vec4<f32>;
+    for (var c=0u;c<4u;c++){
+        g[c]=dot(d0[c],u)+eta*dot(d1[c],v)+dot(d2[c],w);
+        for (var r=0u;r<4u;r++){
+            h[c][r]=delta_project(u,safe.x,d0[c],d0[r])+eta*delta_project(v,safe.y,d1[c],d1[r])
+                      +delta_project(w,safe.z,d2[c],d2[r]);
+        }
+    }
+    return DeltaState(l.x+eta*l.y+l.z,g,h,x,y,u,v,w,l);
+}
+
+fn delta_factor(h:mat4x4<f32>)->DeltaFactor{
+    var factor:array<vec4<f32>,4>;
+    let invalid=DeltaFactor(false,factor);
+    let scale=max(max(h[0][0],h[1][1]),max(h[2][2],h[3][3]));
+    if !(scale>0.0 && scale<1e6) {return invalid;}
+    for(var r=0u;r<4u;r++){
+        for(var c=0u;c<=r;c++){
+            var cell=h[c][r];
+            for(var k=0u;k<c;k++){cell-=factor[r][k]*factor[c][k];}
+            if r==c {
+                if !(cell>1e-6*scale){return invalid;}
+                factor[r][c]=sqrt(cell);
+            } else {
+                factor[r][c]=cell/factor[c][c];
+            }
+        }
+    }
+    return DeltaFactor(true,factor);
+}
+fn delta_solve(factor:DeltaFactor,rhs:vec4<f32>)->DeltaSolve{
+    if !factor.valid {return DeltaSolve(false,vec4(0.0));}
+    let rows=factor.rows;
+    var y:vec4<f32>;
+    for(var r=0u;r<4u;r++){
+        var v=rhs[r];
+        for(var k=0u;k<r;k++){v-=rows[r][k]*y[k];}
+        y[r]=v/rows[r][r];
+    }
+    var x:vec4<f32>;
+    for(var i=0u;i<4u;i++){
+        let r=3u-i;
+        var v=y[r];
+        for(var k=r+1u;k<4u;k++){v-=rows[k][r]*x[k];}
+        x[r]=v/rows[r][r];
+    }
+    return DeltaSolve(all(abs(x)<vec4(1e7)), x);
+}
+
+fn delta_seed(f:DeltaFrame,end:vec3<f32>,guess:f32)->vec2<f32> {
+    let d=dot(end,f.normal);
+    var t=guess;
+    if abs(d)>1e-10 {t=clamp(dot(f.p,f.normal)/d,0.0,1.0);}
+    let difference=end*t-f.p;
+    return vec2(dot(f.axes[0],difference),dot(f.axes[1],difference));
+}
+fn delta_within(f:DeltaFrame,p:vec2<f32>)->bool {
+    let v=p.y/f.span.y;
+    let u=(p.x-v*f.span.x)/f.width;
+    return min(u,min(v,1.0-u-v))>2e-6;
+}
+fn delta_tangent(d:vec3<f32>)->mat2x3<f32>{
+    let axis=select(vec3(0.0,0.0,1.0),vec3(0.0,1.0,0.0),abs(d.z)>0.8);
+    let x=normalize(cross(d,axis));
+    return mat2x3(x,cross(d,x));
+}
+fn delta_fresnel(ci:f32,ct:f32,n1:f32,n2:f32)->vec2<f32>{
+    let r=vec2((n1*ci-n2*ct)/(n1*ci+n2*ct),(n2*ci-n1*ct)/(n2*ci+n1*ct));
+    return vec2(1.0)-r*r;
+}
+fn delta_connection(a:DeltaFrame,b:DeltaFrame,end:vec3<f32>,eta:f32)->DeltaConnection{
+    let invalid=DeltaConnection(false,vec3(0.0),vec3(0.0),vec3(0.0),vec3(0.0),0.0,0.0,0.0);
+    if !(a.width>1e-6 && b.width>1e-6 && a.span.y>1e-6 && b.span.y>1e-6 &&
+         eta>=1.0 && eta<=3.0 && dot(-a.p,a.normal)>1e-6 && dot(end-b.p,b.normal)>1e-6) {
+        return invalid;
+    }
+    var z=vec4(delta_seed(a,end,0.33333333),delta_seed(b,end,0.66666667));
+    var state=delta_state(a,b,end,eta,z);
+    for(var iteration=0u;iteration<20u;iteration++){
+        let residual=dot(state.grad,state.grad);
+        if residual<=3.6e-13 {break;}
+        let step=delta_solve(delta_factor(state.h),state.grad);
+        if !step.valid {return invalid;}
+        var accepted=false;
+        var f=1.0;
+        for(var attempt=0u;attempt<12u;attempt++){
+            let next=z-f*step.x;
+            let candidate=delta_state(a,b,end,eta,next);
+            if all(candidate.lengths>vec3(1e-6)) && (candidate.loss<=state.loss-1e-4*f*dot(state.grad,step.x) ||
+                (candidate.loss<=state.loss+2e-7*state.loss && dot(candidate.grad,candidate.grad)<0.25*residual)) {
+                z=next;state=candidate;accepted=true;break;
+            }
+            f*=0.5;
+        }
+        if !accepted {break;}
+    }
+    if !(dot(state.grad,state.grad)<=1.6e-11 && all(state.lengths>vec3(1e-6)) &&
+         delta_within(a,z.xy) && delta_within(b,z.zw)) {return invalid;}
+    let ci=dot(-state.u,a.normal);
+    let cg=dot(-state.v,a.normal);
+    let eg=dot(state.v,b.normal);
+    let eo=dot(state.w,b.normal);
+    if min(min(ci,cg),min(eg,eo))<=1e-6 {return invalid;}
+    let receiver=delta_tangent(state.u);
+    let source=delta_tangent(state.w);
+    var measure:mat2x2<f32>;
+    let last_factor=delta_factor(state.h);
+    for(var c=0u;c<2u;c++){
+        let rhs=vec4(0.0,0.0, delta_project(state.w,state.lengths.z,b.axes[0],source[c]),
+                     delta_project(state.w,state.lengths.z,b.axes[1],source[c]));
+        let d=delta_solve(last_factor,rhs);
+        if !d.valid {return invalid;}
+        let offset=a.axes*d.x.xy;
+        measure[c]=vec2(dot(receiver[0],offset),dot(receiver[1],offset))/state.lengths.x;
+    }
+    let jac=abs(determinant(measure));
+    if !(jac>1e-14 && jac<1e6){return invalid;}
+    let ts=delta_fresnel(ci,cg,1.0,eta);
+    let te=delta_fresnel(eg,eo,eta,1.0);
+    let i=cross(state.v,a.normal);
+    let j=cross(state.v,b.normal);
+    let denom=dot(i,i)*dot(j,j);
+    let power=select(1.0,clamp(dot(i,j)*dot(i,j)/max(denom,1e-16),0.0,1.0),denom>1e-16);
+    return DeltaConnection(true,state.x,state.y,state.u,state.w,state.lengths.y,jac,
+        0.5*dot(te,mix(ts.yx,ts,power)));
+}
+// END PENUMBRA DELTA CONNECTION
+
 // Single transmitted Snell path between the strictly parallel receiver
 // and finite source planes. Bounds prove that all segment endpoints and
 // interfaces are in the slab's supported transverse footprint.
@@ -1190,6 +1362,27 @@ fn finite_slab_irradiance(p:vec3<f32>, rng:ptr<function,u32>)->vec3<f32> {
     let glass=camera.optical[0];
     let thickness=glass.hi.z-glass.lo.z;
     let eta=glass.attenuation_ior.w;
+    if !rect {
+        // The certified parallel slab makes the plane-pair search exact:
+        // both bends are in the projected segment joining the endpoints.
+        // A virtual triangle spans the whole bounds without a diagonal seam;
+        // the solved points must still lie on the finite physical slab.
+        let ext=glass.hi.xy-glass.lo.xy;
+        let edge=glass.lo.xy-ext-p.xy;
+        let region_u=vec3(5.0*ext.x,0.0,0.0);
+        let region_v=vec3(0.0,5.0*ext.y,0.0);
+        let a=vec3(edge,glass.lo.z-p.z);
+        let b=vec3(edge,glass.hi.z-p.z);
+        let path=delta_connection(delta_frame(a,a+region_v,a+region_u),
+                                  delta_frame(b,b+region_u,b+region_v),e-p,eta);
+        let q0=path.entry.xy+p.xy;
+        let q1=path.exit.xy+p.xy;
+        if !path.valid || any(q0<=glass.lo.xy) || any(q1<=glass.lo.xy) ||
+            any(q0>=glass.hi.xy) || any(q1>=glass.hi.xy) {return vec3(-1.0);}
+        let cone=select(1.0,smoothstep(light.v.y,light.v.z,dot(light.u.xyz,-path.w)),light.v.w>0.0);
+        let incident=light.v.x*cone*path.geometry*path.u.z*path.transmission;
+        return light.rgb.xyz*(f32(n)*incident)*homogeneous_attenuation(glass.attenuation_ior.xyz,path.chord);
+    }
     let span=e.z-p.z;
     let air=span-thickness;
     let lateral=e.xy-p.xy;
@@ -1217,15 +1410,7 @@ fn finite_slab_irradiance(p:vec3<f32>, rng:ptr<function,u32>)->vec3<f32> {
     let ts=1.0-rs*rs;
     let tp=1.0-rp*rp;
     let surface_pass=(ts*ts+tp*tp)*0.5;
-    var sample_weight=area_to_solid*c*light.position.w;
-    if !rect {
-        var cone=1.0;
-        if light.v.w>0.0 {
-            let travel=-vec3(lateral*(s/max(rho,1e-12)),c);
-            cone=smoothstep(light.v.y,light.v.z,dot(light.u.xyz,travel));
-        }
-        sample_weight=area_to_solid*light.v.x*cone;
-    }
+    let sample_weight=area_to_solid*c*light.position.w;
     return light.rgb.xyz*(f32(n)*sample_weight)*surface_pass*homogeneous_attenuation(glass.attenuation_ior.xyz,thickness/cg);
 }
 
@@ -1233,6 +1418,9 @@ fn finite_slab_irradiance(p:vec3<f32>, rng:ptr<function,u32>)->vec3<f32> {
 // explicitly certified closed opaque carriers, an unresolved determinant
 // or a back face must not become an ordinary two-sided opaque bounce.
 const BOUND_CONTACT_CARRIERS: bool = false;
+// Keep the isolated source-connection solver out of the ordinary tile
+// pipeline. Only the certified slab host enables this specialization.
+const FINITE_THROUGH_SLAB: bool = false;
 
 @compute @workgroup_size(64)
 fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -1467,11 +1655,12 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         rays[i]=ray;return;
     }
-    if (camera.optical_meta.y&4u)!=0u {
+    if FINITE_THROUGH_SLAB && (camera.optical_meta.y&4u)!=0u {
         // This fixture only evaluates the first transmitted direct path.
         // No opaque bounce or multiply-reflected slab path is counted.
         var direct_rng=hash32(ray.state.x ^ 0x534c4142u);
         let e=finite_slab_irradiance(ray.hit.xyz,&direct_rng);
+        if any(e<vec3(0.0)) {ray.state.w|=16u;rays[i]=ray;return;}
         ray.value=vec4(ray.value.xyz+ray.weight.xyz*t.color.xyz*(e/PI),ray.value.w);
         rays[i]=ray;return;
     }
