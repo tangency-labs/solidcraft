@@ -1131,7 +1131,8 @@ pub struct BaseParams {
 pub struct ProjectedParams {
     pub parent: ViewIdParam,
     pub side: SideParam,
-    /// Where it sits (when not given, lined up with its parent, a gap past the parent's boundary).
+    /// Where it sits (when not given, lined up with its parent, a gap past the parent's boundary
+    /// and past any view already there).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlaceParam")]
     pub place: Option<PlaceParam>,
@@ -1361,7 +1362,7 @@ pub struct SectionParams {
     pub parent: ViewIdParam,
     pub line: CuttingLineParam,
     /// Where it sits: a point (when not given, where the projected view looking its way would sit,
-    /// lined up with its parent, a gap past the parent's boundary).
+    /// lined up with its parent, a gap past the parent's boundary and past any view already there).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlaceParam")]
     pub place: Option<PlaceParam>,

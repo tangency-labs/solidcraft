@@ -5533,6 +5533,38 @@ fn a_section_view_sits_where_the_projection_puts_it() {
     assert_box(&section(&mut s, across).0, [185.0, 98.5], [235.0, 123.5]);
 }
 
+/// A section whose place the projection gives goes on along its side, past the views already
+/// there, until its boundary is the gap past theirs too: a section of the top view looking up from
+/// a line across it would otherwise sit exactly on the front view, and `drawing.check` would call
+/// both overlapping (#26385). It stays lined up with its parent.
+#[test]
+fn a_section_view_is_placed_clear_of_the_views_already_on_its_side() {
+    // The plate of #26385, 60 x 40 x 10 with a hole, in the standard views.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 12, "height": 10, "base": [30, 20, 0], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "drawing.create", json!({}));
+    // The front view and its top view in their default places, 20 mm apart: the gap a section
+    // keeps from its parent, so the section's default place below the top view is the front view's.
+    let (_, main) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "2:1"}));
+    let (_, top) = create(&mut s, PROJECTED, json!({"parent": ids::encode(main), "side": "above"}));
+    let line = json!({"kind": "full", "points": [[-5.0, 20.0], [65.0, 20.0]], "arrows": "left"});
+    let (made, _) = create(&mut s, SECTION, json!({"parent": ids::encode(top), "line": line}));
+    let (front, parent) = (inspect_view(&mut s, main), inspect_view(&mut s, top));
+    let below_front = point(&front["boundary_mm"]["min"]).y - point(&made["boundary_mm"]["max"]).y;
+    assert!((below_front - 20.0).abs() < EPS, "the gap below the front view: {made} {front}");
+    assert!((boundary(&made).1.x - boundary(&parent).1.x).abs() < EPS, "lined up with its parent: {made} {parent}");
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let check = run(&mut s, "drawing.check", json!({"sheet": ids::encode(sheet)}));
+    let kinds: Vec<_> = check["findings"].as_array().unwrap().iter().map(|f| f["kind"].clone()).collect();
+    assert!(!kinds.contains(&json!("overlapping_views")), "{check}");
+    // A projected view goes the same way: a second view above the front lands past the top view.
+    let (again, _) = create(&mut s, PROJECTED, json!({"parent": ids::encode(main), "side": "above"}));
+    let parent = inspect_view(&mut s, top);
+    let above_top = point(&again["boundary_mm"]["min"]).y - point(&parent["boundary_mm"]["max"]).y;
+    assert!((above_top - 20.0).abs() < EPS, "the gap above the top view: {again} {parent}");
+}
+
 /// What the drawing would refuse is refused before anything is saved, naming the command: a line
 /// with one point, two points on top of each other, a point past 1e12 mm, a half line that doesn't
 /// turn, a parent that isn't a view, and a place lined up with the parent.

@@ -262,7 +262,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .params(concat!(
             "parent: a saved view's id; ",
             "side: left, right, above or below, where it sits (the drawing's projection says which side of the model it shows), or above_right, above_left, below_right or below_left for a pictorial view on that diagonal, which shows what its two neighbours show and is never lined up; ",
-            "place?: {at: [x, y]} or {aligned: n} (a side's default: lined up with its parent, its boundary 20 mm past the parent's; a diagonal's: at the point that puts its boundary 20 mm past the parent's on both axes; a diagonal takes {at} only); ",
+            "place?: {at: [x, y]} or {aligned: n} (a side's default: lined up with its parent, its boundary 20 mm past the parent's; a diagonal's: at the point that puts its boundary 20 mm past the parent's on both axes; either moved on the same way past a view of the sheet it would come nearer than 20 mm to; a diagonal takes {at} only); ",
             "axonometry?: a pictorial view's (ISO 5456-3): \"isometric\" (default), \"dimetric\" (its depth at half: for a parent of main importance) or {scales: [x, y, depth]}, its parent's paper x, paper y and depth in that proportion (a trimetric view; each squared at most the other two squared together), refused with a side → {view, sheet: its parent's, scale: its parent's, boundary_mm, outside?}. Its scale and display settings follow its parent; ",
             "drawing.view.edit sets its own. No view is made from a pictorial or flat pattern view yet. One undo step; ",
             "a view of another configuration evaluates a copy of the design; ",
@@ -336,7 +336,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .params(concat!(
             "parent: a saved view's id; ",
             "line: {kind: full|half|offset|aligned, points: 2 to 32 [x, y] on the parent's plane in model mm (full 2, half and aligned 3, offset an even number from 4), arrows: left|right, the side of the line walked from its first point that is kept and seen}; ",
-            "place?: {at: [x, y]} (default: where the projected view looking its way would sit, lined up with its parent, its boundary 20 mm past the parent's: away from the arrows in third angle, towards them in first) → {view, sheet: its parent's, scale: its parent's, boundary_mm, letter, outside?}. A view of the parent's model cut along the line, looking the arrows' way; ",
+            "place?: {at: [x, y]} (default: where the projected view looking its way would sit, lined up with its parent, its boundary 20 mm past the parent's: away from the arrows in third angle, towards them in first; moved on the same way past a view of the sheet it would come nearer than 20 mm to) → {view, sheet: its parent's, scale: its parent's, boundary_mm, letter, outside?}. A view of the parent's model cut along the line, looking the arrows' way; ",
             "its scale and display settings follow its parent. Only full sections are supported so far; ",
             "half, offset, aligned and shaded section views are refused as \"not supported yet\". The line is saved with this view, on the parent, so it moves and scales with the parent: this is the way to draw a section line, never a free line, sketch or text on the sheet; ",
             "there is no command yet to move the cut, so a changed cut is a new section view (delete the old one). One undo step; ",
@@ -2336,12 +2336,68 @@ fn flat(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Where view `id`, staged in `staged`, goes `beside` its parent, for `cmd`: its centre, moved from
 /// its parent's until its boundary is [`DEFAULT_GAP_MM`] past the parent's, along the free axis
-/// beside it, or along both axes on a diagonal.
+/// beside it, or along both axes on a diagonal; then on the same way past any other view of its
+/// sheet it would come nearer than that gap to ([`clear_of_views`]).
 fn place_beside(s: &Session, staged: &Drawing, parent: u64, id: u64, beside: Beside, cmd: &str) -> Result<Vec2> {
     let theirs = crate::drawing_view::on_sheet(s, staged, parent, cmd)?.boundary;
     let ours = crate::drawing_view::on_sheet(s, staged, id, cmd)?.boundary;
-    let parent_centre = staged.view_centre(parent).map_err(|e| bad(cmd, e.to_string()))?;
     let half = (ours.max - ours.min) * 0.5;
+    let centre = beside_parent(staged, parent, beside, theirs, half, cmd)?;
+    let way = match beside {
+        Beside::Side(ProjectedSide::Right) => Vec2::new(1.0, 0.0),
+        Beside::Side(ProjectedSide::Left) => Vec2::new(-1.0, 0.0),
+        Beside::Side(ProjectedSide::Above) => Vec2::new(0.0, 1.0),
+        Beside::Side(ProjectedSide::Below) => Vec2::new(0.0, -1.0),
+        Beside::Diagonal(diagonal) => {
+            let (right, up) = diagonal.signs();
+            Vec2::new(right, up)
+        }
+    };
+    Ok(clear_of_views(s, staged, (parent, id), centre, half, way, cmd))
+}
+
+/// `centre`, for view `id` of half size `half` placed beside `parent` on the way `way` says (each
+/// part -1, 0 or 1), moved on that way past each other view of its sheet whose boundary is nearer
+/// than [`DEFAULT_GAP_MM`] to its own along the way and shares some of its width across it, until it
+/// clears them all: the place beside the parent can be another view's, as when a section of a top
+/// view looks back at the front view the top view was projected from (#26385). A view whose box
+/// can't be worked out is passed over: the place is only a default, and the drawing's check names
+/// what overlaps.
+fn clear_of_views(s: &Session, staged: &Drawing, (parent, id): (u64, u64), mut centre: Vec2, half: Vec2, way: Vec2, cmd: &str) -> Vec2 {
+    let Some(sheet) = staged.view(id).map(|v| v.sheet) else { return centre };
+    let others: Vec<Aabb2> = staged
+        .views
+        .iter()
+        .filter(|v| v.sheet == sheet && v.id != id && v.id != parent)
+        .filter_map(|v| crate::drawing_view::on_sheet(s, staged, v.id, cmd).ok().map(|placed| placed.boundary))
+        .collect();
+    // How far two spans overlap (less than 0: the gap between them).
+    let overlap = |lo: f64, hi: f64, their_lo: f64, their_hi: f64| hi.min(their_hi) - lo.max(their_lo);
+    let past = |sign: f64, min: f64, max: f64, half: f64| if sign > 0.0 { max + DEFAULT_GAP_MM + half } else { min - DEFAULT_GAP_MM - half };
+    // Each step moves past one view, on one way: there are at most as many steps as views.
+    for _ in 0..others.len() {
+        let (lo, hi) = (centre - half, centre + half);
+        let near = |way: f64, lo: f64, hi: f64, their_lo: f64, their_hi: f64| {
+            let shared = overlap(lo, hi, their_lo, their_hi);
+            if way == 0.0 { shared > EPS } else { shared > EPS - DEFAULT_GAP_MM }
+        };
+        let Some(by) = others.iter().find(|b| near(way.x, lo.x, hi.x, b.min.x, b.max.x) && near(way.y, lo.y, hi.y, b.min.y, b.max.y)) else {
+            break;
+        };
+        if way.x != 0.0 {
+            centre.x = past(way.x, by.min.x, by.max.x, half.x);
+        }
+        if way.y != 0.0 {
+            centre.y = past(way.y, by.min.y, by.max.y, half.y);
+        }
+    }
+    centre
+}
+
+/// [`place_beside`]'s place beside the parent alone, from the parent's boundary `theirs` and the
+/// view's half size `half`.
+fn beside_parent(staged: &Drawing, parent: u64, beside: Beside, theirs: Aabb2, half: Vec2, cmd: &str) -> Result<Vec2> {
+    let parent_centre = staged.view_centre(parent).map_err(|e| bad(cmd, e.to_string()))?;
     // Past their boundary on the side `sign` says (1: after its max, -1: before its min).
     let past = |sign: f64, min: f64, max: f64, half: f64| if sign > 0.0 { max + DEFAULT_GAP_MM + half } else { min - DEFAULT_GAP_MM - half };
     Ok(match beside {
