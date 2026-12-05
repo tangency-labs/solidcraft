@@ -434,3 +434,33 @@ among the preliminary pairs. That does not measure a physical gap;
 the faces can have different diagonals and coverage. It explicitly rules
 out treating the independently tessellated pair as one welded event
 without shared topology or an independent common-footprint certificate.
+
+### Bounded GPU candidate reduction
+
+The isolated `select_packet` Vulkan entry point reduces up to eight
+candidate lanes over one bounded continuation. It discards a candidate
+only on a certified miss or when its lower travel bound is strictly above
+a certified hit's upper bound. An interval overlap, a zero candidate, or
+an unbounded deferred candidate survives. Unenumerated slots are never
+treated as misses: an incomplete packet reports overflow. Different
+origin, direction or error-bound words in one packet produce an invalid
+receipt. The caller must enforce stable unique primitive IDs and an
+immutable geometry revision; the shader does not resolve prior event
+ownership. The fast status is **packet-local** and cannot commit a medium
+transition or arbitrarily discard candidates from another packet.
+
+`python3 run_candidate_packet.py /path/to/probe_native` compares the fused
+interval and reduction stage against individual GPU certificates and an
+exact CPU oracle. The RX 9070 XT and Vulkan llvmpipe both reported 1,248
+packets: 41 misses, 831 single certified candidates, 278 refinements, 95
+overflows and 3 invalid packets, with zero contradictions. The tests include
+reversed order, oblique rays, exact distance ties, a possible zero event,
+unknown enumeration and malformed packets. Both backends also kept the
+correct next event on two privately retained Opus V witness rays out of a
+799,032-triangle scene. After a conservative inventory pass reduced the
+sets to 92 and 23 candidates, packet-local reduction plus exact comparison
+required replaying 23 and 4 candidates respectively, not counting the
+independent exhaustive control. A prior source triangle was retained for
+exact ownership. The experimental reducer does not yet traverse the
+production BVH or resume shading; these counts do not measure throughput
+or qualify an Opus frame.

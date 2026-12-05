@@ -80,3 +80,56 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
  if id.x>=arrayLength(&inputs){return;}
  outputs[id.x]=evaluate(inputs[id.x]);
 }
+
+// Bounded fast-path packet over eight candidate slots. The producer must
+// have conservatively enumerated the complete candidate set before setting
+// complete bit. Absent slots are padding, not certified primitive misses.
+// This returns candidate lanes, never changes a ray's medium or origin.
+@compute @workgroup_size(64)
+fn select_packet(@builtin(global_invocation_id) id:vec3<u32>){
+ let first=id.x*8u;
+ if first+7u>=arrayLength(&inputs){return;}
+ // First lane's padding carries the packet header.
+ let present=inputs[first].base.w;
+ let header=inputs[first].hi.w;
+ // header: low byte output capacity, bit 8 enumeration complete.
+ // output: (status, viable mask, fast slot or -1, candidate count).
+ // status 0 miss, 1 fast candidate, 2 refine, 3 overflow, 4 invalid.
+ let reject=vec4(4.0,0.0,-1.0,0.0);
+ if present>255u || header>264u || (header&255u)>8u {
+   outputs[id.x]=reject; return;
+ }
+ if (header&256u)==0u {outputs[id.x]=vec4(3.0,0.0,-1.0,0.0);return;}
+ var certificates:array<vec4<f32>,8>;
+ var upper=1e13;
+ for(var i=0u;i<8u;i++){
+   if (present&(1u<<i))==0u {continue;}
+   let lane=inputs[first+i];
+   // Candidate order is meaningful only along one continuation.
+   if any(lane.base.xyz!=inputs[first].base.xyz) ||
+      any(lane.hi.xyz!=inputs[first].hi.xyz) ||
+      any(lane.lo.xyz!=inputs[first].lo.xyz) ||
+      any(lane.radius.xyz!=inputs[first].radius.xyz) ||
+      any(lane.d.xyz!=inputs[first].d.xyz) {outputs[id.x]=reject;return;}
+   let c=evaluate(lane);
+   certificates[i]=c;
+   if c.x==1.0 {upper=min(upper,c.w);}
+ }
+ var mask=0u;
+ var sole_hit=-1.0;
+ for(var i=0u;i<8u;i++){
+   if (present&(1u<<i))==0u {continue;}
+   let c=certificates[i];
+   // Strict order: equality survives, and a deferred primitive with no
+   // certified near bound can never be discarded by a farther hit.
+   if c.x==2.0 || (c.x==1.0 && c.z<=upper) {
+     mask|=1u<<i;
+     if c.x==1.0 {sole_hit=f32(i);}
+   }
+ }
+ let count=countOneBits(mask);
+ if count==0u {outputs[id.x]=vec4(0.0,0.0,-1.0,0.0);return;}
+ if count==1u && sole_hit>=0.0 {outputs[id.x]=vec4(1.0,f32(mask),sole_hit,1.0);return;}
+ if count>(header&255u) {outputs[id.x]=vec4(3.0,0.0,-1.0,f32(count));return;}
+ outputs[id.x]=vec4(2.0,f32(mask),-1.0,f32(count));
+}
