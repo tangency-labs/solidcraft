@@ -1866,6 +1866,7 @@ fn every_placement_is_refused_where_a_design_has_more_placements_than_can_be_lis
                 grounded: false,
                 bom_type: None,
                 expressed_moves: Vec::new(),
+                metadata: Default::default(),
             });
         }
     }
