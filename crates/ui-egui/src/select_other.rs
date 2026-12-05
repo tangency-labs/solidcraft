@@ -18,6 +18,8 @@
 //!   Esc or a click elsewhere closes the list.
 //! - Clicking again on the same spot with nothing changed selects the next thing in that list
 //!   (click cycling). The second click of a double-click keeps its own actions.
+//! - A pen or finger tap on something already selected opens a short menu at the tap instead
+//!   ([`tap_menu`]); its "Select Other…" row still reaches what lies underneath.
 //! - A pen or a finger held still for [`HOLD_SECS`] opens the list when it lifts, not while it
 //!   is down: moved on after the hold, it draws a selection box from where it was held instead.
 //!   A pen does this in a tool too, where its plain drags draw; lifted still there, it clicks
@@ -48,6 +50,9 @@ pub const HOLD_SECS: f64 = 0.5;
 const TOUCH_HOLD_SLOP: f32 = 12.0;
 /// How far (screen points) a repeat click may be from the last one and still cycle.
 const CYCLE_SLOP: f32 = 4.0;
+/// A pen or finger tapping again where a mouse click would cycle opens the tap menu (whose
+/// "Select Other…" row reaches the rest). False: the repeat tap cycles, as a mouse click does.
+const TAP_MENU_BEFORE_CYCLING: bool = true;
 /// Indentation per nesting level in the tree view.
 const INDENT_STEP: f32 = 14.0;
 /// Popup width when category filter chips or tree nesting are shown.
@@ -252,6 +257,9 @@ pub struct State {
     /// doesn't also click, drag or box-select with it.
     held: bool,
     cycle: Option<Cycle>,
+    /// A tap on the selection whose menu waits out the double-tap window: where, when, and the
+    /// selection then ([`tap_menu_due`]).
+    tap: Option<(Pos2, f64, Vec<Sel>)>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -745,6 +753,7 @@ fn open_with(app: &mut SolveApp, proj: &Proj, at: Pos2, held: Held) -> bool {
 
 pub fn close(app: &mut SolveApp) {
     app.viewport.select_other.popup = None;
+    app.viewport.select_other.tap = None;
 }
 
 pub fn is_open(app: &SolveApp) -> bool {
@@ -1071,17 +1080,88 @@ pub fn note_click(app: &mut SolveApp, at: Pos2, sel: Option<Sel>) {
     remember(app, at, sel);
 }
 
+/// The last click and the rows a click at `at` would cycle through: none unless it repeats the
+/// last one with two things or more under it.
+fn cycle_rows(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(Cycle, Vec<Row>)> {
+    let c = app.viewport.select_other.cycle.clone()?;
+    if c.at.distance(at) > CYCLE_SLOP || c.key != cycle_key(app) || c.selection != app.session.selection {
+        return None;
+    }
+    let rows = rows_capped(app, proj, at, false).0;
+    (rows.len() >= 2).then_some((c, rows))
+}
+
+/// A plain tap at `at` and time `now` by a pen or a finger (`pen`: Pencil mode already knows it for
+/// a pen) on `under`, which is already selected: the tap menu opens there once the double-tap
+/// window has passed ([`tap_menu_due`]); returns true. A mouse click is left to cycling and
+/// selecting as before.
+pub fn tap_menu(app: &mut SolveApp, proj: &Proj, at: Pos2, under: Option<&Sel>, pen: bool, now: f64) -> bool {
+    use crate::input_sources::{Phase, Source};
+    // A hover from another pointer can follow the click in the same frame.
+    let source = app
+        .pointers
+        .frame()
+        .events
+        .iter()
+        .rev()
+        .find(|event| event.phase == Phase::Up && event.button == Some(0))
+        .map(|event| event.source)
+        .or_else(|| app.pointers.latest().map(|(source, _)| source));
+    if !pen && !matches!(source, Some(Source::Pen | Source::Touch)) {
+        return false;
+    }
+    // A pen's lift on Safari can clear the hover in the same frame as the release.
+    let under = match under {
+        Some(sel) => Some(sel.clone()),
+        None => {
+            let hits = crate::viewport::pick_cached(app, proj, at);
+            crate::viewport::candidate(app, &hits).map(|(_, sel)| sel)
+        }
+    };
+    if !under.is_some_and(|sel| crate::context_menu::in_selection(app, &sel)) {
+        return false;
+    }
+    if !TAP_MENU_BEFORE_CYCLING && cycle_rows(app, proj, at).is_some() {
+        return false;
+    }
+    app.viewport.select_other.tap = Some((at, now, app.session.selection.clone()));
+    true
+}
+
+/// Every frame, before the view's clicks: open the waiting tap menu once the double-click and
+/// Pencil-mode finger double-tap windows have passed. A press since the tap (a double-tap's second tap, or anything else) or a
+/// changed selection drops it, so a double-tap still does its own thing.
+pub fn tap_menu_due(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some((at, when, selection)) = app.viewport.select_other.tap.as_ref() else { return };
+    let pressed = ctx.input(|i| {
+        i.pointer.any_pressed() || i.events.iter().any(|event| matches!(event, egui::Event::Touch { phase: egui::TouchPhase::Start, .. }))
+    });
+    if pressed || *selection != app.session.selection {
+        app.viewport.select_other.tap = None;
+        return;
+    }
+    let mut delay = ctx.options(|o| o.input_options.max_double_click_delay);
+    if app.preferences.pencil_mode {
+        delay = delay.max(crate::pencil::DOUBLE_TAP_TIME);
+    }
+    let waited = ctx.input(|i| i.time) - when;
+    if waited <= delay {
+        let Ok(after) = std::time::Duration::try_from_secs_f64((delay - waited).max(0.0) + 0.01) else {
+            app.viewport.select_other.tap = None;
+            return;
+        };
+        ctx.request_repaint_after(after);
+        return;
+    }
+    let at = *at;
+    app.viewport.select_other.tap = None;
+    crate::context_menu::open_tap(app, at);
+}
+
 /// A plain click at `at`: when it repeats the last one (same spot, nothing changed since), select
 /// the next thing under the cursor and return true.
 pub fn cycle_click(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
-    let Some(c) = app.viewport.select_other.cycle.clone() else { return false };
-    if c.at.distance(at) > CYCLE_SLOP || c.key != cycle_key(app) || c.selection != app.session.selection {
-        return false;
-    }
-    let rows = rows_capped(app, proj, at, false).0;
-    if rows.len() < 2 {
-        return false;
-    }
+    let Some((c, rows)) = cycle_rows(app, proj, at) else { return false };
     let next = rows.iter().position(|r| crate::selection::same_item(&r.sel, &c.chosen)).map_or(0, |k| (k + 1) % rows.len());
     let Some(row) = rows.get(next).cloned() else { return false };
     apply(app, &row, false, false);

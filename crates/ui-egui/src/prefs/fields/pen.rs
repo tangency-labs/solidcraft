@@ -8,9 +8,11 @@
 macro_rules! pen_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
-            /// Web app Pencil mode: pen taps toggle items and a pen double-tap takes the whole body or
-            /// sketch; short finger taps select on lift, finger drags navigate, and a finger double-tap
-            /// on a flat face starts a sketch on it. Off (the default): pens and fingers act as the mouse does.
+            /// Web app Pencil mode: pen taps select items or open the selected item's menu; a pen
+            /// double-tap selects the whole body or sketch. Short finger taps select on lift; finger
+            /// drags navigate, and a finger double-tap starts a sketch on a flat face or zooms to a
+            /// curved face. Off (the default): use the usual drawing and navigation gestures. The
+            /// pen/touch tap menu is available in either mode.
             pencil_mode: bool = false, PAGE_PEN;
             /// Touchscreen drags orbit/pan; off preserves the mouse mapping's selection behavior.
             touchscreen_navigation: bool = false, PAGE_PEN => check_tr("nav.touchscreen.label");

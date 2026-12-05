@@ -1326,7 +1326,7 @@ crates/ui-egui/src/render_workspace_light.rs:length hypot
 crates/ui-egui/src/render_workspace_light.rs:preview cross
 crates/ui-egui/src/scenario.rs:Harness::view_anim dot
 crates/ui-egui/src/scenario.rs:check distance
-crates/ui-egui/src/select_other.rs:cycle_click distance
+crates/ui-egui/src/select_other.rs:cycle_rows distance
 crates/ui-egui/src/select_other.rs:hit_depth dot
 crates/ui-egui/src/select_other.rs:track_hold distance
 crates/ui-egui/src/selection.rs:BoxSel::extend distance

@@ -1,8 +1,9 @@
 //! Pencil mode (Preferences › Sketch, web app): pen and finger taps select; fingers move the view.
 //!
 //! With the preference on:
-//! - a pen tap adds an item to the selection or takes it out, and a pen tap on empty space
-//!   clears the selection (`viewport::show`, `pen_select`);
+//! - a pen tap adds an item to the selection, a pen tap on a selected item opens the tap menu
+//!   (`select_other::tap_menu`), and a pen tap on empty space clears the selection
+//!   (`viewport::show`, `pen_select`);
 //! - with the Line tool's chain open, a pen tap where nothing snaps ends the chain and keeps
 //!   what is drawn ([`tap_ends_chain`]); a tap on a point still draws to it;
 //! - a pen double-tap selects the whole body, or the whole sketch, of the item under it
@@ -34,7 +35,7 @@ const TAP_TIME: f64 = 0.4;
 /// The farthest a finger may move and still tap, in points.
 const TAP_SLOP: f32 = crate::navigation::TOUCH_DRAG_SLOP;
 /// The longest gap between the two taps of a double-tap, in seconds.
-const DOUBLE_TAP_TIME: f64 = 0.4;
+pub(crate) const DOUBLE_TAP_TIME: f64 = 0.4;
 /// The farthest apart the two taps of a double-tap may be, in points.
 const DOUBLE_TAP_SLOP: f32 = 24.0;
 /// A finger reported down whose touch events never come stops holding presses back after this
