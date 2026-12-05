@@ -5565,6 +5565,51 @@ fn round_of_every_edge(doc: &mut Document, body: &kernel::Body, radius: &str) ->
     doc.add_feature(kind, None).unwrap()
 }
 
+/// With "Certify geometry" off a refused feature is run again certified, and that run's refusal
+/// is the one reported. A live preview shows the fast run's refusal instead (T-4536: the second
+/// run doubled every refused preview, on every edge picked and every radius typed), and keeps it
+/// out of the cache its copies share, so the feature's OK on the design still runs it certified.
+/// The round is the one of [`a_refused_round_that_names_no_radius_to_try_does_not_search_for_one`].
+#[test]
+fn a_preview_shows_the_fast_refusal_and_leaves_the_certified_run_to_ok() {
+    kernel::rigor::following_designs(|| {
+        let mut doc = Document::new("ball-trimmed block");
+        block(&mut doc, "Part", Vec3::new(-30.0, -20.0, 0.0), [60.0, 40.0, 25.0]);
+        let ball = FeatureKind::Sphere { center: point_expr(Vec3::new(0.0, 0.0, 12.5)), radius: "35.75".into(), operation: Operation::Intersect };
+        doc.add_feature(ball, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        let top = [Vec3::new(30.0, -10.0, 25.0), Vec3::new(-30.0, 10.0, 25.0), Vec3::new(-15.0, -20.0, 25.0), Vec3::new(15.0, 20.0, 25.0)];
+        let kind = FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: top.into_iter().map(Position).collect(),
+            radius: "5".into(),
+            body: None,
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: true,
+            edge_radii: Vec::new(),
+        };
+        let fillet = doc.add_feature(kind, None).unwrap();
+        // The preview, on a copy sharing the model's cache: the fast run alone.
+        let mut preview = model.clone();
+        preview.set_preview(true);
+        let work = counted(|| preview.evaluate(&doc));
+        let error = preview.result(fillet).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
+        assert_eq!(work.blends, 1, "the preview runs the round once: {work:?}");
+        // OK: not taken from the preview's cache, the fast run and the certified run.
+        let work = counted(|| model.evaluate(&doc));
+        let error = model.result(fillet).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
+        assert_eq!(work.blends, 2, "OK runs the refused round again certified: {work:?}");
+    });
+}
+
 /// A round the kernel refuses without naming a radius that fits does not make the document
 /// search for the largest radius that fits (#4282): the search cannot be guided then, and it
 /// blends every edge again for each of the sizes it tries. On the design of #4282 (a cube with
