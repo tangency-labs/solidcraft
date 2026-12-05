@@ -95,6 +95,24 @@ fn a_run_and_its_font_pass_and_count_toward_the_records() {
     assert!(scene.prepare().unwrap().font(&run()).is_some_and(|f| f.id == [7; 32]));
 }
 
+#[test]
+fn simple_clusters_need_no_records_and_keep_the_same_text_mapping() {
+    let accented =
+        TextRun { text: "éB".into(), clusters: vec![Cluster { glyphs: 0..1, text: 0..2 }, Cluster { glyphs: 1..2, text: 2..3 }], ..run() };
+    let mut compact = accented.clone();
+    compact.compact_clusters();
+    assert!(compact.clusters.is_empty());
+    assert_eq!(compact.clusters().collect::<Vec<_>>(), accented.clusters);
+    assert_eq!(serde_json::to_vec(&compact).unwrap(), serde_json::to_vec(&accented).unwrap());
+    let compact = scene(vec![compact], vec![font()]);
+    assert_eq!(compact.groups[0].records(), 4);
+    compact.validate().unwrap();
+
+    let mut combined = TextRun { clusters: vec![Cluster { glyphs: 0..2, text: 0..2 }], ..run() };
+    combined.compact_clusters();
+    assert_eq!(combined.clusters, [Cluster { glyphs: 0..2, text: 0..2 }]);
+}
+
 /// A clip on another object leaves the text and its fonts: the scene it makes keeps them.
 #[test]
 fn a_clip_elsewhere_keeps_the_fonts() {

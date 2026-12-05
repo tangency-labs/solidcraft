@@ -247,7 +247,12 @@ pub fn paper_group(
     for (tip, dir) in &arrows {
         items.extend(ARROW.place(*tip, *tip - *dir, line_mm).ok()?.0);
     }
-    items.extend(texts);
+    items.extend(texts.into_iter().map(|mut item| {
+        if let Item::Text(run) = &mut item {
+            run.compact_clusters();
+        }
+        item
+    }));
     Some(OnPaper { group: Group { object: dimension.id, kind: ObjectKind::Dimension, items }, fonts, why, pending, layout: laid })
 }
 

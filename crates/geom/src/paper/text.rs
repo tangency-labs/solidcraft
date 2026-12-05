@@ -26,14 +26,16 @@
 //! - a run's clusters take up its glyphs in order, and its text in order (backwards when it reads
 //!   right to left), each with a glyph and whole characters, together covering both once.
 //!
-//! Its fonts and its runs' glyphs and clusters count toward the scene's records.
+//! Its fonts and its runs' glyphs and stored clusters count toward the scene's records. A left-to-right
+//! run with one glyph per character can read its clusters from its text instead.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 use std::ops::Range;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::ser::{SerializeSeq, SerializeStruct};
+use serde::{Deserialize, Serialize, Serializer};
 
 use super::{Budget, Invalid, MAX_COORDINATE_MM, Result, Scene, pieces, require};
 use crate::EPS;
@@ -142,7 +144,7 @@ pub struct FontGlyph {
 }
 
 /// One run of text in one font and one direction, laid out: writers place it as it is.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TextRun {
     /// Its font's id ([`Font::id`]).
@@ -159,10 +161,42 @@ pub struct TextRun {
     pub glyphs: Vec<PlacedGlyph>,
     /// The run's text, in reading order.
     pub text: String,
-    /// Which glyphs carry which text, in glyph order.
+    /// Which glyphs carry which text, in glyph order. An empty table in a left-to-right run means
+    /// one glyph per character. Use [`Self::clusters`] to read either representation.
     pub clusters: Vec<Cluster>,
     /// The run reads right to left: its text runs backwards along its glyphs.
     pub rtl: bool,
+}
+
+// Keep the explicit cluster table in the public paper-scene reply.
+impl Serialize for TextRun {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        struct Clusters<'a>(&'a TextRun);
+        impl Serialize for Clusters<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+                let run = self.0;
+                if !run.uses_simple_clusters() {
+                    return run.clusters.serialize(serializer);
+                }
+                let mut seq = serializer.serialize_seq(Some(run.text.chars().count()))?;
+                for cluster in run.simple_clusters() {
+                    seq.serialize_element(&cluster)?;
+                }
+                seq.end()
+            }
+        }
+        let mut run = serializer.serialize_struct("TextRun", 9)?;
+        run.serialize_field("font", &self.font)?;
+        run.serialize_field("scale", &self.scale)?;
+        run.serialize_field("origin", &self.origin)?;
+        run.serialize_field("angle", &self.angle)?;
+        run.serialize_field("slant", &self.slant)?;
+        run.serialize_field("glyphs", &self.glyphs)?;
+        run.serialize_field("text", &self.text)?;
+        run.serialize_field("clusters", &Clusters(self))?;
+        run.serialize_field("rtl", &self.rtl)?;
+        run.end()
+    }
 }
 
 /// A glyph on its run's baseline, in millimetres.
@@ -218,7 +252,7 @@ pub(super) fn check<'a>(fonts: &[Font], runs: impl Iterator<Item = &'a TextRun>,
 impl Font {
     /// The records the font counts toward the scene's: itself, and each glyph with its loops and
     /// their pieces. Saturates rather than overflows.
-    fn records(&self) -> usize {
+    pub(super) fn records(&self) -> usize {
         self.records_beyond(None)
     }
 
@@ -263,6 +297,29 @@ impl TextRun {
     /// The records the run counts toward the scene's, beside its item: its glyphs and clusters.
     pub(super) fn records(&self) -> usize {
         self.glyphs.len().saturating_add(self.clusters.len())
+    }
+
+    /// Discards the cluster table when it describes exactly one glyph for each character in order.
+    pub fn compact_clusters(&mut self) {
+        if !self.rtl && self.clusters.len() == self.glyphs.len() && self.simple_clusters().eq(self.clusters.iter().cloned()) {
+            self.clusters = Vec::new();
+        }
+    }
+
+    /// Which glyphs carry which text, in glyph order.
+    pub fn clusters(&self) -> impl Iterator<Item = Cluster> + '_ {
+        self.clusters.iter().cloned().chain(self.uses_simple_clusters().then(|| self.simple_clusters()).into_iter().flatten())
+    }
+
+    fn uses_simple_clusters(&self) -> bool {
+        self.clusters.is_empty() && !self.rtl
+    }
+
+    fn simple_clusters(&self) -> impl Iterator<Item = Cluster> + '_ {
+        self.text.char_indices().enumerate().filter_map(|(glyph, (byte, ch))| {
+            let (glyph, byte, end) = (u32::try_from(glyph + 1).ok()?, u32::try_from(byte).ok()?, u32::try_from(byte + ch.len_utf8()).ok()?);
+            Some(Cluster { glyphs: glyph - 1..glyph, text: byte..end })
+        })
     }
 
     /// Each glyph's outline on the sheet, in millimetres, for the writers that fill text (SVG, PNG,
@@ -311,7 +368,7 @@ impl TextRun {
     fn check_clusters(&self) -> Result<()> {
         let mut glyph = 0usize;
         let mut text = if self.rtl { self.text.len() } else { 0 };
-        for c in &self.clusters {
+        for c in self.clusters() {
             let (g0, g1, t0, t1) = (c.glyphs.start as usize, c.glyphs.end as usize, c.text.start as usize, c.text.end as usize);
             require(g0 == glyph && g0 < g1 && t0 < t1, "a run's clusters take up its glyphs in order, each with a glyph and some text")?;
             require(
