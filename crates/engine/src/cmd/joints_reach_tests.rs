@@ -477,6 +477,59 @@ fn a_ball_joint_at_rest_tilts_every_way() {
     assert_eq!(r["stopped_by_limit"][0]["joint"], "Ball", "{r}");
 }
 
+/// #25705: a ball joint dragged along its pitch cone limit must not creep with the pointer still,
+/// must keep solver damping modest, must land where a full reach agrees on release, and must leave
+/// the cone cleanly when the pointer pulls back inside.
+#[test]
+fn a_ball_held_on_its_cone_follows_the_pointer_and_stops_with_it() {
+    use solidcraft_doc::joints::{FrameCarry, Reach, reach as full};
+
+    let mut s = Session::default();
+    part(&mut s, "Socket", [-1.0, -1.0, -3.0]);
+    part(&mut s, "Stick", [-1.0, -1.0, 20.0]);
+    let socket = occ(&s, "Socket");
+    run(&mut s, "occurrence.ground", json!({"occurrence": socket, "grounded": true}));
+    pin(&mut s, "ball", "Ball", "Socket", "Stick", Vec3::ZERO, Vec3::Z);
+    run(&mut s, "joint.limits", json!({"joint": "Ball", "index": 1, "min": -28, "max": 28}));
+    let st = s.model.state();
+    let stick = occ(&s, "Stick");
+    let grab = Vec3::new(-4.0, -10.0, 3.0);
+    let at = |t: f64| Reach { occurrence: stick, point: grab, to: grab + Vec3::new(15.0, 0.0, 15.0) * t, axis: None, joints: None, path: Vec::new() };
+    let held = |doc: &solidcraft_doc::Document| solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(doc, stick), grab);
+    let pitch = |doc: &solidcraft_doc::Document| doc.assembly.joints.iter().find(|j| j.name == "Ball").map_or(f64::NAN, |j| j.values[1].to_degrees());
+
+    let (mut pose, mut carry) = ((*s.doc).clone(), FrameCarry::default());
+    let (mut crept, mut on_edge) = (Vec::new(), 0);
+    for k in 1..=40 {
+        let r = at(f64::from(k) / 40.0);
+        for _ in 0..4 {
+            super::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
+        }
+        let before = held(&pose);
+        super::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
+        let moved = held(&pose).dist(before);
+        if moved > 1e-6 {
+            crept.push((k, moved));
+        }
+        if (pitch(&pose).abs() - 28.0).abs() < 1e-9 {
+            on_edge += 1;
+        }
+    }
+    assert!(on_edge > 10, "the drag must run along the cone's edge: {on_edge} frames there");
+    assert!(crept.is_empty(), "with the pointer still the part crept on (pointer step, mm): {crept:?}");
+    let told = full(&pose, &st, &at(1.0)).unwrap();
+    let shown = pose.assembly.joints.iter().find(|j| j.name == "Ball").map(|j| j.values.clone()).unwrap_or_default();
+    let off = told.values.values().flat_map(|q| q.iter().zip(&shown).map(|(a, b)| (a - b).abs().to_degrees())).fold(0.0, f64::max);
+    assert!(off < 1e-3, "the full reach moves the ball {off}° further than the frames");
+
+    // Pulling back to the original point must release from the cone cleanly.
+    let home = at(0.0);
+    for _ in 0..10 {
+        super::reach_preview(&mut pose, &st, &home, &mut carry).unwrap();
+    }
+    assert!(pitch(&pose).abs() < 20.0, "ball stayed stuck on cone after pulling back inside: {}°", pitch(&pose));
+}
+
 /// The four-bar's rocker reaches a point on its swing, the crank and coupler following with the
 /// loop closed; past its toggle position it stops there, and the loop is named.
 #[test]

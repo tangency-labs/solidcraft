@@ -87,11 +87,21 @@ SolidCraft compares the answer with its own version on your computer.
   again an hour later (or at the next start, whichever comes first).
 - GitHub's rate limit for anonymous requests (60 an hour per address) is respected: when GitHub
   says to wait, SolidCraft waits that long, Check now and the check at start included.
+- An administrator can set the hours between checks while SolidCraft stays open with the policy
+  `UpdateCheckInterval`, 1 to 168 ([Managed deployment](managed-deployment.md)). The check at
+  start stays. SolidCraft 0.54 or later.
 - Turning off **Check for updates automatically** stops the checks; only **Check now** asks.
 - Setting the environment variable `SOLIDCRAFT_UPDATE_CHECK=0` turns all checks off, for
   example on managed machines.
 - On Windows an organization can turn the checks off, or keep them on, for everyone with a
   policy: see [Managing SolidCraft in an organization](managed-deployment.md).
+- An organization can also point the checks, and the packages **Update now** downloads, at its
+  own server with the policy `UpdateFeedUrl` (SolidCraft 0.54 or later): an https address that
+  answers in the shape of GitHub's `releases/latest` (the minimal JSON is in
+  [Your own update feed](managed-deployment.md#your-own-update-feed)). Then the request above
+  goes to that address instead of GitHub, with the same `User-Agent`. Packages are still
+  verified against the `SHA256SUMS.txt` of the same answer. When the feed fails, that check fails
+  (the log says so) and tries again at the next check; GitHub is never asked.
 
 Builds you compile yourself, the Flatpak and the browser app never check, and Preferences shows
 no check controls for them. The browser app updates itself: reload the page to get the latest

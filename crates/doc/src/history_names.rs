@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::history::{FaceOrigin, FaceProv, History};
 
 use crate::ModelBody;
@@ -180,18 +180,33 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
 /// What starts the role of a piece of a Split Face (`F7:split:in`): no face has it.
 const SPLIT_ROLE: &str = "split:";
 
+/// If `q` is a feature's piece role (`F7:split:in`, `F30:fold:1`), returns its prefix
+/// (`"split:"` or `"fold:"`); otherwise `None`.
+pub(crate) fn piece_role_prefix(q: &str) -> Option<&'static str> {
+    let (id, role) = q.strip_prefix('F')?.split_once(':')?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if role.starts_with(SPLIT_ROLE) {
+        Some(SPLIT_ROLE)
+    } else if role.starts_with(crate::sheet::FOLD_ROLE) {
+        Some(crate::sheet::FOLD_ROLE)
+    } else {
+        None
+    }
+}
+
 /// Whether a piece qualifier is a feature's role of the piece, not a face around it: a Split
 /// Face's (`F7:split:in`) or a Fold's of a piece of a panel's cap (`F30:fold:1`).
 pub(crate) fn is_piece_role(q: &str) -> bool {
-    q.strip_prefix('F').and_then(|rest| rest.split_once(':')).is_some_and(|(id, role)| {
-        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && (role.starts_with(SPLIT_ROLE) || role.starts_with(crate::sheet::FOLD_ROLE))
-    })
+    piece_role_prefix(q).is_some()
 }
 
 /// Whether `name` names a piece of a face by a feature's own role for it (a piece a Split Face cut,
 /// a piece of a cap a Fold parted): then it stands for that piece alone, not every piece of the face.
 pub fn names_split_piece(name: &str) -> bool {
-    crate::piece_names::piece_parts(name).is_some_and(|(_, around)| around.iter().any(|q| is_piece_role(q)))
+    let (core, _) = instance_suffix(name);
+    crate::piece_names::piece_parts(core).is_some_and(|(_, around)| around.iter().any(|q| is_piece_role(q)))
 }
 
 /// The pieces of panel caps folds parted that nothing around them told apart (numbered by place,
@@ -315,11 +330,13 @@ fn former_pieces(named: &[Named], adjacent: &[(usize, usize)], centres: Option<&
     Some(qualify_at(then, adjacent, centres).faces.as_ref().clone())
 }
 
-/// Whether `face` came only from faces of tools the feature built whose roles are not known.
+/// Whether `face` was built by this feature without roles (either from an unnamed tool operand or
+/// directly from a profile/cap origin, such as a wrapped cylinder emboss).
 fn built_by_unnamed_tool(face: &FaceProv, operands: &[OperandNames]) -> bool {
     !face.origins.is_empty()
         && face.origins.iter().all(|origin| match *origin {
             FaceOrigin::Face { operand, face } => operands.get(operand).is_some_and(|op| op.is_unnamed_tool_face(face)),
+            FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => true,
             _ => false,
         })
 }
@@ -687,10 +704,7 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], centres: Option<&d
     };
     let n = named.len();
     let mut bounds: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
-    // A face named only by its place in the kernel's order (`F7:face:12`, unverified) does not
-    // tell its neighbours apart: the next evaluation can give that number to another face, and
-    // a piece qualified by it would change its name, or take another's, while still exact.
-    let tells_apart = |x: &Named, stem: &str| x.verified || !named_by_index(stem);
+    let tells_apart = |x: &Named, stem: &str| qualifies_neighbours(stem, x.verified, &x.synonyms);
     for &(a, b) in adjacent {
         let (Some(na), Some(nb)) = (named.get(a), named.get(b)) else { continue };
         let (sa, sb) = (crate::naming::strip_piece(&na.name), crate::naming::strip_piece(&nb.name));
@@ -814,6 +828,24 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], centres: Option<&d
         .map(|((x, bounds), verified)| FaceInfo { aliases: x.aliases, synonyms: x.synonyms, bounds, verified, former: x.former })
         .collect();
     Names { faces: Arc::new(names), info }
+}
+
+/// A kernel index can move to another face on the next evaluation. Such a face cannot
+/// tell its neighbours apart. Sphere sides used to have only an index, so keep them
+/// out of their neighbours' names too (#19455), even on copies of the sphere.
+pub(crate) fn qualifies_neighbours(stem: &str, verified: bool, synonyms: &[String]) -> bool {
+    if !verified && named_by_index(stem) {
+        return false;
+    }
+    if synonyms.is_empty() {
+        return true;
+    }
+    let (core, instance) = instance_suffix(stem);
+    let Some(feature) = crate::naming::strip_piece(core).strip_suffix(":side") else { return true };
+    !synonyms.iter().any(|s| {
+        let (role, copy) = instance_suffix(s);
+        copy == instance && role.strip_suffix(":sphere") == Some(feature)
+    })
 }
 
 /// Whether `stem` names a face by its index alone (`F7:face:12`, `Body1:face:3`).

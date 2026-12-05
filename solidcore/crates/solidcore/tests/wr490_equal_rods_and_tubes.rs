@@ -10,7 +10,7 @@
 //! limits (the record's 2026-10-27 addendum), and both orders give the right body at every
 //! seam with the seam lines on the domain's v range (as upstream, the only path now) and
 //! over the cone's height (the retired opt-in), as the pinned C++ does
-//! (`plan/findings/general--flag-pin-wr490-ellipse-trim-same-since-v1-0-1--addendum-2026-11-02-boolean-triggers.md`).
+//! (finding `general--flag-pin-wr490-ellipse-trim-same-since-v1-0-1--addendum-2026-11-02-boolean-triggers`).
 //! The expected volumes are closed forms by slices y = const (each section a union of
 //! rectangles in the XZ plane, integrated in y; #868 gives 3137849.373 for the rods).
 //!

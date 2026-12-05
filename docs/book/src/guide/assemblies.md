@@ -249,7 +249,8 @@ two nearest points; a contact sharing less than `min_volume` is listed here at 0
 `unchecked`) and `unchecked` (pairs whose overlap could not be worked out, with the reason and
 the non-boolean minimum `distance_mm` when computable).
 `against` limits the check to pairs with one
-body in `bodies` and the other in `against`, and `skip_within` leaves out pairs inside one
+body in `bodies` and the other in `against` (one body in `bodies` with no `against` makes no pair,
+and the reply's `note` says so), and `skip_within` leaves out pairs inside one
 occurrence (`"occurrence"`) or one placed component, its subcomponents included
 (`"component"`): the parts of a bought component that touch by design. Distances are measured on
 the exact faces and edges; the meshes only rule out pairs that are too far apart, and the pairs
@@ -257,6 +258,9 @@ left are checked in parallel. `inspect.interference` remains for the overlaps al
 pairs whose meshes stay apart without intersecting them, intersects the rest in parallel, and
 returns after `budget_s` seconds (default 240) at most, listing the pairs it had no time for as
 not checked.
+
+In the Interference window, **Copy as CSV** under the results puts the overlapping, too close and
+unchecked pairs on the clipboard, with volume, distance and location in millimetres.
 
 Mesh bodies (STL, 3MF and OBJ imports) are not checked by either command: each is listed in
 `unchecked` as `{a: name, b: null, reason: "mesh body: not checked"}`, so `count: 0` or an empty
@@ -350,7 +354,8 @@ whole drag is one undo step, and Escape puts the part back. A grounded part, or 
 hold fixed, is not moved; a drag on it draws a selection box. While you drag, the part is only
 shown moving (the design, and what depends on where parts are, follow when you let go). With
 contact sets on, each step of the drag changes the design instead, so that the drag stops where
-two parts of a set touch, and Escape leaves the part where it is. The
+two parts of a set touch, and Escape leaves the part where it is. A part that a shown exploded
+view moves does not drag: turn the view off first. The
 release runs `joint.reach` once, which scripts and agents use directly to put a part's point somewhere: `joint.reach {occurrence, point}` moves the joints on
 its chain from where they are to the nearest pose (the arm keeps its elbow up or down, and a
 linkage stays on its branch). `at` picks the part's point (the centre of its bodies by
@@ -630,7 +635,14 @@ undo step. `component.links` lists the links, whether their files are found, and
 the assembly last read them (`changed`). When a file can't be reached it also gives a
 `state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. A linked component holds
 the part's bodies only: its timeline, parameters and sheet-metal data (flat pattern, bend
-table) stay in the part's own design.
+table) stay in the part's own design. What the link does carry are the values it asks the part
+to be built with: the selected configuration row and `parameters`, a map of the part's user
+parameter names to expressions (`component.insert_design {path, configuration, parameters}`).
+**Update Links** builds the part with them, so `component.set_link_parameters {component,
+parameters}` changes a rail's `length` and the part is rebuilt, within the limits the part's own
+configuration rules declare (a `parameter_range` or allowed-values rule on a parameter refuses a
+value outside it, naming the rule). The part's own file is never changed. Ordering-code
+generators (`generator.insert`) use exactly this.
 
 To send a design with everything it links, use **File → Package…** (`file.package`, `path`). It
 saves a copy as one plain `.sc`: every linked design, and every design those link, comes in as a
@@ -1062,7 +1074,8 @@ ignoring case. With `*` (any text) or `?` (any one character) in it, the whole n
 placed six times is listed six times, each under the components that hold it.
 
 Only the matches and their parents stay in the tree, opened for the search; closing a row there
-leaves the tree's own folds as they were. The filter narrows the search to the kinds
+leaves the tree's own folds as they were, and the row stays closed while you tick other kinds (new
+text opens it again). The filter narrows the search to the kinds
 you tick, each with how many it matches, or with nothing typed lists everything of those kinds;
 **All kinds** clears them. **Select all** selects what was found, and **Hide others** hides every
 body it didn't find; the line under the field then says how many it hid, with **Undo**. Esc, **×**

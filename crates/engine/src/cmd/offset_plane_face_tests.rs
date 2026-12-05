@@ -1,11 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use crate::Session;
 use serde_json::Value;
-use solidcore_record::{Plane, Vec3};
 use solidcraft_derive::json;
 use solidcraft_doc::construct::ConstructGeom;
 use solidcraft_doc::{Document, FeatureKind, PlaneRef};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Plane, Vec3};
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
     s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"))

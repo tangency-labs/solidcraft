@@ -135,6 +135,10 @@ pub enum Target {
     NamedView {
         name: String,
     },
+    /// One named selection in the Named Selections folder (#18716).
+    NamedSelection {
+        name: String,
+    },
     /// A canvas (reference image).
     Canvas {
         id: u64,
@@ -149,8 +153,14 @@ pub enum Target {
     },
     /// The browser's Analysis folder.
     Analysis,
+    /// A saved section in the browser's Analysis folder (its name).
+    SavedSection {
+        name: String,
+    },
     /// The tubes picked in the Frame Member dialog: Remove Tube (#15705).
     FrameTubes,
+    /// A section's outline in the Loft or Surface Loft dialog: Add Connector (#16528).
+    LoftOutline,
     /// A component's Bodies, Sketches or Construction folder, under the design (`scope` `c0`)
     /// or a placement (`o:<path>`).
     Folder {
@@ -166,6 +176,11 @@ pub enum Target {
     SketchLink {
         sketch: u64,
         link: String,
+    },
+    /// A group listed under its sketch.
+    SketchGroup {
+        sketch: u64,
+        group: String,
     },
 }
 
@@ -319,7 +334,10 @@ pub enum RenameWhat {
     TimelineGroup(u64),
     Canvas(u64),
     View(String),
+    /// A named selection, by name (#18716).
+    Selection(String),
     Joint(u64),
+    SavedSection(String),
 }
 
 #[derive(Clone, Debug)]
@@ -675,16 +693,19 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         ],
         Target::Body { name } => {
             let mut v = body_items(app, std::slice::from_ref(name), true);
-            // A selected browser body hands every selected body to Export, the mesh dialogs
-            // (#18902), Isolate, Show/Hide and Edge Lines. A row outside the selection still
-            // targets only that row.
+            // Commands that work on several bodies keep the selection when opened on one of its
+            // rows. A row outside the selection still targets only that body.
             let selected = sel_bodies(app);
             if selected.len() > 1 && selected.contains(name) {
                 let all_hidden = selected.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
                 let all_edgeless = selected.iter().all(|b| app.session.doc.edgeless_bodies.contains(b));
                 for item in &mut v {
                     match item.id.as_str() {
-                        "ui.export" | "ui.saveMesh" | "ui.sendToSlicer" | "ui.isolate" => {
+                        "ui.moveBodies" => {
+                            item.enabled = !selected.iter().any(|b| app.session.visibility.locked_bodies.contains(b));
+                            item.params = Some(json!({ "bodies": selected }));
+                        }
+                        "component.from_bodies" | "ui.export" | "ui.saveMesh" | "ui.sendToSlicer" | "ui.isolate" => {
                             item.params = Some(json!({ "bodies": selected }));
                         }
                         "ui.hide" | "ui.show" => {
@@ -722,12 +743,15 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::Canvas { id } => crate::browser::canvas_items(app, *id),
         Target::PointCloud { id } => crate::browser::point_cloud_items(app, *id),
         Target::SketchLink { sketch, link } => sketch_link_items(app, *sketch, link),
+        Target::SketchGroup { sketch, group } => sketch_group_row_items(app, *sketch, group),
         Target::Origin => crate::browser::origin_items(app),
         Target::NamedViews => vec![act("ui.newView", "New Named View", "perspective")],
         Target::ViewGizmo => view_gizmo_items(app),
         Target::Section { plane } => crate::browser::section_items(app, *plane),
         Target::Analysis => crate::browser::analysis_items(app),
+        Target::SavedSection { name } => crate::browser::saved_section_items(app, name),
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
+        Target::LoftOutline => crate::loft_handles::menu_items(app),
         Target::Joint { id } => joint_items(app, *id),
         Target::Link { index } => link_items(app, *index),
         Target::ToolbarCommand { id } => crate::toolbar_custom::command_items(app, id),
@@ -786,6 +810,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             })
             .collect(),
         Target::NamedView { name } => crate::browser::view_items(app, name),
+        Target::NamedSelection { name } => crate::browser::named_selection_items(app, name),
         Target::InsertDesign => insert_design_items(app),
         Target::ReplaceSketchFile { sketch, path, sketches } => sketches
             .iter()
@@ -887,6 +912,11 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
     if let Some(p) = crate::browser::selection_group(app, target) {
         v.push(Item::sep());
         v.push(act("ui.groupSelected", "Group Selected", "folder").with(p));
+    }
+    // Anything of the model selected: it can be kept as a named selection (#18716).
+    if crate::browser::selection_savable(app, target) {
+        v.push(Item::sep());
+        v.push(cmd(app, "named_selection.save", solidcraft_ui_text::tr("cmd.named_selection_save")).with(json!({})));
     }
     each_item(&mut v, &mut |item: &mut Item| {
         if item.id != "ui.appearance" {
@@ -1287,6 +1317,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
         v.push(act("ui.tangentChain", "Select Tangent Chain", "chain"));
         v.push(cmd(app, "select.edge_loop", "Select Edge Loop"));
+        v.push(cmd(app, "select.parallel_edges", "Select Parallel Edges"));
         v.push(cmd(app, "inspect.measure", "Measure"));
     } else if has(|s| matches!(s, Sel::Body { .. })) {
         let mut items = body_items(app, &sel_bodies(app), false);
@@ -1692,7 +1723,7 @@ fn joint_items(app: &SolveApp, id: u64) -> Vec<Item> {
         cmd(app, "joint.edit", if j.suppressed { "Unsuppress" } else { "Suppress" }).with(json!({ "joint": id, "suppressed": !j.suppressed })),
         Item::sep(),
         act("ui.delete", "Delete", "delete").key("Del").with(json!({ "joints": [id] })),
-        act("ui.rename", "Rename", "rename").with(json!({ "joint": id })),
+        act("ui.rename", "Rename", "rename").key("F2").with(json!({ "joint": id })),
         Item::sep(),
         // Hiding a joint hides only its glyph: it still constrains and moves the parts.
         act("browser.visibility", "Show/Hide", "eye").key("V").with(json!({ "joints": joints, "visible": hidden })),
@@ -1976,6 +2007,13 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     own.push(act("ui.material", "Physical Material", "material").with(json!({ "bodies": names })).on(!bodies.is_empty()));
     if id != 0 {
         own.push(cmd(app, "component.cycle_color", "Cycle Component Color").with(json!({"component": id})));
+        // The way back from a colour of its own, which the Browser marks the component with
+        // (#16677): the automatic colour, which only Component Colors shows.
+        own.push(
+            cmd(app, "component.set_color", "Automatic Component Color")
+                .with(json!({"component": id}))
+                .on(doc.components.iter().any(|c| c.id == id && c.identification_color.is_some())),
+        );
     }
     own.push(Item::sep());
     own.push(act("ui.rename", "Rename", "rename").key("F2").with(json!({ "component": id })));
@@ -2025,6 +2063,9 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     crate::opacity_menu::add(app, &mut v, &crate::opacity_menu::Targets::bodies(visibility_bodies));
     if bodies_hidden(app) {
         v.push(act("ui.showAllBodies", "Show All Bodies", "eye"));
+    }
+    if id == 0 {
+        v.push(cmd(app, "browser.visibility", app.tr("ui.hide_all_sketches")).with(json!({ "folder": "sketches", "visible": false })));
     }
     if let Some(item) = isolate_component_item(app, id, &bodies) {
         v.push(item);
@@ -2088,6 +2129,44 @@ fn sketch_link_items(app: &SolveApp, sketch: u64, link: &str) -> Vec<Item> {
     v.push(cmd(app, "sketch.remove_link", "Remove Projection").with(one));
     v.push(cmd(app, "sketch.break_link", "Break Link").with(json!({"link": link})).on(editing));
     v
+}
+
+/// A group's row in the Browser: Group Properties opens its sketch if need be; the others work on the
+/// sketch being edited. Delete Group deletes its members, which takes the group and its axis (an
+/// open group is closed first, so the curves drawn in it go too).
+fn sketch_group_row_items(app: &SolveApp, sketch: u64, group: &str) -> Vec<Item> {
+    let Ok(sk) = app.session.doc.sketch(sketch) else { return Vec::new() };
+    let Some(b) = sk.groups.iter().find(|b| b.id == group) else { return Vec::new() };
+    let editing = app.session.active_sketch == Some(sketch);
+    let mut v = group_items(app, sketch, group, editing);
+    v.push(Item::sep());
+    v.push(cmd(app, "sketch.delete", "Delete Group").with(json!({"entities": b.curves})).on(editing));
+    v
+}
+
+/// Group Properties, Edit Group Contents (Close Group while it is open), Select Group, Show or Hide its
+/// constraints and dimensions, and Ungroup for group `group` of `sketch`.
+fn group_items(app: &SolveApp, sketch: u64, group: &str, editing: bool) -> Vec<Item> {
+    let one = json!({"sketch": sketch, "group": group});
+    let found = app.session.doc.sketch(sketch).ok().and_then(|sk| sk.groups.iter().find(|b| b.id == group));
+    let open = found.is_some_and(|b| b.is_open());
+    let shown = found.is_some_and(|b| b.show_held);
+    let mut show = cmd(app, "sketch.group.properties", if shown { "Hide Constraints and Dimensions" } else { "Show Constraints and Dimensions" })
+        .with(json!({"sketch": sketch, "group": group, "show_constraints": !shown}))
+        .on(editing);
+    show.icon = "dimension".into();
+    let contents = if open {
+        act("ui.closeGroup", "Close Group", "c_group").with(one.clone()).on(editing)
+    } else {
+        act("ui.editContents", "Edit Group Contents", "c_group").with(one.clone())
+    };
+    vec![
+        act("ui.groupProperties", "Group Properties", "c_group").with(one.clone()).on(!open),
+        contents,
+        act("ui.selectGroup", "Select Group", "c_group").with(one).on(editing),
+        show,
+        cmd(app, "sketch.group.ungroup", "Ungroup").with(json!({"group": group})).on(editing),
+    ]
 }
 
 /// The links (projections, not text) owning the selected sketch entities.
@@ -2163,7 +2242,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     let mut picked: Vec<String> = Vec::new();
     for s in &app.session.selection {
         match s {
-            Sel::SketchCurve { id, .. } => {
+            Sel::SketchCurve { id, sketch } if sketch.is_none_or(|s| s == sid) => {
                 picked.push(id.clone());
                 curves.push(id.clone());
                 match ss.sketch.curve_index(id).and_then(|i| ss.sketch.curves.get(i)).map(|c| &c.kind) {
@@ -2254,6 +2333,11 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.editSketchPattern", "Edit Sketch Pattern", "sketch_circ_pattern").with(json!({"pattern":pattern.id})));
         }
     }
+    // The group of the first selected member or axis line.
+    let in_group = curves.iter().find_map(|c| ss.sketch.group_of(c));
+    if let Some(group) = in_group {
+        v.extend(group_items(app, sid, &group.id, true));
+    }
     if crate::sketch_text::selected_entity(app).is_some() {
         v.push(cmd(app, "sketch.edit_text", "Edit Text"));
         v.extend(explode_text(app));
@@ -2296,6 +2380,10 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     if !lines.is_empty() {
         v.push(cmd(app, "sketch.centerline", "Centerline").with(json!({ "curves": lines })));
         v.push(cmd(app, "sketch.infinite", "Infinite Line").with(json!({ "curves": lines })));
+    }
+    // Curves in no group can make one: Make Group as the ribbon starts it, with the selection.
+    if in_group.is_none() && curves.len() >= 2 {
+        v.push(cmd(app, "sketch.group.make", "Make Group"));
     }
     // #20317: lines joined end to end on one straight line become one. The whole selection goes,
     // so an arc in it is refused rather than left out.
@@ -2384,6 +2472,27 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             .as_slice()
     {
         v.push(cmd(app, "sketch.spline.remove_point", "Remove Spline Point").with(json!({ "curve": spline.id, "point": point })));
+    }
+    // #8131: a point that curves share, or that a coincident constraint holds, alone, detaches
+    // here too, not only from the badge that shows beside it while one of its curves is
+    // selected. Each click detaches one curve, the last drawn, and moves its end 10 px along it
+    // so the gap shows.
+    if let ([], [point]) = (curves.as_slice(), points.as_slice())
+        && let Some(pi) = ss.sketch.resolve_point(point)
+        && let Some(curve) = ss.sketch.curves.iter().enumerate().rev().find_map(|(ci, c)| {
+            (!ss.sketch.is_linked_curve(ci)
+                && ss.sketch.group_refusal(&c.id).is_none()
+                && crate::sketch_tools::point_is_detachable_for_curve(&ss.sketch, ci, pi))
+            .then(|| c.id.clone())
+        })
+    {
+        let mut params = json!({ "curve": curve, "point": point });
+        if let Some(rect) = app.viewport.rect
+            && let Some(px_per_mm) = crate::sketch_tools::sketch_px_per_mm(&ss.plane, &crate::viewport::projection(app, rect))
+        {
+            params["distance"] = json!(10.0 / f64::from(px_per_mm.max(1e-3)));
+        }
+        v.push(cmd(app, "sketch.detach_point", "Detach Sketch Point").with(params));
     }
     // Projected geometry is fixed by its source already.
     let projected = ents.iter().all(|e| {
@@ -2592,6 +2701,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.removeTubes" => {
             crate::dialogs_frame::remove_picked(app);
         }
+        "ui.loftAddConnector" => crate::loft_handles::add_from_menu(app),
         "ui.horizontalConstraint" | "ui.verticalConstraint" => {
             let selection = app.session.selection.clone();
             let keep_midpoints = selection.iter().any(|s| matches!(s, Sel::SketchMidpoint { .. }));
@@ -2657,6 +2767,36 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.editEquationCurve" => {
             if let Some(id) = p.get("curve").and_then(Value::as_str) {
                 crate::sketch_modify_ui::edit_equation(app, id);
+            }
+        }
+        "ui.groupProperties" => {
+            if let (Some(sketch), Some(group)) = (p.get("sketch").and_then(Value::as_u64), p.get("group").and_then(Value::as_str)) {
+                if app.session.active_sketch != Some(sketch) {
+                    app.edit_sketch(sketch);
+                }
+                if app.session.active_sketch == Some(sketch) {
+                    crate::sketch_modify_ui::edit_group(app, group);
+                }
+            }
+        }
+        "ui.editContents" => {
+            if let (Some(sketch), Some(group)) = (p.get("sketch").and_then(Value::as_u64), p.get("group").and_then(Value::as_str)) {
+                if app.session.active_sketch != Some(sketch) {
+                    app.edit_sketch(sketch);
+                }
+                if app.session.active_sketch == Some(sketch) {
+                    crate::sketch_group_tree::edit_contents(app, group);
+                }
+            }
+        }
+        "ui.closeGroup" => {
+            if let Some(group) = p.get("group").and_then(Value::as_str) {
+                crate::sketch_group_tree::close_contents(app, group);
+            }
+        }
+        "ui.selectGroup" => {
+            if let Some(group) = p.get("group").and_then(Value::as_str) {
+                crate::sketch_group_tree::select_members(app, group);
             }
         }
         "ui.editSketchPattern" => {
@@ -2732,8 +2872,12 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 RenameWhat::Canvas(c)
             } else if let Some(v) = p.get("view").and_then(Value::as_str) {
                 RenameWhat::View(v.to_string())
+            } else if let Some(v) = p.get("selection").and_then(Value::as_str) {
+                RenameWhat::Selection(v.to_string())
             } else if let Some(j) = id_of(&p, "joint") {
                 RenameWhat::Joint(j)
+            } else if let Some(s) = p.get("section").and_then(Value::as_str) {
+                RenameWhat::SavedSection(s.to_string())
             } else {
                 return;
             };
@@ -2995,6 +3139,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.canvasVisible" | "ui.canvasLocked" => drop(app.run("canvas.edit", p)),
         "ui.toolbarPin"
         | "ui.toolbarRemove"
+        | "ui.toolbarSize"
         | "ui.toolbarReset"
         | "ui.toolbarCustomize"
         | "ui.toolbarTab"
@@ -3081,6 +3226,30 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             }
         }
         "ui.newView" => drop(crate::browser::save_view(app, None)),
+        // Saved sections (the browser's Analysis folder): a plane kept as one is named, then
+        // renamed in place.
+        "ui.saveSection" => {
+            if let Some(plane) = p.get("plane").and_then(Value::as_u64)
+                && let Some(name) = crate::browser::save_section_plane(app, plane)
+            {
+                start_rename(app, RenameWhat::SavedSection(name), at);
+            }
+        }
+        "ui.editSavedSection" => {
+            if let Some(name) = p.get("section").and_then(Value::as_str) {
+                crate::dialogs::edit_saved_section(app, name);
+            }
+        }
+        "ui.savedSectionVisible" => {
+            if let Some(name) = p.get("section").and_then(Value::as_str) {
+                crate::browser::set_saved_section_shown(app, name, p.get("visible").and_then(Value::as_bool).unwrap_or(true));
+            }
+        }
+        "ui.deleteSavedSection" => {
+            if let Some(name) = p.get("section").and_then(Value::as_str) {
+                crate::browser::delete_saved_section(app, name);
+            }
+        }
         "ui.restoreView" => {
             if let Some(v) = p.get("view").and_then(Value::as_str) {
                 crate::browser::restore_view(app, v);
@@ -3094,6 +3263,11 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.folderVisible" => {
             if let Some(key) = p.get("key").and_then(Value::as_str) {
                 crate::browser::toggle_folder(app, key);
+            }
+        }
+        "ui.groupContentsVisible" => {
+            if let (Some(group), Some(scope)) = (id_of(&p, "group"), p.get("scope").and_then(Value::as_str)) {
+                crate::browser::toggle_group_contents(app, group, scope);
             }
         }
         "ui.originAll" => {
@@ -3205,8 +3379,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         }
         "ui.traceCanvasRegion" => {
             if let Some(c) = id_of(&p, "canvas") {
-                app.tree.canvas_panel = Some(crate::browser::CanvasPanel::trace(app, c));
-                app.set_status(tr!("browser.trace_click"), false);
+                let panel = crate::browser::CanvasPanel::trace(app, c);
+                app.set_status(crate::browser_canvas::hint_text(&panel), false);
+                app.tree.canvas_panel = Some(panel);
             }
         }
         "ui.straightenCanvas" => {
@@ -3318,7 +3493,8 @@ fn section_view(app: &mut SolveApp, face: Sel) {
     if let Some(d) = app.dialog.as_mut()
         && let crate::dialogs::Kind::Section { add, flip, hatch, .. } = &mut d.kind
     {
-        (*add, *flip) = (adding, false);
+        // A new section, beside any on show; it starts with their hatch.
+        (*add, *flip) = (true, false);
         if adding {
             *hatch = section_hatch;
         }
@@ -3438,18 +3614,32 @@ pub fn toggle_visibility(app: &mut SolveApp) {
     }
 }
 
-/// Rename what is selected (F2): one body, sketch or feature, construction plane, component
-/// picked in the browser, canvas, or a group whose Browser row was clicked.
+/// Rename what is selected (F2): one body, sketch or feature, construction plane, component,
+/// canvas or joint picked in the browser, or a group or saved view whose Browser row was clicked.
 pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
-    // A clicked group row takes precedence, as it does for V: groups have no selection of their own.
+    // A clicked group or saved view row takes precedence, as it does for V: they have no
+    // selection of their own.
     if let Some(g) = crate::browser::picked_group(app) {
         start_rename(app, RenameWhat::Group(g), at);
+        return true;
+    }
+    if let Some(v) = crate::browser::picked_view(app) {
+        start_rename(app, RenameWhat::View(v), at);
         return true;
     }
     // A clicked History folder too, as a double-click on it does: folders are not in the
     // selection either (#16213).
     if let ([], [g]) = (app.session.selection.as_slice(), app.tree.picked_timeline_groups.as_slice()) {
         start_rename(app, RenameWhat::TimelineGroup(*g), at);
+        return true;
+    }
+    // One joint picked in the browser or the History, with nothing else selected.
+    if app.session.selection.is_empty()
+        && app.tree.picked_components.is_empty()
+        && app.tree.picked_canvases.is_empty()
+        && let [j] = app.tree.picked_joints.as_slice()
+    {
+        start_rename(app, RenameWhat::Joint(*j), at);
         return true;
     }
     let what = match (app.session.selection.as_slice(), app.tree.picked_components.as_slice(), app.tree.picked_canvases.as_slice()) {
@@ -3514,6 +3704,8 @@ pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
         RenameWhat::TimelineGroup(g) => doc.timeline_groups.iter().find(|group| group.id == *g).map(|group| group.name.clone()).unwrap_or_default(),
         RenameWhat::Canvas(c) => doc.canvases.iter().find(|x| x.id == *c).map(|x| x.name.clone()).unwrap_or_default(),
         RenameWhat::View(v) => v.clone(),
+        RenameWhat::Selection(v) => v.clone(),
+        RenameWhat::SavedSection(s) => s.clone(),
         RenameWhat::Joint(j) => doc.assembly.joints.iter().find(|x| x.id == *j).map(|x| x.name.clone()).unwrap_or_default(),
     };
     app.menu.rename = Some(Rename { what, text, at, focused: false, inline: false, inline_id: None, session: app.session.uid });
@@ -3550,7 +3742,15 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
         RenameWhat::Group(g) => app.run("browser.rename_group", json!({ "group": g, "name": name })).map(|_| ()),
         RenameWhat::TimelineGroup(g) => app.run("timeline.rename_group", json!({ "group": g, "name": name })).map(|_| ()),
         RenameWhat::Canvas(c) => app.run("canvas.edit", json!({ "canvas": c, "name": name })).map(|_| ()),
-        RenameWhat::View(v) => app.run("view.rename", json!({ "view": v, "name": name })).map(|_| ()),
+        RenameWhat::View(v) => {
+            let renamed = app.run("view.rename", json!({ "view": v, "name": name })).map(|_| ());
+            if renamed.is_ok() {
+                crate::browser::follow_renamed_view(app, v, &name);
+            }
+            renamed
+        }
+        RenameWhat::Selection(v) => app.run("named_selection.rename", json!({ "selection": v, "name": name })).map(|_| ()),
+        RenameWhat::SavedSection(s) => app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ()),
         RenameWhat::Joint(j) => app.run("joint.edit", json!({ "joint": j, "name": name })).map(|_| ()),
     };
     // The command's own status line explains a refusal; the caller decides whether to keep the
@@ -3646,6 +3846,11 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     crate::select_other::close(app);
     if let Some(sel) = crate::viewport::sketch_constraint_at(app, at, app.viewport.hover.as_ref()) {
         select_under(app, at, before, sel);
+    } else if let Some(sketch) = app.session.active_sketch
+        && let Some(group) = crate::viewport::sketch_group_glyph_at(app, at, app.viewport.hover.as_ref())
+    {
+        // A group's glyph opens the group's menu, as its Browser row does.
+        return open_for(app, at, Target::SketchGroup { sketch, group });
     } else if let Some(sel) = under {
         let takes = if app.session.active_sketch.is_none() {
             !matches!(sel, Sel::Plane { .. } | Sel::Axis { .. })
@@ -3862,6 +4067,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
             doc.feature(*id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
         }
         Target::SketchLink { sketch, link } => doc.sketch(*sketch).is_ok_and(|sk| sk.link(link).is_some()),
+        Target::SketchGroup { sketch, group } => doc.sketch(*sketch).is_ok_and(|sk| sk.groups.iter().any(|b| &b.id == group)),
         // Construction geometry, as the browser's Construction folder lists it.
         Target::Plane { id } => doc.feature(*id).is_some_and(|f| f.kind.is_construction()),
         Target::Feature { id } => feature(*id),
@@ -3884,12 +4090,15 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::NamedView { name } => {
             doc.named_views.iter().any(|v| v.name == *name) || crate::browser::STANDARD_VIEWS.iter().any(|(label, _)| label == name)
         }
+        Target::NamedSelection { name } => doc.named_selections.iter().any(|x| x.name == *name),
         Target::Canvas { id } => doc.canvases.iter().any(|c| c.id == *id),
         Target::PointCloud { id } => doc.point_clouds.iter().any(|c| c.id == *id),
         // Shown or hidden, the browser lists it, in the Analysis folder while it has any plane.
         Target::Section { plane } => app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == *plane),
-        Target::Analysis => !app.session.section.is_empty() || !app.session.section_hidden.is_empty(),
+        Target::Analysis => !app.session.section.is_empty() || !app.session.section_hidden.is_empty() || !doc.saved_sections.is_empty(),
+        Target::SavedSection { name } => doc.saved_sections.iter().any(|s| s.name == *name),
         Target::FrameTubes => matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(m)) if !m.picked_tubes.is_empty()),
+        Target::LoftOutline => crate::loft_handles::menu_valid(app),
     };
     if found {
         return Ok(());
@@ -4882,6 +5091,52 @@ mod tests {
         assert!(item.enabled);
         h.step(&json!({"click":{"handle":"menu:sketch.spline.remove_point"}})).unwrap();
         assert_eq!(places(&h), left, "the spline runs through its other points");
+    }
+
+    /// #8131: a right-click on the point two lines share offers Detach Sketch Point, which
+    /// detaches the last drawn line there and leaves a gap that shows. A free end isn't offered it.
+    #[test]
+    fn shared_point_context_menu_detaches_the_last_line() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let drawn = h.app.run("sketch.line", json!({"points":[[5,5],[25,5],[25,20]]})).unwrap();
+        let lines: Vec<String> = drawn["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
+        let [first, last] = lines.as_slice() else { panic!("two lines: {drawn}") };
+        let sid = h.app.session.active_sketch.unwrap();
+        let ends = |h: &crate::scenario::Harness, line: &str| {
+            let state = h.app.session.world_state().unwrap();
+            let sk = &state.sketch(sid).unwrap().sketch;
+            let ids = sk.curves[sk.curve_index(line).unwrap()].kind.point_ids();
+            (ids[0], ids[1], sk.point(ids[0]).unwrap(), sk.point(ids[1]).unwrap())
+        };
+        let (_, shared, _, corner) = ends(&h, first);
+        assert_eq!(ends(&h, last).0, shared, "the lines share their corner");
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 80.0;
+        h.settle();
+
+        h.step(&json!({"click":{"world":[5,5,0]},"button":"right"})).unwrap();
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchPoint { .. }]), "{:?}", h.app.session.selection);
+        assert!(items(&h.app, &Target::Viewport).iter().all(|item| item.id != "sketch.detach_point"), "a free end");
+        close(&mut h.app);
+
+        h.step(&json!({"click":{"world":[25,5,0]},"button":"right"})).unwrap();
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchPoint { .. }]), "{:?}", h.app.session.selection);
+        let menu = items(&h.app, &Target::Viewport);
+        let item = menu.iter().find(|item| item.id == "sketch.detach_point").expect("a shared point offers Detach Sketch Point");
+        assert_eq!(item.label, "Detach Sketch Point");
+        assert_eq!(item.params.as_ref().and_then(|p| p["curve"].as_str()), Some(last.as_str()), "the last drawn line goes");
+        assert!(item.enabled);
+        h.step(&json!({"click":{"handle":"menu:sketch.detach_point"}})).unwrap();
+
+        let (_, kept, _, still) = ends(&h, first);
+        let (start, _, moved, _) = ends(&h, last);
+        assert_eq!((kept, still), (shared, corner), "the first line keeps its corner");
+        assert_ne!(start, shared, "the last line has its own end now");
+        let gap = moved.dist(corner);
+        assert!(gap > 0.1 && gap < 10.0, "its end moved a few pixels along it: {gap} mm");
+        assert!((moved.x - 25.0).abs() < 1e-6 && moved.y > 5.0, "along the line, toward its other end: {moved:?}");
     }
 
     #[test]

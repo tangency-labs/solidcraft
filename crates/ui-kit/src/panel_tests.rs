@@ -2308,3 +2308,52 @@ fn a_dialog_replaced_on_the_next_frame_opens_docked_and_one_hidden_a_frame_stays
     owned_dock_frame(&ctx, None);
     assert_eq!(dock_frame(&ctx, true), egui::Vec2::ZERO);
 }
+
+/// A page window grows to show its whole page list when the screen has room: with a page low in
+/// the list open, the first page's row is still inside the list, so a click on it reaches it.
+#[test]
+fn a_page_window_shows_its_whole_list_when_the_screen_has_room() {
+    let ctx = crate::test_support::context();
+    let draw = |ui: &mut Ui, _: &mut ()| {
+        text(ui, "Body", Text::Inline);
+    };
+    let handles: Vec<String> = (0..20).map(|i| format!("test:page:{i}")).collect();
+    let list: Vec<WindowPage<'_, ()>> = handles
+        .iter()
+        .enumerate()
+        .map(|(i, handle)| WindowPage {
+            group: (i % 4 == 1).then_some("prefs.input"),
+            icon: Icon::Kit("settings"),
+            label: "ui.general",
+            handle,
+            scroll: true,
+            draw: &draw,
+        })
+        .collect();
+    let mut selected = list.len() - 2;
+    for _ in 0..4 {
+        registry::clear_handles();
+        crate::test_support::raw_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1200.0))),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                Window::new(ui.scope_id().with("tall"), "settings", "Preferences").page_rows(24.0).show_pages(
+                    ui.ctx(),
+                    &mut selected,
+                    &list,
+                    &mut (),
+                    |_| {},
+                );
+            },
+        );
+    }
+    let pages = registry::rect_of("dialog:pages").expect("the page list is published");
+    for handle in [&handles[0], &handles[19]] {
+        let row = registry::rect_of(handle).expect("every page row is published");
+        assert!(pages.contains_rect(row), "{handle} at {row:?} is inside the list {pages:?}");
+    }
+}

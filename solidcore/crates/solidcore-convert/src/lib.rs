@@ -40,11 +40,6 @@
 
 pub mod blend;
 pub mod brep;
-pub mod cell_grid;
-pub mod develop;
-pub mod frame;
-pub mod round_face;
-pub mod shaft_spline;
 pub mod sweep;
 pub mod threads;
 

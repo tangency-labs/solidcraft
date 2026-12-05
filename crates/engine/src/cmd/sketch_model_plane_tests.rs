@@ -4,9 +4,9 @@
 //! the links follow when a parameter moves the plane.
 
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::Session;
 

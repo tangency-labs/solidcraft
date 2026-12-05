@@ -47,7 +47,7 @@ fn parts(group: &Group) -> (Vec<&Item>, Vec<Vec2>, Option<Vec2>, Option<&TextRun
     (circles, line, tip, run)
 }
 
-fn circle_of(group: &Group) -> Vec<solidcore_record::Seg2> {
+fn circle_of(group: &Group) -> Vec<solidcraft_kernel::api::record::Seg2> {
     let (circles, ..) = parts(group);
     assert_eq!(circles.len(), 1, "one circle: {group:?}");
     let Item::Stroke { path, width_mm, .. } = circles[0] else { panic!("a circle") };

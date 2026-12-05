@@ -3,9 +3,9 @@
 
 use crate::Session;
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 use solidcraft_sketch::{CurveKind, LinkPlacement, LinkSource};
 
 fn run(s: &mut Session, cmd: &str, params: Value) -> Value {
@@ -338,7 +338,9 @@ fn an_included_edge_of_the_picked_copy_follows_moves_edits_and_reopens_lost() {
         assert!(ends.0.dist(a) < 1e-7 && ends.1.dist(b) < 1e-7 || ends.0.dist(b) < 1e-7 && ends.1.dist(a) < 1e-7);
         // Both the displayed polyline and the exact line must be carried into the picked frame.
         assert_eq!(wire.exact.len(), 1);
-        let solidcore_record::brep::Curve::Line { start, end } = &wire.exact[0].curve else { panic!("included box edge is an exact line") };
+        let solidcraft_kernel::api::record::brep::Curve::Line { start, end } = &wire.exact[0].curve else {
+            panic!("included box edge is an exact line")
+        };
         let (p, q) = (Vec3::new(start[0], start[1], start[2]), Vec3::new(end[0], end[1], end[2]));
         assert!(p.dist(a) < 1e-7 && q.dist(b) < 1e-7 || p.dist(b) < 1e-7 && q.dist(a) < 1e-7);
     };

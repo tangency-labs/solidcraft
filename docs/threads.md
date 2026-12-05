@@ -15,7 +15,7 @@ Scale features, as it did when it was saved.
 ## One model: the thread service
 
 Every thread in a design is read by one service: the kernel's thread catalogue (solidcore's
-`threads` module, `solidcore/crates/solidcore/src/threads/`, which the app reaches as
+`threads` module, `solidcore/crates/solidcore-kernel/src/threads/`, which the app reaches as
 `solidcraft_kernel::threads`). A thread is its **series** and its **designation** as the service
 reads it. There is no other table of sizes, drills, classes or profiles in the app, and no rule of
 its own: every size, drill, tolerance class, limit of size and groove is the service's, worked out
@@ -186,7 +186,9 @@ so a hole the thread is not drilled for, wider than the thread's tap drill, is s
 first: the minor diameter at the small end of its standard length (1/2 NPT: 17.473 mm, L2 in; Rc
 1/2: 17.806 mm, 13.2 mm in), as the Hole command drills a tapped hole, so the bore follows the
 cone. A narrower hole stays as it is, and a tapped hole keeps the drill it was made with. A face
-the kernel cannot move to the size (something next to it in the way) is refused, saying why.
+the kernel cannot move to the size (something next to it in the way) is refused, saying why. Faces
+one feature threads together, holes lying apart or shafts whose grooves meet nothing, are all set to
+size before the first groove is cut, those moving the same distance in one face move.
 
 A design saved before modelled threads set their face to the thread's size opens with the shape it
 was saved with: as it opens, its modelled threads (a Thread's, a tapped hole's) are marked
