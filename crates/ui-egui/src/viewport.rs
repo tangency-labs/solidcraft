@@ -446,9 +446,9 @@ pub struct ViewportState {
     /// switches the drag to the preset's release mode (CATIA: zoom, #14589) until it is pressed
     /// again. Cleared when the middle button is let go.
     pub(crate) chord_latched: bool,
-    /// Where the middle button went down, for telling a middle click (which centres the view,
-    /// CATIA) from a drag that pans or turns it.
-    pub(crate) chord_press: Option<Pos2>,
+    /// The middle button is down and no chord button has joined it yet, so its release may still be
+    /// a middle click (which centres the view, CATIA) rather than a turn or a zoom.
+    pub(crate) chord_press: bool,
     /// The point a CATIA middle click centred the view on: orbits turn about it until another
     /// middle click or a view change (Home, Fit, a standard view) lets it go (#14589).
     pub(crate) centred_pivot: Option<Vec3>,

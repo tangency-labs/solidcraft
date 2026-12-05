@@ -1919,44 +1919,40 @@ fn snap_orbit_with_pivot(app: &mut SolveApp, displayed: Camera, previous_free: O
     }
 }
 
-/// How far the pointer may move between a middle press and its release and still be a click
-/// (points), as egui's own click tolerance: further, and it was a pan or a turn.
-const CLICK_WOBBLE: f32 = 6.0;
-
 /// CATIA's middle click (#14589): the point under the pointer, or the middle of the bodies in view
 /// over empty space, comes to the middle of the view, and orbits turn about it from then on
 /// (`centred_pivot`). Only a click counts: a drag pans or turns, a middle press that a chord
 /// button joined is CATIA's turn or zoom, and the second click of a double-click is Fit's.
 fn middle_click_recentre(app: &mut SolveApp, ui: &egui::Ui, inside: bool, rect: Rect) {
     if !crate::prefs::middle_click_centres(app) {
-        app.viewport.chord_press = None;
+        app.viewport.chord_press = false;
         return;
     }
-    let (pressed, released, pos, double) = ui.input(|i| {
+    // egui tells the click from a drag, as for the middle double-click: a press that any pointer
+    // move took further than its click distance from where it went down, even one that came back,
+    // or that was held too long, is a drag, and its release is no click.
+    let (pressed, released, clicked, pos, double) = ui.input(|i| {
         (
             i.pointer.button_pressed(egui::PointerButton::Middle),
             i.pointer.button_released(egui::PointerButton::Middle),
+            i.pointer.button_clicked(egui::PointerButton::Middle),
             i.pointer.latest_pos(),
             i.pointer.button_double_clicked(egui::PointerButton::Middle),
         )
     });
-    // Where the button went down, kept here rather than read from egui's click: a drag whose
-    // pointer jumps on its last frame is still classified as a click, and a click that travelled
-    // is not one.
     if pressed {
-        app.viewport.chord_press = pos;
+        app.viewport.chord_press = true;
     }
     // A chord button joining the press makes it a turn or a zoom, whatever the pointer did.
     if app.viewport.chord_latched {
-        app.viewport.chord_press = None;
+        app.viewport.chord_press = false;
     }
-    let Some(start) = app.viewport.chord_press else { return };
-    if !released {
+    if !app.viewport.chord_press || !released {
         return;
     }
-    app.viewport.chord_press = None;
+    app.viewport.chord_press = false;
     let Some(at) = pos else { return };
-    if !inside || double || start.distance(at) > CLICK_WOBBLE {
+    if !clicked || !inside || double {
         return;
     }
     // The picked point, else the middle of the bodies in view: the same choice an orbit makes
@@ -5035,6 +5031,19 @@ mod tests {
         assert!(!turned(&a, &b) && a.distance == b.distance && (a.target - b.target).len2() > 1e-12, "a fresh middle drag pans");
         frame(&mut app, vec![button(PointerButton::Middle, false, at)]);
         assert_eq!(app.viewport.centred_pivot, None, "a middle drag is not a click");
+        // A drag that comes back to where it started is still a drag, not a click.
+        let start = at;
+        frame(&mut app, vec![button(PointerButton::Middle, true, at)]);
+        drag(&mut frame, &mut app, &mut at, vec2(12.0, 0.0));
+        drag(&mut frame, &mut app, &mut at, vec2(-12.0, 0.0));
+        assert_eq!(at, start);
+        frame(&mut app, vec![button(PointerButton::Middle, false, at)]);
+        assert_eq!(app.viewport.centred_pivot, None, "a middle drag back to its start is not a click");
+        // A press whose pointer jumps away on the frame it is let go is not a click either.
+        frame(&mut app, vec![button(PointerButton::Middle, true, at)]);
+        at += vec2(80.0, 40.0);
+        frame(&mut app, vec![Event::PointerMoved(at), button(PointerButton::Middle, false, at)]);
+        assert_eq!(app.viewport.centred_pivot, None, "a press that jumped away on its release is not a click");
 
         // A middle click off the middle of a fresh view: that point comes to the middle of the
         // view...
