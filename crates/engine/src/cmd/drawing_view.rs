@@ -1962,6 +1962,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             label: None,
             centre_marks: None,
             rotation: 0.0,
+            breaks: None,
         })]);
     }
     let [main, top, right, iso] = ids;
@@ -1979,6 +1980,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             label: None,
             centre_marks: None,
             rotation: 0.0,
+            breaks: None,
         };
         let projected = |id, side: ProjectedSide, at: Vec2| View {
             id,
@@ -1990,6 +1992,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             label: None,
             centre_marks: None,
             rotation: 0.0,
+            breaks: None,
         };
         let mut views = vec![base(main, direction, at[0]), projected(top, top_side, at[1]), projected(right, right_side, at[2])];
         if with_iso {
@@ -2262,6 +2265,7 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
         label: None,
         centre_marks: None,
         rotation: 0.0,
+        breaks: None,
     };
     let mut staged = Drawing::clone(&record);
     staged.add_views([Arc::new(view.clone())]);
