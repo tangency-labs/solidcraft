@@ -225,10 +225,7 @@ impl ButtonSet {
 
     /// The buttons down in `pointer`.
     pub fn down(pointer: &egui::PointerState) -> ButtonSet {
-        egui::PointerButton::ALL
-            .iter()
-            .filter(|b| pointer.button_down(**b))
-            .fold(ButtonSet::EMPTY, |set, b| set.with(NavButton::of_pointer(*b)))
+        egui::PointerButton::ALL.iter().filter(|b| pointer.button_down(**b)).fold(ButtonSet::EMPTY, |set, b| set.with(NavButton::of_pointer(*b)))
     }
 }
 
@@ -441,8 +438,7 @@ impl Binding {
             ),
             _ => return None,
         };
-        let mut binding =
-            Binding { trigger, keys, empty_only: false, exact: trigger == Trigger::Move, zoom_axis: ZoomAxis::Vertical };
+        let mut binding = Binding { trigger, keys, empty_only: false, exact: trigger == Trigger::Move, zoom_axis: ZoomAxis::Vertical };
         for option in options {
             match option {
                 "empty" if !binding.empty_only => binding.empty_only = true,
@@ -471,7 +467,9 @@ impl Binding {
             Trigger::Buttons(_, Gesture::Click) if !action.is_click() => return Err("nav.bindings.why.locked"),
             _ => {}
         }
-        if self.zoom_axis != ZoomAxis::Vertical && !(action == NavAction::Zoom && matches!(self.trigger, Trigger::Buttons(_, Gesture::Drag) | Trigger::Move)) {
+        if self.zoom_axis != ZoomAxis::Vertical
+            && !(action == NavAction::Zoom && matches!(self.trigger, Trigger::Buttons(_, Gesture::Drag) | Trigger::Move))
+        {
             return Err("nav.bindings.why.zoom_axis");
         }
         if self.empty_only && !matches!(self.trigger, Trigger::Buttons(_, Gesture::Drag)) {
@@ -545,14 +543,8 @@ pub const PRESET_BINDINGS: &[PresetBindings] = &[
         bindings: &[(Pan, on(Keys::CTRL, Right)), (Orbit, on(Keys::NONE, Right)), (Pan, on(Keys::NONE, Middle))],
     },
     // Chosen, SolidWorks leaves the right button to the context menu and mouse gestures (#6492).
-    PresetBindings {
-        id: "solidworks",
-        bindings: &[(Pan, on(Keys::CTRL, Middle)), (Zoom, on(Keys::SHIFT, Middle)), (Orbit, on(Keys::NONE, Middle))],
-    },
-    PresetBindings {
-        id: "creo",
-        bindings: &[(Zoom, on(Keys::CTRL, Middle)), (Pan, on(Keys::SHIFT, Middle)), (Orbit, on(Keys::NONE, Middle))],
-    },
+    PresetBindings { id: "solidworks", bindings: &[(Pan, on(Keys::CTRL, Middle)), (Zoom, on(Keys::SHIFT, Middle)), (Orbit, on(Keys::NONE, Middle))] },
+    PresetBindings { id: "creo", bindings: &[(Zoom, on(Keys::CTRL, Middle)), (Pan, on(Keys::SHIFT, Middle)), (Orbit, on(Keys::NONE, Middle))] },
     // NX's CAD1 scheme: middle + right pans, middle + left zooms (#22063).
     PresetBindings {
         id: "nx",
@@ -588,14 +580,8 @@ pub const PRESET_BINDINGS: &[PresetBindings] = &[
             (Pan, on(Keys::NONE, Middle)),
         ],
     },
-    PresetBindings {
-        id: "blender",
-        bindings: &[(Pan, on(Keys::SHIFT, Middle)), (Zoom, on(Keys::CTRL, Middle)), (Orbit, on(Keys::NONE, Middle))],
-    },
-    PresetBindings {
-        id: "tinkercad",
-        bindings: &[(Pan, on(Keys::SHIFT, Right)), (Orbit, on(Keys::NONE, Right)), (Pan, on(Keys::NONE, Middle))],
-    },
+    PresetBindings { id: "blender", bindings: &[(Pan, on(Keys::SHIFT, Middle)), (Zoom, on(Keys::CTRL, Middle)), (Orbit, on(Keys::NONE, Middle))] },
+    PresetBindings { id: "tinkercad", bindings: &[(Pan, on(Keys::SHIFT, Right)), (Orbit, on(Keys::NONE, Right)), (Pan, on(Keys::NONE, Middle))] },
     // Left drag orbits only from empty space with no tool or dialog open; Shift+left box-selects.
     PresetBindings {
         id: crate::prefs::OPENSCAD_NAV,
@@ -767,9 +753,7 @@ impl Table {
 
     /// What turning `axis`'s wheel with `mods` held does: zoom, roll or nothing.
     pub fn wheel_action(&self, axis: WheelAxis, mods: Modifiers) -> Option<NavAction> {
-        self.ordered()
-            .find(|e| e.binding.trigger == Trigger::Wheel(axis) && e.binding.keys.held(mods, &|_| false, e.binding.exact))
-            .map(|e| e.action)
+        self.ordered().find(|e| e.binding.trigger == Trigger::Wheel(axis) && e.binding.keys.held(mods, &|_| false, e.binding.exact)).map(|e| e.action)
     }
 
     /// Whether the wheel is bound as every mapping binds it: the plain wheel zooms, nothing else.
@@ -930,7 +914,8 @@ pub fn fold(entries: &mut Vec<Entry>, nav: &str, legacy: &Legacy, free: Option<K
     // before. A right drag chosen for the right button itself stays.
     if let Some(orbits) = legacy.right_drag_orbits {
         let right = on(Keys::NONE, Right);
-        let had = preset_bindings(preset).iter().any(|(a, b)| *a == Orbit && *b == right) || RIGHT_DRAG_FREED.iter().any(|(id, had)| *id == preset && *had);
+        let had =
+            preset_bindings(preset).iter().any(|(a, b)| *a == Orbit && *b == right) || RIGHT_DRAG_FREED.iter().any(|(id, had)| *id == preset && *had);
         let chosen = legacy.nav_button_map.as_ref().is_some_and(|m| m.contains_key(NavButton::Right.id()));
         if !orbits && !chosen {
             entries.retain(|e| !(e.action == Orbit && e.binding == right));
@@ -1287,9 +1272,10 @@ pub fn shift_snaps(nav: &str) -> bool {
 /// Whether a drag of both `a` and `b` is one of the table's chords (so a click of either during
 /// it is not a click of its own).
 pub fn chord_with(prefs: &Prefs, a: NavButton, b: NavButton) -> bool {
-    table(prefs).entries().iter().any(|e| {
-        matches!(e.binding.trigger, Trigger::Buttons(set, Gesture::Drag) if set.len() > 1 && set.contains(a) && set.contains(b))
-    })
+    table(prefs)
+        .entries()
+        .iter()
+        .any(|e| matches!(e.binding.trigger, Trigger::Buttons(set, Gesture::Drag) if set.len() > 1 && set.contains(a) && set.contains(b)))
 }
 
 /// The modifiers of `keys`, as egui gives them.
@@ -1465,8 +1451,14 @@ mod tests {
     #[test]
     fn old_saved_navigation_settings_migrate_to_the_same_behaviour() {
         use crate::prefs::{NAV_PRESETS, NavButton};
-        let maps: [&[(&str, &str)]; 6] =
-            [&[], &[("right", "ctrl+pan")], &[("middle", "zoom")], &[("extra1", "shift+orbit"), ("button7", "pan")], &[("left", "alt+orbit")], &[("right", "none")]];
+        let maps: [&[(&str, &str)]; 6] = [
+            &[],
+            &[("right", "ctrl+pan")],
+            &[("middle", "zoom")],
+            &[("extra1", "shift+orbit"), ("button7", "pan")],
+            &[("left", "alt+orbit")],
+            &[("right", "none")],
+        ];
         let keys = ["none", "alt", "ctrl"];
         let buttons = [NavButton::Left, NavButton::Middle, NavButton::Right, NavButton::Extra1, NavButton::Extra2, NavButton::Numbered(7)];
         let mut mod_sets = Vec::new();
@@ -1486,7 +1478,14 @@ mod tests {
                         for free in keys {
                             for roll in keys {
                                 let map: BTreeMap<String, String> = map.iter().map(|(b, c)| ((*b).to_string(), (*c).to_string())).collect();
-                                let old = old::Old { nav: preset.id, right_drag_orbits, gestures: gestures && preset.id == "solidworks", map: &map, free, roll };
+                                let old = old::Old {
+                                    nav: preset.id,
+                                    right_drag_orbits,
+                                    gestures: gestures && preset.id == "solidworks",
+                                    map: &map,
+                                    free,
+                                    roll,
+                                };
                                 // As a release before `nav_bindings` saved it.
                                 let saved = serde_json::json!({
                                     "nav": preset.id, "right_drag_orbits": right_drag_orbits, "nav_button_map": map,
@@ -1496,7 +1495,8 @@ mod tests {
                                 let mut prefs = crate::prefs::lenient(&saved);
                                 prefs.mouse_gestures.enabled = gestures;
                                 let table = table(&prefs);
-                                let label = format!("{} map {map:?} free {free} roll {roll} right orbits {right_drag_orbits} gestures {gestures}", preset.id);
+                                let label =
+                                    format!("{} map {map:?} free {free} roll {roll} right orbits {right_drag_orbits} gestures {gestures}", preset.id);
                                 let ctx_gestures = gestures && preset.id == "solidworks";
                                 for mods in &mod_sets {
                                     let mods = *mods;
@@ -1511,7 +1511,9 @@ mod tests {
                                                 let mode = left.or(ctrl_orbit.then_some(NavMode::Orbit));
                                                 // The old keys asked the mapping without OpenSCAD's own conditions;
                                                 // the table asks with them.
-                                                let want = old.variant(mode, mods, &|rest| gated(rest) && old.mode(NavButton::Left, rest) == Some(NavMode::Orbit));
+                                                let want = old.variant(mode, mods, &|rest| {
+                                                    gated(rest) && old.mode(NavButton::Left, rest) == Some(NavMode::Orbit)
+                                                });
                                                 let empty_fn = || empty;
                                                 let ctx = PressContext { empty: &empty_fn, tool_free, gestures: ctx_gestures };
                                                 let got = table.resolve_drag(button, one, mods, &none, &ctx).map(|e| e.action);
@@ -1535,7 +1537,11 @@ mod tests {
                                             .and_then(|e| e.action.mode());
                                         assert_eq!(got, old.chord(other), "{label}: chord {other:?}");
                                     }
-                                    assert_eq!(table.resolve_motion(mods, &none).and_then(|a| a.mode()), old.motion(mods), "{label}: motion {mods:?}");
+                                    assert_eq!(
+                                        table.resolve_motion(mods, &none).and_then(|a| a.mode()),
+                                        old.motion(mods),
+                                        "{label}: motion {mods:?}"
+                                    );
                                 }
                                 assert!(prefs.nav_button_map.is_none() && prefs.right_drag_orbits.is_none() && prefs.roll_key.is_none());
                             }
@@ -1547,7 +1553,8 @@ mod tests {
         assert!(checked > 100_000, "{checked}");
         for horizontal in [true, false] {
             let prefs = crate::prefs::lenient(&serde_json::json!({"nav": "maya", "maya_horizontal_zoom": horizontal}));
-            let entry = table(&prefs).resolve_drag(NavButton::Right, ButtonSet::one(NavButton::Right), Modifiers::ALT, &none, &PressContext::FREE).copied();
+            let entry =
+                table(&prefs).resolve_drag(NavButton::Right, ButtonSet::one(NavButton::Right), Modifiers::ALT, &none, &PressContext::FREE).copied();
             assert_eq!(Table::zoom_axis(entry.as_ref()), if horizontal { ZoomAxis::Horizontal } else { ZoomAxis::Vertical });
         }
     }
@@ -1593,7 +1600,11 @@ mod tests {
         crate::prefs::choose_nav_preset(&mut prefs, crate::prefs::nav_preset("solidworks"));
         assert!(!prefs.nav_custom && custom_exists(&prefs) && prefs.nav_bindings == custom);
         let none = |_: egui::Key| false;
-        assert_eq!(table(&prefs).resolve_drag(Right, ButtonSet::one(Right), Modifiers::NONE, &none, &PressContext::FREE), None, "SolidWorks as it is");
+        assert_eq!(
+            table(&prefs).resolve_drag(Right, ButtonSet::one(Right), Modifiers::NONE, &none, &PressContext::FREE),
+            None,
+            "SolidWorks as it is"
+        );
         choose_custom(&mut prefs);
         assert!(prefs.nav_custom && prefs.nav == "fusion");
         let got = table(&prefs).resolve_drag(Right, ButtonSet::one(Right), Modifiers::NONE, &none, &PressContext::FREE).map(|e| e.action);

@@ -239,7 +239,11 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     // https://support.ptc.com/help/creo/creo_pma/r12/usascii/fundamentals/fundamentals/About_Dynamic_Viewing.html
     NavPreset {
         reverse_drag_zoom: true,
-        ..preset("creo", "nav.preset.creo", "Middle drag orbits, Shift+middle pans, Ctrl+middle drag vertically zooms (down to zoom in); scroll the wheel to zoom")
+        ..preset(
+            "creo",
+            "nav.preset.creo",
+            "Middle drag orbits, Shift+middle pans, Ctrl+middle drag vertically zooms (down to zoom in); scroll the wheel to zoom",
+        )
     },
     // NX's CAD1 scheme drags middle to rotate, middle + left to zoom and middle + right to pan
     // (the chords, #22063); Shift and Ctrl with the middle drag do the same.
@@ -278,7 +282,6 @@ pub const NAV_PRESETS: &[NavPreset] = &[
 ];
 
 impl NavPreset {
-
     pub(crate) fn translated_label(&self) -> &str {
         solidcraft_ui_text::tr_by_id(self.label_id)
     }
@@ -2286,7 +2289,9 @@ pub fn set_autosave(app: &mut SolveApp) {
 pub fn nav_mode(app: &SolveApp, button: NavButton, mods: Modifiers) -> Option<NavMode> {
     let ctx = crate::nav_bindings::PressContext { gestures: crate::mouse_gesture::active(app), ..crate::nav_bindings::PressContext::FREE };
     crate::nav_bindings::table(&app.preferences)
-        .resolve_drag_of(button, crate::nav_bindings::ButtonSet::one(button), mods, &|_| false, &ctx, &|e| e.origin != crate::nav_bindings::Origin::Common)
+        .resolve_drag_of(button, crate::nav_bindings::ButtonSet::one(button), mods, &|_| false, &ctx, &|e| {
+            e.origin != crate::nav_bindings::Origin::Common
+        })
         .and_then(|e| e.action.mode())
 }
 
@@ -12746,7 +12751,9 @@ mod tests {
         scroll_to_and_click(&mut h, "nav_binding:remove:zoom");
         assert!(!h.app.preferences.nav_custom && h.app.preferences.nav_bindings == custom, "nothing changes before Overwrite Custom");
         scroll_to_and_click(&mut h, "prefs:nav_binding_replace");
-        assert!(h.app.preferences.nav_custom && crate::nav_bindings::table(&h.app.preferences).of(crate::nav_bindings::NavAction::Zoom).next().is_none());
+        assert!(
+            h.app.preferences.nav_custom && crate::nav_bindings::table(&h.app.preferences).of(crate::nav_bindings::NavAction::Zoom).next().is_none()
+        );
     }
     #[test]
     fn mouse3d_button_table_edits_and_resets_only_the_connected_device() {
@@ -16004,7 +16011,11 @@ mod settings_search_tests {
                 assert_eq!(h.app.prefs_window.shell.section, page);
                 assert!(h.app.prefs_window.shell.filter.is_empty());
                 let body = crate::scenario::rect_of("dialog:page_body").unwrap();
-                assert!(body.contains_rect(crate::scenario::rect_of(target).unwrap()), "{query} reveals its live control: {body:?} {:?}", crate::scenario::rect_of(target));
+                assert!(
+                    body.contains_rect(crate::scenario::rect_of(target).unwrap()),
+                    "{query} reveals its live control: {body:?} {:?}",
+                    crate::scenario::rect_of(target)
+                );
             }
         }
     }

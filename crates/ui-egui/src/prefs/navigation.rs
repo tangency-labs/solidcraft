@@ -221,7 +221,8 @@ fn preset_row(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
                         }
                     }
                     // Always offered: before there is one it starts with no bindings to add to.
-                    let pick_help = if nb::custom_exists(&app.preferences) { custom_help.clone() } else { tr!(app, "nav.bindings.custom_new_help").to_owned() };
+                    let pick_help =
+                        if nb::custom_exists(&app.preferences) { custom_help.clone() } else { tr!(app, "nav.bindings.custom_new_help").to_owned() };
                     if ui_kit::list_picker(ui, nb::CUSTOM, custom, using_custom).backing_on_hover_text(&pick_help).clicked() {
                         nb::choose_custom(&mut app.preferences);
                     }
@@ -320,7 +321,11 @@ fn binding_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Edit
     let cap_hint = tr!(app, "nav.bindings.cap_hint");
     let (add_label, remove_label) = (app.tr_label("Add"), app.tr_label("Remove"));
     let cap_width = |ui: &egui::Ui, row: &ActionRow, i: usize, text: &str| {
-        if row.adding && i + 1 == row.caps.len() { ui_kit::ContentWidth::button(ui, text) } else { ui_kit::shortcut_binding_width(ui, text, unassigned) }
+        if row.adding && i + 1 == row.caps.len() {
+            ui_kit::ContentWidth::button(ui, text)
+        } else {
+            ui_kit::shortcut_binding_width(ui, text, unassigned)
+        }
     };
     let caps_width = |ui: &egui::Ui, row: &ActionRow| {
         if row.caps.is_empty() {
@@ -328,8 +333,7 @@ fn binding_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Edit
         }
         row.caps.iter().enumerate().map(|(i, text)| cap_width(ui, row, i, text)).sum::<f32>() + row.caps.len().saturating_sub(1) as f32 * t.space_16
     };
-    let bindings_width =
-        rows.iter().map(|row| caps_width(ui, row) + if row.room { t.control_height + t.space_8 } else { 0.0 }).fold(0.0, f32::max);
+    let bindings_width = rows.iter().map(|row| caps_width(ui, row) + if row.room { t.control_height + t.space_8 } else { 0.0 }).fold(0.0, f32::max);
     let name_width = rows
         .iter()
         .map(|row| ui_kit::ContentWidth::label(ui, row.label).max(row.note.as_deref().map_or(0.0, |n| ui_kit::ContentWidth::label(ui, n))))
@@ -377,10 +381,8 @@ fn binding_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Edit
                     let width = caps_width(ui, row);
                     let room = if row.room { t.control_height + t.space_8 } else { 0.0 };
                     let left = (cell.left() + (cell.width() - width) * 0.5).min(cell.right() - room - width).max(cell.left());
-                    let bounds = egui::Rect::from_min_size(
-                        egui::pos2(left, cell.center().y - t.control_height * 0.5),
-                        egui::vec2(width, t.control_height),
-                    );
+                    let bounds =
+                        egui::Rect::from_min_size(egui::pos2(left, cell.center().y - t.control_height * 0.5), egui::vec2(width, t.control_height));
                     ui.scope_builder(
                         egui::UiBuilder::new().id_salt("bindings").max_rect(bounds).layout(egui::Layout::left_to_right(egui::Align::Center)),
                         |ui| {
@@ -397,7 +399,12 @@ fn binding_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Edit
                                     ui_kit::shortcut_binding(ui, text, unassigned, row.editable)
                                 };
                                 if row.open == Some(slot) && !row.adding {
-                                    ui.painter().rect_stroke(cap.rect, t.radius_sm, egui::Stroke::new(2.0, t.form_primary), egui::StrokeKind::Outside);
+                                    ui.painter().rect_stroke(
+                                        cap.rect,
+                                        t.radius_sm,
+                                        egui::Stroke::new(2.0, t.form_primary),
+                                        egui::StrokeKind::Outside,
+                                    );
                                 }
                                 if !row.editable {
                                     continue;
@@ -644,7 +651,8 @@ fn edit_panel(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens, ed: &mut Editor
                 draft.empty_only = true;
             }
             ui.add_enabled_ui(!forced, |ui| {
-                let response = ui_kit::checkbox(ui, tr!(app, "nav.bindings.edit.empty"), &mut draft.empty_only).backing_on_hover_text(tr!(app, "nav.bindings.edit.empty_help"));
+                let response = ui_kit::checkbox(ui, tr!(app, "nav.bindings.edit.empty"), &mut draft.empty_only)
+                    .backing_on_hover_text(tr!(app, "nav.bindings.edit.empty_help"));
                 crate::scenario::publish_target(&name("empty"), response.rect);
             });
         } else {

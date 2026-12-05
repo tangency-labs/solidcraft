@@ -324,7 +324,13 @@ struct BoundWheel {
 
 /// The mouse's wheels this frame as Preferences binds them. A trackpad's scroll (point input
 /// inside a gesture) is never a wheel's.
-fn bound_wheel(input: &egui::InputState, options: egui::InputOptions, page_height: f32, gesture: bool, table: &crate::nav_bindings::Table) -> BoundWheel {
+fn bound_wheel(
+    input: &egui::InputState,
+    options: egui::InputOptions,
+    page_height: f32,
+    gesture: bool,
+    table: &crate::nav_bindings::Table,
+) -> BoundWheel {
     use crate::nav_bindings::{NavAction, WheelAxis};
     let mut out = BoundWheel { zoom: 0.0, roll: 0.0, side_taken: 0.0 };
     for event in &input.events {
@@ -615,9 +621,10 @@ pub(crate) fn modifier_motion(
         // Pan, Orbit and Zoom Mode go on over the navigation bar, as its own tools' drags do.
         && (app.viewport.nav_toggle.is_some()
             || !hover.is_some_and(|p| app.viewport.layout.as_ref().is_some_and(|l| l.navigation.contains(p))));
-    let wanted = app.viewport.nav_toggle.or_else(|| {
-        crate::nav_bindings::table(&app.preferences).resolve_motion(mods, &|key| ui.input(|i| i.key_down(key))).and_then(|a| a.mode())
-    });
+    let wanted = app
+        .viewport
+        .nav_toggle
+        .or_else(|| crate::nav_bindings::table(&app.preferences).resolve_motion(mods, &|key| ui.input(|i| i.key_down(key))).and_then(|a| a.mode()));
     let next = wanted.zip(hover.filter(|p| owns && p.is_finite()));
     let previous = app.viewport.modifier_nav;
     if previous.map(|(m, _)| m) != next.map(|(m, _)| m) {
@@ -1324,7 +1331,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     } else if let Some(bar) = app.viewport.nav {
         // The navigation bar's Orbit Mode rolls or turns the other style with the keys that do so
         // to the mouse's orbit drags.
-        let held = |action| table.orbit_variant_key(action).is_some_and(|k| crate::nav_bindings::Keys::of(mods).with(k) == crate::nav_bindings::Keys::of(mods));
+        let held = |action| {
+            table.orbit_variant_key(action).is_some_and(|k| crate::nav_bindings::Keys::of(mods).with(k) == crate::nav_bindings::Keys::of(mods))
+        };
         let action = match bar {
             NavMode::Orbit if held(crate::nav_bindings::NavAction::Roll) => crate::nav_bindings::NavAction::Roll,
             NavMode::Orbit => crate::nav_bindings::NavAction::Orbit,
@@ -1352,7 +1361,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // (NX: middle + right pans, middle + left zooms, #22063); letting go goes back to the middle
     // drag's own mode.
     let chord = if middle {
-        drag_entry(crate::prefs::NavButton::Middle).filter(|e| matches!(e.binding.trigger, crate::nav_bindings::Trigger::Buttons(set, _) if set.len() > 1))
+        drag_entry(crate::prefs::NavButton::Middle)
+            .filter(|e| matches!(e.binding.trigger, crate::nav_bindings::Trigger::Buttons(set, _) if set.len() > 1))
     } else {
         None
     };
@@ -1405,7 +1415,11 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // way a zoom drag zooms.
     let (drag_mode, drag_action, drag_axis) = if dragging && app.viewport.axis_drag.is_none() {
         match button {
-            Some(_) => (button_mode.and_then(|e| e.action.mode()), button_mode.map(|e| e.action), crate::nav_bindings::Table::zoom_axis(button_mode.as_ref())),
+            Some(_) => (
+                button_mode.and_then(|e| e.action.mode()),
+                button_mode.map(|e| e.action),
+                crate::nav_bindings::Table::zoom_axis(button_mode.as_ref()),
+            ),
             // A press held still that opened Select Other stays its own: egui calls it a
             // drag after 0.8 s, and moving to a row must not turn the view under the list.
             None if primary_down && !crate::select_other::is_open(app) => (primary_nav, primary_action, primary_axis),
@@ -1485,7 +1499,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         let snap = (snap_key != crate::prefs::OrbitKey::Shift || crate::nav_bindings::shift_snaps(&app.preferences.nav))
             && snap_key.held(mods)
             && match button {
-                Some(b) => table.resolve_drag(b, down, snap_key.released(mods), &key_down, &free).and_then(|e| e.action.mode()) == Some(NavMode::Orbit),
+                Some(b) => {
+                    table.resolve_drag(b, down, snap_key.released(mods), &key_down, &free).and_then(|e| e.action.mode()) == Some(NavMode::Orbit)
+                }
                 // A left orbit: Shift as before; another key only where the drag orbits without it.
                 None => {
                     app.viewport.nav.is_some()
@@ -3826,7 +3842,11 @@ mod tests {
 
     /// What a drag of `button` (none: the left button, on empty space) with `mods` held does under
     /// `prefs`' bindings.
-    fn drag_action(prefs: &crate::prefs::Prefs, button: Option<crate::prefs::NavButton>, mods: egui::Modifiers) -> Option<crate::nav_bindings::NavAction> {
+    fn drag_action(
+        prefs: &crate::prefs::Prefs,
+        button: Option<crate::prefs::NavButton>,
+        mods: egui::Modifiers,
+    ) -> Option<crate::nav_bindings::NavAction> {
         use crate::nav_bindings::{ButtonSet, PressContext};
         let owner = button.unwrap_or(crate::prefs::NavButton::Left);
         crate::nav_bindings::table(prefs).resolve_drag(owner, ButtonSet::one(owner), mods, &|_| false, &PressContext::FREE).map(|e| e.action)
