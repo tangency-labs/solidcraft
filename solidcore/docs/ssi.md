@@ -388,6 +388,13 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   well inside both limits (an eighth of the tolerance, a quarter of the angle) grows it by 1.5.
 - **End.** The trace stops at a domain boundary, at a through, start or end point it snaps to
   (`test_point`), on reaching a curve already found, or after 5000 points (an error).
+- **A corner on a knot line.** Across a `C0` knot line where a first derivative jumps (a
+  degree-1 profile's corner, a degree-1 surface's crease) the curve's direction in that surface's
+  parameters jumps, and every step past the line is solved from the wrong side: the trace stalls a
+  rounding error before the line. Where it stalls within the parameter zero of such a line and
+  heads for it, its last point is put on the line, and the trace goes on from the same point
+  evaluated from the other side, at the same curve parameter (`corner_at_stall`, `p3.rs`; #18488):
+  one curve with a corner instead of two curves. Steps that cross a line are not touched.
 - **Beside a seam.** The corrector accepts a guess within the tolerance and clamps it to the
   domains, so a step clipped onto a seam can come back as the seam's own point. Where the curve
   runs along the seam there, the solve is run again to rounding, and a root inside the domain is

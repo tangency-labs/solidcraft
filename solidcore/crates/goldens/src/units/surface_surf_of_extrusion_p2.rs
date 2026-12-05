@@ -2807,6 +2807,8 @@ mod tests {
     /// component. `gen0197`, `gen0401`, `gen0467`, `gen0510` and `gen0188` cross a
     /// degree-1 knot line, of the profile or of the other surface, where the intersection
     /// turns a corner: it stays one curve across it (tangency-labs/solidcraft#18488).
+    /// `gen0353`'s count did not move, but it crosses such lines too: its six curves were
+    /// four components, and are four curves.
     ///
     /// `gen1119` had the same gap until #22991: the extrusion's drops along that arc
     /// settled 3e-3 to 2.3e-2 off it, where a foot within 4e-5 lies on another part of the
@@ -2834,6 +2836,7 @@ mod tests {
             ("gen0467", each(1), vec![]),
             ("gen0510", each(1), vec![]),
             ("gen0188", each(2), vec![]),
+            ("gen0353", each(4), vec![]),
         ];
         for (name, chains, open) in rows {
             let k = Kernel::default();
