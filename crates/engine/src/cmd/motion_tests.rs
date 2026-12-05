@@ -3831,9 +3831,9 @@ fn saved_routes_create_list_edit_delete_and_round_trip() {
     assert_eq!(anchors[1]["occurrence"], "B:1", "{listed}");
     // The design's own JSON, which a file saves, keeps the route.
     let saved = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    assert_eq!(saved.assembly.routes.len(), 1);
-    assert_eq!(saved.assembly.routes[0].id, id);
-    assert_eq!(saved.assembly.routes[0].name, "Dress pack");
+    assert_eq!(saved.cable_routes.len(), 1);
+    assert_eq!(saved.cable_routes[0].id, id);
+    assert_eq!(saved.cable_routes[0].name, "Dress pack");
     // Editing replaces the anchors and keeps the id; renaming keeps it too.
     let edited = run(
         &mut s,
@@ -3966,13 +3966,13 @@ fn saved_route_requires_exact_nested_paths_and_lists_round_trip_inputs() {
     let mut round_trip: Vec<_> =
         rows.iter().map(|row| json!({"occurrence": row["path"], "point": row["at"], "radius": row["radius"], "round": row["round"]})).collect();
     s.param_check = crate::schema::ParamCheck::Strict;
-    let before = s.doc.assembly.routes[0].clone();
+    let before = s.doc.cable_routes[0].clone();
     run(&mut s, "route.edit", json!({"route": made["route"], "anchors": round_trip}));
-    assert_eq!(s.doc.assembly.routes[0], before);
+    assert_eq!(s.doc.cable_routes[0], before);
     round_trip[1]["occurrence"] = json!(guide);
     let e = s.execute("route.edit", &json!({"route": made["route"], "anchors": round_trip})).unwrap_err().to_string();
     assert!(e.contains("full occurrence path"), "{e}");
-    assert_eq!(s.doc.assembly.routes[0], before);
+    assert_eq!(s.doc.cable_routes[0], before);
 }
 
 /// The world point is on the shown part, so capturing a pending move does not add its offset
@@ -3985,7 +3985,7 @@ fn saved_route_anchor_authors_on_a_shown_move_before_capture() {
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "occurrence.move", json!({"occurrence": "Guide:1", "translate": [50, 0, 0], "capture": false}));
     run(&mut s, "route.create", json!({"anchors": [{"occurrence": "Guide:1", "point": [52, 1, 2]}, {"occurrence": "root", "point": [60, 1, 2]}]}));
-    assert_eq!(s.doc.assembly.routes[0].anchors[0].point, Vec3::new(2.0, 1.0, 2.0));
+    assert_eq!(s.doc.cable_routes[0].anchors[0].point, Vec3::new(2.0, 1.0, 2.0));
     let before = run(&mut s, "route.list", json!({}));
     assert_eq!(before["routes"][0]["anchors"][0]["at"], json!([52.0, 1.0, 2.0]));
     run(&mut s, "component.capture_position", json!({}));
@@ -4028,7 +4028,7 @@ fn saved_route_rejects_malformed_bends_before_drawing_or_checking_them() {
             {"occurrence": "root", "point": [10, 10, 0]}
         ]}),
     );
-    let original = s.doc.assembly.routes[0].anchors.clone();
+    let original = s.doc.cable_routes[0].anchors.clone();
     let check = json!({"route": "Route1", "radius": 2, "joint": "Turn", "from": 0, "to": 90, "samples": 2});
     let checked = run(&mut s, "route.check", check.clone());
     assert_eq!(checked["turns"][0]["radius_mm"].as_f64(), Some(5.0), "{checked}");
@@ -4038,7 +4038,7 @@ fn saved_route_rejects_malformed_bends_before_drawing_or_checking_them() {
         (1, Some(-1.0), false, "must be above 0"),
         (0, Some(5.0), true, "end of the route"),
     ] {
-        let a = &mut s.doc_mut().assembly.routes[0].anchors;
+        let a = &mut s.doc_mut().cable_routes[0].anchors;
         a.clone_from(&original);
         a[index].round = round;
         a[index].radius = r;
@@ -4047,7 +4047,7 @@ fn saved_route_rejects_malformed_bends_before_drawing_or_checking_them() {
         assert!(s.shown_routes().is_empty());
     }
     for count in [1, 65] {
-        s.doc_mut().assembly.routes[0].anchors = vec![original[0].clone(); count];
+        s.doc_mut().cable_routes[0].anchors = vec![original[0].clone(); count];
         let e = s.execute("route.check", &check).unwrap_err().to_string();
         assert!(e.contains("2…64 anchors"), "{e}");
         assert!(s.shown_routes().is_empty());

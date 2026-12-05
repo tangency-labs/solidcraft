@@ -92,7 +92,7 @@ pub(super) fn anchor_at(t: &Session, anchor: &RouteAnchor, shown: bool) -> std::
 /// The saved route `key` names (id or name). Borrow it so a hostile stored count is checked
 /// before copying any anchors.
 pub(super) fn saved_route<'a>(s: &'a Session, key: &Value, cmd: &str) -> Result<&'a CableRoute> {
-    s.doc.assembly.routes.get(route_index(s, key, cmd)?).ok_or_else(|| bad(cmd, "the route was deleted while it was read"))
+    s.doc.cable_routes.get(route_index(s, key, cmd)?).ok_or_else(|| bad(cmd, "the route was deleted while it was read"))
 }
 
 /// Read a saved anchor, naming the route, anchor index and break when that fails.
@@ -112,8 +112,7 @@ fn route_index(s: &Session, key: &Value, cmd: &str) -> Result<usize> {
         "route",
         &key,
         s.doc
-            .assembly
-            .routes
+            .cable_routes
             .iter()
             .enumerate()
             .filter(|(_, route)| route.id.to_string() == key || (!numeric && route.name == key))
@@ -189,8 +188,8 @@ impl Session {
     /// shows, as component origins do.
     pub fn shown_routes(&self) -> Vec<(String, Vec<Vec3>)> {
         const STEPS: usize = 16;
-        let mut out = Vec::with_capacity(self.doc.assembly.routes.len());
-        for route in &self.doc.assembly.routes {
+        let mut out = Vec::with_capacity(self.doc.cable_routes.len());
+        for route in &self.doc.cable_routes {
             let Ok(bends) = Bends::saved(&route.anchors, None, &route.name, "route.show") else { continue };
             // Every anchor resolves, or the route draws nothing: a partial line would stand
             // for a part of the route the design no longer has.
@@ -215,8 +214,8 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let anchors = params.anchors.iter().map(|anchor| make_anchor(s, anchor, cmd)).collect::<Result<Vec<_>>>()?;
     let count = anchors.len();
     let id = s.doc_mut().allocate_id()?;
-    let name = params.name.clone().unwrap_or_else(|| super::free_name("Route", s.doc.assembly.routes.iter().map(|route| route.name.as_str())));
-    s.doc_mut().assembly.routes.push(CableRoute { id, name: name.clone(), anchors, od });
+    let name = params.name.clone().unwrap_or_else(|| super::free_name("Route", s.doc.cable_routes.iter().map(|route| route.name.as_str())));
+    s.doc_mut().cable_routes.push(CableRoute { id, name: name.clone(), anchors, od });
     super::typed_reply(cmd, RouteCreated { route: id, name, anchors: count, param_warnings: Vec::new() })
 }
 
@@ -224,8 +223,7 @@ pub(super) fn list(s: &mut Session, _p: &Value) -> Result<Value> {
     let cmd = "route.list";
     let routes = s
         .doc
-        .assembly
-        .routes
+        .cable_routes
         .iter()
         .map(|route| {
             anchor_count(route.anchors.len(), Some(&route.name), cmd)?;
@@ -272,7 +270,7 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             anchors.iter().map(|anchor| make_anchor(s, anchor, cmd)).collect::<Result<Vec<_>>>()
         })
         .transpose()?;
-    let route = s.doc_mut().assembly.routes.get_mut(index).ok_or_else(|| bad(cmd, "the route was deleted while it was read"))?;
+    let route = s.doc_mut().cable_routes.get_mut(index).ok_or_else(|| bad(cmd, "the route was deleted while it was read"))?;
     if let Some(anchors) = anchors {
         route.anchors = anchors;
     }
@@ -290,7 +288,7 @@ pub(super) fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let params: RouteDeleteParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let key = params.route.clone().ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
     let index = route_index(s, &key, cmd)?;
-    let id = s.doc.assembly.routes[index].id;
-    s.doc_mut().assembly.routes.remove(index);
+    let id = s.doc.cable_routes[index].id;
+    s.doc_mut().cable_routes.remove(index);
     super::typed_reply(cmd, RouteDeleted { route: id, param_warnings: Vec::new() })
 }

@@ -1187,7 +1187,7 @@ fn build_scene(
 ) -> Result<Scene> {
     // A route can join independently moving occurrences and change shape between frames.
     // Do not freeze the line in the first scene of an animation that only updates motion slots.
-    let track_motions = tracked_out.is_some() && s.doc.assembly.routes.is_empty();
+    let track_motions = tracked_out.is_some() && s.doc.cable_routes.is_empty();
     let st = s.world_state()?;
     let section: Vec<SectionPlane> =
         section.iter().filter(|c| c.origin.is_finite() && c.normal.is_finite() && c.normal.len() > 1e-9).take(MAX_SECTION_PLANES).copied().collect();

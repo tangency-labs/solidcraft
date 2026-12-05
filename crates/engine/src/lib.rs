@@ -793,7 +793,7 @@ impl Preview {
         let shown_sketches = after.sketches.iter().filter(|sketch| view::sketch_shown(result, sketch.feature)).map(|sketch| sketch.feature).collect();
         let driven = replies.iter().filter_map(|reply| reply.get("joint").and_then(Value::as_u64));
         let joints = cmd::joints::posed_joints(&source.doc, &result.doc, driven);
-        let routes = (!joints.is_empty() && !result.doc.assembly.routes.is_empty()).then(|| result.shown_routes());
+        let routes = (!joints.is_empty() && !result.doc.cable_routes.is_empty()).then(|| result.shown_routes());
         Self { before, after, shown_sketches, replies, joints, routes, doc: result.doc.clone(), model: result.model.clone() }
     }
 
@@ -6174,6 +6174,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         components,
         occurrences,
         assembly,
+        cable_routes,
         sheet,
         plastic,
         parts,
@@ -6229,6 +6230,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *components == b.components
         && *occurrences == b.occurrences
         && *assembly == b.assembly
+        && *cable_routes == b.cable_routes
         && *sheet == b.sheet
         && *plastic == b.plastic
         && *parts == b.parts

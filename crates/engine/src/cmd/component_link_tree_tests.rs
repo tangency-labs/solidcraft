@@ -110,7 +110,7 @@ fn a_route_anchor_refuses_replacement_through_an_unchanged_link_file() {
             {"occurrence": "Leaf:1", "point": [20, 2, 3]}, {"occurrence": [], "point": [30, 2, 3]}
         ]}),
     );
-    let before = host.doc.assembly.routes[0].anchors[0].clone();
+    let before = host.doc.cable_routes[0].anchors[0].clone();
     let digest = host.doc.links[&link].file_sha256.clone();
     assert_eq!(boxes(&host), mm(&[[0, 0, 0, 20, 4, 6]]));
     run(&mut host, "component.relink", json!({"component": link, "path": wrapper}));

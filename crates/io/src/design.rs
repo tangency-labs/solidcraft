@@ -6141,16 +6141,40 @@ mod tests {
         let mut doc = Document::new("Static cable");
         let id = doc.allocate_id().unwrap();
         let anchor = |point| RouteAnchor { occurrence: vec![], component: 0, point, radius: None, round: false, sources: vec![] };
-        doc.assembly.routes.push(CableRoute {
+        doc.cable_routes.push(CableRoute {
             id,
             name: "Cable".into(),
             anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
             od: Some(3.0),
         });
-        for bytes in [crate::write_design(&doc).unwrap(), write_design_container(&doc).unwrap()] {
+        let plain = crate::write_design(&doc).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert!(raw.get("assembly").is_none(), "routes do not need a joint record");
+        assert!(raw["cable_routes"].is_array(), "older readers keep the independent field");
+        for bytes in [plain, write_design_container(&doc).unwrap()] {
             let reopened = crate::read_design(&bytes).unwrap();
-            assert_eq!(reopened.assembly.routes, doc.assembly.routes);
+            assert_eq!(reopened.cable_routes, doc.cable_routes);
         }
+
+        // The older reader knows no routes and writes no `assembly` until the first origin
+        // is added. If it had to keep the whole unknown `assembly` object, its edit would
+        // replace that object and lose the routes.
+        let mut old = serde_json::to_value(Document::new("Static cable")).unwrap();
+        let format = solidcraft_doc::format::FORMAT;
+        let mut keep = solidcraft_doc::newer_file::newer_file(&solidcraft_doc::format::Newer {
+            format,
+            reads_up_to: format - 1,
+            unknown_changes: vec!["assembly-routes".into()],
+        });
+        keep.compare(&raw, &old, "newer_file_feature", &[]);
+        old["assembly"] = serde_json::json!({"origins": [{"name": "First origin", "origin": {
+            "occurrence": 0, "snap": {"type": "point", "point": [0, 0, 5], "z": [0, 0, 1]}
+        }}]});
+        assert!(keep.restore_into(&mut old).is_empty());
+        assert_eq!(old["cable_routes"], raw["cable_routes"]);
+        let edited = crate::read_design(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(edited.cable_routes, doc.cable_routes);
+        assert_eq!(edited.assembly.origins[0].name, "First origin");
     }
 
     #[test]
