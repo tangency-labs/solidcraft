@@ -1695,9 +1695,9 @@ fn delta_scout_projected(footprint:DeltaScoutFootprint,i:u32)->vec3<f32> {
 }
 
 // Opt-in witness only. Between intersection and shade, shadow contains
-// the first verified irradiance and a completion bit in w. shadow_origin.w
-// is the exact small integer scout cursor. Shade then resumes ownership of
-// both fields. No receiver result or cursor is shared with another path.
+// accumulated punctual irradiance and a completion bit in w. shadow_origin.zw
+// are the exact small integer emitter and candidate cursors. Shade then
+// resumes ownership. No receiver result or cursor is shared with another path.
 const DELTA_LIGHT_CACHE_ENABLED: bool = false;
 const DELTA_SCOUT_STRIDE: u32 = 0u;
 const DELTA_SCOUT_PER_ENDPOINT: u32 = 0u;
@@ -1718,7 +1718,9 @@ fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
     let light_index=u32(ray.shadow_origin.z);
     let lamp=studio.lights[light_index];
     let last_light=light_index+1u==u32(camera.back.w);
-    if !(lamp.v.x>0.0) || !any(lamp.rgb.xyz>vec3(0.0)) {
+    // Rectangular luminaires are handled by ordinary NEE and by paths
+    // whose last scatter was delta. They are never point-like scouts.
+    if lamp.position.w>0.0 || !(lamp.v.x>0.0) || !any(lamp.rgb.xyz>vec3(0.0)) {
         ray.shadow_origin=vec4(0.0,0.0,f32(light_index+1u),0.0);
         if last_light {ray.shadow.w=1.0;} else {atomicStore(&outgoing.size,1u);}
         rays[i]=ray;return;
@@ -2022,7 +2024,17 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if DELTA_MESH_WITNESS && t.a.w==f32(camera.optical_upper.w) {
         let direct=ray.shadow.xyz;
         ray.value=vec4(ray.value.xyz+ray.weight.xyz*t.color.xyz*(direct/PI),ray.value.w);
-        rays[i]=ray;return;
+        ray.shadow=vec4(0.0);
+        // Keep the original punctual-only measuring route terminal. In a
+        // mixed source rig, a normal Lambert continuation may also reach
+        // rectangular emitters *after* a delta event. Standard direct NEE
+        // still checks an opaque visibility segment; the scout deposits
+        // only separately verified paths through two glass interfaces.
+        var has_panel=false;
+        for(var light=0u;light<u32(camera.back.w);light++){
+            has_panel=has_panel || studio.lights[light].position.w>0.0;
+        }
+        if !has_panel {rays[i]=ray;return;}
     }
     if FINITE_THROUGH_SLAB && (camera.optical_meta.y&4u)!=0u {
         // This fixture only evaluates the first transmitted direct path.

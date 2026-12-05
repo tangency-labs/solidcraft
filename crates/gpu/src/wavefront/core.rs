@@ -869,8 +869,8 @@ impl Run {
             let at = super::CAMERA_FINITE_LIGHT_COUNT_OFFSET;
             let word = camera.get(at..at + 4).ok_or("missing delta witness light count")?;
             let n = f32::from_le_bytes(word.try_into()?);
-            if !(1.0..=solidcraft_render::job::MAX_PUNCTUAL_LIGHTS as f32).contains(&n) || n.fract() != 0.0 {
-                return Err("invalid delta witness light count".into());
+            if !(1.0..=LIGHT_CAP as f32).contains(&n) || n.fract() != 0.0 {
+                return Err("invalid delta witness finite light count".into());
             }
             n as u32
         } else { 0 };

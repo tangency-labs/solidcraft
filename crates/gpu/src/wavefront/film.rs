@@ -93,14 +93,17 @@ impl TiledOptics {
             Self::RectangularPaths { .. } => select_rectangular_transport(glass, studio, sun_rgb),
             Self::DeltaMeshWitness { receiver, scout, .. } => {
                 let [shell] = glass else { return Err(invalid("Penumbra delta witness requires one glass mesh")); };
+                let sources = studio.lights.iter().filter(|l| matches!(l, Light::Punctual { .. })).count();
+                let has_panel = studio.lights.iter().any(|l| matches!(l, Light::Rectangle { .. }));
                 if !shell.mesh || !shell.straight_shadow || shell.alpha!=0.0 ||
                     shell.indices[0]!=shell.indices[2] || shell.finite_slab ||
-                    studio.environment!=[0.;3] || sun_rgb!=[0.;3] ||
-                    !(1..=solidcraft_render::job::MAX_PUNCTUAL_LIGHTS).contains(&studio.lights.len()) ||
-                    studio.lights.iter().any(|l| !matches!(l, Light::Punctual { position, .. }
-                        if position[2] > shell.hi[2]+0.01))
+                    (!has_panel && studio.environment!=[0.;3]) || sun_rgb!=[0.;3] ||
+                    !(1..=solidcraft_render::job::MAX_PUNCTUAL_LIGHTS).contains(&sources) ||
+                    studio.lights.len() > core::LIGHT_CAP ||
+                    studio.lights.iter().any(|l| matches!(l, Light::Punctual { position, .. }
+                        if position[2] <= shell.hi[2]+0.01))
                 {
-                    return Err(invalid("Penumbra delta witness requires polished nondispersive glass and one to eight point/spot lights above it"));
+                    return Err(invalid("Penumbra delta witness requires polished nondispersive glass and one to eight point/spot lights above it; bounded rectangles can use ordinary transport"));
                 }
                 let mut selected=scene.meshes.iter().enumerate().filter(|(_,body)| &body.name==receiver);
                 let (i, body)=selected.next().ok_or_else(|| scene_error("Penumbra delta witness receiver is missing"))?;
@@ -586,8 +589,9 @@ pub fn tiled_final_host_with_rectangular_glass() -> Result<ImageHost> {
 }
 
 /// Native point/spot witness for one nominated matte receiver through a
-/// polished mesh. It measures the first verified contributing branch per light
-/// found by a bounded search, not all caustic paths or the default renderer.
+/// polished mesh. It measures the first verified contributing branch per
+/// punctual light found by a bounded search. Rectangles, when present,
+/// keep their standard transport. This is not the default renderer.
 #[doc(hidden)]
 pub fn tiled_delta_mesh_witness_host(receiver: String, contact: Option<CurvedContactPair>, scout: Option<Vec3>) -> Result<ImageHost> {
     configured_tiled_host(None, GeometryBudget::Fixed, false, None, TiledOptics::DeltaMeshWitness { receiver, contact, scout })

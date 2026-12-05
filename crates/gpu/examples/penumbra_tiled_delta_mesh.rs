@@ -263,8 +263,21 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
         .iter()
         .fold(Aabb3::EMPTY, |b, m| b.union(&m.mesh.bounds()));
     let s = ProductScene { bounds, meshes };
+    let dimension = |name, default, limit| -> R<usize> {
+        match probe.get(name) {
+            None => Ok(default),
+            Some(v) => v
+                .as_u64()
+                .filter(|n| (1..=limit).contains(n))
+                .map(|n| n as usize)
+                .ok_or_else(|| format!("{name} exceeds retained fixture bounds").into()),
+        }
+    };
+    let width = dimension("width", W, 512)?;
+    let height = dimension("height", H, 64)?;
+    let samples = dimension("samples", 1, 64)?;
     let r: ImageRequest = serde_json::from_value(json!({
-        "width":W,"height":H,"background":[0,0,0],"transparent_background":false,
+        "width":width,"height":height,"background":[0,0,0],"transparent_background":false,
         "camera":{"target":receiver,"yaw":0.0,"pitch":std::f64::consts::FRAC_PI_2,
                   "distance":2.5,"fov":0.007}
     }))?;
@@ -278,9 +291,14 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
                 .cloned(),
         );
     }
+    let panels = match probe.get("area_lights") {
+        None => Vec::new(),
+        Some(v) => v.as_array().ok_or("area_lights must be an array")?.clone(),
+    };
     let o: JobOptions = serde_json::from_value(
-        json!({"seed":473,"samples":1,"max_depth":6,"linear_exr":true,
-        "lighting":{"environment":[0,0,0],"punctual_lights":lamps}}),
+        json!({"seed":473,"samples":samples,"max_depth":6,"linear_exr":true,
+         "lighting":{"environment":probe.get("environment").cloned().unwrap_or(json!([0,0,0])),
+                    "punctual_lights":lamps,"area_lights":panels}}),
     )?;
     if args.get(4).is_some_and(|v| v == "--admission-only") {
         let normal = wavefront::tiled_final_host()?;
@@ -312,10 +330,10 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
             .map(|[x, y, z]| Vec3::new(x, y, z)),
     )?;
     let master = submit(&host, out, "retained-authored-point", 1, s.clone(), &r, o)?;
-    let (rgb, visible) = inspect(&master);
+    let (rgb, visible) = inspect_size(&master, width, height);
     println!(
         "RETAINED_NATIVE_DELTA visible_pixels={visible}/{} mean_rgb={rgb:?}",
-        W * H
+        width * height
     );
     if visible == 0 || rgb[0] <= 0. {
         return Err("no retained, native refracted path found in the bounded witness".into());
@@ -556,17 +574,93 @@ fn run_punctual_rig(out: &Path) -> R<()> {
     Ok(())
 }
 
+fn run_mixed_finite_rig(out: &Path) -> R<()> {
+    let (width, height) = (24, 8);
+    let req: ImageRequest = serde_json::from_value(json!({
+        "width":width,"height":height,"background":[0,0,0],"transparent_background":false,
+        "camera":{"target":[3.1,2.1,-22.0],"yaw":0.0,"pitch":std::f64::consts::FRAC_PI_2,
+                  "distance":2.5,"fov":0.015}
+    }))?;
+    let host = wavefront::tiled_delta_mesh_witness_host("Measured receiver".into(), None, None)?;
+    let variants = [
+        ("points-only", true, false),
+        ("panels-only", false, true),
+        ("mixed", true, true),
+    ];
+    let mut frames = Vec::new();
+    for (i, (label, points, panels)) in variants.into_iter().enumerate() {
+        let color = |c: [f64; 3], live| if live { c } else { [0.; 3] };
+        // Preserve source slots and camera random streams in all three
+        // controls. Every straight path to these lights crosses the slab:
+        // the panel-only output cannot come from an ordinary direct shadow.
+        let o: JobOptions = serde_json::from_value(json!({
+            "seed":473,"samples":24,"max_depth":6,"linear_exr":true,
+            "lighting":{"environment":[0,0,0],
+            "area_lights":[{
+                "center":[0,0,26],"u":[12,0,0],"v":[0,-12,0],
+                "radiance":color([0.3,1.3,0.8],panels)
+            }],
+            "punctual_lights":[{
+                "position_mm":[2.0,1.1,28.0],"color":color([1.0,0.2,0.1],points),
+                "intensity":54.0,"reference_distance_mm":4.0,"minimum_distance_mm":0.1
+            },{
+                "position_mm":[5.0,-1.0,26.0],"color":color([0.1,0.3,1.0],points),
+                "intensity":54.0,"reference_distance_mm":4.0,"minimum_distance_mm":0.1,
+                "cone":{"emitted_axis":[-0.04,0.06,-1.0],
+                        "inner_half_angle_radians":0.1,"outer_half_angle_radians":0.4}
+            }]}
+        }))?;
+        frames.push(submit(
+            &host,
+            out,
+            label,
+            250 + i as u64,
+            scene(1, None, false)?,
+            &req,
+            o,
+        )?);
+    }
+    let stride = 8 + width * 16;
+    let data = frames
+        .iter()
+        .map(|f| f[f.len() - height * stride..].chunks_exact(stride))
+        .collect::<Vec<_>>();
+    let mut max_error = 0.0_f32;
+    for ((a, b), c) in data[0].clone().zip(data[1].clone()).zip(data[2].clone()) {
+        for j in width..4 * width {
+            let value =
+                |row: &[u8]| f32::from_le_bytes(row[8 + j * 4..12 + j * 4].try_into().unwrap());
+            max_error = max_error.max((value(c) - (value(a) + value(b))).abs());
+        }
+    }
+    let (p, pc) = inspect_size(&frames[0], width, height);
+    let (a, ac) = inspect_size(&frames[1], width, height);
+    assert_eq!(pc, width * height);
+    assert!(
+        ac > 0 && a[1] > 0.001 && p[0] > 0.001,
+        "both partitions must be visible"
+    );
+    assert!(
+        max_error < 2e-6,
+        "mixed rig disagrees with source partitions: {max_error}"
+    );
+    println!(
+        "MIXED_FINITE_RIG covered {pc} punctual and {ac} panel receiver pixels; max linear residual {max_error}, punctual {p:?}, panel {a:?}"
+    );
+    Ok(())
+}
+
 fn main() -> R<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !matches!(args.len(), 1 | 2 | 4 | 5)
         || (args.len() == 2
-            && !["--two-roots", "--punctual-rig"]
+            && !["--two-roots", "--punctual-rig", "--mixed-finite-rig"]
                 .iter()
                 .any(|mode| args[1] == *mode))
         || (args.len() == 5 && args[4] != "--admission-only")
     {
         return Err(
-            "usage: penumbra_tiled_delta_mesh OUT_DIR [--two-roots | --punctual-rig | GLASS_PACKET SUPPORT_PACKET RECEIVER_JSON [--admission-only]]"
+            "usage: penumbra_tiled_delta_mesh OUT_DIR [--two-roots | --punctual-rig | --mixed-finite-rig | GLASS_PACKET SUPPORT_PACKET RECEIVER_JSON [--admission-only]]"
                 .into(),
         );
     }
@@ -575,6 +669,8 @@ fn main() -> R<()> {
     if args.len() == 2 {
         return if args[1] == "--punctual-rig" {
             run_punctual_rig(out)
+        } else if args[1] == "--mixed-finite-rig" {
+            run_mixed_finite_rig(out)
         } else {
             run_spotlight_roots(out)
         };
