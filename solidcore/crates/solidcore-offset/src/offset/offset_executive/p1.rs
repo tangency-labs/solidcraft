@@ -253,7 +253,11 @@ pub struct OffsetExecutive {
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
     /// when the local surfaces are set and when the relations are cleared.
-    edge_bounds: super::reach::EdgeBounds,
+    pub(super) edge_bounds: super::reach::EdgeBounds,
+    /// Not upstream (solidcraft#18252): the recesses a local operation's move covers
+    /// (`covered_recess`), found before any face is offset and rebuilt once every edge is
+    /// mated.
+    pub(super) covered_recesses: Vec<super::covered_recess::CoveredRecess>,
     /// Not upstream: the faces of a local operation that move to surfaces of their own
     /// (the others keep theirs), for their neighbours' reach
     /// ([`super::reach::local_extension_reach`]).
@@ -396,6 +400,7 @@ impl OffsetExecutive {
             extension_reaches: BTreeMap::new(),
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
+            covered_recesses: Vec::new(),
             moved_faces: Vec::new(),
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
@@ -620,6 +625,34 @@ impl OffsetExecutive {
                 .extend([primary, mate].into_iter().flatten());
         }
         Ok(())
+    }
+
+    /// Not upstream (solidcraft#18252): whether offset face `face` of a local operation came
+    /// only from original faces that keep their surfaces: each given a copy of its own by
+    /// [`Self::set_local_surfaces`] and none among its moved faces. Such a face lies where
+    /// its source did: it is offset by nothing. `false` for any other operation, and for a
+    /// face with no source.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::NotFound`] for a dangling face use of `original`.
+    pub(super) fn offset_face_keeps_surface(&self, original: &Brep, face: FaceId) -> Result<bool> {
+        if self.operation != OffsetOperation::LocalOperation {
+            return Ok(false);
+        }
+        let sources = self.faceuse_to_faces.firsts(face);
+        if sources.is_empty() {
+            return Ok(false);
+        }
+        for &fu in &sources {
+            let Some(source) = original.faceuse(fu)?.face else {
+                return Ok(false);
+            };
+            if !self.local_faces.contains(&source) || self.moved_faces.contains(&source) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Not upstream: whether the offsets of original edge use `edgeuse` keep their face's
@@ -870,6 +903,7 @@ impl OffsetExecutive {
         self.extension_reaches.clear();
         self.faceuse_extension_reaches.clear();
         self.edge_bounds.clear();
+        self.covered_recesses.clear();
         self.crossing_edgeuses.clear();
         self.periodic_boundary_ends.clear();
         self.mated_edgeuses.clear();

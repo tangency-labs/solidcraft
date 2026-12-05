@@ -2747,7 +2747,8 @@ fn zone_length(
 /// tapers on a 50 mm span keep `A (50 - 4 L / 3)` (to 1e-11 measured: the feet run straight,
 /// which the net's cubics hold exactly): chord, convex and concave, on the plates.
 /// The body is sound, the corner unchanged, and every section face keeps its definition (the
-/// zones with their leg law).
+/// zones with their leg law). A zone's net is sampled, not proved: its definition says so
+/// (uncertified); the middle face's is certified.
 #[test]
 fn a_tapered_end_shrinks_the_section_to_the_tip_over_the_bead_height() {
     use solidcore::blend::foot_blend::FootRamp;
@@ -2769,9 +2770,11 @@ fn a_tapered_end_shrinks_the_section_to_the_tip_over_the_bead_height() {
         for (_, s) in &found {
             let def = s.procedural_blend().unwrap().foot_blend().unwrap();
             let Some(r): Option<FootRamp> = def.ramp() else {
+                assert!(!def.is_uncertified(), "h {h}: the middle face");
                 continue;
             };
             zones += 1;
+            assert!(def.is_uncertified(), "h {h}: a zone's face");
             assert_eq!(r.shape, BeadEnd::Taper, "h {h}");
             let long = zone_length(def, r);
             assert!(

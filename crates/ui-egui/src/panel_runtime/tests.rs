@@ -3533,13 +3533,19 @@ fn raw_host_shared_move_menu_is_a_pointer_independent_alternative_to_drag() {
     }
 }
 
-/// Float lifts a listed panel (the 2D Timeline) off where it shows, at its shown size and a
-/// step up and in; any other panel floats at the free area's top-left corner at its saved size.
+/// Float lifts a panel off where it shows, a step up and in, so a panel docked on the right
+/// does not land on a panel docked on the left, such as the Browser (#17047: both went to the
+/// free area's top-left corner). A listed panel floats at its shown size, any other at its
+/// saved size.
 #[test]
-fn raw_host_float_puts_a_listed_panel_where_it_showed_and_others_at_the_corner() {
+fn raw_host_float_puts_a_panel_where_it_showed_and_a_listed_one_at_its_shown_size() {
     for in_place in [true, false] {
         let mut h = PanelMountHarness::new(false).unwrap();
-        open_editor(&mut h);
+        h.dispatch(vec![
+            fixture_open("fixture.log", "landing", "landing-section", Zone::Left, 0).unwrap(),
+            fixture_open("fixture.editor", "editor", "editor-section", Zone::Right, 1).unwrap(),
+        ])
+        .unwrap();
         let mut raw = RawPanelHost::new(h, 1.0);
         raw.host.set_float_in_place(if in_place { vec![id("editor")] } else { Vec::new() });
         raw.frame(Vec::new(), false);
@@ -3552,15 +3558,21 @@ fn raw_host_float_puts_a_listed_panel_where_it_showed_and_others_at_the_corner()
         raw.frame(Vec::new(), false);
         let floated = raw.content.runtime.layout().layout().containing(&id("editor")).unwrap().clone();
         let step = solidcraft_theme::Tokens::get().space_24;
+        let origin = Point { x: shown.origin.x + step, y: shown.origin.y - step };
+        assert_eq!(floated.location, SectionLocation::Floating { origin });
         if in_place {
-            let origin = Point { x: shown.origin.x + step, y: shown.origin.y - step };
-            assert_eq!(floated.location, SectionLocation::Floating { origin });
             let width = shown.size.width.min(capacity.size.width - 2.0 * step);
             assert_eq!(floated.size, Size { width, height: shown.size.height });
         } else {
-            assert_eq!(floated.location, SectionLocation::Floating { origin: capacity.origin });
             assert_eq!(floated.size, docked.size);
         }
+        let frame = raw.host.frame().unwrap();
+        let card = |wanted: &SectionId| frame.layout.sections.iter().find(|card| card.section == *wanted).unwrap().outer;
+        let (moved, left) = (card(&floated.id), card(&section("landing-section")));
+        assert!(
+            moved.origin.x >= left.origin.x + left.size.width,
+            "in place {in_place}: the floated panel {moved:?} covers the panel docked on the left {left:?}"
+        );
     }
 }
 

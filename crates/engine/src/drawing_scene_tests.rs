@@ -3295,12 +3295,12 @@ fn a_sheet_note_paints_over_view_annotations_whatever_order_they_join_in() {
     let (text, _) = block_text(record, &lettering, &[], true).unwrap();
     let (notes, _) = sheet_texts(&s, &d, sheet, &lettering, true);
     let mut prepared = PreparedBodies::default();
-    let drawn = on.iter().map(|(id, view, centre)| (*id, *centre, draw(&s, &[], &shown, &mut prepared, *id, view)));
+    let drawn = on.iter().map(|(id, view, centre)| (*id, *centre, draw(&s, &[], &shown, &mut prepared, None, *id, view)));
     let mut assembly = assemble(record, d.projection, &text, &[], &[], drawn).unwrap();
     let frames: BTreeMap<_, _> = assembly.placed.iter().map(|(view, (frame, _))| (*view, *frame)).collect();
     let line_group = |view: u64| on.iter().find(|(id, ..)| *id == view).map(|(_, v, _)| v.line_group.value);
     let wanted = dimensions_on(&d, on.iter().map(|(id, ..)| *id));
-    let dimensions = draw_dimensions(&s, None, &d, &wanted, |view| Some((*frames.get(&view)?, line_group(view)?)), true);
+    let dimensions = draw_dimensions(&s, None, &d, &wanted, |view| Some((*frames.get(&view)?, line_group(view)?)), |_| ViewShape::default(), true);
     // The other way round from `build`: the sheet's note joins first.
     assembly.add_sheet_texts(&notes);
     assembly.add_dimensions(dimensions.iter());
@@ -3440,6 +3440,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         why: None,
         pending: false,
         layout: Default::default(),
+        neighbours: Vec::new(),
     };
     let too_many = dimension(1, vec![stroke(Vec2::X); MAX_RECORDS + 1]);
     let off_paper = dimension(2, vec![stroke(Vec2::new(1e9, 0.0))]);
@@ -3451,6 +3452,103 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
     assert!(states[2].drawn && states[2].why.is_none(), "{:?}", states[2]);
     assert!(scene.groups.iter().any(|g| g.object == 3) && !scene.groups.iter().any(|g| g.object == 1 || g.object == 2));
     assert!(objects.iter().any(|o| o.object == 3 && o.kind == ObjectKind::Dimension));
+}
+
+/// A plate's projected rims leave enough room on the sheet for all its diameter callouts.
+#[test]
+fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
+    use solidcraft_doc::drawing::dimension::{LabelKind, ModelEdge, Resolved, TextPlace};
+    use solidcraft_kernel::api::Vec3;
+
+    const HOLES: usize = 1_500;
+    let (s, sheet, [front, top]) = front_and_top();
+    let drawing = s.drawing("test").unwrap();
+    let record = sheet_of(drawing, sheet).unwrap();
+    let frame = ViewFrame::new(Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+    let centre = |i: usize| Vec2::new(2.0 + 2.0 * (i % 39) as f64, 2.0 + 2.0 * (i / 39) as f64);
+    let view = |id, items| Drawn {
+        group: Some(Arc::new(Group { object: id, kind: ObjectKind::View, items })),
+        status: Status::Drawn,
+        stats: None,
+        boundary: None,
+        frame: Some(frame),
+        owners: None,
+        why: None,
+        hatches: Vec::new(),
+        chord_mm: None,
+    };
+    let stroke = |path| Item::Stroke { path, closed: true, width_mm: 0.5, pattern: None };
+    let circles = (0..HOLES).map(|i| stroke(vec![Seg2::Arc { center: centre(i), radius: 0.5, start: 0.0, sweep: std::f64::consts::TAU }])).collect();
+    let ellipses = (0..HOLES)
+        .map(|i| {
+            let at = |j| {
+                let a = std::f64::consts::TAU * f64::from(j % 38) / 38.0;
+                centre(i) + Vec2::new(0.5 * a.cos(), 0.3 * a.sin())
+            };
+            stroke((0..38).map(|j| Seg2::Line { a: at(j), b: at(j + 1) }).collect())
+        })
+        .collect();
+    let views = [(top, Vec2::new(70.0, 70.0), view(top, circles)), (front, Vec2::new(190.0, 70.0), view(front, ellipses))];
+    let mut assembly = assemble(record, drawing.projection, &labels(record), &[], &[], views.into_iter()).unwrap();
+    assert!(assembly.states.iter().all(|view| matches!(view.status, Status::Drawn)));
+    let view_records = assembly.records;
+    let lettering = PaperFonts::new(&drawing.font, &drawing.language, true);
+    let dimensions: Vec<_> = (0..HOLES)
+        .map(|i| {
+            let id = 10_000 + i as u64;
+            let dimension = Dimension {
+                id,
+                view: top,
+                kind: DimensionKind::Radial {
+                    edge: ModelEdge { body: "Plate".into(), origin_feature: 1, name: format!("rim {i}"), path: vec![] },
+                    diameter: true,
+                },
+                offset_mm: 10.0,
+                text: TextPlace::Centred,
+                decimals: 2,
+                override_text: None,
+                last_good: None,
+                from_model: None,
+            };
+            let at = |x| Vec3::new(centre(i).x + x, centre(i).y, 0.0);
+            let resolved = Resolved {
+                status: dimension::Status::Ok,
+                measured: None,
+                text: Some("Ø1.00 THRU".into()),
+                number: Some("Ø1.00".into()),
+                label: Some(LabelKind::Diameter),
+                members: vec![],
+                exact: true,
+                points: vec![at(0.0), at(0.5), at(-0.5), at(0.5)],
+            };
+            let paper =
+                crate::drawing_dimension_paper::paper_group(&dimension, &resolved, &frame, 0.0, LineGroup::DEFAULT, &lettering, Default::default())
+                    .unwrap();
+            DrawnDimension {
+                dimension: id,
+                view: top,
+                kind: ObjectKind::Dimension,
+                row: None,
+                status: resolved.status,
+                group: Some(Arc::new(paper.group)),
+                fonts: paper.fonts,
+                why: paper.why,
+                pending: paper.pending,
+                layout: paper.layout,
+                neighbours: vec![],
+            }
+        })
+        .collect();
+
+    let dimension_records: usize = dimensions.iter().map(|dim| dim.group.as_ref().unwrap().records()).sum();
+    assembly.add_dimensions(dimensions.iter());
+    let records = assembly.records;
+    let (scene, _, _, states, _, _) = assembly.finish().unwrap();
+    let drawn = states.iter().filter(|state| state.drawn).count();
+    eprintln!("placed {drawn}/{HOLES}, views and border {view_records} records, dimensions {dimension_records}, admitted {records}");
+    assert_eq!(drawn, HOLES, "views and border {view_records} records, dimensions {dimension_records}, admitted {records}");
+    assert!(records <= MAX_RECORDS);
+    scene.prepare().unwrap();
 }
 
 /// Two dimensions' text shares one font table holding the glyphs of both, a dimension left out adds
@@ -3494,6 +3592,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
             why: None,
             pending: false,
             layout: Default::default(),
+            neighbours: Vec::new(),
         }
     };
     let glyphs = |one: &DrawnDimension| one.fonts[0].glyphs.len();
@@ -4183,6 +4282,149 @@ fn a_read_of_a_sheet_takes_the_views_the_window_drew() {
     // what drawing it says besides is not in what was kept.
     s.drawing_scenes.views.get_mut(&front).unwrap().retold = true;
     assert_eq!(read(&mut s, &d), (scaled, 1));
+}
+
+fn add_full_section(s: &mut Session, front: u64, x: f64) -> u64 {
+    let line = json!({"kind": "full", "points": [[x, -10.0], [x, 30.0]], "arrows": "right"});
+    let made = run(s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}}));
+    ids::decode(made["view"].as_str().unwrap()).unwrap()
+}
+
+/// Reading a sheet directly (`drawing.scene` / `drawing.check`, without the window provider)
+/// reuses prepared bodies and scale-independent HLR drawings across scale changes for both regular
+/// views and section views, and stays byte-identical to a fresh build.
+#[test]
+fn as_shown_reuses_prepared_and_projected_lines_across_scale_changes() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    let sections = [30.0, 40.0, 50.0].map(|x| add_full_section(&mut s, front, x));
+    let [section, ..] = sections;
+
+    let read = |s: &mut Session| -> (String, usize, std::collections::BTreeMap<u64, (usize, usize)>) {
+        let d = s.drawing("test").unwrap().clone();
+        super::built_views::take();
+        let shown = as_shown(s, &d, sheet).unwrap();
+        let drawn = super::built_views::take();
+        assert!(
+            s.drawing_scenes.prepared.as_ref().is_some_and(|prepared| !prepared.holds_meshes()),
+            "regular prepared meshes are released after as_shown"
+        );
+        for (_, sp) in &s.drawing_scenes.section_prepared.recent {
+            assert!(!sp.prepared.holds_meshes(), "section prepared meshes are released after as_shown");
+        }
+        let stats = shown.views.iter().filter_map(|view| view.stats.map(|st| (view.view, (st.prepared, st.scenes)))).collect();
+        (bytes(&shown.scene), drawn, stats)
+    };
+
+    // First read prepares the block once for front and top, and separately for each section.
+    let (first, drawn, stats) = read(&mut s);
+    assert_eq!(drawn, 5);
+    for id in sections {
+        assert_eq!(stats.get(&id), Some(&(1, 1)));
+    }
+    assert_eq!(stats[&front].0 + stats[&top].0, 1, "regular views share one prepared block: {stats:?}");
+    assert_eq!((stats[&front].1, stats[&top].1), (1, 1));
+    assert_eq!(first, bytes(&built(&s, sheet).scene));
+
+    // Second read at the same scale reuses cached views completely.
+    let (again, drawn, _) = read(&mut s);
+    assert_eq!(drawn, 0);
+    assert_eq!(again, first);
+
+    // All sections reuse their cuts even after the body evicts earlier cuts from its two-entry cache.
+    for scale in ["1:1", "1:3"] {
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": scale}}));
+        let (scaled, drawn, stats) = read(&mut s);
+        assert_eq!(drawn, 5, "scale {scale} redraws every view");
+        for id in [front, top].into_iter().chain(sections) {
+            assert_eq!(stats[&id], (0, 0), "scale {scale} must reuse preparations and HLR for view {id}");
+        }
+        assert_eq!(scaled, bytes(&built(&s, sheet).scene), "scale {scale} must stay byte-identical to a fresh build");
+    }
+
+    // Moving the section cutting line invalidates that section's cached cut without disturbing regular views.
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let rec = d.views.iter_mut().find(|v| v.id == section).unwrap();
+    let ViewKind::Section { line, .. } = &mut Arc::make_mut(rec).kind else { panic!("section view") };
+    *line = solidcraft_doc::drawing::cutting_line::CuttingLine::new(
+        solidcraft_doc::drawing::cutting_line::SectionKind::Full,
+        vec![Vec2::new(25.0, -10.0), Vec2::new(25.0, 30.0)],
+        solidcraft_doc::drawing::cutting_line::ArrowSide::Right,
+    )
+    .unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
+    let (recut, drawn, stats) = read(&mut s);
+    assert_eq!(drawn, 1, "only the section view redraws when its cutting line moves");
+    assert_eq!(stats[&section], (1, 1), "moved cut re-prepares and re-projects the section body");
+    assert_eq!(recut, bytes(&built(&s, sheet).scene));
+
+    // A new scale edit after moving the cutting line reuses the new cut's HLR drawing.
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:4"}}));
+    let (rescaled, drawn, stats) = read(&mut s);
+    assert_eq!(drawn, 5);
+    for id in [front, top].into_iter().chain(sections) {
+        assert_eq!(stats[&id], (0, 0), "rescaled view {id}");
+    }
+    assert_eq!(rescaled, bytes(&built(&s, sheet).scene));
+
+    // Deleting the section view prunes its section_prepared entry.
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    let view_item = json!({"type": "drawing", "drawing": drawing, "object": ids::encode(section)});
+    run(&mut s, "selection.delete", json!({"items": [view_item], "contents": "delete"}));
+    let (after_delete, _, _) = read(&mut s);
+    assert!(!s.drawing_scenes.section_prepared.recent.iter().any(|(id, _)| *id == section));
+    assert_eq!(after_delete, bytes(&built(&s, sheet).scene));
+}
+
+/// The window provider also reuses a section view's prepared cut body and HLR drawing across scale
+/// changes without disturbing the sheet's uncut `PreparedBodies`.
+#[test]
+fn window_section_view_reuses_prepared_and_projected_lines_across_scale_changes() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    let sections = [30.0, 40.0, 50.0].map(|x| add_full_section(&mut s, front, x));
+
+    let drawn = |s: &mut Session| -> (String, std::collections::BTreeMap<u64, (usize, usize)>) {
+        extract(s, sheet).unwrap();
+        while let Some(job) = begin(s) {
+            assert!(finish(s, job.run()));
+        }
+        assert!(s.drawing_scenes.prepared.as_ref().is_some_and(|prepared| !prepared.holds_meshes()));
+        for id in sections {
+            assert!(s.drawing_scenes.section_prepared.recent.iter().any(|(kept, sp)| *kept == id && !sp.prepared.holds_meshes()));
+        }
+        let shown = extract(s, sheet).unwrap();
+        let stats = shown.views.iter().filter_map(|view| view.stats.map(|st| (view.view, (st.prepared, st.scenes)))).collect();
+        (bytes(&shown.scene), stats)
+    };
+
+    let (first, stats) = drawn(&mut s);
+    for id in sections {
+        assert_eq!(stats.get(&id), Some(&(1, 1)));
+    }
+    assert_eq!(stats[&front].0 + stats[&top].0, 1, "regular views share one prepared block: {stats:?}");
+    assert_eq!((stats[&front].1, stats[&top].1), (1, 1));
+    assert_eq!(first, bytes(&built(&s, sheet).scene));
+
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:1"}}));
+    let (scaled, stats) = drawn(&mut s);
+    for id in [front, top].into_iter().chain(sections) {
+        assert_eq!(stats[&id], (0, 0), "rescaled view {id}");
+    }
+    assert_eq!(scaled, bytes(&built(&s, sheet).scene));
+}
+
+#[test]
+fn a_sheet_read_bounds_retained_section_caches() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let mut sections = Vec::new();
+    for offset in 0..=super::MAX_CACHED_SECTIONS {
+        sections.push(add_full_section(&mut s, front, 30.0 + offset as f64));
+    }
+    let d = s.drawing("test").unwrap().clone();
+    let shown = as_shown(&mut s, &d, sheet).unwrap();
+    assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+    let kept: Vec<_> = s.drawing_scenes.section_prepared.recent.iter().map(|(id, _)| *id).collect();
+    sections.sort_unstable();
+    assert_eq!(kept, sections[1..].iter().rev().copied().collect::<Vec<_>>());
 }
 
 /// Only the latest request's lines are taken: asking again leaves the earlier result to be
@@ -5103,7 +5345,7 @@ fn centre_annotations_follow_accepted_jobs_and_ignore_cancelled_or_reordered_res
         let draw_front = |s: &mut Session| {
             let (d, views, state) = drawable(s).unwrap();
             let (_, view, _) = views.into_iter().find(|(id, ..)| *id == front).unwrap();
-            Job(Work::View(job_for(s, &d, front, view, state))).run()
+            Job(Work::View(job_for(s, &d, front, view, state, Vec::new()))).run()
         };
         let earlier = draw_front(&mut s);
         run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:4"}}));

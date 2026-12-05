@@ -551,7 +551,7 @@ fn keep_seam_side(
 ///
 /// Each named variant is one upstream status; [`PointOutcome::Other`] keeps any other
 /// status a failed callee carried (or a stale [`DropPt::drop_deriv_rtn`]), because the
-/// drop records the status it gave up with in `DropCurveFail::fail_status`.
+/// drop records the status it gave up with in its failure record (`DropStop::Step`).
 /// [`PointOutcome::from_status`] and [`PointOutcome::status`] are exact inverses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PointOutcome {
