@@ -75,3 +75,18 @@ def align(reference, mate, max_displacement, *, budget=256):
     if any(sum((x-y)**2 for x,y in zip(a,b))>cap**2 for a,b in moves.items()):
         raise Unresolved('authorized trim motion exceeds bound')
     return moves
+
+
+def exact_rim_identity(reference, mate, *, budget=256):
+    """Certify already-identical oriented trim edges without moving anything.
+
+    This also covers a rim with one repeated CAD face label, where an
+    approximate cyclic rotation has no unique authority. The caller must
+    still authorize and validate the underlying face pair.
+    """
+    if type(budget) is not int or not 1<=budget<=4096:
+        raise Unresolved('invalid trim facet budget')
+    p,q=cycle(reference,budget=budget),cycle(mate,reverse=True,budget=budget)
+    if p!=q:
+        raise Unresolved('trim edges or ancestry are not exactly identical')
+    return {entry[0]:entry[0] for entry in p}

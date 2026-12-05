@@ -2,7 +2,7 @@ from fractions import Fraction as Q
 import unittest
 
 from boundary import Unresolved
-from rim_lineage import align,cycle
+from rim_lineage import align,cycle,exact_rim_identity
 
 
 def fan(reverse=False,shift=0,labels=(9,4,13,28)):
@@ -32,6 +32,15 @@ class TrimLineageTests(unittest.TestCase):
         for labels in ((3,3,3,3),(3,7,3,7)):
             with self.assertRaisesRegex(Unresolved,'ambiguous'):
                 align(fan(labels=labels),fan(True,labels=labels),0)
+
+    def test_identical_directed_edges_can_certify_without_motion(self):
+        labels=(3,)*4
+        a,b=fan(labels=labels),fan(True,labels=labels)
+        self.assertTrue(all(x==y for x,y in exact_rim_identity(a,b).items()))
+        with self.assertRaisesRegex(Unresolved,'exactly identical'):
+            exact_rim_identity(a,fan(True,shift=Q(1,2**70),labels=labels))
+        with self.assertRaisesRegex(Unresolved,'exactly identical'):
+            exact_rim_identity(a,fan(True,labels=(3,3,7,3)))
 
     def test_explicit_work_and_motion_bounds(self):
         with self.assertRaisesRegex(Unresolved,'budget'):

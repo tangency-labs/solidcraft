@@ -603,3 +603,27 @@ all 68 interval-packet probes, without guessing a winner. This does not
 exercise native contact shading, general curved CAD extraction or any
 full Opus tile. Treat the proof as a way to prepare one real assembly,
 not an exemption from whole-scene admission.
+
+### Second real pair: toroid and carrier
+
+A second private cloned assembly, the toroid and its carrier, passed
+SolidCraft's checked Boolean cut and produced one carrier-derived face
+on a 66-edge closed rim. Imprinting the carrier with the cut glass
+produced a matching native patch with no reported topology defects; the
+measured patch areas differed by less than 6e-14 mm².
+
+This rim lies on a single source face, so lineage alone cannot choose
+one of its 66 cyclic rotations. Instead, the separate
+`exact_rim_identity` check requires byte-exact rational coordinate and
+lineage equality for every corresponding directed edge. The pair passed
+without moving a vertex. Graded negative controls refuse even a small
+nonzero displacement, wrong lineage or an incomplete cycle. The
+resulting pair had 184 identical binary32 contact triangles and both
+shells were closed before and after quantization. All 142 exposed
+carrier triangles remained coordinate-identical.
+
+Independent rational replay reported 368 ordered contact and subsequent
+crossing checks, and 184 refusals without authority. Radeon and Vulkan
+llvmpipe kept both coincident candidates in all 368 GPU packet probes.
+Neither real pair changes the authored scene or grants permission to
+skip ordinary material, topology and region-level validation.
