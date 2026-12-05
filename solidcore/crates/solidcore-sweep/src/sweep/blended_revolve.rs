@@ -37,7 +37,7 @@
 //! it along the axis.
 //!
 //! **Refused** as invalid input: no curves or profiles of different counts, an axis without a
-//! usable length, a turn not within `(0, 2 pi)`, a pair that does not pair up (another knot
+//! usable length or whose point is out of the coordinates' range (1e9 mm), a turn not within `(0, 2 pi)`, a pair that does not pair up (another knot
 //! layout, end weights in another ratio, or a curve with no B-spline form), a profile that is not within the caller's
 //! tolerance of one half-plane through the axis (each turned to the half-plane at its end of the
 //! turn) or that lies on the axis. A result that is not a closed manifold solid is
@@ -256,6 +256,13 @@ pub fn blended_revolve(
     if !(0.0..=MAX_COORD).contains(&tolerance) {
         return Err(bad("the tolerance is not a length"));
     }
+    // the axis's point within the coordinates' range, as every control point: the rounding
+    // below then stays at the coordinates' own (a point far out along the axis would make it
+    // larger than a thin profile's distance from the axis)
+    if !(origin.x.abs() <= MAX_COORD && origin.y.abs() <= MAX_COORD && origin.z.abs() <= MAX_COORD)
+    {
+        return Err(bad("the axis's point is not finite or out of range"));
+    }
     let pairs = from
         .iter()
         .zip(to)
@@ -282,8 +289,9 @@ pub fn blended_revolve(
     let e1 = e0 * cos + side * sin;
     // rounding: a pair on the axis to it makes no wall; the half-plane holds to the tolerance.
     // In the profiles' own frame: their reach off the axis, and the rounding of taking their
-    // coordinates from the axis's point (far out, that point's distance from the world's origin
-    // sizes only this, not the whole bound)
+    // coordinates from the axis's point, `16 eps` of the largest coordinate. Every coordinate
+    // is within `MAX_COORD` (checked above), so that term is at most a few 1e-6 mm, whatever
+    // the axis point's distance along the axis.
     let far = pairs
         .iter()
         .flat_map(|(a, b)| a.points.iter().chain(&b.points))
@@ -522,9 +530,9 @@ mod tests {
     }
 
     /// A quarter disc of radius 4 about `(2, 0)` in the plane `y = 0`: a line out along the
-    /// bottom, a rational quadratic quarter arc (weights `s`, `s cos 45`, `s`) and a line back
-    /// down to the start.
-    fn quarter_disc(s: f64) -> Vec<Curve> {
+    /// bottom, a rational quadratic arc from `(6, 0)` to `(2, 4)` with `weights` (`[s, s cos
+    /// 45, s]` the quarter circle) and a line back down to the start.
+    fn quarter_disc(weights: [f64; 3]) -> Vec<Curve> {
         use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData};
         let line = |a: (f64, f64), b: (f64, f64)| {
             Curve::from(
@@ -537,7 +545,6 @@ mod tests {
                 .unwrap(),
             )
         };
-        let c = std::f64::consts::FRAC_1_SQRT_2;
         let arc = BSplineCurve::create_canonical(&CanonicalData {
             dim: 3,
             degree: 2,
@@ -550,7 +557,7 @@ mod tests {
             knot_multiplicities: &[3, 3],
             knots: &[0.0, 1.0],
             knot_type: KnotType::Unspecified,
-            weights: Some(&[s, s * c, s]),
+            weights: Some(&weights),
             trim: None,
         })
         .unwrap();
@@ -569,13 +576,76 @@ mod tests {
     #[test]
     fn a_rational_curve_s_weights_scaled_alike_turn_the_same_body() {
         let angle = 0.5 * PI;
-        let from = quarter_disc(1.0);
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let from = quarter_disc([1.0, c, 1.0]);
         let want = angle * 4.0 * PI * (2.0 + 16.0 / (3.0 * PI));
         for s in [1.0, 3.0] {
-            let (k, mut b) = revolve(&from, &turned(&quarter_disc(s), angle), angle);
+            let to = turned(&quarter_disc([s, s * c, s]), angle);
+            let (k, mut b) = revolve(&from, &to, angle);
             let got = brep_volume_default(&k, &mut b, 1e-10).unwrap();
             assert!((got - want).abs() < 1e-8 * want, "{s}: {got} {want}");
         }
+    }
+
+    /// #26921 review: an arc whose middle weight changes round the turn (0.3 to 1.5, the ends'
+    /// 1), turned 150 degrees (two spans): every wall has one tangent plane on either side of
+    /// the spans' joint (the joint the homogeneous midpoint; the plain midpoint creases there
+    /// where the weights change). Read from points `h` either side of the joint, the normals
+    /// agree to `1e-4`.
+    #[test]
+    fn a_wall_whose_weights_change_round_the_turn_has_no_crease_at_its_spans_joint() {
+        use crate::surface::surface::SurfaceKind;
+        let angle = 150.0_f64.to_radians();
+        let from = quarter_disc([1.0, 0.3, 1.0]);
+        let to = turned(&quarter_disc([1.0, 1.5, 1.0]), angle);
+        let (k, b) = revolve(&from, &to, angle);
+        let h = 1e-6;
+        let mut walls = 0;
+        for &f in b.face_list() {
+            let Some(s) = b.face(f).unwrap().surface.clone() else {
+                continue;
+            };
+            if !matches!(s.kind(), SurfaceKind::BSpline(_)) {
+                continue;
+            }
+            walls += 1;
+            let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+            let at = |u: f64, v: f64| s.evaluate_point(&k, dom.evaluate(u, v)).unwrap();
+            for i in 1..10_u32 {
+                let u = f64::from(i) / 10.0;
+                let across = at(u + h, 0.5) - at(u - h, 0.5);
+                let before = at(u, 0.5) - at(u, 0.5 - h);
+                let after = at(u, 0.5 + h) - at(u, 0.5);
+                let n0 = across.cross(before).unitize().unwrap();
+                let n1 = across.cross(after).unitize().unwrap();
+                assert!(
+                    n0.cross(n1).length() < 1e-4,
+                    "wall {walls}, u {u}: {n0:?} {n1:?}"
+                );
+            }
+        }
+        assert!(walls >= 3, "{walls} walls");
+    }
+
+    /// #26921 review: the axis's point far along the axis (1e9 mm up it) does not size the
+    /// rounding that drops a wall lying on the axis: a ring from `r` 0.25 to 3 keeps its inner
+    /// wall, Pappus's `angle (3^2 - 0.25^2) / 2`. A point past the coordinates' range (1e14)
+    /// is refused as invalid input, not built without its inner wall.
+    #[test]
+    fn a_thin_ring_turns_about_an_axis_whose_point_lies_far_along_it() {
+        let angle = 0.5 * PI;
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let ring = polygon(&[(0.25, 0.0), (3.0, 0.0), (3.0, 1.0), (0.25, 1.0)]);
+        let to = turned(&ring, angle);
+        let mut k = Kernel::default();
+        let far = Point3::new(0.0, 0.0, 1e9);
+        let mut b = blended_revolve(&mut k, &ring, &to, far, z, angle, 0.0).unwrap();
+        let got = brep_volume_default(&k, &mut b, 1e-10).unwrap();
+        let want = angle * (9.0 - 0.0625) / 2.0;
+        assert!((got - want).abs() < 1e-6 * want, "{got} {want}");
+        let past = Point3::new(0.0, 0.0, 1e14);
+        let err = blended_revolve(&mut k, &ring, &to, past, z, angle, 0.0).unwrap_err();
+        assert!(matches!(err, SolidError::InvalidInput { .. }), "{err:?}");
     }
 
     /// Profiles of different counts, a profile across the axis and a second profile off the

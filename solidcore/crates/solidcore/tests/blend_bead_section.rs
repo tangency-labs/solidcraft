@@ -2483,6 +2483,38 @@ fn a_convex_bead_under_a_face_beyond_its_toe_is_refused() {
     assert!(smb(&k, &part) == before, "the part changed");
 }
 
+/// #26921 review: a face excused from the toe check (where the bead is cut afterwards) passes
+/// over only that hit, not the rest of the toe's normal. Round the rod on its plate a shelf 1
+/// thick stands out from the rod 1 above the plate, over the plate's toes of legs 4: the toe's
+/// normal meets its underside 1 above the toe and its top 2 above, both within the 4 it is
+/// read to. Nothing excused, the underside refuses; the underside excused, the top still
+/// refuses, named at z 12; the whole shelf excused, the toes are clear.
+#[test]
+fn a_face_past_an_excused_one_on_a_toe_s_normal_is_still_beyond_the_toe() {
+    let mut k = kernel();
+    let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
+    let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
+    let shelf = create_box(&mut k, Point3::new(28.0, 44.0, 11.0), 9.0, 12.0, 1.0).unwrap();
+    let part = boolean_union(&mut k, plate, rod).unwrap();
+    let mut part = boolean_union(&mut k, part, shelf).unwrap();
+    let joint = pick(&k, &part, [35.0, 50.0, 10.0]);
+    let blend = FootBlend::of_edge(&k, &part, joint, None).unwrap();
+    let legs = [4.0; 2];
+    let err = blend
+        .toe_normals_clear(&k, &mut part, legs, &[])
+        .unwrap_err();
+    assert_not_built(&err, WeldGap::FaceBeyondToe);
+    let err = blend
+        .toe_normals_clear_except(&k, &mut part, legs, &[], &|p: Point3| p.z < 11.5)
+        .unwrap_err();
+    assert_not_built(&err, WeldGap::FaceBeyondToe);
+    let met = err.site().and_then(|s| s.at).unwrap();
+    assert!((met.z - 12.0).abs() < 1e-6, "{met:?}");
+    blend
+        .toe_normals_clear_except(&k, &mut part, legs, &[], &|p: Point3| p.z < 12.5)
+        .unwrap();
+}
+
 /// The bound on a sagitta enclosed over a whole joint (`FootBlend::bound_over`) is no more
 /// than the bound read at any parameter of it, and within a ten-thousandth of their least:
 /// round the T-joint and a rod on a plate, concave and convex, against the least of 2001
@@ -5013,6 +5045,64 @@ mod corners {
         assert_not_built(&err, WeldGap::ConvexNotProved);
     }
 
+    /// [`outside_leaning`] with the upright wall's outer face (the plane `y = 0`) written as a
+    /// B-spline surface (some exporters write every plane so), its first control point moved
+    /// `off` along the normal.
+    fn outside_leaning_spline_wall(k: &mut Kernel, lean: f64, off: f64) -> Brep {
+        use solidcore::nurbs::b_spline_curve::ControlPointForm;
+        use solidcore::surface::surface::p2::SurfaceKind;
+        use solidcore::surface::surface::Surface;
+        let mut b = outside_leaning(k, lean);
+        let faces: Vec<FaceId> = b.face_list().to_vec();
+        for f in faces {
+            let old = b.face(f).unwrap().surface.clone().unwrap();
+            let SurfaceKind::Plane(p) = old.kind() else {
+                continue;
+            };
+            let mut spline = p.base_with_nurb().unwrap().into_owned();
+            let net = spline.control_point_net().unwrap();
+            let [p00, p01, p10, ..] = net.points[..] else {
+                panic!("a bilinear net");
+            };
+            let n = (p01 - p00).cross(p10 - p00).unitize().unwrap();
+            if n.y.abs() < 1.0 - 1e-12 || p00.y.abs() > 1e-9 {
+                continue;
+            }
+            spline
+                .set_control_point(ControlPointForm::NonRational, 0, 0, p00 + n * off, 1.0)
+                .unwrap();
+            let mut new = Surface::from(spline);
+            new.set_owner(old.owner());
+            b.face_mut(f).unwrap().surface = Some(new);
+        }
+        b
+    }
+
+    /// #26921 review: round an outside corner whose wall along y leans out over its bead
+    /// (0.1, past the fit tolerance) the part's corner is cut from the wrap behind both walls'
+    /// planes, so both walls must be flat. The upright wall written as a flat B-spline surface
+    /// is flat: built with the notice, sound, the part unchanged. Bent 0.05 mm off its plane
+    /// (past the fit tolerance) it is not, and the weld is refused.
+    #[test]
+    fn a_leaning_wall_beside_an_upright_b_spline_wall_wraps_where_that_wall_is_flat() {
+        let sizes = [ChamferSize::Distances([L; 2]); 2];
+        let mut k = kernel();
+        let mut part = outside_leaning_spline_wall(&mut k, 0.1, 0.0);
+        let edges = joints(&k, &part, 90.0, false);
+        let (_, notices) = beads_sized(&mut k, &mut part, &edges, &sizes, 0.0);
+        assert!(
+            matches!(notices[..], [BeadNotice::WrapOnLeaningWalls { .. }]),
+            "{notices:?}"
+        );
+        let mut k = kernel();
+        let mut part = outside_leaning_spline_wall(&mut k, 0.1, 0.05);
+        let edges = joints(&k, &part, 90.0, false);
+        let before = smb(&k, &part);
+        let got = weld_bead_body(&mut k, &mut part, &edges, &sizes, 0.0, &[], &[], SQUARE);
+        assert!(got.is_err(), "the weld beside the bent wall was built");
+        assert!(smb(&k, &part) == before, "the part changed");
+    }
+
     /// In an inside corner below 90 degrees a wall leaning off square to the floor is refused
     /// naming the vertex: the block that cuts each bead at the other's wall is sized for a
     /// square wall. Here the walls are swept leaning along -x: the wall along x stays upright,
@@ -5316,6 +5406,37 @@ mod corners {
         assert_not_built(&err, WeldGap::BeadsMeetAtVertex);
     }
 
+    /// #26921 review: the rod's bead in the corner is cut on into the next piece of the foot
+    /// (past the seam) only along material that runs on. Welded in spans with a gap (0 to 0.5
+    /// and 0.6 to 1 of each joint), the piece up to the seam has bead at the corner only on
+    /// the span there (at most 2.6 of its 5.2 mm), short of its part behind the gusset
+    /// (`L / sin 60` = 5.8 mm), and the gap
+    /// parts it from the next piece: refused naming the corner, the part unchanged. Welded
+    /// whole, the run reaches on past the seam and builds
+    /// ([`beads_in_a_corner_below_ninety_degrees_against_a_rod_are_cut_at_its_cylinder`]).
+    #[test]
+    fn a_rod_s_bead_whose_run_has_a_gap_before_the_seam_is_refused_at_the_corner() {
+        let mut k = kernel();
+        let mut part = rod_and_gusset_as_one(&mut k);
+        let c = near_corner();
+        let edges = [
+            pick_at(&k, &part, c + Vec3::new(8.0, 0.0, 0.0)),
+            pick_at(&k, &part, on_rod(det::atan2(GAP, c.x) - 0.4)),
+            pick_at(&k, &part, on_rod(-0.4)),
+        ];
+        let spans = [
+            BeadSpan::new(0.0, 0.5).unwrap(),
+            BeadSpan::new(0.6, 1.0).unwrap(),
+        ];
+        let sizes = [ChamferSize::Distances([L; 2]); 3];
+        let before = smb(&k, &part);
+        let err = weld_bead_body(&mut k, &mut part, &edges, &sizes, 0.0, &[], &spans, SQUARE)
+            .err()
+            .unwrap();
+        assert!(smb(&k, &part) == before, "the part changed");
+        assert_not_built(&err, WeldGap::BeadsMeetAtVertex);
+    }
+
     /// The face of `b` that the edges nearest `p` and `q` (each `place`d) share.
     fn face_of(k: &Kernel, b: &Brep, place: &Axis2Placement, p: [f64; 3], q: [f64; 3]) -> FaceId {
         let at = |p: [f64; 3]| {
@@ -5432,6 +5553,62 @@ mod corners {
                 assert!(near < 1e-6, "h {h}: a vertex {near} from the moved weld's");
             }
         }
+    }
+
+    /// On the three parts apart ([`beads_among`]): the rod's whole foot as one closed joint,
+    /// starting and ending at the near corner, and the gusset's foot from that corner out,
+    /// welded in `spans`.
+    fn closed_and_open(
+        k: &mut Kernel,
+        parts: &mut [Brep],
+        spans: &[BeadSpan],
+    ) -> solidcore::Result<Brep> {
+        use solidcore::blend::weld_bead::{beads_among, BeadJoint};
+        let place = Axis2Placement::IDENTITY;
+        let c = near_corner();
+        let (top, rod, side) = (
+            face_of(k, &parts[0], &place, [0.0, -40.0, 0.0], [0.0, 40.0, 0.0]),
+            face_of(k, &parts[1], &place, [0.0, -ROD, 0.0], [0.0, -ROD, 30.0]),
+            face_of(k, &parts[2], &place, [15.0, GAP, 0.0], [15.0, GAP, HIGH]),
+        );
+        let start = det::atan2(GAP, c.x).to_degrees();
+        let along = Curve::from(create_line_segment(c, Point3::new(30.0, GAP, 0.0)).unwrap());
+        let round = Curve::from(create_arc(Point3::ZERO, ROD, start, start + 360.0).unwrap());
+        let joints = vec![
+            BeadJoint::Faces {
+                bodies: [2, 0],
+                faces: [side, top],
+                joint: Box::new(along),
+            },
+            BeadJoint::Faces {
+                bodies: [1, 0],
+                faces: [rod, top],
+                joint: Box::new(round),
+            },
+        ];
+        let sizes = vec![ChamferSize::Distances([L; 2]); joints.len()];
+        let mut refs: Vec<&mut Brep> = parts.iter_mut().collect();
+        beads_among(k, &mut refs, &joints, &sizes, 0.0, spans, SQUARE)
+    }
+
+    /// #26921 review: a closed joint whose two ends meet an open joint's end. Welded whole,
+    /// both of the closed joint's ends are in the corner, two bead ends of one joint, which is
+    /// refused naming the corner. Welded on the middle of each joint only (0.2 to 0.8), no
+    /// span reaches the corner: every end there is a free end, and the weld builds, sound, no
+    /// part changed.
+    #[test]
+    fn a_closed_joint_meeting_an_open_one_builds_where_its_spans_leave_its_ends_free() {
+        let mut k = kernel();
+        let mut parts = rod_and_gusset(&mut k, &Axis2Placement::IDENTITY);
+        let before: Vec<Vec<u8>> = parts.iter().map(|p| smb(&k, p)).collect();
+        let err = closed_and_open(&mut k, &mut parts, &[]).err().unwrap();
+        assert_not_built(&err, WeldGap::BeadsMeetAtVertex);
+        let middle = [BeadSpan::new(0.2, 0.8).unwrap()];
+        let mut weld = closed_and_open(&mut k, &mut parts, &middle).unwrap();
+        let checked = check_brep(&mut k, &mut weld, CheckLevel::Level2).unwrap();
+        assert_eq!(checked.failures().count(), 0, "{checked:?}");
+        let after: Vec<Vec<u8>> = parts.iter().map(|p| smb(&k, p)).collect();
+        assert!(before == after, "a part changed");
     }
 }
 
