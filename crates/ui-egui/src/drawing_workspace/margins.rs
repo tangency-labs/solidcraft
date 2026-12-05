@@ -1,7 +1,7 @@
 //! The four offsets of an existing sheet's drawing border, committed as one undo step.
 
 use serde_json::{Value, json};
-use solidcraft_engine::geom::drawing_sheet::DrawingBorderProfile;
+use solidcraft_engine::geom::drawing_sheet::{DrawingBorderProfile, MAX_SIDE_MM};
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -20,7 +20,7 @@ fn values(border: &DrawingBorderProfile) -> [f64; 4] {
 }
 
 fn millimetres(text: &str) -> Option<f64> {
-    text.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0)
+    text.trim().parse::<f64>().ok().filter(|n| (0.0..=MAX_SIDE_MM).contains(n))
 }
 
 pub(super) struct Editor {

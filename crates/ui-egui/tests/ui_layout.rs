@@ -324,6 +324,17 @@ fn sheet_border_margins_apply_in_sheet_settings_at_both_window_sizes() {
         fill(&mut h, "drawing:margins:left", "72");
         click(&mut h, "drawing:margins:cancel");
         assert_eq!(border(&h), filed, "Cancel discards both edits");
+        open_editor(&mut h);
+        click(&mut h, "drawing:margins:filing");
+        fill(&mut h, "drawing:margins:left", "5001");
+        click(&mut h, "drawing:margins:filing");
+        fill(&mut h, "drawing:margins:bottom", "24");
+        click(&mut h, "drawing:margins:ok");
+        assert_eq!(
+            border(&h),
+            DrawingBorderProfile { margins: Margins { bottom_mm: 24.0, ..filed.margins }, ..filed },
+            "turning filing back on discards an out-of-range left entry and permits other edits"
+        );
         h.app
             .session
             .edit_drawing("drawing.sheet.set", |drawing| {
