@@ -186,6 +186,7 @@ const ANSWERING: &[&str] = &[
     "offset_faces",
     "transform_face",
     "thicken",
+    "thicken_closed",
     "offset_solid",
     "merge_faces",
     "merge_faces_keeping_edges",
