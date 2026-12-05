@@ -5629,6 +5629,7 @@ mod exact_loop_tests {
                 mesh: None,
                 copy_of: None,
                 sheet: false,
+                unchecked_faces: Vec::new(),
             }],
             Vec::new(),
             Vec::new(),
