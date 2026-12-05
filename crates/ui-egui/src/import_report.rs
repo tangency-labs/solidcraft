@@ -9,7 +9,7 @@
 
 use serde_json::Value;
 use solidcraft_engine::plugin::{LossReport, LossSeverity};
-use solidcraft_ui_text::{format, tr};
+use solidcraft_ui_text::tr_by_id;
 
 use crate::{SolveApp, ui_kit};
 
@@ -29,16 +29,20 @@ pub(crate) fn offer(app: &mut SolveApp, result: &Value) {
     let Some(report) = result.get("loss_report").and_then(|r| serde_json::from_value::<LossReport>(r.clone()).ok()) else { return };
     let text = |key: &str| result.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
     let plugin = text("plugin");
-    app.set_status(
+    let name = text("name");
+    // The design name stays literal. An English engine diagnostic in the summary is translated
+    // once; importer text that is already in the user's language does not match those patterns.
+    app.set_localized_status(
         if report.summary.is_empty() {
-            format("import_report.opened", &[("name", &text("name")), ("plugin", &plugin)])
+            tr!("import_report.opened", name = &name, plugin = &plugin)
         } else {
-            format("import_report.opened_summary", &[("name", &text("name")), ("plugin", &plugin), ("summary", &report.summary)])
+            let summary = crate::i18n::tr_diagnostic(&report.summary);
+            tr!("import_report.opened_summary", name = &name, plugin = &plugin, summary = &summary)
         },
         false,
     );
     let outline = outline(&report.details, SHOWN);
-    app.import_report = Some(Shown { design: text("name"), plugin, report, outline, open: true });
+    app.import_report = Some(Shown { design: name, plugin, report, outline, open: true });
 }
 
 /// Plugins › Last import report…: show the last import's report again.
@@ -113,7 +117,7 @@ fn elements(list: &[Value], depth: usize, bounds: Bounds, budget: &mut usize) ->
         .filter_map(|(i, value)| node(element_label(value, i), value, depth, bounds, budget).map(folded))
         .collect();
     if list.len() > bounds.list {
-        out.push(Node::leaf(format("import_report.more", &[("count", &(list.len() - bounds.list).to_string())]), String::new()));
+        out.push(Node::leaf(tr!("import_report.more", count = &(list.len() - bounds.list).to_string()), String::new()));
     }
     out
 }
@@ -135,7 +139,7 @@ fn node(label: String, value: &Value, depth: usize, bounds: Bounds, budget: &mut
             Node::leaf(label, clip_to(&joined, bounds.text))
         }
         Value::Array(list) => {
-            let label = format("import_report.group", &[("title", &label), ("count", &list.len().to_string())]);
+            let label = tr!("import_report.group", title = &label, count = &list.len().to_string());
             Node { label, value: String::new(), children: elements(list, depth + 1, bounds, budget), open: false }
         }
         Value::Object(map) => {
@@ -211,23 +215,23 @@ fn outline_text(nodes: &[Node], depth: usize, out: &mut Vec<String>) {
 /// The whole report as plain text, for the clipboard or a `.txt` file: the heading, the summary,
 /// the lines, every item with its code, then all of the importer's details.
 pub(crate) fn report_text(shown: &Shown) -> String {
-    let mut out = vec![tr("import_report.title").to_string(), format("import_report.heading", &[("name", &shown.design), ("plugin", &shown.plugin)])];
+    let mut out = vec![tr!("import_report.title").to_string(), tr!("import_report.heading", name = &shown.design, plugin = &shown.plugin)];
     if !shown.report.summary.is_empty() {
         out.push(shown.report.summary.clone());
     }
     out.push(String::new());
     if shown.report.items.is_empty() {
-        out.push(tr("import_report.nothing_lost").to_string());
+        out.push(tr!("import_report.nothing_lost").to_string());
     } else {
         out.extend(lines(&shown.report).into_iter().map(|(_, line)| line));
         out.push(String::new());
-        out.push(tr("import_report.details").to_string());
+        out.push(tr!("import_report.details").to_string());
         out.extend(detail_lines(&shown.report).into_iter().map(|line| std::format!("  {line}")));
     }
     let details = outline(&shown.report.details, ALL);
     if !details.is_empty() {
         out.push(String::new());
-        out.push(tr("import_report.importer_details").to_string());
+        out.push(tr!("import_report.importer_details").to_string());
         outline_text(&details, 1, &mut out);
     }
     out.push(String::new());
@@ -240,12 +244,18 @@ fn report_json(shown: &Shown) -> Result<String, String> {
     serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
 }
 
+/// The status line when the report could not be written. `error` is an engine or system
+/// message, so it is translated on its own; the line around it is built here and shown as is.
+fn save_failed_status(error: &str) -> String {
+    tr!("import_report.save_failed", error = &crate::i18n::tr_diagnostic(error))
+}
+
 /// Save report…: a `.txt` file gets the text, a `.json` file the report as programs get it.
 fn save(app: &mut SolveApp) {
     let Some(shown) = app.import_report.as_ref() else { return };
     let (text, json) = (report_text(shown), report_json(shown));
     let stem: String = shown.design.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':') { '_' } else { c }).collect();
-    let name = format("import_report.file_name", &[("name", stem.trim())]);
+    let name = tr!("import_report.file_name", name = stem.trim());
     app.pick_save(&std::format!("{name}.txt"), &["txt", "json"], move |app, path| {
         let Some(path) = path else { return };
         let as_json = std::path::Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
@@ -253,8 +263,8 @@ fn save(app: &mut SolveApp) {
         let written = if as_json { json } else { Ok(text) }
             .and_then(|body| solidcraft_engine::io::vfs::write(&path, body.as_bytes()).map_err(|e| e.to_string()));
         match written {
-            Ok(()) => app.set_status(format("import_report.saved", &[("path", crate::display_user_path(&path))]), false),
-            Err(error) => app.set_status(format("import_report.save_failed", &[("error", &error)]), true),
+            Ok(()) => app.set_localized_status(tr!("import_report.saved", path = crate::display_user_path(&path)), false),
+            Err(error) => app.set_localized_status(save_failed_status(&error), true),
         }
     });
 }
@@ -282,7 +292,10 @@ fn draw_outline(ui: &mut egui::Ui, nodes: &[Node]) {
             }
         }
     }
-    let columns = [ui_kit::Column::new(tr("Name"), 1.0).flex(), ui_kit::Column::new(tr("Value"), 2.0).flex()];
+    let columns = [
+        ui_kit::Column::new(solidcraft_ui_text::tr_by_id("Name"), 1.0).flex(),
+        ui_kit::Column::new(solidcraft_ui_text::tr_by_id("Value"), 2.0).flex(),
+    ];
     ui_kit::report_list(ui, "import_report_outline", ui_kit::table_row_height() * 8.0, &columns, "", |ui, table| rows(ui, table, nodes, "root"));
 }
 
@@ -302,7 +315,7 @@ const ORDER: [LossSeverity; 3] = [LossSeverity::Dropped, LossSeverity::Degraded,
 pub(crate) fn lines(report: &LossReport) -> Vec<(LossSeverity, String)> {
     let mut lines = Vec::new();
     for severity in ORDER {
-        let label = tr(severity_label(severity));
+        let label = tr_by_id(severity_label(severity));
         let mut titled: Vec<(&str, usize)> = Vec::new();
         let mut untitled = Vec::new();
         for item in report.items.iter().filter(|i| i.severity == severity) {
@@ -316,7 +329,7 @@ pub(crate) fn lines(report: &LossReport) -> Vec<(LossSeverity, String)> {
             }
         }
         for (title, count) in titled {
-            let what = if count == 1 { title.to_string() } else { format("import_report.group", &[("title", title), ("count", &count.to_string())]) };
+            let what = if count == 1 { title.to_string() } else { tr!("import_report.group", title = title, count = &count.to_string()) };
             lines.push((severity, std::format!("{label}: {what}")));
         }
         for item in untitled {
@@ -347,9 +360,9 @@ pub(crate) fn detail_lines(report: &LossReport) -> Vec<String> {
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(shown) = app.import_report.as_ref().filter(|shown| shown.open) else { return };
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
-    let title = tr("import_report.title").to_string();
-    let ok = tr("import_report.ok").to_string();
-    let heading = format("import_report.heading", &[("name", &shown.design), ("plugin", &shown.plugin)]);
+    let title = tr!("import_report.title").to_string();
+    let ok = tr!("import_report.ok").to_string();
+    let heading = tr!("import_report.heading", name = &shown.design, plugin = &shown.plugin);
     let counts = ORDER.map(|severity| (severity, shown.report.items.iter().filter(|i| i.severity == severity).count()));
     let (mut copy, mut save_it) = (false, false);
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_import_report"), "import", &title)
@@ -361,20 +374,21 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 ui_kit::text(ui, &shown.report.summary, ui_kit::Text::Report("import_report_summary", false));
             }
             if shown.report.items.is_empty() {
-                ui_kit::text(ui, tr("import_report.nothing_lost"), ui_kit::Text::Hint("import_report_nothing"));
+                ui_kit::text(ui, tr!("import_report.nothing_lost"), ui_kit::Text::Hint("import_report_nothing"));
             } else {
                 let tally: Vec<String> =
-                    counts.iter().filter(|(_, n)| *n > 0).map(|(severity, n)| std::format!("{} {n}", tr(severity_label(*severity)))).collect();
+                    counts.iter().filter(|(_, n)| *n > 0).map(|(severity, n)| std::format!("{} {n}", tr_by_id(severity_label(*severity)))).collect();
                 ui_kit::text(ui, &tally.join(" · "), ui_kit::Text::Hint("import_report_tally"));
             }
             if !shown.report.items.is_empty() || !shown.outline.is_empty() {
                 egui::ScrollArea::vertical().id_salt("import_report_items").max_height(320.0).show(ui, |ui| {
                     if !shown.report.items.is_empty() {
-                        let columns = [ui_kit::Column::new(tr("report.type"), 1.0).flex(), ui_kit::Column::new(tr("report.description"), 3.0).flex()];
+                        let columns =
+                            [ui_kit::Column::new(tr!("report.type"), 1.0).flex(), ui_kit::Column::new(tr!("report.description"), 3.0).flex()];
                         ui_kit::report_list(ui, "import_report_items", ui_kit::table_row_height() * 8.0, &columns, "", |ui, table| {
                             for (i, (severity, line)) in lines(&shown.report).iter().enumerate() {
                                 table.row(ui, &i.to_string(), false, |row| {
-                                    row.cell(|ui| ui_kit::text(ui, tr(severity_label(*severity)), ui_kit::Text::Cell));
+                                    row.cell(|ui| ui_kit::text(ui, tr_by_id(severity_label(*severity)), ui_kit::Text::Cell));
                                     let text = line.split_once(": ").map_or(line.as_str(), |(_, text)| text);
                                     row.cell(|ui| {
                                         let response =
@@ -387,14 +401,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                     // The importer's own data: how it checked what it made, feature by feature.
                     if !shown.outline.is_empty() {
-                        ui_kit::section(ui, "import_report_importer", tr("import_report.importer_details"), true, |ui| {
+                        ui_kit::section(ui, "import_report_importer", tr!("import_report.importer_details"), true, |ui| {
                             draw_outline(ui, &shown.outline);
                         });
                     }
                     // The plugin's own wording and codes, for a bug report, folded away.
                     if !shown.report.items.is_empty() {
-                        ui_kit::section(ui, "import_report_details", tr("import_report.show_details"), false, |ui| {
-                            let columns = [ui_kit::Column::new(tr("report.description"), 1.0).flex()];
+                        ui_kit::section(ui, "import_report_details", tr!("import_report.show_details"), false, |ui| {
+                            let columns = [ui_kit::Column::new(tr!("report.description"), 1.0).flex()];
                             ui_kit::report_list(ui, "import_report_details", ui_kit::table_row_height() * 8.0, &columns, "", |ui, table| {
                                 for (i, line) in detail_lines(&shown.report).iter().enumerate() {
                                     table.row(ui, &i.to_string(), false, |row| {
@@ -410,13 +424,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 });
             }
             ui.horizontal(|ui| {
-                copy = ui_kit::icon_label_button(ui, tr("import_report.copy"), "copy", true, false).clicked();
-                save_it = ui_kit::icon_label_button(ui, tr("import_report.save"), "export_tray", true, false).clicked();
+                copy = ui_kit::icon_label_button(ui, tr!("import_report.copy"), "copy", true, false).clicked();
+                save_it = ui_kit::icon_label_button(ui, tr!("import_report.save"), "export_tray", true, false).clicked();
             });
         });
     if copy {
         ctx.copy_text(report_text(shown));
-        app.set_status(tr("import_report.copied").to_string(), false);
+        app.set_status(tr!("import_report.copied").to_string(), false);
     }
     if save_it {
         save(app);
@@ -572,5 +586,40 @@ mod tests {
         shown.open = false;
         crate::plugin_menu::choose(&mut app, "last_import_report");
         assert!(app.import_report.as_ref().is_some_and(|s| s.open), "Plugins › Last import report… opens it again");
+    }
+
+    /// Save report… says where the report went. A picked path whose name is the English
+    /// stitch diagnostic stays literal in the German status.
+    #[cfg(unix)]
+    #[test]
+    fn german_import_report_save_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        let reply = serde_json::json!({"name":"Bracket","plugin":"Sample","loss_report":{"summary":"done","items":[]}});
+        offer(&mut h.app, &reply);
+        let slot: crate::picker_test_support::Slot = Default::default();
+        crate::picker_test_support::save(&mut h.app, &slot);
+        save(&mut h.app);
+        let path = h.dir.join("Stitch result `A` remains open (boundary edges: 2).sc").to_string_lossy().into_owned();
+        *slot.borrow_mut() = Some(Some(path.clone()));
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        let status = h.app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
+        assert_eq!(status, format!("Importbericht gespeichert unter {path}"));
+        assert!(!status.contains("Das Ergebnis des Vernähens"), "{status}");
+    }
+
+    /// Save report… failing says why. An engine sentence inside the reason is translated on its
+    /// own, the way the other statuses of this window's language show one.
+    #[test]
+    fn german_import_report_save_failure_translates_an_engine_error() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let error = "Stitch result `A` remains open (boundary edges: 2).";
+        let translated = crate::i18n::tr_diagnostic(error);
+        assert_ne!(translated, error, "the sample is a known engine sentence");
+        assert_eq!(save_failed_status(error), tr!("import_report.save_failed", error = &translated));
+        assert!(save_failed_status(error).contains(&translated));
     }
 }

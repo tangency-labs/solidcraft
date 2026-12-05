@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod analysis;
+pub mod app_icon;
 mod camera;
 pub mod clear_coat;
 pub mod flakes;
@@ -43,6 +44,7 @@ pub use footprint::Footprint;
 pub use footprint::footprint;
 pub use pick::DrawnPoint;
 pub use pick::nearest_drawn_point;
+pub use pick::nearest_on_screen_segment;
 pub use raster::Canvas;
 pub use raster::render;
 pub use raster::render_picture;
@@ -60,6 +62,7 @@ pub use scene::SEE_THROUGH;
 pub use scene::Scene;
 pub use scene::SceneLine;
 pub use scene::SceneMesh;
+pub use scene::glass_alpha;
 pub use scene::png;
 pub use scene::section_hatch;
 pub use scene::section_hatch_line;

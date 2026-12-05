@@ -14,6 +14,10 @@
 //! display-only: the edge keeps its identity, stays pickable and stays in the wireframe, and its
 //! faces stay apart (pieces of one surface are [`crate::topo::seam_flags`]'s business). Unknown
 //! geometry (a station that does not evaluate) keeps its existing presentation.
+//!
+//! A drawing view's tangent edges are wider ([`tangent_joins`]): every join whose faces meet
+//! with one tangent plane (G1) at every station, a fillet's boundary included, and never an
+//! authored split.
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Loop, Shell};
 use solidcraft_geom::Mesh;
@@ -73,10 +77,31 @@ struct Join {
     /// points lie some distance off the edge's curve (measured at the station), and over that
     /// distance a normal turns by at most the distance times the surface's largest curvature.
     crease: bool,
+    /// Every station's normals agree within [`ANGLE`], whatever the curvatures (G1).
+    tangent: bool,
+}
+
+/// Per edge: smooth (G2, the shaded view leaves it out), sharp (a crease or an authored split,
+/// kept) and tangent (G1, not on an authored split: a drawing view's tangent edge).
+#[derive(Default)]
+struct Flags {
+    smooth: Vec<bool>,
+    sharp: Vec<bool>,
+    tangent: Vec<bool>,
 }
 
 pub(crate) fn flags(body: &Body, mesh: &Mesh) -> (Vec<bool>, Vec<bool>) {
-    crate::guard("smooth display edges", || Ok(classify(body, mesh, WORK))).unwrap_or_default()
+    let Flags { smooth, sharp, .. } = crate::guard("smooth display edges", || Ok(classify(body, mesh, WORK))).unwrap_or_default();
+    (smooth, sharp)
+}
+
+/// Per edge of `mesh` (the body's edges, in its record's order): whether its faces meet with one
+/// tangent plane all along it (G1, within [`ANGLE`] at every station), as a fillet's boundary or a
+/// plane tangent to a cylinder does, and it is not an authored split. These are the tangent edges
+/// a drawing view leaves out or draws as its setting says (#24560); the shaded view leaves out
+/// only the smooth (G2) ones among them. Empty where the body's geometry can't be measured.
+pub(crate) fn tangent_joins(body: &Body, mesh: &Mesh) -> Vec<bool> {
+    crate::guard("tangent drawing edges", || Ok(classify(body, mesh, WORK))).unwrap_or_default().tangent
 }
 
 /// A face ready to evaluate: its surface and the sign that turns the natural normal outward.
@@ -183,7 +208,7 @@ fn join(record: &Brep, faces: &[Option<FaceEval>], e: usize, length: f64, work: 
         return unknown;
     }
     let curve = CurveEval::new(edge.parameters()).ok();
-    let (mut measured, mut smooth, mut crease) = (false, true, false);
+    let (mut measured, mut smooth, mut crease, mut tangent) = (false, true, false, true);
     // The middles of the spans, then the two ends (`true`: an end, skipped where it says nothing).
     let middles = (0..STATIONS).map(|k| (t0 + (t1 - t0) * (k as f64 + 0.5) / STATIONS as f64, false));
     for (t, end) in middles.chain([(t0, true), (t1, true)]) {
@@ -202,6 +227,7 @@ fn join(record: &Brep, faces: &[Option<FaceEval>], e: usize, length: f64, work: 
             return unknown;
         }
         measured = true;
+        tangent &= angle <= ANGLE;
         smooth &= angle <= ANGLE && same_bend(&sa, &sb, curve.as_ref().and_then(|c| c.derivs(t)).map(|d| d.1), length);
         // How far each evaluated point lies off the edge, measured on the edge's own curve
         // (its tolerance where the curve does not evaluate).
@@ -214,7 +240,7 @@ fn join(record: &Brep, faces: &[Option<FaceEval>], e: usize, length: f64, work: 
         }
         crease |= angle > ANGLE;
     }
-    if measured { Join { smooth, crease } } else { unknown }
+    if measured { Join { smooth, crease, tangent } } else { unknown }
 }
 
 /// Do the two faces bend alike across the edge at a station (G2 there): their normal
@@ -241,21 +267,23 @@ fn same_faces(record: &Brep, mesh: &Mesh, e: usize) -> bool {
     used == listed
 }
 
-fn classify(body: &Body, mesh: &Mesh, mut work: usize) -> (Vec<bool>, Vec<bool>) {
-    let Ok(rec) = crate::native::brep_record(body) else { return (Vec::new(), Vec::new()) };
+fn classify(body: &Body, mesh: &Mesh, mut work: usize) -> Flags {
+    // Measured on solidcore's own form of the body: its faces' parameters and its edges' pcurves.
+    let Ok(rec) = crate::native::shared_brep_record(body) else { return Flags::default() };
     if rec.faces.len() > MAX_FACES || mesh.edges.len() > MAX_EDGES {
-        return (Vec::new(), Vec::new());
+        return Flags::default();
     }
     let mut split_points = 0usize;
     for line in body.split_keep() {
-        let Some(left) = work.checked_sub(line.len().saturating_add(1)) else { return (Vec::new(), Vec::new()) };
+        let Some(left) = work.checked_sub(line.len().saturating_add(1)) else { return Flags::default() };
         work = left;
-        let Some(total) = split_points.checked_add(line.len()) else { return (Vec::new(), Vec::new()) };
+        let Some(total) = split_points.checked_add(line.len()) else { return Flags::default() };
         split_points = total;
     }
     let faces = face_evals(&rec);
     let mut smooth = vec![false; mesh.edges.len()];
     let mut sharp = vec![false; mesh.edges.len()];
+    let mut tangent_joins = vec![false; mesh.edges.len()];
     // Edges of one join: the measured edges between the same faces that continue each other.
     let mut joins: Vec<usize> = Vec::new();
     // The mesh's edges are the record's, in its order.
@@ -270,9 +298,12 @@ fn classify(body: &Body, mesh: &Mesh, mut work: usize) -> (Vec<bool>, Vec<bool>)
         } else {
             joins.push(current);
             let length: f64 = line.windows(2).map(|w| if let [a, b] = w { a.dist(*b) } else { 0. }).sum();
-            let Join { smooth: tangent, crease } =
+            let Join { smooth: g2, crease, tangent } =
                 if length > 0. && length.is_finite() { join(&rec, &faces, current, length, &mut work) } else { Join::default() };
-            if let (true, Some(flag)) = (tangent, smooth.get_mut(current)) {
+            if let (true, Some(flag)) = (g2, smooth.get_mut(current)) {
+                *flag = true;
+            }
+            if let (true, Some(flag)) = (tangent, tangent_joins.get_mut(current)) {
                 *flag = true;
             }
             crease.then(|| sharp.get_mut(current)).flatten()
@@ -285,7 +316,7 @@ fn classify(body: &Body, mesh: &Mesh, mut work: usize) -> (Vec<bool>, Vec<bool>)
         }
     }
     whole_joins(&rec, &joins, &mut smooth, work);
-    (smooth, sharp)
+    Flags { smooth, sharp, tangent: tangent_joins }
 }
 
 /// One verdict for each join, however the B-rep splits it: the edges in `measured` between the
@@ -400,7 +431,7 @@ mod tests {
         let holed = crate::trim(&sheet, &tool, Vec3::new(9., 9., 0.)).unwrap();
         assert!(crate::native::brep_record(&holed).unwrap().edges.iter().any(|e| e.vertices[0] == e.vertices[1]), "a closed edge");
         let mesh = holed.mesh(&crate::MeshTolerance::chord(0.02)).unwrap();
-        let (smooth, sharp) = classify(&holed, &mesh, WORK);
+        let Flags { smooth, sharp, .. } = classify(&holed, &mesh, WORK);
         assert_eq!((smooth.len(), sharp.len()), (mesh.edges.len(), mesh.edges.len()));
     }
 
@@ -441,7 +472,7 @@ mod tests {
         let mut unknown = mesh.clone();
         unknown.edge_faces[index].push(999);
         assert!(!flags(&body, &unknown).0[index]);
-        assert!(classify(&body, &mesh, 0).0.iter().all(|f| !*f));
+        assert!(classify(&body, &mesh, 0).smooth.iter().all(|f| !*f));
     }
 
     /// A G2 corner patch's sides are G2 to their rounds except near the faces they end on: each

@@ -371,7 +371,7 @@ fn run_rust(i: &Inputs) -> Result<Output, HarnessError> {
                 // the port's bound on the surface cache tree (`MAX_SUBDIVISION_NODES`),
                 // reached through the face's trimmed surface cache that `EvaluateBinormal`
                 // builds; upstream subdivides on (no fixture reaches it since the bound
-                // became 2^22; plan/findings.md, surface.surface_cache_p3)
+                // became 2^22; finding surface.surface_cache_p3)
                 SolidError::InvalidInput { operation, reason }
                     if operation == SUBDIVIDE_OP && reason.contains("MAX_SUBDIVISION_NODES") =>
                 {

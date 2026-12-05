@@ -20,6 +20,7 @@ const COLORS: crate::preview::Colors = crate::preview::Colors {
     cut_tint: true,
     replaced_ghost: true,
     glass_new: false,
+    wireframe: false,
 };
 
 /// A grounded plate (100 x 100 x 10, top at z 10) and a 20 mm block above it at (30, 40, 50).
@@ -164,7 +165,7 @@ fn the_status_line_reads_the_preview() {
     let block = occ(&app, "Block:1");
     app.preview.placed = Some(json!({"dof": [{"occurrence": block, "dof": 3}], "conflicts": []}));
     let (text, out) = shown(&mut app);
-    let want = solidcraft_ui_text::format("constrain.dof", &[("part", "Block:1"), ("count", "3")]);
+    let want = tr!("constrain.dof", part = "Block:1", count = "3");
     assert!(text.contains(&want), "{text:?}");
     let line = crate::test_support::text_shapes(&out).find(|t| t.galley.text() == want).unwrap();
     let at = line.galley.rect.translate(line.pos.to_vec2());
@@ -173,7 +174,7 @@ fn the_status_line_reads_the_preview() {
     // Nothing previewed: the saved design, where the block is free.
     app.preview.placed = None;
     let (text, _) = shown(&mut app);
-    let free = solidcraft_ui_text::format("constrain.dof", &[("part", "Block:1"), ("count", "6")]);
+    let free = tr!("constrain.dof", part = "Block:1", count = "6");
     assert!(text.contains(&free), "{text:?}");
     // A conflict names the other constraint.
     app.preview.placed = Some(json!({"dof": [], "conflicts": [{"joint": 999, "name": "Other", "why": "off"}]}));
@@ -288,7 +289,7 @@ fn a_datum_reference_names_its_part() {
     assert_eq!(r.parts, [occ(&app, "Plate:1"), occ(&app, "Block:1")]);
     let (text, _) = shown(&mut app);
     assert!(text.iter().any(|t| t.starts_with("Mate1")), "the rule between them is listed: {text:?}");
-    let block = solidcraft_ui_text::format("constrain.dof", &[("part", "Block:1"), ("count", "3")]);
+    let block = tr!("constrain.dof", part = "Block:1", count = "3");
     assert!(text.contains(&block), "{text:?}");
 }
 
@@ -377,8 +378,10 @@ fn center_mode_accepts_a_round_face_and_restores_ordinary_picking_when_switched_
     app.run("component.activate", json!({"component": "root"})).unwrap();
     let (Asm::Constrain(mut f), mut inputs) = start(&app).unwrap() else { panic!("the Constrain form") };
     let mut active = 0;
+    let round = face(&app, Vec3::new(124., 20., 5.));
+    inputs[0].items.push(round.clone());
     f.center = true;
-    sync_inputs(&app, &f, &mut inputs, &mut active);
+    switch_inputs(&app, &mut f, &mut inputs, &mut active, (false, false));
     assert_eq!(inputs.iter().map(|i| i.accept).collect::<Vec<_>>(), [PLANAR_FACES, PLANAR_FACES, SNAPS]);
     for (input, point) in inputs.iter_mut().zip([[0., 20., 5.], [100., 20., 5.], [124., 20., 5.]]) {
         input.items.push(face(&app, Vec3::from(point)));
@@ -393,15 +396,20 @@ fn center_mode_accepts_a_round_face_and_restores_ordinary_picking_when_switched_
     let dof = report["dof"].as_array().unwrap().iter().find(|d| d["occurrence"] == pin).unwrap();
     assert_eq!(dof["dof"], 4);
     f.center_pair = true;
-    sync_inputs(&app, &f, &mut inputs, &mut active);
+    switch_inputs(&app, &mut f, &mut inputs, &mut active, (true, false));
     assert_eq!(inputs.len(), 4);
     assert_eq!(active, 2, "the cylinder is not a planar face");
     assert!(inputs[2].items.is_empty());
     assert!(commands(&app, &f, &inputs).is_err());
     f.center = false;
-    sync_inputs(&app, &f, &mut inputs, &mut active);
+    switch_inputs(&app, &mut f, &mut inputs, &mut active, (true, true));
+    assert_eq!(inputs[0].items.as_slice(), std::slice::from_ref(&round), "the ordinary pick survives the planar modes");
     assert_eq!(inputs.iter().map(|i| (i.label, i.accept)).collect::<Vec<_>>(), [("Reference 1", SNAPS), ("Reference 2", SNAPS)]);
     assert!(active < inputs.len());
+    f.center = true;
+    f.center_pair = false;
+    switch_inputs(&app, &mut f, &mut inputs, &mut active, (false, true));
+    assert_eq!(inputs[2].items, [round], "the center-by-reference draft also survives");
 }
 
 /// The moving part is the one the engine moves: the second reference, or the first when the rule

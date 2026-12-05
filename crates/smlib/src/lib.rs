@@ -33,6 +33,7 @@ pub use measure::PointClass;
 pub use ops::Blend;
 pub use ops::BooleanOp;
 pub use ops::ChamferSecond;
+pub use ops::EdgeTurn;
 pub use ops::Hole;
 pub use ops::HoleEdge;
 pub use ops::MAX_POINTS;
@@ -82,8 +83,9 @@ pub enum Error {
     SetbackTooShort { least: f64, at: Option<[f64; 3]>, builds: bool },
     /// A shell, offset or thicken whose wall is thicker than a face curves: the face's offset
     /// folds (solidcore's `OffsetFailure::Folds`). The largest wall that works,
-    /// when solidcore names one.
-    WallFolds { largest: Option<f64> },
+    /// when solidcore names one, and a point of the face where the fold is proved, when it
+    /// gives one.
+    WallFolds { largest: Option<f64>, at: Option<[f64; 3]> },
     /// SMLib cannot build this operation exactly.
     Unsupported,
     /// A draft refused by the kernel whose drafted face would cut through a face it does not
@@ -100,6 +102,9 @@ pub enum Error {
     /// A blend's edges meet at a vertex of a kind no SMLib blend corner handles yet: solidcore's
     /// reason and the vertex's point, where it notes them.
     CornerUnsupported { why: Option<String>, at: Option<[f64; 3]> },
+    /// A blend whose edge touches another edge of a face beside it tangentially at `at`, where
+    /// that face narrows to a point, so no blend of any size fits there (#16404).
+    FaceClosesToPoint { at: Option<[f64; 3]> },
     /// A swept turn ([`Turn::Swept`]) solidcore does not build at the corner `at`: `room` where
     /// no radius builds it (a sharp concave side edge between the rounds, solidcore's `NoRoom`),
     /// else not supported there (`CornerUnsupported`: unequal or variable rounds, a corner of
@@ -160,6 +165,14 @@ pub enum Error {
 pub use solidcore_ops::FitKind;
 pub use solidcore_ops::RoomReason;
 
+impl Error {
+    /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a
+    /// union can be retried in reverse order or on rebuilt native operands.
+    pub(crate) fn is_radial_sector_failure(&self) -> bool {
+        matches!(self, Error::Solidcore(msg) if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use"))
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -201,7 +214,7 @@ impl std::fmt::Display for Error {
                     write!(f, ": solidcore's corner needs a setback of at least {least}")
                 }
             }
-            Error::WallFolds { largest } => {
+            Error::WallFolds { largest, .. } => {
                 write!(f, "the wall is thicker than a face curves, so the face's offset folds")?;
                 match largest {
                     Some(w) => write!(f, "; the largest wall that works is {w}"),
@@ -222,6 +235,13 @@ impl std::fmt::Display for Error {
                     write!(f, ": {why}")?;
                 }
                 Ok(())
+            }
+            Error::FaceClosesToPoint { at } => {
+                write!(f, "a face beside the blend's edge narrows to a point")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, ", where the edge touches another edge of that face tangentially, so no blend of any size fits there")
             }
             Error::TurnRefused { why, at, .. } => {
                 write!(f, "the swept corner is not built")?;
@@ -255,6 +275,8 @@ impl std::fmt::Display for Error {
             Error::Solidcore(e) => write!(f, "solidcore: {e}"),
             Error::Refused(e) => write!(f, "{e}"),
             Error::Rejected { operation, reason } => write!(f, "SMLib rejected the input: {reason} ({operation})"),
+            // (#26460) a refusal with no kernel detail is said alone, with no separator after it
+            Error::RefusedWithDiagnostic { refusal, diagnostic } if diagnostic.is_empty() => write!(f, "{refusal}"),
             Error::RefusedWithDiagnostic { refusal, diagnostic } => write!(f, "{refusal}: {diagnostic}"),
             Error::Internal(e) => write!(f, "solidcore failed internally in {e}"),
             Error::Unported(what) => write!(f, "not supported yet: {what}"),

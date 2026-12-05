@@ -13,7 +13,7 @@
 //! with [`GpuMesh::indices`]; nothing comes back to the CPU.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use solidcore_tess::Mesh;
 use solidcore_tess::TessPlan;
@@ -52,13 +52,16 @@ pub fn depth_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 /// web) and the offscreen ones ([`depth_features`]).
 pub const INDIRECT_DRAWS: wgpu::Features = wgpu::Features::INDIRECT_FIRST_INSTANCE;
 
-/// The window device's request on `adapter`: egui-wgpu's own (`base`) with two targeted changes.
+/// The window device's request on `adapter`: egui-wgpu's own (`base`) with targeted changes.
 /// - Limits: only an adapter that can't meet `base`'s limits gets them lowered to what it offers.
 ///   Older drivers (Debian 11's Mesa 20.3: 2 colour attachments where wgpu's defaults ask for 8)
 ///   were refused a device, so no window opened (#22158). Every other adapter keeps `base`'s
 ///   limits exactly.
 /// - Features: `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES` where the adapter has it, so the scene
-///   can use the 2x and 8x sample counts the adapter supports (WebGPU only guarantees 1x and 4x).
+///   can use the 2x and 8x sample counts the adapter supports (WebGPU only guarantees 1x and 4x),
+///   and [`FLOAT_DEPTH_STENCIL`] (`DEPTH32FLOAT_STENCIL8`) where the adapter has it, so close
+///   perspective views of large assemblies keep 32-bit float reversed-depth precision instead of
+///   falling back to 24-bit standard depth.
 pub fn window_device_request(adapter: &wgpu::Adapter, base: wgpu::DeviceDescriptor<'static>) -> wgpu::DeviceDescriptor<'static> {
     let offered = adapter.limits();
     let required_limits = if base.required_limits.check_limits(&offered) {
@@ -66,7 +69,8 @@ pub fn window_device_request(adapter: &wgpu::Adapter, base: wgpu::DeviceDescript
     } else {
         base.required_limits.clone().or_worse_values_from(&offered)
     };
-    let required_features = base.required_features | (adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    let required_features =
+        base.required_features | (adapter.features() & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES | FLOAT_DEPTH_STENCIL));
     wgpu::DeviceDescriptor { required_limits, required_features, ..base }
 }
 
@@ -91,8 +95,29 @@ fn popped(f: impl std::future::Future<Output = Option<wgpu::Error>>) -> Option<w
 }
 
 /// Error scopes catching what GPU work may raise (popped by [`caught`]).
-fn error_scopes(device: &wgpu::Device) -> [wgpu::ErrorScopeGuard; 3] {
-    [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f))
+fn error_scopes(device: &wgpu::Device) -> ErrorScopes {
+    ErrorScopes(
+        [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f)).into(),
+    )
+}
+
+/// Error scopes that pop last-pushed first however they end: popped by [`caught`], or dropped by
+/// an early return (`?`). wgpu panics on a scope popped out of order, and an array of guards drops
+/// first-pushed first, so a refused buffer between push and pop failed the whole command, a
+/// save included (#24983).
+struct ErrorScopes(Vec<wgpu::ErrorScopeGuard>);
+
+impl ErrorScopes {
+    /// The scopes, last-pushed first; none are left to pop on drop.
+    fn take(&mut self) -> impl Iterator<Item = wgpu::ErrorScopeGuard> {
+        std::mem::take(&mut self.0).into_iter().rev()
+    }
+}
+
+impl Drop for ErrorScopes {
+    fn drop(&mut self) {
+        self.take().for_each(drop);
+    }
 }
 
 /// The error to report from several that scopes caught: running out of memory when any scope
@@ -119,8 +144,10 @@ pub fn describe_error(error: &wgpu::Error) -> String {
 }
 
 /// The error the scopes caught ([`preferred_error`]), described.
-fn caught(scopes: [wgpu::ErrorScopeGuard; 3]) -> Option<String> {
-    preferred_error(scopes.into_iter().rev().filter_map(|scope| popped(scope.pop()))).as_ref().map(describe_error)
+fn caught(mut scopes: ErrorScopes) -> Option<String> {
+    // All popped before choosing, so none is left to drop out of order.
+    let errors: Vec<_> = scopes.take().filter_map(|scope| popped(scope.pop())).collect();
+    preferred_error(errors).as_ref().map(describe_error)
 }
 
 /// As `create_buffer_init`, without its panic when the device refuses the buffer (out of memory,
@@ -175,7 +202,8 @@ pub fn buffer_write(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, con
 /// crate: DXC from the `dxcompiler.dll` beside the program, by its full path, else FXC.
 /// wgpu's own `auto` loads `dxcompiler.dll` by name, so Windows takes the first one on `PATH`,
 /// whichever program put it there, and DXC 1.8.2505 from such folders (Obsidian's, NVIDIA SDK
-/// Manager's) crashed every start. `WGPU_DX12_COMPILER=dxc` still loads it that way. Looked up
+/// Manager's) crashed every start. On Windows explicit dynamic DXC choices use the same
+/// bundle check, including its companion `dxil.dll`, rather than searching PATH. Looked up
 /// once: neither the variable nor the program's folder changes while the app runs.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dx12_compiler() -> wgpu::Dx12Compiler {
@@ -187,7 +215,13 @@ pub fn dx12_compiler() -> wgpu::Dx12Compiler {
 /// program, if there is one.
 #[cfg(not(target_arch = "wasm32"))]
 fn dx12_compiler_for(setting: Option<&str>, beside_program: Option<std::path::PathBuf>) -> wgpu::Dx12Compiler {
-    match setting.map(str::parse::<wgpu::Dx12Compiler>) {
+    let parsed = setting.map(str::parse::<wgpu::Dx12Compiler>);
+    // Even an explicit dynamic compiler must not opt Windows back into DLL search by name.
+    #[cfg(target_os = "windows")]
+    if matches!(&parsed, Some(Ok(wgpu::Dx12Compiler::DynamicDxc { .. }))) {
+        return dx12_compiler_for(None, beside_program);
+    }
+    match parsed {
         Some(Ok(wgpu::Dx12Compiler::Auto) | Err(_)) | None => match beside_program.as_deref().and_then(std::path::Path::to_str) {
             Some(dxc_path) => wgpu::Dx12Compiler::DynamicDxc { dxc_path: dxc_path.to_string() },
             None => wgpu::Dx12Compiler::Fxc,
@@ -200,8 +234,18 @@ fn dx12_compiler_for(setting: Option<&str>, beside_program: Option<std::path::Pa
 #[cfg(not(target_arch = "wasm32"))]
 fn dxc_beside_program() -> Option<std::path::PathBuf> {
     let program = std::env::current_exe().ok()?;
-    let dll = program.parent()?.join("dxcompiler.dll");
-    dll.is_file().then_some(dll)
+    bundled_dxc(program.parent()?, std::path::Path::is_file, cfg!(target_os = "windows"))
+}
+
+/// Pure bundle selection: no working directory or PATH lookup, and an incomplete Windows
+/// bundle cannot supply a compiler. The caller provides the file probe for deterministic tests.
+#[cfg(not(target_arch = "wasm32"))]
+fn bundled_dxc(dir: &std::path::Path, is_file: impl Fn(&std::path::Path) -> bool, windows: bool) -> Option<std::path::PathBuf> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    let dll = dir.join("dxcompiler.dll");
+    (is_file(&dll) && (!windows || is_file(&dir.join("dxil.dll")))).then_some(dll)
 }
 
 /// wgpu's instance settings from the environment, with the D3D12 shader compiler chosen here

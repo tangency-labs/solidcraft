@@ -17,12 +17,9 @@ pub const MAX_COMPONENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JSON_BYTES: usize = 1024 * 1024;
 /// An importer's component may be larger: a real converter measured 28 to 42 MB (RFC 0002).
 pub const MAX_IMPORTER_COMPONENT_BYTES: usize = 64 * 1024 * 1024;
-/// The most one `source.read` or `design.write` call moves.
+/// The most one `source.read` or `design.write` call moves. An import as a whole has no byte
+/// limit: the file the user chose is read, and the design written, whatever their size.
 pub const MAX_IMPORT_CHUNK_BYTES: usize = 1024 * 1024;
-/// The most an importer reads in one call: the file being imported and the files beside it.
-pub const MAX_IMPORT_INPUT_BYTES: u64 = 1024 * 1024 * 1024;
-/// The largest design an importer may write.
-pub const MAX_IMPORT_DESIGN_BYTES: usize = 256 * 1024 * 1024;
 /// The largest file an exporter may return (RFC 0015 §4: 256 MiB output).
 pub const MAX_EXPORT_FILE_BYTES: usize = 256 * 1024 * 1024;
 /// Default host deadline ceilings; users may approve larger guest compute budgets.
@@ -42,6 +39,7 @@ pub const MAX_MEMORY_MIB: usize = 4096;
 /// The user's Max plugin fuel remains the default for packages without an approval.
 pub const MAX_APPROVED_FUEL: u64 = 10_000_000_000_000;
 
+pub mod screen;
 pub mod shader;
 pub mod theme;
 
@@ -170,8 +168,8 @@ pub enum HostError {
     #[error("{}", over_ceiling(limit, *requested, *allowed))]
     OverCeiling { limit: String, requested: u64, allowed: u64 },
     /// The plugin ran into one of its budgets and was stopped. `limit` is `fuel`, `memory_mib`,
-    /// `host_calls`, `deadline_ms` or `stack_kib` (the manifest's own budgets) or `design_mib` (the most an
-    /// importer may hand over); `allowed` is that budget, in its unit.
+    /// `host_calls`, `deadline_ms` or `stack_kib` (the manifest's own budgets); `allowed` is that budget,
+    /// in its unit. An import the user started has only the memory budget, at the Wasm32 maximum.
     #[error("{}", exhausted(limit, *allowed))]
     Exhausted { limit: String, allowed: u64 },
 }
@@ -200,6 +198,9 @@ fn over_ceiling(limit: &str, requested: u64, allowed: u64) -> String {
 fn exhausted(limit: &str, allowed: u64) -> String {
     match limit {
         "fuel" => format!("used all {allowed} fuel it asks for and was stopped"),
+        "memory_mib" if allowed >= MAX_MEMORY_MIB as u64 => {
+            format!("needed more than {} GiB of memory, the most a 32-bit WebAssembly plugin can address, and was stopped", allowed / 1024)
+        }
         "memory_mib" => format!("needed more than the {allowed} MiB of memory it asks for and was stopped"),
         "deadline_ms" if allowed == 0 => "ran longer than its time limit and was stopped".into(),
         "deadline_ms" => format!(
@@ -209,7 +210,6 @@ fn exhausted(limit: &str, allowed: u64) -> String {
             "used all {allowed} host calls it asks for and was stopped; raise runtime.limits.host_calls and, if needed, Max plugin host calls in Preferences > Plugins (max_host_calls in --plugin-limits)"
         ),
         "stack_kib" => format!("ran out of its {allowed} KiB stack and was stopped"),
-        "design_mib" => format!("made a design larger than {allowed} MiB, the most an importer may hand over"),
         _ => format!("went over its {limit} limit of {allowed} and was stopped"),
     }
 }
@@ -226,6 +226,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("formats", (0, 2)),
     ("forms", (0, 1)),
     ("host", (0, 1)),
+    ("screen", (0, 1)),
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
     ("themes", (0, 1)),
@@ -407,6 +408,11 @@ pub trait PluginHost {
     /// Host-side notification of importer preparation and conversion. Not a guest capability.
     fn importer_stage(&mut self, _plugin: &str, _preparing: bool) {}
 
+    /// What a command entry that finished used of its budgets. Called once, after the entry
+    /// returned valid JSON and before the transaction commits. Not a guest capability; hosts
+    /// that do not report it need not implement it.
+    fn run_usage(&mut self, _usage: RunUsage) {}
+
     /// Request a populated form. Programs refuse; interactive hosts defer opening until success.
     fn open_form(&mut self, entry: &str, _params: &Value) -> Result<()> {
         Err(HostError::InteractiveRequired { entry: entry.into() })
@@ -446,6 +452,10 @@ pub trait PluginHost {
     fn granted_folders(&self) -> Vec<FileGrant>;
     /// Read-only roots for annotated entry fields, already authorised by the app for this call.
     /// Names are property keys, not install-time permission names. No grants by default.
+    /// Ask the trusted interactive host for this import's neighboring files. Headless hosts refuse.
+    fn request_import_folder(&mut self) -> Result<bool> {
+        Ok(false)
+    }
     fn granted_input_folders(&self) -> Vec<FileGrant> {
         Vec::new()
     }
@@ -498,6 +508,13 @@ pub trait PluginHost {
         Err(HostError::PermissionDenied { permission: "storage: this app keeps no plugin data".into() })
     }
     fn is_cancelled(&self) -> bool {
+        false
+    }
+    /// Tests only (feature `test-support`): `true` stops the clock this call's time limit
+    /// (`deadline_ms`) reads, so how busy the machine is cannot change a test's result. Fuel,
+    /// memory and call counts still stop the plugin. The app's hosts never stop it.
+    #[cfg(feature = "test-support")]
+    fn time_limit_clock_stopped(&self) -> bool {
         false
     }
     /// Opens `design`, a design file an importer made, in a private session apart from every open
@@ -578,6 +595,29 @@ impl HostLimits {
         }
         Ok(())
     }
+}
+
+/// What one finished run used of its budgets, each beside the limit the run had.
+/// Every budget of `runtime.limits` has its pair of figures here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct RunUsage {
+    /// Fuel the guest's code used.
+    pub fuel_consumed: u64,
+    /// The run's fuel budget (`runtime.limits.fuel`, under the user's ceiling).
+    pub fuel_limit: u64,
+    /// Host calls the guest made.
+    pub host_calls: u64,
+    /// The run's host-call budget.
+    pub host_calls_limit: u64,
+    /// The largest size the guest's memory reached, in bytes.
+    pub memory_peak_bytes: u64,
+    /// The run's memory budget (`runtime.limits.memory_mib`), in bytes.
+    pub memory_limit_bytes: u64,
+    /// The time the guest's own code ran, in whole milliseconds. Time inside host calls does
+    /// not count, as for the deadline.
+    pub running_ms: u64,
+    /// The run's deadline for that time, in milliseconds.
+    pub deadline_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -706,6 +746,15 @@ impl EntryKind {
     }
 }
 
+/// What an export slot returns through `export-file`: one file, or a zip of relative paths.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportOutput {
+    #[default]
+    File,
+    Files,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(from = "EntryDeclaration")]
 pub struct Entry {
@@ -726,6 +775,8 @@ pub struct Entry {
     /// then show the options, so they can match it. Absent or false shows the options first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file_first: bool,
+    /// Export slots returning multiple files return a zip archive of relative paths.
+    pub output: ExportOutput,
     pub effect: Effect,
     /// The entry's options, as an object schema. A format slot's options are drawn as a form
     /// before the import or export.
@@ -747,6 +798,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Whether the entry's dialog may preview it: false when the root input schema says
+    /// `"x-solidcraft-preview": false`, for an entry whose result is not in the design (it saves
+    /// a file or a setting), so a preview has nothing to show.
+    pub fn offers_preview(&self) -> bool {
+        self.input_schema.get("x-solidcraft-preview") != Some(&Value::Bool(false))
+    }
     /// Whether this importer claims `path`'s extension (ignoring case).
     pub fn claims(&self, path: &Path) -> bool {
         self.kind == EntryKind::Importer && self.has_extension_of(path)
@@ -781,6 +838,8 @@ struct DeclaredEntry {
     needs_plugin_data: bool,
     #[serde(default)]
     file_first: bool,
+    #[serde(default)]
+    output: ExportOutput,
     /// A command's effect is `edit` unless it says `read`; an exporter's is `read`; an importer's is
     /// `open`. An importer that says `edit` (the only effect it could state before `open` existed)
     /// still opens a new design.
@@ -811,6 +870,7 @@ impl From<EntryDeclaration> for Entry {
                 label: String::new(),
                 needs_plugin_data: false,
                 file_first: false,
+                output: ExportOutput::File,
                 effect: Effect::Edit,
                 input_schema: empty_input_schema(),
                 input_property_order: BTreeMap::new(),
@@ -826,6 +886,7 @@ impl From<EntryDeclaration> for Entry {
                 label: value.label.trim().to_string(),
                 needs_plugin_data: value.needs_plugin_data,
                 file_first: value.file_first,
+                output: value.output,
                 effect: match (value.kind, value.effect) {
                     (EntryKind::Importer, None | Some(Effect::Edit)) => Effect::Open,
                     (_, Some(effect)) => effect,
@@ -881,6 +942,11 @@ pub struct Manifest {
     /// Colour themes for the theme picker (`themes@0.1`); a plugin may ship themes and no runtime.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub themes: Vec<theme::ThemeDecl>,
+    /// A live screen drawn by one of the plugin's shaders alone, no runtime (`screen@0.1` and
+    /// `shaders@0.2`): `shader` names a `"kind": "screen"` shader, which draws its picture at
+    /// `rate_hz`. A screen with frames is `runtime.screen` instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<screen::ScreenSpec>,
     /// Where newer versions are published. SolidCraft before 0.49 refuses the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates: Option<Updates>,
@@ -954,6 +1020,10 @@ pub struct RuntimeManifest {
     /// Static panel declarations listed before the plugin is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<ui::Declarations>,
+    /// A live screen (capability `screen@0.1`): the component is world `screen-plugin`, and the
+    /// runtime declares no entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<screen::ScreenSpec>,
 }
 
 /// A plugin's opt-in ribbon button and the entries its menu lists, in order.
@@ -984,7 +1054,13 @@ impl RuntimeManifest {
     }
     /// The largest component this runtime may ship: a format converter may be larger.
     pub fn max_component_bytes(&self) -> usize {
-        if self.is_importer() || self.is_exporter() { MAX_IMPORTER_COMPONENT_BYTES } else { MAX_COMPONENT_BYTES }
+        if self.is_importer() || self.is_exporter() {
+            MAX_IMPORTER_COMPONENT_BYTES
+        } else if self.screen.is_some() {
+            screen::MAX_COMPONENT_BYTES
+        } else {
+            MAX_COMPONENT_BYTES
+        }
     }
     /// The importer entry that claims `path`'s extension, if any.
     pub fn importer_for(&self, path: &Path) -> Option<&Entry> {
@@ -993,6 +1069,21 @@ impl RuntimeManifest {
     pub fn validate(&self) -> Result<()> {
         if !valid_id(self.module.strip_suffix(".wasm").unwrap_or("")) {
             return Err(invalid("runtime.module", "must be one lowercase .wasm file name"));
+        }
+        if let Some(screen) = &self.screen {
+            // A screen runs no entries and no app commands: it only draws what it is asked to.
+            if !self.entries.is_empty() || !self.commands.is_empty() || self.ui.is_some() || !self.listeners.is_empty() {
+                return Err(invalid("runtime.screen", "a screen plugin declares no entries, commands, panels or listeners"));
+            }
+            if !self.permissions.files.is_empty() || !self.permissions.command_groups.is_empty() || self.permissions.input_folder {
+                return Err(invalid(
+                    "runtime.permissions",
+                    "a screen reads only the file the user picks for it; it asks for no folders or command groups",
+                ));
+            }
+            screen.validate()?;
+            self.limits.validate()?;
+            return Ok(());
         }
         if self.entries.is_empty() || self.entries.len() > 32 {
             return Err(invalid("runtime.entries", format!("declares {} entries; a plugin has 1 to 32", self.entries.len())));
@@ -1026,6 +1117,9 @@ impl RuntimeManifest {
                 && order.as_str() != Some("declared")
             {
                 return Err(invalid(format!("{field}.x-solidcraft-field-order"), "must be \"declared\" when present"));
+            }
+            if entry.input_schema.get("x-solidcraft-preview").is_some_and(|preview| preview != &Value::Bool(false)) {
+                return Err(invalid(format!("{field}.x-solidcraft-preview"), "must be false when present"));
             }
             layout::validate(&entry.input_schema, &field)?;
             validate_list_inputs(&entry.input_schema, &field)?;
@@ -1146,6 +1240,9 @@ fn validate_kind(runtime: &RuntimeManifest, entry: &Entry) -> Result<()> {
     if !entry.label.is_empty() && !plain(&entry.label, 80) {
         return Err(invalid(format!("{field}.label"), "a slot's label is 1..80 printable characters"));
     }
+    if entry.output == ExportOutput::Files && entry.kind != EntryKind::Exporter {
+        return Err(invalid(format!("{field}.output"), "only an export slot returns files"));
+    }
     if entry.needs_plugin_data && entry.kind != EntryKind::Exporter {
         return Err(invalid(format!("{field}.needs_plugin_data"), "only an export slot reads the design's plugin data"));
     }
@@ -1171,7 +1268,7 @@ fn validate_kind(runtime: &RuntimeManifest, entry: &Entry) -> Result<()> {
                 (1..=16).contains(&bytes.len())
                     && bytes.first().copied().is_some_and(is_alnum)
                     && bytes.last().copied().is_some_and(is_alnum)
-                    && bytes.iter().all(|&c| is_alnum(c) || c == b'_')
+                    && bytes.iter().all(|&c| is_alnum(c) || matches!(c, b'_' | b'-'))
             };
             if entry.extensions.is_empty() || entry.extensions.len() > MAX_EXTENSIONS || !entry.extensions.iter().all(|e| valid(e) && seen.insert(e))
             {
@@ -1421,6 +1518,18 @@ pub fn parse_manifest_for(text: &[u8], folder: &str, app: &str) -> Result<Manife
 /// [`parse_manifest_for`], using an explicit host semantic version. The minimum host version is
 /// checked before unknown fields, legacy API declarations or capability support.
 pub fn parse_manifest_for_version(text: &[u8], folder: &str, app: &str, host_version: &str) -> Result<Manifest> {
+    parse_manifest_with_layouts(text, folder, app, host_version, |file| Err(invalid(format!("layout {file}"), "a package file reader is required")))
+}
+
+/// Parse a package manifest, resolving panel layout files before validation. The reader must
+/// refuse links and paths outside the package and bound its read to `ui::MAX_LAYOUT_FILE_BYTES`.
+pub fn parse_manifest_with_layouts(
+    text: &[u8],
+    folder: &str,
+    app: &str,
+    host_version: &str,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<Manifest> {
     if text.len() > MAX_MANIFEST_BYTES {
         return Err(HostError::LimitExceeded { limit: "manifest size exceeds 64 KiB".into() });
     }
@@ -1459,10 +1568,9 @@ pub fn parse_manifest_for_version(text: &[u8], folder: &str, app: &str, host_ver
     }
     // Shared field definitions are inlined first; a manifest without them keeps its exact
     // deserialization (and error positions).
-    let expanded = match parsed.as_mut().map(schema_refs::expand).transpose()? {
-        Some(true) => parsed,
-        _ => None,
-    };
+    let layout_files = parsed.as_mut().map(|value| ui::resolve_layout_files(value, &mut read)).transpose()?.unwrap_or_default();
+    let schemas_expanded = parsed.as_mut().map(schema_refs::expand).transpose()?.unwrap_or(false);
+    let expanded = if schemas_expanded || !layout_files.is_empty() { parsed } else { None };
     let mut manifest: Manifest = match expanded {
         Some(mut value) => {
             schema_order::take_orders(&mut value);
@@ -1516,8 +1624,19 @@ pub fn parse_manifest_for_version(text: &[u8], folder: &str, app: &str, host_ver
             }
         } else if granted.iter().any(|capability| capability.starts_with("evaluate@")) {
             return Err(invalid("capabilities", "evaluate checks an importer's result: only an importer (formats) asks for it"));
+        } else if runtime.screen.is_some() {
+            if !manifest.capabilities.iter().any(|capability| capability.starts_with("screen@")) {
+                return Err(invalid("capabilities", "a screen needs the screen capability: \"capabilities\": [\"screen@0.1\"]"));
+            }
         } else if !manifest.capabilities.iter().any(|capability| capability.starts_with("commands@")) {
             return Err(invalid("capabilities", "a plugin with a runtime needs the commands capability: \"capabilities\": [\"commands@0.1\"]"));
+        }
+        if let Some(ui) = &runtime.ui {
+            for (index, file) in &layout_files {
+                if let Some(panel) = ui.panels.get(*index) {
+                    panel.layout.validate(runtime).map_err(|e| invalid(format!("layout {file}"), e.to_string()))?;
+                }
+            }
         }
         runtime.validate()?;
     }
@@ -1527,6 +1646,7 @@ pub fn parse_manifest_for_version(text: &[u8], folder: &str, app: &str, host_ver
         return Err(invalid("runtime.listeners", "design listeners require capability design@0.1"));
     }
     check_storage(&manifest)?;
+    check_screens(&manifest)?;
     let has_ui = manifest.capabilities.iter().any(|cap| cap.starts_with("ui@"));
     if has_ui && manifest.runtime.as_ref().is_none_or(RuntimeManifest::is_importer) {
         return Err(invalid("capabilities", "ui requires a command plugin runtime"));
@@ -1566,6 +1686,38 @@ pub fn parse_manifest_for_version(text: &[u8], folder: &str, app: &str, host_ver
         return Err(invalid("themes", "the themes capability needs at least one theme"));
     }
     Ok(manifest)
+}
+
+/// A manifest's screens (`screen@0.1`): one, with frames (`runtime.screen`) or drawn by a shader
+/// alone (`screen`), and the shader each names is one of its own screen shaders.
+fn check_screens(manifest: &Manifest) -> Result<()> {
+    let with_frames = manifest.runtime.as_ref().and_then(|runtime| runtime.screen.as_ref());
+    let asks = manifest.capabilities.iter().any(|capability| capability.starts_with("screen@"));
+    if asks && with_frames.is_none() && manifest.screen.is_none() {
+        return Err(invalid("runtime.screen", "screen@0.1 needs a runtime.screen declaration, or a screen drawn by a shader"));
+    }
+    if let Some(alone) = &manifest.screen {
+        if !asks {
+            return Err(invalid("capabilities", "a screen needs the screen capability: \"capabilities\": [\"screen@0.1\", \"shaders@0.2\"]"));
+        }
+        if with_frames.is_some() {
+            return Err(invalid("screen", "a plugin has one screen: runtime.screen draws frames, screen a shader alone"));
+        }
+        if alone.shader.is_none() {
+            return Err(invalid("screen.shader", "a screen without a runtime is drawn by one of the plugin's screen shaders: name it"));
+        }
+        if alone.file.is_some() {
+            return Err(invalid("screen.file", "only a screen with a runtime reads a file"));
+        }
+        alone.validate_at("screen")?;
+    }
+    for (field, spec) in [("runtime.screen.shader", with_frames), ("screen.shader", manifest.screen.as_ref())] {
+        let Some(id) = spec.and_then(|spec| spec.shader.as_ref()) else { continue };
+        if !manifest.shaders.iter().any(|s| s.id == *id && s.kind == shader::ShaderKind::Screen) {
+            return Err(invalid(field, format!("names `{id}`, which is not one of the plugin's shaders with \"kind\": \"screen\"")));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

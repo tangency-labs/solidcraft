@@ -1,6 +1,9 @@
 //! The dimension value window (Preferences › Sketch › Dimension values: In a window, #7246).
 //! Placing a dimension with the Dimension tool, or double-clicking one, opens a small window at
-//! its text, kept inside the view, instead of the box on the dimension:
+//! its text, kept inside the view, instead of the box on the dimension. So does double-clicking
+//! a dimension whose value names a user parameter, even with the preference on In the view
+//! (#26735): there the box would replace the parameter with the typed number and cut the link,
+//! while the window's rows change the parameter everywhere. The window holds:
 //! - the value field, which takes what the box takes (numbers, units, expressions, parameter
 //!   names, `w = 20`; a click on another dimension inserts its name);
 //! - arrows that step a plain number by the step preferences: a length by `dimension_step_mm`,
@@ -35,6 +38,17 @@ const AREA: &str = "sc_dim_window";
 /// The window is on (Preferences › Sketch).
 pub(super) fn on(app: &SolveApp) -> bool {
     app.preferences.dimension_input == DimensionInput::Window
+}
+
+/// Whether the open edit `e` edits in the window rather than the box: the preference says so
+/// (#7246), or the value names a user parameter (#26735). In the box a typed number replaces
+/// `corner_r` and cuts the dimension's link to the parameter and to every other dimension using
+/// it, with nothing said; the window's rows change the parameter everywhere, in one undo step,
+/// and its value field still takes anything the box takes, so breaking a link on purpose stays
+/// possible. A new dimension's value names no parameter yet (`draft`), and a drawing's text is
+/// no expression (`sheet`); both keep the preference's choice.
+pub(super) fn shows_window(app: &SolveApp, e: &Edit) -> bool {
+    on(app) || (e.draft.is_none() && e.sheet.is_none() && !parameter_rows(&app.session.doc, &e.param, &e.expr).is_empty())
 }
 
 /// What a step adds to a length (millimetres) and to an angle (degrees). A saved value outside
@@ -218,12 +232,12 @@ fn existing(
 /// Draw what the open window's value moves in the sketch, in the preview colour, over the sketch
 /// as it is. A value OK would refuse shows nothing.
 pub(super) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    if !on(app) {
-        return;
-    }
     let Some((param, (expr, changes), draft)) = EDIT.with(|edit| {
         let edit = edit.borrow();
         let e = edit.as_ref()?;
+        if !shows_window(app, e) {
+            return None;
+        }
         let draft = e.draft.as_ref().map(|d| (d.sketch, d.preview.clone(), d.error.is_some()));
         let changes = parameter_changes(&app.session.doc, &e.param, &e.expr, &e.params).unwrap_or_default();
         Some((e.param.clone(), (e.expr.clone(), changes), draft))
@@ -330,10 +344,9 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                 ui.set_width(width);
                 // The parameter's name, then the check and the cross.
                 let (title, _) = ui.allocate_exact_size(egui::vec2(width, t.control_height), egui::Sense::hover());
-                let name = solidcraft_ui_text::format("dialog.dimension_name", &[("name", &e.param)]);
+                let name = tr!("dialog.dimension_name", name = &e.param);
                 ui.scope_builder(egui::UiBuilder::new().max_rect(title).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                    crate::ui_kit::text(ui, &name, crate::ui_kit::Text::Inline)
-                        .backing_on_hover_text(solidcraft_ui_text::tr("dialog.dimension_insert_hint"));
+                    crate::ui_kit::text(ui, &name, crate::ui_kit::Text::Inline).backing_on_hover_text(tr!("dialog.dimension_insert_hint"));
                 });
                 let side = t.control_height;
                 let cancel = Rect::from_min_size(egui::pos2(title.right() - side, title.top()), egui::vec2(side, side));
@@ -348,12 +361,21 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     });
                 }
                 grabbed = held;
-                if button(ui, ok, "dimwin:ok", solidcraft_ui_text::tr("ui.heading_ok"), "finish") {
+                if button(ui, ok, "dimwin:ok", tr!("ui.heading_ok"), "finish") {
                     answer = Some(true);
                 }
-                if button(ui, cancel, "dimwin:cancel", solidcraft_ui_text::tr("ui.cancel"), "close") {
+                if button(ui, cancel, "dimwin:cancel", tr!("ui.cancel"), "close") {
                     answer = Some(false);
                     escaped = true;
+                }
+                // The whole value is selected before the field reads its state, every frame until the
+                // person takes it over, so the first key replaces it (#25905, as in the in-viewport
+                // box, #11204): only on the first frame was not enough, since a frame without the
+                // keyboard collapses the field's selection to its caret.
+                if !e.owned {
+                    select_all(ctx, id, e);
+                    e.owned = ui.memory(|m| m.has_focus(id))
+                        && ui.input(|i| i.events.iter().any(|ev| matches!(ev, egui::Event::Key { pressed: true, .. })));
                 }
                 // The value, with its arrows at its right (the kit's own up and down arrows).
                 let (row, _) = ui.allocate_exact_size(egui::vec2(width, t.control_height), egui::Sense::hover());
@@ -373,12 +395,14 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                         if r.changed() || completed {
                             e.create_variable = None;
                         }
+                        // What is typed or completed is the person's own caret from here on.
+                        e.owned |= r.changed() || completed;
                         let can_step = step(&e.expr, 1.0).is_some();
                         let tip = |id: &str| {
                             if can_step {
                                 solidcraft_ui_text::format(id, &[("step", &step_text)])
                             } else {
-                                solidcraft_ui_text::tr("dialog.dimension_step_expression").to_string()
+                                tr!("dialog.dimension_step_expression").to_string()
                             }
                         };
                         let up = crate::ui_kit::compact_button(ui, crate::ui_kit::MOVE_UP, &tip("dialog.dimension_step_up"), can_step, false);
@@ -388,6 +412,8 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                         (r, up.clicked(), down.clicked())
                     })
                     .inner;
+                // A press into the field puts the caret where it landed, so typing goes there.
+                e.owned |= r.hovered() && ui.input(|i| i.pointer.any_pressed());
                 if up {
                     by += 1.0;
                 }
@@ -412,17 +438,10 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                 // The user parameters the value names, each in its own field (#16319).
                 let row_state = parameter_fields(app, ui, id, width, e, &rows, row_error.is_some());
                 if !rows.is_empty() {
-                    crate::ui_kit::text(
-                        ui,
-                        solidcraft_ui_text::tr("dialog.dimension_parameters_note"),
-                        crate::ui_kit::Text::Note("dimension_parameters_note"),
-                    );
+                    crate::ui_kit::text(ui, tr!("dialog.dimension_parameters_note"), crate::ui_kit::Text::Note("dimension_parameters_note"));
                 }
                 if let Some(error) = &row_error {
                     crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_parameter_error", true));
-                }
-                if e.fresh == FRESH {
-                    select_all(ctx, id, e);
                 }
                 // A click on a row's field gives it the keyboard; the value field does not take it back.
                 let on_row =
@@ -529,7 +548,7 @@ fn parameter_fields(app: &SolveApp, ui: &mut egui::Ui, id: egui::Id, width: f32,
         let r = ui
             .scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
                 ui.spacing_mut().item_spacing.x = t.space_4;
-                crate::ui_kit::text(ui, &solidcraft_ui_text::format("dialog.dimension_parameter", &[("name", name)]), crate::ui_kit::Text::Inline);
+                crate::ui_kit::text(ui, &tr!("dialog.dimension_parameter", name = name), crate::ui_kit::Text::Inline);
                 let field = egui::vec2(ui.available_width().max(t.space_24), t.control_height);
                 let r = ui.allocate_ui(field, |ui| crate::ui_kit::cell_editor(ui, field_id, &mut text, "", invalid && changed)).inner;
                 crate::expression_complete::complete(ui, &r, &mut text);

@@ -33,7 +33,7 @@ pub struct Query<'a> {
 /// once, each face told whether its shell reads it along its natural normal. A curve or
 /// surface the conversion refuses (geometry too deep) is one the kernel cannot evaluate, as a
 /// malformed one.
-pub(crate) fn kernel_record(record: &Brep) -> k::Record {
+pub fn kernel_record(record: &Brep) -> k::Record {
     let mut forward = vec![None; record.faces.len()];
     for shell in &record.shells {
         if let Shell::Faces { faces, .. } = shell {
@@ -197,17 +197,52 @@ impl<'a> Query<'a> {
         self.inner.faces_against(vec3(normal), &samples, accept)
     }
 
-    /// Where the ray from `o` along `d` meets the faces ahead of `o`: each meeting's distance,
-    /// face and point, nearest first.
+    /// Where the ray from `o` along `d` meets the faces ahead of `o`, no further than `reach`
+    /// (`f64::INFINITY` for the whole ray): each meeting's distance, face and point, nearest first.
+    /// A face the ray cannot meet exactly (a torus, a spline, a revolution or a blend) is left out
+    /// when the ray passes clear of a box the whole surface lies in; a `reach` no further than
+    /// `accept` gives no meetings.
     ///
     /// # Errors
-    /// The first face the ray cannot meet exactly (a torus, a spline, a revolution or a blend).
-    pub fn ray(&self, o: Vec3, d: Vec3, accept: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
-        self.inner.ray(vec3(o), vec3(d), accept).map(|v| {
+    /// The first face the ray cannot meet exactly and cannot rule out: its box (a spline's control
+    /// points, a torus's sphere, grown by `accept`) meets the ray within `reach`, or it has none (a
+    /// revolution, a blend); or a face whose surface (a plane, a cylinder, any analytic one) the
+    /// ray meets within `reach` where the face cannot say whether the point is on it: its
+    /// parameters or its loops not readable, or (readable geometry is no guarantee) its
+    /// parameter net's search finding no point there while the net's box does not rule one out.
+    pub fn ray(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> Result<Vec<(f64, usize, Vec3)>, usize> {
+        self.inner.ray(vec3(o), vec3(d), accept, reach).map(|v| {
             v.into_iter()
                 .map(|(s, f, q)| (s, f, record_vec3(q)))
                 .collect()
         })
+    }
+
+    /// As [`Query::ray`], but answering what it can: the meetings with every face the ray meets
+    /// exactly or rules out by its box, nearest first, and the first face it can do neither for,
+    /// if any ([`k::Query::ray_known`]). A meeting given is certain; the untested face is an
+    /// unknown that could come before it.
+    #[must_use]
+    pub fn ray_known(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        let (hits, untested) = self.inner.ray_known(vec3(o), vec3(d), accept, reach);
+        (
+            hits.into_iter()
+                .map(|(s, f, q)| (s, f, record_vec3(q)))
+                .collect(),
+            untested,
+        )
     }
 }
 

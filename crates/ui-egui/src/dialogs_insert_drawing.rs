@@ -2,14 +2,15 @@
 //! its middle or the file's origin goes, its size in millimetres or as a factor, and an angle)
 //! with a live preview, and OK adds it (#2605, #3443, #22057).
 
-use crate::ui_kit::BackingTooltipExt as _;
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::{Accessory, Field, Numeric};
 use serde_json::{Value, json};
 use solidcore_record::{Seg2, Vec2};
 use solidcraft_engine::geom::{Seg2Geom as _, Similarity2};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind, form_row};
+use crate::dialogs::{Dialog, Kind};
 
 /// Largest scale the insert commands take.
 pub(crate) const MAX_SCALE: f64 = 1e5;
@@ -76,6 +77,9 @@ pub struct Place {
     /// The middle of the drawing's box in the file's own coordinates, when it could be read.
     pub middle: Option<(f64, f64)>,
     pub align: Align,
+    /// The drawing comes in as one group (`sketch.insert_svg`'s `group`): its curves keep their
+    /// shape about an origin at the placed point, its axis along the angle.
+    pub group: bool,
 }
 
 /// The dots per inch an SVG's pixels are read at unless the dialog says otherwise.
@@ -112,7 +116,7 @@ impl InsertRead {
 
 /// The name the operations panel shows for a drawing being read.
 pub fn reading_label(name: &str) -> String {
-    solidcraft_ui_text::format("operations.reading_drawing", &[("name", name)])
+    tr!("operations.reading_drawing", name = name)
 }
 
 /// Open the placement for `path`, picking it for `command` (`sketch.insert_svg` / `_dxf`), with
@@ -230,6 +234,7 @@ fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, bounds: Opt
         auto_value,
         middle,
         align: Align::Middle,
+        group: false,
     };
     app.dialog = Some(Dialog::new(Kind::InsertDrawing(place), Vec::new()));
 }
@@ -311,89 +316,79 @@ pub fn title(p: &Place) -> &'static str {
     if p.command.ends_with("dxf") { "INSERT DXF" } else { "INSERT SVG" }
 }
 
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut Place) {
-    let name = std::path::Path::new(&p.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.path.clone());
-    form_row(ui, "File", |ui| {
-        ui.label(name).backing_on_hover_text(&p.path);
-    });
-    // What X and Y place: the drawing's middle, or the file's own origin so the drawing keeps the
-    // coordinates it was drawn at (#22057).
-    form_row(ui, solidcraft_ui_text::tr("ui.insert_drawing.place_by"), |ui| {
-        let mut selected = usize::from(p.align == Align::Origin);
-        let labels = [solidcraft_ui_text::tr("ui.insert_drawing.middle"), solidcraft_ui_text::tr("ui.insert_drawing.file_origin")];
-        let targets = ["dialog:insert:middle", "dialog:insert:origin"];
-        if crate::ui_kit::segmented(ui, &mut selected, &labels, crate::ui_kit::Segments { targets: &targets, ..Default::default() }) {
-            p.align = if selected == 1 { Align::Origin } else { Align::Middle };
-        }
-    });
-    for (label, v, handle) in [("X", &mut p.x, "dialog:insert:x"), ("Y", &mut p.y, "dialog:insert:y")] {
-        form_row(ui, label, |ui| {
-            let r = crate::ui_kit::number_field(ui, v, -1e9..=1e9, 0.5, " mm");
-            crate::scenario::publish_handle(handle, r.rect.center());
-        });
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, p: &mut Place) {
+    let name = std::path::Path::new(&p.path).file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| p.path.as_str().into());
+    let mut selected = usize::from(p.align == Align::Origin);
+    let labels = [tr!("ui.insert_drawing.middle"), tr!("ui.insert_drawing.file_origin")];
+    let targets = ["dialog:insert:middle", "dialog:insert:origin"];
+    let mut fields = vec![
+        Field::value("file", "File", &name).with_help(&p.path),
+        Field::segments("anchor", tr!("ui.insert_drawing.place_by"), &mut selected, &labels, &targets),
+        number("dialog:insert:x", "X", &mut p.x, -1e9..=1e9, 0.5, " mm", true),
+        number("dialog:insert:y", "Y", &mut p.y, -1e9..=1e9, 0.5, " mm", true),
+    ];
+    let measured = p.dpi == p.measured_dpi;
+    let svg = !p.command.ends_with("dxf");
+    if svg {
+        fields.push(number("dialog:insert:dpi", tr!("ui.insert_drawing.resolution"), &mut p.dpi, 1.0..=10000.0, 1.0, " dpi", true));
     }
-    // An SVG's pixels are read at this resolution: a file drawn at 72 dpi comes in at the size it
-    // was drawn at with 72 (#20240). The file's own size follows it.
-    if !p.command.ends_with("dxf") {
-        form_row(ui, solidcraft_ui_text::tr("ui.insert_drawing.resolution"), |ui| {
-            let r = crate::ui_kit::number_field(ui, &mut p.dpi, 1.0..=10000.0, 1.0, " dpi");
-            crate::scenario::publish_handle("dialog:insert:dpi", r.rect.center());
-        });
+    let natural = p.natural.map_or([0.0, 0.0], |(width, height)| [width, height]);
+    let initial_size = natural.map(|length| length * p.scale);
+    let mut size = initial_size;
+    for (((handle, label), length), mm) in
+        [("dialog:insert:width", "Width"), ("dialog:insert:height", "Height")].into_iter().zip(natural).zip(&mut size)
+    {
+        if length > 0.0 {
+            fields.push(number(handle, label, mm, 0.001..=(length * MAX_SCALE).max(0.001), 0.5, " mm", measured));
+        }
+    }
+    fields.push(number("dialog:insert:scale", "Scale", &mut p.scale, 0.0001..=MAX_SCALE, 0.01, "", true));
+    fields.push(number("dialog:insert:angle", "Angle", &mut p.angle, -360.0..=360.0, 1.0, "°", true));
+    fields
+        .push(Field::toggle("group", tr!("ui.insert_as_group"), &mut p.group).with_help(tr!("ui.insert_as_group_tip")).target("dialog:insert:group"));
+    let was_auto = p.auto;
+    let previous_simplify = p.simplify;
+    fields.push(
+        Field::accessory("auto", Accessory::LabeledToggle { label: "Auto", caption: "", value: &mut p.auto })
+            .enabled(p.auto_value.is_some())
+            .with_help(tr!("ui.insert_simplify_auto_tip"))
+            .target("dialog:insert:auto"),
+    );
+    fields.push(
+        number("dialog:insert:simplify", tr!("ui.insert_simplify"), &mut p.simplify, 0.0..=MAX_SIMPLIFY_MM, 0.01, " mm", true)
+            .with_help(tr!("ui.insert_simplify_tip")),
+    );
+    host.show(fields);
+
+    p.align = if selected == 1 { Align::Origin } else { Align::Middle };
+    for ((value, old), length) in size.into_iter().zip(initial_size).zip(natural) {
+        if value != old && value.is_finite() && value > 0.0 && length > 0.0 {
+            p.scale = (value / length).clamp(0.0001, MAX_SCALE);
+        }
+    }
+    if was_auto != p.auto && p.auto {
+        p.simplify = p.auto_value.unwrap_or(0.0);
+    } else if previous_simplify != p.simplify {
+        p.auto = false;
+    }
+    if svg {
         remeasure(app, p);
         if app.insert_remeasure.is_some() {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+            host.request_frame_after(std::time::Duration::from_millis(50));
         }
     }
-    // The size in millimetres follows the scale and the other way round; the aspect is kept.
-    if let Some((nw, nh)) = p.natural {
-        for (label, natural, handle) in [("Width", nw, "dialog:insert:width"), ("Height", nh, "dialog:insert:height")] {
-            form_row(ui, label, |ui| {
-                // The size shown is for the old resolution until the file has been measured.
-                if p.dpi != p.measured_dpi {
-                    ui.disable();
-                }
-                let mut mm = natural * p.scale;
-                let r = crate::ui_kit::number_field(ui, &mut mm, 0.001..=natural * MAX_SCALE, 0.5, " mm");
-                if r.changed() && mm.is_finite() && mm > 0.0 {
-                    p.scale = (mm / natural).clamp(0.0001, MAX_SCALE);
-                }
-                crate::scenario::publish_handle(handle, r.rect.center());
-            });
-        }
-    }
-    form_row(ui, "Scale", |ui| {
-        let r = crate::ui_kit::number_field(ui, &mut p.scale, 0.0001..=MAX_SCALE, 0.01, "");
-        crate::scenario::publish_handle("dialog:insert:scale", r.rect.center());
-    });
-    form_row(ui, "Angle", |ui| {
-        let r = crate::ui_kit::number_field(ui, &mut p.angle, -360.0..=360.0, 1.0, "\u{b0}");
-        crate::scenario::publish_handle("dialog:insert:angle", r.rect.center());
-    });
-    crate::ui_kit::with_row_label_tooltip(ui, solidcraft_ui_text::tr("ui.insert_simplify_tip"), |ui| {
-        form_row(ui, solidcraft_ui_text::tr("ui.insert_simplify"), |ui| {
-            // Auto: the engine's smallest distance at which the drawing fits the sketch (worked
-            // out with the file's size). It owns the number; turning it off keeps that number and
-            // lets it be changed. A drawing no distance fits has no Auto to offer.
-            let mut auto = p.auto;
-            let boxed =
-                ui.add_enabled(p.auto_value.is_some(), |ui: &mut egui::Ui| crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("Auto"), &mut auto));
-            if boxed.changed() {
-                p.auto = auto;
-                if auto {
-                    p.simplify = p.auto_value.unwrap_or(0.0);
-                }
-            }
-            let boxed = boxed.on_hover_text(solidcraft_ui_text::tr("ui.insert_simplify_auto_tip"));
-            crate::scenario::publish_handle("dialog:insert:auto", boxed.rect.center());
-            // The field stays editable, as it always was: a distance typed into it is the
-            // person's, so Auto lets go of it (turn Auto back on for the fitted distance again).
-            let r = crate::ui_kit::number_field(ui, &mut p.simplify, 0.0..=MAX_SIMPLIFY_MM, 0.01, " mm");
-            if r.changed() {
-                p.auto = false;
-            }
-            crate::scenario::publish_handle("dialog:insert:simplify", r.rect.center());
-        });
-    });
+}
+
+fn number<'a>(
+    handle: &'static str,
+    label: &'a str,
+    value: &'a mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    step: f64,
+    suffix: &'a str,
+    enabled: bool,
+) -> Field<'a> {
+    Field::numeric(handle, Numeric::Number(label, value, range, step, suffix)).enabled(enabled).target(handle)
 }
 
 /// The window's placement as the geometry layer's similarity: scale, then turn, then move. The
@@ -432,6 +427,10 @@ pub fn preview_placement(p: &Place, cmds: &mut [(String, Value)]) {
         // file-unit gap. The preview keeps every end as drawn instead, rather than showing a
         // join the confirmed sketch may not make; the gaps it shows are at most the tolerance.
         params["tolerance"] = json!(MIN_TOLERANCE_MM);
+        // The preview is the drawing alone: a group's axis takes its length from the placed size.
+        if let Some(map) = params.as_object_mut() {
+            map.remove("group");
+        }
     }
 }
 
@@ -447,6 +446,9 @@ pub fn commands(p: &Place) -> Result<Vec<(String, Value)>, String> {
         return Err("the angle must be a number".into());
     }
     let mut params = json!({"path": p.path, "at": [p.x, p.y], "scale": p.scale, "angle": p.angle, "align": p.align.word(), "simplify": p.simplify});
+    if p.group {
+        params["group"] = json!(true);
+    }
     if !p.command.ends_with("dxf") && p.dpi != DEFAULT_DPI {
         if !(p.dpi.is_finite() && (1.0..=10000.0).contains(&p.dpi)) {
             return Err("the resolution must be from 1 to 10000 dpi".into());
@@ -460,6 +462,7 @@ pub fn commands(p: &Place) -> Result<Vec<(String, Value)>, String> {
 mod tests {
     use super::*;
     use crate::scenario::{Harness, handle_at};
+    use solidcraft_engine::geom::prelude::*;
 
     fn svg_file(name: &str) -> String {
         svg_text_file(
@@ -522,7 +525,16 @@ mod tests {
         }
         let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no placement: {:?}", h.app.status) };
         assert_eq!((p.path.as_str(), p.x, p.y, p.scale, p.angle, p.natural), (path.as_str(), 0.0, 0.0, 1.0, 0.0, Some((20.0, 10.0))));
-        assert!(handle_at("dialog:insert:scale").is_some(), "the scale is drawn");
+        h.settle();
+        let scale = "dialog:insert:scale";
+        if handle_at(scale).is_none() {
+            let body = crate::scenario::rect_of("dialog:body:viewport").expect("tool body");
+            let field = crate::scenario::rect_of(scale).expect("the scale is drawn");
+            let point = body.center();
+            let delta = if field.center().y < point.y { 200 } else { -200 };
+            h.call("ui.scroll", json!({"x":point.x,"y":point.y,"delta":delta}));
+        }
+        h.step(&json!({"until":{"shown_handles":[scale]}})).expect("the Scale control can be reached by scrolling");
         assert!(lines(&h).is_empty(), "nothing is added before OK");
         // The drawing is previewed where it would go.
         h.step(&json!({"until": {"count": {"name": "sketch_preview_curves", "value": 4}}})).unwrap();
@@ -601,6 +613,7 @@ mod tests {
             dpi: DEFAULT_DPI,
             measured_dpi: DEFAULT_DPI,
             simplify: 0.0,
+            group: false,
             auto: false,
             auto_value: None,
         };
@@ -646,6 +659,7 @@ mod tests {
             dpi: DEFAULT_DPI,
             measured_dpi: DEFAULT_DPI,
             simplify: 0.0,
+            group: false,
             auto: false,
             auto_value: None,
         };
@@ -957,6 +971,52 @@ mod tests {
         assert!(((lo_x + hi_x) / 2.0 - 5.0).abs() < 1e-6 && ((lo_y + hi_y) / 2.0 + 3.0).abs() < 1e-6, "about its middle");
     }
 
+    /// #22102: the Insert as group box makes OK bring the drawing in as one group, its origin at
+    /// X and Y and its axis along the angle; the preview still shows the drawing alone and moves
+    /// it without importing it again.
+    #[test]
+    fn insert_as_group_brings_the_drawing_in_as_one_group() {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.settle();
+        open(&mut h.app, "sketch.insert_svg", svg_file("as-group.svg"));
+        h.frames(4);
+        let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the placement is open") };
+        assert!(!p.group, "it opens off");
+        assert!(commands(p).unwrap()[0].1.get("group").is_none(), "and asks for no group");
+        h.step(&json!({"click": {"handle": "dialog:insert:group"}})).unwrap();
+        h.frames(2);
+        let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("still open") };
+        assert!(p.group, "the box is ticked");
+        let mut shown = commands(&p).unwrap();
+        assert_eq!(shown[0].1["group"], json!(true));
+        preview_placement(&p, &mut shown);
+        assert!(shown[0].1.get("group").is_none(), "the preview is the drawing alone: {}", shown[0].1);
+        h.step(&json!({"until": {"count": {"name": "sketch_preview_curves", "value": 4}}})).unwrap();
+        h.frame();
+        let last = h.app.preview.ms;
+        if let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            (p.x, p.y, p.angle) = (5.0, -3.0, 30.0);
+        }
+        h.frame();
+        assert!(!h.app.preview.busy && h.app.preview.ms == last, "the preview is moved, not imported again");
+        assert_eq!(h.app.preview.sketches[0].curves.len(), 4);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        let st = h.app.session.world_state().unwrap();
+        let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        assert_eq!(sk.groups.len(), 1);
+        assert_eq!(sk.groups[0].curves.len(), 4, "the rectangle's four lines");
+        let axis = sk.curve_index(&sk.groups[0].axis).unwrap();
+        let Some(solidcraft_engine::sketch::Shape::Line { a, b }) = sk.shape(axis) else { panic!("the axis is a line") };
+        assert!(a.dist(Vec2::new(5.0, -3.0)) < 1e-6, "the origin is the drawing's middle, at X and Y: {a:?}");
+        assert!(((b - a).angle() - 30f64.to_radians()).abs() < 1e-9, "along the angle: {:?}", b - a);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+        assert!(lines(&h).is_empty(), "one undo removes the drawing and its group");
+    }
+
     /// The drawing's handles in the viewport edit the same values: a corner scales about the
     /// opposite one, the box moves, and the knob turns.
     #[test]
@@ -989,6 +1049,45 @@ mod tests {
         assert!((place(&h).angle - 90.0).abs() < 2.0, "turned: {}", place(&h).angle);
     }
 
+    #[test]
+    fn camera_drags_over_a_dxf_preview_keep_its_placement() {
+        use solidcraft_engine::geom::Vec3Geom as _;
+
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.settle();
+        let path = h.dir.join("diagonal.dxf");
+        std::fs::write(&path, "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n20\n21\n10\n0\nENDSEC\n0\nEOF\n").unwrap();
+        open(&mut h.app, "sketch.insert_dxf", path.to_string_lossy().into_owned());
+        h.frames(4);
+        let placement = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::InsertDrawing(p)) => (p.x, p.y, p.scale, p.angle),
+            other => panic!("no placement: {other:?}"),
+        };
+        let before = placement(&h);
+        for (button, modifier) in [("middle", "shift"), ("left", "ctrl"), ("left", "space")] {
+            h.step(&json!({"camera": {"yaw": 0.0, "pitch": 1.2}})).unwrap();
+            h.settle();
+            let camera = h.app.cam;
+            let at = handle_at("insert:handle:3").expect("DXF corner");
+            if modifier == "space" {
+                h.step(&json!({"key": "Space", "pressed": true})).unwrap();
+            }
+            h.step(&json!({"call": "ui.drag", "params": {
+                "x0": at.x, "y0": at.y, "x1": at.x + 60.0, "y1": at.y + 40.0,
+                "button": button, "shift": modifier == "shift", "ctrl": modifier == "ctrl", "steps": 12
+            }}))
+            .unwrap();
+            if modifier == "space" {
+                h.step(&json!({"key": "Space", "pressed": false})).unwrap();
+                assert!(h.app.cam.target.dist(camera.target) > 1.0, "Space + drag pans");
+            } else {
+                assert!(h.app.cam.back().dist(camera.back()) > 0.01, "{modifier} + {button} orbits");
+            }
+            assert_eq!(placement(&h), before, "camera drag changed the DXF placement");
+        }
+    }
+
     /// An SVG is read at 96 dpi unless the Resolution row says otherwise, and only an SVG has the
     /// row (#20240): the command carries `dpi` only when it is not the default.
     #[test]
@@ -1014,6 +1113,7 @@ mod tests {
             auto_value: None,
             middle: None,
             align: Align::Middle,
+            group: false,
         };
         assert!(commands(&svg).unwrap()[0].1.get("dpi").is_none(), "96 dpi is what the command does without one");
         assert_eq!(commands(&Place { dpi: 72.0, ..svg.clone() }).unwrap()[0].1["dpi"], json!(72.0));
@@ -1078,6 +1178,7 @@ mod tests {
             middle: None,
             align: Align::Middle,
             simplify: 0.0,
+            group: false,
         };
         assert!(commands(&bad).is_err());
         h.step(&json!({"key": "Escape"})).unwrap();

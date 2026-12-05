@@ -411,7 +411,12 @@ fn packets<'a>(l: &'a [u8], start: usize, page: usize, fields: usize, budget: &m
                 let mut from = 6 + 2 * n;
                 for (i, runs) in out.iter_mut().enumerate() {
                     let len = usize::from(u16_at(packet, 6 + 2 * i)?);
-                    runs.push(packet.get(from..from + len).ok_or_else(|| invalid("a packet's runs of values are longer than the packet"))?);
+                    let run = packet.get(from..from + len).ok_or_else(|| invalid("a packet's runs of values are longer than the packet"))?;
+                    // An empty run contributes no bits. Keeping it would allocate a slice
+                    // descriptor for every field even when the packet has no field data.
+                    if !run.is_empty() {
+                        runs.push(run);
+                    }
                     from += len;
                 }
             }
@@ -766,6 +771,31 @@ mod tests {
         let n = (p.len() - 1) as u16;
         p[2..4].copy_from_slice(&n.to_le_bytes());
         p
+    }
+
+    #[test]
+    fn packets_keep_only_nonempty_runs() {
+        let mut section = vec![0u8; 32];
+        section[0] = 1;
+        section[16..24].copy_from_slice(&32u64.to_le_bytes());
+        section.extend(packet(&[&[0x12], &[]]));
+        for _ in 0..128 {
+            section.extend(packet(&[&[], &[]]));
+        }
+        section.extend(packet(&[&[0x34], &[0x56]]));
+        let size = section.len();
+        section[8..16].copy_from_slice(&(size as u64).to_le_bytes());
+        let mut budget = Budget { bytes: size - 32, constant_points: 0 };
+        // The section fits within one logical page.
+        let runs = packets(&section, 0, 4096, 2, &mut budget).unwrap();
+        assert_eq!(budget.bytes, 0, "empty runs still cost packet bytes");
+        assert_eq!(runs[0], vec![&[0x12u8][..], &[0x34u8][..]]);
+        assert_eq!(runs[1], vec![&[0x56u8][..]]);
+        let mut first = Stream::new(std::sync::Arc::new(runs[0].clone()));
+        assert_eq!(first.bits(16).unwrap(), 0x3412);
+        assert!(first.bits(1).is_err());
+        let mut second = Stream::new(std::sync::Arc::new(runs[1].clone()));
+        assert_eq!(second.bits(8).unwrap(), 0x56);
     }
 
     /// The bytes of a file whose bytes without checksums are `l` (its header left blank) and whose

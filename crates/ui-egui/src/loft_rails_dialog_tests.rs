@@ -8,7 +8,7 @@ use crate::scenario::Harness;
 use crate::viewport::Hit;
 use serde_json::json;
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::{FeatureKind, RailFit, SketchId, SweepRail};
+use solidcraft_engine::doc::{FeatureKind, PathEntry, RailFit, SketchId, SweepRail};
 
 /// Circles `Base` (z = 0) and `Top` (z = 40) and in `R` on XZ a rail `out` from (10, 0, 0) out to
 /// x = 15 halfway and back to (10, 0, 40); the circles' and the rail's sketch ids.
@@ -98,7 +98,13 @@ fn curves_that_share_an_id_are_picked_from_their_own_sketches() {
     h.app.run("sketch.arc.three_point", json!({"start": [-10, 0], "end": [-10, -40], "through": [-15, -20], "id": "out"})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let left = h.app.session.doc.find_feature("L").unwrap().id;
-    let hit = |sketch: u64, id: &str| Hit::SketchCurve { sketch, id: id.into(), straight: false, point: solidcore_record::Vec3::ZERO };
+    let hit = |sketch: u64, id: &str| Hit::SketchCurve {
+        sketch,
+        id: id.into(),
+        straight: false,
+        point: solidcraft_kernel::api::record::Vec3::ZERO,
+        ink_frame: None,
+    };
     h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
     h.frames(3);
     let d = h.app.dialog.as_mut().unwrap();
@@ -388,6 +394,51 @@ fn a_loft_to_a_point_keeps_the_point_section_when_reopened_for_editing() {
     assert_eq!(sections(&h), stored);
 }
 
+/// #12195: the Loft dialog's Tip row shows once a sketch point is among the profiles. Tangent
+/// reaches the command as the point section's `tip`, is saved on that section, and comes back
+/// when the loft is edited; Pointed, the default, is left out of the design.
+#[test]
+fn the_loft_dialogs_tip_row_makes_a_tangent_tip_and_keeps_it_through_an_edit() {
+    use solidcraft_engine::doc::LoftTip;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"name": "Apex", "plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+    h.app.run("sketch.point", json!({"point": [0, 0], "id": "p1"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let id = |h: &Harness, n: &str| h.app.session.doc.find_feature(n).unwrap().id;
+    let (base, apex) = (id(&h, "Base"), id(&h, "Apex"));
+
+    h.step(&json!({"call": "ui.start", "params": {"command": "solid.loft"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Tip").is_none(), "no Tip row before a sketch point is picked");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch: base, index: 0 }, Sel::SketchPoint { id: format!("{apex}:p1") }];
+    h.frames(3);
+    assert!(h.widget("Tip").is_some(), "the Tip row shows with a sketch point among the profiles");
+    let Kind::Loft { tip, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("not a loft dialog") };
+    assert_eq!(*tip, 0, "Pointed is the default");
+    *tip = 1;
+    ok(&mut h);
+
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let tips = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::Loft { sections, .. } => sections.iter().map(|s| s.tip).collect::<Vec<_>>(),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(tips(&h), [LoftTip::Pointed, LoftTip::Tangent]);
+
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Loft { tip, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    assert_eq!(*tip, 1, "the edit brings Tangent back");
+    *tip = 0;
+    ok(&mut h);
+    assert_eq!(tips(&h), [LoftTip::Pointed, LoftTip::Pointed]);
+}
+
 /// The rail rows of a Loft or Surface Loft dialog, by label, in order.
 fn rail_labels(h: &Harness) -> Vec<&'static str> {
     h.app.dialog.as_ref().unwrap().inputs.iter().skip(1).map(|i| i.label).collect()
@@ -503,4 +554,208 @@ fn loft_rail_row_labels_are_translated() {
     crate::i18n::install();
     let _de = solidcraft_ui_text::scope("de");
     assert_eq!(solidcraft_ui_text::tr_label("Rail 3"), "Leitkurve 3");
+}
+
+/// One rail picked as two pieces from two sketches (#15267): the arc's lower half in `Lo` and its
+/// upper half in `Up`, picked one after the other in the first rail row, reach solid.loft as one
+/// rail in the first piece's sketch, the other piece with its own sketch; the loft is built, and
+/// editing it brings both pieces back into the row and keeps the rail.
+#[test]
+fn a_rail_picked_from_two_sketches_is_one_rail_kept_through_an_edit() {
+    let mut h = Harness::new();
+    let (base, top, _) = setup(&mut h);
+    let x = -27.5 + (42.5_f64 * 42.5 - 100.0).sqrt();
+    for (name, id, start, end, through) in
+        [("Lo", "lo", [10.0, 0.0], [15.0, -20.0], [x, -10.0]), ("Up", "up", [15.0, -20.0], [10.0, -40.0], [x, -30.0])]
+    {
+        h.app.run("sketch.create", json!({"plane": "XZ", "name": name})).unwrap();
+        h.app.run("sketch.arc.three_point", json!({"start": start, "end": end, "through": through, "id": id})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    let id = |h: &Harness, n: &str| h.app.session.doc.find_feature(n).unwrap().id;
+    let (lo, up) = (id(&h, "Lo"), id(&h, "Up"));
+    let hit = |sketch: u64, id: &str| Hit::SketchCurve { sketch, id: id.into(), straight: false, point: Default::default(), ink_frame: None };
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch: base, index: 0 }, Sel::Profile { sketch: top, index: 0 }];
+    d.active = 1;
+    for (sketch, curve) in [(lo, "lo"), (up, "up")] {
+        let pick = d.candidate_on(&h.app.session, &hit(sketch, curve), None).unwrap();
+        d.pick(&h.app.session, pick);
+    }
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["rails"], json!([{"sketch": lo, "curves": ["lo", {"sketch": up, "curve": "up"}]}]));
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let rails = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::Loft { rails, .. } => rails.clone(),
+        k => panic!("{k:?}"),
+    };
+    let stored = rails(&h);
+    let pieces = vec![PathEntry::OfPathSketch("lo".into()), PathEntry::OfSketch { sketch: SketchId(up), curve: "up".into() }];
+    assert_eq!(stored, vec![SweepRail { sketch: SketchId(lo), curves: pieces }]);
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    let picked = vec![Sel::SketchCurve { id: "lo".into(), sketch: Some(lo) }, Sel::SketchCurve { id: "up".into(), sketch: Some(up) }];
+    assert_eq!(d.inputs[1].items, picked);
+    ok(&mut h);
+    assert_eq!(rails(&h), stored);
+}
+
+/// #21216: the Loft dialog's sections take flat faces of bodies, as Extrude's profile does: the
+/// 20 mm square top of `Low` (z = 10) to the 10 mm square bottom of `High` (z = 30), a frustum
+/// 20/3 · (400 + 100 + 200). Editing the loft brings its sections back and keeps the result.
+#[test]
+fn flat_body_faces_picked_in_the_loft_dialog_are_its_sections() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 0], "body_name": "Low"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, 30], "body_name": "High"})).unwrap();
+    let face = |h: &Harness, body: &str, up: bool| {
+        let st = h.app.session.model.state();
+        let b = &st.body(body).unwrap().body;
+        let f = b
+            .faces((b.size() * 2e-3).max(1e-3))
+            .unwrap()
+            .into_iter()
+            .find(|f| f.plane_normal.is_some_and(|n| (n.z > 0.99) == up && n.z.abs() > 0.99))
+            .unwrap();
+        Sel::Face { body: body.into(), index: f.index, point: [1.0, 2.0, if up { 10.0 } else { 30.0 }].into() }
+    };
+    let picks = vec![face(&h, "Low", true), face(&h, "High", false)];
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(picks.iter().all(|p| crate::dialogs::fits(d.inputs[0].accept, p)), "the sections input takes faces");
+    assert!(!crate::dialogs::snaps_to_points(d.inputs[0].accept), "a click on a face picks the face, not a hole's place on it");
+    d.inputs[0].items = picks;
+    let Kind::Loft { operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *operation = 0;
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let frustum = 20.0 / 3.0 * 700.0;
+    let loft_volume = |h: &Harness| {
+        let st = h.app.session.model.state();
+        let b = st.bodies.iter().find(|b| b.name != "Low" && b.name != "High").unwrap();
+        solidcraft_kernel::measure(&b.body).unwrap().volume
+    };
+    assert!((loft_volume(&h) - frustum).abs() < 1e-6 * frustum, "{}", loft_volume(&h));
+    let sections = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::Loft { sections, .. } => sections.clone(),
+        k => panic!("{k:?}"),
+    };
+    let stored = sections(&h);
+    assert_eq!(stored.len(), 2);
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 2);
+    ok(&mut h);
+    assert_eq!(sections(&h), stored);
+    assert!((loft_volume(&h) - frustum).abs() < 1e-6 * frustum);
+}
+
+#[test]
+fn loft_picks_the_visible_next_section_above_the_first() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 16, "width": 12, "height": 2, "corner": [-8, -6, -2], "body_name": "Lower"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 8, "height": 2, "corner": [-5, -4, 5], "body_name": "Upper"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+    h.step(&json!({"start": "solid.loft"})).unwrap();
+    let Kind::Loft { operation, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("Loft dialog") };
+    *operation = 0;
+
+    h.step(&json!({"click": {"world": [-6, 1, 0]}})).unwrap();
+    h.step(&json!({"move": {"world": [2, 1, 7]}})).unwrap();
+    assert!(matches!(&h.app.viewport.hover, Some(Hit::Face { body, .. }) if body == "Upper"));
+    h.step(&json!({"click": {"world": [2, 1, 7]}})).unwrap();
+    let sections = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert!(matches!(&sections[..], [Sel::Face { body: first, .. }, Sel::Face { body: second, .. }] if first == "Lower" && second == "Upper"));
+    h.step(&json!({"move": {"world": [8, 7, 7]}})).unwrap();
+    assert!(crate::viewport::build_highlight(&h.app).merged().xray.is_empty());
+    ok(&mut h);
+    assert!(matches!(&h.app.session.doc.features.last().unwrap().kind, FeatureKind::Loft { sections, .. } if sections.len() == 2));
+}
+
+/// Target Bodies follow every section of a Loft, not only the first: a first section on no body
+/// leaves them at All, and a section added on a body's face then puts that body in.
+#[test]
+fn loft_target_bodies_follow_a_section_added_on_a_body() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":40,"height":10,"corner":[-20,-20,30],"body_name":"Slab"})).unwrap();
+    h.app.run("sketch.create", json!({"name": "Base", "plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let on_slab = h.app.run("sketch.create", json!({"plane": {"face": [0, 0, 40]}, "name": "OnSlab"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let base = h.app.session.doc.find_feature("Base").unwrap().id;
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+    h.frames(3);
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Profile { sketch: base, index: 0 }];
+        let Kind::Loft { operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+        *operation = 1;
+    }
+    h.app.dialog.as_mut().unwrap().op_auto.manual = true;
+    h.frames(2);
+    let shown = |h: &Harness| h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
+    assert_eq!(shown(&h), Some(vec![]), "a section on no body: All");
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::Profile { sketch: on_slab, index: 0 });
+    h.frames(2);
+    assert_eq!(shown(&h), Some(vec!["Slab".to_string()]), "the body the added section is on");
+}
+
+/// The Loft window shows the bodies a Join joins, and joins the body picked there (#17895).
+/// With none picked (All), a Join takes every body the material meets. Target Bodies stays after
+/// the rail picks, however many there are, and its row sits under Operation, above Rail Type.
+#[test]
+fn loft_join_joins_the_target_bodies_picked_in_the_dialog() {
+    for picked in [vec![], vec!["Left"]] {
+        let mut h = Harness::new();
+        // Two slabs the lofted cylinder passes through: All joins both of them.
+        h.app.run("solid.box", json!({"length":6,"width":6,"height":10,"corner":[8,-3,-5],"body_name":"Left"})).unwrap();
+        h.app.run("solid.box", json!({"length":6,"width":6,"height":15,"corner":[-3,8,30],"body_name":"Right"})).unwrap();
+        let (base, top, _) = setup(&mut h);
+        h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+        h.frames(3);
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[0].items = vec![Sel::Profile { sketch: base, index: 0 }, Sel::Profile { sketch: top, index: 0 }];
+            let Kind::Loft { operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+            *operation = 1;
+        }
+        // The operation is picked by hand, as in the window's list.
+        h.app.dialog.as_mut().unwrap().op_auto.manual = true;
+        h.frames(2);
+        let shown = |h: &Harness| h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
+        assert_eq!(shown(&h), Some(vec![]), "sections on no body: All");
+        let labels = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(labels(&h).last(), Some(&"Target Bodies"), "{:?}", labels(&h));
+        let y = |text: &str| h.widget(text).map(|at| at[1]).unwrap_or_else(|| panic!("no {text} row"));
+        assert!(y("Operation") < y("Target Bodies") && y("Target Bodies") < y("Rail Type"), "Target Bodies under Operation");
+        if !picked.is_empty() {
+            crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &picked);
+            h.frames(2);
+            assert_eq!(shown(&h), Some(picked.iter().map(|n| n.to_string()).collect()));
+            assert_eq!(labels(&h).last(), Some(&"Target Bodies"), "{:?}", labels(&h));
+        }
+        ok(&mut h);
+        let FeatureKind::Loft { targets, rails, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("loft") };
+        assert!(rails.is_empty(), "Target Bodies is no rail: {rails:?}");
+        let targets: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
+        let bodies = crate::open_meshing::session_world(&h.app.session).bodies.len();
+        if picked.is_empty() {
+            assert!(targets.is_empty(), "All stores no targets");
+            assert_eq!(bodies, 1, "the lofted cylinder joins both slabs");
+        } else {
+            assert_eq!(targets, picked, "the picked bodies");
+            assert_eq!(bodies, 2, "the slab that was not picked stays apart");
+        }
+    }
 }

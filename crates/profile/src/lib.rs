@@ -314,7 +314,7 @@ pub fn write_chrome_trace(w: &mut dyn std::io::Write) -> std::io::Result<()> {
 mod imp {
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
     use std::time::Duration;
 
@@ -324,6 +324,9 @@ mod imp {
     use super::{MAX_EVENTS, MAX_NAMES, OTHER, Report, Row};
 
     pub(super) static ON: AtomicBool = AtomicBool::new(false);
+    // A reset starts a new recording. Old spans must neither be counted nor
+    // participate in the nesting of spans from the new recording.
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
 
     type Key = (&'static str, &'static str);
 
@@ -384,6 +387,7 @@ mod imp {
 
     struct Frame {
         key: Key,
+        generation: u64,
         child_ns: u64,
     }
 
@@ -395,6 +399,7 @@ mod imp {
 
     pub(super) struct Open {
         key: Key,
+        generation: u64,
         start_ns: u64,
         depth: usize,
         args: Vec<(&'static str, String)>,
@@ -415,21 +420,28 @@ mod imp {
     }
 
     pub(super) fn open(key: Key) -> Option<Open> {
+        let generation = GENERATION.load(Ordering::Acquire);
         let depth = STACK
             .try_with(|s| {
                 let mut s = s.try_borrow_mut().ok()?;
+                if s.last().is_some_and(|frame| frame.generation != generation) {
+                    s.clear();
+                }
                 if s.len() >= MAX_DEPTH {
                     return None;
                 }
-                s.push(Frame { key, child_ns: 0 });
+                s.push(Frame { key, generation, child_ns: 0 });
                 Some(s.len() - 1)
             })
             .ok()
             .flatten()?;
-        Some(Open { key, start_ns: now_ns(), depth, args: Vec::new() })
+        Some(Open { key, generation, start_ns: now_ns(), depth, args: Vec::new() })
     }
 
     pub(super) fn close(o: Open) {
+        if o.generation != GENERATION.load(Ordering::Acquire) {
+            return;
+        }
         let dur = now_ns().saturating_sub(o.start_ns);
         let (child, outermost) = STACK
             .try_with(|s| {
@@ -444,14 +456,18 @@ mod imp {
                 (child, outermost)
             })
             .unwrap_or((0, true));
-        add(o.key, o.start_ns, dur, dur.saturating_sub(child), outermost, o.args);
+        add(o.key, o.generation, o.start_ns, dur, dur.saturating_sub(child), outermost, o.args);
     }
 
     pub(super) fn record(key: Key, dur: u64) {
+        let generation = GENERATION.load(Ordering::Acquire);
         let start = now_ns().saturating_sub(dur);
         let outermost = STACK
             .try_with(|s| {
                 let Ok(mut s) = s.try_borrow_mut() else { return true };
+                if s.last().is_some_and(|frame| frame.generation != generation) {
+                    s.clear();
+                }
                 let outermost = !s.iter().any(|f| f.key == key);
                 if let Some(parent) = s.last_mut() {
                     parent.child_ns = parent.child_ns.saturating_add(dur);
@@ -459,7 +475,7 @@ mod imp {
                 outermost
             })
             .unwrap_or(true);
-        add(key, start, dur, dur, outermost, Vec::new());
+        add(key, generation, start, dur, dur, outermost, Vec::new());
     }
 
     fn thread_id(g: &mut Global) -> u32 {
@@ -486,8 +502,13 @@ mod imp {
         "main".into()
     }
 
-    fn add(key: Key, start_ns: u64, dur_ns: u64, self_ns: u64, outermost: bool, args: Vec<(&'static str, String)>) {
+    fn add(key: Key, generation: u64, start_ns: u64, dur_ns: u64, self_ns: u64, outermost: bool, args: Vec<(&'static str, String)>) {
         let mut g = global();
+        // Reset and insertion share the same lock, so an old span cannot race
+        // the reset and be inserted after the aggregate was cleared.
+        if generation != GENERATION.load(Ordering::Acquire) {
+            return;
+        }
         let tid = thread_id(&mut g);
         let a = g.agg.entry(key).or_default();
         a.count = a.count.saturating_add(1);
@@ -535,6 +556,7 @@ mod imp {
         g.events = Vec::new();
         g.dropped = 0;
         g.since_ns = now;
+        GENERATION.fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn report() -> Report {

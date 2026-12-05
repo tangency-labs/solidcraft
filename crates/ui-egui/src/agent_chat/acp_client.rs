@@ -277,7 +277,10 @@ impl AcpBackend {
             Incoming::ConfigOptions { session, options } if self.session.as_deref() == Some(session.as_str()) => {
                 out.push(Event::ConfigOptions(options))
             }
-            Incoming::ModeChanged(_) | Incoming::ModelChanged(_) | Incoming::ConfigOptions { .. } => {}
+            Incoming::Usage { session, usage } if session.is_empty() || self.session.as_deref() == Some(session.as_str()) => {
+                out.push(Event::Usage(usage));
+            }
+            Incoming::ModeChanged(_) | Incoming::ModelChanged(_) | Incoming::ConfigOptions { .. } | Incoming::Usage { .. } => {}
             Incoming::Unsupported { rpc, method } => {
                 self.send(&acp::reply_error(rpc, acp::METHOD_NOT_FOUND, &format!("SolidCraft does not serve `{method}`")));
             }
@@ -315,7 +318,7 @@ impl AcpBackend {
                     self.restart = None;
                     let error = match result {
                         Ok(Err(error)) => error,
-                        _ => solidcraft_ui_text::tr("ui.agent_chat_exited").to_string(),
+                        _ => tr!("ui.agent_chat_exited").to_string(),
                     };
                     out.push(self.finish_exit(vec![error]));
                     return out;
@@ -340,7 +343,7 @@ impl AcpBackend {
         // Drain replies first: an acknowledgement already waiting must keep the connection.
         if self.cancelling.is_some_and(|(_, started)| now.saturating_duration_since(started) >= CANCEL_GRACE) {
             self.shutdown(false);
-            out.push(self.finish_exit(vec![solidcraft_ui_text::tr("ui.agent_chat_cancel_timeout").to_string()]));
+            out.push(self.finish_exit(vec![tr!("ui.agent_chat_cancel_timeout").to_string()]));
         }
         out
     }
@@ -470,6 +473,25 @@ impl ChatBackend for AcpBackend {
             proc.shutdown(wait);
         }
     }
+
+    fn shutdown_async(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        let restart = self.restart.take();
+        let mut proc = self.proc.take();
+        if let Some(p) = &mut proc {
+            p.close_stdin();
+        }
+        if restart.is_none() && proc.is_none() {
+            return None;
+        }
+        Some(std::thread::spawn(move || {
+            if let Some(restart) = restart {
+                restart.stop(true);
+            }
+            if let Some(mut p) = proc {
+                p.shutdown(true);
+            }
+        }))
+    }
 }
 
 impl Drop for AcpBackend {
@@ -501,9 +523,9 @@ pub fn test_agent(argv: &[String], cwd: &std::path::Path) -> Result<String, Test
                     }
                 }
                 Ok(FromAgent::Exited(tail)) => {
-                    return Err(TestError::Other(tail.last().cloned().unwrap_or_else(|| solidcraft_ui_text::tr("ui.agent_chat_exited").to_string())));
+                    return Err(TestError::Other(tail.last().cloned().unwrap_or_else(|| tr!("ui.agent_chat_exited").to_string())));
                 }
-                Err(_) => return Err(TestError::Other(solidcraft_ui_text::tr("ui.ai_no_answer").to_string())),
+                Err(_) => return Err(TestError::Other(tr!("ui.ai_no_answer").to_string())),
             }
         }
     };
@@ -514,7 +536,7 @@ pub fn test_agent(argv: &[String], cwd: &std::path::Path) -> Result<String, Test
         p.send(&acp::request(2, "session/new", acp::session_new_params(&session_cwd, None, &v, acp::SYSTEM_NOTE, acp::is_claude_adapter(argv))));
         wait_for(&p, 2).map(|_| {
             let who = acp::agent_info(&v);
-            solidcraft_ui_text::format("ui.ai_test_acp_ok", &[("agent", if who.is_empty() { "?" } else { &who })])
+            tr!("ui.ai_test_acp_ok", agent = if who.is_empty() { "?" } else { &who })
         })
     });
     p.shutdown(true);

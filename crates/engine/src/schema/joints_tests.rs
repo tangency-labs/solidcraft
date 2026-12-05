@@ -1,5 +1,6 @@
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::joints::JointKind;
 
 use super::{
@@ -17,7 +18,24 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<EditJointParams>(),
-        &["a", "a_alignment", "angle", "b", "b_alignment", "flip", "joint", "name", "offset", "offset_x", "offset_y", "quiet", "suppressed", "type"],
+        &[
+            "a",
+            "a_alignment",
+            "angle",
+            "b",
+            "b_alignment",
+            "flip",
+            "joint",
+            "keep_in_place",
+            "name",
+            "offset",
+            "offset_x",
+            "offset_y",
+            "quiet",
+            "suppressed",
+            "translate_world",
+            "type",
+        ],
     );
     assert_keys(
         input_schema_for::<CreateJointParams>(),
@@ -78,7 +96,7 @@ fn schemas_and_the_key_check_agree() {
         ],
     );
     assert_keys(input_schema_for::<RigidGroupParams>(), &["occurrences"]);
-    assert_keys(input_schema_for::<ReachParams>(), &["at", "axis", "continuous", "from", "joints", "occurrence", "point", "quiet", "z"]);
+    assert_keys(input_schema_for::<ReachParams>(), &["at", "axis", "continuous", "from", "joints", "occurrence", "path", "point", "quiet", "z"]);
     assert_keys(input_schema_for::<MotionLinkParams>(), &["a", "b", "ia", "ib", "link", "offset", "quiet", "ratio"]);
     assert_keys(input_schema_for::<GearParams>(), &["a", "b", "internal", "link", "quiet", "ra", "rb", "reverse"]);
     assert_keys(input_schema_for::<RackPinionParams>(), &["a", "b", "link", "quiet", "radius", "reverse"]);
@@ -1971,4 +1989,51 @@ fn strict_refuses_wrong_types_the_handlers_ignore_in_the_rest() {
     let cam = json!({"a": "Cam", "b": "Tappet", "profile": {"sketch": "CamSketch"}, "follower": 5});
     let works = |level| cam_rig(level).execute("joint.cam", &cam).is_ok();
     assert!(works(ParamCheck::Off) && !works(ParamCheck::Strict), "{cam}");
+}
+
+/// A conflict reply carries the loop behind it (kind, message, joints, occurrences), declared by
+/// the output types of joint.solve and joint.inspect.
+#[test]
+fn a_conflict_with_its_loop_matches_the_output_schemas() {
+    let mut s = Session::default();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    for (name, x) in [("A", 0), ("B", 20), ("C", 40)] {
+        run("component.activate", json!({"component": "root"}));
+        let made = run("component.create", json!({"name": name, "grounded": false}));
+        run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+        if name == "A" {
+            run("occurrence.ground", json!({"occurrence": made["occurrence"], "grounded": true}));
+        }
+    }
+    run("component.activate", json!({"component": "root"}));
+    run("joint.as_built", json!({"type": "rigid", "a": "A", "b": "B", "name": "AB"}));
+    run("joint.as_built", json!({"type": "rigid", "a": "B", "b": "C", "name": "BC"}));
+    let none = run("joint.solve", json!({}));
+    matches(output_schema_for::<SolveResult>(), "joint.solve", &none);
+    assert_eq!(none["conflicts"], json!([]), "{none}");
+    run(
+        "joint.create",
+        json!({"type": "rigid", "a": {"occurrence": "A", "point": [0, 0, 0]}, "b": {"occurrence": "C", "point": [40, 0, 0]}, "name": "CA"}),
+    );
+    let solved = run("joint.solve", json!({}));
+    matches(output_schema_for::<SolveResult>(), "joint.solve", &solved);
+    assert!(solved["conflicts"][0]["joints"].as_array().is_some_and(|j| j.len() == 3), "{solved}");
+    let listed = run("joint.list", json!({}));
+    matches(output_schema_for::<ListJointsResult>(), "joint.list", &listed);
+    let inspected = run("joint.inspect", json!({}));
+    matches(output_schema_for::<InspectJointResult>(), "joint.inspect", &inspected);
+    assert!(inspected["joints"].as_array().is_some_and(|j| j.iter().any(|j| j.get("conflict_details").is_some())), "{inspected}");
+}
+
+#[test]
+fn joint_edit_keep_in_place_schema_and_contract() {
+    let schema = serde_json::to_value(input_schema_for::<EditJointParams>()).unwrap();
+    for valid in [json!({"joint": 1}), json!({"joint": 1, "keep_in_place": false}), json!({"joint": 1, "keep_in_place": true})] {
+        assert!(conforms(&schema, &schema, &valid), "{valid}");
+        assert!(serde_json::from_value::<EditJointParams>(valid).is_ok());
+    }
+    for invalid in [json!({"joint": 1, "keep_in_place": null}), json!({"joint": 1, "keep_in_place": "true"})] {
+        assert!(!conforms(&schema, &schema, &invalid), "{invalid}");
+        assert!(serde_json::from_value::<EditJointParams>(invalid).is_err());
+    }
 }

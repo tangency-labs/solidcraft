@@ -2,7 +2,9 @@
 //!
 //! The plugin's WGSL is checked off the window thread and handed to the panel blur
 //! (`ui_kit::blur`), which then draws every see-through panel's backdrop with it. Whatever fails
-//! leaves the plain blur, with one line in the status bar.
+//! leaves the plain blur, with one line in the status bar. A chosen shader whose plugin is off or
+//! removed is no error: the plain blur draws, quietly, and the choice stays saved, so turning the
+//! plugin on or installing it again brings the backdrop back.
 
 use std::sync::{Arc, PoisonError};
 
@@ -11,7 +13,7 @@ use solidcraft_engine::plugin::shader::{Shader, ShaderKind};
 use crate::SolveApp;
 use crate::plugin_shaders::Pending;
 
-const UNREADABLE: &str = "prefs.panel_shader_failed";
+const UNREADABLE: solidcraft_ui_text::Msg = msg!("prefs.panel_shader_failed");
 
 struct Active {
     key: String,
@@ -126,7 +128,7 @@ fn drop_hook(app: &mut SolveApp) {
     }
 }
 
-/// A plugin turned off after its shader was set, or while it loads, drops it, saying so once.
+/// A plugin turned off after its shader was set, or while it loads, drops it quietly.
 fn allowed(app: &mut SolveApp, key: &str) -> bool {
     if key.is_empty() {
         return true;
@@ -162,11 +164,11 @@ pub(crate) fn forget(app: &mut SolveApp, plugin: &str) {
     }
 }
 
+/// The chosen shader's plugin is off or gone: the plain blur draws, with no status line, as the
+/// choice is the user's and still right once the plugin is back (#25140).
 fn missing(app: &mut SolveApp, key: &str) {
     app.plugin_panels.failed = Some(key.to_owned());
-    let message = format!("{} {key}: {}", solidcraft_ui_text::tr(UNREADABLE), solidcraft_ui_text::tr("prefs.background_shader_missing"));
-    log::warn!("{message}");
-    app.set_status(message, true);
+    log::info!("panel shader {key}: its plugin is not installed or is turned off; the plain blur draws");
 }
 
 #[cfg(test)]

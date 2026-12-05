@@ -8,10 +8,10 @@
 //! the preview draws.
 
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::{FeatureKind, PlaneRef};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
     s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"))
@@ -57,12 +57,22 @@ fn two_circle_cut_on_face(s: &mut Session, component: u64, occurrence: u64, face
     (commands, sketch)
 }
 
-/// The vertices the cut preview draws as the see-through red tool (`GpuScene::xray`: records of
-/// `TRI_SIZE` bytes, position first), as their world bounds.
-fn tool_bounds(xray: &[u8]) -> (Vec3, Vec3) {
-    assert!(!xray.is_empty() && xray.len().is_multiple_of(crate::gpu::TRI_SIZE), "the cut preview must draw its tool");
+/// The vertices the cut preview draws in the cut colour (the faces the cut makes, opaque red in
+/// `GpuScene::tris`: records of `TRI_SIZE` bytes, position first, colour index at 24..28), as
+/// their world bounds.
+fn tool_bounds(built: &crate::preview::Built, colors: crate::preview::Colors) -> (Vec3, Vec3) {
+    let red = [colors.removed[0], colors.removed[1], colors.removed[2], 255];
+    let scene = &built.scene;
+    let cut: Vec<&[u8; crate::gpu::TRI_SIZE]> = scene
+        .tris
+        .as_chunks::<{ crate::gpu::TRI_SIZE }>()
+        .0
+        .iter()
+        .filter(|record| scene.palette.get(crate::gpu::PaletteIndex(u32::from_le_bytes(record[24..28].try_into().unwrap()))) == Some(red))
+        .collect();
+    assert!(!cut.is_empty(), "the cut preview must draw the faces it cuts");
     let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
-    for record in xray.as_chunks::<{ crate::gpu::TRI_SIZE }>().0 {
+    for record in cut {
         for k in 0..3 {
             let v = f32::from_le_bytes(record[k * 4..k * 4 + 4].try_into().unwrap()) as f64;
             lo[k] = lo[k].min(v);
@@ -75,9 +85,9 @@ fn tool_bounds(xray: &[u8]) -> (Vec3, Vec3) {
 /// The tool must sit at `want` (world): its bounds centre within a tenth of a millimetre, its
 /// spans within half a millimetre (an inscribed tessellation), and far from `buggy` — where a
 /// preview built from the component-local state would draw it (#2103).
-fn assert_tool_at(built: &crate::preview::Built, want: [f64; 3], buggy: [f64; 3]) {
+fn assert_tool_at(built: &crate::preview::Built, colors: crate::preview::Colors, want: [f64; 3], buggy: [f64; 3]) {
     assert_eq!(built.error, None, "the cut preview must not fail");
-    let (lo, hi) = tool_bounds(&built.scene.xray);
+    let (lo, hi) = tool_bounds(built, colors);
     let mid = [(lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0, (lo.z + hi.z) / 2.0];
     let span = [hi.x - lo.x, hi.y - lo.y, hi.z - lo.z];
     for k in 0..3 {
@@ -102,7 +112,7 @@ fn extrude_cut_preview_on_a_face_sketch_in_a_translated_component_sits_at_the_sk
     let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
     let built = crate::preview::compute(&s, &commands, colors).unwrap();
     // Placed: the local top-face centre (20, 10, 10) plus [10, 20, 0]; the tool cuts 5 mm down.
-    assert_tool_at(&built, [30.0, 30.0, 7.5], [20.0, 10.0, 7.5]);
+    assert_tool_at(&built, colors, [30.0, 30.0, 7.5], [20.0, 10.0, 7.5]);
     // The sketch is anchored to the face of the placed body, as in the issue.
     let FeatureKind::Sketch { plane: PlaneRef::Face { .. }, .. } = s.doc.feature(sketch).unwrap().kind else { panic!("a sketch on a face") };
 }
@@ -134,6 +144,6 @@ fn extrude_cut_preview_on_a_face_sketch_in_a_mirrored_component_sits_at_the_sket
     let (commands, sketch) = two_circle_cut_on_face(&mut s, component, occurrence, [30.0, 30.0, 10.0]);
     let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
     let built = crate::preview::compute(&s, &commands, colors).unwrap();
-    assert_tool_at(&built, [30.0, 30.0, 7.5], [20.0, 10.0, 7.5]);
+    assert_tool_at(&built, colors, [30.0, 30.0, 7.5], [20.0, 10.0, 7.5]);
     let FeatureKind::Sketch { plane: PlaneRef::Face { .. }, .. } = s.doc.feature(sketch).unwrap().kind else { panic!("a sketch on a face") };
 }

@@ -292,6 +292,11 @@ fn tags(src: &str) -> Result<Vec<Tag<'_>>, String> {
     let mut rest = src;
     while let Some(i) = rest.find('<') {
         let after = rest.get(i + 1..).ok_or("truncated")?;
+        if let Some(comment) = after.strip_prefix("!--") {
+            let end = comment.find("-->").ok_or("unterminated comment")?;
+            rest = &comment[end + 3..];
+            continue;
+        }
         let j = after.find('>').ok_or("unterminated tag")?;
         let body = after.get(..j).ok_or("truncated")?;
         rest = after.get(j + 1..).ok_or("truncated")?;
@@ -476,4 +481,21 @@ enum Frame {
     Mask(usize),
     Clip(usize),
     Defs,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comments_do_not_contribute_elements() {
+        let src = r#"<svg><!-- Earlier version > <path d="M 0 0 L 8 8" stroke="currentColor"/> -->
+            <path d="M 2 2 L 4 4" stroke="currentColor"/></svg>"#;
+        assert_eq!(parse(src, &[], &[]).unwrap().items.len(), 1);
+    }
+
+    #[test]
+    fn unterminated_comments_are_rejected() {
+        assert!(parse("<svg><!-- unfinished > </svg>", &[], &[]).is_err());
+    }
 }

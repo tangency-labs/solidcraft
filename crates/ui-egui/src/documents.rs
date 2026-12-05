@@ -41,22 +41,25 @@ pub struct DocSlot {
     pub(crate) session: Session,
     pub(crate) autosave: Option<solidcraft_engine::recovery::Autosaver>,
     pub(crate) big_operation: bool,
-    cam: Camera,
+    pub(crate) cam: Camera,
+    forms: Option<Box<crate::forms_prototype::State>>,
     pub(crate) pending_feature_edit: Option<crate::feature_edit::PendingFeatureEdit>,
     pre_sketch_cam: Option<crate::PreSketchView>,
-    sketch_last_views: crate::SketchLastViews,
+    pub(crate) sketch_last_views: crate::SketchLastViews,
     pre_sketch_component: Option<crate::PreSketchComponent>,
     pre_edit_component: Option<crate::PreEditComponent>,
     view: DocView,
     reveals: crate::browser::PendingReveals,
-    agent_chat: crate::agent_chat::AgentChat,
+    pub(crate) agent_chat: crate::agent_chat::AgentChat,
     /// Its linked design files as the design last read them (`Documents::link_stamps`).
     link_stamps: Vec<(u64, crate::linked_source::Stamp)>,
+    /// The folders the caller that opened it may use (`Documents::link_scope`).
+    link_scope: Option<solidcraft_engine::io::vfs::PathScope>,
     edit_in_place: Option<crate::edit_in_place::PartContext>,
     /// The dialog or tool it had open and its toolbar tab, kept while another design is shown.
     work: DocWork,
     /// What it has computing off the window thread or waiting its turn.
-    jobs: crate::deferred::DocJobs,
+    pub(crate) jobs: crate::deferred::DocJobs,
     /// Which tab it is ([`next_tab`]): the same for as long as the tab is open.
     pub(crate) tab: u64,
     /// The views of the design (its sub-tabs), kept while another design is shown.
@@ -72,8 +75,9 @@ pub struct DocSlot {
 
 /// What a design was doing when its tab was left, with the "Keep dialogs and tools open when
 /// switching designs" preference (`keep_work_on_tab_switch`, #9360): the open dialog with its
-/// picks and values, the tool, and the toolbar tab. They act on that design's session, which
-/// waits in the same slot, so showing the tab again picks up exactly where it was left.
+/// picks and values, the Parameters and Design Properties windows with what was typed in them
+/// (#26352), the tool, and the toolbar tab. They act on that design's session, which waits in
+/// the same slot, so showing the tab again picks up exactly where it was left.
 #[derive(Default)]
 struct DocWork {
     /// Shared panel content belongs to the design, independently of its current placement.
@@ -90,12 +94,19 @@ struct DocWork {
     tab: Option<(String, Option<String>, Option<String>)>,
 }
 
-/// Take the active design's dialog, tool and toolbar tab, to keep with its tab. A feature still
-/// computing after OK can't wait (its result belongs to the window thread): that dialog is
-/// cancelled, as without the preference. Without the preference the toolbar tab is still kept
-/// (`remember_toolbar_tab`), once the dialog and tool are gone, so it is a tab they leave behind.
+/// Take the active design's dialog, Parameters and Design Properties windows, tool and toolbar
+/// tab, to keep with its tab. A feature still computing after OK can't wait (its result belongs
+/// to the window thread): that dialog is cancelled, as without the preference. Without the
+/// preference the toolbar tab is still kept (`remember_toolbar_tab`), once the dialog and tool
+/// are gone, so it is a tab they leave behind.
 fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
     let bom = app.bom.take();
+    // Parameters and Design Properties hold no part of a feature still computing, so they follow
+    // the preference alone. Without it they close as their close buttons close them: what was
+    // typed and not applied goes.
+    let keep_windows = presenting || app.preferences.keep_work_on_tab_switch;
+    let params = app.params.take().filter(|_| keep_windows);
+    let design_properties = app.design_properties.take().filter(|_| keep_windows);
     if !presenting && (!app.preferences.keep_work_on_tab_switch || app.applying.is_some()) {
         crate::dialogs::cancel(app);
         // A sketch still open for a New Sketch stays, as any open sketch does.
@@ -103,12 +114,12 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
         app.tool = None;
         crate::drawing_workspace::close_panel(app);
         let tab = app.preferences.remember_toolbar_tab.then(|| (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.sketch_return_tab.clone()));
-        return DocWork { bom, tab, ..DocWork::default() };
+        return DocWork { bom, params, design_properties, tab, ..DocWork::default() };
     }
     DocWork {
         bom,
-        params: presenting.then(|| app.params.take()).flatten(),
-        design_properties: presenting.then(|| app.design_properties.take()).flatten(),
+        params,
+        design_properties,
         dialog: app.dialog.take(),
         inline_sketch: app.inline_sketch.take(),
         editing_state: app.editing_state.take(),
@@ -120,17 +131,14 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
 /// Give the incoming design back what [`take_work`] kept of it, after its session is in the app.
 /// Kept work comes back even when the preference was turned off since: the dialog may hold the
 /// design's history rolled back for an edit, and only the dialog's Cancel or OK puts it back.
-/// `before`: the session's revision before the switch moved it on to refresh the views.
-fn put_work(app: &mut SolveApp, mut work: DocWork, before: u64) {
+fn put_work(app: &mut SolveApp, work: DocWork) {
     app.bom = work.bom;
     app.params = work.params;
     app.design_properties = work.design_properties;
     crate::bom_panel::set_focus_pending(app, true);
-    // That refresh is not a change to the design: the edit's Cancel must still see the design
-    // it left (`Session::restore_editor` compares revisions), as `PendingFeatureEdit` does.
-    if let Some(state) = &mut work.editing_state {
-        state.source.revision = state.source.revision.saturating_add(app.session.revision.saturating_sub(before));
-    }
+    // Session::invalidate_view accounts for the tab's view-only revision jump.
+    // Keep the editor's original source counters paired: restore_editor accepts
+    // that view delta while still refusing any changed authoring context.
     app.dialog = work.dialog;
     app.inline_sketch = work.inline_sketch;
     app.editing_state = work.editing_state;
@@ -181,6 +189,7 @@ impl DocSlot {
             autosave: None,
             big_operation: false,
             cam,
+            forms: None,
             pending_feature_edit: None,
             pre_sketch_cam: None,
             sketch_last_views: Default::default(),
@@ -190,6 +199,7 @@ impl DocSlot {
             reveals: Default::default(),
             agent_chat: Default::default(),
             link_stamps: Vec::new(),
+            link_scope: None,
             edit_in_place: None,
             work: DocWork::default(),
             jobs: Default::default(),
@@ -244,6 +254,11 @@ pub struct Documents {
     pub active: usize,
     /// A tab waiting for the answer to "save changes?".
     pub closing: Option<usize>,
+    /// A tab waiting for confirmation to stop an active assistant task before closing.
+    pub(crate) closing_busy: Option<usize>,
+    /// Tab ID already confirmed for closing while its assistant was busy, so a dirty tab
+    /// transitions to the save prompt without re-prompting.
+    busy_close_confirmed: Option<u64>,
     /// File > Revert to Saved is asking whether to drop the active design's unsaved changes.
     pub reverting: bool,
     /// Quitting: the tabs answered so far with Don't Save (`None`: not quitting).
@@ -266,6 +281,18 @@ pub struct Documents {
     /// The design being shown was opened through the control channel or by the assistant: it
     /// never asks whether to load linked files from other folders (`link_folders_prompt`).
     pub(crate) quiet_open: bool,
+    /// While adopting a design whose dependency check warned, keep its saved linked bodies.
+    pub(crate) keep_saved_links_on_open: bool,
+    /// The folders the caller that opened the shown design may use, when a model that reaches
+    /// files only through the app opened it (`file_load::Request::link_scope`): the links it reads
+    /// by itself are read within them too. `None` for a design the user, an MCP client or an
+    /// agent program opened: those already have the machine.
+    pub(crate) link_scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    /// The scope of the open being adopted ([`adopt`]), handed to the design it shows.
+    pub(crate) opening_scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    /// The control request being handled comes from a model that reaches files only through the
+    /// app (`ControlRequest::app_only`): a design it puts in the tab keeps its folders.
+    pub(crate) app_only_caller: bool,
     /// The shown tab's number ([`DocSlot::tab`]); 0 until it is first asked for ([`active_tab`]).
     active_tab: u64,
     /// The shown design's views ([`DocSlot::views`] for the others); see [`apply_view`].
@@ -339,6 +366,7 @@ fn start_group(app: &mut SolveApp, tabs: &[usize]) -> bool {
 fn finish_group(app: &mut SolveApp) {
     let Some(group) = app.docs.group.take() else { return };
     app.docs.closing = None;
+    app.docs.busy_close_confirmed = None;
     if let Some(skip) = app.docs.quitting.as_mut() {
         skip.extend(group.rows.into_iter().map(|(i, _)| i));
         quit_step(app);
@@ -419,13 +447,46 @@ fn close_group_row(app: &mut SolveApp, i: usize) {
 }
 
 impl Documents {
+    /// Whether a close, busy-assistant close, quit, batch-close, or grouped-save prompt is active.
+    pub(crate) fn save_prompt_busy(&self) -> bool {
+        self.closing.is_some() || self.closing_busy.is_some() || self.quitting.is_some() || self.batch.is_some() || self.group.is_some()
+    }
+
     pub(crate) fn background_mut(&mut self) -> impl Iterator<Item = &mut DocSlot> {
         self.slots.iter_mut().filter_map(Option::as_mut)
+    }
+
+    /// The tab at `index` when it is not the shown one.
+    pub(crate) fn slot(&self, index: usize) -> Option<&DocSlot> {
+        self.slots.get(index).and_then(Option::as_ref)
+    }
+
+    /// [`Self::slot`], to change.
+    pub(crate) fn slot_mut(&mut self, index: usize) -> Option<&mut DocSlot> {
+        self.slots.get_mut(index).and_then(Option::as_mut)
     }
 
     /// The background slot (a tab not shown) holding the design with `uid`.
     pub(crate) fn background_slot_mut(&mut self, uid: u64) -> Option<&mut DocSlot> {
         self.slots.iter_mut().flatten().find(|slot| slot.session.uid == uid)
+    }
+
+    /// The background slot (a tab not shown) for stable tab id `tab`.
+    pub(crate) fn slot_for_tab(&self, tab: u64) -> Option<&DocSlot> {
+        (tab != 0).then(|| self.slots.iter().flatten().find(|slot| slot.tab == tab)).flatten()
+    }
+
+    /// [`Self::slot_for_tab`], to change.
+    pub(crate) fn slot_for_tab_mut(&mut self, tab: u64) -> Option<&mut DocSlot> {
+        (tab != 0).then(|| self.slots.iter_mut().flatten().find(|slot| slot.tab == tab)).flatten()
+    }
+
+    /// Tab strip index of `tab`, whether shown or in the background.
+    pub(crate) fn tab_index(&self, tab: u64) -> Option<usize> {
+        if tab == 0 {
+            return None;
+        }
+        if self.active_tab == tab { Some(self.active) } else { self.slots.iter().position(|slot| slot.as_ref().is_some_and(|slot| slot.tab == tab)) }
     }
 
     /// The designs in the tabs not shown.
@@ -450,6 +511,12 @@ impl Documents {
     /// operation bound to a tab that is gone has nothing left to land in.
     pub(crate) fn tab_open(&self, tab: u64) -> bool {
         self.active_tab == tab || self.slots.iter().flatten().any(|slot| slot.tab == tab)
+    }
+
+    /// The place among the tabs of the tab numbered `tab` behind the one shown, while it holds a
+    /// [`Session::provisional`] design.
+    pub(crate) fn provisional_behind(&self, tab: u64) -> Option<usize> {
+        self.slots.iter().position(|slot| slot.as_ref().is_some_and(|slot| slot.tab == tab && slot.session.provisional))
     }
 
     /// Number of open designs (at least the active one).
@@ -523,7 +590,9 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
     }
     let shared_chat = app.preferences.agent_shared_session;
     let reveals = crate::browser::take_reveals(app);
+    let mut shared_follow_held = Vec::new();
     if !presenting {
+        crate::forms_prototype::leave_document(app);
         crate::select_other::close(app);
         crate::semantic_content::leave_document(app);
         if crate::render_workspace::active(app) {
@@ -535,15 +604,64 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         app.cancel_view_animation();
         app.viewport.orbit_free = None;
         app.preview.reset();
+        crate::agent_chat::leave_hole_review(app);
         app.viewport.hover = None;
         crate::design_properties::close_object(app);
         crate::sketch_attachment_ui::clear(app);
-        if shared_chat && app.agent_chat.following_document {
-            crate::agent_chat::merge_active_turn_for_switch(app);
-        } else {
-            crate::agent_chat::leave_document(app);
+        let mut held = Vec::new();
+        if shared_chat {
+            if app.agent_chat.following_document {
+                let target_tab = app.agent_chat.target_tab();
+                crate::agent_chat::merge_active_turn_for_switch_with_incoming(app, &mut slot.session, slot.tab);
+                if let Some(turn) = app.agent_chat.active_turn() {
+                    let take_held = |held: &mut std::collections::VecDeque<crate::control::ControlRequest>, out: &mut Vec<_>| {
+                        let mut kept = std::collections::VecDeque::new();
+                        while let Some(req) = held.pop_front() {
+                            if req.chat_turn.as_ref().is_some_and(|t| std::sync::Arc::ptr_eq(t, &turn)) {
+                                out.push(req);
+                            } else {
+                                kept.push_back(req);
+                            }
+                        }
+                        *held = kept;
+                    };
+                    match target_tab {
+                        Some(tab) if tab != app.docs.current_tab() => {
+                            if tab == slot.tab {
+                                take_held(&mut slot.jobs.chat_jobs.held, &mut held);
+                            } else if let Some(bg_slot) = app.docs.slot_for_tab_mut(tab) {
+                                take_held(&mut bg_slot.jobs.chat_jobs.held, &mut held);
+                            }
+                        }
+                        _ => take_held(&mut app.chat_jobs.held, &mut held),
+                    }
+                }
+            } else if !app.agent_chat.has_active_turn() {
+                crate::agent_chat::leave_document(app);
+            }
+        }
+        if (!shared_chat || (!app.agent_chat.following_document && app.agent_chat.is_busy_on_tab(app.docs.current_tab())))
+            && let Some(turn) = app.agent_chat.active_turn()
+        {
+            if let Some(extracted) = app.agent.take_chat_job(&turn) {
+                match extracted {
+                    crate::agent_cursor::ExtractedChatJob::Job(job) if app.chat_jobs.job.is_none() => {
+                        app.chat_jobs.job = Some(*job);
+                    }
+                    crate::agent_cursor::ExtractedChatJob::Job(job) => {
+                        if let Some(req) = job.into_requeued_request() {
+                            app.chat_jobs.held.push_front(req);
+                        }
+                    }
+                    crate::agent_cursor::ExtractedChatJob::Held(req) => {
+                        app.chat_jobs.held.push_front(req);
+                    }
+                }
+            }
+            app.shots.refuse_turn(&turn, crate::control::background_screenshot_refusal());
         }
         app.edit_anchor_hint = None;
+        shared_follow_held = held;
     }
     if !presenting {
         // A joint drag's shown frame stands for this design: it must not stay with the
@@ -556,7 +674,11 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
     let mut outgoing_navigation = ViewLook::from_ui(&app.ui);
     outgoing_navigation.motion.swap(app);
     app.docs.navigation.insert(outgoing_view, outgoing_navigation);
-    // Tile slots are local to the shown design. Re-upload after another design used them.
+    // Tile slots are local to the shown design. Drop cached CPU scenes on both the outgoing and
+    // incoming tabs so background tabs do not retain stale `GpuScene` copies (#23914).
+    for look in app.docs.navigation.values_mut() {
+        look.scenes = Default::default();
+    }
     for look in slot.navigation.values_mut() {
         look.scenes = Default::default();
     }
@@ -579,6 +701,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         autosave: app.autosave.as_mut().and_then(|a| std::mem::replace(&mut a.active, slot.autosave)),
         big_operation: std::mem::replace(&mut app.big_operation, slot.big_operation),
         cam: std::mem::replace(&mut app.cam, slot.cam),
+        forms: Some(std::mem::take(&mut app.forms_prototype)),
         pending_feature_edit: std::mem::replace(&mut app.pending_feature_edit, slot.pending_feature_edit),
         pre_sketch_cam: std::mem::replace(&mut app.pre_sketch_cam, slot.pre_sketch_cam),
         sketch_last_views: std::mem::replace(&mut app.sketch_last_views, slot.sketch_last_views),
@@ -588,6 +711,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         reveals,
         agent_chat: outgoing_chat,
         link_stamps: std::mem::replace(&mut app.docs.link_stamps, slot.link_stamps),
+        link_scope: std::mem::replace(&mut app.docs.link_scope, slot.link_scope),
         edit_in_place: std::mem::replace(&mut app.edit_in_place.active, slot.edit_in_place),
         work,
         jobs: app.swap_jobs(slot.jobs),
@@ -598,6 +722,9 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         fit: false,
         restore_views: std::mem::replace(&mut app.docs.restore_views, slot.restore_views),
     };
+    for req in shared_follow_held.into_iter().rev() {
+        app.chat_jobs.held.push_front(req);
+    }
     crate::browser::restore_reveals(app, slot.reveals);
     // Only the displayed design owns the process-wide crash replay journal.
     app.session.crash_journal = out.session.crash_journal;
@@ -613,6 +740,11 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
     app.session.set_command_check(out.session.command_check());
     app.session.set_single_surface_analysis(app.preferences.single_surface_analysis);
     crate::print_face_ui::sync(&mut app.session, &app.preferences);
+    // So do the plugin approvals, the plugins turned off and the plugin limits (#23499). The
+    // incoming design's copy dates from when it was last shown, and after a control request the
+    // app saves the shown design's approvals when they differ from the preferences. No files are
+    // read here: a window popped out from another tab brings that design in for every frame.
+    crate::plugins::apply_policy(&mut app.session, &app.preferences);
     // The incoming design's plugin panels: the Model tab reads the installed plugins once, not on
     // every frame, so it no longer syncs them when the design comes to the front (#21594).
     solidcraft_engine::plugin::sync_panels(&mut app.session);
@@ -620,16 +752,23 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
     let before = app.session.revision;
     if !presenting {
         app.session.invalidate_view(out_rev);
-        if let Some(pending) = &mut app.pending_feature_edit {
-            pending.view_changed(before, app.session.revision);
-        }
         app.jobs_view_changed(before, app.session.revision);
     }
     if !presenting && shared_chat {
-        crate::agent_chat::continue_in_document(app);
+        if app.agent_chat.following_document {
+            crate::agent_chat::rebind_and_continue_in_document(app);
+        } else if !app.agent_chat.has_active_turn() {
+            crate::agent_chat::continue_in_document(app);
+        }
     }
     crate::browser::forget_found(app);
-    put_work(app, slot.work, before);
+    put_work(app, slot.work);
+    if let Some(forms) = slot.forms {
+        app.forms_prototype = forms;
+        crate::forms_prototype::resume_document(app);
+    } else {
+        crate::forms_prototype::opened(app);
+    }
     if presenting && app.docs.restore_views {
         // Protect the root spec before a passive child paint parks its camera.
         // Applying a workspace here would change the passive receiver.
@@ -644,7 +783,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
 /// being closed one after another (their tab numbers would change under them).
 pub fn move_tab(app: &mut SolveApp, from: usize, to: usize) {
     let n = app.docs.slots.len();
-    if from >= n || to >= n || from == to || app.docs.closing.is_some() || app.docs.quitting.is_some() || app.docs.batch.is_some() {
+    if from >= n || to >= n || from == to || app.docs.save_prompt_busy() {
         return;
     }
     let slot = app.docs.slots.remove(from);
@@ -670,8 +809,17 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     if app.file_picker_busy() {
         return;
     }
-    app.home.open = false;
-    if i == app.docs.active || i >= app.docs.slots.len() {
+    let over_home = std::mem::replace(&mut app.home.open, false);
+    // A single design has no slots: its tab is still tab 0.
+    if i >= app.docs.count() {
+        return;
+    }
+    if i == app.docs.active {
+        // Only over the start page does this show the design again: what its Assistant finished is
+        // then seen. A design already in view (a click on its tab, a save prompt) keeps the mark.
+        if over_home {
+            app.agent_chat.unread_done = false;
+        }
         return;
     }
     let Some(incoming) = app.docs.slots.get_mut(i).and_then(Option::take) else {
@@ -680,6 +828,8 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     crate::linked_source::note_unread(app);
     let fit = incoming.fit;
     let out = swap_in(app, incoming, false);
+    // Showing the tab is seeing what its Assistant finished meanwhile.
+    app.agent_chat.unread_done = false;
     // Give up the old design's renames now, before an editor drawn later in this frame commits one.
     give_up_renames_of_other_designs(app);
     if fit && !app.docs.restore_views {
@@ -693,11 +843,7 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     // Closing several tabs, quitting, or a "save changes?" for this tab goes through them, and a
     // save then must not wait for a read: what they missed waits for their return.
     // An assembly reading its links for a part edited in place takes them all up once it is done.
-    if app.docs.batch.is_none()
-        && app.docs.quitting.is_none()
-        && app.docs.closing.is_none()
-        && crate::edit_in_place::refreshing_assembly(app).is_none()
-    {
+    if !app.docs.save_prompt_busy() && crate::edit_in_place::refreshing_assembly(app).is_none() {
         crate::linked_source::update_changed(app);
     }
     crate::edit_in_place::attach(app);
@@ -716,7 +862,7 @@ pub fn switch(app: &mut SolveApp, i: usize) {
 /// or a "save changes?" prompt is open, as for `move_tab`.
 pub fn cycle(app: &mut SolveApp, forward: bool) {
     let n = app.docs.slots.len();
-    if n < 2 || app.docs.closing.is_some() || app.docs.quitting.is_some() || app.docs.batch.is_some() {
+    if n < 2 || app.docs.save_prompt_busy() {
         return;
     }
     let a = app.docs.active;
@@ -1695,6 +1841,16 @@ fn views_of(app: &SolveApp, design: usize) -> Option<&ViewSet> {
     if design == app.docs.active { Some(&app.docs.views) } else { app.docs.slots.get(design)?.as_ref().map(|slot| &slot.views) }
 }
 
+/// The window's device was replaced (`SolveApp::device_replaced`): every view of the shown design,
+/// the one on screen and the tiles beside it, builds and uploads its scenes again. Other designs'
+/// views upload again when shown (`switch_to`).
+pub(crate) fn forget_view_uploads(app: &mut SolveApp) {
+    app.viewport.invalidate_view_uploads();
+    for look in app.docs.navigation.values_mut() {
+        look.scenes = Default::default();
+    }
+}
+
 /// Live root-window slots across all designs. Closed views retain their camera/navigation,
 /// but their consumed upload slots must be fresh before Reopen can draw them again.
 pub(crate) fn live_view_picture_slots(app: &mut SolveApp) -> Vec<u64> {
@@ -1789,7 +1945,7 @@ fn view_command_local(app: &mut SolveApp, command: &str, mut v: Value) -> Result
                     && app.docs.views.views().iter().any(|view| view.kind == kind && view.subject == subject))
                 && crate::view_windows::layout_views(app).len() >= solidcraft_views::MAX_VIEWS
             {
-                return Err(app.tr("sheet_views.limit").to_owned());
+                return Err(tr!(app, "sheet_views.limit").to_owned());
             }
             Some(view_open(app, kind, subject, reuse))
         }
@@ -1873,7 +2029,7 @@ fn view_command_local(app: &mut SolveApp, command: &str, mut v: Value) -> Result
                     _ => solidcraft_views::Edge::Right,
                 };
                 let asked = v.get("id").and_then(Value::as_u64);
-                view_beside(app, asked, edge).ok_or_else(|| app.tr("sheet_views.cannot_tile").to_owned())?
+                view_beside(app, asked, edge).ok_or_else(|| tr!(app, "sheet_views.cannot_tile").to_owned())?
             };
             v["shown"] = json!(app.docs.views.tiles().map_or(1, solidcraft_views::Tiles::len));
             Some(id)
@@ -1960,6 +2116,15 @@ pub(crate) fn session_at_mut<'a>(app: &'a mut SolveApp, path: &str) -> Option<&'
     app.docs.slots.iter_mut().flatten().map(|s| &mut s.session).find(|s| saved_at(s))
 }
 
+const ALREADY_OPEN_IN_OTHER_TAB_ERR: &str = "the design is already open in another tab; select that tab to continue in its own conversation, or enable \"Keep one chat across design tabs\" in Preferences → Assistant to switch across tabs in one conversation";
+
+pub(crate) fn per_tab_cycle_refusal(id: &str) -> String {
+    format!(
+        "{} `{id}` cannot switch design tabs during a per-tab assistant turn; select the target tab directly, or enable \"Keep one chat across design tabs\" in Preferences → Assistant to switch across tabs in one conversation",
+        solidcraft_control::NOT_RUN
+    )
+}
+
 /// Select an already-open saved design without reloading or framing it. Identity is derived
 /// from the current session path so Save As immediately changes which file the tab owns.
 pub(crate) fn reuse_path(app: &mut SolveApp, path: &str) -> Result<bool, String> {
@@ -1976,7 +2141,7 @@ pub(crate) fn reuse_path(app: &mut SolveApp, path: &str) -> Result<bool, String>
     };
     let Some(index) = index else { return Ok(false) };
     if app.agent_chat.following_document && index != app.docs.active && !app.preferences.agent_shared_session {
-        return Err("the design is already open in another tab; select that tab to continue in its own conversation".into());
+        return Err(ALREADY_OPEN_IN_OTHER_TAB_ERR.into());
     }
     if app.file_picker_busy() {
         return Err("finish choosing a file before switching designs".into());
@@ -2027,6 +2192,7 @@ pub(crate) fn open_tab_behind_at(app: &mut SolveApp, mut session: Session, at: u
     session.plugin_state.publish_user_settings().map_err(|e| e.to_string())?;
     let mut slot = DocSlot::new(session);
     slot.fit = true;
+    slot.link_scope = app.docs.opening_scope.clone();
     app.docs.slots.insert(at, Some(slot));
     if at <= app.docs.active {
         app.docs.active += 1;
@@ -2043,8 +2209,8 @@ pub fn open_tab(app: &mut SolveApp, session: Session) -> Result<(), String> {
 /// Whether a design can be opened in a tab of its own now, or why not: not while a "save
 /// changes?" prompt is open or tabs are being closed one after another, nor past [`MAX_OPEN`].
 pub fn tab_room(app: &SolveApp) -> Result<(), String> {
-    if app.docs.group.is_some() || app.docs.closing.is_some() || app.docs.quitting.is_some() || app.docs.batch.is_some() {
-        return Err(app.tr("document.finish_save_prompt").to_owned());
+    if app.docs.group.is_some() || app.docs.save_prompt_busy() {
+        return Err(tr!(app, "document.finish_save_prompt").to_owned());
     }
     if app.docs.slots.len() >= MAX_OPEN {
         return Err(format!("at most {MAX_OPEN} designs can be open"));
@@ -2056,7 +2222,7 @@ pub fn tab_room(app: &SolveApp) -> Result<(), String> {
 /// made when there is none; refused while a "save changes?" prompt is open or no tab is left.
 fn make_room(app: &mut SolveApp, at: usize) -> Result<usize, String> {
     if app.docs.group.is_some() {
-        return Err(app.tr("document.finish_save_prompt").to_owned());
+        return Err(tr!(app, "document.finish_save_prompt").to_owned());
     }
     if app.docs.slots.is_empty() {
         app.docs.slots.push(None);
@@ -2073,7 +2239,9 @@ fn make_room(app: &mut SolveApp, at: usize) -> Result<usize, String> {
 pub fn open_tab_at(app: &mut SolveApp, mut session: Session, at: usize) -> Result<(), String> {
     let at = make_room(app, at)?;
     session.plugin_state.publish_user_settings().map_err(|e| e.to_string())?;
-    app.docs.slots.insert(at, Some(DocSlot::new(session)));
+    let mut slot = DocSlot::new(session);
+    slot.link_scope = app.docs.opening_scope.clone();
+    app.docs.slots.insert(at, Some(slot));
     // The shown design's slot moves along with the tabs before it.
     if at <= app.docs.active {
         app.docs.active += 1;
@@ -2090,49 +2258,121 @@ pub fn active_is_blank(app: &SolveApp) -> bool {
     s.path.is_none() && s.doc.features.is_empty() && s.doc.params.is_empty() && s.doc.components.is_empty() && !s.is_dirty()
 }
 
+/// Whether [`adopt`] may replace the active blank design in place rather than opening a new tab.
+/// An active, busy, queued, or starting Assistant turn/prompt on that tab keeps its own tab.
+pub(crate) fn can_replace_blank_on_adopt(app: &SolveApp) -> bool {
+    if !active_is_blank(app) {
+        return false;
+    }
+    if app.agent_chat.following_document {
+        return true;
+    }
+    let chat = &app.agent_chat;
+    let has_user_item = chat.items.iter().any(|i| matches!(i, crate::agent_chat::Item::User { .. }));
+    let busy_starting = chat.state() == crate::agent_chat::State::Starting && has_user_item;
+    if app.preferences.agent_shared_session {
+        let on_active = crate::agent_chat::is_turn_on_active_tab(app);
+        let active_turn_here = chat.has_active_turn() && on_active;
+        let busy_here = chat.state() == crate::agent_chat::State::Busy && on_active;
+        let held_here = chat.has_held() && on_active;
+        return !active_turn_here && !busy_here && !busy_starting && !chat.has_queued() && !held_here && !app.chat_jobs.is_busy();
+    }
+    !chat.has_active_turn()
+        && chat.state() != crate::agent_chat::State::Busy
+        && !busy_starting
+        && !chat.has_queued()
+        && chat.pending.is_empty()
+        && !chat.has_held()
+        && !app.chat_jobs.is_busy()
+}
+
 /// Show `session` (a design built or read elsewhere): in place of a blank active design,
 /// otherwise in a new tab. Whether it is shown (no tab left for it: the status says so).
-pub fn adopt(app: &mut SolveApp, mut session: Session) -> bool {
-    if active_is_blank(app) {
-        if let Err(error) = session.plugin_state.publish_user_settings() {
-            app.set_status(error.to_string(), true);
-            return false;
-        }
-        let rev = app.session.revision;
-        crate::browser::discard_reveals(app);
-        crate::semantic_content::leave_document(app);
-        crate::dialogs::cancel(app);
-        app.tool = None;
-        app.bom = None;
-        crate::design_properties::close_object(app);
-        crate::sketch_attachment_ui::clear(app);
-        app.session.replace_design(session);
-        app.sketch_last_views = Default::default();
-        give_up_renames_of_other_designs(app);
-        reset_chat(app);
-        // Another design in the tab: what waits for the blank one's tab no longer does.
-        app.docs.active_tab = next_tab();
-        app.docs.views = ViewSet::new();
-        app.docs.navigation.clear();
-        // The blank design's record of its links goes with it; the new one's start now.
-        app.docs.link_stamps.clear();
-        crate::history_folds::load(app);
-        crate::timeline_scope::reset(app);
-        crate::render_workspace::reset_document(app);
-        crate::drawing_workspace::reset_document(app);
-        app.session.invalidate_view(rev);
-        app.cam = Camera { frame: app.session.doc.view_frame, ..Camera::default() };
-        app.fit_view();
-        // The linked designs that changed while it was closed are read again (#9739): last, as a
-        // read is taken up only by the design revision it started from.
-        crate::linked_source::update_changed(app);
-        true
+pub fn adopt(app: &mut SolveApp, session: Session) -> bool {
+    if can_replace_blank_on_adopt(app) {
+        take_in_active(app, session, true)
     } else if let Err(e) = open_tab(app, session) {
         app.set_status(e, true);
         false
     } else {
         true
     }
+}
+
+/// The design rebuilt from a [`Session::provisional`] one that the active tab shows takes its
+/// place there: the tab, its views and its camera stay as the person left them.
+pub(crate) fn replace_provisional(app: &mut SolveApp, session: Session) -> bool {
+    app.session.provisional && take_in_active(app, session, false)
+}
+
+/// The design rebuilt from a [`Session::provisional`] one in the tab numbered `tab`, behind the
+/// one shown, takes its place there; its view stays as the person left it.
+pub(crate) fn replace_provisional_behind(app: &mut SolveApp, tab: u64, mut session: Session) -> bool {
+    let Some(index) = app.docs.provisional_behind(tab) else { return false };
+    let Some(slot) = app.docs.slots.get_mut(index).and_then(Option::as_mut) else { return false };
+    if session.plugin_state.publish_user_settings().is_err() {
+        return false;
+    }
+    let rev = slot.session.revision;
+    slot.session.replace_design(session);
+    slot.session.invalidate_view(rev);
+    slot.link_stamps.clear();
+    true
+}
+
+/// `session` in place of the active design (`fresh`: a design of its own, framed, in a tab
+/// numbered anew; otherwise the same design, its tab, views and camera kept).
+fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool {
+    if let Err(error) = session.plugin_state.publish_user_settings() {
+        app.set_status(error.to_string(), true);
+        return false;
+    }
+    let rev = app.session.revision;
+    crate::browser::discard_reveals(app);
+    crate::semantic_content::leave_document(app);
+    crate::dialogs::cancel(app);
+    app.tool = None;
+    app.bom = None;
+    crate::design_properties::close_object(app);
+    crate::sketch_attachment_ui::clear(app);
+    app.session.replace_design(session);
+    forget_sketch_views(app);
+    give_up_renames_of_other_designs(app);
+    if fresh {
+        reset_chat(app);
+        // Another design in the tab: what waits for the blank one's tab no longer does.
+        app.docs.active_tab = next_tab();
+        if app.agent_chat.following_document {
+            crate::agent_chat::rebind_turn_tab(app);
+        }
+        app.docs.views = ViewSet::new();
+        app.docs.navigation.clear();
+    }
+    // The blank design's record of its links goes with it; the new one's start now.
+    app.docs.link_stamps.clear();
+    if fresh {
+        app.docs.link_scope = app.docs.opening_scope.clone();
+    }
+    crate::history_folds::load(app);
+    crate::timeline_scope::reset(app);
+    crate::render_workspace::reset_document(app);
+    crate::drawing_workspace::reset_document(app);
+    app.session.invalidate_view(rev);
+    if fresh {
+        app.cam = Camera { frame: app.session.doc.view_frame, ..Camera::default() };
+    }
+    *app.forms_prototype = Default::default();
+    crate::forms_prototype::opened(app);
+    if fresh {
+        app.fit_view();
+    }
+    // The linked designs that changed while it was closed are read again (#9739): last, as a
+    // read is taken up only by the design revision it started from. Not into a provisional
+    // design: the rebuilt one that takes its place reads them.
+    if !app.session.provisional {
+        crate::linked_source::update_changed(app);
+    }
+    true
 }
 
 /// Show `session` in a new tab after the active one, even when the active design is blank
@@ -2226,6 +2466,8 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         return reply(serde_json::to_value(DocumentListResult {
             active_document_id: app.session.document_id.clone(),
             documents,
+            // The File / Start page hides every design tab (#24254).
+            start_page: app.home.open,
             param_warnings: Vec::new(),
         }));
     }
@@ -2241,18 +2483,22 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
             return Err("document.activate: that design is outside the folders this caller may use".into());
         }
     }
-    if app.agent_chat.following_document && at != app.docs.active {
-        return Err("the design is already open in another tab; select that tab to continue in its own conversation".into());
+    if app.agent_chat.following_document && at != app.docs.active && !app.preferences.agent_shared_session {
+        return Err(ALREADY_OPEN_IN_OTHER_TAB_ERR.into());
     }
     if at != app.docs.active {
-        if app.docs.group.is_some() || app.docs.closing.is_some() || app.docs.quitting.is_some() || app.docs.batch.is_some() {
+        if app.docs.group.is_some() || app.docs.save_prompt_busy() {
             return Err("finish the save prompt before showing another design".into());
         }
         switch(app, at);
         if app.docs.active != at {
             return Err("document.activate: the design could not be shown".into());
         }
+    } else if app.preferences.agent_shared_session && app.agent_chat.following_document {
+        crate::agent_chat::switch_shared_turn_to_active_tab(app);
     }
+    // Shown means on screen: the File / Start page steps aside, as Back to the design does (#24254).
+    app.home.open = false;
     let s = &app.session;
     reply(serde_json::to_value(DocumentActivateResult {
         document_id: s.document_id.clone(),
@@ -2264,12 +2510,14 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
 
 /// The active design as its file holds it (`document.export`): what a host that keeps the files
 /// itself writes (#8517). `text` is the design's JSON, the same a `.json` design file holds, and
-/// `revision` is the one `document.revision` names this state by.
+/// `revision` is the one `document.revision` names this state by, and `document_id` the id it
+/// gives for this design.
 pub fn export(app: &mut SolveApp) -> Result<Value, String> {
     let revision = app.session.design_revision();
     let design = app.session.design();
     let text = String::from_utf8(solidcraft_engine::io::write_design(&design).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    Ok(json!({"name": design.name, "revision": revision, "dirty": app.session.is_dirty(), "format": "json", "text": text}))
+    let id = &app.session.document_id;
+    Ok(json!({"document_id": id, "name": design.name, "revision": revision, "dirty": app.session.is_dirty(), "format": "json", "text": text}))
 }
 
 /// Replace the active design with one a host kept (`document.import {text, name?}`): the text of
@@ -2277,7 +2525,7 @@ pub fn export(app: &mut SolveApp) -> Result<Value, String> {
 /// in the active design's place: as a design opened in a tab of its own, with that tab closed
 /// without asking. A text that does not read changes nothing.
 pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
-    if app.file_picker_busy() || app.file_load.busy() || app.docs.closing.is_some() || app.docs.quitting.is_some() || app.docs.batch.is_some() {
+    if app.file_picker_busy() || app.file_load.busy() || app.docs.save_prompt_busy() {
         return Err("a file is being opened or saved, or designs are being closed: try again".into());
     }
     let text = p.get("text").and_then(Value::as_str).ok_or("missing `text` (the design's JSON)")?;
@@ -2362,36 +2610,35 @@ pub fn prepare_open(app: &mut SolveApp) {
     }
 }
 
-/// Close only the active clean design for the control API. The optional document_id
-/// guards against a tab switch between inspection and closing (#18781).
+/// Close only the active clean design for the control API and `document.close`. The optional
+/// `document_id` guards against a tab switch between inspection and closing (#18781, Part of #23624).
 pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
-    let expected = match p {
-        Value::Null => None,
-        Value::Object(fields) => {
-            if let Some(key) = fields.keys().find(|key| key.as_str() != "document_id") {
-                return Err(format!("unknown document.close field {key}"));
-            }
-            match fields.get("document_id") {
-                None => None,
-                Some(Value::String(id)) => Some(id.as_str()),
-                _ => return Err("document_id must be a string".into()),
-            }
-        }
-        _ => return Err("document.close params must be an object".into()),
-    };
-    if let Some(id) = expected
+    use solidcraft_engine::schema::documents::{DocumentCloseParams, DocumentCloseResult};
+    let request: DocumentCloseParams = read_params("document.close", p)?;
+    if let Some(id) = request.document_id.as_deref()
         && id != app.session.document_id
     {
         return Err("the active document changed; nothing was closed".into());
     }
-    if app.file_picker_busy()
-        || app.file_load.busy()
-        || app.saving.is_some()
-        || app.docs.closing.is_some()
-        || app.docs.quitting.is_some()
-        || app.docs.batch.is_some()
-        || app.docs.group.is_some()
+    if app.agent_chat.following_document && !app.preferences.agent_shared_session {
+        return Err("cannot close a design tab during an assistant turn unless shared session across tabs is enabled".into());
+    }
+    // Enforce the same folder scope as `document.activate`: a scoped caller cannot close an
+    // outside design or land on an outside neighbour tab by closing the current one.
+    if let Some(path) = app.session.path.as_deref()
+        && solidcraft_engine::io::vfs::check(path).is_err()
     {
+        return Err("document.close: that design is outside the folders this caller may use".into());
+    }
+    if app.docs.count() > 1 {
+        let next = if app.docs.active + 1 < app.docs.count() { app.docs.active + 1 } else { app.docs.active - 1 };
+        if let Some(path) = open_sessions(app)[next].path.as_deref()
+            && solidcraft_engine::io::vfs::check(path).is_err()
+        {
+            return Err("document.close: the next design is outside the folders this caller may use".into());
+        }
+    }
+    if app.file_picker_busy() || app.file_load.busy() || app.saving.is_some() || app.docs.save_prompt_busy() || app.docs.group.is_some() {
         return Err("finish the file operation or save prompt before closing a document".into());
     }
     if app.docs.count() == 1 && active_is_blank(app) {
@@ -2400,38 +2647,100 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     if dirty(app, app.docs.active) {
         return Err("the design has unsaved changes; save it before document.close".into());
     }
+    // Agents act for the user and may close any tab, including one whose assistant is busy: the
+    // busy-tab question is for people clicking the tab's ×, so `document.close` answers it here.
+    if tab_assistant_busy(app, app.docs.active) {
+        let tab = tab_id_mut(app, app.docs.active);
+        app.docs.busy_close_confirmed = Some(tab);
+    }
     let closed = app.session.document_id.clone();
     close(app, app.docs.active, false);
     if app.session.document_id == closed {
         return Err("the active design could not be closed".into());
     }
-    Ok(json!({"closed_document_id": closed, "document_id": app.session.document_id, "documents": app.docs.count()}))
+    serde_json::to_value(DocumentCloseResult {
+        closed_document_id: closed,
+        document_id: app.session.document_id.clone(),
+        documents: app.docs.count(),
+        param_warnings: Vec::new(),
+    })
+    .map_err(|e| format!("document.close: {e}"))
 }
 
-/// Close tab `i`: asks first when it has unsaved changes (`force`: close anyway).
+fn tab_id_mut(app: &mut SolveApp, i: usize) -> u64 {
+    if i == app.docs.active || app.docs.slots.is_empty() { app.docs.active_tab() } else { app.docs.slot(i).map_or(0, |slot| slot.tab) }
+}
+
+/// Whether tab `i` has an active assistant task that closing it would stop.
+pub(crate) fn tab_assistant_busy(app: &SolveApp, i: usize) -> bool {
+    if app.agent_chat.following_document || i >= app.docs.count() {
+        return false;
+    }
+    if app.preferences.agent_shared_session {
+        let tab_id =
+            if i == app.docs.active || app.docs.slots.is_empty() { app.docs.current_tab() } else { app.docs.slot(i).map_or(0, |slot| slot.tab) };
+        return app.agent_chat.is_busy_on_tab(tab_id)
+            || (i == app.docs.active
+                && (app.agent_chat.state() == crate::agent_chat::State::Busy || app.agent_chat.has_active_turn())
+                && app.agent_chat.target_tab().is_none());
+    }
+    let chat = if i == app.docs.active || app.docs.slots.is_empty() { Some(&app.agent_chat) } else { app.docs.slot(i).map(|slot| &slot.agent_chat) };
+    chat.is_some_and(|chat| chat.state() == crate::agent_chat::State::Busy || chat.has_active_turn())
+}
+
+/// Close tab `i`: asks first when an assistant is busy on it or when it has unsaved changes
+/// (`force`: close anyway).
 pub fn close(app: &mut SolveApp, i: usize, force: bool) {
-    if app.docs.group.is_some() || app.file_picker_busy() {
+    if app.docs.group.is_some() || app.file_picker_busy() || (!force && (app.docs.closing.is_some() || app.docs.closing_busy.is_some())) {
         return;
     }
     let n = app.docs.count();
     if i >= n {
         return;
     }
+    let tab_id = tab_id_mut(app, i);
+    if !force && tab_assistant_busy(app, i) && app.docs.busy_close_confirmed != Some(tab_id) {
+        app.docs.closing_busy = Some(i);
+        return;
+    }
+    app.docs.closing_busy = None;
     if !force && dirty(app, i) {
         app.docs.closing = Some(i);
         return;
     }
     app.docs.closing = None;
+    app.docs.busy_close_confirmed = None;
+    let closing_tab = if i == app.docs.active { app.docs.current_tab() } else { app.docs.slots[i].as_ref().map_or(0, |slot| slot.tab) };
+    let closing_shared_busy = app.preferences.agent_shared_session
+        && !app.agent_chat.following_document
+        && (app.agent_chat.is_busy_on_tab(closing_tab)
+            || (i == app.docs.active
+                && app.agent_chat.target_tab().is_none()
+                && (app.agent_chat.state() == crate::agent_chat::State::Busy || app.agent_chat.has_active_turn())));
     let closing_uid = if i == app.docs.active { Some(app.session.uid) } else { app.docs.slots[i].as_ref().map(|slot| slot.session.uid) };
+    let closing_id = if i == app.docs.active {
+        Some(app.session.document_id.clone())
+    } else {
+        app.docs.slots[i].as_ref().map(|slot| slot.session.document_id.clone())
+    };
     remember_views(app, i);
     if let Some(uid) = closing_uid {
         crate::render_workspace::prepare::document_closing(app, uid);
+        app.viewport.ink_selected_paths.retain(|(session, _, _), _| *session != uid);
     }
     if n <= 1 {
         crate::browser::discard_reveals(app);
         crate::semantic_content::leave_document(app);
-        // The last design: a blank one takes its place.
-        reset_chat(app);
+        // The last design: a blank one takes its place. When the active assistant turn requested
+        // closing this tab (shared session), continue it after `replace_design` so the turn's undo
+        // boundary targets the new blank session rather than the closed one (Part of #23624).
+        let following = app.agent_chat.following_document;
+        if !following {
+            if closing_shared_busy {
+                crate::agent_chat::leave_document(app);
+            }
+            reset_chat(app);
+        }
         if let Some(a) = app.autosave.as_mut().and_then(|a| a.active.take()) {
             a.discard();
         }
@@ -2444,8 +2753,12 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
         app.tool = None;
         app.bom = None;
         app.session.replace_design(Session::default());
-        app.sketch_last_views = Default::default();
+        *app.forms_prototype = Default::default();
+        forget_sketch_views(app);
         give_up_renames_of_other_designs(app);
+        if following {
+            reset_chat(app);
+        }
         app.session.revision = rev + 1;
         crate::prefs::apply_new_design(app);
         app.cam = Camera::default();
@@ -2454,17 +2767,26 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
         // The remembered views stay where they are kept, the closed design's just added.
         let view_memory = std::mem::take(&mut app.docs.view_memory);
         app.docs = Documents { view_memory, ..Documents::default() };
+        if following {
+            crate::agent_chat::rebind_turn_tab(app);
+        }
         app.edit_in_place = Default::default();
         app.home.open = app.preferences.show_home_on_startup;
         crate::plugin_events::observe(app);
+        release_panels(app, closing_id.as_deref());
         return;
+    }
+    if closing_shared_busy {
+        crate::agent_chat::leave_document(app);
     }
     if i == app.docs.active {
         // Show a neighbour first, then drop this one.
         let next = if i + 1 < n { i + 1 } else { i - 1 };
         switch(app, next);
     }
-    if let Some(slot) = app.docs.slots.remove(i) {
+    if let Some(mut slot) = app.docs.slots.remove(i) {
+        slot.agent_chat.disconnect_document(&mut slot.session, false);
+        slot.jobs.chat_jobs.cancel_all();
         slot.session.stop_computing();
         if let Some(a) = slot.autosave {
             a.discard();
@@ -2473,17 +2795,47 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
     if app.docs.active > i {
         app.docs.active -= 1;
     }
+    release_panels(app, closing_id.as_deref());
 }
 
-/// A replacement starts a fresh conversation, unless the current chat itself requested it.
+/// The closed design's Browser, History and other panel content are let go, so the panels keep
+/// room for the designs opened after it (#25366).
+fn release_panels(app: &mut SolveApp, closed: Option<&str>) {
+    let (Some(closed), Some(runtime)) = (closed, app.panel_runtime.as_mut()) else { return };
+    if let Err(e) = runtime.release_document(closed) {
+        log::warn!("panels: the closed design's content was not released: {e}");
+    }
+}
+
+/// What the window keeps about the design's sketches: the view each one opened from, the one
+/// it closed at and the component it was opened in. All of it is keyed by feature and view ids,
+/// so a design replaced in its tab drops it: the next design's first sketch gets the same ids,
+/// and a view left from a sketch never ended would stop that sketch turning to face it (#24377).
+pub(crate) fn forget_sketch_views(app: &mut SolveApp) {
+    app.sketch_last_views = Default::default();
+    app.pre_sketch_cam = None;
+    app.pre_sketch_component = None;
+}
+
+/// A replacement starts a fresh conversation, unless the current chat itself requested it
+/// (or a shared-session turn is active or queued across tabs).
 pub(crate) fn reset_chat(app: &mut SolveApp) {
     if app.agent_chat.following_document {
         crate::agent_chat::continue_in_document(app);
         return;
     }
     if app.preferences.agent_shared_session {
-        crate::agent_chat::leave_document(app);
+        let keep_turn = app.agent_chat.has_active_turn()
+            || app.agent_chat.state() == crate::agent_chat::State::Busy
+            || app.agent_chat.has_queued()
+            || !app.agent_chat.pending.is_empty()
+            || app.agent_chat.has_held()
+            || crate::agent_chat::is_busy_in_background(app);
         app.docs.parked_agent_chat = None;
+        if keep_turn {
+            return;
+        }
+        crate::agent_chat::leave_document(app);
         crate::agent_chat::continue_in_document(app);
         return;
     }
@@ -2491,10 +2843,12 @@ pub(crate) fn reset_chat(app: &mut SolveApp) {
     // design: it starts over in place, and its agent stays connected.
     if !app.agent_chat.items.iter().any(|i| matches!(i, crate::agent_chat::Item::User { .. })) {
         crate::agent_chat::new_chat(app);
+        app.chat_jobs.cancel_all();
         app.agent_chat.input.clear();
         return;
     }
     crate::agent_chat::leave_document(app);
+    app.chat_jobs.cancel_all();
     app.agent_chat.swap_document(&mut crate::agent_chat::AgentChat::default());
 }
 
@@ -2505,7 +2859,27 @@ pub(crate) fn disconnect_background_chats(app: &mut SolveApp, wait: bool) {
     }
     for slot in app.docs.background_mut() {
         slot.agent_chat.disconnect_document(&mut slot.session, wait);
+        slot.jobs.chat_jobs.cancel_all();
     }
+}
+
+/// Begin shutting down every hidden conversation concurrently and return join handles to wait on
+/// during app exit (#25422).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn disconnect_background_chats_async(app: &mut SolveApp) -> Vec<std::thread::JoinHandle<()>> {
+    let mut handles = Vec::new();
+    if let Some(chat) = app.docs.parked_agent_chat.as_mut()
+        && let Some(handle) = chat.disconnect_document_async(&mut app.session)
+    {
+        handles.push(handle);
+    }
+    for slot in app.docs.background_mut() {
+        if let Some(handle) = slot.agent_chat.disconnect_document_async(&mut slot.session) {
+            handles.push(handle);
+        }
+        slot.jobs.chat_jobs.cancel_all();
+    }
+    handles
 }
 
 /// Stop only the hidden conversations whose endpoint permission was revoked.
@@ -2514,14 +2888,16 @@ pub(crate) fn disconnect_background_endpoint(app: &mut SolveApp, id: &str) {
         chat.disconnect_endpoint(&mut app.session, id);
     }
     for slot in app.docs.background_mut() {
-        slot.agent_chat.disconnect_endpoint(&mut slot.session, id);
+        if slot.agent_chat.disconnect_endpoint(&mut slot.session, id) {
+            slot.jobs.chat_jobs.cancel_all();
+        }
     }
 }
 
 /// Close several tabs: group unsaved designs before closing anything, unless the preference
 /// requests the original one-at-a-time prompts (#3055).
 pub fn close_many(app: &mut SolveApp, mut tabs: Vec<usize>) {
-    if app.file_picker_busy() || app.docs.quitting.is_some() || app.docs.closing.is_some() {
+    if app.file_picker_busy() || app.docs.quitting.is_some() || app.docs.closing.is_some() || app.docs.closing_busy.is_some() {
         return;
     }
     tabs.sort_unstable();
@@ -2535,7 +2911,7 @@ pub fn close_many(app: &mut SolveApp, mut tabs: Vec<usize>) {
 
 /// Close the next tab of [`close_many`]'s batch, or ask about it when it has unsaved changes.
 fn batch_step(app: &mut SolveApp) {
-    if app.docs.closing.is_some() || app.docs.quitting.is_some() {
+    if app.docs.closing.is_some() || app.docs.closing_busy.is_some() || app.docs.quitting.is_some() {
         return;
     }
     if app.docs.batch.is_none() {
@@ -2560,7 +2936,7 @@ fn batch_step(app: &mut SolveApp) {
 /// Quit this window: confirm its unsaved designs, then set `app.quit_requested` for the host.
 /// Cancel, or a Save that didn't save, stays open.
 pub fn request_quit(app: &mut SolveApp) {
-    if app.file_picker_busy() {
+    if app.file_picker_busy() || app.docs.closing_busy.is_some() {
         return;
     }
     if app.docs.quitting.is_none() {
@@ -2568,6 +2944,7 @@ pub fn request_quit(app: &mut SolveApp) {
         // legacy preference keeps an existing individual question before moving on.
         if app.docs.group.take().is_some() || !app.preferences.save_prompt_one_at_a_time {
             app.docs.closing = None;
+            app.docs.busy_close_confirmed = None;
             app.docs.choice = Answer::Save;
         }
         app.docs.quitting = Some(Vec::new());
@@ -2584,7 +2961,7 @@ fn quit_step(app: &mut SolveApp) {
     let Some(skip) = app.docs.quitting.clone() else {
         return;
     };
-    if app.docs.closing.is_some() {
+    if app.docs.closing.is_some() || app.docs.closing_busy.is_some() {
         return;
     }
     match (0..app.docs.count()).find(|i| !skip.contains(i) && dirty(app, *i)) {
@@ -2618,6 +2995,31 @@ pub fn any_dirty(app: &SolveApp) -> bool {
     (0..app.docs.count()).any(|i| dirty(app, i))
 }
 
+/// Visit each open tab's session in tab order (`0..count()`), passing `(index, is_active, &mut Session)`.
+pub(crate) fn for_each_session_mut(app: &mut SolveApp, mut f: impl FnMut(usize, bool, &mut Session)) {
+    if app.docs.slots.is_empty() {
+        f(0, true, &mut app.session);
+        return;
+    }
+    let active = app.docs.active;
+    for (i, slot) in app.docs.slots.iter_mut().enumerate() {
+        match slot.as_mut() {
+            Some(d) => f(i, i == active, &mut d.session),
+            None => f(i, true, &mut app.session),
+        }
+    }
+}
+
+/// Find an open tab's session (active or background) by `(uid, document_id)`.
+pub(crate) fn session_by_uid_mut<'a>(app: &'a mut SolveApp, uid: u64, document_id: &str) -> Option<(bool, &'a mut Session)> {
+    let owns = |session: &Session| session.uid == uid && session.document_id == document_id;
+    if owns(&app.session) {
+        Some((true, &mut app.session))
+    } else {
+        app.docs.background_mut().find(|slot| owns(&slot.session)).map(|slot| (false, &mut slot.session))
+    }
+}
+
 /// Every open design, in tab order (the shown one in its place): what the web app keeps a copy
 /// of in the browser when "keep unsaved work in this browser" is on (#10220).
 pub fn open_sessions(app: &SolveApp) -> Vec<&Session> {
@@ -2644,6 +3046,14 @@ fn dirty(app: &SolveApp, i: usize) -> bool {
 /// With the `names_from_file` preference off, every tab shows the design's own name, as before.
 pub(crate) fn tab_name(app: &SolveApp, session: &Session) -> String {
     if app.preferences.names_from_file { session.save_as_name() } else { session.doc.name.clone() }
+}
+
+/// Tab strip index and localized display name for stable tab id `tab`.
+pub(crate) fn tab_index_and_name(app: &SolveApp, tab: u64) -> Option<(usize, String)> {
+    let index = app.docs.tab_index(tab)?;
+    let raw = if index == app.docs.active { tab_name(app, &app.session) } else { tab_name(app, &app.docs.slot(index)?.session) };
+    let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&raw);
+    Some((index, name))
 }
 
 /// Tab names (with an unsaved-changes flag), in order.
@@ -2750,7 +3160,7 @@ fn tab_place(path: Option<&str>, dirty: bool, security: Option<&str>) -> String 
     let mut place = path.map_or_else(|| solidcraft_ui_text::tr_label("Not saved yet").to_string(), crate::home::friendly_path);
     if dirty && path.is_some() {
         place.push('\n');
-        place.push_str(solidcraft_ui_text::tr("document.tab_unsaved_changes"));
+        place.push_str(tr!("document.tab_unsaved_changes"));
     }
     if let Some(security) = security {
         place.push('\n');
@@ -2778,13 +3188,13 @@ fn tab_security(app: &SolveApp) -> Vec<Option<String>> {
         .map(|session| {
             if let Some(report) = &session.provenance {
                 if session.is_dirty() {
-                    return Some(solidcraft_ui_text::tr("ui.open_signature_changed").to_string());
+                    return Some(tr!("ui.open_signature_changed").to_string());
                 }
                 let trusted = report.newest().is_some_and(|record| signer_trusted(app, record));
                 return Some(signature_line(report, trusted));
             }
             let signed = session.provenance_chain.as_ref().is_some_and(|chain| !chain.records.is_empty());
-            signed.then(|| solidcraft_ui_text::tr("ui.open_signature_unverified").to_string())
+            signed.then(|| tr!("ui.open_signature_unverified").to_string())
         })
         .collect()
 }
@@ -2846,17 +3256,17 @@ pub(crate) fn signature_line(report: &solidcraft_engine::io::ProvenanceReport, t
         solidcraft_engine::io::ProvenanceStatus::Valid => match (trusted, report.newest()) {
             (true, Some(record)) => {
                 let key = signer_name(record);
-                solidcraft_ui_text::format("ui.open_signature_valid", &[("key", &key)])
+                tr!("ui.open_signature_valid", key = &key)
             }
             (_, Some(record)) => {
                 let fingerprint = record.signer.fingerprint();
-                solidcraft_ui_text::format("ui.open_signature_valid_untrusted", &[("key", &fingerprint)])
+                tr!("ui.open_signature_valid_untrusted", key = &fingerprint)
             }
-            _ => solidcraft_ui_text::tr("ui.open_signature_unverified").to_string(),
+            _ => tr!("ui.open_signature_unverified").to_string(),
         },
-        solidcraft_engine::io::ProvenanceStatus::NotCovered => solidcraft_ui_text::tr("ui.open_signature_not_covered").to_string(),
-        solidcraft_engine::io::ProvenanceStatus::Invalid(why) => solidcraft_ui_text::format("ui.open_signature_invalid", &[("reason", why)]),
-        solidcraft_engine::io::ProvenanceStatus::Unsupported(_) => solidcraft_ui_text::tr("ui.open_signature_unsupported").to_string(),
+        solidcraft_engine::io::ProvenanceStatus::NotCovered => tr!("ui.open_signature_not_covered").to_string(),
+        solidcraft_engine::io::ProvenanceStatus::Invalid(why) => tr!("ui.open_signature_invalid", reason = why),
+        solidcraft_engine::io::ProvenanceStatus::Unsupported(_) => tr!("ui.open_signature_unsupported").to_string(),
     }
 }
 
@@ -2913,6 +3323,9 @@ pub(crate) fn check_close_without_prompt(app: &SolveApp, index: Option<&Value>, 
     };
     let tabs = tabs_info(app);
     let (name, dirty) = tabs.get(index).ok_or_else(|| format!("no design tab at index {index}"))?;
+    if !force && tab_assistant_busy(app, index) {
+        return Err(format!("an assistant is working on `{name}`; stop it or use force: true to close it"));
+    }
     if *dirty && !force {
         return Err(format!("design `{name}` has unsaved changes; save it first or use force: true to discard them"));
     }
@@ -2933,7 +3346,7 @@ pub(crate) fn check_quit_without_prompt(app: &SolveApp, force: bool) -> Result<(
 
 /// A programmatic close must not interrupt an in-flight file operation or a person's save prompt.
 fn check_noninteractive_idle(app: &SolveApp) -> Result<(), String> {
-    if app.file_picker_busy() || app.file_load.busy() || app.docs.closing.is_some() || app.docs.quitting.is_some() || app.docs.batch.is_some() {
+    if app.file_picker_busy() || app.file_load.busy() || app.docs.save_prompt_busy() {
         return Err("a file is being opened or saved, or designs are being closed: try again".into());
     }
     Ok(())
@@ -3087,7 +3500,7 @@ pub(crate) fn kind_word(kind: ViewKind) -> &'static str {
 
 /// A view's hover text: "Model 2 · Design workspace · Alt+2" (the key for the first nine views).
 fn view_tip(view: &DesignView, place: usize) -> String {
-    let workspace = solidcraft_ui_text::tr(match view.kind {
+    let workspace = solidcraft_ui_text::tr_by_id(match view.kind {
         ViewKind::Model => "tab_strip.workspace_design",
         ViewKind::Sheet => "tab_strip.workspace_drawing",
         ViewKind::Render => "tab_strip.workspace_render",
@@ -3147,7 +3560,7 @@ fn tab_menu(text: &TabMenuText) -> Vec<crate::ui_kit::Item> {
         tab_menu_item("ui.duplicateTab", &text.duplicate, "", ""),
         tab_menu_item("ui.saveTab", &text.save, "Ctrl+S", ""),
         tab_menu_item("ui.saveTabAs", &text.save_as, &text.save_as_key, ""),
-        tab_menu_item("ui.closeTab", "Close", "Ctrl+W", ""),
+        tab_menu_item("ui.closeTab", "ui.close", "Ctrl+W", ""),
         tab_menu_rules(tab_menu_item("ui.closeOtherTabs", "Close Other Tabs", "", ""), &["needs_others"]),
         tab_menu_item("ui.closeAllTabs", "Close All Tabs", "", ""),
     ]
@@ -3155,6 +3568,18 @@ fn tab_menu(text: &TabMenuText) -> Vec<crate::ui_kit::Item> {
 
 pub(crate) fn strip_view_id(app: &SolveApp, index: usize) -> Option<u64> {
     crate::view_windows::strip_views(app).get(index).map(|(_, view)| view.id)
+}
+
+/// The tab strip's dot for a design's Assistant status.
+fn tab_agent(status: crate::agent_chat::tab_status::TabStatus) -> crate::app_bar::TabAgentStatus {
+    use crate::agent_chat::tab_status::TabStatus;
+    match status {
+        TabStatus::Waiting(count) => crate::app_bar::TabAgentStatus::Waiting(count),
+        TabStatus::Working => crate::app_bar::TabAgentStatus::Working,
+        TabStatus::Error => crate::app_bar::TabAgentStatus::Error,
+        TabStatus::NeedsAuth => crate::app_bar::TabAgentStatus::NeedsAuth,
+        TabStatus::Done => crate::app_bar::TabAgentStatus::Done,
+    }
 }
 
 /// The document tabs in the application bar, from `x0` to `x1` ([`crate::app_bar::tabs`]): click
@@ -3178,6 +3603,10 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
     let names: Vec<String> = info.iter().map(|(name, _)| locale.given_name(name)).collect();
     let security = if child { vec![None] } else { tab_security(app) };
     let badges = if child { vec![None] } else { tab_badges(app) };
+    // What each design's Assistant is doing; a pop-out window's single tab shows none.
+    let agents = if child { Vec::new() } else { crate::agent_chat::tab_status::tab_statuses(app) };
+    let agent_tips: Vec<String> =
+        agents.iter().map(|status| status.map_or_else(String::new, crate::agent_chat::tab_status::tab_status_tip)).collect();
     let places: Vec<String> = info
         .iter()
         .zip(&paths)
@@ -3188,12 +3617,12 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
     let mut rename = app.menu.rename.take();
     let renaming = renaming_tab_state(rename.as_ref());
     crate::view_windows::remember_strip_order(app);
-    let new_tip = app.tr("ui.start_page").to_string();
+    let new_tip = tr!(app, "ui.start_page").to_string();
     let menu_text = TabMenuText {
-        rename: app.tr("ui.rename_design_tab").to_string(),
-        duplicate: app.tr("ui.duplicate_design_tab").to_string(),
-        save: app.tr("ui.save").to_string(),
-        save_as: format!("{}…", app.tr("ui.save_as")),
+        rename: tr!(app, "ui.rename_design_tab").to_string(),
+        duplicate: tr!(app, "ui.duplicate_design_tab").to_string(),
+        save: tr!(app, "ui.save").to_string(),
+        save_as: format!("{}…", tr!(app, "ui.save_as")),
         save_as_key: crate::keymap::effective(app, "file.save_as").unwrap_or_default(),
     };
     let menu = tab_menu(&menu_text);
@@ -3248,9 +3677,9 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                 .map(|(view, _, _, window)| {
                     let other = window.and_then(|id| window_choices.iter().find(|choice| choice.id == id));
                     if let Some(other) = other {
-                        locale.format("view_tab.elsewhere", &[("view", &view.name), ("window", &other.name)])
+                        tr!(locale, "view_tab.elsewhere", view = &view.name, window = &other.name)
                     } else if window.is_some() {
-                        format!("{} · {}", view.name, app.tr("multi_window.window_mark"))
+                        format!("{} · {}", view.name, tr!(app, "multi_window.window_mark"))
                     } else {
                         let tip = view_tip(view, local_place);
                         local_place += 1;
@@ -3275,11 +3704,11 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                 .collect()
         })
         .collect();
-    let more_text = solidcraft_ui_text::tr("tab_strip.more");
+    let more_text = template!("tab_strip.more");
     let sheet_entries = crate::sheet_views::menu_entries(app);
     let mut sheet_rows: Vec<_> = sheet_entries.iter().map(|(id, label)| crate::ui_kit::Item::action(id, label, "")).collect();
     sheet_rows.push(crate::ui_kit::Item::sep());
-    sheet_rows.push(crate::ui_kit::Item::action("sheet.new", app.tr("sheet_views.new"), "plus"));
+    sheet_rows.push(crate::ui_kit::Item::action("sheet.new", tr!(app, "sheet_views.new"), "plus"));
     let plus_menu: Vec<_> = crate::design_view_ui::plus_menu(solidcraft_theme::is_dark())
         .into_iter()
         .map(|mut row| {
@@ -3331,9 +3760,16 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                     security: *security,
                     views,
                     collapsed: false,
+                    agent: None,
+                    agent_tip: "",
                 })
                 .enumerate()
-                .map(|(design, tab)| crate::app_bar::DocTab { collapsed: views_collapsed(app, design), ..tab })
+                .map(|(design, tab)| crate::app_bar::DocTab {
+                    collapsed: views_collapsed(app, design),
+                    agent: agents.get(design).copied().flatten().map(tab_agent),
+                    agent_tip: agent_tips.get(design).map_or("", String::as_str),
+                    ..tab
+                })
                 .collect(),
             selected,
             shown_selected: (!app.home.open).then_some(selected),
@@ -3345,8 +3781,8 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                 max: MAX_DESIGN_NAME,
             }),
             menu: &menu,
-            close_name: solidcraft_ui_text::tr("ui.close_tab"),
-            close_tip: "Close",
+            close_name: tr!("ui.close_tab"),
+            close_tip: tr!("ui.close"),
             more_tip: solidcraft_ui_text::tr_label("All open designs"),
             new_tip: &new_tip,
             id: tab_strip_id(ui.ctx().viewport_id()),
@@ -3360,9 +3796,9 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                 close_design: solidcraft_ui_text::tr_label("Close design"),
                 new_view: solidcraft_ui_text::tr_label("Open another view"),
                 more: more_text,
-                switch_view: solidcraft_ui_text::tr("tab_strip.switch_view"),
-                collapse_views: solidcraft_ui_text::tr("tab_strip.collapse_views"),
-                expand_views: solidcraft_ui_text::tr("tab_strip.expand_views"),
+                switch_view: tr!("tab_strip.switch_view"),
+                collapse_views: tr!("tab_strip.collapse_views"),
+                expand_views: tr!("tab_strip.expand_views"),
             },
             view_menu: &view_menu,
             view_right_row: crate::design_view_ui::VIEW_CLOSE_RIGHT,
@@ -3462,7 +3898,7 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
         // selected, as the tab does; a blank one gives up, as it does for the tab.
         (Some(true), Some(mut done)) => {
             if !done.text.trim().is_empty() && !view_rename(app, done.view, &done.text) {
-                let why = app.tr("tab_strip.view_name_refused").to_string();
+                let why = tr!(app, "tab_strip.view_name_refused").to_string();
                 app.set_status(why, true);
                 done.focused = false;
                 app.docs.view_rename = Some(done);
@@ -3561,7 +3997,7 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
 /// so a question Save asks (where to save a new design, a read-only or changed file) is about the
 /// design in view.
 fn save_tab(app: &mut SolveApp, i: usize, as_new: bool) {
-    if app.file_picker_busy() || i >= app.docs.count() || app.docs.group.is_some() {
+    if app.file_picker_busy() || i >= app.docs.count() || app.docs.group.is_some() || app.docs.closing_busy.is_some() {
         return;
     }
     let shown = if app.docs.slots.is_empty() { 0 } else { app.docs.active };
@@ -3582,13 +4018,7 @@ fn save_tab(app: &mut SolveApp, i: usize, as_new: bool) {
 /// is not evaluated again; otherwise the copy is evaluated as an opened file is.
 pub fn duplicate(app: &mut SolveApp, i: usize) {
     // A pending close, quit, batch or group save holds tab numbers that a new tab would shift.
-    if app.file_picker_busy()
-        || i >= app.docs.count()
-        || app.docs.closing.is_some()
-        || app.docs.quitting.is_some()
-        || app.docs.batch.is_some()
-        || app.docs.group.is_some()
-    {
+    if app.file_picker_busy() || i >= app.docs.count() || app.docs.save_prompt_busy() || app.docs.group.is_some() {
         return;
     }
     let shown = if app.docs.slots.is_empty() { 0 } else { app.docs.active };
@@ -3599,7 +4029,7 @@ pub fn duplicate(app: &mut SolveApp, i: usize) {
     let mut doc = (*source.doc).clone();
     let saved = source.model.saved(&source.doc);
     doc.visibility = source.visibility.clone();
-    doc.name = solidcraft_ui_text::format("document.copy_name", &[("name", &doc.name)]);
+    doc.name = tr!("document.copy_name", name = &doc.name);
     let mut copy = Session::opened_validating(doc, saved.as_ref(), source.validation());
     copy.mark_unsaved();
     let cam = app.cam;
@@ -3692,7 +4122,7 @@ pub fn revert(app: &mut SolveApp) {
 fn revert_now(app: &mut SolveApp) {
     app.docs.reverting = false;
     let Some(path) = app.session.path.clone() else { return };
-    if app.docs.group.is_some() || app.docs.closing.is_some() || app.docs.quitting.is_some() || app.docs.batch.is_some() {
+    if app.docs.group.is_some() || app.docs.save_prompt_busy() {
         return;
     }
     if let Err(e) = solidcraft_engine::io::vfs::check(&path) {
@@ -3700,7 +4130,7 @@ fn revert_now(app: &mut SolveApp) {
         return;
     }
     if !solidcraft_engine::io::vfs::is_file(&path) {
-        app.set_status(format!("{path}: the file is not there to revert to"), true);
+        app.set_localized_status(format!("{path}: the file is not there to revert to"), true);
         return;
     }
     let active = app.docs.active;
@@ -3714,10 +4144,10 @@ fn revert_prompt(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let name = tabs_info(app).get(app.docs.active).map(|x| x.0.clone()).unwrap_or_default();
-    let question = solidcraft_ui_text::format("document.revert_changes", &[("name", &crate::i18n::tr_name(&name))]);
-    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_revert_prompt"), "status_warning", solidcraft_ui_text::tr("ui.revert_question"))
+    let question = tr!("document.revert_changes", name = &crate::i18n::tr_name(&name));
+    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_revert_prompt"), "status_warning", tr!("ui.revert_question"))
         .tone(ui_kit::Tone::Warning)
-        .actions(solidcraft_ui_text::tr("ui.revert"), solidcraft_ui_text::tr("ui.cancel"), None)
+        .actions(tr!("ui.revert"), tr!("ui.cancel"), None)
         .show(ctx, true, |ui| {
             ui_kit::text(ui, &question, ui_kit::Text::Report("question", false));
         });
@@ -3729,10 +4159,53 @@ fn revert_prompt(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// Confirmation modal shown before closing a tab whose assistant has an active task.
+fn busy_close_prompt(app: &mut SolveApp, ctx: &egui::Context) -> bool {
+    let Some(i) = app.docs.closing_busy else {
+        return false;
+    };
+    if i >= app.docs.count() {
+        app.docs.closing_busy = None;
+        app.docs.busy_close_confirmed = None;
+        return false;
+    }
+    let name = tabs_info(app).get(i).map(|x| x.0.clone()).unwrap_or_default();
+    let name_display = crate::i18n::tr_name(&name);
+    let body = tr!("document.assistant_busy_detail", name = &name_display);
+    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_close_busy_prompt"), "status_warning", tr!("document.assistant_busy_title"))
+        .tone(ui_kit::Tone::Warning)
+        .actions(tr!("document.assistant_busy_stop_and_close"), tr!("document.assistant_busy_keep_open"), None)
+        .selected(ui_kit::Action::Cancel)
+        .show(ctx, true, |ui| {
+            ui_kit::text(ui, &body, ui_kit::Text::Report("busy_close", false));
+        });
+    let mut stop_and_close = matches!(action, ui_kit::Action::Ok);
+    let mut keep_open = matches!(action, ui_kit::Action::Cancel) || closed;
+    if ctx.input(|x| x.key_pressed(egui::Key::Escape)) {
+        keep_open = true;
+        stop_and_close = false;
+        app.esc_handled = true;
+    }
+    if keep_open {
+        app.docs.closing_busy = None;
+        app.docs.busy_close_confirmed = None;
+    } else if stop_and_close {
+        let tab_id = tab_id_mut(app, i);
+        app.docs.busy_close_confirmed = Some(tab_id);
+        app.docs.closing_busy = None;
+        close(app, i, false);
+        ctx.request_repaint();
+    }
+    true
+}
+
 /// The "save changes?" prompt for a tab being closed, or for each unsaved design when quitting.
 pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     revert_prompt(app, ctx);
+    if busy_close_prompt(app, ctx) {
+        return;
+    }
     quit_step(app);
     // Saved, it asks the Capture Position question first (#9736): that question is the one to
     // answer meanwhile, not this one again.
@@ -3768,17 +4241,17 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let grouped = app.docs.group.is_some();
     let title = if let Some(group) = &app.docs.group {
-        solidcraft_ui_text::format("document.save_many", &[("n", &group.rows.len().to_string())])
+        tr!("document.save_many", n = &group.rows.len().to_string())
     } else {
-        solidcraft_ui_text::format("document.save_changes", &[("name", &name_display)])
+        tr!("document.save_changes", name = &name_display)
     };
     let detail = if grouped { String::new() } else { crate::design_view_ui::closing_detail(view_counts(app).get(i).copied().unwrap_or(1)) };
-    let save_label = solidcraft_ui_text::tr(if grouped { "document.save_selected" } else { "ui.save" });
+    let save_label = if grouped { tr!("document.save_selected") } else { tr!("ui.save") };
     let mut show_tab = None;
     let mut row_action = None;
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_close_prompt"), "status_warning", &title)
         .tone(ui_kit::Tone::Warning)
-        .actions(save_label, solidcraft_ui_text::tr("ui.cancel"), Some(solidcraft_ui_text::tr("ui.don_t_save")))
+        .actions(save_label, tr!("ui.cancel"), Some(tr!("ui.don_t_save")))
         .secondary_left()
         .detail(&detail)
         .selected(match choice {
@@ -3805,7 +4278,7 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                                         ui.spacing_mut().item_spacing.x = t.space_8;
                                         for (key, save) in [("document.discard_row", false), ("document.save_row", true)] {
-                                            let button = ui_kit::button(ui, solidcraft_ui_text::tr(key), ui_kit::Button::Small);
+                                            let button = ui_kit::button(ui, solidcraft_ui_text::tr_by_id(key), ui_kit::Button::Small);
                                             let action = if save { "save" } else { "discard" };
                                             crate::scenario::publish_target(&format!("save_many:{action}:{index}"), button.rect);
                                             if button.clicked() {
@@ -3831,10 +4304,8 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                                 if name.clicked() {
                                                     show_tab = Some(*index);
                                                 }
-                                                let shown = session
-                                                    .path
-                                                    .as_deref()
-                                                    .map_or_else(|| solidcraft_ui_text::tr("document.not_saved_yet"), crate::display_user_path);
+                                                let shown =
+                                                    session.path.as_deref().map_or_else(|| tr!("document.not_saved_yet"), crate::display_user_path);
                                                 let path = ui_kit::text(ui, shown, ui_kit::Text::Note("save_path"));
                                                 crate::scenario::publish_rect(&format!("save_many:path:{index}"), path.rect);
                                             });
@@ -3848,11 +4319,7 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                 });
                 crate::scenario::publish_rect("save_many:list", list.inner_rect);
             } else {
-                ui_kit::text(
-                    ui,
-                    &solidcraft_ui_text::format("document.unsaved_changes", &[("name", &name_display)]),
-                    ui_kit::Text::Report("unsaved", false),
-                );
+                ui_kit::text(ui, &tr!("document.unsaved_changes", name = &name_display), ui_kit::Text::Report("unsaved", false));
             }
         });
     if let Some((index, save)) = row_action {
@@ -3916,12 +4383,14 @@ pub fn answer_prompt(app: &mut SolveApp, answer: Answer) {
             if let Some(skip) = app.docs.quitting.as_mut() {
                 skip.push(i);
                 app.docs.closing = None;
+                app.docs.busy_close_confirmed = None;
             } else {
                 close(app, i, true);
             }
         }
         Answer::Cancel => {
             app.docs.closing = None;
+            app.docs.busy_close_confirmed = None;
             app.docs.quitting = None;
             app.docs.batch = None;
             // The tab left in front was shown on the way without reading what it missed.
@@ -3967,6 +4436,7 @@ pub(crate) fn saved_for_close(app: &mut SolveApp) {
         return;
     }
     app.docs.closing = None;
+    app.docs.busy_close_confirmed = None;
     if app.docs.quitting.is_some() {
         if !saved {
             app.docs.quitting = None;
@@ -4327,10 +4797,12 @@ mod tests {
         let mut input = egui::RawInput::default();
         input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
         let mut prepared = false;
-        let _ = context.run_ui(input, |ui| {
-            crate::view_windows::prepare(&mut app, ui.ctx());
-            prepared = true;
-        });
+        context
+            .run_ui(input, |ui| {
+                crate::view_windows::prepare(&mut app, ui.ctx());
+                prepared = true;
+            })
+            .drop_without_applying_deltas();
         assert!(prepared);
     }
 
@@ -4981,6 +5453,26 @@ mod tests {
         assert_eq!(app.viewport.upload_keys_for_test(), [0; 4], "reopening regenerates every consumed upload");
     }
 
+    /// A replaced graphics device holds nothing the views uploaded: the view on screen and the
+    /// tiles beside it all build and upload their scenes again.
+    #[test]
+    fn a_replaced_device_uploads_every_shown_view_again() {
+        let mut app = app();
+        let root = app.docs.views.active().id;
+        let tile = view_duplicate(&mut app, root).unwrap();
+        let mut shown = ViewLook::from_ui(&app.ui);
+        let _ = shown.scenes.mark_uploaded_for_test(41);
+        shown.scenes.swap(&mut app.viewport);
+        let mut beside = ViewLook::from_ui(&app.ui);
+        let _ = beside.scenes.mark_uploaded_for_test(42);
+        app.docs.navigation.insert(tile, beside);
+        assert_eq!(app.viewport.upload_keys_for_test()[..3], [41; 3]);
+        app.device_replaced();
+        assert_eq!(app.viewport.upload_keys_for_test()[..3], [0; 3], "the view on screen uploads again");
+        assert_eq!(app.docs.navigation[&tile].scenes.upload_keys_for_test(), [0; 4], "the tile uploads again");
+        assert!(app.viewport.gpu_preparing, "the view says it is being prepared until the new pipelines are in");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn native_window_ownership_retains_live_uploads_in_background_designs() {
@@ -5011,6 +5503,29 @@ mod tests {
         let background = app.docs.slots.iter().flatten().find(|slot| slot.tab == tab).unwrap();
         for (before, after) in before.iter().zip(background.navigation[&native].scenes.upload_slots_for_test()) {
             assert!(Arc::ptr_eq(before, &after));
+        }
+    }
+
+    /// Switching tabs drops the cached scenes of the outgoing design's other views, so a background
+    /// tab does not keep their CPU copies (#23914); the views keep their place in the design.
+    #[test]
+    fn switching_tabs_drops_the_outgoing_designs_parked_view_scenes() {
+        use std::sync::Arc;
+        let mut app = app();
+        let tab = app.docs.active_tab();
+        let root = app.docs.views.active().id;
+        let other = view_duplicate(&mut app, root).unwrap();
+        let parked = if app.docs.views.active().id == other { root } else { other };
+        let mut look = ViewLook::from_ui(&app.ui);
+        let uploads = look.scenes.mark_uploaded_for_test(91);
+        app.docs.navigation.insert(parked, look);
+        open_tab(&mut app, Session::default()).unwrap();
+        assert_ne!(app.docs.active_tab(), tab, "the new tab is shown");
+        let background = app.docs.slots.iter().flatten().find(|slot| slot.tab == tab).unwrap();
+        assert!(background.views.get(parked).is_some(), "the view stays in the background design");
+        let after = background.navigation[&parked].scenes.upload_slots_for_test();
+        for (before, after) in uploads.iter().zip(&after) {
+            assert!(!Arc::ptr_eq(before, after), "the background design keeps no scene of its parked view");
         }
     }
 
@@ -5674,7 +6189,7 @@ mod tests {
         assert!(crate::app_bar::file_drop_place(&h.ctx, tab_strip_id(h.ctx.viewport_id()), Some(on_bar)).is_some());
         // Passes in which nothing draws the bar.
         for _ in 0..3 {
-            let _ = h.ctx.run_ui(Default::default(), |_| {});
+            h.ctx.run_ui(Default::default(), |_| {}).drop_without_applying_deltas();
         }
         assert_eq!(crate::app_bar::file_drop_place(&h.ctx, tab_strip_id(h.ctx.viewport_id()), Some(on_bar)), None);
     }
@@ -7189,6 +7704,23 @@ mod tests {
         assert_eq!(a.docs.active, 1);
     }
 
+    /// #24254: while the File / Start page covers the designs, `document.list` says so, and
+    /// `document.activate` on the active design brings it into view without changing tabs.
+    #[test]
+    fn document_list_says_the_start_page_covers_the_designs_and_activate_closes_it() {
+        let (mut a, ids) = three_sheets();
+        assert_eq!(a.run("document.list", json!({})).unwrap()["start_page"], false);
+        let revision = a.session.revision;
+        a.home.show(revision);
+        assert!(a.home.open);
+        let listed = a.run("document.list", json!({})).unwrap();
+        assert_eq!(listed["start_page"], true, "{listed}");
+        a.run("document.activate", json!({"document_id": ids[2]})).unwrap();
+        assert!(!a.home.open, "showing the design closes the Start page");
+        assert_eq!(a.docs.active, 2, "the active design stays active");
+        assert_eq!(a.run("document.list", json!({})).unwrap()["start_page"], false);
+    }
+
     /// A caller kept to some folders sees no path for a design saved outside them and cannot show
     /// it; a design inside them, or one never saved, is listed and shown as before.
     #[test]
@@ -7230,7 +7762,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    /// While the assistant follows its own conversation's design, another tab is not shown.
+    /// While the assistant follows its own conversation's design, another tab is not shown unless
+    /// shared session across tabs is enabled (Part of #23624).
     #[test]
     fn document_activate_keeps_to_the_design_the_assistant_follows() {
         let (mut a, ids) = three_sheets();
@@ -7238,9 +7771,13 @@ mod tests {
         assert!(a.run("document.activate", json!({"document_id": ids[0]})).is_err());
         assert_eq!(a.docs.active, 2);
         assert!(a.run("document.activate", json!({"document_id": ids[2]})).is_ok(), "the design shown stays shown");
-        a.agent_chat.following_document = false;
+        a.preferences.agent_shared_session = true;
         a.run("document.activate", json!({"document_id": ids[0]})).unwrap();
-        assert_eq!(a.docs.active, 0);
+        assert_eq!(a.docs.active, 0, "shared session allows switching tabs during an assistant turn");
+        a.preferences.agent_shared_session = false;
+        a.agent_chat.following_document = false;
+        a.run("document.activate", json!({"document_id": ids[1]})).unwrap();
+        assert_eq!(a.docs.active, 1);
     }
 
     /// `doc.open` with `new_tab` opens the file in a tab of its own, keeps the design that was
@@ -7308,9 +7845,11 @@ mod tests {
     #[test]
     fn a_batch_may_not_open_or_show_a_design() {
         let (a, ids) = three_sheets();
-        for step in
-            [json!({"command": "file.new", "params": {"new_tab": true}}), json!({"command": "document.activate", "params": {"document_id": ids[0]}})]
-        {
+        for step in [
+            json!({"command": "file.new", "params": {"new_tab": true}}),
+            json!({"command": "document.activate", "params": {"document_id": ids[0]}}),
+            json!({"command": "document.close", "params": {"document_id": ids[2]}}),
+        ] {
             assert!(crate::control::batch_refusal(std::slice::from_ref(&step)).is_some(), "{step}");
         }
         for step in [json!({"command": "file.new", "params": {"new_tab": false}}), json!({"command": "document.list"})] {
@@ -7691,6 +8230,39 @@ mod tests {
         assert!(a.dialog.is_none() && a.ui.tab == "MODEL");
     }
 
+    /// Parameters and Design Properties have places of their own beside the dialog. With "Keep
+    /// dialogs and tools open when switching designs" they stay with their design, as Config
+    /// Table does, with what was typed in them; without it a switch closes them.
+    #[test]
+    fn parameters_and_design_properties_stay_with_their_design_with_the_preference() {
+        let mut a = app();
+        a.preferences.keep_work_on_tab_switch = true;
+        a.run("solid.box", json!({"length": 3, "width": 4, "height": 12})).unwrap();
+        a.run("parameters.add", json!({"name": "width", "expression": "80 mm"})).unwrap();
+        let saved = a.session.doc.param("width").map(|p| p.expr.clone());
+        crate::params_dialog::open(&mut a);
+        a.params.as_mut().unwrap().editing.insert("width".into(), "90 mm".into());
+        crate::design_properties::open(&mut a);
+        *a.design_properties.as_mut().unwrap().fields.first_mut().unwrap() = "Typed, not saved".into();
+        new_design(&mut a);
+        assert!(a.params.is_none() && a.design_properties.is_none(), "both windows stay with the first design");
+        switch(&mut a, 0);
+        let held = a.params.as_ref().and_then(|d| d.editing.get("width")).map(String::as_str);
+        assert_eq!(held, Some("90 mm"), "Parameters is open again with its held edit");
+        let typed = a.design_properties.as_ref().and_then(|d| d.fields.first()).map(String::as_str);
+        assert_eq!(typed, Some("Typed, not saved"), "Design Properties is open again with what was typed");
+        assert_eq!(a.session.doc.param("width").map(|p| p.expr.clone()), saved, "the held edit is not applied");
+        switch(&mut a, 1);
+        assert!(a.params.is_none() && a.design_properties.is_none());
+        // Without the preference a switch closes them, as before.
+        a.preferences.keep_work_on_tab_switch = false;
+        switch(&mut a, 0);
+        assert!(a.params.is_some() && a.design_properties.is_some(), "kept windows come back");
+        switch(&mut a, 1);
+        switch(&mut a, 0);
+        assert!(a.params.is_none() && a.design_properties.is_none());
+    }
+
     /// Without the preference (the default), a switch cancels the dialog and the tool, as before
     /// #9360; with `remember_toolbar_tab` on (off by default) the design keeps its toolbar tab.
     #[test]
@@ -7926,16 +8498,281 @@ mod tests {
         let editing = |h: &crate::scenario::Harness| h.app.dialog.as_ref().and_then(|d| d.editing).map(|(id, _)| id);
         assert_eq!(editing(&h), Some(first), "the first box's dialog is open");
         let marker = h.app.session.doc.marker;
+        let editor_source = h.app.editing_state.as_ref().unwrap().source.authoring_revision();
         new_design(&mut h.app);
         h.frames(2);
         assert!(h.app.dialog.is_none() && h.app.editing_state.is_none());
         assert!(h.app.session.doc.features.is_empty() && h.app.session.doc.marker.is_none(), "the new design is untouched");
+        // Returning from a design with a much newer display revision must not
+        // turn the saved editor source into a different authoring history.
+        h.app.session.invalidate_view(h.app.session.revision + 10_000);
         switch(&mut h.app, 0);
         h.frames(2);
         assert_eq!(editing(&h), Some(first), "the edit is open again");
         assert_eq!(h.app.session.doc.marker, marker, "with the history where the edit left it");
+        assert_eq!(h.app.editing_state.as_ref().unwrap().source.authoring_revision(), editor_source);
         crate::dialogs::cancel(&mut h.app);
         assert!(h.app.dialog.is_none());
         assert_eq!((h.app.session.doc.features.len(), h.app.session.doc.marker), (features, None), "Cancel puts the history back");
+    }
+
+    /// Reverting to a file that is gone names the file as it is in German: a file named like an
+    /// engine sentence is not translated.
+    #[test]
+    fn german_revert_status_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let path = h.dir.join(format!("{sentence}sc")).to_string_lossy().into_owned();
+        h.app.session.path = Some(path.clone());
+        revert(&mut h.app);
+        let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(said, format!("{path}: the file is not there to revert to"));
+        assert!(!said.contains(&stitch), "{said}");
+    }
+
+    #[test]
+    fn idle_tab_closes_immediately_without_busy_prompt() {
+        let mut a = app();
+        open_tab(&mut a, Session::default()).unwrap();
+        assert!(!tab_assistant_busy(&a, 0) && !tab_assistant_busy(&a, 1));
+        close(&mut a, 0, false);
+        assert!(a.docs.closing_busy.is_none() && a.docs.closing.is_none());
+        assert_eq!(a.docs.count(), 1);
+    }
+
+    #[test]
+    fn busy_shared_session_tab_prompts_without_stopping_turn() {
+        let mut a = app();
+        a.preferences.agent_shared_session = true;
+        let tab0 = a.docs.active_tab();
+        a.agent_chat.start_test_turn(&a.session, Some(tab0));
+        let turn_active = a.agent_chat.active_turn().unwrap();
+        open_tab(&mut a, Session::default()).unwrap();
+        assert!(tab_assistant_busy(&a, 0) && !tab_assistant_busy(&a, 1));
+
+        // Closing the idle active tab closes immediately without interrupting tab 0's turn.
+        close(&mut a, 1, false);
+        assert!(a.docs.closing_busy.is_none());
+        assert_eq!(a.docs.count(), 1);
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed) && !a.agent_chat.is_stopped());
+
+        // Closing the busy background tab prompts without cancelling or stopping the turn.
+        open_tab(&mut a, Session::default()).unwrap();
+        close(&mut a, 0, false);
+        assert_eq!(a.docs.closing_busy, Some(0));
+        assert_eq!(a.docs.count(), 2);
+        assert!(a.agent_chat.has_active_turn());
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(a.agent_chat.state(), crate::agent_chat::State::Busy);
+        assert!(!a.agent_chat.is_stopped());
+
+        // Active shared-session turn with `target_tab == None` also prompts, unless `following_document`.
+        let mut b = app();
+        b.preferences.agent_shared_session = true;
+        b.agent_chat.start_test_turn(&b.session, None);
+        assert!(tab_assistant_busy(&b, 0));
+        close(&mut b, 0, false);
+        assert_eq!(b.docs.closing_busy, Some(0));
+        assert!(!b.agent_chat.is_stopped());
+        b.docs.closing_busy = None;
+        b.agent_chat.following_document = true;
+        assert!(!tab_assistant_busy(&b, 0));
+    }
+
+    #[test]
+    fn document_close_closes_a_tab_whose_assistant_is_busy_while_the_tab_x_still_asks() {
+        let mut a = app();
+        a.preferences.agent_shared_session = false;
+        a.agent_chat.start_test_turn(&a.session, None);
+        open_tab(&mut a, Session::default()).unwrap();
+        switch(&mut a, 0);
+        assert!(tab_assistant_busy(&a, 0));
+
+        // Clicking the busy tab's × still asks first.
+        close(&mut a, 0, false);
+        assert_eq!(a.docs.closing_busy, Some(0));
+        assert_eq!(a.docs.count(), 2);
+        a.docs.closing_busy = None;
+
+        // `document.close` (agents) closes it without the question.
+        close_clean(&mut a, &json!({})).unwrap();
+        assert_eq!(a.docs.count(), 1);
+        assert!(a.docs.closing_busy.is_none() && a.docs.busy_close_confirmed.is_none());
+    }
+
+    #[test]
+    fn busy_per_tab_session_prompts_without_stopping_turn() {
+        let mut a = app();
+        a.preferences.agent_shared_session = false;
+        a.agent_chat.start_test_turn(&a.session, None);
+        let turn0 = a.agent_chat.active_turn().unwrap();
+        open_tab(&mut a, Session::default()).unwrap();
+        assert!(tab_assistant_busy(&a, 0) && !tab_assistant_busy(&a, 1));
+
+        // Closing the background busy tab sets `closing_busy` without stopping its turn.
+        close(&mut a, 0, false);
+        assert_eq!(a.docs.closing_busy, Some(0));
+        assert_eq!(a.docs.count(), 2);
+        let slot0 = a.docs.slot(0).unwrap();
+        assert!(slot0.agent_chat.has_active_turn() && !slot0.agent_chat.is_stopped());
+        assert!(turn0.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Switching back to the busy tab also prompts on closing the active tab.
+        a.docs.closing_busy = None;
+        switch(&mut a, 0);
+        assert!(tab_assistant_busy(&a, 0));
+        close(&mut a, 0, false);
+        assert_eq!(a.docs.closing_busy, Some(0));
+        assert!(a.agent_chat.has_active_turn() && !a.agent_chat.is_stopped());
+        assert!(turn0.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn busy_close_modal_keep_open_escape_enter_and_close_button_leave_tab_and_turn_untouched() {
+        crate::i18n::install();
+        assert_eq!(solidcraft_ui_text::Locale::for_language("en").text("document.assistant_busy_title"), "Assistant is working on this tab");
+        assert_eq!(solidcraft_ui_text::Locale::for_language("fr").text("document.assistant_busy_title"), "L'assistant travaille sur cet onglet");
+        assert_eq!(
+            solidcraft_ui_text::Locale::for_language("fr").format("document.assistant_busy_detail", &[("name", "Bracket")]),
+            "Fermer « Bracket » arrêtera la tâche en cours."
+        );
+        assert_eq!(solidcraft_ui_text::Locale::for_language("fr").text("document.assistant_busy_keep_open"), "Garder ouvert");
+        assert_eq!(solidcraft_ui_text::Locale::for_language("fr").text("document.assistant_busy_stop_and_close"), "Arrêter et fermer");
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.agent_shared_session = true;
+        let tab0 = h.app.docs.active_tab();
+        h.app.agent_chat.start_test_turn(&h.app.session, Some(tab0));
+        let turn_active = h.app.agent_chat.active_turn().unwrap();
+        open_tab(&mut h.app, Session::default()).unwrap();
+
+        for dismiss in [
+            json!({"click": {"handle": "dialog:Keep open"}}),
+            json!({"key": "Escape"}),
+            json!({"key": "Enter"}),
+            json!({"click": {"handle": "dialog:close"}}),
+        ] {
+            close(&mut h.app, 0, false);
+            assert_eq!(h.app.docs.closing_busy, Some(0), "{dismiss}");
+            h.frames(3);
+            assert!(crate::scenario::handle_at("dialog:Keep open").is_some(), "{dismiss}");
+            assert!(crate::scenario::handle_at("dialog:Stop and close").is_some(), "{dismiss}");
+            h.step(&dismiss).unwrap();
+            h.frames(2);
+            assert!(h.app.docs.closing_busy.is_none(), "{dismiss}");
+            assert!(h.app.docs.busy_close_confirmed.is_none(), "{dismiss}");
+            assert_eq!(h.app.docs.count(), 2, "{dismiss}");
+            assert!(h.app.agent_chat.has_active_turn(), "{dismiss}");
+            assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed), "{dismiss}");
+            assert!(!h.app.agent_chat.is_stopped(), "{dismiss}");
+        }
+    }
+
+    #[test]
+    fn busy_close_modal_stop_and_close_handles_clean_and_dirty_tabs_and_force_bypasses() {
+        // Clean busy tab (shared session): Stop and close closes tab and cancels turn.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.agent_shared_session = true;
+        let tab0 = h.app.docs.active_tab();
+        h.app.agent_chat.start_test_turn(&h.app.session, Some(tab0));
+        let turn_active = h.app.agent_chat.active_turn().unwrap();
+        open_tab(&mut h.app, Session::default()).unwrap();
+
+        close(&mut h.app, 0, false);
+        assert_eq!(h.app.docs.closing_busy, Some(0));
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dialog:Stop and close"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.docs.closing_busy.is_none());
+        assert!(h.app.docs.closing.is_none());
+        assert!(h.app.docs.busy_close_confirmed.is_none());
+        assert_eq!(h.app.docs.count(), 1);
+        assert!(!turn_active.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Dirty busy tab (per-tab session): Stop and close transitions cleanly to the save prompt.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.agent_shared_session = false;
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        h.app.agent_chat.start_test_turn(&h.app.session, None);
+        let turn_active = h.app.agent_chat.active_turn().unwrap();
+        open_tab(&mut h.app, Session::default()).unwrap();
+
+        close(&mut h.app, 0, false);
+        assert_eq!(h.app.docs.closing_busy, Some(0));
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dialog:Stop and close"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.docs.closing_busy.is_none());
+        assert_eq!(h.app.docs.closing, Some(0));
+        assert_eq!(h.app.docs.count(), 2);
+        assert!(crate::scenario::handle_at("dialog:Save").is_some());
+
+        // Cancelling the save prompt clears `busy_close_confirmed` and keeps tab + turn alive.
+        h.step(&json!({"click": {"handle": "dialog:Cancel"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.docs.closing.is_none());
+        assert!(h.app.docs.busy_close_confirmed.is_none());
+        assert_eq!(h.app.docs.count(), 2);
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Re-closing prompts for busy assistant again, then Don't Save completes the close.
+        close(&mut h.app, 0, false);
+        assert_eq!(h.app.docs.closing_busy, Some(0));
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dialog:Stop and close"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.docs.closing, Some(0));
+        h.step(&json!({"click": {"handle": "dialog:Don't Save"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.docs.closing.is_none());
+        assert!(h.app.docs.closing_busy.is_none());
+        assert!(h.app.docs.busy_close_confirmed.is_none());
+        assert_eq!(h.app.docs.count(), 1);
+        assert!(!turn_active.load(std::sync::atomic::Ordering::Relaxed));
+
+        // `force = true` bypasses `closing_busy` even on a single busy tab.
+        let mut a = app();
+        a.preferences.agent_shared_session = true;
+        let tab0 = a.docs.active_tab();
+        a.agent_chat.start_test_turn(&a.session, Some(tab0));
+        let turn_active = a.agent_chat.active_turn().unwrap();
+        close(&mut a, 0, true);
+        assert!(a.docs.closing_busy.is_none());
+        assert!(a.docs.busy_close_confirmed.is_none());
+        assert!(!turn_active.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn closing_busy_modal_blocks_colliding_tab_and_quit_actions() {
+        let mut a = app();
+        a.preferences.agent_shared_session = true;
+        let tab0 = a.docs.active_tab();
+        a.agent_chat.start_test_turn(&a.session, Some(tab0));
+        open_tab(&mut a, Session::default()).unwrap();
+        assert_eq!(a.docs.active, 1);
+
+        close(&mut a, 0, false);
+        assert_eq!(a.docs.closing_busy, Some(0));
+        assert!(a.docs.save_prompt_busy());
+
+        move_tab(&mut a, 0, 1);
+        assert_eq!(a.docs.active, 1);
+        cycle(&mut a, true);
+        assert_eq!(a.docs.active, 1);
+        duplicate(&mut a, 0);
+        assert_eq!(a.docs.count(), 2);
+        close(&mut a, 1, false);
+        assert_eq!(a.docs.closing_busy, Some(0));
+        assert_eq!(a.docs.count(), 2);
+        request_quit(&mut a);
+        assert!(a.docs.quitting.is_none());
     }
 }

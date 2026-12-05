@@ -10,6 +10,23 @@ pub trait Runtime: Backend {
     /// work polls it at points fixed by the work itself, never by a clock.
     type CancelToken: Clone + std::fmt::Debug + Default + Send + Sync;
 
+    /// Runs `f`, work that calls this kernel, guarded as the kernel guards its own calls: a
+    /// panic inside it comes back as the kernel's internal error naming `what`, and the
+    /// application's crash reports count it recovered.
+    fn guarded<T>(&self, what: &'static str, f: impl FnOnce() -> T) -> Result<T, Self::Error>;
+
+    /// Runs `f`, work that calls this kernel and may refuse its input, guarded as the kernel
+    /// guards its own calls. A refusal comes back as it is (the inner `Err`), and the kernel
+    /// records it as this call's failure as it records its own refusals: the failure code
+    /// ([`Runtime::take_failure_code`]) names `call`, with `kind` naming the refusal, and a
+    /// failure report gets its words. A panic inside `f` comes back as the kernel's error.
+    fn guarded_refusable<T, R: std::fmt::Display>(
+        &self,
+        call: &'static str,
+        kind: &'static str,
+        f: impl FnOnce() -> Result<T, R>,
+    ) -> Result<Result<T, R>, Self::Error>;
+
     /// A token that is not cancelled.
     fn new_token(&self) -> Self::CancelToken;
     /// A token that counts its polls and is cancelled from its `n`-th on (0 or 1: from the
@@ -27,6 +44,12 @@ pub trait Runtime: Backend {
     /// The code of the last call of this kernel that failed on this thread, taken: the next ask
     /// gives None until another call fails, and a call that succeeds clears it.
     fn take_failure_code(&self) -> Option<FailureCode>;
+    /// Runs this thread's calls of the kernel with `rigor` from now on ([`crate::Rigor`]),
+    /// giving the rigor they ran with before, for the caller to put back. A kernel with nothing
+    /// to prove ignores it and always gives [`crate::Rigor::Certified`].
+    fn set_thread_rigor(&self, _rigor: crate::Rigor) -> crate::Rigor {
+        crate::Rigor::Certified
+    }
 }
 
 /// A failed kernel call's stable code: the call, the kernel's number for the kind of failure,

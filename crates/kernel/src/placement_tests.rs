@@ -193,6 +193,8 @@ fn blend_kinds(body: &Body) -> Vec<&'static str> {
             Surface::Blend { definition } => Some(match definition.as_ref() {
                 BlendDefinition::Procedural(_) => "procedural",
                 BlendDefinition::ExactRound(_) => "exact",
+                BlendDefinition::Offset(_) => "offset",
+                BlendDefinition::BlendOffset(_) => "blend offset",
             }),
             _ => None,
         })
@@ -305,6 +307,7 @@ fn a_rounded_body_moves_exactly_as_the_kernel_moves_it() {
 #[test]
 fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     let source = periodic_cylinder();
+    assert!(std::sync::Arc::ptr_eq(&source.shared_record(), &source.shared_record()), "sharing a ready record keeps its allocation");
     let (c, s) = (0.6f64.cos(), 0.6f64.sin());
     let turn = [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -3.0, 2.0, 1.0]];
     let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
@@ -335,6 +338,10 @@ fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     assert!(twice.record.pending() && placed.record.pending());
     // Read: exactly the eager move's record.
     let eager = |m: &[[f64; 4]; 4]| crate::placement::moved(source.record(), &crate::placement::Rigid::of_matrix(m).unwrap()).unwrap();
+    let shared = placed.shared_record();
+    assert_eq!(*shared, eager(&turn));
+    assert!(std::sync::Arc::ptr_eq(&shared, &placed.clone().shared_record()), "the placed record is moved once and shared by clones");
+    assert!(!placed.record.pending(), "sharing exact geometry resolves the lazy placement");
     assert_eq!(*placed.record(), eager(&turn));
     assert_topology(&source, &placed, turn);
     let both: [[f64; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| (0..4).map(|k| turn[i][k] * shift[k][j]).sum()));
@@ -366,6 +373,80 @@ fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     assert!(again.record.pending(), "meshed from the part's display");
 }
 
+/// A shell of a spline outline: an oval of four cubic Béziers round the origin, 40 × 28,
+/// extruded 10 and hollowed 1 thick, open at its top. Its inner wall is the outer wall's offset,
+/// a face by its definition.
+fn hollowed_oval() -> Body {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    let (a, b, k) = (20.0, 14.0, 0.5523);
+    let q = |x: f64, y: f64| Vec2::new(x, y);
+    let segs = vec![
+        Seg2::Cubic { p0: q(a, 0.0), p1: q(a, b * k), p2: q(a * k, b), p3: q(0.0, b) },
+        Seg2::Cubic { p0: q(0.0, b), p1: q(-a * k, b), p2: q(-a, b * k), p3: q(-a, 0.0) },
+        Seg2::Cubic { p0: q(-a, 0.0), p1: q(-a, -b * k), p2: q(-a * k, -b), p3: q(0.0, -b) },
+        Seg2::Cubic { p0: q(0.0, -b), p1: q(a * k, -b), p2: q(a, -b * k), p3: q(a, 0.0) },
+    ];
+    let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+    let oval = crate::extrude(&Plane::XY, &[region], 0.0, 10.0).unwrap().pop().unwrap();
+    crate::shell(&oval, &[Vec3::new(0.0, 0.0, 10.0)], 1.0).unwrap()
+}
+
+/// Each offset face's definition and net (its NURBS form), in face order.
+fn offsets(body: &Body) -> Vec<(solidcore_record::brep::blend::OffsetDefinitionRecord, solidcore_record::brep::Surface)> {
+    use solidcore_record::brep::{Surface, blend::BlendDefinition};
+    body.record()
+        .faces
+        .iter()
+        .filter_map(|f| match (&f.surface, &f.nurbs) {
+            (Surface::Blend { definition }, Some(net)) => match definition.as_ref() {
+                BlendDefinition::Offset(o) => Some(((**o).clone(), net.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// An offset face (a shell's inner wall on a spline outline) moves with its definition: its base
+/// moves with its net, its distance and map stay, and its bound is the distance the record's
+/// reader proves for the moved numbers. A bound carried over the motion would hold, but the
+/// reader proves the moved numbers again, and its proof could come out above it and refuse the
+/// face. The proof runs when the moved record is first read, not when the body is moved. The
+/// kernel then reads the moved body. A rotation of a hollowed, rounded part sent the whole body
+/// through the kernel for that proof, 9 to 17 s each move (#24991).
+#[test]
+fn an_offset_face_moves_with_its_definition_proved_when_read() {
+    let body = hollowed_oval();
+    let kinds = blend_kinds(&body);
+    assert!(kinds.contains(&"offset"), "{kinds:?}");
+    // The issue's motion: 17° about x.
+    let (c, s) = (17f64.to_radians().cos(), 17f64.to_radians().sin());
+    let turn = [[1., 0., 0., 0.], [0., c, s, 0.], [0., -s, c, 0.], [0., 0., 0., 1.]];
+    let placed = transform_matrix(&body, turn).unwrap();
+    assert!(placed.record.pending(), "moved without moving its record or proving a bound");
+    assert_eq!(blend_kinds(&placed), kinds, "the offsets stay offsets by their definitions");
+    let (after, before) = (offsets(&placed), offsets(&body));
+    assert_eq!(after.len(), before.len());
+    for ((m, net), (o, _)) in after.iter().zip(&before) {
+        assert_eq!((m.distance, &m.map), (o.distance, &o.map), "the distance and the map stay");
+        for (p, q) in m.base.points.iter().zip(&o.base.points) {
+            // (a turn about the origin: a weighted point moves as its point does)
+            assert!(Vec3::from(*p).dist(moved(turn, *q)) < 1e-9, "the base moves with the net");
+        }
+        let proved = solidcore_ops::blend_definition::offset_bound(m, net).unwrap();
+        assert_eq!(proved.to_bits(), m.bound.to_bits(), "the bound stored is the reader's proof of the moved numbers");
+    }
+    assert_topology(&body, &placed, turn);
+    assert!(placed.smlib().is_ok(), "the kernel reads the moved body: {:?}", placed.smlib_refusal());
+    let volume = |b: &Body| b.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
+    assert!((volume(&placed) - volume(&body)).abs() < 1e-6 * volume(&body));
+    // The kernel's own move gives the same body.
+    let kernels = transformed(&body, &turn).unwrap();
+    for (a, b) in placed.record().vertices.iter().zip(&kernels.record().vertices) {
+        assert!(Vec3::from(a.point).dist(Vec3::from(b.point)) < 1e-9);
+    }
+}
+
 /// A translation that lands a vertex past `validate_built`'s ceiling (finite, absolute
 /// value at most 1e12) is an error. The same cylinder translated by 1e9, or by 10 mm, stays a
 /// lazy record: 1e9 plus the radius is still under the ceiling, which is not the 1e9 parameter cap.
@@ -379,4 +460,124 @@ fn a_translation_past_the_coordinate_ceiling_is_refused() {
     assert!(near.record.pending(), "a 1e9 translation stays lazy");
     let short = transform_matrix(&body, shift(10.0)).unwrap();
     assert!(short.record.pending(), "a 10 mm translation stays lazy");
+}
+
+/// The mirror in the plane y = 5.
+const MIRROR_Y5: [[f64; 4]; 4] = [[1., 0., 0., 0.], [0., -1., 0., 0.], [0., 0., 1., 0.], [0., 10., 0., 1.]];
+
+/// For each face of `source`, a point inside it and its normal there (out of the material, or to
+/// the side a sheet's face faces).
+fn face_points_and_normals(source: &Body) -> Vec<(Vec3, Vec3)> {
+    (0..source.face_count())
+        .map(|f| {
+            let face = &source.record().faces[f];
+            let solidcore_record::brep::Loop::Edges { edges } = &face.loops[0] else { panic!("face {f} has no edge loop") };
+            let corners: Vec<Vec3> = edges
+                .iter()
+                .map(|u| Vec3::from(source.record().vertices[source.record().edges[u.edge as usize].vertices[0] as usize].point))
+                .collect();
+            let middle = corners.iter().fold(Vec3::ZERO, |a, &p| a + p) * (1.0 / corners.len() as f64);
+            let at = crate::point_closest(middle, source, crate::Members::Faces(&[f])).unwrap().unwrap().to;
+            (at, source.face_normal_at(f, at).unwrap().unwrap())
+        })
+        .collect()
+}
+
+/// A sheet of spline patches and a box mirrored in a plane are their records reflected
+/// ([`crate::placement::reflected`]), not SMLib's mirror, which makes every face's trim curves
+/// again: a sheet of 3,000 patches took half an hour. The mirror image is the one SMLib makes:
+/// the same counts, area and box, every face where the source's mirrors to and facing the image
+/// of the side it faced; its edges numbered in canonical order and its history kept; valid read
+/// back from its record.
+#[test]
+fn a_mirrored_sheet_is_its_record_reflected() {
+    let sheet = crate::iges_in::tests::patch_grid_sheet(4);
+    let solid = crate::box_solid(Vec3::new(1., 2., 3.), Vec3::new(11., 22., 33.)).unwrap();
+    for (what, body) in [("sheet", sheet), ("box", solid)] {
+        let mirrored = transform_matrix(&body, MIRROR_Y5).unwrap();
+        let part = crate::placement::reflected(body.record(), &MIRROR_Y5).unwrap_or_else(|| panic!("{what}: not reflected"));
+        assert_eq!(mirrored.record(), &part.brep, "{what}: not the reflected record");
+        let by_smlib = transformed(&body, &MIRROR_Y5).unwrap();
+        let (want, got) = (crate::measure(&by_smlib).unwrap(), crate::measure(&mirrored).unwrap());
+        assert_eq!((got.faces, got.edges, got.vertices, got.shells), (want.faces, want.edges, want.vertices, want.shells), "{what}");
+        assert!((got.area - want.area).abs() < 1e-9 * want.area, "{what}: area {} vs {}", got.area, want.area);
+        assert!((got.volume - want.volume).abs() < 1e-9 * want.volume.abs().max(1.0), "{what}: volume {} vs {}", got.volume, want.volume);
+        assert!(got.bbox.min.dist(want.bbox.min) < 1e-9 && got.bbox.max.dist(want.bbox.max) < 1e-9, "{what}: box");
+        let reflect = |p: Vec3| moved(MIRROR_Y5, [p.x, p.y, p.z]);
+        let direction = |n: Vec3| Vec3::new(n.x, -n.y, n.z);
+        for (f, (at, normal)) in face_points_and_normals(&body).into_iter().enumerate() {
+            let image = reflect(at);
+            let fast = mirrored.face_normal_at(f, image).unwrap().unwrap_or_else(|| panic!("{what}: face {f} is not at the image of its point"));
+            assert!(fast.dist(direction(normal)) < 1e-9, "{what}: face {f} faces {fast:?}, not {:?}", direction(normal));
+            let near =
+                crate::point_closest(image, &by_smlib, crate::Members::Faces(&(0..by_smlib.face_count()).collect::<Vec<_>>())).unwrap().unwrap();
+            assert!(near.distance < 1e-9, "{what}: SMLib's mirror has no face at the image of face {f}");
+        }
+        // Every face and edge comes from the source's, kept.
+        let history = mirrored.history().unwrap();
+        assert_eq!(history.faces.len(), body.face_count());
+        for (f, prov) in history.faces.iter().enumerate() {
+            assert_eq!(prov.origins, [crate::history::FaceOrigin::Face { operand: 0, face: f }], "{what}");
+        }
+        assert_eq!(history.edges.len(), body.edge_count());
+        let read_back = Body::from_record(mirrored.record().clone()).unwrap();
+        assert!(matches!(crate::validity(&read_back).smlib, Some(crate::SmlibCheck::Valid)), "{what}: {:?}", crate::validity(&read_back).smlib);
+        // Mirrored back, it is the source again.
+        let back = transform_matrix(&mirrored, MIRROR_Y5).unwrap();
+        assert_eq!(back.face_count(), body.face_count());
+        for (a, b) in back.record().vertices.iter().zip(&body.record().vertices) {
+            assert!(Vec3::from(a.point).dist(Vec3::from(b.point)) < 1e-9, "{what}: mirrored twice, a vertex moved");
+        }
+    }
+}
+
+/// A reflection the record cannot carry with its parameters goes through SMLib still: a mirror
+/// that also scales, and a body with a cylinder.
+#[test]
+fn a_reflection_of_other_geometry_is_not_reflected_in_the_record() {
+    let block = crate::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+    assert!(crate::placement::reflected(block.record(), &[[-2., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]).is_none());
+    assert!(crate::placement::reflected(periodic_cylinder().record(), &MIRROR_Y5).is_none());
+    assert!(crate::placement::reflected(block.record(), &[[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]).is_none());
+}
+
+/// Times mirroring an open sheet of `n` × `n` spline patches by reflecting its record and, alternating,
+/// by SMLib's mirror, with a rotation for scale. Run by hand, without other builds running
+/// (`MIRROR_BENCH_N` lists the sizes):
+/// `cargo test -p solidcraft-kernel --profile profiling --lib benchmark_mirror_large_sheet -- --ignored --nocapture`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "benchmark: run by hand"]
+fn benchmark_mirror_large_sheet() {
+    let sizes: Vec<usize> = std::env::var("MIRROR_BENCH_N").ok().map_or(vec![10, 20, 30], |s| s.split(',').filter_map(|x| x.parse().ok()).collect());
+    let rotate = [[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [10., 20., 30., 1.]];
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+    for n in sizes {
+        let sheet = crate::iges_in::tests::patch_grid_sheet(n);
+        for run in 0..3 {
+            // Placed first, as in a design, so the body keeps no SMLib form yet.
+            let placed = transform_matrix(&sheet, rotate).unwrap();
+            let t = std::time::Instant::now();
+            let _ = transform_matrix(&placed, rotate).unwrap().record().faces.len();
+            let move_ms = ms(t);
+            let order: [bool; 2] = if run % 2 == 0 { [true, false] } else { [false, true] };
+            for fast in order {
+                let placed = transform_matrix(&sheet, rotate).unwrap();
+                solidcraft_profile::reset();
+                solidcraft_profile::set_enabled(!fast && run == 0);
+                let t = std::time::Instant::now();
+                let mirrored = if fast { transform_matrix(&placed, MIRROR_Y5) } else { transformed(&placed, &MIRROR_Y5) }.unwrap();
+                let mirror_ms = ms(t);
+                solidcraft_profile::set_enabled(false);
+                println!(
+                    "MIRROR_BENCH n={n} faces={} run={run} reflected_record={fast} move_ms={move_ms:.2} mirror_ms={mirror_ms:.1} faces_out={}",
+                    sheet.face_count(),
+                    mirrored.face_count()
+                );
+                if !fast && run == 0 {
+                    println!("{}", solidcraft_profile::report().table(20));
+                }
+            }
+        }
+    }
 }

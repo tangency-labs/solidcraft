@@ -27,13 +27,18 @@ fn kit_table_limit(h: &Harness, id: egui::Id) -> Option<f32> {
         use solidcraft_ui_egui::ui_kit::{PageSwitch, icon_label_width};
         let t = solidcraft_theme::Tokens::get();
         let ui = egui::Ui::new(h.ctx.clone(), egui::Id::unique("parameter_width_probe"), egui::UiBuilder::new().max_rect(h.ctx.content_rect()));
-        let labels = [solidcraft_ui_text::tr("parameters.redesign.named"), solidcraft_ui_text::tr("parameters.redesign.dimensions")];
+        let labels = [solidcraft_ui_egui::tr!("parameters.redesign.named"), solidcraft_ui_egui::tr!("parameters.redesign.dimensions")];
         let counts = ["params:named:count", "params:dimensions:count"].map(|key| solidcraft_ui_egui::scenario::count_of(key).unwrap() as usize);
         let navigation = PageSwitch::new("parameter_width_probe", &labels).counts(&counts).width(&ui);
         let transfers: f32 = ["parameters.redesign.import", "parameters.redesign.export_csv", "parameters.redesign.export_json"]
             .into_iter()
             .map(|key| {
-                icon_label_width(&ui, solidcraft_ui_text::tr(key), Some(if key.ends_with("import") { "import_tray" } else { "export_tray" }), false)
+                icon_label_width(
+                    &ui,
+                    solidcraft_ui_text::tr_by_id(key),
+                    Some(if key.ends_with("import") { "import_tray" } else { "export_tray" }),
+                    false,
+                )
             })
             .sum();
         // Named/Dimensions adds counted navigation to the labelled transfer actions, overflow

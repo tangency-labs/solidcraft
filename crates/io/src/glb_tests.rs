@@ -1,13 +1,13 @@
 //! GLB export tests derived from glTF 2.0 and analytically known box geometry.
 
 use super::*;
-use solidcore_record::Vec3;
 use solidcraft_color::srgb::decode8;
 use solidcraft_doc::appearance::{FaceLook, Look};
 use solidcraft_doc::pbr_appearance::PbrParameters;
 use solidcraft_doc::render_optics::OpticalMaterial;
 use solidcraft_doc::{FeatureKind, Model, Operation, point_expr};
 use solidcraft_geom::Vec3Geom;
+use solidcraft_kernel::api::record::Vec3;
 
 fn model(body_count: usize) -> (Document, Model) {
     let mut doc = Document::new("GLB box");
@@ -20,6 +20,7 @@ fn model(body_count: usize) -> (Document, Model) {
                 height: "30".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -678,6 +679,7 @@ fn assembly() -> (Document, Model, ModelState) {
                     height: "30".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -1129,6 +1131,7 @@ fn parallel_glb_export_matches_serial_byte_for_byte() {
                     height: "18".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )

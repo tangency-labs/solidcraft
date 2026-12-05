@@ -1,10 +1,13 @@
-//! `cargo xtask known-failing --junit PATH... [--list FILE]`: grades a nextest run (its junit
+//! `cargo xtask known-failing --junit PATH... [--nextest-exit CODE] [--list FILE]`: grades a nextest run (its junit
 //! report) against the tests known to fail today,
 //! `tests/KNOWN_FAILING_TESTS` (or `--list FILE`). CI's test jobs run it after nextest, in place of
 //! failing on any failed test. It fails on a test that failed
 //! and is not listed, and on a listed test that passed (fixed: its line comes off in the same
 //! pull request); a listed test that did not run (a pull request tests only the packages it
-//! touches) is neither. A process that fails to start or aborts on any attempt is a regression
+//! touches) is neither. A report that is empty, cut short or not a junit report fails the gate, and
+//! with `--nextest-exit` so does one that disagrees with nextest's exit code (0 passed, 100 tests
+//! failed, anything else is nextest's own error), so a run that wrote no results cannot pass as
+//! "no regression". A process that fails to start or aborts on any attempt is a regression
 //! regardless of the list. The list has the kernel rig's format (`kernel_cases::known_failing`):
 //! one test a line, `<test> <why it fails today>`, sorted, with `<test>` nextest's
 //! `<binary id>::<test name>` (`solidcraft-kernel::tests::...`, or
@@ -31,26 +34,37 @@ pub fn run(root: &Path, rest: &[&str]) -> Result<(), String> {
     let mut reports = Vec::new();
     let mut list = root.join(LIST);
     let mut quarantine = root.join(QUARANTINE);
+    let mut exit = None;
     let mut args = rest.iter();
     while let Some(arg) = args.next() {
         match *arg {
             "--junit" => reports.push(PathBuf::from(args.next().ok_or("--junit needs a junit file or a directory of them")?)),
             "--list" => list = PathBuf::from(args.next().ok_or("--list needs a file")?),
             "--quarantine" => quarantine = PathBuf::from(args.next().ok_or("--quarantine needs a file")?),
+            "--nextest-exit" => {
+                let code = args.next().ok_or("--nextest-exit needs nextest's exit code")?;
+                if exit.is_some() {
+                    return Err("--nextest-exit is given twice".into());
+                }
+                exit = Some(Some(code.parse::<i32>().map_err(|_| format!("--nextest-exit needs nextest's exit code, got `{code}`"))?));
+            }
             other => return Err(format!("known-failing: unknown argument `{other}`")),
         }
     }
     if reports.is_empty() {
         return Err("known-failing: give the nextest junit report with --junit FILE or DIR".into());
     }
-    grade_reports(&reports, &list, &quarantine)
+    grade_reports(&reports, &list, &quarantine, exit)
 }
 
-pub(crate) fn grade_report(root: &Path, report: &Path) -> Result<(), String> {
-    grade_reports(&[report.to_path_buf()], &root.join(LIST), &root.join(QUARANTINE))
+/// Grades one nextest report against the lists under `root`, given nextest's exit code (`None`:
+/// a signal ended it).
+pub(crate) fn grade_report(root: &Path, report: &Path, status: Option<i32>) -> Result<(), String> {
+    grade_reports(&[report.to_path_buf()], &root.join(LIST), &root.join(QUARANTINE), Some(status))
 }
 
-fn grade_reports(reports: &[PathBuf], list: &Path, quarantine: &Path) -> Result<(), String> {
+/// `exit` is nextest's exit code when the caller has it (`Some(None)`: a signal ended nextest).
+fn grade_reports(reports: &[PathBuf], list: &Path, quarantine: &Path, exit: Option<Option<i32>>) -> Result<(), String> {
     let mut files = Vec::new();
     for path in reports {
         xml_files(path, &mut files)?;
@@ -62,9 +76,15 @@ fn grade_reports(reports: &[PathBuf], list: &Path, quarantine: &Path) -> Result<
         ));
     }
     let mut outcomes = BTreeMap::new();
+    let mut failed = 0;
     for file in &files {
         let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        validate_report(&text).map_err(|e| format!("{}: {e}", file.display()))?;
         add(&mut outcomes, &text).map_err(|e| format!("{}: {e}", file.display()))?;
+        failed += junit_outcomes(&text).map_err(|e| format!("{}: {e}", file.display()))?.iter().filter(|(_, f)| *f).count();
+    }
+    if let Some(code) = exit {
+        agree(code, failed)?;
     }
     let qtext = std::fs::read_to_string(quarantine).map_err(|e| format!("{}: {e}", quarantine.display()))?;
     let quarantined = parse_quarantine(&qtext).map_err(|e| format!("{}: {e}", quarantine.display()))?;
@@ -82,6 +102,69 @@ fn grade_reports(reports: &[PathBuf], list: &Path, quarantine: &Path) -> Result<
     let text = std::fs::read_to_string(list).map_err(|e| format!("{}: {e}", list.display()))?;
     println!("{}", grade(&text, &outcomes).map_err(|e| format!("{}: {e}", list.display()))?);
     Ok(())
+}
+
+/// Whether a junit report is a whole one, as nextest writes it: a single `<testsuites>` document
+/// with every element closed and nothing but whitespace, comments and the XML declaration around
+/// it. An empty file, a report cut short (nextest killed while writing) or another kind of file
+/// (an HTML error page) is not, and grading it would read no tests and call that "no regression".
+pub(crate) fn validate_report(xml: &str) -> Result<(), String> {
+    let bad = |e: &dyn std::fmt::Display| format!("not a junit report: {e}");
+    let mut reader = Reader::from_str(xml);
+    let mut open: Vec<String> = Vec::new();
+    let mut roots = 0;
+    loop {
+        let event = reader.read_event().map_err(|e| bad(&e))?;
+        let empty = matches!(event, Event::Empty(_));
+        match event {
+            Event::Start(e) | Event::Empty(e) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if open.is_empty() && (name != "testsuites" || roots > 0) {
+                    return Err(bad(&format!("the document is <{name}>, not a single <testsuites>")));
+                }
+                if open.is_empty() {
+                    roots += 1;
+                }
+                if !empty {
+                    open.push(name);
+                }
+            }
+            Event::End(_) => {
+                open.pop();
+            }
+            Event::Text(t) if open.is_empty() && !t.iter().all(u8::is_ascii_whitespace) => return Err(bad(&"text outside <testsuites>")),
+            Event::CData(_) if open.is_empty() => return Err(bad(&"character data outside <testsuites>")),
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if let Some(name) = open.last() {
+        return Err(format!("the junit report is cut short: <{name}> is never closed"));
+    }
+    if roots == 0 {
+        return Err("the junit report is empty: it has no <testsuites>".into());
+    }
+    Ok(())
+}
+
+/// nextest's exit code when some test failed; any other nonzero code is nextest's own error, such
+/// as 110 for a report it could not write.
+const NEXTEST_TESTS_FAILED: i32 = 100;
+
+/// Whether nextest's exit code and the number of failed tests its report lists agree: 0 with no
+/// failure, or 100 with at least one. Any other exit, or a signal (`None`), means the report cannot
+/// be trusted, whatever it says.
+fn agree(status: Option<i32>, failed: usize) -> Result<(), String> {
+    match (status, failed) {
+        (Some(0), 0) => Ok(()),
+        (Some(0), n) => Err(format!("nextest exited 0 (all tests passed), but its junit report lists {n} failed test(s)")),
+        (Some(NEXTEST_TESTS_FAILED), 0) => {
+            Err(format!("nextest exited {NEXTEST_TESTS_FAILED} (tests failed), but its junit report lists no failed test"))
+        }
+        (Some(NEXTEST_TESTS_FAILED), _) => Ok(()),
+        (Some(code), _) => Err(format!("nextest exited with {code}, not with a test result: its junit report cannot be trusted")),
+        (None, _) => Err("nextest was stopped by a signal: its junit report cannot be trusted".into()),
+    }
 }
 
 /// The tests of one junit report into `all`. A test in two reports failed if it failed in either.
@@ -326,7 +409,7 @@ fn grade(list: &str, outcomes: &BTreeMap<String, bool>) -> Result<String, String
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{add, check_quarantine, grade, junit_outcomes, parse_date, parse_quarantine, quarantine_report};
+    use super::{add, agree, check_quarantine, grade, junit_outcomes, parse_date, parse_quarantine, quarantine_report, validate_report};
 
     /// A nextest report in miniature: a library and an integration test binary, a pass, a
     /// failure, an error, a skipped case and a pass on a retry.
@@ -587,5 +670,61 @@ Caused by:
         assert!(parse_quarantine("a #5 2026-11-01x\n").unwrap_err().contains("needs the date"));
         let both = check_quarantine(list, &[("solidcraft-kernel::tests::fails", "x")], day("2026-11-11")).unwrap_err();
         assert!(both.contains("on both lists"), "{both}");
+    }
+
+    /// A report that holds no results must not pass as "no regression": an empty file, one cut
+    /// short while nextest wrote it, and one that is another kind of document are all refused.
+    #[test]
+    fn an_empty_cut_short_or_foreign_report_is_refused() {
+        validate_report(REPORT).unwrap();
+        validate_report("<testsuites/>").unwrap();
+        validate_report("<?xml version=\"1.0\"?>\n<!-- run -->\n<testsuites>\n</testsuites>\n").unwrap();
+        for (text, why) in [
+            ("", "empty"),
+            ("  \n", "empty"),
+            ("<testsuites><testsuite name=\"a\"><testcase name=\"t\"/>", "cut short"),
+            ("<html><body>502</body></html>", "not a single <testsuites>"),
+            ("<testsuites/><testsuites/>", "not a single <testsuites>"),
+            ("<testsuites/>trailing", "text outside"),
+        ] {
+            let err = validate_report(text).unwrap_err();
+            assert!(err.contains(why), "{text:?}: {err}");
+        }
+    }
+
+    /// nextest's exit code and its report must tell the same story: 0 with no failure, or 100 with a
+    /// failed test. Exit 110 (no report written), any other code and a signal are nextest's own errors.
+    #[test]
+    fn nextest_exit_code_and_report_must_agree() {
+        let failed = outcomes(REPORT).values().filter(|f| **f).count();
+        assert!(failed > 0);
+        agree(Some(100), failed).unwrap();
+        agree(Some(0), 0).unwrap();
+        assert!(agree(Some(100), 0).unwrap_err().contains("lists no failed test"));
+        assert!(agree(Some(0), failed).unwrap_err().contains("lists"));
+        assert!(agree(Some(110), failed).unwrap_err().contains("exited with 110"));
+        assert!(agree(Some(2), 0).unwrap_err().contains("cannot be trusted"));
+        assert!(agree(None, 0).unwrap_err().contains("signal"));
+    }
+
+    /// The whole path from files: an empty report after exit 100 fails, a real one passes.
+    #[test]
+    fn grading_a_report_file_checks_its_shape_and_nextests_exit() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-known-failing-shape-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (list, quarantine, junit) = (dir.join("list"), dir.join("quarantine"), dir.join("junit.xml"));
+        std::fs::write(&list, "solidcraft-kernel::tests::fails because\nsolidcraft-cli::naming::errors because\n").unwrap();
+        std::fs::write(&quarantine, "").unwrap();
+        let run = |xml: &str, exit: Option<i32>| {
+            std::fs::write(&junit, xml).unwrap();
+            super::grade_reports(std::slice::from_ref(&junit), &list, &quarantine, exit.map(Some))
+        };
+        assert!(run("", Some(100)).unwrap_err().contains("empty"));
+        assert!(run("", None).unwrap_err().contains("empty"), "the shape is checked without an exit code too");
+        assert!(run("<testsuites><testsuite name=\"a\">", Some(100)).unwrap_err().contains("cut short"));
+        let ok = REPORT.replace("tests::passes", "tests::other");
+        assert!(run(&ok, Some(0)).unwrap_err().contains("lists"));
+        assert!(run(&ok, Some(110)).unwrap_err().contains("110"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

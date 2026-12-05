@@ -8,12 +8,31 @@
 //! tolerance may be one the part has (a chamfer a few µm wide on a tiny part), so the body is read
 //! with its slivers first, and only the slivers that read names as refused are left out
 //! ([`Assembly::finish`]).
+//!
+//! Two shapes beside that one are collapsed the same way, only where the read refuses the face
+//! for enclosing no (u, v) area ("loop encloses no (u, v) area") and names it. A face of several
+//! pairs of long edges, each pair running between the same two vertices (once the short edges'
+//! are made one) and lying within the tolerance of each other, is the lines its pairs are: each
+//! pair is made one edge. A face of short edges alone is a dot: its vertices are made one, within
+//! the tolerance of each other, and its edges leave every loop they are in. In both the face's
+//! neighbours meet where it was, and the body is read again: if that read is refused the first
+//! refusal stands, so a body that does not close is refused as it was.
+//!
+//! One shape is collapsed whether the read refuses it or not ([`Assembly::collapse_coincident_pairs`]):
+//! a face whose one loop is two edges between the same two vertices, proved within the
+//! tolerance of each other everywhere, on a surface where such a loop bounds only what lies
+//! between its two edges (a plane, a cylinder or a cone). Every point of that face lies within
+//! the tolerance of either edge, so it is no face at the tolerance: kept, it fails SMLib's check
+//! (`SmFace` tests #33 and #34, two coincident edges of one face) and every operation on the
+//! body after it. It has no short edges, so it is no chamfer a few µm wide either (that has
+//! four). The faces either side of it meet along the edge kept.
 
 use crate::vec::Vec3Geom as _;
 use std::collections::{HashMap, HashSet};
 
-use crate::kernel;
+use crate::kernel::{self, CurveEval};
 use solidcore_record::Vec3;
+use solidcore_record::brep::Surface as BSurface;
 
 use super::{Assembly, Bound, R, index};
 
@@ -27,6 +46,11 @@ use super::{Assembly, Bound, R, index};
 /// without ever settling, on every such edge of every such file.
 const SHORT_EDGE_PIECES: usize = 64;
 
+/// The pieces [`Assembly::edges_alongside`] cuts an edge into to match it in order with
+/// another, and the most times it halves a piece whose proof fails.
+const ORDER_PIECES: usize = 16;
+const ORDER_HALVINGS: u32 = 4;
+
 /// Union-find root of `v` in `parent` (a vertex not in it is its own).
 fn root(parent: &HashMap<u32, u32>, mut v: u32) -> u32 {
     while let Some(&p) = parent.get(&v) {
@@ -38,20 +62,31 @@ fn root(parent: &HashMap<u32, u32>, mut v: u32) -> u32 {
     v
 }
 
+/// Two long edges of a sliver made one.
+#[derive(Clone)]
+struct Pair {
+    /// The long edge kept, the one made it, and whether that one runs against it.
+    kept: u32,
+    gone: u32,
+    against: bool,
+    /// A proved bound on how far apart the two lie (mm), at most `tol`: the kept one's
+    /// tolerance covers it.
+    apart: f64,
+}
+
 /// What collapsing one sliver face does.
+#[derive(Clone)]
 struct Collapse {
     face: usize,
     /// The short edges, left out wherever they are used.
     short: Vec<u32>,
     /// Each vertex merged into another, to its class's representative.
     merged: HashMap<u32, u32>,
-    /// The long edge kept, the one made it, and whether that one runs against it.
-    kept: u32,
-    gone: u32,
-    against: bool,
-    /// A proved bound on how far apart the two long edges lie (mm), at most `tol`: the kept
-    /// one's tolerance covers it.
-    apart: f64,
+    /// Not the shape the collapse was first made for (one pair of long edges): a dot, or several
+    /// pairs.
+    wide: bool,
+    /// The long edges made one, by pairs (none for a dot).
+    pairs: Vec<Pair>,
 }
 
 impl Assembly<'_> {
@@ -66,21 +101,39 @@ impl Assembly<'_> {
     }
 
     /// Leave out each sliver face of `shells` (above) whose file face is in `named` (one a read
-    /// refused), returning the shells with the faces renumbered and how many were left out. A
-    /// sliver not named reads as it is, and is kept.
-    pub(crate) fn collapse_slivers(&mut self, shells: Vec<Vec<(u32, bool)>>, named: &[u64]) -> R<(Vec<Vec<(u32, bool)>>, usize)> {
+    /// refused), returning the shells with the faces renumbered and each face left out: its file
+    /// face, and whether it was not of the first shape ([`Collapse::wide`]). A sliver not named
+    /// reads as it is, and is kept. A face of the shapes beside the first ([`Collapse::wide`]) is
+    /// only left out where the read refused it for enclosing no (u, v) area: its file face is in
+    /// `empty` too.
+    pub(crate) fn collapse_slivers(
+        &mut self,
+        shells: Vec<Vec<(u32, bool)>>,
+        named: &[u64],
+        empty: &[u64],
+    ) -> R<(Vec<Vec<(u32, bool)>>, Vec<(u64, bool)>)> {
         let mut gone: HashSet<usize> = HashSet::new();
+        let mut dropped: Vec<(u64, bool)> = Vec::new();
         for fi in 0..self.faces.len() {
-            if !self.faces.get(fi).is_some_and(|f| named.contains(&f.origin)) {
-                continue;
-            }
+            let Some(origin) = self.faces.get(fi).map(|f| f.origin).filter(|o| named.contains(o)) else { continue };
             if let Some(c) = self.sliver(fi)? {
+                if c.wide && !empty.contains(&origin) {
+                    continue;
+                }
                 self.apply(&c);
                 gone.insert(c.face);
+                dropped.push((origin, c.wide));
             }
         }
+        let mut shells = shells;
+        self.drop_faces(&gone, &mut shells)?;
+        Ok((shells, dropped))
+    }
+
+    /// Faces `gone` out of the assembly, the rest renumbered in `shells`.
+    fn drop_faces(&mut self, gone: &HashSet<usize>, shells: &mut [Vec<(u32, bool)>]) -> R<()> {
         if gone.is_empty() {
-            return Ok((shells, 0));
+            return Ok(());
         }
         let mut renumber = vec![None; self.faces.len()];
         let mut next = 0usize;
@@ -95,18 +148,202 @@ impl Assembly<'_> {
             at += 1;
             !gone.contains(&(at - 1))
         });
-        let shells = shells
-            .into_iter()
-            .map(|s| s.into_iter().filter_map(|(f, fwd)| renumber.get(f as usize).copied().flatten().map(|n| (n, fwd))).collect())
-            .collect();
-        Ok((shells, gone.len()))
+        // Faces the read has marked by index, renumbered with them.
+        self.reseamed = self.reseamed.iter().filter_map(|&f| renumber.get(f).copied().flatten().map(|n| n as usize)).collect();
+        for shell in shells.iter_mut() {
+            shell.retain_mut(|(f, _)| match renumber.get(*f as usize).copied().flatten() {
+                Some(n) => {
+                    *f = n;
+                    true
+                }
+                None => false,
+            });
+        }
+        Ok(())
     }
 
-    /// How face `fi` collapses, where it is a sliver: one loop of edges, two of them long and
-    /// used by one other face each (not the same one), lying within the tolerance of each other, and the rest no
-    /// longer than the tolerance, their vertices made one leaving the long two between the same
-    /// two vertices; and where that leaves every other loop with an edge and no other edge
-    /// running from a vertex to itself.
+    /// Leaves out each face that is two coincident edges (module docs), whether or not the read
+    /// would refuse it, its two edges made one, and renumbers the rest in `shells`. Returns how
+    /// many faces were left out. Run once every edge has its label and form, just before the
+    /// pcurves ([`Self::finish_as_given`]).
+    ///
+    /// A face is a candidate where: one loop of exactly two uses of two different edges between
+    /// the same two vertices, both longer than the tolerance; each edge used by one other face,
+    /// not the same one for both; no other edge run from a vertex to itself and no other loop
+    /// left empty (all [`Self::sliver`]'s); the two proved within the tolerance of each other
+    /// ([`Self::edges_together`]) and, piece by piece in order, running alongside each other
+    /// ([`Self::edges_alongside`]: two halves of one small circle lie within the tolerance of each
+    /// other as sets, and are no sliver); and the face on a plane, a cylinder or a cone, where its
+    /// loop bounds only what lies between its edges, never the rest of a closed surface round
+    /// them (a sphere's or a torus's outside, which [`Self::complete_outsides`] reads).
+    ///
+    /// The collapse is then decided on the read's own construction, before it is made, not by
+    /// reading the body twice: for each of the two edges as the one kept, the collapse is made on
+    /// a copy, and the copy's pcurves are made with [`Self::face_pcurves`], the read's own step
+    /// (each edge's gap to the face's surface measured and covered as the read covers it, then
+    /// its pcurves made), face by face in the read's order up to the last face that uses the
+    /// edge kept. The faces up to there are in the copy exactly what they are in the read after
+    /// the collapse, and made in the same order from the same state, so they get the same
+    /// pcurves, or the same refusal. Where neither choice makes them all, the face stays as
+    /// written and the body reads as it did. Of two that do, the edge kept is the one the read
+    /// holds to the smaller tolerance once it has covered its gaps (the one that lies nearer the
+    /// faces it bounds), then the earlier edge: the geometry's choice, not the loop's order.
+    /// The faces after that one use neither edge; the collapse leaves them as they were, but for
+    /// the tolerances of the vertices at the two edges' ends, which only grow (each covers the
+    /// edges at it), and a face's pcurves are made within its vertices' tolerances.
+    ///
+    /// What the record's checks read and the collapse changes, past the pcurves: each edge kept
+    /// is used twice, once by each of the two faces across (a manifold edge, as the gone edge
+    /// was), and the gone edge by none, so it leaves the record ([`Self::finish_as_given`] walks
+    /// the faces for the edges it writes); the two loops that take the kept edge over stay
+    /// closed, its ends being the gone edge's (the same two vertices, run the way the gone one
+    /// ran there: [`Self::apply`] turns the use where the two run opposite ways); no vertex is
+    /// moved, merged or added, and a vertex's tolerance only grows; the face left out goes from
+    /// its shell and every face after it is renumbered with the shells ([`Self::drop_faces`]), so
+    /// no face, edge or vertex id in a shell or loop names a face, edge or vertex that is gone.
+    pub(crate) fn collapse_coincident_pairs(&mut self, shells: &mut [Vec<(u32, bool)>]) -> R<usize> {
+        let mut left_out = 0;
+        let mut fi = 0;
+        while fi < self.faces.len() {
+            if let Some(chosen) = self.coincident_pair(fi)? {
+                self.apply(&chosen);
+                self.drop_faces(&HashSet::from([fi]), shells)?;
+                left_out += 1;
+                continue;
+            }
+            fi += 1;
+        }
+        Ok(left_out)
+    }
+
+    /// The collapse of face `fi`, where it is a face of two coincident edges that the read's own
+    /// pcurves take collapsed ([`Self::collapse_coincident_pairs`]), with the edge kept chosen.
+    fn coincident_pair(&self, fi: usize) -> R<Option<Collapse>> {
+        let Some(face) = self.faces.get(fi) else { return Ok(None) };
+        let [Bound::Edges(es)] = face.loops.as_slice() else { return Ok(None) };
+        if es.len() != 2
+            || !matches!(face.surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. } | BSurface::Cylinder { .. } | BSurface::Cone { .. })
+        {
+            return Ok(None);
+        }
+        let Some(c) = self.sliver(fi)? else { return Ok(None) };
+        let ([pair], true, true) = (c.pairs.as_slice(), c.short.is_empty(), c.merged.is_empty()) else { return Ok(None) };
+        if !self.edges_alongside(pair.kept, pair.gone, pair.against, self.tol)? {
+            return Ok(None);
+        }
+        // Each edge as the one kept, on a copy: the tolerance the read holds it to, where the
+        // read's pcurves take the collapse.
+        let mut best: Option<(f64, u32, Collapse)> = None;
+        for (kept, gone) in [(pair.kept, pair.gone), (pair.gone, pair.kept)] {
+            let mut choice = c.clone();
+            if let Some(p) = choice.pairs.first_mut() {
+                (p.kept, p.gone) = (kept, gone);
+            }
+            let Some(tolerance) = self.read_takes(fi, &choice)? else { continue };
+            if best.as_ref().is_none_or(|(t, k, _)| (tolerance, kept) < (*t, *k)) {
+                best = Some((tolerance, kept, choice));
+            }
+        }
+        Ok(best.map(|(_, _, chosen)| chosen))
+    }
+
+    /// Whether the read's pcurves take face `fi` collapsed as `c` says, and if so the tolerance
+    /// the read then holds the edge kept to: the collapse made on a copy, and the copy's faces'
+    /// pcurves made by the read's own step ([`Self::face_pcurves`]) in the read's order, up to
+    /// the last face that uses the edge kept. `None` where any of them is refused.
+    fn read_takes(&self, fi: usize, c: &Collapse) -> R<Option<f64>> {
+        let Some(kept) = c.pairs.first().map(|p| p.kept) else { return Ok(None) };
+        let mut copy = self.clone();
+        copy.apply(c);
+        copy.drop_faces(&HashSet::from([fi]), &mut [])?;
+        let uses_kept = |f: &super::FaceB| f.loops.iter().any(|l| matches!(l, Bound::Edges(es) if es.iter().any(|u| u.0 == kept)));
+        let Some(last) = copy.faces.iter().rposition(uses_kept) else { return Ok(None) };
+        for f in 0..=last {
+            if copy.face_pcurves(f).is_err() {
+                return Ok(None);
+            }
+        }
+        Ok(copy.edges.get(kept as usize).map(|e| e.tolerance))
+    }
+
+    /// Whether edges `a` and `b`, between the same two vertices (`b` running from `a`'s end
+    /// where `against`), run alongside each other within `tol`: not only does each lie within
+    /// `tol` of the other as a set (two halves of one small circle do), but the two are matched
+    /// in order. `a` is cut into [`ORDER_PIECES`] equal pieces of its parameter; each cut's
+    /// nearest point on `b` (the kernel's drop of the cut onto `b`, [`kernel::CurveNearest`])
+    /// must lie within `tol` of it, strictly inside `b`, and strictly
+    /// further along `b` than the cut before's, and each piece of `a` must be proved within `tol`
+    /// of the piece of `b` between its ends' nearest points, both ways ([`kernel::curves_within`],
+    /// the kernel's enclosure). A piece whose proof fails is halved, at most
+    /// [`ORDER_HALVINGS`] times, its middle matched the same way; any piece out of order or
+    /// still not proved keeps the face. The nearest points only choose the matching; what
+    /// decides is the order of the matched points and the proofs of the pieces between them.
+    pub(crate) fn edges_alongside(&self, a: u32, b: u32, against: bool, tol: f64) -> R<bool> {
+        let (ea, eb) = (self.edges.get(a as usize).ok_or("edge reference")?, self.edges.get(b as usize).ok_or("edge reference")?);
+        let Ok(ca) = CurveEval::new(&ea.curve) else { return Ok(false) };
+        let ([a0, a1], [b0, b1]) = (ea.interval, eb.interval);
+        if !(a0 < a1 && b0 < b1) {
+            return Ok(false);
+        }
+        let Some(nb) = kernel::CurveNearest::new(&eb.curve, eb.interval) else { return Ok(false) };
+        // Where along `b` (0 at the vertex `a` starts at, 1 at its end) parameter `s` is.
+        let along = |s: f64| if against { (b1 - s) / (b1 - b0) } else { (s - b0) / (b1 - b0) };
+        let at = |u: f64| if against { b1 - u * (b1 - b0) } else { b0 + u * (b1 - b0) };
+        let ta = |k: f64| a0 + (a1 - a0) * k;
+        // The cut at `k` (of `a`'s parameter, 0 to 1) matched to `b`: where along `b`, where
+        // its nearest point lies within `tol` of it, strictly inside `b`.
+        let matched = |k: f64| -> Option<f64> {
+            let p = ca.point(ta(k))?;
+            let (s, d) = nb.nearest(p, tol)?;
+            let u = along(s);
+            (d <= tol && 0.0 < u && u < 1.0).then_some(u)
+        };
+        let mut cuts: Vec<(f64, f64)> = vec![(0.0, 0.0)];
+        for i in 1..ORDER_PIECES {
+            let k = i as f64 / ORDER_PIECES as f64;
+            let Some(u) = matched(k) else { return Ok(false) };
+            cuts.push((k, u));
+        }
+        cuts.push((1.0, 1.0));
+        if !cuts.windows(2).all(|w| matches!(w, [(_, u), (_, v)] if u < v)) {
+            return Ok(false);
+        }
+        // Each piece, `a` from k to l matched to `b` from u to v, proved or halved.
+        let mut pieces: Vec<(f64, f64, f64, f64, u32)> = cuts
+            .windows(2)
+            .filter_map(|w| match w {
+                [(k, u), (l, v)] => Some((*k, *u, *l, *v, 0)),
+                _ => None,
+            })
+            .collect();
+        while let Some((k, u, l, v, halvings)) = pieces.pop() {
+            let (s, t) = (at(u), at(v));
+            let on_b = [s.min(t), s.max(t)];
+            if matches!(kernel::curves_within(&ea.curve, [ta(k), ta(l)], &eb.curve, on_b, tol), Ok(Some(true))) {
+                continue;
+            }
+            if halvings >= ORDER_HALVINGS {
+                return Ok(false);
+            }
+            let m = 0.5 * (k + l);
+            match matched(m) {
+                Some(w) if u < w && w < v => {
+                    pieces.push((k, u, m, w, halvings + 1));
+                    pieces.push((m, w, l, v, halvings + 1));
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// How face `fi` collapses, where it is a sliver: one loop of edges, the long ones in pairs
+    /// (usually the one pair), each edge used by one other face (not the same one for the two of
+    /// a pair), the two of a pair lying within the tolerance of each other, and the rest no
+    /// longer than the tolerance, their vertices made one leaving each pair between the same
+    /// two vertices; or a loop of edges no longer than the tolerance alone (a dot), their
+    /// vertices within the tolerance of each other; and where that leaves every other loop with
+    /// an edge and no other edge running from a vertex to itself.
     fn sliver(&self, fi: usize) -> R<Option<Collapse>> {
         let Some(face) = self.faces.get(fi) else { return Ok(None) };
         let [Bound::Edges(es)] = face.loops.as_slice() else { return Ok(None) };
@@ -123,35 +360,6 @@ impl Assembly<'_> {
                 long.push((e, forward));
             }
         }
-        let [(a, _), (b, _)] = long.as_slice() else { return Ok(None) };
-        let (a, b) = (*a, *b);
-        if a == b {
-            return Ok(None);
-        }
-        // Each long edge bounds one other face.
-        let mut uses: HashMap<u32, usize> = HashMap::new();
-        for f in &self.faces {
-            for l in &f.loops {
-                if let Bound::Edges(es) = l {
-                    for (e, _) in es {
-                        *uses.entry(*e).or_default() += 1;
-                    }
-                }
-            }
-        }
-        if uses.get(&a) != Some(&2) || uses.get(&b) != Some(&2) {
-            return Ok(None);
-        }
-        // ... and not the same one, which would then run along one edge twice.
-        let bounding = |e: u32| {
-            self.faces
-                .iter()
-                .enumerate()
-                .position(|(gi, g)| gi != fi && g.loops.iter().any(|l| matches!(l, Bound::Edges(es) if es.iter().any(|u| u.0 == e))))
-        };
-        if bounding(a) == bounding(b) {
-            return Ok(None);
-        }
         // The short edges' vertices, one class each.
         let mut parent: HashMap<u32, u32> = HashMap::new();
         for &e in &short {
@@ -165,11 +373,81 @@ impl Assembly<'_> {
         }
         let merged: HashMap<u32, u32> = parent.keys().map(|&v| (v, root(&parent, v))).filter(|(v, r)| v != r).collect();
         let class = |v: u32| merged.get(&v).copied().unwrap_or(v);
-        let (ea, eb) = (self.edges.get(a as usize).ok_or("edge reference")?, self.edges.get(b as usize).ok_or("edge reference")?);
-        // The long two run between the same two vertices, once those are made one, and not
-        // round to where they start.
-        let (pa, pb) = ([class(ea.vertices[0]), class(ea.vertices[1])], [class(eb.vertices[0]), class(eb.vertices[1])]);
-        if pa[0] == pa[1] || !((pa == pb) || (pa == [pb[1], pb[0]])) {
+        // The long edges run in pairs between the same two vertices, once those are made one,
+        // and not round to where they start: two edges to each pair of vertices, no more.
+        let mut ends: Vec<([u32; 2], u32)> = Vec::new();
+        for &(e, _) in &long {
+            let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+            let (p, q) = (class(edge.vertices[0]), class(edge.vertices[1]));
+            if p == q {
+                return Ok(None);
+            }
+            ends.push(([p.min(q), p.max(q)], e));
+        }
+        ends.sort_unstable();
+        let mut matched: Vec<(u32, u32)> = Vec::new();
+        let mut at = 0;
+        while at < ends.len() {
+            match (ends.get(at), ends.get(at + 1), ends.get(at + 2)) {
+                (Some((ka, a)), Some((kb, b)), after) if ka == kb && a != b && after.is_none_or(|(kc, _)| kc != ka) => {
+                    // The two of a pair run opposite ways round the loop: from different vertices.
+                    let from = |e: u32| {
+                        let (_, forward) = long.iter().find(|(x, _)| *x == e)?;
+                        let edge = self.edges.get(e as usize)?;
+                        Some(class(if *forward { edge.vertices[0] } else { edge.vertices[1] }))
+                    };
+                    match (from(*a), from(*b)) {
+                        (Some(x), Some(y)) if x != y => {}
+                        _ => return Ok(None),
+                    }
+                    // The one the loop meets first is the one kept.
+                    let first = |e: u32| long.iter().position(|(x, _)| *x == e);
+                    matched.push(if first(*a) <= first(*b) { (*a, *b) } else { (*b, *a) });
+                    at += 2;
+                }
+                _ => return Ok(None),
+            }
+        }
+        // A face of short edges alone is a dot: its vertices lie within the tolerance of the one
+        // each is made one with, and some are (a closed short edge has nothing to merge).
+        if matched.is_empty() {
+            if merged.is_empty() {
+                return Ok(None);
+            }
+            for (&v, &r) in &merged {
+                let (Some(x), Some(y)) = (self.vertices.get(v as usize), self.vertices.get(r as usize)) else { return Ok(None) };
+                if Vec3::from(x.point).dist(Vec3::from(y.point)) > tol {
+                    return Ok(None);
+                }
+            }
+        }
+        // Each long edge bounds one other face (and the face's edges, no other: each is used
+        // twice) ...
+        let mut uses: HashMap<u32, usize> = HashMap::new();
+        for f in &self.faces {
+            for l in &f.loops {
+                if let Bound::Edges(es) = l {
+                    for (e, _) in es {
+                        *uses.entry(*e).or_default() += 1;
+                    }
+                }
+            }
+        }
+        // ... and not the same one for the two of a pair, which would then run along one edge
+        // twice.
+        let bounding = |e: u32| {
+            self.faces
+                .iter()
+                .enumerate()
+                .position(|(gi, g)| gi != fi && g.loops.iter().any(|l| matches!(l, Bound::Edges(es) if es.iter().any(|u| u.0 == e))))
+        };
+        for &(a, b) in &matched {
+            if uses.get(&a) != Some(&2) || uses.get(&b) != Some(&2) || bounding(a) == bounding(b) {
+                return Ok(None);
+            }
+        }
+        // A dot's edges each join it to one other face, none more: the shell is manifold there.
+        if matched.is_empty() && short.iter().any(|e| uses.get(e) != Some(&2)) {
             return Ok(None);
         }
         // No other edge is made to run from a vertex to itself, and no other loop is left
@@ -193,12 +471,17 @@ impl Assembly<'_> {
                 }
             }
         }
-        // The two long edges lie within the tolerance of each other, both ways: the kernel
-        // encloses every point of each over its whole span. Where it cannot prove that, the
-        // face is kept.
-        let Some(apart) = self.edges_together(a, b, tol)? else { return Ok(None) };
-        let against = pa[0] != pb[0];
-        Ok(Some(Collapse { face: fi, short, merged, kept: a, gone: b, against, apart }))
+        // The two long edges of a pair lie within the tolerance of each other, both ways: the
+        // kernel encloses every point of each over its whole span. Where it cannot prove that,
+        // the face is kept.
+        let mut pairs = Vec::new();
+        for &(a, b) in &matched {
+            let Some(apart) = self.edges_together(a, b, tol)? else { return Ok(None) };
+            let (ea, eb) = (self.edges.get(a as usize).ok_or("edge reference")?, self.edges.get(b as usize).ok_or("edge reference")?);
+            let against = class(ea.vertices[0]) != class(eb.vertices[0]);
+            pairs.push(Pair { kept: a, gone: b, against, apart });
+        }
+        Ok(Some(Collapse { face: fi, short, merged, wide: pairs.len() != 1, pairs }))
     }
 
     /// Whether edge `e` is no longer than `tol`: its ends' gap, and a certified upper bound on
@@ -245,14 +528,16 @@ impl Assembly<'_> {
             edge.vertices = [class(edge.vertices[0]), class(edge.vertices[1])];
         }
         let short: HashSet<u32> = c.short.iter().copied().collect();
+        // Each edge made one: the edge it becomes, and whether it runs against it.
+        let made_one: HashMap<u32, (u32, bool)> = c.pairs.iter().map(|p| (p.gone, (p.kept, p.against))).collect();
         for face in &mut self.faces {
             for l in &mut face.loops {
                 match l {
                     Bound::Edges(es) => {
                         es.retain(|(e, _)| !short.contains(e));
                         for u in es.iter_mut() {
-                            if u.0 == c.gone {
-                                *u = (c.kept, u.1 != c.against);
+                            if let Some(&(kept, against)) = made_one.get(&u.0) {
+                                *u = (kept, u.1 != against);
                             }
                         }
                     }
@@ -263,9 +548,11 @@ impl Assembly<'_> {
         if let Some(face) = self.faces.get_mut(c.face) {
             face.loops.clear();
         }
-        let gone_tolerance = self.edges.get(c.gone as usize).map_or(0.0, |e| e.tolerance);
-        if let Some(kept) = self.edges.get_mut(c.kept as usize) {
-            kept.tolerance = kept.tolerance.max(gone_tolerance).max(c.apart);
+        for p in &c.pairs {
+            let gone_tolerance = self.edges.get(p.gone as usize).map_or(0.0, |e| e.tolerance);
+            if let Some(kept) = self.edges.get_mut(p.kept as usize) {
+                kept.tolerance = kept.tolerance.max(gone_tolerance).max(p.apart);
+            }
         }
     }
 }

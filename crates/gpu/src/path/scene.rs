@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 
-use solidcore_record::Vec3;
+use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     ProductScene,
     job::{CancelToken, ErrorCode, JobError, Result},

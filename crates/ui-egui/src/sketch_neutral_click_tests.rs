@@ -9,7 +9,7 @@ use solidcraft_engine::geom::prelude::*;
 /// the pointer's reach, the reach every other snap uses.
 #[test]
 fn a_line_end_that_turns_to_an_axis_stays_within_the_pointer_reach() {
-    use solidcore_record::Vec2;
+    use solidcraft_kernel::api::record::Vec2;
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -38,7 +38,7 @@ fn a_line_end_that_turns_to_an_axis_stays_within_the_pointer_reach() {
 /// Horizontal constraint: the inference is bounded, not gone (#16994).
 #[test]
 fn a_line_end_within_the_pointer_reach_still_turns_to_the_axis() {
-    use solidcore_record::Vec2;
+    use solidcraft_kernel::api::record::Vec2;
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -156,7 +156,7 @@ fn repeated_first_point_is_neutral_and_drawing_can_continue() {
 /// with.
 #[test]
 fn a_squared_corner_keeps_its_snap_only_where_it_was_clicked() {
-    use solidcore_record::Vec2;
+    use solidcraft_kernel::api::record::Vec2;
     for command in ["sketch.rectangle.two_point", "sketch.rectangle.center"] {
         let mut tool = super::Tool::for_command(command).unwrap();
         tool.pts.push((Vec2::new(20.0, 0.0), None));
