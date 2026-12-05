@@ -12,9 +12,7 @@ and global-tolerance calls remain available. A smaller source is never enlarged.
 The decoder and Triangle resize are unchanged; the former constant becomes the
 requested limit. Existing contour filtering is unchanged in this stage.
 
-The interactive proposal starts at Source image. Its Resolution tool option
-also offers 512, 1024, 2048 and 4096 pixels. Selecting 512 restores the previous
-working grid. This default change requires a maintainer decision before readiness.
+Trace Region starts at the historical 512 px setting. The Resolution tool option offers 1024, 2048 and 4096 px as well as Source image.
 Resolution is transient tool state, not an app-wide preference or saved feature.
 Created sketches retain their ordinary saved geometry. No design-format migration
 is introduced by this tool option.

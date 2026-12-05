@@ -703,7 +703,7 @@ fn preview_indicator(ui: &mut egui::Ui, panel: &crate::browser::CanvasPanel) -> 
 fn trace_rows(ui: &mut egui::Ui, panel: &mut crate::browser::CanvasPanel, available_height: f32) -> egui::scroll_area::ScrollAreaOutput<()> {
     let t = Tokens::get();
     let resolutions = [512, 1024, 2048, 4096, PreparedTrace::SOURCE_RESOLUTION];
-    let mut resolution = resolutions.iter().position(|r| *r == panel.trace_resolution).unwrap_or(4);
+    let mut resolution = resolutions.iter().position(|r| *r == panel.trace_resolution).unwrap_or(0);
     ui_kit::choice_row(
         ui,
         crate::tr!("browser.trace_resolution"),
@@ -711,7 +711,7 @@ fn trace_rows(ui: &mut egui::Ui, panel: &mut crate::browser::CanvasPanel, availa
         &mut resolution,
         &["512 px", "1024 px", "2048 px", "4096 px", crate::tr!("browser.trace_resolution_source")],
     );
-    panel.trace_resolution = resolutions.get(resolution).copied().unwrap_or(PreparedTrace::SOURCE_RESOLUTION);
+    panel.trace_resolution = resolutions.get(resolution).copied().unwrap_or(PreparedTrace::DEFAULT_RESOLUTION);
     let warning = ui
         .scope(|ui| {
             if panel.trace_resolution <= 1024 {
@@ -1438,14 +1438,14 @@ mod tests {
         let params = super::trace_params(&mut panel, 7);
         assert_eq!(
             params,
-            json!({"canvas":7,"resolution":super::PreparedTrace::SOURCE_RESOLUTION,"regions":[
+            json!({"canvas":7,"resolution":super::PreparedTrace::DEFAULT_RESOLUTION,"regions":[
                 {"at":[1.0,2.0],"tolerance":40.0}, {"at":[3.0,4.0],"tolerance":40.0}
             ]})
         );
         assert!(
             params.get("at").is_none()
                 && params.get("tolerance").is_none()
-                && params["resolution"].as_u64() == Some(u64::from(super::PreparedTrace::SOURCE_RESOLUTION))
+                && params["resolution"].as_u64() == Some(u64::from(super::PreparedTrace::DEFAULT_RESOLUTION))
         );
     }
 

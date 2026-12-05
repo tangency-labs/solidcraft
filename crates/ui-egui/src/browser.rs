@@ -3418,7 +3418,7 @@ impl CanvasPanel {
             tolerance: 20.0,
             trace_tolerances: Vec::new(),
             trace_active: None,
-            trace_resolution: solidcraft_engine::cmd::PreparedTrace::SOURCE_RESOLUTION,
+            trace_resolution: solidcraft_engine::cmd::PreparedTrace::DEFAULT_RESOLUTION,
             trace_preview: Default::default(),
             depth: app.session.undo.len(),
             a,
