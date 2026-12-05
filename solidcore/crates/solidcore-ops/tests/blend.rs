@@ -11029,6 +11029,118 @@ fn delete_fillet_chain_takes_a_single_round_off_a_cube_edge() {
         .is_none());
 }
 
+/// SolidCraft: Delete Face on a round of a box joined to a cylinder with its sides in the
+/// cylinder's tangent planes. The cylinder of radius 12.5 about the z axis runs from z = -5 to
+/// 25, the box from x = -50 to the axis, 25 wide and 18 high, and the half circles where its
+/// top and its bottom meet the cylinder are rounded 3 (each one face, off the cylinder's seam
+/// at +x). Each round ends on a side where the side touches the cylinder, so the new corner,
+/// where the side, the box's face and the cylinder meet, is a point where two of those
+/// surfaces are tangent: it is where the side's edge on the cylinder (the line they touch
+/// along) meets the box's face. The three-surface solve found no corner there, and the round
+/// was refused ("the end and tangent surfaces' intersection finds no new corner").
+///
+/// Rows: the top round and the bottom round, each alone. Each gives one closed, valid solid
+/// with the closed-form volume: the box and the cylinder less what they share (half the
+/// cylinder's disc over the box's height), plus the round left on (the spandrel of
+/// [`tangent_box_round_volume_of`], the same at the top and the bottom).
+#[test]
+fn delete_fillet_chain_takes_a_round_off_where_its_end_is_tangent_to_the_cylinder() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let (big, r, top) = (12.5, 3.0, 18.0);
+    let cylinder = make_cylinder([0.0, 0.0, -5.0], big, 30.0).unwrap();
+    let block = make_box([-50.0, -big, 0.0], [50.0, 2.0 * big, top]).unwrap();
+    let b = solidcore_ops::boolean::boolean(cylinder, block, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let edges = [
+        nearest_edge(&b, [-big, 0.0, top]),
+        nearest_edge(&b, [-big, 0.0, 0.0]),
+    ];
+    blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled).unwrap();
+    let shape = |r| TangentBox {
+        big,
+        r,
+        height: 30.0,
+        top,
+        length: 50.0,
+        d: 0.0,
+    };
+    let sharp = PI * big * big * 30.0 + 50.0 * 2.0 * big * top - PI * big * big / 2.0 * top;
+    let round = tangent_box_round_volume_of(shape(r)) - tangent_box_round_volume_of(shape(0.0));
+    let (record, order) = b.to_record().unwrap();
+    let rounds: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| {
+            !matches!(
+                record.faces[i].surface,
+                S::Plane { .. } | S::PlaneThrough { .. } | S::Cylinder { .. }
+            )
+        })
+        .collect();
+    assert_eq!(rounds.len(), 2, "{rounds:?}");
+    for pick in rounds {
+        let removed = blend::delete_fillet_chain(&b, &order, &[pick])
+            .unwrap_or_else(|e| panic!("face {pick}: {e:?}"))
+            .unwrap_or_else(|| panic!("face {pick}: no removable round"));
+        let (back, _) = Body::from_record(&removed.record, true).unwrap();
+        let report = back.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "face {pick}: {}", report.text);
+        assert!(back.is_manifold_solid().unwrap(), "face {pick}");
+        let (v, want) = (back.volume(1e-10).unwrap(), sharp + round);
+        assert!(rel(v, want) < 1e-9, "face {pick}: {v} {want}");
+    }
+}
+
+/// SolidCraft: Delete Face on two separate rounds picked together. The cylinder of radius
+/// 12.5 about the z axis runs from z = -5 to 25, the box from x = -50 to the axis, 24 wide
+/// (its sides at y = ±12, so they cut the cylinder) and 18 high, and the arcs where its top and
+/// its bottom meet the cylinder are rounded 3. The two rounds share no edge: each was taken off
+/// alone, but picked together they were read as one chain and refused (`NotOneTangentChain`,
+/// which SolidCraft showed as "select all the round faces").
+///
+/// Expected: both go, one closed, valid solid with the sharp body's closed-form volume: the
+/// cylinder and the box less what they share, the part of the cylinder's disc between the
+/// sides on the box's side of the axis, `a sqrt(R² - a²) + R² asin(a / R)` for the half width
+/// `a` = 12, over the box's height.
+#[test]
+fn delete_fillet_chain_takes_separate_rounds_off_together() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let (big, half, r, top) = (12.5_f64, 12.0_f64, 3.0, 18.0);
+    let cylinder = make_cylinder([0.0, 0.0, -5.0], big, 30.0).unwrap();
+    let block = make_box([-50.0, -half, 0.0], [50.0, 2.0 * half, top]).unwrap();
+    let b = solidcore_ops::boolean::boolean(cylinder, block, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let edges = [
+        nearest_edge(&b, [-big, 0.0, top]),
+        nearest_edge(&b, [-big, 0.0, 0.0]),
+    ];
+    assert_ne!(edges[0], edges[1]);
+    blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled).unwrap();
+    let shared = half * (big * big - half * half).sqrt() + big * big * det::asin(half / big);
+    let sharp = PI * big * big * 30.0 + 50.0 * 2.0 * half * top - shared * top;
+    let (record, order) = b.to_record().unwrap();
+    let rounds: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| {
+            !matches!(
+                record.faces[i].surface,
+                S::Plane { .. } | S::PlaneThrough { .. } | S::Cylinder { .. }
+            )
+        })
+        .collect();
+    assert_eq!(rounds.len(), 2, "{rounds:?}");
+    let removed = blend::delete_fillet_chain(&b, &order, &rounds)
+        .unwrap()
+        .expect("two removable rounds");
+    let (back, _) = Body::from_record(&removed.record, true).unwrap();
+    let report = back.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(back.is_manifold_solid().unwrap());
+    let (v, want) = (back.volume(1e-10).unwrap(), sharp);
+    assert!(rel(v, want) < 1e-9, "{v} {want}");
+}
+
 /// The record faces of `b` that `keep` takes, with the record and its order.
 fn record_faces_where(
     b: &Body,

@@ -395,9 +395,13 @@ it by sampling the definition instead, and nothing they build is refused for wan
   for the proved lower bounds, and a candidate the readings take is not proved too.
 - **An offset sheet** keeps the bound its construction proved (`certified_offset`), not proved
   again on the sheet (`sheet_bound`).
-- **Reading a record:** a stated bound is taken as it is (`ProceduralBlend::recertify`,
-  `ExactRound::recertify`, an offset sheet's), and no proof is remembered
+- **Reading a record:** a stated bound is taken as it is (`ProceduralBlend::recertify`, an exact
+  round's in `definition_surface`, an offset sheet's), and no proof is remembered
   (`Kernel::recertify_memo` holds only proofs).
+- **An exact round is proved where it is built, as with the setting on** (`ExactRound::recertify`):
+  it keeps its definition only where its net is on the class's surface, an identity on the
+  net's control points that costs little. Taken unproved, a net off that surface was kept with
+  a bound of 0 and no mark, and the first reader that certifies refused the body (T-4533).
 
 A marked blend is never refused, whatever the reader's setting: its bound is taken as stated until
 something asks for the proof (`ProceduralBlend::prove`): within its stated bound, else within
