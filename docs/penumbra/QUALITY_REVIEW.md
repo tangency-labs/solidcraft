@@ -6,6 +6,46 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## 18:01 UTC: typed support shade inside the deferred wavefront
+
+Implemented a qualification-only extension of the **real native** resume
+and shade stages. The installed executors, ordinary opaque-in-glass
+guard, full-scene overlap rejection and default remain unchanged. The
+runner injects the opt-in handoff into its isolated shader build.
+
+- The exact CPU source replay checks every relevant facet in a bounded
+  certified BVH, requires a unique nominated front-facing support before
+  the glass exit, and keeps ray parameter and physical millimeters distinct.
+  Unit controls reject a stale owner, wrong facet, exact tie and an opaque
+  face behind the true exit. Nonunit direction does not alter physical travel.
+- An automatic 2-path glass/blocker fixture runs native intersect, parks
+  the paths, validates the entire response, installs the exact opaque
+  triangle, and shades a declared absorber. On both adapters and packing
+  orders, alpha stays 1 and there is no continuation or emitted energy;
+  altered distance, facet, and epoch in the second reply leave **both**
+  live paths and film unchanged.
+- Replay two authentic retained Opus V paths against all 5,132 facets of
+  the extracted private pair and check native resume/shade in both pack
+  orders. The absorber and an explicitly controlled ideal conductor
+  both match independent RGB references within 1.69e-7. The latter uses
+  declared test complex refractive indices, reflects about the actual
+  triangle normal, restores the certified high/low hit and radius, keeps
+  the incident glass and only then enqueues. A bad second reply again
+  changes neither path. This retained replay seeds the certified prior
+  bounce; it is not a camera-driven crop or a test of the authored
+  support's rough/colored BSDF.
+- Existing native glass-exit controls still match thick glass bitwise
+  in both adapters and packed orders; invalid batches and overflow fail
+  closed. Focused test run: **457 passed, two skipped** (73 Node,
+  252 boundary Python, 45 Opus Python, 77 quality Python, 10 Rust).
+  The device checks are separate.
+
+Next: automatically obtain this first support claim in the curved native
+trace, then certify the *next* leg from the reflected support face without
+reusing the consumed zero event. Qualify actual conductor input and preserve
+ordinary refusals until the optical envelope is proved. No full frame has
+been launched, and no claim that the current authored shot is renderable.
+
 ## 17:51 UTC review: chained crossing evidence and earlier allocation retirement
 
 | Priority | Checked and improved in this round | Still open |

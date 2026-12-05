@@ -18,11 +18,11 @@ struct GlassAnswer {
     owner_bits: u32,
     primitive: u32,
     t: f32,
-    proved: u32,
+    proved: u32, // 1 owned glass exit, 2 nominated absorber, 3 nominated mirror
     source_hi: vec4<f32>, // w: signed travel low word
     source_lo: vec4<f32>, // w: nonnegative travel radius
     source_radius: vec4<f32>,
-    hit_hi: vec4<f32>,
+    hit_hi: vec4<f32>, // w: separately proved physical travel in mm for mode 2
     hit_lo: vec4<f32>,
     hit_radius: vec4<f32>,
 };
@@ -271,7 +271,7 @@ fn glass_geometry_agrees(a: GlassAnswer, direction: vec3<f32>, source: Triangle,
 fn valid_glass_answer(i: u32) -> bool {
     let parked = glass_handoff.pending[i];
     let answer = glass_handoff.answers[i];
-    if parked.state != 1u || answer.proved != 1u ||
+    if parked.state != 1u || (answer.proved < 1u || answer.proved > 3u) ||
        answer.epoch != parked.epoch || parked.epoch != glass_handoff.epoch ||
        answer.sample != parked.sample || answer.sample != camera.dims.w ||
        answer.pixel != parked.pixel || answer.pixel != full_film_index(full_film_xy(i)) ||
@@ -292,8 +292,20 @@ fn valid_glass_answer(i: u32) -> bool {
     if ray.state.y != parked.source || bitcast<u32>(ray.medium.w) != parked.owner_bits ||
        !(ray.medium.w > 0.0) || ray.state.w != 0u { return false; }
     let t = triangles[answer.primitive];
-    if t.glass.w <= 0.0 || t.brush.x <= 0.0 || t.a.w != ray.medium.w ||
-       dot(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz),ray.d.xyz) <= 0.0 { return false; }
+    let facing = dot(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz),ray.d.xyz);
+    if answer.proved == 1u {
+        if t.glass.w <= 0.0 || t.brush.x <= 0.0 || t.a.w != ray.medium.w || facing <= 0.0 ||
+           answer.hit_hi.w != 0.0 { return false; }
+    } else {
+        if any(t.glass != vec4(0.0)) || any(t.brush != vec4(0.0)) ||
+           t.a.w == ray.medium.w || t.a.w <= 0.0 || facing >= 0.0 ||
+           any(t.color.xyz != vec3(0.0)) || t.color.w != 0.0 ||
+           !(answer.hit_hi.w > 0.0 && answer.hit_hi.w < 1e6) { return false; }
+        // Metric sanity, not the authority for distance. The host proves the
+        // physical norm of the exact signed parameter independently.
+        let approximate = (answer.t + answer.source_hi.w) * length(ray.d.xyz);
+        if !(abs(approximate-answer.hit_hi.w) <= 2e-6*approximate) { return false; }
+    }
     let source = triangles[answer.source];
     return source.glass.w > 0.0 && source.brush.x > 0.0 &&
            source.a.w == ray.medium.w && glass_geometry_agrees(answer,ray.d.xyz,source,t);
@@ -318,4 +330,36 @@ fn resume_glass() {
         rays[i] = ray;
         glass_handoff.pending[i].state = 2u;
     }
+}
+
+
+fn deferred_support(i: u32, ray: Ray) -> bool {
+    if !deferred_exit_ready(i,ray.state.y) || glass_handoff.answers[i].proved < 2u {
+        return false;
+    }
+    let a = glass_handoff.answers[i];
+    var stopped = ray;
+    stopped.weight = vec4(ray.weight.xyz * homogeneous_attenuation(ray.medium.xyz,a.hit_hi.w),ray.weight.w);
+    glass_handoff.pending[i].state = 0u;
+    if a.proved == 3u {
+        let t = triangles[ray.state.y];
+        let normal = normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
+        let incident_ior = triangles[a.source].glass.w;
+        // Explicit controlled optical constants, not inferred from the
+        // actual support's artistic F0 or registered as a material.
+        let reflected_energy = conductor_reflectance(-dot(ray.d.xyz,normal),incident_ior,
+                                                       vec3(.24,.42,.71),vec3(3.2,2.4,1.8));
+        stopped.weight = vec4(stopped.weight.xyz * reflected_energy,stopped.weight.w);
+        stopped.o = vec4(a.hit_hi.xyz,ray.o.w);
+        stopped.transport_low = vec4(a.hit_lo.xyz,0.0);
+        stopped.d = vec4(reflect(ray.d.xyz,normal),1.0);
+        glass_handoff.carry_radius[i] = a.hit_radius;
+        let q = atomicAdd(&outgoing.size,1u);
+        if q < arrayLength(&outgoing.ids) { outgoing.ids[q] = i; }
+        else { stopped.state.w |= 2u; }
+    }
+    // A black fixture (mode 2) terminates without an enqueue or emission.
+    // The test mirror does not invoke ordinary opaque NEE or change medium.
+    rays[i] = stopped;
+    return true;
 }

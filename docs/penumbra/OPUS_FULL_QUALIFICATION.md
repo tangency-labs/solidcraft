@@ -1100,3 +1100,25 @@ intersection parameter; no uncertain/omitted ray is forced into a
 branch. Declared fixture RGB extinction—not a new calibration of coating
 or conductor material—matched the independent Beer result to 1.76e-7.
 This is a chained diagnostic, not yet Penumbra's ordinary shader path.
+
+
+### Real deferred wavefront with a nominated support material
+
+The earlier two-dispatch ownership/Beer diagnostics now have a separate
+native resume/shade witness. A synthetic closed-glass fixture parks two
+live rays after ordinary native intersect; exact CPU replay proves the
+front-facing blocker before the glass exit. The qualification runner
+installs the correct triangle and signed-forward travel, applies the
+disjoint physical-distance Beer once, and consumes the typed claim
+without executing ordinary opaque-in-medium lighting. Invalid or partial
+replies do not publish paths or film.
+
+An isolated retained replay on the real Opus V pair's 5,132 triangles uses
+two authentic preceding glass rays and the actual support normals. With
+declared absorber and explicit ideal-conductor controls, both Vulkan
+adapters and mesh packing orders agree with independent attenuation/
+Fresnel checks. Modeled conductor data was **not inferred** from the
+original artistic material; no asset was edited or exported. The
+reflective path restores split origin and keeps the dielectric on
+enqueue. Full curved automatic ownership, subsequent tracking, authored
+material and the high-resolution gates remain open.

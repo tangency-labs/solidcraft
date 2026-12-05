@@ -42,7 +42,8 @@ fn main() -> Result<()> {
     let output = std::io::stdout();
     let mut output = output.lock();
     let run_mode = std::env::args().nth(1);
-    let retained = run_mode.as_deref() == Some("--retained-glass-shade");
+    let retained_absorber = run_mode.as_deref() == Some("--retained-absorb-shade");
+    let retained = retained_absorber || run_mode.as_deref() == Some("--retained-glass-shade");
     let glass = retained || run_mode.as_deref() == Some("--glass");
     let mut camera_bytes = [0; 8016];
     input.read_exact(&mut camera_bytes)?;
@@ -56,7 +57,8 @@ fn main() -> Result<()> {
     let (geo_len, node_len) = if glass {
         let n = word(&shapes, 0) as usize;
         let m = word(&shapes, 4) as usize;
-        assert!((1..=256).contains(&n) && (1..=2 * n).contains(&m));
+        let facet_cap = if retained { 8192 } else { 256 };
+        assert!((1..=facet_cap).contains(&n) && (1..=2 * n).contains(&m));
         (n * 144, m * 32)
     } else {
         (144, 32)
@@ -96,6 +98,8 @@ fn main() -> Result<()> {
     // Keep the parked Ray in its original GPU buffer throughout the CPU round-trip.
     let (source, fixture) = if glass {
         let classify = "// PENUMBRA_DEFERRED_CLASSIFY";
+        let opaque_guard = "if ray.medium.w>0.0 {ray.state.w|=16u;rays[i]=ray;return;}";
+        assert_eq!(base.matches(opaque_guard).count(),1);
         assert_eq!(base.matches(classify).count(), 1);
         let interval = include_str!("enclosed_triangle.wgsl")
             .split_once("@compute @workgroup_size(64)")
@@ -114,6 +118,10 @@ fn main() -> Result<()> {
                 .replace(
                     "// PENUMBRA_DEFERRED_GLASS_ANCHOR",
                     "origin = deferred_exit_anchor(i,ray.state.y,origin);",
+                )
+                .replace(
+                    opaque_guard,
+                    &format!("if deferred_support(i,ray) {{ return; }}\n    {opaque_guard}"),
                 ),
             interval + "\n" + include_str!("deferred_glass_wavefront.wgsl"),
         )
@@ -219,7 +227,7 @@ fn main() -> Result<()> {
     }
     let paths = create(&path_data, B::STORAGE | B::COPY_SRC);
     let q0 = create(&incoming, B::STORAGE | B::COPY_DST);
-    let q1 = create(&[0; 12], B::STORAGE | B::COPY_DST);
+    let q1 = create(&[0; 12], B::STORAGE | B::COPY_DST | B::COPY_SRC);
     let film = create(&[0; 32], B::STORAGE | B::COPY_SRC);
     let lights = create(&[0; 9744], B::UNIFORM);
     let deferred = create(&ctl, B::STORAGE | B::COPY_SRC | B::COPY_DST);
@@ -266,6 +274,11 @@ fn main() -> Result<()> {
         dispatch(&even, &[&shade]);
         output.write_all(&readback(&device, &queue, &paths, size)?)?;
         output.write_all(&readback(&device, &queue, &deferred, 368)?[336..])?;
+        if retained_absorber {
+            output.write_all(&readback(&device, &queue, &q1, 4)?)?;
+            dispatch(&even, &[&sum]);
+            output.write_all(&readback(&device, &queue, &film, 32)?)?;
+        }
         return Ok(());
     }
     if glass {

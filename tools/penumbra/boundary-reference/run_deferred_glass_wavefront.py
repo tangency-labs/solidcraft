@@ -15,7 +15,7 @@ PATH_BYTES = 176
 SIGMA_D = (0.25, 0.5, 1.0)
 
 
-def scene(depth, *, reverse=False, oblique=False, blocker=None, extras=0, spine=0):
+def scene(depth, *, reverse=False, oblique=False, blocker=None, extras=0, spine=0, black_blocker=False):
     camera, _, _, _ = fixture(-1.0, False, True)
     camera = bytearray(camera)
     struct.pack_into("<4f", camera, 0, 0, .5, 0, 0)
@@ -62,8 +62,9 @@ def scene(depth, *, reverse=False, oblique=False, blocker=None, extras=0, spine=
     build(source, 0)
     geometry = bytearray()
     for plane,(a,b,c) in triangles:
+        rgb = 0 if black_blocker and not plane else 1
         geometry.extend(struct.pack("<36f", *a,1 if plane else 2,*b,0,*c,0,
-                                    1,1,1,0, plane,0,0,0, *([0]*12),
+                                    rgb,rgb,rgb,0, plane,0,0,0, *([0]*12),
                                     *(v/depth if plane else 0 for v in SIGMA_D),1.52 if plane else 0))
     return bytes(camera), bytes(geometry), b"".join(nodes)
 
