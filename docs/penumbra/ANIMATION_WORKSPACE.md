@@ -71,3 +71,34 @@ separate capture-representation problem to investigate, not a reason to
 ignore bad triangles or to move the camera away from the problem.
 No geometry edits or occurrence transforms were applied, no job was
 started, and the archive bytes and in-memory document identity were unchanged.
+
+### Camera target versus retained geometry origin
+
+The HD and 4K native frame-310 preflight failure is not caused by more
+pixels, by the light change or by authored mesh degeneration. The current
+GPU payload quantizes every world position relative to the camera target.
+An unchanged thin chassis triangle has FP64 world area 0.00456636538 mm².
+With the saved target it retains 0.00469079395 mm² when the packed words
+are evaluated in FP64. With the animated target its area at the same
+precision is only 0.00001473562 mm² (three distinct vertices); the native
+Float32 cross product then collapses to zero. A bigger geometric tolerance
+cannot recover the coordinates lost during packing.
+
+A read-only CPU replay reconstructed all 799,032 native-world triangles
+of the exact 701-body archived derivative and emulated the renderer's
+packing and cyclic narrow-triangle checks. With the animated target, 448
+triangles lose a distinct packed vertex and 98 more fail the cross/area
+check, across six bodies. Both the saved target and the once-computed
+scene midpoint admit 799,020 ordinary triangles and the same 12 cyclic
+recoveries, with no packing refusals. The source archive was not modified.
+
+The next implementation should freeze a stable world origin per prepared
+scene or clip, separate from the camera target used to frame a shot. The
+camera rays, geometry, finite lights, optical models, texture origins and
+aging must share that exact origin. Validate actual independent native
+stills from two separated camera targets, saved shot parity and optical
+admission before giving it a production profile. The projection above is
+CPU packing evidence, not proof that the original optical intersections
+are resolved, nor proof that every newer derivative fits. See
+`tools/penumbra/boundary-reference/camera_anchor_audit.py` for the pinned
+read-only per-mesh control used to reproduce the original failure.
