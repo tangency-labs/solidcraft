@@ -125,8 +125,11 @@ struct FoundOf {
 
 /// The lines `hlr` drew that are kept at most, over all the scenes kept: the oldest scene goes first.
 const KEPT_LINES: usize = 400_000;
-/// The faces of the bodies kept prepared at most once no view waits ([`PreparedBodies::rest`]).
-const KEPT_FACES: usize = 200_000;
+/// The heap the bodies kept prepared may hold at most once no view waits, as
+/// [`hlr::Prepared::heap_bytes`] estimates it ([`PreparedBodies::rest`]). A face's trim is sampled
+/// whatever the face's size, so the faces alone don't say: a 2,244-body assembly whose faces were
+/// well under a count of 200,000 kept about 7.5 GB.
+const KEPT_BYTES: usize = 256 << 20;
 
 /// Which meshes a view's mesh projection draws from: the shown bodies, by their index among the
 /// state's bodies and in the shown set's order, at a chord (model millimetres, its bits), with the
@@ -165,13 +168,18 @@ impl PreparedBodies {
         Ok((scene, index))
     }
 
-    /// Lets go of what only a view still to draw is worth keeping for: the meshes, which are most of
-    /// the bytes, and the prepared bodies when they are many ([`KEPT_FACES`]). What stays serves the
-    /// next view of this model state without preparing a body again or asking `hlr` for a scene it
-    /// drew: a view whose scale or style changes, or a view added to the sheet.
+    /// Lets go of what only a view still to draw is worth keeping for: the meshes, and the prepared
+    /// bodies when they hold more than [`KEPT_BYTES`]. What stays serves the next view of this model
+    /// state without preparing a body again or asking `hlr` for a scene it drew: a view whose scale
+    /// or style changes, or a view added to the sheet.
     pub fn rest(&mut self) {
+        self.rest_within(KEPT_BYTES);
+    }
+
+    /// [`PreparedBodies::rest`], keeping the prepared bodies while they hold at most `most` bytes.
+    fn rest_within(&mut self, most: usize) {
         self.meshes = None;
-        if self.defs.iter().map(|def| def.report.faces).fold(0usize, usize::saturating_add) > KEPT_FACES {
+        if self.defs.iter().map(hlr::Prepared::heap_bytes).fold(0usize, usize::saturating_add) > most {
             self.defs = Vec::new();
             self.bodies.retain(|_, def| def.is_err());
         }
@@ -938,6 +946,34 @@ mod tests {
         let [Ok(group)] = groups.as_slice() else { panic!("{:?}", groups.iter().map(Result::is_ok).collect::<Vec<_>>()) };
         assert_eq!(group.tangent.iter().zip(&group.drawn).filter(|(t, d)| **t && !**d).count(), 2);
         assert_eq!((prepared.defs.len(), prepared.bodies.get(&(shown.bodies[0].index, true))), (1, Some(&Ok(0))));
+    }
+
+    /// Once no view waits, the prepared bodies stay only while what they hold is small (#25781): a
+    /// block holds a few kilobytes and stays, and past the bytes allowed every prepared body goes,
+    /// while a body `hlr` can't draw stays known as one.
+    #[test]
+    fn prepared_bodies_stay_only_while_they_are_small() {
+        let mut s = crate::Session::default();
+        s.execute("solid.box", &serde_json::json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"})).unwrap();
+        let shown = crate::drawing_view::shown(&s).unwrap();
+        let placed = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
+        let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
+        let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
+        let prepare_once = || {
+            let mut prepared = PreparedBodies::default();
+            prepare(&placed, &shown, &options(), false, &edges, &|| false, &|| {}, &mut prepared).unwrap();
+            prepared.bodies.insert((usize::MAX, false), Err(Fallback::MeshBody));
+            prepared
+        };
+        let mut small = prepare_once();
+        let bytes = small.defs.iter().map(hlr::Prepared::heap_bytes).sum::<usize>();
+        assert!(bytes > 0 && bytes < KEPT_BYTES, "{bytes}");
+        small.rest();
+        assert_eq!((small.defs.len(), small.bodies.len()), (1, 2));
+        let mut past = prepare_once();
+        past.rest_within(bytes - 1);
+        assert!(past.defs.is_empty());
+        assert_eq!(past.bodies.into_values().collect::<Vec<_>>(), [Err(Fallback::MeshBody)]);
     }
 
     /// A view's meshes are made once for the views of one state that ask for the same ones (#25781):

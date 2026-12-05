@@ -971,9 +971,18 @@ fn a_large_assemblys_placements_are_named_beside_the_window() {
     // One copy keeps the component's bare name; every other is named by its placement.
     let placed = bodies.iter().find(|name| name.as_str() != "Wheel").cloned().expect("a repeated copy, named by its placement");
     drop(world);
+    // Hold the worker before it walks, so "not yet" is the state the frame really sees, not a race
+    // with a fast walk (it flaked when the worker landed before the frame's own poll).
+    let (open, gate) = std::sync::mpsc::channel();
+    super::model::BODY_PATHS_GATE.with(|held| *held.borrow_mut() = Some(gate));
     crate::browser::prepare_body_paths(&mut h.app);
+    assert!(super::model::BODY_PATHS_GATE.with(|held| held.borrow().is_none()), "the walk went to a worker");
     assert!(!h.app.tree.model.as_ref().unwrap().body_paths_ready(), "the frame names nothing: the walk runs beside it");
     assert!(crate::browser::placed_body_path(&h.app, &placed).is_none(), "nothing to mark yet");
+    // Another frame while the walk is still running returns without it.
+    crate::browser::prepare_body_paths(&mut h.app);
+    assert!(!h.app.tree.model.as_ref().unwrap().body_paths_ready(), "a frame never waits for the walk");
+    open.send(()).unwrap();
     // It lands a frame or two later.
     let mut ready = false;
     for _ in 0..2000 {

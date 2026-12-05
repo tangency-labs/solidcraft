@@ -186,7 +186,9 @@ so a hole the thread is not drilled for, wider than the thread's tap drill, is s
 first: the minor diameter at the small end of its standard length (1/2 NPT: 17.473 mm, L2 in; Rc
 1/2: 17.806 mm, 13.2 mm in), as the Hole command drills a tapped hole, so the bore follows the
 cone. A narrower hole stays as it is, and a tapped hole keeps the drill it was made with. A face
-the kernel cannot move to the size (something next to it in the way) is refused, saying why.
+the kernel cannot move to the size (something next to it in the way) is refused, saying why. Faces
+one feature threads together, holes lying apart or shafts whose grooves meet nothing, are all set to
+size before the first groove is cut, those moving the same distance in one face move.
 
 A design saved before modelled threads set their face to the thread's size opens with the shape it
 was saved with: as it opens, its modelled threads (a Thread's, a tapped hole's) are marked

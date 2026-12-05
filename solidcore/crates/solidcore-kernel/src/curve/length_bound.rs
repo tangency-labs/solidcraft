@@ -224,10 +224,10 @@ impl Curve {
             CurveKind::Ellipse(el) if el.is_circle() => {
                 arc_bound(k, self, el.base(), el.x_radius().max(el.y_radius()), a, b)?.0
             }
-            CurveKind::Ellipse(el) => return spline_at_most(el.base(), a, b, limit, most),
-            CurveKind::BSpline(c) => return spline_at_most(c, a, b, limit, most),
-            CurveKind::Parabola(c) => return spline_at_most(c.base(), a, b, limit, most),
-            CurveKind::Hyperbola(c) => return spline_at_most(c.base(), a, b, limit, most),
+            CurveKind::Ellipse(el) => return spline_at_most(k, el.base(), a, b, limit, most),
+            CurveKind::BSpline(c) => return spline_at_most(k, c, a, b, limit, most),
+            CurveKind::Parabola(c) => return spline_at_most(k, c.base(), a, b, limit, most),
+            CurveKind::Hyperbola(c) => return spline_at_most(k, c.base(), a, b, limit, most),
             _ => return Ok(None),
         };
         Ok(settles(bracket, limit))
@@ -888,6 +888,7 @@ impl Reached {
 /// is settled the other way by its lower end long before the halving cap, where narrowing to the
 /// limit would never arrive (module docs).
 fn spline_at_most(
+    k: &Kernel,
     c: &BSplineCurve,
     a: f64,
     b: f64,
@@ -913,6 +914,7 @@ fn spline_at_most(
     let mut halvings = 0usize;
     let most = most.min(MAX_PIECES);
     loop {
+        k.check_cancelled(OP)?;
         // the total is summed afresh every 64 halvings, as `spline_bound` keeps it
         if halvings % 64 == 0 {
             let all = queue.iter().map(|q| &q.1).chain(done.iter());

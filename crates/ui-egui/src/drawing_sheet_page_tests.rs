@@ -1650,6 +1650,119 @@ fn a_note_drags_like_a_sketch_dimensions_text() {
     }
 }
 
+/// Drags what the sheet draws as `object` of `kind` by `by` on paper, from the middle of what it
+/// draws, after checking that it is what lights up under the pointer there: one undo step.
+fn drag_placed(h: &mut Harness, object: u64, kind: ObjectKind, by: Vec2) {
+    settle(h);
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
+    let drawn = objects.iter().find(|one| one.object == object && one.kind == kind).unwrap_or_else(|| panic!("no {kind:?} drawn"));
+    let grab = (drawn.bounds_mm.min + drawn.bounds_mm.max) * 0.5;
+    h.step(&json!({"move": on_screen(grab.x, grab.y)})).unwrap();
+    h.frames(2);
+    let hover = page(h)["hover"].clone();
+    assert_eq!(hover["object"], solidcraft_engine::doc::ids::encode(object), "{kind:?} is what is under the pointer: {hover}");
+    assert_eq!(hover["lit"], true, "{kind:?} lights up: {hover}");
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [on_screen(grab.x, grab.y), on_screen(grab.x + by.x, grab.y + by.y)], "steps": 6})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::dragged().is_none(), "the drag ended");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "{kind:?}: one undo step for the whole drag");
+}
+
+/// Everything placed on a sheet drags by itself as a note does, by the drag a sketch dimension's
+/// text drags by: a GD&T feature control frame and datum feature (their leaders still end on the
+/// edge they control), a revision table (its anchor kept), a revision tag and a view's label. Each
+/// lights up under the pointer, follows it in one undo step, and the undo puts it back.
+#[test]
+fn every_placed_annotation_drags_like_a_note() {
+    use solidcraft_engine::doc::drawing::{Drawing, table::Place};
+    let (mut h, front) = plate_sheet();
+    let decode = |v: &Value, key: &str| solidcraft_engine::doc::ids::decode(v[key].as_str().unwrap()).unwrap();
+    let datum = h.app.run("drawing.gdt.datum.add", json!({"view": front, "controls": {"edge": [50, 0, 20]}, "at": [0, 30]})).unwrap();
+    let datum = decode(&datum, "datum");
+    let frame = json!({"view": front, "controls": {"edge": [50, 0, 20]}, "at": [40, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
+    let frame = decode(&h.app.run("drawing.gdt.frame.add", frame).unwrap(), "frame");
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let table = decode(&h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap(), "table");
+    let row = h.app.run("drawing.revision.add", json!({"set": {}})).unwrap()["row"].clone();
+    let tag = decode(&h.app.run("drawing.revision.tag.add", json!({"row": row, "sheet": sheet, "at": [330.0, 110.0]})).unwrap(), "tag");
+    // The right view placed apart from its projection place is given its letter, and its label shows.
+    let front_id = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let right = h.app.session.drawing("drawing.inspect").unwrap().views.iter().find(|view| view.id != front_id).unwrap().id;
+    h.app.run("drawing.view.edit", json!({"view": solidcraft_engine::doc::ids::encode(right), "set": {"place": {"at": [330, 200]}}})).unwrap();
+
+    type Place2 = fn(&Drawing, u64) -> [f64; 2];
+    let datum_at: Place2 = |d, id| d.datum_feature(id).unwrap().at;
+    let frame_at: Place2 = |d, id| d.feature_frame(id).unwrap().at;
+    let tag_at: Place2 = |d, id| d.revisions.tags().iter().find(|tag| tag.id == id).unwrap().at;
+    let table_at: Place2 = |d, id| match d.tables.by_id(id).unwrap().place {
+        Place::Anchor { offset_mm, .. } => offset_mm,
+        Place::At(at) => at,
+    };
+    let label_at: Place2 = |d, id| d.view(id).unwrap().label.as_ref().unwrap().offset.unwrap_or([f64::NAN; 2]);
+    let by = Vec2::new(12.0, 8.0);
+    for (object, kind, at) in [
+        (frame, ObjectKind::FeatureFrame, frame_at),
+        (datum, ObjectKind::DatumFeature, datum_at),
+        (table, ObjectKind::RevisionTable, table_at),
+        (tag, ObjectKind::RevisionTag, tag_at),
+    ] {
+        let read = |h: &Harness| Vec2::from(at(h.app.session.drawing("drawing.inspect").unwrap(), object));
+        let from = read(&h);
+        drag_placed(&mut h, object, kind, by);
+        let to = read(&h);
+        assert!((to - (from + by)).len() < 1.0, "{kind:?} followed the pointer: {from:?} -> {to:?}");
+        if kind == ObjectKind::RevisionTable {
+            let place = h.app.session.drawing("drawing.inspect").unwrap().tables.by_id(table).unwrap().place;
+            assert!(matches!(place, Place::Anchor { .. }), "the table keeps its anchor: {place:?}");
+        }
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!((read(&h) - from).len() < 1e-9, "{kind:?}: undo puts it back");
+        h.app.run("edit.redo", json!({})).unwrap();
+    }
+    // The frame's leader still ends on the edge it controls: the frame moved, not what it points at.
+    let frame_read = h.app.run("drawing.gdt.frame.inspect", json!({"frame": solidcraft_engine::doc::ids::encode(frame)})).unwrap();
+    assert_eq!(frame_read["status"], "ok", "{frame_read}");
+
+    // A view's label: its middle, kept from its view's centre, follows the pointer; the view stays.
+    let centre = h.app.session.drawing("drawing.inspect").unwrap().view_centre(right).unwrap();
+    drag_placed(&mut h, right, ObjectKind::ViewLabel, by);
+    let moved = Vec2::from(label_at(h.app.session.drawing("drawing.inspect").unwrap(), right));
+    assert!(moved.is_finite(), "the label has a place of its own now");
+    assert!((h.app.session.drawing("drawing.inspect").unwrap().view_centre(right).unwrap() - centre).len() < 1e-9, "the view stays");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().view(right).unwrap().label.as_ref().unwrap().offset.is_none(), "undo puts it back");
+}
+
+/// A balloon drags as a note does, its leader still on the part it numbers: one undo step, and the
+/// undo puts it back.
+#[test]
+fn a_balloon_drags_like_a_note() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    let made = h.app.run("component.create", json!({"name": "Bracket"})).unwrap();
+    let occurrence = made["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap();
+    let balloon =
+        h.app.run("drawing.balloon.add", json!({"view": front["view"], "edge": {"point": [40, 0, 0], "path": [occurrence]}, "at": [60, 40]}));
+    let balloon = solidcraft_engine::doc::ids::decode(balloon.unwrap()["balloon"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    let at = |h: &Harness| Vec2::from(h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon).unwrap().at);
+    let from = at(&h);
+    let by = Vec2::new(-15.0, 10.0);
+    drag_placed(&mut h, balloon, ObjectKind::Balloon, by);
+    assert!((at(&h) - (from + by)).len() < 1.0, "the balloon followed the pointer: {from:?} -> {:?}", at(&h));
+    let read = h.app.run("drawing.balloon.inspect", json!({"balloon": solidcraft_engine::doc::ids::encode(balloon)})).unwrap();
+    assert_eq!(read["status"], "ok", "its leader still ends on its part: {read}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((at(&h) - from).len() < 1e-9, "undo puts it back");
+}
+
 /// A drag from one of several selected things moves them all together by the pointer's way, as
 /// a sketch drags its selected geometry, in one undo step: here a view, a note on the sheet and a
 /// dimension on another view. The view's own dimension goes with it once, not twice.
