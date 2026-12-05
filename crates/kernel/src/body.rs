@@ -15,6 +15,27 @@ mod planar_sources;
 #[path = "shell_groups.rs"]
 pub(crate) mod shell_groups;
 
+struct TrimmedFace<'a, 'kernel>(&'a mut solidcore_ops::measure::TrimmedFace<'kernel>);
+
+impl solidcraft_kernel_api::TrimmedFace for TrimmedFace<'_, '_> {
+    fn uv_bounds(&self) -> [[f64; 2]; 2] {
+        self.0.uv_bounds()
+    }
+
+    fn v_spans(&mut self, u: f64) -> Option<Vec<[f64; 2]>> {
+        self.0.v_spans(u)
+    }
+
+    fn sample(&self, uv: [f64; 2]) -> Option<solidcraft_kernel_api::FaceSurfaceSample> {
+        let sample = self.0.sample(uv)?;
+        Some(solidcraft_kernel_api::FaceSurfaceSample { point: sample.point, normal: sample.normal, jacobian: sample.jacobian })
+    }
+
+    fn boundary_samples(&mut self, samples_per_curve: u16) -> Option<Vec<[f64; 2]>> {
+        self.0.boundary_samples(samples_per_curve)
+    }
+}
+
 /// A body's record ([`Body::record`]): its own, or another body's record moved by a rigid motion,
 /// moved the first time it is read ([`crate::ops::transform_matrix`]). A part placed many times
 /// keeps one record until a placement's own geometry is needed (an operation on it, a measure,
@@ -659,6 +680,18 @@ pub fn display_tolerance(size: f64) -> MeshTolerance {
 ///   (solidcore's `planar_edges_tolerance` uses the same factor).
 pub(crate) fn planar_edges_tolerance_at(size: f64) -> f64 {
     (size * 1e-7).max(1e-9) * 10.0
+}
+
+/// How far an edge held as a spline may keep from a circle and still be read as round, on a part
+/// of size `size` (mm): `(size * 1e-7).max(1e-9) * 100`, ten times [`planar_edges_tolerance_at`].
+/// [`crate::edge_circle`] takes a curve whose points lie this near the circle through its start,
+/// middle and end as that circle, and [`Body::end_tangent_circle_projection`] takes an edge that
+/// keeps this near the circle its ends and end directions give as that one. Only the tolerance is
+/// shared: on a variable round's end, which bulges off the ball it ends on, the two are different
+/// circles (R2.998451 and R3 on the R3 end of a round along 80 mm that holds 5 to halfway, then
+/// shrinks to 3).
+pub(crate) fn round_edge_tolerance_at(size: f64) -> f64 {
+    (size * 1e-7).max(1e-9) * 100.0
 }
 
 /// Box diagonal of a record's vertices and points along its edges (0 when it has none or no
@@ -3223,6 +3256,27 @@ impl Body {
         solidcore_ops::spline_projection::cylinder_edge_projection(&record, plane, index, tol)
     }
 
+    /// Edge `edge` (canonical index), lying in a plane parallel to `plane` and held as a spline, as
+    /// the arc of the circle its ends and the directions it leaves them in give
+    /// (`solidcore_ops::spline_projection::end_tangent_circle_projection`), certified to keep to
+    /// that circle within ten times [`Body::planar_edges_tolerance`], the tolerance
+    /// [`crate::edge_circle`] reads an edge held as a spline round with: the end of a variable
+    /// round, read as the circle of the ball it ends on, whose radius is the round's there. `None`
+    /// for a mesh body, an edge not in a plane parallel to `plane` (within
+    /// [`Body::planar_edges_tolerance`]), an analytic curve, a closed edge, an edge that leaves its
+    /// end off square to that circle or stands off its chord within the tolerance, and an edge
+    /// further off the circle.
+    pub fn end_tangent_circle_projection(&self, plane: &solidcore_record::Plane, edge: usize) -> Option<Vec<crate::PlanarPiece>> {
+        if self.is_mesh() {
+            return None;
+        }
+        let (record, index) = self.projection_record(edge);
+        if !solidcore_ops::spline_projection::has_parallel_projection(&record, plane, index, self.planar_edges_tolerance()) {
+            return None;
+        }
+        solidcore_ops::spline_projection::end_tangent_circle_projection(&record, plane, index, round_edge_tolerance_at(self.size()))
+    }
+
     /// Edge `index` of `record` ([`Body::projection_record`]), which is not read in a plane
     /// parallel to `plane`, as the arc of a cylinder whose axis is the view: an edge on such a
     /// cylinder, such as an intersection curve held only approximately, has that cylinder's
@@ -3688,6 +3742,20 @@ impl Body {
             Err(solidcore_ops::Error::Argument) => Ok(None),
             Err(e) => Err(KernelError::Failed(format!("face normal angle: {e}"))),
         }
+    }
+
+    /// Read the surface and trims of one B-rep face while holding the body once. Inside the
+    /// callback, use the supplied face for queries without reentering the kernel.
+    /// Returns `None` for mesh bodies, missing faces, and faces without an outward use.
+    pub fn with_trimmed_face<R>(&self, face: usize, measure: impl FnOnce(&mut dyn solidcraft_kernel_api::TrimmedFace) -> R) -> Result<Option<R>> {
+        if self.is_mesh() || face >= self.face_count() {
+            return Ok(None);
+        }
+        let form = self.exact_form("trimmed face")?;
+        let (body, order) = &*form;
+        guard("trimmed face", || {
+            body.with_trimmed_face(order, face, |trimmed| measure(&mut TrimmedFace(trimmed))).map_err(|e| ops_failure("trimmed face", e))
+        })
     }
 
     /// The body's exact form for `what`, which a mesh body and a record the kernel refuses have
@@ -4690,7 +4758,7 @@ pub fn straight_direction(faces: &[(&Body, usize)]) -> Result<solidcore_ops::mea
     solidcore_ops::measure::straight_direction(&reads).map_err(|e| ops_failure("straight direction", e))
 }
 
-fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
+pub(crate) fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
     match e {
         solidcore_ops::Error::Argument => KernelError::Invalid(format!("{what}: {e}")),
         solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("{what}: {message}")),

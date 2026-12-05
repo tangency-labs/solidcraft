@@ -231,6 +231,9 @@ pub struct Clearance {
     pub ms: f64,
     /// How long it took (ms): the same as `ms`.
     pub elapsed_ms: f64,
+    /// Why nothing was compared, when the call's parameters make no pair. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

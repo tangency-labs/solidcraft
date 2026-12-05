@@ -502,6 +502,38 @@ fn extrude_a_face_where_another_body_lies_flush_on_it() {
     assert!(e.contains("Nope"), "{e}");
 }
 
+/// A face is an extrude's whole profile, so a sketch or profiles given beside it are refused
+/// rather than dropped without a word, as Sweep refuses them; the face alone, or the sketch
+/// alone, still extrudes (a 20 × 20 top face by 2: 800; the 10 × 10 square by 3: 300).
+#[test]
+fn extrude_refuses_a_face_with_a_sketch_or_profiles() {
+    let mut s = Session::default();
+    let help = run(&mut s, "engine.describe", json!({"command": "solid.extrude"}));
+    for field in ["sketch", "profiles"] {
+        let description = help["input"]["properties"][field]["description"].as_str().unwrap();
+        assert!(description.contains("Must be omitted when `face` is given"), "{field}: {description}");
+    }
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 4, "body_name": "A"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 0], "p1": [40, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let features = s.doc.features.len();
+    for extra in [json!({"sketch": "S", "profiles": [0]}), json!({"sketch": "S"}), json!({"profiles": [0]})] {
+        let mut p = json!({"face": [10, 10, 4], "face_body": "A", "distance": "2 mm", "operation": "new"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let e = s.execute("solid.extrude", &p).unwrap_err().to_string();
+        assert!(e.contains("an extrude's profile is either a face or a sketch, not both"), "{extra}: {e}");
+        assert_eq!(s.doc.features.len(), features, "{extra}: nothing is added");
+    }
+    let volume = |s: &mut Session, body: &str| run(s, "inspect.measure", json!({"bodies": [body]}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut s, "solid.extrude", json!({"face": [10, 10, 4], "face_body": "A", "distance": "2 mm", "operation": "new", "body_name": "F"}));
+    assert!((volume(&mut s, "F") - 800.0).abs() < 1e-6);
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [0], "distance": "3 mm", "operation": "new", "body_name": "P"}));
+    assert!((volume(&mut s, "P") - 300.0).abs() < 1e-6);
+}
+
 #[test]
 fn join_bridging_two_bodies_merges_them() {
     let mut s = Session::default();
@@ -5337,9 +5369,13 @@ fn cached_evaluation_matches_from_scratch() {
         run(&mut s, id, p.clone());
         same(&s, &format!("step {step}: {id} {p}"));
         // Setting the width back solves the sketch again from its current state; the
-        // features after it see the same geometry and reuse their results. So does undo.
-        if step == 1 || step == 3 {
+        // features after it see the same geometry and reuse their results. So does undo, which
+        // takes them from the step it goes back to.
+        if step == 1 {
             assert!(hits(&s) > before, "step {step} reuses the earlier results");
+        }
+        if step == 3 {
+            assert!(s.model.last_restored > 0, "step {step} reuses the earlier results");
         }
     }
 }
@@ -8327,6 +8363,11 @@ fn a_body_the_cache_keeps_after_its_state_is_gone_lets_go_of_its_forms() {
     // decides: the state goes here, before the edit, and the cache keeps the body in `Change`.
     s.model.cache.lock().unwrap().forget_states();
     run(&mut s, "parameters.change", json!({"name": "w", "expression": "50 mm"}));
+    // The edit's undo step keeps the model's evaluation (`Session::trim_step_evaluations`):
+    // without it, nothing but the cache holds the state.
+    for step in &mut s.undo {
+        step.evaluated = None;
+    }
     assert!(state.upgrade().is_none(), "the state is gone");
     assert!(!block.holds_kernel_form());
     assert!(rel(volume(&mut s), 14_875.0) < 1e-9);
@@ -8452,6 +8493,52 @@ fn commands_evaluated_ahead_are_not_evaluated_again() {
     s.unprime();
     assert_eq!(r["recomputed"], 3, "{r}");
     assert!((s.model.state().body("Block").unwrap().mesh().bounds().max.x - 60.0).abs() < 1e-9);
+}
+
+/// A run of edits that leave the design to the last of them (`Session::set_defer_edit_refreshes`,
+/// as a window's batch runs them) evaluates it once, and takes what evaluating the same run ahead
+/// made; the last edit fails when an earlier one left its feature failing, and names it.
+#[test]
+fn a_run_of_deferred_edits_evaluates_the_design_once() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B"}));
+    let ids: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    let [a, b] = ids[..] else { panic!("two boxes: {ids:?}") };
+    let edit = |id: u64, h: &str| ("timeline.edit".to_string(), json!({"feature": id, "set": {"height": h}}));
+    let commands = vec![edit(a, "20"), edit(b, "30")];
+    let evaluated = s.ahead().evaluate(&commands).unwrap();
+    let mut unprimed = s.scratch();
+    s.model.cache = Default::default();
+    s.prime(&evaluated);
+    s.set_defer_edit_refreshes(true);
+    let r = run(&mut s, "timeline.edit", commands[0].1.clone());
+    assert_eq!(r["recomputed"], 0, "left for the last edit: {r}");
+    s.set_defer_edit_refreshes(false);
+    let r = run(&mut s, "timeline.edit", commands[1].1.clone());
+    s.unprime();
+    assert_eq!((&r["recomputed"], &r["restored"]), (&json!(0), &json!(2)), "both boxes from the evaluation ahead: {r}");
+    // One by one, as before: the same bodies.
+    run(&mut unprimed, "timeline.edit", commands[0].1.clone());
+    run(&mut unprimed, "timeline.edit", commands[1].1.clone());
+    for (x, y) in s.model.state().bodies.iter().zip(&unprimed.model.state().bodies) {
+        assert_eq!((&x.name, x.mesh().bounds()), (&y.name, y.mesh().bounds()));
+    }
+    assert!((s.model.state().body("B").unwrap().mesh().bounds().max.z - 30.0).abs() < 1e-9);
+    // A box of no height fails: the edit after it, evaluating the run, fails for it.
+    s.set_defer_edit_refreshes(true);
+    let r = s.execute("timeline.edit", &json!({"feature": a, "set": {"height": "0"}}));
+    assert!(r.is_ok(), "an edit left for later is not evaluated: {r:?}");
+    s.set_defer_edit_refreshes(false);
+    let r = s.execute("timeline.edit", &json!({"feature": b, "set": {"height": "35"}}));
+    let name = s.doc.feature(a).map(|f| f.name.clone()).unwrap_or_default();
+    assert!(r.as_ref().is_err_and(|e| e.to_string().contains(&name)), "{r:?}");
+    // Any other command evaluates what an edit left first.
+    s.set_defer_edit_refreshes(true);
+    run(&mut s, "timeline.edit", json!({"feature": a, "set": {"height": "15"}}));
+    s.set_defer_edit_refreshes(false);
+    run(&mut s, "select.clear", json!({}));
+    assert!((s.model.state().body("A").unwrap().mesh().bounds().max.z - 15.0).abs() < 1e-9);
 }
 
 #[test]

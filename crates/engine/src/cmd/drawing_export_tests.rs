@@ -776,6 +776,54 @@ fn a_sheet_with_an_offset_section_draws_only_the_jog_beside_a_blind_pocket() {
     assert_eq!(offset_jog_spans(&mut s, 100, 60, 28), [(70_000, 80_000)]);
 }
 
+/// The cubic side of a 100 × 40 × 1 mm plate's round lies a little off its circular rims.
+#[test]
+fn a_thin_section_across_a_spline_round_fills_and_exports() {
+    use solidcraft_geom::Region2Geom;
+    use solidcraft_geom::paper::{Item, ObjectKind};
+
+    let folder = Folder::new("drawing-thin-section-spline-round");
+    let step = folder.path("plate.step");
+    std::fs::write(&step, include_bytes!("../../../../tests/step-regressions/thin_plate_spline_round.step")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": step}));
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "projection": "first", "units": "mm"}));
+    let std = run(&mut s, "drawing.view.standard", json!({"sheet": "Sheet 1"}));
+    assert_eq!(std["scale"]["text"], "1:1");
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({"parent": std["top"], "line": {"kind": "full", "points": [[-10, 37], [110, 37]], "arrows": "left"}}),
+    );
+    let reply = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let view = reply["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    assert_eq!(view["status"], "drawn", "{view}");
+    assert_eq!(view["hatches"][0]["filled"], true, "{view}");
+
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let scene = sheet_scene(&s, sheet);
+    let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+    let fills: Vec<_> = group
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fill { region } => Some(region),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills.len(), 1);
+    // The cut is a 1 mm tall rectangle ending where y = 37 meets the r = 10 round centered at (90, 30).
+    let expected_area = 90.0 + 51.0_f64.sqrt();
+    let area = fills[0].area();
+    assert!((area - expected_area).abs() < 1e-4, "filled area {area} mm², expected {expected_area} mm²");
+
+    let pdf = exported(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
+    assert!(pdf.starts_with(b"%PDF-"));
+    let dxf = exported(&mut s, json!({"sheet": "Sheet 1", "format": "dxf"}));
+    solidcraft_io::read_dxf_file(std::str::from_utf8(&dxf).unwrap()).unwrap();
+}
+
 /// Intersect the rendered hatch strokes with two horizontal lines through a blind pocket.
 fn check_section_on_pocket_wall(kind: &str, points: Value, reference_hides_model: Option<bool>) {
     use solidcraft_geom::paper::{Item, ObjectKind};
@@ -2268,4 +2316,149 @@ fn a_plate_with_a_grid_of_holes_exports_as_dxf() {
         }
         assert_eq!(holes, nx * nz, "{nx} x {nz} holes: {read:?}");
     }
+}
+
+/// `file.verify_export` on `path`, against the design's own file.
+fn verify_export(s: &mut Session, path: &str) -> Value {
+    let reply = run(s, "file.verify_export", json!({"path": path}));
+    let schema = output_schema_for::<crate::schema::export_stamp::VerifyExportResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    reply
+}
+
+/// The provenance stamp (owner request 2026-12-04): a drawing PDF is stamped unless asked not to,
+/// an SVG or PNG when asked, never a DXF. The stamp names the saved design's content, the drawing's
+/// revision and no signer (the design is unsigned); the PDF carries it as XMP and Info entries on a
+/// layer of its own, the SVG in its metadata, and `file.verify_export` finds it matching the design
+/// file until the design changes and is saved, when it says changed and which revision is newest.
+#[test]
+fn a_stamped_export_verifies_against_its_design_until_the_design_changes() {
+    let (mut s, sheet, _) = front_and_top();
+    let id = ids::encode(sheet);
+    run(&mut s, "drawing.revision.add", json!({"set": {"description": "First issue"}}));
+    let folder = Folder::new("drawing-export-stamp");
+    let design = folder.path("Plate.sc");
+    run(&mut s, "file.save_as", json!({"path": design}));
+    let saved = solidcraft_io::design_content_sha256(&std::fs::read(&design).unwrap()).unwrap();
+
+    let pdf = folder.path("Plate.pdf");
+    let reply = run(&mut s, CMD, json!({"sheet": id, "format": "pdf", "path": pdf}));
+    let schema = output_schema_for::<ExportResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    let stamp = &reply["stamp"];
+    assert_eq!(stamp["design_hash"], json!(saved), "the saved file's content: {reply}");
+    assert_eq!((stamp["revision"].as_str(), stamp.get("signer"), stamp.get("provenance_head")), (Some("1"), None, None), "{stamp}");
+    let name = s.doc.name.clone();
+    assert_eq!(stamp["line"], json!(format!("{name} | Rev 1 | ID {} | Unsigned", &saved[..12])));
+    let bytes = std::fs::read(&pdf).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains(&format!("<sc:design-hash>{saved}</sc:design-hash>")) && text.contains("/SolidCraftDesignHash"), "XMP and Info");
+    assert!(text.contains("(PROVENANCE)") && text.contains("/Metadata "), "the line on a layer of its own, the packet in the catalog");
+    let checked = verify_export(&mut s, &pdf);
+    assert_eq!((checked["kind"].as_str(), checked["status"].as_str()), (Some("pdf"), Some("match")), "{checked}");
+    assert_eq!((checked["signature"]["status"].as_str(), &checked["signature"]["covers_export"]), (Some("unsigned"), &json!(false)));
+    assert_eq!((&checked["revision_in_design"], &checked["newest_revision"]), (&json!(true), &json!("1")), "{checked}");
+
+    // Turned off: the PDF carries nothing to check.
+    let plain = folder.path("Plain.pdf");
+    let reply = run(&mut s, CMD, json!({"sheet": id, "format": "pdf", "path": plain, "stamp": false}));
+    assert!(reply.get("stamp").is_none(), "{reply}");
+    assert!(!String::from_utf8_lossy(&std::fs::read(&plain).unwrap()).contains("PROVENANCE"));
+    assert_eq!(verify_export(&mut s, &plain)["status"], "not_stamped");
+
+    // An SVG is stamped only when asked; its metadata reads back.
+    let unstamped = run(&mut s, CMD, json!({"sheet": id}));
+    assert!(unstamped.get("stamp").is_none() && !unstamped["svg"].as_str().unwrap().contains("<metadata>"));
+    let svg = folder.path("Plate.svg");
+    run(&mut s, CMD, json!({"sheet": id, "path": svg, "stamp": true}));
+    assert!(std::fs::read_to_string(&svg).unwrap().contains("data-kind=\"provenance\""), "the line drawn");
+    assert_eq!(verify_export(&mut s, &svg)["status"], "match");
+    // A PNG shows the line only; a DXF holds lines and refuses it.
+    let (png, bare) = (folder.path("Plate.png"), folder.path("Bare.png"));
+    assert!(run(&mut s, CMD, json!({"sheet": id, "format": "png", "path": png, "stamp": true})).get("stamp").is_some());
+    run(&mut s, CMD, json!({"sheet": id, "format": "png", "path": bare}));
+    assert_ne!(std::fs::read(&png).unwrap(), std::fs::read(&bare).unwrap(), "the line is drawn");
+    assert!(refused(&mut s, json!({"sheet": id, "format": "dxf", "stamp": true})).contains("`stamp` is for pdf, svg and png"));
+
+    // The design changes and is saved: the export no longer matches, and says which revision it
+    // showed and which is newest.
+    run(&mut s, "drawing.revision.add", json!({"set": {"description": "Second issue"}}));
+    run(&mut s, "file.save", json!({}));
+    let checked = verify_export(&mut s, &pdf);
+    assert_eq!(checked["status"], "changed", "{checked}");
+    assert_ne!(checked["design_hash"], json!(saved));
+    assert_eq!(
+        (&checked["stamp"]["revision"], &checked["revision_in_design"], &checked["newest_revision"]),
+        (&json!("1"), &json!(true), &json!("2"))
+    );
+    // Unsaved changes: the stamp names what saving would write, so it matches once saved.
+    run(&mut s, "drawing.revision.add", json!({"set": {"description": "Third issue"}}));
+    let pending = folder.path("Pending.pdf");
+    run(&mut s, CMD, json!({"sheet": id, "format": "pdf", "path": pending}));
+    assert_eq!(verify_export(&mut s, &pending)["status"], "changed", "not saved yet");
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(verify_export(&mut s, &pending)["status"], "match", "saved: the same content");
+}
+
+/// A signed design's export names its signer, and the check finds the signed save that covers it
+/// even after the design is changed and saved again without a key. A STEP file is stamped only when
+/// asked: its default bytes are as before.
+#[test]
+fn a_signed_designs_export_names_the_signed_save_it_came_from() {
+    let (mut s, sheet, _) = front_and_top();
+    let folder = Folder::new("drawing-export-signed");
+    let design = folder.path("Signed.sc");
+    run(&mut s, "file.save_as", json!({"path": design}));
+    let signed = solidcraft_io::export_stamp::signed_container_for_tests(&s.design_saved(Some(design.as_str())), 9, &Default::default()).unwrap();
+    std::fs::write(&design, &signed).unwrap();
+    s.disk = solidcraft_io::design_lock::stamp(&design);
+    s.provenance_chain = solidcraft_io::read_design_provenance_chain(&signed);
+    assert!(!s.is_dirty());
+
+    let pdf = folder.path("Signed.pdf");
+    let stamp = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "format": "pdf", "path": pdf}))["stamp"].clone();
+    let signer = stamp["signer"].as_str().unwrap_or_else(|| panic!("signed: {stamp}")).to_owned();
+    // The line names the key by the last 8 hex digits of its fingerprint; the full id and
+    // fingerprint are in the metadata only.
+    let fingerprint = stamp["signer_fingerprint"].as_str().unwrap().to_owned();
+    let key = fingerprint[fingerprint.len() - 8..].to_ascii_uppercase();
+    assert!(stamp["line"].as_str().unwrap().ends_with(&format!("| Signed: key {key}")), "{stamp}");
+    assert!(!stamp["line"].as_str().unwrap().contains(&fingerprint), "{stamp}");
+    assert_eq!(stamp["provenance_head"].as_str().map(str::len), Some(64));
+    assert!(stamp["signer_fingerprint"].is_string() && String::from_utf8_lossy(&std::fs::read(&pdf).unwrap()).contains("<sc:signer-fingerprint>"));
+    let checked = verify_export(&mut s, &pdf);
+    assert_eq!((checked["status"].as_str(), checked["signature"]["status"].as_str()), (Some("match"), Some("valid")), "{checked}");
+    assert_eq!(
+        (&checked["signature"]["covers_export"], &checked["signature"]["record"], &checked["provenance_head_matches"]),
+        (&json!(true), &json!(0), &json!(true))
+    );
+
+    // STEP: unstamped by default, byte for byte as with `stamp: false`; stamped when asked.
+    let (step, stamped) = (folder.path("Signed.step"), folder.path("Stamped.step"));
+    run(&mut s, "file.export", json!({"path": step}));
+    let default = std::fs::read(&step).unwrap();
+    run(&mut s, "file.export", json!({"path": step, "stamp": false}));
+    assert_eq!(std::fs::read(&step).unwrap(), default, "the header names the file, so the same path");
+    assert!(!std::fs::read_to_string(&step).unwrap().contains("solidcraft:"));
+    let reply = run(&mut s, "file.export", json!({"path": stamped, "stamp": true}));
+    assert_eq!(reply["stamp"]["design_hash"], stamp["design_hash"], "{reply}");
+    assert!(std::fs::read_to_string(&stamped).unwrap().contains(&format!("'solidcraft:design-hash={}'", stamp["design_hash"].as_str().unwrap())));
+    let step_checked = verify_export(&mut s, &stamped);
+    assert_eq!((step_checked["kind"].as_str(), step_checked["status"].as_str()), (Some("step"), Some("match")), "{step_checked}");
+    assert_eq!(verify_export(&mut s, &step)["status"], "not_stamped");
+    assert!(s.execute("file.export", &json!({"path": folder.path("x.stl"), "stamp": true})).unwrap_err().to_string().contains("`stamp` is for STEP"));
+    let via_step = folder.path("Via.step");
+    assert!(run(&mut s, "file.export_step", json!({"path": via_step, "stamp": true})).get("stamp").is_some());
+
+    // Changed and saved without a key: no longer the file's content, but the signed save it came
+    // from still covers it.
+    run(&mut s, "drawing.revision.add", json!({"set": {}}));
+    run(&mut s, "file.save", json!({}));
+    let checked = verify_export(&mut s, &pdf);
+    assert_eq!((checked["status"].as_str(), checked["signature"]["status"].as_str()), (Some("changed"), Some("not_covered")), "{checked}");
+    assert_eq!((&checked["signature"]["covers_export"], &checked["signature"]["signer"]), (&json!(true), &json!(signer)));
+    // An export now names the chain but no signer: this content was saved without a key.
+    let later = folder.path("Later.pdf");
+    let stamp = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "format": "pdf", "path": later}))["stamp"].clone();
+    assert!(stamp.get("signer").is_none() && stamp["line"].as_str().unwrap().ends_with("| Not signed"), "{stamp}");
 }
