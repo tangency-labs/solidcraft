@@ -740,3 +740,30 @@ fn press_pull_respects_body_for_blend_face_touching_flat_body() {
     let ch_vol = solidcraft_kernel::measure(&state.body("Chamfered").unwrap().body).unwrap().volume;
     assert!((ch_vol - expected_chamfered).abs() < 1e-3, "Chamfered expected {expected_chamfered}, got {ch_vol}");
 }
+
+/// Face-picked `solid.fillet` in a multi-body model infers and saves the owning body (matching
+/// `solid.shell`, `solid.draft`, `face.delete`, and `solid.offset_face`) and stays scoped to it
+/// when another body is edited later.
+#[test]
+fn face_fillet_infers_body_in_multi_body_model() {
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":20,"width":20,"height":20,"body_name":"A"}));
+    run(&mut s, "solid.box", json!({"corner":[50,0,0],"length":20,"width":20,"height":20,"body_name":"B"}));
+    let before_a = s.model.state().body("A").unwrap().body.clone();
+
+    let reply = run(&mut s, "solid.fillet", json!({"faces":[[60,10,20]],"radius":2}));
+    let fid = reply["feature"].as_u64().unwrap();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    match &s.doc.feature(fid).unwrap().kind {
+        FeatureKind::Fillet { body, .. } => assert_eq!(body.as_deref(), Some("B"), "expected inferred body B"),
+        other => panic!("expected Fillet, got {other:?}"),
+    }
+    assert!(s.model.state().body("A").unwrap().body.same(&before_a), "A must stay untouched");
+
+    // Re-evaluating after editing A keeps B's face-fillet valid and scoped to B.
+    let vol_b = solidcraft_kernel::measure(&s.model.state().body("B").unwrap().body).unwrap().volume;
+    run(&mut s, "solid.press_pull", json!({"face":[20,10,10],"body":"A","distance":5}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let vol_b_after = solidcraft_kernel::measure(&s.model.state().body("B").unwrap().body).unwrap().volume;
+    assert!((vol_b_after - vol_b).abs() < 1e-6, "B volume changed: {vol_b} -> {vol_b_after}");
+}

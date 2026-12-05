@@ -111,6 +111,8 @@ pub struct Input {
     /// The device app connected over the navigation bridge, by the name it gave (or "?" before it
     /// gave one); none while no app is connected, and in builds without a bridge.
     pub bridge: Option<String>,
+    /// Drops emulated mouse-button events that 3DxWare emits alongside mapped 3D mouse buttons.
+    button_guard: ButtonGuard,
 }
 
 /// What the Linux reader found: smed's socket, the spacenavd socket and a direct (hidraw) 3D mouse,
@@ -377,6 +379,7 @@ pub fn buttons_hook(app: &mut SolveApp, ctx: &egui::Context, seen: Buttons, raw:
     // Each button with a job for either kind of press: its short job, and its long job (the short
     // one when it has none of its own).
     let numbers: std::collections::BTreeSet<u8> = jobs.keys().chain(long_jobs.keys()).copied().collect();
+    let mut non_modifier_active = false;
     for number in numbers {
         let short = jobs.get(&number);
         let long = long_jobs.get(&number).or(short);
@@ -392,11 +395,19 @@ pub fn buttons_hook(app: &mut SolveApp, ctx: &egui::Context, seen: Buttons, raw:
                 }
                 _ => {}
             }
+            if !is_modifier_job(job) && (down.contains(number) || active.contains(number)) {
+                non_modifier_active = true;
+            }
             if active.contains(number) {
                 run_button_job(app, job, keyboard, raw);
             }
         }
     }
+    if !app.preferences.space_mouse_enabled {
+        app.space_mouse.button_guard.active_at = None;
+    }
+    let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+    app.space_mouse.button_guard.filter(non_modifier_active, now, ctx, &mut raw.events);
     app.space_mouse.held = held;
     let add = |modifiers: &mut egui::Modifiers| {
         modifiers.shift |= held.shift;
@@ -451,6 +462,61 @@ pub(crate) fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egu
                 app.start(id);
             }
         }
+    }
+}
+
+/// Whether `job` acts as a held keyboard modifier rather than a standalone action.
+fn is_modifier_job(job: &ButtonJob) -> bool {
+    matches!(job, ButtonJob::Key(ButtonKey::Shift | ButtonKey::Ctrl | ButtonKey::Alt))
+}
+
+/// 3DxWare turns a 3D mouse's side buttons into mouse-button clicks or menus for programs it has
+/// no profile for (its keyboard and mouse emulation, as it does for the wheel; #1380, #25764).
+/// While a SpaceMouse button with a non-modifier SolidCraft job is active and for [`WHEEL_QUIET_S`]
+/// after, drop emulated secondary, middle, and extra pointer-button events so the button runs its
+/// mapped job only without also opening a context or radial menu. Held modifier buttons
+/// (`Shift`, `Ctrl`, `Alt`) and real mouse buttons already held down keep their pointer events.
+#[derive(Debug, Default)]
+struct ButtonGuard {
+    active_at: Option<f64>,
+    suppressed: [bool; 4],
+}
+
+impl ButtonGuard {
+    fn slot(button: egui::PointerButton) -> Option<usize> {
+        match button {
+            egui::PointerButton::Secondary => Some(0),
+            egui::PointerButton::Middle => Some(1),
+            egui::PointerButton::Extra1 => Some(2),
+            egui::PointerButton::Extra2 => Some(3),
+            _ => None,
+        }
+    }
+
+    fn filter(&mut self, active: bool, now: f64, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
+        if active {
+            self.active_at = Some(now);
+        }
+        let recent = self.active_at.is_some_and(|at| (0.0..=WHEEL_QUIET_S).contains(&(now - at)));
+        events.retain(|event| {
+            let egui::Event::PointerButton { button, pressed, .. } = event else { return true };
+            let Some(slot) = Self::slot(*button) else { return true };
+            if *pressed {
+                if recent {
+                    self.suppressed[slot] = true;
+                    return false;
+                }
+                return true;
+            }
+            if self.suppressed[slot] {
+                self.suppressed[slot] = false;
+                return false;
+            }
+            if recent && !ctx.input(|i| i.pointer.button_down(*button)) {
+                return false;
+            }
+            true
+        });
     }
 }
 
@@ -1901,6 +1967,61 @@ mod tests {
         let mut events = vec![wheel(100.0)];
         guard.filter(false, f64::NAN, &mut events);
         assert_eq!(events.len(), 1);
+    }
+
+    /// #25764: pressing a mapped SpaceMouse side button (e.g. Button 1 = Fit, Button 2 = Home)
+    /// drops emulated secondary/middle/extra pointer-button events while keeping modifier-button
+    /// mouse chords and real mouse buttons that were already held down.
+    #[test]
+    fn mapped_non_modifier_buttons_drop_emulated_pointer_buttons_only() {
+        let device = "hid 256f:c635";
+        let pos = egui::pos2(400.0, 300.0);
+        let ptr = |button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+        let run_at = |app: &mut SolveApp, ctx: &egui::Context, time: f64, down: u32, taps: u32, events: Vec<egui::Event>| -> egui::RawInput {
+            let mut raw = egui::RawInput { focused: true, time: Some(time), events, ..Default::default() };
+            let seen =
+                Buttons { device: Some(device.into()), down: ButtonSet::from_mask(down), taps: ButtonSet::from_mask(taps), ..Default::default() };
+            buttons_hook(app, ctx, seen, &mut raw);
+            ctx.run_ui(raw.clone(), |_| {}).textures_delta.clear();
+            raw
+        };
+
+        let mut app = app();
+        app.space_mouse.device = Some(device.into());
+        app.preferences.radial_context_menu = false;
+        app.preferences.space_mouse_buttons.insert(
+            device.into(),
+            [(1, ButtonJob::View("fit".into())), (2, ButtonJob::View("home".into())), (3, ButtonJob::Key(ButtonKey::Shift))].into(),
+        );
+        let ctx = window(true);
+
+        // Button 1 (Fit) pressed alongside emulated Secondary press + release: Fit runs, Secondary is dropped.
+        let raw =
+            run_at(&mut app, &ctx, 1.0, 0b001, 0b001, vec![ptr(egui::PointerButton::Secondary, true), ptr(egui::PointerButton::Secondary, false)]);
+        assert!(!raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. })), "{:?}", raw.events);
+        assert!(app.cam_anim.is_some(), "Fit animation started");
+
+        // Button 2 (Home) tap with delayed Secondary release inside quiet window: dropped; Primary click kept.
+        let raw = run_at(&mut app, &ctx, 1.5, 0, 0b010, vec![ptr(egui::PointerButton::Primary, true), ptr(egui::PointerButton::Primary, false)]);
+        assert_eq!(raw.events.len(), 2, "Primary clicks are never dropped");
+        let raw = run_at(&mut app, &ctx, 1.55, 0, 0, vec![ptr(egui::PointerButton::Secondary, false)]);
+        assert!(raw.events.is_empty(), "trailing emulated release within quiet window is dropped");
+
+        // Once the quiet window passes, a normal Secondary click works again.
+        let raw = run_at(&mut app, &ctx, 2.0, 0, 0, vec![ptr(egui::PointerButton::Secondary, true), ptr(egui::PointerButton::Secondary, false)]);
+        assert_eq!(raw.events.len(), 2, "real Secondary click after quiet window is kept");
+
+        // Held modifier button (Shift) does not drop Secondary mouse clicks.
+        let raw =
+            run_at(&mut app, &ctx, 3.0, 0b100, 0b100, vec![ptr(egui::PointerButton::Secondary, true), ptr(egui::PointerButton::Secondary, false)]);
+        assert_eq!(raw.events.iter().filter(|e| matches!(e, egui::Event::PointerButton { .. })).count(), 2);
+
+        // A real Secondary button already held down keeps its release even if a mapped button is tapped.
+        run_at(&mut app, &ctx, 4.0, 0, 0, vec![ptr(egui::PointerButton::Secondary, true)]);
+        assert!(ctx.input(|i| i.pointer.secondary_down()));
+        let raw = run_at(&mut app, &ctx, 4.05, 0b001, 0b001, vec![ptr(egui::PointerButton::Secondary, false)]);
+        assert_eq!(raw.events.len(), 1, "release of already-held real mouse button is kept");
+        assert!(!ctx.input(|i| i.pointer.secondary_down()));
     }
 
     /// A homemade device that sends push forward/back as its fifth axis, the other way round, at
