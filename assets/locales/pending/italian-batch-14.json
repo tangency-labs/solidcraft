@@ -1431,7 +1431,7 @@
     "kernel.blend.limiting_face": "limitato dalla faccia che contiene ({x}, {y}, {z})",
     "keymap.changed_by_you": "Modificata da te",
     "keymap.from_profile": "Da {profile}",
-    "linked_files.other_folders_detail": "Questo progetto usa file da {folders}. Caricarli?",
+    "linked_files.other_folders_detail": "Questo progetto usa file da queste cartelle. Caricarli?",
     "linked_files.other_folders_load": "Carica",
     "linked_files.other_folders_not_now": "Non ora",
     "linked_files.other_folders_title": "File collegati in altre cartelle",

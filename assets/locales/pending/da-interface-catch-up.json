@@ -1774,7 +1774,7 @@
     "kernel.blend.limiting_face": "begrænset af fladen, der indeholder ({x}, {y}, {z})",
     "keymap.changed_by_you": "Ændret af dig",
     "keymap.from_profile": "Fra {profile}",
-    "linked_files.other_folders_detail": "Dette design bruger filer fra {folders}. Vil du indlæse dem?",
+    "linked_files.other_folders_detail": "Dette design bruger filer fra disse mapper. Vil du indlæse dem?",
     "linked_files.other_folders_load": "Indlæs",
     "linked_files.other_folders_not_now": "Ikke nu",
     "linked_files.other_folders_title": "Sammenkædede filer i andre mapper",
