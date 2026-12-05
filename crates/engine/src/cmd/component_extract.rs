@@ -611,7 +611,22 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     if !source.configs.is_empty() {
         notices.push(format!("the configurations stay in this design; {stem} has none"));
     }
-    let part = Session::opened_validating(part, None, s.validation());
+    // The imports here are as their checks healed them (SMLib's check of an import's parts found
+    // some to repair after the import had shown), and so are the new design's from the start:
+    // as read, its bodies would not be the ones here, and the link would bring them in
+    // unrepaired. A heal kept here only as its digest (a model read back from the file) has no
+    // parts to take: the new design's own check makes it again, and is waited for.
+    let mut part = Session::opened_taking_heals(part, s.validation(), &s.model);
+    let owed: Vec<_> = part
+        .model
+        .running_import_checks()
+        .filter(|(id, _)| s.model.import_heal_digest(*id).is_some_and(|d| part.model.import_heal_digest(*id) != Some(d)))
+        .map(|(_, checks)| checks)
+        .collect();
+    for checks in owed {
+        checks.wait();
+    }
+    part.settle_import_checks();
     let failing: Vec<String> = part.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{} ({e})", r.name))).take(5).collect();
     if !failing.is_empty() {
         return Err(bad(cmd, format!("{name} does not build on its own: {}", failing.join("; "))));
@@ -1984,6 +1999,57 @@ mod tests {
         run(&mut opened, "doc.open", json!({"path": package}));
         assert!(opened.doc.links.is_empty());
         assert_eq!(shapes(&opened), before, "the missing design's bodies are kept as the link last read them");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An import whose check healed a part after it had shown is here as its check healed it:
+    /// the new design takes the heal, so it builds the bodies this design has, and the link
+    /// brings in the part healed rather than as the file reads.
+    #[test]
+    fn extract_takes_the_parts_its_imports_checks_healed() {
+        let dir = folder("healed");
+        let step = dir.join("block.step");
+        let mut made = Session::default();
+        run(&mut made, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(&mut made, "file.export", json!({"path": step}));
+        let mut s = Session::default();
+        let out = run(&mut s, "file.insert_step", json!({"path": step, "link": false}));
+        let (block, import) = (out["component"].as_u64().unwrap(), out["feature"].as_u64().unwrap());
+        assert_eq!(volumes(&s).into_values().collect::<Vec<_>>(), [1_000_000], "the part as read");
+        // The import's check ends healing the part: here into a smaller block, to tell them apart
+        let healed = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(3.0, 3.0, 3.0)).unwrap();
+        let faces = healed.face_count();
+        let issue = solidcraft_kernel::ImportIssue {
+            kind: solidcraft_kernel::IssueKind::Repaired,
+            item: Some(1),
+            part: String::new(),
+            paths: Vec::new(),
+            faces: 0,
+            times: 1,
+            detail: "healed SMLib's check failures".into(),
+        };
+        let checks = solidcraft_kernel::ImportChecks::ended_for_tests(
+            vec![issue],
+            vec![solidcraft_kernel::HealedBody { index: 0, body: healed, face_origin: vec![0; faces], face_source: (0..faces).collect() }],
+        );
+        let r = s.model.results.iter_mut().find(|r| r.id == import).unwrap();
+        r.import_report = Some(std::sync::Arc::new(solidcraft_kernel::ImportReport {
+            parts: 1,
+            solids: 1,
+            issues: Vec::new(),
+            single_root: true,
+            split_edges: 0,
+            checks,
+        }));
+        assert!(s.settle_import_checks(), "the heal is taken");
+        assert_eq!(volumes(&s).into_values().collect::<Vec<_>>(), [27_000], "the part healed");
+
+        let file = dir.join("block.sc");
+        let out = run(&mut s, "component.extract", json!({"component": block, "path": file}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        assert!(s.doc.links.contains_key(&block));
+        assert_eq!(volumes(&s).into_values().collect::<Vec<_>>(), [27_000], "the link brings in the part healed");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
