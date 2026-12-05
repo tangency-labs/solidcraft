@@ -471,8 +471,11 @@ side an outside one: a sign, decided at zero, as the smooth case below is taken 
   is a solid of revolution (a cone and planes for a flat bead; Pappus gives its volume).
 
 The section faces keep their foot blend definitions through the joins and cuts (their records
-are the whole edge's; the cut is the face's trim). Spans or a shaped end at the vertex, an edge
-with both ends there, a third bead or different legs round an outside corner, a floor that is not
+are the whole edge's; the cut is the face's trim). With spans, a corner joins only the beads
+whose span reaches the vertex (the first span starting there, or the last ending there), square
+there whatever end shape the weld asks: tapered and rounded ends go on the chain's free ends.
+Where fewer than two spans reach the vertex there is no corner: each end there is a free end
+with the weld's shape, and the beads are united as they are. An edge with both ends there, a third bead or different legs round an outside corner, a floor that is not
 a plane there, a wall off square to the floor (round an outside corner, or in an inside one
 below 90 degrees), walls that are not planes below 90 degrees, beads with no
 face in common and a bead wholly behind the other's wall are refused, naming the vertex.

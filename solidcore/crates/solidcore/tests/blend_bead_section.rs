@@ -1147,48 +1147,6 @@ fn a_weld_bead_body_is_its_section_along_the_edge() {
     }
 }
 
-/// Two beads that meet at a vertex with spans given are refused before anything is built
-/// (corners are built for whole edges only), naming the vertex, and the corner's file is
-/// unchanged.
-#[test]
-fn beads_that_meet_at_a_vertex_in_spans_are_refused_naming_it() {
-    let mut k = kernel();
-    let (mut b, at) = corner(&mut k, FRAC_PI_2);
-    let first = pick(&k, &b, at);
-    let (start, _) = edge::start_end_vertices(&b, first).unwrap();
-    let start = start.unwrap();
-    let second = b
-        .edge_list()
-        .iter()
-        .copied()
-        .find(|&e| {
-            let (s, t) = edge::start_end_vertices(&b, e).unwrap();
-            e != first && (s == Some(start) || t == Some(start))
-        })
-        .unwrap();
-    let before = smb(&k, &b);
-    let size = ChamferSize::Distances([SETBACK; 2]);
-    let err = weld_bead_body(
-        &mut k,
-        &mut b,
-        &[first, second],
-        &[size; 2],
-        1.0,
-        &[],
-        &[BeadSpan::new(0.0, 0.5).unwrap()],
-        SQUARE,
-    )
-    .err()
-    .unwrap();
-    assert_not_built(&err, WeldGap::BeadsMeetAtVertex);
-    let named = err
-        .site()
-        .and_then(|s| s.vertex)
-        .map(solidcore::error::TargetVertex::id);
-    assert_eq!(named, Some(start), "{err:?}");
-    assert!(smb(&k, &b) == before, "the corner changed");
-}
-
 /// A round tube: its base centre, unit axis, radius and length.
 #[derive(Clone, Copy)]
 struct Tube {
@@ -4676,16 +4634,112 @@ mod corners {
         }
     }
 
-    /// A shaped end where beads meet is refused naming the vertex: the corner pieces take
-    /// square ends only.
+    /// The flat bead body on `edges` of `part` along `spans` with `ends`: sound, the part's
+    /// file unchanged; its volume.
+    fn spanned(
+        k: &mut Kernel,
+        part: &mut Brep,
+        edges: &[EdgeId],
+        spans: &[BeadSpan],
+        ends: [BeadEnd; 2],
+    ) -> f64 {
+        let before = smb(k, part);
+        let sizes = vec![ChamferSize::Distances([L; 2]); edges.len()];
+        let mut body = weld_bead_body(k, part, edges, &sizes, 0.0, &[], spans, ends)
+            .unwrap_or_else(|e| panic!("{ends:?}: {e:?}"));
+        assert!(smb(k, part) == before, "{ends:?}: the part changed");
+        let c = check_brep(k, &mut body, CheckLevel::Level2).unwrap();
+        assert_eq!(c.failures().count(), 0, "{ends:?}: {c:?}");
+        volume_to(k, &mut body, 1e-8)
+    }
+
+    /// What one shaped end takes from a flat bead (its zone's volume square, less shaped): a
+    /// lone bead along the first wall of a square inside corner, its one span a quarter of the
+    /// wall from each end (no corner), has two free ends.
+    fn end_loss(end: BeadEnd) -> f64 {
+        let mut k = kernel();
+        let mut part = inside(&mut k, 90.0);
+        let edge = joints(&k, &part, 90.0, false)[0];
+        let spans = [BeadSpan::new(0.25, 0.75).unwrap()];
+        let square = spanned(&mut k, &mut part, &[edge], &spans, SQUARE);
+        let shaped = spanned(&mut k, &mut part, &[edge], &spans, [end; 2]);
+        assert!(shaped < square, "{end:?}: {shaped} {square}");
+        (square - shaped) / 2.0
+    }
+
+    /// Spans on two beads that both reach the vertex: 0..0.4 and 0.6..1 of each wall (the
+    /// same from either end of the edge, so either edge direction), 7.2 long: at least a leg,
+    /// and two tapers.
+    /// The corner is joined, square, and the shaped ends go on the chain's free ends only
+    /// (Q286): three of each bead's four span ends. In a square inside corner the square beads
+    /// overlap by `L^3 / 3` at the vertex; tapered, the body is sound and smaller (a free end's
+    /// zone there reaches into the other bead). Round a square outside corner the wrap-around
+    /// adds its quarter turn to the square beads, and every tapered end's zone lies clear of the
+    /// other bead, so the tapered body is the square one less six ends' loss ([`end_loss`]), not
+    /// eight. (A rounded end's zone, one bead reach, does not fit these spans.)
     #[test]
-    fn a_shaped_end_at_a_corner_is_refused() {
-        for end in [BeadEnd::Taper, BeadEnd::Round] {
+    fn spans_that_reach_a_corner_join_it_square_and_shape_the_free_ends() {
+        let spans = [
+            BeadSpan::new(0.0, 0.4).unwrap(),
+            BeadSpan::new(0.6, 1.0).unwrap(),
+        ];
+        let along = 0.8 * WALL;
+        for (what, outer) in [("inside", false), ("outside", true)] {
+            let square = if outer {
+                2.0 * FLAT * along + FLAT * (L / 3.0) * (PI / 2.0)
+            } else {
+                2.0 * FLAT * along - det::powi(L, 3) / 3.0
+            };
+            for end in [BeadEnd::Square, BeadEnd::Taper] {
+                let mut k = kernel();
+                let mut part = if outer {
+                    outside(&mut k, 90.0)
+                } else {
+                    inside(&mut k, 90.0)
+                };
+                let edges = joints(&k, &part, 90.0, false);
+                let got = spanned(&mut k, &mut part, &edges, &spans, [end; 2]);
+                println!("{what} {end:?}: volume {got}, square {square}");
+                if end == BeadEnd::Square {
+                    assert!(
+                        (got - square).abs() < 1e-6 * square,
+                        "{what}: {got} {square}"
+                    );
+                } else if outer {
+                    let want = square - 6.0 * end_loss(end);
+                    assert!(
+                        (got - want).abs() < 1e-6 * want,
+                        "{what} {end:?}: {got} {want}"
+                    );
+                } else {
+                    assert!(got > 0.0 && got < square, "{what} {end:?}: {got} {square}");
+                }
+            }
+        }
+    }
+
+    /// Spans that reach no vertex: no corner (Q286), each bead's ends free with the weld's
+    /// shape, the beads united as they are; before, refused at the vertex. The one span a
+    /// quarter of the wall from each end: in a square inside corner the two square beads still
+    /// overlap where both lie within `L` of both walls, `x, y` in `[4.5, 5]`, under
+    /// `min(5 - x, 5 - y)`: `0.5^3 / 3`. Tapered, the beads are built sound and smaller. (A
+    /// rounded end's zone, one bead reach, does not fit these spans.)
+    #[test]
+    fn spans_short_of_a_corner_leave_free_ends_and_unite_the_beads() {
+        let spans = [BeadSpan::new(0.25, 0.75).unwrap()];
+        let mut square = 0.0;
+        for end in [BeadEnd::Square, BeadEnd::Taper] {
             let mut k = kernel();
             let mut part = inside(&mut k, 90.0);
             let edges = joints(&k, &part, 90.0, false);
-            let sizes = [ChamferSize::Distances([L; 2]); 2];
-            refused_at_a_vertex(&mut k, &mut part, &edges, &sizes, [end; 2]);
+            let got = spanned(&mut k, &mut part, &edges, &spans, [end; 2]);
+            if end == BeadEnd::Square {
+                square = got;
+                let want = 2.0 * FLAT * 0.5 * WALL - det::powi(0.25 * WALL - L, 3).abs() / 3.0;
+                assert!((got - want).abs() < 1e-6 * want, "{got} {want}");
+            } else {
+                assert!(got > 0.0 && got < square, "{end:?}: {got} {square}");
+            }
         }
     }
 
@@ -6202,6 +6256,91 @@ mod among {
                 format!("{err:?}").contains("BeadsMeetAtVertex"),
                 "{order:?}: {err:?}"
             );
+        }
+    }
+
+    /// The flat beads along `joints` on the three parts with `spans` and `ends`: sound, no part
+    /// changed; the body's volume.
+    fn spanned(
+        k: &mut Kernel,
+        parts: &mut [Brep],
+        joints: &[BeadJoint],
+        spans: &[BeadSpan],
+        ends: [BeadEnd; 2],
+    ) -> f64 {
+        use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+        let before: Vec<Vec<u8>> = parts.iter().map(|p| smb(k, p)).collect();
+        let sizes = vec![ChamferSize::Distances([L; 2]); joints.len()];
+        let mut refs: Vec<&mut Brep> = parts.iter_mut().collect();
+        let mut body = beads_among(k, &mut refs, joints, &sizes, 0.0, spans, ends)
+            .unwrap_or_else(|e| panic!("{ends:?}: {e:?}"));
+        let after: Vec<Vec<u8>> = parts.iter().map(|p| smb(k, p)).collect();
+        assert!(before == after, "{ends:?}: a part changed");
+        let c = check_brep(k, &mut body, CheckLevel::Level2).unwrap();
+        assert_eq!(c.failures().count(), 0, "{ends:?}: {c:?}");
+        volume(k, &mut body)
+    }
+
+    /// Q286 on three parts: every joint starts at the gusset's corner and runs over its first
+    /// nine tenths, so all three spans reach the corner. It is joined square as without spans
+    /// (`L^2 / 2` along each span, less the overlaps), and a shaped end goes on each span's
+    /// free end only: three ends' loss, read off the gusset-and-plate bead alone over its
+    /// middle eight tenths (two free ends). Each tapered end's zone (a bead height, 4.24) lies
+    /// clear of the others' beads (the shortest span is 10.8, the corner's beads within 6 of
+    /// it). Rounded ends, whose zone (a bead reach) on the post-and-plate bead reaches into the
+    /// gusset-and-post one, give a sound body smaller than the square one.
+    #[test]
+    fn spans_that_reach_the_gusset_s_corner_join_it_square_across_three_parts() {
+        let reach = [BeadSpan::new(0.0, 0.9).unwrap()];
+        let middle = [BeadSpan::new(0.1, 0.9).unwrap()];
+        let square = L * L / 2.0 * (45.0 + 35.0 + 12.0) * 0.9 - L * L * L + L * L * L / 4.0;
+        for end in [BeadEnd::Square, BeadEnd::Taper, BeadEnd::Round] {
+            let mut k = kernel();
+            let mut parts = parts(&mut k);
+            let joints = joints(&k, &parts);
+            let got = spanned(&mut k, &mut parts, &joints, &reach, [end; 2]);
+            println!("three parts, {end:?}: volume {got}, square {square}");
+            match end {
+                BeadEnd::Square => {
+                    assert!((got - square).abs() <= 1e-6 * square, "{got} {square}");
+                }
+                BeadEnd::Taper => {
+                    let lone = &joints[..1];
+                    let loss = (spanned(&mut k, &mut parts, lone, &middle, SQUARE)
+                        - spanned(&mut k, &mut parts, lone, &middle, [end; 2]))
+                        / 2.0;
+                    let want = square - 3.0 * loss;
+                    assert!((got - want).abs() <= 1e-6 * want, "{end:?}: {got} {want}");
+                }
+                BeadEnd::Round => assert!(got > 0.0 && got < square, "{end:?}: {got} {square}"),
+            }
+        }
+    }
+
+    /// Q286, one span short of the corner: the post-and-plate joint is given from its far end,
+    /// so its span over the first nine tenths stops 1.2 short of the corner. The corner joins
+    /// the two beads whose spans reach it, square; the third bead's end there is a free end
+    /// with the weld's shape, and it is united with the others as it is. Built sound square and
+    /// tapered, the tapered body smaller, and no part changed. (Two rounded ends do not fit
+    /// that bead's 10.8.)
+    #[test]
+    fn a_span_short_of_the_corner_leaves_that_bead_out_of_it() {
+        let reach = [BeadSpan::new(0.0, 0.9).unwrap()];
+        let mut square = 0.0;
+        for end in [BeadEnd::Square, BeadEnd::Taper] {
+            let mut k = kernel();
+            let mut parts = parts(&mut k);
+            let mut joints = joints(&k, &parts);
+            if let Some(BeadJoint::Faces { joint, .. }) = joints.get_mut(2) {
+                *joint = line([15.0, 15.0, 0.0], [15.0, 3.0, 0.0]);
+            }
+            let got = spanned(&mut k, &mut parts, &joints, &reach, [end; 2]);
+            println!("one span short, {end:?}: volume {got}");
+            if end == BeadEnd::Square {
+                square = got;
+            } else {
+                assert!(got > 0.0 && got < square, "{end:?}: {got} {square}");
+            }
         }
     }
 }
