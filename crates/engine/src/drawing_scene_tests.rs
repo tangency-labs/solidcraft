@@ -3457,14 +3457,14 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
 /// A plate's projected rims leave enough room on the sheet for all its diameter callouts.
 #[test]
 fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
-    use solidcore_record::Vec3;
     use solidcraft_doc::drawing::dimension::{LabelKind, ModelEdge, Resolved, TextPlace};
+    use solidcraft_kernel::api::Vec3;
 
     const HOLES: usize = 1_500;
     let (s, sheet, [front, top]) = front_and_top();
     let drawing = s.drawing("test").unwrap();
     let record = sheet_of(drawing, sheet).unwrap();
-    let frame = ViewFrame::new(solidcore_record::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+    let frame = ViewFrame::new(Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let centre = |i: usize| Vec2::new(2.0 + 2.0 * (i % 39) as f64, 2.0 + 2.0 * (i / 39) as f64);
     let view = |id, items| Drawn {
         group: Some(Arc::new(Group { object: id, kind: ObjectKind::View, items })),
