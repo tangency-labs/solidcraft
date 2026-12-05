@@ -349,6 +349,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The body's own form, for the kernel's adapter to find its own type again.
     fn as_any(&self) -> &dyn std::any::Any;
 
+    /// The body as an exact body ([`crate::ExactBody`]: loose topology on exact geometry, in the
+    /// kernel's own order), which the router assembles into the record in place of
+    /// [`HeldBody::export`]: for a kernel that cannot write the record's canonical order itself,
+    /// as [`crate::Backend::export_exact`] is for a [`crate::Backend`]. Called once per body at
+    /// most, as `export` is. `None`: the router asks [`HeldBody::export`].
+    fn export_exact(&self) -> Option<Result<crate::ExactExported, BackendError>> {
+        None
+    }
+
     /// The body's tight box, `[min, max]`: the exact box of its faces, edges and vertices, as
     /// an exact measure of the body gives it (a box worked out from control points is not
     /// tight). `None`: the router measures the record's.
