@@ -301,6 +301,7 @@ impl Tokens {
             sketch_construction: Color32::from_rgb(230, 130, 40),
             sketch_centerline: Color32::from_rgb(200, 110, 60),
             sketch_group: Color32::from_rgb(0, 80, 95),
+            end_plate_mating: Color32::from_rgb(106, 69, 194),
             bend_up: Color32::from_rgb(30, 140, 50),
             bend_down: Color32::from_rgb(200, 90, 20),
             // The sheet colours of #4894 (22 and 30 Oct) and the drawing UI design's paper presets
@@ -487,6 +488,7 @@ impl Tokens {
         t.sketch_point = Color32::from_rgb(232, 234, 238);
         t.sketch_locked = Color32::from_rgb(96, 204, 116);
         t.sketch_group = Color32::from_rgb(0, 210, 255);
+        t.end_plate_mating = Color32::from_rgb(173, 146, 240);
         // Sketch dimensions: Light's lavender, lightened for the dark view (driven: a dimmer
         // grey-violet), apart from the blue and white curves for every colour vision mode (#7861).
         t.dimension = Color32::from_rgb(174, 162, 199);

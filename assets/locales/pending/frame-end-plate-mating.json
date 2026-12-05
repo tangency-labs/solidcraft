@@ -6,7 +6,14 @@
     "ui.end_plate.mating_faces_strip": "Mating Faces",
     "ui.end_plate.showing": "Showing",
     "ui.end_plate.thickness_from_member": "{t} (from the member)",
-    "ui.end_plate.two_walls": "2 walls × {t}"
+    "ui.end_plate.two_walls": "2 walls × {t}",
+    "ui.end_plate.make_type_one": "Make {mark} for this end…",
+    "ui.end_plate.make_type_other": "Make {mark} for these {n} ends…",
+    "ui.end_plate.profile_top_mating": "top, against the end plate",
+    "ui.end_plate.verdict_behind": "structure behind",
+    "ui.end_plate.verdict_corner_radius": "corner radius",
+    "ui.end_plate.verdict_off": "off the member",
+    "ui.end_plate.verdict_root_radius": "root radius"
   },
   "ja": {
     "cmd.frame.end_plate.split": "エンドプレート接合を分割",
@@ -15,7 +22,14 @@
     "ui.end_plate.mating_faces_strip": "取付面",
     "ui.end_plate.showing": "表示中",
     "ui.end_plate.thickness_from_member": "{t}（部材から）",
-    "ui.end_plate.two_walls": "2 壁 × {t}"
+    "ui.end_plate.two_walls": "2 壁 × {t}",
+    "ui.end_plate.make_type_one": "この端に {mark} を作成…",
+    "ui.end_plate.make_type_other": "これら {n} 端に {mark} を作成…",
+    "ui.end_plate.profile_top_mating": "上面、エンドプレートに接する面",
+    "ui.end_plate.verdict_behind": "背後の構造",
+    "ui.end_plate.verdict_corner_radius": "コーナー R",
+    "ui.end_plate.verdict_off": "部材の外",
+    "ui.end_plate.verdict_root_radius": "付け根の R"
   },
   "zh": {
     "cmd.frame.end_plate.split": "拆分端板连接",
@@ -24,7 +38,14 @@
     "ui.end_plate.mating_faces_strip": "连接面",
     "ui.end_plate.showing": "显示",
     "ui.end_plate.thickness_from_member": "{t}（取自构件）",
-    "ui.end_plate.two_walls": "2 壁 × {t}"
+    "ui.end_plate.two_walls": "2 壁 × {t}",
+    "ui.end_plate.make_type_one": "为此端部创建 {mark}…",
+    "ui.end_plate.make_type_other": "为这 {n} 个端部创建 {mark}…",
+    "ui.end_plate.profile_top_mating": "顶面，贴着端板",
+    "ui.end_plate.verdict_behind": "后方结构",
+    "ui.end_plate.verdict_corner_radius": "转角圆角",
+    "ui.end_plate.verdict_off": "超出构件",
+    "ui.end_plate.verdict_root_radius": "根部圆角"
   },
   "de": {
     "cmd.frame.end_plate.split": "Kopfplattenanschluss aufteilen",
@@ -33,7 +54,14 @@
     "ui.end_plate.mating_faces_strip": "Anschlussflächen",
     "ui.end_plate.showing": "Angezeigt",
     "ui.end_plate.thickness_from_member": "{t} (vom Profil)",
-    "ui.end_plate.two_walls": "2 Wände × {t}"
+    "ui.end_plate.two_walls": "2 Wände × {t}",
+    "ui.end_plate.make_type_one": "{mark} für dieses Ende erstellen…",
+    "ui.end_plate.make_type_other": "{mark} für diese {n} Enden erstellen…",
+    "ui.end_plate.profile_top_mating": "oben, an der Kopfplatte",
+    "ui.end_plate.verdict_behind": "Struktur dahinter",
+    "ui.end_plate.verdict_corner_radius": "Eckradius",
+    "ui.end_plate.verdict_off": "neben dem Profil",
+    "ui.end_plate.verdict_root_radius": "Ausrundung"
   },
   "ko": {
     "cmd.frame.end_plate.split": "엔드 플레이트 연결 분할",
@@ -42,7 +70,14 @@
     "ui.end_plate.mating_faces_strip": "접합면",
     "ui.end_plate.showing": "표시",
     "ui.end_plate.thickness_from_member": "{t} (부재 기준)",
-    "ui.end_plate.two_walls": "벽 2개 × {t}"
+    "ui.end_plate.two_walls": "벽 2개 × {t}",
+    "ui.end_plate.make_type_one": "이 끝에 {mark} 만들기…",
+    "ui.end_plate.make_type_other": "이 끝 {n}개에 {mark} 만들기…",
+    "ui.end_plate.profile_top_mating": "윗면, 엔드 플레이트에 닿는 면",
+    "ui.end_plate.verdict_behind": "뒤쪽 구조",
+    "ui.end_plate.verdict_corner_radius": "모서리 반경",
+    "ui.end_plate.verdict_off": "부재 밖",
+    "ui.end_plate.verdict_root_radius": "루트 반경"
   },
   "ar": {
     "cmd.frame.end_plate.split": "تقسيم وصلة صفيحة طرفية",
@@ -51,7 +86,14 @@
     "ui.end_plate.mating_faces_strip": "أسطح التثبيت",
     "ui.end_plate.showing": "المعروض",
     "ui.end_plate.thickness_from_member": "{t} (من العضو)",
-    "ui.end_plate.two_walls": "جداران × {t}"
+    "ui.end_plate.two_walls": "جداران × {t}",
+    "ui.end_plate.make_type_one": "إنشاء {mark} لهذا الطرف…",
+    "ui.end_plate.make_type_other": "إنشاء {mark} لهذه الأطراف الـ {n}…",
+    "ui.end_plate.profile_top_mating": "الأعلى، مقابل لوح الطرف",
+    "ui.end_plate.verdict_behind": "هيكل خلفي",
+    "ui.end_plate.verdict_corner_radius": "نصف قطر الزاوية",
+    "ui.end_plate.verdict_off": "خارج العضو",
+    "ui.end_plate.verdict_root_radius": "نصف قطر الجذر"
   },
   "he": {
     "cmd.frame.end_plate.split": "פיצול חיבור לוח קצה",
@@ -60,7 +102,14 @@
     "ui.end_plate.mating_faces_strip": "משטחי חיבור",
     "ui.end_plate.showing": "מוצג",
     "ui.end_plate.thickness_from_member": "{t} (מהרכיב)",
-    "ui.end_plate.two_walls": "2 דפנות × {t}"
+    "ui.end_plate.two_walls": "2 דפנות × {t}",
+    "ui.end_plate.make_type_one": "יצירת {mark} לקצה זה…",
+    "ui.end_plate.make_type_other": "יצירת {mark} ל-{n} הקצוות האלה…",
+    "ui.end_plate.profile_top_mating": "עליון, צמוד ללוח הקצה",
+    "ui.end_plate.verdict_behind": "מבנה מאחור",
+    "ui.end_plate.verdict_corner_radius": "רדיוס פינה",
+    "ui.end_plate.verdict_off": "מחוץ לרכיב",
+    "ui.end_plate.verdict_root_radius": "רדיוס שורש"
   },
   "vi": {
     "cmd.frame.end_plate.split": "Tách liên kết tấm đầu",
@@ -69,7 +118,14 @@
     "ui.end_plate.mating_faces_strip": "Các mặt lắp ghép",
     "ui.end_plate.showing": "Đang hiển thị",
     "ui.end_plate.thickness_from_member": "{t} (theo thanh)",
-    "ui.end_plate.two_walls": "2 thành × {t}"
+    "ui.end_plate.two_walls": "2 thành × {t}",
+    "ui.end_plate.make_type_one": "Tạo {mark} cho đầu này…",
+    "ui.end_plate.make_type_other": "Tạo {mark} cho {n} đầu này…",
+    "ui.end_plate.profile_top_mating": "trên, áp vào bản đầu",
+    "ui.end_plate.verdict_behind": "kết cấu phía sau",
+    "ui.end_plate.verdict_corner_radius": "bán kính góc",
+    "ui.end_plate.verdict_off": "ngoài thanh",
+    "ui.end_plate.verdict_root_radius": "bán kính chân"
   },
   "fr": {
     "cmd.frame.end_plate.split": "Scinder l’assemblage par platine d’about",
@@ -78,6 +134,13 @@
     "ui.end_plate.mating_faces_strip": "Surfaces d’appui",
     "ui.end_plate.showing": "Affichage",
     "ui.end_plate.thickness_from_member": "{t} (de l’élément)",
-    "ui.end_plate.two_walls": "2 parois × {t}"
+    "ui.end_plate.two_walls": "2 parois × {t}",
+    "ui.end_plate.make_type_one": "Créer {mark} pour cette extrémité…",
+    "ui.end_plate.make_type_other": "Créer {mark} pour ces {n} extrémités…",
+    "ui.end_plate.profile_top_mating": "dessus, contre la platine d’about",
+    "ui.end_plate.verdict_behind": "structure derrière",
+    "ui.end_plate.verdict_corner_radius": "rayon d’angle",
+    "ui.end_plate.verdict_off": "hors de l’élément",
+    "ui.end_plate.verdict_root_radius": "congé de raccordement"
   }
 }

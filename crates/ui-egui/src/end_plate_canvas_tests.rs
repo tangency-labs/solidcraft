@@ -476,7 +476,7 @@ fn end_plate_sketch_draws_the_other_plates_holes_over_this_plates() {
     for (face, r, slot) in [(false, 9.0, 0.0), (true, 9.0, 20.0)] {
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let drawn = Drawn { params: &p, face, vals: &none(), vertical: false, marks: false };
+            let drawn = Drawn { params: &p, face, vals: &none(), vertical: false, marks: false, mating: None };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
         // This shape-only test has no renderer to consume the frame's font texture delta.
@@ -1587,4 +1587,134 @@ fn end_plate_edited_mating_surface_stays_off_after_face_plate_on_and_off() {
     h.frames_after_preview(5);
     assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
     assert_eq!(mating(&h), (false, false), "neither after OK");
+}
+
+// ---- Mating Surface: the Edit Plate window's Mating Faces strip and the member face ----
+
+/// Two kinds of mating face, as inspect gives them: a column flange two ends bolt to, its web
+/// behind (hole 1 on it), and a beam web one end bolts to, clear.
+fn mating_answer() -> Value {
+    json!([
+        {"label": "Column flange", "ends": [1, 2], "thickness": 11.0, "tube": false, "taper": false, "gap": 0.0,
+         "outline": [[[-100.0, -500.0], [100.0, -500.0], [100.0, 500.0], [-100.0, 500.0]]],
+         "lines": [{"from": [-120.0, 72.0], "to": [120.0, 72.0], "runs": [
+             {"at": 0.0, "verdict": "off"}, {"at": 0.0833, "verdict": "flat"}, {"at": 0.45, "verdict": "behind"},
+             {"at": 0.55, "verdict": "flat"}, {"at": 0.9167, "verdict": "off"}]}],
+         "holes": [{"state": "behind", "clearance": null}], "plate": ["flat"], "conflicts": 1},
+        {"label": "Beam web", "ends": [3], "thickness": 8.5, "tube": false, "taper": false, "gap": 0.0,
+         "outline": [], "lines": [], "holes": [{"state": "clear", "clearance": 26.5}], "plate": ["flat"], "conflicts": 0},
+    ])
+}
+
+/// An inspect reply of EP-1 on three ends with [`mating_answer`].
+fn mating_inspect() -> Value {
+    json!({"mark": "EP-1", "variant": "", "ends": [{"number": 1}, {"number": 2}, {"number": 3}], "mating": mating_answer()})
+}
+
+#[test]
+fn end_plate_mating_strip_has_one_chip_per_kind_with_counts() {
+    let inspect = mating_inspect();
+    let faces = mating_faces(Some(&inspect));
+    let chips: Vec<String> = faces.iter().map(chip_text).collect();
+    // The ends (×n), then the conflicts, or ✓ for none.
+    assert_eq!(chips, ["Column flange ×2  1", "Beam web ×1  ✓"]);
+    assert_eq!(faces[0].ends, [1, 2]);
+    // No Mating Surface: no strip.
+    assert!(mating_faces(Some(&json!({"mark": "EP-1", "mating": []}))).is_empty());
+    assert!(mating_faces(None).is_empty());
+}
+
+#[test]
+fn end_plate_split_button_shows_only_on_a_face_in_conflict() {
+    crate::i18n::install();
+    let inspect = mating_inspect();
+    // The flange is in conflict: its two ends can go to a new type.
+    let (ends, label) = split_offer(&inspect, 0, "EP-2").expect("the flange's button");
+    assert_eq!((ends, label.as_str()), (vec![1, 2], "Make EP-2 for these 2 ends…"));
+    // The web is clear: no button.
+    assert!(split_offer(&inspect, 1, "EP-2").is_none());
+    // One end in conflict says so.
+    let mut one = inspect.clone();
+    one["mating"][1]["conflicts"] = json!(2);
+    assert_eq!(split_offer(&one, 1, "EP-3").map(|o| o.1).as_deref(), Some("Make EP-3 for this end…"));
+    // Every end of the type on the face in conflict: nothing would stay, so no button.
+    let mut all = inspect.clone();
+    all["mating"] = json!([all["mating"][0].clone()]);
+    all["ends"] = json!([{"number": 1}, {"number": 2}]);
+    assert!(split_offer(&all, 0, "EP-2").is_none());
+    // A kind that isn't there: none.
+    assert!(split_offer(&inspect, 7, "EP-2").is_none());
+}
+
+#[test]
+fn end_plate_mating_holes_in_conflict_paint_red() {
+    let t = Tokens::get();
+    let view = View { scale: 1.0, pan: egui::vec2(200.0, 200.0) };
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0));
+    let mut p = params();
+    p["mating"] = json!({"hole": "22 mm", "slot": "0 mm", "hole_top": "0 mm", "hole_bottom": "0 mm"});
+    let reds = |state: &str| {
+        let kind = json!({"label": "Column flange", "ends": [1], "thickness": 11.0, "outline": [], "lines": [],
+                          "holes": [{"state": state, "clearance": null}], "plate": ["flat"], "conflicts": 0});
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: true, mating: Some(&kind) };
+            paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
+        });
+        // The hole's outline at the Mating Surface's Ø22, in the error red.
+        let h = Hole { x: 0.0, y: 72.0, vertical: false };
+        let centre = view.screen([h.x, h.y]);
+        out.shapes
+            .iter()
+            .filter(|c| match &c.shape {
+                Shape::Path(q) => {
+                    q.stroke.color == egui::epaint::ColorMode::Solid(t.error) && q.points.iter().all(|pt| ((pt.distance(centre)) - 11.0).abs() < 0.5)
+                }
+                _ => false,
+            })
+            .count()
+    };
+    assert_eq!(reds("on_root"), 1, "a hole on the root radius is red");
+    assert_eq!(reds("behind"), 1, "a hole on structure behind is red");
+    assert_eq!(reds("clear"), 0, "a clear hole is not");
+    assert_eq!(reds("shared"), 0, "a shared bolt is not");
+}
+
+/// The strip shows the preview's last answer: stepping through the kinds asks nothing again,
+/// and while the next answer is out (none yet, or a failed preview) the last one stays.
+#[test]
+fn end_plate_mating_window_keeps_the_last_answer_while_waiting() {
+    let mut h = editor();
+    open_window(&mut h);
+    if let Some(r) = h.app.preview.report.as_mut() {
+        r["mating"] = mating_answer();
+    }
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.canvas.mating = true;
+    }
+    h.frames(3);
+    assert!(h.widget("Column flange ×2  1").is_some(), "the flange's chip");
+    assert!(h.widget("Beam web ×1  ✓").is_some(), "the web's chip");
+    let cmds = |h: &crate::scenario::Harness| h.app.dialog.as_ref().and_then(|d| crate::dialogs::preview_commands(&h.app, d).ok());
+    let asked = cmds(&h);
+    // › shows the next kind; the preview's commands, and so its inspect, stay as they were.
+    let next = h.widget("›").expect("the next face arrow");
+    h.step(&json!({"click": next})).unwrap();
+    h.frames(2);
+    let shown = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::EndPlate(k)) => shown_kind(k),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(shown(&h), 1, "› shows the web");
+    assert_eq!(cmds(&h), asked, "stepping faces asks inspect nothing new");
+    // The answer is out (computing, or failed): the last one stays on screen.
+    h.app.preview.report = None;
+    h.frames(2);
+    assert!(h.widget("Beam web ×1  ✓").is_some(), "the last answer stays");
+    assert_eq!(shown(&h), 1);
+    // A hole moved: inspect is asked again (its commands change).
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.params["holes"] = json!([{"x": "5 mm", "y": "5 mm"}]);
+    }
+    assert_ne!(cmds(&h), asked, "a hole moved asks again");
 }
