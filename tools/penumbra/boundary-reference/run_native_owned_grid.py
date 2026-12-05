@@ -10,6 +10,7 @@ import struct
 import numpy as np
 
 from certified_bvh import CertifiedBvh
+from contact_conductor_reference import TEST_REFERENCE, TI_REFERENCE, contact_planes
 from optical_medium_distance import distance_words
 from owned_glass_exit import (_owned_start,certify_owned_absorption,certify_owned_exit,
                               certify_reflected_exit)
@@ -78,7 +79,8 @@ def fresnel_exit(incoming,normal,state,ior=1.52):
     return state,d/np.linalg.norm(d),0. if crosses else 1.,ior**2 if crosses else 1.
 
 
-def controlled_rough_draw(incoming, normal, state, ior, alpha):
+def controlled_rough_draw(incoming, normal, state, ior, alpha,
+                          n_values=(.24,.42,.71), k_values=(3.2,2.4,1.8)):
     """Independent f64 directional replay and Smith/complex-amplitude weight."""
     view = -np.asarray(incoming)
     normal = np.asarray(normal) / np.linalg.norm(normal)
@@ -108,7 +110,7 @@ def controlled_rough_draw(incoming, normal, state, ior, alpha):
     vh = min(1.,vh)
     g1 = 2./(1.+math.sqrt(1.+alpha**2*(1./min(1.,cosine)**2-1.)))
     energy=[]
-    for n,k in zip((.24,.42,.71),(3.2,2.4,1.8),strict=True):
+    for n,k in zip(n_values,k_values,strict=True):
         m = complex(n,k)/ior
         ct = cmath.sqrt(1.-(1.-vh*vh)/(m*m))
         rs = (vh-m*ct)/(vh+m*ct)
@@ -117,7 +119,8 @@ def controlled_rough_draw(incoming, normal, state, ior, alpha):
     return state,direction,energy
 
 
-def verify_second(samples,paths,geometry,expected,final,ids, *, ior=1.52, sigma=SIGMA):
+def verify_second(samples,paths,geometry,expected,final,ids, *, ior=1.52, sigma=SIGMA,
+                  material=None):
     live=[]
     counts=Counter()
     for i,sample in enumerate(samples):
@@ -132,7 +135,10 @@ def verify_second(samples,paths,geometry,expected,final,ids, *, ior=1.52, sigma=
         if mode==6:
             t=struct.unpack_from("<36f",geometry,144*proof.primitive)
             a,b,c=(np.array(t[j:j+3]) for j in (0,4,8))
-            state,d,gain=controlled_rough_draw(ray.direction,np.cross(b-a,c-a),state,ior,t[7])
+            if material is None or t[7] != material[3]:
+                raise ValueError("proof names a different rough material")
+            state,d,gain=controlled_rough_draw(ray.direction,np.cross(b-a,c-a),state,ior,t[7],
+                                                material[:3],material[4:7])
             owner=1.
             counts["controlled-rough-null" if d is None else "controlled-rough-support-reflection"]+=1
         elif mode==3:
@@ -209,9 +215,22 @@ def check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sig
     return {f"rough-return-{key}":value for key,value in counts.items()}
 
 
-def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, sigma=SIGMA, rough_support=False, follow_return=False):
+def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, sigma=SIGMA, rough_support=False, follow_return=False, packed_material=None):
     corrupt_return = corrupt=="stale-rough-return"
+    wrong_finish = corrupt=="wrong-finish"
     samples,body=request(source,(0,0,12,10),ordinal,geometry,tree)
+    material=None
+    if rough_support:
+        if packed_material is None or len(packed_material)!=32:
+            raise ValueError("rough contact needs a full explicit material packet")
+        material=struct.unpack("<8f",packed_material)
+        # Camera.optical[0].planes[2..4], same packet as RoughBondConductor.
+        # This is fixed input for a diagnostic with no analytic optical box.
+        body=body[:240]+packed_material+body[272:]
+        if wrong_finish:
+            only_test=bytearray(body)
+            struct.pack_into("<f",only_test,252,material[3]*.5)
+            body=bytes(only_test)
     n=len(samples)
     base_len=2*n*PATH_BYTES+4*(1+n)
     bank=16+32*CAP
@@ -225,7 +244,7 @@ def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, si
         _,paths=verify_bounce(samples,layout,base,kinds,shaded+count+queue,ior=ior,sigma=sigma)
         parked=read_exact(p.stdout,bank)
         answers,expected=exact_answers(samples,layout,base,paths,parked,rough_support)
-        if corrupt is not None and not corrupt_return:
+        if corrupt is not None and not (corrupt_return or wrong_finish):
             if len(expected)<2: raise ValueError("control does not exercise a mixed reply")
             # Invalidate the last reply; earlier valid slots must not be used.
             pos=128*max(expected)
@@ -238,6 +257,8 @@ def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, si
                 struct.pack_into("<I",answers,pos+92,0)
             else:
                 raise ValueError("unknown corrupt reply control")
+        if wrong_finish and not any(mode==6 for _,_,mode,_ in expected.values()):
+            raise ValueError("material refusal control needs an actual support hit")
         p.stdin.write(answers)
         p.stdin.flush()
         claimed=read_exact(p.stdout,bank)
@@ -251,7 +272,7 @@ def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, si
         final=read_exact(p.stdout,n*PATH_BYTES)
         count=struct.unpack("<I",read_exact(p.stdout,4))[0]
         ids=struct.unpack(f"<{count}I",read_exact(p.stdout,4*count))
-        counts=verify_second(samples,paths,geometry,expected,final,ids,ior=ior,sigma=sigma)
+        counts=verify_second(samples,paths,geometry,expected,final,ids,ior=ior,sigma=sigma,material=material)
         if follow_return:
             counts.update(check_rough_return(samples,layout,geometry,expected,final,ids,p,bank,ior,sigma,corrupt_return))
         if p.communicate(timeout=10)[0] or p.returncode:
@@ -266,20 +287,22 @@ if __name__=="__main__":
     p.add_argument("support",type=Path)
     p.add_argument("--glass-ior",type=float,default=1.52)
     p.add_argument("--glass-extinction",type=float,nargs=3,default=SIGMA)
-    p.add_argument("--support-roughness",type=float,help="controlled rough conductor; explicit n/k are synthetic")
+    p.add_argument("--support-roughness",type=float,help="perceptual roughness from the separately checked finish")
+    p.add_argument("--support-model",choices=(TEST_REFERENCE,TI_REFERENCE),default=TEST_REFERENCE)
     p.add_argument("--follow-rough-return",action="store_true")
     p.add_argument("--ordinals",type=int,nargs="+",default=[0,7])
     args=p.parse_args()
-    if args.support_roughness is not None and not 0.02 <= args.support_roughness <= 1.:
-        p.error("support roughness must be within [0.02,1]")
+    if args.support_roughness is not None and not 0.1 <= args.support_roughness <= 1.:
+        p.error("support roughness must be within [0.1,1]")
     if any(not 0<=value<2**32 for value in args.ordinals) or len(args.ordinals)>32:
         p.error("invalid or unbounded sample ordinals")
     if args.follow_rough_return and args.support_roughness is None:
         p.error("rough return requires an explicit support roughness")
-    optics=dict(ior=args.glass_ior,sigma=args.glass_extinction)
+    material=contact_planes(args.support_model,args.support_roughness) if args.support_roughness is not None else None
+    optics=dict(ior=args.glass_ior,sigma=args.glass_extinction,packed_material=material)
     glass,opaque=read_mesh(args.glass),read_mesh(args.support)
     for reverse in (False,True):
-        geometry,tree=snapshot(glass,opaque,reverse,**optics)
+        geometry,tree=snapshot(glass,opaque,reverse,ior=args.glass_ior,sigma=args.glass_extinction)
         if args.support_roughness is not None:
             g=bytearray(geometry)
             for pos in range(0,len(g),144):
@@ -291,11 +314,20 @@ if __name__=="__main__":
         source=fitted(glass,opaque,True,"sobol")
         for ordinal in args.ordinals:
             counts=launch(args.executable,source,ordinal,geometry,tree,layout,**optics,rough_support=args.support_roughness is not None,follow_return=args.follow_rough_return)
-            print(json.dumps({"reverse":reverse,"ordinal":ordinal,"counts":dict(counts)}),flush=True)
+            report={"reverse":reverse,"ordinal":ordinal,"counts":dict(counts)}
+            if material is not None:
+                report["controlled_support_model"]=args.support_model
+            print(json.dumps(report),flush=True)
         for corrupt in ("stale","wrong-pixel","zero-travel"):
             if launch(args.executable,source,0,geometry,tree,layout,corrupt=corrupt,**optics,rough_support=args.support_roughness is not None):
                 raise ValueError("corrupt witness cannot produce a qualified output")
             print(f"{corrupt} final answer rejected atomically",flush=True)
+        if material is not None:
+            rejected=launch(args.executable,source,7,geometry,tree,layout,
+                            corrupt="wrong-finish",rough_support=True,**optics)
+            if rejected:
+                raise ValueError("a materially different reply cannot shade")
+            print("mismatched material roughness rejected atomically",flush=True)
         if args.follow_rough_return:
             rejected=launch(args.executable,source,7,geometry,tree,layout,
                             corrupt="stale-rough-return",rough_support=True,follow_return=True,**optics)

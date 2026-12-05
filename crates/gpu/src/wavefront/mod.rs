@@ -245,6 +245,28 @@ impl RoughBondConductor {
         })
     }
 
+    /// Bind supplied optical indices to an authored homogeneous bulk finish.
+    /// No air-RGB conversion or silent substitution of another roughness.
+    pub fn from_bulk_finish(surface: OpaqueSurface, eta: [f32; 3], extinction: [f32; 3]) -> Result<Self> {
+        if surface.metallic() != 1.0 || surface.clear_coat().is_some() || surface.has_flakes()
+            || surface.metal_energy_compensation()
+        {
+            return Err(invalid("Penumbra rough bond needs a full uncoated bulk conductor without flakes or a residual lobe"));
+        }
+        let roughness = surface.roughness();
+        Self::new(eta, extinction, (roughness * roughness) as f32)
+    }
+
+    fn accepts_bulk_finish(self, surface: OpaqueSurface) -> Result<()> {
+        let captured = Self::from_bulk_finish(
+            surface, self.eta.map(f32::from_bits), self.extinction.map(f32::from_bits),
+        )?;
+        if self != captured {
+            return Err(invalid("Penumbra rough bond material alpha differs from the authored finish"));
+        }
+        Ok(())
+    }
+
     fn gpu_planes(self) -> [[f32; 4]; 2] {
         let [n0, n1, n2] = self.eta.map(f32::from_bits);
         let [k0, k1, k2] = self.extinction.map(f32::from_bits);
@@ -1783,12 +1805,18 @@ impl Executor {
             if self.workload.ideal_crossing() && (scene.meshes.len()!=2 || o.lighting.is_none()) {
                 return Err(invalid("Penumbra crossing fixture requires both boxes and explicit environment lighting"));
             }
-            if scene.meshes.iter().filter(|b|b.transmission.is_some()).count()!=1
-                || scene.meshes.iter().any(|b| b.mesh.triangles.len()!=12 || b.opacity!=1.0 || !b.faces.is_empty()
-                || if let Some(t)=b.transmission {
-                    t.model().is_some() || t.shadow_transmission()
-                } else {b.color!=[0;3] || b.surface.is_some()}) {
-                return Err(scene_error("Penumbra absorber fixture needs one polished glass box and at most one ideal-black box"));
+            if scene.meshes.iter().filter(|b| b.transmission.is_some()).count() != 1
+                || scene.meshes.iter().any(|b| b.mesh.triangles.len() != 12 || b.opacity != 1.0 || !b.faces.is_empty())
+            {
+                return Err(scene_error("Penumbra contact fixture needs a polished glass box and at most one exact opaque support"));
+            }
+            for body in &scene.meshes {
+                match (body.transmission, body.surface, self.workload) {
+                    (Some(glass), _, _) if glass.model().is_none() && !glass.shadow_transmission() => {}
+                    (None, Some(surface), Workload::RoughBondedContact(material)) => material.accepts_bulk_finish(surface)?,
+                    (None, None, _) if body.color == [0; 3] => {} // legacy controlled black fixture
+                    _ => return Err(scene_error("Penumbra contact fixture cannot certify this glass or opaque finish")),
+                }
             }
         }
         if self.workload == Workload::CombinedOpticalPlacement {

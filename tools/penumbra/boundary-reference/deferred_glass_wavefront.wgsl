@@ -291,6 +291,14 @@ fn glass_geometry_agrees(a: GlassAnswer, direction: vec3<f32>, source: Triangle,
            glass_plane_covers(origin,source) && glass_plane_covers(point,exit_face);
 }
 
+fn valid_rough_capture(t: Triangle) -> bool {
+    let n_alpha = camera.optical[0].planes[2];
+    let k = camera.optical[0].planes[3];
+    return all(n_alpha.xyz >= vec3(.01)) && all(n_alpha.xyz <= vec3(12.0)) &&
+           all(k.xyz >= vec3(.01)) && all(k.xyz <= vec3(20.0)) && k.w == 0.0 &&
+           n_alpha.w >= .01 && n_alpha.w <= 1.0 && n_alpha.w == t.b.w;
+}
+
 fn valid_glass_answer(i: u32) -> bool {
     let parked = glass_handoff.pending[i];
     let answer = glass_handoff.answers[i];
@@ -326,7 +334,7 @@ fn valid_glass_answer(i: u32) -> bool {
         if any(t.glass != vec4(0.0)) || any(t.brush != vec4(0.0)) ||
            t.a.w == ray.medium.w || t.a.w <= 0.0 || facing >= 0.0 ||
            any(t.color.xyz != vec3(0.0)) || t.color.w != 0.0 ||
-           (rough_support && !(t.b.w > 0.0 && t.b.w <= 1.0)) { return false; }
+           (rough_support && !valid_rough_capture(t)) { return false; }
     }
     if answer.proved == 1u {
         if answer.hit_hi.w != 0.0 { return false; }
@@ -391,13 +399,15 @@ fn deferred_support(i: u32, ray: Ray) -> bool {
         var direction = reflect(ray.d.xyz,normal);
         var energy = vec3(0.0);
         if a.proved == 6u {
-            // Use the ordinary renderer's single-scatter conductor sampler
-            // with explicit fixture n/k and authored roughness. The host
-            // proof names geometry and travel, not the sampled lobe.
+            // Reuse the ordinary conductor sampler and the same two
+            // material planes as the explicit inset-bond executor. The
+            // event reply names geometry and travel, not the material.
             var rng = ray.state.x;
             let u = random(&rng);
             let v = random(&rng);
-            let rough = rough_conductor_draw(normal,-ray.d.xyz,incident_ior,t.b.w,n,k,vec2(u,v));
+            let n_alpha = camera.optical[0].planes[2];
+            let material_k = camera.optical[0].planes[3].xyz;
+            let rough = rough_conductor_draw(normal,-ray.d.xyz,incident_ior,n_alpha.w,n_alpha.xyz,material_k,vec2(u,v));
             stopped.state.x = rng;
             direction = rough.direction;
             energy = rough.weight;

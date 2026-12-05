@@ -112,3 +112,38 @@ The 294-test boundary suite passed with one skip. This is a real fix in
 the shared wavefront shader for the reproduced entry failure, not a
 claim that the scene now clears general support-contact admission or
 that the full Opus V image has rendered.
+
+## Measured titanium reference and authored bulk finish
+
+The explicit conductor packet now carries absolute n and k plus the
+GGX alpha from the nominated finish. Opus's CAD appearance stores
+perceptual roughness 0.53, not the metal's complex refractive index.
+The reference option interpolates the room-temperature polycrystalline
+titanium measurements at the same C, d and F wavelengths as the
+three-channel optics fixture. See [Johnson and Christy, Phys. Rev. B
+9 (1974)](https://doi.org/10.1103/PhysRevB.9.5056) and the [CC0 data
+transcription](https://github.com/polyanskiy/refractiveindex.info-database/blob/master/database/data/main/Ti/nk/Johnson.yml).
+This is a three-wavelength thin-film measurement reference, not a
+claim about the alloy, oxide, or coating of the saved prop. It is
+chosen explicitly, never inferred from the body name or artistic RGB.
+
+The same descriptor layout now works in the native certified inset-box
+contact executor with a real authored opaque bulk finish rather than
+only an ideal-black geometry tag. It binds the existing roughness and
+refuses a mismatch, a partial metal, a coating, flakes or an
+unsupported residual lobe. The 48×40 native reference rendered at 16
+samples on Radeon and llvmpipe. EXRs were byte-identical across mesh
+reordering per backend; between backends the maximum linear RGB
+difference was 2.98e-7 and alpha was exact. A changed roughness was
+rejected before dispatch. These images show the certified inset fixture
+only, not Opus V.
+
+In the retained real toroid/cradle diagnostic, the measured reference
+ran through the seven-ordinal test on both backends and both packing
+orders: 145 second events and eight proved rough returns per
+combination. A different roughness in the uniform while reusing the
+same contact proof correctly refuses the entire batch. The ordinary
+interpenetrating-mesh guard remains enabled: the next step is to
+bind the authorized material to the exact stable support occurrence
+and route the certified interpenetrating events through the tiled
+executor. No replacement material was saved into Opus V.

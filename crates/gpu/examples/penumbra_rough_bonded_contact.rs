@@ -219,6 +219,61 @@ fn brass_reference(out: &Path) -> R<()> {
     Ok(())
 }
 
+// Native render gate for a documented opt-in reference. Its geometry is the
+// certified inset-box fixture, not the authored Opus contact pair.
+fn bulk_finish_reference(out: &Path) -> R<()> {
+    fs::create_dir(out)?;
+    let eta = [2.7541554, 2.6111236, 2.3442123];
+    let extinction = [3.8322072, 3.6022472, 3.1544778];
+    let finish = OpaqueSurface::new(Vec3::new(0.52, 0.53, 0.55), 1.0, 0.53, 1.5)?;
+    let material = wavefront::RoughBondConductor::from_bulk_finish(finish, eta, extinction)?;
+    let host = wavefront::rough_bonded_contact_benchmark_host(material)?;
+    let mut support = cuboid([-7., 8., -5.], [7., 12., 5.], [170, 172, 176]);
+    support.surface = Some(finish);
+    let req: ImageRequest = serde_json::from_value(json!({
+        "width":48,"height":40,"transparent_background":false,"background":[24,29,39],
+        "camera":{"target":[0,0,0],"yaw":0.0,"pitch":0.0,"distance":84.0,"fov":0.12}
+    }))?;
+    let opt: JobOptions = serde_json::from_value(json!({
+        "samples":16,"seed":37,"max_depth":12,"linear_exr":true,
+        "lighting":{"environment":[0.85,0.88,0.92]}
+    }))?;
+    let mut changed = support.clone();
+    changed.surface = Some(OpaqueSurface::new(
+        Vec3::new(0.52, 0.53, 0.55),
+        1.0,
+        0.61,
+        1.5,
+    )?);
+    reject(
+        &host,
+        scene(Some(changed), false, 1.54, true)?,
+        &req,
+        opt,
+        "differs from the authored finish",
+    )?;
+    let first = capture(
+        &host,
+        out,
+        1,
+        "bulk-finish-reference",
+        scene(Some(support.clone()), false, 1.54, true)?,
+        &req,
+        opt,
+    )?;
+    let reverse = capture(
+        &host,
+        out,
+        2,
+        "bulk-finish-reordered",
+        scene(Some(support), true, 1.54, true)?,
+        &req,
+        opt,
+    )?;
+    assert_eq!(first, reverse);
+    Ok(())
+}
+
 fn main() -> R<()> {
     let arg = std::env::args_os()
         .nth(1)
@@ -229,6 +284,12 @@ fn main() -> R<()> {
         .is_some_and(|v| v == "--brass-reference")
     {
         return brass_reference(out);
+    }
+    if std::env::args_os()
+        .nth(2)
+        .is_some_and(|v| v == "--bulk-finish-reference")
+    {
+        return bulk_finish_reference(out);
     }
     fs::create_dir(out)?;
     let bonded = cuboid([-7., 8., -5.], [7., 12., 5.], [0; 3]);
@@ -379,6 +440,30 @@ fn main() -> R<()> {
 #[cfg(test)]
 mod tests {
     use solidcraft_gpu::wavefront::RoughBondConductor;
+
+    #[test]
+    fn bulk_finish_keeps_roughness_and_rejects_unqualified_layers() {
+        use solidcraft_kernel_api::Vec3;
+        use solidcraft_viewport::surface::OpaqueSurface;
+        let surface = OpaqueSurface::new(Vec3::new(0.4, 0.5, 0.6), 1.0, 0.53, 1.5).unwrap();
+        let eta = [2.75, 2.61, 2.34];
+        let k = [3.83, 3.60, 3.15];
+        let material = RoughBondConductor::from_bulk_finish(surface, eta, k).unwrap();
+        assert_eq!(
+            material,
+            RoughBondConductor::new(eta, k, (0.53f64 * 0.53) as f32).unwrap()
+        );
+        assert!(
+            RoughBondConductor::from_bulk_finish(
+                surface.with_metal_energy_compensation(true),
+                eta,
+                k
+            )
+            .is_err()
+        );
+        let mixed = OpaqueSurface::new(Vec3::new(0.4, 0.5, 0.6), 0.95, 0.53, 1.5).unwrap();
+        assert!(RoughBondConductor::from_bulk_finish(mixed, eta, k).is_err());
+    }
 
     #[test]
     fn rejects_nonfinite_nonphysical_and_unqualified_parameter_values() {
