@@ -885,7 +885,12 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             NAME => {
                 // Keep long identifiers readable (#8533) without stacking the cell's own tooltip.
                 let shown = if r.unnamed.is_some() { tr!("parameters.redesign.unnamed_driven") } else { r.name.as_str() };
-                let response = ui_kit::name_cell_with_hint(ui, shown, false, solidcraft_ui_text::tr_label("Double-click to rename"));
+                // The comment says what the parameter is for, so it comes before the rename hint (#26577).
+                let rename = solidcraft_ui_text::tr_label("Double-click to rename");
+                let comment = self.d.comments.get(&r.name).unwrap_or(&r.comment).trim();
+                let hint =
+                    if comment.is_empty() { std::borrow::Cow::Borrowed(rename) } else { std::borrow::Cow::Owned(format!("{comment}\n{rename}")) };
+                let response = ui_kit::name_cell_with_hint(ui, shown, false, &hint);
                 crate::scenario::publish_handle(&format!("param:name:{}", r.name), response.rect.center());
                 Some(response)
             }
@@ -2523,6 +2528,41 @@ mod tests {
                 assert!(h.app.params.as_ref().unwrap().renaming.is_some(), "the name still renames by double-click");
             }
         }
+    }
+
+    /// #26577: resting on a name shows the parameter's comment above the rename hint.
+    #[test]
+    fn a_parameter_name_tooltip_shows_the_comment() {
+        fn text_in(shape: &egui::Shape, within: egui::Rect, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) if within.contains(text.pos) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| text_in(shape, within, texts)),
+                _ => {}
+            }
+        }
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name":"rip","expression":"140 mm","comment":"Height of the rip"})).unwrap();
+        h.step(&json!({"start":"parameters.change"})).unwrap();
+        h.frames(6);
+        let at = crate::scenario::handle_at("param:name:rip").unwrap();
+        h.step(&json!({"move":[at.x,at.y]})).unwrap();
+        h.frames(90);
+        let tooltips: Vec<_> = h.ctx.memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|layer| layer.order == egui::Order::Tooltip)
+                .filter_map(|layer| m.area_rect(layer.id))
+                .collect()
+        });
+        assert_eq!(tooltips.len(), 1);
+        let mut texts = Vec::new();
+        for shape in &h.shapes {
+            text_in(&shape.shape, tooltips[0], &mut texts);
+        }
+        let hint = solidcraft_ui_text::tr_label("Double-click to rename");
+        assert_eq!(texts.last(), Some(&format!("Height of the rip\n{hint}")));
     }
 
     /// #25751: hovering a parameter value cell (with or without a unit, and in the new-parameter
