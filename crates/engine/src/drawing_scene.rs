@@ -1807,13 +1807,14 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
         return (Vec::new(), false);
     }
     let fonts = PaperFonts::new(&lettering.font, &lettering.language, wait);
+    let cap_mm = crate::drawing_note_paper::label_cap_mm(d.gdt_standard_in_use());
     let mut pending = false;
     let mut set = |(view, text, offset): (u64, String, Option<Vec2>)| {
-        let (paper, half) = crate::drawing_note_paper::label_group(view, &text, &fonts);
+        let (paper, half) = crate::drawing_note_paper::label_group(view, &text, cap_mm, &fonts);
         pending |= paper.pending;
-        let mark = detail_mark(d, view, &fonts);
+        let mark = detail_mark(d, view, cap_mm, &fonts);
         pending |= mark.as_ref().is_some_and(|(_, waits)| *waits);
-        let cut = section_cut(d, view, &fonts);
+        let cut = section_cut(d, view, cap_mm, &fonts);
         pending |= cut.as_ref().is_some_and(|(_, waits)| *waits);
         SetLabel {
             view,
@@ -1830,14 +1831,14 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
     (labels, pending)
 }
 
-/// Detail view `view`'s mark on its parent, its letter set in `fonts`, and whether that text waits
-/// for a font: none for any other view, or one whose letter isn't shown.
-fn detail_mark(d: &Drawing, view: u64, fonts: &PaperFonts) -> Option<(DetailMark, bool)> {
+/// Detail view `view`'s mark on its parent, its letter set in `fonts` at `cap_mm`, and whether
+/// that text waits for a font: none for any other view, or one whose letter isn't shown.
+fn detail_mark(d: &Drawing, view: u64, cap_mm: f64, fonts: &PaperFonts) -> Option<(DetailMark, bool)> {
     let record = d.view(view)?;
     let ViewKind::Detail { parent, boundary } = &record.kind else { return None };
     let label = record.label.as_ref().filter(|label| label.shown && label.show_letter)?;
     let resolved = d.resolve_view(view).ok()?;
-    let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, fonts);
+    let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, cap_mm, fonts);
     let mark = DetailMark {
         parent: *parent,
         boundary: boundary.geometry().ok()?,
@@ -1850,14 +1851,14 @@ fn detail_mark(d: &Drawing, view: u64, fonts: &PaperFonts) -> Option<(DetailMark
     Some((mark, paper.pending))
 }
 
-/// Section view `view`'s cutting line on its parent, its letter set in `fonts`, and whether that text
-/// waits for a font: none for any other view, or one whose letter isn't shown.
-fn section_cut(d: &Drawing, view: u64, fonts: &PaperFonts) -> Option<(SectionCut, bool)> {
+/// Section view `view`'s cutting line on its parent, its letter set in `fonts` at `cap_mm`, and
+/// whether that text waits for a font: none for any other view, or one whose letter isn't shown.
+fn section_cut(d: &Drawing, view: u64, cap_mm: f64, fonts: &PaperFonts) -> Option<(SectionCut, bool)> {
     let record = d.view(view)?;
     let ViewKind::Section { parent, line } = &record.kind else { return None };
     let label = record.label.as_ref().filter(|label| label.shown && label.show_letter)?;
     let resolved = d.resolve_view(view).ok()?;
-    let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, fonts);
+    let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, cap_mm, fonts);
     let cut =
         SectionCut { parent: *parent, line: line.clone(), line_group: resolved.line_group.value, letter: paper.group, fonts: paper.fonts, half };
     Some((cut, paper.pending))
