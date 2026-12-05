@@ -4506,6 +4506,99 @@ fn the_tangent_chain_runs_round_the_slot() {
     assert_eq!(chain(&[], 0.01), Err(Error::Argument));
 }
 
+/// tangency-labs/solidcore#3540: a stadium, two half circles of radius `R` 5 joined by flat
+/// sides `l` long, extruded 10, its top rim rounded 0.5 as one tangent chain. Each flat side
+/// is a plane strip tangent to both arcs: it lies within `l^2 / 2R` of the arc's cylinder it
+/// leaves, 1e-7 at `l` 0.001. From 0.005 down the cleanup before the blend took the strip at
+/// one side for a split of the cylinder and merged the two faces, so that side's round became
+/// a piece of the arc's torus swept 0.01 degrees, whose net the record could not read back.
+/// At 0.005 the blend refused instead. Both flat sides stay planes, each with its own round.
+/// The block's 6 faces, 12 edges and 8 vertices gain a face per rounded rim edge (10); each
+/// rim edge becomes the round's two edges and each rim vertex two vertices with an edge
+/// across the round between them (12 + 4 + 4 = 20 edges, 4 + 8 = 12 vertices, one shell).
+///
+/// The volume: the stadium's `10 (pi R^2 + 2 R l)` less the round's section
+/// `s = r^2 (1 - pi/4)` along the two flat sides, `2 l s`, and by Pappus round the half
+/// circles, whose section's centroid lies `r (10 - 3 pi) / (12 - 3 pi)` in from the rim:
+/// `2 pi (R - r (10 - 3 pi) / (12 - 3 pi)) s`.
+#[test]
+fn a_stadium_with_sliver_sides_rounds_its_rim_and_keeps_its_flat_sides() {
+    use solidcore_record::brep::Surface as RecordSurface;
+    all_fixes();
+    let (big, r) = (5.0_f64, 0.5_f64);
+    for l in [0.01, 0.005, 0.001, 0.0005, 0.0001] {
+        let profile = [
+            Curve::Arc {
+                center: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: big,
+                start: PI / 2.0,
+                end: 1.5 * PI,
+            },
+            Curve::Line {
+                start: [0.0, -big, 0.0],
+                end: [l, -big, 0.0],
+            },
+            Curve::Arc {
+                center: [l, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: big,
+                start: -PI / 2.0,
+                end: PI / 2.0,
+            },
+            Curve::Line {
+                start: [l, big, 0.0],
+                end: [0.0, big, 0.0],
+            },
+        ];
+        let b = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let pick = edge_at(&b, [-big, 0.0, 10.0]);
+        let chain = tangent_chain(&b, None, &[pick], &[], HALF_DEGREE).unwrap();
+        assert_eq!(chain.members.len(), 4, "l {l}: {chain:?}");
+        let made = blend(&b, Blend::Round, &chain.members, &[r], &[], Corners::Filled);
+        assert!(made.is_ok(), "l {l}: {made:?}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "l {l}");
+        let s = r * r * (1.0 - PI / 4.0);
+        let inset = r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+        let want =
+            10.0 * (PI * big * big + 2.0 * big * l) - 2.0 * l * s - 2.0 * PI * (big - inset) * s;
+        let v = volume(&b);
+        assert!(rel(v, want) < 1e-9, "l {l}: volume {v}, closed form {want}");
+        // top, bottom, the two flat sides and the two half cylinders, and the round's four
+        // pieces; the planes are the top, the bottom and both flat sides
+        let record = b.to_record().unwrap().0;
+        let planes = record
+            .faces
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.surface,
+                    RecordSurface::Plane { .. } | RecordSurface::PlaneThrough { .. }
+                )
+            })
+            .count();
+        let counts = (
+            record.faces.len(),
+            record.edges.len(),
+            record.vertices.len(),
+            record.shells.len(),
+        );
+        assert_eq!((counts, planes), ((10, 20, 12, 1), 4), "l {l}");
+        let back = Body::from_record(&record, true);
+        assert!(back.is_ok(), "l {l}: read back: {:?}", back.err());
+    }
+}
+
 /// A plate with a through slot 1.8 wide: its small end arc (radius 0.9) and the straight
 /// next to it, both on the top face, take a 1 mm chamfer together. SolidCraft #22092: the
 /// chamfer is wider than the slot is half-wide and the bands meet on the arc's tangent
@@ -11089,6 +11182,56 @@ fn delete_fillet_chain_takes_a_round_off_where_its_end_is_tangent_to_the_cylinde
         let (v, want) = (back.volume(1e-10).unwrap(), sharp + round);
         assert!(rel(v, want) < 1e-9, "face {pick}: {v} {want}");
     }
+}
+
+/// SolidCraft: Delete Face on two separate rounds picked together. The cylinder of radius
+/// 12.5 about the z axis runs from z = -5 to 25, the box from x = -50 to the axis, 24 wide
+/// (its sides at y = ±12, so they cut the cylinder) and 18 high, and the arcs where its top and
+/// its bottom meet the cylinder are rounded 3. The two rounds share no edge: each was taken off
+/// alone, but picked together they were read as one chain and refused (`NotOneTangentChain`,
+/// which SolidCraft showed as "select all the round faces").
+///
+/// Expected: both go, one closed, valid solid with the sharp body's closed-form volume: the
+/// cylinder and the box less what they share, the part of the cylinder's disc between the
+/// sides on the box's side of the axis, `a sqrt(R² - a²) + R² asin(a / R)` for the half width
+/// `a` = 12, over the box's height.
+#[test]
+fn delete_fillet_chain_takes_separate_rounds_off_together() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let (big, half, r, top) = (12.5_f64, 12.0_f64, 3.0, 18.0);
+    let cylinder = make_cylinder([0.0, 0.0, -5.0], big, 30.0).unwrap();
+    let block = make_box([-50.0, -half, 0.0], [50.0, 2.0 * half, top]).unwrap();
+    let b = solidcore_ops::boolean::boolean(cylinder, block, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let edges = [
+        nearest_edge(&b, [-big, 0.0, top]),
+        nearest_edge(&b, [-big, 0.0, 0.0]),
+    ];
+    assert_ne!(edges[0], edges[1]);
+    blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled).unwrap();
+    let shared = half * (big * big - half * half).sqrt() + big * big * det::asin(half / big);
+    let sharp = PI * big * big * 30.0 + 50.0 * 2.0 * half * top - shared * top;
+    let (record, order) = b.to_record().unwrap();
+    let rounds: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| {
+            !matches!(
+                record.faces[i].surface,
+                S::Plane { .. } | S::PlaneThrough { .. } | S::Cylinder { .. }
+            )
+        })
+        .collect();
+    assert_eq!(rounds.len(), 2, "{rounds:?}");
+    let removed = blend::delete_fillet_chain(&b, &order, &rounds)
+        .unwrap()
+        .expect("two removable rounds");
+    let (back, _) = Body::from_record(&removed.record, true).unwrap();
+    let report = back.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(back.is_manifold_solid().unwrap());
+    let (v, want) = (back.volume(1e-10).unwrap(), sharp);
+    assert!(rel(v, want) < 1e-9, "{v} {want}");
 }
 
 /// The record faces of `b` that `keep` takes, with the record and its order.

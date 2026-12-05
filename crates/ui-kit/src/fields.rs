@@ -2809,7 +2809,17 @@ pub fn number_fields<T: egui::emath::Numeric>(
 /// as a sum of numbers (`relative_number`).
 /// Tokens: scope control/font tokens. Values are caller data.
 pub fn track_number(ui: &mut Ui, value: &mut f64, speed: f64, decimals: usize) -> Response {
-    let now = *value;
+    // The field reads its text at every key and once more on the frame after Enter, so a sign
+    // ("+30") counts from the value the edit began with, kept while the field has the keyboard,
+    // not from the value an earlier reading already moved it to.
+    let id = ui.next_auto_id();
+    let start = id.with("track_number_start");
+    let now = ui.data(|d| d.get_temp::<f64>(start)).unwrap_or(*value);
+    if ui.memory(|m| m.has_focus(id)) {
+        ui.data_mut(|d| d.insert_temp(start, now));
+    } else {
+        ui.data_mut(|d| d.remove_temp::<f64>(start));
+    }
     let response = super::add_plain_number(ui, egui::DragValue::new(value).speed(speed).fixed_decimals(decimals), move |s| relative_number(s, now));
     Tokens::get().input_bevel(ui, &response);
     super::layout::publish_geometry(ui, &response);
