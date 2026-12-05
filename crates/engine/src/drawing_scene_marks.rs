@@ -22,7 +22,13 @@ use crate::{Result, Session};
 const AUTO_OVERSHOOT_MM: f64 = 2.0;
 
 fn view_line_group(drawing: &Drawing, view: u64) -> LineGroup {
-    drawing.resolve_view(view).map_or(drawing.line_group, |resolved| resolved.line_group.value)
+    drawing.resolve_view(view).map(|resolved| resolved.line_group.value).unwrap_or_else(|_| {
+        drawing
+            .view(view)
+            .and_then(|v| drawing.sheets.iter().find(|sheet| sheet.id == v.sheet))
+            .and_then(|sheet| sheet.line_group)
+            .unwrap_or(drawing.line_group)
+    })
 }
 fn apart_why(apart: &str) -> String {
     format!("not supported yet: automatic centre marks on {apart}")
@@ -65,16 +71,18 @@ pub(super) fn groups(
     let resolved = s.doc.resolve_centre_marks(&s.model, drawing, &wanted);
     let wanted_lines: Vec<_> = lines.iter().map(|line| line.id).collect();
     let resolved_lines = s.doc.resolve_centre_lines(&s.model, drawing, &wanted_lines);
+    let view_info: BTreeMap<u64, (Option<&'static str>, LineGroup)> =
+        frames.keys().map(|&id| (id, (crate::drawing_view::unsupported_centre_view(drawing, id), view_line_group(drawing, id)))).collect();
     let mut groups = gdt;
     for (i, mark) in marks.into_iter().enumerate() {
-        let result = if let Some(apart) = crate::drawing_view::unsupported_centre_view(drawing, mark.view) {
+        let (apart, line_group) = view_info.get(&mark.view).copied().unwrap_or((None, drawing.line_group));
+        let result = if let Some(apart) = apart {
             Err(format!("centre annotations on {apart} are not supported yet"))
         } else {
             match (frames.get(&mark.view), &resolved) {
                 (Some((frame, at)), Ok(found)) => match found.get(i) {
                     Some(found) => match (found.centre, found.radius_mm) {
                         (Some(centre), Some(radius)) => {
-                            let line_group = view_line_group(drawing, mark.view);
                             group(mark.id, frame.to_paper(centre) + *at, radius * frame.scale().factor(), mark.overshoot_mm, line_group)
                                 .map_err(|e| e.to_string())
                         }
@@ -93,14 +101,14 @@ pub(super) fn groups(
         groups.push(Mark { object: mark.id, view: mark.view, kind: ObjectKind::CentreMark, group, why });
     }
     for (i, line) in lines.into_iter().enumerate() {
-        let result = if let Some(apart) = crate::drawing_view::unsupported_centre_view(drawing, line.view) {
+        let (apart, line_group) = view_info.get(&line.view).copied().unwrap_or((None, drawing.line_group));
+        let result = if let Some(apart) = apart {
             Err(format!("centre annotations on {apart} are not supported yet"))
         } else {
             match (frames.get(&line.view), &resolved_lines) {
                 (Some((frame, at)), Ok(found)) => match found.get(i) {
                     Some(found) => match found.points {
                         Some(points) => {
-                            let line_group = view_line_group(drawing, line.view);
                             drawing_centre_mark::centre_line(frame.to_paper(points[0]) + *at, frame.to_paper(points[1]) + *at, line.overshoot_mm)
                                 .map(|segment| Group { object: line.id, kind: ObjectKind::CentreLine, items: vec![stroke(segment, line_group)] })
                                 .map_err(|e| e.to_string())

@@ -5149,44 +5149,53 @@ fn centre_marks_and_lines_follow_view_line_group() {
     let mesh = state.body("Block").unwrap().mesh();
     let centre = solidcraft_kernel::api::record::Vec3::new(40.0, 0.0, 10.0);
     let edge = mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
-    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    let (mut s, sheet, [front, top]) = front_and_top_of(s);
     let mark =
         run(&mut s, "drawing.center_mark.add", json!({"view": ids::encode(front), "edge": {"body": "Block", "index": edge}, "overshoot_mm": 2.0}));
     let mark_id = ids::decode(mark["mark"].as_str().unwrap()).unwrap();
     let line = run(&mut s, "drawing.center_line.add", json!({"view": ids::encode(front), "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2.0}));
     let line_id = ids::decode(line["line"].as_str().unwrap()).unwrap();
+    let top_line = run(&mut s, "drawing.center_line.add", json!({"view": ids::encode(top), "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2.0}));
+    let top_line_id = ids::decode(top_line["line"].as_str().unwrap()).unwrap();
     run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
-    let check = |s: &mut Session, expected: LineGroup| {
+    let check_group = |group: &Group, expected: LineGroup| {
         let want = LineKind::Centre.width_mm(expected);
         let want_pattern = [20.0 * want, 3.0 * want, want, 3.0 * want];
+        assert!(!group.items.is_empty());
+        for item in &group.items {
+            let Item::Stroke { width_mm, pattern: Some(pattern), .. } = item else { panic!("expected dashed stroke: {item:?}") };
+            assert_eq!(*width_mm, want, "{expected:?} {:?}", group.kind);
+            assert_eq!(pattern.lengths_mm.len(), 4);
+            for (got, want_len) in pattern.lengths_mm.iter().zip(want_pattern) {
+                assert!((got - want_len).abs() < 1e-12, "{expected:?}: {got} vs {want_len}");
+            }
+        }
+    };
+    let check = |s: &mut Session, expected_front: LineGroup, expected_top: LineGroup| {
         let once = built(s, sheet).scene;
         let cached = settled(s, sheet).scene;
         assert_eq!(bytes(&once), bytes(&cached));
         for scene in [&once, &cached] {
             let manual_mark = scene.groups.iter().find(|g| g.kind == ObjectKind::CentreMark && g.object == mark_id).unwrap();
             let manual_line = scene.groups.iter().find(|g| g.kind == ObjectKind::CentreLine && g.object == line_id).unwrap();
+            let projected_line = scene.groups.iter().find(|g| g.kind == ObjectKind::CentreLine && g.object == top_line_id).unwrap();
             let auto_marks = automatic_scene_groups(scene, front);
             assert_eq!(auto_marks.len(), 1);
             for group in [manual_mark, manual_line, &auto_marks[0]] {
-                assert!(!group.items.is_empty());
-                for item in &group.items {
-                    let Item::Stroke { width_mm, pattern: Some(pattern), .. } = item else { panic!("expected dashed stroke: {item:?}") };
-                    assert_eq!(*width_mm, want, "{expected:?} {:?}", group.kind);
-                    assert_eq!(pattern.lengths_mm.len(), 4);
-                    for (got, want_len) in pattern.lengths_mm.iter().zip(want_pattern) {
-                        assert!((got - want_len).abs() < 1e-12, "{expected:?}: {got} vs {want_len}");
-                    }
-                }
+                check_group(group, expected_front);
             }
+            check_group(projected_line, expected_top);
         }
     };
-    check(&mut s, LineGroup::Mm0_5);
+    check(&mut s, LineGroup::Mm0_5, LineGroup::Mm0_5);
     run(&mut s, "drawing.set", json!({"line_group": "0.7"}));
-    check(&mut s, LineGroup::Mm0_7);
+    check(&mut s, LineGroup::Mm0_7, LineGroup::Mm0_7);
     run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "line_group": "1"}));
-    check(&mut s, LineGroup::Mm1);
+    check(&mut s, LineGroup::Mm1, LineGroup::Mm1);
     run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.35"}}));
-    check(&mut s, LineGroup::Mm0_35);
+    check(&mut s, LineGroup::Mm0_35, LineGroup::Mm0_35);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(top), "set": {"line_group": "0.7"}}));
+    check(&mut s, LineGroup::Mm0_35, LineGroup::Mm0_7);
 }
 
 /// View notes, centre annotations and sheet notes share the scene and export without losing one
