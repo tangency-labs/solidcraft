@@ -266,8 +266,9 @@ impl EdgeB {
         let start = (lo / FRAC_PI_2).round() * FRAC_PI_2;
         let end = start + TAU;
         // Arc length bounds the end displacement and the clipped span's control distances.
-        // Only replace a span that is collapsed at the spline check's pole tolerance.
-        let displacement = radius * (start - lo).abs().max((end - hi).abs());
+        // Round both the angular difference and the product outward before testing the budgets.
+        let angular_shift = (start - lo).abs().max((end - hi).abs()).next_up();
+        let displacement = (radius * angular_shift).next_up();
         let pole_tolerance = solidcore::geom::tol::ZONE_TOL_3D / 10.0;
         let fit_budget = self.pcurve_tolerance.min(self.tolerance) / CHECKED_GAP_FACTOR;
         if !(displacement < pole_tolerance && displacement <= fit_budget) {
