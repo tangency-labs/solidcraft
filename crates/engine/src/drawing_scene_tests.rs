@@ -1735,6 +1735,22 @@ fn an_overlay_draws_the_parts_its_position_moves_in_phantom_lines() {
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
 }
 
+/// A view read alone, as a dimension laid out on its own reads it ([`super::view_shape_now`]), holds
+/// its overlays as on its sheet (#13048): the hinge posed with its leaf up, with an overlay of the
+/// design's placement (the leaf flat beyond it), is taller than the posed hinge alone.
+#[test]
+fn a_view_read_alone_holds_its_overlays() {
+    let (mut s, view, _) = hinge_pair();
+    let height = |s: &mut Session, set: Value| {
+        run(s, "drawing.view.edit", json!({"view": ids::encode(view), "set": set}));
+        let d = s.drawing("test").unwrap().clone();
+        super::view_shape_now(s, &d, view).and_then(|shape| shape.boundary).map(|b| b.size().y)
+    };
+    let posed = height(&mut s, json!({"pose": [{"joint": "Hinge", "values": [90]}]})).unwrap();
+    let overlaid = height(&mut s, json!({"overlays": ["designed"]})).unwrap();
+    assert!(overlaid > posed * 1.5, "{overlaid} {posed}");
+}
+
 /// The provider draws an overlaid view again when only its overlay moves: a limit on the hinge, set
 /// while the drawing is closed, holds the overlay's leaf at 60°, and the view's kept lines aren't
 /// taken for it, though the view's own parts are where they were.
