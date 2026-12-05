@@ -374,13 +374,15 @@ fn each_room_reason_reaches_the_refusal_as_ops_gives_it() {
     let rim = |r: f64, z: f64| [r * 100f64.to_radians().cos(), r * 100f64.to_radians().sin(), z];
     #[allow(clippy::type_complexity)]
     let cases: Vec<(&str, Body, Blend, Vec<[f64; 3]>, f64, R, K, [f64; 2])> = vec![
-        // fit 8 less the margin: the rail on the wall at z = 2 + r reaches its top
+        // fit 8 less the margin: the rail on the wall at z = 2 + r reaches its top; r 8.0001
+        // reaches 0.14° past it (within the 0.5° angle tolerance), so it does not roll onto the
+        // wall's top edge (r 9 builds by edge contact per wr696_fit_sizes) and still refuses
         (
             "l_wall",
             union(Shape::Box([0.0; 3], [20.0, 20.0, 2.0]), Shape::Box([0.0; 3], [2.0, 20.0, 10.0])),
             Blend::Round,
             vec![[2.0, 10.0, 2.0]],
-            9.0,
+            8.0001,
             R::RailLeavesFace,
             K::Radius,
             [7.98, 8.0],

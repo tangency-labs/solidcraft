@@ -1,6 +1,8 @@
 newer_file_feature
 frame_end_cap
   remap_refs: ends[0].member.feature, ends[0].plane.base.base.feature
+frame_end_plate
+  remap_refs: ends[0].member.feature, ends[0].plane.base.base.feature
 frame_member_turn
   remap_refs: member.feature
 form
@@ -193,6 +195,10 @@ sheet_fold
   remap_bodies: body
 sheet_path
   sketches: [1]
+  remap_refs: sketch
+  remap_bodies: body
+sheet_jog
+  sketches: [7]
   remap_refs: sketch
   remap_bodies: body
 sheet_tab
