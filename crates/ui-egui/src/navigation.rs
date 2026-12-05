@@ -5261,7 +5261,7 @@ mod tests {
     #[test]
     fn catia_centre_is_each_views_own_unless_their_turns_are_linked() {
         use crate::navigation::{centred_pivot, set_centred_pivot};
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::Vec3;
         use solidcraft_views::CameraLinkMode;
         let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         crate::prefs::choose_nav_preset(&mut app.preferences, crate::prefs::nav_preset("catia"));

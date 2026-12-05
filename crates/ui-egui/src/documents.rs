@@ -1051,7 +1051,7 @@ struct ViewMotion {
     button_nav: Option<crate::viewport::ButtonNav>,
     chord_latched: bool,
     chord_press: bool,
-    centred_pivot: Option<solidcore_record::Vec3>,
+    centred_pivot: Option<solidcraft_kernel::api::Vec3>,
     right_drag: bool,
     orbit_pivot: Option<solidcore_record::Vec3>,
     orbit_pivot_at: Option<egui::Pos2>,
