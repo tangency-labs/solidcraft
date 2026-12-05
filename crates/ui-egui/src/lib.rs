@@ -967,6 +967,9 @@ pub struct SolveApp {
     pub design_properties: Option<design_properties::DesignProperties>,
     /// Whether the New design window, which asks for the kind of design to make, is open (#22732).
     pub new_kind_chooser: bool,
+    /// A design file to draw and the drawing file already beside it, while the question whether
+    /// to open that drawing or make another is open (#22732).
+    pub existing_drawing: Option<(String, String)>,
     /// The Sketch report window (`sketch.inspect` from the ribbon), when open.
     pub sketch_report: Option<sketch_report::SketchReport>,
     /// The Inspect Design window, when it is open (#20662).
@@ -1453,6 +1456,7 @@ impl SolveApp {
             params: None,
             design_properties: None,
             new_kind_chooser: false,
+            existing_drawing: None,
             sketch_report: None,
             design_report: None,
             bom: None,

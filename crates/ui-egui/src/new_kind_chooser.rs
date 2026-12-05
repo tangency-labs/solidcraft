@@ -66,9 +66,63 @@ pub fn make(app: &mut SolveApp, choice: Choice) {
 /// Design), with a drawing of it open in Drawing. A step that fails says why on the status line
 /// and leaves what was made so far, which Undo or closing the tab takes back.
 pub fn make_drawing(app: &mut SolveApp, path: &str) {
-    let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let (name, existing) = drawing_named_for(app, path);
+    if let Some(drawing) = existing {
+        app.existing_drawing = Some((path.to_string(), drawing));
+        return;
+    }
+    make_drawing_now(app, path, &name);
+}
+
+/// The name a drawing of the design file at `path` gets (`bracket` for `bracket_prt.sc`), and the
+/// drawing file of that name beside it (`bracket_drw.sc`) when there already is one.
+fn drawing_named_for(app: &SolveApp, path: &str) -> (String, Option<String>) {
+    let file = std::path::Path::new(path);
+    let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let tags = crate::prefs::kind_tags(&app.preferences);
     let name = tags.name_in(tags.kind_of(&stem), &stem).to_string();
+    let drawing = file.with_file_name(format!("{}.{}", tags.file_stem(Some(FileKind::Drawing), &name), solidcraft_engine::io::DESIGN_EXT));
+    let existing = (drawing != file && drawing.is_file()).then(|| drawing.to_string_lossy().into_owned());
+    (name, existing)
+}
+
+/// The question when the design to draw already has a drawing file beside it: Open drawing (the
+/// answer Enter gives) opens that file, New drawing makes another drawing file all the same,
+/// Cancel, Esc and the close button do nothing.
+fn show_existing(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some((design, drawing)) = app.existing_drawing.clone() else { return };
+    let file_name = |path: &str| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let title = tr!(app, "new_kind.existing_title").to_string();
+    let open = tr!(app, "new_kind.open_drawing").to_string();
+    let another = tr!(app, "home.new_drawing").to_string();
+    let cancel = app.tr_label("Cancel").to_string();
+    let message = tr!("new_kind.existing_message", drawing = &file_name(&drawing), design = &file_name(&design)).to_string();
+    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_existing_drawing"), "drawing_base_view", &title)
+        .actions(&open, &cancel, Some(&another))
+        .secondary_left()
+        .show(ctx, true, |ui| {
+            ui_kit::text(ui, &message, ui_kit::Text::Report("existing_drawing", false));
+        });
+    if !closed && action == ui_kit::Action::None {
+        return;
+    }
+    app.existing_drawing = None;
+    match action {
+        _ if closed => {}
+        ui_kit::Action::Ok => {
+            app.home.open = false;
+            app.open_chosen_file(&drawing);
+        }
+        ui_kit::Action::Apply => {
+            let (name, _) = drawing_named_for(app, &design);
+            make_drawing_now(app, &design, &name);
+        }
+        _ => {}
+    }
+}
+
+/// Make the drawing file of the design at `path`, named `name`, without asking.
+fn make_drawing_now(app: &mut SolveApp, path: &str, name: &str) {
     crate::documents::new_design(app);
     if !crate::documents::active_is_blank(app) {
         return;
@@ -94,6 +148,7 @@ pub fn drawing_of_open_design(app: &mut SolveApp) {
 
 /// Draw the window while it is open. Called once per frame.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    show_existing(app, ctx);
     if !app.new_kind_chooser {
         return;
     }
@@ -236,6 +291,53 @@ mod tests {
         assert!(h.app.session.open_drawing.is_some() && crate::drawing_workspace::active(&h.app));
         crate::documents::switch(&mut h.app, 0);
         assert!(h.app.session.doc.drawings.is_empty(), "the part keeps no drawing");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// #22732: a part whose drawing file is already beside it asks before making another: Open
+    /// drawing opens that file, New drawing makes another drawing file all the same, Cancel does
+    /// nothing.
+    #[test]
+    fn a_drawing_file_already_beside_the_part_is_offered_to_open() {
+        let folder = std::env::temp_dir().join(format!("sc-existing-drawing-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (part, drawing) = (folder.join("bracket_prt.sc"), folder.join("bracket_drw.sc"));
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.file_kinds = FileKinds::PartsAndAssemblies;
+        h.app.run("file.new", serde_json::json!({"name": "bracket", "kind": "part"})).unwrap();
+        h.app.run("solid.box", serde_json::json!({"length": 40, "width": 20, "height": 5})).unwrap();
+        h.app.run("file.save", serde_json::json!({"path": part.to_string_lossy()})).unwrap();
+        let part = part.to_string_lossy().into_owned();
+        super::make_drawing(&mut h.app, &part);
+        h.app.run("file.save", serde_json::json!({"path": drawing.to_string_lossy()})).unwrap();
+        crate::documents::close(&mut h.app, 1, true);
+        h.frames(2);
+        assert_eq!(h.app.docs.count(), 1);
+
+        for (answer, tabs) in [("dialog:cancel", 1), ("dialog:apply", 2)] {
+            super::make_drawing(&mut h.app, &part);
+            assert!(h.app.existing_drawing.is_some(), "{answer}: asked first");
+            assert_eq!(h.app.docs.count(), 1, "{answer}: nothing made before the answer");
+            click(&mut h, answer);
+            assert!(h.app.existing_drawing.is_none());
+            assert_eq!(h.app.docs.count(), tabs, "{answer}");
+        }
+        assert_eq!(h.app.session.doc.kind, Some(FileKind::Drawing), "New drawing made another drawing file");
+        crate::documents::close(&mut h.app, 1, true);
+        h.frames(2);
+
+        super::make_drawing(&mut h.app, &part);
+        click(&mut h, "dialog:ok");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.file_load.busy() && std::time::Instant::now() < deadline {
+            h.frames(1);
+            std::thread::yield_now();
+        }
+        h.frames(2);
+        let opened = h.app.session.path.clone().unwrap_or_default();
+        assert!(opened.ends_with("bracket_drw.sc"), "the drawing file is open: {opened}");
+        assert_eq!(h.app.session.doc.kind, Some(FileKind::Drawing));
         let _ = std::fs::remove_dir_all(&folder);
     }
 }
