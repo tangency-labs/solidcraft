@@ -63,7 +63,7 @@ pub trait Profiles: Backend {
     ///
     /// The kernel's refusal.
     fn zone_tolerance(&self) -> Result<f64, ProfileRefused>;
-    /// The closed `profile` turned `angle` (radians) about the line through `origin` along
+    /// A closed `profile` turned `angle` (radians) about the line through `origin` along
     /// `axis`; `cap` closes the ends of a turn short of a whole one. With `place`, the body is
     /// then moved by that affine map (rows the images of x, y and z, then the translation), by
     /// the kernel's own move of the body it made.
@@ -79,6 +79,23 @@ pub trait Profiles: Backend {
         axis: [f64; 3],
         angle: f64,
         cap: bool,
+        place: Option<&Matrix>,
+    ) -> Result<Self::Form, ProfileRefused>;
+    /// A capped skin through aligned closed sections of curves in space (`degree` 2 or 3),
+    /// keeping the caller's curve order, optionally continued from the first section to `apex`.
+    /// With `place`, the body is then moved by that affine map (rows the images of x, y and z,
+    /// then the translation), by the kernel's own move of the body it made.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal: empty or mismatched sections, a degree other than 2 or 3, too few
+    /// sections for the degree, too many curves, an apex out of range, or a loft/cap/union that
+    /// fails.
+    fn loft_curves(
+        &self,
+        sections: &[Vec<ProfileCurve>],
+        degree: u32,
+        apex: Option<[f64; 3]>,
         place: Option<&Matrix>,
     ) -> Result<Self::Form, ProfileRefused>;
     /// The closed `profile` moved `distance` along `direction`, its walls straight; `cap`

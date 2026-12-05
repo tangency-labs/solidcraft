@@ -415,7 +415,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&THREAD_CONTRACT)
         .output(output_schema_for::<ThreadFeatureResult>)
         .params(concat!(
-            "face: [x,y,z] on a cylindrical face OR faces: [{body, point:[x,y,z]}, ...] (1 to 1024 selected faces of the same component in one Thread feature; every plural face requires its body identity; exact world body names or unambiguous definition names; do not combine with face); ",
+            "face: [x,y,z] on a cylindrical face (or a conical face for a modeled thread) OR faces: [{body, point:[x,y,z]}, ...] (1 to 1024 selected faces of the same component in one Thread feature; every plural face requires its body identity; exact world body names or unambiguous definition names; do not combine with face); ",
             "single_face_selection?: bool (default false; true requires exactly one entry in faces and keeps single-face replacement when editing); ",
             "shared options apply to every face, automatic size fits each independently; ",
             "cosmetic replies include threads for faces and retain thread as the first; ",
@@ -434,6 +434,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "up_to?: [x,y,z] (a point, such as on a shoulder face: the thread runs to its place along the axis) | plane name or {origin, normal} (to where the plane crosses the axis); ",
             "from?: [x,y,z] near the end of the face the thread starts at (default: the face's only free end, the one with no material past it; else the end the `face` point lies within a third of the face of; a pick in the middle of a face whose ends are alike is refused); ",
             "modeled?: bool (default false; the face is first set to the thread's own size, a shaft's to its major diameter and a hole's to its minor, the middle of the class's limits with a class, else the basic size (a taper thread's shaft thinner than its pipe, its major diameter, is set to the pipe and its hole wider than its tap drill to the drill, so its crests follow its taper; a thicker pipe or a narrower hole stays as it is), and the thread service's groove of the series, at the middle of the class with one, is cut there; a knuckle thread is refused: its round form is no polygon); ",
+            "point?: none|follow (default none; follow continues a modelled external groove down the narrowing coaxial cone at the end the thread starts from; requires `modeled: true`, cannot be combined with a chamfered `tip` or positive `offset`); ",
+            "point_depth?: fade|full (for a followed point: fade to zero at the small end, or keep full depth where the root stays clear of the axis; default fade); ",
             "to_bottom?: bool (modelled internal threads, default false: at a blind hole's bottom the groove runs down to the bottom, its last turn trimmed at the bottom's plane, rather than stopping clear of it, as a printed part wants; a square end only, not with `ease_out`; a bottom that rises back along the hole, or one the kernel can't check, keeps the stop clear of it and the reply's warning says so); ",
             "continuous_flanks?: bool (default true; false keeps the historical half-turn faces and groove-before-chamfer construction). Cosmetic: the model is unchanged, model.threads lists it. Modeled: cuts the thread profile into the body: past a free end the groove runs out a pitch into the air (or through a chamfer); ",
             "at a shoulder, a head or a blind hole's bottom it stops with its section clear of it, never cutting into it; ",
@@ -7588,15 +7590,15 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         let values = value
             .as_array()
             .filter(|values| !values.is_empty() && values.len() <= 1024)
-            .ok_or_else(|| bad(cmd, "`faces` must contain between 1 and 1024 points on cylindrical faces"))?;
+            .ok_or_else(|| bad(cmd, "`faces` must contain between 1 and 1024 face picks"))?;
         let mut faces = Vec::with_capacity(values.len());
         for value in values {
-            let face = point(value).ok_or_else(|| bad(cmd, "`faces` must be finite points [x, y, z] on cylindrical faces"))?;
+            let face = point(value).ok_or_else(|| bad(cmd, "`faces` must contain finite points [x, y, z]"))?;
             faces.push(face);
         }
         faces
     } else {
-        vec![p.get("face").and_then(point).ok_or_else(|| bad(cmd, "`face` must be a point [x, y, z] on a cylindrical face"))?]
+        vec![p.get("face").and_then(point).ok_or_else(|| bad(cmd, "`face` must be a point [x, y, z]"))?]
     };
     // A single `face` that names its body names one that exists (the plural form checks below).
     if !grouped && let Some(name) = p.get("face").and_then(|f| f.get("body")).filter(|b| !b.is_null()) {
@@ -7631,7 +7633,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
             target_bodies.push(body.name.clone().into());
         }
     }
-    use solidcraft_doc::thread_forms::{SteepFlank, ThreadHand, ThreadItem, ThreadTip};
+    use solidcraft_doc::thread_forms::{SteepFlank, ThreadHand, ThreadItem, ThreadPoint, ThreadPointDepth, ThreadTip};
     use solidcraft_kernel::threads as kernel_threads;
     use solidcraft_kernel::threads::ThreadProfile;
     // The designation, kept as given: the thread service reads it, with a class it writes after the
@@ -7709,6 +7711,16 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         Some("chamfer") => return Err(bad(cmd, "tip `chamfer` is now `both` (every free end) or `start` (the end the thread starts from)")),
         Some(t) => return Err(bad(cmd, format!("unknown tip `{t}` (none, start or both)"))),
     };
+    let modeled = p.get("modeled").and_then(Value::as_bool).unwrap_or(false);
+    let point = match p.get("point") {
+        None | Some(Value::Null) => ThreadPoint::default(),
+        Some(value) => serde::Deserialize::deserialize(value).map_err(|_| bad(cmd, "`point` must be `none` or `follow`"))?,
+    };
+    let point_depth = match p.get("point_depth") {
+        None | Some(Value::Null) => ThreadPointDepth::default(),
+        Some(value) => serde::Deserialize::deserialize(value).map_err(|_| bad(cmd, "`point_depth` must be `fade` or `full`"))?,
+    };
+    point.validate(modeled, tip).map_err(|why| bad(cmd, why))?;
     let angled = |key: &str, kind: Kind| -> Result<Option<Expr>> {
         let e = expr(p, key);
         if let Some(e) = &e {
@@ -7742,6 +7754,9 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         if value > 0.0 && tip == ThreadTip::Start {
             return Err(bad(cmd, solidcraft_doc::THREAD_OFFSET_WITH_TIP));
         }
+        if value > 0.0 && point == ThreadPoint::Follow {
+            return Err(bad(cmd, solidcraft_doc::THREAD_OFFSET_WITH_POINT));
+        }
     }
     let up_to = match p.get("up_to") {
         None | Some(Value::Null) => None,
@@ -7772,7 +7787,6 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(Position(vec3(v).ok_or_else(|| bad(cmd, "`from` must be a point [x, y, z] near the end the thread starts at"))?)),
     };
-    let modeled = p.get("modeled").and_then(Value::as_bool).unwrap_or(false);
     let to_bottom = match p.get("to_bottom") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => *value,
@@ -7806,6 +7820,8 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         ease_out,
         to_bottom,
         tip,
+        point,
+        point_depth,
         chamfer_angle,
         chamfer_depth,
         steep_flank,

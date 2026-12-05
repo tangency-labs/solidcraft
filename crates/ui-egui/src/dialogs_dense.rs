@@ -1825,10 +1825,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 d.extra.insert("modeled".into(), json!(modeled));
             }
             enter |= submitted;
-            if reset {
+            if reset || modeled != before {
+                // Clear the suggestion/point cache, not the selected faces, so toggling Modeled re-checks sizing and side.
                 of.clear();
             }
-            crate::dialogs_thread::sync_inputs(&mut d.inputs, &mut d.active, options, &app.session.doc, &mut d.mode_drafts);
+            crate::dialogs_thread::sync_inputs(&mut d.inputs, &mut d.active, options, &app.session.doc, &mut d.mode_drafts, modeled);
         }
         Kind::Loft { operation, .. } => {
             crate::op_auto::op_row(host, "lf_op", operation, &mut d.op_auto);
