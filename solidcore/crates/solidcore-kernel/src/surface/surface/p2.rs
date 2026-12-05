@@ -250,6 +250,7 @@ use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::{Curve, CurvePropertyType};
 use crate::curve::line::Line;
 use crate::error::surface::SurfaceFailure;
+use crate::error::topology::DropStop;
 use crate::error::{ignore_status, native_failure, EntityRef, Failure, Result, SolidError, SM_ERR};
 use crate::geom::a_object::{self, AObject, CacheStore};
 use crate::geom::assert_array::labels::DERIV_SURF_DEFINITION_TYPE;
@@ -6816,6 +6817,56 @@ pub use crate::error::SM_UNSURE as UNSURE;
 /// `SM_ERR_UNKNOWN` (`SmMessages.h`): the status of an unused failure record.
 pub use crate::error::SM_ERR_UNKNOWN;
 
+/// What a curve drop left on its failure record ([`DropCurveFail`]; upstream's
+/// `m_sFailStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DropOutcome {
+    /// The drop succeeded (`SM_SUCCESS`).
+    Dropped,
+    /// No drop has written the record ([`SM_ERR_UNKNOWN`], upstream's uninitialised member).
+    Unset,
+    /// The drop gave up, and why.
+    Stopped(DropStop),
+}
+
+impl DropOutcome {
+    /// The outcome an upstream status names: `SM_SUCCESS` dropped, [`SM_ERR_UNKNOWN`]
+    /// unset, any other status a stop ([`DropStop::from_status`]).
+    #[must_use]
+    pub const fn from_status(status: i32) -> Self {
+        match status {
+            SM_ERR_UNKNOWN => Self::Unset,
+            _ => match DropStop::from_status(status) {
+                Some(stop) => Self::Stopped(stop),
+                None => Self::Dropped,
+            },
+        }
+    }
+
+    /// The upstream status of this outcome (the inverse of [`DropOutcome::from_status`]),
+    /// which the goldens record while they record statuses.
+    #[must_use]
+    pub const fn status(self) -> i32 {
+        match self {
+            Self::Dropped => crate::error::SM_SUCCESS,
+            Self::Unset => SM_ERR_UNKNOWN,
+            Self::Stopped(stop) => stop.status(),
+        }
+    }
+
+    /// The stop a caller reads from the record as a failure: `None` for a drop that
+    /// succeeded, [`DropStop::Unrecorded`] for a record no drop wrote.
+    #[must_use]
+    pub const fn stop(self) -> Option<DropStop> {
+        match self {
+            Self::Dropped => None,
+            Self::Unset => Some(DropStop::Unrecorded),
+            Self::Stopped(stop) => Some(stop),
+        }
+    }
+}
+
 /// `SM_SS_NONE` (`SmTypes.h`): no singular sides.
 pub const SS_NONE: u64 = 0;
 
@@ -9550,6 +9601,33 @@ mod tests {
                 .surface_failure(),
             Some(&SurfaceFailure::CacheWithoutSurfaceHandle)
         );
+    }
+
+    /// An outcome gives back the status it was made from, for every number a goldens runner
+    /// writes into a drop record (0 to 1100), the named statuses, both sides of them and the
+    /// extremes; a record no drop wrote reads as the stop `Unrecorded`, a dropped one as no
+    /// stop (RFC 0024 §8.4).
+    #[test]
+    fn a_drop_outcome_gives_back_the_status_it_was_made_from() {
+        for status in (-2..=1200).chain([i32::MIN, i32::MAX]) {
+            let outcome = DropOutcome::from_status(status);
+            assert_eq!(outcome.status(), status, "{outcome:?}");
+            assert_eq!(
+                outcome.stop().map(DropStop::status),
+                (status != crate::error::SM_SUCCESS).then_some(status),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(
+            DropOutcome::from_status(crate::error::SM_SUCCESS),
+            DropOutcome::Dropped
+        );
+        assert_eq!(DropOutcome::from_status(SM_ERR_UNKNOWN), DropOutcome::Unset);
+        assert_eq!(
+            DropOutcome::from_status(crate::error::SM_ERR_OUTSIDE_OF_DOMAIN),
+            DropOutcome::Stopped(DropStop::OutsideDomain)
+        );
+        assert_eq!(DropOutcome::Unset.stop(), Some(DropStop::Unrecorded));
     }
 
     #[test]

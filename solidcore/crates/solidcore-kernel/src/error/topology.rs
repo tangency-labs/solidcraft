@@ -230,8 +230,10 @@
 //! [`TopologyFailure::SheetReoriented`], for a caller that stops on it.
 
 use super::{
-    EntityRef, ErrorKind, Failure, Reason, SM_ERR, SM_ERR_ASSERT_FAILURE, SM_ERR_INVALID_INPUT,
-    SM_ERR_NULL_POINTER, SM_ERR_OUT_OF_MEMORY,
+    EntityRef, ErrorKind, Failure, Reason, SM_ERR, SM_ERR_ASSERT_FAILURE,
+    SM_ERR_BAD_FIND_DEGEN_PARAM, SM_ERR_DEGENERATE_SURFACE, SM_ERR_INVALID_INPUT,
+    SM_ERR_NOT_WITHIN_TOLERANCE, SM_ERR_NULL_POINTER, SM_ERR_OUTSIDE_OF_DOMAIN,
+    SM_ERR_OUT_OF_MEMORY, SM_ERR_UNKNOWN, SM_SUCCESS,
 };
 
 /// Why a topology routine fails.
@@ -1052,6 +1054,77 @@ impl core::fmt::Display for SideOpen {
             Self::NotProjectedOnce => "the point does not project onto the curve exactly once",
             Self::BeyondEnd => "the point lies beyond the end of the curve",
         })
+    }
+}
+
+/// Why a curve drop gave up: what its failure record keeps
+/// (`surface::surface::p2::DropOutcome::Stopped`) and what [`TopologyFailure::DropFailed`]
+/// carries. Each named stop is one upstream status; [`DropStop::Step`] keeps any other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DropStop {
+    /// The surface is degenerate where the curve drops (`SM_ERR_DEGENERATE_SURFACE`).
+    DegenerateSurface,
+    /// The curve leaves the surface's domain (`SM_ERR_OUTSIDE_OF_DOMAIN`).
+    OutsideDomain,
+    /// The parameter of the surface's degenerate side was not found
+    /// (`SM_ERR_BAD_FIND_DEGEN_PARAM`).
+    NoDegenerateParameter,
+    /// A drop point is off the surface normal line by more than the tolerance
+    /// (`SM_ERR_NOT_WITHIN_TOLERANCE`).
+    NotWithinTolerance,
+    /// No drop wrote the record (`DropOutcome::Unset`), and a caller read it as a failure
+    /// (`SM_ERR_UNKNOWN`). Never in a record: an unwritten record is `DropOutcome::Unset`.
+    Unrecorded,
+    /// A step of the drop failed with this upstream status: never `SM_SUCCESS` and never
+    /// the status of a stop above. The number is kept while the goldens record statuses
+    /// ([`crate::SolidError::sm_status`]).
+    Step(i32),
+}
+
+impl DropStop {
+    /// The stop an upstream status names, `None` for `SM_SUCCESS` (a drop that did not
+    /// stop).
+    #[must_use]
+    pub const fn from_status(status: i32) -> Option<Self> {
+        Some(match status {
+            SM_SUCCESS => return None,
+            SM_ERR_DEGENERATE_SURFACE => Self::DegenerateSurface,
+            SM_ERR_OUTSIDE_OF_DOMAIN => Self::OutsideDomain,
+            SM_ERR_BAD_FIND_DEGEN_PARAM => Self::NoDegenerateParameter,
+            SM_ERR_NOT_WITHIN_TOLERANCE => Self::NotWithinTolerance,
+            SM_ERR_UNKNOWN => Self::Unrecorded,
+            other => Self::Step(other),
+        })
+    }
+
+    /// The upstream status of this stop (the inverse of [`DropStop::from_status`]).
+    #[must_use]
+    pub const fn status(self) -> i32 {
+        match self {
+            Self::DegenerateSurface => SM_ERR_DEGENERATE_SURFACE,
+            Self::OutsideDomain => SM_ERR_OUTSIDE_OF_DOMAIN,
+            Self::NoDegenerateParameter => SM_ERR_BAD_FIND_DEGEN_PARAM,
+            Self::NotWithinTolerance => SM_ERR_NOT_WITHIN_TOLERANCE,
+            Self::Unrecorded => SM_ERR_UNKNOWN,
+            Self::Step(status) => status,
+        }
+    }
+
+    /// The stop's [`ErrorKind`]: [`ErrorKind::OutsideDomain`] and
+    /// [`ErrorKind::NotWithinTolerance`] for those two stops, [`ErrorKind::Failed`] for the
+    /// other named ones (an unwritten record too, for now), and the status's kind
+    /// ([`ErrorKind::of_status`]) for a failed step.
+    #[must_use]
+    pub const fn kind(self) -> ErrorKind {
+        match self {
+            Self::OutsideDomain => ErrorKind::OutsideDomain,
+            Self::NotWithinTolerance => ErrorKind::NotWithinTolerance,
+            Self::DegenerateSurface | Self::NoDegenerateParameter | Self::Unrecorded => {
+                ErrorKind::Failed
+            }
+            Self::Step(status) => ErrorKind::of_status(status),
+        }
     }
 }
 
@@ -3215,5 +3288,35 @@ mod tests {
         }
         let pinned: Vec<(String, usize)> = PINNED.iter().map(|&(f, n)| (f.to_owned(), n)).collect();
         assert_eq!(found, pinned, "status asks in topology and heal");
+    }
+
+    /// A stop gives back the status it was made from, and has the kind `DropFailed` had for
+    /// that status; only a drop that succeeded makes none (RFC 0024 §8.4). The statuses are
+    /// every number a goldens runner writes into a drop record (0 to 1100), the named stops,
+    /// both sides of them and the extremes.
+    #[test]
+    fn a_drop_stop_keeps_the_status_and_the_kind_of_the_failure_it_replaces() {
+        for status in (-2..=1200).chain([i32::MIN, i32::MAX]) {
+            let Some(stop) = DropStop::from_status(status) else {
+                assert_eq!(status, SM_SUCCESS);
+                continue;
+            };
+            assert_eq!(stop.status(), status, "{stop:?}");
+            assert_eq!(
+                stop.kind(),
+                TopologyFailure::DropFailed { status }.kind(),
+                "{stop:?}"
+            );
+        }
+        for (status, stop) in [
+            (SM_ERR_DEGENERATE_SURFACE, DropStop::DegenerateSurface),
+            (SM_ERR_OUTSIDE_OF_DOMAIN, DropStop::OutsideDomain),
+            (SM_ERR_BAD_FIND_DEGEN_PARAM, DropStop::NoDegenerateParameter),
+            (SM_ERR_NOT_WITHIN_TOLERANCE, DropStop::NotWithinTolerance),
+            (SM_ERR_UNKNOWN, DropStop::Unrecorded),
+            (SM_ERR, DropStop::Step(SM_ERR)),
+        ] {
+            assert_eq!(DropStop::from_status(status), Some(stop));
+        }
     }
 }
