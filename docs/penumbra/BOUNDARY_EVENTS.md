@@ -1036,3 +1036,29 @@ identical, and the same nineteen uncertified paths still refused. This is a
 capture-guarded validation of the decision, not a shipping per-ray fallback;
 no image was exported. Next reconstruct the previous hit for those nineteen
 paths and qualify the complete chain without captured sample exceptions.
+
+### Rewinding the nineteen previous-face cases
+
+The complete native history capture preserved the prior refusal census and
+recorded the actual bounces of all 19 paths. A single-predecessor rebuild
+certified the source and next selected face in 17 paths. The two remaining
+opaque paths already carried an earlier positive return to a previous
+back-facing face, so inspecting only their last hop would be unsafe.
+
+A chained exact replay then started from each recorded primary ray,
+classified the nearest event against the complete retained scene, consumed
+only its proved zero-distance source on continuation, and retained the exact
+anchor for the recorded outgoing direction. All 19 histories then matched
+all 92 selected faces, with consistent medium changes and branch sides.
+This checks the recorded directions; it does not recompute the BSDF,
+certify native BVH completeness, or constitute a qualified region.
+
+A separate automatic Radeon glass-exit experiment exercised 588,189
+continuations on one audited shell. It changed eight of the original 15
+matched glass prior-face cases into valid exact first opaque faces. In the
+seven matched remainders it reduced the positive prior-face distances, but
+did not certify them as exact zero. The stricter local pipeline still
+refused 55 records (up from 54), including a newly exposed different case.
+It must not be promoted or used to export a frame. The next step is a
+production-grade carried source certificate and conservative candidate
+refinement, not just a more accurate position or a looser comparison.

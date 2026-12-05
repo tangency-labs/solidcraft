@@ -210,3 +210,10 @@ welded geometry and does not share masks between separate occurrences with
 reused face IDs. Five tests pass, including stale occurrence labels and
 malformed triangle arity. This is a geometric groove mask, not ambient
 occlusion, a volumetric effect or an editable native aging layer yet.
+
+The full recorded-direction rewind now matches all 92 geometric and medium
+events across the 19 remaining paths when exact anchors are maintained from
+the primary ray. A native automatic glass-exit trial improved eight matched
+prior-face events but left the strict tile rejected. The result supports
+continuation ownership as the next engineering gate; it does not change
+Opus V delivery status.
