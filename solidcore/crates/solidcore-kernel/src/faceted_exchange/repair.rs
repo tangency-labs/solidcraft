@@ -2858,7 +2858,7 @@ fn by_nesting(
         // own winding number says it did land in that material (a concave shell may be
         // thinner there than its bounds): a point of its material lies on the same side of
         // the other shell as all of it, as the two do not cross. Where a probe lies is read
-        // by a ray up from it ([`ray_reading`], over a grid of the other shell's facets made
+        // by a ray up from it ([`ray_reading_over`], over a grid of the other shell's facets made
         // once), and by the solid angle of every facet ([`winding`]) only where the ray
         // grazes an edge. A side is decided over the corners as given wherever exact
         // arithmetic reaches, so at any gap. A probe goes unread where it lies on the other
@@ -3402,7 +3402,7 @@ impl Views {
 
 /// Where `at` lies against the closed, outward `facets` of shell `shell`: by a ray from it over
 /// a grid of them (made the first time, kept in `views`), and by the solid angle of every facet
-/// where the ray cannot decide ([`ray_reading`], [`winding`]). The ray runs up z, unless more
+/// where the ray cannot decide ([`ray_reading_over`], [`winding`]). The ray runs up z, unless more
 /// than [`Views::FEW`] facets lie by it there (as for a ray up the axis of a fan, through its
 /// centre, every facet of which is beside it): then along whichever axis leaves the fewest.
 fn reading_over(
@@ -3475,7 +3475,7 @@ fn reading_over(
     }
 }
 
-/// What reading a closed, outward shell at a point gives ([`winding`], [`ray_reading`]).
+/// What reading a closed, outward shell at a point gives ([`winding`], [`ray_reading_over`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Reading {
     /// How many times the shell winds round the point: 1 inside its material, 0 outside.
@@ -3486,17 +3486,21 @@ enum Reading {
     Unknown,
 }
 
-/// A shell's facets seen from above (along z), for [`ray_reading`]: a tree of the bounds of
+/// A shell's facets seen from above (along z), for [`ray_reading_over`]: a tree of the bounds of
 /// their shadows on the plane, halved again and again at the middle of their centres along the
 /// longer spread, down to leaves of a few, each node keeping the bounds of all the shadows under
 /// it. The facets whose shadows' bounds hold a point are found by going down only into the
 /// nodes whose bounds hold it, so facets away from the point, of any size or shape (long strips
 /// as well as small ones), are passed over a node at a time, and a point looks at about as many
-/// facets as lie by it.
+/// facets as lie by it. A shadow much smaller than its bounds (a sliver across them, as the
+/// facets of a fan are) is cut across its longer side into slabs, up to
+/// [`FacetGrid::MOST_SLABS`], each with the bounds of the shadow's part in it (a hair wider, so
+/// rounding never leaves out a point of it): so a point beside a sliver, within its bounds but
+/// off it, is passed over.
 struct FacetGrid {
     nodes: Vec<ShadowNode>,
-    /// Each facet's shadow's bounds, by its index in the facets.
-    shadows: Vec<([f64; 2], [f64; 2])>,
+    /// The bounds of each slab of each facet's shadow, and the facet's index in the facets.
+    shadows: Vec<(usize, [f64; 2], [f64; 2])>,
 }
 
 /// One node of a [`FacetGrid`]: the bounds of the shadows under it, and either those facets (a
@@ -3514,6 +3518,84 @@ type ShadowTask = (Vec<usize>, Option<(usize, bool)>);
 impl FacetGrid {
     /// Most facets in a leaf.
     const LEAF: usize = 8;
+    /// Most slabs a shadow is cut into.
+    const MOST_SLABS: u32 = 8;
+
+    /// The slabs of the shadow `a`, `b`, `c` ([`FacetGrid`]): where its bounds are long (at least
+    /// `long` along their longer side) and at least four times the shadow, they are cut across
+    /// that side into as many slabs as they are larger than twice the shadow (at most
+    /// [`FacetGrid::MOST_SLABS`]), each with the bounds of the shadow's part in it: the corners
+    /// in it and where the edges cross its walls, widened by a hair over their rounding.
+    fn slabs(a: [f64; 2], b: [f64; 2], c: [f64; 2], long: f64) -> Vec<([f64; 2], [f64; 2])> {
+        let lo = [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1])];
+        let hi = [a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1])];
+        // Coordinates along the longer side and across it, and back.
+        let wide = hi[0] - lo[0] >= hi[1] - lo[1];
+        let along = |p: [f64; 2]| if wide { p[0] } else { p[1] };
+        let across = |p: [f64; 2]| if wide { p[1] } else { p[0] };
+        let point = |u: f64, v: f64| if wide { [u, v] } else { [v, u] };
+        let area = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() * 0.5;
+        let bounds = (hi[0] - lo[0]) * (hi[1] - lo[1]);
+        // As many slabs as the bounds are larger than twice the shadow; a shadow with no area
+        // (seen edge on) is a segment, cut as finely as allowed.
+        let ratio = if area > 0.0 {
+            bounds / (2.0 * area)
+        } else {
+            f64::INFINITY
+        };
+        let most = f64::from(Self::MOST_SLABS);
+        let count = if ratio.is_nan() || ratio < 2.0 {
+            1
+        } else if ratio >= most {
+            Self::MOST_SLABS
+        } else {
+            ratio as u32
+        };
+        if count <= 1 || bounds.is_nan() || bounds <= 0.0 || along(hi) - along(lo) < long {
+            return vec![(lo, hi)];
+        }
+        let size = |p: [f64; 2]| p[0].abs().max(p[1].abs());
+        // A hair over the rounding of a crossing: a share of the bounds and of the coordinates.
+        let hair = (across(hi) - across(lo)) * 1e-9 + size(a).max(size(b)).max(size(c)) * 1e-14;
+        let wall = |k: u32| {
+            if k == 0 {
+                along(lo)
+            } else if k >= count {
+                along(hi)
+            } else {
+                along(lo) + (along(hi) - along(lo)) * (f64::from(k) / f64::from(count))
+            }
+        };
+        let mut out = Vec::new();
+        for k in 0..count {
+            let (from, to) = (wall(k), wall(k + 1));
+            let mut low = f64::INFINITY;
+            let mut high = f64::NEG_INFINITY;
+            for p in [a, b, c] {
+                if from <= along(p) && along(p) <= to {
+                    low = low.min(across(p));
+                    high = high.max(across(p));
+                }
+            }
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                for x in [from, to] {
+                    let (s, t) = (along(p) - x, along(q) - x);
+                    if s * t <= 0.0 && along(p) != along(q) {
+                        let y = across(p)
+                            + (across(q) - across(p)) * ((x - along(p)) / (along(q) - along(p)));
+                        low = low.min(y);
+                        high = high.max(y);
+                    }
+                }
+            }
+            if low > high {
+                continue;
+            }
+            let (low, high) = ((low - hair).max(across(lo)), (high + hair).min(across(hi)));
+            out.push((point(from, low), point(to, high)));
+        }
+        out
+    }
 
     /// The tree over `facets`; each facet is charged to `work` at each depth it is sorted at.
     fn new(
@@ -3522,26 +3604,34 @@ impl FacetGrid {
         work: &mut u64,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, RepairError> {
-        let mut shadows = Vec::new();
+        // Long: a sixty-fourth of the longer side of the shell's shadow.
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
         for t in facets {
             charge(work, 1, cancelled)?;
-            let shadow = match t.map(|i| points.get(i as usize)) {
-                [Some(a), Some(b), Some(c)] => (
-                    [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1])],
-                    [a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1])],
-                ),
-                // A facet naming a corner the mesh lacks: a shadow that holds no point.
-                _ => ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
-            };
-            shadows.push(shadow);
+            for p in t.iter().filter_map(|i| points.get(*i as usize)) {
+                lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+                hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+            }
+        }
+        let long = (hi[0] - lo[0]).max(hi[1] - lo[1]) / 64.0;
+        let mut shadows = Vec::new();
+        for (i, t) in facets.iter().enumerate() {
+            charge(work, 1, cancelled)?;
+            // A facet naming a corner the mesh lacks has no shadow.
+            if let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize)) {
+                let slabs = Self::slabs([a[0], a[1]], [b[0], b[1]], [c[0], c[1]], long);
+                charge(work, slabs.len() as u64, cancelled)?;
+                shadows.extend(slabs.into_iter().map(|(lo, hi)| (i, lo, hi)));
+            }
         }
         let centre = |i: usize, axis: usize| {
-            shadows.get(i).map_or(0.0, |(l, h)| {
+            shadows.get(i).map_or(0.0, |(_, l, h)| {
                 (l.get(axis).copied().unwrap_or(0.0) + h.get(axis).copied().unwrap_or(0.0)) * 0.5
             })
         };
         let mut nodes = Vec::new();
-        let mut todo: Vec<ShadowTask> = vec![((0..facets.len()).collect(), None)];
+        let mut todo: Vec<ShadowTask> = vec![((0..shadows.len()).collect(), None)];
         while let Some((mut mine, parent)) = todo.pop() {
             let mut lo = [f64::INFINITY; 2];
             let mut hi = [f64::NEG_INFINITY; 2];
@@ -3549,7 +3639,7 @@ impl FacetGrid {
             let mut c_hi = [f64::NEG_INFINITY; 2];
             for i in &mine {
                 charge(work, 1, cancelled)?;
-                let Some((l, h)) = shadows.get(*i) else {
+                let Some((_, l, h)) = shadows.get(*i) else {
                     continue;
                 };
                 for axis in 0..2 {
@@ -3641,32 +3731,29 @@ impl FacetGrid {
                 None => {
                     for i in &node.leaf {
                         charge(work, 1, cancelled)?;
-                        if self.shadows.get(*i).is_some_and(|(lo, hi)| holds(lo, hi)) {
-                            if found.len() >= most {
-                                return Ok(None);
+                        if let Some((facet, lo, hi)) = self.shadows.get(*i) {
+                            if holds(lo, hi) {
+                                if found.len() > most {
+                                    return Ok(None);
+                                }
+                                found.push(*facet);
                             }
-                            found.push(*i);
                         }
                     }
                 }
             }
         }
+        // A point on the wall between two slabs of one shadow is in both.
+        found.sort_unstable();
+        found.dedup();
+        if found.len() > most {
+            return Ok(None);
+        }
         Ok(Some(found))
     }
 }
 
-/// How many times the closed, outward `facets` wind round `at`, read along a ray straight up
-/// from it: each facet the ray passes through counts +1 where it faces up (the ray leaves the
-/// material) and -1 where it faces down. Only the facets whose shadows' bounds hold `at`'s are
-/// looked at ([`FacetGrid::near`]), each charged to `work`. Where `at` lies in a facet's shadow, and on which side of
-/// its plane, is decided exactly where rounding could tell it wrong ([`orient_xy`],
-/// [`side_of_plane`]). A ray through an edge or a corner of the shadows is taken as moved an
-/// infinitesimal step along x (and a smaller one along y) ([`turn_of_move`], Edelsbrunner and
-/// Mücke's simulation of simplicity), so it passes through exactly one of the facets round
-/// that edge or corner on each side, and each crossing counts once. A point on a facet reads
-/// [`Reading::On`], whether the moved ray passes through that facet or not (a point on the rim
-/// of its shadow, as at a silhouette's corner, is looked for in its plane); a corner the mesh
-/// lacks reads [`Reading::Unknown`] (and the caller weighs every facet's solid angle instead).
+/// [`ray_reading_over`] over the facets whose shadows' bounds hold `at`'s ([`FacetGrid::near`]).
 #[cfg(test)]
 fn ray_reading(
     points: &[V3],
@@ -3682,7 +3769,18 @@ fn ray_reading(
     ray_reading_over(points, facets, &listed, at, work, cancelled)
 }
 
-/// [`ray_reading`] over the facets `listed` (those whose shadows' bounds hold `at`'s).
+/// How many times the closed, outward `facets` wind round `at`, read along a ray straight up
+/// from it: each facet the ray passes through counts +1 where it faces up (the ray leaves the
+/// material) and -1 where it faces down. Only the facets `listed` (those whose shadows' bounds hold
+/// `at`'s, [`FacetGrid::near`]) are looked at, each charged to `work`. Where `at` lies in a facet's shadow, and on which side of
+/// its plane, is decided exactly where rounding could tell it wrong ([`orient_xy`],
+/// [`side_of_plane`]). A ray through an edge or a corner of the shadows is taken as moved an
+/// infinitesimal step along x (and a smaller one along y) ([`turn_of_move`], Edelsbrunner and
+/// Mücke's simulation of simplicity), so it passes through exactly one of the facets round
+/// that edge or corner on each side, and each crossing counts once. A point on a facet reads
+/// [`Reading::On`], whether the moved ray passes through that facet or not (a point on the rim
+/// of its shadow, as at a silhouette's corner, is looked for in its plane); a corner the mesh
+/// lacks reads [`Reading::Unknown`] (and the caller weighs every facet's solid angle instead).
 fn ray_reading_over(
     points: &[V3],
     facets: &[Tri],
@@ -3843,17 +3941,29 @@ fn turn_of_move(a: [f64; 2], b: [f64; 2]) -> i32 {
 /// exact products; where a product cannot be made so (a coordinate too small), in whole numbers
 /// ([`exact::turn`]). `None` only where a coordinate is not finite.
 fn orient_xy(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<i32> {
-    use crate::geom::expansion;
     let left = (a[0] - c[0]) * (b[1] - c[1]);
     let right = (a[1] - c[1]) * (b[0] - c[0]);
     let det = left - right;
-    let bound = 3.330_669_073_875_47e-16 * (left.abs() + right.abs());
+    let size = left.abs() + right.abs();
+    let bound = 3.330_669_073_875_47e-16 * size;
+    // The bound is relative: below about 1e-280 the products may underflow, and their errors
+    // are no longer a share of them, so the turn is made exactly.
+    if size < 1e-280 {
+        return exact_turn(a, b, c);
+    }
     if det > bound {
         return Some(1);
     }
     if -det > bound {
         return Some(-1);
     }
+    exact_turn(a, b, c)
+}
+
+/// [`orient_xy`] without the rounded filter: by exact products, or in whole numbers where a
+/// product cannot be made exactly ([`exact::turn`]).
+fn exact_turn(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<i32> {
+    use crate::geom::expansion;
     let mut total = vec![0.0];
     for (x, y, sign) in [
         (a[0], b[1], 1.0),

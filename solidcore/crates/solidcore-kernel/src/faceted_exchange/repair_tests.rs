@@ -3065,6 +3065,115 @@ fn a_side_a_move_would_change_is_not_read_moved() {
 }
 
 #[test]
+fn a_turn_whose_products_underflow_is_made_exactly() {
+    // CodeRabbit's case: u the least subnormal, e = 2^-54, a = (1.5 + 4e, 9u), b = (0.5 + 2e,
+    // 3u), c = (e, 0). The turn is exactly 0, but the rounded products are 5u and 4u and the
+    // relative error bound rounds to 0: the filter would say counter-clockwise. Below its range
+    // the turn is made exactly.
+    let u = f64::from_bits(1);
+    let e = f64::from_bits((1023 - 54) << 52);
+    let (a, b, c) = ([1.5 + 4.0 * e, 9.0 * u], [0.5 + 2.0 * e, 3.0 * u], [e, 0.0]);
+    assert_eq!(orient_xy(a, b, c), Some(0));
+    assert_eq!(exact::turn(a, b, c), Some(0));
+    // An ordinary turn still takes the rounded path's answer.
+    assert_eq!(orient_xy([0.0, 0.0], [1.0, 0.0], [0.0, 1.0]), Some(1));
+}
+
+#[test]
+fn cavities_under_fanned_faces_are_read_without_a_full_scan() {
+    // CodeRabbit's case: a cube from -1 to 1 mm whose faces are fans of 10,000 facets round
+    // their centres (2,500 along each edge), looking out, and 19,683 small tetrahedra in its
+    // positive octant given looking in. A ray from a probe there along any axis has thousands
+    // of a fan's slivers whose bounds hold it; cut into slabs, a sliver's bounds hold only the
+    // points by it, so each probe looks at a few hundred facets at most, not 10,000 on each
+    // axis (past the work limit). The cavities stay cavities.
+    let n = 2500u32;
+    let mut points: Vec<V3> = Vec::new();
+    let mut corner_of: HashMap<[u64; 3], u32> = HashMap::new();
+    let mut corner = |p: V3, points: &mut Vec<V3>| -> u32 {
+        *corner_of.entry(p.map(f64::to_bits)).or_insert_with(|| {
+            points.push(p);
+            (points.len() - 1) as u32
+        })
+    };
+    let at = |i: u32| -1.0 + 2.0 * f64::from(i) / f64::from(n);
+    let mut cube: Vec<Tri> = Vec::new();
+    for axis in 0..3usize {
+        for side in [-1.0, 1.0] {
+            let place = |u: f64, v: f64| -> V3 {
+                let mut p = [0.0; 3];
+                p[axis] = side;
+                p[(axis + 1) % 3] = u;
+                p[(axis + 2) % 3] = v;
+                p
+            };
+            // The rim, once round the face.
+            let mut rim: Vec<V3> = Vec::new();
+            for i in 0..n {
+                rim.push(place(at(i), -1.0));
+            }
+            for i in 0..n {
+                rim.push(place(1.0, at(i)));
+            }
+            for i in 0..n {
+                rim.push(place(at(n - i), 1.0));
+            }
+            for i in 0..n {
+                rim.push(place(-1.0, at(n - i)));
+            }
+            let centre = corner(place(0.0, 0.0), &mut points);
+            let ids: Vec<u32> = rim.iter().map(|p| corner(*p, &mut points)).collect();
+            for k in 0..ids.len() {
+                let (a, b) = (ids[k], ids[(k + 1) % ids.len()]);
+                let mut t = [centre, a, b];
+                let (pa, pb, pc) = (
+                    points[t[0] as usize],
+                    points[t[1] as usize],
+                    points[t[2] as usize],
+                );
+                let normal = cross(sub(pb, pa), sub(pc, pa));
+                if normal[axis] * side < 0.0 {
+                    t.swap(1, 2);
+                }
+                cube.push(t);
+            }
+        }
+    }
+    let mut triangles = cube.clone();
+    let mut expected = cube.clone();
+    for i in 0..27u32 {
+        for j in 0..27u32 {
+            for k in 0..27u32 {
+                let o = [i, j, k].map(|c| 0.02 + f64::from(c) / 28.0);
+                let base = points.len() as u32;
+                points.extend([
+                    o,
+                    [o[0] + 0.01, o[1], o[2]],
+                    [o[0], o[1] + 0.01, o[2]],
+                    [o[0], o[1], o[2] + 0.01],
+                ]);
+                let mut out: Vec<Tri> = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]
+                    .map(|t: Tri| t.map(|c| c + base))
+                    .to_vec();
+                if volume(&points, &out) < 0.0 {
+                    for t in &mut out {
+                        t.swap(1, 2);
+                    }
+                }
+                let inward: Vec<Tri> = out.iter().map(|t| [t[0], t[2], t[1]]).collect();
+                triangles.extend(&inward);
+                expected.extend(&inward);
+            }
+        }
+    }
+    let mut tris = triangles.clone();
+    let work = by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
+    assert!(tris == expected, "a cavity was turned out");
+    assert!(work < 100_000_000, "{work}");
+    eprintln!("work for 19,683 cavities under fanned faces: {work}");
+}
+
+#[test]
 fn a_plate_over_a_roof_with_a_subnormal_corner_is_placed() {
     // CodeRabbit's case: the wedge above, its x and y 1e7 times larger (its least x still
     // 1e-310) and its roof flat at z = 0 from x = 1e-310 to 4e7, and two plates given looking
