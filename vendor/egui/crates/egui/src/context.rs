@@ -4851,6 +4851,20 @@ impl Context {
         });
     }
 
+    /// Cancel the pointer's current gesture without producing a click or drag release.
+    ///
+    /// Integrations use this when a contact is cancelled or another input source takes over.
+    /// Unlike [`Self::stop_dragging`], this also discards pending click capture. Keyboard focus
+    /// is retained, and a fresh pointer press can start a new interaction in the same frame.
+    pub fn cancel_pointer_interaction(&self) {
+        self.write(|ctx| {
+            let viewport = ctx.viewport();
+            viewport.input.pointer = Default::default();
+            viewport.interact_widgets = Default::default();
+            *ctx.memory.interaction_mut() = Default::default();
+        });
+    }
+
     /// Is something else being dragged?
     ///
     /// Returns true if we are dragging something, but not the given widget.
@@ -5170,6 +5184,65 @@ mod test {
     use crate::{FontDefinitions, Panel};
 
     use super::Context;
+
+    #[test]
+    fn accessibility_containers_cover_absolute_buttons_within_their_clipped_ui() {
+        use crate::{Id, RawInput, Rect, Sense, UiBuilder, WidgetInfo, pos2};
+
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let area = Rect::from_min_max(pos2(100.0, 60.0), pos2(500.0, 260.0));
+        let clip = Rect::from_min_max(pos2(120.0, 80.0), pos2(460.0, 180.0));
+        let button_rect = Rect::from_min_max(pos2(140.0, 100.0), pos2(240.0, 148.0));
+        let button_id = Id::unique("absolute accessible button");
+        let mut containers = Vec::new();
+        let output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                containers.clear();
+                ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+                    ui.set_clip_rect(clip);
+                    containers.push(ui.unique_id().accesskit_id());
+                    ui.scope(|ui| {
+                        containers.push(ui.unique_id().accesskit_id());
+                        // Like tablet header/ribbon controls: absolute interaction does not
+                        // allocate layout space, but still has a real accessible button.
+                        let response = ui.interact(button_rect, button_id, Sense::click());
+                        response.widget_info(|| {
+                            WidgetInfo::labeled(accesskit::Role::Button, true, "Create Sketch")
+                        });
+                        assert!(!ui.min_rect().is_positive());
+                    });
+                });
+            },
+        );
+        let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+        let node = |id| {
+            &tree
+                .nodes
+                .iter()
+                .find(|(node_id, _)| *node_id == id)
+                .unwrap()
+                .1
+        };
+        let button = node(button_id.accesskit_id());
+        assert_eq!(button.role(), accesskit::Role::Button);
+        assert!(button.supports_action(accesskit::Action::Click));
+        let button_bounds = button.bounds().unwrap();
+        for id in containers {
+            let bounds = node(id).bounds().expect("UIKit ancestors need real bounds");
+            assert!(bounds.x0 <= button_bounds.x0 && bounds.y0 <= button_bounds.y0);
+            assert!(bounds.x1 >= button_bounds.x1 && bounds.y1 >= button_bounds.y1);
+            assert!(bounds.x0 >= f64::from(clip.left()));
+            assert!(bounds.y0 >= f64::from(clip.top()));
+            assert!(bounds.x1 <= f64::from(clip.right()));
+            assert!(bounds.y1 <= f64::from(clip.bottom()));
+        }
+        output.drop_without_applying_deltas();
+    }
 
     /// SolidCraft (#21091): a read inside a read on one thread, with another
     /// thread waiting to write between the two, used to wait on that writer while the writer

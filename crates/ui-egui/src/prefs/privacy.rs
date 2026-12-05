@@ -5,6 +5,20 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_page(ui, |ui| {
         ui_kit::settings_heading(ui, tr!(app, "prefs.privacy"), tr!(app, "prefs.privacy_note"));
         ui_kit::settings_section(ui, "usage_statistics", tr!(app, "prefs.privacy.usage"), |ui| usage(app, ui));
+        #[cfg(target_os = "ios")]
+        ui_kit::settings_section(ui, "ipad_privacy", tr!(app, "ipad.privacy.title"), |ui| {
+            for text in
+                [tr!(app, "ipad.privacy.local"), tr!(app, "ipad.api.privacy"), tr!(app, "ipad.privacy.testflight"), tr!(app, "ipad.privacy.links")]
+            {
+                ui.horizontal_wrapped(|ui| ui_kit::settings_inline_note(ui, text));
+            }
+            let button = ui_kit::button(ui, tr!(app, "ipad.privacy.policy"), ui_kit::Button::Normal);
+            crate::scenario::publish_target("prefs:ipad_privacy_policy", button.rect);
+            if button.clicked() {
+                ui.ctx()
+                    .open_url(egui::OpenUrl::new_tab("https://github.com/SvenCarstensen/solidcraft/blob/codex/ipad-testflight/docs/ipad-privacy.md"));
+            }
+        });
     });
 }
 

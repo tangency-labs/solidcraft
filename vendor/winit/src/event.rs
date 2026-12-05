@@ -147,6 +147,57 @@ pub enum StartCause {
     Init,
 }
 
+/// The action selected for a Pencil interaction in the system's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PencilAction {
+    /// The person disabled the interaction.
+    Ignore,
+    /// Toggle the current tool and eraser.
+    SwitchEraser,
+    /// Switch to the previous tool.
+    SwitchPrevious,
+    /// Show the colour palette.
+    ShowColorPalette,
+    /// Show ink attributes.
+    ShowInkAttributes,
+    /// Show context-sensitive tool choices.
+    ShowContextualPalette,
+    /// The system runs its configured shortcut; the application must not substitute an action.
+    RunSystemShortcut,
+    /// An action added by a newer OS. Applications should leave it to the system.
+    Unknown,
+}
+
+/// Native Apple Pencil hover and barrel interactions. These never imply a tip press.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PencilEvent {
+    /// Hover position in physical pixels, with angles in radians when supported by the OS.
+    Hover {
+        /// Entering, moving within, leaving or cancelling hover.
+        phase: TouchPhase,
+        /// Position relative to the window's content area.
+        position: PhysicalPosition<f64>,
+        /// Angle above the screen plane, when supported.
+        altitude_angle: Option<f64>,
+        /// Angle around the screen normal, when supported.
+        azimuth_angle: Option<f64>,
+        /// Barrel rotation, when supported.
+        roll_angle: Option<f64>,
+    },
+    /// A discrete double tap on the Pencil barrel.
+    DoubleTap {
+        /// The person's system action preference.
+        action: PencilAction,
+    },
+    /// A squeeze on the Pencil barrel; cancellation must not commit an action.
+    Squeeze {
+        /// The squeeze lifecycle phase.
+        phase: TouchPhase,
+        /// The person's system action preference.
+        action: PencilAction,
+    },
+}
+
 /// Describes an event from a [`Window`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum WindowEvent {
@@ -327,6 +378,10 @@ pub enum WindowEvent {
     /// - Only available on **macOS 10.8** and later, and **iOS**.
     /// - On iOS, not recognized by default. It must be enabled when needed.
     DoubleTapGesture { device_id: DeviceId },
+
+    /// Apple Pencil hover, double-tap or squeeze, delivered only on supported iPad hardware.
+    /// Unlike `DoubleTapGesture`, this is an interaction with the Pencil, not the screen.
+    Pencil(PencilEvent),
 
     /// Two-finger rotation gesture.
     ///

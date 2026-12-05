@@ -104,6 +104,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     .map_err(|e| bad("plugin.inspect", e.to_string()))
 }
 fn install(s: &mut Session, p: &Value) -> Result<Value> {
+    plugin::require_available()?;
     use plugin::install::{InstallError, MAX_ZIP_BYTES, unpack};
     // Serde also accepts sequences for structs; approvals must use the declared object shape.
     if !p.is_object() {
@@ -142,13 +143,13 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 .into());
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             {
                 let client = s.plugin_state.http.clone().unwrap_or_default();
                 let (zip, offer) = plugin::github::package(&source, &client.get, &client.download).map_err(crate::EngineError::Other)?;
                 (zip, Some((source, offer.version)))
             }
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
             {
                 let _ = source;
                 return Err(failed(InstallError::NoPluginsFolder));
@@ -440,6 +441,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
+    plugin::require_available()?;
     let p: ImportParams = serde_json::from_value(p.clone()).map_err(|e| bad("file.import", e.to_string()))?;
     let path = p.path.0;
     let importer = plugin::importer_for(s, &path, p.format.as_deref())?
@@ -568,7 +570,7 @@ fn remove(_s: &mut Session, p: &Value) -> Result<Value> {
 
 fn precompile(s: &mut Session, p: &Value) -> Result<Value> {
     let p: crate::schema::plugin::PrecompileParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.precompile", e.to_string()))?;
-    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let start = std::time::Instant::now();
         let root = s.plugin_state.plugins_dir().ok_or_else(|| bad("plugin.precompile", "no plugins folder configured"))?;
@@ -598,7 +600,7 @@ fn precompile(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .map_err(|e| bad("plugin.precompile", e.to_string()))
     }
-    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let _ = (s, p);
         Err(bad("plugin.precompile", "plugin precompilation requires the plugins feature and a native x86-64 or AArch64 build"))

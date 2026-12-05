@@ -62,6 +62,26 @@ pub(crate) fn ribbon_height(labels: bool) -> f32 {
     if labels { RIBBON_HEIGHT } else { TAB_ROW_HEIGHT + ICON_GROUP_HEIGHT + 1.0 }
 }
 
+fn ribbon_labels(app: &SolveApp) -> bool {
+    app.preferences.ribbon_labels || crate::tablet::chrome(app)
+}
+
+fn tab_row_height(app: &SolveApp) -> f32 {
+    if crate::tablet::chrome(app) { Tokens::get().space_24 * 2.0 + ribbon::CARD_INSET * 2.0 } else { TAB_ROW_HEIGHT }
+}
+
+fn full_ribbon_height(app: &SolveApp) -> f32 {
+    if crate::tablet::chrome(app) {
+        tab_row_height(app) + ribbon::group_height(ribbon_labels(app), ribbon_target(app)) + 1.0
+    } else {
+        ribbon_height(app.preferences.ribbon_labels)
+    }
+}
+
+fn ribbon_target(app: &SolveApp) -> f32 {
+    if crate::tablet::chrome(app) { Tokens::get().space_24 * 2.0 } else { 0.0 }
+}
+
 /// The commands a panel's drop-down (or its » submenu) lists: its own, then any button moved
 /// into it from another panel.
 fn menu_commands(
@@ -264,6 +284,14 @@ const APP_BAR_HANDLES: app_bar::Handles<'static> = app_bar::Handles {
 };
 
 pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
+    if crate::tablet::chrome(app) {
+        crate::plugin_slots::set_context(app, ui.ctx());
+        crate::plugin_slots::refresh(app);
+        crate::tablet::app_bar(app, ui);
+        file_menu(app, ui.ctx());
+        crate::plugin_menu::menu(app, &ui.ctx().clone());
+        return;
+    }
     let preview_layout = crate::app_bar_custom::preview(app, ui.ctx());
     let customizing = app.toolbar_custom.app_bar_customizing;
     let bar_height = crate::app_bar::height(customizing);
@@ -657,8 +685,10 @@ impl FileAction {
         let behind_report = app.issue_report.draft.is_some();
         let available = match self {
             Self::NewDrawing => app.session.doc.has_something_to_draw(),
-            Self::Undo => !app.session.undo.is_empty(),
-            Self::Redo => !app.session.redo.is_empty(),
+            Self::Undo => {
+                crate::dialog_drag_undo::available(app, true) || crate::tools::has_pending_spline_point(app) || !app.session.undo.is_empty()
+            }
+            Self::Redo => crate::dialog_drag_undo::available(app, false) || !app.session.redo.is_empty(),
             Self::ClearRecent => !app.home.recent.is_empty(),
             Self::VerifySignature => app.session.path.is_some() && app.verifying.is_none(),
             Self::Revert => app.session.path.is_some(),
@@ -691,8 +721,8 @@ impl FileAction {
             Self::Save => save(app),
             Self::SaveAs => save_as(app),
             Self::SaveAll => save_all(app),
-            Self::Undo => drop(app.run("edit.undo", json!({}))),
-            Self::Redo => drop(app.run("edit.redo", json!({}))),
+            Self::Undo => history(app, true),
+            Self::Redo => history(app, false),
             Self::SaveJson => save_as_with_extension(app, "json"),
             Self::Revert => crate::documents::revert(app),
             Self::VerifySignature => {
@@ -770,6 +800,9 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     let (new_key, open_key, save_key) =
         (crate::ui_kit::chord_label("Ctrl+N"), crate::ui_kit::chord_label("Ctrl+O"), crate::ui_kit::chord_label("Ctrl+S"));
     let mut rows = vec![row("new", tr!(app, "ui.new_design"), &new_key, "new", true)];
+    if app.services.new_window.is_some() {
+        rows.push(row("new_window", tr!(app, "ipad.files.new_window"), "", "new", true));
+    }
     // The icon `drawing.create` itself uses.
     rows.push(row("new_drawing", tr!(app, "ui.new_drawing"), "", "new", FileAction::NewDrawing.enabled(app)));
     rows.push(row("open", &format!("{}…", tr!(app, "ui.open")), &open_key, "open", true));
@@ -802,6 +835,9 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     }
     if app.services.download_design.is_some() {
         rows.push(row("download", app.tr_label("Download design"), "", "export", shown));
+    }
+    if app.services.share_file.is_some() {
+        rows.push(row("share", tr!(app, "ipad.files.share"), "", "export", shown && !app.file_picker_busy()));
     }
     rows.push(Item::sep());
     let sub = |id: &str, label: &str, icon: &str, rows| Item::submenu(id, label, icon, rows);
@@ -991,6 +1027,14 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "save_json" => FileAction::SaveJson.run(app),
         "file.verify" => FileAction::VerifySignature.run(app),
         "download" => download_design(app),
+        "share" => crate::save_job::share_design(app),
+        "new_window" => {
+            if let Some(open) = &app.services.new_window
+                && let Err(error) = open()
+            {
+                app.set_status(error, true);
+            }
+        }
         "browser_files" => {
             if let Some(show) = &app.services.browser_files {
                 show();
@@ -1252,6 +1296,9 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
 pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
     use crate::i18n::LocaleNames as _;
 
+    if crate::save_job::publication_pending(app, path) {
+        return;
+    }
     let listed = |key: &str| -> Vec<String> {
         result.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
     };
@@ -1435,7 +1482,7 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
     let render = crate::render_workspace::active(app);
     // The application bar may hold the search field instead ([`HeaderLayout`]): the tabs then
     // run to the row's end.
-    let in_ribbon = !search_in_header(app);
+    let in_ribbon = crate::tablet::chrome(app) || !search_in_header(app);
     let job_labels = [app.tr_label("Render").to_string(), app.tr_label("Cancel").to_string()];
     let jobs: Vec<(&str, &str, Result<(), String>)> = if render {
         RENDER_JOBS.iter().zip(&job_labels).map(|(id, label)| (*id, label.as_str(), crate::render_workspace::job_ready(app, id))).collect()
@@ -1462,7 +1509,9 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
             // Render workspace's one tab can't be hidden.
             add: (!render).then_some(add_tip.as_str()),
             menu_open_from: &|rect| crate::context_menu::open_from(app, rect, &crate::context_menu::Target::Toolbar),
-            search_width: if in_ribbon {
+            search_width: if crate::tablet::chrome(app) {
+                ribbon_target(app)
+            } else if in_ribbon {
                 crate::ui_kit::CommandSearch::closed_width(ui.ctx(), crate::keymap::display_for(app, "ui.palette").as_deref())
             } else {
                 0.0
@@ -1508,7 +1557,7 @@ pub(crate) fn shell_cards(app: &SolveApp, available: Rect) -> crate::ui_kit::Car
     if crate::render_workspace::active(app) {
         crate::ui_kit::StageBar::cards(available, app.ui.layout)
     } else {
-        crate::ui_kit::Cards::new(available, app.ui.layout, reserved_height(app), WORKSPACE_WIDTH)
+        crate::ui_kit::Cards::new(available, app.ui.layout, reserved_height(app, available), WORKSPACE_WIDTH)
     }
 }
 
@@ -1518,10 +1567,24 @@ pub(crate) fn tabs_only(app: &SolveApp) -> bool {
     app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app)
 }
 
+/// Keep the existing answer pair reachable when a tablet keyboard leaves too little room
+/// below the full ribbon. This is a layout decision, never a saved preference change.
+fn tabs_only_in(app: &SolveApp, available: Rect) -> bool {
+    if tabs_only(app) {
+        return true;
+    }
+    let answers = crate::view_confirm::size(app);
+    if !crate::tablet::chrome(app) || answers.y <= 0.0 {
+        return false;
+    }
+    let full = crate::ui_kit::Cards::new(available, app.ui.layout, full_ribbon_height(app), WORKSPACE_WIDTH);
+    available.bottom() - full.bottom < answers.y + Tokens::get().space_4 * 2.0
+}
+
 /// The height the ribbon keeps from the view: the tab row alone while it is folded, whose panels
 /// then open over the view.
-pub(crate) fn reserved_height(app: &SolveApp) -> f32 {
-    if tabs_only(app) { TAB_ROW_HEIGHT + 1.0 } else { ribbon_height(app.preferences.ribbon_labels) }
+pub(crate) fn reserved_height(app: &SolveApp, available: Rect) -> f32 {
+    if tabs_only_in(app, available) { tab_row_height(app) + 1.0 } else { full_ribbon_height(app) }
 }
 
 /// Where one pass of the ribbon draws: the folded tab row, the whole ribbon, or the whole ribbon
@@ -1562,7 +1625,7 @@ pub(crate) fn pop_out_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, content: Rec
     let (height, margin) = if render {
         (crate::ui_kit::StageBar::HEIGHT, crate::ui_kit::StageBar::gap(layout))
     } else {
-        (ribbon_height(app.preferences.ribbon_labels), Container::for_layout(layout, Surface::Chrome).gap())
+        (full_ribbon_height(app), Container::for_layout(layout, Surface::Chrome).gap())
     };
     let top = reveal_top.unwrap_or(content.top());
     let slide = (height + 2.0 * margin) * (1.0 - fraction);
@@ -1614,13 +1677,13 @@ pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let layout = app.ui.layout;
     let floating = Container::for_layout(layout, Surface::Panel).floating();
     let use_card_bounds = floating || crate::render_workspace::active(app);
-    let folded = tabs_only(app);
+    let available = ui.available_rect_before_wrap();
+    let folded = tabs_only_in(app, available);
     if !folded {
         app.ui.ribbon_open = false;
     }
-    let available = ui.available_rect_before_wrap();
     let cards = shell_cards(app, available);
-    let height = if use_card_bounds { cards.bottom - available.top() } else { reserved_height(app) };
+    let height = if use_card_bounds { cards.bottom - available.top() } else { reserved_height(app, available) };
     let fill = if floating { Color32::TRANSPARENT } else { t.toolbar };
     let host = Container::for_layout(layout, Surface::Chrome);
     let ribbon = host.edge("sc_toolbar", Edge::Top);
@@ -1652,7 +1715,7 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
     let t = Tokens::get();
     let layout = app.ui.layout;
     let floating = Container::for_layout(layout, Surface::Panel).floating();
-    let full = ribbon_height(app.preferences.ribbon_labels);
+    let full = full_ribbon_height(app);
     let cards = crate::ui_kit::Cards::new(available, layout, full, WORKSPACE_WIDTH);
     let r = if floating {
         Rect::from_min_max(cards.workspace.min, cards.ribbon.max)
@@ -1690,7 +1753,16 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
         || app.plugin_menu.open
         || app.viewport.context_menu.is_some()
         || ribbon::dragging(&ctx);
-    let left = ctx.input(|i| i.pointer.latest_pos()).is_none_or(|p| !r.expand(t.space_4).contains(p));
+    let left = if crate::tablet::chrome(app) {
+        // A lifted finger has no hover position. Only an outside press dismisses the touch ribbon.
+        ctx.input(|i| {
+            let outside = |p| !r.expand(t.space_4).contains(p);
+            (i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(outside))
+                || i.events.iter().any(|event| matches!(event, egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } if outside(*pos)))
+        })
+    } else {
+        ctx.input(|i| i.pointer.latest_pos()).is_none_or(|p| !r.expand(t.space_4).contains(p))
+    };
     let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     if tab_click == Some(true) || (!busy && (left || escape)) {
         app.ui.ribbon_open = false;
@@ -1781,7 +1853,7 @@ struct RibbonPanels {
 
 impl RibbonPanels {
     fn new(app: &SolveApp, ui: &egui::Ui, tab: &str, lists: &[PanelList], painter: &egui::Painter, running: Option<String>) -> Self {
-        let labels = app.preferences.ribbon_labels;
+        let labels = ribbon_labels(app);
         let open_menu = ui.ctx().data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open")));
         let panels = lists
             .iter()
@@ -1798,7 +1870,9 @@ impl RibbonPanels {
                     let info = crate::render_workspace::interactive_command_info(app, selected);
                     let persistent = persistent_available(app, selected.id);
                     let size = if labels {
-                        ButtonSize { width: ribbon::button_width(painter, ribbon_size_label(app, c, family)), min_width: BUTTON_MIN_WIDTH }
+                        let min_width =
+                            if family.is_some() && crate::tablet::chrome(app) { ribbon_target(app) * 2.0 + 1.0 } else { BUTTON_MIN_WIDTH };
+                        ButtonSize { width: ribbon::button_width(painter, ribbon_size_label(app, c, family)).max(min_width), min_width }
                     } else {
                         let width = if family.is_some() { 50.0 } else { 40.0 };
                         ButtonSize { width, min_width: width }
@@ -1902,7 +1976,12 @@ impl RibbonPanels {
                 .iter()
                 .map(|b| {
                     if labels {
-                        ButtonSize { width: ribbon::button_width(painter, &b.label), min_width: BUTTON_MIN_WIDTH }
+                        let min_width = if crate::tablet::chrome(app) && b.id.starts_with(crate::plugin_menu::RIBBON_GROUP_PREFIX) {
+                            ribbon_target(app) * 2.0 + 1.0
+                        } else {
+                            BUTTON_MIN_WIDTH
+                        };
+                        ButtonSize { width: ribbon::button_width(painter, &b.label).max(min_width), min_width }
                     } else {
                         ButtonSize { width: 40.0, min_width: 40.0 }
                     }
@@ -2073,8 +2152,8 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
     let t = Tokens::get();
     let layout = app.ui.layout;
     let host = Container::for_layout(layout, Surface::Chrome);
-    let labels = app.preferences.ribbon_labels;
-    let group_height = if labels { GROUP_HEIGHT } else { ICON_GROUP_HEIGHT };
+    let labels = ribbon_labels(app);
+    let group_height = ribbon::group_height(labels, ribbon_target(app));
     let RibbonShape { floating, cards, r, ws, folded } = shape;
     {
         let ribbon_left = if floating { cards.ribbon.left() } else { ws.right() };
@@ -2149,7 +2228,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             crate::render_ui::stage_bar(app, ui, cards.ribbon);
             return None;
         }
-        let tab_click = ribbon_tabs(app, ui, Rect::from_min_max(pos2(ribbon_left, r.top()), pos2(r.right(), r.top() + TAB_ROW_HEIGHT)));
+        let tab_click = ribbon_tabs(app, ui, Rect::from_min_max(pos2(ribbon_left, r.top()), pos2(r.right(), r.top() + tab_row_height(app))));
         if folded {
             crate::scenario::publish_rect("ribbon:folded", r);
             return tab_click;
@@ -2167,7 +2246,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             ui.ctx().request_repaint();
         }
         let mut persistent_paints = Vec::new();
-        let top = r.top() + TAB_ROW_HEIGHT;
+        let top = r.top() + tab_row_height(app);
         let mut drop: Option<(String, &'static str, Option<String>)> = None;
         // A command's menu to open, and whether the drop-down stays open under it (its ⋯).
         let mut menu: Option<(egui::Pos2, &'static str, bool)> = None;
@@ -2183,6 +2262,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         let follow_panel_hover = app.preferences.ribbon_menus_follow_hover
             && ui.input(|i| {
                 !i.pointer.any_down()
+                    && (!crate::tablet::chrome(app) || i.pointer.hover_pos().is_some())
                     && i.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerGone))
                     && !i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))
             })
@@ -2245,7 +2325,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 let (panel, cmds, shown) = panels.panel_index(original).and_then(|index| lists.get(index))?;
                 Some(command_menu_items(app, &tab, panel, &menu_commands(cmds, shown)))
             };
-            ribbon::show(ui, &row, Rect::from_min_max(pos2(ribbon_left, top), r.max), &mut more_items)
+            ribbon::show_with_minimum_target(ui, &row, Rect::from_min_max(pos2(ribbon_left, top), r.max), ribbon_target(app), &mut more_items)
         };
         record_command_menu_rows(app, ui, &out.menu_rows);
         for picked in std::mem::take(&mut out.menu_picked) {
@@ -2323,6 +2403,9 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                     if crate::plugin_menu::toggle_ribbon_group(app, ui.ctx(), &id, rect) {
                         continue;
                     }
+                    if crate::tablet::chrome(app) {
+                        app.ui.ribbon_open = false;
+                    }
                     // A plugin command's button opens that command's dialog, and nothing else.
                     if crate::plugin_menu::choose_ribbon(app, &id) {
                         continue;
@@ -2344,12 +2427,11 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                                 app.start_pinned(command.id, Some(rect));
                             }
                         }
-                        ribbon::Place::Cell => {
+                        ribbon::Place::Cell | ribbon::Place::More => {
                             if !end_running_tool(app, command.id) {
                                 app.start_at(command.id, Some(rect));
                             }
                         }
-                        ribbon::Place::More => app.start_at(command.id, Some(rect)),
                     }
                 }
                 ribbon::Action::Menu { id, at } => {
@@ -2772,6 +2854,9 @@ fn dispatch_command_menu(app: &mut SolveApp, item: &ui_kit::Item, rect: Option<R
     if crate::plugin_menu::choose_pin(app, &item.id) {
         return;
     }
+    if crate::tablet::chrome(app) && !item.keep_open {
+        app.ui.ribbon_open = false;
+    }
     if let Some(id) = item.id.strip_prefix("plugin_ribbon_menu:") {
         crate::plugin_menu::choose(app, id);
         return;
@@ -2788,7 +2873,10 @@ fn dispatch_command_menu(app: &mut SolveApp, item: &ui_kit::Item, rect: Option<R
     } else if item.id == "selection_lasso" {
         app.ui.lasso_select = !app.ui.lasso_select;
     } else if let Some(command) = solidcraft_engine::find_command(&item.id) {
-        app.start_at(command.id, rect);
+        // A collapsed group keeps the same running-tool toggle as its full ribbon button.
+        if !end_running_tool(app, command.id) {
+            app.start_at(command.id, rect);
+        }
     } else {
         crate::context_menu::run_item(app, item, rect.map_or(egui::Pos2::ZERO, |rect| rect.left_bottom()));
     }
@@ -3046,6 +3134,17 @@ pub(crate) fn end_running_command(app: &mut SolveApp, id: &str) -> bool {
 /// own way.
 fn end_running_tool(app: &mut SolveApp, id: &str) -> bool {
     app.preferences.ribbon_click_ends_tool && end_running_command(app, id)
+}
+
+/// Undo the pending interaction before reaching the committed design, whichever control ran it.
+pub(crate) fn local_history(app: &mut SolveApp, back: bool) -> bool {
+    crate::dialog_drag_undo::step(app, back) || (back && crate::tools::undo_spline_point(app))
+}
+
+fn history(app: &mut SolveApp, back: bool) {
+    if !local_history(app, back) {
+        drop(app.run(if back { "edit.undo" } else { "edit.redo" }, json!({})));
+    }
 }
 
 /// Two Esc presses within this many seconds finish the open sketch.
@@ -3440,11 +3539,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     if !crate::keymap::commands_for(app, &key).is_empty() {
                         ran.push(index);
                     }
-                    if crate::keymap::commands_for(app, &key).contains(&"edit.undo") && crate::tools::undo_spline_point(app) {
+                    // Pending work can be undone even when the engine has no document history.
+                    let commands = crate::keymap::commands_for(app, &key);
+                    if (commands.contains(&"edit.undo") && local_history(app, true)) || (commands.contains(&"edit.redo") && local_history(app, false))
+                    {
                         continue;
                     }
                     match crate::keymap::command_for(app, &key) {
-                        Some(id @ ("edit.undo" | "edit.redo")) => drop(app.run(id, json!({}))),
+                        Some(id @ ("edit.undo" | "edit.redo")) => history(app, id == "edit.undo"),
                         _ => crate::keymap::press(app, &key, repeat),
                     }
                 }
@@ -6335,6 +6437,43 @@ mod dropdown_toggle_tests {
 #[cfg(test)]
 mod app_bar_tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tablet_plugin_split_buttons_keep_both_targets_when_the_ribbon_fits() {
+        let mut h = crate::scenario::Harness::new();
+        let root = h.dir.join("plugin-split-targets");
+        let package = root.join("gears");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("entry.wasm"), []).unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            json!({
+                "id":"gears", "name":"Gears", "version":"1", "capabilities":["commands@0.1"],
+                "runtime":{"module":"entry.wasm","commands":[],"entries":["spur","bevel"],"ribbon_groups":[
+                    {"label":"Gears","entries":["spur","bevel"]}
+                ]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        h.app.session.plugin_state.plugins_dir = Some(root);
+        crate::plugin_menu::refresh(&mut h.app);
+        h.app.preferences.tablet_layout = true;
+        for width in [400.0, 130.0] {
+            crate::test_support::frame(&h.ctx, egui::RawInput::default(), |ui| {
+                let panels = RibbonPanels::new(&h.app, ui, "MODEL", &[], ui.painter(), None);
+                let row = panels.row(crate::workspace::tab_accent(&solidcraft_theme::Tokens::get(), "MODEL"), true, None, "More");
+                let rect = Rect::from_min_size(ui.min_rect().min, vec2(width, 100.0));
+                let out = ribbon::show_with_minimum_target(ui, &row, rect, ribbon_target(&h.app), &mut |_| None);
+                let button = out.buttons.iter().find(|drawn| drawn.split.is_some()).expect("the plugin's split button fits");
+                let arrow = crate::scenario::rect_of("family:plugin_group:gears:0").unwrap();
+                for target in [button.rect, arrow] {
+                    assert!(target.width() >= 48.0 && target.height() >= 48.0, "each fitted target remains touch-sized: {target:?}");
+                }
+            });
+        }
+    }
 
     /// Plugin entries still appear in the menu after their individual buttons are removed.
     #[cfg(not(target_arch = "wasm32"))]

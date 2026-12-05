@@ -5,6 +5,49 @@ use egui::Ui;
 use solidcraft_ui_registry as registry;
 
 #[test]
+fn tablet_footer_actions_keep_button_semantics_when_keyboard_highlighted() {
+    use egui::accesskit::{Action as AccessibleAction, ActionRequest, Role, TreeId};
+
+    for confirm in [false, true] {
+        for selected in [None, Some(Action::Ok), Some(Action::Apply), Some(Action::Cancel)] {
+            let ctx = context();
+            ctx.enable_accesskit();
+            let result = std::cell::Cell::new(Action::None);
+            let run = |events| {
+                raw_frame(&ctx, egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
+                    ui.set_width(400.0);
+                    scope(ui, |ui| {
+                        result.set(footer(ui, "OK", "Cancel", true, Footer { apply: Some("Apply"), confirm, selected, ..Default::default() }));
+                    });
+                })
+            };
+            run(vec![]);
+            let output = run(vec![]);
+            let tree = output.platform_output.accesskit_update.expect("native footer semantics");
+            for label in ["OK", "Apply", "Cancel"] {
+                let (id, node) = tree.nodes.iter().find(|(_, node)| node.label() == Some(label)).expect("the footer action is exposed");
+                assert_eq!(node.role(), Role::Button);
+                assert_eq!(
+                    node.toggled(),
+                    None,
+                    "{label}, confirm={confirm}, selected={selected:?}: a command must not be announced as an on/off switch"
+                );
+                assert!(node.supports_action(AccessibleAction::Click));
+                if label == "Cancel" {
+                    run(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                        action: AccessibleAction::Click,
+                        target_tree: TreeId::ROOT,
+                        target_node: *id,
+                        data: None,
+                    })]);
+                    assert_eq!(result.get(), Action::Cancel, "VoiceOver activates the requested action, regardless of keyboard highlighting");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn footer_left_icon_label_truncates_without_overlapping_the_normal_pair() {
     for width in [480.0, 240.0, 180.0] {
         let ctx = context();

@@ -1,0 +1,74 @@
+{
+  "ar": {
+    "ipad.clipboard.unavailable": "الوصول إلى حافظة النظام غير متاح في إصدار التطوير هذا للـ iPad.",
+    "ipad.files.empty": "لا توجد ملفات مطابقة. أضف الملفات عبر تطبيق الملفات ← على الـ iPad ← SolidCraft.",
+    "ipad.files.exists": "هذا الاسم موجود بالفعل. اختر اسمًا آخر؛ استخدم الحفظ لتحديث تصميم مفتوح.",
+    "ipad.files.help": "افتح واحفظ في مجلد مستندات SolidCraft. أضف الملفات باستخدام تطبيق الملفات.",
+    "ipad.files.invalid": "أدخل اسم ملف دون مجلدات أو رموز مسار خاصة.",
+    "ipad.files.name": "اسم الملف",
+    "ipad.files.title": "على الـ iPad / SolidCraft"
+  },
+  "de": {
+    "ipad.clipboard.unavailable": "Der Zugriff auf die Systemzwischenablage ist in dieser iPad-Entwicklungsversion noch nicht verfügbar.",
+    "ipad.files.empty": "Keine passenden Dateien. Füge Dateien unter „Dateien → Auf meinem iPad → SolidCraft“ hinzu.",
+    "ipad.files.exists": "Dieser Name existiert bereits. Wähle einen anderen Namen; mit „Speichern“ aktualisierst du einen geöffneten Entwurf.",
+    "ipad.files.help": "Öffnen und speichern im Dokumentordner von SolidCraft. Dateien können über die App „Dateien“ hinzugefügt werden.",
+    "ipad.files.invalid": "Gib einen Dateinamen ohne Ordner oder besondere Pfadzeichen ein.",
+    "ipad.files.name": "Dateiname",
+    "ipad.files.title": "Auf meinem iPad / SolidCraft"
+  },
+  "en": {
+    "ipad.clipboard.unavailable": "System clipboard access is not available in this iPad development build.",
+    "ipad.files.empty": "No matching files. Add files in Files → On My iPad → SolidCraft.",
+    "ipad.files.exists": "That name already exists. Choose another name; use Save to update an open design.",
+    "ipad.files.help": "Open and save in SolidCraft’s Documents folder. Add files here using the Files app.",
+    "ipad.files.invalid": "Enter a file name without folders or special path characters.",
+    "ipad.files.name": "File name",
+    "ipad.files.title": "On My iPad / SolidCraft"
+  },
+  "he": {
+    "ipad.clipboard.unavailable": "הגישה ללוח המערכת אינה זמינה בגרסת פיתוח זו ל-iPad.",
+    "ipad.files.empty": "אין קבצים מתאימים. ניתן להוסיף קבצים דרך קבצים ← ב-iPad שלי ← SolidCraft.",
+    "ipad.files.exists": "השם הזה כבר קיים. יש לבחור שם אחר; שמירה מעדכנת תכנון פתוח.",
+    "ipad.files.help": "פתיחה ושמירה בתיקיית המסמכים של SolidCraft. ניתן להוסיף קבצים באמצעות היישום קבצים.",
+    "ipad.files.invalid": "יש להזין שם קובץ ללא תיקיות או תווי נתיב מיוחדים.",
+    "ipad.files.name": "שם הקובץ",
+    "ipad.files.title": "ב-iPad שלי / SolidCraft"
+  },
+  "ja": {
+    "ipad.clipboard.unavailable": "このiPad開発版ではシステムクリップボードを使用できません。",
+    "ipad.files.empty": "一致するファイルがありません。「ファイル」→「このiPad内」→「SolidCraft」に追加してください。",
+    "ipad.files.exists": "同じ名前が存在します。別の名前を選んでください。開いている設計は「保存」で更新できます。",
+    "ipad.files.help": "SolidCraftの書類フォルダで開いて保存します。「ファイル」アプリからファイルを追加できます。",
+    "ipad.files.invalid": "フォルダや特殊なパス文字を含まないファイル名を入力してください。",
+    "ipad.files.name": "ファイル名",
+    "ipad.files.title": "このiPad内 / SolidCraft"
+  },
+  "ko": {
+    "ipad.clipboard.unavailable": "이 iPad 개발 빌드에서는 시스템 클립보드에 접근할 수 없습니다.",
+    "ipad.files.empty": "일치하는 파일이 없습니다. 파일 → 나의 iPad → SolidCraft에 파일을 추가하세요.",
+    "ipad.files.exists": "이미 존재하는 이름입니다. 다른 이름을 선택하세요. 열린 설계는 저장으로 업데이트합니다.",
+    "ipad.files.help": "SolidCraft 문서 폴더에서 열고 저장합니다. 파일 앱으로 파일을 추가하세요.",
+    "ipad.files.invalid": "폴더나 특수 경로 문자가 없는 파일 이름을 입력하세요.",
+    "ipad.files.name": "파일 이름",
+    "ipad.files.title": "나의 iPad / SolidCraft"
+  },
+  "vi": {
+    "ipad.clipboard.unavailable": "Bản phát triển dành cho iPad này chưa hỗ trợ truy cập bảng nhớ tạm hệ thống.",
+    "ipad.files.empty": "Không có tệp phù hợp. Thêm tệp trong Tệp → Trên iPad của tôi → SolidCraft.",
+    "ipad.files.exists": "Tên này đã tồn tại. Chọn tên khác; dùng Lưu để cập nhật thiết kế đang mở.",
+    "ipad.files.help": "Mở và lưu trong thư mục tài liệu của SolidCraft. Thêm tệp bằng ứng dụng Tệp.",
+    "ipad.files.invalid": "Nhập tên tệp không chứa thư mục hoặc ký tự đường dẫn đặc biệt.",
+    "ipad.files.name": "Tên tệp",
+    "ipad.files.title": "Trên iPad của tôi / SolidCraft"
+  },
+  "zh": {
+    "ipad.clipboard.unavailable": "此 iPad 开发版本尚不支持访问系统剪贴板。",
+    "ipad.files.empty": "没有匹配的文件。请在“文件”→“我的 iPad”→“SolidCraft”中添加文件。",
+    "ipad.files.exists": "该名称已存在。请选择其他名称；使用“保存”更新已打开的设计。",
+    "ipad.files.help": "在 SolidCraft 文稿文件夹中打开和保存。可通过“文件”App 添加文件。",
+    "ipad.files.invalid": "请输入不含文件夹或特殊路径字符的文件名。",
+    "ipad.files.name": "文件名",
+    "ipad.files.title": "我的 iPad / SolidCraft"
+  }
+}

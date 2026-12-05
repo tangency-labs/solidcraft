@@ -2,30 +2,55 @@
 use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
-use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyClass, NSObjectProtocol, ProtocolObject};
 use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
-use objc2_foundation::{CGFloat, CGPoint, CGRect, MainThreadMarker, NSObject, NSSet, NSString};
+use objc2_foundation::{
+    CGFloat, CGPoint, CGRect, CGSize, MainThreadMarker, NSArray, NSItemProvider, NSNumber,
+    NSObject, NSSet, NSString,
+};
 use objc2_ui_kit::{
     UICoordinateSpace, UIEvent, UIForceTouchCapability, UIGestureRecognizer,
-    UIGestureRecognizerDelegate, UIGestureRecognizerState, UIKeyInput, UIPanGestureRecognizer,
-    UIPinchGestureRecognizer, UIResponder, UIRotationGestureRecognizer, UITapGestureRecognizer,
-    UITextInputTraits, UITouch, UITouchPhase, UITouchType, UITraitEnvironment, UIView,
+    UIGestureRecognizerDelegate, UIGestureRecognizerState, UIHoverGestureRecognizer, UIKeyInput,
+    UIPanGestureRecognizer, UIPasteConfiguration, UIPasteConfigurationSupporting, UIPasteControl,
+    UIPasteControlConfiguration, UIPasteControlDisplayMode, UIPencilInteraction,
+    UIPencilInteractionDelegate, UIPencilInteractionPhase, UIPencilInteractionSqueeze,
+    UIPencilInteractionTap, UIPencilPreferredAction, UIPinchGestureRecognizer, UIResponder,
+    UIRotationGestureRecognizer, UITapGestureRecognizer, UITextInputTraits, UITouch, UITouchPhase,
+    UITouchType, UITraitEnvironment, UIView, UIViewAutoresizing,
 };
 
 use super::app_state::{self, EventWrapper};
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalPosition;
-use crate::event::{ElementState, Event, Force, KeyEvent, Touch, TouchPhase, WindowEvent};
+use crate::event::{
+    ElementState, Event, Force, KeyEvent, PencilAction, PencilEvent, Touch, TouchPhase, WindowEvent,
+};
 use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKeyCode, PhysicalKey};
 use crate::platform_impl::platform::DEVICE_ID;
 use crate::platform_impl::KeyEventExtra;
 use crate::window::{WindowAttributes, WindowId as RootWindowId};
+
+fn pencil_action(action: UIPencilPreferredAction) -> PencilAction {
+    match action {
+        UIPencilPreferredAction::Ignore => PencilAction::Ignore,
+        UIPencilPreferredAction::SwitchEraser => PencilAction::SwitchEraser,
+        UIPencilPreferredAction::SwitchPrevious => PencilAction::SwitchPrevious,
+        UIPencilPreferredAction::ShowColorPalette => PencilAction::ShowColorPalette,
+        UIPencilPreferredAction::ShowInkAttributes => PencilAction::ShowInkAttributes,
+        UIPencilPreferredAction::ShowContextualPalette => PencilAction::ShowContextualPalette,
+        UIPencilPreferredAction::RunSystemShortcut => PencilAction::RunSystemShortcut,
+        _ => PencilAction::Unknown,
+    }
+}
 
 pub struct WinitViewState {
     pinch_gesture_recognizer: RefCell<Option<Retained<UIPinchGestureRecognizer>>>,
     doubletap_gesture_recognizer: RefCell<Option<Retained<UITapGestureRecognizer>>>,
     rotation_gesture_recognizer: RefCell<Option<Retained<UIRotationGestureRecognizer>>>,
     pan_gesture_recognizer: RefCell<Option<Retained<UIPanGestureRecognizer>>>,
+    pencil_hover: RefCell<Option<Retained<UIHoverGestureRecognizer>>>,
+    pencil_interaction: RefCell<Option<Retained<UIPencilInteraction>>>,
+    input_accessory: RefCell<Option<Retained<UIView>>>,
 
     // for iOS delta references the start of the Gesture
     rotation_last_delta: Cell<CGFloat>,
@@ -166,6 +191,31 @@ declare_class!(
         #[method(touchesCancelled:withEvent:)]
         fn touches_cancelled(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
             self.handle_touches(touches)
+        }
+
+        #[method(pencilHover:)]
+        fn pencil_hover(&self, recognizer: &UIHoverGestureRecognizer) {
+            let phase = match recognizer.state() {
+                UIGestureRecognizerState::Began => TouchPhase::Started,
+                UIGestureRecognizerState::Changed => TouchPhase::Moved,
+                UIGestureRecognizerState::Ended => TouchPhase::Ended,
+                UIGestureRecognizerState::Cancelled | UIGestureRecognizerState::Failed => TouchPhase::Cancelled,
+                _ => return,
+            };
+            // Respect the system's hover-preview preference on iPadOS 17.5 and later.
+            let enabled = UIPencilInteraction::class().class_method(sel!(prefersHoverToolPreview)).is_none()
+                || unsafe { UIPencilInteraction::prefersHoverToolPreview(MainThreadMarker::from(self)) };
+            let phase = if enabled { phase } else { TouchPhase::Cancelled };
+            // SAFETY: UIKit invokes the recognizer on the main thread; this is its owning view.
+            let p = unsafe { recognizer.locationInView(Some(self)) };
+            let scale = self.contentScaleFactor();
+            self.send_pencil(PencilEvent::Hover {
+                phase,
+                position: PhysicalPosition::new(p.x * scale, p.y * scale),
+                altitude_angle: recognizer.respondsToSelector(sel!(altitudeAngle)).then(|| unsafe { recognizer.altitudeAngle() }),
+                azimuth_angle: recognizer.respondsToSelector(sel!(azimuthAngleInView:)).then(|| unsafe { recognizer.azimuthAngleInView(Some(self)) }),
+                roll_angle: recognizer.respondsToSelector(sel!(rollAngle)).then(|| unsafe { recognizer.rollAngle() }),
+            });
         }
 
         #[method(pinchGesture:)]
@@ -321,6 +371,11 @@ declare_class!(
         fn can_become_first_responder(&self) -> bool {
             true
         }
+
+        #[method_id(inputAccessoryView)]
+        fn input_accessory_view(&self) -> Option<Retained<UIView>> {
+            self.paste_accessory()
+        }
     }
 
     unsafe impl NSObjectProtocol for WinitView {}
@@ -332,7 +387,48 @@ declare_class!(
         }
     }
 
+    unsafe impl UIPencilInteractionDelegate for WinitView {
+        // UIKit calls only the modern delegate method when it is available; older systems
+        // use this fallback. Neither callback is a double tap on the drawing surface.
+        #[method(pencilInteractionDidTap:)]
+        fn pencil_did_tap(&self, _interaction: &UIPencilInteraction) {
+            self.pencil_tap();
+        }
+
+        #[method(pencilInteraction:didReceiveTap:)]
+        fn pencil_received_tap(&self, _interaction: &UIPencilInteraction, _tap: &UIPencilInteractionTap) {
+            self.pencil_tap();
+        }
+
+        #[method(pencilInteraction:didReceiveSqueeze:)]
+        fn pencil_received_squeeze(&self, _interaction: &UIPencilInteraction, squeeze: &UIPencilInteractionSqueeze) {
+            // This delegate selector is only sent by iPadOS 17.5+; guard the newer class
+            // method as well, so older systems never receive an unavailable selector.
+            if UIPencilInteraction::class().class_method(sel!(preferredSqueezeAction)).is_none() {
+                return;
+            }
+            let phase = match unsafe { squeeze.phase() } {
+                UIPencilInteractionPhase::Began => TouchPhase::Started,
+                UIPencilInteractionPhase::Changed => TouchPhase::Moved,
+                UIPencilInteractionPhase::Ended => TouchPhase::Ended,
+                UIPencilInteractionPhase::Cancelled => TouchPhase::Cancelled,
+                _ => return,
+            };
+            let action = unsafe { UIPencilInteraction::preferredSqueezeAction(MainThreadMarker::from(self)) };
+            self.send_pencil(PencilEvent::Squeeze { phase, action: pencil_action(action) });
+        }
+    }
+
     unsafe impl UITextInputTraits for WinitView {
+    }
+
+    // The configuration property is inherited from UIResponder. UIKit invokes this
+    // callback only after the user activates the system-localized paste control.
+    unsafe impl UIPasteConfigurationSupporting for WinitView {
+        #[method(pasteItemProviders:)]
+        fn paste_item_providers(&self, _providers: &NSArray<NSItemProvider>) {
+            self.handle_paste();
+        }
     }
 
     unsafe impl UIKeyInput for WinitView {
@@ -364,6 +460,9 @@ impl WinitView {
             doubletap_gesture_recognizer: RefCell::new(None),
             rotation_gesture_recognizer: RefCell::new(None),
             pan_gesture_recognizer: RefCell::new(None),
+            pencil_hover: RefCell::new(None),
+            pencil_interaction: RefCell::new(None),
+            input_accessory: RefCell::new(None),
 
             rotation_last_delta: Cell::new(0.0),
             pinch_last_delta: Cell::new(0.0),
@@ -372,12 +471,130 @@ impl WinitView {
         let this: Retained<Self> = unsafe { msg_send_id![super(this), initWithFrame: frame] };
 
         this.setMultipleTouchEnabled(true);
+        this.install_pencil(mtm);
 
         if let Some(scale_factor) = window_attributes.platform_specific.scale_factor {
             this.setContentScaleFactor(scale_factor as _);
         }
 
         this
+    }
+
+    fn paste_accessory(&self) -> Option<Retained<UIView>> {
+        if let Some(accessory) = self.ivars().input_accessory.borrow().as_ref() {
+            return Some(accessory.clone());
+        }
+        // Keep winit's older iOS targets working. SolidCraft requires iPadOS 17,
+        // while UIPasteControl is available from iOS 16.
+        AnyClass::get("UIPasteControl")?;
+        let mtm = MainThreadMarker::from(self);
+        let accessory = UIView::initWithFrame(
+            mtm.alloc(),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(320.0, 56.0)),
+        );
+        // SAFETY: UIKit objects are created and configured on their owning main
+        // thread. The accessory retains the control; its target is weak. No
+        // clipboard data is read while showing the keyboard or checking types.
+        unsafe {
+            let configuration = UIPasteConfiguration::initWithAcceptableTypeIdentifiers(
+                mtm.alloc(),
+                &NSArray::from_id_slice(&[NSString::from_str("public.text")]),
+            );
+            self.setPasteConfiguration(Some(&configuration));
+            let appearance = UIPasteControlConfiguration::new(mtm);
+            appearance.setDisplayMode(UIPasteControlDisplayMode::IconAndLabel);
+            let control = UIPasteControl::initWithConfiguration(mtm.alloc(), &appearance);
+            control.setFrame(CGRect::new(CGPoint::new(12.0, 4.0), CGSize::new(160.0, 48.0)));
+            control.setTarget(Some(ProtocolObject::from_ref(self)));
+            accessory.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth);
+            accessory.addSubview(&control);
+        }
+        self.ivars().input_accessory.replace(Some(accessory.clone()));
+        Some(accessory)
+    }
+
+    fn handle_paste(&self) {
+        // A dismissed keyboard or another scene must not receive the action.
+        // SAFETY: this method is called by UIKit on the view's main thread.
+        if !unsafe { self.isFirstResponder() } {
+            return;
+        }
+        let Some(window) = self.window() else {
+            return;
+        };
+        let window_id = RootWindowId(window.id());
+        // Reuse the normal clipboard shortcut route and its bounded native
+        // clipboard read. Emit a complete key lifecycle without changing any
+        // held modifiers, text selection, or first responder.
+        app_state::handle_nonuser_events(
+            MainThreadMarker::from(self),
+            [ElementState::Pressed, ElementState::Released].map(|state| {
+                EventWrapper::StaticEvent(Event::WindowEvent {
+                    window_id,
+                    event: WindowEvent::KeyboardInput {
+                        device_id: DEVICE_ID,
+                        event: KeyEvent {
+                            state,
+                            logical_key: Key::Named(NamedKey::Paste),
+                            physical_key: PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+                            platform_specific: KeyEventExtra {},
+                            repeat: false,
+                            location: KeyLocation::Standard,
+                            text: None,
+                        },
+                        is_synthetic: false,
+                    },
+                })
+            }),
+        );
+    }
+
+    fn install_pencil(&self, mtm: MainThreadMarker) {
+        // Class availability keeps the vendored winit boundary valid on its older iOS targets.
+        if AnyClass::get("UIPencilInteraction").is_some() {
+            let interaction = unsafe { UIPencilInteraction::new(mtm) };
+            unsafe { interaction.setDelegate(Some(ProtocolObject::from_ref(self))) };
+            // SAFETY: Both objects are main-thread UIKit objects. The view retains the
+            // interaction and its delegate is weak, so installation creates no retain cycle.
+            unsafe { self.addInteraction(ProtocolObject::from_ref(&*interaction)) };
+            self.ivars().pencil_interaction.replace(Some(interaction));
+        }
+        if AnyClass::get("UIHoverGestureRecognizer").is_some() {
+            let hover = unsafe {
+                UIHoverGestureRecognizer::initWithTarget_action(
+                    mtm.alloc(),
+                    Some(self),
+                    Some(sel!(pencilHover:)),
+                )
+            };
+            // SAFETY: A valid UIKit touch-type array is copied by the main-thread recognizer.
+            unsafe {
+                hover.setAllowedTouchTypes(&NSArray::from_slice(&[&*NSNumber::new_isize(
+                    UITouchType::Pencil.0,
+                )]));
+                hover.setCancelsTouchesInView(false);
+            }
+            hover.setDelegate(Some(ProtocolObject::from_ref(self)));
+            self.addGestureRecognizer(&hover);
+            self.ivars().pencil_hover.replace(Some(hover));
+        }
+    }
+
+    fn pencil_tap(&self) {
+        let action =
+            unsafe { UIPencilInteraction::preferredTapAction(MainThreadMarker::from(self)) };
+        self.send_pencil(PencilEvent::DoubleTap { action: pencil_action(action) });
+    }
+
+    fn send_pencil(&self, event: PencilEvent) {
+        let Some(window) = self.window() else { return };
+        app_state::handle_nonuser_event(
+            MainThreadMarker::from(self),
+            EventWrapper::StaticEvent(Event::WindowEvent {
+                window_id: RootWindowId(window.id()),
+                event: WindowEvent::Pencil(event),
+            }),
+        );
     }
 
     fn window(&self) -> Option<Retained<WinitUIWindow>> {
@@ -479,6 +696,14 @@ impl WinitView {
         let mut touch_events = Vec::new();
         let os_supports_force = app_state::os_capabilities().force_touch;
         for touch in touches {
+            // Keyboard accessory controls can forward touches along the responder
+            // chain even though they belong to UITextEffectsWindow. Treating their
+            // taps as canvas input dismisses the focused editor before Paste runs.
+            // UIKit keeps the original view for the contact's whole lifetime, so
+            // a canvas drag that leaves our bounds still receives move/up/cancel.
+            if !touch.view().is_some_and(|view| std::ptr::eq(&*view, &**self)) {
+                continue;
+            }
             let logical_location = touch.locationInView(None);
             let touch_type = touch.r#type();
             let force = if os_supports_force {
@@ -548,7 +773,7 @@ impl WinitView {
         app_state::handle_nonuser_events(
             mtm,
             text.to_string().chars().flat_map(|c| {
-                let text = smol_str::SmolStr::from_iter([c]);
+                let (logical_key, text) = crate::keyboard::ios_software_key(c);
                 // Emit both press and release events
                 [ElementState::Pressed, ElementState::Released].map(|state| {
                     EventWrapper::StaticEvent(Event::WindowEvent {
@@ -556,14 +781,14 @@ impl WinitView {
                         event: WindowEvent::KeyboardInput {
                             event: KeyEvent {
                                 text: if state == ElementState::Pressed {
-                                    Some(text.clone())
+                                    text.clone()
                                 } else {
                                     None
                                 },
                                 state,
                                 location: KeyLocation::Standard,
                                 repeat: false,
-                                logical_key: Key::Character(text.clone()),
+                                logical_key: logical_key.clone(),
                                 physical_key: PhysicalKey::Unidentified(
                                     NativeKeyCode::Unidentified,
                                 ),

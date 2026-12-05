@@ -1,0 +1,74 @@
+{
+  "en": {
+    "ui.tablet.documents": "Open designs",
+    "ui.tablet.finger": "Finger",
+    "ui.tablet.finger_tip": "Tap to select or place tool points. Finger gestures follow your navigation settings.",
+    "ui.tablet.pencil": "Pencil",
+    "ui.tablet.pencil_flat_tip": "Draw and select with Pencil. Tap an edge with a finger to select it; drag to pan and pinch to zoom.",
+    "ui.tablet.pencil_tip": "Draw and select with Pencil. Tap an edge with a finger to select it; drag one finger to orbit, use two fingers to pan, and pinch to zoom.",
+    "ui.tablet.views": "Views of this design"
+  },
+  "de": {
+    "ui.tablet.documents": "Offene Entwürfe",
+    "ui.tablet.finger": "Finger",
+    "ui.tablet.finger_tip": "Tippen zum Auswählen oder Setzen von Werkzeugpunkten. Fingergesten folgen den Navigationseinstellungen.",
+    "ui.tablet.pencil": "Pencil",
+    "ui.tablet.pencil_flat_tip": "Mit Pencil zeichnen und auswählen. Kante mit dem Finger antippen zum Auswählen; ziehen zum Verschieben, zwei Finger zum Zoomen auseinander- oder zusammenziehen.",
+    "ui.tablet.pencil_tip": "Mit Pencil zeichnen und auswählen. Kante mit dem Finger antippen zum Auswählen; mit einem Finger drehen, mit zwei Fingern verschieben oder zoomen.",
+    "ui.tablet.views": "Ansichten dieses Entwurfs"
+  },
+  "ar": {
+    "ui.tablet.documents": "التصاميم المفتوحة",
+    "ui.tablet.finger": "الإصبع",
+    "ui.tablet.finger_tip": "انقر للتحديد أو لوضع نقاط الأداة. تتبع إيماءات الأصابع إعدادات التنقل.",
+    "ui.tablet.pencil": "Pencil",
+    "ui.tablet.pencil_flat_tip": "ارسم وحدد باستخدام Pencil. انقر على حافة بإصبعك لتحديدها؛ اسحب للتحريك واستخدم إصبعين للتكبير والتصغير.",
+    "ui.tablet.pencil_tip": "ارسم وحدد باستخدام Pencil. انقر على حافة بإصبعك لتحديدها؛ اسحب بإصبع واحد للتدوير وبإصبعين للتحريك والتكبير والتصغير.",
+    "ui.tablet.views": "مناظر هذا التصميم"
+  },
+  "he": {
+    "ui.tablet.documents": "תכנונים פתוחים",
+    "ui.tablet.finger": "אצבע",
+    "ui.tablet.finger_tip": "הקישו לבחירה או להצבת נקודות כלי. מחוות האצבע פועלות לפי הגדרות הניווט.",
+    "ui.tablet.pencil": "Pencil",
+    "ui.tablet.pencil_flat_tip": "ציירו ובחרו באמצעות Pencil. הקישו באצבע על קצה לבחירתו; גררו להזזה וצבטו לשינוי המרחק.",
+    "ui.tablet.pencil_tip": "ציירו ובחרו באמצעות Pencil. הקישו באצבע על קצה לבחירתו; גררו באצבע אחת לסיבוב ובשתיים להזזה, וצבטו לשינוי המרחק.",
+    "ui.tablet.views": "מבטים של תכנון זה"
+  },
+  "ja": {
+    "ui.tablet.documents": "開いている設計",
+    "ui.tablet.finger": "指",
+    "ui.tablet.finger_tip": "タップして選択するか、ツールの点を配置します。指のジェスチャーはナビゲーション設定に従います。",
+    "ui.tablet.pencil": "Pencil",
+    "ui.tablet.pencil_flat_tip": "Pencilで描画・選択します。エッジを指でタップして選択し、ドラッグで移動、ピンチで拡大・縮小します。",
+    "ui.tablet.pencil_tip": "Pencilで描画・選択します。エッジを指でタップして選択し、指1本のドラッグで回転、2本で移動、ピンチで拡大・縮小します。",
+    "ui.tablet.views": "この設計のビュー"
+  },
+  "vi": {
+    "ui.tablet.documents": "Thiết kế đang mở",
+    "ui.tablet.finger": "Ngón tay",
+    "ui.tablet.finger_tip": "Chạm để chọn hoặc đặt điểm của công cụ. Cử chỉ ngón tay tuân theo cài đặt điều hướng.",
+    "ui.tablet.pencil": "Pencil",
+    "ui.tablet.pencil_flat_tip": "Vẽ và chọn bằng Pencil. Chạm ngón tay vào cạnh để chọn; kéo để di chuyển và chụm ngón tay để thu phóng.",
+    "ui.tablet.pencil_tip": "Vẽ và chọn bằng Pencil. Chạm ngón tay vào cạnh để chọn; kéo một ngón để xoay, hai ngón để di chuyển và chụm để thu phóng.",
+    "ui.tablet.views": "Các góc nhìn của thiết kế này"
+  },
+  "zh": {
+    "ui.tablet.documents": "已打开的设计",
+    "ui.tablet.finger": "手指",
+    "ui.tablet.finger_tip": "轻点以选择或放置工具点。手指手势遵循导航设置。",
+    "ui.tablet.pencil": "Pencil",
+    "ui.tablet.pencil_flat_tip": "使用Pencil绘制和选择。用手指轻点边线进行选择；拖动以平移，双指捏合以缩放。",
+    "ui.tablet.pencil_tip": "使用Pencil绘制和选择。用手指轻点边线进行选择；单指拖动以旋转，双指平移，捏合以缩放。",
+    "ui.tablet.views": "此设计的视图"
+  },
+  "ko": {
+    "ui.tablet.documents": "열린 설계",
+    "ui.tablet.finger": "손가락",
+    "ui.tablet.finger_tip": "탭하여 선택하거나 도구의 점을 배치합니다. 손가락 제스처는 탐색 설정을 따릅니다.",
+    "ui.tablet.pencil": "Pencil",
+    "ui.tablet.pencil_flat_tip": "Pencil로 그리고 선택합니다. 손가락으로 모서리를 탭하여 선택하고, 드래그하여 이동하고, 두 손가락을 벌리거나 오므려 확대·축소합니다.",
+    "ui.tablet.pencil_tip": "Pencil로 그리고 선택합니다. 손가락으로 모서리를 탭하여 선택하고, 한 손가락으로 회전하고, 두 손가락으로 이동하거나 확대·축소합니다.",
+    "ui.tablet.views": "이 설계의 뷰"
+  }
+}

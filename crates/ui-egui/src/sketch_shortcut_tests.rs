@@ -114,6 +114,48 @@ fn spline_tools_ignore_a_second_click_on_the_same_point() {
 }
 
 #[test]
+fn tablet_header_undo_removes_pending_spline_points_before_design_history() {
+    for cmd in ["sketch.spline.fit_point", "sketch.spline.control_point", "sketch.spline.control_point_5"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.tablet_layout = true;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[-20,-20],"p1":[-10,-10]})).unwrap();
+        h.step(&json!({"start":cmd})).unwrap();
+        for point in [[2, 2, 0], [8, 2, 0], [9, 7, 0]] {
+            h.step(&json!({"click":{"world":point}})).unwrap();
+        }
+        let points = h.app.tool.as_ref().unwrap().pts.clone();
+        assert_eq!(points.len(), 3);
+        let before = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.revision);
+        for remaining in (0..3).rev() {
+            h.step(&json!({"click":{"handle":"appbar:undo"}})).unwrap();
+            assert_eq!(h.app.tool.as_ref().unwrap().pts, points[..remaining], "{cmd}");
+            assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.revision), before, "{cmd}");
+        }
+        h.step(&json!({"click":{"handle":"appbar:undo"}})).unwrap();
+        assert_eq!(h.app.session.undo.len(), before.1 - 1, "document Undo resumes after the pending points");
+    }
+}
+
+#[test]
+fn tablet_undo_is_enabled_for_pending_spline_points_without_document_history() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.tablet_layout = true;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.step(&json!({"start":"sketch.spline.fit_point"})).unwrap();
+    h.step(&json!({"click":{"world":[2,2,0]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 1);
+    h.app.session.undo.clear();
+    h.frames(2);
+    assert!(crate::toolbar::FileAction::Undo.enabled(&h.app), "the pending point is still undoable");
+    h.step(&json!({"click":{"handle":"appbar:undo"}})).unwrap();
+    assert!(h.app.tool.as_ref().unwrap().pts.is_empty());
+    assert!(!crate::toolbar::FileAction::Undo.enabled(&h.app));
+}
+
+#[test]
 fn spline_backspace_removes_pending_points_and_keeps_the_tool_ready() {
     let mut h = Harness::new();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
@@ -135,6 +177,69 @@ fn spline_backspace_removes_pending_points_and_keeps_the_tool_ready() {
     press(&mut h, "Escape");
     assert!(tool(&h).is_none());
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.revision), before);
+}
+
+#[test]
+fn tablet_native_spline_undo_preserves_document_redo_and_pending_points() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    let tap = |h: &mut Harness, pos: egui::Pos2, pen: bool| {
+        let source = if pen { Source::Pen } else { Source::Touch };
+        for (phase, native_phase, pressed) in [(egui::TouchPhase::Start, Phase::Down, true), (egui::TouchPhase::End, Phase::Up, false)] {
+            let mut input = PointerFrame { native_touch_pointer: true, ..Default::default() };
+            let mut pointer = PointerEvent::new(source, 73, native_phase, pos, 0.0);
+            pointer.buttons = u16::from(pressed);
+            pointer.button = Some(0);
+            input.push(pointer);
+            input.note_touch_source(egui::TouchId(73), source);
+            let mut events = vec![egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(73), phase, pos, force: None }];
+            if pressed {
+                events.push(egui::Event::PointerMoved(pos));
+            }
+            events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            if !pressed {
+                events.push(egui::Event::PointerGone);
+            }
+            h.frame_with_input(events, input);
+        }
+        for _ in 0..7 {
+            h.frame_with_input(Vec::new(), PointerFrame { native_touch_pointer: true, ..Default::default() });
+        }
+    };
+    let answer = |h: &mut Harness, handle: &str, pen: bool| {
+        let pos = crate::scenario::rect_of(handle).unwrap().center();
+        tap(h, pos, pen);
+    };
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.tablet_layout = true;
+    h.app.preferences.pencil_mode = true;
+    h.app.preferences.touchscreen_navigation = true;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[-20,-20],"p1":[-10,-10]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[50,10],"radius":5})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.settle();
+    h.frames(4);
+    h.step(&json!({"start":"sketch.spline.fit_point"})).unwrap();
+    let points_on_screen = [[2, 2, 0], [8, 2, 0], [9, 7, 0]].map(|point| h.at(&json!({"world":point})).unwrap());
+    let sketch = h.app.session.active_sketch;
+    let with_circle = h.app.session.doc.to_json();
+    answer(&mut h, "appbar:undo", false);
+    let before = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len());
+    assert_eq!(before.2, 1, "the circle supplies a document Redo");
+    for [x, y] in points_on_screen {
+        tap(&mut h, egui::pos2(x as f32, y as f32), true);
+    }
+    let points = h.app.tool.as_ref().unwrap().pts.clone();
+    assert_eq!(points.len(), 3, "Pencil taps place uncommitted spline points");
+    answer(&mut h, "appbar:undo", false);
+    assert_eq!(h.app.tool.as_ref().unwrap().pts, points[..2]);
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len()), before);
+    answer(&mut h, "appbar:redo", true);
+    assert_eq!(h.app.session.doc.to_json(), with_circle, "Redo restores the circle");
+    assert_eq!(h.app.tool.as_ref().unwrap().pts, points[..2], "Redo preserves the still-pending spline");
+    assert_eq!(tool(&h), Some("sketch.spline.fit_point"));
+    assert_eq!(h.app.session.active_sketch, sketch);
 }
 
 #[test]

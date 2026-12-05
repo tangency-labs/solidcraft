@@ -2,6 +2,7 @@
 use super::metrics::*;
 use crate::BackingTooltipExt as _;
 use crate::type_face::RichTextExt as _;
+use egui::class::HasClasses as _;
 use egui::{Response, RichText, Ui, vec2};
 use solidcraft_theme::Tokens;
 
@@ -439,7 +440,7 @@ pub(super) fn draw_footer(
             let response = ui.add_enabled(!nothing_to_apply, |ui: &mut Ui| {
                 let mut button = styled_button(ui, solidcraft_ui_text::tr_label(label).into(), tone)
                     .frame(secondary_left)
-                    .selected(marked)
+                    .with_class_if(egui::Button::CLASS_SELECTED, marked)
                     .min_size(vec2(0.0, t.form_button_height));
                 if secondary_left {
                     ui.spacing_mut().button_padding = vec2(t.space_12, 0.0);
@@ -538,7 +539,7 @@ fn action_button(ui: &mut Ui, label: &str, kind: Action, look: &ActionLook, padd
 
 fn form_action_widget(ui: &Ui, text: RichText, tone: ButtonTone, selected: bool, min_size: egui::Vec2) -> egui::Button<'static> {
     styled_button(ui, text.into(), tone)
-        .selected(selected)
+        .with_class_if(egui::Button::CLASS_SELECTED, selected)
         .wrap_mode(egui::TextWrapMode::Extend)
         .corner_radius(Tokens::get().control_radius)
         .min_size(min_size)

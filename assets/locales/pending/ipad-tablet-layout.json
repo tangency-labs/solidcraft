@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.tablet_layout": "Tablet layout",
+    "prefs.tablet_layout_help": "Use SolidCraft’s ribbon and application controls with larger touch targets."
+  },
+  "de": {
+    "prefs.tablet_layout": "Tablet-Layout",
+    "prefs.tablet_layout_help": "SolidCraft-Menüband und App-Steuerung mit größeren Berührungsflächen verwenden."
+  },
+  "ar": {
+    "prefs.tablet_layout": "تخطيط الجهاز اللوحي",
+    "prefs.tablet_layout_help": "استخدام شريط أدوات SolidCraft وعناصر التحكم في التطبيق بمساحات لمس أكبر."
+  },
+  "he": {
+    "prefs.tablet_layout": "פריסת טאבלט",
+    "prefs.tablet_layout_help": "שימוש ברצועת הכלים ובפקדי היישום של SolidCraft עם אזורי מגע גדולים יותר."
+  },
+  "ja": {
+    "prefs.tablet_layout": "タブレット用レイアウト",
+    "prefs.tablet_layout_help": "SolidCraftのリボンとアプリの操作ボタンを、タッチしやすい大きさで表示します。"
+  },
+  "vi": {
+    "prefs.tablet_layout": "Bố cục máy tính bảng",
+    "prefs.tablet_layout_help": "Dùng dải băng và các nút điều khiển của SolidCraft với vùng chạm lớn hơn."
+  },
+  "zh": {
+    "prefs.tablet_layout": "平板布局",
+    "prefs.tablet_layout_help": "使用具有更大触控区域的SolidCraft功能区和应用控件。"
+  },
+  "ko": {
+    "prefs.tablet_layout": "태블릿 레이아웃",
+    "prefs.tablet_layout_help": "SolidCraft 리본과 앱 컨트롤을 더 큰 터치 영역으로 표시합니다."
+  }
+}

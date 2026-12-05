@@ -190,6 +190,9 @@ fn discovered(app: &mut SolveApp, inventory: Inventory) {
     app.plugin_slots.scanned = Some((crate::now_ms(), root));
 }
 pub(crate) fn refresh(app: &mut SolveApp) {
+    if !solidcraft_engine::plugin::available() {
+        return;
+    }
     #[cfg(target_arch = "wasm32")]
     let _ = app;
     #[cfg(not(target_arch = "wasm32"))]

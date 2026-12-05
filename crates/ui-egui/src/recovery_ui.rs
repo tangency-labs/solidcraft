@@ -38,6 +38,8 @@ pub struct Autosaves {
     record_writer: Option<RecordWriter>,
     /// The record last written here (no writer thread) failed.
     record_failed: bool,
+    /// A lifecycle worker owns the savers. Keep settings/path available, but pause cadence writes.
+    checkpoint_pending: bool,
 }
 
 /// The thread that writes the record of open designs ([`Autosaves::record`]), and removes it when
@@ -190,9 +192,239 @@ fn save_slot(dir: &Path, slot: &mut Option<Autosaver>, session: &Session, due: b
     }
 }
 
+/// A lifecycle checkpoint owns the existing savers while a worker finishes the latest
+/// snapshots. Keeping the same saver IDs avoids duplicate recovery entries on each suspend.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Checkpoint {
+    ready: std::sync::mpsc::Receiver<CheckpointState>,
+    queue: std::sync::Arc<std::sync::Mutex<CheckpointQueue>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CheckpointState {
+    autosaves: Autosaves,
+    slots: Vec<(Session, Option<Autosaver>)>,
+    errors: Vec<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CheckpointRequest {
+    sessions: Vec<Session>,
+    finished: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CheckpointQueue {
+    /// Clearing this and publishing the result happen under the same lock as refresh.
+    accepting: bool,
+    next: Option<CheckpointRequest>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn checkpoint_sessions(app: &SolveApp) -> Vec<Session> {
+    app.docs
+        .background()
+        .chain([&app.session])
+        .map(|session| {
+            let mut copy = session.scratch();
+            copy.path.clone_from(&session.path);
+            copy
+        })
+        .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CheckpointState {
+    fn restore(mut self, app: &mut SolveApp) {
+        // Explicit file/recovery operations may have installed a newer saver while cadence was
+        // paused. Preserve that saver; a checkpoint must never replace a newer document owner.
+        if let Some(current) = &mut app.autosave {
+            if current.dir != self.autosaves.dir {
+                return; // A different recovery root took over; old snapshots remain recoverable.
+            }
+            self.autosaves.interval = current.interval;
+            self.autosaves.keep_current = current.keep_current;
+            self.autosaves.active = current.active.take();
+        }
+        for (snapshot, saver) in self.slots.drain(..) {
+            if app.session.uid == snapshot.uid && self.autosaves.active.is_none() {
+                self.autosaves.active = saver;
+            } else if let Some(slot) = app.docs.background_slot_mut(snapshot.uid)
+                && slot.autosave.is_none()
+            {
+                slot.autosave = saver;
+            } else if let Some(saver) = saver {
+                // A tab explicitly closed, or one with a newer saver, must not be offered twice.
+                saver.discard();
+            }
+        }
+        self.autosaves.checkpoint_pending = false;
+        app.autosave = Some(self.autosaves);
+        for error in self.errors {
+            app.set_status(format!("autosave failed: {error}"), true);
+        }
+    }
+
+    fn replace_snapshots(&mut self, sessions: Vec<Session>) {
+        let mut previous = std::mem::take(&mut self.slots);
+        self.slots = sessions
+            .into_iter()
+            .map(|session| {
+                let saver = previous.iter().position(|(old, _)| old.uid == session.uid).and_then(|index| previous.swap_remove(index).1);
+                (session, saver)
+            })
+            .collect();
+        // A later lifecycle snapshot excludes tabs the user explicitly closed in the meantime.
+        for (_, saver) in previous {
+            if let Some(saver) = saver {
+                saver.discard();
+            }
+        }
+    }
+
+    fn write(&mut self) {
+        self.errors.clear();
+        for (session, saver) in &mut self.slots {
+            if let Err(error) = save_slot(&self.autosaves.dir, saver, session, true, None) {
+                self.errors.push(error.to_string());
+            }
+        }
+        let files = self.slots.iter().filter_map(|(session, _)| session.path.clone()).collect();
+        let open = recovery::OpenDesigns { files, behind: self.errors.len(), ..Default::default() };
+        if let Err(error) = recovery::record_open_designs(&self.autosaves.dir, &open) {
+            self.errors.push(error.to_string());
+        }
+        self.autosaves.recorded = None;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Checkpoint {
+    /// Restore the savers to their documents, preserving edits made after the snapshot.
+    pub fn poll(&mut self, app: &mut SolveApp) -> bool {
+        match self.ready.try_recv() {
+            Ok(state) => state.restore(app),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+        true
+    }
+
+    /// Queue the latest document states on another background/disconnect/close transition.
+    /// This also covers a worker finishing between the caller's poll and this request. Each
+    /// completion (e.g. a UIKit lease) runs only after its snapshot or a newer one is written.
+    /// Returns false only if a replacement worker could not start or autosaving has no root.
+    pub fn refresh(&mut self, app: &mut SolveApp, ctx: &egui::Context, finished: impl FnOnce() + Send + 'static) -> bool {
+        let sessions = checkpoint_sessions(app);
+        let mut queue = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if queue.accepting {
+            if let Some(next) = &mut queue.next {
+                next.sessions = sessions;
+                next.finished.push(Box::new(finished));
+            } else {
+                queue.next = Some(CheckpointRequest { sessions, finished: vec![Box::new(finished)] });
+            }
+            return true;
+        }
+        // A non-accepting worker has already sent its state while holding this same lock.
+        drop(queue);
+        self.poll(app);
+        let Some(next) = checkpoint(app, ctx, finished) else { return false };
+        *self = next;
+        true
+    }
+}
+
+/// Save active and background tabs before iPadOS suspends the scene. The host can keep a
+/// finite background-task lease until `finished` runs; no serialization blocks UIKit.
+/// Like explicit application close, this protects dirty work even with periodic autosave off;
+/// it does not change the user's cadence preference. Dropping the handle leaves the worker
+/// running and its complete unsaved snapshots recoverable (used when a scene is discarded).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn checkpoint(app: &mut SolveApp, ctx: &egui::Context, finished: impl FnOnce() + Send + 'static) -> Option<Checkpoint> {
+    if app.autosave.as_ref()?.checkpoint_pending {
+        return None;
+    }
+    let mut autosaves = app.autosave.take()?;
+    let mut slots: Vec<_> = app
+        .docs
+        .background_mut()
+        .map(|slot| {
+            let mut copy = slot.session.scratch();
+            copy.path.clone_from(&slot.session.path);
+            (copy, slot.autosave.take())
+        })
+        .collect();
+    let mut active = app.session.scratch();
+    active.path.clone_from(&app.session.path);
+    slots.push((active, autosaves.active.take()));
+    app.autosave = Some(Autosaves {
+        dir: autosaves.dir.clone(),
+        interval: autosaves.interval,
+        active: None,
+        last_at: autosaves.last_at,
+        keep_current: autosaves.keep_current,
+        recorded: None,
+        copy_failed: autosaves.copy_failed,
+        copy_started: autosaves.copy_started,
+        record_writer: None,
+        record_failed: autosaves.record_failed,
+        checkpoint_pending: true,
+    });
+    let state = std::sync::Arc::new(std::sync::Mutex::new(Some(CheckpointState { autosaves, slots, errors: Vec::new() })));
+    let work = state.clone();
+    let queue = std::sync::Arc::new(std::sync::Mutex::new(CheckpointQueue { accepting: true, next: None }));
+    let requests = queue.clone();
+    let (send, ready) = std::sync::mpsc::channel();
+    let wake = ctx.clone();
+    let spawned = std::thread::Builder::new().name("scene checkpoint".into()).spawn(move || {
+        if let Some(mut state) = work.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            // Drain the prior record writer before publishing the latest snapshot record.
+            if let Some(writer) = state.autosaves.record_writer.take() {
+                drop(writer.send);
+                let _ = writer.done.recv();
+            }
+            let mut completions: Vec<Box<dyn FnOnce() + Send>> = vec![Box::new(finished)];
+            loop {
+                state.write();
+                for error in &state.errors {
+                    log::warn!("lifecycle checkpoint: {error}");
+                }
+                // Keep the worker accepting while completion callbacks run: refresh may arrive
+                // here, including when a foreground edit was followed immediately by background.
+                for complete in completions {
+                    complete();
+                }
+                let mut queue = requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(next) = queue.next.take() {
+                    drop(queue);
+                    state.replace_snapshots(next.sessions);
+                    completions = next.finished;
+                } else {
+                    let _ = send.send(state);
+                    queue.accepting = false;
+                    break;
+                }
+            }
+        }
+        wake.request_repaint();
+    });
+    if let Err(error) = spawned {
+        if let Some(state) = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            state.restore(app);
+        }
+        app.set_status(format!("autosave worker could not start: {error}"), true);
+        return None;
+    }
+    Some(Checkpoint { ready, queue })
+}
+
 /// Autosave every open design on the shared cadence, or a tab after its big operation.
 /// Returns the next cadence delay. In-flight writes wake the window when they finish.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
+    if app.autosave.as_ref().is_some_and(|saver| saver.checkpoint_pending) {
+        return None;
+    }
     let big = std::mem::take(&mut app.big_operation);
     let a = app.autosave.as_mut()?;
     let now = Instant::now();
@@ -286,10 +518,34 @@ pub fn start(app: &mut SolveApp, dir: &std::path::Path, interval: std::time::Dur
                 #[cfg(not(target_arch = "wasm32"))]
                 record_writer: None,
                 record_failed: false,
+                checkpoint_pending: false,
             });
         }
         Err(e) => app.set_status(format!("autosave is off: {e}"), true),
     }
+}
+
+/// Include orphaned documents from disconnected iPad scene sessions and the first,
+/// single-window release. Originals stay in place until the normal recovery action succeeds.
+/// Live scenes' entries remain locked and are never offered here.
+pub fn discover_scene_recovery(app: &mut SolveApp, root: &Path) {
+    let mut folders = vec![root.to_path_buf()];
+    if let Ok(entries) = std::fs::read_dir(root) {
+        folders.extend(entries.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).take(1024).map(|entry| entry.path()));
+    }
+    for folder in folders {
+        if app.autosave.as_ref().is_some_and(|saver| saver.dir == folder) {
+            continue;
+        }
+        for entry in recovery::orphans(&folder) {
+            if app.recoverable.iter().any(|known| known.id == entry.id) {
+                continue;
+            }
+            app.recovery_sources.insert(entry.id.clone(), folder.clone());
+            app.recoverable.push(entry);
+        }
+    }
+    app.recoverable.sort_by_key(|entry| std::cmp::Reverse(entry.saved_at));
 }
 
 /// The app is closing: keep unsaved work for the next launch, drop everything else. Returns the
@@ -576,7 +832,13 @@ fn discard_all(app: &mut SolveApp) {
 
 /// Shared recovery action for the launch prompt and File view; dirty work is never replaced.
 pub(crate) fn apply(app: &mut SolveApp, entry: Entry, recover: bool) {
-    let dir_s = app.autosave.as_ref().map(|a| a.dir.clone()).or_else(recovery::default_dir).map(|d| d.to_string_lossy().to_string());
+    let dir_s = app
+        .recovery_sources
+        .get(&entry.id)
+        .cloned()
+        .or_else(|| app.autosave.as_ref().map(|a| a.dir.clone()))
+        .or_else(recovery::default_dir)
+        .map(|d| d.to_string_lossy().to_string());
     app.recoverable.retain(|x| x.id != entry.id);
     if recover {
         if app.session.is_dirty() {
@@ -618,6 +880,7 @@ mod tests {
             .unwrap()
             .map(|p| p.unwrap().path())
             .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .filter(|p| !p.file_name().is_some_and(|name| name.to_string_lossy().starts_with("open-designs-")))
             .map(|p| serde_json::from_slice(&fs::read(p).unwrap()).unwrap())
             .collect();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -896,6 +1159,179 @@ mod tests {
         assert_eq!(recovery::load(&dir, &entry.id).unwrap().0, *expected);
         drop(restarted);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scene_checkpoint_keeps_all_tabs_and_routes_savers_after_switching() {
+        let (mut app, dir) = app("scene-checkpoint", Duration::MAX);
+        name(&mut app, "Background");
+        edit(&mut app);
+        documents::new_tab(&mut app);
+        name(&mut app, "Foreground");
+        edit(&mut app);
+        let (done, ended) = std::sync::mpsc::channel();
+        let checkpoint = checkpoint(&mut app, &egui::Context::default(), move || {
+            let _ = done.send(());
+        })
+        .unwrap();
+        documents::switch(&mut app, 0);
+        let state = checkpoint.ready.recv_timeout(Duration::from_secs(30)).unwrap();
+        ended.recv_timeout(Duration::from_secs(5)).unwrap();
+        state.restore(&mut app);
+        assert_eq!(entries(&dir).len(), 2);
+        let active = app.autosave.as_ref().unwrap().active.as_ref().unwrap();
+        assert!(active.caught_up(&app.session));
+        assert!(app.docs.background_mut().all(|slot| slot.autosave.as_ref().unwrap().caught_up(&slot.session)));
+        drop(app);
+        let restarted = restart(&dir);
+        assert_eq!(restarted.recoverable.len(), 2);
+        drop(restarted);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn finish_scene_checkpoint(checkpoint: &mut Checkpoint, app: &mut SolveApp) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !checkpoint.poll(app) {
+            assert!(Instant::now() < deadline, "checkpoint worker did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn scene_checkpoint_queues_latest_edits_and_closed_tabs_without_duplicate_entries() {
+        let (mut app, dir) = app("scene-latest", Duration::ZERO);
+        name(&mut app, "Closed during checkpoint");
+        edit(&mut app);
+        documents::new_tab(&mut app);
+        name(&mut app, "Kept during checkpoint");
+        edit(&mut app);
+        let (saved, reached) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let mut pending = checkpoint(&mut app, &ctx, move || {
+            saved.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(30)).unwrap();
+        })
+        .unwrap();
+        reached.recv_timeout(Duration::from_secs(30)).unwrap();
+        let initial = entries(&dir);
+        let kept_id = initial.iter().find(|entry| entry.name == "Kept during checkpoint").unwrap().id.clone();
+        edit(&mut app); // A foreground edit while the first background write finishes.
+        let (done, ended) = std::sync::mpsc::channel();
+        let done_first = done.clone();
+        assert!(pending.refresh(&mut app, &ctx, move || {
+            done_first.send(1).unwrap();
+        }));
+        documents::close(&mut app, 0, true);
+        edit(&mut app); // Another edit, followed by another background transition.
+        let expected = app.session.doc.clone();
+        assert!(pending.refresh(&mut app, &ctx, move || {
+            done.send(2).unwrap();
+        }));
+        release.send(()).unwrap();
+        finish_scene_checkpoint(&mut pending, &mut app);
+        assert_eq!([ended.recv().unwrap(), ended.recv().unwrap()], [1, 2], "both leases ended after the newest write");
+        let saved = entries(&dir);
+        assert_eq!(saved.len(), 1, "closed tabs do not reappear after backgrounding");
+        assert_eq!(saved[0].id, kept_id, "repeated lifecycle events retain the original saver");
+        assert_eq!(recovery::load(&dir, &saved[0].id).unwrap().0, *expected);
+        assert!(app.autosave.as_ref().unwrap().active.as_ref().unwrap().caught_up(&app.session));
+        drop(app);
+        assert_eq!(recovery::orphans(&dir).len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scene_checkpoint_restores_savers_without_reverting_edits_or_autosave_preferences() {
+        let (mut app, dir) = app("scene-resumed-edits", Duration::ZERO);
+        edit(&mut app);
+        let (saved, reached) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let mut pending = checkpoint(&mut app, &ctx, move || {
+            saved.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(30)).unwrap();
+        })
+        .unwrap();
+        reached.recv_timeout(Duration::from_secs(30)).unwrap();
+        let original_id = entries(&dir)[0].id.clone();
+        edit(&mut app);
+        let latest = app.session.doc.clone();
+        app.autosave_minutes = 0.0;
+        crate::prefs::set_autosave(&mut app);
+        app.big_operation = true;
+        assert!(tick(&mut app, &ctx).is_none());
+        assert!(app.big_operation, "a paused cadence must retain the pending operation");
+        assert_eq!(entries(&dir).len(), 1, "the placeholder cannot create a competing cadence saver");
+        release.send(()).unwrap();
+        finish_scene_checkpoint(&mut pending, &mut app);
+        assert_eq!(app.autosave.as_ref().unwrap().interval, Duration::MAX, "disabled periodic autosave remains disabled");
+        assert_eq!(*app.session.doc, *latest, "returning a saver cannot restore an older document snapshot");
+        assert!(!app.autosave.as_ref().unwrap().active.as_ref().unwrap().caught_up(&app.session));
+        // Refresh also handles an already-completed worker without losing its last saved identity.
+        assert!(pending.refresh(&mut app, &ctx, || {}));
+        finish_scene_checkpoint(&mut pending, &mut app);
+        assert_eq!(entries(&dir)[0].id, original_id);
+        assert_eq!(recovery::load(&dir, &original_id).unwrap().0, *latest);
+        assert_eq!(app.autosave.as_ref().unwrap().interval, Duration::MAX);
+        drop(app);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scene_checkpoint_final_snapshot_survives_dropping_the_window_and_handle() {
+        let (mut app, dir) = app("scene-discard", Duration::MAX);
+        edit(&mut app);
+        let (saved, reached) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let mut pending = checkpoint(&mut app, &ctx, move || {
+            saved.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(30)).unwrap();
+        })
+        .unwrap();
+        reached.recv_timeout(Duration::from_secs(30)).unwrap();
+        edit(&mut app);
+        let latest = app.session.doc.clone();
+        assert!(pending.refresh(&mut app, &ctx, || {}));
+        let queue = pending.queue.clone();
+        drop(pending);
+        drop(app); // UIKit discarded this scene before the worker returned.
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while queue.lock().unwrap().accepting {
+            assert!(Instant::now() < deadline, "final checkpoint did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let orphans = recovery::orphans(&dir);
+        assert_eq!(orphans.len(), 1, "the final writer releases its lock without deleting unsaved work");
+        assert_eq!(recovery::load(&dir, &orphans[0].id).unwrap().0, *latest);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn orphaned_scene_recovery_keeps_its_original_folder_and_excludes_live_entries() {
+        let root = std::env::temp_dir().join(format!("solidcraft-scene-orphans-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut old = SolveApp::new(Session::default(), Services::default());
+        start(&mut old, &root.join("old-scene"), Duration::ZERO);
+        name(&mut old, "Old scene draft");
+        edit(&mut old);
+        tick_and_wait(&mut old);
+        let mut current = SolveApp::new(Session::default(), Services::default());
+        start(&mut current, &root.join("new-scene"), Duration::ZERO);
+        discover_scene_recovery(&mut current, &root);
+        assert!(current.recoverable.is_empty(), "a live scene retains ownership");
+        drop(old);
+        discover_scene_recovery(&mut current, &root);
+        assert_eq!(current.recoverable.len(), 1);
+        let entry = current.recoverable[0].clone();
+        assert_eq!(current.recovery_sources[&entry.id], root.join("old-scene"));
+        assert_eq!(recovery::load(&current.recovery_sources[&entry.id], &entry.id).unwrap().0.name, "Old scene draft");
+        apply(&mut current, entry, false);
+        assert!(recovery::orphans(&root.join("old-scene")).is_empty());
+        drop(current);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn restart(dir: &Path) -> SolveApp {
