@@ -1,0 +1,1 @@
+| tests/step-regressions/cr_edgetol_0001.step | SolidCraft contributors | Written entity by entity from formulas. A shallow pocket with omitted walls exercises the STEP import and Measure tolerance regression. | MIT OR Apache-2.0 |
