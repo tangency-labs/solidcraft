@@ -2604,13 +2604,8 @@ mod native {
         for language in ["de", "en"] {
             let _language = solidcraft_ui_text::scope(language);
             // The guest checks the actual JSON string delivered across the WIT boundary.
-            let file = dialog::FileFacts {
-                name: "part.smp".into(),
-                extension: "smp".into(),
-                size: 6,
-                format: "sample.convert".into(),
-                generation: 1,
-            };
+            let file =
+                dialog::FileFacts { name: "part.smp".into(), extension: "smp".into(), size: 6, format: "sample.convert".into(), generation: 1 };
             let context = super::dialog_context(&json!({"mode":"parts"}), Some(&file));
             assert_eq!(context["locale"], language);
             assert_eq!(context["values"], json!({"mode":"parts"}));
@@ -2618,9 +2613,7 @@ mod native {
             let expected = json!({"locale": language}).to_string();
             let mut code = format!("local.get 3 i32.const {} i32.ne if unreachable end\n", expected.len());
             for (offset, byte) in expected.bytes().enumerate() {
-                code.push_str(&format!(
-                    "local.get 2 i32.const {offset} i32.add i32.load8_u i32.const {byte} i32.ne if unreachable end\n"
-                ));
+                code.push_str(&format!("local.get 2 i32.const {offset} i32.add i32.load8_u i32.const {byte} i32.ne if unreachable end\n"));
             }
             let f = dialog_fixture(&code);
             let s = Session::default();
