@@ -452,6 +452,9 @@ desktop app you can raise both:
   leaves that limit at its default. A size the app can't read stops it from starting, with the
   reason. `solidcraft-cli` takes the same flag with any command.
 
+Neither setting changes the **64 MB** limit for DXF and SVG drawings inserted into a sketch. A
+larger drawing is refused with its size and that limit.
+
 Before you raise them:
 
 - **Memory:** a file is read whole, and what is built from it is held in memory beside it. Expect
