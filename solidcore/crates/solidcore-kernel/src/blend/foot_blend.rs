@@ -5340,10 +5340,22 @@ impl FootBlendDefinition {
 
     /// The net's distance from the definition it states: the fit tolerance, checked at the
     /// midpoints between the stations when the net was made (sampled, not proved: the
-    /// certificate follows).
+    /// certificate follows). In a shaped end's zone it stays a stated bound
+    /// ([`Self::is_uncertified`]).
     #[must_use]
     pub const fn bound(&self) -> f64 {
         self.tol
+    }
+
+    /// Whether the net's bound is stated, not proved: a shaped end's zone (its leg law,
+    /// [`Self::ramp`]), whose net runs through sampled rows nearer the tip than the feet's
+    /// proof reaches and is checked against the tolerance at samples only, as a blend built
+    /// with "Certify geometry" off is (docs/definitions-and-certificates.md §4.7). Proving it
+    /// cost more than the speed rule allows (#26408), so such a face is marked, never
+    /// certified: what lists unproved faces lists it.
+    #[must_use]
+    pub const fn is_uncertified(&self) -> bool {
+        self.ramp.is_some()
     }
 
     /// The foot blend the definition runs on: its leader over the face's piece, its supports
