@@ -2142,20 +2142,41 @@ mod tests {
         }
     }
 
-    /// Saving an ordinary oblique angle cannot introduce a redraw requirement through the
-    /// degrees/radians presentation round trip: another pair is still accepted.
+    /// Pointer drags on the real angle and gap tracks work at both panel sizes. Saving the
+    /// oblique angle cannot introduce a redraw requirement through its presentation round trip:
+    /// another pair is accepted with the same angle and paper gap.
     #[test]
     fn native_break_oblique_angle_allows_a_second_pair() {
-        let (mut h, view, sheet) = native_break_fixture(1280, 720);
-        native_break_start(&mut h);
-        h.app.drawing_workspace.breaks.as_mut().unwrap().angle_degrees = -60.0;
-        native_sheet_click(&mut h, 110.0, 160.0);
-        native_sheet_click(&mut h, 160.0, 160.0);
-        assert_eq!(native_break_count(&h, view), 1);
-        native_break_ready(&mut h, sheet);
-        native_sheet_click(&mut h, 180.0, 160.0);
-        native_sheet_click(&mut h, 195.0, 160.0);
-        assert_eq!(native_break_count(&h, view), 2);
+        use serde_json::json;
+        for (width, height) in [(1280, 720), (960, 640)] {
+            let (mut h, view, sheet) = native_break_fixture(width, height);
+            native_break_start(&mut h);
+            for (label, fraction) in [("Cut line angle for all breaks", 1.0 / 3.0), ("Gap on paper", 0.5)] {
+                let track = crate::scenario::rect_of(&format!("dialog:slider_track:{label}")).unwrap();
+                let range = track.x_range().shrink(track.height() / 2.5);
+                assert!(range.span() > 0.0, "{width}×{height}: usable {label} track {track:?}");
+                let start = track.center();
+                let end = egui::pos2(egui::lerp(range, fraction), track.center().y);
+                h.step(&json!({"drag":[[start.x,start.y],[end.x,end.y]],"steps":8})).unwrap();
+                h.frames(3);
+            }
+            let degrees = h.app.drawing_workspace.breaks.as_ref().unwrap().angle_degrees;
+            assert!((-80.0..=-40.0).contains(&degrees), "{width}×{height}: pointer chose an oblique angle: {degrees}");
+            native_sheet_click(&mut h, 110.0, 160.0);
+            native_sheet_click(&mut h, 160.0, 160.0);
+            assert_eq!(native_break_count(&h, view), 1);
+            let saved = h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().unwrap();
+            let (angle, gap) = (saved.line_angle, saved.bands[0].gap_mm);
+            assert!((angle - degrees.to_radians()).abs() < 1e-12, "the picked angle is saved");
+            assert!((9.0..=12.0).contains(&gap), "{width}×{height}: pointer changed the default 5 mm gap: {gap}");
+            native_break_ready(&mut h, sheet);
+            native_sheet_click(&mut h, 180.0, 160.0);
+            native_sheet_click(&mut h, 195.0, 160.0);
+            let saved = h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().unwrap();
+            assert_eq!(saved.bands.len(), 2);
+            assert_eq!(saved.line_angle, angle);
+            assert!(saved.bands.iter().all(|band| band.gap_mm == gap));
+        }
     }
 
     /// Opening a file or command-created break must not round its angle or gap to the
