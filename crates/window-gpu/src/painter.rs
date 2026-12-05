@@ -124,7 +124,8 @@ impl Painter {
         }
     }
 
-    fn configure_surface(surface_state: &mut SurfaceState, render_state: &RenderState, config: &SurfaceConfig) {
+    /// Configures the surface; `true` when a frame may be taken from it.
+    fn configure_surface(surface_state: &mut SurfaceState, render_state: &RenderState, config: &SurfaceConfig) -> bool {
         let SurfaceConfig { present_mode, desired_maximum_frame_latency } = *config;
 
         let width = surface_state.width;
@@ -132,8 +133,7 @@ impl Painter {
 
         let Some(default_config) = surface_state.surface.get_default_config(&render_state.adapter, width, height) else {
             log::warn!("The surface isn't supported by this adapter");
-            surface_state.config_failed = true;
-            return;
+            return record_configure(&mut surface_state.config_failed, false);
         };
         let supported = surface_state.surface.get_capabilities(&render_state.adapter).present_modes;
         let present_mode = crate::viewport_present_mode(surface_state.main, present_mode, &supported);
@@ -159,7 +159,7 @@ impl Painter {
             std::task::Poll::Ready(error) => error,
             std::task::Poll::Pending => None,
         };
-        surface_state.config_failed = !surface_configuration_succeeded(refused);
+        record_configure(&mut surface_state.config_failed, surface_configuration_succeeded(refused))
     }
 
     /// The window of `viewport_id` has a surface whose last configure was not refused.
@@ -472,9 +472,9 @@ impl Painter {
         };
 
         if surface_state.needs_reconfigure || surface_state.config_failed {
-            Self::configure_surface(surface_state, render_state, &self.config.surface);
+            let frame_allowed = Self::configure_surface(surface_state, render_state, &self.config.surface);
             surface_state.needs_reconfigure = false;
-            if surface_state.config_failed {
+            if !frame_allowed {
                 return vsync_sec;
             }
         }
@@ -761,6 +761,14 @@ impl Painter {
     pub fn destroy(&mut self) {
         // TODO(emilk): something here?
     }
+}
+
+/// Records the outcome of a configure in the surface's `config_failed` flag: a refused one
+/// keeps frames from being taken until a later configure succeeds. Returns whether a frame may
+/// be taken now.
+pub(crate) fn record_configure(config_failed: &mut bool, succeeded: bool) -> bool {
+    *config_failed = !succeeded;
+    succeeded
 }
 
 /// A refused configure must prevent acquisition from an unconfigured surface. Kept separate
