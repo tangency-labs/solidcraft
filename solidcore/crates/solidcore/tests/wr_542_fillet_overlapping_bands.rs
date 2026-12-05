@@ -14,7 +14,7 @@
 use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_executive::NoRoomReason;
-use solidcore::boolean::api_brep::boolean_difference;
+use solidcore::boolean::api_brep::{boolean_difference, boolean_lists};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::Point3;
@@ -169,4 +169,98 @@ fn pegboard_timings() {
             k.work_counters.band_pairs_sampled()
         );
     }
+}
+
+/// bnoa's #2811 plaque: `nx` x 6 holes of radius 1 through a 100 x 40 x 3 plate,
+/// 3.25 apart along x and 6 along y, cut in one list boolean, with a point on each
+/// hole's top rim.
+fn plaque(k: &mut Kernel, nx: u32) -> (Brep, Vec<Point3>) {
+    let plate = create_box(k, Point3::ZERO, 100.0, 40.0, 3.0).unwrap();
+    let mut tools = Vec::new();
+    let mut rims = Vec::new();
+    for j in 0..6 {
+        for i in 0..nx {
+            let (x, y) = (3.0 + 3.25 * f64::from(i), 5.0 + 6.0 * f64::from(j));
+            tools.push(create_cylinder(k, Point3::new(x, y, -1.0), 1.0, 5.0).unwrap());
+            rims.push(Point3::new(x + 1.0, y, 3.0));
+        }
+    }
+    let mut cut = boolean_lists(k, &[plate], &[], &tools, &[], 3)
+        .unwrap()
+        .breps;
+    assert_eq!(cut.len(), 1);
+    (cut.remove(0), rims)
+}
+
+/// The top rims of `rims` rounded 0.3 in one call, as `solid.fillet` asks for.
+fn round_rims(k: &mut Kernel, b: &mut Brep, rims: &[Point3], r: f64) {
+    let edges: Vec<EdgeId> = rims.iter().map(|&q| pick(k, b, q)).collect();
+    let mut session = FilletSession::new(k, b).unwrap();
+    session
+        .prepare_constant_radius_edges(k, &edges, r, 1, 2, 0.0)
+        .unwrap();
+    let done = session.do_fillet(k);
+    assert!(done.is_ok(), "{done:?}: {}", session.error_info().comment);
+}
+
+/// #2811: many hole rims filleted in one call. The rims are far apart, so their
+/// bands are clear of each other and no pair may be sampled; the cost of the round
+/// must not grow with the square of the rims (`--ignored --nocapture`).
+#[test]
+#[ignore = "timing harness"]
+fn plaque_rim_fillets_scaling() {
+    for nx in [5, 10, 20, 30] {
+        let mut k = Kernel::default();
+        let (mut b, rims) = plaque(&mut k, nx);
+        k.work_counters.reset();
+        let t0 = std::time::Instant::now();
+        round_rims(&mut k, &mut b, &rims, 0.3);
+        eprintln!(
+            "timing {} rims fillet 0.3: {:.1} ms, {} pairs sampled, {} split-face classifications, {} ball sections",
+            rims.len(),
+            t0.elapsed().as_secs_f64() * 1e3,
+            k.work_counters.band_pairs_sampled(),
+            k.work_counters.fillet_split_face_classifications(),
+            k.work_counters.ball_sections()
+        );
+    }
+}
+
+/// #2811: many hole rims filleted in one call. Every split of the top face reaches
+/// every rail and corner, but only the ones near the split-off face need a point
+/// classified on it: three per rim here, where the update without the box classified
+/// a point for every rail and vertex of every split (quadratic in the rims). The
+/// volume is the plate's less its holes' cylinders and one fillet ring per rim: a
+/// rim's round removes, in the plane through its axis, the `r` square at the rim less
+/// the quarter disc centred `r` into the material; Pappus turns that area's centroid
+/// about the hole's axis.
+#[test]
+fn hole_rim_fillets_far_apart_classify_only_their_split_face() {
+    use std::f64::consts::PI;
+    let mut k = Kernel::default();
+    let (mut b, rims) = plaque(&mut k, 5);
+    assert_eq!(rims.len(), 30);
+    k.work_counters.reset();
+    round_rims(&mut k, &mut b, &rims, 0.3);
+    let classifications = k.work_counters.fillet_split_face_classifications();
+    let bound = 8 * u64::try_from(rims.len()).unwrap();
+    assert!(
+        classifications <= bound,
+        "{classifications} split-face classifications, at most {bound}"
+    );
+    let store = AttributeStore::default();
+    let attrs = PropertyAttributes {
+        store: &store,
+        key_of: &|_| ObjectKey(0),
+    };
+    let v = brep_volume(&k, &mut b, 1e-7, &attrs).unwrap();
+    let r = 0.3;
+    let removed = r * r - PI * r * r / 4.0;
+    // The square's centroid is r/2 out from the rim; the quarter disc's centre is r out,
+    // and its own centroid lies 4r/(3 pi) back towards the rim.
+    let centroid = (r * r * (r / 2.0) - (PI * r * r / 4.0) * (r - 4.0 * r / (3.0 * PI))) / removed;
+    let ring = removed * 2.0 * PI * (1.0 + centroid);
+    let holes = f64::from(u32::try_from(rims.len()).unwrap());
+    let want = 100.0 * 40.0 * 3.0 - holes * PI * 3.0 - holes * ring;
+    assert!((v - want).abs() <= 1e-6 * want, "{v} vs {want}");
 }

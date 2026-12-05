@@ -14,6 +14,7 @@ use super::{
 use crate::blend::fillet_executive::topology_changes::TopologyChangesAccess;
 use crate::boolean::topology_intersector::p1::TopologyIntersector;
 use crate::geom::attribute::ObjectKey;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::object::ObjectRef;
 
 /// Disjoint borrows of one actual executive and its retained objects.
@@ -238,6 +239,9 @@ pub struct TargetTopologyChanges<'a> {
     solvers: &'a [Option<SolverObject>],
     corners: &'a [FilletCorner],
     base_side: Option<usize>,
+    /// The split-off face most recently handed to [`Self::change_geometry`] and a proved
+    /// box holding it, computed once for all its geometries (#2811).
+    split_box: Option<(FaceId, Option<Extent3d>)>,
 }
 impl<'a> TargetTopologyChanges<'a> {
     /// In a surface/surface fillet with a second base B-rep, the rail side whose base
@@ -300,7 +304,27 @@ impl<'a> TargetTopologyChanges<'a> {
             solvers,
             corners,
             base_side: None,
+            split_box: None,
         })
+    }
+    /// A proved box holding every point of `face` within its face, edge and vertex
+    /// tolerances, computed once per split face: a rail whose curve lies apart from it
+    /// cannot lie on that face, so it needs no classification (#2811). `None` when no
+    /// box is proved (then the rail is classified as upstream); a saving only.
+    fn new_face_box(&mut self, k: &Kernel, face: FaceId) -> Result<Option<Extent3d>> {
+        if let Some((cached, box_)) = self.split_box {
+            if cached == face {
+                return Ok(box_);
+            }
+        }
+        let box_ =
+            match crate::query::face::p1::calculate_bounding_box(k, &*self.target, face, false) {
+                Ok(box_) => Some(box_),
+                Err(error) if error.is_unported_or_cancelled() => return Err(error),
+                Err(_) => None,
+            };
+        self.split_box = Some((face, box_));
+        Ok(box_)
     }
     fn target_face(&self, face: FilletObject) -> Result<FaceId> {
         let FilletObject::Topology(FilletBody::Target, EntityRef::Face(face)) = face else {
@@ -386,6 +410,7 @@ impl TopologyChangesAccess<FilletObject> for TargetTopologyChanges<'_> {
         };
         let old = self.target_face(old)?;
         let new = self.target_face(new)?;
+        let new_face_box = self.new_face_box(k, new)?;
         // The other base B-rep's rails are not on the split face: withhold their
         // original faces from the update.
         let mut withheld = Vec::new();
@@ -394,13 +419,14 @@ impl TopologyChangesAccess<FilletObject> for TargetTopologyChanges<'_> {
             withheld.push((rail, edge.original_face()));
             edge.set_original_face(None);
         }
-        let result = self.pseudo.update_geom_split_face(
+        let result = self.pseudo.update_geom_split_face_apart_from(
             k,
             geometry,
             Some(old),
             Some(new),
             self.target,
             self.corners,
+            new_face_box.as_ref(),
         );
         for (rail, face) in withheld {
             self.pseudo.fillet_edge_mut(rail)?.set_original_face(face);
@@ -417,13 +443,22 @@ impl TopologyChangesAccess<FilletObject> for TargetTopologyChanges<'_> {
         let FilletObject::Corner(id) = corner else {
             return Err(invalid("split-face corner is not retained"));
         };
+        let old = self.target_face(old)?;
+        let new = self.target_face(new)?;
+        let new_face_box = self.new_face_box(k, new)?;
         let corner = self
             .corners
             .get(id.0 as usize)
             .ok_or_else(|| invalid("split-face corner is not live"))?;
-        let old = self.target_face(old)?;
-        let new = self.target_face(new)?;
-        corner.update_split_face_with_breps(k, self.pseudo, self.target, old, new, self.corners)
+        corner.update_split_face_with_breps_apart_from(
+            k,
+            self.pseudo,
+            self.target,
+            old,
+            new,
+            self.corners,
+            new_face_box.as_ref(),
+        )
     }
 }
 
