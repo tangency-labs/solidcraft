@@ -5638,8 +5638,8 @@ fn refuse_stretch(sk: &Sketch, cs: &[usize], ps: &[usize], groups: &[String], cm
 
 /// Before a stretch (a different width and height): every arc of `cs` becomes the exact rational
 /// spline it is, which the stretch then keeps exact, every circle an ellipse, and every fit spline
-/// the exact control spline it is (its fit points' chord lengths would change, and the curve
-/// through the stretched points with them). Constraints naming those arcs or circles as curves (a
+/// of one open piece the exact control spline it is (its fit points' chord lengths would change,
+/// and the curve through the stretched points with them). Constraints naming those arcs or circles as curves (a
 /// tangency, an equal radius) are let go into `released`. Returns each ellipse with its centre and
 /// two conjugate half axes before the stretch (for [`stretched_ellipse_axes`]), and the points
 /// the curves no longer use: the arcs' former centres and the fit splines' inner points.
@@ -5676,19 +5676,18 @@ fn stretch_round_curves(sk: &mut Sketch, cs: &[usize], released: &mut Vec<Value>
                 ellipses.push((i, o, Vec2::new(r, 0.0), Vec2::new(0.0, r)));
                 changed.insert(i);
             }
-            // The ends stay the ends; a spline stays a spline, so its constraints keep their
-            // meaning.
+            // An open fit spline of one piece becomes its exact control spline: the ends stay the
+            // ends, a spline stays a spline, so its constraints keep their meaning. A closed one,
+            // one with tangent handles or of more pieces moves its fit points and handles, as
+            // before the stretch kept shapes exact.
             CurveKind::Spline { pts, control: false, periodic, handles, .. } => {
                 let fit: Vec<Vec2> = pts.iter().map(|&q| pos(sk, q)).collect();
-                let pieces = if periodic || !handles.is_empty() { Vec::new() } else { solidcraft_sketch::Nurbs::from_fit_points(&fit, false)? };
-                let ([(control, nurbs)], [first, .., last]) = (pieces.as_slice(), pts.as_slice()) else {
-                    let id = sk.curves.get(i).map_or("", |x| x.id.as_str());
-                    let why = "closed, with tangent handles or too long";
-                    return Err(bad(
-                        "sketch.transform",
-                        format!("a different width and height cannot keep the fit spline `{id}` ({why}); scale it evenly with `factor`"),
-                    ));
+                let pieces = if periodic || !handles.is_empty() {
+                    Vec::new()
+                } else {
+                    solidcraft_sketch::Nurbs::from_fit_points(&fit, false).unwrap_or_default()
                 };
+                let ([(control, nurbs)], [first, .., last]) = (pieces.as_slice(), pts.as_slice()) else { continue };
                 let end = control.len().saturating_sub(1);
                 let mut controls = Vec::with_capacity(control.len());
                 for (n, q) in control.iter().enumerate() {

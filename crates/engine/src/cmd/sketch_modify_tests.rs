@@ -2448,8 +2448,8 @@ fn transform_stretch_refuses_to_move_an_ellipse_s_fixed_major_end() {
 }
 
 /// A fit spline is stretched as the exact control spline it is, so the curve is the stretched
-/// image of the old one, not a new fit through stretched points; a spline with tangent handles is
-/// refused, and an even scale keeps fit points.
+/// image of the old one, not a new fit through stretched points; an even scale keeps fit points,
+/// and a spline with tangent handles or a closed one stretches its fit points.
 #[test]
 fn transform_stretches_a_fit_spline_into_its_exact_image() {
     let mut s = new_sketch();
@@ -2483,11 +2483,37 @@ fn transform_stretches_a_fit_spline_into_its_exact_image() {
     run(&mut s, "sketch.transform", json!({"entities": [sp.clone()], "factor": 2}));
     let sk = sketch(&s);
     assert!(matches!(sk.curves[sk.curve_index(&sp).unwrap()].kind, CurveKind::Spline { control: false, .. }), "an even scale keeps fit points");
+
+    // A spline with tangent handles and a closed one stretch their fit points and solve, as they
+    // did before (the reviewer's two cases).
+    let mut s = new_sketch();
+    let sp = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": given, "connect": false}))["curves"])[0].clone();
     run(&mut s, "sketch.spline.handles", json!({"curve": sp.clone()}));
-    let before = s.doc.to_json();
-    let err = s.execute("sketch.transform", &json!({"entities": [sp], "scale_x": 2})).unwrap_err().to_string();
-    assert!(err.contains("fit spline") && err.contains("factor"), "{err}");
-    assert_eq!(s.doc.to_json(), before, "a refused stretch changes nothing");
+    let out = run(&mut s, "sketch.transform", json!({"entities": [sp.clone()], "scale_x": 2}));
+    assert_eq!(out["sketch"]["solved"], true, "{out}");
+    let sk = sketch(&s);
+    assert!(
+        matches!(sk.curves[sk.curve_index(&sp).unwrap()].kind, CurveKind::Spline { control: false, .. }),
+        "a spline with handles keeps fit points"
+    );
+    assert!(close(sk.point(sk.resolve_point(&format!("{sp}.end")).unwrap()).unwrap().x, 80.0), "its fit points are stretched");
+
+    let loop_points = [[0.0, 0.0], [20.0, -5.0], [30.0, 10.0], [10.0, 20.0]];
+    let mut s = new_sketch();
+    let sp = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": loop_points, "connect": true}))["curves"])[0].clone();
+    let out = run(&mut s, "sketch.transform", json!({"entities": [sp], "scale_x": 2, "scale_y": 1}));
+    assert_eq!(out["sketch"]["solved"], true, "{out}");
+
+    let mut s = new_sketch();
+    let sp = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": loop_points, "periodic": true}))["curves"])[0].clone();
+    let out = run(&mut s, "sketch.transform", json!({"entities": [sp.clone()], "scale_x": 2, "scale_y": 1}));
+    assert_eq!(out["sketch"]["solved"], true, "{out}");
+    let sk = sketch(&s);
+    let CurveKind::Spline { pts, control: false, periodic: true, .. } = &sk.curves[sk.curve_index(&sp).unwrap()].kind else {
+        panic!("{:?}", sk.curves)
+    };
+    let xs: Vec<f64> = pts.iter().map(|q| sk.point(*q).unwrap().x).collect();
+    assert!(xs.iter().zip([0.0, 40.0, 60.0, 20.0]).all(|(x, want)| close(*x, want)), "the closed spline's fit points are stretched: {xs:?}");
 }
 
 /// A circle left out of a stretch keeps its radius, so its radius dimension does not refuse the
