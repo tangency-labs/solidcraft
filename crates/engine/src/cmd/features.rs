@@ -3153,10 +3153,19 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     if d.abs() < 1e-9 {
         return Err(bad(cmd, "the distance must not be zero"));
     }
+    // Match the frame mapper's precedence so the face point and body name stay together across
+    // blend-edit, curved-face offset, and planar-face extrude dispatch.
+    let target_body = p.get("body").or_else(|| p.get("face_body")).and_then(Value::as_str);
     // A fillet's or chamfer's face: its size changes by the distance (the feature is edited). A
     // chamfer's face is flat, so this is asked before whether the face is planar (#4986).
     if let Some(fp) = vec3(face) {
-        let name = solidcraft_doc::naming::face_names_at(&s.model.state(), &[fp]).into_iter().next().unwrap_or_default();
+        let name = {
+            let st = s.model.state();
+            match target_body {
+                Some(body) => st.body(body).and_then(|b| solidcraft_doc::naming::face_name_at_body(b, fp)).unwrap_or_default(),
+                None => solidcraft_doc::naming::face_names_at(&st, &[fp]).into_iter().next().unwrap_or_default(),
+            }
+        };
         let fid = solidcraft_doc::persistent_name::made_by(&name);
         if solidcraft_doc::persistent_name::is_blend(&name) {
             let f = fid.and_then(|id| s.doc.feature(id)).cloned().ok_or_else(|| bad(cmd, "the blend's feature is gone"))?;
@@ -3173,13 +3182,13 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(json!({"feature": f.id, "edited": f.name, key: new, "recomputed": out.get("recomputed"), "restored": out.get("restored")}));
         }
         // Another curved face moves along its normal.
-        if super::face::face_is_planar(s, fp) == Some(false) {
+        if super::face::face_is_planar(s, fp, target_body) == Some(false) {
             let r = super::find_command("solid.offset_face").ok_or_else(|| bad(cmd, "solid.offset_face"))?;
             let mut q = json!({"faces": [face], "distance": distance});
             // The face's body, when given, goes along: found by point alone, a face inside another
             // part's box (a screw bore in a housing) can be looked for on that part instead.
-            if let Some(body) = p.get("body").filter(|b| b.is_string()) {
-                q["body"] = body.clone();
+            if let Some(body) = target_body {
+                q["body"] = json!(body);
             }
             return (r.run)(s, &q);
         }
@@ -3192,9 +3201,8 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (dist, dir, op) = if d > 0.0 { (distance, "positive", "join") } else { (flipped, "negative", "cut") };
     let mut q = json!({"face": face, "distance": dist, "direction": dir, "operation": op});
-    // Match the frame mapper's precedence so the face point and body name stay together.
-    if let Some(body) = p.get("body").or_else(|| p.get("face_body")).filter(|body| body.is_string()) {
-        q["face_body"] = body.clone();
+    if let Some(body) = target_body {
+        q["face_body"] = json!(body);
         q["targets"] = json!([body]);
     }
     extrude(s, &q).map_err(|error| match error {
@@ -3206,11 +3214,8 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
     let faces = if p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
-    let picks = if p.get("edges").is_none() && !faces.is_empty() {
-        EdgePicks { points: Vec::new(), body: str_(p, "body").map(str::to_string) }
-    } else {
-        edge_points(s, p, cmd)?
-    };
+    let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
+    let picks = if let Some(picked) = &face_picked { EdgePicks { points: Vec::new(), body: picked.body.clone() } } else { edge_points(s, p, cmd)? };
     // Each picked edge's own radius, in the order of `edges` (all rounded in one blend).
     let mut edge_radii = Vec::new();
     if let Some(list) = p.get("edge_radii") {
@@ -3353,23 +3358,23 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, solidcraft_doc::EDGE_RADII_TAKE));
     }
-    let mut out = add_feature(
-        s,
-        p,
-        FeatureKind::Fillet {
-            faces: faces.into_iter().map(FacePick).collect(),
-            edges: picks.points.into_iter().map(Position).collect(),
-            radius,
-            body: picks.body.map(BodyName::from),
-            style,
-            fit,
-            corner,
-            setbacks,
-            turn,
-            tangent_chain,
-            edge_radii,
-        },
-    )?;
+    let kind = FeatureKind::Fillet {
+        faces: faces.into_iter().map(FacePick).collect(),
+        edges: picks.points.into_iter().map(Position).collect(),
+        radius,
+        body: picks.body.map(BodyName::from),
+        style,
+        fit,
+        corner,
+        setbacks,
+        turn,
+        tangent_chain,
+        edge_radii,
+    };
+    let mut out = match &face_picked {
+        Some(picked) => add_face_feature(picked, s, p, kind)?,
+        None => add_feature(s, p, kind)?,
+    };
     // The radii the fillet used, when `fit: reduce` reduced it.
     if let Some(id) = out.get("feature").and_then(Value::as_u64)
         && let Some(state) = s.model.result(id).map(|res| &res.state)

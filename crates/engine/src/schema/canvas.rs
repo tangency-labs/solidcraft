@@ -346,6 +346,9 @@ pub struct CanvasToSketchParams {
     #[serde(default)]
     #[schemars(length(min = 1, max = 64))]
     pub regions: Option<Vec<TraceRegion>>,
+    /// Keep small contours when tracing explicit regions. Omitted or false keeps existing filtering.
+    #[serde(default)]
+    pub keep_small_contours: Option<bool>,
 }
 
 fn trace_region_exclusivity(schema: &mut Schema) {
