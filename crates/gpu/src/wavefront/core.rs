@@ -7,6 +7,8 @@ use std::{
     time::Duration,
 };
 use wgpu::util::DeviceExt;
+#[path = "contact_layout.rs"]
+pub(super) mod contact_layout;
 pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(super) type V3 = [f32; 3];
 fn aging_program() -> Result<&'static str> {
@@ -148,6 +150,29 @@ fn pack_triangles(len: usize, triangles: impl IntoIterator<Item = Triangle>) -> 
     }
     Ok(geom)
 }
+/// Qualification only: native BVH layout plus a bound sidecar. Production
+/// still refuses unintegrated bonded meshes instead of silently rendering.
+#[allow(dead_code, reason = "consumed by the bonded layout qualification harness")]
+pub(super) fn pack_bonded_layout(
+    mut triangles: Vec<Triangle>,
+    pairs: &[contact_layout::ContactPair],
+) -> Result<(Vec<u8>, Vec<u8>, Vec<[u32; 4]>)> {
+    let n=triangles.len();
+    u32::try_from(n)?;
+    for (i, t) in triangles.iter_mut().enumerate() {
+        t.capture_index = i as u32;
+    }
+    let tree = build_layout(&mut triangles)?;
+    let records = contact_layout::remap(n, triangles.iter().map(|t| {
+        (t.capture_index, contact_layout::FacetIdentity {
+            occurrence: t.occurrence,
+            vertices: t.vertices.map(|p|p.map(f32::to_bits)),
+            ior_bits: t.optics_or_coat[3].to_bits(),
+        })
+    }), pairs)?;
+    Ok((pack_triangles(n,triangles)?,tree,records))
+}
+
 fn pack(mut triangles: Vec<Triangle>) -> Result<(Vec<u8>, Vec<u8>)> {
     let tree = build_layout(&mut triangles)?;
     Ok((pack_triangles(triangles.len(), triangles)?, tree))

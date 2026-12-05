@@ -670,3 +670,23 @@ records compared byte-for-byte, and 218 opposite pairs are tracked in
 an explicit sidecar. The sidecar refers to staging ordinals, not BVH
 slots; the renderer must carry those stable identities through BVH
 reordering and positively prove the optical event before shading.
+
+### Stable interface identity through native BVH layout
+
+The opt-in bonded-layout qualification path in the native packer binds
+both material occurrences, ordered exact binary32 vertices and glass IOR
+to the capture identities. It reapplies the same BVH permutation used
+by the renderer, checks reciprocal mates, and returns a sorted sparse
+16-byte record per contact facet. The ordinary render route is unchanged
+and does not consume this test sidecar. A stale material role, duplicate
+mate, invalid permutation or a changed face rejects.
+
+The full staged inventory of 799,618 triangles produced 524,287 native
+BVH nodes and 436 reciprocal records in both forward and reversed
+capture orders. A Vulkan probe ran 3,054 lookup controls per order on
+each of Radeon and llvmpipe: 436 valid ordered records and 2,618 refusals
+for wrong medium, wrong mate, missing facing/identity proof, missing
+slot, or a mutated reciprocal record. The lookup consumes, rather than
+manufactures, a geometric witness. It still needs an exact witness from
+live traversal and a separately qualified conductor closure before
+native contact shading or tile qualification.
