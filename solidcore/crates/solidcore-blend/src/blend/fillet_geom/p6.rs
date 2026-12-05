@@ -1862,9 +1862,8 @@ impl FilletBrep {
         };
         let rail_box = match curve.certified_bounding_box(k, &curve.natural_interval()) {
             Ok(Some(b)) => b,
-            Ok(None) => return Ok(false),
             Err(error) if error.is_unported_or_cancelled() => return Err(error),
-            Err(_) => return Ok(false),
+            Ok(None) | Err(_) => return Ok(false),
         };
         let zone = zone_tol3d(k, face2::tolerance(target, orig_face)?);
         Ok(rail_box.min_distance(new_box) > zone)

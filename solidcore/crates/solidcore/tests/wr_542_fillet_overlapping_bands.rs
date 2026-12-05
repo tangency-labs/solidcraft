@@ -204,8 +204,8 @@ fn round_rims(k: &mut Kernel, b: &mut Brep, rims: &[Point3], r: f64) {
 }
 
 /// #2811: many hole rims filleted in one call. The rims are far apart, so their
-/// bands are clear of each other and no pair may be sampled; the cost of the round
-/// must not grow with the square of the rims (`--ignored --nocapture`).
+/// bands are clear of each other; the cost of the round and the points its splits
+/// classify must not grow with the square of the rims (`--ignored --nocapture`).
 #[test]
 #[ignore = "timing harness"]
 fn plaque_rim_fillets_scaling() {

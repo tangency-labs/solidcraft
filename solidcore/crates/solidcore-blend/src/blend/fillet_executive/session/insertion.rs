@@ -239,8 +239,9 @@ pub struct TargetTopologyChanges<'a> {
     solvers: &'a [Option<SolverObject>],
     corners: &'a [FilletCorner],
     base_side: Option<usize>,
-    /// The split-off face most recently handed to [`Self::change_geometry`] and a proved
-    /// box holding it, computed once for all its geometries (#2811).
+    /// The split-off face most recently handed to [`Self::change_geometry`] or
+    /// [`Self::change_corner`] and a proved box holding it, computed once for all its
+    /// geometries and corners (#2811).
     split_box: Option<(FaceId, Option<Extent3d>)>,
 }
 impl<'a> TargetTopologyChanges<'a> {
