@@ -3165,16 +3165,29 @@ fn iso_row_gap_bound(
     // segments taken in the reverse order)
     let rev = u_a > u_b;
     let (u_lo, u_hi) = if rev { (u_b, u_a) } else { (u_a, u_b) };
-    if !(w_a == 1.0 && w_b == 1.0 && v_a == v_b && nu0 <= u_lo && u_lo < u_hi && u_hi <= nu1) {
+    if !(w_a == 1.0 && w_b == 1.0 && nu0 <= u_lo && u_lo < u_hi && u_hi <= nu1) {
         return None;
     }
-    if !(bezier_chain(&knots, cn.p, cn.n) && bezier_chain(&net.u, net.p, net.nu)) {
+    // (at equal parameters, a trim along the row at about the row's own parameter, on a curve
+    // with the row's knots: `S(W(s))` is the row at `s` but for how far the trim's parameter
+    // and its `v` stand off it, which the row's speed and the net's spread across its rows
+    // bound, so no Bézier chain is needed ([`row_parameter_shift`]); taken only where the
+    // chains are not, so the bounds the chains give stay as they were)
+    let chains = bezier_chain(&knots, cn.p, cn.n) && bezier_chain(&net.u, net.p, net.nu);
+    let own_parameter = if chains || !same_parameter {
+        None
+    } else {
+        row_parameter_shift(&knots, &net.u, [lo, hi], [u_a, u_b], rev)
+    };
+    // (a trim whose `v` drifts along it: only on a net of two rows, whose `v` is linear)
+    let drift = v_a != v_b;
+    if !((chains && !drift) || own_parameter.is_some_and(|_| !drift || two_rows)) {
         return None;
     }
     let mut worst = 0.0_f64;
     let row = if two_rows {
         let clamped_v = matches!(net.v.as_slice(), [a, b, c, d] if a == b && b < c && c == d);
-        if !(clamped_v && nv0 <= v_a && v_a <= nv1) {
+        if !(clamped_v && nv0 <= v_a && v_a <= nv1 && nv0 <= v_b && v_b <= nv1) {
             return None;
         }
         // (`nv0 <= v_a <= nv1` exactly, so the true `beta` is in `[0, 1]` as well as in the
@@ -3214,6 +3227,30 @@ fn iso_row_gap_bound(
     // within `L |u - τ(u)| <= L slip` of the row at `τ(u)`, `τ` the linear map of
     // `[u_a, u_b]` onto the whole side keeping its direction, which the bound above holds
     // for)
+    if let Some(shift) = own_parameter {
+        // (about the row's own parameter: the row at the trim's `u(s)` is within the row's
+        // speed times `shift` of the row at `s` (or `lo + hi - s`), the point the curve's is
+        // compared with above; `ψ` is the identity)
+        if shift > 0.0 {
+            let speed = spline_speed(&row, &net.u, net.p)?;
+            worst = (Ivl::from(worst) + Ivl::from(speed) * Ivl::from(shift)).hi;
+        }
+        // (a `v` that drifts from `v_a` to `v_b`: on two rows of equal weights the net at `v` is
+        // `(1 - β) R_0 + β R_1` at every `u`, so moving `β` moves the point by `|Δβ|` times
+        // `|R_1 - R_0| = |Σ R_j (P_j1 - P_j0)| <= max_j |P_j1 - P_j0|`)
+        if drift {
+            let mut spread = 0.0_f64;
+            for j in 0..net.nu {
+                let (p0, _) = point(&net.pw, 2 * j)?;
+                let (p1, _) = point(&net.pw, 2 * j + 1)?;
+                spread = spread.max(norm_upper(minus(p1, p0))?);
+            }
+            let moved =
+                ((Ivl::from(v_b) - Ivl::from(v_a)) / (Ivl::from(nv1) - Ivl::from(nv0))).mag();
+            worst = (Ivl::from(worst) + Ivl::from(spread) * Ivl::from(moved)).hi;
+        }
+        return worst.is_finite().then_some(worst);
+    }
     let slip = (Ivl::from(u_lo) - Ivl::from(nu0))
         .hi
         .max((Ivl::from(nu1) - Ivl::from(u_hi)).hi);
@@ -3229,6 +3266,101 @@ fn iso_row_gap_bound(
         }
     }
     worst.is_finite().then_some(worst)
+}
+
+/// An upper bound on the speed `|r'|` of the polynomial B-spline with the control points `row`
+/// (every weight 1) of degree `p` over the knots `k`, whatever the knots' multiplicities, for
+/// [`iso_row_gap_bound`]: `r'` is the B-spline of degree `p - 1` with the control points
+/// `Q_i = p (D_(i+1) - D_i) / (k_(i+p+1) - k_(i+1))` (a span of zero length gives none), so
+/// `|r'| <= max_i |Q_i|` (its basis is non-negative and sums to 1). `None` for a weight other
+/// than 1, data not of that shape or a bound that is not finite.
+fn spline_speed(row: &[(V3<Ivl>, f64)], k: &[f64], p: usize) -> Option<f64> {
+    if p == 0 || k.len() != row.len().checked_add(p + 1)? {
+        return None;
+    }
+    if row.iter().any(|&(_, w)| w.to_bits() != 1.0_f64.to_bits()) {
+        return None;
+    }
+    let mut most = 0.0_f64;
+    for (i, pair) in row.windows(2).enumerate() {
+        let (Some(&(d0, _)), Some(&(d1, _))) = (pair.first(), pair.get(1)) else {
+            return None;
+        };
+        let span = Ivl::from(*k.get(i + p + 1)?) - Ivl::from(*k.get(i + 1)?);
+        if span.hi <= 0.0 {
+            continue;
+        }
+        if !span.is_positive() {
+            return None;
+        }
+        let q = Ivl::from(p as f64) * Ivl::from(norm_upper(minus(d1, d0))?) / span;
+        most = most.max(q.hi);
+    }
+    most.is_finite().then_some(most)
+}
+
+/// How far the degree-1 trim from `u_a` to `u_b` over `[lo, hi]` (weights 1) stands off a
+/// row of knots `row` at the row's own parameter, on a curve of knots `curve`, for
+/// [`iso_row_gap_bound`] at equal parameters: a proved bound on `|u(s) - τ(s)|` over `[lo, hi]`,
+/// with `τ(s) = s` where the two knot vectors are equal bit for bit, or `τ(s) = lo + hi - s` for
+/// a trim running the row backwards (`rev`) where the curve's knots are the row's reflected,
+/// `c_j = lo + hi - r_(m - j)`, each computed exactly. `0` where the trim's ends are `τ`'s,
+/// bit for bit. `None` for knots that do not match, or a `u` that leaves `[lo, hi]`.
+///
+/// The trim's `u` is `((hi - s) u_a + (s - lo) u_b) / (hi - lo)` and `τ` is affine, so
+/// `u(s) - τ(s)` is affine and largest in size at an end: the bound is the larger of the two
+/// ends' offsets. The row at `τ(s)` is a B-spline in `s` on the curve's own knots (the row
+/// reflected: its points reversed), of the curve's degree and number of points, so
+/// `C(s) - S(u(s), v) = Σ R_i(s) (C_i - D_i) + (R(τ(s)) - R(u(s)))` with the basis `R_i >= 0`
+/// summing to 1 where the weights agree (bit for bit, as the caller checks): at most
+/// `max_i |C_i - D_i|` plus the row's speed times this bound, whatever the knots'
+/// multiplicities. A loft's rails (cubic, C2 through its sections) are rows of their walls'
+/// nets on the nets' own knots, no Bézier chain, and the trims a boolean drops onto them stand
+/// about 1e-10 off: a joined circular pattern of a lofted pleat bisected every copy of such a
+/// trim each union carries down to just under its tolerance (30 to 50 ms each, 4.5e-6 proved of
+/// a gap under 1e-13).
+fn row_parameter_shift(
+    curve: &[f64],
+    row: &[f64],
+    [lo, hi]: [f64; 2],
+    [u_a, u_b]: [f64; 2],
+    rev: bool,
+) -> Option<f64> {
+    if curve.len() != row.len() || lo.partial_cmp(&hi) != Some(std::cmp::Ordering::Less) {
+        return None;
+    }
+    let bits = |a: f64, b: f64| a.to_bits() == b.to_bits();
+    let (u_lo, u_hi) = if rev { (u_b, u_a) } else { (u_a, u_b) };
+    if !(lo <= u_lo && u_hi <= hi) {
+        return None;
+    }
+    let matched = if rev {
+        // `a + b` where it is exact (the rounding error of the sum, Knuth's two-sum, is zero)
+        let exact_sum = |a: f64, b: f64| -> Option<f64> {
+            let s = a + b;
+            let bb = s - a;
+            let err = (a - (s - bb)) + (b - bb);
+            (s.is_finite() && err == 0.0).then_some(s)
+        };
+        let ends = exact_sum(lo, hi)?;
+        curve
+            .iter()
+            .zip(row.iter().rev())
+            .all(|(&c, &r)| exact_sum(ends, -r).is_some_and(|m| bits(m, c)))
+    } else {
+        curve.iter().zip(row).all(|(&c, &r)| bits(c, r))
+    };
+    if !matched {
+        return None;
+    }
+    // (`τ(lo)` and `τ(hi)`: the row's ends, in the trim's direction)
+    let (t_a, t_b) = if rev { (hi, lo) } else { (lo, hi) };
+    if bits(u_a, t_a) && bits(u_b, t_b) {
+        return Some(0.0);
+    }
+    let off = |a: f64, b: f64| (Ivl::from(a) - Ivl::from(b)).mag();
+    let shift = off(u_a, t_a).max(off(u_b, t_b));
+    shift.is_finite().then_some(shift)
 }
 
 /// An analytic bound for a degree-1 trim along a constant-`u` ruling of a net of degree 1
@@ -10518,6 +10650,165 @@ mod tests {
         )
         .unwrap();
         assert!(gate.is_some_and(|g| g > 1e-5), "{gate:?}");
+    }
+
+    /// A loft's side wall as the skin makes it: cubic up its rails over the interior knots
+    /// `knots` (simple, so C2 through the sections: no Bézier chain), linear across between its
+    /// two rails, its rows at `v = 4` and `v = 5` (a pleat's sections, in mm). The wall, and its
+    /// rail at `v = 5` as an edge curve: the net's row there over the net's own `u` knots.
+    fn loft_wall(knots: [f64; 2]) -> (Kernel, Surface, Vec<CPoint>, Vec<f64>) {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let u = vec![0.0, 0.0, 0.0, 0.0, knots[0], knots[1], 1.0, 1.0, 1.0, 1.0];
+        let rail = |y: f64| -> Vec<CPoint> {
+            [
+                (93.5, 0.0),
+                (112.5, 30.0),
+                (112.5, 85.0),
+                (112.5, 140.0),
+                (102.8, 160.0),
+                (94.2, 170.0),
+            ]
+            .iter()
+            .map(|&(x, z)| CPoint::new(x, y + 0.01 * x, z, 1.0))
+            .collect()
+        };
+        let (r0, r1) = (rail(0.0), rail(7.0));
+        let net: Vec<Vec<CPoint>> = r0.iter().zip(&r1).map(|(a, b)| vec![*a, *b]).collect();
+        let s = NurbSurface::new(net, 3, 1, u.clone(), vec![4.0, 4.0, 5.0, 5.0]).unwrap();
+        (
+            Kernel::default(),
+            Surface::from(BSplineSurface::from_nurb(s, false)),
+            r1,
+            u,
+        )
+    }
+
+    /// The cubic curve through `points` over the knots `knots`.
+    fn cubic(points: Vec<CPoint>, knots: Vec<f64>) -> Curve {
+        Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(points, 3, knots).unwrap(),
+            3,
+            false,
+        ))
+    }
+
+    /// The trim of degree 1 from `a` to `b` over `[0, 1]`.
+    fn uv_segment(a: [f64; 2], b: [f64; 2]) -> Curve {
+        let c = NurbCurve::new(
+            vec![
+                CPoint::new(a[0], a[1], 0.0, 1.0),
+                CPoint::new(b[0], b[1], 0.0, 1.0),
+            ],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        Curve::from(BSplineCurve::from_nurb(c, 2, false))
+    }
+
+    /// A loft's rail trims at equal parameters: the iso line along the wall's end row, on the
+    /// rail with the row's own knots (cubic, C2 through its sections, no Bézier chain), is
+    /// proved at once from the control points; so are the trims a boolean drops onto the rail,
+    /// about `1e-10` off the row's ends and off its `v`, and the trim running the row backwards
+    /// on the rail reversed over the reflected knots. No bisection runs (before, each copy of
+    /// such a trim a union carried in a joined circular pattern of lofted pleats was bisected
+    /// down to just under `1e-5`, 30 to 50 ms each), and each bound is at least the gap sampled
+    /// at equal parameters.
+    #[test]
+    fn a_lofts_rail_trims_are_proved_at_equal_parameters_without_bisecting_them() {
+        let proved = |k: &Kernel, s: &Surface, curve: &Curve, trim: &Curve| {
+            let before = k.work_counters.same_parameter_bisections();
+            let g = trim_same_parameter_gap_bound_within(
+                k,
+                s,
+                curve,
+                trim,
+                [0.0, 1.0],
+                1e-8,
+                [1e-5, 1e-5],
+                Some(MAX_PIECES),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                k.work_counters.same_parameter_bisections(),
+                before,
+                "bisected ({g:e})"
+            );
+            let sampled = sampled_same_parameter_gap(k, s, curve, trim, [0.0, 1.0]);
+            assert!(g >= sampled, "{g:e} under the sampled {sampled:e}");
+            g
+        };
+        let (k, s, row, u) = loft_wall([0.478_668_653_799_649_24, 0.701_414_732_114_373_3]);
+        let rail = cubic(row, u);
+        let g = proved(&k, &s, &rail, &uv_segment([0.0, 5.0], [1.0, 5.0]));
+        assert!(g <= 1e-12, "the iso line itself: {g:e}");
+        // (a dropped trim: its ends short of the row's, its `v` drifting just under the row: the
+        // row's speed and the wall's spread across times those, about 1e-8 here)
+        let dropped = uv_segment([1.4e-13, 5.0 - 1.1e-9], [1.0 - 2.3e-11, 5.0 - 1.2e-9]);
+        let g = proved(&k, &s, &rail, &dropped);
+        assert!(g <= 1e-6, "a dropped trim: {g:e}");
+        // (backwards: the rail reversed over the reflected knots, each reflected exactly)
+        let (k, s, row, _) = loft_wall([0.25, 0.625]);
+        let reflected = vec![0.0, 0.0, 0.0, 0.0, 0.375, 0.75, 1.0, 1.0, 1.0, 1.0];
+        let reversed = cubic(row.into_iter().rev().collect(), reflected);
+        let g = proved(&k, &s, &reversed, &uv_segment([1.0, 5.0], [0.0, 5.0]));
+        assert!(g <= 1e-12, "the row backwards: {g:e}");
+    }
+
+    /// No pass-over for a rail off its row's knots: a rail with the row's points over other
+    /// knots is a different curve, and nothing takes it for the row at equal parameters (the
+    /// structured bound, where any case gives one, is at least the gap sampled there, and the
+    /// gate turns its trim away); a trim whose `v` drifts on a net that is not linear across is
+    /// left to the bisection.
+    #[test]
+    fn a_rail_off_its_rows_knots_is_not_taken_for_the_row() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let (k, s, row, _) = loft_wall([0.25, 0.625]);
+        let moved = cubic(row, vec![0.0, 0.0, 0.0, 0.0, 0.4, 0.7, 1.0, 1.0, 1.0, 1.0]);
+        let trim = uv_segment([0.0, 5.0], [1.0, 5.0]);
+        let sampled = sampled_same_parameter_gap(&k, &s, &moved, &trim, [0.0, 1.0]);
+        assert!(sampled > 1e-2, "{sampled:e}");
+        let (cn, wn, net) = trim_data(&k, &s, &moved, &trim, [0.0, 1.0]);
+        assert_eq!(iso_row_gap_bound(&cn, &wn, &net, [0.0, 1.0], true), None);
+        if let Some(g) = structured_trim_gap_bound_as(&k, &cn, &wn, &net, [0.0, 1.0], true).unwrap()
+        {
+            assert!(g >= sampled, "{g:e} under the sampled {sampled:e}");
+        }
+        let gate = trim_same_parameter_gap_bound_within(
+            &k,
+            &s,
+            &moved,
+            &trim,
+            [0.0, 1.0],
+            1e-8,
+            [1e-5, 1e-5],
+            Some(MAX_PIECES),
+        )
+        .unwrap();
+        assert!(gate.is_some_and(|g| g > 1e-5), "{gate:?}");
+        // (three rows, quadratic across: a drifting `v` is not linear in the net there)
+        let (k, _, row, u) = loft_wall([0.25, 0.625]);
+        let net: Vec<Vec<CPoint>> = row
+            .iter()
+            .map(|p| {
+                (0..3)
+                    .map(|j| CPoint::new(p.x, p.y + f64::from(j), p.z + f64::from(j * j), 1.0))
+                    .collect()
+            })
+            .collect();
+        let s = NurbSurface::new(net, 3, 2, u.clone(), vec![3.0, 3.0, 3.0, 5.0, 5.0, 5.0]).unwrap();
+        let s = Surface::from(BSplineSurface::from_nurb(s, false));
+        let top: Vec<CPoint> = row
+            .iter()
+            .map(|p| CPoint::new(p.x, p.y + 2.0, p.z + 4.0, 1.0))
+            .collect();
+        let rail = cubic(top, u);
+        let drifting = uv_segment([0.0, 5.0], [1.0, 5.0 - 1e-9]);
+        let (cn, wn, net) = trim_data(&k, &s, &rail, &drifting, [0.0, 1.0]);
+        assert_eq!(iso_row_gap_bound(&cn, &wn, &net, [0.0, 1.0], true), None);
     }
 
     /// #22273: a circle split into pieces, as a boolean splits a cylinder's end circle where it

@@ -339,12 +339,30 @@ struct TrimmedEdge<O> {
     unreached: bool,
     /// Material boundaries reached through a chart seam that disappears.
     periodic_ends: Vec<PeriodicBoundaryEnd<O>>,
+    /// (#22792) Where `periodic_ends` is not empty: whether every far root those ends were
+    /// owned by is the end of its mated far boundary at the edge's far vertex (`None`: not
+    /// established at some end). Two SSI branches that each reach a mated far boundary are
+    /// told apart by it: only one of them closes the loop at the edge's own far corner.
+    periodic_corner: Option<bool>,
     /// (not upstream) How many of the two trim points are the base vertex dropped onto the
     /// curve because no neighbour's offset gave the curve a trim point there: an end no
     /// neighbour bounds.
     dropped: usize,
     /// (not upstream, #24625) The base vertices of those trim points.
     dropped_vertices: Vec<O>,
+}
+
+/// (#22792) An SSI branch of [`OffsetGeometryCreation::mate_edges`] trimmed with periodic
+/// ends: its curve with its two UV curves and its trim.
+struct PeriodicClaim<O> {
+    curve: (O, O, O),
+    interval: Extent1d,
+    inverted: bool,
+    unreached: bool,
+    dropped_vertices: Vec<O>,
+    ends: Vec<PeriodicBoundaryEnd<O>>,
+    /// [`TrimmedEdge::periodic_corner`].
+    corner: Option<bool>,
 }
 
 /// An intersection end whose old chart seam no longer meets the intersection.
@@ -378,8 +396,12 @@ enum BoundaryRoot {
 
 enum PeriodicEnd<O> {
     Ordinary,
-    Root(f64, Vec<PeriodicBoundaryEnd<O>>),
+    Root(f64, Vec<PeriodicBoundaryEnd<O>>, Option<bool>),
     Unresolved,
+    /// (#22792) Resolved but for the branch: the boundaries at the edge's far corner are
+    /// not mated yet, so which branch they own is not known. Untrimmed, as
+    /// [`PeriodicEnd::Unresolved`], until the edge is mated again after the others.
+    Pending,
 }
 
 /// The most whole turns `exact_piece` moves a conic's angle by (a guard: the angles
@@ -654,6 +676,16 @@ fn is_loose_tangent_edge(e: &SolidError) -> bool {
     )
 }
 
+/// (#22792) Two corner findings together ([`TrimmedEdge::periodic_corner`]): `false` if
+/// either is, `true` only if both are, else not established.
+fn and_corner(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
 /// `SmTArray::FindElement`.
 fn contains<O: PartialEq>(list: &[O], item: &O) -> bool {
     list.iter().any(|x| x == item)
@@ -900,6 +932,21 @@ pub trait OffsetExecutive<O> {
     /// only reports), so the merge must still intersect them. The default ignores it.
     fn note_unmated_edgeuse(&mut self, original: O) {
         let _ = original;
+    }
+    /// Not upstream (#22792): an end of the edge being mated reaches a material boundary
+    /// through a seam that disappears, but none of the boundaries at its far corner is mated
+    /// yet, so which branch is the edge's offset is not known
+    /// ([`PeriodicEnd::Pending`]). The default ignores it.
+    fn note_periodic_pending(&mut self) {}
+    /// Whether [`Self::note_periodic_pending`] was called since the last take.
+    fn take_periodic_pending(&mut self) -> bool {
+        false
+    }
+    /// Not upstream (#22792): the edge of `original` and `other` was left unmated only
+    /// because a seam end of it was pending ([`Self::note_periodic_pending`]): it is mated
+    /// again once every other edge is. The default ignores it.
+    fn note_pending_periodic_mate(&mut self, original: O, other: O) {
+        let _ = (original, other);
     }
     /// Not upstream (#26099): in a local operation, the offset of `original`'s edge closes
     /// to the point `point`: both its trim points are there (`trim_extended_edge`), so the
@@ -4598,6 +4645,86 @@ impl OffsetGeometryCreation {
         })
     }
 
+    /// (#22792) Whether `point`, a root already on the mated offset of the far boundary
+    /// `across` ([`Self::root_on_mated_boundary`]), is that offset's end at the far vertex
+    /// `far`. A matched offset use may run either way along its original (`p1`'s face
+    /// matching compares midpoints only), so which way it runs is read from the two uses'
+    /// tangents at their curves' middles, each along its use: an offset runs parallel to
+    /// its original, so the two point the same way, or opposite ways, within 60 degrees;
+    /// the image of `far` is the offset use's start where the original use starts at `far`
+    /// and they run the same way, and so on. `None` where a use's orientation is not
+    /// known, the tangents are no nearer parallel than that, or a value is not finite: no
+    /// corner is established.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for missing topology; those of the evaluation.
+    #[allow(clippy::too_many_arguments)]
+    fn root_at_mated_end<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        across: O,
+        far: O,
+        point: Point3,
+        tolerance: f64,
+    ) -> Result<Option<bool>> {
+        let offset = executive
+            .offset_edgeuse(across)
+            .ok_or(dangling("boundary without offset"))?;
+        // each use's edge, its direction along the use at its curve's middle, and whether
+        // the use runs along its edge
+        let mut along = Vec::with_capacity(2);
+        for u in [across, offset] {
+            let same = match brep.edgeuse_orientation(u) {
+                Ok(OrientType::Same) => true,
+                Ok(OrientType::Opposite) => false,
+                _ => return Ok(None),
+            };
+            let e = brep
+                .edgeuse_edge(u)?
+                .ok_or(dangling("boundary use without edge"))?;
+            let handle = brep
+                .edge_curve(e)?
+                .ok_or(dangling("boundary without curve"))?;
+            let interval = brep.edge_interval(e)?;
+            let derivatives =
+                curve_of(brep, handle)?.evaluate(k, interval.evaluate(0.5), 1, true, true)?;
+            let Some(&tangent) = derivatives.get(1) else {
+                return Ok(None);
+            };
+            let tangent = if same { tangent } else { -tangent };
+            along.push((handle, interval, same, tangent));
+        }
+        let [(_, _, _, original_tangent), (handle, interval, same, offset_tangent)] =
+            along.as_slice()
+        else {
+            return Ok(None);
+        };
+        let dot = original_tangent.dot(*offset_tangent);
+        let scale = original_tangent.length() * offset_tangent.length();
+        // cos 60 degrees: parallel enough to tell the way
+        if !(dot.is_finite() && scale.is_finite()) || dot.abs() < 0.5 * scale {
+            return Ok(None);
+        }
+        let same_way = dot > 0.0;
+        let starts_at_far = brep.edgeuse_vertex(across)? == Some(far);
+        // the offset use's start (its edge's start where it runs along the edge) is the
+        // image of `far` where the uses run the same way and the original starts there
+        let at = if (starts_at_far == same_way) == *same {
+            interval.min()
+        } else {
+            interval.max()
+        };
+        let gap = curve_of(brep, *handle)?
+            .evaluate_point(k, at)?
+            .distance(point);
+        if !gap.is_finite() {
+            return Ok(None);
+        }
+        Ok(Some(gap <= tolerance))
+    }
+
     /// Whether an already constructed opposite boundary contains the support
     /// root. This identifies the source branch by incidence, without ranking
     /// unrelated SSI branches by their midpoints. None means it is not mated yet.
@@ -4777,6 +4904,8 @@ impl OffsetGeometryCreation {
         let mut events = Vec::new();
         let mut root: Option<(f64, Point3)> = None;
         let mut ordinary_end = false;
+        let mut corner = Some(true);
+        let far_vertex = brep.edge_other_vertex(base, vertex)?;
         'seams: for (index, &seam) in neighbours.iter().enumerate() {
             let e = brep
                 .edgeuse_edge(seam)?
@@ -4902,13 +5031,26 @@ impl OffsetGeometryCreation {
             let mut owned_branch = false;
             for (across, point, _) in far_boundary_roots {
                 match Self::root_on_mated_boundary(k, brep, executive, across, point, tolerance)? {
-                    Some(true) => owned_branch = true,
+                    Some(true) => {
+                        owned_branch = true;
+                        let at_corner = match far_vertex {
+                            Some(far) => Self::root_at_mated_end(
+                                k, brep, executive, across, far, point, tolerance,
+                            )?,
+                            None => None,
+                        };
+                        corner = and_corner(corner, at_corner);
+                    }
                     Some(false) => return Ok(PeriodicEnd::Unresolved),
-                    None => {}
+                    // (#22792) a far boundary still unmated has not yet said whether the
+                    // root is its end at the corner: the corner is not established
+                    None => corner = and_corner(corner, None),
                 }
             }
             if !owned_branch {
-                return Ok(PeriodicEnd::Unresolved);
+                // (#22792) every far boundary is still unmated: none of them refused the
+                // root (that returns above), so the branch waits for them
+                return Ok(PeriodicEnd::Pending);
             }
             if let Some((previous_parameter, _)) = root {
                 if parameter != previous_parameter {
@@ -4931,7 +5073,7 @@ impl OffsetGeometryCreation {
             return Ok(PeriodicEnd::Unresolved);
         }
         match root {
-            Some((parameter, _)) => Ok(PeriodicEnd::Root(parameter, events)),
+            Some((parameter, _)) => Ok(PeriodicEnd::Root(parameter, events, corner)),
             None => Ok(PeriodicEnd::Ordinary),
         }
     }
@@ -4975,6 +5117,7 @@ impl OffsetGeometryCreation {
                 inverted: false,
                 unreached: false,
                 periodic_ends: Vec::new(),
+                periodic_corner: None,
                 dropped: 0,
                 dropped_vertices: Vec::new(),
             }));
@@ -5000,6 +5143,7 @@ impl OffsetGeometryCreation {
         let mut dropped = [false; 2];
         let mut dropped_vertices = Vec::new();
         let mut periodic_ends = Vec::new();
+        let mut periodic_corner = Some(true);
         // (not upstream) where the base edge's middle drops onto the curve, once it is asked
         // for: one parameter for both ends
         let mut edge_middle: Option<Option<f64>> = None;
@@ -5169,7 +5313,12 @@ impl OffsetGeometryCreation {
                 )? {
                     PeriodicEnd::Ordinary => {}
                     PeriodicEnd::Unresolved => return Ok(None),
-                    PeriodicEnd::Root(parameter, events) => {
+                    PeriodicEnd::Pending => {
+                        executive.note_periodic_pending();
+                        return Ok(None);
+                    }
+                    PeriodicEnd::Root(parameter, events, corner) => {
+                        periodic_corner = and_corner(periodic_corner, corner);
                         trim_ivl.add_value(parameter);
                         if let Some(end) = ends.get_mut(i) {
                             *end = parameter;
@@ -5882,6 +6031,11 @@ impl OffsetGeometryCreation {
                 interval: trim_ivl,
                 inverted,
                 unreached: dropped == [true, true],
+                periodic_corner: if periodic_ends.is_empty() {
+                    None
+                } else {
+                    periodic_corner
+                },
                 periodic_ends,
                 dropped: dropped.iter().filter(|&&d| d).count(),
                 dropped_vertices,
@@ -7260,6 +7414,7 @@ impl OffsetGeometryCreation {
         let other_edgeuse = other_edgeuse.ok_or_else(missing)?;
         let offset_edgeuse = offset_edgeuse.ok_or_else(missing)?;
         let other_offset_edgeuse = other_offset_edgeuse.ok_or_else(missing)?;
+        let _ = executive.take_periodic_pending();
 
         // Extend Surfaces of faces connected to current edge.
         let face1 = brep
@@ -7569,6 +7724,8 @@ impl OffsetGeometryCreation {
         let mut dropped_vertices = Vec::new();
         let mut periodic_ends = Vec::new();
         let mut periodic_curve = None;
+        // (#22792) the branches that reach a material boundary through a seam that disappears
+        let mut periodic_claims: Vec<PeriodicClaim<O>> = Vec::new();
 
         // for every intersection solution
         for ii in 0..curves_3d.len() {
@@ -7639,24 +7796,22 @@ impl OffsetGeometryCreation {
                 inverted: my_inverted,
                 unreached: my_unreached,
                 periodic_ends: my_periodic_ends,
+                periodic_corner: my_periodic_corner,
                 dropped: my_dropped,
                 dropped_vertices: my_dropped_vertices,
             }) = my_trim
             {
                 if !my_periodic_ends.is_empty() {
-                    if periodic_curve.is_some() {
-                        return Err(SolidError::offset(
-                            OP_MATE,
-                            OffsetFailure::PeriodicBranchAmbiguous,
-                        ));
-                    }
+                    periodic_claims.push(PeriodicClaim {
+                        curve: (c3, uv1, uv2),
+                        interval: my_trim,
+                        inverted: my_inverted,
+                        unreached: my_unreached,
+                        dropped_vertices: my_dropped_vertices,
+                        ends: my_periodic_ends,
+                        corner: my_periodic_corner,
+                    });
                     periodic_curve = Some(ii);
-                    min_curve = Some((c3, uv1, uv2));
-                    trim_ivl = my_trim;
-                    inverted = my_inverted;
-                    unreached = my_unreached;
-                    dropped_vertices = my_dropped_vertices;
-                    periodic_ends = my_periodic_ends;
                     continue;
                 }
                 if periodic_curve.is_some() {
@@ -7699,6 +7854,54 @@ impl OffsetGeometryCreation {
                 }
             }
         } // end iter every extended Surf/Surf intersection
+
+        // A branch that reaches a material boundary through a seam that disappears is the
+        // edge's offset. Where two branches do, only one of them can close the loop at the
+        // edge's own far corner (its far roots the ends of the mated far boundaries there,
+        // [`PeriodicClaim::corner`]); without exactly one such branch, the branch through
+        // that event is ambiguous (#22792).
+        let claim = match periodic_claims.len() {
+            0 => None,
+            1 => periodic_claims.pop(),
+            _ => {
+                // (#22792) a branch whose corner is not yet established (a far boundary
+                // still unmated) may still be the one: with at most one branch proved at
+                // the corner, the choice waits, as a pending seam end does
+                let undecided = periodic_claims.iter().any(|c| c.corner.is_none());
+                let mut at_corner: Vec<PeriodicClaim<O>> = periodic_claims
+                    .into_iter()
+                    .filter(|c| c.corner == Some(true))
+                    .collect();
+                if undecided && at_corner.len() <= 1 {
+                    // not cut by any other curve meanwhile: mated again once every other
+                    // edge is (the pending flag a seam end may have raised is this edge's:
+                    // cleared)
+                    executive.take_periodic_pending();
+                    executive.note_pending_periodic_mate(edgeuse, other_edgeuse);
+                    return Err(failed(OP_MATE, OffsetFailure::ExtendedEdgeUntrimmed));
+                }
+                if at_corner.len() != 1 {
+                    return Err(SolidError::offset(
+                        OP_MATE,
+                        OffsetFailure::PeriodicBranchAmbiguous,
+                    ));
+                }
+                at_corner.pop()
+            }
+        };
+        // (#22792) no branch was cut because a seam end waits for the boundaries at the
+        // edge's far corner: the edge is mated again once every other edge is
+        if claim.is_none() && min_curve.is_none() && executive.take_periodic_pending() {
+            executive.note_pending_periodic_mate(edgeuse, other_edgeuse);
+        }
+        if let Some(claim) = claim {
+            min_curve = Some(claim.curve);
+            trim_ivl = claim.interval;
+            inverted = claim.inverted;
+            unreached = claim.unreached;
+            dropped_vertices = claim.dropped_vertices;
+            periodic_ends = claim.ends;
+        }
 
         // Error Exit - no XSectCurve found: no curve was cut at the edge's ends
         let Some((curve_3d_found, uv_curve1_found, uv_curve2_found)) = min_curve else {

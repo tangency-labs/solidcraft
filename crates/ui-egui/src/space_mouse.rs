@@ -292,9 +292,46 @@ fn measured_ids(device: &str) -> Option<(u16, u16)> {
 /// from 0, not by 3Dconnexion's ids as the table does. Keys with no job here (Roll, the rotation
 /// lock, which a driver that keeps one handles itself) start empty, and so does an Enterprise read
 /// without smed (`measured_ids`).
+/// The SpaceMouse Enterprise read through smed also starts with SolidCraft's commands on its keys
+/// 1–12 (`ENTERPRISE_COMMANDS`).
 pub fn default_button_jobs(device: &str) -> std::collections::BTreeMap<u8, ButtonJob> {
     let table = measured_ids(device).and_then(|(vendor, product)| solidcraft_space_mouse::buttons::defaults(vendor, product));
-    table.unwrap_or_default().into_iter().filter_map(|(number, action)| Some((number, job_of(action)?))).collect()
+    let mut jobs: std::collections::BTreeMap<u8, ButtonJob> =
+        table.unwrap_or_default().into_iter().filter_map(|(number, action)| Some((number, job_of(action)?))).collect();
+    if device.starts_with("smed ") && device_ids(device) == Some(ENTERPRISE) {
+        jobs.extend(ENTERPRISE_COMMANDS.iter().map(|&(number, id)| (number, ButtonJob::Command(id.into()))));
+    }
+    jobs
+}
+
+/// The SpaceMouse Enterprise's vendor and product ids.
+const ENTERPRISE: (u16, u16) = (0x256f, 0xc633);
+
+/// SolidCraft's commands on the SpaceMouse Enterprise's keys 1–12 read through smed, by button
+/// number (13 to 22 are printed "1" to "10", 77 and 78 "11" and "12"). 3Dconnexion's driver gives
+/// these keys a job per application, so they are SolidCraft's choice rather than a measurement
+/// (`solidcraft_space_mouse::buttons` holds those): the display's top row sketches, its bottom row
+/// models, and 11 and 12 undo and redo. The views have keys of their own (T, R, F, ISO, Fit).
+const ENTERPRISE_COMMANDS: &[(u8, &str)] = &[
+    (13, "sketch.create"),
+    (14, "sketch.line"),
+    (15, "sketch.rectangle.two_point"),
+    (16, "sketch.circle.center"),
+    (17, "sketch.dimension"),
+    (18, "sketch.finish"),
+    (19, "solid.extrude"),
+    (20, "solid.revolve"),
+    (21, "solid.fillet"),
+    (22, "solid.hole"),
+    (77, "edit.undo"),
+    (78, "edit.redo"),
+];
+
+/// The buttons the Buttons section lists for `device` before any is pressed: every key we have
+/// measured on it, with or without a job. None for a device we haven't measured, or for an
+/// Enterprise read without smed (`measured_ids`), whose buttons show once pressed, as before.
+pub fn known_buttons(device: &str) -> Vec<u8> {
+    measured_ids(device).map(|(vendor, product)| solidcraft_space_mouse::buttons::measured(vendor, product)).unwrap_or_default()
 }
 
 /// The measured long-press jobs of `device` (the Enterprise's T, R and F give the opposite views).
@@ -1191,6 +1228,48 @@ mod tests {
         raw.events.iter().filter(|e| matches!(e, egui::Event::Key { key: k, pressed: true, .. } if *k == key)).count()
     }
 
+    /// The Enterprise read through smed starts with SolidCraft's commands on its keys 1–12, each a
+    /// command the app has, by the key printed on it; no other device or reader gets them.
+    #[test]
+    fn an_enterprise_through_smed_starts_with_commands_on_keys_1_to_12() {
+        let jobs = default_button_jobs("smed 256f:c633");
+        let printed = |key: &str| jobs.get(&smed_key(key)).cloned();
+        let command = |id: &str| Some(ButtonJob::Command(id.into()));
+        assert_eq!(printed("1"), command("sketch.create"));
+        assert_eq!(printed("2"), command("sketch.line"));
+        assert_eq!(printed("6"), command("sketch.finish"));
+        assert_eq!(printed("7"), command("solid.extrude"));
+        assert_eq!(printed("10"), command("solid.hole"));
+        assert_eq!(printed("11"), command("edit.undo"));
+        assert_eq!(printed("12"), command("edit.redo"));
+        for &(number, id) in ENTERPRISE_COMMANDS {
+            assert!(solidcraft_engine::find_command(id).is_some(), "{id} is a command");
+            assert!(button_name("smed 256f:c633", number, false).parse::<u8>().is_ok_and(|key| (1..=12).contains(&key)), "{number}");
+        }
+        for device in ["hid 256f:c633", "web 256f:c633", "hid 046d:c62b", "smed 046d:c62b", "spacenavd"] {
+            assert!(!default_button_jobs(device).values().any(|job| matches!(job, ButtonJob::Command(_))), "{device} starts with no commands");
+        }
+    }
+
+    /// A measured device lists all its keys before any is pressed; an unknown one and an
+    /// Enterprise read without smed list none.
+    #[test]
+    fn known_buttons_are_the_measured_keys_of_a_measured_device() {
+        let enterprise = known_buttons("smed 256f:c633");
+        for number in [9, 27, 103, 104, 105] {
+            assert!(enterprise.contains(&number), "{number}: no job, still listed");
+        }
+        assert!(known_buttons("hid 046d:c62b").contains(&13), "the Pro's key 1");
+        for device in ["hid 256f:c633", "hid 1234:5678", "spacenavd"] {
+            assert!(known_buttons(device).is_empty(), "{device}");
+        }
+    }
+
+    /// The button number of the Enterprise key printed `key`.
+    fn smed_key(key: &str) -> u8 {
+        (1..=u8::MAX).find(|&number| button_name("smed 256f:c633", number, false) == key).unwrap_or_else(|| panic!("no key {key}"))
+    }
+
     /// An Enterprise through smed: T, R and F held give the opposite views, its keys past 32 and the
     /// four keyboard keys do their jobs, and a long press does the button's long job instead of its
     /// short one; a button without a long job does its short job when held.
@@ -1217,6 +1296,8 @@ mod tests {
             (176, key(ButtonKey::Space)),
         ]
         .into();
+        let mut short = short;
+        short.extend(ENTERPRISE_COMMANDS.iter().map(|&(number, id)| (number, ButtonJob::Command(id.into()))));
         assert_eq!(default_button_jobs(device), short);
         // Read without smed, the Enterprise keeps its old default: no jobs, short or long.
         for direct in ["hid 256f:c633", "web 256f:c633"] {
