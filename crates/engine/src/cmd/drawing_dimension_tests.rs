@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use solidcore_record::{Seg2, Vec2, Vec3};
+use solidcore_record::{Vec2, Vec3};
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
@@ -1017,7 +1017,7 @@ fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
 fn leaders_by_the_outline(sheet: &crate::drawing_scene::SheetScene, added: &Value) -> (Vec<(Vec2, f64, f64, Vec2)>, Aabb2) {
     use solidcraft_geom::paper::{Item, ObjectKind};
     let views = sheet.scene.groups.iter().filter(|g| g.kind == ObjectKind::View).flat_map(|g| &g.items);
-    let outline: Vec<Seg2> = views
+    let outline: Vec<_> = views
         .filter_map(|item| match item {
             Item::Stroke { path, pattern: None, .. } => Some(path.iter().copied()),
             _ => None,

@@ -656,6 +656,15 @@ pub(crate) fn crosses_inside(a: Vec2, b: Vec2, area: &Aabb2) -> bool {
     from <= to
 }
 
+/// Whether a path of lines lies over `area`: a straight piece of it passes inside ([`crosses_inside`]),
+/// or another piece's box shares area with it ([`shares_area`]).
+pub(crate) fn path_over(path: &[Seg2], area: &Aabb2) -> bool {
+    path.iter().any(|seg| match *seg {
+        Seg2::Line { a, b } => crosses_inside(a, b, area),
+        _ => shares_area(&seg.bounds(), area),
+    })
+}
+
 /// Whether two boxes share paper area, as Check Drawing tells two views that overlap: edge and corner
 /// contact share none.
 pub(crate) fn shares_area(a: &Aabb2, b: &Aabb2) -> bool {

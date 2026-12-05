@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcore_record::{Seg2, Vec2};
+use solidcore_record::Vec2;
 use solidcraft_doc::bom::Tree;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::coverage;
@@ -21,10 +21,10 @@ use solidcraft_doc::drawing::fields::Values;
 use solidcraft_doc::{ModelState, ids};
 use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Item, ObjectKind};
-use solidcraft_geom::{Aabb2, EPS, Seg2Geom};
+use solidcraft_geom::{Aabb2, EPS};
 
 use super::CommandSpec;
-use crate::drawing_dimension_paper::{crosses_inside, shares_area};
+use crate::drawing_dimension_paper::{path_over, shares_area};
 use crate::drawing_scene::{SheetScene, Status as ViewStatus, ViewState};
 use crate::drawing_view::Room;
 use crate::params::bad;
@@ -167,12 +167,8 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
 /// Whether `item` of a dimension lies over `area`: a straight piece of its lines passes inside it, or
 /// another piece's, an arrowhead's or a text's box shares area with it, as two views do.
 fn drawn_over(item: &Item, fonts: &[Font], area: &Aabb2) -> bool {
-    let over = |seg: &Seg2| match *seg {
-        Seg2::Line { a, b } => crosses_inside(a, b, area),
-        _ => shares_area(&seg.bounds(), area),
-    };
     match item {
-        Item::Stroke { path, .. } => path.iter().any(over),
+        Item::Stroke { path, .. } => path_over(path, area),
         _ => shares_area(&crate::drawing_scene::item_bounds(item, fonts), area),
     }
 }
