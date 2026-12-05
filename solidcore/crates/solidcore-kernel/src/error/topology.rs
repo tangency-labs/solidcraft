@@ -3181,17 +3181,18 @@ mod tests {
 
     /// The topology and healing routines that skip a failed call decide on the error's
     /// variant, never on whether it carries a status: their library code asks none of
-    /// `upstream_status().is_some()`, `upstream_status().is_none()` and
-    /// `sm_status().is_some()` (RFC 0024 step 2d). The one left, `find_sector`'s sector
+    /// `upstream_status().is_some()`, `upstream_status().is_none()`, `sm_status().is_some()`
+    /// and `sm_status().is_none()` (RFC 0024 step 2d). The one left, `find_sector`'s sector
     /// search in `topology/brep/p6.rs`, is matched on its cause by the typed-errors
     /// clean-up; a file at 0 loses its line.
     #[test]
     fn the_topology_and_heal_skips_read_no_status() {
         use super::super::bare_scan::{library_code, library_files};
-        const ASKS: [&str; 3] = [
+        const ASKS: [&str; 4] = [
             ".upstream_status().is_some()",
             ".upstream_status().is_none()",
             ".sm_status().is_some()",
+            ".sm_status().is_none()",
         ];
         #[rustfmt::skip] // one file per line, so conversions in parallel merge cleanly
         const PINNED: &[(&str, usize)] = &[

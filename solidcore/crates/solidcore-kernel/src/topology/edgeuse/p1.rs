@@ -886,9 +886,9 @@ pub fn set_member_uv_trim_curve(
 // ---- gaps -------------------------------------------------------------------------------
 
 /// The status of a gap calculation the `Get*Gap` callers ignore: a failed routine
-/// ([`SolidError::is_failed_routine`]) or an NLib failure is dropped; [`SolidError::Unported`],
-/// [`SolidError::InvalidInput`] (a null pointer upstream dereferences) and
-/// [`SolidError::NotFound`] propagate.
+/// ([`SolidError::is_failed_routine`]) or an NLib failure is dropped; every other error
+/// propagates, among them [`SolidError::Unported`], [`SolidError::InvalidInput`] (a null
+/// pointer upstream dereferences) and [`SolidError::NotFound`].
 fn ignore_status<T>(r: Result<T>) -> Result<()> {
     match r {
         Err(e) if e.is_failed_routine() || e.is_nurbs_failure() => Ok(()),

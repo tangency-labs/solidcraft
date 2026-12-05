@@ -1674,23 +1674,24 @@ pub fn is_loopuse_side_in_surface(
 
 /// The box of loop `l` in its face's surface parameters: the union of the tight boxes of its
 /// first loop use's edge uses' UV trim curves (made where the face has none yet), each the
-/// trim's 3D box's first two coordinates. `None` when a trim curve can't be made or bounded
-/// (an operation failure, [`SolidError::is_operation_failure`]), or the box isn't finite with
-/// some width both ways.
+/// trim's 3D box's first two coordinates. `None` when a trim curve can't be made (the fetch
+/// records a failing status, or fails with an operation failure,
+/// [`SolidError::is_operation_failure`]) or bounded (an operation failure), or the box isn't
+/// finite with some width both ways.
 ///
 /// # Errors
 ///
-/// Those of the loop and edge use lookups, and any error of making or bounding a trim curve
-/// that is not an operation failure.
+/// Those of the loop and edge use lookups, and the errors the trim curve's fetch or bound
+/// returns that are not operation failures.
 pub fn loop_uv_span(k: &Kernel, b: &mut Brep, l: LoopId) -> Result<Option<Extent2d>> {
     use crate::topology::edgeuse::p3::get_or_create_uv_trim_curve;
-    let upstream = SolidError::is_operation_failure;
+    let op_failure = SolidError::is_operation_failure;
     let (lu, _) = loop_loopuses(b, l)?;
     let mut span: Option<Extent2d> = None;
     for eu in eu1::loopuse_edgeuses(b, lu)? {
         let fetched = match get_or_create_uv_trim_curve(k, b, eu, false, false, true) {
             Ok(f) => f,
-            Err(e) if upstream(&e) => return Ok(None),
+            Err(e) if op_failure(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
         if fetched.status.is_err() {
@@ -1701,7 +1702,7 @@ pub fn loop_uv_span(k: &Kernel, b: &mut Brep, l: LoopId) -> Result<Option<Extent
         };
         let e = match uv.calculate_tight_bounding_box(k, &uv.natural_interval()) {
             Ok(e) => e,
-            Err(e) if upstream(&e) => return Ok(None),
+            Err(e) if op_failure(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
         let e = Extent2d::from_bounds(e.min().x, e.min().y, e.max().x, e.max().y);
