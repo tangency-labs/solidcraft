@@ -450,8 +450,17 @@ pub struct ViewportState {
     /// a middle click (which centres the view, CATIA) rather than a turn or a zoom.
     pub(crate) chord_press: bool,
     /// The point a CATIA middle click centred the view on: orbits turn about it until another
-    /// middle click or a view change (Home, Fit, a standard view) lets it go (#14589).
+    /// middle click or a view change (Home, Fit, a standard view) lets it go (#14589). Zooms,
+    /// pans and turns keep it. Each view has its own (`documents::ViewMotion`); read it through
+    /// `navigation::centred_pivot`.
     pub(crate) centred_pivot: Option<Vec3>,
+    /// The same point, shared by views whose orientations are linked (not swapped per view).
+    pub(crate) linked_centred_pivot: Option<Vec3>,
+    /// The left or right button went down while the middle one was held, under a preset whose
+    /// second button turns and zooms (CATIA): that press is part of the gesture, so its release
+    /// is no click (no pick, no context menu), whichever button comes up first.
+    pub(crate) left_chord_press: bool,
+    pub(crate) right_chord_press: bool,
     /// What a click would pick now (after the active command's filter).
     pub hover: Option<Hit>,
     /// The dialog's pick prefers the profile behind the face under the pointer.
@@ -7574,6 +7583,23 @@ fn tool_hover(app: &SolveApp, hits: &[Hit]) -> Option<Hit> {
     hits.iter().find(|h| crate::sketch_tools::takes(cmd, h)).cloned()
 }
 
+/// Whether the left and the right button's latest presses went down under the held middle button
+/// with a preset whose second button turns and zooms (CATIA, #14589). Such a press is the
+/// gesture's, so its release is no click, whichever button comes up first. Decided as each button
+/// goes down: other presets keep their own handling of these clicks.
+fn side_chord_presses(app: &mut SolveApp, ui: &egui::Ui) -> (bool, bool) {
+    use crate::prefs::NavButton;
+    let gear = crate::prefs::nav_chord_release(app).is_some();
+    let (middle, left, right) = ui.input(|i| (i.pointer.middle_down(), i.pointer.primary_pressed(), i.pointer.secondary_pressed()));
+    if left {
+        app.viewport.left_chord_press = gear && middle && crate::prefs::nav_chord(app, NavButton::Left).is_some();
+    }
+    if right {
+        app.viewport.right_chord_press = gear && middle && crate::prefs::nav_chord(app, NavButton::Right).is_some();
+    }
+    (app.viewport.left_chord_press, app.viewport.right_chord_press)
+}
+
 /// Whether a click or right-click in the view picks a joint from its glyph before the face,
 /// edge or vertex under it. A tool or dialog takes its own pick, a sketch being edited takes
 /// sketch geometry, Render's product view takes its own objects, and Joint Move draws handles
@@ -10959,7 +10985,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension && t.picks.len() == 1 && !t.point_picks.is_empty())
             && matches!(cand.as_ref().map(|c| &c.0), Some(Hit::SketchPoint { .. } | Hit::SketchCurve { .. }))
             && crate::dim_view::hit_text(p).is_none();
+        // A side button pressed under the held middle one is CATIA's turn or zoom (#14589): its
+        // release picks nothing, accepts no dimension and opens no menu.
+        let (left_chord, right_chord) = side_chord_presses(app, ui);
         let reference_pick = (resp.clicked() || resp.double_clicked())
+            && !left_chord
             && !midpoint_geometry
             && !held
             && app.dialog.is_none()
@@ -10975,14 +11005,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             dialog.restore_value_focus = true;
         }
         let dim_accept = resp.clicked_by(egui::PointerButton::Primary)
+            && !left_chord
             && !held
             && !reference_pick
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
             && crate::dim_view::accept_outside_click(app);
-        // A left click while the middle button is held is the preset's middle + left chord, not a
-        // pick: CATIA's quick tap of the left button switches the middle drag to zoom (#14589).
-        let left_chord = ui.input(|i| i.pointer.middle_down()) && crate::prefs::nav_chord(app, crate::prefs::NavButton::Left).is_some();
         if resp.clicked()
             && !left_chord
             && !finish_tap
@@ -11234,8 +11262,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // click already allows the pointer a few points of travel, as a mouse moves while it is
         // clicked.
         // A right click while the middle button is held is the preset's middle + right chord (NX's
-        // pan, #22063), not a click of its own.
-        let chord = ui.input(|i| i.pointer.middle_down()) && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some();
+        // pan, #22063), not a click of its own. Under CATIA that holds for a right press made under
+        // the middle button even when the middle comes up first (`right_chord`).
+        let chord = right_chord || (ui.input(|i| i.pointer.middle_down()) && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some());
         // egui makes a finger held still a right-click; a held finger is Select Other's or a box's.
         let finger_hold = crate::select_other::holding(app);
         if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord && !finger_hold {
