@@ -4899,6 +4899,306 @@ mod corners {
         assert!(matches!(err, SolidError::InvalidInput { .. }), "{err:?}");
         assert!(smb(&k, &part) == before, "the part changed");
     }
+    // ---- corners on curved faces (T29) ----
+    //
+    // A rod (a tube's outside: a cylinder of radius ROD) standing on the floor, and a gusset
+    // `GAP` off its axis (its faces `y = GAP` and `y = GAP + THICK`, from inside the rod out
+    // to x = 30). On the gusset's near side the two beads meet at `acos(GAP / ROD)`, 60
+    // degrees: below 90 degrees each runs into the other's wall, the gusset's bead into the
+    // rod and the rod's bead into the gusset, and each is cut there: at the gusset's plane, and
+    // at the rod's own cylinder.
+
+    /// The rod's radius (mm).
+    const ROD: f64 = 10.0;
+    /// How far the gusset's near face lies off the rod's axis (mm).
+    const GAP: f64 = 5.0;
+
+    /// The floor (a 80 x 80 x 4 plate, its top at z = 0), the rod (30 high) and the gusset
+    /// (`HIGH` high), as three parts, turned and moved by `place`.
+    fn rod_and_gusset(k: &mut Kernel, place: &Axis2Placement) -> Vec<Brep> {
+        use solidcore::topology::brep::p5::transform;
+        let plate = create_box(k, Point3::new(-40.0, -40.0, -4.0), 80.0, 80.0, 4.0).unwrap();
+        let rod = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), ROD, 30.0).unwrap();
+        let pts = [
+            (0.0, GAP),
+            (30.0, GAP),
+            (30.0, GAP + THICK),
+            (0.0, GAP + THICK),
+        ];
+        let curves: Vec<Curve> = (0..pts.len())
+            .map(|i| {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                Curve::from(
+                    create_line_segment(Point3::new(a.0, a.1, 0.0), Point3::new(b.0, b.1, 0.0))
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let gusset = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), HIGH, true).unwrap();
+        let mut parts = vec![plate, rod, gusset];
+        for p in &mut parts {
+            transform(k, p, place, None, true).unwrap();
+        }
+        parts
+    }
+
+    /// The three parts as one.
+    fn rod_and_gusset_as_one(k: &mut Kernel) -> Brep {
+        let mut parts = rod_and_gusset(k, &Axis2Placement::IDENTITY);
+        let g = parts.pop().unwrap();
+        let r = parts.pop().unwrap();
+        let p = parts.pop().unwrap();
+        let p = boolean_union(k, p, r).unwrap();
+        boolean_union(k, p, g).unwrap()
+    }
+
+    /// The point of the rod's foot at `angle` radians from x.
+    fn on_rod(angle: f64) -> Point3 {
+        Point3::new(ROD * det::cos(angle), ROD * det::sin(angle), 0.0)
+    }
+
+    /// The corner on the gusset's near side, where its face meets the rod on the floor.
+    fn near_corner() -> Point3 {
+        Point3::new((ROD * ROD - GAP * GAP).sqrt(), GAP, 0.0)
+    }
+
+    /// `b` as a body of its own, read back from its file: a copy a boolean may take.
+    fn copy_of(k: &mut Kernel, b: &Brep) -> Brep {
+        let bytes = smb(k, b);
+        let fresh = Brep::new();
+        let mut store = AttributeStore::new();
+        let mut records = NotifyRecords::new();
+        let key_of = |e| fresh.owner_identity(e);
+        let mut env = TopologyEnv {
+            all_attributes: &[],
+            attributes: &mut store,
+            key_of: &key_of,
+            records: &mut records,
+            next_key: 1 << 50,
+        };
+        let mut copy = read_brep_from_file(k, Some(bytes), true, false, &mut env).unwrap();
+        copy.refresh_cached_topology();
+        copy
+    }
+
+    /// Whether `p` lies inside a rod of radius `ROD` about the vertical through `(x, 0)`,
+    /// deeper than `1e-6`.
+    fn in_rod(p: Point3, x: f64) -> bool {
+        (p.x - x).hypot(p.y) < ROD - 1e-6 && p.z > 1e-6
+    }
+
+    /// Whether `p` lies inside the rod on the origin or the gusset, deeper than `1e-6`.
+    fn in_rod_or_gusset(p: Point3) -> bool {
+        let e = 1e-6;
+        let gusset = p.x > e
+            && p.x < 30.0 - e
+            && p.y > GAP + e
+            && p.y < GAP + THICK - e
+            && p.z > e
+            && p.z < HIGH - e;
+        in_rod(p, 0.0) || gusset
+    }
+
+    /// The weld does not reach into the walls: none of its vertices lies `inside` them (a bead
+    /// not cut at a wall it runs into has its end section's toe there), nor below the floor.
+    fn clear_of(weld: &Brep, inside: &dyn Fn(Point3) -> bool) {
+        for &v in weld.vertex_list() {
+            let p = weld.vertex(v).unwrap().point;
+            assert!(
+                !inside(p) && p.z > -1e-6,
+                "a vertex of the weld in a wall: {p:?}"
+            );
+        }
+    }
+
+    /// T29: a bead in a corner below 90 degrees against a rod (a tube's outside) is cut at the
+    /// rod's own cylinder, and the rod's bead at the gusset's plane. The rod's foot is split by
+    /// its seam (at x) 5.2 mm from the corner, less than the rod's bead's part behind the
+    /// gusset: that part runs on into the next piece of the foot, which is cut as well. Flat,
+    /// convex and concave: sound, the part unchanged, the weld clear of the part.
+    #[test]
+    fn beads_in_a_corner_below_ninety_degrees_against_a_rod_are_cut_at_its_cylinder() {
+        let mut k = kernel();
+        let mut part = rod_and_gusset_as_one(&mut k);
+        let c = near_corner();
+        let edges = [
+            pick_at(&k, &part, c + Vec3::new(8.0, 0.0, 0.0)),
+            pick_at(&k, &part, on_rod(det::atan2(GAP, c.x) - 0.4)),
+            pick_at(&k, &part, on_rod(-0.4)),
+        ];
+        for h in [0.0, 1.0, -0.5] {
+            let before = smb(&k, &part);
+            let sizes = [ChamferSize::Distances([L; 2]); 3];
+            let mut body =
+                weld_bead_body(&mut k, &mut part, &edges, &sizes, h, &[], &[], SQUARE).unwrap();
+            assert!(smb(&k, &part) == before, "h {h}: the part changed");
+            let checked = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+            assert_eq!(checked.failures().count(), 0, "h {h}: {checked:?}");
+            clear_of(&body, &in_rod_or_gusset);
+            println!("h {h}: volume {}", volume_to(&k, &mut body, 1e-8));
+        }
+    }
+
+    /// T29: two rods standing on the floor, overlapping (centres 16 apart, radius 10): the
+    /// air between them at their crossing is a corner of 74 degrees, both walls curved. Each
+    /// bead is cut at the other's cylinder: sound, the part unchanged, the weld clear of it.
+    #[test]
+    fn beads_in_a_corner_between_two_rods_are_cut_at_each_other() {
+        let mut k = kernel();
+        let plate = create_box(&mut k, Point3::new(-40.0, -40.0, -4.0), 80.0, 80.0, 4.0).unwrap();
+        let a = create_cylinder(&mut k, Point3::new(-8.0, 0.0, 0.0), ROD, 30.0).unwrap();
+        let b = create_cylinder(&mut k, Point3::new(8.0, 0.0, 0.0), ROD, 30.0).unwrap();
+        let p = boolean_union(&mut k, plate, a).unwrap();
+        let mut part = boolean_union(&mut k, p, b).unwrap();
+        let edges = [
+            pick_at(&k, &part, Point3::new(-8.0, -ROD, 0.0)),
+            pick_at(&k, &part, Point3::new(8.0, -ROD, 0.0)),
+        ];
+        let before = smb(&k, &part);
+        let sizes = [ChamferSize::Distances([L; 2]); 2];
+        let mut body =
+            weld_bead_body(&mut k, &mut part, &edges, &sizes, 0.0, &[], &[], SQUARE).unwrap();
+        assert!(smb(&k, &part) == before, "the part changed");
+        let checked = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+        assert_eq!(checked.failures().count(), 0, "{checked:?}");
+        clear_of(&body, &|p| in_rod(p, -8.0) || in_rod(p, 8.0));
+    }
+
+    /// T29: a rod's bead that lies wholly behind the gusset's wall (only the piece of the foot
+    /// up to the seam named, 5.2 mm, against a part behind the wall of `lead / sin` = 6.9 mm
+    /// at legs 6) is refused naming the corner, the part unchanged.
+    #[test]
+    fn a_rod_s_bead_wholly_behind_the_gusset_is_refused_at_the_corner() {
+        let mut k = kernel();
+        let mut part = rod_and_gusset_as_one(&mut k);
+        let c = near_corner();
+        let edges = [
+            pick_at(&k, &part, c + Vec3::new(8.0, 0.0, 0.0)),
+            pick_at(&k, &part, on_rod(det::atan2(GAP, c.x) - 0.4)),
+        ];
+        let sizes = [ChamferSize::Distances([6.0; 2]); 2];
+        let err = refused_at_a_vertex(&mut k, &mut part, &edges, &sizes, SQUARE);
+        assert_not_built(&err, WeldGap::BeadsMeetAtVertex);
+    }
+
+    /// The face of `b` that the edges nearest `p` and `q` (each `place`d) share.
+    fn face_of(k: &Kernel, b: &Brep, place: &Axis2Placement, p: [f64; 3], q: [f64; 3]) -> FaceId {
+        let at = |p: [f64; 3]| {
+            let at = place.transform_point(Point3::new(p[0], p[1], p[2]));
+            edge::faces(b, pick(k, b, [at.x, at.y, at.z]), None).unwrap()
+        };
+        let (a, c) = (at(p), at(q));
+        let shared: Vec<FaceId> = a.into_iter().filter(|f| c.contains(f)).collect();
+        assert_eq!(shared.len(), 1, "{p:?} {q:?}");
+        shared[0]
+    }
+
+    /// The weld round the rod and along the gusset's near side, on the three parts apart
+    /// ([`beads_among`]): the gusset's foot from the corner out, and the rod's foot from the
+    /// corner round the far side to the gusset's other face (the arc the gusset does not
+    /// stand on), each joint `place`d with the parts.
+    fn weld_of_three(
+        k: &mut Kernel,
+        parts: &mut [Brep],
+        place: &Axis2Placement,
+        h: f64,
+    ) -> solidcore::Result<Brep> {
+        use solidcore::blend::weld_bead::{beads_among, BeadJoint};
+        let c = near_corner();
+        let (top, rod, side) = (
+            face_of(k, &parts[0], place, [0.0, -40.0, 0.0], [0.0, 40.0, 0.0]),
+            face_of(k, &parts[1], place, [0.0, -ROD, 0.0], [0.0, -ROD, 30.0]),
+            face_of(k, &parts[2], place, [15.0, GAP, 0.0], [15.0, GAP, HIGH]),
+        );
+        let far = det::atan2(
+            GAP + THICK,
+            ((ROD * ROD) - (GAP + THICK) * (GAP + THICK)).sqrt(),
+        );
+        let mut along = Curve::from(create_line_segment(c, Point3::new(30.0, GAP, 0.0)).unwrap());
+        // the arc from the far face's corner round by -x to the near corner, counter-clockwise
+        let mut round = Curve::from(
+            create_arc(
+                Point3::new(0.0, 0.0, 0.0),
+                ROD,
+                far.to_degrees() - 360.0,
+                det::atan2(GAP, c.x).to_degrees(),
+            )
+            .unwrap(),
+        );
+        along.transform(k, place, None).unwrap();
+        round.transform(k, place, None).unwrap();
+        let joints = vec![
+            BeadJoint::Faces {
+                bodies: [2, 0],
+                faces: [side, top],
+                joint: Box::new(along),
+            },
+            BeadJoint::Faces {
+                bodies: [1, 0],
+                faces: [rod, top],
+                joint: Box::new(round),
+            },
+        ];
+        let sizes = vec![ChamferSize::Distances([L; 2]); joints.len()];
+        let mut refs: Vec<&mut Brep> = parts.iter_mut().collect();
+        beads_among(k, &mut refs, &joints, &sizes, h, &[], SQUARE)
+    }
+
+    /// T29 on separate parts (T292): the plate, the rod and the gusset apart, the corner found
+    /// where the two joints' ends meet; flat and convex: sound, no part changed, the weld clear
+    /// of each part. And it follows the parts (T216): built on the parts turned 37 degrees
+    /// about (1, 2, 3) and moved, then read back from their files, it is the weld built in
+    /// place turned and moved alike: as many faces, the same volume, every vertex where the
+    /// moved one has one.
+    #[test]
+    fn a_corner_against_a_rod_on_separate_parts_builds_and_follows_them() {
+        use solidcore::topology::brep::p5::transform;
+        let mut place = Axis2Placement::IDENTITY;
+        place.rotate_about_axis(
+            37f64.to_radians(),
+            Vec3::new(1.0, 2.0, 3.0).unitize().unwrap(),
+        );
+        place.translate(Vec3::new(10.0, -20.0, 5.0));
+        for h in [0.0, 1.0] {
+            let mut k = kernel();
+            let mut parts = rod_and_gusset(&mut k, &Axis2Placement::IDENTITY);
+            let before: Vec<Vec<u8>> = parts.iter().map(|p| smb(&k, p)).collect();
+            let mut weld = weld_of_three(&mut k, &mut parts, &Axis2Placement::IDENTITY, h).unwrap();
+            let after: Vec<Vec<u8>> = parts.iter().map(|p| smb(&k, p)).collect();
+            assert!(before == after, "h {h}: a part changed");
+            let checked = check_brep(&mut k, &mut weld, CheckLevel::Level2).unwrap();
+            assert_eq!(checked.failures().count(), 0, "h {h}: {checked:?}");
+            clear_of(&weld, &in_rod_or_gusset);
+            // the parts turned and moved, then read back
+            let mut moved: Vec<Brep> = rod_and_gusset(&mut k, &place)
+                .iter()
+                .map(|p| copy_of(&mut k, p))
+                .collect();
+            let mut there = weld_of_three(&mut k, &mut moved, &place, h).unwrap();
+            let mut turned = copy_of(&mut k, &weld);
+            transform(&mut k, &mut turned, &place, None, true).unwrap();
+            assert_eq!(
+                there.face_list().len(),
+                turned.face_list().len(),
+                "h {h}: the faces"
+            );
+            let (v1, v2) = (
+                volume_to(&k, &mut turned, 1e-8),
+                volume_to(&k, &mut there, 1e-8),
+            );
+            assert!((v1 - v2).abs() < 1e-6 * v1, "h {h}: {v1} {v2}");
+            for &v in turned.vertex_list() {
+                let p = turned.vertex(v).unwrap().point;
+                let near = there
+                    .vertex_list()
+                    .iter()
+                    .map(|&w| there.vertex(w).unwrap().point.distance(p))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(near < 1e-6, "h {h}: a vertex {near} from the moved weld's");
+            }
+        }
+    }
 }
 
 /// #21138: a leg below the body's resolution (eight times its tolerance) is a toe on the edge

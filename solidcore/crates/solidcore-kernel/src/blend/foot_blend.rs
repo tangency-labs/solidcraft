@@ -2482,6 +2482,24 @@ impl FootBlend {
         legs: [f64; 2],
         within: &[[f64; 2]],
     ) -> Result<()> {
+        self.toe_normals_clear_except(k, target, legs, within, &|_| false)
+    }
+
+    /// [`FootBlend::toe_normals_clear`], a face met where `excused` holds not counted: where
+    /// the bead is cut afterwards (a neighbour's wall at an inside corner below 90 degrees,
+    /// whose face stands over this bead near the corner).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::toe_normals_clear`].
+    pub fn toe_normals_clear_except(
+        &self,
+        k: &Kernel,
+        target: &mut Brep,
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+        excused: &dyn Fn(Point3) -> bool,
+    ) -> Result<()> {
         use crate::query::brep::{face_hits, Ray};
         check_legs(legs)?;
         if self.planar.is_some() {
@@ -2551,7 +2569,7 @@ impl FootBlend {
                     || met
                         .take_while(|hit| hit.distance <= first.distance + past)
                         .any(|hit| Some(hit.face) == other);
-                if first.distance > length || at_support {
+                if first.distance > length || at_support || excused(first.point) {
                     continue;
                 }
                 let gap = crate::error::blend::WeldGap::FaceBeyondToe;

@@ -815,8 +815,9 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// there, an edge with both ends there, a third bead or different legs round an outside
 /// corner, an outside corner whose floor (the face both beads lie on) is not a plane or whose
 /// walls are not square to it within the weld's fit tolerance, an inside corner below 90
-/// degrees whose walls are not both planes, beads not on one floor, and a bead so short that
-/// it lies wholly behind the other's wall; the same naming the edge for a concave bead on a
+/// degrees with a wall that is neither a plane nor the outside of a cylinder (T29), beads not
+/// on one floor, and a bead so short that it lies wholly behind the other's wall (with the
+/// beads it runs on into smoothly); the same naming the edge for a concave bead on a
 /// face where the arc's bound is not proved ([`WeldGap::ConcaveNotProved`]: any face but a
 /// plane and the outside of a cylinder, a cone or a sphere) and a convex bead on such a face
 /// of a joint that is not straight between two planes ([`WeldGap::ConvexNotProved`]), or
@@ -1441,7 +1442,13 @@ fn beads_together(
             // faces beyond its toes (as FootBlend::body's beads between two bodies are not),
             // until toe_normals_clear reads the faces of two bodies
             if let BeadJoint::Edge { body, .. } = joint {
-                blend.toe_normals_clear(k, part_mut(parts, *body)?, legs, &params)?;
+                blend.toe_normals_clear_except(
+                    k,
+                    part_mut(parts, *body)?,
+                    legs,
+                    &params,
+                    &excused,
+                )?;
             }
         }
         let (blend, params) = match past.get(i) {
@@ -1971,7 +1978,9 @@ fn defect(why: &'static str) -> SolidError {
 /// taken from a bead ([`wall_block`]), the square of side `4 reach` in the wall's plane
 /// through `o` (unit normal `n` into the wall), centred on `o` along `x` and `y`, swept
 /// `reach` along `n`. Its toes inside the block are excused from the toe check
-/// ([`WallCut::holds`]): just what the cut removes, no more.
+/// ([`WallCut::holds`]): just what the cut removes, no more. Behind a wall that is the outside
+/// of a cylinder (a tube or a rod, T29) the cut is that cylinder itself, `rod`, over `reach`
+/// either way along its axis from `o` (the corner): the wall's own surface, exact.
 #[derive(Debug, Clone, Copy)]
 struct WallCut {
     o: Point3,
@@ -1979,6 +1988,44 @@ struct WallCut {
     x: Vec3,
     y: Vec3,
     reach: f64,
+    rod: Option<Rod>,
+    /// Kept to the side of `o` along `x` (none: centred on `o`).
+    ahead: bool,
+}
+
+/// A cylinder: a point of its axis, its unit axis and its radius.
+#[derive(Debug, Clone, Copy)]
+struct Rod {
+    origin: Point3,
+    axis: Vec3,
+    radius: f64,
+}
+
+impl Rod {
+    /// The cylinder `surface` is (a cone of no semi-angle), unbounded along its axis; `None`
+    /// for any other surface or an axis or radius that is not finite and nonzero.
+    fn of(surface: &Surface) -> Option<Self> {
+        let SurfaceKind::Cone(cone) = surface.kind() else {
+            return None;
+        };
+        if !cone.is_cylinder() {
+            return None;
+        }
+        let place = cone.rev().position();
+        let axis = place.z_axis().unitize().ok()?;
+        let radius = cone.radius(0.0);
+        (radius.is_finite() && radius > 0.0).then(|| Self {
+            origin: place.origin(),
+            axis,
+            radius,
+        })
+    }
+
+    /// `p` less its part along the axis from the axis's point: its offset from the axis.
+    fn off_axis(&self, p: Point3) -> Vec3 {
+        let d = p - self.origin;
+        d - self.axis * d.dot(self.axis)
+    }
 }
 
 impl WallCut {
@@ -1989,16 +2036,69 @@ impl WallCut {
     /// Those of the frame.
     fn new(o: Point3, n: Vec3, reach: f64) -> Result<Self> {
         let [x, y] = square_to(n)?;
-        Ok(Self { o, n, x, y, reach })
+        Ok(Self {
+            o,
+            n,
+            x,
+            y,
+            reach,
+            rod: None,
+            ahead: false,
+        })
     }
 
-    /// Whether `p` lies in the block, to `slack`.
+    /// The block kept ahead of `o` along `along` (a unit vector in the wall's plane): from
+    /// `o` out along it, not back.
+    ///
+    /// # Errors
+    ///
+    /// A defect for `along` not in the plane.
+    fn ahead(self, along: Vec3) -> Result<Self> {
+        if along.dot(self.n).abs() > 1e-9 {
+            return Err(defect(
+                "a wall block was kept ahead along a direction off the wall's plane",
+            ));
+        }
+        Ok(Self {
+            x: along,
+            y: self.n.cross(along),
+            ahead: true,
+            ..self
+        })
+    }
+
+    /// The cylinder `rod` over `reach` either way along its axis from `o`.
+    ///
+    /// # Errors
+    ///
+    /// Those of the frame.
+    fn inside(o: Point3, rod: Rod, reach: f64) -> Result<Self> {
+        let [x, y] = square_to(rod.axis)?;
+        Ok(Self {
+            o,
+            n: rod.axis,
+            x,
+            y,
+            reach,
+            rod: Some(rod),
+            ahead: false,
+        })
+    }
+
+    /// Whether `p` lies in the block, to `slack`; in the cylinder, a toe also within
+    /// `2 reach` of the corner (no more than the plane's block excuses).
     fn holds(&self, p: Point3, slack: f64) -> bool {
         let d = p - self.o;
+        if let Some(rod) = self.rod {
+            return rod.off_axis(p).length() <= rod.radius + slack
+                && d.dot(rod.axis).abs() <= self.reach + slack
+                && d.length() <= 2.0 * self.reach + slack;
+        }
         let (depth, side) = (d.dot(self.n), 2.0 * self.reach + slack);
         depth > -slack
             && depth <= self.reach + slack
             && d.dot(self.x).abs() <= side
+            && (!self.ahead || d.dot(self.x) >= -slack)
             && d.dot(self.y).abs() <= side
     }
 }
@@ -2083,9 +2183,12 @@ fn turned_gap(a: &Profile, b: &Profile) -> Option<f64> {
 ///   weld's fit tolerance), and the first bead's end profile turned onto the second's within
 ///   that tolerance, the gap bounded over the whole profile ([`turned_gap`]); mitred, each
 ///   joint straight between two planes as well;
-/// - an inside corner below 90°: both walls planes (each bead is cut in the other's plane),
-///   each square to the floor in the same way (the cut's block is sized for a square wall),
-///   and each bead longer than its part behind the other's wall.
+/// - an inside corner below 90°: each wall a plane (the bead is cut in it; a curved bead's
+///   block kept ahead of the vertex along the wall) or the outside of a cylinder, a tube's
+///   (the bead is cut at that cylinder itself, T29), each square to the floor in the same
+///   way (the cut's block is sized for a square wall), and each bead, with the beads it runs
+///   on into smoothly (a tube's foot split by its seam), longer than its part behind the
+///   other's wall, the cut placed on each of them.
 ///
 /// Everything else at a corner is refused ([`WeldGap::BeadsMeetAtVertex`] at the corner's
 /// site). A face is a part's face: beads on different parts share a floor only on the same
@@ -2110,6 +2213,12 @@ fn corner_beads(
     // per joint, how far its bead is carried past its start and its end (a mitre)
     let mut carried: Vec<[f64; 2]> = vec![[0.0; 2]; joints.len()];
     let mut pieces: Vec<Brep> = Vec::new();
+    // beads that run on smoothly into each other at a corner (each joint and its length), and
+    // the cuts at inside corners below 90 degrees still to place (T29): a bead whose part
+    // behind the other's wall runs past its own edge (a tube's foot split by its seam near
+    // the corner) has the cut placed on the beads it runs on into as well
+    let mut smooth: Vec<([usize; 2], [f64; 2])> = Vec::new();
+    let mut walls: Vec<(usize, f64, f64, WallCut, Site)> = Vec::new();
     for c in corners {
         let refuse = || not_built_at(c.site);
         let mut wraps = Vec::new();
@@ -2204,6 +2313,14 @@ fn corner_beads(
             // collinear pieces share both their faces, which the corner below refuses.
             let sine = ea.away.cross(eb.away).length();
             if sine <= EFF_ZERO_RAD && ea.away.dot(eb.away) < 0.0 {
+                if let (Some(&(i, _)), Some(&(j, _)), Some(la), Some(lb)) = (
+                    c.ends.get(a),
+                    c.ends.get(b),
+                    corner.get(a).map(|e| e.2),
+                    corner.get(b).map(|e| e.2),
+                ) {
+                    smooth.push(([i, j], [la, lb]));
+                }
                 continue;
             }
             // the face both beads lie on (the floor), and each bead's other face (its wall)
@@ -2256,9 +2373,6 @@ fn corner_beads(
                 // below 90 degrees each bead runs into the other's wall: cut it there
                 // (90 degrees to rounding is the plain join, the same body)
                 if ea.away.dot(eb.away) > EFF_ZERO_RAD {
-                    if !(ea.planar(wa) && eb.planar(wb)) {
-                        return Err(refuse());
-                    }
                     // each wall square to the floor, as round an outside corner: the block
                     // below is sized for a square wall (a bead's part behind a leaning wall
                     // runs farther along it than `lead / sine`)
@@ -2268,23 +2382,50 @@ fn corner_beads(
                     }
                     // each bead is cut by a block sized from its own legs: its part behind
                     // the other's wall runs at most `lead / sine` along it from the vertex
-                    for (me, cut_end, wall_end, w, u) in [
-                        (ia, (legs_a, a), eb, wb_dir, ub),
-                        (ib, (legs_b, b), ea, wa_dir, ua),
+                    // (a curved wall is the outside of a cylinder, convex toward the bead: it
+                    // recedes from the other bead, whose part behind it is shorter still)
+                    for (me, cut_end, wall_end, wall, w, u) in [
+                        (ia, (legs_a, a), eb, wb, wb_dir, ub),
+                        (ib, (legs_b, b), ea, wa, wa_dir, ua),
                     ] {
                         let (legs, own) = cut_end;
                         let length = corner.get(own).map_or(0.0, |c| c.2);
                         let lead = legs[0].max(legs[1]) + sagitta.abs();
-                        if lead / sine >= length {
-                            return Err(refuse());
-                        }
-                        let mut n = wall_end.away.cross(w).unitize()?;
-                        if n.dot(u) > 0.0 {
-                            n = -n;
-                        }
-                        if let Some(c) = cuts.get_mut(me) {
-                            c.push(WallCut::new(vertex, n, 4.0 * lead / sine)?);
-                        }
+                        let reach = 4.0 * lead / sine;
+                        let cut = if wall_end.planar(wall) {
+                            let mut n = wall_end.away.cross(w).unitize()?;
+                            if n.dot(u) > 0.0 {
+                                n = -n;
+                            }
+                            let block = WallCut::new(vertex, n, reach)?;
+                            // a curved bead (a tube's foot) can come round behind the wall's
+                            // plane far from the corner, past the wall: its block is kept
+                            // ahead of the vertex along the wall's foot, where the wall is.
+                            // Every point of the bead near the corner lies there (inside the
+                            // corner, its floor's foot leaves toward the wall's bead)
+                            let straight = match corner.get(own) {
+                                Some(c) => c.0.blend.straight_between_planes()?,
+                                None => true,
+                            };
+                            if straight {
+                                block
+                            } else {
+                                block.ahead(wall_end.away)?
+                            }
+                        } else {
+                            // T29: a cylinder whose material is inside it (the wall's own
+                            // bead leaves it along the floor away from its axis); any other
+                            // curved wall is refused
+                            let rod = wall_end
+                                .blend
+                                .sides()
+                                .get(wall)
+                                .and_then(|s| Rod::of(&s.surface))
+                                .filter(|r| u.dot(r.off_axis(vertex)) > 0.0)
+                                .ok_or_else(refuse)?;
+                            WallCut::inside(vertex, rod, reach)?
+                        };
+                        walls.push((me, length, lead / sine, cut, c.site));
                     }
                 }
             } else {
@@ -2406,6 +2547,35 @@ fn corner_beads(
             )?);
         }
     }
+    // each cut at an inside corner below 90 degrees on its bead, and on the beads that bead
+    // runs on into smoothly until their lengths together pass its part behind the wall
+    // (`lead / sine`); a run shorter than that, a bead lying wholly behind the wall, is refused
+    for (me, length, need, cut, site) in walls {
+        let mut run = length;
+        let mut seen = vec![me];
+        if let Some(c) = cuts.get_mut(me) {
+            c.push(cut);
+        }
+        while run <= need {
+            let next = smooth.iter().find_map(|&([i, j], [li, lj])| {
+                if seen.contains(&i) && !seen.contains(&j) {
+                    Some((j, lj))
+                } else if seen.contains(&j) && !seen.contains(&i) {
+                    Some((i, li))
+                } else {
+                    None
+                }
+            });
+            let Some((j, lj)) = next else {
+                return Err(not_built_at(site));
+            };
+            seen.push(j);
+            run += lj;
+            if let Some(c) = cuts.get_mut(j) {
+                c.push(cut);
+            }
+        }
+    }
     // the beads that meet no other in one body, as without corners
     let at_corner: Vec<usize> = corners
         .iter()
@@ -2476,12 +2646,25 @@ fn corner_beads(
 /// Those of the sweep.
 fn wall_block(k: &mut Kernel, cut: &WallCut) -> Result<Brep> {
     let (o, x, y) = (cut.o, cut.x, cut.y);
+    if let Some(rod) = cut.rod {
+        // the cylinder from `reach` below the corner along the axis to `reach` above it
+        let base = o - rod.off_axis(o) - rod.axis * cut.reach;
+        let frame = Axis2Placement::new(base, x, y);
+        return crate::primitive::api_primitives::create_cylinder_on(
+            k,
+            &frame,
+            rod.radius,
+            2.0 * cut.reach,
+        );
+    }
     let h = 2.0 * cut.reach;
+    // from the vertex out only, where it is kept ahead
+    let back = if cut.ahead { 0.0 } else { h };
     let corners = [
-        o - x * h - y * h,
+        o - x * back - y * h,
         o + x * h - y * h,
         o + x * h + y * h,
-        o - x * h + y * h,
+        o - x * back + y * h,
     ];
     let mut sides = Vec::with_capacity(4);
     for (i, &p) in corners.iter().enumerate() {
