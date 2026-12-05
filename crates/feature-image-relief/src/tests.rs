@@ -561,3 +561,32 @@ fn the_image_frame_turns_with_the_angle_seen_from_outside() {
 fn len3(a: Vec3) -> f64 {
     map_dot(a, a).sqrt()
 }
+
+/// Unturned, an image reads upright seen from outside: on the top of a box its width runs along
+/// world X (a page on the desk seen from above), and on the bottom too; on a side, level and to
+/// the right, so its height runs up the side: along X on the front (facing −Y), along Y on the
+/// right (facing +X). Projected onto a cylinder's side facing −X, to the right is −Y. And the
+/// relief follows: an image whose left half is light raises the top's points left of its centre.
+#[test]
+fn an_unturned_image_reads_upright_seen_from_outside() {
+    let block = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    let wall = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
+    let cases = [
+        (&block, v(10.0, 10.0, 10.0), Mapping::Wrap, v(1.0, 0.0, 0.0)),
+        (&block, v(10.0, 10.0, 0.0), Mapping::Wrap, v(1.0, 0.0, 0.0)),
+        (&block, v(10.0, 0.0, 5.0), Mapping::Wrap, v(1.0, 0.0, 0.0)),
+        (&block, v(20.0, 10.0, 5.0), Mapping::Wrap, v(0.0, 1.0, 0.0)),
+        (&block, v(20.0, 10.0, 5.0), Mapping::Project, v(0.0, 1.0, 0.0)),
+        (&wall, v(-10.0, 0.0, 10.0), Mapping::Project, v(0.0, -1.0, 0.0)),
+    ];
+    for (body, at, mapping, x) in cases {
+        let f = image_frame(body, face_at(body, at), at, 0.0, mapping).unwrap();
+        assert!(len3(f.x - x) < 1e-6, "{at:?} {mapping:?}: {:?}", f.x);
+    }
+    let values: Vec<f32> = (0..20 * 20).map(|i| if i % 20 < 10 { 1.0 } else { 0.0 }).collect();
+    let image = Grey::new(20, 20, values).unwrap();
+    let r = Relief { face: face_at(&block, v(10.0, 10.0, 10.0)), width: 10.0, ..top_relief() };
+    let m = relief(&block, &image, &r).unwrap();
+    let raised: Vec<&Vec3> = m.positions.iter().filter(|p| p.z > 10.5).collect();
+    assert!(!raised.is_empty() && raised.iter().all(|p| p.x < 10.0 + 1e-9), "the light half is on the left (−X)");
+}

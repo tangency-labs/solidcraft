@@ -90,6 +90,21 @@ fn v3(a: [f64; 3]) -> Vec3 {
     Vec3::new(a[0], a[1], a[2])
 }
 
+/// The way an unturned image's width runs on a face whose outward normal is `n`, so that it reads
+/// upright seen from outside: on a face nearer level than upright (a top or a bottom), along
+/// world X as the face lies, so a top seen from above reads as a page on the desk; on a steeper
+/// one, level (square to world Z) and to the right, so its height runs up the face. The two meet
+/// at 45°. `None` for a normal of no length.
+fn upright(n: Vec3) -> Option<Vec3> {
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    if dot(n, z).abs() > std::f64::consts::FRAC_1_SQRT_2 {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        unit(x - n * dot(x, n))
+    } else {
+        unit(cross(z, n))
+    }
+}
+
 /// `d` taken into (-p/2, p/2] by whole periods.
 fn near(d: f64, period: Option<f64>) -> f64 {
     match period {
@@ -184,6 +199,19 @@ impl<'a> FaceMap<'a> {
             normal,
         };
         map.cylinder_chart = matches!(map.flat, Flat::Chart) && matches!(kind, Some(FaceSurface::Cylinder { .. }));
+        // On a flat face, and wherever the image is projected, Angle 0 lays the image upright
+        // ([`upright`]); the flat's own x is the surface's first parameter, which runs whichever
+        // way the face was made. The turn that brings it there is added to the angle.
+        let level = matches!(kind, Some(FaceSurface::Plane { .. })) || matches!(mapping, Mapping::Project);
+        if level
+            && let Some((_, n, x)) = map.frame()
+            && let Some(want) = upright(n)
+        {
+            let want = want * angle.cos() + cross(n, want) * angle.sin();
+            let turned = angle + dot(n, cross(x, want)).atan2(dot(x, want));
+            let (c, sn) = (turned.cos(), turned.sin());
+            (map.ex, map.ey) = ([s * c, sn], [-s * sn, c]);
+        }
         if let Some(FaceSurface::Plane { normal: n, point }) = kind {
             let n = n.vec();
             let e1 = unit(cross(n, if n.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) }));

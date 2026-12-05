@@ -73,7 +73,10 @@ pub struct Relief {
     pub anchor: Vec3,
     /// The image's width on the face (mm); its height follows the image's shape.
     pub width: f64,
-    /// The image turned counter-clockwise seen from outside (radians).
+    /// The image turned counter-clockwise seen from outside (radians). Unturned, an image on a
+    /// flat face, or projected, reads upright seen from outside: on a top or bottom its width
+    /// runs along world X, on a steeper face level and to the right. Wrapped round a curved face,
+    /// its width runs along the face's first parameter (round a cylinder).
     pub angle: f64,
     /// How far white stands from black (mm).
     pub height: f64,
