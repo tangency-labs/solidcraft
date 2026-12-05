@@ -1,0 +1,17 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-feature-image-relief"
+description = "SolidCraft image relief: a grayscale image raised from or sunk into a face, as a mesh body"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+image = { workspace = true }
+cad-values = { workspace = true }
+solidcraft-kernel = { workspace = true }

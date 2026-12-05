@@ -1,0 +1,158 @@
+//! The image as grey levels: light is 1, dark is 0, a transparent pixel dark. Sampled bilinearly,
+//! with everything past the image's edge dark, so a light image stands up from the face at its
+//! edge rather than spreading over the face.
+
+use crate::ReliefError;
+
+/// The most pixels an image may have: 4096 × 4096.
+pub const MAX_PIXELS: u64 = 4096 * 4096;
+
+/// Two grey levels closer than this are the same level (an eight-bit step is 1/255).
+const SAME: f32 = 0.5 / 255.0;
+
+/// An image's grey levels, row by row from the top.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Grey {
+    width: usize,
+    height: usize,
+    values: Vec<f32>,
+}
+
+impl Grey {
+    /// An image file (PNG or JPEG) read as grey levels: the luma of its colour, times its alpha.
+    ///
+    /// # Errors
+    /// [`ReliefError::Image`] for bytes that are not a PNG or JPEG image, or an image of no pixels
+    /// or more than [`MAX_PIXELS`].
+    pub fn decode(bytes: &[u8]) -> Result<Grey, ReliefError> {
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| ReliefError::Image(e.to_string()))?;
+        let (w, h) = reader.into_dimensions().map_err(|e| ReliefError::Image(e.to_string()))?;
+        let pixels = u64::from(w) * u64::from(h);
+        if pixels == 0 || pixels > MAX_PIXELS {
+            return Err(ReliefError::Image(format!("an image of {w} × {h} pixels; at most 4096 × 4096")));
+        }
+        let decoded = image::load_from_memory(bytes).map_err(|e| ReliefError::Image(e.to_string()))?;
+        let la = decoded.to_luma_alpha32f();
+        let values = la.pixels().map(|p| p.0[0].clamp(0.0, 1.0) * p.0[1].clamp(0.0, 1.0)).collect();
+        Grey::new(w as usize, h as usize, values).ok_or_else(|| ReliefError::Image("an image of no pixels".into()))
+    }
+
+    /// Grey levels given row by row from the top, each in [0, 1]; `None` unless there are
+    /// `width × height` of them and that is at least one.
+    #[must_use]
+    pub fn new(width: usize, height: usize, values: Vec<f32>) -> Option<Grey> {
+        let n = width.checked_mul(height)?;
+        (n > 0 && values.len() == n).then(|| Grey {
+            width,
+            height,
+            values: values.into_iter().map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }).collect(),
+        })
+    }
+
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    #[must_use]
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// The level of pixel `(x, y)`; dark past the edge.
+    fn pixel(&self, x: i64, y: i64) -> f32 {
+        if x < 0 || y < 0 {
+            return 0.0;
+        }
+        let (x, y) = (x as usize, y as usize);
+        if x >= self.width || y >= self.height {
+            return 0.0;
+        }
+        self.values.get(y * self.width + x).copied().unwrap_or(0.0)
+    }
+
+    /// The level at `(x, y)` in pixels (pixel `(i, j)`'s centre at `(i + 0.5, j + 0.5)`, y down),
+    /// bilinear between pixel centres; dark past the edge.
+    #[must_use]
+    pub fn at(&self, x: f64, y: f64) -> f64 {
+        if !(x.is_finite() && y.is_finite()) {
+            return 0.0;
+        }
+        let (fx, fy) = (x - 0.5, y - 0.5);
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (tx, ty) = (fx - x0, fy - y0);
+        let limit = (self.width.max(self.height) as f64) + 2.0;
+        if x0 < -2.0 || y0 < -2.0 || x0 > limit || y0 > limit {
+            return 0.0;
+        }
+        let (i, j) = (x0 as i64, y0 as i64);
+        let p = |a: i64, b: i64| f64::from(self.pixel(a, b));
+        let top = p(i, j) * (1.0 - tx) + p(i + 1, j) * tx;
+        let bottom = p(i, j + 1) * (1.0 - tx) + p(i + 1, j + 1) * tx;
+        top * (1.0 - ty) + bottom * ty
+    }
+
+    /// Each pixel's distance (in pixels, row by row from the top) to the nearest pixel whose level
+    /// differs from one of its four neighbours (dark past the edge): where the relief has a slope.
+    /// `None` for an image of one level everywhere, dark included.
+    #[must_use]
+    pub fn detail_distance(&self) -> Option<Vec<f32>> {
+        let (w, h) = (self.width, self.height);
+        let far = (w + h) as f32 * 2.0;
+        let mut d = vec![far; w * h];
+        let mut any = false;
+        for y in 0..h {
+            for x in 0..w {
+                let (xi, yi) = (x as i64, y as i64);
+                let v = self.pixel(xi, yi);
+                let differs = [(xi - 1, yi), (xi + 1, yi), (xi, yi - 1), (xi, yi + 1)]
+                    .iter()
+                    .any(|&(a, b)| (self.pixel(a, b) - v).abs() > SAME);
+                if differs {
+                    if let Some(c) = d.get_mut(y * w + x) {
+                        *c = 0.0;
+                    }
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return None;
+        }
+        // Two passes of the 3-4 chamfer distance, in pixel units (within 8 % of the true distance).
+        let (a, b) = (1.0f32, 4.0f32 / 3.0);
+        let get = |d: &[f32], x: i64, y: i64| -> f32 {
+            if x < 0 || y < 0 || x as usize >= w || y as usize >= h {
+                return far;
+            }
+            d.get(y as usize * w + x as usize).copied().unwrap_or(far)
+        };
+        for y in 0..h as i64 {
+            for x in 0..w as i64 {
+                let m = get(&d, x, y)
+                    .min(get(&d, x - 1, y) + a)
+                    .min(get(&d, x, y - 1) + a)
+                    .min(get(&d, x - 1, y - 1) + b)
+                    .min(get(&d, x + 1, y - 1) + b);
+                if let Some(c) = d.get_mut(y as usize * w + x as usize) {
+                    *c = m;
+                }
+            }
+        }
+        for y in (0..h as i64).rev() {
+            for x in (0..w as i64).rev() {
+                let m = get(&d, x, y)
+                    .min(get(&d, x + 1, y) + a)
+                    .min(get(&d, x, y + 1) + a)
+                    .min(get(&d, x + 1, y + 1) + b)
+                    .min(get(&d, x - 1, y + 1) + b);
+                if let Some(c) = d.get_mut(y as usize * w + x as usize) {
+                    *c = m;
+                }
+            }
+        }
+        Some(d)
+    }
+}

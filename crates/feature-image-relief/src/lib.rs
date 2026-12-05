@@ -1,0 +1,265 @@
+//! Image relief: a grayscale image raised from a face of a solid, or sunk into it, as a mesh body.
+//!
+//! The body is meshed by the kernel's mesh path with a size field that asks for fine triangles only
+//! where the image has a slope ([`Grey::detail_distance`]), and coarser ones farther from it. Each
+//! point inside the face then moves along the face's normal there by the image's level under it;
+//! the face's border points stay, so the face still meets its neighbours and the mesh stays closed.
+//! A relief that would fold into itself (taller than a concave face's curvature allows) is
+//! refused with the height that fits.
+
+mod grey;
+mod map;
+
+pub use grey::{Grey, MAX_PIXELS};
+pub use map::Mapping;
+
+use cad_values::Vec3;
+use solidcraft_kernel::body::Body;
+use solidcraft_kernel::{MESH_MIN_ANGLE, MeshSpec, probe};
+
+use map::FaceMap;
+
+/// The most triangles a relief may have unless the caller asks for another limit.
+pub const DEFAULT_MAX_TRIANGLES: usize = 400_000;
+
+/// How fast the asked triangle side grows with the distance from the image's slopes: half a
+/// millimetre more side for each two millimetres farther.
+const GRADE: f64 = 0.25;
+
+/// Why a relief is not made.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum ReliefError {
+    /// The image cannot be read, or has no pixels or too many.
+    #[error("the image: {0}")]
+    Image(String),
+    /// A number or a pick out of range.
+    #[error("{0}")]
+    Input(String),
+    /// The kernel could not mesh or evaluate the body.
+    #[error("the kernel: {0}")]
+    Kernel(String),
+    /// The relief would fold into itself on a concave face.
+    #[error("the relief would fold into itself on this face: at most {max_height:.3} mm fits")]
+    Folds {
+        /// The tallest relief that does not fold (mm).
+        max_height: f64,
+    },
+    /// The mesh would have more triangles than allowed.
+    #[error("the relief needs {count} triangles, more than the {cap} allowed: choose a coarser resolution or a narrower image")]
+    TooManyTriangles { count: usize, cap: usize },
+}
+
+/// What to make.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Relief {
+    /// The face, in the body's face order.
+    pub face: usize,
+    /// Where the image's centre lies: a point on the face (taken onto it).
+    pub anchor: Vec3,
+    /// The image's width on the face (mm); its height follows the image's shape.
+    pub width: f64,
+    /// The image turned counter-clockwise seen from outside (radians).
+    pub angle: f64,
+    /// How far white stands from black (mm).
+    pub height: f64,
+    /// Sunk into the face rather than raised from it.
+    pub engrave: bool,
+    /// Dark is high rather than light.
+    pub invert: bool,
+    /// How the image lies on the face.
+    pub mapping: Mapping,
+    /// The longest triangle side asked where the image has a slope (mm).
+    pub resolution: f64,
+    /// The most triangles the result may have.
+    pub max_triangles: usize,
+}
+
+/// A relief made: the whole body as a closed mesh, its triangles counter-clockwise seen from
+/// outside.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReliefMesh {
+    pub positions: Vec<Vec3>,
+    pub triangles: Vec<[u32; 3]>,
+    /// How many points moved off the face.
+    pub moved: usize,
+}
+
+fn positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
+/// The relief `r` of `image` on `body`.
+///
+/// # Errors
+/// [`ReliefError`]: numbers out of range, a mesh body, a face or centre not on the body, a mesh
+/// the kernel refuses, too many triangles, or a relief that folds.
+pub fn relief(body: &Body, image: &Grey, r: &Relief) -> Result<ReliefMesh, ReliefError> {
+    if body.is_mesh() {
+        return Err(ReliefError::Input("a mesh body has no faces to raise an image from; pick a face of a solid".into()));
+    }
+    for (name, v) in [("width", r.width), ("height", r.height), ("resolution", r.resolution)] {
+        if !positive(v) {
+            return Err(ReliefError::Input(format!("the {name} must be a length above 0, not {v}")));
+        }
+    }
+    if !(r.angle.is_finite() && r.anchor.x.is_finite() && r.anchor.y.is_finite() && r.anchor.z.is_finite()) {
+        return Err(ReliefError::Input("the image's centre and angle must be numbers".into()));
+    }
+    let map = FaceMap::new(body, r.face, r.anchor, r.angle, r.mapping)?;
+    let (w, h) = (image.width() as f64, image.height() as f64);
+    let (iw, ih) = (r.width, r.width * h / w);
+    // Image millimetres to pixels (x right, y down from the top-left corner).
+    let to_pixels = |xy: [f64; 2]| [(xy[0] / iw + 0.5) * w, (0.5 - xy[1] / ih) * h];
+    let pixel_mm = iw / w;
+    let detail = image.detail_distance();
+    let size_at = |p: Vec3| -> f64 {
+        let Some(distances) = detail.as_ref() else {
+            return f64::NAN;
+        };
+        let Some(xy) = map.image_xy(p) else {
+            return f64::NAN;
+        };
+        let [px, py] = to_pixels(xy);
+        // Past the image's edge: the distance to the edge, plus the nearest slope's from there.
+        let cx = px.clamp(0.0, w - 1e-9);
+        let cy = py.clamp(0.0, h - 1e-9);
+        let outside = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+        let at = distances.get(cy as usize * image.width() + cx as usize).copied().map_or(f64::INFINITY, f64::from);
+        r.resolution + GRADE * (outside + at) * pixel_mm
+    };
+    let spec = MeshSpec {
+        chord: (r.resolution * 0.05).max(body.size() * 1e-6),
+        size: None,
+        min_angle: MESH_MIN_ANGLE,
+    };
+    let field: Option<&(dyn Fn(Vec3) -> f64 + Sync)> = if detail.is_some() { Some(&size_at) } else { None };
+    let (mesh, _) = body.welded_mesh(&spec, field).map_err(|e| ReliefError::Kernel(e.to_string()))?;
+    if mesh.triangles.len() > r.max_triangles {
+        return Err(ReliefError::TooManyTriangles {
+            count: mesh.triangles.len(),
+            cap: r.max_triangles,
+        });
+    }
+    // The points inside the face: on its triangles and on no other face's.
+    let n = mesh.positions.len();
+    let (mut on_face, mut elsewhere) = (vec![false; n], vec![false; n]);
+    for (t, &f) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        let marks = if f as usize == r.face { &mut on_face } else { &mut elsewhere };
+        for &i in t {
+            if let Some(m) = marks.get_mut(i as usize) {
+                *m = true;
+            }
+        }
+    }
+    let sign = if r.engrave { -1.0 } else { 1.0 };
+    let mut positions = mesh.positions.clone();
+    let mut moved = 0usize;
+    let face = map.face();
+    let normals = probe::probe(map.body(), "image relief: normals", |pr| {
+        (0..n)
+            .map(|i| {
+                let inside = on_face.get(i).copied().unwrap_or(false) && !elsewhere.get(i).copied().unwrap_or(true);
+                if !inside {
+                    return Ok(None);
+                }
+                let p = mesh.positions.get(i).copied().unwrap_or(Vec3::new(0.0, 0.0, 0.0));
+                pr.outward_normal(face, [p.x, p.y, p.z]).map(|n| Some(Vec3::new(n[0], n[1], n[2]))).ok_or(i)
+            })
+            .collect::<Vec<Result<Option<Vec3>, usize>>>()
+    })
+    .map_err(|e| ReliefError::Kernel(e.to_string()))?;
+    for (i, normal) in normals.into_iter().enumerate() {
+        let normal = match normal {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(at) => return Err(ReliefError::Kernel(format!("no normal at point {at} of the face"))),
+        };
+        let len = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+        if !positive(len) {
+            return Err(ReliefError::Kernel(format!("no normal at point {i} of the face")));
+        }
+        let Some(p) = positions.get_mut(i) else { continue };
+        // A point the image does not reach (off the flat, or facing away from a projection)
+        // stays.
+        let Some(xy) = map.image_xy(*p) else { continue };
+        let [px, py] = to_pixels(xy);
+        let inside = (0.0..=w).contains(&px) && (0.0..=h).contains(&py);
+        let level = if !inside {
+            0.0
+        } else if r.invert {
+            1.0 - image.at(px, py)
+        } else {
+            image.at(px, py)
+        };
+        if level > 0.0 {
+            *p += normal * (sign * r.height * level / len);
+            moved += 1;
+        }
+    }
+    let fits = fold_limit(&mesh.positions, &positions, &mesh.triangles, &mesh.tri_face, r.face);
+    if fits < 1.0 {
+        return Err(ReliefError::Folds {
+            max_height: r.height * fits * 0.99,
+        });
+    }
+    Ok(ReliefMesh {
+        positions,
+        triangles: mesh.triangles,
+        moved,
+    })
+}
+
+/// The largest share `t` in [0, 1] of the move from `from` to `to` for which no triangle of
+/// `face` turns over (its normal stays on the side of its normal before the move).
+fn fold_limit(from: &[Vec3], to: &[Vec3], triangles: &[[u32; 3]], tri_face: &[u32], face: usize) -> f64 {
+    let mut limit = 1.0f64;
+    let get = |ps: &[Vec3], i: u32| ps.get(i as usize).copied();
+    for (t, &f) in triangles.iter().zip(tri_face) {
+        if f as usize != face {
+            continue;
+        }
+        let (Some(a), Some(b), Some(c), Some(a1), Some(b1), Some(c1)) = (get(from, t[0]), get(from, t[1]), get(from, t[2]), get(to, t[0]), get(to, t[1]), get(to, t[2])) else {
+            continue;
+        };
+        // Sides at share s: e(s) = e0 + s de; the normal (e1 × e2)(s) is quadratic in s, and so is
+        // its dot with the normal before the move: q(s) = k0 + k1 s + k2 s².
+        let (e1, e2) = (b - a, c - a);
+        let (d1, d2) = ((b1 - a1) - e1, (c1 - a1) - e2);
+        let n0 = map_cross(e1, e2);
+        let k0 = map_dot(n0, n0);
+        if !(k0 > 0.0) {
+            continue;
+        }
+        let k1 = map_dot(map_cross(e1, d2) + map_cross(d1, e2), n0);
+        let k2 = map_dot(map_cross(d1, d2), n0);
+        let s = first_root(k0, k1, k2);
+        if s <= 1.0 {
+            limit = limit.min(s.max(0.0));
+        }
+    }
+    limit
+}
+
+/// The smallest root above 0 of k0 + k1 s + k2 s² (k0 > 0); infinite when there is none.
+fn first_root(k0: f64, k1: f64, k2: f64) -> f64 {
+    if k2.abs() <= 1e-12 * (k0.abs() + k1.abs()) {
+        return if k1 < 0.0 { -k0 / k1 } else { f64::INFINITY };
+    }
+    let disc = k1 * k1 - 4.0 * k2 * k0;
+    if disc < 0.0 {
+        return f64::INFINITY;
+    }
+    let r = disc.sqrt();
+    [(-k1 - r) / (2.0 * k2), (-k1 + r) / (2.0 * k2)].into_iter().filter(|s| *s > 0.0).fold(f64::INFINITY, f64::min)
+}
+
+fn map_dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn map_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+#[cfg(test)]
+mod tests;

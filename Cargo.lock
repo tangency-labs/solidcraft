@@ -6529,6 +6529,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-feature-image-relief"
+version = "0.55.0"
+dependencies = [
+ "cad-values",
+ "image",
+ "solidcraft-kernel",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-feature-mesh-fit"
 version = "0.55.0"
 dependencies = [

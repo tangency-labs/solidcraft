@@ -1,0 +1,275 @@
+use super::*;
+use solidcraft_kernel::query::Query;
+use solidcraft_kernel::{BoolOp, boolean, box_solid, cylinder};
+
+fn v(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+
+fn flat(width: usize, height: usize, level: f32) -> Grey {
+    Grey::new(width, height, vec![level; width * height]).unwrap()
+}
+
+/// The face a point lies on.
+fn face_at(body: &Body, p: Vec3) -> usize {
+    let q = Query::new(body.record());
+    q.faces_at(p, 1e-6).first().map(|f| f.1).unwrap()
+}
+
+fn volume(m: &ReliefMesh) -> f64 {
+    let p = |i: u32| m.positions[i as usize];
+    m.triangles.iter().map(|t| map_dot(p(t[0]), map_cross(p(t[1]), p(t[2]))) / 6.0).sum()
+}
+
+/// Every side run by exactly two triangles, once each way.
+fn closed(m: &ReliefMesh) -> bool {
+    let mut sides = std::collections::HashMap::new();
+    for t in &m.triangles {
+        for k in 0..3 {
+            *sides.entry((t[k], t[(k + 1) % 3])).or_insert(0u32) += 1;
+        }
+    }
+    sides.iter().all(|(&(a, b), &n)| n == 1 && sides.get(&(b, a)) == Some(&1))
+}
+
+fn top_relief() -> Relief {
+    Relief {
+        face: 0,
+        anchor: v(10.0, 10.0, 10.0),
+        width: 30.0,
+        angle: 0.0,
+        height: 1.0,
+        engrave: false,
+        invert: false,
+        mapping: Mapping::Wrap,
+        resolution: 0.5,
+        max_triangles: DEFAULT_MAX_TRIANGLES,
+    }
+}
+
+/// A white image wider than the top of a 20 × 20 × 10 box covers all of it: every point inside the
+/// top rises 1 mm, the border stays. The volume added is the top's 400 mm² × 1 mm less the wedge
+/// over the border row of triangles, whose width is at most 1.5 × the 0.5 mm asked there: at
+/// least 400 − 80 mm × 0.75 mm × 1 mm = 340 mm³. The mesh stays closed and the top is at 11 mm.
+#[test]
+fn a_white_image_over_a_whole_flat_face_raises_it_by_the_height() {
+    let body = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    let image = flat(30, 30, 1.0);
+    let r = Relief { face: face_at(&body, v(10.0, 10.0, 10.0)), ..top_relief() };
+    let started = std::time::Instant::now();
+    let m = relief(&body, &image, &r).unwrap();
+    println!("{} triangles in {:?}", m.triangles.len(), started.elapsed());
+    assert!(closed(&m));
+    let added = volume(&m) - 4000.0;
+    assert!((340.0..=400.0).contains(&added), "{added}");
+    let top = m.positions.iter().map(|p| p.z).fold(f64::MIN, f64::max);
+    assert!((top - 11.0).abs() < 1e-9, "{top}");
+
+    // Sunk rather than raised: the same points move the same distance the other way, and a
+    // prism's volume is linear in its heights, so exactly as much is taken away.
+    let sunk = relief(&body, &image, &Relief { engrave: true, ..r }).unwrap();
+    assert!((volume(&sunk) - 4000.0 + added).abs() < 1e-6, "{}", volume(&sunk));
+    // Inverted, white is low: nothing moves.
+    let none = relief(&body, &image, &Relief { invert: true, ..r }).unwrap();
+    assert_eq!(none.moved, 0);
+}
+
+/// A black image moves nothing; the body's volume is kept to rounding.
+#[test]
+fn a_black_image_changes_nothing() {
+    let body = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    let image = flat(30, 30, 0.0);
+    let r = Relief { face: face_at(&body, v(10.0, 10.0, 10.0)), ..top_relief() };
+    let m = relief(&body, &image, &r).unwrap();
+    assert_eq!(m.moved, 0);
+    assert!(closed(&m));
+    assert!((volume(&m) - 4000.0).abs() < 1e-6);
+    // Inverted, black is high: the whole top rises as the white image's does.
+    let up = relief(&body, &image, &Relief { invert: true, ..r }).unwrap();
+    assert!(up.moved > 0);
+    let top = up.positions.iter().map(|p| p.z).fold(f64::MIN, f64::max);
+    assert!((top - 11.0).abs() < 1e-9, "{top}");
+}
+
+/// The angle (round the axis) over which points rose, on a cylinder about z through the origin.
+fn raised_angles(m: &ReliefMesh, radius: f64) -> (f64, f64) {
+    let mut lo = f64::MAX;
+    let mut hi = f64::MIN;
+    for p in &m.positions {
+        let r = (p.x * p.x + p.y * p.y).sqrt();
+        if r > radius + 1e-6 {
+            let a = p.y.atan2(p.x);
+            lo = lo.min(a);
+            hi = hi.max(a);
+        }
+    }
+    (lo, hi)
+}
+
+/// On a cylinder of radius 10, a white image 16 mm wide wrapped round it covers 16 mm of arc:
+/// 1.6 radians, centred on the anchor. Projected along the anchor's normal it covers the points
+/// within 8 mm of the axis plane across: 2 asin(0.8) = 1.8546 radians. The edges are found within
+/// one triangle side (at most 1.5 × 0.25 mm, 0.0375 radians at radius 10) inside them.
+#[test]
+fn a_wrapped_image_keeps_its_width_round_a_cylinder_and_a_projected_one_does_not() {
+    let body = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
+    let anchor = v(-10.0, 0.0, 10.0);
+    let face = face_at(&body, anchor);
+    let image = flat(16, 16, 1.0);
+    let r = Relief {
+        face,
+        anchor,
+        width: 16.0,
+        angle: 0.0,
+        height: 0.5,
+        engrave: false,
+        invert: false,
+        mapping: Mapping::Wrap,
+        resolution: 0.25,
+        max_triangles: DEFAULT_MAX_TRIANGLES,
+    };
+    let started = std::time::Instant::now();
+    let wrapped = relief(&body, &image, &r).unwrap();
+    println!("{} triangles in {:?}", wrapped.triangles.len(), started.elapsed());
+    assert!(closed(&wrapped));
+    // Angles about the anchor at π: measure them from the far side.
+    let turn = |m: &ReliefMesh| {
+        let rotated = ReliefMesh {
+            positions: m.positions.iter().map(|p| v(-p.x, -p.y, p.z)).collect(),
+            ..m.clone()
+        };
+        raised_angles(&rotated, 10.0)
+    };
+    let (lo, hi) = turn(&wrapped);
+    assert!((-0.8 - 1e-9..=-0.8 + 0.0375).contains(&lo), "{lo}");
+    assert!((0.8 - 0.0375..=0.8 + 1e-9).contains(&hi), "{hi}");
+    let projected = relief(&body, &image, &Relief { mapping: Mapping::Project, ..r }).unwrap();
+    assert!(closed(&projected));
+    let half = 0.8f64.asin();
+    let (lo, hi) = turn(&projected);
+    assert!((-half - 1e-9..=-half + 0.0375).contains(&lo), "{lo}");
+    assert!((half - 0.0375..=half + 1e-9).contains(&hi), "{hi}");
+}
+
+/// A bore of radius 3 through a block: its face is concave seen from the material's outside, so
+/// raising it moves points toward the axis, and a relief taller than the radius would cross
+/// itself. It is refused, and the height it names fits.
+#[test]
+fn a_relief_taller_than_a_bore_is_refused_with_the_height_that_fits() {
+    let block = box_solid(v(-10.0, -10.0, 0.0), v(10.0, 10.0, 20.0)).unwrap();
+    let bore = cylinder(v(0.0, 0.0, -1.0), v(0.0, 0.0, 1.0), 3.0, 22.0).unwrap();
+    let body = boolean(&block, &bore, BoolOp::Cut).unwrap().unwrap();
+    let anchor = v(3.0, 0.0, 10.0);
+    let face = face_at(&body, anchor);
+    let image = flat(10, 10, 1.0);
+    let r = Relief {
+        face,
+        anchor,
+        width: 10.0,
+        angle: 0.0,
+        height: 5.0,
+        engrave: false,
+        invert: false,
+        mapping: Mapping::Wrap,
+        resolution: 0.5,
+        max_triangles: DEFAULT_MAX_TRIANGLES,
+    };
+    let Err(ReliefError::Folds { max_height }) = relief(&body, &image, &r) else {
+        panic!("a relief taller than the bore is refused");
+    };
+    assert!(max_height > 0.0 && max_height < 3.0, "{max_height}");
+    let fits = relief(&body, &image, &Relief { height: max_height, ..r }).unwrap();
+    assert!(closed(&fits));
+}
+
+/// More triangles than allowed is refused with the count.
+#[test]
+fn too_many_triangles_are_refused() {
+    let body = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    let image = flat(30, 30, 1.0);
+    let r = Relief { face: face_at(&body, v(10.0, 10.0, 10.0)), max_triangles: 100, ..top_relief() };
+    let Err(ReliefError::TooManyTriangles { count, cap: 100 }) = relief(&body, &image, &r) else {
+        panic!("refused");
+    };
+    assert!(count > 100);
+}
+
+/// Numbers out of range and a centre off the face are refused, never meshed.
+#[test]
+fn bad_numbers_are_refused() {
+    let body = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    let image = flat(4, 4, 1.0);
+    let r = Relief { face: face_at(&body, v(10.0, 10.0, 10.0)), ..top_relief() };
+    for bad in [Relief { width: 0.0, ..r }, Relief { height: f64::NAN, ..r }, Relief { resolution: -1.0, ..r }, Relief { face: 99, ..r }] {
+        assert!(matches!(relief(&body, &image, &bad), Err(ReliefError::Input(_))), "{bad:?}");
+    }
+    assert!(relief(&body, &image, &Relief { anchor: v(10.0, 10.0, 500.0), ..r }).is_err());
+}
+
+/// A PNG's grey: the luma times the alpha, so a transparent pixel is dark.
+#[test]
+fn an_image_reads_as_luma_times_alpha() {
+    let mut png = Vec::new();
+    let pixels = image::RgbaImage::from_raw(2, 1, vec![255, 255, 255, 255, 255, 255, 255, 0]).unwrap();
+    pixels.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let g = Grey::decode(&png).unwrap();
+    assert_eq!((g.width(), g.height()), (2, 1));
+    assert!((g.at(0.5, 0.5) - 1.0).abs() < 1e-6);
+    assert!(g.at(1.5, 0.5).abs() < 1e-6);
+    assert!(matches!(Grey::decode(b"not an image"), Err(ReliefError::Image(_))));
+}
+
+/// The distance to the nearest slope: a light square in a dark image has its slope at its edge
+/// pixels, and a pixel three in from them is three away.
+#[test]
+fn detail_distance_measures_from_the_slopes() {
+    let mut values = vec![0.0f32; 20 * 20];
+    for y in 5..15 {
+        for x in 5..15 {
+            values[y * 20 + x] = 1.0;
+        }
+    }
+    let g = Grey::new(20, 20, values).unwrap();
+    let d = g.detail_distance().unwrap();
+    assert_eq!(d[5 * 20 + 5], 0.0);
+    assert_eq!(d[8 * 20 + 10], 3.0);
+    assert!(flat(5, 5, 0.0).detail_distance().is_none());
+    // A light image's edge is a slope (dark past it).
+    assert_eq!(flat(5, 5, 1.0).detail_distance().unwrap()[0], 0.0);
+}
+
+
+/// A sphere has no flat that keeps lengths: Wrap lays its parameters out scaled at the centre,
+/// so the image stands where the centre is, at the height asked, and the mesh stays closed.
+/// Near the centre (a pole of no parameter is near it on the equator) lengths are kept to first
+/// order: the raised points lie within the image's half-diagonal (8 √2 mm of arc) of the centre.
+#[test]
+fn a_wrapped_image_on_a_sphere_stands_round_its_centre() {
+    let body = solidcraft_kernel::sphere(v(0.0, 0.0, 0.0), 10.0).unwrap();
+    let anchor = v(-10.0, 0.0, 0.0);
+    let image = flat(16, 16, 1.0);
+    let r = Relief {
+        face: face_at(&body, anchor),
+        anchor,
+        width: 16.0,
+        angle: 0.3,
+        height: 0.5,
+        engrave: false,
+        invert: false,
+        mapping: Mapping::Wrap,
+        resolution: 0.5,
+        max_triangles: DEFAULT_MAX_TRIANGLES,
+    };
+    let m = relief(&body, &image, &r).unwrap();
+    assert!(closed(&m));
+    let mut highest = 0.0f64;
+    for p in &m.positions {
+        let radius = (p.x * p.x + p.y * p.y + p.z * p.z).sqrt();
+        highest = highest.max(radius);
+        if radius > 10.0 + 1e-6 {
+            let arc = 10.0 * (-p.x / radius).clamp(-1.0, 1.0).acos();
+            assert!(arc <= 8.0 * 2f64.sqrt() * 1.05, "a raised point {arc} mm of arc from the centre");
+        }
+    }
+    assert!((highest - 10.5).abs() < 1e-9, "{highest}");
+}
