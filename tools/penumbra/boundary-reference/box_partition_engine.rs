@@ -64,7 +64,24 @@ fn main(){
                 _ => panic!("missing or ambiguous fixture face history"),
             }
         }
-        println!("{}",json!({"glass":mesh("GlassFixture"),"opaque":mesh("OpaqueFixture"),"carrier_derived_faces":contacts}));
+        let keys=contacts.iter().map(|p|p[0]).collect::<Vec<_>>();
+        let rim=glass.rim_edges(&keys).expect("native cut patch rim");
+        let g=glass.topology();
+        let mut degree=std::collections::BTreeMap::new();
+        for &e in &rim {
+            assert!(glass.edge_exact(e).is_some());
+            let neighbors=g.edge_faces(e);
+            assert_eq!(neighbors.len(),2);
+            assert_eq!(neighbors.iter().filter(|n|keys.contains(n)).count(),1);
+            for v in g.edge_vertices(e).unwrap() {
+                *degree.entry(v).or_insert(0u32)+=1;
+            }
+        }
+        // The authored slot exits one side of the glass as a single square.
+        assert_eq!(rim.len(),4);
+        assert!(degree.len()==4 && degree.values().all(|n|*n==2));
+        println!("{}",json!({"glass":mesh("GlassFixture"),"opaque":mesh("OpaqueFixture"),
+            "carrier_derived_faces":contacts,"trim_rim_edges":rim.len()}));
         return;
     }
     println!("{}",json!({"glass_before":before,"glass_after":glass,"opaque_after":metal,"shared_analytic_point_glass":cg,

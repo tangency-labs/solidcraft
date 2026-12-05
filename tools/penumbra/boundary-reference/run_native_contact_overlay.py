@@ -52,6 +52,7 @@ def closed_and_volume(mesh):
 
 def verify(data):
     l,r=groups(data['glass']),groups(data['opaque'])
+    assert data['trim_rim_edges']==4
     gl,me=[],[]
     lineage={tuple(row) for row in data['carrier_derived_faces']}
     assert len(lineage)==len(data['carrier_derived_faces'])==len(SUPPORTS)

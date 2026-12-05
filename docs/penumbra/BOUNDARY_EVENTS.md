@@ -533,3 +533,24 @@ the 12 independently proposed geometric candidates in this fixture.
 This identifies where to extract the shared trims without guessing
 which faces pair up; it neither reconciles the independently rounded
 samples nor stitches the real curved assembly yet.
+
+The private cut also exposes the exact surface representation for all 12
+lineage pairs. Its contact patch has one closed rim, with 32 exact edge
+records and degree two at each of its 32 vertices. Each rim edge is used
+by one contact face and one non-contact face of the glass result. The
+native planar fixture now verifies the same rim condition on its four
+edges before overlays. This provides a concrete trim boundary to carry
+into the second shell; it is not evidence that the carrier is stitched.
+
+### Expanded retained-scene continuation replay
+
+Four more source tapes were captured from failed native 8K sample paths.
+Over the full retained triangle inventory, independent exact traversal
+and interval filtering followed by exact refinement agreed on both glass
+exits, one opaque reflection, and one close glass entry. The isolated
+conservative inventory pass retained 39, 10, 25 and 14 triangles
+respectively (including each source event). The opaque hit required
+checking the scene beyond the original two owners; restricting the
+candidate search to the original pair would have incorrectly reported
+no further event. This is diagnostic replay of retained rays, not a
+production region render.
