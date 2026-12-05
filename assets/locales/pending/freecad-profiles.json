@@ -1,0 +1,34 @@
+{
+  "en": {
+    "nav.freecad.help": "Middle drag pans, middle + left or middle + right drag orbits; right drag leaves the camera",
+    "nav.preset.freecad": "FreeCAD (Middle pan, Middle+button orbit)"
+  },
+  "ar": {
+    "nav.freecad.help": "السحب بالزر الأوسط يحرك، والسحب بالزر الأوسط مع الأيسر أو الأيمن يدوّر؛ السحب بالزر الأيمن يترك الكاميرا كما هي",
+    "nav.preset.freecad": "FreeCAD (تحريك بالزر الأوسط، تدوير بالزر الأوسط مع زر آخر)"
+  },
+  "de": {
+    "nav.freecad.help": "Ziehen mit der mittleren Maustaste verschiebt, Ziehen mit mittlerer + linker oder rechter Maustaste dreht; Ziehen mit der rechten Maustaste lässt die Kamera",
+    "nav.preset.freecad": "FreeCAD (Mitte verschieben, Mitte + Taste drehen)"
+  },
+  "he": {
+    "nav.freecad.help": "גרירה בלחצן האמצעי מזיזה, גרירה עם האמצעי + השמאלי או הימני מסובבת; גרירה בלחצן הימני משאירה את המצלמה",
+    "nav.preset.freecad": "FreeCAD (הזזה בלחצן האמצעי, סיבוב עם לחצן נוסף באמצע)"
+  },
+  "ja": {
+    "nav.freecad.help": "中ボタンドラッグでパン、中ボタン+左または右ドラッグで回転；右ボタンドラッグはカメラを変えません",
+    "nav.preset.freecad": "FreeCAD (中ドラッグでパン、中+ボタンで回転)"
+  },
+  "ko": {
+    "nav.freecad.help": "가운데 버튼 드래그로 이동, 가운데+왼쪽 또는 오른쪽 드래그로 회전; 오른쪽 버튼 드래그는 카메라를 움직이지 않음",
+    "nav.preset.freecad": "FreeCAD (가운데로 이동, 가운데+버튼으로 회전)"
+  },
+  "vi": {
+    "nav.freecad.help": "Kéo nút giữa để dịch chuyển, kéo nút giữa kết hợp nút trái hoặc phải để xoay; kéo nút phải không làm thay đổi camera",
+    "nav.preset.freecad": "FreeCAD (Nút giữa dịch chuyển, nút giữa+nút khác xoay)"
+  },
+  "zh": {
+    "nav.freecad.help": "中键拖动平移，中键加左键或右键拖动旋转；右键拖动不改变相机",
+    "nav.preset.freecad": "FreeCAD (中键平移，中键+其他键旋转)"
+  }
+}

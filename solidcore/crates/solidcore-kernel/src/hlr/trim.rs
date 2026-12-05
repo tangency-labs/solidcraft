@@ -38,12 +38,14 @@ pub(crate) struct Trim {
     period: [Option<f64>; 2],
     /// A point inside the face; `None` when the face covers its whole chart.
     inside: Option<[f64; 2]>,
-    /// 3D boundary chords of the curved edges, for distance-to-boundary margins.
+    /// 3D boundary chords of the edges not kept as themselves, for distance-to-boundary margins.
     chords: Vec<(Vec3, Vec3)>,
-    /// The straight edges, each one chord where its samples would all lie on it, with how it
-    /// was sampled ([`Straight`]).
-    straight: Vec<Straight>,
-    /// Largest distance between an exact boundary curve and its chords.
+    /// The straight edges and circular arcs, kept as themselves ([`Exact`]).
+    exact: Vec<Exact>,
+    /// The arcs of `exact` in pieces, as the grid holds them after `chords`.
+    pieces: Vec<Piece>,
+    /// Largest distance between a boundary curve and the chords its samples make, an edge kept as
+    /// itself's too: the margin near the boundary is as wide as the samples make it.
     pub chord_error: f64,
     pub lo: Vec3,
     pub hi: Vec3,
@@ -51,77 +53,252 @@ pub(crate) struct Trim {
     pub unsupported: Option<&'static str>,
     /// Index for the two-leg parity path q -> (r.u, q.v) -> r.
     index: Option<Index>,
-    /// `chords` on a grid, for boundaries with many of them.
+    /// `chords`, then `pieces`, on a grid, for boundaries with many of them.
     grid: Option<ChordGrid>,
 }
 
-/// A straight edge of the boundary, kept as its one chord: `samples` points evenly from `t0` to
-/// `t1` on the segment `a`..`b` (reversed when not `forward`) are the points a curved edge would
-/// keep as chords, and [`Trim::chord_starts`] gives them, to the bit, where they are wanted.
+/// An edge of the boundary kept as its own curve, a straight line or a circular arc, not as
+/// chords: how near a point is to it is measured on the curve ([`Exact::dist`]). The samples a
+/// curved edge keeps as chords, `per_break` per piece between `breaks` in the boundary's order,
+/// are given back from the curve, to the bit, where they are wanted ([`Trim::chord_starts`]).
 #[derive(Clone, Debug)]
-struct Straight {
-    /// How many of the curved edges' chords come before it in the boundary.
+struct Exact {
+    /// How many chords of the other edges come before it in the boundary.
     at: usize,
-    a: Vec3,
-    b: Vec3,
-    t0: f64,
-    t1: f64,
+    curve: C3,
+    breaks: Vec<f64>,
     per_break: usize,
     forward: bool,
-    /// Its chord: its first and last samples, worked out once.
+    /// Its first and last samples, worked out once.
     ends: (Vec3, Vec3),
+    /// What its distance is measured on.
+    shape: Shape,
 }
 
-impl Straight {
-    /// The straight edge `a`..`b`, sampled from `t0` to `t1` (in reverse unless `forward`),
-    /// `at` chords of curved edges before it.
-    fn new(
-        at: usize,
-        a: Vec3,
-        b: Vec3,
-        [t0, t1]: [f64; 2],
-        per_break: usize,
-        forward: bool,
-    ) -> Straight {
-        let mut s = Straight {
+/// A stretch of a circular [`Exact`] edge, as the boundary's grid holds it: the edge's index, and
+/// the directions (cosine and sine of the angle) its stretch starts and ends at, at most an eighth
+/// of a [`C3::breaks`] piece apart, so the test of which side of them a point lies takes no
+/// trigonometry.
+#[derive(Clone, Copy, Debug)]
+struct Piece {
+    edge: usize,
+    start: [f64; 2],
+    end: [f64; 2],
+}
+
+/// The stretches a [`C3::breaks`] piece of a circle is cut into for the grid ([`Piece`]).
+const PIECE_SPLIT: usize = 8;
+
+/// What an [`Exact`] edge is, for measuring distances to it.
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    /// The segment between its ends.
+    Segment,
+    /// The circle about `o` of radius `r` in the plane of the unit vectors `x` and `y`, from angle
+    /// `from` through `turn` (0 to a whole turn) towards `y`.
+    Arc {
+        o: Vec3,
+        x: Vec3,
+        y: Vec3,
+        r: f64,
+        from: f64,
+        turn: f64,
+    },
+}
+
+impl Exact {
+    /// `curve` kept as itself when it is a straight line in one piece or a circular arc, sampled
+    /// `per_break` times a piece between `breaks` (in reverse unless `forward`), after `at` chords
+    /// of the other edges; `None` for any other curve, whose chords stay.
+    fn of(at: usize, curve: &C3, breaks: &[f64], per_break: usize, forward: bool) -> Option<Exact> {
+        let shape = match curve {
+            C3::Line { .. } if breaks.len() == 2 => Shape::Segment,
+            C3::Arc { o, x, y, r, range } => {
+                // Measured on its circle, an arc must be that circle: both radii the same number
+                // (an ellipse, however round, keeps its chords), and its frame unit and square to
+                // within the rounding of normalising it, so the circle measured is the curve to a
+                // few ulps of its radius.
+                let frame = crate::nurbs::math::gamma(8);
+                let unit = |v: Vec3| (v.len() - 1.).abs() <= frame;
+                #[allow(clippy::float_cmp)]
+                let round = r[0] == r[1];
+                let turn = range[1] - range[0];
+                if !(round && unit(*x) && unit(*y) && x.dot(*y).abs() <= frame)
+                    || !(r[0] > 0. && r[0].is_finite())
+                    || !(0. ..=std::f64::consts::TAU * (1. + 1e-12)).contains(&turn)
+                {
+                    return None;
+                }
+                Shape::Arc {
+                    o: *o,
+                    x: *x,
+                    y: *y,
+                    r: r[0],
+                    from: range[0],
+                    turn,
+                }
+            }
+            _ => return None,
+        };
+        let mut e = Exact {
             at,
-            a,
-            b,
-            t0,
-            t1,
+            curve: curve.clone(),
+            breaks: breaks.to_vec(),
             per_break,
             forward,
-            ends: (a, b),
+            ends: (Vec3::new(0., 0., 0.), Vec3::new(0., 0., 0.)),
+            shape,
         };
-        let ts = s.params();
-        let (first, last) = (
-            ts.first().copied().unwrap_or(t0),
-            ts.last().copied().unwrap_or(t1),
-        );
-        s.ends = (s.at(first), s.at(last));
-        s
+        let ts = e.params();
+        let (first, last) = (ts.first().copied(), ts.last().copied());
+        let (Some(first), Some(last)) = (first, last) else {
+            return None;
+        };
+        e.ends = (curve.at(first), curve.at(last));
+        Some(e)
     }
 
-    /// The parameters it was sampled at, in the boundary's order, as [`build`] samples a piece.
+    /// The parameters it was sampled at, in the boundary's order, as [`build`] samples a curve.
     fn params(&self) -> Vec<f64> {
-        let mut ts: Vec<f64> = (0..self.per_break)
-            .map(|i| self.t0 + (self.t1 - self.t0) * i as f64 / self.per_break as f64)
-            .collect();
-        ts.push(self.t1);
+        let mut ts = Vec::new();
+        for w in self.breaks.windows(2) {
+            let (Some(t0), Some(t1)) = (w.first(), w.get(1)) else {
+                continue;
+            };
+            for i in 0..self.per_break {
+                ts.push(t0 + (t1 - t0) * i as f64 / self.per_break as f64);
+            }
+        }
+        if let Some(last) = self.breaks.last() {
+            ts.push(*last);
+        }
         if !self.forward {
             ts.reverse();
         }
         ts
     }
 
-    /// The point at `t`, as [`C3::at`] gives a line's.
-    fn at(&self, t: f64) -> Vec3 {
-        self.a + (self.b - self.a) * t
-    }
-
     /// Its chord: its first and last samples.
     fn chord(&self) -> (Vec3, Vec3) {
         self.ends
+    }
+
+    /// How far `p` is from it, along the stretch from angle `from` through `turn` for an arc.
+    fn dist_along(&self, p: Vec3, from: f64, turn: f64) -> f64 {
+        match self.shape {
+            Shape::Segment => p.dist_to_segment(self.ends.0, self.ends.1),
+            Shape::Arc { o, x, y, r, .. } => {
+                let d = p - o;
+                let (u, v) = (x.dot(d), y.dot(d));
+                let h = x.cross(y).dot(d);
+                let radial = det::hypot(u, v);
+                // On the axis, every point of the circle is as far.
+                if radial <= 1e-300 {
+                    return det::hypot(h, r);
+                }
+                let angle = det::atan2(v, u) - from;
+                let tau = std::f64::consts::TAU;
+                let past = angle - (angle / tau).floor() * tau;
+                if past <= turn {
+                    return det::hypot(h, radial - r);
+                }
+                let at = |a: f64| {
+                    let (sin, cos) = det::sin_cos(a);
+                    o + x * (r * cos) + y * (r * sin)
+                };
+                at(from).dist(p).min(at(from + turn).dist(p))
+            }
+        }
+    }
+
+    /// How far `p` is from its stretch from direction `start` to direction `end` (cosine and sine
+    /// of their angles, less than half a turn apart); for a segment, from the whole of it.
+    fn dist_piece(&self, p: Vec3, start: [f64; 2], end: [f64; 2]) -> f64 {
+        let Shape::Arc { o, x, y, r, .. } = self.shape else {
+            return p.dist_to_segment(self.ends.0, self.ends.1);
+        };
+        let d = p - o;
+        let (u, v) = (x.dot(d), y.dot(d));
+        let h = x.cross(y).dot(d);
+        let radial = det::hypot(u, v);
+        // On the axis, every point of the circle is as far.
+        if radial <= 1e-300 {
+            return det::hypot(h, r);
+        }
+        // Between the two directions: past the start turning towards `y`, and not past the end.
+        let [c0, s0] = start;
+        let [c1, s1] = end;
+        if c0 * v - s0 * u >= 0. && u * s1 - v * c1 >= 0. {
+            return det::hypot(h, radial - r);
+        }
+        let at = |[cos, sin]: [f64; 2]| o + x * (r * cos) + y * (r * sin);
+        at(start).dist(p).min(at(end).dist(p))
+    }
+
+    /// How far `p` is from it.
+    fn dist(&self, p: Vec3) -> f64 {
+        match self.shape {
+            Shape::Segment => self.dist_along(p, 0., 0.),
+            Shape::Arc { from, turn, .. } => self.dist_along(p, from, turn),
+        }
+    }
+
+    /// Its stretches the boundary's grid holds, each [`PIECE_SPLIT`] to a [`C3::breaks`] piece, as
+    /// a [`Piece`] of edge `edge` and a box holding it. A segment is none: it is checked on its own.
+    fn pieces(&self, edge: usize) -> Vec<(Piece, Vec3, Vec3)> {
+        let Shape::Arc { o, x, y, r, .. } = self.shape else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let (u, gamma) = (f64::EPSILON * 0.5, crate::nurbs::math::gamma);
+        let size = o.x.abs().max(o.y.abs()).max(o.z.abs());
+        for w in self.breaks.windows(2) {
+            let (Some(a0), Some(a1)) = (w.first().copied(), w.get(1).copied()) else {
+                continue;
+            };
+            let step = (a1 - a0) / PIECE_SPLIT as f64;
+            // Each angle worked out once, so neighbouring pieces meet at the same direction.
+            let angles: Vec<f64> = (0..=PIECE_SPLIT)
+                .map(|k| {
+                    if k == PIECE_SPLIT {
+                        a1
+                    } else {
+                        a0 + step * k as f64
+                    }
+                })
+                .collect();
+            // The arc lies within its sagitta of the chord between its true ends, so that chord's
+            // box grown by it holds the arc. The box is built from computed ends instead, and grown
+            // by what rounding can move them, counted as the standard model's gamma_k:
+            // - an end, `o + x (r cos) + y (r sin)`, is four rounded operations a coordinate over
+            //   at most |o| + 2r: gamma(4) (|o| + 2r); with `sin` and `cos` from the platform's
+            //   libm, within 4 ulps (8u, their values being at most 1) of the true ones, adding 2 r 8u;
+            // - the sagitta, `r (1 - cos(step / 2))`, is off by r 8u from `cos` and gamma(3) r from
+            //   its halving, subtraction and product;
+            // - the box's corners, `end -+ grow`, are one rounding more over |o| + 3r.
+            // gamma(8) (|o| + 3r) + 32 u r covers the sum, with room.
+            let sag = r * (1. - det::cos(0.5 * step));
+            let rounding = gamma(8) * (size + 3. * r) + 32. * u * r;
+            let grow = Vec3::new(sag + rounding, sag + rounding, sag + rounding);
+            for ends in angles.windows(2) {
+                let (Some(from), Some(to)) = (ends.first().copied(), ends.get(1).copied()) else {
+                    continue;
+                };
+                let (s0, c0) = det::sin_cos(from);
+                let (s1, c1) = det::sin_cos(to);
+                let (p, q) = (
+                    o + x * (r * c0) + y * (r * s0),
+                    o + x * (r * c1) + y * (r * s1),
+                );
+                let piece = Piece {
+                    edge,
+                    start: [c0, s0],
+                    end: [c1, s1],
+                };
+                out.push((piece, p.min(q) - grow, p.max(q) + grow));
+            }
+        }
+        out
     }
 }
 
@@ -167,9 +344,10 @@ fn straighten(pts: &mut Vec<([f64; 2], bool)>, from: usize) {
     pts.extend(kept);
 }
 
-/// Boundary chords bucketed on a uniform grid over the boundary's box, so a point is checked
-/// against the chords around it, not all of them (a circle alone has `trim_samples` per break).
-/// Cells are at least as long as the longest chord, so a chord lies in at most two per axis.
+/// Boundary items (chords, and pieces of circular arcs) bucketed on a uniform grid over the
+/// boundary's box by boxes holding them, so a point is checked against the items around it, not
+/// all of them. Cells are at least as long as the longest box, so an item lies in at most two per
+/// axis.
 #[derive(Clone, Debug)]
 struct ChordGrid {
     lo: Vec3,
@@ -180,13 +358,15 @@ struct ChordGrid {
 }
 
 impl ChordGrid {
-    fn new(chords: &[(Vec3, Vec3)], lo: Vec3, hi: Vec3) -> Option<ChordGrid> {
-        // A few chords are checked faster one by one than through a grid.
-        if chords.len() < 64 || u32::try_from(chords.len()).is_err() {
+    /// The grid of the items whose boxes (least and greatest corners) are `boxes`, in the box
+    /// `lo`..`hi`.
+    fn new(boxes: &[(Vec3, Vec3)], lo: Vec3, hi: Vec3) -> Option<ChordGrid> {
+        // A few items are checked faster one by one than through a grid.
+        if boxes.len() < 64 || u32::try_from(boxes.len()).is_err() {
             return None;
         }
         let ext = hi - lo;
-        let longest = chords.iter().map(|(a, b)| a.dist(*b)).fold(0., f64::max);
+        let longest = boxes.iter().map(|(a, b)| a.dist(*b)).fold(0., f64::max);
         let cell = longest
             .max(ext.len() / 256.)
             .max(ext.x.max(ext.y).max(ext.z) / 512.);
@@ -201,8 +381,8 @@ impl ChordGrid {
             n,
             entries: Vec::new(),
         };
-        for (i, (a, b)) in (0u32..).zip(chords) {
-            let (c0, c1) = (grid.cell_of(a.min(*b)), grid.cell_of(a.max(*b)));
+        for (i, (a, b)) in (0u32..).zip(boxes) {
+            let (c0, c1) = (grid.cell_of(*a), grid.cell_of(*b));
             for x in c0[0]..=c1[0] {
                 for y in c0[1]..=c1[1] {
                     for z in c0[2]..=c1[2] {
@@ -231,10 +411,10 @@ impl ChordGrid {
         ((c[0] * self.n[1] + c[1]) * self.n[2] + c[2]) as u32
     }
 
-    /// Whether a chord touching a cell of the box `p` +- `tol` is within `tol` of `p`; `None`
-    /// when that box covers too many cells to be worth it.
-    fn near(&self, chords: &[(Vec3, Vec3)], p: Vec3, tol: f64) -> Option<bool> {
-        // A little wider than `tol`, so rounding in the distance cannot pick a chord whose
+    /// Whether an item touching a cell of the box `p` +- `tol` is one `close` takes (an item
+    /// within `tol` of `p`); `None` when that box covers too many cells to be worth it.
+    fn near(&self, p: Vec3, tol: f64, close: &dyn Fn(usize) -> bool) -> Option<bool> {
+        // A little wider than `tol`, so rounding in the distance cannot pick an item whose
         // nearest point lies in a cell left out.
         let w = tol * (1. + 1e-6);
         let t = Vec3::new(w, w, w);
@@ -258,17 +438,7 @@ impl ChordGrid {
                         .unwrap_or_default()
                         .iter()
                         .take_while(|e| e.0 == k)
-                        .any(|(_, i)| {
-                            chords.get(*i as usize).is_some_and(|(a, b)| {
-                                p.x >= a.x.min(b.x) - w
-                                    && p.x <= a.x.max(b.x) + w
-                                    && p.y >= a.y.min(b.y) - w
-                                    && p.y <= a.y.max(b.y) + w
-                                    && p.z >= a.z.min(b.z) - w
-                                    && p.z <= a.z.max(b.z) + w
-                                    && p.dist_to_segment(*a, *b) <= tol
-                            })
-                        });
+                        .any(|(_, i)| close(*i as usize));
                     if close {
                         return Some(true);
                     }
@@ -408,7 +578,7 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
     let mut segs = Vec::new();
     let mut seam = Vec::new();
     let mut chords = Vec::new();
-    let mut straight = Vec::new();
+    let mut exact: Vec<Exact> = Vec::new();
     let mut chord_error = 0f64;
     let (mut lo, mut hi) = (
         Vec3::new(f64::MAX, f64::MAX, f64::MAX),
@@ -451,30 +621,22 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
             if !u.forward {
                 ts.reverse();
             }
-            // A straight edge is its one chord ([`Straight`]); a curved one keeps every chord.
-            let pieces = b.windows(2).count();
-            let is_straight = match c {
-                C3::Line { a: from, b: to } if pieces == 1 => {
-                    straight.push(Straight::new(
-                        chords.len(),
-                        *from,
-                        *to,
-                        c.domain(),
-                        per_break,
-                        u.forward,
-                    ));
-                    true
-                }
-                _ => false,
-            };
+            // A line or a circular arc is kept as itself ([`Exact`]); another curve keeps every chord.
+            let kept = Exact::of(chords.len(), c, &b, per_break, u.forward);
+            let is_exact = kept.is_some();
+            exact.extend(kept);
             let from = pts.len();
             let mut prev3: Option<(f64, Vec3)> = None;
             for t in ts {
                 let p = c.at(t);
                 lo = lo.min(p);
                 hi = hi.max(p);
-                if let (Some((tp, q)), false) = (prev3, is_straight) {
-                    chords.push((q, p));
+                if let Some((tp, q)) = prev3 {
+                    // An edge kept as itself keeps no chords, but the margin near the boundary
+                    // stays what its samples make it, as callers count on it.
+                    if !is_exact {
+                        chords.push((q, p));
+                    }
                     let m = c.at(0.5 * (t + tp));
                     chord_error = chord_error.max(m.dist_to_segment(q, p));
                 }
@@ -596,13 +758,22 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
         }
     }
     let index = inside.map(|r| index(&segs, period, r));
-    let grid = ChordGrid::new(&chords, lo, hi);
+    let mut pieces = Vec::new();
+    let mut boxes: Vec<(Vec3, Vec3)> = chords.iter().map(|(a, b)| (a.min(*b), a.max(*b))).collect();
+    for (i, e) in exact.iter().enumerate() {
+        for (piece, low, high) in e.pieces(i) {
+            pieces.push(piece);
+            boxes.push((low, high));
+        }
+    }
+    let grid = ChordGrid::new(&boxes, lo, hi);
     Trim {
         segs,
         period,
         inside,
         chords,
-        straight,
+        exact,
+        pieces,
         chord_error,
         lo,
         hi,
@@ -653,7 +824,13 @@ impl Trim {
             .map_or(0, |g| g.entries.capacity() * size_of::<(u32, u32)>());
         self.segs.capacity() * size_of::<([f64; 2], [f64; 2])>()
             + self.chords.capacity() * size_of::<(Vec3, Vec3)>()
-            + self.straight.capacity() * size_of::<Straight>()
+            + self.exact.capacity() * size_of::<Exact>()
+            + self
+                .exact
+                .iter()
+                .map(|e| e.breaks.capacity() * size_of::<f64>() + e.curve.heap_bytes())
+                .sum::<usize>()
+            + self.pieces.capacity() * size_of::<Piece>()
             + index
             + grid
     }
@@ -664,24 +841,29 @@ impl Trim {
         self.segs.len()
     }
 
-    /// The boundary in space: each curved edge's chords, then each straight edge as its one chord.
+    /// The boundary in space, coarsely: the chords of the edges not kept as themselves, then each
+    /// edge kept as itself as the chord between its ends.
     pub fn boundary_chords(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
         self.chords
             .iter()
             .copied()
-            .chain(self.straight.iter().map(Straight::chord))
+            .chain(self.exact.iter().map(Exact::chord))
     }
 
-    /// The start of every chord of the boundary in its order, a straight edge's as if it were
+    /// The start of every chord of the boundary in its order, an edge kept as itself's as if it were
     /// sampled as a curved one is ([`Straight`]): the points a search for where a curve meets the
     /// boundary starts from.
     pub fn chord_starts(&self) -> Vec<Vec3> {
         let mut out = Vec::new();
-        let mut straight = self.straight.iter().peekable();
+        let mut exact = self.exact.iter().peekable();
         for i in 0..=self.chords.len() {
-            while let Some(s) = straight.next_if(|s| s.at == i) {
-                let ts = s.params();
-                out.extend(ts.iter().take(ts.len().saturating_sub(1)).map(|t| s.at(*t)));
+            while let Some(e) = exact.next_if(|e| e.at == i) {
+                let ts = e.params();
+                out.extend(
+                    ts.iter()
+                        .take(ts.len().saturating_sub(1))
+                        .map(|t| e.curve.at(*t)),
+                );
             }
             if let Some((q, _)) = self.chords.get(i) {
                 out.push(*q);
@@ -749,28 +931,80 @@ impl Trim {
         if !(out.len() <= tol) {
             return false;
         }
-        let curved = match self
-            .grid
-            .as_ref()
-            .and_then(|g| g.near(&self.chords, p, tol))
-        {
-            Some(close) => close,
-            None => self
-                .chords
-                .iter()
-                .any(|(a, b)| p.dist_to_segment(*a, *b) <= tol),
+        // A little wider than `tol`, as the grid's cells are, for the boxes' test.
+        let w = tol * (1. + 1e-6);
+        let close = |i: usize| -> bool {
+            match self.chords.get(i) {
+                Some((a, b)) => {
+                    p.x >= a.x.min(b.x) - w
+                        && p.x <= a.x.max(b.x) + w
+                        && p.y >= a.y.min(b.y) - w
+                        && p.y <= a.y.max(b.y) + w
+                        && p.z >= a.z.min(b.z) - w
+                        && p.z <= a.z.max(b.z) + w
+                        && p.dist_to_segment(*a, *b) <= tol
+                }
+                None => i
+                    .checked_sub(self.chords.len())
+                    .and_then(|k| self.pieces.get(k))
+                    .and_then(|piece| {
+                        Some(
+                            self.exact
+                                .get(piece.edge)?
+                                .dist_piece(p, piece.start, piece.end),
+                        )
+                    })
+                    .is_some_and(|d| d <= tol),
+            }
         };
-        curved
-            || self.straight.iter().any(|s| {
-                let (a, b) = s.chord();
-                p.dist_to_segment(a, b) <= tol
-            })
+        let gridded = match self.grid.as_ref().and_then(|g| g.near(p, tol, &close)) {
+            Some(found) => found,
+            None => (0..self.chords.len() + self.pieces.len()).any(close),
+        };
+        // Segments are not in the grid: a face has few, and one can be as long as the face.
+        gridded
+            || self
+                .exact
+                .iter()
+                .filter(|e| matches!(e.shape, Shape::Segment))
+                .any(|e| e.dist(p) <= tol)
+    }
+
+    /// How far `p` is from the boundary, measured on every chord and edge kept as itself.
+    #[cfg(test)]
+    pub(crate) fn distance(&self, p: Vec3) -> f64 {
+        self.chords
+            .iter()
+            .map(|(a, b)| p.dist_to_segment(*a, *b))
+            .chain(self.exact.iter().map(|e| e.dist(p)))
+            .fold(f64::INFINITY, f64::min)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{index, straighten};
+    use super::{index, straighten, Exact};
+    use crate::hlr::curve::C3;
+    use crate::math::Vec3;
+
+    /// Only a circle is measured as one: an ellipse keeps its chords however round it is, and so
+    /// does an arc whose frame is off unit by more than rounding.
+    #[test]
+    fn only_a_circle_is_kept_as_itself() {
+        let arc = |r: [f64; 2], x: Vec3| C3::Arc {
+            o: Vec3::new(0., 0., 0.),
+            x,
+            y: Vec3::new(0., 1., 0.),
+            r,
+            range: [1.5, 1.5 + 1e-6],
+        };
+        let breaks = [1.5, 1.5 + 1e-6];
+        let unit_x = Vec3::new(1., 0., 0.);
+        assert!(Exact::of(0, &arc([1e6, 1e6], unit_x), &breaks, 256, true).is_some());
+        assert!(Exact::of(0, &arc([1e6, 1e6 + 5e-7], unit_x), &breaks, 256, true).is_none());
+        let long_x = Vec3::new(1. + 1e-12, 0., 0.);
+        assert!(Exact::of(0, &arc([1e6, 1e6], long_x), &breaks, 256, true).is_none());
+    }
 
     /// A run straight in the chart is its two ends; a curved one, and one whose points each lie on
     /// the line through their neighbours but not on the run's one segment, keep every point.

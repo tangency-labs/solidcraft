@@ -1193,16 +1193,18 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellToolti
                 egui::Sense::click()
             },
         );
+        // Keep the full cell interactive. Only its text needs to clear the grid's inside focus stroke.
+        let text_rect = if ui.stack().iter().any(|node| node.tags().contains(super::grid::GRID_CELL)) {
+            rect.shrink2(vec2(super::table::cell_inset(ui).min(rect.width() * 0.5), 0.0))
+        } else {
+            rect
+        };
+        let elided = super::text::paint_text_elided(ui, text_rect, text, font, ink, false);
         let tooltip = match hover_tooltip {
             CellTooltip::Own => (!text.is_empty()).then(|| text.to_owned()),
             CellTooltip::Exact(tip) => (!tip.is_empty()).then(|| tip.to_owned()),
-            CellTooltip::Hint(hint) => Some(if ui.painter().layout_no_wrap(text.to_owned(), font.clone(), ink).size().x > rect.width() {
-                format!("{text}\n{hint}")
-            } else {
-                hint.to_owned()
-            }),
+            CellTooltip::Hint(hint) => Some(if elided { format!("{text}\n{hint}") } else { hint.to_owned() }),
         };
-        paint_text(ui, rect, text, font, ink, false);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
         match tooltip {
             Some(tip) => response.backing_on_hover_text(tip),

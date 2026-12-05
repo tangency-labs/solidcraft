@@ -198,6 +198,11 @@ pub struct RecordBody {
     /// No closed shell: a surface body.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sheet: bool,
+    /// Faces built with Certify geometry off, as indices in this body's face order. The next read
+    /// takes their stated bounds. Empty when every face was proved. A copy ([`RecordBody::copy_of`])
+    /// leaves this empty and keeps the original body's list. Older records omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked_faces: Vec<usize>,
 }
 
 /// A mesh body's triangles: vertex positions (millimetres, in the body's own coordinates) and
@@ -568,11 +573,15 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         let item = k as u64 + 1;
         let sources: Vec<_> =
             face_origin.iter().map(|f| Some(crate::FaceSource::Imported { item, face: f + 1, payload_sha256: None, producer: None })).collect();
+        // The source body already named these. Do not infer blend faces here: this import is
+        // cached by the records' digest, which does not include the thread's rigor.
+        let unchecked: Vec<usize> = entry.body.unchecked_faces().into_iter().filter(|f| *f < face_count).collect();
         let body = crate::Body::from_record(brep.clone())?.with_color(color).with_face_sources(Some(Arc::new(sources)));
         let body = match &paint {
             Some(paint) => body.with_paint(Some(body_paint(paint, &face_origin))),
             None => body,
         };
+        let body = body.with_unchecked_faces(unchecked.clone());
         if !sheet {
             solids += 1;
         }
@@ -589,6 +598,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
             mesh: None,
             copy_of: None,
             sheet,
+            unchecked_faces: unchecked,
         });
         imported_bodies.push(ImportedBody {
             source_item: k as u64,
@@ -766,7 +776,10 @@ fn native_part_of(r: &RecordBody) -> std::result::Result<Part, String> {
         return mesh_part(mesh);
     }
     let brep = checked_record_brep(r)?;
-    let body = crate::Body::from_record(brep.clone()).map_err(|e| e.to_string())?;
+    // The stored list only. Inferring blend faces from this thread's rigor would be cached under
+    // the records' digest and later served to a thread with the other rigor.
+    let unchecked: Vec<usize> = r.unchecked_faces.iter().copied().filter(|f| *f < brep.faces.len()).collect();
+    let body = crate::Body::from_record(brep.clone()).map_err(|e| e.to_string())?.with_unchecked_faces(unchecked);
     let sheet = r.sheet || brep.regions.len() <= 1 || body.is_surface();
     Ok(Part { body, closed: !sheet, file_faces: r.face_origin.len(), face_origin: r.face_origin.clone(), refused: None, split_edges: 0 })
 }

@@ -101,27 +101,49 @@ fn a_round_on_an_edge_a_boss_stands_across_ends_at_the_boss() {
 }
 
 /// A 6 mm round on the circle where a 120 mm tube stands on its 180 mm flange, picked across
-/// from a 22 mm pipe that straddles the tube's wall: with the tangent chain on it is the same
-/// round as with it off, since the base circle meets the pipe's at sharp corners and has no
-/// tangent neighbour to add. Today the chain makes it "larger than the faces beside its edges
-/// allow" at every radius, while `tangent_chain: false` builds
+/// from a 22 mm pipe that straddles the tube's wall. The round follows the tube's rim across
+/// its seam with the tangent chain on. Both rounds stop at the pipe's sharp crossings
 /// ([T-96](https://tickets.solidcraft.io/t/96), #17591).
 #[test]
-fn a_tube_to_flange_round_beside_a_crossing_pipe_is_the_same_with_the_tangent_chain() {
-    let part = |s: &mut Session| {
+fn a_tube_to_flange_round_crosses_the_tube_seam_with_the_tangent_chain() {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+
+    let (tube_radius, pipe_radius, pipe_offset, round_radius) = (60.0_f64, 11.0_f64, 66.0_f64, 6.0);
+    // The cylinder's seam is 0.6131 radians from +X. At radius r, the pipe covers angles
+    // within acos((r² + offset² − pipe_radius²) / (2 · r · offset)) of +X.
+    let seam = 0.6131;
+    let steps = 20_000;
+    let step = FRAC_PI_2 / f64::from(steps);
+
+    for tangent_chain in [false, true] {
+        let mut session = Session::default();
+        let s = &mut session;
         run(s, "solid.cylinder", json!({"diameter": 180, "height": 6, "body_name": "Flange"}));
         run(s, "solid.cylinder", json!({"diameter": 120, "height": 80, "operation": "join", "targets": ["Flange"]}));
         run(s, "solid.cylinder", json!({"diameter": 22, "height": 74, "base": [66, 0, 6], "operation": "join", "targets": ["Flange"]}));
-    };
-    let mut without = Session::default();
-    part(&mut without);
-    run(&mut without, "solid.fillet", json!({"edges": [[-60, 0, 6]], "radius": 6, "tangent_chain": false}));
-    let want = valid_volume(&mut without, "Flange");
-    let mut with = Session::default();
-    part(&mut with);
-    run(&mut with, "solid.fillet", json!({"edges": [[-60, 0, 6]], "radius": 6}));
-    let got = valid_volume(&mut with, "Flange");
-    assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
+        let before = valid_volume(s, "Flange");
+        let mut fillet = json!({"edges": [[-60, 0, 6]], "radius": 6});
+        if !tangent_chain {
+            fillet["tangent_chain"] = Value::Bool(false);
+        }
+        run(s, "solid.fillet", fillet);
+        let added = valid_volume(s, "Flange") - before;
+
+        // The circular section adds height R(1 − sin t) at r = tube_radius + R(1 − cos t).
+        // Integrate height × r × angular span × dr, where dr = R sin t dt.
+        let expected = (0..steps)
+            .map(|i| {
+                let t = (f64::from(i) + 0.5) * step;
+                let r = tube_radius + round_radius * (1.0 - t.cos());
+                let blocked = ((r * r + pipe_offset * pipe_offset - pipe_radius * pipe_radius) / (2.0 * r * pipe_offset)).acos();
+                let end = if tangent_chain { blocked } else { seam };
+                let span = TAU - blocked - end;
+                r * span * round_radius * (1.0 - t.sin()) * round_radius * t.sin()
+            })
+            .sum::<f64>()
+            * step;
+        assert!((added - expected).abs() < 1e-3, "tangent_chain = {tangent_chain}: {added} vs {expected}");
+    }
 }
 
 /// A 1.5 mm round on the vertical edge of a shallow (about 176°) outline corner where a pocket's

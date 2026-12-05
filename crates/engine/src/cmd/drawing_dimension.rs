@@ -893,8 +893,13 @@ fn alone_on_sheet(
     // same either way, as it reads the model, not the session's moves.
     let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, INSPECT).map_err(|why| Some(why.to_string()))?;
     let centre = on.centre;
+    // An ordinate set keeps clear of what its view draws, as on the sheet: read only for one.
+    let drawn =
+        if matches!(dimension.kind, DimensionKind::Ordinate { .. }) { crate::drawing_scene::view_shape_now(s, d, dimension.view) } else { None };
+    let shape = crate::drawing_scene::ShapeNow::shape(drawn.as_ref());
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
-    let Some(paper) = paper_group(dimension, r, &on.frame, on.rotation, on.line_group, &PaperFonts::new(&d.font, &d.language, false)) else {
+    let fonts = PaperFonts::new(&d.font, &d.language, false);
+    let Some(paper) = paper_group(dimension, r, &on.frame, on.rotation, on.line_group, &fonts, shape) else {
         return Err((!r.points.is_empty()).then(|| NO_PLACE.to_string()));
     };
     let alone = alone_scene(&paper, centre, on.size).map_err(Some)?;

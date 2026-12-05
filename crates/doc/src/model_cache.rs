@@ -1716,6 +1716,19 @@ impl Model {
         for state in &mut states {
             Arc::make_mut(state).frame_bodies = Arc::downgrade(&frame_bodies);
         }
+        // A model saved before a link kept its fast blend faces has no unchecked list. Opening
+        // it with Certify geometry off names those blend faces, so a later join takes their
+        // stated bounds. A certified design is left as it was saved.
+        if kernel::rigor::for_design(doc.certify_geometry) == kernel::rigor::Rigor::Fast {
+            kernel::with_rigor(kernel::rigor::Rigor::Fast, || {
+                for state in &mut states {
+                    let state = Arc::make_mut(state);
+                    for body in &mut state.bodies {
+                        body.body = kernel::rigor::with_fast_blend_faces(body.body.clone());
+                    }
+                }
+            });
+        }
         let records = &saved.records;
         let index = |v: Option<&Json>, len: usize| {
             v.and_then(Json::as_u64).and_then(|i| usize::try_from(i).ok()).filter(|i| *i < len).ok_or_else(|| bad("saved model: index"))
@@ -1934,6 +1947,7 @@ impl Model {
             empty,
             import_digests,
             context: ctx,
+            certify_at: super::certify_digest(kernel::rigor::for_design(doc.certify_geometry)),
             frame_bodies,
             validation,
             heal_off: !heal,
@@ -2210,5 +2224,92 @@ mod tests {
         let legacy_block = st_legacy.bodies.first().expect("legacy block");
         let (_, _, legacy_turn) = legacy_block.body.rounds().expect("legacy rounds");
         assert_eq!(legacy_turn, solidcraft_kernel::FilletTurn::Mitre);
+    }
+
+    /// A saved model from before the face list, opened with Certify geometry off, names the
+    /// blend faces again. Turning Certify geometry on builds them proved instead of keeping
+    /// the fast marks. The profile is a spline, so the round is a blend: an exact edge round
+    /// is not marked when it is built fast.
+    #[test]
+    fn a_fast_model_saved_without_the_face_list_marks_its_blends_and_certify_on_rebuilds_them() {
+        kernel::rigor::following_designs(|| {
+            let mut doc = Document::new("fast fillet cache");
+            let mut sk = Sketch::new();
+            let p = [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(60.0, 0.0),
+                Vec2::new(60.0, 20.0),
+                Vec2::new(45.0, 30.0),
+                Vec2::new(30.0, 20.0),
+                Vec2::new(15.0, 10.0),
+                Vec2::new(0.0, 20.0),
+            ]
+            .map(|q| sk.add_point(q, None).unwrap());
+            sk.add_line_pts(p[0], p[1], None).unwrap();
+            sk.add_line_pts(p[1], p[2], None).unwrap();
+            sk.add_curve(
+                solidcraft_sketch::CurveKind::Spline {
+                    pts: vec![p[2], p[3], p[4], p[5], p[6]],
+                    control: false,
+                    degree: 3,
+                    periodic: false,
+                    nurbs: None,
+                    handles: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+            sk.add_line_pts(p[6], p[0], None).unwrap();
+            let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+            doc.add_feature(
+                FeatureKind::Extrude {
+                    thin: None,
+                    sketch: crate::SketchId(sketch),
+                    profiles: ProfileSel::All,
+                    extent: serde_json::from_value(json!({"distance": "20"})).unwrap(),
+                    operation: Operation::NewBody,
+                    targets: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+            doc.add_feature(
+                FeatureKind::Fillet {
+                    faces: Vec::new(),
+                    edges: vec![crate::Position(Vec3::new(30.0, 20.0, 20.0))],
+                    radius: "2".into(),
+                    body: None,
+                    style: Default::default(),
+                    fit: Default::default(),
+                    corner: Default::default(),
+                    setbacks: Vec::new(),
+                    turn: crate::FilletTurn::Auto,
+                    tangent_chain: false,
+                    edge_radii: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+            let marked = |model: &Model| model.state().bodies.iter().map(|b| b.body.unchecked_faces().len()).sum::<usize>();
+            let errors = |model: &Model| model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+            let volume = |model: &Model| model.state().bodies.iter().map(|b| b.body.volume_at(1e-3).unwrap_or(0.0)).sum::<f64>();
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            assert!(errors(&model).is_empty(), "{:?}", errors(&model));
+            assert!(marked(&model) > 0, "built with Certify geometry off, the fillet is marked");
+            let mut saved = model.saved(&doc).expect("saved model");
+            for body in saved.records["model_bodies"].as_array_mut().expect("model bodies") {
+                body.as_object_mut().expect("model body").remove("unchecked_faces");
+            }
+            let mut adopted = Model::adopt(&doc, &saved).expect("adopt");
+            assert!(marked(&adopted) > 0, "an older saved model names the blend faces again");
+            let fast_volume = volume(&adopted);
+            doc.certify_geometry = true;
+            adopted.evaluate(&doc);
+            assert!(errors(&adopted).is_empty(), "{:?}", errors(&adopted));
+            assert_eq!(marked(&adopted), 0, "Certify geometry on builds the fillet proved");
+            let proved_volume = volume(&adopted);
+            assert!((fast_volume - proved_volume).abs() < 1e-6 * fast_volume, "the same round either way: {fast_volume} vs {proved_volume}");
+        });
     }
 }

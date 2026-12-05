@@ -3043,6 +3043,104 @@ fn fair_surface_tolerance_is_a_length_in_the_design_unit() {
     assert_eq!(crate::length_input::fields(&app.session.doc, &mut k).len(), 1);
 }
 
+/// Surface Fillet's radius and Surface Chamfer's distances are lengths: a bare value follows the
+/// design unit on OK, as Fair's tolerance does; the chamfer's angle is not one.
+#[test]
+fn surface_fillet_and_chamfer_sizes_are_lengths_in_the_design_unit() {
+    use crate::dialogs_surface::Surf;
+    let mut app = app_with(json!([
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"body_name":"A"}},
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"corner":[20,0,0],"body_name":"B"}},
+    ]));
+    app.session.execute("document.units", &json!({"units":"in"})).unwrap();
+    let faces = vec![
+        Sel::Face { body: "A".into(), index: 0, point: Vec3::new(5.0, 5.0, 10.0) },
+        Sel::Face { body: "B".into(), index: 0, point: Vec3::new(20.0, 5.0, 5.0) },
+    ];
+    let mm = |app: &SolveApp, p: &serde_json::Value, key: &str| app.session.doc.eval(p[key].as_str().unwrap_or_default(), ValueKind::Length).unwrap();
+
+    let mut d = start(&mut app, faces.clone(), "surface.fillet");
+    let Kind::Surface(Surf::Fillet { radius, .. }) = &mut d.kind else { panic!("expected the Surface Fillet dialog") };
+    *radius = "3".into();
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert!((mm(&app, &p, "radius") - 76.2).abs() < 1e-9, "{p}");
+
+    let mut d = start(&mut app, faces, "surface.chamfer");
+    let Kind::Surface(Surf::Chamfer { distance, ctype, distance2, .. }) = &mut d.kind else { panic!("expected the Surface Chamfer dialog") };
+    (*distance, *ctype, *distance2) = ("1".into(), 1, "2".into());
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert!((mm(&app, &p, "distance") - 25.4).abs() < 1e-9, "{p}");
+    assert!((mm(&app, &p, "distance2") - 50.8).abs() < 1e-9, "{p}");
+    let mut k = d.kind.clone();
+    assert_eq!(crate::length_input::fields(&app.session.doc, &mut k).len(), 2);
+}
+
+/// Surface Fillet and Surface Chamfer open a dialog that picks a face on each side (#24974): the
+/// ribbon sent them without `a` and `b`, so they always failed. Two selected faces fill the two
+/// picks, each sent as its body and point, and an edit brings both back.
+#[test]
+fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::doc::{BodyName, FaceAt, FeatureKind, FilletTrim, IDENTITY, Position};
+    let mut app = app_with(json!([
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"body_name":"A"}},
+        {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"corner":[20,0,0],"body_name":"B"}},
+    ]));
+    let top = Sel::Face { body: "A".into(), index: 0, point: Vec3::new(5.0, 5.0, 10.0) };
+    let side = Sel::Face { body: "B".into(), index: 0, point: Vec3::new(20.0, 5.0, 5.0) };
+
+    for id in ["surface.fillet", "surface.chamfer"] {
+        let mut d = start(&mut app, vec![], id);
+        assert_eq!(d.inputs.len(), 2, "{id}");
+        assert!(d.inputs.iter().all(|i| i.accept == crate::selection::FACES && !i.multi), "{id}");
+        assert!(apply_commands(&app, &d).is_err(), "{id}: no faces yet");
+        d.inputs[0].items = vec![top.clone()];
+        assert!(apply_commands(&app, &d).is_err(), "{id}: one face only");
+
+        let d = start(&mut app, vec![top.clone(), side.clone()], id);
+        assert_eq!((&d.inputs[0].items, &d.inputs[1].items), (&vec![top.clone()], &vec![side.clone()]), "{id}");
+        let (sent, p) = apply_commands(&app, &d).unwrap().remove(0);
+        assert_eq!(sent, id);
+        assert_eq!(p["a"], json!({"body":"A", "point":[5.0,5.0,10.0]}), "{id}");
+        assert_eq!(p["b"], json!({"body":"B", "point":[20.0,5.0,5.0]}), "{id}");
+        assert!(p.get("trim").is_none(), "{id}: both is the default");
+    }
+
+    let a = FaceAt { body: BodyName::from("A"), point: Position(Vec3::new(5.0, 5.0, 10.0)) };
+    let b = FaceAt { body: BodyName::from("B"), point: Position(Vec3::new(20.0, 5.0, 5.0)) };
+    let edit = |feature: &FeatureKind| {
+        let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, feature, &IDENTITY).unwrap();
+        let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
+        (k.clone(), crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0))
+    };
+    let fillet = FeatureKind::SurfaceFillet { a: a.clone(), b: b.clone(), radius: "3 mm".into(), trim: FilletTrim::First, extend: true };
+    let (k, (id, p)) = edit(&fillet);
+    assert!(matches!(k, Surf::Fillet { trim: 1, extend: true, .. }));
+    assert_eq!(id, "surface.fillet");
+    assert_eq!(
+        p,
+        json!({"a":{"body":"A", "point":[5.0,5.0,10.0]}, "b":{"body":"B", "point":[20.0,5.0,5.0]}, "radius":"3 mm", "trim":"first", "extend":true})
+    );
+    let chamfer = FeatureKind::SurfaceChamfer {
+        a,
+        b,
+        distance: "2 mm".into(),
+        distance2: None,
+        angle: Some("30 deg".into()),
+        flip: true,
+        trim: FilletTrim::None,
+        extend: false,
+    };
+    let (k, (id, p)) = edit(&chamfer);
+    assert!(matches!(k, Surf::Chamfer { ctype: 2, flip: true, trim: 2, .. }));
+    assert_eq!(id, "surface.chamfer");
+    assert_eq!(
+        p,
+        json!({"a":{"body":"A", "point":[5.0,5.0,10.0]}, "b":{"body":"B", "point":[20.0,5.0,5.0]},
+               "distance":"2 mm", "angle":"30 deg", "flip":true, "trim":"none", "extend":false})
+    );
+}
+
 /// Edit Feature restores a Fair or Match pick on the body it was saved on, even when another
 /// body has geometry at the same point (here the seam the two boxes share).
 #[test]

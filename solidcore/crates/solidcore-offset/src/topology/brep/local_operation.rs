@@ -2954,7 +2954,8 @@ fn cone_seam_gap(
 ///    swapped cylinder puts the lines across its seam);
 /// 2. the lines cover one interval across the seam ([`line_extent`]);
 /// 3. the surface's two boundary isos there are within the edge's tolerance, by a
-///    certified bound ([`seam_gap`]; no certificate refuses).
+///    certified bound ([`seam_gap`], or [`offset_seam_within`] for an offset of a bare
+///    B-spline net; no certificate refuses).
 ///
 /// A use without a UV trim curve has one made on a scratch copy of `b` (as
 /// `NormalizedEvaluate` makes it), so `b` is not changed. An edge whose uses all share one
@@ -3047,10 +3048,16 @@ fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Res
             {
                 return Ok(false);
             }
-            let Some(gap) = seam_gap(k, surface, in_u, &domain)? else {
-                return Ok(false);
+            let closed_within = match surface.kind_with_nurb(k)? {
+                SurfaceKind::OffsetSurface(offset) => {
+                    offset_seam_within(k, offset, in_u, &domain, tolerance)?
+                }
+                _ => match seam_gap(k, surface, in_u, &domain)? {
+                    Some(gap) => gap.at_most(tolerance).is_yes(),
+                    None => false,
+                },
             };
-            if !gap.at_most(tolerance).is_yes() {
+            if !closed_within {
                 return Ok(false);
             }
             kept = true;
@@ -3061,6 +3068,60 @@ fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Res
         }
     }
     Ok(true)
+}
+
+/// Whether an [`OffsetSurface`](crate::surface::offset_surface::OffsetSurface) of a bare
+/// B-spline net (a B-spline, surface of revolution or extrusion) keeps its seam in
+/// `in_u`'s direction over `domain` within `tolerance`, without samples: by the triangle
+/// inequality, `|O_lo - O_hi| <= |S_lo - S_hi| + |d| |N_lo - N_hi|`. When `d == 0` the
+/// base's position certificate ([`seam_gap`]) suffices; otherwise the base's position gap
+/// is certified within `tolerance / 2` and
+/// [`seam_normals_within`](crate::offset::construction::sheets::seam_normals_within)
+/// certifies `|d| |N_lo - N_hi| <= tolerance / 2` over every pair of patches meeting
+/// across the seam. Any other base kind (including a cone or nested offset) has no
+/// certificate here and is refused.
+///
+/// # Errors
+///
+/// Those of the base surface's NURB form, [`seam_gap`] and [`seam_normals_within`].
+fn offset_seam_within(
+    k: &Kernel,
+    offset: &crate::surface::offset_surface::OffsetSurface,
+    in_u: bool,
+    domain: &crate::geom::extent2d::Extent2d,
+    tolerance: f64,
+) -> Result<bool> {
+    let d = offset.offset_distance();
+    if !(d.is_finite() && tolerance.is_finite() && tolerance >= 0.0) {
+        return Ok(false);
+    }
+    offset.with_extended_base_surface(|ext| {
+        let base = ext.unwrap_or_else(|| offset.base_surface());
+        if !matches!(
+            base.kind_with_nurb(k)?,
+            SurfaceKind::BSpline(_)
+                | SurfaceKind::SurfOfRevolution(_)
+                | SurfaceKind::SurfOfExtrusion(_)
+        ) {
+            return Ok(false);
+        }
+        let Some(gap) = seam_gap(k, base, in_u, domain)? else {
+            return Ok(false);
+        };
+        if d == 0.0 {
+            return Ok(gap.at_most(tolerance).is_yes());
+        }
+        if !gap.at_most(0.5 * tolerance).is_yes() {
+            return Ok(false);
+        }
+        let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, base)? else {
+            return Ok(false);
+        };
+        let Some(net) = form.gw_nurb() else {
+            return Ok(false);
+        };
+        crate::offset::construction::sheets::seam_normals_within(net, in_u, d, tolerance)
+    })
 }
 
 /// A checked rigid motion of a face. Keep the original axis and displacement for
@@ -5543,6 +5604,49 @@ mod tests {
         let s = Surface::from(OffsetSurface::new(&k, 0.25, base, true, 0).unwrap());
         assert!(!keeps_seams(&k, &mut b, face, &s).unwrap());
         let why = refused_unchanged_or_returned(&mut k, &mut b, &[face], vec![s]);
+        assert!(
+            matches!(why, Some(OffsetFailure::SeamOpened { face: f }) if f == face),
+            "{why:?}"
+        );
+    }
+
+    /// An `OffsetSurface` of a smooth closed B-spline net keeps its seam when both its base
+    /// position gap and normal gap across the seam are certified within tolerance, while an
+    /// `OffsetSurface` of a closed tube with a 90° crease at its seam opens its seam and is
+    /// refused as `SeamOpened`.
+    #[test]
+    fn offset_surface_of_smooth_bspline_keeps_seam_while_creased_tube_is_refused() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::primitive::api_primitives as ap;
+        use crate::surface::offset_surface::OffsetSurface;
+        let mut k = Kernel::default();
+        let mut b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
+        let face = curved_face(&b);
+        let domain = face_ops::surface(&b, face)
+            .unwrap()
+            .unwrap()
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap();
+        // Smooth closed B-spline over the cylinder's own natural domain (from the cylinder's NURB).
+        let base_nurb = crate::blend::fillet_section::station::as_b_spline(
+            &k,
+            face_ops::surface(&b, face).unwrap().unwrap(),
+        )
+        .unwrap()
+        .unwrap()
+        .gw_nurb()
+        .unwrap()
+        .clone();
+        let smooth_bspline = Surface::from(BSplineSurface::from_nurb(base_nurb, false));
+        let smooth_off =
+            Surface::from(OffsetSurface::new(&k, 0.25, smooth_bspline, true, 0).unwrap());
+        assert!(keeps_seams(&k, &mut b, face, &smooth_off).unwrap());
+
+        // Creased square tube over the same domain: its offset opens a gap across the 90° seam.
+        let creased_off =
+            Surface::from(OffsetSurface::new(&k, 0.25, tube(&domain, 0.0, 1.0), true, 0).unwrap());
+        assert!(!keeps_seams(&k, &mut b, face, &creased_off).unwrap());
+        let why = refused_unchanged_or_returned(&mut k, &mut b, &[face], vec![creased_off]);
         assert!(
             matches!(why, Some(OffsetFailure::SeamOpened { face: f }) if f == face),
             "{why:?}"

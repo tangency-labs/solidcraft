@@ -167,8 +167,12 @@ fn perp(a: Vec3) -> Vec3 {
 fn extent(parts: &[(&S3, &Trim)], p: Vec3, a: Vec3) -> (f64, f64) {
     parts
         .iter()
-        .flat_map(|(_, trim)| trim.boundary_chords())
-        .flat_map(|(x, y)| [x, y])
+        .flat_map(|(_, trim)| {
+            // Every sample of the boundary: each chord's start, and each chord's end.
+            let mut points = trim.chord_starts();
+            points.extend(trim.boundary_chords().map(|(_, end)| end));
+            points
+        })
         .fold((f64::MAX, f64::MIN), |(lo, hi), q| {
             let t = (q - p).dot(a);
             (lo.min(t), hi.max(t))

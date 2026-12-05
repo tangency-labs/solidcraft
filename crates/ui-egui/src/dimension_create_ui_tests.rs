@@ -526,6 +526,41 @@ fn a_parameter_changed_in_the_dimension_window_changes_everywhere_it_is_used() {
     crate::dim_view::cancel();
 }
 
+/// #26735: With the preference still on In the view, a dimension whose value names a user
+/// parameter opens the window: in the box a typed number replaces `corner_r` and cuts the
+/// dimension's link to the parameter and to every other dimension using it, while the window's
+/// row changes the parameter everywhere. A plain-number dimension keeps the box.
+#[test]
+fn a_parameter_driven_dimension_opens_the_window_with_the_view_preference() {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.line", json!({"points":[[0,10],[15,10]]})).unwrap();
+    h.app.run("parameters.add", json!({"name":"corner_r","expression":"6 mm"})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":"corner_r","text_at":[10,-6]})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l2"],"value":"12","text_at":[8,16]})).unwrap();
+    h.settle();
+    h.frames(40);
+    h.step(&json!({"click":{"dimension":"d1"},"double":true})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::editing(), "double-clicking a parameter-driven dimension opens it");
+    assert!(crate::scenario::rect_of("dimwin").is_some(), "it opens the window with the view preference");
+    assert_eq!(parameter_rows(), ["corner_r"], "the window offers the parameter's row");
+    type_in_row(&mut h, "corner_r", "8");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    assert!(!crate::dim_view::editing());
+    assert_eq!(h.app.session.doc.param("corner_r").unwrap().expr, "8 mm", "the row changes the parameter");
+    assert_eq!(h.app.session.doc.param("d1").unwrap().expr, "corner_r", "the dimension keeps its link");
+    // A plain-number dimension keeps the box with the same preference.
+    crate::dim_view::cancel();
+    h.frames(5);
+    crate::dim_view::edit_param(&h.app, "d2");
+    h.frames(3);
+    assert!(crate::dim_view::editing(), "a plain number still edits");
+    assert!(crate::scenario::rect_of("dimwin").is_none(), "a plain number gets no window");
+    assert!(h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_dim_edit_area"))).is_some(), "it opens the box");
+    crate::dim_view::cancel();
+}
+
 /// A row's bare number is written in its parameter's own unit (a length's, an angle's), a
 /// unitless parameter's stays a number, and an explicit unit or an expression is kept as typed.
 #[test]

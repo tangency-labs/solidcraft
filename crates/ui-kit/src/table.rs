@@ -905,6 +905,10 @@ pub struct TableRow<'a> {
 impl TableRow<'_> {
     /// Place an inline field, text, choice or row actions in the next clipped cell.
     pub fn cell<R>(&mut self, add: impl FnOnce(&mut Ui) -> R) -> R {
+        self.cell_with_info(egui::UiStackInfo::default(), add)
+    }
+
+    pub(super) fn cell_with_info<R>(&mut self, info: egui::UiStackInfo, add: impl FnOnce(&mut Ui) -> R) -> R {
         let width = self.widths.get(self.column).copied().unwrap_or(0.0);
         let label = self.columns.get(self.column).map_or("", |c| c.label);
         let at = egui::Rect::from_min_size(egui::pos2(self.left, self.rect.top()), vec2(width, self.rect.height()));
@@ -912,7 +916,7 @@ impl TableRow<'_> {
         solidcraft_ui_registry::publish_rect(&format!("{}:cell:{label}", self.id), rect);
         self.column += 1;
         self.left += width + Tokens::get().space_8;
-        let mut stack = egui::UiStackInfo::default().with_tag_value(super::layout::LABEL, label.to_owned());
+        let mut stack = info.with_tag_value(super::layout::LABEL, label.to_owned());
         if self.selectable {
             stack = stack.with_tag(CELL_SELECTION);
         }
