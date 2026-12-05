@@ -447,7 +447,6 @@ pub fn cubic(p0: Vec2, d0: Vec2, p3: Vec2, d3: Vec2, h: f64) -> Seg2 {
 mod tests {
     use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
-    use super::super::plane::Planar;
     use super::{cubic, fourth, nodes, remainder, smooth_pieces, ROUNDING};
     use crate::eval::{Curve, Frame, Surface};
     use crate::math::{Vec2, Vec3};
@@ -515,11 +514,11 @@ mod tests {
             for i in 1..8 {
                 let u = f64::from(i) / 8.0;
                 let q = seg.point_at(u);
-                let off = q.dist(exact(t0 + u * (t1 - t0)));
+                let off = (q - exact(t0 + u * (t1 - t0))).length();
                 assert!(
-                    off <= bound && (q.len() - 1.0).abs() <= bound,
+                    off <= bound && (q.length() - 1.0).abs() <= bound,
                     "at {t0} + {u}: {off}, {}",
-                    q.len()
+                    q.length()
                 );
             }
         }

@@ -83,4 +83,8 @@ impl Profiles for Solidcore {
     fn curve_pieces(&self, curve: &brep::Curve, interval: [f64; 2]) -> Result<Vec<ProfileCurve>, ProfileRefused> {
         Ok(Curve::from_record(curve, interval).map_err(refused)?.into_iter().map(profile_curve).collect())
     }
+
+    fn seg_spans(&self, seg: &solidcore_record::Seg2) -> Option<Vec<Vec<[f64; 3]>>> {
+        solidcore_ops::profile::seg_spans(seg)
+    }
 }

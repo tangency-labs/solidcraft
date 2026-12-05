@@ -227,8 +227,8 @@ file and folder by its path, up to 200 on one message, whatever their type:
 - Each path is a line in the message's text, which stops at 100,000 characters. A file or folder
   whose line falls past that isn't named to the agent and doesn't count as sent: shorten the
   message, or send the rest in another message.
-- Claude Code reads what you sent by path without asking (*Auto-allowed* in the chat), and the
-  chat declines any other read of its own (see [What it can't do](#what-it-cant-do)). Another
+- Claude Code reads what you sent by path without asking (and without a line in the chat), and
+  the chat declines any other read of its own (see [What it can't do](#what-it-cant-do)). Another
   coding agent reads with its own tools and asks as its own mode says.
 
 ## Typing while the agent works
@@ -625,17 +625,31 @@ agents](plugins.md#plugins-as-tools-for-agents)). A call to one always waits for
 time. So does opening a file with an importer plugin (`file.import`, or `doc.open` of a file an
 installed importer opens), alone or in a batch. The plugin opens none of its own dialogs.
 
+Two of the agent's own modes change what SolidCraft's tools may do:
+
+- **Plan mode.** While the agent plans (Claude Code's or OpenCode's **Plan**, in the panel's
+  header), nothing in the design changes. A modelling command, a file action or a Hole review is
+  refused, whatever the setting above and even after **Always allow**, and the chat says why; so
+  is a change that was waiting for **Allow** when the agent started planning. The agent can still
+  read the design, measure it and take pictures of it. Only an answer to the plan's question
+  while its message is in progress approves it.
+- **Yes, manually approve edits.** When you approve a plan with this answer, every change to the
+  design waits for **Allow** or **Deny**, as with **Ask every time**; a command you allowed with
+  **Always allow** still runs. That lasts until the agent's mode changes again (you pick another
+  mode, or it plans again) or **New chat**. Approved with another yes (auto-accept edits, auto
+  mode), changes follow the setting above.
+
 These settings cover SolidCraft's tools. A coding agent's own tools (its shell, its file edits)
 follow the agent's own mode, which you pick in the panel's header. When an agent asks before
 using one of the chat's own SolidCraft tools and names it exactly as the Claude adapter does
-(`mcp__solidcraft-app__batch`), SolidCraft answers for you, since its own gate checks the call,
-and notes it in the chat as *Auto-allowed*. So it does when Claude Code reads something you sent
+(`mcp__solidcraft-app__batch`), SolidCraft answers for you, since its own gate checks the call;
+nothing shows in the chat for it. So it does when Claude Code reads something you sent
 by path in this conversation, or writes its plan or reads it back, and it declines any other
 read or write of Claude Code's whatever the mode (see below). Any other question appears in the
 panel, including a SolidCraft tool an agent words differently and a SolidCraft MCP server you
 added to an agent other than Claude Code yourself. With **Allow everything**, or after
 **Always allow**, those questions are answered the
-same way and noted too.
+same way, also without a line in the chat.
 
 What counts as "a command given a file name": a parameter that holds a file or folder (`file`,
 `dir`, `output`, …), or `path` and `source` when the value reads like a file name (a separator, `~`,

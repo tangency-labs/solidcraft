@@ -36,10 +36,11 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{PatternAlignment, PatternDistance, VariableUnit};
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{CHAMFER_TYPES, Dialog, Kind};
 use crate::selection::{AXES, CURVES, PROFILES, SKETCH_POINTS, SelInput};
+use crate::tool_form::{Control, Field};
 use crate::tool_modifiers::{Audit, Scope, ToolModifiers};
-use crate::ui_kit;
 use crate::viewport::{Hit, Proj};
 
 const SELECT_MANIP: &[Scope] = &[Scope::Selection, Scope::Manipulator, Scope::FeaturePreview];
@@ -173,6 +174,9 @@ pub enum Mod {
         form: usize,
         x: String,
         y: String,
+        explicit_y: String,
+        explicit_range: [String; 2],
+        explicit_range_unit: bool,
         z: String,
         start: String,
         end: String,
@@ -377,6 +381,9 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             form: 0,
             x: "t / 9".into(),
             y: "5 * sin(t)".into(),
+            explicit_y: "5 * sin(x)".into(),
+            explicit_range: ["0".into(), "360".into()],
+            explicit_range_unit: false,
             z: String::new(),
             start: "0".into(),
             end: "360".into(),
@@ -403,12 +410,15 @@ pub fn edit_equation(app: &mut SolveApp, id: &str) -> bool {
     let kind = Mod::Equation {
         form: usize::from(eq.x.is_none()),
         x: eq.x.clone().unwrap_or_else(|| "t".into()),
-        y: eq.y,
+        y: if eq.x.is_some() { eq.y.clone() } else { "5 * sin(t)".into() },
+        explicit_y: if eq.x.is_none() { eq.y } else { "5 * sin(x)".into() },
+        explicit_range: if eq.x.is_none() { [eq.start.clone(), eq.end.clone()] } else { ["0".into(), "360".into()] },
+        explicit_range_unit: eq.x.is_none() && eq.variable_unit == VariableUnit::Range,
+        start: if eq.x.is_some() { eq.start } else { "0".into() },
+        end: if eq.x.is_some() { eq.end } else { "360".into() },
         z: eq.z.unwrap_or_default(),
-        start: eq.start,
-        end: eq.end,
         tolerance: format!("{} mm", eq.tolerance),
-        range_unit: eq.variable_unit == VariableUnit::Range,
+        range_unit: eq.x.is_some() && eq.variable_unit == VariableUnit::Range,
         radians_trig: eq.radians_trig,
         three_d,
     };
@@ -773,16 +783,12 @@ pub(crate) fn repeatable(k: &Mod) -> bool {
     matches!(k, Mod::Offset { .. } | Mod::Mirror | Mod::PatternRect { .. } | Mod::PatternCirc { .. } | Mod::Divide { .. })
 }
 
-/// A labelled value row. The value carries its own unit text ("2 mm", "45 deg").
-fn number(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
-    ui_kit::row(ui, label, |ui| ui_kit::field(ui, value))
+fn quantity<'a>(id: &'a str, label: &'a str, value: &'a mut String, min: i64, max: i64, evaluate: &'a dyn Fn(&str) -> Option<f64>) -> Field<'a> {
+    Field::control(id, Control::Count { label, value, range: min..=max.max(min), evaluate })
 }
 
-/// A pattern quantity row with step arrows. They keep the count from `min` up to `max`
-/// copies, evaluated against the design's parameters as `whole` evaluates it on OK.
-fn quantity(ui: &mut egui::Ui, doc: &Document, label: &str, value: &mut String, min: i64, max: i64) -> bool {
-    let eval = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
-    ui_kit::count_row(ui, label, value, &ui_kit::Count { min, max: max.max(min), eval: &eval })
+fn position<'a>(x: &'a mut String, y: &'a mut String) -> Field<'a> {
+    Field::control("position", Control::Pair { label: "Position", values: [x, y], axes: ["X", "Y"], names: Some(["X Distance", "Y Distance"]) })
 }
 
 /// How many copies the other direction of a rectangular pattern leaves this one, so that
@@ -792,24 +798,11 @@ fn copies_left(doc: &Document, other: &str) -> i64 {
     (MAX_COPIES / other).floor() as i64
 }
 
-fn icons(ui: &mut egui::Ui, label: &str, labels: &[&'static str], icons: &[&'static str], selected: &mut usize) {
-    ui_kit::row(ui, label, |ui| {
-        let choices: Vec<_> = labels
-            .iter()
-            .zip(icons)
-            .map(|(key, icon)| ui_kit::IconSegment { key, icon, tip: solidcraft_ui_text::tr_label(key).to_string() })
-            .collect();
-        ui_kit::segmented_icons(ui, selected, &choices, &[]);
-    });
-}
-
-fn alignment(ui: &mut egui::Ui, label: &str, alignment: &mut PatternAlignment, reversed: &mut bool) {
-    ui_kit::row(ui, label, |ui| {
-        ui_kit::toggle_icon(ui, label, "Flip direction", reversed, "pattern_flip");
-        let mut centered = *alignment == PatternAlignment::Center;
-        ui_kit::toggle_icon(ui, label, "Center", &mut centered, "pattern_center");
-        *alignment = if centered { PatternAlignment::Center } else { PatternAlignment::Right };
-    });
+fn alignment<'a>(label: &'a str, centered: &'a mut bool, reversed: &'a mut bool) -> Field<'a> {
+    Field::control(
+        "alignment",
+        Control::Toggles { label, items: vec![("Flip direction", "pattern_flip", reversed), ("Center", "pattern_center", centered)] },
+    )
 }
 
 /// One direction's group in the sketch Rectangular Pattern window: the message ids of its rows
@@ -839,45 +832,43 @@ impl PatternRowUi {
     /// The direction's Distance Type, then the values that type takes, in the order the solid
     /// Rectangular Pattern shows them (#23878), then its Alignment. True when a field accepts
     /// Enter.
-    fn show(&self, ui: &mut egui::Ui, doc: &Document, fields: PatternRowFields<'_>) -> bool {
+    fn show(&self, host: &mut impl ToolBody, doc: &Document, fields: PatternRowFields<'_>) -> bool {
         let PatternRowFields { distance, count, spacing, extent, list, copy_at_end, alignment: align, reversed } = fields;
         let [quantity_label, spacing_label, align_label, type_label, extent_label, list_label, end_label] = self.labels;
-        ui_kit::section(ui, self.key, self.title, true, |ui| {
-            let mut enter = false;
-            let types = crate::dialogs::PATTERN_DISTANCES;
-            let mut chosen = types.iter().position(|(kind, _)| kind == distance).unwrap_or(0);
-            ui_kit::choice_row(ui, type_label, self.type_key, &mut chosen, &types.map(|(_, label)| label));
-            *distance = types.get(chosen).map(|(kind, _)| *kind).unwrap_or_default();
-            if distance.uses_count() {
-                enter |= quantity(ui, doc, quantity_label, count, 1, self.left);
-            }
-            if distance.uses_spacing() {
-                enter |= number(ui, spacing_label, spacing);
-            }
-            if distance.uses_extent() {
-                enter |= number(ui, extent_label, extent);
-            }
-            if distance.uses_list() {
-                let row = ui.scope(|ui| ui_kit::row(ui, list_label, |ui| ui_kit::hint_field(ui, list, "10 mm; 20 mm; 30 mm")));
-                row.response.on_hover_text(solidcraft_ui_text::tr_by_id("ui.pattern_spacing_list_tip"));
-                enter |= row.inner;
-            }
-            if *distance == PatternDistance::SpacingExtent {
-                ui_kit::checkbox_grid(ui, &mut [(end_label, copy_at_end)], 1);
-            }
-            alignment(ui, align_label, align, reversed);
-            enter
-        })
-        .unwrap_or(false)
+        let types = crate::dialogs::PATTERN_DISTANCES;
+        let type_labels = types.map(|(_, label)| label);
+        let mut chosen = types.iter().position(|(kind, _)| kind == distance).unwrap_or(0);
+        let mut centered = *align == PatternAlignment::Center;
+        let previous_center = centered;
+        let evaluate = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
+        let mut fields = vec![Field::choice(self.type_key, type_label, &mut chosen, &type_labels)];
+        if distance.uses_count() {
+            fields.push(quantity("quantity", quantity_label, count, 1, self.left, &evaluate));
+        }
+        if distance.uses_spacing() {
+            fields.push(Field::expr("spacing", spacing_label, spacing, ""));
+        }
+        if distance.uses_extent() {
+            fields.push(Field::expr("extent", extent_label, extent, ""));
+        }
+        if distance.uses_list() {
+            fields.push(Field::expr("spacing_list", list_label, list, "10 mm; 20 mm; 30 mm").with_help(tr!("ui.pattern_spacing_list_tip")));
+        }
+        if *distance == PatternDistance::SpacingExtent {
+            fields.push(Field::toggle("copy_at_end", end_label, copy_at_end));
+        }
+        fields.push(alignment(align_label, &mut centered, reversed));
+        let entered = render(host, [Field::section(self.key, self.title, true, fields)]);
+        *distance = types.get(chosen).map(|(kind, _)| *kind).unwrap_or_default();
+        if previous_center != centered {
+            *align = if centered { PatternAlignment::Center } else { PatternAlignment::Right };
+        }
+        entered
     }
 }
 
-fn pattern_hint(ui: &mut egui::Ui) {
-    ui_kit::text(
-        ui,
-        solidcraft_ui_text::tr_label("Counts include the original. Center balances copies; Flip chooses the extra side for even totals."),
-        ui_kit::Text::Note("pattern"),
-    );
+fn pattern_hint<'a>() -> Field<'a> {
+    Field::hint("pattern_hint", "Counts include the original. Center balances copies; Flip chooses the extra side for even totals.")
 }
 
 /// Dense rows after the selection inputs; true when an expression field accepts Enter.
@@ -899,54 +890,61 @@ pub(crate) fn picks_two_parallel_lines(app: &SolveApp, inputs: &[SelInput]) -> b
     lu > 1e-12 && lv > 1e-12 && ((u.x * v.y - u.y * v.x) / (lu * lv)).abs() < 1e-9
 }
 
-pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: bool) -> bool {
-    let mut enter = false;
+pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_lines: bool) -> bool {
+    let evaluate = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
     match k {
-        Mod::Scale { factor } => enter |= number(ui, "Factor", factor),
+        Mod::Scale { factor } => render(host, [Field::expr("factor", "Factor", factor, "")]),
         Mod::Offset { distance, distance2, instances, mode, chain, flip } => {
-            icons(ui, "Direction", &OFFSET_MODES, &OFFSET_MODE_ICONS, mode);
-            enter |= number(ui, "Distance", distance);
-            if *mode == TWO_SIDES {
-                enter |= number(ui, "Distance 2", distance2);
+            let two_sides = *mode == TWO_SIDES;
+            let mut options = Vec::new();
+            if *mode != SYMMETRIC {
+                options.push(Field::toggle("flip", "Flip", flip));
             }
-            // Every instance after the first offsets the one before it by Distance again, so the
-            // arrows walk the offset outwards one ring at a time.
-            enter |= quantity(ui, doc, "Instances", instances, 1, MAX_OFFSET_INSTANCES);
-            ui_kit::section(ui, "offset_options", "Options", true, |ui| {
-                if *mode != SYMMETRIC {
-                    ui_kit::checkbox_grid(ui, &mut [("Flip", flip), ("Chain", chain)], 2);
-                } else {
-                    ui_kit::checkbox_grid(ui, &mut [("Chain", chain)], 2);
-                }
-            });
+            options.push(Field::toggle("chain", "Chain", chain));
+            let mut fields = vec![
+                Field::control(
+                    "direction",
+                    Control::Icons { leading: None, label: "Direction", labels: &OFFSET_MODES, icons: &OFFSET_MODE_ICONS, selected: mode },
+                ),
+                Field::expr("distance", "Distance", distance, ""),
+            ];
+            if two_sides {
+                fields.push(Field::expr("distance_2", "Distance 2", distance2, ""));
+            }
+            fields.push(quantity("instances", "Instances", instances, 1, MAX_OFFSET_INSTANCES, &evaluate));
+            fields.push(Field::section("offset_options", "Options", true, options));
+            render(host, fields)
         }
-        Mod::Mirror => {}
+        Mod::Mirror => false,
         Mod::Move { x, y, z, angle, copy, three_d } => {
-            enter |= ui_kit::value_pair(ui, "Position", [x, y], ["X", "Y"], Some(["X Distance", "Y Distance"]));
+            let mut fields = vec![position(x, y)];
             if *three_d {
-                enter |= number(ui, "Z Distance", z);
+                fields.push(Field::expr("translation_z", "Z Distance", z, ""));
             }
-            enter |= number(ui, "Angle", angle);
-            ui_kit::options(ui, "move_options", &mut [("Create Copy", copy)]);
+            fields.push(Field::expr("rotation", "Angle", angle, ""));
+            fields.push(Field::section("move_options", "Options", true, vec![Field::toggle("copy", "Create Copy", copy)]));
+            render(host, fields)
         }
         Mod::Transform { x, y, factor, angle, frame } => {
-            enter |= ui_kit::value_pair(ui, "Position", [x, y], ["X", "Y"], Some(["X Distance", "Y Distance"]));
-            // The size in millimetres follows the factor and the other way round; the aspect is kept.
+            let mut entered = render(host, [position(x, y)]);
             if let Some((_, size)) = frame {
-                for (label, natural) in [("Width", size[0]), ("Height", size[1])] {
-                    let k = crate::ui_kit::parse_number(factor.trim()).filter(|k| *k > 0.0).unwrap_or(1.0);
+                for (id, label, natural) in [("width", "Width", size[0]), ("height", "Height", size[1])] {
+                    if natural <= 1e-9 {
+                        continue;
+                    }
+                    let k = evaluate(factor).filter(|k| k.is_finite() && *k > 0.0).unwrap_or(1.0);
                     let mut shown = format!("{} mm", crate::sketch_transform_ui::plain(natural * k));
-                    if number(ui, label, &mut shown)
-                        && let Some(mm) = crate::ui_kit::parse_number(shown.trim_end_matches("mm").trim())
+                    if render(host, [Field::expr(id, label, &mut shown, "")])
+                        && let Ok(mm) = crate::length_input::eval(doc, &shown, ValueKind::Length)
+                        && mm.is_finite()
                         && mm > 0.0
-                        && natural > 1e-9
                     {
                         *factor = format!("{}", ((mm / natural) * 1e6).round() / 1e6);
                     }
                 }
             }
-            enter |= number(ui, "Scale", factor);
-            enter |= number(ui, "Angle", angle);
+            entered |= render(host, [Field::expr("scale", "Scale", factor, ""), Field::expr("rotation", "Angle", angle, "")]);
+            entered
         }
         Mod::PatternRect {
             count,
@@ -999,9 +997,9 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
                 type_key: "sketch_pattern_distance2",
                 left: left2,
             };
-            enter |= first.show(ui, doc, PatternRowFields { distance, count, spacing, extent, list, copy_at_end, alignment: a, reversed });
+            let mut enter = first.show(host, doc, PatternRowFields { distance, count, spacing, extent, list, copy_at_end, alignment: a, reversed });
             enter |= second.show(
-                ui,
+                host,
                 doc,
                 PatternRowFields {
                     distance: distance2,
@@ -1014,72 +1012,112 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
                     reversed: reversed2,
                 },
             );
-            pattern_hint(ui);
+            enter | render(host, [pattern_hint()])
         }
         Mod::PatternCirc { count, angle, alignment: a, reversed } => {
-            enter |= quantity(ui, doc, "Quantity", count, 2, MAX_COPIES as i64);
-            enter |= number(ui, "Total angle", angle);
-            alignment(ui, "Alignment", a, reversed);
-            pattern_hint(ui);
+            let mut centered = *a == PatternAlignment::Center;
+            let previous_center = centered;
+            let entered = render(
+                host,
+                [
+                    quantity("quantity", "Quantity", count, 2, MAX_COPIES as i64, &evaluate),
+                    Field::expr("total_angle", "Total angle", angle, ""),
+                    alignment("Alignment", &mut centered, reversed),
+                    pattern_hint(),
+                ],
+            );
+            if previous_center != centered {
+                *a = if centered { PatternAlignment::Center } else { PatternAlignment::Right };
+            }
+            entered
         }
         Mod::Divide { count } => {
-            enter |= quantity(ui, doc, "Segments", count, 2, DIVIDE_MAX);
-            ui_kit::text(ui, tr!("sketch.divide_hint"), ui_kit::Text::Note("divide"));
+            render(host, [quantity("segments", "Segments", count, 2, DIVIDE_MAX, &evaluate), Field::hint("divide", tr!("sketch.divide_hint"))])
         }
         Mod::Group { name, free, show, .. } => {
-            enter |= ui_kit::text_row(ui, "Name", name, "").0;
             let mut scale = usize::from(*free);
-            let options = [solidcraft_ui_text::tr("ui.group_scale_fixed"), solidcraft_ui_text::tr("ui.group_scale_free")];
-            ui_kit::choice_row(ui, "Scale", "group_scale", &mut scale, &options);
+            let options = [tr!("ui.group_scale_fixed"), tr!("ui.group_scale_free")];
+            let entered = render(
+                host,
+                [
+                    Field::text("group_name", "Name", name, ""),
+                    Field::choice("group_scale", "Scale", &mut scale, &options),
+                    Field::hint("group_scale_note", tr!("ui.group_scale_note")),
+                    Field::toggle("group_show_constraints", tr!("ui.group_show_constraints"), show),
+                ],
+            );
             *free = scale == 1;
-            ui_kit::text(ui, solidcraft_ui_text::tr("ui.group_scale_note"), ui_kit::Text::Note("group_scale"));
-            ui_kit::checkbox_grid(ui, &mut [(solidcraft_ui_text::tr("ui.group_show_constraints"), show)], 1);
+            entered
         }
-        Mod::Equation { form, x, y, z, start, end, tolerance, range_unit, radians_trig, three_d } => {
+        Mod::Equation {
+            form,
+            x,
+            y,
+            z,
+            three_d,
+            explicit_y,
+            explicit_range: [x_start, x_end],
+            explicit_range_unit,
+            start,
+            end,
+            tolerance,
+            range_unit,
+            radians_trig,
+        } => {
             let note = if *radians_trig { "ui.equation_angles_legacy" } else { "ui.equation_angles_degrees" };
-            ui_kit::text(ui, solidcraft_ui_text::tr_by_id(note), ui_kit::Text::Note("equation"));
-            ui_kit::choice_row(ui, "Form", "equation_form", form, &EQUATION_FORMS);
-            if *form == 0 {
-                enter |= number(ui, "x(t)", x);
-                enter |= number(ui, "y(t)", y);
-                // Only a 3D sketch may take the curve off its plane (#12662); empty keeps it on
-                // the plane.
+            let parametric = *form == 0;
+            let (start_id, end_id, unit_id, start, end, range_unit) = if parametric {
+                ("t_start", "t_end", "t_unit", start, end, range_unit)
+            } else {
+                ("x_start", "x_end", "x_unit", x_start, x_end, explicit_range_unit)
+            };
+            let uses_range_unit = *range_unit;
+            let mut fields =
+                vec![Field::hint("angle_units", solidcraft_ui_text::tr_by_id(note)), Field::choice("equation_form", "Form", form, &EQUATION_FORMS)];
+            if parametric {
+                fields.push(Field::text("parametric_x", "x(t)", x, ""));
+                fields.push(Field::text("parametric_y", "y(t)", y, ""));
                 if *three_d {
-                    enter |= number(ui, "z(t)", z);
+                    fields.push(Field::text("parametric_z", "z(t)", z, ""));
                 }
             } else {
-                enter |= number(ui, "y(x)", y);
+                fields.push(Field::text("explicit_y", "y(x)", explicit_y, ""));
             }
-            enter |= number(ui, "Start", start);
-            enter |= number(ui, "End", end);
-            enter |= number(ui, "Tolerance", tolerance);
-            ui_kit::checkbox_grid(ui, &mut [(tr!("ui.equation_variable_unit"), range_unit)], 1);
-            if *range_unit {
-                ui_kit::text(ui, tr!("ui.equation_note_range"), ui_kit::Text::Note("equation_range"));
+            fields.extend([
+                Field::expr(start_id, "Start", start, ""),
+                Field::expr(end_id, "End", end, ""),
+                Field::expr("tolerance", "Tolerance", tolerance, ""),
+                Field::toggle(unit_id, tr!("ui.equation_variable_unit"), range_unit),
+            ]);
+            if uses_range_unit {
+                fields.push(Field::hint("equation_range", tr!("ui.equation_note_range")));
             }
+            render(host, fields)
         }
         Mod::Corner { chamfer, ctype, size, distance2, angle, flip } => {
+            let mode = *ctype;
+            let mut fields = Vec::new();
             if *chamfer {
-                icons(ui, "Chamfer Type", &CHAMFER_TYPES, &CHAMFER_TYPE_ICONS, ctype);
+                fields.push(Field::control(
+                    "chamfer_type",
+                    Control::Icons { leading: None, label: "Chamfer Type", selected: ctype, labels: &CHAMFER_TYPES, icons: &CHAMFER_TYPE_ICONS },
+                ));
             }
-            enter |= number(ui, size_label(*chamfer, *ctype), size);
-            if *chamfer && *ctype == 1 {
-                enter |= number(ui, "Distance 2", distance2);
+            fields.push(Field::expr(if *chamfer { "first_distance" } else { "radius" }, size_label(*chamfer, mode), size, ""));
+            if *chamfer && mode == 1 {
+                fields.push(Field::expr("second_distance", "Distance 2", distance2, ""));
             }
-            if *chamfer && *ctype == 2 {
-                enter |= number(ui, "Angle", angle);
+            if *chamfer && mode == 2 {
+                fields.push(Field::expr("angle", "Angle", angle, ""));
             }
-            if *chamfer && *ctype > 0 {
-                ui_kit::options(ui, "corner_options", &mut [("Flip", flip)]);
+            if *chamfer && mode > 0 {
+                fields.push(Field::section("corner_options", "Options", true, vec![Field::toggle("flip", "Flip", flip)]));
+            } else if !*chamfer && two_parallel_lines {
+                fields.push(Field::section("corner_options", "Options", true, vec![Field::toggle("other_end", "Other end", flip)]));
             }
-            // Two parallel lines are joined by a half circle at one of their ends (#16238); the
-            // option shows only then, so a window rounding corners keeps its size.
-            if !*chamfer && two_parallel_lines {
-                ui_kit::options(ui, "corner_options", &mut [("Other end", flip)]);
-            }
+            render(host, fields)
         }
     }
-    enter
 }
 
 /// The in-plane direction a picked origin axis or straight sketch curve gives the active
@@ -1735,7 +1773,10 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 _ => ("sketch.chamfer.equal_distance", p),
             }
         }
-        Mod::Equation { form, x, y, z, start, end, tolerance, range_unit, .. } => {
+        Mod::Equation {
+            form, x, y, z, explicit_y, explicit_range: [x_start, x_end], explicit_range_unit, start, end, tolerance, range_unit, ..
+        } => {
+            let (start, end, range_unit) = if *form == 0 { (start, end, range_unit) } else { (x_start, x_end, explicit_range_unit) };
             let filled = |label: &str, text: &str| -> Result<String, String> {
                 let text = text.trim();
                 if text.is_empty() { Err(format!("{label} is empty")) } else { Ok(text.to_string()) }
@@ -1744,7 +1785,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             if !(tol.is_finite() && (1e-4..=10.0).contains(&tol)) {
                 return Err("Tolerance must be from 0.0001 mm to 10 mm".into());
             }
-            let mut p = json!({"y": filled(if *form == 0 { "y(t)" } else { "y(x)" }, y)?, "start": filled("Start", start)?, "end": filled("End", end)?, "tolerance": tol});
+            let mut p = json!({"y": if *form == 0 { filled("y(t)", y)? } else { filled("y(x)", explicit_y)? }, "start": filled("Start", start)?, "end": filled("End", end)?, "tolerance": tol});
             if *form == 0 {
                 p["x"] = json!(filled("x(t)", x)?);
                 // Empty leaves a new curve on the plane; on an edit it takes the formula away and
