@@ -2139,7 +2139,8 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
 
 /// Each body of a world state as the refinement sees it, whatever the view: its id
 /// ([`crate::display_lod::body_id`]) and whether it may be refined (not a mesh, and its box is
-/// its own), with the ids of every body (the refinement's cache keeps only theirs).
+/// its own), with the ids of every body and of what their refinements are made of
+/// ([`crate::display_lod::source_id`]): the refinement's cache keeps only theirs.
 pub(crate) struct LodBodies {
     pub(crate) bodies: Vec<(usize, bool)>,
     pub(crate) live: std::collections::HashSet<usize>,
@@ -2162,7 +2163,7 @@ pub(crate) fn lod_bodies(
                 (crate::display_lod::body_id(b).0, own_box && !b.body.is_mesh())
             })
             .collect();
-        let live = bodies.iter().map(|(id, _)| *id).collect();
+        let live = bodies.iter().map(|(id, _)| *id).chain(st.bodies.iter().map(|b| crate::display_lod::source_id(b).0)).collect();
         std::sync::Arc::new(LodBodies { bodies, live })
     };
     let Ok(mut held) = app.viewport.lod_bodies.lock() else { return make() };
