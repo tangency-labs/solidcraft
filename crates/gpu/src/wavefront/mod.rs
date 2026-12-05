@@ -267,6 +267,36 @@ impl RoughBondConductor {
         Self::new(eta, extinction, (roughness * roughness) as f32)
     }
 
+    /// Sample an explicitly supplied bulk-conductor tabulation. Row format
+    /// is [vacuum wavelength in nm, absolute n, extinction k]. The current
+    /// contact shader uses three representative C/d/F wavelengths, not a
+    /// full spectrum or a fit from RGB reflectance.
+    pub fn from_sampled_bulk_finish(surface: OpaqueSurface, samples: &[[f64; 3]]) -> Result<Self> {
+        const BANDS_NM: [f64; 3] = [656.2725, 587.5618, 486.1327];
+        if !(2..=4096).contains(&samples.len()) || samples.iter().any(|&[nm,n,k]| {
+            !(200.0..=2500.0).contains(&nm) || !(0.01..=12.0).contains(&n) || !(0.01..=20.0).contains(&k)
+        }) || samples.windows(2).any(|p| p[0][0] >= p[1][0]) {
+            return Err(invalid("Penumbra conductor tabulation needs increasing finite nm and bounded absolute n/k"));
+        }
+        let mut eta = [0.;3];
+        let mut extinction = [0.;3];
+        for (i, wave) in BANDS_NM.into_iter().enumerate() {
+            let at = samples.partition_point(|row| row[0] < wave);
+            let upper = samples.get(at).ok_or_else(|| invalid("Penumbra conductor wavelengths must bracket all three bands"))?;
+            let [_, n, k] = if upper[0] == wave {
+                *upper
+            } else {
+                let lower = at.checked_sub(1).map(|p| samples[p])
+                    .ok_or_else(|| invalid("Penumbra conductor wavelengths must bracket all three bands"))?;
+                let t = (wave-lower[0])/(upper[0]-lower[0]);
+                [wave, lower[1]+t*(upper[1]-lower[1]), lower[2]+t*(upper[2]-lower[2])]
+            };
+            eta[i] = n as f32;
+            extinction[i] = k as f32;
+        }
+        Self::from_bulk_finish(surface,eta,extinction)
+    }
+
     fn accepts_bulk_finish(self, surface: OpaqueSurface) -> Result<()> {
         let captured = Self::from_bulk_finish(
             surface, self.eta.map(f32::from_bits), self.extinction.map(f32::from_bits),
@@ -1587,6 +1617,8 @@ fn camera_window(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3
     camera_window_at(request,o,studio,sun,sun_rgb,glass,film,request.camera.target)
 }
 
+const CAMERA_FINITE_LIGHT_COUNT_OFFSET: usize = 3 * 16 + 12;
+
 fn camera_window_at(request: &ImageRequest, o: JobOptions, studio: &Studio, sun: V3, sun_rgb: V3, glass: &[OpticalVolume], film: [u32; 4], origin: Vec3) -> Result<Vec<u8>> {
     if glass.iter().any(|g| g.straight_shadow && !g.physical_area_shadow) && (!studio.lights.is_empty() || !sun_rgb.iter().any(|c| *c > 0.0)) {
         return Err(invalid("Penumbra straight-shadow compatibility is directional only; rectangular emitters need a non-overlapping estimator"));
@@ -1627,6 +1659,7 @@ fn camera_window_at(request: &ImageRequest, o: JobOptions, studio: &Studio, sun:
     vec4(&mut b, eye, if c.fov > 0.0 { 1.0 } else { 0.0 });
     vec4(&mut b, right, 1.0); // fixed Sobol for this registered producer
     vec4(&mut b, up, o.lens.map_or(0.0, |l| l.focus_distance_mm as f32));
+    debug_assert_eq!(b.len() + 12, CAMERA_FINITE_LIGHT_COUNT_OFFSET);
     vec4(&mut b, back, studio.lights.len() as f32);
     vec4(&mut b, sun, 0.0);
     vec4(&mut b, sun_rgb, o.lens.map_or(0.0, |l| l.aperture_radius_mm as f32));
@@ -2220,6 +2253,33 @@ mod tests {
         };
         ProductScene { meshes: vec![part], bounds: Aabb3::EMPTY }
     }
+    #[test]
+    fn conductor_table_preserves_authored_roughness_and_refuses_extrapolation() -> Result<()> {
+        let surface = OpaqueSurface::new(Vec3::new(0.52,0.53,0.55),1.,0.53,1.5).map_err(|e| invalid(e.to_string()))?;
+        let samples = [
+            [471.,2.32,3.10],[496.,2.36,3.19],[582.,2.60,3.58],
+            [617.,2.67,3.72],[659.,2.76,3.84],
+        ];
+        let model = RoughBondConductor::from_sampled_bulk_finish(surface,&samples)?;
+        let planes = model.gpu_planes();
+        assert_eq!(planes[0][3],(0.53_f64*0.53) as f32);
+        for (i,n) in [2.7541554,2.6111236,2.3442123].into_iter().enumerate() {
+            assert!((n-planes[0][i]).abs()<3e-7);
+        }
+        for (i,k) in [3.8322072,3.6022472,3.1544778].into_iter().enumerate() {
+            assert!((k-planes[1][i]).abs()<3e-7);
+        }
+        assert!(RoughBondConductor::from_sampled_bulk_finish(surface,&samples[1..]).is_err());
+        assert!(RoughBondConductor::from_sampled_bulk_finish(surface,&samples[..4]).is_err());
+        let duplicate = [samples[0],samples[0],samples[4]];
+        assert!(RoughBondConductor::from_sampled_bulk_finish(surface,&duplicate).is_err());
+        let bad = [[471.,2.32,f64::NAN],samples[4]];
+        assert!(RoughBondConductor::from_sampled_bulk_finish(surface,&bad).is_err());
+        let opaque_dielectric = OpaqueSurface::new(Vec3::ZERO,0.,0.53,1.5).map_err(|e| invalid(e.to_string()))?;
+        assert!(RoughBondConductor::from_sampled_bulk_finish(opaque_dielectric,&samples).is_err());
+        Ok(())
+    }
+
     #[test]
     fn only_source_valid_opaque_packing_loss_can_retry() -> Result<()> {
         let mut scene = single([10, 20, 30], Vec3::ZERO);

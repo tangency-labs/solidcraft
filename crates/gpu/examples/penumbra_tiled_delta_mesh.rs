@@ -238,13 +238,24 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
         plane(0., 2.).map(|row| row.map(|p| p + center)),
         [210; 3],
     );
+    let reference = [
+        [471.0, 2.32, 3.10],
+        [496.0, 2.36, 3.19],
+        [582.0, 2.60, 3.58],
+        [617.0, 2.67, 3.72],
+        [659.0, 2.76, 3.84],
+    ];
+    // Reference surface only, not a claim that the CAD support is titanium.
+    let provided = probe
+        .get("conductor_spectrum_nm")
+        .map(|v| serde_json::from_value::<Vec<[f64; 3]>>(v.clone()))
+        .transpose()?;
     let pair = CurvedContactPair {
         glass_name: glass.name.clone(),
         support_name: metal.name.clone(),
-        conductor: RoughBondConductor::from_bulk_finish(
+        conductor: RoughBondConductor::from_sampled_bulk_finish(
             finish,
-            [2.7541554, 2.6111236, 2.3442123],
-            [3.8322072, 3.6022472, 3.1544778],
+            provided.as_deref().unwrap_or(&reference),
         )?,
     };
     let meshes = vec![glass, metal, matte];
@@ -257,9 +268,19 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
         "camera":{"target":receiver,"yaw":0.0,"pitch":std::f64::consts::FRAC_PI_2,
                   "distance":2.5,"fov":0.007}
     }))?;
+    let mut lamps = vec![probe["light"].clone()];
+    if let Some(extra) = probe.get("extra_punctual_lights") {
+        lamps.extend(
+            extra
+                .as_array()
+                .ok_or("extra_punctual_lights must be an array")?
+                .iter()
+                .cloned(),
+        );
+    }
     let o: JobOptions = serde_json::from_value(
         json!({"seed":473,"samples":1,"max_depth":6,"linear_exr":true,
-        "lighting":{"environment":[0,0,0],"punctual_lights":[probe["light"].clone()]}}),
+        "lighting":{"environment":[0,0,0],"punctual_lights":lamps}}),
     )?;
     if args.get(4).is_some_and(|v| v == "--admission-only") {
         let normal = wavefront::tiled_final_host()?;
@@ -455,21 +476,108 @@ fn run_spotlight_roots(out: &Path) -> R<()> {
     Ok(())
 }
 
+fn run_punctual_rig(out: &Path) -> R<()> {
+    let (width, height) = (48, 12);
+    let req: ImageRequest = serde_json::from_value(json!({
+        "width":width,"height":height,"background":[0,0,0],"transparent_background":false,
+        "camera":{"target":[3.1,2.1,-22.0],"yaw":0.0,"pitch":std::f64::consts::FRAC_PI_2,
+                  "distance":2.5,"fov":0.015}
+    }))?;
+    let receiver = [3.1, 2.1, -22.];
+    let light = |p: [f64; 3], l: [f64; 3], spot: bool| {
+        let mut v = json!({"position_mm":p,"color":l,"intensity":54.0,
+                            "reference_distance_mm":4.0,"minimum_distance_mm":0.1});
+        if spot {
+            let axis = Vec3::new(receiver[0] - p[0], receiver[1] - p[1], receiver[2] - p[2])
+                .normalized()
+                .unwrap();
+            v["cone"] = json!({"emitted_axis":[axis.x,axis.y,axis.z],
+                              "inner_half_angle_radians":0.1,"outer_half_angle_radians":0.4});
+        }
+        v
+    };
+    let point = light([2., 1.1, 28.], [1., 0.2, 0.1], false);
+    let spot = light([5., -1., 26.], [0.1, 0.3, 1.], true);
+    let dark = light([2., 1.1, 28.], [0., 0., 0.], false);
+    let variants = [
+        ("point", vec![point.clone()]),
+        ("spot", vec![spot.clone()]),
+        ("mixed", vec![dark.clone(), point.clone(), spot.clone()]),
+        ("reversed", vec![spot, point, dark]),
+    ];
+    let mut frames = Vec::new();
+    let host = wavefront::tiled_delta_mesh_witness_host("Measured receiver".into(), None, None)?;
+    for (i, (label, lamps)) in variants.into_iter().enumerate() {
+        let o: JobOptions = serde_json::from_value(json!({
+            "seed":473,"samples":1,"max_depth":4,"linear_exr":true,
+            "lighting":{"environment":[0,0,0],"punctual_lights":lamps}
+        }))?;
+        frames.push(submit(
+            &host,
+            out,
+            label,
+            100 + i as u64,
+            scene(1, None, i == 3)?,
+            &req,
+            o,
+        )?);
+    }
+    for f in &frames[..2] {
+        let (mean, covered) = inspect_size(f, width, height);
+        assert!(mean.iter().all(|v| *v > 0.0) && covered == width * height);
+    }
+    let stride = 8 + width * 16;
+    let data = frames
+        .iter()
+        .map(|f| f[f.len() - height * stride..].chunks_exact(stride))
+        .collect::<Vec<_>>();
+    let mut max_error = 0.0_f32;
+    for (((a, b), c), d) in data[0]
+        .clone()
+        .zip(data[1].clone())
+        .zip(data[2].clone())
+        .zip(data[3].clone())
+    {
+        for j in width..4 * width {
+            let value =
+                |row: &[u8]| f32::from_le_bytes(row[8 + j * 4..12 + j * 4].try_into().unwrap());
+            max_error = max_error.max((value(c) - (value(a) + value(b))).abs());
+            max_error = max_error.max((value(c) - value(d)).abs());
+        }
+    }
+    assert!(
+        max_error < 2e-6,
+        "mixed rig disagrees with separate sources: {max_error}"
+    );
+    println!(
+        "PUNCTUAL_RIG passed {} receiver pixels: point + spot + dark and reversed order, max residual {max_error}",
+        width * height
+    );
+    Ok(())
+}
+
 fn main() -> R<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !matches!(args.len(), 1 | 2 | 4 | 5)
-        || (args.len() == 2 && args[1] != "--two-roots")
+        || (args.len() == 2
+            && !["--two-roots", "--punctual-rig"]
+                .iter()
+                .any(|mode| args[1] == *mode))
         || (args.len() == 5 && args[4] != "--admission-only")
     {
         return Err(
-            "usage: penumbra_tiled_delta_mesh OUT_DIR [--two-roots | GLASS_PACKET SUPPORT_PACKET RECEIVER_JSON [--admission-only]]"
+            "usage: penumbra_tiled_delta_mesh OUT_DIR [--two-roots | --punctual-rig | GLASS_PACKET SUPPORT_PACKET RECEIVER_JSON [--admission-only]]"
                 .into(),
         );
     }
     let out = Path::new(&args[0]);
     fs::create_dir(out)?;
     if args.len() == 2 {
-        return run_spotlight_roots(out);
+        return if args[1] == "--punctual-rig" {
+            run_punctual_rig(out)
+        } else {
+            run_spotlight_roots(out)
+        };
     }
     if args.len() >= 4 {
         return run_retained(out, &args);

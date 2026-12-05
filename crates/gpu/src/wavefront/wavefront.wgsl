@@ -903,7 +903,7 @@ fn install_intersection(incoming_ray: Ray, h: Hit) -> Ray {
     ray.state.y=h.index; ray.state.w|=h.error; ray.hit.w=h.distance;
     if DELTA_MESH_WITNESS {
         ray.shadow=vec4(0.0);
-        ray.shadow_origin.w=0.0;
+        ray.shadow_origin=vec4(0.0);
     }
     if h.index!=MISS {ray.hit=vec4(ray.o.xyz+ray.d.xyz*h.distance,h.distance);}
     // The diffuse/rough continuations already account for directly visible
@@ -1715,8 +1715,14 @@ fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
     if ray.shadow.w==1.0 || ray.medium.w!=0.0 || ray.state.w!=0u
         || receiver>=arrayLength(&triangles) || triangles[receiver].a.w!=f32(camera.optical_upper.w) {return;}
     let glass=camera.optical[0];
-    let lamp=studio.lights[0]; // the staged host admits exactly one punctual light
-    if !(lamp.v.x>0.0) || !any(lamp.rgb.xyz>vec3(0.0)) {return;}
+    let light_index=u32(ray.shadow_origin.z);
+    let lamp=studio.lights[light_index];
+    let last_light=light_index+1u==u32(camera.back.w);
+    if !(lamp.v.x>0.0) || !any(lamp.rgb.xyz>vec3(0.0)) {
+        ray.shadow_origin=vec4(0.0,0.0,f32(light_index+1u),0.0);
+        if last_light {ray.shadow.w=1.0;} else {atomicStore(&outgoing.size,1u);}
+        rays[i]=ray;return;
+    }
     let p=ray.hit.xyz;
     let source=lamp.position.xyz;
     let center=(glass.lo.xyz+glass.hi.xyz)*0.5;
@@ -1734,6 +1740,7 @@ fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
     // not have to pay to build a table that they never consult.
     let available=select(fast_count,total,delta_cache_ready());
     let end=min(start+DELTA_SCOUT_STRIDE,available);
+    var found=false;
     for(var j=start;j<end;j++){
         let at=max(j,reserved)-reserved;
         let coordinate=vec2(f32(at%3u),f32(at/3u))-vec2(1.0);
@@ -1763,11 +1770,16 @@ fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
         let rgb=lamp.rgb.xyz*(lamp.v.x*cone*path.geometry*receiver_cosine*path.transmission);
         let irradiance=rgb*homogeneous_attenuation(glass.attenuation_ior.xyz,path.chord);
         if !any(irradiance>vec3(0.0)) {continue;}
-        ray.shadow=vec4(irradiance,1.0);
+        ray.shadow=vec4(ray.shadow.xyz+irradiance,0.0);
+        found=true;
         break;
     }
-    ray.shadow_origin.w=f32(end);
-    if end==total {ray.shadow.w=1.0;}
+    if found || end==total {
+        ray.shadow_origin=vec4(0.0,0.0,f32(light_index+1u),0.0);
+        if last_light {ray.shadow.w=1.0;}
+    } else {
+        ray.shadow_origin.w=f32(end);
+    }
     // During this pre-shade pass the cleared outgoing header is a work
     // flag, not a ray count. The host clears it before normal shading.
     if ray.shadow.w==0.0 {atomicStore(&outgoing.size,1u);}

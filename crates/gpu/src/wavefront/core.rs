@@ -719,6 +719,7 @@ struct DeltaLightStage {
     ready: bool,
 }
 struct DeltaScatterPipelines {
+    batches: u32,
     scout: wgpu::ComputePipeline,
     light_cache: Option<DeltaLightStage>,
 }
@@ -864,7 +865,18 @@ impl Run {
         } else {source};
         let witness_at=super::CAMERA_DELTA_WITNESS_OFFSET;
         let delta_witness=camera.get(witness_at..witness_at+4).is_some_and(|word| word!=[0;4]);
-        let cache_enabled = delta_witness && gpu.supports_delta_light_cache();
+        let delta_lights = if delta_witness {
+            let at = super::CAMERA_FINITE_LIGHT_COUNT_OFFSET;
+            let word = camera.get(at..at + 4).ok_or("missing delta witness light count")?;
+            let n = f32::from_le_bytes(word.try_into()?);
+            if !(1.0..=solidcraft_render::job::MAX_PUNCTUAL_LIGHTS as f32).contains(&n) || n.fract() != 0.0 {
+                return Err("invalid delta witness light count".into());
+            }
+            n as u32
+        } else { 0 };
+        // The existing source-side cache is keyed to the single-source
+        // witness. Multiple emitters cannot use it interchangeably.
+        let cache_enabled = delta_lights == 1 && gpu.supports_delta_light_cache();
         let source=if delta_witness {
             if caustic_data.is_some() || texture_data.is_some() || hdr_data.is_some() {
                 return Err("unsupported Penumbra delta witness storage combination".into());
@@ -981,6 +993,7 @@ impl Run {
         let primary = pipe("primary");
         let intersect = pipe("intersect");
         let delta_scout = delta_witness.then(|| DeltaScatterPipelines {
+            batches: DELTA_SCOUT_BATCHES * delta_lights,
             scout: pipe("scout_delta_mesh"),
             light_cache: optical_key.map(|optical_key| DeltaLightStage {
                 pipeline: pipe("build_delta_light_cache"),
@@ -1094,17 +1107,20 @@ impl Run {
             let (bind, next) = self.bounce_buffers(b);
             encoder.clear_buffer(next, 0, Some(4));
             dispatch(&mut encoder, bind, &self.intersect);
-            if self.delta_scout.is_some() {
+            if let Some(batches) = self.delta_scout.as_ref().map(|p| p.batches) {
                 // Submit and wait between windows; a command buffer with
                 // all 16K scouts would undo the watchdog protection.
                 self.wait(queue.submit([encoder.finish()]))?;
-                for _ in 0..DELTA_SCOUT_BATCHES {
+                for batch_index in 0..batches {
                     if let Some(cancel) = cancel { cancel.check()?; }
                     let mut batch = self.gpu.device.create_command_encoder(&Default::default());
                     let (bind, next) = self.bounce_buffers(b);
                     batch.clear_buffer(next, 0, Some(4));
                     dispatch(&mut batch, bind, &self.delta_scout.as_ref().expect("scout pipeline still owned").scout);
                     if !self.scout_pending(batch, next)? { break; }
+                    if batch_index + 1 == batches {
+                        return Err("Penumbra delta witness did not finish its bounded scout schedule".into());
+                    }
                     self.ensure_delta_light_cache(cancel)?;
                 }
                 encoder = self.gpu.device.create_command_encoder(&Default::default());
