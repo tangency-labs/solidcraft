@@ -2408,34 +2408,57 @@ fn a_point_on_a_facet_or_its_edge_reads_on_and_one_beside_it_does_not() {
 }
 
 #[test]
-fn a_side_that_cannot_be_decided_reads_unknown_not_on() {
-    // A facet with a corner at 1e-310 mm (subnormal) and a point in its plane well off its
-    // edges: the side cannot be decided exactly, which reads Unknown, by the ray and by the
-    // solid angle alike, never On; a point on a facet whose side can be decided reads On.
+fn a_side_with_a_subnormal_corner_is_decided_in_whole_numbers() {
+    // A facet with a corner at 1e-310 mm (subnormal), whose products floating-point expansions
+    // cannot make: the side is decided in whole numbers instead (each coordinate a whole
+    // multiple of 2^-1074), so a point in its plane well off its edges reads On, by the ray and
+    // by the solid angle alike, and one a subnormal off the plane is off it.
+    let tiny = 1e-310;
     let points = vec![
-        [1e-310, 0.0, 0.0],
+        [tiny, 0.0, 0.0],
         [10.0, 0.0, 0.0],
         [0.0, 10.0, 0.0],
         [0.0, 0.0, -10.0],
     ];
     let triangles = vec![[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]];
     let at = [2.0, 3.0, 0.0];
-    assert_eq!(side_of_plane(&points, [0, 1, 2], at), None);
+    assert_eq!(side_of_plane(&points, [0, 1, 2], at), Some(0));
+    assert_eq!(
+        side_of_plane(&points, [0, 1, 2], [2.0, 3.0, tiny]),
+        Some(-1)
+    );
+    assert_eq!(
+        side_of_plane(&points, [0, 1, 2], [2.0, 3.0, -tiny]),
+        Some(1)
+    );
     assert_eq!(
         winding(&points, &triangles, at, &mut 0, NEVER),
-        Ok(Reading::Unknown)
+        Ok(Reading::On)
     );
     let grid = FacetGrid::new(&points, &triangles, &mut 0, NEVER).unwrap();
     assert_eq!(
         ray_reading(&points, &triangles, &grid, at, &mut 0, NEVER),
-        Ok(Reading::Unknown)
-    );
-    let mut decided = points.clone();
-    decided[0] = [0.0; 3];
-    assert_eq!(side_of_plane(&decided, [0, 1, 2], at), Some(0));
-    assert_eq!(
-        winding(&decided, &triangles, at, &mut 0, NEVER),
         Ok(Reading::On)
+    );
+    // The turns and volumes in whole numbers themselves, where every product is subnormal.
+    assert_eq!(exact::turn([0.0, 0.0], [1.0, 0.0], [0.5, tiny]), Some(1));
+    assert_eq!(exact::turn([0.0, 0.0], [1.0, 0.0], [0.5, -tiny]), Some(-1));
+    assert_eq!(exact::turn([0.0, 0.0], [1.0, 0.0], [0.5, 0.0]), Some(0));
+    assert_eq!(
+        exact::turn(
+            [tiny, tiny],
+            [3.0 * tiny, 2.0 * tiny],
+            [5.0 * tiny, 3.0 * tiny]
+        ),
+        Some(0)
+    );
+    let (a, b, c) = ([tiny, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    assert_eq!(exact::volume(a, b, c, [0.25, 0.25, tiny]), Some(-1));
+    assert_eq!(exact::volume(a, b, c, [0.25, 0.25, 0.0]), Some(0));
+    assert_eq!(exact::volume(a, b, c, [f64::NAN, 0.0, 0.0]), None);
+    assert_eq!(
+        exact::volume(a, b, c, [f64::MAX, f64::MAX, f64::MIN]),
+        Some(1)
     );
 }
 
@@ -2645,18 +2668,17 @@ fn the_tree_lookup_itself_sees_a_cancel() {
 
 #[test]
 fn probes_up_the_axis_of_a_fan_are_read_without_a_full_scan() {
-    // CodeRabbit's case, 60 tetrahedra high: a cylinder of 120,000 facets (30,000 sides, its
-    // caps fans round centre corners on its axis) looking out, and tetrahedra stacked up the
-    // axis, each with a facet whose centre lies on the axis, given inward. The ray up from such
-    // a centre passes through the top cap's centre corner: taken as moved an infinitesimal
-    // step, it passes through exactly one of the fan's facets, so the cavities are found inside
-    // and kept. Each reading looks at the facets over the axis (the two fans, 60,000), not at
-    // all 120,000 (with 6,000 tetrahedra, 720 million units, past the limit); the grids, each
-    // fan facet listed in up to 64 cells, are made once.
-    let (mut points, mut triangles) = cylinder(30_000, 10.0, 7000.0);
+    // CodeRabbit's case: a cylinder of 120,000 facets (30,000 sides, its caps fans round centre
+    // corners on its axis), 23,000 mm tall, looking out, and 11,000 tetrahedra stacked up the
+    // axis, each with a facet whose centre lies on the axis, given inward. A ray up z from such
+    // a centre would have every facet of both fans (60,000) beside it, and 11,000 of them 660
+    // million units, past the limit; the ray runs along x instead, where only the few sides it
+    // meets lie by it, so the cavities are found inside and kept. The grids along x and y are
+    // made once.
+    let (mut points, mut triangles) = cylinder(30_000, 10.0, 23_000.0);
     let mut expected = triangles.clone();
-    for k in 0..60u32 {
-        let z = 10.0 + 1.1 * f64::from(k);
+    for k in 0..11_000u32 {
+        let z = 10.0 + 2.0 * f64::from(k);
         let base = points.len() as u32;
         points.extend([
             [-1.0, -1.0, z],
@@ -2679,8 +2701,8 @@ fn probes_up_the_axis_of_a_fan_are_read_without_a_full_scan() {
     let mut tris = triangles.clone();
     let work = by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
     assert!(tris == expected, "a cavity on the axis was turned out");
-    assert!(work < 60 * 100_000 + 4_000_000, "{work}");
-    eprintln!("work for 60 probes up a fan's axis: {work}");
+    assert!(work < 50_000_000, "{work}");
+    eprintln!("work for 11,000 probes up a fan's axis: {work}");
 }
 
 #[test]
@@ -3043,6 +3065,64 @@ fn a_side_a_move_would_change_is_not_read_moved() {
 }
 
 #[test]
+fn a_plate_over_a_roof_with_a_subnormal_corner_is_placed() {
+    // CodeRabbit's case: the wedge above, its x and y 1e7 times larger (its least x still
+    // 1e-310) and its roof flat at z = 0 from x = 1e-310 to 4e7, and two plates given looking
+    // in: one at z = 1e-6..2e-6, strictly over the roof but within the wedge's bounds; one at
+    // z = -0.5..-0.2, strictly under it. Every probe of the first plate meets a roof facet with
+    // the subnormal corner: decided in whole numbers, it lies over it, so the plate is turned
+    // out; the plate under the roof is a cavity, and stays.
+    let section = [
+        [1e-310, -1.0],
+        [16e7, -1.0],
+        [16e7, 2.0],
+        [4e7, 0.0],
+        [1e-310, 0.0],
+    ];
+    let mut points: Vec<V3> = Vec::new();
+    for y in [1e7, 9e7] {
+        points.extend(section.map(|[x, z]| [x, y, z]));
+    }
+    let mut wedge: Vec<Tri> = Vec::new();
+    for k in 0..5u32 {
+        let next = (k + 1) % 5;
+        wedge.extend([[k, next, next + 5], [k, next + 5, k + 5]]);
+    }
+    wedge.extend([
+        [0, 2, 1],
+        [0, 3, 2],
+        [0, 4, 3],
+        [5, 6, 7],
+        [5, 7, 8],
+        [5, 8, 9],
+    ]);
+    if volume(&points, &wedge) < 0.0 {
+        for x in &mut wedge {
+            x.swap(1, 2);
+        }
+    }
+    let mut triangles = wedge.clone();
+    let mut expected = wedge.clone();
+    for (low, high, cavity) in [
+        ([2.5e6, 2e7, 1e-6], [5e6, 4e7, 2e-6], false),
+        ([2.5e6, 2e7, -0.5], [5e6, 4e7, -0.2], true),
+    ] {
+        let (p, cube) = cuboid(low, high);
+        let base = points.len() as u32;
+        points.extend(p);
+        for x in cube {
+            let x = x.map(|c| c + base);
+            let turned = [x[0], x[2], x[1]];
+            triangles.push(turned);
+            expected.push(if cavity { turned } else { x });
+        }
+    }
+    let mut tris = triangles.clone();
+    by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
+    assert!(tris == expected, "a plate was placed wrong");
+}
+
+#[test]
 fn parts_over_the_wide_roof_of_a_wedge_are_read_without_a_full_scan() {
     // CodeRabbit's case: a wedge 1,000 by 20,000 mm, its roof falling from z = 10 to 5 along x,
     // roof, floor and long sides cut into 10,000 strips along y, the sides once more at mid-
@@ -3201,7 +3281,8 @@ fn a_nudged_probe_that_leaves_its_shell_is_not_used() {
     // is nudged into its own material, by a millionth of the facet's size: 1 µm on the
     // flange's face, through the flange and out of it. That probe is not used (the shell's own
     // winding number there is 0); the next, in the block, is, and the first shell is found
-    // inside the second and keeps the way it was given.
+    // inside the second. Its votes tie (half its facets given each way), so that is what turns
+    // it inward: found nowhere, or outside, it would be turned out.
     let outline = [
         [0.0, 0.0],
         [1000.0, 0.0],
@@ -3237,12 +3318,18 @@ fn a_nudged_probe_that_leaves_its_shell_is_not_used() {
         }
     }
     assert!((volume(&points, &first) - (100.0 + 990.0 * 1e-4) * 1000.0).abs() < 1e-6);
-    let mut given: Vec<Tri> = first.iter().map(|t| [t[0], t[2], t[1]]).collect();
+    let mut given: Vec<Tri> = first
+        .iter()
+        .enumerate()
+        .map(|(k, t)| if k % 2 == 0 { [t[0], t[2], t[1]] } else { *t })
+        .collect();
     given.extend(&second);
+    let mut expected: Vec<Tri> = first.iter().map(|t| [t[0], t[2], t[1]]).collect();
+    expected.extend(&second);
     let mut tris = first.clone();
     tris.extend(&second);
     by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
-    assert!(tris == given, "the first shell was turned out");
+    assert!(tris == expected, "the first shell was turned out");
 }
 
 #[test]
@@ -3270,10 +3357,10 @@ fn a_cavity_a_hair_inside_a_huge_thin_box_stays_a_cavity() {
 #[test]
 fn a_side_that_cannot_be_decided_is_not_taken_for_contact() {
     // CodeRabbit's case: the huge thin box with its lowest x at 1e-310 mm, a subnormal number
-    // whose products exact arithmetic cannot make (and at 1e-200 mm, whose cube is too small).
-    // Such a coordinate is weighed as 0, a move far below the weld, so every side is decided:
-    // the cavity is found inside the box and stays a cavity, and the repair holds 6.4e11 mm³
-    // less the cavity's 2.16e11. Taking an undecided side for contact turned the cavity out.
+    // whose products floating-point expansions cannot make (and at 1e-200 mm, whose cube is too
+    // small). Every side is decided in whole numbers, so the cavity is found inside the box and
+    // stays a cavity, and the repair holds 6.4e11 mm³ less the cavity's 2.16e11. Taking an
+    // undecided side for contact turned the cavity out.
     for least in [1e-310, 1e-200] {
         let (mut points, mut triangles) = cuboid([least, 0.0, 0.0], [8e8, 8e8, 1e-6]);
         let (hole_points, hole_triangles) = cuboid([1e8, 5e7, 2e-7], [7e8, 6.5e8, 8e-7]);
