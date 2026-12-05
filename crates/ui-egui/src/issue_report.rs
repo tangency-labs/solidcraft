@@ -614,16 +614,17 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
     } else {
         ""
     };
-    let command = report.get("command").and_then(|c| c.get("command")).and_then(serde_json::Value::as_str);
-    let frames: Vec<&str> =
-        report.get("backtrace").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str).take(25).collect();
+    let shared = solidcraft_engine::crash_share::for_draft(report);
+    let command = shared.command.get("command").and_then(serde_json::Value::as_str);
+    let command_text = json_context(&shared.command, 4000);
+    let command_text = if shared.replaced.is_empty() { command_text } else { format!("{command_text}\n{}", shared.replaced) };
     let recent: Vec<String> = report
         .get("recent_commands")
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|c| {
-            let id = c.get("command")?.as_str()?;
+            let id = solidcraft_engine::find_command(c.get("command")?.as_str()?)?.id;
             Some(if c.get("ok").and_then(serde_json::Value::as_bool) == Some(false) { format!("{id} (failed)") } else { id.to_string() })
         })
         .collect();
@@ -633,13 +634,13 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
     let mut body = format!(
         "## What happened\n{what}{}.{detection}\n\nMessage: {}\nLocation: {}\nThread: {}\nRecorded {} time(s), first recorded {}\n\n## Backtrace\n{}\n## Command\n{}\n## Recent commands\n{}\n\n## Reproduction\nCrash report `{}` on the reporter's computer holds {}. Replay it with `solidcraft-cli crashes replay {}`.\nOnly attach the design if it can be shared publicly.\n\n## Environment\n{}\n",
         command.map(|c| format!(" while running `{c}`")).unwrap_or_default(),
-        limited(&s("message"), 2000),
-        s("location"),
-        s("thread"),
+        if shared.message.is_empty() { "(see the local crash report)".to_string() } else { limited(&shared.message, 2000) },
+        shared.location,
+        shared.thread,
         report.get("count").and_then(serde_json::Value::as_u64).unwrap_or(1),
         s("first_seen"),
-        block(&frames.join("\n")),
-        block(&json_context(&report.get("command"), 4000)),
+        block(&shared.backtrace.join("\n")),
+        block(&command_text),
         if recent.is_empty() { "(none recorded)".to_string() } else { recent.join(", ") },
         s("id"),
         match (report.get("design_path").is_some(), report.get("replay_path").is_some()) {
@@ -655,14 +656,15 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
             field(app, "built"),
             field(system, "os"),
             field(system, "arch"),
-            field(system, "environment")
+            shared.environment
         )),
     );
     if body.len() > MAX_BODY {
         truncate(&mut body, MAX_BODY - 32);
         body.push_str("\n[report context truncated]\n");
     }
-    let title = ticket::readable(&format!("Crash: {}", s("message").lines().next().unwrap_or_default()), 160);
+    let headline = shared.message.lines().next().filter(|line| !line.is_empty()).unwrap_or(what);
+    let title = ticket::readable(&format!("Crash: {headline}"), 160);
     let mut draft = Draft::new(title, body, 0);
     draft.origin = Origin::Crash;
     draft.description =
@@ -1683,6 +1685,41 @@ mod tests {
     }
 
     #[test]
+    fn public_crash_draft_does_not_print_private_paths_or_names() {
+        let marker = "Batch21PrivatePart";
+        let path = format!("/Users/Example/Design Work/{marker}.sc");
+        let report = json!({
+            "id": "crash-1", "kind": "command_panic",
+            "message": format!("could not read \"{path}\" while opening {marker} with UnrecordedPrivateText"),
+            "location": "/home/example/dev/private_project/src/crash.rs:12",
+            "backtrace": [format!("at {}", r"C:\Users\Example\AppData\driver.dll+0x1234")],
+            "recent_commands": [{"command":"solid.box"}, {"command":"UnrecordedPrivateCommand"}],
+            "command": {"command":"solid.box","params":{"length":20,"name":marker,"path":path}}
+        });
+        let draft = crash_draft(&report);
+        let public_body = draft.report_body();
+        for text in [&draft.report_title(), &public_body] {
+            for private in [marker, "Example", "example", "Design Work", "private_project", "UnrecordedPrivateText", "UnrecordedPrivateCommand"] {
+                assert!(!text.contains(private), "{private} appeared in {text}");
+            }
+        }
+        for retained in ["solid.box", "\"length\": 20", "driver.dll (user folder)+0x1234"] {
+            assert!(public_body.contains(retained), "{retained} is missing from {public_body}");
+        }
+        assert_eq!(report["command"]["params"]["path"], path);
+
+        let ctx = crate::fonts::test_context();
+        let (mut app, _, _, _) = ticket_app(true, None);
+        begin_crash(&mut app, &ctx, &report);
+        let draft = app.issue_report.draft.take().unwrap();
+        let ticket = ticket::new_ticket(&mut app, &draft, None);
+        assert!(!ticket.form.title.contains("UnrecordedPrivateText"));
+        let failed = ticket.evidence.failing.unwrap();
+        assert!(failed.error.contains("UnrecordedPrivateText"));
+        assert_eq!(failed.params.unwrap()["path"], path);
+    }
+
+    #[test]
     fn crash_draft_only_explains_later_detection_for_unclean_exits() {
         for kind in ["command_panic", "panic", "kernel_panic_recovered"] {
             let report = json!({"kind": kind, "count": 1, "first_seen": "2026-10-12T16:23:41Z"});
@@ -2609,7 +2646,7 @@ mod tests {
         let ctx = crate::fonts::test_context();
         begin_crash(&mut app, &ctx, &json!({"kind":"command_panic","message":"synthetic panic","id":"crash-1"}));
         let body = app.issue_report.draft.as_ref().unwrap().body.clone();
-        assert!(body.contains("synthetic panic"));
+        assert!(body.contains("(see the local crash report)"));
         app.session.selection = vec![Sel::Feature { id: 1 }];
         let dialog = app.dialog.clone();
         retake(&mut app, &ctx, dialog.as_ref());
