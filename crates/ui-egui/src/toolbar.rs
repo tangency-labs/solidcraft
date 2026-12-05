@@ -3242,8 +3242,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if !popup_owner && !inline_editor && !chat_owner && crate::dialog_drag_undo::keys(app, ctx) {
         return;
     }
-    // The Browser search is a view filter, not a design editor. Undo and Redo
-    // must reach the design even while that field has the keyboard (#24744).
+    // The Browser search is a view filter, not a design editor, and an unlocked sketch dimension
+    // box shows a live preview value with no local text edits yet. Undo and Redo must reach the
+    // design even while one of those fields has the keyboard (#24744, #26206).
     if !popup_owner
         && !inline_editor
         && !chat_owner
@@ -3254,7 +3255,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         && design_shown(app)
         && !crate::drawing_workspace::active(app)
         && !crate::render_workspace::active(app)
-        && crate::browser_search::field_focused(ctx)
+        && (crate::browser_search::field_focused(ctx) || crate::sketch_dims::unlocked_box_focused(app, ctx))
     {
         let presses = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect::<Vec<_>>());
         let mut handled = Vec::new();
