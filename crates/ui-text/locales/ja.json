@@ -34,7 +34,6 @@
   "prefs.context_menu_ring": "コンテキストメニュー · 長押しで放射状メニュー",
   "prefs.cpu": "CPU（ソフトウェア）",
   "prefs.curved_surfaces": "曲面",
-  "prefs.cut_preview_tint_help": "プレビューでは、フィーチャーが除去する材料と置き換えられる形状を、赤い透過ゴーストで塗りつぶします。オフにすると、この塗りつぶしは完全に透明になり、輪郭のみが描画されます。",
   "prefs.dark_parts_shading_help": "リニア光と柔らかいスカイライトでビューをシェーディングし、暗い面が黒くつぶれずにグラデーションを保つようにします",
   "prefs.design_reopen_views": "次回デザインを開くときにそのビューも再度開く",
   "prefs.design_reopen_views_note": "デザインは閉じたときのビューで開きます。オフ：モデルビューのみで開きます。",

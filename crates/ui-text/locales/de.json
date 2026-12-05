@@ -32,7 +32,6 @@
   "prefs.context_menu_ring": "Kontextmenü · Gedrückt halten, um das Radialmenü zu öffnen",
   "prefs.cpu": "CPU (Software)",
   "prefs.curved_surfaces": "Gekrümmte Flächen",
-  "prefs.cut_preview_tint_help": "Eine Vorschau füllt das Material, das ein Feature entfernt, sowie die ersetzte Form mit einem roten, durchscheinenden Geist. Wenn deaktiviert, sind diese Füllungen völlig transparent und es werden nur ihre Umrisse gezeichnet.",
   "prefs.dark_parts_shading_help": "Die Ansicht in linearem Licht mit sanftem Himmelslicht schattieren, damit dunkle Flächen einen Verlauf behalten statt schwarz zu werden",
   "prefs.design_reopen_views": "Ansichten eines Entwurfs beim nächsten Öffnen wieder öffnen",
   "prefs.design_reopen_views_note": "Ein Entwurf öffnet sich mit den Ansichten, die er beim Schließen hatte. Aus: Er öffnet sich nur mit seiner Modellansicht.",

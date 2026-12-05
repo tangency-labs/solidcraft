@@ -35,7 +35,6 @@
   "prefs.context_menu_ring": "Menu contextuel · maintenir pour le menu radial",
   "prefs.cpu": "CPU (logiciel)",
   "prefs.curved_surfaces": "Surfaces courbes",
-  "prefs.cut_preview_tint_help": "L'aperçu remplit d'une silhouette rouge translucide la matière retirée par une fonction ainsi que la forme qu'elle remplace. Lorsque cette option est désactivée, ces remplissages sont entièrement transparents et seuls leurs contours sont tracés.",
   "prefs.dark_parts_shading_help": "Éclaire la vue en lumière linéaire avec un remplissage doux simulant le ciel, afin que les faces sombres conservent un dégradé au lieu de devenir noires.",
   "prefs.design_reopen_views": "Rouvrir les vues d'une conception à sa prochaine ouverture",
   "prefs.design_reopen_views_note": "Une conception s'ouvre avec les vues qu'elle avait lors de sa fermeture. Désactivé : elle s'ouvre uniquement avec sa vue Modèle.",

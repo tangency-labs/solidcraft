@@ -2,9 +2,9 @@
 //! scratch copy of the session ([`solidcraft_engine::Session::preview`]), off the UI thread
 //! where threads exist, and the result is drawn in place of the bodies it changes: new surface
 //! tinted (unless Graphics' Tint new surface in a preview is off, when a changed body is drawn
-//! as itself), removed material as a translucent ghost. The last good preview stays up while
-//! the next one computes; once the current inputs make the feature fail, nothing is previewed
-//! and the error shows in the dialog (#3254).
+//! as itself), and where material is removed, the faces that cut it in red. The last good
+//! preview stays up while the next one computes; once the current inputs make the feature fail,
+//! nothing is previewed and the error shows in the dialog (#3254).
 //! Nothing here touches the document or the undo history.
 //!
 //! A feature that adds or removes a tool body (join, cut, intersect) shows only its tool. That
@@ -60,14 +60,14 @@ pub struct Colors {
     /// (Graphics' Tint new surface in a preview). Off: that body is drawn as itself, and which
     /// of its faces are new is never worked out.
     pub tint_new: bool,
-    /// Whether removed material is filled in the cut colour (Graphics' Show removed material in
-    /// red): the see-through cut and the ghost of the shape a feature replaces. Off: those fills
-    /// are left out altogether, so they are fully transparent and only outlines are drawn. A
-    /// combine's ghosts always show.
+    /// Whether removed material is shown in the cut colour (Graphics' Show removed material in
+    /// red): the faces a feature cuts into a body it changes, drawn red, and the ghost of a body
+    /// it removes. Off: those faces are drawn as the rest of the new surface and the ghost is left
+    /// out, so only outlines are drawn. A combine's ghosts always show.
     pub cut_tint: bool,
-    /// Whether the old shape of a body the preview replaces is drawn as a ghost, and a body that
-    /// lost volume shows its new faces in the cut colour. Off (Scale): only the new body shows,
-    /// in its own colour, so a smaller result is never hidden inside or tinted by its old self.
+    /// Whether a body that lost volume shows its new faces in the cut colour, and a body the
+    /// preview removes is drawn as a ghost. Off (Scale): only the new body shows, in its own
+    /// colour, so a smaller result is never tinted as cut.
     pub replaced_ghost: bool,
     /// Whether bodies the preview creates are drawn see-through, in `new_body` and its alpha
     /// (Ghost Frame Members: this Frame Member's own new members, #15705).
@@ -1771,7 +1771,7 @@ fn build_scene(
     let added_plane = sc.color([c.added[0], c.added[1], c.added[2], 64]);
     let body_color = sc.color(c.body);
     let new_body = sc.color(c.new_body);
-    let removed = sc.color(c.removed);
+    let cut_face = sc.color([c.removed[0], c.removed[1], c.removed[2], 255]);
     let selected = sc.color(c.selected);
     let edge = sc.color(c.edge);
     let tint_new = c.tint_new && combine.is_none();
@@ -1811,9 +1811,12 @@ fn build_scene(
         if old.as_ref().is_some_and(|bm| same(bm, &am)) {
             continue;
         }
-        // Material removed from a body (a hole, a pocket): its new faces also show through the
-        // body in the cut colour, so the cut is seen from any side. A combine's cut shows its
-        // tools instead, as ghosts that bodies in front of them hide.
+        // Material removed from a body (a hole, a pocket, a round on an outside edge): its new
+        // faces are drawn in the cut colour, opaque, where they are, so the faces the feature cuts
+        // show red. No ghost of the old shape and nothing seen through the body: a translucent
+        // ghost of the removed material draped down a long rounded rim, and the cut faces seen
+        // through the part from any side, read as a large broken shape. A combine's cut
+        // shows its tools instead, as ghosts that bodies in front of them hide.
         // Not for a body only resized (Scale): smaller is not cut material, and the tint would
         // colour the whole result.
         let cut = !moved
@@ -1868,8 +1871,13 @@ fn build_scene(
         let glass = picked.is_none() && old.is_none() && c.glass_new;
         for (t, f) in am.triangles.iter().zip(&am.tri_face) {
             let new = new_face.get(*f as usize).copied().unwrap_or(false);
-            let col = if new && tint_new { added_color } else { kept };
-            let through = cut && new;
+            let col = if new && cut {
+                cut_face
+            } else if new && tint_new {
+                added_color
+            } else {
+                kept
+            };
             for k in t {
                 let i = *k as usize;
                 if let (Some(p), Some(n)) = (am.positions.get(i), am.normals.get(i)) {
@@ -1877,9 +1885,6 @@ fn build_scene(
                         sc.glass_tri(p.to_f32(), n.to_f32(), col);
                     } else {
                         sc.tri(p.to_f32(), n.to_f32(), col);
-                    }
-                    if through {
-                        sc.xray_tri(p.to_f32(), n.to_f32(), removed);
                     }
                 }
             }
@@ -1927,9 +1932,12 @@ fn build_scene(
             outlines.push((b.name.clone(), m.clone()));
         }
         // What a combine takes away: a cut, its tools whole; an intersect, its tools' material
-        // outside what remains; a join, nothing. Its target's old shape is not ghosted.
+        // outside what remains; a join, nothing. Its target's old shape is not ghosted. A body a
+        // feature changes is not ghosted either (its cut faces are drawn red instead, above);
+        // a body it removes, and a moved part's old pose, are.
         let fill = match combine {
-            None => Some(c.removed),
+            None if motion || gone => Some(c.removed),
+            None => None,
             Some(k) => match (k.op.as_str(), tool) {
                 ("cut", true) => Some(c.removed),
                 ("intersect", true) => Some(c.lost),
@@ -1941,14 +1949,9 @@ fn build_scene(
             && let Some(colour) = fill
         {
             let fill = sc.color(colour);
-            // A changed body's surface it keeps is not removed material: drawn as ghost there it
-            // lies on the new body's face, and where that face is curved and meshed anew (its
-            // boundary moved) the two triangulations cross by up to their chord error, far past the
-            // ghost's depth bias, so the ghost showed through the new face in slivers.
-            let own = if motion || gone || combine.is_some() { None } else { after.body(&b.name).and_then(|a| SurfaceIndex::new(&a.mesh())) };
             for t in &m.triangles {
                 let Some(corners) = m.tri(t) else { continue };
-                if own.iter().chain(&result).any(|k| on_surface(k, corners)) {
+                if result.iter().any(|k| on_surface(k, corners)) {
                     continue;
                 }
                 for k in t {
@@ -3164,6 +3167,11 @@ mod tests {
         assert!((b.max.z - 18.0).abs() < 1e-6 && (b.max.y - 30.0).abs() < 1e-6, "on top, not at right angles: {b:?}");
     }
 
+    /// The colour a preview draws the faces a feature cuts in: the cut colour, opaque.
+    fn cut_face(c: Colors) -> [u8; 4] {
+        [c.removed[0], c.removed[1], c.removed[2], 255]
+    }
+
     fn count(scene: &GpuScene, bytes: &[u8], stride: usize, col: [u8; 4]) -> usize {
         bytes
             .chunks(stride)
@@ -3306,17 +3314,23 @@ mod tests {
     }
 
     #[test]
-    fn a_hole_shows_its_cut_through_the_body() {
+    fn a_hole_shows_its_cut_faces_red() {
         let mut s = solidcraft_engine::Session::default();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let p = s.preview(&[("solid.hole".to_string(), json!({"position": [20, 15, 20], "diameter": 5, "depth": 10}))]).unwrap();
-        let b = build(&p.before, &p.after, colors());
-        // The hole's walls are drawn see-through in the cut colour (seen from any side).
-        assert!(count(&b.scene, &b.scene.xray, crate::gpu::TRI_SIZE, colors().removed) > 0);
+        let c = colors();
+        let b = build(&p.before, &p.after, c);
+        // The hole's walls are drawn red where they are, depth-tested like the rest of the body:
+        // nothing of the cut is seen through the part, and the old shape is not ghosted.
+        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(c)) > 0, "the hole's faces, red");
+        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0, "the rest of the box as itself");
+        assert!(b.scene.xray.is_empty(), "nothing drawn through the body");
+        assert!(b.scene.ghost.is_empty(), "no ghost of the old shape");
         // A feature that only adds material shows no cut.
         let p = s.preview(&[("solid.box".to_string(), json!({"length": 10, "width": 10, "height": 30, "operation": "join"}))]).unwrap();
-        let b = build(&p.before, &p.after, colors());
-        assert_eq!(count(&b.scene, &b.scene.xray, crate::gpu::TRI_SIZE, colors().removed), 0);
+        let b = build(&p.before, &p.after, c);
+        assert_eq!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(c)), 0);
+        assert_eq!(count(&b.scene, &b.scene.xray, crate::gpu::TRI_SIZE, c.removed), 0);
     }
 
     /// Graphics' Show removed material in red, off: the cut and the ghost of the shape the
@@ -3329,9 +3343,10 @@ mod tests {
         let p = s.preview(&cmds).unwrap();
         let plain = colors();
         let b = build(&p.before, &p.after, plain);
-        assert!(count(&b.scene, &b.scene.ghost, crate::gpu::TRI_SIZE, plain.removed) > 0, "the replaced shape is ghosted while the tint is on");
+        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(plain)) > 0, "the cut faces are red while the tint is on");
         let quiet = Colors { cut_tint: false, ..plain };
         let b = build(&p.before, &p.after, quiet);
+        assert_eq!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(quiet)), 0, "no red faces");
         assert_eq!(count(&b.scene, &b.scene.xray, crate::gpu::TRI_SIZE, quiet.removed), 0, "no see-through cut");
         assert_eq!(count(&b.scene, &b.scene.ghost, crate::gpu::TRI_SIZE, quiet.removed), 0, "no ghost of the old shape");
         assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, quiet.body) > 0, "the body is still drawn");
@@ -3356,9 +3371,10 @@ mod tests {
         let (before, after) = (a.model.state(), b.model.state());
         let c = colors();
         let generic = build(&before, &after, c);
-        assert!(count(&generic.scene, &generic.scene.xray, 28, c.removed) > 0, "reproduce the cut heuristic's false positive");
+        assert!(count(&generic.scene, &generic.scene.tris, 28, cut_face(c)) > 0, "reproduce the cut heuristic's false positive");
         let motion = build_motion(&before, &after, Colors { added: c.body, new_body: c.body, ..c });
         assert_eq!(count(&motion.scene, &motion.scene.xray, 28, c.removed), 0);
+        assert_eq!(count(&motion.scene, &motion.scene.tris, 28, cut_face(c)), 0);
         assert!(count(&motion.scene, &motion.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0);
         assert!(count(&motion.scene, &motion.scene.ghost, 28, c.removed) > 0);
         assert_eq!(motion.replaced, ["Body1"]);
@@ -3444,18 +3460,18 @@ mod tests {
         assert!(small > 0 && big <= 8 * small, "900 faces measured {small} triangles, 3 600 measured {big}");
     }
 
-    /// A fillet preview stands in for the body: the round face is new, the rest is kept, and the
-    /// old body is the ghost. The session is unchanged.
+    /// A fillet preview stands in for the body: the round, which cuts the edge away, is drawn
+    /// red, the rest is kept, and the old body is not ghosted. The session is unchanged.
     #[test]
     fn fillet_preview_scene() {
         let s = plate();
         let (rev, undo) = (s.revision, s.undo.len());
         let b = compute(&s, &[("solid.fillet".into(), json!({"edges": [[0, 0, 10]], "radius": 3}))], colors()).unwrap();
         assert_eq!(b.replaced, vec!["Body1".to_string()]);
-        let added = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, colors().added);
+        let cut = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(colors()));
         let kept = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, colors().body);
-        assert!(added > 0 && kept > 0, "added {added} kept {kept}");
-        assert!(!b.scene.ghost.is_empty());
+        assert!(cut > 0 && kept > 0, "cut {cut} kept {kept}");
+        assert!(b.scene.ghost.is_empty() && b.scene.xray.is_empty());
         assert_eq!(s.revision, rev);
         assert_eq!(s.undo.len(), undo);
     }
@@ -3471,31 +3487,46 @@ mod tests {
         assert!(!b.scene.tris.is_empty(), "the scaled body is drawn");
         assert!(b.scene.ghost.is_empty(), "no ghost of the old body");
         assert!(b.scene.xray.is_empty(), "the smaller body is not shown as cut material");
-        let ghosted = compute(&s, &cmds, colors()).unwrap();
-        assert!(!ghosted.scene.ghost.is_empty(), "other tools keep the ghost");
+        assert_eq!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(colors())), 0, "nor drawn red");
     }
 
-    /// A fillet running into a boss: the boss's cylinder face keeps its surface but is meshed
-    /// anew (the fillet's end moves its boundary), so the ghost leaves it out. Drawn as ghost it
-    /// crossed the new triangulation and showed through the face in slivers.
+    /// A fillet on the outside edges of a part draws the round red where it is, opaque and
+    /// depth-tested, instead of a see-through ghost of the material it removes. That ghost,
+    /// draped down a long rounded rim, and the round seen through the part from every side,
+    /// read as a large broken shape. Running into a boss, the boss stays the body's colour.
     #[test]
-    fn a_fillet_preview_ghosts_only_the_removed_material() {
+    fn a_fillet_preview_draws_its_cut_faces_red_without_a_ghost() {
         let s = session_of(&[
             ("solid.box", json!({"length": 60, "width": 40, "height": 30, "center": [0, 0, 15]})),
             ("solid.cylinder", json!({"radius": 12, "height": 50, "base": [10, -20, 0], "operation": "join"})),
         ]);
-        let b = compute(&s, &[("solid.fillet".into(), json!({"edges": [[-16, -20, 30]], "radius": 4}))], colors()).unwrap();
+        let c = colors();
+        let b = compute(&s, &[("solid.fillet".into(), json!({"edges": [[-16, -20, 30]], "radius": 4}))], c).unwrap();
         assert_eq!(b.replaced, vec!["Body1".to_string()]);
-        // Ghost triangles on the boss's side, well away from the fillet.
-        let on_boss = b.scene.ghost.as_chunks::<{ crate::gpu::TRI_SIZE }>().0.as_chunks::<3>().0.iter().filter(|t| {
-            t.iter().all(|v| {
-                let f = |k: usize| f32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]]) as f64;
-                let (x, y, z) = (f(0), f(1), f(2));
-                (((x - 10.0).powi(2) + (y + 20.0).powi(2)).sqrt() - 12.0).abs() < 1e-3 && z > 36.0
+        assert!(b.scene.ghost.is_empty(), "no ghost of the removed material");
+        assert!(b.scene.xray.is_empty(), "nothing drawn through the part");
+        let red: Vec<[f64; 3]> = b
+            .scene
+            .tris
+            .as_chunks::<{ crate::gpu::TRI_SIZE }>()
+            .0
+            .iter()
+            .filter(|v| {
+                v.get(24..28).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).and_then(|i| b.scene.palette.get(crate::gpu::PaletteIndex(i)))
+                    == Some(cut_face(c))
             })
-        });
-        assert_eq!(on_boss.count(), 0, "the boss keeps its surface: no ghost on it");
-        assert!(!b.scene.ghost.is_empty(), "the edge the fillet removes is still shown as ghost");
+            .map(|v| {
+                let f = |k: usize| f32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]]) as f64;
+                [f(0), f(1), f(2)]
+            })
+            .collect();
+        assert!(!red.is_empty(), "the round is drawn red");
+        // Every red point is on the round: within its radius of the edge it replaced (y = -20,
+        // z = 30), never down the walls or over the top.
+        for [_, y, z] in &red {
+            assert!((y + 20.0).abs() <= 4.0 + 1e-3 && (30.0 - z) <= 4.0 + 1e-3, "red away from the round at y {y} z {z}");
+        }
+        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0, "the rest of the part, and the boss, as themselves");
     }
 
     /// Graphics' Tint new surface in a preview, off: the changed body is drawn as itself, and
@@ -3529,7 +3560,8 @@ mod tests {
         // millimetre: a 0.5 mm round never leaves it, bulging 0.15 mm at the most.
         let tinted = Colors { tint_new: true, ..colors() };
         let b = compute(&s, &[("solid.fillet".into(), json!({"edges": [[100, 0, 10]], "radius": 0.5}))], tinted).unwrap();
-        let added = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, tinted.added);
+        // The round cuts the edge away, so it is new surface in the cut colour.
+        let added = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(tinted));
         assert!(added > 0, "the round is drawn as new surface, not as part of the old body");
         assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, tinted.body) > 0, "the rest of the plate is kept");
     }
