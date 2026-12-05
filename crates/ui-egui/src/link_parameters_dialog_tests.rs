@@ -100,7 +100,7 @@ fn insert_design_asks_which_values_the_link_passes_and_inserts_with_them() {
     assert!(h.app.link_parameters.is_none());
     let link = h.app.session.doc.links.values().next().expect("inserted").clone();
     assert!(link.parameters_by_name);
-    assert_eq!(link.parameters.get("w").map(String::as_str), Some("lift"));
+    assert_eq!(link.parameter_expressions.get("w").map(String::as_str), Some("lift"));
     assert!((volume(&h.app) - 10.0 * 30.0 * 8.0).abs() < 1e-6, "{}", volume(&h.app));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -166,7 +166,7 @@ fn link_parameters_edits_an_existing_link_and_a_refusal_keeps_the_dialog() {
     row(&mut form, "h").expression = "nothing_here".into();
     let refused = apply(&mut app, &form).unwrap_err();
     assert!(refused.contains("nothing_here"), "{refused}");
-    assert!(app.session.doc.links.get(&component).unwrap().parameters.is_empty());
+    assert!(app.session.doc.links.get(&component).unwrap().parameter_expressions.is_empty());
 
     // The Parameters window and the Browser say what the link passes.
     let passed = passed(&app);
@@ -209,10 +209,10 @@ fn a_long_list_of_passed_values_is_cut_short_in_the_tooltip_and_rounded() {
     let mut doc = solidcraft_engine::doc::Document::default();
     let mut link = solidcraft_engine::doc::DesignLink { parameters_by_name: true, ..Default::default() };
     for i in 0..12 {
-        link.parameter_values.insert(format!("a{i:02}"), "43.857142857142854 mm".into());
+        link.parameters.insert(format!("a{i:02}"), "43.857142857142854 mm".into());
     }
-    link.parameters.insert("z_own".into(), "lift".into());
-    link.parameter_values.insert("z_own".into(), "7 mm".into());
+    link.parameter_expressions.insert("z_own".into(), "lift".into());
+    link.parameters.insert("z_own".into(), "7 mm".into());
     doc.links.insert(5, link);
     let tip = tooltip(&doc, 5).unwrap();
     let lines: Vec<&str> = tip.lines().collect();
@@ -243,7 +243,7 @@ fn the_dialog_stays_with_its_design_when_the_tab_changes() {
     row(app.link_parameters.as_mut().unwrap(), "h").expression = "42 mm".into();
     crate::documents::open_tab(&mut app, other).unwrap();
     assert!(app.link_parameters.is_none() && app.link_parameters_reading.is_none(), "the other design has no dialog");
-    assert!(app.session.doc.links.get(&second).unwrap().parameters.is_empty());
+    assert!(app.session.doc.links.get(&second).unwrap().parameter_expressions.is_empty());
 
     // With it, the dialog and a read still going wait with their design.
     app.preferences.keep_work_on_tab_switch = true;
@@ -285,7 +285,7 @@ fn a_relink_reads_the_dialog_again_and_drops_the_old_designs_draft() {
     let draft = app.link_parameters.clone().unwrap();
     app.run("component.relink", json!({"component": component, "path": other})).unwrap();
     assert_eq!(apply(&mut app, &draft), Ok(()), "OK on the old rows sets nothing");
-    assert!(app.session.doc.links.get(&component).unwrap().parameters.is_empty());
+    assert!(app.session.doc.links.get(&component).unwrap().parameter_expressions.is_empty());
     follow_source(&mut app);
     assert!(app.link_parameters.is_none(), "the old design's rows are gone");
     read(&mut app);
@@ -401,7 +401,7 @@ fn a_refusal_after_the_rebuild_brings_the_dialog_back_with_its_draft() {
     assert_eq!(back.rows.iter().find(|r| r.name == "h").map(|r| r.expression.as_str()), Some("lift"), "with its expressions");
     assert!(back.error.as_deref().is_some_and(|e| e.contains("changed since")), "and the reason: {:?}", back.error);
     assert!(app.link_parameters_waiting.is_none());
-    assert!(app.session.doc.links.get(&component).unwrap().parameters.is_empty(), "nothing changed");
+    assert!(app.session.doc.links.get(&component).unwrap().parameter_expressions.is_empty(), "nothing changed");
 
     // Stopped: it comes back as it was, with no reason to give.
     app.link_parameters = None;
@@ -421,7 +421,7 @@ fn a_refusal_after_the_rebuild_brings_the_dialog_back_with_its_draft() {
     wait(&mut app, serial);
     stopped(&mut app);
     assert!(app.link_parameters.is_none() && app.link_parameters_waiting.is_none());
-    assert_eq!(app.session.doc.links.get(&component).unwrap().parameters.get("h").map(String::as_str), Some("lift"));
+    assert_eq!(app.session.doc.links.get(&component).unwrap().parameter_expressions.get("h").map(String::as_str), Some("lift"));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -588,7 +588,7 @@ fn a_design_open_in_another_tab_asks_too() {
     h.settle();
     // OK with the box left unticked inserts the design at its saved sizes, as before this dialog.
     let link = h.app.session.doc.links.values().next().expect("inserted").clone();
-    assert!(!link.parameters_by_name && link.parameters.is_empty(), "{link:?}");
+    assert!(!link.parameters_by_name && link.parameter_expressions.is_empty(), "{link:?}");
     assert!((volume(&h.app) - 10.0 * 20.0 * 5.0).abs() < 1e-6, "{}", volume(&h.app));
     assert!(h.app.status.as_ref().is_some_and(|(s, _, _)| s.contains("unsaved changes")), "{:?}", h.app.status);
     let _ = std::fs::remove_dir_all(dir);
@@ -626,8 +626,8 @@ fn a_changed_file_is_taken_in_only_when_the_dialog_is_asked_to() {
     form.update = true;
     apply(&mut app, &form).unwrap();
     let link = app.session.doc.links.get(&component).unwrap().clone();
-    assert_eq!(link.parameters.get("height").map(String::as_str), Some("lift"));
-    assert!(!link.parameters.contains_key("h"));
+    assert_eq!(link.parameter_expressions.get("height").map(String::as_str), Some("lift"));
+    assert!(!link.parameter_expressions.contains_key("h"));
     // The digest a link made from the file as it is now keeps.
     let mut fresh = Session::default();
     fresh.execute("component.insert_design", &json!({"path": part})).unwrap();
@@ -675,7 +675,7 @@ fn a_file_changed_while_the_dialog_is_open_is_offered_after_the_refusal() {
     form.update = true;
     apply(&mut app, &form).unwrap();
     let link = app.session.doc.links.get(&component).unwrap().clone();
-    assert_eq!(link.parameters.get("height").map(String::as_str), Some("lift"));
+    assert_eq!(link.parameter_expressions.get("height").map(String::as_str), Some("lift"));
     assert!((volume(&app) - 10.0 * 30.0 * 8.0).abs() < 1e-6, "{}", volume(&app));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -837,7 +837,7 @@ fn inserts_from_two_designs_keep_each_draft() {
     apply(&mut h.app, &form).unwrap();
     frames_until(&mut h, "the second design takes its insert", &|app| !app.session.doc.links.is_empty());
     let link = h.app.session.doc.links.values().next().unwrap();
-    assert_eq!(link.parameters.get("w").map(String::as_str), Some("second"));
+    assert_eq!(link.parameter_expressions.get("w").map(String::as_str), Some("second"));
     assert_eq!(h.app.link_parameters_inserting.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![serial], "only the first insert is left");
     // Stopped (its row's X in the operations panel): its draft comes back in its own design.
     crate::file_load::cancel_waiting(&mut h.app, serial);

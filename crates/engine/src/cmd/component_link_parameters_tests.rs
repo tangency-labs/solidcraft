@@ -71,12 +71,12 @@ fn a_link_takes_the_values_its_expressions_give_and_follows_them() {
     let listed = run(&mut s, "component.links", json!({}));
     assert_eq!(listed["links"][0]["parameters"]["h"]["value"], 12.0);
     let link = s.doc.links.values().next().unwrap();
-    assert_eq!(link.parameter_values.get("h").map(String::as_str), Some("12 mm"));
+    assert_eq!(link.parameters.get("h").map(String::as_str), Some("12 mm"));
 
     // null gives the parameter back to the design.
     run(&mut s, "component.link_parameters", json!({"component": "Plate", "set": {"h": null}}));
     assert!((volume(&mut s) - 1000.0).abs() < 1e-6);
-    assert!(s.doc.links.values().next().unwrap().parameters.is_empty());
+    assert!(s.doc.links.values().next().unwrap().parameter_expressions.is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -92,7 +92,7 @@ fn a_link_refuses_what_it_cannot_set() {
     assert!(angle.contains("`h` = `30 deg`"), "{angle}");
     let missing = fails(&mut s, "component.link_parameters", json!({"component": "Plate", "set": {"h": "nothing_here"}}));
     assert!(missing.contains("unknown parameter `nothing_here`"), "{missing}");
-    assert!(s.doc.links.values().next().unwrap().parameters.is_empty(), "a refused set changes nothing");
+    assert!(s.doc.links.values().next().unwrap().parameter_expressions.is_empty(), "a refused set changes nothing");
 
     // A file an importer plugin reads is taken as it is: its link is passed no values.
     let record = solidcraft_doc::LinkImporter { format: "board".into(), plugin: Some("boards".into()), ..Default::default() };
@@ -185,7 +185,7 @@ fn a_driven_link_saves_and_opens_with_its_bodies() {
     run(&mut opened, "doc.open", json!({"path": assembly}));
     assert!((volume(&mut opened) - 4800.0).abs() < 1e-6);
     let link = opened.doc.links.values().next().unwrap();
-    assert_eq!(link.parameters.get("h").map(String::as_str), Some("lift * 2"));
+    assert_eq!(link.parameter_expressions.get("h").map(String::as_str), Some("lift * 2"));
     // Without the file a value edit keeps the bodies and says why.
     let changed = run(&mut opened, "parameters.change", json!({"name": "lift", "expression": "1 mm"}));
     assert!(changed["link_warnings"][0].as_str().unwrap_or("").contains("Plate keeps its bodies"), "{changed}");
@@ -490,7 +490,7 @@ fn a_plain_value_needs_no_parameter_here_and_each_link_keeps_its_own() {
     assert_eq!(long["parameters"]["h"], json!({"expression": "510 mm", "value": 510.0}));
     assert!(s.doc.params.iter().all(|p| p.model), "the assembly still has no user parameter");
     assert_eq!(s.doc.links.len(), 2);
-    let passed: Vec<&str> = s.doc.links.values().map(|l| l.parameter_values["h"].as_str()).collect();
+    let passed: Vec<&str> = s.doc.links.values().map(|l| l.parameters["h"].as_str()).collect();
     assert_eq!(passed, ["270 mm", "510 mm"]);
     assert!((volume(&mut s) - 10.0 * 20.0 * (270.0 + 510.0)).abs() < 1e-6);
     // One link's value changes; the other keeps its own.
@@ -526,7 +526,7 @@ fn update_links_reads_each_link_of_several_with_the_values_it_passes() {
     let updated = run(&mut s, "component.update_links", json!({}));
     assert_eq!(updated["updated"], json!(["Short", "Long"]), "{updated}");
     assert!((volume(&mut s) - 10.0 * 40.0 * (270.0 + 510.0)).abs() < 1e-6, "each link keeps the height it passes");
-    let passed: Vec<&str> = s.doc.links.values().map(|l| l.parameter_values["h"].as_str()).collect();
+    let passed: Vec<&str> = s.doc.links.values().map(|l| l.parameters["h"].as_str()).collect();
     assert_eq!(passed, ["270 mm", "510 mm"]);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -555,9 +555,9 @@ fn a_link_passes_a_mass_a_volume_and_an_area_in_the_parameters_unit() {
     assert_eq!(set["parameters"]["fill"], json!({"expression": "2 ml", "value": 2000.0}), "{set}");
     assert_eq!(set["parameters"]["patch"], json!({"expression": "150 mm²", "value": 150.0}), "{set}");
     let link = s.doc.links.values().next().unwrap();
-    assert_eq!(link.parameter_values["load"], "1.5 kg");
-    assert_eq!(link.parameter_values["fill"], "2000 mm³");
-    assert_eq!(link.parameter_values["patch"], "150 mm²");
+    assert_eq!(link.parameters["load"], "1.5 kg");
+    assert_eq!(link.parameters["fill"], "2000 mm³");
+    assert_eq!(link.parameters["patch"], "150 mm²");
     // A length does not set a mass.
     let refused = fails(&mut s, "component.link_parameters", json!({"component": "Part", "set": {"load": "12 mm"}}));
     assert!(refused.contains("mass"), "{refused}");
@@ -700,13 +700,13 @@ fn renaming_a_parameter_carries_the_links_that_use_it() {
     let mut s = driven_assembly(&part);
     run(&mut s, "component.link_parameters", json!({"component": "Plate", "set": {"h": "lift"}}));
     run(&mut s, "parameters.rename", json!({"name": "lift", "new_name": "height"}));
-    assert_eq!(s.doc.links.values().next().unwrap().parameters.get("h").map(String::as_str), Some("height"));
+    assert_eq!(s.doc.links.values().next().unwrap().parameter_expressions.get("h").map(String::as_str), Some("height"));
     let changed = run(&mut s, "parameters.change", json!({"name": "height", "expression": "7 mm"}));
     assert_eq!(changed["linked"], json!(["Plate"]));
     assert!((volume(&mut s) - 1400.0).abs() < 1e-6);
     // The rename form of parameters.change too.
     run(&mut s, "parameters.change", json!({"name": "height", "new_name": "rise"}));
-    assert_eq!(s.doc.links.values().next().unwrap().parameters.get("h").map(String::as_str), Some("rise"));
+    assert_eq!(s.doc.links.values().next().unwrap().parameter_expressions.get("h").map(String::as_str), Some("rise"));
     let users = run(&mut s, "parameters.users", json!({"name": "rise"}));
     assert!(users.to_string().contains("\"parameter\":\"h\""), "{users}");
     let refused = fails(&mut s, "parameters.change", json!({"delete": "rise"}));
@@ -718,12 +718,12 @@ fn renaming_a_parameter_carries_the_links_that_use_it() {
     run(&mut named, "component.insert_design", json!({"path": part, "name": "Plate", "by_name": true}));
     assert!((volume(&mut named) - 2200.0).abs() < 1e-6);
     run(&mut named, "parameters.rename", json!({"name": "h", "new_name": "plate_h"}));
-    assert_eq!(named.doc.links.values().next().unwrap().parameters.get("h").map(String::as_str), Some("plate_h"));
+    assert_eq!(named.doc.links.values().next().unwrap().parameter_expressions.get("h").map(String::as_str), Some("plate_h"));
     run(&mut named, "parameters.change", json!({"name": "plate_h", "expression": "4 mm"}));
     assert!((volume(&mut named) - 800.0).abs() < 1e-6);
     run(&mut named, "edit.undo", json!({}));
     run(&mut named, "edit.undo", json!({}));
-    assert!(named.doc.links.values().next().unwrap().parameters.is_empty(), "Undo takes the rename back from the link too");
+    assert!(named.doc.links.values().next().unwrap().parameter_expressions.is_empty(), "Undo takes the rename back from the link too");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -746,7 +746,7 @@ fn renaming_a_parameter_to_a_name_the_linked_design_has_changes_no_linked_part()
     assert!((volume(&mut s) - 2200.0).abs() < 1e-6, "{}", volume(&mut s));
     run(&mut s, "parameters.rename", json!({"name": "h", "new_name": "w"}));
     let link = s.doc.links.values().next().unwrap();
-    assert_eq!(link.parameters.get("h").map(String::as_str), Some("w"));
+    assert_eq!(link.parameter_expressions.get("h").map(String::as_str), Some("w"));
     assert!(link.parameters_kept.contains("w"), "the plate's own `w` is kept");
     assert!((volume(&mut s) - 2200.0).abs() < 1e-6, "renamed: {}", volume(&mut s));
     run(&mut s, "parameters.change", json!({"name": "w", "expression": "12 mm"}));
@@ -754,7 +754,7 @@ fn renaming_a_parameter_to_a_name_the_linked_design_has_changes_no_linked_part()
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
     let link = s.doc.links.values().next().unwrap();
-    assert!(link.parameters.is_empty() && link.parameters_kept.is_empty(), "Undo takes the rename back from the link too");
+    assert!(link.parameter_expressions.is_empty() && link.parameters_kept.is_empty(), "Undo takes the rename back from the link too");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -883,10 +883,10 @@ fn a_link_back_to_a_design_passing_it_values_is_a_loop() {
     std::fs::copy(&aside, &a).unwrap();
     let mut sa = Session::default();
     run(&mut sa, "doc.open", json!({"path": a}));
-    let before = sa.doc.links.values().next().unwrap().parameter_values.clone();
+    let before = sa.doc.links.values().next().unwrap().parameters.clone();
     let changed = run(&mut sa, "parameters.change", json!({"name": "h", "expression": "7 mm"}));
     assert!(changed.get("linked").is_none(), "{changed}");
-    assert_eq!(sa.doc.links.values().next().unwrap().parameter_values, before, "B keeps the values its bodies have");
+    assert_eq!(sa.doc.links.values().next().unwrap().parameters, before, "B keeps the values its bodies have");
     let warnings = changed["link_warnings"].to_string();
     assert!(warnings.contains("B keeps its bodies: in ") && warnings.contains("A keeps its bodies"), "{changed}");
     assert!(warnings.contains("links back") && warnings.contains("a.sc → b.sc → a.sc"), "{changed}");
@@ -1150,7 +1150,7 @@ fn placements(s: &Session) -> Value {
             let name = s.doc.components.iter().find(|c| c.id == *comp).unwrap().name.clone();
             let volume: f64 =
                 world.bodies.iter().filter(|b| b.feature == link.feature).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
-            (name, json!({"volume": (volume * 1000.0).round() / 1000.0, "values": link.parameter_values}))
+            (name, json!({"volume": (volume * 1000.0).round() / 1000.0, "values": link.parameters}))
         })
         .collect::<serde_json::Map<_, _>>()
         .into()
@@ -1462,7 +1462,7 @@ fn a_feature_edit_or_a_rename_that_changes_what_a_link_passes_drives_it() {
     assert_eq!(placements(&s)["Plate"]["volume"], json!(2400.0));
     run(&mut s, "timeline.edit", json!({"feature": post, "set": {"height": 7}}));
     assert_eq!(placements(&s)["Plate"]["volume"], json!(1400.0), "the plate follows the post's height");
-    assert_eq!(s.doc.links.values().next().unwrap().parameter_values.get("h").map(String::as_str), Some("7 mm"));
+    assert_eq!(s.doc.links.values().next().unwrap().parameters.get("h").map(String::as_str), Some("7 mm"));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(placements(&s)["Plate"]["volume"], json!(2400.0), "one undo step takes both back");
 
@@ -1474,7 +1474,7 @@ fn a_feature_edit_or_a_rename_that_changes_what_a_link_passes_drives_it() {
     assert_eq!(placements(&named)["Plate"]["volume"], json!(1600.0), "renamed to `h`, it is passed at once");
     run(&mut named, "edit.undo", json!({}));
     assert_eq!(placements(&named)["Plate"]["volume"], json!(1000.0));
-    assert!(named.doc.links.values().next().unwrap().parameter_values.is_empty());
+    assert!(named.doc.links.values().next().unwrap().parameters.is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
 

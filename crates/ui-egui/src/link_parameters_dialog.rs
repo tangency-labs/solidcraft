@@ -661,12 +661,12 @@ pub fn passed(app: &SolveApp) -> Vec<String> {
     let doc = &app.session.doc;
     let mut lines = Vec::new();
     for (component, link) in &doc.links {
-        if !link.parameters_by_name && link.parameters.is_empty() {
+        if !link.parameters_by_name && link.parameter_expressions.is_empty() {
             continue;
         }
         let name = doc.components.iter().find(|c| c.id == *component).map_or_else(|| component.to_string(), |c| c.name.clone());
-        for (parameter, value) in &link.parameter_values {
-            let expression = link.parameters.get(parameter).map_or(parameter.as_str(), String::as_str);
+        for (parameter, value) in &link.parameters {
+            let expression = link.parameter_expressions.get(parameter).map_or(parameter.as_str(), String::as_str);
             lines.push(solidcraft_ui_text::format(
                 "ui.link_parameters.passed_row",
                 &[("expression", expression), ("component", &name), ("parameter", parameter), ("value", &shown(value))],
@@ -696,13 +696,13 @@ const TOOLTIP_VALUES: usize = 8;
 /// The Browser's tooltip lines for a placement of `component`, when its link passes values: the
 /// link's own expressions first, then the values it takes by name, then what it keeps.
 pub fn tooltip(doc: &solidcraft_engine::doc::Document, component: u64) -> Option<String> {
-    let link = doc.links.get(&component).filter(|l| l.parameters_by_name || !l.parameters.is_empty())?;
+    let link = doc.links.get(&component).filter(|l| l.parameters_by_name || !l.parameter_expressions.is_empty())?;
     // A link by name that matches no name passes nothing: no badge and no empty list.
-    if link.parameter_values.is_empty() && link.parameters_kept.is_empty() {
+    if link.parameters.is_empty() && link.parameters_kept.is_empty() {
         return None;
     }
     let mut lines: Vec<String> = Vec::new();
-    let (own, named): (Vec<_>, Vec<_>) = link.parameter_values.iter().partition(|(name, _)| link.parameters.contains_key(*name));
+    let (own, named): (Vec<_>, Vec<_>) = link.parameters.iter().partition(|(name, _)| link.parameter_expressions.contains_key(*name));
     for (parameter, value) in own.into_iter().chain(named) {
         lines.push(format!("{parameter} = {}", shown(value)));
     }

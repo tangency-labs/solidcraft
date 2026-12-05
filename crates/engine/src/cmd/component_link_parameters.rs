@@ -2,7 +2,7 @@
 //!
 //! A link can set user parameters of its design, each an expression over this design's
 //! parameters (`DesignLink::parameters`). The linked bodies are the design's with those values,
-//! and the link keeps the values it last gave (`DesignLink::parameter_values`, each as text in the
+//! and the link keeps the values it last gave (`DesignLink::parameters`, each as text in the
 //! parameter's own unit). After any value edit ([`Session::settle_value_edit`]), and after any
 //! other edit that changes what a link is passed ([`follow_command`]: a feature input an
 //! expression reads, a rename), [`drive_links`] works each expression out again; a link whose
@@ -428,7 +428,7 @@ fn settable(doc: &solidcraft_doc::Document, param: &solidcraft_doc::Param) -> bo
 /// `reset`: the design was just put back to its file's ([`reset_source`]) and is not evaluated
 /// for it yet.
 fn drive_source(source: &mut Source, shown: &str, link: &DesignLink, strict: bool, host: &Host, reset: bool) -> Result<Drove> {
-    let parameters = &link.parameters;
+    let parameters = &link.parameter_expressions;
     let kept = &link.parameters_kept;
     if strict {
         let doc = &source.session.doc;
@@ -528,7 +528,7 @@ fn live_bodies(source: &Source, shown: &str) -> Result<Linked> {
 
 /// Whether `link` sets any of its design's parameters.
 pub(super) fn drives(link: &DesignLink) -> bool {
-    link.parameters_by_name || !link.parameters.is_empty()
+    link.parameters_by_name || !link.parameter_expressions.is_empty()
 }
 
 /// The bodies `link` gives in `s` from the file's `bytes`: driven by its parameters when it sets
@@ -621,7 +621,7 @@ fn link_inputs(doc: &solidcraft_doc::Document) -> u64 {
     let links: Vec<_> = doc
         .links
         .iter()
-        .map(|(c, l)| (*c, &l.path, &l.file_sha256, l.configuration, &l.parameters, l.parameters_by_name, &l.parameters_kept, &l.parameter_values))
+        .map(|(c, l)| (*c, &l.path, &l.file_sha256, l.configuration, &l.parameter_expressions, l.parameters_by_name, &l.parameters_kept, &l.parameters))
         .collect();
     digest(&(doc.units.as_str(), params, links))
 }
@@ -703,9 +703,9 @@ fn new_match(s: &Session, comp: u64, link: &DesignLink, host: &Host) -> bool {
         && settable_names(s, comp, link).is_some_and(|names| {
             names.iter().any(|(name, kind, unit)| {
                 host.user.contains(name)
-                    && !link.parameters.contains_key(name)
+                    && !link.parameter_expressions.contains_key(name)
                     && !link.parameters_kept.contains(name)
-                    && !link.parameter_values.contains_key(name)
+                    && !link.parameters.contains_key(name)
                     && host.named(name, *kind, unit).is_ok()
             })
         })
@@ -720,12 +720,12 @@ fn component_name(s: &Session, comp: u64) -> String {
 /// this design no longer has, counts as changed. Why not, when one of its own expressions no
 /// longer works out.
 fn values_changed(host: &Host, link: &DesignLink) -> std::result::Result<bool, String> {
-    if link.parameters.keys().any(|n| !link.parameter_values.contains_key(n)) {
+    if link.parameter_expressions.keys().any(|n| !link.parameters.contains_key(n)) {
         return Ok(true);
     }
-    for (name, before) in &link.parameter_values {
+    for (name, before) in &link.parameters {
         let (unit, kind) = stored_unit(before);
-        let explicit = link.parameters.get(name);
+        let explicit = link.parameter_expressions.get(name);
         let e = match explicit {
             Some(e) => e.as_str(),
             None if link.parameters_by_name => name.as_str(),
@@ -876,7 +876,7 @@ fn drive_links_here(s: &mut Session) -> Result<HeldReads> {
         held.reads.push(take_bodies(s, comp, &cname, &file, &link, linked)?.1);
         held.properties.push((comp, properties));
         if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-            kept.parameter_values = applied;
+            kept.parameters = applied;
             kept.parameter_units = units;
         }
         note_driven(cname);
@@ -924,12 +924,12 @@ pub(crate) fn follow_command(s: &mut Session) -> Result<(Vec<String>, Vec<String
 
 /// What `link` sets, for a reply: its own expressions, and the parameters it set by name.
 pub(super) fn listed(link: &DesignLink) -> BTreeMap<String, LinkedParameter> {
-    let value = |name: &str| link.parameter_values.get(name).and_then(|t| reported(t));
-    let own = link.parameters.iter().map(|(name, e)| (name.clone(), LinkedParameter { expression: e.clone(), value: value(name), by_name: false }));
+    let value = |name: &str| link.parameters.get(name).and_then(|t| reported(t));
+    let own = link.parameter_expressions.iter().map(|(name, e)| (name.clone(), LinkedParameter { expression: e.clone(), value: value(name), by_name: false }));
     let named = link
-        .parameter_values
+        .parameters
         .keys()
-        .filter(|name| link.parameters_by_name && !link.parameters.contains_key(*name))
+        .filter(|name| link.parameters_by_name && !link.parameter_expressions.contains_key(*name))
         .map(|name| (name.clone(), LinkedParameter { expression: name.clone(), value: value(name), by_name: true }));
     own.chain(named).collect()
 }
@@ -1003,12 +1003,12 @@ pub(super) fn requested(cmd: &str, p: &Value) -> Result<DesignLink> {
     }
     let parameters_kept = kept_of(cmd, p)?.unwrap_or_default();
     check_kept(cmd, &parameters, &parameters_kept)?;
-    Ok(DesignLink { parameters, parameters_by_name: by_name_of(cmd, p)?.unwrap_or(false), parameters_kept, ..Default::default() })
+    Ok(DesignLink { parameter_expressions: parameters, parameters_by_name: by_name_of(cmd, p)?.unwrap_or(false), parameters_kept, ..Default::default() })
 }
 
 /// Whether `a` and `b` pass their design the same values.
 pub(super) fn same_drive(a: &DesignLink, b: &DesignLink) -> bool {
-    a.parameters == b.parameters && a.parameters_by_name == b.parameters_by_name && a.parameters_kept == b.parameters_kept
+    a.parameter_expressions == b.parameter_expressions && a.parameters_by_name == b.parameters_by_name && a.parameters_kept == b.parameters_kept
 }
 
 /// Whether `link` can be passed values: only a link to a design file can. A linked STEP file and a file an
@@ -1069,7 +1069,7 @@ pub(super) fn link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => &empty,
         Some(set) => set.as_object().ok_or_else(|| bad(cmd, "`set` must be an object of parameter name: expression or null"))?,
     };
-    let mut parameters = link.parameters.clone();
+    let mut parameters = link.parameter_expressions.clone();
     for (name, e) in set {
         let name = name.trim();
         if name.is_empty() {
@@ -1098,17 +1098,17 @@ pub(super) fn link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
             ),
         ));
     }
-    let next = DesignLink { parameters, parameters_by_name: by_name.unwrap_or(link.parameters_by_name), parameters_kept: kept, ..link.clone() };
+    let next = DesignLink { parameter_expressions: parameters, parameters_by_name: by_name.unwrap_or(link.parameters_by_name), parameters_kept: kept, ..link.clone() };
     let (linked, applied, units) = link_bodies(s, &next, &file, &bytes, selected_configuration(&link), true).map_err(|e| bad(cmd, e.to_string()))?;
     if changed {
         // The settings work with the file as it is now: Update Links takes it in with them, as
         // it takes in any change to the file (the drive it makes again is the one just made,
         // kept open). Its warnings come with this reply.
         if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-            kept.parameters = next.parameters;
+            kept.parameter_expressions = next.parameter_expressions;
             kept.parameters_by_name = next.parameters_by_name;
             kept.parameters_kept = next.parameters_kept;
-            kept.parameter_values = applied;
+            kept.parameters = applied;
             kept.parameter_units = units;
         }
         let updated = super::update_links(s, &json!({"component": comp})).map_err(|e| bad(cmd, format!("{cname}: {e}")))?;
@@ -1134,10 +1134,10 @@ pub(super) fn link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
     let properties = linked.4.clone();
     let (geometry_changed, _read) = take_bodies(s, comp, &cname, &file, &link, linked)?;
     if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-        kept.parameters = next.parameters;
+        kept.parameter_expressions = next.parameter_expressions;
         kept.parameters_by_name = next.parameters_by_name;
         kept.parameters_kept = next.parameters_kept;
-        kept.parameter_values = applied;
+        kept.parameters = applied;
         kept.parameter_units = units;
         // The bytes these bodies came from: a link made before links kept them (none recorded)
         // knows from now on when its file changes, so no later edit takes in a change unasked.
@@ -1225,7 +1225,7 @@ pub(super) fn design_parameters(s: &mut Session, p: &Value) -> Result<Value> {
             file: file.display().to_string(),
             parameters,
             by_name: link.parameters_by_name,
-            set: link.parameters,
+            set: link.parameter_expressions,
             keep: link.parameters_kept.into_iter().collect(),
             changed,
             param_warnings: Vec::new(),

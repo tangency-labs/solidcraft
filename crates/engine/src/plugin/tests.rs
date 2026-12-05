@@ -1986,7 +1986,7 @@ mod native {
             let reply = f.run(&mut s).unwrap();
             if granted {
                 assert_eq!(volumes(&s), (900.0, 1800.0), "the plate follows the post's last height: {reply}");
-                assert_eq!(s.doc.links.values().next().unwrap().parameter_values.get("h").map(String::as_str), Some("9 mm"));
+                assert_eq!(s.doc.links.values().next().unwrap().parameters.get("h").map(String::as_str), Some("9 mm"));
             } else {
                 assert_eq!(volumes(&s), (900.0, 2400.0), "the plate is never read: it keeps its bodies: {reply}");
                 assert!(reply.to_string().contains("Plate keeps its bodies"), "the run says so: {reply}");
@@ -2049,7 +2049,7 @@ mod native {
                 .filter(|b| b.feature == link.feature)
                 .map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume)
                 .sum();
-            (volume.round(), link.parameter_values.get("h").cloned())
+            (volume.round(), link.parameters.get("h").cloned())
         };
         let reply = f.run(&mut s).unwrap();
         assert_eq!(s.doc.links.len(), 1, "the plugin opened the design: {reply}");

@@ -3349,7 +3349,7 @@ fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         file_sha256: Some(read),
         importer: record,
         tree: structure.then(solidcraft_doc::LinkTree::default),
-        parameter_values: applied,
+        parameters: applied,
         parameter_units: units,
         ..drive
     };
@@ -4338,7 +4338,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                         if !same_bytes {
                             kept.file_sha256 = Some(sha256);
                         }
-                        kept.parameter_values = applied;
+                        kept.parameters = applied;
                         kept.parameter_units = units;
                     }
                     let mut ctx = ApplyContext {
@@ -5594,7 +5594,7 @@ fn relink_placement(
     let old_mesh_bodies = old_mesh_feature.map(|id| linked_body_entries(s, id)).unwrap_or_default();
     // The placement takes the values its link passed with it: a design that takes them is
     // driven as before, and one that can't is refused (nothing changes).
-    insert["parameters"] = json!(link.parameters);
+    insert["parameters"] = json!(link.parameter_expressions);
     insert["by_name"] = json!(link.parameters_by_name);
     insert["keep"] = json!(link.parameters_kept);
     let made = insert_design(s, &insert)?;
@@ -5964,7 +5964,7 @@ fn take_design(
             configuration_identity: configuration.and_then(|c| c.identity),
             inherited,
             source_names: source_names.clone(),
-            parameter_values: applied,
+            parameters: applied,
             parameter_units: units,
             ..link.clone()
         },
