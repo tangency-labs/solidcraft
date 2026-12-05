@@ -19,6 +19,10 @@ TRIANGLE_BYTES = 144
 NODE_BYTES = 32
 
 
+class CandidateBudgetExceeded(Unresolved):
+    """Conservative work stopped without proving a miss or returning a prefix."""
+
+
 @dataclass(frozen=True)
 class CandidatePacket:
     revision: str
@@ -123,14 +127,14 @@ class CertifiedBvh:
             idx=stack.pop()
             visited+=1
             if visited>max_nodes:
-                raise Unresolved("BVH node budget exhausted; no candidate packet")
+                raise CandidateBudgetExceeded("BVH node budget exhausted; no candidate packet")
             box=self._box[idx]
             if not intersects_box(ray,box[:3],box[4:7],end):
                 continue
             start,count=int(self._raw[idx,3]),int(self._raw[idx,7])
             if count:
                 if len(result)+count>max_candidates:
-                    raise Unresolved("BVH candidate budget exhausted; no candidate packet")
+                    raise CandidateBudgetExceeded("BVH candidate budget exhausted; no candidate packet")
                 result.extend(range(start,start+count))
             else:
                 stack.extend((start+1,start))

@@ -296,3 +296,10 @@ full intersection sets from 186 queries against independent all-geometry
 scans, including 32 new perturbed directions and eight exclusive endpoints.
 Native integration, throughput and individual production tile receipts
 remain pending.
+
+CPU fallback queue status: the typed readback codec and bounded lease
+dispatcher are verified against 86 retained/holdout rays. A stale worker
+cannot publish into a later camera/tile, and budget exhaustion is a retry
+rather than a miss. Native GPU emission, authenticated same-submission
+readbacks and resuming wavefront shading remain open. No project, release,
+film or default renderer change follows from this host-side pass.

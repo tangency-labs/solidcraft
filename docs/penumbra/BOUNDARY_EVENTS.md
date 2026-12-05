@@ -1155,3 +1155,31 @@ shader or a shipping scheduler connection. A real submission must export
 its immutable BVH and geometry identity, enqueue the deferred ray, and
 validate the corresponding output receipt before continuing. Bonded
 co-hits still require separate optical authority.
+
+### Bounded deferred-ray queue and readback boundary
+
+The host reference now leases an immutable BVH and camera for each native
+job/tile epoch. It binds each exterior request to the sampled pixel, sample
+and bounce, and keeps the original scene lease until an in-flight worker
+has actually returned. A late or forged claim, duplicate address, foreign
+geometry/medium or changed camera cannot publish to a different tile.
+Capacity and completed-address history are bounded; exact traversal
+budget exhaustion requests a retry, never a miss.
+
+The readback decoder has a fixed 168-byte little-endian exterior-ray
+record and validates both the geometry and camera digests, the complete
+job scope, finite origin high/low and direction words, and the optional
+exclusive endpoint. It refuses untyped medium or source authority. The
+decoder and submit gate both check the lease, including a rotation between
+those operations. It does not yet authenticate that a physical GPU queue
+compaction and its readback belong to that same submission.
+
+This path processed 54 actual retained deferrals and 32 newly perturbed
+directions through the wire format and exact BVH resolver, issuing outcomes
+in reverse of request order. All 86 returned to their original request:
+55 qualified hits and 31 correct refusals. An old captured worker released
+its lease without publishing after a simulated camera/tile rollover. The
+wire bytes in this test were assembled from captured F32 lanes on the host;
+the production WGSL producer and continuation resubmission are not wired.
+The 155 boundary tests include cancellation, in-flight worker release,
+duplicate delivery, out-of-budget retry and expiry.
