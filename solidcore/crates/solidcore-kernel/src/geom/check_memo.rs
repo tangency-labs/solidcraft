@@ -198,8 +198,7 @@ pub(crate) fn salt(k: &Kernel, level: u8, stitched: bool) -> Option<ContentId> {
     d.tag(0x5A17);
     d.hashed(&level);
     d.bool(stitched);
-    // the kernel inputs are plain numbers and flags; their derived form writes every one
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.content(&mut d);
     d.f64(k.blend_net_tolerance.get());
     Some(d.finish())
 }

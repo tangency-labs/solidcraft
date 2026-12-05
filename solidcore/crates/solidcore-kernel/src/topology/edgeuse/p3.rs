@@ -593,8 +593,7 @@ fn uv_drop_key(
     let face_zone_tol = surface.face_zone_tol_3d().ok()?;
     let mut d = Digest::new();
     d.tag(0x0D_0C_0A_7E);
-    // the kernel inputs are plain numbers and flags; their derived form writes every one
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.content(&mut d);
     d.f64(k.blend_net_tolerance.get());
     d.f64(context_xsect_tol_3d(k, None, SmallTopoType::NormalSize));
     d.f64(approx_tol_3d(k, SmallTopoType::NormalSize));
@@ -628,8 +627,7 @@ fn fit_gap_edge_digest(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Digest>
     let xsect_tol = context_xsect_tol_3d(k, None, SmallTopoType::NormalSize);
     let mut d = Digest::new();
     d.tag(0xF17_6A9);
-    // the kernel inputs are plain numbers and flags; their derived form writes every one
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.content(&mut d);
     d.f64(k.blend_net_tolerance.get());
     d.f64(xsect_tol);
     if edge.interval.content(&mut d).is_none() {

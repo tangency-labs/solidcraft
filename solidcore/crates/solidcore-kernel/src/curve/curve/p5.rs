@@ -401,6 +401,59 @@ pub(crate) struct CurveMemoKey {
 }
 
 impl CurveMemoKey {
+    /// Writes the key into `d`, every field bit for bit: the tolerances, the context
+    /// scalars and flags, every upstream fix by its place in [`crate::kernel::UpstreamFixes::NAMES`],
+    /// and the owner zone tolerance. Two keys write the same words exactly when they are
+    /// equal ([`PartialEq`] compares the same fields). The memos' digests take it in place of
+    /// the key's derived `Debug` text, which formatted every float of it on each lookup.
+    pub(crate) fn content(&self, d: &mut crate::geom::content::Digest) {
+        let Self {
+            tolerances,
+            context_bits,
+            context_flags,
+            fixes,
+            owner_zone_tol_bits,
+        } = self;
+        let crate::kernel::Tolerances {
+            zone_tol_3d,
+            xsect_tol_3d,
+            approx_tol_3d,
+            ang_tol_deg,
+            tol_gap_gain,
+            model_size_estimate,
+            large_small_size_ratio,
+        } = *tolerances;
+        d.tag(0xC0_4E_7A);
+        for x in [
+            zone_tol_3d,
+            xsect_tol_3d,
+            approx_tol_3d,
+            ang_tol_deg,
+            tol_gap_gain,
+            model_size_estimate,
+            large_small_size_ratio,
+        ] {
+            d.f64(x);
+        }
+        for &bits in context_bits {
+            d.u64(bits);
+        }
+        for &flag in context_flags {
+            d.bool(flag);
+        }
+        d.usize(crate::kernel::UpstreamFixes::NAMES.len());
+        for (_, on) in fixes.flags() {
+            d.bool(on);
+        }
+        match owner_zone_tol_bits {
+            Some(bits) => {
+                d.bool(true);
+                d.u64(*bits);
+            }
+            None => d.bool(false),
+        }
+    }
+
     /// The key of a build of `curve` under `k` with the owner zone tolerance
     /// `zone_tol_3d`, or `None` when the build must not be memoised: the memo is off,
     /// or the curve is not a pure value ([`memo_pure`]). The owner itself is not an
@@ -2921,6 +2974,37 @@ mod tests {
     use crate::geom::local_solve_nd::EvalNFunctions;
     use crate::nurbs::b_spline_curve::NurbCircleParam;
     use crate::nurbs::nurbs_crv::allocate_nurb_curve;
+
+    /// A memo key's digest words follow its value: equal keys write the same words, and a
+    /// key that differs in one tolerance, a context flag or the owner zone tolerance writes
+    /// others (the memos read the key through these words, not its `Debug` text).
+    #[test]
+    fn memo_key_content_follows_the_key() {
+        use crate::geom::content::Digest;
+        let digest = |key: &CurveMemoKey| {
+            let mut d = Digest::new();
+            key.content(&mut d);
+            d.finish()
+        };
+        let k = Kernel::default();
+        let key = CurveMemoKey::of_kernel(&k).unwrap();
+        assert_eq!(digest(&key), digest(&CurveMemoKey::of_kernel(&k).unwrap()));
+        let mut tighter = Kernel::default();
+        tighter.tolerances.approx_tol_3d *= 0.5;
+        let other = CurveMemoKey::of_kernel(&tighter).unwrap();
+        assert_ne!(key, other);
+        assert_ne!(digest(&key), digest(&other));
+        let flag = CurveMemoKey {
+            context_flags: [!key.context_flags[0]],
+            ..key
+        };
+        assert_ne!(digest(&key), digest(&flag));
+        let owned = CurveMemoKey {
+            owner_zone_tol_bits: Some(1.0e-5_f64.to_bits()),
+            ..key
+        };
+        assert_ne!(digest(&key), digest(&owned));
+    }
 
     /// A degree 1 B-spline from `a` to `b`.
     fn bseg(a: [f64; 3], b: [f64; 3]) -> Curve {
