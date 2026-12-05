@@ -63,7 +63,7 @@ pub(super) fn face_normal_world(s: &Session, p: Vec3) -> Option<Vec3> {
 }
 
 /// Is the face at `p` of `body` (any body when `None`) planar (`None`: no face there)?
-pub(super) fn face_is_planar_in(s: &Session, p: Vec3, body: Option<&str>) -> Option<bool> {
+pub(super) fn face_is_planar(s: &Session, p: Vec3, body: Option<&str>) -> Option<bool> {
     let (m, f, d, _) = face_at_in(s, p, body).ok().flatten()?;
     if !near_face(&m, d) {
         return None;
