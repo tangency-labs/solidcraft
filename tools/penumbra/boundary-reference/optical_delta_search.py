@@ -5,7 +5,7 @@ assert that it enumerated *all* valid paths through a curved piece. Receiver
 and source are exterior free points. A production surface receiver would
 supply an independently owned previous hit instead of guessing its origin.
 """
-from collections import defaultdict,deque
+from collections import OrderedDict,defaultdict,deque
 from dataclasses import dataclass
 from fractions import Fraction as Q
 from itertools import islice
@@ -92,6 +92,7 @@ class OpticalFacetIndex:
         self.faces=tuple(sorted(layout.owned_triangles(owner),key=_key))
         if not self.faces or any(t.material!="dielectric" for t in self.faces):
             raise Unresolved("candidate occurrence is not one glass shell")
+        self._light_scouts=OrderedDict()
         edge_map=defaultdict(list)
         for t in self.faces:
             for local in range(3):
@@ -108,11 +109,13 @@ class OpticalFacetIndex:
             adj[b.primitive,j]=a
         self.neighbor=adj
 
-    def _targets(self,opposite,directions):
+    def _facet_targets(self,directions):
         indices=np.linspace(0,len(self.faces)-1,num=min(len(self.faces),directions),dtype=int)
-        centers=(tuple(sum(row)/3 for row in zip(*self.faces[i].vertices,strict=True))
-                 for i in indices)
-        return (opposite,*centers)
+        return tuple(tuple(sum(row)/3 for row in zip(*self.faces[i].vertices,strict=True))
+                     for i in indices)
+
+    def _targets(self,opposite,directions):
+        return (opposite,*self._facet_targets(directions))
 
     def seeds(self,layout,origin,opposite,directions):
         # Direct ray first; fallback aims at a bounded stable sampling of
@@ -132,7 +135,7 @@ class OpticalFacetIndex:
                 visible.setdefault(t.primitive,t)
         return tuple(visible.values())
 
-    def _batched_scouts(self,origin,opposite,ior,directions):
+    def _batched_legs(self,origin,ior,targets):
         # A cheap non-authoritative proposal from one owner's facets. The
         # exact full-BVH verifier below still rejects blockers, wrong turns,
         # missing ownership and ties. No float tolerance here admits a path.
@@ -166,10 +169,8 @@ class OpticalFacetIndex:
             inside=eta*ray+(eta*incidence-np.sqrt(np.maximum(0.,discriminant)))[:,None]*normal
             return inside,(incidence>0.)&(discriminant>0.)
 
-        target=np.asarray(self._targets(opposite,directions),dtype=float)
+        target=np.asarray(targets,dtype=float)
         origin=np.asarray(origin,dtype=float)
-        endpoint=np.asarray(opposite,dtype=float)
-        scored={}
         for i in range(0,len(target),64):
             d=target[i:i+64]-origin
             lengths=np.linalg.norm(d,axis=1)
@@ -190,21 +191,42 @@ class OpticalFacetIndex:
                 continue
             y=x+t[:,None]*bent
             outward,live=refract(bent,-normals[second],ior)
-            delta=endpoint-y
+            yield first[live],second[live],y[live],outward[live]
+
+    def _batched_scouts(self,origin,opposite,ior,directions,*,reuse_light=False):
+        if not 1<=directions<=8192:
+            raise ValueError("invalid optical scout budget")
+        endpoint=np.asarray(opposite,dtype=float)
+        if reuse_light:
+            # One request-specific straight ray plus reusable geometric
+            # scouts. Never cache miss scores or an accepted connection:
+            # both depend on the exact receiver and its visibility.
+            key=qvec(origin),float(ior),directions
+            if key not in self._light_scouts:
+                self._light_scouts[key]=tuple(self._batched_legs(origin,ior,self._facet_targets(directions)))
+                if len(self._light_scouts)>8:
+                    self._light_scouts.popitem(last=False)
+            self._light_scouts.move_to_end(key)
+            batches=(*self._batched_legs(origin,ior,(opposite,)),*self._light_scouts[key])
+        else:
+            batches=self._batched_legs(origin,ior,self._targets(opposite,directions))
+        scored={}
+        for first,second,exits,outward in batches:
+            delta=endpoint-exits
             depth=np.einsum("mi,mi->m",delta,outward)
             dist=np.linalg.norm(delta-depth[:,None]*outward,axis=1)
-            for a,b,miss in zip(first[live&(depth>0.)],second[live&(depth>0.)],
-                                dist[live&(depth>0.)],strict=True):
+            live=depth>0.
+            for a,b,miss in zip(first[live],second[live],dist[live],strict=True):
                 key=int(a),int(b)
                 if key not in scored or miss<scored[key][0]:
                     scored[key]=(float(miss),self.faces[a],self.faces[b])
         return tuple(sorted(scored.values(),key=lambda row:(row[0],_key(row[1]),_key(row[2]))))
 
-    def transported_seeds(self,layout,origin,opposite,ior,directions):
+    def transported_seeds(self,layout,origin,opposite,ior,directions,*,reuse_light=False):
         """Shoot refracted scout rays and rank the facet pairs by miss
         distance to the true opposite endpoint. These are only seeds."""
         if len(self.faces)>256:
-            return self._batched_scouts(origin,opposite,ior,directions)
+            return self._batched_scouts(origin,opposite,ior,directions,reuse_light=reuse_light)
         scored={}
         endpoint=np.asarray(opposite,dtype=float)
         for target in self._targets(opposite,directions):
@@ -262,7 +284,7 @@ def discover(layout,index,receiver,source,ior,*,max_pairs=220,directions=32,maxi
     forward=index.transported_seeds(layout,a,b,ior,directions)
     # For offline qualification callers may explicitly enlarge the light
     # scouts independently of the direct-ray pair budget.
-    reverse=index.transported_seeds(layout,b,a,ior,scouts)
+    reverse=index.transported_seeds(layout,b,a,ior,scouts,reuse_light=True)
     both=(*forward,*((miss,y,x) for miss,x,y in reverse))
     ranked=sorted(both,key=lambda row:(row[0],_key(row[1]),_key(row[2])))
     roots=deque([*((x,y) for _,x,y in ranked),*straight])

@@ -1,5 +1,6 @@
 """Bounded automatic candidate discovery, not a manually nominated pair."""
 import unittest
+from unittest.mock import patch
 import numpy as np
 
 from boundary import Unresolved
@@ -68,6 +69,23 @@ class OpticalDiscoveryTests(unittest.TestCase):
         blocked=fixture(blocker_at=0.)
         idx=OpticalFacetIndex(blocked,1)
         self.assertFalse(discover(blocked,idx,self.a,self.b,1.54,scouts=300).connections)
+
+    def test_fixed_light_scouts_reuse_transport_not_receiver_scores(self):
+        for reverse in [False,True]:
+            idx=OpticalFacetIndex(fixture(reverse),1)
+            targets=[self.a, (2.1,1.3,-9.), (1.2,-4.,-7.), (2.8,-1.7,-8.)]
+            uncached=[idx._batched_scouts(self.b,t,1.54,64) for t in targets]
+            with patch.object(idx,"_batched_legs",wraps=idx._batched_legs) as batches:
+                reused=[idx._batched_scouts(self.b,t,1.54,64,reuse_light=True) for t in targets]
+                self.assertEqual(len(targets)+1,batches.call_count)
+                self.assertEqual(1,len(idx._light_scouts))
+                for lhs,rhs in zip(uncached,reused,strict=True):
+                    self.assertTrue(lhs)
+                    self.assertEqual([(a,b) for _,a,b in lhs],[(a,b) for _,a,b in rhs])
+                    np.testing.assert_array_equal([m for m,_,_ in lhs],[m for m,_,_ in rhs])
+                for i in range(10):
+                    idx._batched_scouts((i+.3,2.1,8.5),self.a,1.54,64,reuse_light=True)
+                self.assertEqual(8,len(idx._light_scouts))
 
     def test_stale_adjacency_cannot_supply_candidates(self):
         old=OpticalFacetIndex(fixture(),1)

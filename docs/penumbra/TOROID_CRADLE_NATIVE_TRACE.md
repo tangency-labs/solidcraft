@@ -472,3 +472,19 @@ a practical next step is a pre-shade candidate stage with bounded
 submissions, reusable facet-pair candidates, and per-receiver exact
 verification. A missed candidate must not be interpreted as physical
 occlusion or a production estimate of zero caustic energy.
+
+The 512-scout experiment passes the analytic slab, curved receiver, two
+opaque screens and off-cone spot controls on Radeon and llvmpipe (maximum
+mean linear RGB slab error 1.38e-8). The same retained probe lights all
+6,336 pixels on each adapter; body-order reversal is byte-identical
+within each adapter, not between different adapters.
+
+The offline reference now reuses only the fixed light-to-glass scout
+legs. Its per-facet-index LRU holds eight light/IOR/budget entries; the
+receiver-directed ray, endpoint scores, Snell solve and exact visibility
+remain per receiver. No cached entry certifies an optical connection.
+On the retained 5,120-facet toroid, six receivers at 1,024 scouts each
+produce exactly the same ordered pairs and scores in both BVH orders.
+Transport and ranking take 0.44–0.45 s cached vs 2.37–2.56 s uncached
+(5.45–5.72× for this CPU stage, not a render speedup). Boundary suite:
+310 passed, one skipped.
