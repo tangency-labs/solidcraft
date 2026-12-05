@@ -60,7 +60,8 @@ fn name(app: &solidcraft_ui_egui::SolveApp, paused: bool) -> String {
 }
 
 /// The page for the short `jobs` and the `long` ones (by button number), each named by `label`;
-/// a job `runs` false for is unavailable.
+/// a job `runs` false for is unavailable. A long job that is its key's short job again gets no
+/// mark: a long press does the same as a short one, as with no long job.
 fn page_of(
     jobs: &BTreeMap<u8, ButtonJob>,
     long: &BTreeMap<u8, ButtonJob>,
@@ -82,7 +83,9 @@ fn page_of(
             .collect()
     };
     let tiles = tiles_of(jobs);
-    let long = tiles_of(long);
+    let own: BTreeMap<u8, ButtonJob> =
+        long.iter().filter(|&(number, job)| jobs.get(number) != Some(job)).map(|(&number, job)| (number, job.clone())).collect();
+    let long = tiles_of(&own);
     unavailable.sort();
     unavailable.dedup();
     Page { name, tiles, long, unavailable }
@@ -256,14 +259,19 @@ mod tests {
     fn a_long_job_marks_its_key_and_joins_the_catalogue() {
         let line = solidcraft_engine::find_command("sketch.line").expect("the line command");
         let page = page_of(
-            &jobs(&[("1", ButtonJob::Settings)]),
-            &jobs(&[("1", ButtonJob::View("top".into())), ("3", ButtonJob::Command(line.id.into())), ("t", ButtonJob::View("bottom".into()))]),
+            &jobs(&[("1", ButtonJob::Settings), ("2", ButtonJob::View("front".into()))]),
+            &jobs(&[
+                ("1", ButtonJob::View("top".into())),
+                ("2", ButtonJob::View("front".into())),
+                ("3", ButtonJob::Command(line.id.into())),
+                ("t", ButtonJob::View("bottom".into())),
+            ]),
             label,
             |_| true,
             "Buttons".into(),
         );
         let keys: Vec<u8> = page.long.iter().map(|tile| tile.key).collect();
-        assert_eq!(keys, [1, 3], "only keys 1 to 12, also one without a short job");
+        assert_eq!(keys, [1, 3], "only keys 1 to 12, also one without a short job, not one that repeats its short job");
         assert_eq!(page.long[1].icon, Some(line.icon).filter(|icon| !icon.is_empty()));
         let lines: Vec<String> = messages(&page).iter().map(smed_client::to_line).collect();
         let commands = lines.iter().find(|line| line.contains(r#""type":"set_commands""#)).expect("the catalogue");
@@ -271,7 +279,7 @@ mod tests {
         assert!(!commands.contains("view.bottom"), "the T key has no tile: {commands}");
         assert_eq!(
             smed_client::to_line(&environments(&page)).trim_end(),
-            r#"{"type":"set_environments","environments":[{"id":"buttons","name":"Buttons","keys":{"1":"settings"},"long_keys":{"1":"view.top","3":"sketch.line"}}]}"#
+            r#"{"type":"set_environments","environments":[{"id":"buttons","name":"Buttons","keys":{"1":"settings","2":"view.front"},"long_keys":{"1":"view.top","3":"sketch.line"}}]}"#
         );
     }
 
