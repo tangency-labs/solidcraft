@@ -14,8 +14,8 @@ fn weld_dialog_done_creates_one_graphic_and_undo_removes_it() {
     h.step(&json!({"click":{"handle":"dialog:action:pick_geometry"}})).unwrap();
     h.frames(2);
     let d = h.app.dialog.as_mut().expect("Weld starts as a real dialog");
-    assert!(d.inputs.is_empty());
-    assert!(d.error.is_none(), "clicking an unavailable picker must not generate a validation error");
+    assert_eq!(d.inputs.len(), 1, "the faces, edges and vertices picked in the view are the weld's picks");
+    assert!(d.error.is_none(), "clicking the picker must not generate a validation error");
 
     assert!(matches!(d.kind, Kind::Weld(_)));
     d.confirm = true;
@@ -24,6 +24,38 @@ fn weld_dialog_done_creates_one_graphic_and_undo_removes_it() {
     assert_eq!(h.app.session.doc.welds.len(), 1);
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(h.app.session.doc.welds.is_empty());
+}
+
+#[test]
+fn weld_picks_in_the_view_are_saved_as_references_and_edit_brings_them_back() {
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let face = Sel::Face { body: "Body 1".into(), index: 2, point: solidcore_record::Vec3::new(1.0, 2.0, 3.0) };
+    let edge = Sel::Edge { body: "Body 2".into(), index: 5, point: solidcore_record::Vec3::new(4.0, 5.0, 6.0) };
+    d.inputs[0].items = vec![face.clone(), edge];
+    chips(&mut d, false);
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!(state.panel.picks.line.len(), 2, "a fillet shows its picks as chips, in pick order");
+    let p = request(&d).unwrap();
+    assert_eq!(p["picks"]["line"][0], json!({"face":[1.0,2.0,3.0],"body":"Body 1","index":2}));
+    assert_eq!(p["picks"]["line"][1], json!({"edge":[4.0,5.0,6.0],"body":"Body 2","index":5}));
+    assert!(p.get("replace").is_none());
+    // A chip removed in the panel drops its pick.
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.picks.line.remove(1);
+    chips(&mut d, true);
+    assert_eq!(d.inputs[0].items, vec![face.clone()]);
+    // Edit Weld opens the panel on the weld with its picks and replaces it on OK.
+    app.run("weld.create", json!({"weld_type":"spot","size":{"d":"7 mm"}})).unwrap();
+    let id = app.session.doc.welds[0].id;
+    edit(&mut app, id);
+    let d = app.dialog.as_ref().expect("Edit Weld opens the Weld panel");
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!(state.editing, Some(id));
+    assert_eq!(state.panel.weld_type, crate::weld_panel::WeldType::Spot);
+    assert_eq!(state.panel.size.d, "7");
+    assert_eq!(state.panel.number, "W1");
+    assert_eq!(request(d).unwrap()["replace"], id);
 }
 
 #[test]

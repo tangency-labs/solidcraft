@@ -144,6 +144,8 @@ use std::collections::BTreeMap;
 pub struct WeldCreateParams {
     /// Type id: fillet, butt, edge, plug, spot, seam, stud, surfacing or tack.
     pub weld_type: String,
+    /// The weld this one replaces (Edit Weld), keeping its identity and number.
+    pub replace: Option<u64>,
     /// Symbol convention: iso2553_2019_a (default), iso2553_2019_b or aws_a2_4_2020.
     pub symbol_standard: Option<String>,
     /// Butt groove: square, v (default), bevel, u, j, y, hy, x or k.

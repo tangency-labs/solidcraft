@@ -87,7 +87,7 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
     });
 }
 
-fn picks(state: &mut WeldPanelState) -> &mut Vec<String> {
+pub(crate) fn picks(state: &mut WeldPanelState) -> &mut Vec<String> {
     if state.weld_type == WeldType::Butt {
         return &mut state.picks.groove;
     }

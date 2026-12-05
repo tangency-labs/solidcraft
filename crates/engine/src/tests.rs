@@ -135,9 +135,44 @@ mod weld_tests {
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
         let body = s.model.state().bodies[0].name.clone();
-        s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"edge":[0,0,0],"body":body,"index":0}]}})).unwrap();
+        // A valid index passes the index check; a lone box's edge is then refused by the build.
+        let refused = s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"edge":[0,0,0],"body":body,"index":0}]}})).unwrap_err();
+        assert!(!refused.to_string().contains("index does not exist"), "{refused}");
         let before = s.doc.clone();
         assert!(s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"edge":[0,0,0],"body":body,"index":999999}]}})).is_err());
+        assert_eq!(s.doc, before);
+    }
+    #[test]
+    fn weld_whose_bead_cannot_be_built_is_refused_and_not_saved() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
+        let body = s.model.state().bodies[0].name.clone();
+        let before = s.doc.clone();
+        // A lone box's outside edge is no joint: there is nothing to weld.
+        let refused = s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"edge":[10,10,10],"body":body,"index":0}]}}));
+        assert!(matches!(refused, Err(EngineError::BadParams { .. })), "{refused:?}");
+        assert_eq!(s.doc, before);
+        // A weld without picks is a symbol only, saved as before.
+        s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap();
+        assert_eq!(s.doc.welds.len(), 1);
+        let world = s.world_state().unwrap();
+        assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &world), "a symbol only draws no bead");
+    }
+    #[test]
+    fn weld_edit_replaces_the_weld_keeping_its_identity_and_number() {
+        let mut s = Session::default();
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":3}})).unwrap();
+        s.execute("weld.create", &json!({"weld_type":"spot"})).unwrap();
+        let (id, number) = (s.doc.welds[0].id, s.doc.welds[0].number);
+        let reply = s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":5},"replace":id})).unwrap();
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["number"], format!("W{number}"));
+        assert_eq!(s.doc.welds.len(), 2);
+        assert_eq!(s.doc.welds[0].settings.size["a"], 5.);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.welds[0].settings.size["a"], 3.);
+        let before = s.doc.clone();
+        assert!(s.execute("weld.create", &json!({"weld_type":"fillet","replace":999_999})).is_err());
         assert_eq!(s.doc, before);
     }
 }

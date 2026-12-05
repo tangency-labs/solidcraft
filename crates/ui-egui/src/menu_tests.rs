@@ -2602,6 +2602,7 @@ fn every_context_target_has_identified_icon_rows_including_submenus() {
         Target::Canvas { id: 1 },
         Target::Section { plane: 1 },
         Target::Analysis,
+        Target::Weld { id: 1 },
         Target::Folder { component: 0, folder: "bodies".into(), scope: "c0".into() },
         Target::Timeline { feature },
     ] {

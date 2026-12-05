@@ -1,4 +1,5 @@
-//! Weld graphics: saved and undoable, with no timeline feature or body.
+//! Welds: saved and undoable, with no timeline feature or body; the view draws their beads
+//! ([`crate::weld_beads`]).
 use super::CommandSpec;
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted};
@@ -12,7 +13,7 @@ const DELETE: TypedContract<WeldDeleteParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.create", "Weld", crate::checked!("weld.create", create)).begins_edit()
         .at("WELDMENTS", "CREATE").icon("weld").contract(&CREATE).output(output_schema_for::<WeldCreated>)
-        .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack; size?: type-specific {a,z,z1,z2,h,s,d,w,t,l,e: length expr; n: positive integer}; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020; groove?, penetration?, root?, tack_mode?: names; root_gap?: length; add_fillet?: bool; ends?, spot_look?, reference_plane?: names; symbol?: settings symbol → id, number"),
+        .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack; replace?: weld id an edit replaces; size?: type-specific {a,z,z1,z2,h,s,d,w,t,l,e: length expr; n: positive integer}; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020; groove?, penetration?, root?, tack_mode?: names; root_gap?: length; add_fillet?: bool; ends?, spot_look?, reference_plane?: names; symbol?: settings symbol → id, number"),
     CommandSpec::new("weld.delete", "Delete Weld", crate::checked!("weld.delete", delete))
         .icon("delete").contract(&DELETE).output(output_schema_for::<WeldDeleted>).params("id: weld graphic identity → deleted"),
 ];
@@ -32,6 +33,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Optional null has the same meaning as omission in the contract.
     raw.retain(|_, v| !v.is_null());
+    let replace = raw.remove("replace").and_then(|v| v.as_u64());
     if let Some(picks) = raw.get_mut("picks") {
         let groups = picks.as_object_mut().ok_or_else(|| bad(CMD, "picks must be grouped lists"))?;
         let mut total = 0usize;
@@ -130,6 +132,21 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
+    }
+    // A weld placed on the model must build: one whose bead cannot is refused, never saved. A weld
+    // without picks is a symbol only.
+    if settings.picks.values().any(|group| !group.is_empty()) {
+        let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
+        let parts: Vec<(&str, &solidcraft_doc::kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+        crate::weld_beads::build(&settings, &parts).map_err(|why| bad(CMD, why))?;
+    }
+    if let Some(old) = replace {
+        let at = s.doc.welds.iter().position(|w| w.id == old).ok_or_else(|| bad(CMD, "the weld to replace does not exist"))?;
+        let weld = &mut s.doc_mut().welds[at];
+        (weld.settings, weld.symbol) = (settings, symbol);
+        let (id, number) = (weld.id, weld.number);
+        return serde_json::to_value(WeldCreated { id, number: format!("W{number}"), param_warnings: Vec::new() })
+            .map_err(|e| bad(CMD, e.to_string()));
     }
     if s.doc.welds.len() >= MAX_WELDS {
         return Err(bad(CMD, "too many weld graphics"));

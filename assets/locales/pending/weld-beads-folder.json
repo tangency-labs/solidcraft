@@ -1,0 +1,9 @@
+{
+  "en": {
+    "ui.weld.edit": "Edit Weld",
+    "ui.weld.pick.edge": "{body} · edge {index}",
+    "ui.weld.pick.face": "{body} · face {index}",
+    "ui.weld.pick_in_view": "Click the faces, edges or vertices in the view; they show here in the order clicked",
+    "ui.welds": "Welds"
+  }
+}

@@ -371,6 +371,8 @@ pub struct TreeState {
     /// Rows opened by the user: read for rows that start closed. A row opened or closed by hand
     /// is written to both sets ([`set_open`]), so it keeps its state whichever way it starts.
     pub expanded: BTreeSet<String>,
+    /// The weld selected in the Welds folder: its row clicked, or its bead clicked in the view.
+    pub selected_weld: Option<u64>,
     /// Scroll to this body's row (by the name it has in the world, which tells the placements
     /// of a part apart): Find in Browser, and a body picked in the viewport while the Browser
     /// follows the 3D view (#3005). [`find_in_tree`] opens the rows above it.
@@ -2335,6 +2337,7 @@ fn component_rows_inner(
         if !searching {
             point_clouds::rows(app, rows, d, acts);
             analysis_rows(app, rows, d, acts);
+            weld_rows(app, rows, d, acts);
         }
     }
     for (slot, folder) in root.folders.iter_mut().zip(["bodies", "sketches", "construction"]) {
@@ -3041,6 +3044,84 @@ pub fn view_items(app: &SolveApp, name: &str) -> Vec<Item> {
 /// the others or hide it, a double-click to edit it, a slow second click to rename it and a menu
 /// to delete it; then a row per plane of the section that is no saved section (a temporary one,
 /// or made from a face's Section View), with its eye, double-click and menu (#822).
+/// The Welds folder: every weld of the design ("W1 Fillet"), its eye showing or hiding its beads
+/// (display only, not saved), a double click opening it in the Weld panel, a right click its
+/// menu. A weld whose bead cannot be built shows why.
+fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
+    if app.session.doc.welds.is_empty() {
+        return;
+    }
+    let folder_hidden = app.session.welds_folder_hidden();
+    let key = "welds";
+    let start_open = rows_start_open(app);
+    let open = is_open(app, key, start_open);
+    let r = node_row(
+        rows,
+        Spec { key, ..Default::default() },
+        Row { depth, fold: Some(open), eye: Some(!folder_hidden), icon: "folder", label: "Welds", dim: folder_hidden, ..Default::default() },
+    );
+    if r.fold || r.clicked {
+        toggle(app, key, start_open);
+    }
+    if r.eye {
+        app.session.set_welds_folder_hidden(!folder_hidden);
+    }
+    if !open {
+        return;
+    }
+    let welds: Vec<(u64, String)> = app
+        .session
+        .doc
+        .welds
+        .iter()
+        .map(|w| (w.id, format!("{} {}", w.name(), crate::i18n::tr_dyn(&format!("ui.weld.type.{}", w.settings.weld_type)))))
+        .collect();
+    for (id, label) in welds {
+        let shown = !app.session.weld_hidden(id);
+        let problem = app.session.weld_problem(id);
+        let row_key = format!("weld:{id}");
+        let r = node_row(
+            rows,
+            Spec { key: &row_key, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                eye: Some(shown),
+                icon: "weld",
+                label: &label,
+                name: true,
+                dim: !shown || folder_hidden,
+                selected: app.tree.selected_weld == Some(id),
+                tip: problem.as_deref(),
+                status: problem.as_ref().map(|_| Status::Warning),
+                ..Default::default()
+            },
+        );
+        if r.eye {
+            app.session.set_weld_hidden(id, shown);
+        }
+        if r.clicked {
+            app.tree.selected_weld = Some(id);
+        }
+        if r.double {
+            crate::dialogs_weld::edit(app, id);
+        }
+        if let Some(p) = r.secondary {
+            acts.menu = Some((p, Target::Weld { id }));
+        }
+    }
+}
+
+/// A weld's menu in the Welds folder.
+pub fn weld_items(_app: &SolveApp, id: u64) -> Vec<Item> {
+    vec![
+        Item::action("ui.weldEdit", "Edit Weld", "weld").with(json!({ "weld": id })),
+        Item::sep(),
+        Item::action("ui.weldVisible", "Show/Hide", "eye").key("V").with(json!({ "weld": id })),
+        Item::sep(),
+        Item::action("ui.weldDelete", "Delete", "delete").with(json!({ "weld": id })),
+    ]
+}
+
 fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
     let mut planes: Vec<(solidcraft_engine::SectionPlane, bool)> =
         app.session.section.iter().map(|c| (*c, true)).chain(app.session.section_hidden.iter().map(|c| (*c, false))).collect();
