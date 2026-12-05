@@ -1675,14 +1675,16 @@ pub fn is_loopuse_side_in_surface(
 /// The box of loop `l` in its face's surface parameters: the union of the tight boxes of its
 /// first loop use's edge uses' UV trim curves (made where the face has none yet), each the
 /// trim's 3D box's first two coordinates. `None` when a trim curve can't be made or bounded
-/// (an upstream status), or the box isn't finite with some width both ways.
+/// (an operation failure, [`SolidError::is_operation_failure`]), or the box isn't finite with
+/// some width both ways.
 ///
 /// # Errors
 ///
-/// Those of the loop and edge use lookups, other than an upstream status.
+/// Those of the loop and edge use lookups, and any error of making or bounding a trim curve
+/// that is not an operation failure.
 pub fn loop_uv_span(k: &Kernel, b: &mut Brep, l: LoopId) -> Result<Option<Extent2d>> {
     use crate::topology::edgeuse::p3::get_or_create_uv_trim_curve;
-    let upstream = |e: &SolidError| e.sm_status().is_some();
+    let upstream = SolidError::is_operation_failure;
     let (lu, _) = loop_loopuses(b, l)?;
     let mut span: Option<Extent2d> = None;
     for eu in eu1::loopuse_edgeuses(b, lu)? {

@@ -2019,13 +2019,13 @@ fn gap_histogram() -> Vec<u64> {
     vec![0; GAPSIZE_BUCKET_CNT]
 }
 
-/// Drops an upstream status the caller ignores; [`SolidError::Unported`],
-/// [`SolidError::InvalidInput`] (null pointers upstream dereferences) and
-/// [`SolidError::NotFound`] propagate.
+/// Drops a failed routine ([`SolidError::is_failed_routine`]) or an NLib failure, which the
+/// caller ignores; [`SolidError::Unported`], [`SolidError::InvalidInput`] (null pointers
+/// upstream dereferences) and [`SolidError::NotFound`] propagate.
 fn ignore_status(r: Result<()>) -> Result<()> {
     match r {
         Ok(()) => Ok(()),
-        Err(e) if e.upstream_status().is_some() || e.is_nurbs_failure() => Ok(()),
+        Err(e) if e.is_failed_routine() || e.is_nurbs_failure() => Ok(()),
         Err(e) => Err(e),
     }
 }
