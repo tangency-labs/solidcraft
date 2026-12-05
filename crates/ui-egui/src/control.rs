@@ -2102,7 +2102,7 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
     if app.ready_to_quit() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
-    ok(json!({"quitting": app.quit_requested, "asking": app.docs.closing.is_some()}))
+    ok(json!({"quitting": app.quit_requested, "asking": app.docs.closing.is_some() || app.docs.closing_busy.is_some()}))
 }
 
 /// `ui.camera`: the viewport's orbit camera (`target`, `yaw`, `pitch`, `roll` in radians,
@@ -4046,6 +4046,24 @@ pub(crate) mod tests {
             assert_eq!(h.app.cam, before, "positioning a selection drag must not inherit {modifier} motion");
             assert!(!h.ctx.input(|i| i.pointer.any_down()));
         }
+    }
+
+    /// A `ui.drag` keeps its keys until its last button comes up: a tapped chord button
+    /// (`chord_tap`) letting go first doesn't turn a Shift+middle orbit into a pan (#14589).
+    #[test]
+    fn a_drag_keeps_its_keys_after_its_tapped_chord_button_comes_up() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.settle();
+        crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("fusion"));
+        h.app.preferences.nav_drag_keeps_mode = false;
+        let before = h.app.cam;
+        h.call("ui.drag", json!({"x0":640,"y0":400,"x1":760,"y1":400,"button":"middle","shift":true,"chord_tap":"right","steps":10}));
+        h.frames(5);
+        let after = h.app.cam;
+        assert!((after.yaw - before.yaw).abs() > 1e-4, "Shift+middle still orbits after the tap: {before:?} -> {after:?}");
+        assert!(!h.ctx.input(|i| i.pointer.any_down()));
     }
 
     #[test]
