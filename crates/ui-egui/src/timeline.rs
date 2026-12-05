@@ -376,6 +376,13 @@ pub(crate) fn profile_sketch_tip(app: &SolveApp, sketch: u64) -> Option<String> 
     Some(tr!("browser.edit_profile_sketch_of", sketch = &name))
 }
 
+/// The features built from `sketch` (its profiles, paths or points), in timeline order (#20405).
+/// Read from the features' inputs, with no evaluation, so it is quick on a long history; unlike
+/// Dependents, it doesn't say what else would fail without the sketch.
+pub(crate) fn sketch_users(app: &SolveApp, sketch: u64) -> Vec<u64> {
+    app.session.doc.features.iter().filter(|f| f.id != sketch && f.kind.input_sketches().contains(&sketch)).map(|f| f.id).collect()
+}
+
 /// An Edit Profile Sketch entry that names its sketch on hover. A reason the entry is off, set
 /// after this, takes the hover's place.
 pub(crate) fn naming_profile_sketch(app: &SolveApp, item: Item, sketch: Option<u64>) -> Item {
@@ -394,6 +401,8 @@ pub(crate) fn edit_label(kind: TimelineKind) -> (&'static str, &'static str) {
 pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
     match k {
         FeatureKind::Sketch { .. } => "sketch",
+        // A cut reads apart from a join in History (#16273).
+        FeatureKind::Extrude { operation: solidcraft_engine::doc::Operation::Cut, .. } => "extrude_cut",
         FeatureKind::Extrude { .. } => "extrude",
         FeatureKind::SurfaceExtrude { .. } => "surface_extrude",
         FeatureKind::Unstitch { .. } => "surface_unstitch",
@@ -465,6 +474,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::BoundingSolid { .. } => "bounding_solid",
         FeatureKind::Pipe { .. } => "pipe",
         FeatureKind::FrameEndCap { .. } => "end_cap",
+        FeatureKind::FrameEndPlate { .. } => "end_plate",
         FeatureKind::FrameGusset { .. } => "gusset",
         FeatureKind::FrameMember { .. } => "frame_member",
         FeatureKind::FrameCope { .. } => "frame_cope",
@@ -728,10 +738,12 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         v.push(rule.one(Item::action("ui.editFeature", edit, icon).with(json!({ "feature": id }))));
     }
     if matches!(feature.kind, FeatureKind::Sketch { .. }) {
-        let redefine =
-            crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id }).into_iter().filter(|item| item.id == "ui.redefineSketch");
-        // The sketch's own menu already has the rule on it.
-        v.extend(redefine);
+        // Redefine Sketch Plane and the sketch's own colour (#18115), from the sketch's own menu,
+        // which already has the rule on it.
+        let from_sketch = crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id })
+            .into_iter()
+            .filter(|item| item.id == "ui.redefineSketch" || item.id == "sketch.set_color");
+        v.extend(from_sketch);
     }
     if let Some(sketch) = TimelineKind::of(&feature.kind).profile_sketch() {
         let item = Item::action("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({ "sketch": sketch.0 }));
@@ -761,8 +773,11 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     v.push(rule.one(Item::action("timeline.roll_to", "Roll History Marker Here", "rollback").with(json!({ "feature": id }))));
     // What every selected feature made, under the rule.
     let find = if rule.many { json!({ "features": targets }) } else { json!({ "feature": id }) };
+    v.push(Item::action("ui.findBrowser", "Find in Browser", "list").with(find));
+    if !rule.many {
+        v.extend(transfer_items(&feature.kind, id));
+    }
     v.extend([
-        Item::action("ui.findBrowser", "Find in Browser", "list").with(find),
         Item::sep(),
         Item::action("timeline.copy", "Copy", "copy").with(json!({ "features": targets })),
         Item::action("timeline.paste", "Paste", "paste").with(json!({})).on_if(!app.session.clipboard.is_empty()),
@@ -815,23 +830,56 @@ pub(crate) fn result_index(results: &[solidcraft_engine::doc::FeatureResult]) ->
 /// then its error and its warning, each labelled.
 pub(crate) fn status_tip(name: &str, ty: &str, error: Option<&str>, warning: Option<&str>) -> StatusTip {
     let line = |key: &str, message: &str| solidcraft_ui_text::format(key, &[("message", &crate::i18n::tr_diagnostic(message))]);
+    let display_name = crate::i18n::tr_name(name);
     StatusTip {
-        head: format!("{name}  ({ty})"),
+        head: format!("{display_name}  ({ty})"),
         error: error.map(|error| line("timeline.feature_error", error)),
         warning: warning.map(|warning| line("timeline.feature_warning", warning)),
         tail: String::new(),
     }
 }
 
+/// What a body transfer does, in words (#26732): the bodies it moves and the components it moves
+/// them from and to, by name, as `timeline.inspect` gives only their ids. `None` for any other
+/// feature.
+pub(crate) fn transfer_tip(doc: &Document, kind: &FeatureKind) -> Option<String> {
+    let FeatureKind::BodyTransfer { bodies, from, to, .. } = kind else { return None };
+    let component = |id: u64| {
+        if id == 0 {
+            return tr!("timeline.body_transfer_design").to_string();
+        }
+        doc.components.iter().find(|c| c.id == id).map_or_else(|| id.to_string(), |c| crate::i18n::tr_name(&c.name))
+    };
+    let bodies = bodies.iter().map(|b| crate::i18n::tr_name(&b.0)).collect::<Vec<_>>().join(", ");
+    let (from, to) = (component(*from), component(*to));
+    Some(solidcraft_ui_text::format("timeline.body_transfer_moves", &[("bodies", &bodies), ("from", &from), ("to", &to)]))
+}
+
+/// A body transfer's menu items, in the History and in the Browser (#26732): Find in Browser for
+/// the component it took its bodies from (none for the design itself, whose row is always open),
+/// and Find in Timeline for the features that built them, which sit in that component's history.
+/// None for any other feature.
+pub(crate) fn transfer_items(kind: &FeatureKind, id: u64) -> Vec<Item> {
+    let FeatureKind::BodyTransfer { from, .. } = kind else { return Vec::new() };
+    let mut v = Vec::new();
+    if *from != 0 {
+        v.push(Item::action("ui.findBrowser", "Find Source Component in Browser", "list").with(json!({ "component": from })));
+    }
+    v.push(Item::action("ui.findTimeline", "Find Body Features in Timeline", "rollback").with(json!({ "transfer": id })));
+    v
+}
+
 /// A feature's tooltip in the bottom and the left History: its name and type, its error and
-/// warning, then why a rolled-back feature isn't shown, a sketch's state, the time it took and
-/// the edit hint. Both Histories show this one, so the two stay identical (#14027).
+/// warning, then why a rolled-back feature isn't shown, what a body transfer moves, a sketch's
+/// state, the time it took and the edit hint. Both Histories show this one, so the two stay
+/// identical (#14027).
 pub(crate) fn feature_tooltip(
     name: &str,
     ty: &str,
     result: Option<&FeatureResult>,
     rolled: bool,
     sketch_state: Option<crate::sketch_state::SketchState>,
+    transfer: Option<String>,
 ) -> StatusTip {
     // The type as a user reads it, translated, without the programmatic `Feature` suffix: a
     // user sees "Fillet", not "FilletFeature".
@@ -845,7 +893,12 @@ pub(crate) fn feature_tooltip(
     if rolled {
         lines.push(tr!("timeline.feature_rolled_back").to_string());
     }
+    lines.extend(transfer);
     lines.extend(sketch_state.map(|state| state.text()));
+    if let Some(distance) = result.and_then(FeatureResult::hole_start_distance) {
+        let distance = format!("{distance:.6}");
+        lines.push(solidcraft_ui_text::format("timeline.hole_start_moved", &[("distance", distance.trim_end_matches('0').trim_end_matches('.'))]));
+    }
     lines.extend(result.map(|r| format!("{:.1} ms", r.ms)));
     lines.push(tr!("timeline.feature_hint").to_string());
     StatusTip { tail: lines.join("\n"), ..feature_status_tip(name, kind, result) }
@@ -958,12 +1011,24 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
 /// ([`import_status`]), else how many warnings the reply has and the first of them. `None` without
 /// warnings. The desktop's open, the web's open and an insert all say it the same way.
 pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<String> {
+    use crate::i18n::LocaleNames as _;
+
     if reply.get("link_warning").is_some() {
         return None;
     }
+    // Both the report and the fallback are built from the thread's locale. The direct command
+    // paths (`open_path`, `insert_path_with`) call us outside the frame's language scope, so enter
+    // it here to keep every sentence in the app's language.
+    let _language = solidcraft_ui_text::scope(&app.preferences.language);
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     import_status(app, reply).or_else(|| {
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
-        Some(format!("imported with {} warning(s): {}", w.len(), w.first().and_then(Value::as_str).unwrap_or("")))
+        Some(tr!(
+            language,
+            "ui.import_warning_status",
+            count = &w.len().to_string(),
+            warning = &language.diagnostic(w.first().and_then(Value::as_str).unwrap_or(""))
+        ))
     })
 }
 
@@ -1671,11 +1736,13 @@ impl history_bar::Contents for BarSteps<'_> {
             let sketch_state = matches!(kind, TimelineKind::Sketch).then(|| sketch_states.get(*id)).flatten();
             let res = results.get(&app.session.model, at, *id);
             let rolled = i >= self.marker_view;
-            let tip = || feature_tooltip(name, ty, res, rolled, sketch_state);
+            let transfer = || app.session.doc.feature(*id).and_then(|f| transfer_tip(&app.session.doc, &f.kind));
+            let tip = || feature_tooltip(name, ty, res, rolled, sketch_state, transfer());
+            let display_name = crate::i18n::tr_name(name);
             let rect = s.step(&history_bar::Step {
                 id: *id,
                 slot: i,
-                label: name,
+                label: &display_name,
                 icon,
                 icon_accent: self.rows.accents.get(at).copied().flatten(),
                 state: history_bar::StepState {
@@ -1687,7 +1754,7 @@ impl history_bar::Contents for BarSteps<'_> {
                 },
                 error: res.is_some_and(|r| r.error.is_some()),
                 warning: res.is_some_and(has_warning),
-                ink: sketch_state.and_then(|state| state.ink(&t)),
+                ink: matches!(kind, TimelineKind::Sketch).then(|| crate::sketch_state::icon_ink(app, *id, sketch_state, &t)).flatten(),
                 tip: &tip,
                 handle: self.rows.handles.get(at),
             });
@@ -2198,9 +2265,30 @@ mod tests {
                 start_fraction: None,
                 follow_frame: true,
                 from_seed: true,
+                skip: Vec::new(),
+                skip_members: Vec::new(),
             },
         };
         assert_eq!(super::icon_of(&feature), solidcraft_engine::find_command("solid.pattern.path").unwrap().icon);
+    }
+
+    /// #16273: a cut Extrude has its own History icon, so it no longer reads as a join; a new
+    /// body, a join and an intersect keep the Extrude command's.
+    #[test]
+    fn a_cut_extrude_has_its_own_history_icon() {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        for (name, operation, distance) in [("Pad", "new", 10), ("Boss", "join", 5), ("Pocket", "cut", -3), ("Keep", "intersect", 8)] {
+            h.app.run("solid.extrude", json!({"sketch": "Base", "distance": distance, "operation": operation, "name": name})).unwrap();
+        }
+        let feature = |name: &str| h.app.session.doc.find_feature(name).unwrap();
+        let extrude = solidcraft_engine::find_command("solid.extrude").unwrap().icon;
+        assert_eq!(["Pad", "Boss", "Keep"].map(|name| super::icon_of(&feature(name).kind)), [extrude; 3]);
+        // The History bar reads the same icon for the row it draws.
+        assert_eq!(super::bar_feature(feature("Pocket")).2, "extrude_cut");
+        assert!(!crate::icon_svg::resolve("extrude_cut").placeholder);
     }
 
     #[test]
@@ -2215,12 +2303,12 @@ mod tests {
         assert!(!crate::icon_svg::resolve(icon).placeholder);
 
         let _en = solidcraft_ui_text::scope("en");
-        let en_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None);
+        let en_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None);
         assert!(en_tip.head.contains("Capture Position"), "en head: {:?}", en_tip.head);
         assert!(!en_tip.head.contains("CapturePositionFeature"), "en head: {:?}", en_tip.head);
 
         let _ja = solidcraft_ui_text::scope("ja");
-        let ja_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None);
+        let ja_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None);
         let ja_expected = solidcraft_ui_text::Locale::for_language("ja").text("cmd.component_capture_position");
         assert!(ja_tip.head.contains(ja_expected), "ja head: {:?}, expected: {ja_expected}", ja_tip.head);
     }
