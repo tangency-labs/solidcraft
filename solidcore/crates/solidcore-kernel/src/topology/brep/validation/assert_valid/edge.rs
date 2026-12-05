@@ -8,7 +8,7 @@
 //! | `edge` | `SmEdge::AssertValid` |
 //! | `assert_test_edge14` | `sm_AssertTestEdge14` |
 //! | `edgeuse` | `SmEdgeuse::AssertValid` |
-//! | `edge_ends`, `faces_tangent_at` (fork, WR-668) | the edge lookups of `sm_IsZeroSpeedTangentEnd` |
+//! | `edge_ends`, `faces_tangent_at` (fork, WR-668); `bounds_plane` (not in the fork, tangency-labs/solidcraft#26442) | the edge lookups of `sm_IsZeroSpeedTangentEnd` |
 //! | `tangent_sections::tangent_directions` (not upstream, #18639) | none: test 9's directions past the contact band of tangent planes and cylinders |
 //! | `curve`, `curve_in_walk` | the virtual `SmCurve::AssertValid` (`m_pCurve->AssertValid`, `m_pUVTrimCurve->AssertValid`; the compound and Hermite overrides are in `curves`) |
 //!
@@ -51,7 +51,7 @@ use crate::math::{rad_to_deg, Point3, EFF_ZERO, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::p3::{DerivedOverrides, EdgeEnds};
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{
@@ -260,7 +260,29 @@ pub(super) fn edge_ends(k: &Kernel, b: &Brep, e: EdgeId) -> Result<EdgeEnds> {
             faces_tangent_at(k, b, e, interval.min()),
             faces_tangent_at(k, b, e, interval.max()),
         ],
+        bounds_plane: bounds_plane(b, e)?,
     })
+}
+
+/// Not in the fork (tangency-labs/solidcraft#26442): whether a face of the edge `e`'s
+/// uses lies on a plane ([`EdgeEnds::bounds_plane`]).
+///
+/// # Errors
+///
+/// The arena lookups'.
+fn bounds_plane(b: &Brep, e: EdgeId) -> Result<bool> {
+    for &eu in &b.edge(e)?.edgeuses {
+        let Some(f) = eu1::face(b, eu)? else {
+            continue;
+        };
+        if matches!(
+            b.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::Plane(_))
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the faces of the edge `e`'s uses are tangent at its parameter `edge_end`:
