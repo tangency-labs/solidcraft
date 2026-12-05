@@ -2799,6 +2799,34 @@ fn activating_a_component_folds_the_others_when_the_preference_is_on() {
     assert!(fold_open(&h.app, &a_key, true) && fold_open(&h.app, &b_key, true));
 }
 
+/// Hidden Origin planes remain selectable as sketch supports from the Browser (#23316).
+#[test]
+fn origin_rows_pick_hidden_planes_for_create_sketch() {
+    use solidcraft_engine::doc::{FeatureKind, PlaneRef};
+
+    for plane in ["XY", "XZ", "YZ"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.set_origin_shown(false);
+        h.app.tree.expanded.insert("origin".into());
+        h.app.start("sketch.create");
+        h.frames(4);
+        assert!(!h.app.origin_shown(), "the support is picked while the Origin is hidden");
+        h.step(&json!({"click":{"handle":format!("row:{plane}")}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{plane}: the plane pick starts the sketch");
+        let sketch = h.app.session.active_sketch.expect("the Browser pick creates a sketch");
+        let FeatureKind::Sketch { plane: support, .. } = &h.app.session.doc.feature(sketch).unwrap().kind else {
+            panic!("not a sketch");
+        };
+        let support = match support {
+            PlaneRef::Flipped { base, .. } => base.as_ref(),
+            support => support,
+        };
+        assert_eq!(support, &PlaneRef::Origin { name: plane.into() }, "{plane}: uses its origin plane");
+    }
+}
+
 /// A pointer of `source` pressed at `at`, held still for `frames` frames, then lifted.
 fn hold(h: &mut Harness, source: crate::input_sources::Source, at: Pos2, frames: usize) {
     use crate::input_sources::{Phase, PointerEvent, PointerFrame};

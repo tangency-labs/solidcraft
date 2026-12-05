@@ -348,6 +348,11 @@ pub(crate) fn twist_radians(input: &egui::InputState) -> f64 {
 /// rolls instead, about the line of sight through that centre: the picture turns the way the
 /// fingers do, whichever way the view looks, and heading and pitch stay.
 pub(crate) fn twist_turn(app: &mut SolveApp, rect: Rect, radians: f64, hover: Option<Pos2>) {
+    let rolls = app.preferences.trackpad_twist_rolls;
+    twist_turn_styled(app, rect, radians, hover, rolls);
+}
+
+fn twist_turn_styled(app: &mut SolveApp, rect: Rect, radians: f64, hover: Option<Pos2>, rolls: bool) {
     if !radians.is_finite() {
         return;
     }
@@ -364,7 +369,7 @@ pub(crate) fn twist_turn(app: &mut SolveApp, rect: Rect, radians: f64, hover: Op
         }),
     };
     let keep = pivot.map(|p| (p, app.cam.frame_coords(p)));
-    if app.preferences.trackpad_twist_rolls {
+    if rolls {
         // `roll_by` turns the picture clockwise for a positive angle; the twist counts
         // counter-clockwise.
         app.cam.roll_by(-radians);
@@ -938,10 +943,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             }));
     app.viewport.mouse = hover.filter(|_| inside);
     // Sketch snap suppression is set once in `viewport::show` from preferences.
-    middle_double_click(app, ui, inside);
+    let middle_double = middle_double_click(app, ui, inside);
     // CATIA's middle click: the point under the pointer comes to the middle of the view, which is
     // also what the next orbit turns about. A double-click (Home or Fit) keeps its own meaning.
-    middle_click_recentre(app, ui, inside, rect);
+    middle_click_recentre(app, ui, inside, rect, middle_double);
     // The 3D mouse's motion this frame, with what this page's camera may do.
     if !app.viewport.card {
         device(app, rect, caps);
@@ -973,6 +978,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         });
     }
     let sources = TouchSources { ignore: &ignore, promote: &app.viewport.fingers.promote_now, holding: crate::select_other::holding(app) };
+    // Keep the pivot through lift, before the contact tracker resets its twist.
+    let touch_twisting = app.preferences.touch_twist_turns && app.viewport.touch.owned && app.viewport.touch.twist.turning;
     let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, sources);
 
     // ---- navigation ----
@@ -1092,7 +1099,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // That is checked before this frame's rotation: an idle window draws no frames in between, so
     // the first rotation of a new twist must not turn about the last twist's point.
     let (twist, now, pressed) = ui.input(|i| (twist_radians(i), i.time, i.pointer.any_pressed()));
-    if pressed || app.viewport.twist_last.is_none_or(|last| now - last > TWIST_PAUSE) {
+    // Touchscreen contacts end on lift, so their pivot survives a pause.
+    if pressed || !touch_twisting && app.viewport.twist_last.is_none_or(|last| now - last > TWIST_PAUSE) {
         app.viewport.twist_pivot = None;
         app.viewport.twist_last = None;
     }
@@ -1269,9 +1277,14 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // (zoom) instead of going back to the middle drag's own mode; pressing it again turns the view
     // again. The hand never lifts the middle button. Letting the middle button go ends it.
     let release = crate::prefs::nav_chord_release(app).filter(|_| middle);
+    // A tap pressed and let go between two frames is never seen held, only pressed: it latches too.
+    let tapped = ui.input(|i| {
+        (i.pointer.secondary_pressed() && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some())
+            || (i.pointer.primary_pressed() && crate::prefs::nav_chord(app, crate::prefs::NavButton::Left).is_some())
+    });
     if release.is_none() {
         app.viewport.chord_latched = false;
-    } else if chord.is_some() {
+    } else if chord.is_some() || tapped {
         app.viewport.chord_latched = true;
     }
     let chord = chord.or(release.filter(|_| app.viewport.chord_latched));
@@ -1347,6 +1360,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         }
     }
     if touch.active {
+        if app.preferences.touch_twist_turns && touch.rotation != 0.0 {
+            touch_twist_turn(app, rect, touch.rotation, touch.centre);
+            app.viewport.twist_last = Some(now);
+        }
         if touch.delta != egui::Vec2::ZERO || touch.zoom != 1.0 && touch.zoom > 0.0 {
             app.cancel_view_animation();
         }
@@ -1358,6 +1375,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         if touch.zoom.is_finite() && touch.zoom > 0.0 && touch.zoom != 1.0 {
             let anchor = zoom_anchor(app, rect, touch.centre, caps.orbit);
             zoom_in_view(app, f64::from(touch.zoom).powf(-crate::prefs::zoom_sign(app)), anchor);
+        }
+        if app.preferences.touch_twist_turns && touch.settle_twist {
+            touch_twist_finish(app, rect, touch.centre);
         }
     } else if let Some((mode, delta)) = motion {
         if app.viewport.nav_toggle == Some(mode) {
@@ -1861,7 +1881,8 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     }
     let pivot = if around_cursor {
         match app.preferences.orbit_around {
-            crate::prefs::OrbitAround::Origin => Some(Vec3::ZERO),
+            // A CATIA middle click's point overrides the origin, for the snap as for the turn.
+            crate::prefs::OrbitAround::Origin if centred_pivot(app).is_none() => Some(Vec3::ZERO),
             _ => app.viewport.orbit_pivot,
         }
     } else {
@@ -1922,8 +1943,9 @@ fn snap_orbit_with_pivot(app: &mut SolveApp, displayed: Camera, previous_free: O
 /// CATIA's middle click (#14589): the point under the pointer, or the middle of the bodies in view
 /// over empty space, comes to the middle of the view, and orbits turn about it from then on
 /// (`centred_pivot`). Only a click counts: a drag pans or turns, a middle press that a chord
-/// button joined is CATIA's turn or zoom, and the second click of a double-click is Fit's.
-fn middle_click_recentre(app: &mut SolveApp, ui: &egui::Ui, inside: bool, rect: Rect) {
+/// button joined is CATIA's turn or zoom, and the second click of a double-click is Fit's
+/// (`double`: [`middle_double_click`] took it; a left click then a middle click is no double).
+fn middle_click_recentre(app: &mut SolveApp, ui: &egui::Ui, inside: bool, rect: Rect, double: bool) {
     if !crate::prefs::middle_click_centres(app) {
         app.viewport.chord_press = false;
         return;
@@ -1931,13 +1953,12 @@ fn middle_click_recentre(app: &mut SolveApp, ui: &egui::Ui, inside: bool, rect: 
     // egui tells the click from a drag, as for the middle double-click: a press that any pointer
     // move took further than its click distance from where it went down, even one that came back,
     // or that was held too long, is a drag, and its release is no click.
-    let (pressed, released, clicked, pos, double) = ui.input(|i| {
+    let (pressed, released, clicked, pos) = ui.input(|i| {
         (
             i.pointer.button_pressed(egui::PointerButton::Middle),
             i.pointer.button_released(egui::PointerButton::Middle),
             i.pointer.button_clicked(egui::PointerButton::Middle),
             i.pointer.latest_pos(),
-            i.pointer.button_double_clicked(egui::PointerButton::Middle),
         )
     });
     if pressed {
@@ -1965,13 +1986,38 @@ fn middle_click_recentre(app: &mut SolveApp, ui: &egui::Ui, inside: bool, rect: 
     // `place` puts `pivot` at the given point of the camera's frame, whose origin is the middle
     // of the view: the point comes there with the distance unchanged.
     app.cam.place(pivot, Vec3::ZERO);
-    app.viewport.centred_pivot = Some(pivot);
+    set_centred_pivot(app, Some(pivot));
+}
+
+/// Whether the views' orientations are linked: their cameras turn together, so a CATIA middle
+/// click's point is the one they all turn about.
+fn orientation_linked(app: &SolveApp) -> bool {
+    use solidcraft_views::CameraLinkMode::{Both, Orientation};
+    app.docs.views.is_tiled() && matches!(app.docs.views.camera_link(), Orientation | Both)
+}
+
+/// Set, or with `None` drop, the point a CATIA middle click chose to turn about (#14589). Each
+/// view keeps its own; views whose orientations are linked share one.
+pub(crate) fn set_centred_pivot(app: &mut SolveApp, pivot: Option<Vec3>) {
+    app.viewport.centred_pivot = pivot;
+    if orientation_linked(app) {
+        app.viewport.linked_centred_pivot = pivot;
+    }
+}
+
+/// The point a CATIA middle click chose to turn about, if the preset centres on a middle click.
+pub(crate) fn centred_pivot(app: &SolveApp) -> Option<Vec3> {
+    if !crate::prefs::middle_click_centres(app) {
+        return None;
+    }
+    if orientation_linked(app) { app.viewport.linked_centred_pivot } else { app.viewport.centred_pivot }
 }
 
 /// A middle-button double-click goes Home (or fits, or nothing: Preferences › Navigation). Only
 /// clicks count: a press that moves (a pan or orbit drag) or is held is not one, and the two
-/// clicks must both be the middle button's, close together in time and place.
-pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, inside: bool) {
+/// clicks must both be the middle button's, close together in time and place. Returns whether
+/// this frame's middle click was such a double-click's second.
+pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, inside: bool) -> bool {
     use egui::PointerButton::Middle;
     let (double, releases, middle, other, dragging) = ui.input(|i| {
         (
@@ -1987,13 +2033,14 @@ pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, inside: boo
     let go = double && inside && !other && (app.viewport.middle_clicked || releases >= 2);
     app.viewport.middle_clicked = if other || dragging || go { false } else { middle || app.viewport.middle_clicked };
     if !go {
-        return;
+        return false;
     }
     match crate::prefs::MiddleDoubleClick::of(app) {
         crate::prefs::MiddleDoubleClick::Home => app.animate_view("home"),
         crate::prefs::MiddleDoubleClick::Fit => app.animate_fit_all(),
         crate::prefs::MiddleDoubleClick::Off => {}
     }
+    true
 }
 
 /// Orbit by pixel deltas about the configured centre: the view's centre (default, see
@@ -2082,7 +2129,7 @@ fn orbit_mark(app: &SolveApp, pivot: Option<Vec3>) -> Option<Vec3> {
 /// the same point.
 fn orbit_pivot(app: &SolveApp, rect: Rect, kept: KeptPivot, at: Pos2) -> (Option<Vec3>, KeptPivot) {
     // A CATIA middle click chose the point to turn about (#14589).
-    if let Some(p) = app.viewport.centred_pivot.filter(|_| crate::prefs::middle_click_centres(app)) {
+    if let Some(p) = centred_pivot(app) {
         return (Some(p), (Some(p), None));
     }
     match app.preferences.orbit_around {
@@ -2230,6 +2277,8 @@ pub(crate) struct TouchNavigation {
     origin: Option<Pos2>,
     mode: Option<NavMode>,
     multiple: bool,
+    twist: TouchTwist,
+    twist_flat: Option<bool>,
 }
 
 #[derive(Default)]
@@ -2238,7 +2287,81 @@ struct TouchMotion {
     mode: Option<NavMode>,
     delta: egui::Vec2,
     zoom: f32,
+    rotation: f64,
+    settle_twist: bool,
     centre: Option<Pos2>,
+}
+
+/// Angular slack before a two-finger gesture starts turning, in radians.
+const TOUCH_TWIST_DEAD_ZONE: f64 = 5.0 * std::f64::consts::PI / 180.0;
+
+#[derive(Default)]
+struct TouchTwist {
+    pending: f64,
+    turning: bool,
+}
+
+impl TouchTwist {
+    fn motion(&mut self, before: [Pos2; 2], after: [Pos2; 2]) -> f64 {
+        let direction = |points: [Pos2; 2]| {
+            let from = [f64::from(points[0].x), f64::from(points[0].y)];
+            let to = [f64::from(points[1].x), f64::from(points[1].y)];
+            let [x, y] = point_displacement(from, to).ok()?;
+            if point_distance([0.0; 3], [x, y, 0.0]).ok()?.value < 10.0 {
+                return None;
+            }
+            solidcraft_kernel::affine::directed_unit([x, y, 0.0])
+        };
+        let Some((start, end)) = direction(before).zip(direction(after)) else {
+            *self = Self::default();
+            return 0.0;
+        };
+        // Screen Y points down; the shared twist path counts counter-clockwise.
+        let Ok(delta) = solidcraft_kernel::affine::signed_unit_angle([0.0, 0.0, -1.0], start, end) else {
+            *self = Self::default();
+            return 0.0;
+        };
+        if self.turning {
+            return delta;
+        }
+        self.pending += delta;
+        if self.pending.abs() <= TOUCH_TWIST_DEAD_ZONE {
+            return 0.0;
+        }
+        self.turning = true;
+        // Once deliberate rotation clears the gate, follow the full angle of the fingers.
+        self.pending
+    }
+}
+
+fn touch_twist_turn(app: &mut SolveApp, rect: Rect, radians: f64, centre: Option<Pos2>) {
+    let flat = *app.viewport.touch.twist_flat.get_or_insert_with(|| app.cam.aligned_standard_view(1e-4).is_some());
+    app.cancel_view_animation();
+    app.viewport.orbit_free = None;
+    app.viewport.spin = false;
+    // Flat views follow the fingers in their own plane, including Front, Left and Bottom.
+    if flat {
+        twist_turn_styled(app, rect, radians, centre, true);
+    } else {
+        twist_turn(app, rect, radians, centre);
+    }
+}
+
+fn touch_twist_finish(app: &mut SolveApp, rect: Rect, centre: Option<Pos2>) {
+    let Some(step) = app.preferences.touch_twist_snap.radians() else { return };
+    if app.cam.aligned_standard_view(1e-4).is_none() {
+        return;
+    }
+    let correction = app.cam.roll - (app.cam.roll / step).round() * step;
+    if correction.abs() < 1e-9 {
+        return;
+    }
+    let from = app.cam;
+    // Use the live twist's pivot and camera path for the final in-plane adjustment too.
+    twist_turn_styled(app, rect, correction, centre, true);
+    let to = app.cam;
+    app.cam = from;
+    app.animate_to(to);
 }
 
 fn screen_point(point: Pos2) -> [f64; 2] {
@@ -2366,10 +2489,11 @@ impl TouchNavigation {
                 }
             }
         }
+        let settle_twist = self.twist_flat == Some(true) && before.len() == 2 && self.contacts.len() < 2 && self.owned;
         if self.contacts.is_empty() {
             *self = Self::default();
             // Suppress a drag's release, but a stationary finger still clicks/selects.
-            return TouchMotion { active: was_owned, mode: old_mode, ..Default::default() };
+            return TouchMotion { active: was_owned, mode: old_mode, settle_twist, ..Default::default() };
         }
         let result = (|| {
             let same_device = self.contacts.first().is_some_and(|(device, _, _)| self.contacts.iter().all(|(d, _, _)| d == device));
@@ -2411,11 +2535,13 @@ impl TouchNavigation {
                     }
                 }
             }
-            let mut out = TouchMotion { active: true, mode: self.mode, zoom: 1.0, centre: Some(current), ..Default::default() };
+            let mut out = TouchMotion { active: true, mode: self.mode, zoom: 1.0, settle_twist, centre: Some(current), ..Default::default() };
             // Fingers that start on a panel cannot take the view. An owned gesture pauses over a
             // panel or outside the view; returning never applies the distance travelled outside it.
             let stable = before.len() == self.contacts.len() && before.iter().zip(&self.contacts).all(|((d, t, _), (nd, nt, _))| (d, t) == (nd, nt));
             if !ui.is_enabled() || !stable || !self.contacts.iter().all(|(_, _, p)| visible(*p)) || !before.iter().all(|(_, _, p)| visible(*p)) {
+                self.twist = TouchTwist::default();
+                self.twist_flat = None;
                 return out;
             }
             if self.multiple && self.contacts.len() == 1 {
@@ -2462,6 +2588,15 @@ impl TouchNavigation {
                     }
                     out.zoom = zoom;
                 }
+            }
+            if let ([(.., a), (.., b)], [(.., c), (.., d)]) = (before.as_slice(), self.contacts.as_slice()) {
+                out.rotation = self.twist.motion([*a, *b], [*c, *d]);
+                if !self.twist.turning {
+                    self.twist_flat = None;
+                }
+            } else {
+                self.twist = TouchTwist::default();
+                self.twist_flat = None;
             }
             out
         })();
@@ -5089,6 +5224,14 @@ mod tests {
         frame(&mut app, vec![button(PointerButton::Primary, false, at)]);
         let (a, b) = drag(&mut frame, &mut app, &mut at, vec2(0.0, 10.0));
         assert!(!turned(&a, &b) && b.distance > a.distance, "letting the left button go zooms, dragging down zooms out");
+        // A side tap pressed and let go within one frame is never seen held: it still changes gear to zoom.
+        frame(&mut app, vec![button(PointerButton::Middle, false, at)]);
+        frame(&mut app, vec![button(PointerButton::Middle, true, at)]);
+        let (a, b) = drag(&mut frame, &mut app, &mut at, vec2(12.0, 0.0));
+        assert!(!turned(&a, &b) && a.distance == b.distance, "a fresh middle drag pans");
+        frame(&mut app, vec![button(PointerButton::Secondary, true, at), button(PointerButton::Secondary, false, at)]);
+        let (a, b) = drag(&mut frame, &mut app, &mut at, vec2(0.0, -10.0));
+        assert!(!turned(&a, &b) && b.distance < a.distance, "a one-frame side tap switches the drag to zoom: {a:?} {b:?}");
         // The middle button let go: the next middle drag pans again.
         frame(&mut app, vec![button(PointerButton::Middle, false, at)]);
         frame(&mut app, vec![button(PointerButton::Middle, true, at)]);
@@ -5138,6 +5281,116 @@ mod tests {
         // A view change lets the centre go.
         app.animate_fit_all();
         assert_eq!(app.viewport.centred_pivot, None, "Fit lets go of the centre");
+        // A left click just before a middle click makes no double-click of the two: the middle
+        // click still centres...
+        for _ in 0..40 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![button(PointerButton::Primary, true, click)]);
+        frame(&mut app, vec![button(PointerButton::Primary, false, click)]);
+        frame(&mut app, vec![button(PointerButton::Middle, true, click)]);
+        frame(&mut app, vec![button(PointerButton::Middle, false, click)]);
+        assert!(app.viewport.centred_pivot.is_some(), "a left click then a middle click centres");
+        // ...and the immediate Fit lets the centre go too, not only the animated one.
+        app.fit_view();
+        assert_eq!(app.viewport.centred_pivot, None, "an immediate Fit lets go of the centre");
+    }
+
+    /// CATIA (#14589): a side button pressed under the held middle one is the turn's or the zoom's,
+    /// so its release neither picks nor opens the context menu, even when the middle button comes
+    /// up first. NX keeps its own handling of a left click under the middle button.
+    #[test]
+    fn catia_chord_buttons_click_nothing_whichever_button_comes_up_first() {
+        use egui::{Event, Modifiers, PointerButton::*};
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.settle();
+        let [x, y] = h.at(&json!({"world": [20, 15, 20]})).unwrap();
+        let at = egui::pos2(x as f32, y as f32);
+        let press = |h: &mut crate::scenario::Harness, button, pressed| {
+            h.app.synthetic.push(Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE });
+            h.frames(2);
+        };
+        h.app.synthetic.push(Event::PointerMoved(at));
+        h.frames(40);
+        // Both orders of letting go: the side button first, then the middle one first.
+        for preset in ["catia", "nx"] {
+            crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset(preset));
+            for middle_first in [false, true] {
+                h.app.session.selection.clear();
+                press(&mut h, Middle, true);
+                press(&mut h, Primary, true);
+                let order = if middle_first { [Middle, Primary] } else { [Primary, Middle] };
+                for button in order {
+                    press(&mut h, button, false);
+                }
+                h.frames(40);
+                let picked = !h.app.session.selection.is_empty();
+                if preset == "catia" {
+                    assert!(!picked, "CATIA, middle let go first {middle_first}: the left button of a chord picks nothing");
+                } else {
+                    // NX's chords don't change gear: its clicks go through main's own handling.
+                    assert!(!h.app.viewport.left_chord_press, "NX, middle let go first {middle_first}: CATIA's rule stays out");
+                }
+            }
+        }
+        crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+        for middle_first in [false, true] {
+            h.app.viewport.context_menu = None;
+            press(&mut h, Middle, true);
+            press(&mut h, Secondary, true);
+            let order = if middle_first { [Middle, Secondary] } else { [Secondary, Middle] };
+            for button in order {
+                press(&mut h, button, false);
+            }
+            h.frames(40);
+            assert!(h.app.viewport.context_menu.is_none(), "CATIA, middle let go first {middle_first}: a chord's right button opens no menu");
+        }
+        // Plain clicks still pick and open the menu.
+        h.app.session.selection.clear();
+        press(&mut h, Primary, true);
+        press(&mut h, Primary, false);
+        h.frames(40);
+        assert!(!h.app.session.selection.is_empty(), "a plain left click picks the face");
+        press(&mut h, Secondary, true);
+        press(&mut h, Secondary, false);
+        assert!(h.app.viewport.context_menu.is_some(), "a plain right click opens the menu");
+    }
+
+    /// CATIA (#14589): each view keeps its own middle-click centre, unless the views' orientations
+    /// are linked: then they turn together, about the one point.
+    #[test]
+    fn catia_centre_is_each_views_own_unless_their_turns_are_linked() {
+        use crate::navigation::{centred_pivot, set_centred_pivot};
+        use solidcraft_kernel::api::Vec3;
+        use solidcraft_views::CameraLinkMode;
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        crate::prefs::choose_nav_preset(&mut app.preferences, crate::prefs::nav_preset("catia"));
+        app.preferences.look_at_anim = false;
+        app.run("tab.view.layout", serde_json::json!({"layout":"side_by_side"})).unwrap();
+        let shown = app.docs.views.active().id;
+        let other = app.docs.views.ids().find(|id| *id != shown).expect("two views side by side");
+        let p = Vec3::new(10.0, 0.0, 0.0);
+        set_centred_pivot(&mut app, Some(p));
+        assert_eq!(centred_pivot(&app), Some(p));
+        crate::documents::with_view_look(&mut app, other, |app| {
+            assert_eq!(centred_pivot(app), None, "an unlinked view keeps its own centre");
+        });
+        assert_eq!(centred_pivot(&app), Some(p), "the shown view's centre comes back with it");
+        for link in [CameraLinkMode::Orientation, CameraLinkMode::Both] {
+            app.docs.views.set_camera_link(link);
+            let q = Vec3::new(0.0, 5.0, 0.0);
+            crate::documents::with_view_look(&mut app, other, |app| set_centred_pivot(app, Some(q)));
+            assert_eq!(centred_pivot(&app), Some(q), "{link:?}: linked views share the centre");
+            crate::documents::with_view_look(&mut app, other, |app| app.fit_view());
+            assert_eq!(centred_pivot(&app), None, "{link:?}: a Fit in one linked view lets it go for all");
+        }
+        app.docs.views.set_camera_link(CameraLinkMode::Zoom);
+        let r = Vec3::new(0.0, 0.0, 7.0);
+        crate::documents::with_view_look(&mut app, other, |app| set_centred_pivot(app, Some(r)));
+        assert_eq!(centred_pivot(&app), Some(p), "views that share only their zoom keep their own centres");
     }
 
     /// An orbit drag that reaches the edge of the view keeps turning round the model: the cursor
@@ -5657,12 +5910,202 @@ mod tests {
         motion
     }
 
+    #[test]
+    fn touchscreen_twist_is_opt_in_and_does_not_need_trackpad_twist() {
+        use egui::TouchPhase::{Move, Start};
+        for enabled in [false, true] {
+            let ctx = crate::fonts::test_context();
+            let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+            app.preferences.touchscreen_navigation = true;
+            app.preferences.touch_twist_turns = enabled;
+            let mut time = 0.0;
+            touchscreen_frame(&mut app, &ctx, pointer(300.0, 300.0, None), &mut time, true);
+            let before = app.cam;
+            let mut events = pointer(300.0, 300.0, Some(true));
+            events.extend([finger(1, Start, 300.0, 300.0), finger(2, Start, 500.0, 300.0)]);
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+            assert!(app.viewport.touch.owned(), "the contacts belong to the view");
+            let mut events = pointer(400.0, 400.0, None);
+            events.extend([finger(1, Move, 400.0, 400.0), finger(2, Move, 400.0, 200.0)]);
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+            if enabled {
+                assert!((app.cam.yaw - before.yaw - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+            } else {
+                assert_eq!(app.cam, before);
+            }
+        }
+    }
+
+    #[test]
+    fn touchscreen_twist_has_slack_and_keeps_pinch_and_pan() {
+        use egui::TouchPhase::{Move, Start};
+        let ctx = crate::fonts::test_context();
+        let mut touch = super::TouchNavigation::default();
+        let mut time = 0.0;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        touch_motion_frame(&mut touch, &ctx, vec![finger(1, Start, 200.0, 300.0), finger(2, Start, 400.0, 300.0)], &mut time, rect);
+        let pinch = touch_motion_frame(&mut touch, &ctx, vec![finger(1, Move, 190.0, 309.0), finger(2, Move, 430.0, 311.0)], &mut time, rect);
+        assert_eq!(pinch.rotation, 0.0);
+        assert!(pinch.zoom > 1.0);
+        assert_eq!(pinch.delta, egui::vec2(10.0, 10.0));
+        let turn = touch_motion_frame(&mut touch, &ctx, vec![finger(1, Move, 320.0, 470.0), finger(2, Move, 320.0, 170.0)], &mut time, rect);
+        assert!(turn.rotation > 1.4 && turn.rotation < 1.6);
+        assert!(turn.zoom > 1.2);
+        assert_eq!(turn.delta, egui::vec2(10.0, 10.0));
+        let lift = touch_motion_frame(&mut touch, &ctx, vec![finger(2, egui::TouchPhase::End, 320.0, 170.0)], &mut time, rect);
+        assert_eq!(lift.rotation, 0.0);
+        assert!(!touch.twist.turning);
+    }
+
+    #[test]
+    fn touchscreen_twist_wraps_angles_and_ignores_coincident_contacts() {
+        let mut twist = super::TouchTwist { pending: 0.0, turning: true };
+        let p = egui::pos2;
+        let delta = twist.motion([p(300.0, 300.0), p(200.0, 301.0)], [p(300.0, 300.0), p(200.0, 299.0)]);
+        assert!((delta + 0.02).abs() < 0.001);
+        assert_eq!(twist.motion([p(300.0, 300.0); 2], [p(300.0, 300.0), p(200.0, 300.0)]), 0.0);
+        assert!(!twist.turning);
+    }
+
+    #[test]
+    fn touchscreen_twist_snap_steps_and_off_apply_only_to_flat_views() {
+        use crate::prefs::TouchTwistSnap;
+        use solidcraft_viewport::StandardView;
+        let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        for (choice, degrees) in [(TouchTwistSnap::Fifteen, 15.0_f64), (TouchTwistSnap::FortyFive, 45.0), (TouchTwistSnap::Ninety, 90.0)] {
+            app.preferences.touch_twist_snap = choice;
+            app.cam.set_view(StandardView::Front);
+            app.viewport.touch.twist_flat = None;
+            let step = degrees.to_radians();
+            super::touch_twist_turn(&mut app, rect, step * 0.6, None);
+            assert!((app.cam.roll + step * 0.6).abs() < 1e-9, "live for {choice:?}");
+            super::touch_twist_finish(&mut app, rect, None);
+            assert!((app.settled_cam().roll + step).abs() < 1e-9, "settled for {choice:?}");
+            app.cancel_view_animation();
+            app.cam = Default::default();
+            app.viewport.touch.twist_flat = None;
+            let before = app.cam;
+            super::touch_twist_turn(&mut app, rect, 0.23, None);
+            assert!((app.cam.yaw - before.yaw - 0.23).abs() < 1e-9, "3D stays free for {choice:?}");
+            super::touch_twist_finish(&mut app, rect, None);
+            assert!(app.cam_anim.is_none());
+        }
+        app.preferences.touch_twist_snap = TouchTwistSnap::Off;
+        app.cam.set_view(StandardView::Front);
+        app.viewport.touch.twist_flat = None;
+        super::touch_twist_turn(&mut app, rect, 0.23, None);
+        super::touch_twist_finish(&mut app, rect, None);
+        assert!((app.cam.roll + 0.23).abs() < 1e-9);
+        assert!(app.cam_anim.is_none());
+    }
+
+    #[test]
+    fn touchscreen_twist_follows_fingers_and_settles_when_a_finger_lifts() {
+        use crate::prefs::TouchTwistSnap;
+        use egui::TouchPhase::{Cancel, End, Move, Start};
+        for (snap, degrees, settled, lift) in [
+            (TouchTwistSnap::Ninety, 35.0_f64, 0.0_f64, End),
+            (TouchTwistSnap::Ninety, 50.0, 90.0, End),
+            (TouchTwistSnap::Fifteen, 20.0, 15.0, End),
+            (TouchTwistSnap::FortyFive, 35.0, 45.0, End),
+            (TouchTwistSnap::Off, 35.0, 35.0, End),
+            (TouchTwistSnap::Ninety, 35.0, 35.0, Cancel),
+        ] {
+            let ctx = crate::fonts::test_context();
+            let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+            app.cam.set_view(solidcraft_viewport::StandardView::Front);
+            app.preferences.touchscreen_navigation = true;
+            app.preferences.touch_twist_turns = true;
+            app.preferences.touch_twist_snap = snap;
+            app.preferences.look_at_anim = true;
+            let mut time = 0.0;
+            touchscreen_frame(&mut app, &ctx, pointer(350.0, 300.0, None), &mut time, true);
+            let mut events = pointer(350.0, 300.0, Some(true));
+            events.extend([finger(1, Start, 250.0, 300.0), finger(2, Start, 450.0, 300.0)]);
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let a = (350.0 - 100.0 * cos as f32, 300.0 + 100.0 * sin as f32);
+            let b = (350.0 + 100.0 * cos as f32, 300.0 - 100.0 * sin as f32);
+            touchscreen_frame(&mut app, &ctx, vec![finger(1, Move, a.0, a.1), finger(2, Move, b.0, b.1)], &mut time, true);
+            assert!((app.cam.roll + degrees.to_radians()).abs() < 1e-6, "live: {snap:?}/{degrees}");
+            assert!(app.cam_anim.is_none());
+            touchscreen_frame(&mut app, &ctx, vec![finger(2, lift, b.0, b.1)], &mut time, true);
+            assert!((app.settled_cam().roll + settled.to_radians()).abs() < 1e-6, "lift: {snap:?}/{degrees}");
+            assert_eq!(app.cam_anim.is_some(), snap != TouchTwistSnap::Off && lift == End);
+        }
+    }
+
+    #[test]
+    fn touchscreen_twist_keeps_its_cursor_pivot_after_a_pause_before_lift() {
+        use crate::prefs::{OrbitAround, TouchTwistSnap};
+        use egui::TouchPhase::{End, Move, Start};
+        for both in [false, true] {
+            let ctx = crate::fonts::test_context();
+            let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+            app.run("solid.box", serde_json::json!({"length": 1000, "width": 20, "height": 1000, "corner": [-500, -10, -500]})).unwrap();
+            app.cam_anim = None;
+            app.cam.set_view(solidcraft_viewport::StandardView::Front);
+            app.cam.target = super::Vec3::ZERO;
+            app.cam.distance = 200.0;
+            app.preferences.touchscreen_navigation = true;
+            app.preferences.touch_twist_turns = true;
+            app.preferences.touch_twist_snap = TouchTwistSnap::Ninety;
+            app.preferences.orbit_around = OrbitAround::Cursor;
+            let mut time = 0.0;
+            touchscreen_frame(&mut app, &ctx, pointer(300.0, 250.0, None), &mut time, true);
+            let mut events = pointer(300.0, 250.0, Some(true));
+            events.extend([finger(1, Start, 200.0, 250.0), finger(2, Start, 400.0, 250.0)]);
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+            let (sin, cos) = 50.0_f64.to_radians().sin_cos();
+            let a = (300.0 - 100.0 * cos as f32, 250.0 + 100.0 * sin as f32);
+            let b = (300.0 + 100.0 * cos as f32, 250.0 - 100.0 * sin as f32);
+            touchscreen_frame(&mut app, &ctx, vec![finger(1, Move, a.0, a.1), finger(2, Move, b.0, b.1)], &mut time, true);
+            let pivot = app.viewport.twist_pivot.expect("the live twist picked its cursor pivot");
+            let coords = app.cam.frame_coords(pivot);
+            time += super::TWIST_PAUSE * 2.0;
+            touchscreen_frame(&mut app, &ctx, Vec::new(), &mut time, true);
+            let mut events = vec![finger(2, End, b.0, b.1)];
+            if both {
+                events.push(finger(1, End, a.0, a.1));
+            }
+            touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+            assert!((app.settled_cam().roll + std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+            assert!(app.settled_cam().frame_coords(pivot).dist(coords) < 1e-8, "a paused touch twist keeps its live pivot through settling");
+        }
+    }
+
+    #[test]
+    fn touchscreen_twist_settles_each_axis_view_and_keeps_oblique_turns_continuous() {
+        use solidcraft_viewport::StandardView;
+        let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        for view in [StandardView::Top, StandardView::Bottom, StandardView::Front, StandardView::Back, StandardView::Left, StandardView::Right] {
+            app.cam.set_view(view);
+            app.viewport.touch.twist_flat = None;
+            let before = app.cam;
+            super::touch_twist_turn(&mut app, rect, 0.9, None);
+            assert_ne!(app.cam, before);
+            super::touch_twist_finish(&mut app, rect, None);
+            let mut expected = before;
+            expected.roll_by(-std::f64::consts::FRAC_PI_2);
+            assert_eq!(app.settled_cam(), expected);
+            app.cancel_view_animation();
+        }
+        app.cam = Default::default();
+        app.viewport.touch.twist_flat = None;
+        let before = app.cam;
+        super::touch_twist_turn(&mut app, rect, 0.2, None);
+        assert!((app.cam.yaw - before.yaw - 0.2).abs() < 1e-9);
+    }
+
     fn assert_unstable_motion(motion: &super::TouchMotion, mode: Option<super::NavMode>, centre: egui::Pos2) {
         assert!(motion.active);
         assert_eq!(motion.mode, mode);
         assert_eq!(motion.centre, Some(centre));
         assert_eq!(motion.delta, egui::Vec2::ZERO);
         assert_eq!(motion.zoom, 1.0);
+        assert_eq!(motion.rotation, 0.0);
     }
 
     /// A palm (Pencil mode: one touch that landed while the pen tip was down) moves nothing:
