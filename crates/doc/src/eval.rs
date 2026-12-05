@@ -27095,7 +27095,8 @@ fn eval_feature_kind(
                 let healed = heals.as_ref().and_then(|h| h.body(k));
                 let body = healed.map_or(&b.body, |h| &h.body);
                 let source = healed.map(|h| h.face_source.as_slice());
-                let b = crate::lineage::linked_tool_from(body.clone().with_import_certificate(&digest, f.id)?, f.id, carried, source);
+                let imported = kernel::rigor::with_fast_blend_faces(body.clone().with_import_certificate(&digest, f.id)?);
+                let b = crate::lineage::linked_tool_from(imported, f.id, carried, source);
                 for record in f.link_threads.get(k).into_iter().flatten() {
                     if !record.axis_point.is_finite()
                         || !record.start.is_finite()

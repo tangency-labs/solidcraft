@@ -163,6 +163,34 @@ pub(crate) fn results_may_be_unchecked() -> bool {
     rigor() == Rigor::Fast || CARRIED.with(std::cell::Cell::get)
 }
 
+/// Faces of `record` whose surface is a blend (a fillet, a round, or an offset sheet kept as a
+/// blend), in face order.
+#[must_use]
+pub fn blend_face_indices(record: &solidcore_record::brep::Brep) -> Vec<usize> {
+    record
+        .faces
+        .iter()
+        .enumerate()
+        .filter_map(|(i, face)| matches!(face.surface, solidcore_record::brep::Surface::Blend { .. }).then_some(i))
+        .collect()
+}
+
+/// `body` with its blend faces unchecked when this thread is [`Rigor::Fast`] and the body does not
+/// already name any. A certified thread, a mesh, and a body that already names unchecked faces are
+/// unchanged.
+///
+/// This is not applied while a record is decoded. That decode is cached by the records' digest,
+/// which does not include this thread's rigor, so a fast inference stored there would later be
+/// handed to a certifying read.
+#[must_use]
+pub fn with_fast_blend_faces(body: crate::Body) -> crate::Body {
+    if rigor() != Rigor::Fast || !body.unchecked_faces().is_empty() || body.is_mesh() {
+        return body;
+    }
+    let faces = blend_face_indices(body.record());
+    if faces.is_empty() { body } else { body.with_unchecked_faces(faces) }
+}
+
 impl crate::Body {
     /// The faces (indices in the record's face order, sorted) the kernel built with
     /// [`Rigor::Fast`] and has not proved ([`Certainty::Unchecked`]); empty for a body proved
@@ -302,6 +330,61 @@ mod tests {
         let volume = |b: &crate::Body| b.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
         let (a, b) = (volume(&proved), volume(&fast));
         assert!((a - b).abs() < 1e-6 * a, "the same round: {a} vs {b}");
+    }
+
+    /// The faces a fast fillet names survive being saved as a native link and read back, including
+    /// on a certifying thread, and a fast join with a box that does not touch it keeps a non-empty
+    /// list on the result. A cylinder fillet re-proves, so the list is what this asserts.
+    #[test]
+    fn a_fast_fillets_unchecked_faces_survive_a_link_and_a_disjoint_join() {
+        use crate::{Body, BoolOp, boolean, box_solid, cylinder, fillet};
+        use solidcore_record::Vec3;
+        let post = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+        let arm = cylinder(Vec3::new(0.0, 0.0, 10.0), Vec3::X, 3.0, 15.0).unwrap();
+        let tee = boolean(&post, &arm, BoolOp::Union).unwrap().unwrap();
+        let foot = Vec3::new((25.0f64 - 9.0).sqrt(), 0.0, 13.0);
+        let fast = with_rigor(Rigor::Fast, || fillet(&tee, &[foot], 1.0)).unwrap();
+        let unchecked = fast.unchecked_faces();
+        assert!(!unchecked.is_empty(), "the round's faces come back unchecked");
+
+        let (shared, imported) = crate::records_from_bodies("Tee", &[crate::NativeRecordBody { name: "Tee".into(), body: &fast }]).unwrap();
+        assert_eq!(shared.bodies[0].unchecked_faces, unchecked, "the link record stores the list");
+        assert_eq!(imported.bodies[0].body.unchecked_faces(), unchecked, "the packaged body keeps it");
+        let json = serde_json::to_string(&shared).unwrap();
+        assert!(!json.contains("uncertified"), "the saved record does not carry the in-memory mark");
+        assert!(json.contains("unchecked_faces"), "the list is in the record");
+
+        // Clone drops the cached digest, and the warning moves it off the recent-imports key.
+        // `records_import` rebuilds through `native_part_of`; the shared cache of the original
+        // would not.
+        let mut missed = shared.as_arc().as_ref().clone();
+        missed.warnings.push("cache miss".into());
+        let again = crate::records_import(&missed).unwrap();
+        assert_eq!(again.bodies[0].body.unchecked_faces(), unchecked, "a native re-import restores the stored list");
+        assert!(again.bodies[0].body.smlib().is_ok(), "a certifying thread takes the restored body: {:?}", again.bodies[0].body.smlib_refusal());
+
+        let mut hostile = missed.clone();
+        hostile.bodies[0].unchecked_faces.push(10_000);
+        hostile.warnings.push("hostile index".into());
+        let dropped = crate::records_import(&hostile).unwrap();
+        assert_eq!(dropped.bodies[0].body.unchecked_faces(), unchecked, "an index past the body's faces is dropped");
+
+        missed.bodies[0].unchecked_faces.clear();
+        let cleared = crate::records_import(&missed).unwrap();
+        assert!(cleared.bodies[0].body.unchecked_faces().is_empty(), "a certifying read of a record that names none stays unmarked");
+
+        let stripped = Body::from_record(fast.record().clone()).unwrap();
+        assert!(stripped.unchecked_faces().is_empty(), "a record read without the list names none");
+        let blends = blend_face_indices(fast.record());
+        assert_eq!(blends, unchecked, "the faces built fast are the record's blend faces");
+        let inferred = with_rigor(Rigor::Fast, || with_fast_blend_faces(stripped.clone()));
+        assert_eq!(inferred.unchecked_faces(), blends, "a fast install names the blend faces of an older record");
+        assert!(with_fast_blend_faces(stripped).unchecked_faces().is_empty(), "a certifying install does not");
+
+        let far = box_solid(Vec3::new(1_000.0, 1_000.0, 1_000.0), Vec3::new(1_010.0, 1_010.0, 1_010.0)).unwrap();
+        let joined = with_rigor(Rigor::Fast, || boolean(&fast, &far, BoolOp::Union)).unwrap().expect("a disjoint union keeps both solids");
+        assert!(!joined.unchecked_faces().is_empty(), "the join keeps unchecked faces on the result");
+        assert!(joined.smlib().is_ok(), "a certifying thread takes the joined body: {:?}", joined.smlib_refusal());
     }
 
     /// A shell of a square-to-circle loft (its twisted sides B-splines, so each wall is a net

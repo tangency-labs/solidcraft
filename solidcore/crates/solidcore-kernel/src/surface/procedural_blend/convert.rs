@@ -28,14 +28,14 @@ use super::record::{
     SetbackCornerRecord, SetbackRoundRecord, SupportKindRecord, SupportRecord, SweptCornerRecord,
     TightCornerRecord,
 };
-use super::{BlendDefinitionInput, BlendRef, ProceduralBlend, BLEND_MAX_DEPTH};
+use super::{BLEND_MAX_DEPTH, BlendDefinitionInput, BlendRef, ProceduralBlend};
 use crate::blend::blend_corner::mixed::algebra::{Crv, Side};
 use crate::blend::blend_setback::{Face, FaceKind, Round};
-use crate::blend::fillet_exact::class::{classify_supports, BlendSpine, ClassInputs};
+use crate::blend::fillet_exact::class::{BlendSpine, ClassInputs, classify_supports};
 use crate::blend::fillet_section::section::GnSectionFsg;
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::surface::SurfaceFailure;
-use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR};
+use crate::error::{EntityRef, Failure, Result, SM_ERR, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
@@ -763,7 +763,7 @@ pub fn exact_to_record(k: &Kernel, surface: &Surface) -> Result<ExactRoundRecord
             return Err(SolidError::Unsupported {
                 operation: OP_EXACT_TO,
                 reason: "an exact net of this kind has no label",
-            })
+            });
         }
     };
     let Some(form) = as_b_spline(k, net)? else {
@@ -841,7 +841,7 @@ pub fn exact_from_record(k: &Kernel, rec: &ExactRoundRecord) -> Result<Surface> 
                 return Err(SolidError::invalid_input(
                     OP_EXACT_FROM,
                     "an exact round's supports are faces",
-                ))
+                ));
             }
         })
     };
@@ -1047,7 +1047,12 @@ pub fn definition_surface(
                 definition: (**d).clone(),
                 net,
             };
-            let pb = from_record(k, &record)?;
+            let mut pb = from_record(k, &record)?;
+            // A fast read takes the stated bound and marks the blend. A certifying read still
+            // proves it, and does not mark it.
+            if k.uncertified() {
+                pb.mark_uncertified();
+            }
             certified(recertify_remembered(k, &pb, &record), d.bound)?.map(|()| Surface::from(pb))
         }
         FaceDefinition::ExactRound(d) => {
@@ -1076,7 +1081,7 @@ pub fn definition_surface(
             proved.map(|()| made)
         }
         FaceDefinition::Offset(d) => {
-            let definition = OffsetDefinition::from_record(k, d)?;
+            let mut definition = OffsetDefinition::from_record(k, d)?;
             let sheet = form.into_owned();
             // a net the certificate refuses for its own reason (a rational one) refuses typed; a net
             // proved past the stored bound is not certified within it
@@ -1084,6 +1089,10 @@ pub fn definition_surface(
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
             if !(proved <= d.bound) {
                 return Ok(Err(proved));
+            }
+            // As the procedural arm: a fast read marks the stated bound; a certifying read does not.
+            if k.uncertified() {
+                crate::surface::offset_definition::mark_uncertified(&mut definition);
             }
             let mut surface = Surface::from(sheet);
             surface.set_offset_definition(definition);
@@ -1572,7 +1581,7 @@ pub fn corner_to_record(k: &Kernel, surface: &Surface) -> Result<CornerRecord> {
             return Err(SolidError::invalid_input(
                 OP_CORNER_TO,
                 "a ball's patch is recorded as its B-rep face, not as a corner record",
-            ))
+            ));
         }
         CornerDefinition::Swept(d) => CornerRecord::Swept(SweptCornerRecord {
             common: support_record(k, &d.common, 1)?,
@@ -2173,7 +2182,7 @@ pub fn foot_blend_to_record(k: &Kernel, surface: &Surface) -> Result<FootBlendRe
             return Err(SolidError::invalid_input(
                 OP_FOOT_TO,
                 "a foot blend's net is a B-spline surface or a plane",
-            ))
+            ));
         }
     };
     let parts = blend.parts();
@@ -2578,8 +2587,8 @@ mod tests {
     /// conversion has no code for.
     #[test]
     fn the_record_conversion_causes_keep_the_status_they_replaced() {
-        use crate::error::surface::SurfaceFailure;
         use crate::error::ErrorKind;
+        use crate::error::surface::SurfaceFailure;
         let no_nurb = Failure::new(OP_TO, SurfaceFailure::NoNurb)
             .with_status(SM_ERR)
             .into_error();
