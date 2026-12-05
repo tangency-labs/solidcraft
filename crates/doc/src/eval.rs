@@ -105,6 +105,11 @@ pub struct ModelBody {
     /// out once. Shared by snapshots of this geometry; the body's shape and split lines, all it
     /// is worked out from, guard direct replacement.
     running_on: Arc<OnceLock<(Body, Arc<kernel::RunningOn>)>>,
+    /// The body's edges as fine polylines ([`ModelBody::blend_edge_lines`]), worked out once:
+    /// a fillet or chamfer remembers where its picked edges sat from them, on every preview of
+    /// every pick and size (T-4536: over half a second each on a spline rim). Shared by
+    /// snapshots of this geometry; the body's shape guards direct replacement.
+    blend_edge_lines: Arc<OnceLock<(Body, Option<Arc<Vec<kernel::EdgeInfo>>>)>>,
     /// For a mirrored copy: its faces as a world state shows them, a rigid move of the source's
     /// [`placed_mesh::OppositeHand`]. Display only: the model reads the copy's own triangles.
     mirrored_mesh: Option<Arc<placed_mesh::PlacedMesh>>,
@@ -358,6 +363,7 @@ impl ModelBody {
             cam_mesh: Arc::new(OnceLock::new()),
             edge_lines: Arc::new(OnceLock::new()),
             running_on: Arc::new(OnceLock::new()),
+            blend_edge_lines: Arc::new(OnceLock::new()),
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
             plan: Arc::new(Default::default()),
@@ -591,6 +597,18 @@ impl ModelBody {
         let work = || Arc::new(kernel::RunningOn::of(&self.body));
         let (body, points) = self.running_on.get_or_init(|| (self.body.clone(), work()));
         if placed_mesh::same_triangles(body, &self.body) { points.clone() } else { work() }
+    }
+
+    /// The body's edges as polylines with a chord of a thousandth of its size (at least 1 µm),
+    /// the ones [`edge_refs`] finds a blend's picked edges on; `None` when the kernel cannot draw
+    /// them. Worked out once and shared by the snapshots of this geometry.
+    pub fn blend_edge_lines(&self) -> Option<Arc<Vec<kernel::EdgeInfo>>> {
+        let work = || {
+            let size = self.body.size();
+            self.body.edges((size * 1e-3).max(1e-3)).ok().map(Arc::new)
+        };
+        let (body, lines) = self.blend_edge_lines.get_or_init(|| (self.body.clone(), work()));
+        if placed_mesh::same_triangles(body, &self.body) { lines.clone() } else { work() }
     }
 
     /// The display edges that are one edge to the user with display edge `edge`, sorted, `edge`
@@ -2731,6 +2749,9 @@ pub struct Model {
     /// `evaluate` returns without waiting for the SMLib checks of its last features still running
     /// ([`Model::set_background_checks`]).
     background_checks: bool,
+    /// A live preview's evaluation ([`Model::set_preview`]): a feature that fails with "Certify
+    /// geometry" off is not run again certified, and that refusal is not cached.
+    preview: bool,
     /// The checks the last `evaluate` left running ([`Model::settle_feature_checks`]).
     feature_checks: Option<Arc<overlap::Pending>>,
     /// A check refusal settled after its evaluation returned, for the next `evaluate` to fail the
@@ -7092,6 +7113,15 @@ impl Model {
         self.background_checks = on;
     }
 
+    /// Evaluate for a live preview (T-4536): a feature that fails with "Certify geometry" off
+    /// shows the fast run's refusal, worded in full, instead of being run again certified, which
+    /// took as long again on every pick and radius a dialog tried. The refusal is held out of the
+    /// cache the model shares with its copies, so the feature's OK still runs it again certified
+    /// and reports that run. A result that builds is the same either way, and is cached as before.
+    pub fn set_preview(&mut self, on: bool) {
+        self.preview = on;
+    }
+
     /// The SMLib checks the last evaluation left running have not been settled yet
     /// ([`Model::settle_feature_checks`]).
     pub fn checking_features(&self) -> bool {
@@ -8360,6 +8390,8 @@ impl Model {
                 // Capture the code only if the returned error matches the failed call.
                 // A recovered failure earlier in this feature is not the feature's error.
                 let mut kernel_error_code = None;
+                // A fast run's refusal a preview did not run again certified: not cached.
+                let mut unretried = false;
                 let mut r = match frame_error.or(bad_param) {
                     _ if cached.is_some() => Ok(()),
                     Some(e) => Err(kernel::KernelError::Failed(e)),
@@ -8380,7 +8412,9 @@ impl Model {
                         let first = feature_rigor(doc, f);
                         // The notes it starts with: the state it starts from is made again only
                         // for a retry, not copied ahead of every feature.
-                        let retry = (first == kernel::rigor::Rigor::Fast).then(|| warning.clone());
+                        // A preview shows the fast run's refusal ([`Model::set_preview`]).
+                        let retry = (first == kernel::rigor::Rigor::Fast && !self.preview).then(|| warning.clone());
+                        unretried = first == kernel::rigor::Rigor::Fast && self.preview;
                         let mut at = first;
                         loop {
                             // A fast run's refusal is dropped for the certified run: it need not be
@@ -8633,7 +8667,7 @@ impl Model {
                 let lost_projections = lost_projections.filter(|_| error.is_some());
                 // A panic is no result to reuse: the kernel was replaced after it. Work its watcher
                 // stopped may have been cut short (a boolean that gave up): it is not kept either.
-                if !self.no_cache && !watched.cancelled() && !internal {
+                if !self.no_cache && !watched.cancelled() && !internal && !(unretried && error.is_some()) {
                     let whole = CachedEval {
                         error: error.clone(),
                         error_code: error_code.clone(),
@@ -12180,13 +12214,12 @@ fn picked_bodies(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
 /// References for edges picked at `pts` on the bodies a blend would go on (the state before it).
 pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<EdgeRef> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
-    let mut seen: BTreeMap<usize, Option<(Vec<kernel::EdgeInfo>, solidcraft_geom::Aabb3)>> = BTreeMap::new();
+    let mut seen: BTreeMap<usize, Option<(Arc<Vec<kernel::EdgeInfo>>, solidcraft_geom::Aabb3)>> = BTreeMap::new();
     let mut out = Vec::with_capacity(pts.len());
     for (p, ti) in pts.iter().zip(on) {
         let found = seen.entry(ti).or_insert_with(|| {
             let mb = st.bodies.get(ti)?;
-            let size = mb.body.size();
-            Some((mb.body.edges((size * 1e-3).max(1e-3)).ok()?, mb.mesh().bounds()))
+            Some((mb.blend_edge_lines()?, mb.mesh().bounds()))
         });
         let Some((edges, bb)) = found else { return Vec::new() };
         let e = edges.iter().min_by(|x, y| {

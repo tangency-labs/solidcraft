@@ -279,6 +279,9 @@ pub struct PreviewState {
     /// The running job is a plugin dialog's preview: once obsolete, it is cancelled between the
     /// plugin's host calls instead of waited for (#22297).
     running_plugin: bool,
+    /// No pointer button is held: the inputs change by typing, not by dragging an arrow. A value
+    /// typed on leaves the running job for the one before behind (see [`PreviewState::poll_at`]).
+    typing: bool,
     /// A plugin dialog's preview inputs (their key) and when they last changed: its run starts
     /// once they have stood for [`PLUGIN_QUIET_MS`].
     plugin_inputs: Option<(u64, f64)>,
@@ -723,10 +726,14 @@ impl PreviewState {
         // A joint pose for a value the slider has left, still running after `STALE_MOTION_MS`:
         // stop it and start the latest value (#14264).
         let stale_motion = self.running_motion && stream_key.is_some() && now - self.started >= STALE_MOTION_MS;
+        // A size typed on within one setup (a radius "1" on the way to "10"): its result would
+        // only be replaced, so the latest value starts now instead of after it (T-4536). Dragged
+        // (a button held), each finished result still shows while the next computes.
+        let typed_over = self.typing && !self.running_tool && !self.running_motion && stream_key.is_some() && self.running_stream_key == stream_key;
         // A plugin preview for inputs since changed: its result would only be dropped, and the
         // plugin stops at its next host call (#22297).
         if self.running.as_ref().is_some_and(|(k, _)| *k != key)
-            && (other_setup || stale_motion || self.running_plugin)
+            && (other_setup || stale_motion || typed_over || self.running_plugin)
             && self.detached.len() < DETACHED
         {
             self.detach();
@@ -980,6 +987,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     let revision = app.session.design_revision();
     let pv = &mut app.preview;
     pv.set_source(source, revision);
+    pv.typing = !ctx.input(|i| i.pointer.any_down());
     pv.poll(key, stream_key);
     insert_preview_bounds(app);
     crate::dialogs_assembly::update_alignment_order(app);
@@ -2730,6 +2738,42 @@ mod tests {
         pv.running_motion = false;
         pv.poll_at(2, Some(42), 1000.0 + 10.0 * STALE_MOTION_MS);
         assert!(pv.running.is_some() && !progress.is_cancelled());
+    }
+
+    /// A fillet radius typed on (T-4536): the job for the value left behind ("1" on the way to
+    /// "10") is cancelled at once, so the latest value starts without waiting for it. While an
+    /// arrow is dragged (a button held), the running job is waited for and shows when done.
+    #[test]
+    fn a_typed_over_radius_preview_is_cancelled_not_waited_for() {
+        let start = |pv: &mut PreviewState| {
+            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            let progress = Arc::new(Progress::default());
+            pv.running = Some((1, rx));
+            pv.running_progress = Some(progress.clone());
+            pv.running_stream_key = Some(42);
+            pv.started = 1000.0;
+            (tx, progress)
+        };
+        let mut pv = PreviewState { typing: true, ..PreviewState::default() };
+        let (_tx, progress) = start(&mut pv);
+        pv.poll_at(1, Some(42), 1000.0);
+        assert!(pv.running.is_some() && !progress.is_cancelled(), "the current value keeps running");
+        pv.poll_at(2, Some(42), 1000.0);
+        assert!(pv.running.is_none(), "the value typed on starts at once");
+        assert!(progress.is_cancelled(), "the value left behind is asked to stop");
+        assert_eq!(pv.detached.len(), 1);
+
+        // Dragged: the running value is waited for, and shows while the next computes.
+        let mut pv = PreviewState { typing: false, ..PreviewState::default() };
+        let (_tx, progress) = start(&mut pv);
+        pv.poll_at(2, Some(42), 1000.0);
+        assert!(pv.running.is_some() && !progress.is_cancelled());
+
+        // Another setup (other edges) was already left behind at once, typed or not.
+        let mut pv = PreviewState::default();
+        let (_tx, progress) = start(&mut pv);
+        pv.poll_at(2, Some(43), 1000.0);
+        assert!(pv.running.is_none() && progress.is_cancelled());
     }
 
     /// A plugin preview for inputs since changed is cancelled at once (#22297): its result would
