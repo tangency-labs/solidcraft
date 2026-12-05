@@ -709,7 +709,13 @@ fn trace_rows(ui: &mut egui::Ui, panel: &mut crate::browser::CanvasPanel, availa
         crate::tr!("browser.trace_resolution"),
         "trace_resolution",
         &mut resolution,
-        &["512 px", "1024 px", "2048 px", "4096 px", crate::tr!("browser.trace_resolution_source")],
+        &[
+            crate::tr!("browser.trace_resolution_512"),
+            crate::tr!("browser.trace_resolution_1024"),
+            crate::tr!("browser.trace_resolution_2048"),
+            crate::tr!("browser.trace_resolution_4096"),
+            crate::tr!("browser.trace_resolution_source"),
+        ],
     );
     panel.trace_resolution = resolutions.get(resolution).copied().unwrap_or(PreparedTrace::DEFAULT_RESOLUTION);
     let warning = ui
