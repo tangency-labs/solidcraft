@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Conservative full-phase bound for the new Opus mechanical rotor station."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
 
 from opus_mesh_provenance import inspect
-from opus_release_gates import Refused,need,read
+from opus_release_gates import Refused, need, read_native_readback, read_original_inventory
 from opus_storyboard_gate import (
     DIMENSIONS, analyze_timeline, classify_groups, completeness, plan_samples,
 )
@@ -58,12 +57,10 @@ def main():
     for key in ("original_inventory","candidate_archive","candidate_native_readback"):
         parser.add_argument(key,type=Path)
     p=parser.parse_args()
-    evidence=Path(__file__).with_name("evidence")
     try:
-        need(hashlib.sha256(p.original_inventory.read_bytes()).hexdigest()==
-             read(evidence/"opus-full-original-audit.json")["inventory_sha256"],"untrusted source inventory")
+        original = read_original_inventory(p.original_inventory)
+        captures = read_native_readback(p.candidate_native_readback)
         doc,features,_,meshes=inspect(p.candidate_archive)
-        original,captures=read(p.original_inventory),read(p.candidate_native_readback)
         _,shot,role_bounds=completeness(original,captures,doc,features,meshes)
         mechanical=classify_groups(features)["mechanical"]
         station=[b for b in captures[0]["bodies"] if b["stable_target"]["feature"]==mechanical]

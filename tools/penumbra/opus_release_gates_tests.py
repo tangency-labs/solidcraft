@@ -7,7 +7,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from opus_release_gates import (BASE, SOURCE_AUTHORITY_NAME, Refused, compare, evidence, main, read, vehicle)
+from opus_release_gates import (BASE, SOURCE_AUTHORITY_NAME, Refused, compare, evidence,
+                                main, read, read_native_readback, vehicle)
 
 PUBLIC = Path(__file__).with_name("evidence")
 
@@ -152,6 +153,31 @@ class ArchiveGates(unittest.TestCase):
         link.symlink_to(p)
         with self.assertRaisesRegex(Refused, "regular file"):
             read(link)
+
+    def test_staged_readback_has_its_own_type_and_retains_snapshot_guards(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        p = root/"readback.json"
+        stages = [{"bodies":[{}]}, {"name":"OPUS Master","setup":{}},
+                  {"name":"Opus V","setup":{}},
+                  {"name":"Opus V - finite-light compatibility","setup":{}}]
+        p.write_text(json.dumps(stages))
+        trusted = hashlib.sha256(p.read_bytes()).hexdigest()
+        self.assertEqual(read_native_readback(p,trusted),stages)
+        with self.assertRaisesRegex(Refused,"JSON object"):
+            read(p)
+        with self.assertRaisesRegex(Refused,"authorized pin"):
+            read_native_readback(p,"0"*64)
+        for malformed in (stages[:-1], stages+[{}], [stages[0], stages[2], stages[1], stages[3]],
+                          [{"bodies":[]},*stages[1:]], [*stages[:-1],{"name":stages[-1]["name"],"setup":[]}]):
+            p.write_text(json.dumps(malformed))
+            with self.assertRaisesRegex(Refused,"native readback"):
+                read_native_readback(p)
+        p.write_text('[{"bodies":[{}],"bodies":[]},{},{},{}]')
+        with self.assertRaisesRegex(Refused,"duplicate JSON key"):
+            read_native_readback(p)
+        p.write_text('[{"bodies":[{"x":1e309}]},{},{},{}]')
+        with self.assertRaisesRegex(Refused,"nonfinite"):
+            read_native_readback(p)
 
     def test_real_sanitized_evidence_and_live_generation(self):
         result = evidence(PUBLIC)

@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Check an isolated car join against the measured saved-geometry envelope."""
 import argparse
-import hashlib
 import json
 import math
 from pathlib import Path
 
 from opus_mesh_provenance import inspect
-from opus_release_gates import Refused,need,read
+from opus_release_gates import Refused, need, read_native_readback, read_original_inventory, read
 from opus_vehicle_join_reference import configure
 from opus_vehicle_native_check import compose
 import opus_v_vehicle as vehicle
@@ -51,10 +50,10 @@ def main():
     p=parser.parse_args()
     evidence=Path(__file__).with_name("evidence")
     try:
-        need(hashlib.sha256(p.source_inventory.read_bytes()).hexdigest()==
-             read(evidence/"opus-full-original-audit.json")["inventory_sha256"],"untrusted source inventory")
+        original = read_original_inventory(p.source_inventory)
+        capture = read_native_readback(p.candidate_native_readback)
         _,features,_,_=inspect(p.candidate_archive)
-        native=compose(read(p.source_inventory),read(p.candidate_native_readback),features,
+        native=compose(original,capture,features,
                        read(evidence/"opus-v-perimeter-circuit.json"))
         r=clearance(vehicle.circuit(),native["min_sampled_car_axis_gap_mm"])
         print(json.dumps(r | {"native_clearance_intervals":native["poses_and_clearance_intervals"],

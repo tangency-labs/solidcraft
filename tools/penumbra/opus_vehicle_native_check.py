@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Replay the Opus V perimeter envelope in native saved scene coordinates."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import math
 
 import opus_v_vehicle as vehicle
 from opus_mesh_provenance import inspect
-from opus_release_gates import Refused, compare, need, read
+from opus_release_gates import Refused, compare, need, pin, read, read_native_readback, read_original_inventory
 
 
 def plane(camera, dimensions):
@@ -137,19 +136,16 @@ def main():
                         default=Path(__file__).with_name("evidence")/"opus-v-perimeter-circuit.json")
     p = parser.parse_args()
     try:
-        original_pin = read(p.evidence.parent/"opus-full-original-audit.json")["inventory_sha256"]
-        need(hashlib.sha256(p.source_inventory.read_bytes()).hexdigest() == original_pin,
-             "source native inventory capture is not pinned")
+        original = read_original_inventory(p.source_inventory)
+        capture = read_native_readback(p.candidate_native_readback)
         archive, features, _, meshes = inspect(p.candidate_archive)
-        from opus_release_gates import pin
-        capture = read(p.candidate_native_readback)
         need(pin(capture[2]["setup"]) == pin(archive["render"]["setups"]["Opus V"]),
              "saved pose and native readback disagree")
         for row in capture[0]["bodies"]:
             identity = row["stable_target"]
             need((identity["feature"], identity["definition"]) in meshes,
                  "geometry capture references an unknown mesh definition")
-        result = compose(read(p.source_inventory), capture, features, read(p.evidence))
+        result = compose(original, capture, features, read(p.evidence))
     except (Refused, KeyError, IndexError, TypeError, ValueError, OSError):
         parser.exit(2, "Opus V vehicle acceptance refused; check the captured scene and camera.\n")
     print(json.dumps(result, indent=2, allow_nan=False))

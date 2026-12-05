@@ -55,7 +55,7 @@ def object_without_duplicate_keys(pairs):
     return out
 
 
-def read(path, trusted_pin=None, *, limit=CAPTURE_LIMIT):
+def _read_json(path, trusted_pin, limit):
     """Hash and decode one bounded snapshot, never hash then reopen by path."""
     if trusted_pin is not None:
         need(type(trusted_pin) is str and SHA256.fullmatch(trusted_pin), "invalid capture pin")
@@ -78,10 +78,32 @@ def read(path, trusted_pin=None, *, limit=CAPTURE_LIMIT):
         need(math.isfinite(answer), "nonfinite JSON value")
         return answer
 
-    answer = json.loads(raw, object_pairs_hook=object_without_duplicate_keys,
-                        parse_constant=bad, parse_float=finite_float)
+    try:
+        return json.loads(raw, object_pairs_hook=object_without_duplicate_keys,
+                          parse_constant=bad, parse_float=finite_float)
+    except RecursionError as exc:
+        raise Refused("capture JSON nesting exceeds the parser budget") from exc
+
+
+def read(path, trusted_pin=None, *, limit=CAPTURE_LIMIT):
+    """Read an object-shaped inventory, settings, or evidence receipt."""
+    answer = _read_json(path, trusted_pin, limit)
     need(type(answer) is dict, "capture must be a JSON object")
     return answer
+
+
+def read_native_readback(path, trusted_pin=None):
+    """Read the four ordered responses of the historical Opus V staging RPC."""
+    rows = _read_json(path, trusted_pin, CAPTURE_LIMIT)
+    need(type(rows) is list and len(rows) == 4 and all(type(r) is dict for r in rows),
+         "native readback must contain four ordered JSON responses")
+    need(type(rows[0].get("bodies")) is list and bool(rows[0]["bodies"]),
+         "native readback first response must be a nonempty scene inventory")
+    for row, name in zip(rows[1:], ("OPUS Master", "Opus V", "Opus V - finite-light compatibility"),
+                         strict=True):
+        need(row.get("name") == name and type(row.get("setup")) is dict,
+             "native readback settings are missing, malformed, or reordered")
+    return rows
 
 
 def pin(value):
@@ -224,16 +246,26 @@ def vehicle(directory):
             "scope": "generator_and_archived_clearance_only", "render_qualified": False}
 
 
-def compare_captures(source_inventory, source_setup, trial_inventory, trial_setup, kind,
-                     evidence=DEFAULT_EVIDENCE, authority_pin=None,
-                     trial_inventory_pin=None, trial_setup_pin=None):
-    """Authorize source pins independently of a caller-selected evidence directory."""
+def _source_pins(evidence, authority_pin):
     if authority_pin is None:
         need(evidence.resolve() == DEFAULT_EVIDENCE, "custom source authority requires a trusted pin")
         authority_pin = SOURCE_AUTHORITY_PIN
     original = read(evidence / SOURCE_AUTHORITY_NAME, authority_pin, limit=AUTHORITY_LIMIT)
-    source_pins = [original[k] for k in ("inventory_sha256", "setup_sha256")]
-    need(all(type(p) is str and SHA256.fullmatch(p) for p in source_pins), "invalid source pin")
+    pins = [original[k] for k in ("inventory_sha256", "setup_sha256")]
+    need(all(type(p) is str and SHA256.fullmatch(p) for p in pins), "invalid source pin")
+    return pins
+
+
+def read_original_inventory(path, evidence=DEFAULT_EVIDENCE, authority_pin=None):
+    """Read an Opus IV inventory using the approved authority and one snapshot."""
+    return read(path, _source_pins(evidence, authority_pin)[0])
+
+
+def compare_captures(source_inventory, source_setup, trial_inventory, trial_setup, kind,
+                     evidence=DEFAULT_EVIDENCE, authority_pin=None,
+                     trial_inventory_pin=None, trial_setup_pin=None):
+    """Authorize source pins independently of a caller-selected evidence directory."""
+    source_pins = _source_pins(evidence, authority_pin)
     need((trial_inventory_pin is None) == (trial_setup_pin is None), "candidate pins must be paired")
     result = compare(read(source_inventory, source_pins[0]), read(source_setup, source_pins[1]),
                      read(trial_inventory, trial_inventory_pin), read(trial_setup, trial_setup_pin), kind)

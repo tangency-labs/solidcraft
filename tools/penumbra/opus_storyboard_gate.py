@@ -6,12 +6,11 @@ occlusion, denoising, spectral quality or device capacity.
 """
 import argparse
 from collections import Counter
-import hashlib
 import json
 import math
 from pathlib import Path
 
-from opus_release_gates import Refused, compare, need, pin, read
+from opus_release_gates import Refused, compare, need, pin, read_native_readback, read_original_inventory
 from opus_mesh_provenance import inspect
 import opus_v_vehicle as vehicle
 
@@ -271,13 +270,11 @@ def main():
     for key in ("original_inventory","candidate_archive","candidate_native_readback"):
         parser.add_argument(key, type=Path)
     p = parser.parse_args()
-    settings = Path(__file__).with_name("evidence")/"opus-full-original-audit.json"
     try:
-        pin_ = read(settings)["inventory_sha256"]
-        need(hashlib.sha256(p.original_inventory.read_bytes()).hexdigest() == pin_, "untrusted source inventory")
+        original = read_original_inventory(p.original_inventory)
+        captures = read_native_readback(p.candidate_native_readback)
         doc, features, _occ, meshes = inspect(p.candidate_archive)
-        original = read(p.original_inventory)
-        app, shot, framing = completeness(original,read(p.candidate_native_readback),doc,features,meshes)
+        app, shot, framing = completeness(original,captures,doc,features,meshes)
         rows = plan_samples(shot["camera"],shot["job"]["options"]["lighting"]["area_lights"],
                             framing, original["bounds"]["min"][2])
         print(json.dumps({"scene":app,"storyboard":analyze_timeline(rows)},indent=2,allow_nan=False))

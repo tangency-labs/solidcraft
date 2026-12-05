@@ -1,3 +1,8 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 
 from opus_release_gates import Refused
@@ -73,6 +78,27 @@ class StoryboardGate(unittest.TestCase):
         groups[30]={"name":"Opus V | vehicle"}
         with self.assertRaisesRegex(Refused,"ambiguous"):
             classify_groups(groups)
+
+
+class NativeStagedReadbackCli(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("PENUMBRA_STAGED_OPUS_TEST"),
+                         "requires an authorized private staged Opus IV/V fixture")
+    def test_story_and_framing_cli_read_actual_staged_rpc_array(self):
+        root = Path(os.environ["PENUMBRA_STAGED_OPUS_TEST"])
+        args = [str(root/name) for name in ("original-inventory.json", "candidate.sc", "native-readback.json")]
+        for entry, result_key in (("opus_storyboard_gate.py", "storyboard"),
+                                  ("opus_storyboard_framing.py", "all_frames_fit")):
+            with self.subTest(entry=entry):
+                command = [sys.executable, str(Path(__file__).with_name(entry)), *args]
+                result = subprocess.run(command, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode,0,result.stderr.decode())
+                decoded = json.loads(result.stdout)
+                if result_key == "storyboard":
+                    self.assertEqual(decoded[result_key]["frames_planned"], 60*FPS)
+                    self.assertFalse(decoded[result_key]["render_qualified"])
+                else:
+                    self.assertTrue(decoded[result_key])
+                    self.assertEqual(decoded["sampled_frames"], 60*FPS)
 
 
 if __name__ == "__main__":
