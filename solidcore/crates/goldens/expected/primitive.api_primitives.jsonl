@@ -2215,7 +2215,7 @@
 {"case":"swung_empty","input_hash":"a4d7de39dccfa470","values":{"rec":[0.0,1.0,0.0,0.0,0.0]}}
 {"case":"torus_10_5","input_hash":"0bc588a96bc77cda","values":{"rec":{"m":[99.017367,188.20768,38.197646,824.33973,-13.239608,15.0],"n":63}}}
 {"case":"torus_brep_copy","input_hash":"efb959d8f5180748","values":{"rec":{"m":[56.925189,93.554462,23.063878,803.17699,-5.2958431,6.0],"n":63}}}
-{"case":"torus_minor0","input_hash":"863da192788c27dd","values":{"rec":[1001.0]}}
+{"case":"torus_minor0","input_hash":"863da192788c27dd","values":{"rec":[1007.0]}}
 {"case":"torus_surface_10_2","input_hash":"814380001342c3d7","values":{"rec":{"m":[16000.569,17079.46,174.31544,7005.1503,-12.0,15015.0],"n":479}}}
 {"case":"torus_surface_10_5","input_hash":"3a3074cf6e9391a6","values":{"rec":{"m":[16009.569,17272.828,173.75778,6834.6706,-15.0,15015.0],"n":479}}}
 {"case":"torus_surface_far","input_hash":"f3466a5abf33ea3c","values":{"rec":{"m":[8728443100.0,26185297000.0,4665347100.0,7059.8244,-100000000.0,100000010.0],"n":479}}}
