@@ -839,10 +839,24 @@ final class SolidCraftUITests: XCTestCase {
         let pattern = "^(?:[-—–]\\s+)?" + measurement + "(?:\\s+[-—–])?$"
         var found: VisibleText?
         try waitForState("Dimension annotation: \(value) mm") {
-            found = (try? self.recognizeText(in: region))?.first {
+            guard let rows = try? self.recognizeText(in: region) else { return false }
+            let matchesMeasurement: (VisibleText) -> Bool = {
                 self.normalizedText($0.value).range(of: pattern, options: .regularExpression) != nil
             }
-            return found != nil
+            found = rows.first(where: matchesMeasurement)
+            if found != nil { return true }
+            // Small CAD labels can lose an m or merge a leader with the value.
+            // Re-read the complete numeric row at a larger raster size, including
+            // ample space on both sides so a real minus sign is never cropped out.
+            // Recognition stays independent of the expected value and unit.
+            let numericRow = "^[−+—–\\s-]*[0-9]+[.,]?[0-9]*\\s*[a-z]*\\s*[—–-]?$"
+            for row in rows where self.normalizedText(row.value).range(of: numericRow, options: .regularExpression) != nil {
+                let detail = row.frame.insetBy(dx: -max(24, row.frame.height * 3), dy: -6).intersection(region)
+                guard let refined = try? self.recognizeText(in: detail, magnification: 6, languageCorrection: false) else { continue }
+                found = refined.first(where: matchesMeasurement)
+                if found != nil { return true }
+            }
+            return false
         }
         guard let found else { throw TestFailure.visibleState("Dimension \(value) mm") }
         return found
@@ -861,11 +875,11 @@ final class SolidCraftUITests: XCTestCase {
         }
     }
 
-    private func recognizeText(in region: CGRect? = nil) throws -> [VisibleText] {
+    private func recognizeText(in region: CGRect? = nil, magnification: Int = 1, languageCorrection: Bool = true) throws -> [VisibleText] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["en-US"]
-        request.usesLanguageCorrection = true
+        request.usesLanguageCorrection = languageCorrection
         request.customWords = ["SolidCraft", "Origin", "Sketch1", "Sketch", "Pencil", "Finger", "Rectangle", "Dimension", "XY", "XZ", "YZ"]
         let screenshot = XCUIScreen.main.screenshot()
         guard let fullImage = uprightImage(screenshot) else { throw TestFailure.visibleState("Screenshot pixels unavailable") }
@@ -878,7 +892,21 @@ final class SolidCraftUITests: XCTestCase {
         let pixels = CGRect(x: requested.minX * scale, y: requested.minY * scale,
                             width: requested.width * scale, height: requested.height * scale).integral
         guard let image = fullImage.cropping(to: pixels) else { throw TestFailure.visibleState("OCR crop unavailable") }
-        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        let recognitionImage: CGImage
+        if magnification > 1 {
+            guard let context = CGContext(data: nil, width: image.width * magnification, height: image.height * magnification,
+                                          bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                throw TestFailure.visibleState("OCR magnification unavailable")
+            }
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: context.width, height: context.height))
+            guard let enlarged = context.makeImage() else { throw TestFailure.visibleState("OCR magnified pixels unavailable") }
+            recognitionImage = enlarged
+        } else {
+            recognitionImage = image
+        }
+        try VNImageRequestHandler(cgImage: recognitionImage, options: [:]).perform([request])
         let bounds = CGRect(x: pixels.minX / scale, y: pixels.minY / scale, width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
         let rows = (request.results ?? []).compactMap { observation -> VisibleText? in
             guard let candidate = observation.topCandidates(1).first else { return nil }
