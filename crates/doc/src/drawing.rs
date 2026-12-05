@@ -60,7 +60,7 @@ use serde_json::Value;
 use solidcore_record::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
-use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile};
+use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, SheetLayout, SheetSize};
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::revision::RevisionRecord;
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
@@ -414,9 +414,14 @@ impl Sheet {
     /// Its title block laid out on its drawing border (none without a block): each cell's place.
     pub fn title_block_layout(&self) -> Result<Option<TitleBlockLayout>> {
         let border = self.border.as_ref().map(|border| border.layout(&self.sheet)).transpose().map_err(from_sheet)?;
+        self.title_block_on(border.as_ref())
+    }
+
+    /// Its title block on the resolved border layout.
+    pub fn title_block_on(&self, border: Option<&SheetLayout>) -> Result<Option<TitleBlockLayout>> {
         let Some(block) = &self.title_block else { return Ok(None) };
         let border = border.ok_or_else(|| DocError::Invalid("its title block sits on a drawing border, and it has none".into()))?;
-        Ok(Some(block.layout(&border).map_err(|e| DocError::Invalid(e.to_string()))?))
+        Ok(Some(block.layout(border).map_err(|e| DocError::Invalid(e.to_string()))?))
     }
 
     /// Gives the sheet `block` (`None`: no title block). Text typed over a cell stays while `block`
@@ -1044,11 +1049,49 @@ impl Drawing {
         self.sources.iter().find(|s| s.path.is_none()).map(|s| s.id)
     }
 
+    /// Whether the sheet's paper size or the drawing's selected standard calls for an ASME border.
+    pub fn sheet_uses_asme_border(&self, sheet: &Sheet) -> bool {
+        let asme_size = matches!(sheet.sheet.size, SheetSize::Standard(size) if size.is_asme());
+        // A profile inferred from the first sheet's size does not set the border on a different sheet.
+        let selected = self.drafting_profile.is_some() || self.gdt_standard.is_some();
+        asme_size || (selected && self.drafting_profile().id == "asme_y14_5")
+    }
+
+    /// Lays out the sheet's border using its paper size and the drawing's selected standard.
+    pub fn sheet_border_layout(&self, sheet: &Sheet) -> Result<Option<SheetLayout>> {
+        sheet
+            .border
+            .as_ref()
+            .map(|border| {
+                if self.sheet_uses_asme_border(sheet) {
+                    let required_space = sheet.title_block.as_ref().map_or(Vec2::ZERO, |block| block.size_mm);
+                    border.layout_asme(&sheet.sheet, required_space)
+                } else {
+                    border.layout(&sheet.sheet)
+                }
+            })
+            .transpose()
+            .map_err(from_sheet)
+    }
+
+    /// The sheet's drawing space, or the whole paper for a sheet without a border.
+    pub fn sheet_drawing_space(&self, sheet: &Sheet) -> Result<Aabb2> {
+        match self.sheet_border_layout(sheet)? {
+            Some(layout) => Ok(layout.drawing_border),
+            None => Ok(Aabb2 { min: Vec2::ZERO, max: sheet.sheet.size_mm().map_err(from_sheet)? }),
+        }
+    }
+
+    /// The sheet's title block on its resolved drawing border.
+    pub fn sheet_title_block_layout(&self, sheet: &Sheet) -> Result<Option<TitleBlockLayout>> {
+        sheet.title_block_on(self.sheet_border_layout(sheet)?.as_ref())
+    }
+
     /// A sheet's own rules, and that the source it documents is one of the drawing's.
     fn check_sheet(&self, sheet: &Sheet) -> Result<()> {
         check_name(&sheet.name, "its")?;
         sheet.sheet.size_mm().map_err(from_sheet)?;
-        sheet.title_block_outline()?;
+        self.sheet_title_block_layout(sheet)?;
         if let Some(block) = &sheet.title_block {
             fields::check_block(block)?;
         }

@@ -272,7 +272,7 @@ fn standard_boxes(s: &mut Session, reply: &Value) -> (Vec<Aabb2>, Room) {
     let boxes = ids.map(|id| inspect_view(s, id)).map(|v| Aabb2 { min: point(&v["boundary_mm"]["min"]), max: point(&v["boundary_mm"]["max"]) });
     let boxes = boxes.collect();
     let d = s.drawing(STANDARD).unwrap();
-    (boxes, Room::on(crate::drawing_view::sheet(d, d.sheets[0].id, STANDARD).unwrap(), STANDARD).unwrap())
+    (boxes, Room::on(d, crate::drawing_view::sheet(d, d.sheets[0].id, STANDARD).unwrap(), STANDARD).unwrap())
 }
 
 /// How far apart two boxes are: the larger of their gaps across and up, negative when they overlap.
@@ -965,7 +965,7 @@ fn a_fitted_view_keeps_a_band_to_the_border_and_the_block() {
     let mut s = block_drawing();
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "built-in"}));
     let d = s.drawing(BASE).unwrap();
-    let room = Room::on(crate::drawing_view::sheet(d, d.sheets[0].id, BASE).unwrap(), BASE).unwrap();
+    let room = Room::on(d, crate::drawing_view::sheet(d, d.sheets[0].id, BASE).unwrap(), BASE).unwrap();
     let (space, block) = (room.space, room.block.unwrap());
     let by_the_border = [space.min.x + 110.0, 148.5];
     for at in [by_the_border, [270.0, block.max.y + BAND_MM + 15.0]] {

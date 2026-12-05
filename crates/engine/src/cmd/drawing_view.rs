@@ -1624,7 +1624,7 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     check_shows_bodies(&shown, &resolved, BASE)?;
     let mut fitted = false;
     if view.settings.scale.is_none() {
-        let room = Room::on(crate::drawing_view::sheet(&staged, sheet, BASE)?, BASE)?;
+        let room = Room::on(&staged, crate::drawing_view::sheet(&staged, sheet, BASE)?, BASE)?;
         let measured = crate::drawing_view::measured(&shown, &crate::drawing_view::DrawnView::new(s, resolved.clone())).ok();
         fitted = measured.is_some();
         view.settings.scale = Some(match measured {
@@ -2025,7 +2025,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
         off[i] = boundary.center() - centre;
     }
     let paper = crate::drawing_view::sheet(&staged, sheet, STANDARD)?;
-    let room = Room::on(paper, STANDARD)?;
+    let room = Room::on(&staged, paper, STANDARD)?;
     let width = paper.sheet.size_mm().map_err(|e| bad(STANDARD, e.to_string()))?.x;
     let (side_left, side_below) = (matches!(right_side, ProjectedSide::Left), matches!(top_side, ProjectedSide::Below));
     let grid = |factor: f64| Grid { size: size.map(|s| s * factor), side_left, side_below };
@@ -2323,7 +2323,7 @@ fn flat(s: &mut Session, p: &Value) -> Result<Value> {
     let flat = crate::drawing_view::flat_from(&reply, turn, view.rotation, FLAT)?;
     if request.scale.is_none() {
         let model = flat.model;
-        let room = Room::on(crate::drawing_view::sheet(&staged, sheet, FLAT)?, FLAT)?;
+        let room = Room::on(&staged, crate::drawing_view::sheet(&staged, sheet, FLAT)?, FLAT)?;
         view.settings.scale = Some(fit(&Extents { model, error_mm: 0.0, bodies: 1 }, model, position, room, FLAT)?);
     }
     s.edit_drawing(FLAT, |d| {
@@ -2473,7 +2473,7 @@ fn created_at(s: &Session, cmd: &str, id: u64, fitted: bool, placed: OnSheet) ->
     let (sheet_id, letter) = (view.sheet, view.label.as_ref().map(|label| label.letter.clone()));
     let sheet = crate::drawing_view::sheet(d, sheet_id, cmd)?;
     let scale = d.resolve_view(id).map_err(|e| bad(cmd, e.to_string()))?.scale.value;
-    let outside = if crate::drawing_view::leaves(sheet, &placed, cmd)? { vec![(id, placed)] } else { Vec::new() };
+    let outside = if crate::drawing_view::leaves(d, sheet, &placed, cmd)? { vec![(id, placed)] } else { Vec::new() };
     let reply = CreateResult {
         view: ids::encode(id),
         sheet: ids::encode(sheet_id),

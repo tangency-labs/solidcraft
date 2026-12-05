@@ -155,6 +155,16 @@ fn a_drawing_keeps_its_saved_drafting_profile() {
 }
 
 #[test]
+fn asme_sheet_zones_use_the_saved_drafting_profile_on_iso_paper() {
+    let mut d = plate();
+    assert!(!d.sheet_uses_asme_border(&d.sheets[0]));
+
+    d.drafting_profile = DraftingProfile::library().into_iter().find(|profile| profile.id == "asme_y14_5");
+    let read = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert!(read.sheet_uses_asme_border(&read.sheets[0]));
+}
+
+#[test]
 fn a_drawing_reads_back_as_saved_and_saves_the_same_bytes_again() {
     let d = plate();
     let saved = d.to_json().unwrap();

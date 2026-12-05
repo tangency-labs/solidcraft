@@ -237,8 +237,10 @@ fn bytes(scene: &Scene) -> String {
 
 /// `record`'s title block text with no cells, in the built-in font: its labels only.
 fn labels(record: &Sheet) -> Set {
+    let layout = record.border.map(|border| border.layout(&record.sheet).unwrap());
     block_text(
         record,
+        layout.as_ref(),
         &Lettering {
             units: String::new(),
             length_format: Default::default(),
@@ -707,6 +709,39 @@ fn a_sheets_frame_prints_its_zone_labels_and_size() {
     s.doc_mut().put_drawing(Arc::new(d));
     let SheetScene { scene, .. } = built(&s, sheet);
     assert_eq!(frame_text(&scene), Vec::<String>::new());
+}
+
+#[test]
+fn asme_sheet_zones_have_six_millimetre_labels() {
+    for (paper, standard, expected_mm) in [("a3", None, 3.5), ("ansi_b", None, 6.0), ("a3", Some("asme"), 6.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 20}));
+        run(&mut s, "drawing.create", json!({"first_sheet_paper": {"size": {"standard": paper}}, "omit_first_sheet_title_block": true}));
+        if let Some(standard) = standard {
+            run(&mut s, "drawing.gdt.standard", json!({"standard": standard}));
+        }
+        let sheet = s.drawing("test").unwrap().sheets[0].id;
+        let scene = built(&s, sheet).scene;
+        scene.validate().unwrap();
+
+        let labels: Vec<_> = scene
+            .groups
+            .iter()
+            .filter(|group| group.kind == ObjectKind::DrawingBorder)
+            .flat_map(|group| &group.items)
+            .filter_map(|item| match item {
+                Item::Text(run) if run.text.len() == 1 => Some(run),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.iter().any(|run| run.text == "A"), "{paper}: missing zone letter A");
+        assert!(labels.iter().any(|run| run.text == "1"), "{paper}: missing zone number 1");
+        for run in labels {
+            let font = scene.fonts.iter().find(|font| font.id == run.font).unwrap();
+            let height_mm = run.scale * f64::from(font.metrics.cap_height);
+            assert!((height_mm - expected_mm).abs() < 1e-9, "{paper} zone {}: expected {expected_mm} mm, got {height_mm} mm", run.text);
+        }
+    }
 }
 
 /// A view in `visible_hidden` is drawn as its snapshot is, its hidden lines dashed under its outline,
@@ -3298,7 +3333,8 @@ fn a_sheet_note_paints_over_view_annotations_whatever_order_they_join_in() {
     let (record, on) = (sheet_of(&d, sheet).unwrap(), views_on(&s, &d, sheet).unwrap());
     let shown = crate::drawing_view::shown(&s);
     let lettering = Lettering::of(&s, &d);
-    let (text, _) = block_text(record, &lettering, &[], true).unwrap();
+    let layout = d.sheet_border_layout(record).unwrap();
+    let (text, _) = block_text(record, layout.as_ref(), &lettering, &[], true).unwrap();
     let (notes, _) = sheet_texts(&s, &d, sheet, &lettering, true);
     let mut prepared = PreparedBodies::default();
     let drawn = on.iter().map(|(id, view, centre)| (*id, *centre, draw(&s, &[], &shown, &mut prepared, None, *id, view)));

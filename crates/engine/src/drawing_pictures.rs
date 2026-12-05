@@ -66,8 +66,7 @@ fn fitted(room: Aabb2, pixels: [u32; 2]) -> Aabb2 {
 /// none: the scene refuses it.
 fn logos(d: &Drawing, sheet: u64) -> Vec<Logo<'_>> {
     let Some(record) = d.sheets.iter().find(|record| record.id == sheet) else { return Vec::new() };
-    let (Some(block), Some(border)) = (&record.title_block, &record.border) else { return Vec::new() };
-    let Some(layout) = border.layout(&record.sheet).ok().and_then(|on_sheet| block.layout(&on_sheet).ok()) else { return Vec::new() };
+    let (Some(block), Ok(Some(layout))) = (&record.title_block, d.sheet_title_block_layout(record)) else { return Vec::new() };
     let placements: BTreeSet<u64> = on_sheet(d, sheet).map(|place| place.id).collect();
     let mut sources = (1u64..).filter(|source| !placements.contains(source));
     let logo = |(cell, placed): (&solidcraft_geom::title_block::Cell, &solidcraft_geom::title_block::CellLayout)| {
