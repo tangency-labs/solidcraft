@@ -1077,6 +1077,20 @@ fn updating_an_early_import_keeps_later_independent_imports() {
     }
 }
 
+/// An Import replayed from the cache keeps every other record of the state before it, so a state whose Frame Member
+/// end records changed is not that Import's change: replaying it would bring back the old ends.
+#[test]
+fn an_import_change_needs_the_frame_member_end_records_unchanged() {
+    use crate::frame_corners::{EndCut, MemberEnds};
+    let before = ModelState::default();
+    let import = 7;
+    assert!(before.clone().import_change_from(&before, import).is_some(), "nothing else changed: the Import's own change");
+    let mut after = before.clone();
+    let ends = MemberEnds { body: "Member 1".into(), member: "L1".into(), ends: [EndCut::Square, EndCut::Coped] };
+    after.member_ends.insert(3, vec![ends]);
+    assert!(after.import_change_from(&before, import).is_none(), "another feature's end records changed");
+}
+
 /// Independent Import caching must stay exact when body-name collisions are unchanged, removed, or
 /// newly introduced by an earlier edit (both in-session and after opening a saved design).
 #[test]
