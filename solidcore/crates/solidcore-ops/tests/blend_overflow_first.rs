@@ -299,7 +299,8 @@ fn a_plate_s_corner_arc_alone_reports_the_radius_that_fits() {
 
 #[test]
 fn a_bore_near_the_corner_blocks_the_wall_height_certificate() {
-    use solidcore_ops::{boolean, make_cylinder, BooleanOp, Error, FitKind};
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_cylinder, BooleanOp, Error, FitKind};
 
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let (plate, _) = rounded_plate(1.1);
