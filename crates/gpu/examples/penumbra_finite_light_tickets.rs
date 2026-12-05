@@ -17,6 +17,7 @@ struct Query {
     proxy: [f32; 16],
     count: u32,
     ticket: u32,
+    fast: bool,
 }
 
 fn cases() -> Vec<Query> {
@@ -43,10 +44,13 @@ fn cases() -> Vec<Query> {
         }
         tickets.sort_unstable();
         tickets.dedup();
-        cases.extend(tickets.into_iter().map(|ticket| Query {
-            proxy,
-            count: n as u32,
-            ticket,
+        cases.extend(tickets.into_iter().flat_map(|ticket| {
+            [false, true].map(|fast| Query {
+                proxy,
+                count: n as u32,
+                ticket,
+                fast,
+            })
         }));
     };
     add(&[]);
@@ -84,8 +88,91 @@ fn cases() -> Vec<Query> {
         proxy: [1.; 16],
         count: 17,
         ticket: 0,
+        fast: true,
     });
     cases
+}
+
+// Short off-screen compute-only comparison. Queue completion times include
+// synchronization, but not command encoding/readback or kernel compilation.
+// Report max/full render neither here nor in the qualification evidence.
+fn compare_cost(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipeline: &wgpu::ComputePipeline,
+    output: &wgpu::Buffer,
+    raw: &[u8],
+    workgroups: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let run = |fast: bool| -> Result<f64, Box<dyn std::error::Error>> {
+        let mut bytes = raw.to_vec();
+        for row in bytes.chunks_exact_mut(STRIDE as usize) {
+            row[8..12].copy_from_slice(&u32::from(fast).to_le_bytes());
+        }
+        let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: &bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: input.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: output.as_entire_binding(),
+                },
+            ],
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        for _ in 0..12 {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(workgroups, 1, 1);
+        }
+        let commands = enc.finish();
+        let start = std::time::Instant::now();
+        let idx = queue.submit([commands]);
+        device.poll(wgpu::PollType::Wait {
+            submission_index: Some(idx),
+            timeout: Some(Duration::from_secs(8)),
+        })?;
+        Ok(start.elapsed().as_secs_f64() * 1000.0)
+    };
+    for _ in 0..2 {
+        run(false)?;
+        run(true)?;
+    }
+    let mut baseline = Vec::new();
+    let mut candidate = Vec::new();
+    let mut ratios = Vec::new();
+    for i in 0..9 {
+        let (slow, fast) = if i % 2 == 0 {
+            (run(false)?, run(true)?)
+        } else {
+            let fast = run(true)?;
+            (run(false)?, fast)
+        };
+        baseline.push(slow);
+        candidate.push(fast);
+        ratios.push(fast / slow);
+    }
+    let median = |mut rows: Vec<f64>| {
+        rows.sort_by(f64::total_cmp);
+        rows[rows.len() / 2]
+    };
+    println!(
+        "9 warm alternating pairs x 12 dispatches; exact {:.3} ms; verified {:.3} ms; paired median ratio {:.3}",
+        median(baseline),
+        median(candidate),
+        median(ratios)
+    );
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -93,7 +180,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let put = |dst: &mut Vec<u8>, value: u32| dst.extend_from_slice(&value.to_le_bytes());
     let mut raw = Vec::with_capacity(cases.len() * STRIDE as usize);
     for case in &cases {
-        for v in [case.count, case.ticket, 0, 0] {
+        for v in [case.count, case.ticket, u32::from(case.fast), 0] {
             put(&mut raw, v);
         }
         for f in case.proxy {
@@ -135,10 +222,17 @@ struct Reply { end: array<u32, 16>, sample: vec4<u32> }
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= arrayLength(&queries) { return; }
     let input = queries[id.x];
-    let table = light_ticket_table(input.proxy, input.header.x);
+    var table = light_ticket_table(input.proxy, input.header.x, input.header.z == 1u);
+    if id.x == 0u {
+        // Deliberately bad seed requires the fallback and verifies it
+        // returned the exact rounded quotient, not the guessed value.
+        let forced = light_ticket_verified_seed(25u, 1000u, 73u, 0u);
+        table.fallbacks = select(255u, 1u, forced.x == 342u && forced.z == 1u);
+    }
     let pick = sample_light_ticket(table, input.header.y);
     replies[id.x] = Reply(table.end, vec4(
-        pick.light, pick.mass, bitcast<u32>(pick.inverse_pmf), table.count
+        pick.light, pick.mass, bitcast<u32>(pick.inverse_pmf),
+        table.count | (table.corrections << 8u) | (table.fallbacks << 16u)
     ));
 }
 "#
@@ -204,6 +298,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     rx.recv_timeout(Duration::from_secs(35))??;
     let mapped = slice.get_mapped_range()?;
     let mut max_reciprocal_ulps = 0;
+    let mut corrections = 0;
+    let mut fallbacks = 0;
     for (q, bytes) in cases.iter().zip(mapped.chunks_exact(STRIDE as usize)) {
         let word = |i| u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
         let oracle = q
@@ -211,7 +307,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             .get(..q.count as usize)
             .and_then(LightTickets::from_binary_proxies);
         let valid_count = if oracle.is_some() { q.count } else { 0 };
-        assert_eq!(word(19), valid_count, "{q:?}");
+        assert_eq!(word(19) & 255, valid_count, "{q:?}");
+        corrections += (word(19) >> 8) & 255;
+        let n_fallbacks = word(19) >> 16;
+        if q.count == 0 && q.ticket == 0 && !q.fast {
+            assert_eq!(
+                n_fallbacks, 1,
+                "forced fallback did not match the direct quotient"
+            );
+        } else {
+            fallbacks += n_fallbacks;
+        }
         let mut end = 0;
         for i in 0..16 {
             if i < valid_count as usize {
@@ -234,10 +340,24 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         "inverse PMF drift: {max_reciprocal_ulps} ULP"
     );
     println!(
-        "adapter={}; {} selections and all 16 CDF slots exact; inverse weight <= {} ULP; renderer unchanged",
+        "adapter={}; {} selections across both modes, all 16 CDF slots exact; inverse weight <= {} ULP; {} quotient corrections, {} natural fallbacks, forced fallback exact; renderer unchanged",
         info.name,
         cases.len(),
-        max_reciprocal_ulps
+        max_reciprocal_ulps,
+        corrections,
+        fallbacks
     );
+    drop(mapped);
+    capture.unmap();
+    if std::env::args().skip(1).any(|a| a == "--bench") {
+        compare_cost(
+            &device,
+            &queue,
+            &pipeline,
+            &output,
+            &raw,
+            (cases.len() as u32).div_ceil(64),
+        )?;
+    }
     Ok(())
 }

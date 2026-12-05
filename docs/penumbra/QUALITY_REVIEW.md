@@ -92,6 +92,16 @@ The combined focused suites for this tranche passed 329 checks with two
 skips. Separate Rust component and native device probes are reported
 above, not included in that count. This is not full upstream CI.
 
+### Exact finite-light proposal cost probe
+
+The faster standalone WGSL path uses Float32 only for a trial quotient.
+An exact integer inequality certifies or corrects it, otherwise the
+exact recurrence runs. On Radeon and forced llvmpipe 4,425 selections
+and every integer cutoff match the independent u64 CPU code; forced
+fallback was also checked. The software compute-only microbenchmark
+measured a median paired ratio of 0.741 to the recurrence. This does
+not measure real rendering time or change the light chooser.
+
 ## Historical snapshots
 
 ## Verified / complete in scope

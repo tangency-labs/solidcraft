@@ -258,7 +258,10 @@ mod tests {
             for (i, &v) in p.iter().enumerate() {
                 let desired = 0.125 / p.len() as f64 + (0.875 * f64::from(v) / total);
                 let actual = f64::from(exact.mass(i).unwrap()) / f64::from(TICKETS);
-                assert!((actual - desired).abs() <= 5e-7, "{p:?} light {i}: {actual} vs {desired}");
+                assert!(
+                    (actual - desired).abs() <= 5e-7,
+                    "{p:?} light {i}: {actual} vs {desired}"
+                );
             }
         }
         assert!(LightTickets::from_binary_proxies(&[f32::from_bits(0x807f_ffff), 1.]).is_none());
