@@ -3135,6 +3135,16 @@ mod tests {
         opened
     }
 
+    /// A frame wait that gives up while its condition is still false must fail in the open.
+    /// Falling through lets a report test read "sending" after the upload has not finished.
+    #[test]
+    #[should_panic(expected = "never became true")]
+    fn a_report_frame_wait_fails_in_the_open_when_its_condition_never_arrives() {
+        let ctx = crate::fonts::test_context();
+        let (mut app, _, _, _) = ticket_app(true, None);
+        frames_until(&mut app, &ctx, |_| false);
+    }
+
     fn agent_status(app: &mut SolveApp, id: &str) -> serde_json::Value {
         app.run("diagnostics.report_issue_status", json!({"report": id})).unwrap()
     }
