@@ -5655,12 +5655,13 @@ impl<'a> Work<'a> {
             } else {
                 it.depth % 2 == 0
             };
+            let child_promote = it.child_order < ORDER;
             let children = if can_t && (split_t || !can_s) {
                 [(it.t.0, tm), (tm, it.t.1)].map(|t| Item {
                     t,
                     depth: it.depth + 1,
                     order: it.child_order,
-                    promote: false,
+                    promote: child_promote,
                     prior: WHOLE,
                     ..it
                 })
@@ -5669,7 +5670,7 @@ impl<'a> Work<'a> {
                     s,
                     depth: it.depth + 1,
                     order: it.child_order,
-                    promote: false,
+                    promote: child_promote,
                     prior: WHOLE,
                     ..it
                 })
@@ -7034,10 +7035,10 @@ mod tests {
         // weight is ~1.0 while shifting from `(0.5, 0.5)` where `W ~ 1.5e12` loses precision, so
         // `SpanPoly` must return `None` to trigger the `piece_partials` fallback.
         let mut pw_ext = Vec::new();
-        for i in 0..4 {
-            for j in 0..4 {
+        for i in 0_u32..4 {
+            for j in 0_u32..4 {
                 let w = if i == 0 && j == 0 { 1e14 } else { 1.0 };
-                pw_ext.extend([i as f64 * w, j as f64 * w, 0.0, w]);
+                pw_ext.extend([f64::from(i) * w, f64::from(j) * w, 0.0, w]);
             }
         }
         let ext = Nurbs {
@@ -7091,11 +7092,12 @@ mod tests {
         assert!(matches!(sp.data, SpanCoeffs::Rational { .. }));
 
         let fact = |k: usize| (1..=k).fold(1.0_f64, |acc, m| acc * m as f64);
+        let pow = |base: f64, exp: usize| (0..exp).fold(1.0_f64, |acc, _| acc * base);
         let exact_deriv = |u: f64, v: f64, a: usize, c: usize| -> [f64; 3] {
             let sign_a = if a % 2 == 0 { 1.0 } else { -1.0 };
             let sign_c = if c % 2 == 0 { 1.0 } else { -1.0 };
-            let du = (1.0 + u).powi((a + 1) as i32);
-            let dv = (1.0 + v).powi((c + 1) as i32);
+            let du = pow(1.0 + u, a + 1);
+            let dv = pow(1.0 + v, c + 1);
             let x = if c > 0 {
                 0.0
             } else if a == 0 {
