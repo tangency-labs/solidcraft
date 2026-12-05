@@ -44,6 +44,8 @@ mod animation;
 pub(crate) mod associative;
 #[path = "contact_sweep.rs"]
 pub(crate) mod contact_sweep;
+#[path = "route_check.rs"]
+mod route_check;
 #[path = "motion_sweep.rs"]
 mod sweep;
 
@@ -212,6 +214,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&FIND_LIMITS_CONTRACT)
         .output(output_schema_for::<FindLimitsResult>)
         .params(sweep::FIND_LIMITS_DOC),
+    CommandSpec::new("route.check", "Route Check", crate::checked!("route.check", route_check::check))
+        .icon("trace")
+        .noundo()
+        .contract(&TypedContract::<crate::schema::route_check::RouteCheckParams>::new())
+        .output(output_schema_for::<crate::schema::route_check::RouteChecked>)
+        .params(route_check::DOC),
     CommandSpec::new("motion.list", "List Motion Studies", crate::checked!("motion.list", list_studies))
         .icon("list")
         .noundo()
