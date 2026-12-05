@@ -441,7 +441,12 @@ and a fresh CI run:
 2. Branch from `main` and keep the PR to one topic.
 3. Run `cargo xtask ci` before pushing: it runs what your change needs, including the i18n and
    kernel-case coverage checks when your change touches their paths, and prints what it skipped
-   and why (`--all` runs everything). The pull
+   and why (`--all` runs everything). A change that can make geometry slower or worse (the
+   kernel, `solidcore/`, evaluation, feature commands) also runs `cargo xtask perf`: the kernel
+   rig's cases on your build and on main's, side by side. CI runs the same comparison and fails
+   a case made more than 2× and 0.25 s slower, or with a worse output
+   ([tests/kernel-cases/README.md](tests/kernel-cases/README.md), "The speed and quality gate"); a
+   slowdown worth its price is a maintainer's decision, with the `slowdown-accepted` label. The pull
    request runs the tests of the packages your change affects; the wasm build, the doc tests and
    the heavy tests run in the merge queue, so a green pull request run does not show that they pass.
    Heavy CI runs after review: a pull request gets the formatting and repository checks and a
