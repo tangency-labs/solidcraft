@@ -416,7 +416,7 @@ fn stamp_sheets(
         let font_records = Scene::new(built.scene.size_mm, Vec::new()).font_records_beyond(&built.scene.fonts);
         let more = group.records().saturating_add(built.scene.font_records_beyond(fonts));
         if held.saturating_add(font_records).saturating_add(more) > MAX_RECORDS {
-            return Err(format!("the sheet already holds the most records ({MAX_RECORDS}) a paper scene takes, and the line needs {more} more"));
+            return Err(format!("its line of {more} records does not fit in the sheet beside what it already holds, within the {MAX_RECORDS} records a paper scene takes"));
         }
     }
     let mut first = None;
