@@ -6452,6 +6452,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     sync_reach(app, &mut d);
     auto_operation(app, &mut d);
     crate::op_auto::update(app, &mut d);
+    // A check running beside the window, or waiting for its inputs to stand still, is taken in
+    // (and started) on a later frame.
+    if app.op_check.busy() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(30));
+    }
     // After the operation is chosen: Target Bodies come and go with it in the same frame, so the
     // rows below (OK among them) don't move a frame later, under a click aimed at them.
     targets::sync(&app.session, &mut d);
