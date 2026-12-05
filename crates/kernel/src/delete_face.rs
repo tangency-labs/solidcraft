@@ -3000,7 +3000,10 @@ mod tests {
         let back = delete_faces(&grooved, &top).unwrap();
         let v = back.volume_at(1e-3).unwrap();
         assert!((v - 8988.0).abs() < 1e-6 * 8988.0, "{v}");
-        assert_eq!(back.face_count(), grooved.face_count() - 1);
+        // The planes' extensions join their faces. The spline's is a new B-spline that SolidCore
+        // does not join to the side without growing a tolerance, so it stays a face of its own:
+        // one face gone, one made.
+        assert_eq!(back.face_count(), grooved.face_count());
         // Under the risen wall (z = 26 at x = 12), inside the side (x = 14.5 at y = 0).
         assert_eq!(back.classify_point(Vec3::new(12.0, 0.0, 22.0)).unwrap(), crate::PointClass::Inside);
         assert_eq!(back.classify_point(Vec3::new(-2.0, 0.0, 19.0)).unwrap(), crate::PointClass::Outside);
@@ -3129,10 +3132,13 @@ mod tests {
     }
 
     /// A cut across a shaft's sloping notch: the shaft's corners would move to the notch wall's
-    /// two ends, and no ruling joins them (the wall meets the shaft in an ellipse). The shaft is
-    /// not taken, so the refusal is the curved neighbour's.
+    /// two ends, and no ruling joins them (the wall meets the shaft in an ellipse), so the planar
+    /// healer cannot take the shaft. SolidCore's extension of the neighbours closes the gap: the
+    /// notched shaft comes back. The notch takes the disc's segment x ≥ d = 0.3·z − 4 over
+    /// z 30 to 40, ∫ A(d) dd / 0.3 over d 5 to 8 with A(d) = 100·acos(d/10) − d·√(100 − d²),
+    /// whose antiderivative is F(d) = 100·(d·acos(d/10) − √(100 − d²)) + (100 − d²)^(3/2) / 3.
     #[test]
-    fn a_moving_shaft_that_would_close_off_a_ruling_is_refused_as_a_curved_neighbour() {
+    fn a_cut_across_a_shaft_notch_heals_back_to_the_notched_shaft() {
         let shaft = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 40.0).unwrap();
         // The notch: above z = 30, beyond a wall from x = 5 at the floor to x = 8 at the top.
         let notch = crate::convex_polyhedron(&[
@@ -3160,8 +3166,16 @@ mod tests {
             .filter(|i| matches!(crate::offset::surf_of(&record, *i), Some(crate::offset::Surf::Plane { n, .. }) if n.y.abs() > 0.5))
             .collect();
         assert_eq!(across.len(), 1, "{across:?}");
-        let why = delete_faces(&cut, &across).unwrap_err().to_string();
-        assert!(why.contains(&format!("face {} (a plane), borders face", across[0])) && why.contains("a cylinder"), "{why}");
+        let back = delete_faces(&cut, &across).unwrap();
+        let f = |d: f64| 100.0 * (d * (d / 10.0).acos() - (100.0 - d * d).sqrt()) + (100.0 - d * d).powf(1.5) / 3.0;
+        let whole = 4000.0 * std::f64::consts::PI - (f(8.0) - f(5.0)) / 0.3;
+        let v = back.volume_at(1e-3).unwrap();
+        assert!((v - whole).abs() < 1e-6 * whole, "{v} vs {whole}");
+        // The shaft, its top, the notch's wall and floor, and the bottom.
+        assert_eq!(back.face_count(), 5);
+        // Where the cut took material: y + z/2 = 22.2, inside the shaft and short of the notch.
+        assert_eq!(back.classify_point(Vec3::new(0.0, 9.7, 25.0)).unwrap(), crate::PointClass::Inside);
+        sound(&back);
     }
 
     /// The faces a round or chamfer on the x = 8 shaft flat adds: not the lateral (radius 10), the caps or the flat.
