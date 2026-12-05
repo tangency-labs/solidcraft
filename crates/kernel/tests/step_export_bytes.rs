@@ -228,6 +228,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/stepped_block_plain.step", "1c2cdf7982d5694f"),
     ("tests/step-regressions/stepped_block_wide_lens.step", "7d224cd4212e4d8a"),
     ("tests/step-regressions/swept_tube_last_wall.step", "711d9a8df3f56e3a"),
+    ("tests/step-regressions/thin_plate_spline_round.step", "4a1427d30421c6aa"),
     ("tests/step-regressions/thread_crest_band.step", "3a61cca531bd124b"),
     ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "0909a2e6b030bd2c"),
     ("tests/step-regressions/torus_patch_and_rest.step", "a82c8cbad7038460"),
