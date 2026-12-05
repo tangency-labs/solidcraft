@@ -71,6 +71,7 @@ use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::seam_pieces::{chain_off_short_seam_pieces, short_seam_piece_faces};
+use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -2571,6 +2572,24 @@ fn blend_impl_in(
             return Ok(made);
         }
     }
+    // (#26813) rounds whose chain passes a vertex where two plane faces only touch: the round
+    // between those faces first, then the chain on what it left
+    if kind == Blend::Round
+        && in_turn == InTurn::No
+        && corners == Corners::Filled
+        && setbacks.is_empty()
+        && !any_swept(turn, edge_turns)
+    {
+        let asked = Asked {
+            order,
+            edges,
+            each: &each,
+            edge_turns,
+        };
+        if let Some(made) = touching_faces_first(body, asked, options)? {
+            return Ok(made);
+        }
+    }
     let mut crossing = Vec::new();
     let first = blend_session(
         body,
@@ -2884,6 +2903,232 @@ fn crossing_in_turns(
         }
     }
     Ok(None)
+}
+
+/// (#26813) The rounds of `asked` built in two steps where their chain passes a vertex at
+/// which two plane faces only touch ([`touching_plan`]): a cone cut by an upright flat that
+/// just touches its top rim, the flat's outline and the rim rounded as one tangent chain.
+/// Four picked edges leave that vertex along one line, the line the flat and the top cross
+/// in, and the faces between them close to points there. The ball rolling along either edge
+/// meets the other plane before it reaches the vertex, so the two rounds stop at the ball
+/// that touches all three faces, one either side of the vertex, and between those two balls
+/// the round is the ball rolling on the two planes alone: a cylinder along their line, which
+/// no edge of the body asks for. Blended in one session the four rounds meet at the vertex
+/// in a corner no rolling ball makes, and build, fail the result's check or are refused as
+/// the radius changes.
+///
+/// So that cylinder is cut first, on a copy: the sliver between the two planes and the
+/// cylinder, swept along the line as far as the four edges reach, is taken off as a boolean
+/// difference. Then the chain is rounded on what is left: each asked edge is what the cut
+/// left of it (found again by its tag, [`Picked`]), and the cylinder's two end edges join
+/// them at the same radius, where the chain's ball is the ball that touches all three faces.
+/// Rounding a convex body's edges with one ball is its opening by that ball, and the opening
+/// of an intersection is the opening of the intersection with one part opened first, so the
+/// two steps build the body one rolling ball leaves (the kernel's `blend::touching_faces`).
+/// `body` takes the result; the cylinder's face is among [`Blended::made`].
+///
+/// `None`, `body` untouched, where no vertex is planned (the rounds are then built together,
+/// as before).
+///
+/// # Errors
+/// The refusal of the chain's rounds on the cut body, which is the answer: it names what does
+/// not fit. [`Error::CornerUnsupported`] at a planned vertex whose cylinder is not cut: the
+/// difference fails or leaves something else than the cylinder as one face between its two
+/// rails with two end edges, or an asked edge is not found again. The rounds are not built
+/// together there: that corner is not the rolling ball's, and builds or fails the result's
+/// check as the radius changes. A cancellation, and the session running out of fuel.
+fn touching_faces_first(
+    body: &Body,
+    asked: Asked<'_>,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+    } = asked;
+    let stop = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
+    let places = match native_places(body, order, edges) {
+        Ok(Some(places)) => places,
+        Err(e) if stop(&e) => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    // the copy keeps the order: an edge's place in it is its place in the body
+    let planned = measure_body("blend_touching_faces", body, |k, b| {
+        let native = b.edge_list().to_vec();
+        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(Ok::<_, Error>(Vec::new()));
+        };
+        Ok(Ok(touching_plan(k, b, &picked, each, TURN_OVER_ANGLE)?))
+    });
+    let rounds: Vec<TouchingRound> = match planned.and_then(|r| r) {
+        Ok(rounds) if !rounds.is_empty() => rounds,
+        Err(e) if stop(&e) => return Err(e),
+        Ok(_) | Err(_) => return Ok(None),
+    };
+    // past the plan, the cylinder is cut or the corner is refused where it stands
+    let not_cut = |round: &TouchingRound| {
+        let at = round.corner + round.axis * (0.5 * round.length);
+        Error::CornerUnsupported {
+            why: Some(
+                "two flat faces only touch at this corner, and the round between them, which \
+                 the edges' rounds end on, could not be cut ahead of them"
+                    .into(),
+            ),
+            at: Some([at.x, at.y, at.z]),
+        }
+    };
+    let Some(first_round) = rounds.first() else {
+        return Ok(None);
+    };
+    let mut out = body.copy()?;
+    with_body("blend_touching_faces", &out, |_, b| {
+        let native = b.edge_list().to_vec();
+        for (i, place) in places.iter().enumerate() {
+            let Some(&e) = native.get(*place) else {
+                return Ok(Err(Error::Exception));
+            };
+            b.add_attribute(
+                EntityRef::Edge(e),
+                Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
+            )?;
+        }
+        Ok(Ok(()))
+    })??;
+    for round in &rounds {
+        let xyz = |v: Vec3| [v.x, v.y, v.z];
+        let [first, second] = round.tangent_points;
+        let section = [
+            crate::sweep::Curve::Line {
+                start: xyz(round.corner),
+                end: xyz(first),
+            },
+            crate::sweep::Curve::Arc {
+                center: xyz(round.centre),
+                axis: xyz(round.axis),
+                reference: xyz(round.reference),
+                radius: round.radius,
+                start: 0.0,
+                end: round.sweep,
+            },
+            crate::sweep::Curve::Line {
+                start: xyz(second),
+                end: xyz(round.corner),
+            },
+        ];
+        let sliver = crate::sweep::extrude(
+            &section,
+            xyz(round.axis),
+            round.length,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            true,
+        );
+        let cut = sliver.and_then(|sliver| {
+            crate::boolean::boolean_with(
+                out,
+                sliver,
+                crate::boolean::BooleanOp::Subtract,
+                options.contract,
+            )
+        });
+        out = match cut {
+            Ok(Some(cut)) => cut,
+            Err(e) if stop(&e) => return Err(e),
+            Ok(None) | Err(_) => return Err(not_cut(round)),
+        };
+    }
+    // the chain on the cut body: what is left of each asked edge, and each cylinder's ends
+    let found = with_body("blend_touching_faces", &out, |_, b| {
+        let native = b.edge_list().to_vec();
+        let (mut at, mut sizes, mut turns) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..places.len() {
+            let mut left = false;
+            for (place, &e) in native.iter().enumerate() {
+                if picked_on(b, e).is_none_or(|(_, p)| p != i) {
+                    continue;
+                }
+                at.push(place);
+                sizes.push(each.get(i).copied().unwrap_or(0.0));
+                if let Some(&et) = edge_turns.get(i) {
+                    turns.push(et);
+                }
+                left = true;
+            }
+            if !left {
+                return Ok(Ok::<_, Error>(Err(first_round)));
+            }
+        }
+        let end_turn = turns.iter().max_by_key(|et| et.group).copied();
+        for round in &rounds {
+            let Some((face, ends)) = round_face(b, round)? else {
+                return Ok(Ok(Err(round)));
+            };
+            for e in ends {
+                let Some(place) = native.iter().position(|&n| n == e) else {
+                    return Ok(Ok(Err(round)));
+                };
+                if at.contains(&place) {
+                    return Ok(Ok(Err(round)));
+                }
+                at.push(place);
+                sizes.push(round.radius);
+                if let Some(et) = end_turn {
+                    turns.push(et);
+                }
+            }
+            b.add_attribute(
+                EntityRef::Face(face),
+                Attribute::application(TURN_MADE_ID, Behavior::Copy, TurnMade),
+            )?;
+        }
+        Ok(Ok(Ok((at, sizes, turns))))
+    })??;
+    let (at, sizes, turns) = match found {
+        Ok(found) => found,
+        Err(round) => return Err(not_cut(round)),
+    };
+    let rounded = blend_impl_in(
+        &out,
+        None,
+        Blend::Round,
+        &at,
+        &sizes,
+        &turns,
+        &[],
+        Corners::Filled,
+        options,
+        InTurn::Yes,
+    )?;
+    // the marks off; the faces the rounds made and the cylinders', by index
+    let made = with_body("blend_touching_faces", &out, |_, b| {
+        untagged(b)?;
+        let mut made = rounded.made.clone();
+        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+            let marks: Vec<AttributeHandle> = b
+                .entity_attributes(EntityRef::Face(f))
+                .iter()
+                .filter(|(_, a)| a.attribute_id() == TURN_MADE_ID)
+                .map(|&(h, _)| h)
+                .collect();
+            if !marks.is_empty() && !made.contains(&i) {
+                made.push(i);
+            }
+            for h in marks {
+                b.remove_attribute(EntityRef::Face(f), h)?;
+            }
+        }
+        made.sort_unstable();
+        Ok(Ok::<_, Error>(made))
+    })??;
+    body.take_from(&out);
+    Ok(Some(Blended {
+        dropped: vec![false; edges.len()],
+        holes: Vec::new(),
+        made,
+    }))
 }
 
 /// Each of `edges`' place in `body`'s native edge list (a copy keeps it): the edges at those

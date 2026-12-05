@@ -617,8 +617,22 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   each round ending on the end face as an End of its own, a different event, not built yet.
   Rounded edges that leave the vertex along one tangent, within the blend's tangency tolerance
   (the shared face closes to a point there), have rails that run side by side or coincide at
-  every size, and are refused saying so. Rails that cross only past the vertex along one edge,
-  or behind it along both, are refused without being told apart.
+  every size, and are refused saying so. One such vertex is built: two plane faces that only
+  touch there, sharing no edge (a flat cut tangent to a cone's top rim), with two rounded edges
+  on each, all four of one radius, convex, leaving the vertex along the planes' common line.
+  The rounds are the opening of the body by the ball (convex edges, one radius), and the
+  opening has a face the edges do not name: the cylinder the ball leaves rolling on the two
+  planes alone, between the points where it comes to rest on a third face. Since
+  (P ∩ Q)∘ = (P∘ ∩ Q)∘ for the opening ∘, where P is the two planes' wedge, that cylinder is
+  cut first, as the round of the wedge's edge (the planes' common line, which the body reaches
+  at the vertex only), and the chain is then rounded on what it left, with the cylinder's two
+  end edges: each end is a Ball of three equal rounds. The plan is the kernel's
+  (`blend/touching_faces.rs`); ops cuts and rounds (SolidCraft #26813). Where the cut does
+  not leave the cylinder (the difference fails at an end of the cylinder, where it touches a
+  plane on an edge of the body), the corner is refused, naming the vertex; the rounds are
+  not built together there. Rails that cross only
+  past the vertex along one edge, or behind it along both, are refused without being told
+  apart.
 - **Swept.** Each round ends on its own section in the plane through the side edge square to its
   edge; the section is revolved about the side edge through the corner's turn. Between planes at a
   straight side edge this is an exact torus segment (a horn torus touching the axis at the side

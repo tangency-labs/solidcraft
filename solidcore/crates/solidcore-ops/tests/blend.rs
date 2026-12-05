@@ -16045,3 +16045,127 @@ fn a_rounds_gap_samples_taken_beside_the_check_are_the_checks_own() {
     .unwrap();
     assert!(body.check(CheckLevel::All).unwrap().is_valid());
 }
+
+/// SolidCraft #26813's body: the cone of radius 100 at z 0 and 50 at z 100, cut by the
+/// upright flat y = 50, which touches the top rim at (0, 50, 100) only; and the tangent chain
+/// of the flat's edge on the cone, which runs on round the rim there.
+fn cone_with_a_flat_touching_its_rim() -> (Body, Vec<usize>) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let cone = make_cone([0.0; 3], 100.0, 50.0, 100.0).unwrap();
+    let beyond = make_box([-150.0, 50.0, -10.0], [300.0, 200.0, 120.0]).unwrap();
+    let body = boolean(cone, beyond, BooleanOp::Subtract).unwrap().unwrap();
+    // the flat's edge at z 50, where the cone's radius is 75
+    let pick = edge_at(&body, [3125.0_f64.sqrt(), 50.0, 50.0]);
+    let chain = tangent_chain(&body, None, &[pick], &[], PI / 360.0).unwrap();
+    (body, chain.members)
+}
+
+/// The volume of [`cone_with_a_flat_touching_its_rim`] with its chain rounded at whole radii
+/// 1 to 20, by hand (index r - 1), and of the body before, 1 602 067.7916.
+///
+/// The body is convex: K = {rho <= 100 - z/2} ∩ {y <= 50} ∩ {z <= 100} ∩ {z >= 0}. Rounding
+/// convex edges with one ball is the opening by that ball, the union of the balls of radius r
+/// inside (docs/generic-blend.md §3.2); the bottom's edges are not rounded, so it is the
+/// opening of K without its bottom, cut at z = 0. The balls' centres fill
+/// E = {rho <= a - z/2} ∩ {y <= b} ∩ {z <= c}, a = 100 - r sqrt(5)/2, b = 50 - r, c = 100 - r
+/// (each face moved in by r). E has three edges above the bottom: the rim circle of radius
+/// rho0 = a - c/2 at z = c, where y <= b; the hyperbola x^2 = (a - z/2)^2 - b^2 on y = b, both
+/// branches below z = c; and, between them, the segment |x| <= x0 = sqrt(rho0^2 - b^2) on
+/// y = b, z = c, although the flat and the top share no edge of K: its balls roll on those two
+/// planes alone. It has two vertices, (±x0, b, c), whose balls touch all three faces.
+///
+/// A point of K outside the opening is q + d n, q its nearest point of E, on one of those
+/// edges or vertices, n a unit normal of E there and r < d <= D(q, n), where the ray leaves K
+/// (and z >= 0). So the volume removed is, over the three edges,
+/// ∫∫ [d^2/2 - k d^3/3] from r to D dphi ds (s the edge's arc length, phi the angle of n
+/// between the two faces' normals, k the edge's curvature vector's part along n; zero on the
+/// segment, -cos(angle to the horizontal)/rho0 on the rim), plus over each vertex
+/// ∫ (D^3 - r^3)/3 domega on the spherical triangle of the three faces' normals. D is the
+/// least positive root of the three faces' equations along the ray, a quadratic at most. The
+/// integrals were taken by adaptive quadrature to 1e-4 mm^3. At r = 10: hyperbola 952.8072,
+/// rim 1728.6328, segment 694.5434, vertices 41.6478, together 3417.6312.
+///
+/// Every whole radius to 20 fits: the top keeps a disc of radius rho0 >= 37.6 less its
+/// segment beyond y = b, the flat keeps its width (173.2 at the bottom against 2 r), and the
+/// ball fits inside the cone, whose least radius of curvature is 50 sqrt(5)/2 = 55.9 at the
+/// rim.
+const TOUCHING_FLAT_ROUNDED: [f64; 20] = [
+    1_602_037.276_0,
+    1_601_943.114_4,
+    1_601_782.635_0,
+    1_601_553.751_2,
+    1_601_254.641_1,
+    1_600_883.637_8,
+    1_600_439.173_0,
+    1_599_919.743_3,
+    1_599_323.885_6,
+    1_598_650.160_3,
+    1_597_897.137_0,
+    1_597_063.382_1,
+    1_596_147.448_9,
+    1_595_147.867_6,
+    1_594_063.135_9,
+    1_592_891.709_7,
+    1_591_631.994_5,
+    1_590_282.335_3,
+    1_588_841.007_0,
+    1_587_306.203_6,
+];
+
+/// The rounded body at radius `r`: valid, of seven faces more than before (the two rounds
+/// along the flat's edge, the rim's torus in its two pieces, the cylinder between the flat
+/// and the top and the two balls at its ends), all reported as made, and of the volume
+/// derived by hand, to 2e-3 mm^3 (the quadrature's 1e-4 and the volume's own tolerance).
+fn touching_flat_rounds_as_derived(r: usize) {
+    all_fixes();
+    let (body, chain) = cone_with_a_flat_touching_its_rim();
+    assert!((volume(&body) - 1_602_067.791_6).abs() < 1e-3);
+    let faces = body.counts().unwrap()[0];
+    let made = blend(
+        &body,
+        Blend::Round,
+        &chain,
+        &[r as f64],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap_or_else(|e| panic!("r {r}: {e}"));
+    assert!(body.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+    assert_eq!(body.counts().unwrap()[0], faces + 7, "r {r}");
+    assert_eq!(made.dropped, vec![false; chain.len()], "r {r}");
+    assert_eq!(made.made.len(), 7, "r {r}: {:?}", made.made);
+    let (v, expected) = (volume(&body), TOUCHING_FLAT_ROUNDED[r - 1]);
+    assert!((v - expected).abs() < 2e-3, "r {r}: {v} against {expected}");
+    // and read back from its record, as the next operation takes it
+    let (record, _) = body.to_record().unwrap();
+    let (read, _) = Body::from_record(&record, true).unwrap_or_else(|e| panic!("r {r}: {e}"));
+    let report = read.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "r {r}: {report}");
+}
+
+/// SolidCraft #26813: where a flat just touches a cone's top rim, the flat's edge and the
+/// rim, one tangent chain, round to the body one rolling ball leaves at every radius: the
+/// radii that built another body (1 to 8), were refused as a face narrowing to a point (8, 13,
+/// 14, 17, 18, 20 on one build or another) or failed the result's check (9 to 12, 15, 16, 19).
+#[test]
+fn a_flat_touching_a_cone_s_rim_rounds_with_it_at_small_radii() {
+    for r in 1..=7 {
+        touching_flat_rounds_as_derived(r);
+    }
+}
+
+/// As [`a_flat_touching_a_cone_s_rim_rounds_with_it_at_small_radii`], radii 8 to 14.
+#[test]
+fn a_flat_touching_a_cone_s_rim_rounds_with_it_at_middle_radii() {
+    for r in 8..=14 {
+        touching_flat_rounds_as_derived(r);
+    }
+}
+
+/// As [`a_flat_touching_a_cone_s_rim_rounds_with_it_at_small_radii`], radii 15 to 20.
+#[test]
+fn a_flat_touching_a_cone_s_rim_rounds_with_it_at_large_radii() {
+    for r in 15..=20 {
+        touching_flat_rounds_as_derived(r);
+    }
+}
