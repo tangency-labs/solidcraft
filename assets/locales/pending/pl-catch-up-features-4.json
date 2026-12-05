@@ -616,7 +616,7 @@
     "forms.soft.radius": "Promień wpływu",
     "forms.soft.sharp": "Ostre",
     "forms.soft.smooth": "Gładkie",
-    "forms.soft.trim_wall": "Miękkie zaznaczenie nie jest dostępne dla form z pochodnymi ściankami przycięcia. Wyłącz je, aby edytować formę.",
+    "forms.soft.trim_wall": "Miękkie zaznaczenie sięga krawędzi ścianki przycięcia. Wybierz punkty położone dalej od krawędzi, zmniejsz promień lub wyłącz miękkie zaznaczenie.",
     "forms.translation_snap.enabled": "Przyciągaj przesunięcia",
     "forms.translation_snap.help": "Przesuwa o wielokrotności skoku od miejsca rozpoczęcia przeciągania, wzdłuż aktywnej osi lub płaszczyzny. Działa przed miękkim zaznaczeniem i przy wyciąganiu z Shift. Ctrl/Cmd pomija przyciąganie; Alt również je pomija, jeśli włączono to w istniejącej preferencji manipulatora. Obrót, skala i przekształcenia liczbowe zachowują własne ustawienia.",
     "forms.translation_snap.increment": "Skok przyciągania",

@@ -2860,31 +2860,17 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                     }
                 }
             }
-            Item::Tool { .. } | Item::Notice { error: false, auto_allowed: true, .. } => {
+            Item::Tool { .. } => {
                 if n > 0 && is_tool_run_item(&chat.items[n - 1]) {
                     continue;
                 }
                 let run_len = chat.items.iter().skip(n).take_while(|next| is_tool_run_item(next)).count();
                 let run = &chat.items[n..n + run_len];
-                let tool_count = run.iter().filter(|item| matches!(item, Item::Tool { .. })).count();
-                if tool_count == 0 {
-                    for next in run {
-                        if let Item::Notice { text, error, .. } = next {
-                            ui_kit::assistant_banner(ui, if *error { ui_kit::AssistantTone::Error } else { ui_kit::AssistantTone::Neutral }, |ui| {
-                                ui.add(egui::Label::new(RichText::new(text).color(if *error { t.error } else { t.text_dim })).wrap());
-                            });
-                        }
-                    }
-                    for k in n..n + run.len() {
-                        took_line(ui, &chat.stamp(k));
-                    }
-                    continue;
-                }
                 ui_kit::assistant_tool_frame(ui, false, |ui| {
                     ui.spacing_mut().item_spacing.y = Tokens::get().space_2;
                     let has_collapsible = run.iter().any(|item| !tool_pinned_visible(item));
                     let mut open = true;
-                    if (tool_count >= 2 || run.len() >= 2) && has_collapsible {
+                    if run.len() >= 2 && has_collapsible {
                         let id = Id::unique(("agent_chat_tools", n));
                         open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
                         if tool_group_header(ui, n, id, open, run, units) {
@@ -2896,26 +2882,20 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                         if !open && !tool_pinned_visible(next) {
                             continue;
                         }
-                        match next {
-                            Item::Tool { title, kind, status, input, output, .. } => {
-                                let words = summary::summary(title, input.as_ref(), output.as_deref(), *status == Some(ToolStatus::Completed), units);
-                                let call = ToolCall {
-                                    title,
-                                    summary: words.as_deref(),
-                                    kind,
-                                    status: *status,
-                                    input: input.as_ref(),
-                                    output: output.as_deref(),
-                                    stamp: chat.stamp(n + offset),
-                                    now,
-                                    live: busy,
-                                };
-                                tool_card(ui, n + offset, &call);
-                            }
-                            Item::Notice { text, .. } => {
-                                ui.add(egui::Label::new(RichText::new(text).color(t.text_dim).size(t.font_small)).wrap());
-                            }
-                            _ => {}
+                        if let Item::Tool { title, kind, status, input, output, .. } = next {
+                            let words = summary::summary(title, input.as_ref(), output.as_deref(), *status == Some(ToolStatus::Completed), units);
+                            let call = ToolCall {
+                                title,
+                                summary: words.as_deref(),
+                                kind,
+                                status: *status,
+                                input: input.as_ref(),
+                                output: output.as_deref(),
+                                stamp: chat.stamp(n + offset),
+                                now,
+                                live: busy,
+                            };
+                            tool_card(ui, n + offset, &call);
                         }
                     }
                 });
@@ -3840,7 +3820,7 @@ fn header_click_label(ui: &mut egui::Ui, text: RichText, truncate: bool) -> egui
 /// Whether a transcript item belongs inside a collapsible tool-call run.
 #[cfg(not(target_arch = "wasm32"))]
 fn is_tool_run_item(item: &Item) -> bool {
-    matches!(item, Item::Tool { .. } | Item::Notice { error: false, auto_allowed: true, .. })
+    matches!(item, Item::Tool { .. })
 }
 
 /// Failed tool calls and tool calls waiting for approval stay visible even when their run is collapsed.

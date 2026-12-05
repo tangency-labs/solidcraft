@@ -3,7 +3,8 @@
 Every dimension and feature input is a **model parameter** (`d1`, `d2`, …). **User parameters**
 are ones you add yourself, with a unit, an expression and an optional comment. Change them in
 **Change Parameters** (`parameters.change`). The timeline rebuilds from the first feature that
-uses them.
+uses them. Rest the pointer on a parameter's name to read its comment, even while the table is too
+narrow to show it.
 
 When creating or editing a sketch dimension, its value editor shows its model parameter
 name (`d1`, `d2`, …). Double-click another dimension to edit it: the current value is applied,
@@ -55,7 +56,8 @@ you type, in any case. It also finds a name by the starts of its words, in order
 `toofla` and `outdia` all find `tooth_outward_flange_diameter`. Underscores, hyphens and
 camelCase (`boltHoleDepth`) separate the words. Autocomplete offers parameters the same way.
 
-Press **Enter** in the new parameter's name, expression or comment field to add it.
+Press **Enter** in the new parameter's name, expression or comment field to add it. While the table is too narrow
+for its Unit and Comment columns, both fields sit below the new row.
 Valid entries return focus to the name field for the next parameter; invalid entries remain
 editable. In expression fields, type a parameter or dimension name for autocomplete,
 or press **Ctrl+Space** to open suggestions, including in an empty field.

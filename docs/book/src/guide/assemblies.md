@@ -363,7 +363,8 @@ default), `z` with `axis` also turns one of its axes, and `joints` names the onl
 move (the other joints of a closed loop they are in follow). The answer says whether it
 `reached` the point and how close it got (`error_mm`, `error_deg`), and when it falls short,
 the limits it rests on (`stopped_by_limit`) or the loop that stopped it (`stopped_by_loop`).
-Contact sets are not checked by a reach; drive the joints for that.
+With contact sets on, the joints stop where two parts of a set touch (`stopped_by_contact`), and
+those that leave both parts where they are go on toward the point.
 
 The solver places what it reaches from the root and from grounded components. A chain of joints
 that is joined to nothing grounded is never placed, so driving one of its joints moves nothing.

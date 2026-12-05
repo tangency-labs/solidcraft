@@ -277,6 +277,9 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             Surf::Offset { distance, .. } | Surf::Ruled { distance, .. } | Surf::Extend { distance, .. } => vec![distance],
             Surf::Thicken { thickness, .. } => vec![thickness],
             Surf::Stitch { tolerance } | Surf::Fair { tolerance, .. } => vec![tolerance],
+            Surf::Fillet { radius, .. } => vec![radius],
+            // The chamfer's angle is not a length.
+            Surf::Chamfer { distance, distance2, .. } => vec![distance, distance2],
             _ => vec![],
         },
         D::Sheet(k) => match k {
@@ -289,6 +292,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             }
             Sm::Hem { length, gap, .. } => vec![length, gap],
             Sm::Fold { radius, .. } => vec![radius],
+            Sm::Jog { offset, radius, .. } => vec![offset, radius],
             Sm::Hardware { length, .. } => vec![length],
             // K factor is the only dimensionless sheet rule value.
             Sm::Rules { values, .. } => values.iter_mut().enumerate().filter(|(i, _)| *i != 1).map(|(_, value)| value).collect(),

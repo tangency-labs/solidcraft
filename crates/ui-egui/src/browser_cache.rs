@@ -76,6 +76,14 @@ impl Group {
             Row::Group(g) => g.any_entry(test),
         })
     }
+
+    /// Does `test` hold for any subgroup inside this group (at any nesting depth)?
+    pub fn any_group(&self, test: &impl Fn(u64) -> bool) -> bool {
+        self.rows.iter().any(|r| match r {
+            Row::Item(_) => false,
+            Row::Group(g) => test(g.id) || g.any_group(test),
+        })
+    }
 }
 
 #[derive(Default)]

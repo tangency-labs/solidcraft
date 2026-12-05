@@ -123,6 +123,8 @@ pub struct MoveBound {
     spent: Cell<f64>,
     /// Whether a fix-up refused its curve.
     refused: Cell<bool>,
+    /// The pending polygon contains a span proved within tolerance before its fix-up.
+    proved_span: Cell<bool>,
 }
 
 type IV3 = V3<Ivl>;
@@ -210,6 +212,7 @@ impl MoveBound {
                 budget,
                 spent: Cell::new(0.0),
                 refused: Cell::new(false),
+                proved_span: Cell::new(false),
             }),
             SurfaceKind::OffsetSurface(o) => {
                 if o.base_surface().procedural_definition().is_some() {
@@ -229,6 +232,7 @@ impl MoveBound {
                         budget,
                         spent: Cell::new(0.0),
                         refused: Cell::new(false),
+                        proved_span: Cell::new(false),
                     })
             }
             _ => None,
@@ -282,6 +286,15 @@ impl MoveBound {
     #[must_use]
     pub fn refused(&self) -> bool {
         self.refused.get()
+    }
+
+    /// Protect a proved span from moves on a curve whose other spans used up the budget.
+    pub(super) fn note_proved_span(&self) {
+        self.proved_span.set(true);
+    }
+
+    pub(super) fn clear_proved_span(&self) {
+        self.proved_span.set(false);
     }
 
     /// A bound of how far the surface image of a cubic Bezier span moves from the traced
@@ -418,7 +431,9 @@ pub fn fix_boundary_curves_bounded(
     // largest of those bounds is counted (module docs)
     let mut upstream = traced.clone();
     let upstream_changed = fix_boundary_curves(&mut upstream, uv_domain, uv_tol_x, uv_tol_y)?;
-    let limit = if bound.budget < 0.0 {
+    let limit = if bound.proved_span.get() {
+        bound.budget.max(0.0)
+    } else if bound.budget < 0.0 {
         f64::INFINITY
     } else {
         bound.budget

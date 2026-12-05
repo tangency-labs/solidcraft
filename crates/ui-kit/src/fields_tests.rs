@@ -2067,6 +2067,31 @@ fn bounded_dropdown_focus_announces_full_selected_source_with_a_nonempty_accessi
 }
 
 #[test]
+fn a_sign_typed_into_a_track_field_counts_from_the_value_the_edit_began_with() {
+    // Typed a key at a time, as a person types: the field reads its text at each key and on Enter.
+    for (typed, expected) in [("+30", 37.0), ("-2", 5.0), ("0-5", -5.0), ("12", 12.0), ("+1.5+1", 9.5)] {
+        let ctx = context();
+        let value = std::cell::Cell::new(7.0);
+        let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut draw = |ui: &mut Ui| {
+            let mut v = value.get();
+            rect.set(super::track_number(ui, &mut v, 0.1, 2).rect);
+            value.set(v);
+        };
+        frame(&ctx, vec![], &mut draw);
+        // A click (no drag) focuses the field with its text selected, so typing replaces it.
+        frame(&ctx, pointer(rect.get().center(), true), &mut draw);
+        frame(&ctx, pointer(rect.get().center(), false), &mut draw);
+        for c in typed.chars() {
+            frame(&ctx, vec![egui::Event::Text(c.to_string())], &mut draw);
+        }
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        assert_eq!(value.get(), expected, "{typed}");
+    }
+}
+
+#[test]
 fn a_track_number_adds_up_and_a_sign_adds_to_the_value_now() {
     let typed = super::relative_number;
     assert_eq!(typed("1200", 5.0), Some(1200.0));
@@ -2298,4 +2323,27 @@ fn number_pad_keys_are_finger_sized_and_report_their_key() {
     let eight = pad.min + egui::vec2(pad.width() * 3.0 / 8.0, 22.0);
     let _ = frame(pointer(eight, true));
     assert_eq!(frame(pointer(eight, false)).0, Some(PadKey::Insert("8")));
+}
+
+/// A value box holding the keyboard is a value field the number pad can type into; a plain text
+/// cell holding it is not.
+#[test]
+fn a_focused_value_field_is_known_and_a_text_cell_is_not() {
+    let ctx = context();
+    let (value_id, text_id) = (egui::Id::unique("pad_value_box"), egui::Id::unique("pad_text_cell"));
+    let focused = |id: egui::Id| {
+        ctx.memory_mut(|m| m.request_focus(id));
+        let (mut value, mut text) = ("10".to_owned(), "Bracket".to_owned());
+        let mut seen = None;
+        for _ in 0..2 {
+            let _ = raw_frame(&ctx, egui::RawInput::default(), |ui| {
+                canvas_value_field(ui, value_id, &mut value, false, "");
+                cell_editor(ui, text_id, &mut text, "", false);
+                seen = focused_value_field(ui.ctx());
+            });
+        }
+        seen
+    };
+    assert_eq!(focused(value_id), Some(value_id));
+    assert_eq!(focused(text_id), None);
 }

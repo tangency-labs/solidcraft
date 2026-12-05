@@ -4,19 +4,25 @@
 //! the anchors at every pose (the cut length a cable must cover, and the swing, which is what
 //! every cycle flexes it by), the turn at each anchor the route bends through, with the bend's
 //! arc length and reach at the radius the anchor allows, the slack loop a fixed cut length
-//! leaves, and the tube around the route's clearance to chosen parts (part of #24253).
+//! leaves, and the tube around the route's clearance to chosen parts (part of #24253). The
+//! corners marked `round` are judged instead of passed through: whether their tangent arcs
+//! fit on the spans at each pose, and the centreline length with them rounded (part of #3719).
 
 use serde_json::{Value, json};
-use solidcraft_feature_route::{measure, tube, tube_chord_error};
+use solidcraft_feature_route::{RoundedOutcome, RoundedSample, Unresolved, Unrounded, measure, rounded, tube, tube_chord_error};
 use solidcraft_geom::mesh_distance::TriangleSet;
 
 use crate::params::bad;
 use crate::schema::motion_play::{ContactStop, LoopStop};
-use crate::schema::route_check::{MAX_ANCHORS, RouteCheckParams, RouteChecked, RouteClearance, RouteLength, RoutePose, RouteSlackLoop, RouteTurn};
+use crate::schema::route_check::{
+    MAX_ANCHORS, RouteCheckParams, RouteChecked, RouteClearance, RouteLength, RoutePose, RouteRounded, RouteRoundedSample, RouteSlackLoop, RouteTurn,
+    RouteUnresolved, RouteUnrounded,
+};
 use crate::{Result, Session};
 
-pub(crate) const DOC: &str = "anchors: [{occurrence: id|name or occurrence path, point: [x,y,z] world point on it, radius?: mm}…] \
-     (2…64, in order along the route); radius?: the bend radius every anchor without its own allows (mm, above 0); od?: the cable's \
+pub(crate) const DOC: &str = "anchors: [{occurrence: id|name or occurrence path, point: [x,y,z] world point on it, radius?: mm, round?: true: the \
+     cable may round past this corner at its radius, instead of passing through it (only a corner between two spans, and it needs a radius: the \
+     anchor's own or the route's)}…] (2…64, in order along the route); radius?: the bend radius every anchor without its own allows (mm, above 0); od?: the cable's \
      outside diameter (mm, above 0), with against: [parts] the tube around the route is checked against (the parts the anchors sit \
      on usually stay out: the cable passes through their glands); cut_length?: the length the cable is cut to (mm, above 0): the \
      spare length at every pose, and the deepest slack loop a span forms with it; budget_s?: seconds the clearance check runs for \
@@ -24,7 +30,12 @@ pub(crate) const DOC: &str = "anchors: [{occurrence: id|name or occurrence path,
      angles, mm for distances, or expressions) and index? (which value, default 0); samples? (2…500, default the study's steps + 1, \
      or 100) → anchors, samples, lengths_mm, length {min_mm, max_mm, swing_mm}, worst {sample, length_mm}, shortest {sample, \
      length_mm}, turns [{anchor, max_deg, at_sample, radius_mm?, arc_mm?, bulge_mm?}], stopped_at, stopped_by_loop, \
-     stopped_by_contact, excess_mm?, slack_loop? {span, at_sample, depth_mm}?, clearance? {min_mm, at_sample, part, at, \
+     stopped_by_contact, excess_mm?, slack_loop? {span, at_sample, depth_mm}?, rounded? {corners: [the anchors marked `round`], \
+     samples: [{result: fits, sample, length_mm: the centreline with the corners rounded, at their radii} | {result: short_span, sample, span, \
+     deficit_mm} | {result: unrounded_corner, sample, corner, reason: fold_back|coincident} | {result: unresolved_span, sample, span, within_mm: \
+     the span's straight is within this of what the arcs need} | {result: unresolved_corner, sample, corner, reason: reversal|coincident}] (each pose the motion \
+     reached; an arc takes its straight off each span it joins, and a span between two rounded corners holds both), length? {min_mm, max_mm, \
+     swing_mm} (only when every reached pose fits)}, clearance? {min_mm, at_sample, part, at, \
      stopped_at?} (sampled surface gap only, not a collision certificate; the design is not changed)";
 
 /// The sides of the tube's cross-section polygon; its chord comes off every clearance gap.
@@ -68,6 +79,21 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let default_radius = radius(params.radius, cmd, "`radius`")?;
     let radii =
         params.anchors.iter().map(|a| radius(a.radius, cmd, "an anchor's `radius`").map(|r| r.or(default_radius))).collect::<Result<Vec<_>>>()?;
+    // The corners `round` marks, with the bends they ask for: only a corner between two spans
+    // can be rounded past, and it needs a radius — its own or the route's.
+    let mut corners: Vec<(usize, f64)> = Vec::new();
+    for (i, anchor) in params.anchors.iter().enumerate() {
+        if !anchor.round {
+            continue;
+        }
+        if i == 0 || i + 1 == params.anchors.len() {
+            return Err(bad(cmd, format!("anchor {i} is an end of the route: `round` marks a corner between two spans")));
+        }
+        let Some(r) = radii.get(i).copied().flatten() else {
+            return Err(bad(cmd, format!("anchor {i} is marked `round` with no bend radius: give `radius` for the anchor or for the route")));
+        };
+        corners.push((i, r));
+    }
     let od = radius(params.od, cmd, "`od`")?;
     let cut_length = radius(params.cut_length, cmd, "`cut_length`")?;
     let budget_s = match params.budget_s {
@@ -199,6 +225,12 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             stopped_by_contact,
             excess_mm: measured.excess_mm,
             slack_loop: measured.slack_loop.map(|slack| RouteSlackLoop { span: slack.span, at_sample: slack.at_sample, depth_mm: slack.depth_mm }),
+            rounded: (!corners.is_empty())
+                .then(|| {
+                    let samples = rounded(&sampled, &corners).ok_or_else(|| bad(cmd, "the motion took no samples"))?;
+                    rounded_reply(samples, &corners)
+                })
+                .transpose()?,
             clearance: clearance.is_some().then(|| RouteClearance {
                 min_mm: clearance_best.as_ref().map(|&(_, _, _, gap)| gap),
                 at_sample: clearance_best.as_ref().map(|&(sample, _, _, _)| sample),
@@ -209,4 +241,53 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// The reply's `rounded` block: the feature crate's per-pose outcomes in the schema's words,
+/// and the length envelope over the poses where the arcs fit.
+fn rounded_reply(samples: Vec<RoundedSample>, corners: &[(usize, f64)]) -> Result<RouteRounded> {
+    let mut out = Vec::with_capacity(samples.len());
+    let mut lengths = Vec::with_capacity(samples.len());
+    for sample in samples {
+        let at = sample.sample;
+        match sample.outcome {
+            RoundedOutcome::Fits(length_mm) => {
+                lengths.push(length_mm);
+                out.push(RouteRoundedSample::Fits { sample: at, length_mm });
+            }
+            RoundedOutcome::Short { span, deficit_mm } => {
+                out.push(RouteRoundedSample::ShortSpan { sample: at, span, deficit_mm });
+            }
+            RoundedOutcome::Unrounded { corner, reason } => {
+                out.push(RouteRoundedSample::UnroundedCorner {
+                    sample: at,
+                    corner,
+                    reason: match reason {
+                        Unrounded::FoldBack => RouteUnrounded::FoldBack,
+                        Unrounded::Coincident => RouteUnrounded::Coincident,
+                    },
+                });
+            }
+            RoundedOutcome::UnresolvedSpan { span, within_mm } => {
+                out.push(RouteRoundedSample::UnresolvedSpan { sample: at, span, within_mm });
+            }
+            RoundedOutcome::UnresolvedCorner { corner, reason } => {
+                out.push(RouteRoundedSample::UnresolvedCorner {
+                    sample: at,
+                    corner,
+                    reason: match reason {
+                        Unresolved::Reversal => RouteUnresolved::Reversal,
+                        Unresolved::Coincident => RouteUnresolved::Coincident,
+                    },
+                });
+            }
+        }
+    }
+    // The envelope only when every reached pose fits: a pose the arcs do not fit, or the
+    // numbers cannot settle, has no length to take an envelope over.
+    let length = (out.len() == lengths.len()).then(|| {
+        let (min, max) = lengths.iter().copied().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+        RouteLength { min_mm: min, max_mm: max, swing_mm: max - min }
+    });
+    Ok(RouteRounded { corners: corners.iter().map(|&(anchor, _)| anchor).collect(), samples: out, length })
 }

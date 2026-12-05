@@ -3510,11 +3510,13 @@ mod wr664_near_knot_trims {
     /// started 9.5e-7 to 9.8e-7 short of their knot at 0.004 (a span of 9.5e-7 to 9.6e-7),
     /// their control points coinciding there.
     ///
-    /// Their other ends are not checked here: there the trace's own last span, from knot to
-    /// knot, is 9.5e-7 long on the `sphere_diff` rails, and no trim at a knot can lengthen
-    /// it (on main one of them ended 2.2e-8 past that knot; the snap moves it onto it). The
-    /// snap of an end is `blend::fillet_geom::p5`'s
-    /// `rail_end_snaps_to_a_knot_within_the_zone_tolerance`. The bottle's rails start in long
+    /// Their other ends are checked with every other span in
+    /// [`rail_spans_reach_the_zone_tolerance`]: there two knots of the rail lie 2^-20 apart
+    /// (the traced stations have no such span; the rail has it when the round's surface
+    /// sets it), the drop lies within the zone tolerance of both, and the trim goes past
+    /// both (#19075). The snap of an end is
+    /// `blend::fillet_geom::p5`'s `rail_end_snaps_to_a_knot_within_the_zone_tolerance` and
+    /// `rail_end_snaps_past_every_knot_within_the_zone_tolerance`. The bottle's rails start in long
     /// spans on main too; its golden pins what the snap moves there.
     fn check(name: &str, expected: [i64; 4], rails: usize) {
         let input = inputs(name).real_solid.expect("a real solid");
@@ -3632,6 +3634,79 @@ mod wr664_near_knot_trims {
     #[test]
     fn sphere_diff_3cylinders_e4_r0_5_loops_close() {
         loops_close(ROWS[4].0);
+    }
+
+    /// #19075: no edge between a face of `name`'s round and a face it did not make (its
+    /// rails, and one-span ends of the blend) has a knot span inside it shorter than the
+    /// B-rep's zone tolerance, at either end or between, and the Level 2 check reports no
+    /// internal coincident control points (`SmBSplineCurve` Test #15) on any curve.
+    /// Each span is measured by the chord between its ends inside the edge's interval, a
+    /// lower bound of its length. A span that short holds its control points within the
+    /// zone tolerance of each other: an internal point singularity of the rail and of the
+    /// face curves trimmed with it.
+    fn rail_spans_reach_the_zone_tolerance(name: &str) {
+        use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+        let input = inputs(name).real_solid.expect("a real solid");
+        let mut k = Kernel::default();
+        let mut body = build(&mut k, &input).unwrap().unwrap();
+        let (selected, _) = select_edges(&k, &body, &input).ok().unwrap();
+        k.blend_face_log = Some(BlendFaceLog::default());
+        let result = fillet_selected(&mut k, &mut body, &selected, &input).ok().unwrap();
+        assert!(result.is_ok(), "{name}: {result:?}");
+        let made: Vec<_> = k.blend_face_log.as_ref().unwrap().last().iter().map(|m| m.face).collect();
+        let zone = brep_zone_tol_3d(&k, &body, SmallTopoType::NormalSize);
+        let mut short = Vec::new();
+        for e in p1::edges(&body, None).unwrap() {
+            let faces = edge::faces(&body, e, None).unwrap();
+            if faces.iter().filter(|f| made.contains(f)).count() != 1 {
+                continue;
+            }
+            let curve = edge::curve(&body, e).unwrap().expect("an edge curve");
+            let ivl = edge::interval(&body, e).unwrap();
+            let (knots, _) = curve.knots(&k, None).unwrap();
+            let mut ends = vec![ivl.min()];
+            ends.extend(knots.iter().copied().filter(|&t| t > ivl.min() && t < ivl.max()));
+            ends.push(ivl.max());
+            ends.dedup();
+            for pair in ends.windows(2) {
+                let a = curve.evaluate_point(&k, pair[0]).unwrap();
+                let b = curve.evaluate_point(&k, pair[1]).unwrap();
+                let chord = a.distance(b);
+                // Written to accept, so a NaN chord or zone is recorded as short.
+                if !(chord.is_finite() && zone.is_finite() && chord >= zone) {
+                    short.push((e, pair[0], pair[1], chord));
+                }
+            }
+        }
+        assert!(short.is_empty(), "{name}: rail spans shorter than the zone tolerance {zone:e}: {short:?}");
+        let check = check_brep(&mut Kernel::default(), &mut body, CheckLevel::Level2).unwrap();
+        let repeated: Vec<_> = check.failures().filter(|f| f.name == "Bad Repeated CPts").map(|f| f.reporter).collect();
+        assert!(repeated.is_empty(), "{name}: Test #15 on {repeated:?}");
+    }
+
+    #[test]
+    fn bottle_e8_r0_1_rail_spans_reach_the_zone_tolerance() {
+        rail_spans_reach_the_zone_tolerance(ROWS[0].0);
+    }
+
+    #[test]
+    fn sphere_diff_3cylinders_e1_r0_1_rail_spans_reach_the_zone_tolerance() {
+        rail_spans_reach_the_zone_tolerance(ROWS[1].0);
+    }
+
+    #[test]
+    fn sphere_diff_3cylinders_e1_r0_5_rail_spans_reach_the_zone_tolerance() {
+        rail_spans_reach_the_zone_tolerance(ROWS[2].0);
+    }
+
+    #[test]
+    fn sphere_diff_3cylinders_e4_r0_1_rail_spans_reach_the_zone_tolerance() {
+        rail_spans_reach_the_zone_tolerance(ROWS[3].0);
+    }
+
+    #[test]
+    fn sphere_diff_3cylinders_e4_r0_5_rail_spans_reach_the_zone_tolerance() {
+        rail_spans_reach_the_zone_tolerance(ROWS[4].0);
     }
 
     #[test]
@@ -3979,9 +4054,10 @@ mod found_sphere_certificates {
 /// row, that this is the only change: every face but the round's has a target face's
 /// surface, the round's surface is main's, and the Level 2 failures are main's (constants
 /// printed on main a2b7ec60e2 by a one-off probe of the same rows, not a recorder kept
-/// here) less its "Face Near missing Seam" on the sphere. On main a2b7ec60e2 the round
-/// placed a vertex a few nanometres off the sphere's seam, well inside that vertex's
-/// tolerance, which the kept boundary exposed as one more such failure; since #21421 a
+/// here) less its "Face Near missing Seam" on the sphere and its `Bad Repeated CPts` on
+/// the round's rails, whose short end span the trim no longer leaves (#19075): none. On
+/// main a2b7ec60e2 the round placed a vertex a few nanometres off the sphere's seam, well
+/// inside that vertex's tolerance, which the kept boundary exposed as one more such failure; since #21421 a
 /// fillet's body vertex stays on the seam it is on, so main's near-seam vertices are
 /// checked on the seam at the closed-form seam point of main's position, and the kept
 /// boundary adds no failure. On e4 the round's rail cone (the target's face 5, whose B-spline
@@ -4004,6 +4080,7 @@ mod wr459_sphere_rows {
     type Failure = (&'static str, Option<(u64, u64)>);
 
     const SEAM: &str = "Face Near missing Seam";
+    const REPEATED: &str = "Bad Repeated CPts";
     const FACE: u64 = 16002;
     const EDGE: u64 = 20001;
     const EDGEUSE: u64 = 20003;
@@ -4447,17 +4524,18 @@ mod wr459_sphere_rows {
 
         // the kept boundary adds no failure: main's, less every seam near miss (the sphere
         // face vertices above, now on the seam per #21421, and the swapped-UV cone faces'
-        // false seam near misses cleared by `cf933eb06a`), leaving only main's "Bad Repeated
-        // CPts" entries on the round's rails
+        // false seam near misses cleared by `cf933eb06a`) and less main's "Bad Repeated
+        // CPts" entries on the round's rails, whose short end span the trim no longer
+        // leaves (#19075, `rail_spans_reach_the_zone_tolerance`)
         let mut want: Vec<Failure> = row
             .main_failures
             .iter()
             .copied()
-            .filter(|&(label, _)| label != SEAM)
+            .filter(|&(label, _)| label != SEAM && label != REPEATED)
             .collect();
         want.sort();
-        let removed = row.main_failures.len() - want.len();
-        assert_eq!(removed, 3, "{name}: main's seam failures");
+        let seams = row.main_failures.iter().filter(|&&(label, _)| label == SEAM).count();
+        assert_eq!(seams, 3, "{name}: main's seam failures");
         if name.contains("-e4-") {
             let (cone, target_cone) = (FaceId::from_index(9), FaceId::from_index(5));
             assert_eq!(

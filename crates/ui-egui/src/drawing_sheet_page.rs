@@ -722,15 +722,16 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         crate::drawing_workspace::gdt::on_sheet(app, &placement_painter, at, sheet, on_paper, HOVER_BAND / at.scale, &view.objects, clicked);
     }
     let placing_dimension = owns_tools && crate::drawing_workspace::placing_dimension(app);
-    // A placed dimension's text, or a note, under the pointer comes before the tool's pick, as a
-    // sketch dimension's text does: it lights up and drags, and nothing under it is picked. Not
-    // once the picks are made, when a click anywhere places the new dimension.
+    // What is placed on the sheet under the pointer (a dimension's text, a note, a GD&T frame, a
+    // table…) comes before the tool's pick, as a sketch dimension's text does: it lights up and
+    // drags, and nothing under it is picked. Not once the picks are made, when a click anywhere
+    // places the new dimension.
     let band = HOVER_BAND / at.scale;
     let annotation = hover
         .filter(|_| placing_dimension && !crate::drawing_workspace::dimension::has_picks(app))
         .and_then(|p| drawing_scene::hit(&view.objects, p, band).map(|hit| (p, hit)))
-        .filter(|(_, hit)| matches!(hit.kind, ObjectKind::Dimension | ObjectKind::Note) && drawing.has_object(hit.object))
-        .filter(|(p, hit)| hit.kind == ObjectKind::Note || view_tools::over_text(app, hit.object, *p, band))
+        .filter(|(_, hit)| view_tools::placed(hit.kind))
+        .filter(|(p, hit)| hit.kind != ObjectKind::Dimension || view_tools::over_text(app, hit.object, *p, band))
         .map(|(_, hit)| hit);
     if placing_dimension
         && annotation.is_none()
@@ -819,8 +820,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     }
     // What is hovered or selected is drawn again in the accent colour, as a sketch draws its
     // hovered and selected dimensions and curves: no box round it.
+    // Anything that drags lights up under the pointer, a table or revision tag too.
     let mut lit = view_tools::selected(app, drawing.id);
-    lit.extend(hit.filter(|hit| drawing.has_object(hit.object)).map(|hit| hit.object));
+    lit.extend(hit.filter(|hit| drawing.has_object(hit.object) || view_tools::placed(hit.kind)).map(|hit| hit.object));
     if !lit.is_empty()
         && let Some(marks) = &app.drawing_workspace.page.marks
     {
@@ -930,6 +932,7 @@ fn kind_name(kind: ObjectKind) -> &'static str {
         ObjectKind::DrawingBorder => "drawing_border",
         ObjectKind::FeatureFrame => "feature_frame",
         ObjectKind::DatumFeature => "datum_feature",
+        ObjectKind::Provenance => "provenance",
     }
 }
 

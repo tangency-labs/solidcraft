@@ -138,6 +138,20 @@ pub(crate) fn begin_frame(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(popup_id(), popup));
 }
 
+/// Whether [`begin_frame`] just asked the currently focused editor to open completions explicitly
+/// (`Ctrl+Space` or `ArrowDown` in an empty box), after consuming that key from raw input (#24011).
+pub(crate) fn explicit_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Popup>(popup_id())).is_some_and(|p| ctx.memory(|m| m.has_focus(p.editor)) && (p.explicit || p.every) && !p.dismissed)
+}
+
+/// Whether the focused editor currently has an open completion popup, and whether it is accepting
+/// the displayed selection on this frame (#24011).
+pub(crate) fn open_state(ctx: &egui::Context) -> (bool, bool) {
+    ctx.data(|d| d.get_temp::<Popup>(popup_id()))
+        .filter(|p| ctx.memory(|m| m.has_focus(p.editor)) && !p.dismissed)
+        .map_or((false, false), |p| (p.count > 0, p.accept))
+}
+
 /// Whether `editor`'s suggestions were drawn in the last frame.
 #[cfg(test)]
 pub(crate) fn showing(ctx: &egui::Context, editor: egui::Id) -> bool {
@@ -210,9 +224,16 @@ pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut Stri
     // A unit right after a number (`2 in`, `10 mm`, the form every dialog starts its sizes in)
     // is a unit, not the start of a name: no popup there, so nothing sits over the OK button.
     let number_before = before.is_some_and(|c| c.is_ascii_digit() || c == '.' || c == ')');
+    let suppress_unit = !popup.explicit && number_before && unit_token(&ctx, &popup.word);
+    let wants_completions = !popup.dismissed
+        && (popup.every
+            || (!suppress_unit && (popup.explicit || !popup.word.is_empty()) && !popup.word.chars().next().is_some_and(|c| c.is_ascii_digit())));
+    if wants_completions {
+        crate::params_dialog::request_completions(&ctx);
+    }
     let list = if popup.every {
         every_parameter(&ctx)
-    } else if !popup.explicit && number_before && unit_token(&ctx, &popup.word) {
+    } else if suppress_unit {
         Vec::new()
     } else {
         suggestions_for(&ctx, &popup.word, popup.explicit)
@@ -221,7 +242,9 @@ pub(crate) fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut Stri
     popup.count = list.len();
     popup.selected = popup.selected.min(list.len().saturating_sub(1));
     if list.is_empty() || popup.dismissed {
-        // Nothing drawn: a press where the rows were is not on one.
+        // Nothing drawn: a press where the rows were is not on one, and a stale accept must
+        // never carry over to a later repaint with a different list.
+        popup.accept = false;
         popup.rows.clear();
         ctx.data_mut(|d| d.insert_temp(popup_id(), popup));
         return false;

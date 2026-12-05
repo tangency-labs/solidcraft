@@ -38,14 +38,17 @@
 use std::collections::BTreeSet;
 
 use crate::blend::feature_executive::{defeature_and_rebuild, remove_patch_rims, RebuildBrepType};
-use crate::boolean::api_brep::boolean_union;
+use crate::boolean::api_brep::{boolean_difference, boolean_union};
 use crate::error::offset::OffsetFailure;
 use crate::error::{Reason, Result, SolidError};
 use crate::kernel::Kernel;
-use crate::math::Vec3;
+use crate::math::{Point3, Vec3};
 use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width};
 use crate::offset::offset_executive::p2::{inset_face_collapses, shell_brep_simple, ShellOptions};
 use crate::offset::wall_room::{shell_wall_room, WallRoom};
+use crate::primitive::api_primitives::create_sphere;
+use crate::query::distance_bound::face_distance_lower_bound;
+use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, FaceId};
@@ -74,6 +77,105 @@ pub fn refused_for_a_thin_feature(e: &SolidError) -> bool {
                 | OffsetFailure::Folds { .. }
         ))
     )
+}
+
+/// What an inward shell by `wall` does with a dome's inset ([`dome_void`]).
+#[derive(Debug, Clone, Copy)]
+enum DomeInset {
+    /// The inset ball misses the inset of every plane the dome stands on: it is a void of its
+    /// own, `radius` about `centre` (solidcraft#22788's ruling).
+    Void { centre: Point3, radius: f64 },
+    /// It touches one of them at `at`: the two voids would meet at one point.
+    Touches { at: Point3 },
+}
+
+/// Not upstream (solidcraft#22788, the band from half a dome's radius up to it): the inset by
+/// `wall` of face `f` where `f` is a dome, a sphere's outward face standing only on planes,
+/// and its inset ball (radius r - wall, about the sphere's centre) misses or touches the
+/// inset of each of those planes. Decided exactly from the definitions: the ball's centre
+/// against each inset plane, within the body's tolerance for a touch. `None` for any other
+/// face, for a ball that crosses a plane's inset (it then runs into the main cavity, as the
+/// shell builds today), and for one whose wall proof fails.
+///
+/// The wall proof (the ball is at least `wall` from every face of the body): it is the dome's
+/// own inset, so exactly `wall` from the dome; each plane the dome stands on meets the
+/// sphere only along the dome's rim, the circle bounding the dome's footprint, and lies
+/// outside that footprint, so every point of it is at least r from the centre; every other
+/// face is proved at least r from the centre by a certified lower bound
+/// ([`face_distance_lower_bound`]).
+fn dome_void(k: &Kernel, b: &Brep, f: FaceId, wall: f64) -> Result<Option<DomeInset>> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let SurfaceKind::Sphere(sphere) = surface.kind() else {
+        return Ok(None);
+    };
+    if sphere.inside_out() {
+        return Ok(None);
+    }
+    let r = sphere.radius();
+    let inner = r - wall;
+    if inner.is_nan() || inner <= 0.0 {
+        return Ok(None);
+    }
+    let centre = sphere.base.position().origin();
+    let tol = b.tolerance();
+    let mut feet: Vec<FaceId> = Vec::new();
+    let mut touch = None;
+    for e in face_edges(b, f)? {
+        for g in edge::faces(b, e, None)? {
+            if g == f || feet.contains(&g) {
+                continue;
+            }
+            let Some(p) = plane(b, g)? else {
+                return Ok(None);
+            };
+            // the inset plane lies `wall` inside along -normal: the centre's distance from it
+            let s = (centre - p.origin).dot(p.normal) + wall;
+            if s.abs() < inner - tol {
+                return Ok(None);
+            }
+            if s.abs() <= inner + tol {
+                touch = Some(centre - p.normal * (inner * s.signum()));
+            }
+            feet.push(g);
+        }
+    }
+    if feet.is_empty() {
+        return Ok(None);
+    }
+    for g in b.faces().ids().collect::<Vec<_>>() {
+        if g == f || feet.contains(&g) {
+            continue;
+        }
+        let clear = match face_distance_lower_bound(k, b, g, centre, r) {
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+            Ok(d) => d,
+        };
+        if clear < r {
+            return Ok(None);
+        }
+    }
+    Ok(Some(match touch {
+        Some(at) => DomeInset::Touches { at },
+        None => DomeInset::Void {
+            centre,
+            radius: inner,
+        },
+    }))
+}
+
+/// The domes of `b` whose inset by `wall` is a void of their own or touches the main cavity
+/// ([`dome_void`]), each with its face.
+fn domes(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<(FaceId, DomeInset)>> {
+    let mut found = Vec::new();
+    for f in b.faces().ids().collect::<Vec<_>>() {
+        if let Some(d) = dome_void(k, b, f, wall)? {
+            found.push((f, d));
+        }
+    }
+    Ok(found)
 }
 
 /// A set of faces reached across convex edges ([`feature_from`]).
@@ -292,7 +394,11 @@ fn steps(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<Vec<FaceId>>>> {
                 Ok(false) | Err(_) => {}
             }
         }
-        if collapses {
+        let dome = match faces.as_slice() {
+            [f] if !collapses => matches!(dome_void(k, b, *f, wall)?, Some(DomeInset::Void { .. })),
+            _ => false,
+        };
+        if collapses || dome {
             collapsing.push(faces);
         } else if faces.len() >= 2 {
             others.push(faces);
@@ -400,15 +506,24 @@ fn taking_off(k: &mut Kernel, b: &Brep, options: ShellOptions) -> Result<Option<
     // the body each feature is taken off and shelled, so its definitions are kept
     let mut current = b.clone_standing_for_self_keeping_definitions()?;
     let mut taken: Vec<Brep> = Vec::new();
+    let mut voids: Vec<(Point3, f64)> = Vec::new();
     for step in steps(k, b, wall)? {
         let mut took = false;
         for faces in step {
             if taken.len() >= MAX_FEATURES {
                 return Ok(None);
             }
+            let void = match faces.as_slice() {
+                [f] => match dome_void(k, &current, *f, wall)? {
+                    Some(DomeInset::Void { centre, radius }) => Some((centre, radius)),
+                    _ => None,
+                },
+                _ => None,
+            };
             let Some((base, feature)) = take_off(k, &current, &faces, wall)? else {
                 continue;
             };
+            voids.extend(void);
             taken.push(feature);
             current = base;
             took = true;
@@ -424,6 +539,13 @@ fn taking_off(k: &mut Kernel, b: &Brep, options: ShellOptions) -> Result<Option<
                         return Ok(None);
                     };
                     result = joined;
+                }
+                for &(centre, radius) in &voids {
+                    let ball = create_sphere(k, centre, radius)?;
+                    let Some(cut) = passes(boolean_difference(k, result, ball).map(Some))? else {
+                        return Ok(None);
+                    };
+                    result = cut;
                 }
                 result.refresh_cached_topology();
                 return Ok(Some(result));
@@ -450,6 +572,31 @@ pub fn shell_brep(
     options: ShellOptions,
     open: &[FaceId],
 ) -> Result<Brep> {
+    // (solidcraft#22788) a dome whose inset ball is a void of its own is decided up front from
+    // the geometry: the shell's own construction keeps the dome's rim edge, which has no image
+    // there, and refuses the body as no manifold solid
+    let wall = -options.offset.distance;
+    if wall > 0.0 && open.is_empty() && options.create_offset_solid {
+        let found = domes(k, b, wall)?;
+        if let Some(&(face, DomeInset::Touches { at })) = found
+            .iter()
+            .find(|(_, d)| matches!(d, DomeInset::Touches { .. }))
+        {
+            return Err(crate::error::Failure::new(
+                "offset::thin_features::shell_brep",
+                OffsetFailure::ShellVoidsTouch {
+                    face,
+                    at: [at.x, at.y, at.z],
+                },
+            )
+            .into_error());
+        }
+        if !found.is_empty() {
+            if let Some(made) = shell_taking_off_thin_features(k, b, options)? {
+                return Ok(made);
+            }
+        }
+    }
     match shell_brep_simple(k, b, options, open) {
         Err(e)
             if options.offset.distance < 0.0

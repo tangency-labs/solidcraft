@@ -489,7 +489,7 @@ fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::
         return None;
     };
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-    let r = ui.interact(Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag());
+    let r = crate::motion::handle(ui, Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag());
     // Free drag is driven by the per-frame thread-local set from prefs::manipulator_free_held.
     let free = crate::tool_modifiers::manipulator_free();
     if state.is_some() || r.dragged() || r.drag_started() {

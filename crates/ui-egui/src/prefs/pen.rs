@@ -67,7 +67,7 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // Only the web app reads pens yet (docs/input-sources.md).
         #[cfg(target_arch = "wasm32")]
-        super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_mode_tip"), &mut app.preferences.pencil_mode);
+        super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_navigation_tip"), &mut app.preferences.pencil_mode);
     });
 }
 

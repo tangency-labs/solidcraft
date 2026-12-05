@@ -1,7 +1,7 @@
 //! Finding things in the browser by name (#1413): every placement of a component, and the
-//! bodies, sketches, construction planes, axes and points, joints, canvases and features, as
-//! the browser lists them. The browser's search field and the `browser.find` command both use it,
-//! so they always agree.
+//! bodies, sketches, construction planes, axes and points, joints, canvases, features and groups,
+//! as the browser lists them. The browser's search field and the `browser.find` command both use
+//! it, so they always agree.
 
 use std::collections::HashMap;
 
@@ -35,10 +35,11 @@ pub enum Kind {
     Joint,
     Canvas,
     Feature,
+    Group,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] = [Kind::Component, Kind::Body, Kind::Sketch, Kind::Construction, Kind::Joint, Kind::Canvas, Kind::Feature];
+    pub const ALL: [Kind; 8] = [Kind::Component, Kind::Body, Kind::Sketch, Kind::Construction, Kind::Joint, Kind::Canvas, Kind::Feature, Kind::Group];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -49,6 +50,7 @@ impl Kind {
             Kind::Joint => "joint",
             Kind::Canvas => "canvas",
             Kind::Feature => "feature",
+            Kind::Group => "group",
         }
     }
 
@@ -187,7 +189,7 @@ pub struct Search {
     /// browser's kind list shows them. Not part of `browser.find`'s reply.
     #[serde(skip)]
     #[schemars(skip)]
-    by_kind: [usize; 7],
+    by_kind: [usize; 8],
 }
 
 impl Search {
@@ -294,6 +296,11 @@ impl Walk<'_> {
             if !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction() {
                 self.hit(Kind::Feature, &f.name, || (f.id.to_string(), Some(Sel::Feature { id: f.id })), path);
             }
+        }
+        for g in
+            s.doc.browser_groups.iter().filter(|g| g.component == component && matches!(g.folder.as_str(), "bodies" | "sketches" | "construction"))
+        {
+            self.hit(Kind::Group, &g.name, || (g.id.to_string(), None), path);
         }
     }
 

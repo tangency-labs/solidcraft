@@ -1784,3 +1784,35 @@ hidden ones included. For the same reason a view without hidden lines reports fe
 `covered_pieces`: a hidden piece under a visible one no longer counts.
 
 Apple M2 Max, `profiling` builds, display on.
+
+## A design change meshes and indexes only the bodies it changed (2026-12-04)
+
+On the Drawing sheet, a change to the design redrew the sheet's four views in about as long as
+drawing them the first time: 1.6 s against 1.7 s on a design of 104 bodies, whether the change
+touched two bodies or twenty. The first view after the change did most of it: it meshed every
+shown body again for the mesh projection, and welded each mesh and built its triangle tree again,
+though the change left all but a few bodies as they were. The sheet let go of the meshes after
+every redraw and on every change to the design.
+
+Now the sheet keeps each body's mesh, found again only for the very same body (the same record,
+split lines and mesh, showing the same placement) at the same tolerance, and what it made of each
+mesh for finding lines, found again for a mesh with the same contents at the same merge tolerance.
+Each is kept within 256 MiB.
+
+Changing a parameter and back, on the design of 104 bodies with spline skins, its four standard
+views on a sheet (3 rounds of 4 changes each, the builds alternating; main 340cd0f562; Apple M2
+Max, `profiling` builds, display on):
+
+| | Main | With the change |
+|---|---:|---:|
+| the sheet redrawn after a change | 1.57 to 1.68 s | 1.36 to 1.48 s |
+| of which the first view prepares | 555 to 635 ms | 375 to 424 ms |
+| heap held once drawn | 405 MB | 525 MB |
+
+The sheets the two builds export are the same. What is left of a change's redraw is the exact
+bodies prepared again (their estimate is 667 MB, over the 256 MiB the sheet keeps) and each view's
+hidden lines found again, as every view holds a body that changed.
+
+On an assembly of 2,244 bodies, its front, top and iso views take 9.6, 6.8 and 7.2 s with the
+change against 11.8, 8.5 and 7.5 s on main (one run each), and the heap held after them is the
+same (5.70 and 5.75 GB).

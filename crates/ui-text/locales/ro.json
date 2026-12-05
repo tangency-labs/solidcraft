@@ -17,7 +17,6 @@
   "prefs.context_menu_ring": "Meniu contextual · mențineți apăsat pentru meniul radial",
   "prefs.cpu": "CPU (software)",
   "prefs.curved_surfaces": "Suprafețe curbe",
-  "prefs.cut_preview_tint_help": "O previzualizare umple materialul pe care îl îndepărtează o operație, și forma pe care o înlocuiește, cu o fantomă roșie transparentă. Dezactivat, aceste umpleri sunt complet transparente și se desenează doar contururile lor.",
   "prefs.dark_parts_shading_help": "Umbrește vizualizarea în lumină liniară, cu o lumină de umplere moale de la cer, astfel încât fețele întunecate să păstreze un gradient în loc să devină negre",
   "prefs.dialog_buttons": "Butoane de dialog",
   "prefs.dialogs": "Dialoguri",

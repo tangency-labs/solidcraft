@@ -114,6 +114,21 @@ fn typed_offset_refusals_keep_their_nested_kernel_cause() {
     assert_eq!(error, Error::RefusedWithDiagnostic { refusal, diagnostic });
 }
 
+/// #26460: a typed refusal the kernel gave no detail for (a draft's side that misses the wall
+/// beside it) reads as the refusal alone, not followed by a colon and nothing; with a detail,
+/// the detail follows it after one.
+#[test]
+fn a_typed_offset_refusal_without_a_kernel_detail_ends_with_the_refusal() {
+    use solidcore_ops::{Error as Ops, OffsetRefusal};
+
+    let refusal = Ops::OffsetRefused { face: Some(0), why: OffsetRefusal::ExactCurveUncut };
+    let bare = refused(refusal.clone(), String::new());
+    assert_eq!(bare, Error::RefusedWithDiagnostic { refusal: refusal.clone(), diagnostic: String::new() });
+    assert_eq!(bare.to_string(), refusal.to_string());
+    let detailed = refused(refusal.clone(), "offset::trim: exact_curve_uncut".to_owned());
+    assert_eq!(detailed.to_string(), format!("{refusal}: offset::trim: exact_curve_uncut"));
+}
+
 #[test]
 fn offset_folds_keep_the_largest_wall() {
     let refusal = solidcore_ops::Error::WallFolds { largest: Some(1.0), at: Some([1.0, 2.0, 3.0]) };

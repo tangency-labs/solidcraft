@@ -32,7 +32,7 @@ pub(crate) fn canvas(app: &SolveApp, viewport: Rect) -> Rect {
     crate::shell::content_rect(app, viewport)
 }
 
-/// The toolbar's shared floating Chrome card hosts both rows; there is no Render ribbon.
+/// The toolbar's shared Chrome surface hosts both Render rows.
 pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     use crate::render_workspace::Stage;
     crate::scenario::publish_rect("render:stage_bar", rect);

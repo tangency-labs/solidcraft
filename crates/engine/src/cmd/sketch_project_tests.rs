@@ -185,6 +185,51 @@ fn a_singly_placed_bodys_projections_keep_following_pending_moves() {
     }
 }
 
+/// Whether a picked body is singly placed agrees with counting `Document::placements` (#24011):
+/// pattern copies behind the timeline marker are not placements, and the deepest path the walk
+/// gives (`MAX_PLACEMENT_DEPTH + 1` occurrences) is one.
+#[test]
+fn a_singly_placed_component_is_counted_as_the_placement_walk_counts_it() {
+    let by_walk = |doc: &solidcraft_doc::Document, c: u64| doc.placements().iter().filter(|(p, ..)| *p == c).take(2).count() == 1;
+
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Unit"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pattern = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Unit"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+    let feature = pattern["feature"].as_u64().unwrap();
+    let copy = pattern["occurrences"][0].as_u64().unwrap();
+    let unit = s.doc.occurrences.iter().find(|o| o.id == copy).unwrap().component;
+    assert!(!by_walk(&s.doc, unit));
+    assert!(!super::is_singly_placed(&s.doc, unit));
+    let marker = s.doc.feature_index(feature).unwrap();
+    run(&mut s, "timeline.roll_to", json!({"position": marker}));
+    assert!(by_walk(&s.doc, unit), "the rolled-back copy is not a placement");
+    assert!(super::is_singly_placed(&s.doc, unit), "the rolled-back copy is not a placement");
+
+    // A chain of nested components `levels` deep, its last component also placed in the root.
+    for levels in [solidcraft_doc::MAX_PLACEMENT_DEPTH, solidcraft_doc::MAX_PLACEMENT_DEPTH + 1, solidcraft_doc::MAX_PLACEMENT_DEPTH + 2] {
+        let levels = levels as u64;
+        let mut doc = solidcraft_doc::Document::default();
+        let occurrence = |id: u64, component: u64, parent: u64| solidcraft_doc::Occurrence {
+            id,
+            component,
+            parent,
+            name: format!("O{id}"),
+            transform: solidcraft_doc::IDENTITY,
+            base_transform: None,
+            grounded: false,
+            bom_type: None,
+            expressed_moves: Vec::new(),
+        };
+        for component in 1..=levels {
+            doc.occurrences.push(occurrence(1000 + component, component, component - 1));
+        }
+        doc.occurrences.push(occurrence(5000, levels, 0));
+        assert_eq!(super::is_singly_placed(&doc, levels), by_walk(&doc, levels), "a chain {levels} deep");
+    }
+}
+
 #[test]
 fn manual_projection_captures_the_requested_coincident_body_producer() {
     let mut s = Session::default();

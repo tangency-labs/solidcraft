@@ -122,6 +122,7 @@ pub(crate) fn traced_records(
             sheet: r.solid.sheet,
             copy_of: None,
             mesh: None,
+            unchecked_faces: Vec::new(),
         };
         unplaced.push(assembly::Unplaced { body: r.body, record });
     }
@@ -195,6 +196,7 @@ pub(crate) fn traced_records(
                 positions: t.vertices().iter().map(|p| p.coordinates().map(|c| c.get())).collect(),
                 triangles: t.triangles(),
             }),
+            unchecked_faces: Vec::new(),
         };
         unplaced.push(assembly::Unplaced { body: id.to_string(), record });
     }

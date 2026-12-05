@@ -105,7 +105,11 @@ pub fn ellipse_axes(u: Vec2, v: Vec2, toward: Vec2) -> (Vec2, Vec2) {
     // The eigenvectors of [u v][u v]^T.
     let (p, s, q) = (u.x * u.x + v.x * v.x, u.y * u.y + v.y * v.y, u.x * u.y + v.x * v.y);
     let spread = (((p - s) / 2.0).powi(2) + q * q).sqrt();
-    let (big, small) = ((p + s) / 2.0 + spread, ((p + s) / 2.0 - spread).max(0.0));
+    let big = (p + s) / 2.0 + spread;
+    // The product of the two eigenvalues is det²: the small one this way does not cancel to 0
+    // under a stretch of 65536 one way and 1/65536 the other, as `(p + s) / 2 - spread` does.
+    let det = u.x * v.y - u.y * v.x;
+    let small = if big > 0.0 { det * det / big } else { 0.0 };
     let phi = 0.5 * (2.0 * q).atan2(p - s);
     let mut major = Vec2::new(phi.cos(), phi.sin()) * big.sqrt();
     if major.dot(u) < 0.0 {
@@ -841,6 +845,13 @@ mod tests {
         assert!(major.dist(Vec2::new(3.0, 0.0)) < 1e-12 && minor.dist(Vec2::new(0.0, -1.0)) < 1e-12, "{major:?} {minor:?}");
         let (_, minor) = ellipse_axes(u, v, Vec2::new(0.0, 0.0));
         assert!(minor.dist(Vec2::new(0.0, 1.0)) < 1e-12, "{minor:?}");
+    }
+
+    #[test]
+    fn an_extreme_stretch_keeps_the_minor_axis() {
+        let (major, minor) = ellipse_axes(Vec2::new(65536.0, 0.0), Vec2::new(0.0, 1.0 / 65536.0), Vec2::new(0.0, 1.0));
+        assert!(major.dist(Vec2::new(65536.0, 0.0)) < 1e-9, "{major:?}");
+        assert!((minor.y * 65536.0 - 1.0).abs() < 1e-12 && minor.x.abs() < 1e-18, "{minor:?}");
     }
 
     #[test]

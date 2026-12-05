@@ -713,27 +713,57 @@ impl Document {
 
     /// [`Document::param_rows`], using live evaluated driven dimension values when provided (#14426).
     pub fn param_rows_with(&self, live_driven: Option<&BTreeMap<String, Value>>) -> Vec<ParamRow> {
+        self.param_rows_inner(live_driven, true)
+    }
+
+    /// Lighter [`Document::param_rows_with`] for expression completions: skips reference and
+    /// `used_by` analysis across all features, which completion suggestions never read (#24011).
+    pub fn param_completion_rows_with(&self, live_driven: Option<&BTreeMap<String, Value>>) -> Vec<ParamRow> {
+        self.param_rows_inner(live_driven, false)
+    }
+
+    fn param_rows_inner(&self, live_driven: Option<&BTreeMap<String, Value>>, with_usage: bool) -> Vec<ParamRow> {
         let (vals, errs) = self.param_values_with(live_driven);
-        let all = self.all_param_exprs();
-        let refs: BTreeMap<String, Vec<String>> = all.iter().map(|(n, e, _)| (n.clone(), expr::references(e))).collect();
-        // Who uses each name, in name order: one pass over the references (a design an agent
-        // built names every feature input, so a search per row was quadratic).
-        let mut users: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-        for (k, r) in &refs {
-            for x in r {
-                users.entry(x.as_str()).or_default().push(k.clone());
+        let (refs, users, text_readers): (BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>) = if with_usage
+        {
+            let all = self.all_param_exprs();
+            let refs: BTreeMap<String, Vec<String>> = all.iter().map(|(n, e, _)| (n.clone(), expr::references(e))).collect();
+            // Who uses each name, in name order: one pass over the references (a design an agent
+            // built names every feature input, so a search per row was quadratic).
+            let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (k, r) in &refs {
+                for x in r {
+                    users.entry(x.clone()).or_default().push(k.clone());
+                }
             }
-        }
-        // A feature that reads a parameter itself (a sketch point at `a`) is one of its users
-        // too, named as `parameters.graph` names it (#12293).
-        let rules = self.rule_reads();
-        let reads: Vec<(String, BTreeSet<String>)> =
-            self.features.iter().map(|f| (format!("Feature:{}", f.name), Self::feature_reads(f, &rules))).collect();
-        for (feature, names) in &reads {
-            for n in names {
-                users.entry(n.as_str()).or_default().push(feature.clone());
+            // A feature that reads a parameter itself (a sketch point at `a`) is one of its users
+            // too, named as `parameters.graph` names it (#12293).
+            let rules = self.rule_reads();
+            let reads: Vec<(String, BTreeSet<String>)> =
+                self.features.iter().map(|f| (format!("Feature:{}", f.name), Self::feature_reads(f, &rules))).collect();
+            for (feature, names) in &reads {
+                for n in names {
+                    users.entry(n.clone()).or_default().push(feature.clone());
+                }
             }
-        }
+            // The sketches whose texts' words read each name, in timeline order, found in one pass
+            // over the features. Asking for each text parameter's readers in turn walked every
+            // feature once per text parameter.
+            let mut text_readers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for f in &self.features {
+                let mut names = BTreeSet::new();
+                if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+                    names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
+                }
+                names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
+                for n in names {
+                    text_readers.entry(n).or_default().push(format!("Feature:{}", f.name));
+                }
+            }
+            (refs, users, text_readers)
+        } else {
+            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+        };
         let used_by = |n: &str| -> Vec<String> { users.get(n).cloned().unwrap_or_default() };
         let value = |n: &str, k: Kind| {
             vals.get(n).and_then(|v| v.to_kind(k).ok()).map(|x| if k == Kind::Angle { x.to_degrees() } else { x }).map(expr::round_reported)
@@ -746,20 +776,6 @@ impl Document {
         let mut units: BTreeMap<&str, &str> = BTreeMap::new();
         for p in &self.params {
             units.entry(p.name.as_str()).or_insert(p.unit.as_str());
-        }
-        // The sketches whose texts' words read each name, in timeline order, found in one pass
-        // over the features. Asking for each text parameter's readers in turn walked every
-        // feature once per text parameter.
-        let mut text_readers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for f in &self.features {
-            let mut names = BTreeSet::new();
-            if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-                names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
-            }
-            names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
-            for n in names {
-                text_readers.entry(n).or_default().push(format!("Feature:{}", f.name));
-            }
         }
         let mut rows = Vec::new();
         for p in &self.params {

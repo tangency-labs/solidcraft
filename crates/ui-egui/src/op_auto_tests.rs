@@ -105,12 +105,93 @@ fn with_the_preference_off_the_window_keeps_its_operation() {
     h.app.preferences.auto_operation = false;
     rect_sketch(&mut h, [30.0, 0.0], [40.0, 10.0]);
     h.step(&json!({"start": "solid.extrude"})).unwrap();
-    h.frames(3);
-    assert!(!h.app.op_check.busy(), "no check runs");
-    assert!(h.app.dialog.as_ref().is_some_and(|d| !d.op_auto.pending));
+    checked(&mut h);
     assert_eq!(op(&mut h), JOIN, "Extrude keeps its own Join, as before");
+    // The Join it keeps is evaluated ahead all the same, for OK to take (T-4536).
+    let cmds = h.app.dialog.as_ref().and_then(|d| crate::dialogs::apply_commands(&h.app, d).ok()).unwrap_or_default();
+    assert!(h.app.op_check.joined_for(&cmds, h.app.session.revision).is_some());
     ok(&mut h);
     assert_eq!(bodies(&h).len(), 1, "the Join apart makes one body in two pieces");
+}
+
+/// Pick Extrude's operation as its form does: by hand, so Extrude's own choice stops too.
+fn pick_extrude(h: &mut Harness, to: usize) {
+    pick(h, to);
+    if let Some(Kind::Extrude { auto_op, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *auto_op = false;
+    }
+}
+
+/// A Join picked by hand is evaluated ahead, off the window thread, and OK takes that evaluation
+/// rather than running the boolean again; New Body picked by hand runs nothing ahead (T-4536).
+#[test]
+fn a_join_picked_by_hand_is_evaluated_ahead_for_ok() {
+    let mut h = cube();
+    rect_sketch(&mut h, [10.0, 0.0], [20.0, 10.0]);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    if let Some(Kind::Extrude { distance, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *distance = "5 mm".into();
+    }
+    checked(&mut h);
+    assert_eq!(op(&mut h), JOIN, "the window chooses Join for the block touching the cube");
+    pick_extrude(&mut h, NEW);
+    checked(&mut h);
+    assert_eq!(op(&mut h), NEW);
+    assert!(!h.app.op_check.busy() && h.app.op_check.joined.is_none(), "nothing runs ahead for New Body");
+    pick_extrude(&mut h, JOIN);
+    // The pick is taken in, and the Join started, on the next frame.
+    h.frames(1);
+    checked(&mut h);
+    assert_eq!(op(&mut h), JOIN);
+    let cmds = h.app.dialog.as_ref().and_then(|d| crate::dialogs::apply_commands(&h.app, d).ok()).unwrap_or_default();
+    let joined = h.app.op_check.joined_for(&cmds, h.app.session.revision);
+    assert!(
+        joined.is_some(),
+        "the Join is evaluated ahead: {cmds:?} vs {:?}, running {}, done {:?}",
+        h.app.op_check.joined.as_ref().map(|(c, r, _)| (c, r)),
+        h.app.op_check.running.is_some(),
+        h.app.op_check.done
+    );
+    // Its preview is the joined body, from that evaluation.
+    let began = Instant::now();
+    while (h.app.preview.busy || !h.app.preview.replaced.iter().any(|b| b == "Base")) && began.elapsed() < Duration::from_secs(60) {
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(h.app.preview.replaced, ["Base"], "the joined body stands in for the cube");
+    assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+    ok(&mut h);
+    assert_eq!(bodies(&h), ["Base"]);
+    let volume = h.app.session.model.state().body("Base").map(|b| solidcraft_engine::kernel::measure(&b.body).unwrap().volume).unwrap_or(0.0);
+    // The 10 mm cube and the 10 × 10 × 5 mm block beside it.
+    assert!((volume - 1500.0).abs() < 1e-6, "{volume}");
+}
+
+/// A check for inputs since changed is asked to stop and left behind, and the latest inputs are
+/// checked once they stand still (T-4536); it no longer runs to its end first.
+#[test]
+fn a_check_for_inputs_since_changed_is_stopped() {
+    // A larger body, so the first check is still running when the distance changes.
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Base"})).unwrap();
+    for (x, y) in [(-10, -10), (10, -10), (-10, 10), (10, 10)] {
+        h.app.run("solid.cylinder", json!({"radius": 3, "height": 10, "base": [x, y, 0], "operation": "cut"})).unwrap();
+    }
+    rect_sketch(&mut h, [20.0, -5.0], [30.0, 5.0]);
+    h.app.start("solid.extrude");
+    h.frames(1);
+    let first = h.app.op_check.progress.clone();
+    assert!(first.is_some(), "the window's first inputs are checked at once");
+    if let Some(Kind::Extrude { distance, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *distance = "7 mm".into();
+    }
+    h.frames(1);
+    assert!(first.is_some_and(|p| p.is_cancelled()), "the check of the old distance is told to stop");
+    assert!(h.app.op_check.busy(), "the new distance waits to stand still, then is checked");
+    checked(&mut h);
+    assert_eq!(op(&mut h), JOIN);
+    let cmds = h.app.dialog.as_ref().and_then(|d| crate::dialogs::apply_commands(&h.app, d).ok()).unwrap_or_default();
+    assert!(h.app.op_check.joined_for(&cmds, h.app.session.revision).is_some(), "the Join of the latest inputs is OK's");
 }
 
 #[test]

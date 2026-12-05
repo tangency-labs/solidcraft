@@ -136,7 +136,9 @@ construction point is drawn as an open square and a Hole from the whole sketch l
 A Hole already made keeps its sites. Preferences › Sketch › *X switches selected points to construction* (on by default) controls this: off, points are left out and X with only points selected switches the drawing mode, as it always has. Modify tools include trim (T), extend, break,
 fillet, chamfer, offset (O), mirror, patterns, move/copy and scale. With trim on, click a
 piece to remove it, or press and drag a path across several pieces: the ones it crosses light up
-and all go when you let go, in one undo step (`sketch.trim.path`). Fillet also rounds a corner
+and all go when you let go, in one undo step (`sketch.trim.path`). Removing a whole curve
+that an offset of lines and arcs was made from releases that offset: the copy stays where it is, and
+keeps a distance dimension only to the source curves that remain. Fillet also rounds a corner
 where a conic or a non-periodic control-point spline meets a line, an arc, a conic or another
 such spline: the curve is cut back exactly to the
 tangent point and keeps its id. A spline keeps its degree and its knots past the cut. Such a
@@ -164,6 +166,8 @@ rectangle; the circle, arc, slot, polygon and spline variants) share one toolbar
 drop-down. The button and the family's shortcut start the variant you picked last, so a
 shortcut such as L can start a Midpoint Line; pick the variant you want from the drop-down to
 change it ([Keyboard shortcuts](shortcuts.md)).
+
+While you draw a spline in a flat sketch, a second click on the point just placed is ignored.
 
 Once a shape's first point is down, value boxes (a line's length and angle, a rectangle's width
 and height, a circle's diameter, an ellipse's major and minor radius…) follow the cursor. Typing goes into the first box, Tab moves to
@@ -556,7 +560,8 @@ plane, even when that plane differs from the active sketch. These snaps capture 
 they do not create associative links to the source points.
 New 3D geometry follows its sketch's component placement, including the selected occurrence
 and pending position changes. Click a drawn fit point to show its move triad; its arrows move
-along world X, Y and Z. Scripts also supply world coordinates to `sketch.line3d`,
+along world X, Y and Z. With a drawn 3D curve picked, **Move/Copy Sketch Entities** shows its
+triad at the centre of the curve's bounding box (the middle of a line). Scripts also supply world coordinates to `sketch.line3d`,
 `sketch.arc3d`, `sketch.spline3d`, `sketch.spline3d.control_point`, `sketch.point3d` and
 `sketch.move3d`. Activate the desired occurrence before
 editing an explicit sketch belonging to a component with multiple placements.

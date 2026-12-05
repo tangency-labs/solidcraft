@@ -139,7 +139,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::line_point_distance;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::NotifyOperation;
-use crate::geom::polar_box::{PolarBox, PolarBoxState};
+use crate::geom::polar_box::{AddMemo, PolarBox, PolarBoxState};
 use crate::geom::pseudo_box::PseudoBox;
 use crate::geom::solution_array::SolutionObject;
 use crate::geom::tol::are_same;
@@ -154,7 +154,9 @@ use crate::nurbs::crv_basic::ConicType;
 use crate::nurbs::iges::{iges_128_surface, Entity128};
 use crate::nurbs::knots::MAX_DEGREE;
 use crate::nurbs::math::{CPoint, MatrixType, RealMatrix, NOW};
-use crate::nurbs::nurbs_crv::{extract_frame, fixup_knot_vector, get_knots, to_euclid};
+use crate::nurbs::nurbs_crv::{
+    extract_frame, fixup_knot_vector, fixup_knot_vector_observed, get_knots, to_euclid,
+};
 use crate::nurbs::nurbs_srf::{allocate_nurb_surface, copy_nurb_surface};
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_common::{corner_pts, cyl_cone, extrude_crv, CylCone};
@@ -467,6 +469,9 @@ pub(crate) struct NurbSlot(Arc<NurbData>);
 pub(crate) struct NurbData {
     value: OnceLock<Surface>,
     cells: OnceLock<Option<Box<CellIndex>>>,
+    /// Whether the NURB is stored compactly with knots [`fixup_knot_vector`] leaves as they
+    /// are, so that [`BSplineSurface::copy`] would make it value for value (read once).
+    copies_as_is: OnceLock<bool>,
 }
 
 // Surface diagnostics describe the NURB itself, regardless of whether a query has built the index.
@@ -482,6 +487,7 @@ impl Clone for NurbData {
         Self {
             value: self.value.clone(),
             cells: OnceLock::new(),
+            copies_as_is: OnceLock::new(),
         }
     }
 }
@@ -525,6 +531,7 @@ impl NurbSlot {
     fn for_edit(&mut self) -> &mut NurbData {
         let data = Arc::make_mut(&mut self.0);
         data.cells.take();
+        data.copies_as_is.take();
         data
     }
 
@@ -567,6 +574,24 @@ impl NurbSlot {
     pub(crate) fn fill(&self, made: Surface) -> &Surface {
         self.0.value.get_or_init(|| made)
     }
+
+    /// Whether [`BSplineSurface::copy`] of this NURB is the NURB itself, value for value: it is
+    /// stored compactly ([`copy_nurb_surface`] then shares its storage) and
+    /// [`fixup_knot_vector`] writes back every knot as it was. Read once per cell. `false`
+    /// without a NURB.
+    fn copies_as_is(&self) -> bool {
+        let Some(nurb) = self.0.value.get() else {
+            return false;
+        };
+        *self.0.copies_as_is.get_or_init(|| {
+            let fixed = |knots: &[f64]| {
+                let mut k = knots.to_vec();
+                fixup_knot_vector_observed(&mut k, EFF_ZERO_PARAM)
+                    && k.iter().zip(knots).all(|(a, b)| a.to_bits() == b.to_bits())
+            };
+            nurb.is_compact() && fixed(nurb.u_knots()) && fixed(nurb.v_knots())
+        })
+    }
 }
 
 impl From<Option<Surface>> for NurbSlot {
@@ -574,6 +599,7 @@ impl From<Option<Surface>> for NurbSlot {
         Self(Arc::new(NurbData {
             value: nurb.map_or_else(OnceLock::new, OnceLock::from),
             cells: OnceLock::new(),
+            copies_as_is: OnceLock::new(),
         }))
     }
 }
@@ -915,14 +941,25 @@ impl BSplineSurface {
     /// copy owns its NURB.
     #[must_use]
     pub fn copy(&self) -> Self {
-        let nurb = self.nurb.as_ref().map(|src| {
-            let mut nurb = copy_nurb_surface(src);
-            fixup_knot_vector(nurb.u_knots_mut(), EFF_ZERO_PARAM);
-            fixup_knot_vector(nurb.v_knots_mut(), EFF_ZERO_PARAM);
-            nurb
-        });
+        // A NURB the copy would make value for value (compact, its knots already fixed up) is
+        // shared, cell and all: the copy keeps the control-net index built on it
+        // ([`NurbSlot::cell_index`]) instead of building it again for its first point solve,
+        // and an edit of either detaches the cell first, so each still owns what it edits.
+        let nurb = if self.nurb.copies_as_is() {
+            self.nurb.shared()
+        } else {
+            self.nurb
+                .as_ref()
+                .map(|src| {
+                    let mut nurb = copy_nurb_surface(src);
+                    fixup_knot_vector(nurb.u_knots_mut(), EFF_ZERO_PARAM);
+                    fixup_knot_vector(nurb.v_knots_mut(), EFF_ZERO_PARAM);
+                    nurb
+                })
+                .into()
+        };
         Self {
-            nurb: nurb.into(),
+            nurb,
             nurb_is_borrowed: false,
             out_of_bounds_enabled: AtomicBool::new(
                 self.out_of_bounds_enabled.load(Ordering::Relaxed),
@@ -1000,6 +1037,15 @@ impl BSplineSurface {
     pub fn piece_box(&self, uv_domain: &Extent2d) -> Option<Extent3d> {
         let (lo, hi) = (uv_domain.min(), uv_domain.max());
         crate::nurbs::nurbs_srf::srf_piece_box(self.gw_nurb()?, (lo.x, hi.x), (lo.y, hi.y))
+    }
+
+    /// The control points of the piece over `uv_domain`, row by row, and their coordinates' error bound
+    /// ([`crate::nurbs::nurbs_srf::srf_piece_points`]), whose convex hull holds the surface
+    /// over `uv_domain`; `None` where [`BSplineSurface::piece_box`] has none. Not upstream.
+    #[must_use]
+    pub fn piece_points(&self, uv_domain: &Extent2d) -> Option<(Vec<Vec<Vec3>>, f64)> {
+        let (lo, hi) = (uv_domain.min(), uv_domain.max());
+        crate::nurbs::nurbs_srf::srf_piece_points(self.gw_nurb()?, (lo.x, hi.x), (lo.y, hi.y))
     }
 
     /// The NURB, made first if missing (`GetOrCreateGwNurbPointer`).
@@ -1640,6 +1686,7 @@ impl BSplineSurface {
 
         // iter over the BSpline SurfaceNet ControlPoints
         let net_polar = polar_box.is_some() && !analytic;
+        let (mut pol_memo, mut trial_memo) = (AddMemo::default(), AddMemo::default());
         if normal_box.is_some() || pseudo_box.is_some() || net_polar {
             for i in 0..=n {
                 for j in 0..=m {
@@ -1661,11 +1708,16 @@ impl BSplineSurface {
                         }
                     }
                     if let (Some(pol), true) = (polar_box.as_mut(), net_polar) {
-                        // get control net tangent vectors
+                        // get control net tangent vectors (not upstream: through the
+                        // memo of each box's region, the same boxes bit for bit)
                         let mut add = |cross: Vec3, pol: &mut PolarBox| {
-                            pol.add_vector(cross, None);
+                            pol.add_vector_memo(cross, None, &mut pol_memo);
                             if polar_guess.is_some() {
-                                trial_polar_box.add_vector(cross, guess_basis);
+                                trial_polar_box.add_vector_memo(
+                                    cross,
+                                    guess_basis,
+                                    &mut trial_memo,
+                                );
                             }
                         };
                         let dv0 = if j > 1 {
@@ -2679,6 +2731,42 @@ mod tests {
         assert_eq!(e.kind(), crate::error::ErrorKind::NotWithinTolerance);
         assert_eq!(e.upstream_status(), Some(crate::error::SM_ERR));
         assert!(!e.is_defect() && !e.is_refusal(), "{e:?}");
+    }
+
+    /// A copy of a NURB stored compactly with knots already fixed up is that NURB value for
+    /// value, so it shares the cell and the control-net index built on it: the copy's point
+    /// solves don't build the index again. An edit of the copy detaches it and drops the index.
+    #[test]
+    fn a_copy_of_a_fixed_up_nurb_shares_its_cell_and_index() {
+        let s = bilinear();
+        let built = s.nurb.cell_index(|| Ok(None)).map(|i| i.is_none()).unwrap();
+        assert!(
+            built,
+            "the first read builds (here: no index for a 2 x 2 net)"
+        );
+        let copy = s.copy();
+        assert!(
+            copy.nurb.is_cell(&s.nurb.cell()),
+            "an as-is copy shares the cell"
+        );
+        assert!(copy.approx_eq(&s));
+        let mut rebuilt = false;
+        let _ = copy.nurb.cell_index(|| {
+            rebuilt = true;
+            Ok(None)
+        });
+        assert!(!rebuilt, "the copy reads the index built on the original");
+        let mut edited = s.copy();
+        edited.nurb.detach();
+        assert!(
+            !edited.nurb.is_cell(&s.nurb.cell()),
+            "an edit detaches the copy"
+        );
+        let _ = edited.nurb.cell_index(|| {
+            rebuilt = true;
+            Ok(None)
+        });
+        assert!(rebuilt, "a detached copy builds its own index");
     }
 
     #[test]

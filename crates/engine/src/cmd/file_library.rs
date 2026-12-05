@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&TRANSFER_CONTRACT)
         .output(output_schema_for::<FileTransferResult>)
-        .params("path, destination; also renames; refuses the current design or its linked files; never replaces an existing file → {path, destination, warnings?}: warnings reports an incomplete link check"),
+        .params("path, destination; also renames; refuses the current design or its linked files; never replaces an existing file → {path, destination, warnings?}: warnings names each design in the file's old folder, or the folder above it, whose link to the file is now missing, and reports an incomplete link check"),
     CommandSpec::new("file.trash", "Move Design File to Trash", crate::checked!("file.trash", trash))
         .icon("delete")
         .noundo()
@@ -81,6 +81,86 @@ fn guard(s: &Session, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// How many files a folder may hold, and how many bytes of designs are read, when a move looks
+/// for other designs that link the moved file.
+const MAX_NEIGHBOUR_FILES: usize = 2000;
+const MAX_NEIGHBOUR_SCAN_BYTES: u64 = 256 << 20;
+
+/// The designs beside a file that link it, and whether every one of them was read.
+struct Linking {
+    /// A linking design, and the whole path its link names.
+    designs: Vec<(String, String)>,
+    complete: bool,
+}
+
+/// The saved designs in the folder of `path`, and in the folder above it, with a component link
+/// to `path`. A move reads them before it moves the file: no design that is closed is told
+/// otherwise that its link broke (#26388). Only component links are read, as the link cycle check
+/// reads them; a link the design-path rules refuse is not followed.
+fn designs_linking(path: &str) -> Linking {
+    let mut found = Linking { designs: Vec::new(), complete: true };
+    let whole = super::design_link::absolute(Path::new(path));
+    let Some(folder) = whole.parent() else { return found };
+    let mut scan_left = MAX_NEIGHBOUR_SCAN_BYTES;
+    for (dir, own) in [(Some(folder), true), (folder.parent(), false)] {
+        let Some(dir) = dir.and_then(Path::to_str) else { continue };
+        let files = match solidcraft_io::vfs::files_in(dir, MAX_NEIGHBOUR_FILES) {
+            Ok(files) => files,
+            // The folder above is read when it can be: it may be one this caller cannot list,
+            // or a crowded one (a temporary folder) that holds no project.
+            Err(_) => {
+                found.complete &= !own;
+                continue;
+            }
+        };
+        for file in files {
+            if !solidcraft_io::is_design_path(&file) || same_file(&file, path) {
+                continue;
+            }
+            let links = match solidcraft_io::read_design_link_paths_file(&file, Some(&file), &mut scan_left) {
+                Ok(Some(links)) => links,
+                Ok(None) => {
+                    found.complete = false;
+                    continue;
+                }
+                // Not a design this build reads: it has no link to break.
+                Err(_) => continue,
+            };
+            let linked = links
+                .iter()
+                .filter(|link| !link.is_empty() && solidcraft_io::vfs::design_path_refusal(link, Some(&file)).is_none())
+                .find_map(|link| {
+                    let target = super::design_link::absolute(&super::design_link::resolve(Some(&file), link));
+                    let target = target.to_str()?;
+                    (solidcraft_io::vfs::design_path_refusal(target, Some(&file)).is_none() && same_file(target, path)).then(|| target.to_owned())
+                });
+            if let Some(target) = linked {
+                found.designs.push((file, target));
+            }
+        }
+    }
+    found
+}
+
+/// One warning for each design whose link to the moved file now names no file, and one when
+/// not every design was read. A link that still finds the file (a rename that only changes the
+/// letter case, on a disk that ignores case) is not reported.
+fn broken_link_warnings(linking: Linking, path: &str) -> Vec<String> {
+    let name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
+    let mut warnings: Vec<String> = linking
+        .designs
+        .into_iter()
+        .filter(|(_, target)| !solidcraft_io::vfs::exists(target))
+        .map(|(design, _)| {
+            format!("{design} links {name} at its old place, and that link is now missing: open that design and relink it (component.relink)")
+        })
+        .collect();
+    if !linking.complete {
+        warnings.push(format!("Not every design beside {name} was checked for a link to it: a design that links it now has a missing link"));
+    }
+    warnings
+}
+
 fn transfer(s: &mut Session, p: &Value, moving: bool) -> Result<Value> {
     let path = arg(p, "path")?;
     let destination = arg(p, "destination")?;
@@ -106,14 +186,18 @@ fn transfer(s: &mut Session, p: &Value, moving: bool) -> Result<Value> {
     } else {
         original.clone()
     };
+    let linking = moving.then(|| designs_linking(path));
     solidcraft_io::library_files::transfer(path, destination, &original, &contents, moving)
         .map_err(|e| EngineError::Other(format!("File operation failed: {e}")))?;
-    let warnings = if complete {
+    let mut warnings = if complete {
         Vec::new()
     } else {
         let name = Path::new(destination).file_name().and_then(|name| name.to_str()).unwrap_or(destination);
         vec![solidcraft_ui_text::format_with_shared_english("document.link_check_incomplete", &[("name", name)])]
     };
+    if let Some(linking) = linking {
+        warnings.extend(broken_link_warnings(linking, path));
+    }
     let reply = FileTransferResult { path: path.into(), destination: destination.into(), warnings, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
@@ -281,6 +365,46 @@ mod tests {
         let relocated = solidcraft_io::read_design(&std::fs::read(&moved).unwrap()).unwrap();
         let link = relocated.links.get(&1).unwrap();
         assert_eq!(destination.join(&link.path).canonicalize().unwrap(), original.canonicalize().unwrap());
+    }
+
+    /// #26388: a move of a part that a closed assembly links names that assembly in `warnings`.
+    #[test]
+    fn library_move_names_each_closed_design_whose_link_it_breaks() {
+        let f = Fixture::new();
+        let parts = f.0.join("parts");
+        std::fs::create_dir(&parts).unwrap();
+        let part = parts.join("Part.sc");
+        std::fs::write(&part, solidcraft_io::write_design(&solidcraft_doc::Document::new("Part")).unwrap()).unwrap();
+        let assembly = |path: &std::path::Path, link: &str| {
+            let mut doc = solidcraft_doc::Document::new("Assembly");
+            doc.links.insert(1, solidcraft_doc::DesignLink { path: link.into(), feature: 1, ..Default::default() });
+            std::fs::write(path, solidcraft_io::write_design(&doc).unwrap()).unwrap();
+        };
+        // One linking design beside the part, one in the folder above, and one that links another file.
+        assembly(&parts.join("Beside.sc"), "Part.sc");
+        assembly(&f.0.join("Above.sc"), "parts/Part.sc");
+        assembly(&parts.join("Other.sc"), "Elsewhere.sc");
+        std::fs::write(parts.join("notes.json"), b"not a design").unwrap();
+        let mut s = session();
+        let warnings = |reply: &Value| -> Vec<String> {
+            reply
+                .get("warnings")
+                .and_then(Value::as_array)
+                .map(|w| w.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default()
+        };
+        // A copy leaves the file where it was: no link breaks.
+        let copied = s.execute("file.copy", &json!({"path": part, "destination": parts.join("Copy.sc")})).unwrap();
+        assert!(warnings(&copied).is_empty(), "{copied}");
+        let moved = s.execute("file.move", &json!({"path": part, "destination": f.0.join("Moved.sc")})).unwrap();
+        let told = warnings(&moved);
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told.iter().any(|w| w.contains("Beside.sc") && w.contains("Part.sc") && w.contains("component.relink")), "{told:?}");
+        assert!(told.iter().any(|w| w.contains("Above.sc")), "{told:?}");
+        assert!(!told.iter().any(|w| w.contains("Other.sc") || w.contains("Copy.sc")), "{told:?}");
+        // A file no design links moves without a word.
+        let quiet = s.execute("file.move", &json!({"path": parts.join("Copy.sc"), "destination": parts.join("Renamed.sc")})).unwrap();
+        assert!(warnings(&quiet).is_empty(), "{quiet}");
     }
 
     /// A link to a network location the user has not allowed (or to a device) is never resolved

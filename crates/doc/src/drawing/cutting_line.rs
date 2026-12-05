@@ -162,7 +162,7 @@ impl CuttingLine {
     }
 
     /// The first segment's direction, and the arrows' direction square to it, in the parent's plane.
-    fn first_way(&self) -> (Vec2, Vec2) {
+    pub fn first_way(&self) -> (Vec2, Vec2) {
         let (a, b) = match self.points.as_slice() {
             [a, b, ..] => (*a, *b),
             _ => (Vec2::ZERO, Vec2::X),

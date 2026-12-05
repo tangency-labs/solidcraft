@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.browser_search_groups": "Groups"
+  },
+  "ar": {
+    "ui.browser_search_groups": "المجموعات"
+  },
+  "de": {
+    "ui.browser_search_groups": "Gruppen"
+  },
+  "he": {
+    "ui.browser_search_groups": "קבוצות"
+  },
+  "ja": {
+    "ui.browser_search_groups": "グループ"
+  },
+  "ko": {
+    "ui.browser_search_groups": "그룹"
+  },
+  "vi": {
+    "ui.browser_search_groups": "Nhóm"
+  },
+  "zh": {
+    "ui.browser_search_groups": "分组"
+  }
+}

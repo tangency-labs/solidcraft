@@ -794,21 +794,34 @@ impl Runner<'_> {
 
     /// The main window's settings, then the app's save.
     fn save(&mut self) {
-        let settings = {
-            let mut shared = self.shared.borrow_mut();
-            let zoom = shared.ctx.zoom_factor();
-            let window = shared.viewports.get(&ViewportId::ROOT).and_then(|root| root.window.clone());
-            window.map(|window| {
-                let settings = egui_winit::WindowSettings::from_window(zoom, &window, shared.normal_geometry);
-                shared.normal_geometry = Some(settings.normal_geometry());
-                settings
-            })
-        };
+        let settings = self.capture_window_settings();
         if let Some(app) = self.app.as_mut() {
             if let Some(settings) = settings {
                 app.window_settings(settings);
             }
             app.save();
+        }
+    }
+
+    fn capture_window_settings(&mut self) -> Option<egui_winit::WindowSettings> {
+        let mut shared = self.shared.borrow_mut();
+        let zoom = shared.ctx.zoom_factor();
+        let window = shared.viewports.get(&ViewportId::ROOT).and_then(|root| root.window.clone());
+        window.map(|window| {
+            let settings = egui_winit::WindowSettings::from_window(zoom, &window, shared.normal_geometry);
+            shared.normal_geometry = Some(settings.normal_geometry());
+            settings
+        })
+    }
+
+    /// Hide every open OS window as exit cleanup begins so Windows DWM does not ghost a visible
+    /// window as "(Not Responding)" while settings flush, child agents stop, and GPU resources
+    /// tear down (#25422).
+    fn hide_windows(&self) {
+        for viewport in self.shared.borrow().viewports.values() {
+            if let Some(window) = &viewport.window {
+                window.set_visible(false);
+            }
         }
     }
 
@@ -1016,8 +1029,13 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.save();
+        let settings = self.capture_window_settings();
+        self.hide_windows();
         if let Some(app) = self.app.as_mut() {
+            if let Some(settings) = settings {
+                app.window_settings(settings);
+            }
+            app.save();
             app.on_exit();
         }
         self.shared.borrow_mut().painter.destroy();

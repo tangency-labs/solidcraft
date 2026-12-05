@@ -666,9 +666,11 @@ fn a_collar_closed_at_its_corners_is_recognized_from_the_face_its_walls_stand_on
 
 /// Material standing on a plate stays refused from the face it stands on, whatever its faces in
 /// front of the plate: a block (its top no wall's end), and a hollow square tube 0.8 thick on a
-/// plate with no opening under it (its top only the ends of walls of the plate's thickness, but
-/// the walls' insides end on the plate's own face, not its other side). Neither is a sheet bent
-/// up from the plate; the body is left as it was.
+/// plate (its top only the ends of walls of the plate's thickness, but the walls' insides end on
+/// the plate's own face, not its other side). So is the tube over an opening as long as its inside
+/// but narrower: its long walls' insides run on through the opening to the plate's other side, but
+/// its short walls' end on the strips of the plate's face left inside the tube. None is a sheet
+/// bent up from the plate; the body is left as it was.
 #[test]
 fn material_standing_on_a_plate_is_not_read_as_walls_bent_up_from_it() {
     let mut s = Session::default();
@@ -681,17 +683,23 @@ fn material_standing_on_a_plate_is_not_read_as_walls_bent_up_from_it() {
     assert!(e.contains("is raised at"), "{e}");
     assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
 
-    let mut s = Session::default();
-    let rule = json!({"name": "GI_0.8T", "thickness": "0.8", "bend_radius": "0.5", "k_factor": "0.44", "gap": "0.5", "active": true});
-    run(&mut s, "sheet.manage_rules", rule);
-    run(&mut s, "solid.box", json!({"corner": [-100, -75, 0], "length": 200, "width": 150, "height": 0.8, "body_name": "Tube"}));
-    run(&mut s, "solid.box", json!({"corner": [-50.8, -40.8, 0.8], "length": 101.6, "width": 81.6, "height": 20, "operation": "join"}));
-    run(&mut s, "solid.box", json!({"corner": [-50, -40, 0.8], "length": 100, "width": 80, "height": 30, "operation": "cut"}));
-    let solid = volume(&mut s);
-    let bends = json!([[0, -40.8, 0.8], [0, 40.8, 0.8], [-50.8, 0, 0.8], [50.8, 0, 0.8]]);
-    let e = s.execute("sheet.recognize", &json!({"body": "Tube", "face": [-80, 0, 0.8], "bends": bends, "rule": "GI_0.8T"})).unwrap_err().to_string();
-    assert!(e.contains("is not between two faces of the sheet"), "{e}");
-    assert!(rel(volume(&mut s), solid) < 1e-9, "{} vs {solid}", volume(&mut s));
+    for opening in [None, Some(json!({"corner": [-50, -30, -1], "length": 100, "width": 60, "height": 4, "operation": "cut"}))] {
+        let mut s = Session::default();
+        let rule = json!({"name": "GI_0.8T", "thickness": "0.8", "bend_radius": "0.5", "k_factor": "0.44", "gap": "0.5", "active": true});
+        run(&mut s, "sheet.manage_rules", rule);
+        run(&mut s, "solid.box", json!({"corner": [-100, -75, 0], "length": 200, "width": 150, "height": 0.8, "body_name": "Tube"}));
+        if let Some(opening) = opening.clone() {
+            run(&mut s, "solid.box", opening);
+        }
+        run(&mut s, "solid.box", json!({"corner": [-50.8, -40.8, 0.8], "length": 101.6, "width": 81.6, "height": 20, "operation": "join"}));
+        run(&mut s, "solid.box", json!({"corner": [-50, -40, 0.8], "length": 100, "width": 80, "height": 30, "operation": "cut"}));
+        let solid = volume(&mut s);
+        let bends = json!([[0, -40.8, 0.8], [0, 40.8, 0.8], [-50.8, 0, 0.8], [50.8, 0, 0.8]]);
+        let pick = json!({"body": "Tube", "face": [-80, 0, 0.8], "bends": bends, "rule": "GI_0.8T"});
+        let e = s.execute("sheet.recognize", &pick).unwrap_err().to_string();
+        assert!(e.contains("is not between two faces of the sheet"), "{opening:?}: {e}");
+        assert!(rel(volume(&mut s), solid) < 1e-9, "{opening:?}: {} vs {solid}", volume(&mut s));
+    }
 }
 
 /// STEP text of a solid with flat faces, each given as its outward normal and its corners in

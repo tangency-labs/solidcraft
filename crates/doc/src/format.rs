@@ -2635,6 +2635,22 @@ mod tests {
     }
 
     #[test]
+    fn large_extrude_cap_anchor_survives_upgrade_and_resave() {
+        let mut file: Value = serde_json::from_str(include_str!("old_cap_anchor_fixture.json")).unwrap();
+        file["name"] = Value::from("Plate");
+        file["format"] = Value::from("solidcraft/58"); // 0.44.1
+        let anchor = &mut file["features"][2]["plane"]["anchor"];
+        // An extrude-cap certificate can name up to 2,000 curves of up to 128 bytes each.
+        anchor["target"]["certificate"]["outer"] = serde_json::json!((0..2000).map(|i| format!("l{i:0127}")).collect::<Vec<_>>());
+        let expected = anchor.clone();
+
+        let upgraded = read(&file.to_string()).unwrap();
+        let reopened = read(&upgraded.to_json()).unwrap();
+        let saved = serde_json::to_value(reopened).unwrap();
+        assert_eq!(saved["features"][2]["plane"]["anchor"], expected);
+    }
+
+    #[test]
     fn malformed_face_anchors_are_refused_before_typed_decoding() {
         let anchor = serde_json::json!({
             "target":{"body":"Base", "origin_feature":1, "name":"Base:+z", "point":[0,0,10],

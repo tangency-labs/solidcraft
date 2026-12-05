@@ -230,7 +230,7 @@ fn time_loose_ends(n: usize) -> std::time::Duration {
     }
     (0..3)
         .map(|_| {
-            let t = std::time::Instant::now();
+            let t = solidcraft_testkit::CpuClock::start();
             let report = loose_ends(&sk);
             let took = t.elapsed();
             assert!(report.is_empty(), "{report:?}");
@@ -241,7 +241,9 @@ fn time_loose_ends(n: usize) -> std::time::Duration {
 }
 
 /// Loose ends cost about the same per curve at any size, also where ends are held past each other:
-/// eight times the curves take well under 32 times as long.
+/// eight times the curves take well under 32 times as long. The times here are CPU time: on a
+/// machine busy with other tests, the larger report's wall-clock time was stretched past the bound
+/// in 25 runs of 64 (60 ms against 7 ms idle), with the work unchanged.
 #[test]
 fn loose_ends_take_linear_time() {
     let small = time_loose_ends(250).max(std::time::Duration::from_millis(1));
@@ -277,7 +279,7 @@ fn time_shared_point(n: usize) -> std::time::Duration {
     }
     (0..3)
         .map(|_| {
-            let t = std::time::Instant::now();
+            let t = solidcraft_testkit::CpuClock::start();
             let report = loose_ends(&sk);
             let took = t.elapsed();
             assert!(report.is_empty(), "{report:?}");
@@ -323,7 +325,7 @@ fn time_repeated_ends(n: usize) -> std::time::Duration {
     }
     (0..3)
         .map(|_| {
-            let t = std::time::Instant::now();
+            let t = solidcraft_testkit::CpuClock::start();
             let report = loose_ends(&sk);
             let took = t.elapsed();
             // With this many ends this close, profile finding runs out of its budget for end joins

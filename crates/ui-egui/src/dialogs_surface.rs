@@ -74,6 +74,37 @@ crate::dialog_descriptor::dialog_descriptors! {
             "swap_uv": swap_uv,
             "keep_original": keep_original,
         });
+        // The two faces are picked, each where its surface is kept (#24974): the command takes a
+        // point on each, which also says which side of the other surface stays.
+        Fillet("surface.fillet", "cmd.surface_fillet", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false)],
+            FeatureKind::SurfaceFillet { radius, trim, extend, .. }) {
+            radius: String = "2 mm".into() => radius.to_string(),
+            trim: usize = 0 => trim_index(trim),
+            extend: bool = false => *extend,
+        } => trim_params(json!({"radius": radius, "extend": extend}), *trim);
+        // `ctype`: an index into [`crate::dialogs::CHAMFER_TYPES`]; `distance2` and `angle` are
+        // sent for their type only.
+        Chamfer("surface.chamfer", "cmd.surface_chamfer", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false)],
+            FeatureKind::SurfaceChamfer { distance, distance2, angle, flip, trim, extend, .. }) {
+            distance: String = "2 mm".into() => distance.to_string(),
+            ctype: usize = 0 => if distance2.is_some() { 1 } else { usize::from(angle.is_some()) * 2 },
+            distance2: String = "2 mm".into() => distance2.as_ref().map_or_else(|| "2 mm".into(), |d| d.to_string()),
+            angle: String = "45 deg".into() => angle.as_ref().map_or_else(|| "45 deg".into(), |a| a.to_string()),
+            flip: bool = false => *flip,
+            trim: usize = 0 => trim_index(trim),
+            extend: bool = false => *extend,
+        } => {
+            let mut p = json!({"distance": distance, "extend": extend});
+            match *ctype {
+                1 => p["distance2"] = json!(distance2),
+                2 => p["angle"] = json!(angle),
+                _ => {}
+            }
+            if *ctype > 0 {
+                p["flip"] = json!(flip);
+            }
+            trim_params(p, *trim)
+        };
         ; custom {
             /// `direction`: an index into [`EXTRUDE_SIDES`]; `to_object`: the extent is To Object
             /// (the To Object input holds the pick), with `to_offset` past it (empty: none);
@@ -241,6 +272,45 @@ pub(crate) fn boundary_orders() -> Vec<Continuity> {
 /// The continuity of a surface matched to its target's edge chain.
 const MATCH_CONTINUITY: [(&str, &str); 3] = [("Tangent (G1)", "g1"), ("Curvature (G2)", "g2"), ("Curvature change (G3)", "g3")];
 
+/// What Surface Fillet and Surface Chamfer leave of the two surfaces: both cut back and sewn,
+/// only the first, or neither (the round or bevel alone).
+const FILLET_TRIMS: [(&str, &str); 3] = [("Both", "both"), ("ui.surface_fillet_trim_first", "first"), ("None", "none")];
+
+/// A saved trim as an index into [`FILLET_TRIMS`].
+fn trim_index(trim: &solidcraft_engine::doc::FilletTrim) -> usize {
+    use solidcraft_engine::doc::FilletTrim;
+    match trim {
+        FilletTrim::Both => 0,
+        FilletTrim::First => 1,
+        FilletTrim::None => 2,
+    }
+}
+
+/// `p` with the trim at `index`; the default (both) is left out, as the feature saves it.
+fn trim_params(mut p: Value, index: usize) -> Value {
+    if let Some((_, word)) = FILLET_TRIMS.get(index).filter(|_| index > 0) {
+        p["trim"] = json!(word);
+    }
+    p
+}
+
+/// One of the two faces of a Surface Fillet or Chamfer as the command takes it: its body and the
+/// picked point, which also chooses the side of the other surface that is kept.
+fn fillet_face(picks: &[Sel], which: &str) -> Result<Value, String> {
+    match picks.first() {
+        Some(Sel::Face { body, point, .. }) => Ok(json!({"body": body, "point": pt(*point)})),
+        _ => Err(format!("pick a face of the {which} surface, on the side to keep")),
+    }
+}
+
+/// The rows Surface Fillet and Surface Chamfer share: what is left of the two surfaces, and
+/// whether a surface that stops short is extended to meet the other.
+fn fillet_trim_rows(host: &mut impl ToolBody, trim: &mut usize, extend: &mut bool) -> bool {
+    let enter = render(host, [Field::choice("fillet_trim", "ui.trim", trim, &FILLET_TRIMS.map(|(label, _)| label))]);
+    render(host, [Field::section("fillet_options", "Options", true, vec![Field::toggle("extend", "Extend to meet", extend)])]);
+    enter
+}
+
 /// What a boundary surface becomes: a body of its own, or part of the body of its edges.
 const BOUNDARY_OPS: [&str; 2] = ["New Body", "Join"];
 
@@ -388,6 +458,23 @@ pub(crate) fn rows(
         Surf::Match { order } => {
             enter |= render(host, [Field::choice("match_order", "Continuity", order, &MATCH_CONTINUITY.map(|(label, _)| label))]);
         }
+        Surf::Fillet { radius, trim, extend } => {
+            enter |= render(host, [Field::positive("radius", "Radius", radius, "")]);
+            enter |= fillet_trim_rows(host, trim, extend);
+        }
+        Surf::Chamfer { distance, ctype, distance2, angle, flip, trim, extend } => {
+            render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &crate::dialogs::CHAMFER_TYPES)]);
+            enter |= render(host, [Field::positive("distance", if *ctype == 0 { "Distance" } else { "Distance 1" }, distance, "")]);
+            match *ctype {
+                1 => enter |= render(host, [Field::positive("distance_2", "ui.distance_2", distance2, "")]),
+                2 => enter |= render(host, [Field::expr("angle", "ui.angle", angle, "")]),
+                _ => {}
+            }
+            if *ctype > 0 {
+                render(host, [Field::toggle("flip", "Flip", flip)]);
+            }
+            enter |= fillet_trim_rows(host, trim, extend);
+        }
         Surf::Morph { map_mode, scale, tolerance, flip_u, flip_v, swap_uv, keep_original } => {
             enter |=
                 render(host, [Field::choice("morph_map_mode", "ui.morph_map_mode", map_mode, &["ui.morph_normal_to_normal", "ui.morph_translate"])]);
@@ -416,11 +503,11 @@ pub(crate) fn rows(
             let mut dir = usize::from(*symmetric);
             render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
             *symmetric = dir == 1;
-            enter |= render(host, [Field::choice("th_op", "Operation", operation, &OP_LABELS)]);
+            enter |= render(host, [Field::choice("th_op", "Operation", operation, &OP_LABELS).reveals(&[crate::dialogs::targets::TARGETS])]);
         }
         Surf::Extend { distance, to_object } => {
             let mut extent = usize::from(*to_object);
-            render(host, [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS)]);
+            render(host, [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS).reveals(&[EXTEND_TO])]);
             *to_object = extent == 1;
             drafts.pick(inputs, active, EXTEND_TO, EXTEND_TARGETS, *to_object);
             if !*to_object {
@@ -457,7 +544,7 @@ pub(crate) fn rows(
                 0
             };
             let old_extent = extent;
-            render(host, [Field::choice("se_ext", "Extent Type", &mut extent, &EXTRUDE_EXTENTS)]);
+            render(host, [Field::choice("se_ext", "Extent Type", &mut extent, &EXTRUDE_EXTENTS).reveals(&[crate::dialogs::TO_OBJECT])]);
             *to_object = extent == 1;
             *to_next = extent == 2;
             // The To Object input, the same one Extrude picks its object in.
@@ -1038,6 +1125,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             put(&mut p, &[("tolerance", tolerance)]);
             ("surface.fair", p)
         }
+        Surf::Fillet { .. } | Surf::Chamfer { .. } => {
+            let a = fillet_face(items(inputs, 0), "first")?;
+            let b = fillet_face(items(inputs, 1), "second")?;
+            let cmd = if matches!(k, Surf::Fillet { .. }) { "surface.fillet" } else { "surface.chamfer" };
+            (cmd, json!({"a": a, "b": b}))
+        }
         Surf::Match { .. } => {
             let (body, faces) = body_and_faces(items(inputs, 0))?;
             if items(inputs, 1).len() != 1 {
@@ -1543,6 +1636,12 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 fill.push(edges.iter().map(|p| crate::dialogs::edge_sel_on(s, Some(target.as_ref()), p.0)).collect::<Option<Vec<_>>>()?);
             }
             (Surf::simple_restore(kind)?, fill)
+        }
+        FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => {
+            // Each face comes back at its saved point, on its own body: the point is also the
+            // side that is kept.
+            let face = |f: &FaceAt| crate::dialogs::face_sel_on(s, Some(f.body.as_ref()), f.point.0);
+            (Surf::simple_restore(kind)?, vec![vec![face(a)?], vec![face(b)?]])
         }
         FeatureKind::SurfaceMorph { body, faces, base, base_face, control, control_face, projection, .. } => {
             let source = if faces.is_empty() {

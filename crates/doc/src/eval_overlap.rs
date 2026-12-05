@@ -254,13 +254,18 @@ impl Checks {
         let taken = shared.clone();
         let stop = self.cancel.stop.clone();
         let finished = self.cancel.clone();
+        // The worker does not inherit this thread's rigor, and a kernel outside `with_rigor`
+        // certifies. A fast feature's deferred check has to stay fast.
+        let rigor = kernel::rigor::rigor();
         let started = kernel::kernel_thread("feature-check").spawn(move || {
-            stop.within(|| match taken.lock().ok().and_then(|mut c| c.take()) {
-                Some(check) => {
-                    let _finished = Finished(finished.clone());
-                    check()
-                }
-                None => Ok(()),
+            kernel::with_rigor(rigor, || {
+                stop.within(|| match taken.lock().ok().and_then(|mut c| c.take()) {
+                    Some(check) => {
+                        let _finished = Finished(finished.clone());
+                        check()
+                    }
+                    None => Ok(()),
+                })
             })
         });
         match started {
@@ -549,7 +554,7 @@ mod tests {
             ms: 0.0,
             state: Arc::new(ModelState::default()),
         };
-        CacheEntry { key, whole, bytes: 1, change: None }
+        CacheEntry { key, feature: 0, whole, bytes: 1, change: None }
     }
 
     fn checks() -> Checks {

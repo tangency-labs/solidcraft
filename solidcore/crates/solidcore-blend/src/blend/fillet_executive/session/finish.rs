@@ -122,6 +122,24 @@ fn step_failed() -> SolidError {
     SolidError::blend(OP, BlendFailure::ExecutiveStepFailed)
 }
 
+/// [`step_failed`] for `stage`, the error of the step that failed: where that step, under the
+/// executive's failures that only pass it on, is the computation of a corner's edges
+/// ([`BlendFailure::CornerEdgesNotComputed`]), the session fails as that step, so its failure
+/// keeps the step's kind ([`crate::error::ErrorKind::CornerEdgesNotComputed`]).
+fn step_failed_in(stage: &SolidError) -> SolidError {
+    let mut at = Some(stage);
+    while let Some(e) = at {
+        match e.blend_failure() {
+            Some(BlendFailure::CornerEdgesNotComputed) => {
+                return SolidError::blend(OP, BlendFailure::CornerEdgesNotComputed);
+            }
+            Some(BlendFailure::ExecutiveStepFailed) => at = e.cause(),
+            _ => break,
+        }
+    }
+    step_failed()
+}
+
 /// Ordinary statuses become `None`; deferrals propagate.
 fn ignore<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
@@ -1282,7 +1300,7 @@ impl FilletSession<'_> {
                 if let Some(output) = error_out.as_deref_mut() {
                     output.assign(&session.executive.error);
                 }
-                return Err(keeping_cause(step_failed(), stage));
+                return Err(keeping_cause(step_failed_in(&stage), stage));
             }
             let faces = session
                 .objects
@@ -1948,6 +1966,43 @@ mod ball_fit_tests {
         assert_eq!(e.operation(), OP);
         assert_eq!(e.entity(), None);
         assert_eq!(refusable(&e), Some((OP, 1001, None)));
+    }
+
+    /// A session whose corner step could not compute a corner's edges fails as that step, with
+    /// its kind, through the executive's failures that only pass it on, and with the generic
+    /// failure's status, so the decisions that read the status are the same; any other step's
+    /// failure is the generic one.
+    #[test]
+    fn a_corner_whose_edges_are_not_computed_keeps_its_kind() {
+        use crate::error::ErrorKind;
+        let corner = || {
+            SolidError::blend(
+                "blend::fillet_executive::p3",
+                BlendFailure::CornerEdgesNotComputed,
+            )
+        };
+        let passed_on = keeping_cause(
+            SolidError::blend(
+                "blend::fillet_executive::p3",
+                BlendFailure::ExecutiveStepFailed,
+            ),
+            corner(),
+        );
+        for stage in [corner(), passed_on] {
+            let e = keeping_cause(step_failed_in(&stage), stage);
+            assert_eq!(e.kind(), ErrorKind::CornerEdgesNotComputed, "{e:?}");
+            assert_eq!(e.operation(), OP);
+            assert_eq!(refusable(&e), Some((OP, 1001, None)));
+            assert!(!e.is_defect() && !e.is_refusal(), "{e:?}");
+        }
+        let other = SolidError::blend(
+            "blend::fillet_executive::p3",
+            BlendFailure::ExecutiveStepFailed,
+        );
+        assert_eq!(
+            step_failed_in(&other).blend_failure(),
+            Some(&BlendFailure::ExecutiveStepFailed)
+        );
     }
 
     /// A fillet body whose building failed at a stage is not built, as before (the same

@@ -579,6 +579,57 @@ fn a_sliver_narrower_than_the_chord_is_not_split_without_end_on_the_mesh_path() 
     assert!(most < edges::MAX_EDGE_NODES / 10, "an edge has {most} nodes");
 }
 
+/// A face its edges stand off by more than the chord but within their tolerance, as a STEP
+/// import's often do (a thread's flank 0.012 mm off its helix, the edge's tolerance 0.034): a box
+/// 20 x 10 x 5 whose top face's plane is lifted 0.02 mm off its four edges, their tolerance 0.04.
+/// Each boundary node keeps its edge's point, so every triangle along the edge stood off the
+/// plane by about two thirds of the gap however small it got, more than the chord of 0.0015, and
+/// the shaping halved its sides round after round until its edges neared the node bound. Sag is
+/// measured from the corners' points on the surface, which a gap no split narrows leaves out: the
+/// lifted top is a plane like the flat one, so its edges get exactly the flat box's nodes.
+#[test]
+fn edges_off_their_face_within_tolerance_are_not_split_without_end_on_the_mesh_path() {
+    let gap = 0.02;
+    let flat = record(&make_box([0.0; 3], [20.0, 10.0, 5.0]).expect("box"));
+    let mut lifted = flat.clone();
+    for e in &mut lifted.edges {
+        e.tolerance = e.tolerance.max(2.0 * gap);
+    }
+    for v in &mut lifted.vertices {
+        v.tolerance = v.tolerance.max(2.0 * gap);
+    }
+    let top = lifted
+        .faces
+        .iter()
+        .position(|f| match f.surface {
+            brep::Surface::Plane { origin, u_axis, v_axis } => (origin[2] - 5.0).abs() < 1e-9 && u_axis[2] == 0.0 && v_axis[2] == 0.0,
+            brep::Surface::PlaneThrough { origin, u_point, v_point } => [origin, u_point, v_point].iter().all(|p| (p[2] - 5.0).abs() < 1e-9),
+            _ => false,
+        })
+        .expect("the top face");
+    match &mut lifted.faces[top].surface {
+        brep::Surface::Plane { origin, .. } => origin[2] += gap,
+        brep::Surface::PlaneThrough { origin, u_point, v_point } => {
+            for p in [origin, u_point, v_point] {
+                p[2] += gap;
+            }
+        }
+        _ => unreachable!("the top face is a plane"),
+    }
+    let size = (det::powi(20f64, 2) + det::powi(10f64, 2) + det::powi(5f64, 2)).sqrt();
+    // Under a tenth of the gap, so the edges' tolerance is what lets them stand off the face
+    // (the boundary takes ten chords on top of it).
+    let spec = MeshSpec { chord: 0.0015, size: Some(2.0), min_angle: 25.0 };
+    let (flat_plan, _) = meshed(&flat, &spec, size, None);
+    let (plan, stats) = meshed(&lifted, &spec, size, None);
+    assert!(stats.edges_capped.is_empty(), "{:?}", stats.edges_capped);
+    let nodes = |p: &TessPlan| p.edges.iter().map(Vec::len).collect::<Vec<_>>();
+    assert_eq!(nodes(&plan), nodes(&flat_plan), "nodes per edge, lifted top vs flat");
+    let (w, refused) = plan.welded().unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_closed(&w, "box with a lifted top");
+}
+
 /// A size function that asks for half the side inside a ball on the box's top face: the sides
 /// there are shorter (none longer than 1.5 times the local side, its edge segments no longer
 /// than it) and the face has more triangles there than without it; it stays closed.

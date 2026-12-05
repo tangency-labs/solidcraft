@@ -33,6 +33,35 @@ pub struct SurfacePoint {
     pub distance: f64,
 }
 
+/// Position, outward unit normal, and area scale of a B-rep face at one parameter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceSurfaceSample {
+    /// Point in model coordinates, in mm.
+    pub point: [f64; 3],
+    /// Unit normal in the sense of the face's outward use.
+    pub normal: [f64; 3],
+    /// Area element in mm² per unit of parameter area.
+    pub jacobian: f64,
+}
+
+/// A face available for measurement on its surface and trims.
+pub trait TrimmedFace {
+    /// The parameter ranges, in order `[[u_min, u_max], [v_min, v_max]]`.
+    fn uv_bounds(&self) -> [[f64; 2]; 2];
+
+    /// The interior spans of the v line at `u`. An empty list is a valid line with no interior.
+    /// `None` means the kernel could not determine the spans.
+    fn v_spans(&mut self, u: f64) -> Option<Vec<[f64; 2]>>;
+
+    /// Evaluate the surface within its parameter box. Use the spans or trim samples to select
+    /// points on the trimmed face. `None` means the kernel could not evaluate the sample.
+    fn sample(&self, uv: [f64; 2]) -> Option<FaceSurfaceSample>;
+
+    /// Points on the trim curves in UV, including their endpoints. The samples help locate
+    /// extrema but do not enclose them.
+    fn boundary_samples(&mut self, samples_per_curve: u16) -> Option<Vec<[f64; 2]>>;
+}
+
 /// Where a ray meets a face of a body (the router's `Body::face_hits_by_ray`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FaceHit {

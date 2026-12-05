@@ -197,6 +197,8 @@ pub(super) struct Net {
     /// (`surface/extend.rs`, `offset_extended`), so past a side `O` is the offset of the
     /// extension above ([`Net::offset_jet`]).
     offset: Option<f64>,
+    /// The base B-spline surface's NURB form, kept for boundary-on-quadric certificates.
+    nurb: crate::nurbs::srf_basic::Surface,
     /// The points of the stations ([`Net::nearest_on_knots`]) the first time they are asked
     /// for: the same for every point looked for, so enclosed once, not once per piece of an
     /// edge (a thread's flank winds many turns: its stations are thousands, and on every
@@ -299,6 +301,9 @@ impl Net {
         let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
             return Ok(None);
         };
+        let Some(nurb) = form.gw_nurb().cloned() else {
+            return Ok(None);
+        };
         let cn = match Nurbs::of(&form) {
             Ok(cn) => cn,
             Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
@@ -360,6 +365,7 @@ impl Net {
             },
             lines,
             offset: None,
+            nurb,
             stations: std::sync::OnceLock::new(),
         }))
     }
@@ -981,7 +987,11 @@ impl Net {
     ///
     /// A cancel.
     pub(super) fn jet_as_built(&self, u: Ivl, v: Ivl, near: Vec3) -> Result<Option<Jet>> {
-        let about = self.centred(near);
+        self.jet_as_built_about(u, v, self.centred(near))
+    }
+
+    /// [`Net::jet_as_built`] with an explicit centring point `about`.
+    fn jet_as_built_about(&self, u: Ivl, v: Ivl, about: Option<Vec3>) -> Result<Option<Jet>> {
         let (Some(us), Some(vs)) = (self.parts(0, u.lo, u.hi), self.parts(1, v.lo, v.hi)) else {
             return Ok(None);
         };
@@ -2202,6 +2212,28 @@ pub(super) fn section_quadric_meets(
     mid: &Moving,
     h: Ivl,
     guess: &Cell<Option<[f64; 2]>>,
+    boundary_sides: &Cell<Option<[bool; 4]>>,
+) -> Result<Option<(f64, f64)>> {
+    if let Some(found) = section_quadric_transverse_meets(net, q, over, mid, h, guess)? {
+        return Ok(Some(found));
+    }
+    section_quadric_boundary_meets(net, q, over, mid, h, guess, boundary_sides)
+}
+
+/// Transverse meeting of `net` and `q` in the edge's normal section, proved by Krawczyk's
+/// operator on `[(S(u, v) - p)·t, Q(S(u, v))] = 0`.
+///
+/// # Errors
+///
+/// A cancel.
+#[allow(clippy::too_many_lines)] // the moving root's set-up, its proof and its distance
+fn section_quadric_transverse_meets(
+    net: &Net,
+    q: &Implicit,
+    over: &Moving,
+    mid: &Moving,
+    h: Ivl,
+    guess: &Cell<Option<[f64; 2]>>,
 ) -> Result<Option<(f64, f64)>> {
     let (mp, mt) = (middle(mid.p), middle(mid.t));
     let at = |y: [f64; 2]| -> Result<Linearised<2>> {
@@ -2301,6 +2333,216 @@ pub(super) fn section_quadric_meets(
     let upper = length_bound(off);
     let least = sub(at_root.p, mid.p).map(Ivl::mig);
     let lower = sqrt(least.iter().map(|x| x * x).sum::<f64>());
+    Ok(upper.is_finite().then_some((upper, lower)))
+}
+
+/// Meeting of `net` and `q` along a boundary iso of `net` that is certified to lie on `q`
+/// (and on `q`'s nappe) within `net.tolerance` everywhere along that boundary
+/// ([`crate::offset::construction::sheets::boundary_lies_on_quadric`]).
+///
+/// This handles tangent meetings where the 2D transverse Jacobian `[(S - p)·t, Q(S)]` is
+/// singular (such as a revolved spline and a coaxial cylinder offset together by one
+/// distance across their tangent circle). Once a boundary iso `side` is certified to lie on
+/// `q`, the meeting in each normal section reduces to the 1D equation
+/// `(S(s, fixed) - p(t))·t(t) = 0` along the free parameter `s`, proved by 1D Krawczyk.
+///
+/// # Errors
+///
+/// A cancel or a Bernstein certificate failure.
+#[allow(clippy::too_many_lines)] // the boundary certificate lookup and 1D moving Krawczyk proof
+fn section_quadric_boundary_meets(
+    net: &Net,
+    q: &Implicit,
+    over: &Moving,
+    mid: &Moving,
+    h: Ivl,
+    guess: &Cell<Option<[f64; 2]>>,
+    boundary_sides: &Cell<Option<[bool; 4]>>,
+) -> Result<Option<(f64, f64)>> {
+    let sides = if let Some(cached) = boundary_sides.get() {
+        cached
+    } else {
+        let d = net.offset.unwrap_or(0.0);
+        let mut flags = [false; 4];
+        for (slot, side) in flags.iter_mut().zip(BoxSide::ALL) {
+            *slot = crate::offset::construction::sheets::boundary_lies_on_quadric(
+                &net.nurb,
+                side,
+                d,
+                q,
+                net.tolerance,
+            )?;
+        }
+        boundary_sides.set(Some(flags));
+        flags
+    };
+    if !sides.iter().any(|&ok| ok) {
+        return Ok(None);
+    }
+    let (mp, mt) = (middle(mid.p), middle(mid.t));
+    let Some(start) = net.foot(mp, guess.get())? else {
+        return Ok(None);
+    };
+    guess.set(Some(start));
+    let [start_u, start_v] = start;
+    // pick the certified boundary side closest to the edge point's foot on the net
+    let [(u0, u1), (v0, v1)] = net.range;
+    let side_param = |side: BoxSide| -> (bool, f64) {
+        match side {
+            BoxSide::UMin => (false, u0),
+            BoxSide::UMax => (false, u1),
+            BoxSide::VMin => (true, v0),
+            BoxSide::VMax => (true, v1),
+        }
+    };
+    let mut best: Option<(f64, BoxSide)> = None;
+    for (ok, side) in sides.into_iter().zip(BoxSide::ALL) {
+        if !ok {
+            continue;
+        }
+        let (along_u, fixed) = side_param(side);
+        let dist = if along_u {
+            (start_v - fixed).abs()
+        } else {
+            (start_u - fixed).abs()
+        };
+        if best.is_none_or(|(b, _)| dist < b) {
+            best = Some((dist, side));
+        }
+    }
+    let Some((side_dist, side)) = best else {
+        return Ok(None);
+    };
+    let (along_u, fixed) = side_param(side);
+    // Guard against snapping an edge whose foot lies away from the certified boundary.
+    let span = (if along_u { v1 - v0 } else { u1 - u0 }).abs();
+    if !(span > 0.0 && side_dist <= 1e-2 * span) {
+        return Ok(None);
+    }
+    let fixed_ivl = Ivl::from(fixed);
+    let eval_at = |s: f64| -> Result<Option<(Vec3, Vec3)>> {
+        let (u, v) = if along_u { (s, fixed) } else { (fixed, s) };
+        Ok(net
+            .at(u, v)?
+            .map(|(x, su, sv)| (x, if along_u { su } else { sv })))
+    };
+    let jet_at = |s: Ivl, near: Vec3| -> Result<Option<(I3, I3)>> {
+        let (u, v) = if along_u {
+            (s, fixed_ivl)
+        } else {
+            (fixed_ivl, s)
+        };
+        let about =
+            (near.x.is_finite() && near.y.is_finite() && near.z.is_finite()).then_some(near);
+        Ok(net
+            .jet_as(u, v, Form::Either, about)?
+            .map(|j| (j.p, if along_u { j.su } else { j.sv })))
+    };
+    let at = |y: [f64; 1]| -> Result<Linearised<1>> {
+        let [s] = y;
+        let Some((x, ds)) = eval_at(s)? else {
+            return Ok(None);
+        };
+        Ok(Some(([(x - mp).dot(mt)], [[mt.dot(ds)]])))
+    };
+    let inverse = |j: &[[f64; 1]; 1]| {
+        let [[a]] = *j;
+        (a.is_finite() && a != 0.0).then(|| [[1.0 / a]])
+    };
+    let s_start = if along_u { start_u } else { start_v };
+    let Some([s_root]) = newton([s_start], &at, &inverse)? else {
+        return Ok(None);
+    };
+    let Some((x, _)) = eval_at(s_root)? else {
+        return Ok(None);
+    };
+    // Guard against snapping an edge point to a distant branch or past the end of the net:
+    // on a tangent boundary of a cylinder or sphere (or bare cone), the offset intersection
+    // point `x` coincides with the closest point `q_foot` of `mp` on `q`.
+    let q_foot = match *q {
+        Implicit::Sphere { centre, radius } => {
+            let d = mp - centre;
+            let len2 = d.dot(d);
+            if !len2.is_finite() || len2 <= 0.0 {
+                return Ok(None);
+            }
+            centre + d * (radius / sqrt(len2))
+        }
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle: 0.0,
+        } => {
+            let d = mp - origin;
+            let z = d.dot(axis);
+            let rv = d - axis * z;
+            let r2 = rv.dot(rv);
+            if !r2.is_finite() || r2 <= 0.0 {
+                return Ok(None);
+            }
+            origin + axis * z + rv * (radius / sqrt(r2))
+        }
+        Implicit::Cone { .. } if net.offset.is_none() => mp,
+        _ => return Ok(None),
+    };
+    let near_tol = (10.0 * net.tolerance).max(1e-4);
+    let dq = x - q_foot;
+    let d2 = dq.dot(dq);
+    if !d2.is_finite() || d2 > near_tol * near_tol {
+        return Ok(None);
+    }
+    let Some((_, j)) = at([s_root])? else {
+        return Ok(None);
+    };
+    let Some(c) = inverse(&j) else {
+        return Ok(None);
+    };
+    let f_t = (x - mp).dot(middle(mid.t_rate)) - mt.dot(middle(mid.p_rate));
+    let [[c00]] = c;
+    let rate = -c00 * f_t;
+    if !rate.is_finite() {
+        return Ok(None);
+    }
+    let rs = Ivl::from(rate);
+    let s0 = Ivl::from(s_root);
+    let bs = s0 + rs * h;
+    let (Some((p_root, _)), Some((p_over, ds_over))) = (jet_at(s0, x)?, jet_at(bs, x)?) else {
+        return Ok(None);
+    };
+    let moves = scale(ds_over, rs);
+    let f_mid = dot(mid.t, sub(p_root, mid.p));
+    let f_rate = dot(over.t_rate, sub(p_over, over.p)) + dot(over.t, sub(moves, over.p_rate));
+    let at_zero = [f_mid + f_rate * h];
+    let value = |_: [Ivl; 1]| -> Result<Option<[Ivl; 1]>> { Ok(Some(at_zero)) };
+    let jacobian = |y: [Ivl; 1]| -> Result<Option<[[Ivl; 1]; 1]>> {
+        let [ds] = y;
+        let Some((_, deriv)) = jet_at(bs + ds, x)? else {
+            return Ok(None);
+        };
+        Ok(Some([[dot(over.t, deriv)]]))
+    };
+    let Some([ds]) = krawczyk([0.0], c, &value, &jacobian)? else {
+        return Ok(None);
+    };
+    let fs = bs + ds;
+    let about_x = (x.x.is_finite() && x.y.is_finite() && x.z.is_finite()).then_some(x);
+    let built = if along_u {
+        net.jet_as_built_about(fs, fixed_ivl, about_x)?
+    } else {
+        net.jet_as_built_about(fixed_ivl, fs, about_x)?
+    };
+    if built.is_none() {
+        return Ok(None);
+    }
+    let Some((_, ds_hull)) = jet_at(fs.hull(s0), x)? else {
+        return Ok(None);
+    };
+    let along = sub(scale(ds_hull, rs), over.p_rate);
+    let off = add(add(sub(p_root, mid.p), scale(along, h)), scale(ds_hull, ds));
+    let upper = round_up(length_bound(off) + net.tolerance);
+    let least = sub(p_root, mid.p).map(Ivl::mig);
+    let lower = sqrt(least.iter().map(|v| v * v).sum::<f64>());
     Ok(upper.is_finite().then_some((upper, lower)))
 }
 
@@ -2931,5 +3173,97 @@ mod tests {
         assert_eq!(a.bits(), b.bits());
         assert_ne!(a.bits(), c.bits());
         assert_ne!(a.bits(), d.bits());
+    }
+
+    /// `section_quadric_boundary_meets` certifies a tangent edge point on the certified
+    /// boundary (`VMin`, `z = 20`) and refuses edge points away from that boundary (both in
+    /// the interior of the net and past the end where `net.foot` clamps to `VMin`).
+    #[test]
+    fn section_quadric_boundary_meets_certifies_tangent_edge_and_refuses_distant_points() {
+        use crate::surface::offset_surface::OffsetSurface;
+        let k = Kernel::default();
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let arc = [(1.0, 0.0, 1.0), (1.0, 1.0, w), (0.0, 1.0, 1.0)];
+        let gen = [(25.0, 20.0), (25.0, 31.0), (15.0, 45.0), (15.0, 60.0)];
+        let ctrl: Vec<Vec<CPoint>> = arc
+            .iter()
+            .map(|&(cx, cy, wt)| {
+                gen.iter()
+                    .map(|&(r, z)| CPoint::new(cx * r * wt, cy * r * wt, z * wt, wt))
+                    .collect()
+            })
+            .collect();
+        let patch = Patch::new(
+            ctrl,
+            2,
+            3,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let base = Surface::from(BSplineSurface::from_gw_nurb(&patch));
+        let off = Surface::from(OffsetSurface::new(&k, 3.0, base, true, 0).unwrap());
+        let n = Net::of(&k, &off, 1e-5).unwrap().unwrap();
+        let q = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: 28.0,
+            tan_angle: 0.0,
+        };
+        let moving_at = |p: Vec3, t: Vec3| Moving {
+            p: [Ivl::from(p.x), Ivl::from(p.y), Ivl::from(p.z)],
+            p_rate: [Ivl::from(t.x), Ivl::from(t.y), Ivl::from(t.z)],
+            t: [Ivl::from(t.x), Ivl::from(t.y), Ivl::from(t.z)],
+            t_rate: [Ivl::from(0.0); 3],
+        };
+        let h = Ivl::new(-1e-4, 1e-4);
+
+        // On the tangent VMin circle (r = 25, z = 20, angle pi/4): certifies distance ~3.0.
+        let s = core::f64::consts::FRAC_1_SQRT_2;
+        let on_vmin = moving_at(Vec3::new(25.0 * s, 25.0 * s, 20.0), Vec3::new(-s, s, 0.0));
+        let guess = Cell::new(None);
+        let sides = Cell::new(None);
+        let (upper, lower) =
+            section_quadric_boundary_meets(&n, &q, &on_vmin, &on_vmin, h, &guess, &sides)
+                .unwrap()
+                .expect("tangent point on VMin must certify");
+        assert!(
+            (upper - 3.0).abs() < 1e-2 && (lower - 3.0).abs() < 1e-2,
+            "{upper} {lower}"
+        );
+
+        // Interior point near the middle of the wall (z = 40): foot is away from VMin -> None.
+        let interior = moving_at(Vec3::new(20.0 * s, 20.0 * s, 40.0), Vec3::new(-s, s, 0.0));
+        assert!(
+            section_quadric_boundary_meets(
+                &n,
+                &q,
+                &interior,
+                &interior,
+                h,
+                &Cell::new(None),
+                &sides,
+            )
+            .unwrap()
+            .is_none(),
+            "interior point must not snap to VMin"
+        );
+
+        // Point past the VMin end (z = 5): foot clamps to VMin, but root is 15 mm from mp -> None.
+        let past_end = moving_at(Vec3::new(25.0 * s, 25.0 * s, 5.0), Vec3::new(-s, s, 0.0));
+        assert!(
+            section_quadric_boundary_meets(
+                &n,
+                &q,
+                &past_end,
+                &past_end,
+                h,
+                &Cell::new(None),
+                &sides,
+            )
+            .unwrap()
+            .is_none(),
+            "point past VMin must not snap to VMin"
+        );
     }
 }

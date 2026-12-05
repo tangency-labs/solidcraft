@@ -706,9 +706,22 @@ region without changing the tolerance or the slider's shared scope.
 **Remove** removes that region from the pending trace. **Trace** creates one sketch
 from the union of the selected regions. Cancel closes the card without tracing.
 
-This step uses the existing 512-pixel working grid. It does not add coloured pixel
-previews, resolution selection or mouse-wheel tolerance adjustment. Regions are
-transient tool options; created sketch geometry is saved normally.
+The image shows a translucent colour overlay for each selected region. The coloured
+dot in a region row matches its overlay. The active region appears more strongly
+and takes priority where overlays overlap. Colours repeat after five regions;
+the numbered rows and markers identify selections independently of colour.
+
+Changing the shared tolerance updates every selected region preview. **Updating region preview…**
+means the selected pixels are being recalculated. The card keeps the status space
+reserved, so the slider stays in place. The region list grows vertically within
+the workspace and then scrolls. **Remove** buttons stay aligned on the right.
+
+The preview shows connected selected pixels on the existing 512-pixel working grid.
+The final outline also applies the existing smoothing and small-outline filtering,
+so tiny coloured details may not produce separate curves. If the preview cannot
+be prepared, the card reports the problem; **Trace** still checks the image.
+Regions and preview colours are transient tool options. Created sketch geometry
+is saved normally.
 
 Programmatic callers can supply separate tolerances through the additive `regions`
 input to `canvas.to_sketch`. Independent adjustment in the interactive card is

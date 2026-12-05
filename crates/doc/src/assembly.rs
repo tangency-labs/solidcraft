@@ -1132,6 +1132,14 @@ impl Document {
         self.body_frames_with_source(st).into_iter().map(|(world, _, component, path, matrix)| (world, component, path, matrix)).collect()
     }
 
+    /// World frame of `body` when its owning component is placed at `placement`.
+    pub fn placed_body_frame(&self, body: &crate::ModelBody, placement: &Mat) -> Mat {
+        match self.model_body_offset(body) {
+            Some(o) => mat_mul(placement, o),
+            None => *placement,
+        }
+    }
+
     /// Body frames with explicit definition names; callers must not infer them from labels.
     pub fn body_frames_with_source(&self, st: &crate::ModelState) -> Vec<(String, String, u64, Vec<u64>, Mat)> {
         let mut out = Vec::new();
@@ -1144,10 +1152,7 @@ impl Document {
         for (comp, path, m) in self.placements() {
             for b in by_component.get(&comp).into_iter().flatten().copied() {
                 let name = names.name(&b.name, comp, &path);
-                let w = match self.model_body_offset(b) {
-                    Some(o) => mat_mul(&m, o),
-                    None => m,
-                };
+                let w = self.placed_body_frame(b, &m);
                 out.push((name, b.definition_name().to_string(), comp, path.clone(), w));
             }
         }

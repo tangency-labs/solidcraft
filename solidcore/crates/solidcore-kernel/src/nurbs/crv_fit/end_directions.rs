@@ -175,6 +175,70 @@ pub struct EndDirectionFit {
     pub end_reach: Option<f64>,
 }
 
+/// The normal matrix `NᵀN` of a least-squares fit on knots `knt` of degree `p` (control points
+/// `0..=n`) at the parameters `u`, over the free control points `free` (row and column
+/// `i - free.start`; the others held), LU-decomposed; `None` when no control point is free. The
+/// one build of this matrix for the fits here that hold control points at the ends
+/// ([`approx_end_directions`], [`super::shared::fit_shared_knots`]): banded, storage column
+/// `j - i + p`, entries summed in the order of `u`.
+///
+/// # Errors
+///
+/// No fit ([`NurbsFailure::Input`]) for a parameter whose span is past `n`, or a pivot of the
+/// decomposition that is not a number or below [`LU_TOL`] (the LU checks every pivot but the
+/// last; all are checked here); those of the basis evaluation.
+pub(crate) fn free_normal_matrix(
+    u: &[f64],
+    knt: &KnotVector<'_>,
+    n: usize,
+    p: usize,
+    free: std::ops::Range<usize>,
+) -> Result<Option<RealMatrix>> {
+    let (lo, hi_end) = (free.start, free.end);
+    let nf = hi_end.saturating_sub(lo);
+    let sbw = p;
+    let bw = p
+        .checked_mul(2)
+        .and_then(|x| x.checked_add(1))
+        .ok_or_else(no_fit)?;
+    let Some(mut cm) = nf
+        .checked_sub(1)
+        .map(|top| RealMatrix::new(top, top, MatrixType::Banded, bw))
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    for &uk in u {
+        let b = knt.basis_eval(p, uk, Side::Left)?;
+        let first = b.span.checked_sub(p).ok_or_else(no_fit)?;
+        if b.span > n {
+            return Err(no_fit());
+        }
+        for (i, &ni) in (first..).zip(&b.values) {
+            if !(lo..hi_end).contains(&i) {
+                continue;
+            }
+            let row = i - lo;
+            for (j, &nj) in (first..).zip(&b.values) {
+                if !(lo..hi_end).contains(&j) {
+                    continue;
+                }
+                let col = (j + sbw).checked_sub(i).ok_or_else(no_fit)?;
+                let v = cm.get(row, col)? + ni * nj;
+                cm.set(row, col, v)?;
+            }
+        }
+    }
+    let bad = |x: f64| x.is_nan() || x.abs() < LU_TOL;
+    cm.lu_decompose().map_err(|_| no_fit())?;
+    for row in 0..nf {
+        if bad(cm.get(row, sbw)?) {
+            return Err(no_fit());
+        }
+    }
+    Ok(Some(cm))
+}
+
 /// The error of data that do not fix the fit (and of the shapes [`approx_knots`] refuses).
 fn no_fit() -> SolidError {
     SolidError::nurbs(APPROX_OP, NurbsFailure::Input)
@@ -289,19 +353,11 @@ pub fn approx_end_directions(
     };
 
     // The free control points lo..hi_end (hi_end exclusive; none when lo == hi_end), row
-    // i - lo of the banded matrix, whose storage column is j - i + sbw.
+    // i - lo of the banded matrix ([`free_normal_matrix`]).
     let lo = if t0.is_some() { 2 } else { 1 };
     let hi_end = if t1.is_some() { n - 1 } else { n };
     let nf = hi_end.saturating_sub(lo);
-    let sbw = p;
-    let bw = p
-        .checked_mul(2)
-        .and_then(|x| x.checked_add(1))
-        .ok_or_else(no_fit)?;
-    let mut cm = nf
-        .checked_sub(1)
-        .map(|top| RealMatrix::new(top, top, MatrixType::Banded, bw))
-        .transpose()?;
+    let cm = free_normal_matrix(u.get(1..m).unwrap_or(&[]), knt, n, p, lo..hi_end)?;
     // N^T R per free control point, and N^T alpha, N^T beta
     let mut ntr = filled(nf, Vec3::ZERO)?;
     let mut g = filled(nf, 0.0)?;
@@ -338,9 +394,6 @@ pub fn approx_end_directions(
         ab += alpha * beta;
         ra += r * alpha;
         rb += r * beta;
-        let Some(cm) = cm.as_mut() else {
-            continue;
-        };
         for (i, &ni) in (first..).zip(&b.values) {
             if !(lo..hi_end).contains(&i) {
                 continue;
@@ -349,28 +402,13 @@ pub fn approx_end_directions(
             *ntr.get_mut(row).ok_or_else(no_fit)? += r * ni;
             *g.get_mut(row).ok_or_else(no_fit)? += ni * alpha;
             *h.get_mut(row).ok_or_else(no_fit)? += ni * beta;
-            for (j, &nj) in (first..).zip(&b.values) {
-                if !(lo..hi_end).contains(&j) {
-                    continue;
-                }
-                let col = (j + sbw).checked_sub(i).ok_or_else(no_fit)?;
-                let v = cm.get(row, col)? + ni * nj;
-                cm.set(row, col, v)?;
-            }
         }
     }
 
     // X_R = M^-1 N^T R; x_a, x_b = M^-1 N^T alpha, M^-1 N^T beta in one solve (x and y).
     let bad = |x: f64| x.is_nan() || x.abs() < LU_TOL;
     let (xr, xa, xb) = match cm {
-        Some(mut cm) => {
-            // The LU refuses a pivot below LU_TOL but for the last; check them all.
-            cm.lu_decompose().map_err(|_| no_fit())?;
-            for row in 0..nf {
-                if bad(cm.get(row, sbw)?) {
-                    return Err(no_fit());
-                }
-            }
+        Some(cm) => {
             let xr: Vec<Vec3> = cm
                 .for_back_points(&ntr)?
                 .into_iter()

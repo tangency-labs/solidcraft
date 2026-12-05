@@ -394,6 +394,13 @@ pub fn points_along_segment(a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> Vec<
     }
 }
 
+/// The projected endpoints and interior split parameters of an opposing segment on a support.
+pub fn opposed_segment_splits(support: [Vec2; 2], mate: [Vec2; 2], existing: &[f64], tol: f64) -> Option<([Vec2; 2], [Option<f64>; 2])> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.opposed_segment_splits(support, mate, existing, tol),
+    }
+}
+
 /// How far `p` is from `seg`, exactly, for a line or a circular arc: the foot clamped to a
 /// line's ends; on an arc the radial distance where `p` is within its angles, else the
 /// distance to the nearer end. `None` for a free-form segment or a point that is no number.

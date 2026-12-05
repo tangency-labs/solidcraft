@@ -249,3 +249,28 @@ fn a_curved_t_joint_with_the_plate_first_or_the_sheet_off_the_plate_is_refused()
     let got = bent_groove_weld([&s, &p], &flush()).unwrap_err();
     assert_eq!(got, BentRefusal::Groove(GrooveRefusal::StemOffThroughPart { part: JointPart::Left }));
 }
+
+/// T216: the V between the two bent sheets, both turned 37° about (1, 2, 3), moved by
+/// (10, -20, 5) and read back from their records, is the weld built in place moved the same way.
+#[test]
+fn the_weld_between_bent_sheets_follows_them_turned_and_read_back() {
+    let (left, right) = v_sheets(-1.0, L2);
+    let (lf, lo, rf, ro) = (groove(&left), outer(&left), groove(&right), outer(&right));
+    let move_it = |b: &Body| {
+        let m = solidcraft_kernel::transform(b, Vec3::new(10.0, -20.0, 5.0), Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0), 37f64.to_radians()).unwrap();
+        Body::from_record(m.record().clone()).unwrap()
+    };
+    let build = |left: &Body, right: &Body| {
+        let l = BentPick { part: left, faces: &lf, outer: &lo };
+        let r = BentPick { part: right, faces: &rf, outer: &ro };
+        bent_groove_weld([&l, &r], &flush()).unwrap().body
+    };
+    let here = build(&left, &right);
+    let there = build(&move_it(&left), &move_it(&right));
+    let (vh, vt) = (here.volume_at(1e-9).unwrap(), there.volume_at(1e-9).unwrap());
+    assert!((vh - vt).abs() <= 1e-6 * vh, "volume {vh} here, {vt} there");
+    let (a, b) = (move_it(&here).exact_bounds().unwrap(), there.exact_bounds().unwrap());
+    for (p, q) in [(a.min, b.min), (a.max, b.max)] {
+        assert!((p.x - q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6 && (p.z - q.z).abs() < 1e-6, "{a:?} against {b:?}");
+    }
+}

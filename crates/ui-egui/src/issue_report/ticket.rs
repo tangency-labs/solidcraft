@@ -581,11 +581,13 @@ pub fn new_ticket(app: &mut SolveApp, draft: &Draft, ctx: Option<&egui::Context>
         _ => (draft.title.clone(), draft.description.clone()),
     };
     let mut form = payload::Form { app: api::DEFAULT_APP.into(), title, description, kind: payload::Kind::Bug };
-    // The crash report's details start ticked (the person can untick them); the design never does.
-    let mut ticks = payload::Ticks::default();
+    // The crash report's details start ticked (the person can untick them). The model starts
+    // ticked only when the person ticked it on their last report: their choice, kept for the next.
+    let mut ticks = payload::Ticks { design: app.preferences.report_include_design, ..Default::default() };
     if let Some(ask) = &draft.agent {
-        // What the agent asked for, but the design and crash report stay the person's to tick.
-        ticks = payload::Ticks { design: false, crash: false, ..ask.ticks };
+        // What the agent asked for, but the crash report stays the person's to tick, and the model
+        // box starts as the person left it, whatever the agent asked.
+        ticks = payload::Ticks { design: ticks.design, crash: false, ..ask.ticks };
         form.kind = ask.kind;
         form.app.clone_from(&ask.app);
         if !draft.title.is_empty() {
@@ -963,6 +965,10 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
                     });
             });
         });
+    // Ticking or unticking the model box is kept for the next report, across restarts too.
+    if ticket.evidence.design.is_some() {
+        app.preferences.report_include_design = ticket.ticks.design;
+    }
     if action == ui_kit::Action::Ok && on_form && app.tickets.sending.is_none() {
         // Never refused for a missing title: one is made from the description.
         ready_to_send(&mut ticket.form);

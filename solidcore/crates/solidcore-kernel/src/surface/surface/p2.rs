@@ -298,7 +298,7 @@ use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::corner::CornerDefinition;
 use crate::surface::procedural_blend::exact::ExactRound;
 use crate::surface::procedural_blend::{
-    BlendRef, KeptDefinition, NetScope, ProceduralBlend, PROCEDURAL_BLEND_TYPE,
+    BlendRef, KeptDefinition, ProceduralBlend, PROCEDURAL_BLEND_TYPE,
 };
 use crate::surface::procedural_sweep::{DefinitionRef, ProceduralSweep, SweepRef};
 use crate::surface::sphere::Sphere;
@@ -311,7 +311,7 @@ use crate::surface::surface::p3::SingularitiesMemo;
 use crate::surface::surface::p6::ContinuityMemo;
 use crate::surface::surface::p8::BoundaryMemo;
 use crate::surface::surface::p8::FaceSolveCache;
-use crate::surface::surface_cache::p1::{SolveModes, SurfaceCache};
+use crate::surface::surface_cache::p1::{PolarMemo, SolveModes, SurfaceCache};
 use crate::surface::torus::Torus;
 use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::topology::database_io::DatabaseReader;
@@ -1756,6 +1756,13 @@ impl Surface {
         &self.continuity_memo
     }
 
+    /// The memo of the polar boxes the surface's caches build (see `PolarMemo`): kept in the
+    /// continuity memo, which an exact copy shares, a [`Clone`] starts afresh and an edit
+    /// replaces, as this memo needs, and which `Debug` does not print.
+    pub(crate) const fn polar_memo(&self) -> &PolarMemo {
+        self.continuity_memo.polar()
+    }
+
     /// The concrete kind: once a `const` query made a cone's, sphere's, torus's or
     /// surface of revolution's missing NURB ([`Surface::kind_with_nurb`]), the made kind
     /// kept on this surface (`MadeKindSlot`), as upstream keeps the made NURB on the
@@ -2434,7 +2441,9 @@ impl Surface {
             }
             // SmProceduralBlend::Evaluate writes its array only once it succeeds
             SurfaceKind::ProceduralBlend(s) => {
-                if NetScope::is_active(k) {
+                // (the net where it answers the scope, as `ProceduralBlend::evaluate` takes it:
+                // a scope asking for a tolerance below the net's bound is answered by S)
+                if s.net_answers(k) {
                     s.net()
                         .evaluate_ignoring_status(uv, highest_u_deriv, highest_v_deriv, flags)
                 } else if flags.only_upper_half && highest_u_deriv != highest_v_deriv {

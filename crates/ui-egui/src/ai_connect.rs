@@ -61,6 +61,8 @@ fn spawn(remove: bool) -> Option<std::sync::mpsc::Receiver<Vec<&'static str>>> {
     use solidcraft_engine::agent_setup as setup;
     let cli = crate::agent_chat::find_cli()?;
     let cli = setup::plain_path(&cli.canonicalize().unwrap_or(cli));
+    // Removal only matches the program's name, so it needs no lasting path.
+    let cli = if remove { cli } else { setup::lasting_cli(&cli)? };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("ai-connect".into())

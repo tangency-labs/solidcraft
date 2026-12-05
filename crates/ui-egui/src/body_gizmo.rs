@@ -323,7 +323,7 @@ struct Cache {
 type Shared = Arc<Mutex<Option<Cache>>>;
 
 /// Draw the custom navigator as `shown` says (the panel's choices while it is open).
-pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: crate::view_gizmo::Shown) {
+pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: crate::view_gizmo::Shown, focused_view: bool) {
     let Some(shape) = shown.shape else { return };
     let outer = axis_rect(app, rect);
     if !outer.is_positive() {
@@ -333,7 +333,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     }
     crate::scenario::publish_rect("axis_view:outer", outer);
     let (c, radius, scale) = disc(app, rect);
-    let orbiting = axis_view_orbit(app, ui, rect);
+    let orbiting = axis_view_orbit(app, ui, rect, true);
     let active = orbiting || ui.rect_contains_pointer(outer);
     let t = Tokens::get().navigator(active);
     crate::scenario::publish_count("navigator:active", f64::from(u8::from(active)));
@@ -416,7 +416,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
         if ui.input(|i| i.pointer.primary_clicked())
             && let Some(normal) = shape.face_normal(tri)
         {
-            navigator_controls::navigate(app, None, Some(app.cam.to_frame(normal)));
+            navigator_controls::navigate(app, None, Some(app.cam.to_frame(normal)), None, navigator_controls::custom_pivot(app));
         }
     }
     if shown.arrows {
@@ -424,6 +424,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     }
     if shown.home {
         navigator_controls::home(app, ui, &painter, c, scale, active, t);
+    }
+    if focused_view && app.preferences.navigator_turn_around {
+        navigator_controls::turn_around(app, ui, &painter, c, scale, active, t);
     }
 }
 
@@ -627,5 +630,167 @@ mod tests {
         h.frames(2);
         assert!(crate::scenario::handle_at("axis_view:z").is_some());
         assert_eq!(crate::scenario::count_of("body_gizmo:faces"), None);
+    }
+
+    /// #26176: Home leaves `cam.target` offset from the model center so the model sits in the free
+    /// viewport beside the Browser. Clicking the custom Navigation Cube's arrows, roll arrows, and
+    /// faces must pivot around the model's center (keeping it steady on screen) rather than the
+    /// off-center camera target.
+    #[test]
+    fn custom_navigator_turns_and_face_clicks_orbit_around_model_center_without_wobble() {
+        let mut h = boxed();
+        h.app.ui.show_browser = true;
+        h.settle();
+        h.app.animate_view("home");
+        h.settle();
+        custom(&mut h);
+        let rect = h.app.viewport.rect.unwrap();
+        let center = crate::viewport::view_bounds(&h.app).center();
+        assert!(h.app.cam.target.dist(center) > 1.0, "Home offsets cam.target from box center");
+        let screen_pos = |h: &crate::scenario::Harness, p: Vec3| crate::viewport::projection(&h.app, rect).to_screen(p).unwrap();
+        let before = screen_pos(&h, center);
+
+        for control_id in ["navigator:control:left", "navigator:control:left", "navigator:control:up", "navigator:control:clockwise"] {
+            let p = crate::scenario::handle_at(control_id).unwrap();
+            h.call("ui.click", json!({"x": p.x, "y": p.y}));
+            h.frames(2);
+            let after = screen_pos(&h, center);
+            assert!(after.distance(before) < 1.0, "{control_id}: center drifted from {before:?} to {after:?}");
+        }
+
+        // Clicking a face on the custom cube also pivots around the model's center.
+        let face_pt = (0..6_u32).find_map(|f| crate::scenario::handle_at(&format!("body_gizmo:face:{f}")));
+        let face_pt = face_pt.expect("a visible face on the custom cube");
+        h.call("ui.click", json!({"x": face_pt.x, "y": face_pt.y}));
+        h.frames(2);
+        let after_face = screen_pos(&h, center);
+        assert!(after_face.distance(before) < 1.0, "face click drifted from {before:?} to {after_face:?}");
+    }
+
+    /// #26176: Dragging on the custom Navigation Cube orbits around the model's center by default
+    /// (and around the origin when `Orbit around` is `Origin`), keeping the pivot fixed on screen.
+    #[test]
+    fn custom_navigator_drag_orbits_around_model_center_and_respects_origin() {
+        let mut h = boxed();
+        h.app.ui.show_browser = true;
+        h.settle();
+        h.app.animate_view("home");
+        h.settle();
+        custom(&mut h);
+        let rect = h.app.viewport.rect.unwrap();
+        let center = crate::viewport::view_bounds(&h.app).center();
+        let screen_pos = |h: &crate::scenario::Harness, p: Vec3| crate::viewport::projection(&h.app, rect).to_screen(p).unwrap();
+        let before = screen_pos(&h, center);
+        let c = crate::scenario::rect_of("axis_view:outer").unwrap().center();
+        let cam_before = h.app.cam;
+        h.call("ui.drag", json!({"x0": c.x, "y0": c.y, "x1": c.x + 36.0, "y1": c.y + 18.0, "steps": 8}));
+        assert!(h.app.cam.back().dist(cam_before.back()) > 1e-2, "drag orbited the view");
+        let after = screen_pos(&h, center);
+        assert!(after.distance(before) < 1.0, "drag drifted center from {before:?} to {after:?}");
+
+        // With Orbit around = Origin, both dragging and arrow clicks keep the origin still.
+        h.app.preferences.orbit_around = crate::prefs::OrbitAround::Origin;
+        let origin_before = screen_pos(&h, Vec3::ZERO);
+        h.call("ui.drag", json!({"x0": c.x, "y0": c.y, "x1": c.x - 30.0, "y1": c.y + 12.0, "steps": 8}));
+        let origin_after = screen_pos(&h, Vec3::ZERO);
+        assert!(origin_after.distance(origin_before) < 1.0, "origin drifted on drag: {origin_before:?} -> {origin_after:?}");
+        let left = crate::scenario::handle_at("navigator:control:left").unwrap();
+        h.call("ui.click", json!({"x": left.x, "y": left.y}));
+        h.frames(2);
+        let origin_after_arrow = screen_pos(&h, Vec3::ZERO);
+        assert!(origin_after_arrow.distance(origin_before) < 1.0, "origin drifted on arrow: {origin_before:?} -> {origin_after_arrow:?}");
+    }
+
+    /// #26173 (a): Holding Shift while clicking any of the four orbit arrows or two curved roll
+    /// arrows rotates by a finer 9° step (90° / 10) instead of 90°, keeping default clicks at 90°.
+    #[test]
+    fn custom_navigator_fine_rotation_modifier_rotates_arrows_and_roll_by_nine_degrees() {
+        let mut h = boxed();
+        h.app.ui.show_browser = true;
+        h.settle();
+        h.app.animate_view("home");
+        h.settle();
+        custom(&mut h);
+        let rect = h.app.viewport.rect.unwrap();
+        let center = crate::viewport::view_bounds(&h.app).center();
+        let screen_pos = |h: &crate::scenario::Harness, p: Vec3| crate::viewport::projection(&h.app, rect).to_screen(p).unwrap();
+        let before_screen = screen_pos(&h, center);
+        let fine_rad = 9.0_f64.to_radians();
+
+        for (control_id, dyaw, dpitch) in [
+            ("navigator:control:left", fine_rad, 0.0),
+            ("navigator:control:right", -fine_rad, 0.0),
+            ("navigator:control:up", 0.0, fine_rad),
+            ("navigator:control:down", 0.0, -fine_rad),
+        ] {
+            let before = h.app.cam;
+            let p = crate::scenario::handle_at(control_id).unwrap();
+            h.call("ui.click", json!({"x": p.x, "y": p.y, "shift": true}));
+            h.frames(2);
+            let yaw_diff = (h.app.cam.yaw - before.yaw - dyaw + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            assert!(yaw_diff.abs() < 1e-6, "{control_id}: expected yaw delta {dyaw}, got {}", h.app.cam.yaw - before.yaw);
+            assert!((h.app.cam.pitch - before.pitch - dpitch).abs() < 1e-6, "{control_id}: expected pitch delta {dpitch}");
+            assert!(screen_pos(&h, center).distance(before_screen) < 1.0, "{control_id}: model center stayed put");
+        }
+
+        for (control_id, sign) in [("navigator:control:clockwise", 1.0), ("navigator:control:counterclockwise", -1.0)] {
+            let before = h.app.cam;
+            let p = crate::scenario::handle_at(control_id).unwrap();
+            h.call("ui.click", json!({"x": p.x, "y": p.y, "shift": true}));
+            h.frames(2);
+            let diff =
+                (h.app.cam.roll - before.roll - sign * fine_rad + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            assert!(diff.abs() < 1e-6, "{control_id}: expected 9° roll, diff={diff}");
+            assert!(screen_pos(&h, center).distance(before_screen) < 1.0, "{control_id}: model center stayed put");
+        }
+
+        // Plain click without Shift still turns 90°.
+        let before = h.app.cam;
+        let cw = crate::scenario::handle_at("navigator:control:clockwise").unwrap();
+        h.call("ui.click", json!({"x": cw.x, "y": cw.y}));
+        h.frames(2);
+        let diff = (h.app.cam.roll - before.roll - std::f64::consts::FRAC_PI_2 + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+            - std::f64::consts::PI;
+        assert!(diff.abs() < 1e-6, "plain click still rolls 90°, diff={diff}");
+    }
+
+    /// #26173 (b): The custom Navigation Cube shows a Turn Around button that flips the view 180°
+    /// around screen-up to the opposite side, keeps the model center fixed, and respects
+    /// `navigator_turn_around`.
+    #[test]
+    fn custom_navigator_turn_around_flips_view_and_follows_preference() {
+        let mut h = boxed();
+        h.app.ui.show_browser = true;
+        h.settle();
+        h.app.animate_view("home");
+        h.settle();
+        custom(&mut h);
+        let rect = h.app.viewport.rect.unwrap();
+        let center = crate::viewport::view_bounds(&h.app).center();
+        let screen_pos = |h: &crate::scenario::Harness, p: Vec3| crate::viewport::projection(&h.app, rect).to_screen(p).unwrap();
+
+        let outer = crate::scenario::rect_of("axis_view:outer").unwrap();
+        let home = crate::scenario::rect_of("axis_view:home").unwrap();
+        let turn = crate::scenario::rect_of("axis_view:turn_around").expect("Turn Around button on custom cube");
+        assert!(outer.contains_rect(turn) && !turn.intersects(home), "clear of Home and inside outer box");
+
+        let before = h.app.cam;
+        let before_screen = screen_pos(&h, center);
+        h.call("ui.click", json!({"x": turn.center().x, "y": turn.center().y}));
+        h.frames(2);
+        assert!(h.app.cam.back().dist(-before.back()) < 1e-6, "flipped to opposite side");
+        assert!(h.app.cam.basis().1.dist(before.basis().1) < 1e-6, "kept same side up");
+        assert!(screen_pos(&h, center).distance(before_screen) < 1.0, "model center stayed in place");
+
+        // Second click flips back.
+        h.call("ui.click", json!({"x": turn.center().x, "y": turn.center().y}));
+        h.frames(2);
+        assert!(h.app.cam.back().dist(before.back()) < 1e-6, "second click returns");
+
+        // Turning off the preference hides the button without affecting Home.
+        h.call("ui.prefs", json!({"navigator_turn_around": false}));
+        h.frames(2);
+        assert!(crate::scenario::rect_of("axis_view:turn_around").is_none());
+        assert_eq!(crate::scenario::rect_of("axis_view:home"), Some(home));
     }
 }

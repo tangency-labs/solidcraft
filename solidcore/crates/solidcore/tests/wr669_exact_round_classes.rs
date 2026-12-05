@@ -452,6 +452,35 @@ fn a_moved_exact_round_is_certified_again() {
     }
 }
 
+/// T-4533: with "Certify geometry" off, an exact round is still proved where it is built
+/// (`ExactRound::recertify`), so a net off its class's surface is refused as it is with the
+/// setting on. Taken unproved, such a round was kept with a bound of 0 and no unchecked mark, and
+/// the first reader that certifies refused the whole body ("the definition of face N does not
+/// certify its net within 0"), so a fillet that built in 0.53 failed in 0.54.
+#[test]
+fn an_exact_round_off_its_surface_is_refused_with_certify_geometry_off() {
+    let (mut k, b) = plate_and_boss_body(true);
+    k.certify_geometry = false;
+    let rounds = exact_rounds(&b);
+    assert!(!rounds.is_empty(), "the plate and boss has no exact round");
+    for (f, class) in rounds {
+        let s = face::surface(&b, f).unwrap().unwrap();
+        // a support moved apart from the net, as `a_moved_exact_round_is_certified_again` moves it
+        let mut off = exact_to_record(&k, s).unwrap();
+        if let SupportRecord::Nurbs { form, .. } = &mut off.supports[0] {
+            for p in &mut form.points {
+                for x in p.iter_mut() {
+                    *x += 1e-3;
+                }
+            }
+        }
+        assert!(
+            exact_rebuild(&k, &off).is_err(),
+            "a {class:?} round off its surface was taken unproved with Certify Geometry off"
+        );
+    }
+}
+
 // ---- #2487: the offset of a round built from its definition -------------------------------
 
 /// A 40 x 30 x 20 box, its top back edge (y = 30, z = 20) rounded r 2 (`xsect` 1) or

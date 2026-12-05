@@ -763,6 +763,63 @@ fn triad_drag_ends_where_the_button_was_released() {
     assert_eq!(value(&h), "20 mm", "the drag ends where the button was released");
 }
 
+/// Only the primary button drags the triad (owner, 12-04: a right click on a handle must never
+/// move it). A right click, a right drag and a middle drag on its X arrow leave the move at zero;
+/// the middle drag pans the view instead. A left drag after them still moves it.
+#[test]
+fn only_the_primary_button_drags_the_triad() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 30, "height": 10})).unwrap();
+    h.app.start("solid.move");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    }
+    h.frames(3);
+    let pos = |p: [f64; 2]| egui::pos2(p[0] as f32, p[1] as f32);
+    let press = |button, p: [f64; 2], pressed: bool| egui::Event::PointerButton { pos: pos(p), button, pressed, modifiers: Default::default() };
+    let value = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Move { x, .. } => x.clone(),
+        other => panic!("not a move: {other:?}"),
+    };
+    let start = value(&h);
+    // A right click on the arrow, press and release in place.
+    let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+    h.frame_with(vec![egui::Event::PointerMoved(pos(grip))]);
+    h.frame_with(vec![press(egui::PointerButton::Secondary, grip, true)]);
+    h.frame_with(vec![press(egui::PointerButton::Secondary, grip, false)]);
+    h.frames(2);
+    assert_eq!(value(&h), start, "a right click moved the triad");
+    h.app.viewport.context_menu = None;
+    h.frames(2);
+    for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+        let cam = h.app.cam;
+        let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+        let to = h.at(&json!({"gizmo": "x", "by": [20.0, 0.0, 0.0]})).unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(pos(grip))]);
+        h.frame_with(vec![press(button, grip, true)]);
+        for k in 1..=8 {
+            let t = k as f64 / 8.0;
+            h.frame_with(vec![egui::Event::PointerMoved(pos([grip[0] + (to[0] - grip[0]) * t, grip[1] + (to[1] - grip[1]) * t]))]);
+        }
+        assert_eq!(value(&h), start, "{button:?} drag moved the triad");
+        h.frame_with(vec![press(button, to, false)]);
+        h.frames(2);
+        assert_eq!(value(&h), start, "{button:?} drag moved the triad on release");
+        h.app.viewport.context_menu = None;
+        if button == egui::PointerButton::Middle {
+            assert_ne!(h.app.cam, cam, "the middle drag pans the view");
+        }
+    }
+    let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+    let to = h.at(&json!({"gizmo": "x", "by": [20.0, 0.0, 0.0]})).unwrap();
+    h.frame_with(vec![egui::Event::PointerMoved(pos(grip))]);
+    h.frame_with(vec![press(egui::PointerButton::Primary, grip, true)]);
+    h.frame_with(vec![egui::Event::PointerMoved(pos(to))]);
+    h.frame_with(vec![press(egui::PointerButton::Primary, to, false)]);
+    assert_eq!(value(&h), "20 mm", "a left drag still moves it");
+}
+
 /// On a GPU a Move's bodies are a layer: a step of the triad's drag changes its motion alone, and
 /// the scenes go to the renderer once. Building and uploading every moved triangle again at each
 /// step, with the ghost of where the bodies were, took a large assembly to ten frames a second.
@@ -3327,4 +3384,209 @@ fn escape_while_move_computes_cancels_the_operation_not_the_places() {
     assert!(h.app.applying.is_none(), "Esc cancels the operation that was computing");
     assert!(h.app.dialog.is_none(), "and closes the dialog, as before");
     assert_eq!(h.app.session.model.state().bodies.len(), 1, "nothing was applied");
+}
+
+#[test]
+fn pen_and_finger_taps_finish_move_only_on_empty_canvas() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    for (source, pencil, empty) in [
+        (Source::Pen, false, true),
+        (Source::Touch, false, true),
+        (Source::Touch, true, true),
+        (Source::Mouse, false, true),
+        (Source::Pen, false, false),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.pencil_mode = pencil;
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        h.app.start("solid.move");
+        if let Kind::Move { x, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            *x = "10 mm".into();
+        }
+        h.frames(4);
+        let drawable = h.app.viewport.layout.as_ref().unwrap().drawable;
+        let pos = if empty {
+            drawable.left_top() + egui::vec2(40.0, 80.0)
+        } else {
+            let [x, y] = h.at(&json!({"world":[15,10,20]})).unwrap();
+            egui::pos2(x as f32, y as f32)
+        };
+        for (phase, time) in [(Phase::Down, 1.0), (Phase::Up, 1.1)] {
+            let pressed = phase == Phase::Down;
+            let mut event = PointerEvent::new(source, 1, phase, pos, time);
+            event.buttons = u16::from(pressed);
+            event.button = Some(0);
+            let mut input = PointerFrame::default();
+            input.push(event);
+            let mut events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            ];
+            if source == Source::Touch {
+                events.push(egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(1),
+                    phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                    pos,
+                    force: None,
+                });
+                if !pressed {
+                    events.push(egui::Event::PointerGone);
+                }
+            }
+            h.frame_with_input(events, input);
+        }
+        h.frames_after_preview(4);
+        let finishes = source != Source::Mouse && empty;
+        assert_eq!(h.app.dialog.is_none(), finishes, "{source:?}, empty: {empty}");
+        if finishes {
+            assert!(h.app.session.doc.features.iter().any(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Move { .. })));
+            let count = h.app.session.doc.features.len();
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.features.len(), count - 1, "one undo removes the move");
+        }
+    }
+}
+
+#[test]
+fn empty_taps_follow_eguis_click_slop() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    for (slop, movement, finishes) in [(2.0, 5.0, false), (30.0, 20.0, true)] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.pencil_mode = false;
+        h.app.preferences.touchscreen_navigation = false;
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        h.app.start("solid.move");
+        if let Kind::Move { x, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            *x = "10 mm".into();
+        }
+        h.frames(4);
+        h.ctx.options_mut(|options| options.input_options.max_click_dist = slop);
+        let from = h.app.viewport.layout.as_ref().unwrap().drawable.left_top() + egui::vec2(40.0, 80.0);
+        let to = from + egui::vec2(movement, 0.0);
+        for (phase, at, time) in [(Phase::Down, from, 1.0), (Phase::Move, to, 1.05), (Phase::Up, to, 1.1)] {
+            let mut event = PointerEvent::new(Source::Touch, 1, phase, at, time);
+            event.buttons = u16::from(phase != Phase::Up);
+            event.button = (phase != Phase::Move).then_some(0);
+            let mut events = vec![egui::Event::PointerMoved(at)];
+            if phase != Phase::Move {
+                events.push(egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: phase == Phase::Down,
+                    modifiers: Default::default(),
+                });
+            }
+            h.frame_with_input(events, PointerFrame { events: vec![event], ..Default::default() });
+            if phase == Phase::Move {
+                assert_eq!(h.ctx.input(|input| input.pointer.could_any_button_be_click()), finishes, "egui classifies the contact");
+            }
+        }
+        h.frames_after_preview(4);
+        assert_eq!(h.app.dialog.is_none(), finishes, "egui's click decision controls empty-tap completion");
+    }
+}
+
+#[test]
+fn an_empty_tap_waits_for_typing_and_is_dropped_on_contact_loss() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    for (source, pencil) in [(Source::Pen, false), (Source::Touch, true)] {
+        for (lost, cancelled, dropped) in [(false, false, 0), (true, false, 0), (false, true, 0), (false, false, 1)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.pencil_mode = pencil;
+            h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+            h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+            h.app.start("solid.move");
+            if let Kind::Move { x, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+                *x = "10 mm".into();
+            }
+            h.frames_after_preview(4);
+            assert!(h.app.applying.is_none());
+            h.ctx.memory_mut(|memory| {
+                if let Some(focused) = memory.focused() {
+                    memory.surrender_focus(focused);
+                }
+            });
+            let pos = h.app.viewport.layout.as_ref().unwrap().drawable.left_top() + egui::vec2(40.0, 80.0);
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let mut input = PointerFrame::default();
+            for (phase, time) in [(Phase::Down, 1.0), (Phase::Up, 1.1)] {
+                let mut event = PointerEvent::new(source, 1, phase, pos, time);
+                event.buttons = u16::from(phase == Phase::Down);
+                event.button = Some(0);
+                input.push(event);
+            }
+            let mut events = vec![egui::Event::Text("2".into()), egui::Event::PointerMoved(pos), button(true), button(false)];
+            if source == Source::Touch {
+                for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {
+                    events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None });
+                }
+                events.push(egui::Event::PointerGone);
+            }
+            h.frame_with_input(events, input);
+            assert!(h.app.dialog.is_some() && h.app.applying.is_none(), "an empty canvas tap waits while typing is read");
+            let mut next = PointerFrame { lost, dropped, ..Default::default() };
+            if cancelled {
+                next.push(PointerEvent::new(source, 1, Phase::Cancel, pos, 1.2));
+            }
+            let events = if lost { vec![egui::Event::WindowFocused(false), egui::Event::PointerGone] } else { Vec::new() };
+            h.frame_with_input(events, next);
+            h.frames_after_preview(4);
+            assert_eq!(
+                h.app.dialog.is_some(),
+                lost || cancelled || dropped != 0,
+                "interrupted input cancels a held tap; otherwise its replay confirms Move"
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_tap_keeps_an_invalid_move_open_like_ok() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+    h.app.start("solid.move");
+    if let Kind::Move { x, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *x = "missing_parameter".into();
+    }
+    let before = h.app.session.doc.to_json();
+    assert!(crate::dialogs::finish_on_empty_tap(&mut h.app));
+    h.frames_after_preview(4);
+    assert!(h.app.dialog.is_some(), "invalid expressions keep the tool open");
+    assert_eq!(h.app.session.doc.to_json(), before);
+}
+
+#[test]
+fn empty_tap_finishes_only_transform_and_pattern_dialogs() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    for command in [
+        "solid.move",
+        "solid.scale",
+        "solid.transform_face",
+        "solid.pattern.rectangular",
+        "solid.pattern.circular",
+        "solid.pattern.path",
+        "sketch.move",
+        "sketch.transform",
+        "sketch.scale",
+        "sketch.pattern.rectangular",
+        "sketch.pattern.circular",
+        "solid.extrude",
+        "sketch.offset",
+    ] {
+        h.app.dialog = Dialog::for_command(&h.app, command);
+        assert!(h.app.dialog.is_some(), "{command}");
+        let expected = !matches!(command, "solid.extrude" | "sketch.offset");
+        assert_eq!(crate::dialogs::finish_on_empty_tap(&mut h.app), expected, "{command}");
+        assert_eq!(h.app.dialog.as_ref().unwrap().confirm, expected, "{command}");
+    }
 }

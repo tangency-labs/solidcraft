@@ -1017,7 +1017,7 @@ fn make_face_transfer_attempt_with_state(
     out.face = attempt.face;
     let result = (|| {
         if let Err(error) = attempt.status {
-            if error.upstream_status().is_some() {
+            if error.is_failed_routine() {
                 out.status = Err(error);
                 return Ok(());
             }

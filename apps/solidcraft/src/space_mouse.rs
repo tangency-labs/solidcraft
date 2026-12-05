@@ -845,6 +845,9 @@ struct Display {
     page: Option<lcd::Page>,
     focused: bool,
     page_changed: bool,
+    /// Only the page's name changed (the keys paused or running again): its environment alone is
+    /// sent.
+    name_changed: bool,
     focus_changed: bool,
 }
 
@@ -901,8 +904,11 @@ impl Drivers {
     fn show(&self, page: lcd::Page, focused: bool) {
         let Ok(mut display) = self.display.lock() else { return };
         if display.page.as_ref() != Some(&page) {
+            match &display.page {
+                Some(shown) if shown.tiles == page.tiles => display.name_changed = true,
+                _ => display.page_changed = true,
+            }
             display.page = Some(page);
-            display.page_changed = true;
         }
         if display.focused != focused {
             display.focused = focused;
@@ -911,19 +917,24 @@ impl Drivers {
     }
 
     /// What to send smed for its display now: what changed since the last call, or with `fresh` (a
-    /// new connection, where smed knows nothing yet) everything. The focus goes after the page, so
-    /// smed draws the new page once.
+    /// new connection, where smed knows nothing yet) everything; a page that only changed its name,
+    /// its environment alone. The focus goes after the page, so smed draws the new page once.
     fn take_display(&self, fresh: bool) -> Vec<smed_client::ClientMessage> {
         let Ok(mut display) = self.display.lock() else { return Vec::new() };
         let mut messages = Vec::new();
-        if let Some(page) = display.page.as_ref().filter(|_| fresh || display.page_changed) {
-            messages = lcd::messages(page);
+        if let Some(page) = display.page.as_ref() {
+            if fresh || display.page_changed {
+                messages = lcd::messages(page);
+            } else if display.name_changed {
+                messages.push(lcd::environments(page));
+            }
         }
         if display.page.is_some() && (fresh || display.focus_changed) {
             messages.push(smed_client::ClientMessage::Focus { on: display.focused });
         }
         if display.page.is_some() {
             display.page_changed = false;
+            display.name_changed = false;
             display.focus_changed = false;
         }
         messages
@@ -1533,7 +1544,10 @@ impl SpaceMouse {
     pub fn show_display(&self, app: &SolveApp, ctx: &Context) {
         #[cfg(target_os = "linux")]
         if let Some(device) = app.space_mouse.device.as_deref().filter(|device| device.starts_with("smed ")) {
-            self.drivers.show(lcd::page(app, device), ctx.input(|input| input.focused));
+            // Paused as the keys are for a window with the focus: without it smed shows another
+            // page, and the name stays as it was.
+            let paused = !solidcraft_ui_egui::space_mouse::buttons_active(app, ctx, true);
+            self.drivers.show(lcd::page(app, device, paused), ctx.input(|input| input.focused));
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (app, ctx);
@@ -2951,8 +2965,14 @@ mod tests {
             ]
         );
         let page = reader.drivers.display.lock().unwrap().page.clone().unwrap();
-        reader.drivers.show(page, false);
+        reader.drivers.show(page.clone(), false);
         assert_eq!(next(), r#"{"type":"focus","on":false}"#, "only the focus changed");
+        reader.drivers.show(lcd::Page { name: "Buttons · paused".into(), ..page }, false);
+        assert_eq!(
+            next(),
+            r#"{"type":"set_environments","environments":[{"id":"buttons","name":"Buttons · paused","keys":{"1":"settings"}}]}"#,
+            "only the name changed"
+        );
     }
 
     /// A device read through smed for the first time starts from what was saved for it read directly
@@ -3049,6 +3069,47 @@ mod tests {
             again.ends_with(&["set_commands", "set_environments", "set_environment", "focus"].map(String::from)),
             "a new connection gets the whole page again, though nothing changed: {again:?}"
         );
+    }
+
+    /// While the keys do nothing (here: Preferences is open) the display's header says "paused",
+    /// and the change there and back is the environment alone, not the whole page again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_display_says_paused_while_the_keys_do_nothing() {
+        use smed_client::ClientMessage;
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        app.home.open = false;
+        let (mut mouse, _shared, drivers) = display_mouse(Source::Smed(Some((0x256f, 0xc633))));
+        let ctx = Context::default();
+        let frame = |mouse: &mut SpaceMouse, app: &mut SolveApp, focused: bool| {
+            ctx.run_ui(egui::RawInput { focused, ..Default::default() }, |_| {}).textures_delta.clear();
+            mouse.tick_at(app, &ctx, Instant::now());
+        };
+        let names = |messages: &[ClientMessage]| -> Vec<String> {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    ClientMessage::SetEnvironments { environments } => Some(environments[0].name.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        frame(&mut mouse, &mut app, true);
+        assert_eq!(names(&drivers.take_display(true)), ["Buttons"]);
+
+        app.prefs_window.shell.open = true;
+        frame(&mut mouse, &mut app, true);
+        let paused = drivers.take_display(false);
+        assert_eq!(names(&paused), ["Buttons · paused"]);
+        assert_eq!(paused.len(), 1, "the environment alone: {paused:?}");
+        frame(&mut mouse, &mut app, false);
+        assert_eq!(drivers.take_display(false), vec![ClientMessage::Focus { on: false }], "the name stays without the focus");
+
+        app.prefs_window.shell.open = false;
+        frame(&mut mouse, &mut app, true);
+        let running = drivers.take_display(false);
+        assert_eq!(names(&running), ["Buttons"]);
+        assert_eq!(running.len(), 2, "the environment and the focus: {running:?}");
     }
 
     /// A SpaceMouse whose reader has published `device`, with the display's state to look at.
