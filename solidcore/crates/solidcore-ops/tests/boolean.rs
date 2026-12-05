@@ -8585,7 +8585,9 @@ fn a_crown_whose_peak_touches_a_paddles_flat_top_intersects_it() {
 /// 0.01 the ends of that shared piece of seam became one proto vertex, the rim circles were
 /// taken for the piece, and the join was refused ("another entity is already related").
 /// The union's volume is the disc's and the ring's less the overlap: π r² h + π (r² - ri²)
-/// (h' - overlap).
+/// (h' - overlap). Its faces are the base, one outside wall, the ring's top, the bore's wall
+/// and its floor (5); its edges the four circles and the two walls' seams (6); a vertex on
+/// each circle (4).
 #[test]
 fn a_ring_joined_on_a_disc_overlapping_it_by_a_hair_is_one_body() {
     all_fixes();
@@ -8644,6 +8646,13 @@ fn a_ring_joined_on_a_disc_overlapping_it_by_a_hair_is_one_body() {
                         failures.push(format!(
                             "r {r} overlap {overlap}: {} solids",
                             u.solid_count().unwrap()
+                        ));
+                    }
+                    let b = u.to_record().unwrap().0;
+                    let counts = [b.faces.len(), b.edges.len(), b.vertices.len()];
+                    if counts != [5, 6, 4] {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: faces, edges, vertices {counts:?}"
                         ));
                     }
                     let v = volume(&u);
