@@ -632,13 +632,13 @@ mod tests {
             }
 
             // An older runtime that already runs the adapter is left alone.
-            std::fs::write(old.join("node"), "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v18.19.1; else echo adapter 9.9.9; fi\n").unwrap();
+            write_program(&old.join("node"), "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v18.19.1; else echo adapter 9.9.9; fi\n");
             let working = find();
             assert_eq!(working.version.as_deref(), Some("9.9.9"));
             assert_eq!(working.argv.first(), Some(&old.join("claude-agent-acp").to_string_lossy().into_owned()));
 
             // Without a compatible runtime the reason must name Node and the remedy.
-            std::fs::write(old.join("node"), BROKEN_NODE).unwrap();
+            write_program(&old.join("node"), BROKEN_NODE);
             std::fs::remove_file(newer.join("node")).unwrap();
             let unavailable = find();
             assert_eq!(unavailable.version, None);
