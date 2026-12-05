@@ -3220,6 +3220,104 @@ fn a_void_of_no_volume_is_left_out() {
     assert!(s.notes.iter().any(|n| n.starts_with("1 voids of no volume left out")), "{:?}", s.notes);
 }
 
+fn tetrahedron_with_doubled_voids(triangles: &[([usize; 3], V)]) -> Solid {
+    let mut w = W::default();
+    let points = [
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [0.0, 10.0, 10.0],
+        [0.0, 0.0, 20.0],
+        [1.0, 1.0, 0.0],
+        [4.0, 1.0, 0.0],
+        [1.0, 5.0, 0.0],
+        [1.0, 1.0, 11.0],
+        [2.0, 1.0, 11.0],
+        [1.0, 2.0, 11.0],
+        [4.0, 6.0, 10.0],
+        [6.0, 4.0, 10.0],
+        [5.0, 6.0, 0.0],
+        [8.0, 6.0, 14.0],
+    ];
+    let ids = points.map(|p| w.pt(p));
+    let triangle = |w: &mut W, [a, b, c]: [usize; 3], normal: V| {
+        let loop_id = w.add(format!("POLY_LOOP('',({}))", list(&[ids[a], ids[b], ids[c]])));
+        let bound = w.add(format!("FACE_OUTER_BOUND('',#{loop_id},.T.)"));
+        let plane = w.plane(points[a], normal, sub3(points[b], points[a]));
+        w.add(format!("FACE_SURFACE('',(#{bound}),#{plane},.T.)"))
+    };
+    let outer = [
+        triangle(&mut w, [0, 2, 1], [0.0, 0.0, -1.0]),
+        triangle(&mut w, [0, 1, 3], [0.0, -1.0, 0.0]),
+        triangle(&mut w, [0, 3, 2], [-1.0, 0.0, 0.0]),
+        triangle(&mut w, [1, 2, 3], [1.0, 1.0, 1.0]),
+    ];
+    let voids: Vec<_> = triangles
+        .iter()
+        .map(|&([a, b, c], normal)| {
+            let faces = [triangle(&mut w, [a, b, c], normal), triangle(&mut w, [a, c, b], normal.map(|n| -n))];
+            let shell = closed_shell(&mut w, &faces);
+            w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)"))
+        })
+        .collect();
+    let outer = closed_shell(&mut w, &outer);
+    let file = w.add(format!("BREP_WITH_VOIDS('',#{outer},({}))", list(&voids)));
+    one_solid(&w.file(&[file]))
+}
+
+fn assert_recovered_facet_area(part: &Solid, added_area: f64) {
+    let measured: f64 = part
+        .brep
+        .faces
+        .iter()
+        .map(|face| {
+            let [Loop::Edges { edges }] = face.loops.as_slice() else { panic!("expected one face loop") };
+            let [first, second, third] = edges.as_slice() else { panic!("expected a triangle") };
+            let [a, b, c] = [first, second, third].map(|edge_use| {
+                let edge = &part.brep.edges[edge_use.edge as usize];
+                part.brep.vertices[edge.vertices[usize::from(!edge_use.forward)] as usize].point
+            });
+            0.5 * len3(crate::geom::cross(sub3(b, a), sub3(c, a)))
+        })
+        .sum();
+    // Three right triangles with 10 mm legs and an equilateral triangle with 10√2 mm sides.
+    let expected = 150.0 + 50.0 * 3.0_f64.sqrt() + added_area;
+    assert!((measured - expected).abs() < 1e-10, "area {measured}, expected {expected}");
+}
+
+/// A triangulated STEP can label faces below its outer shell as a doubled void. They cannot
+/// bound a cavity. The four faces of the upper tetrahedron and the lower triangle are visible.
+#[test]
+fn an_exterior_doubled_void_keeps_its_facets_as_surfaces() {
+    let part = tetrahedron_with_doubled_voids(&[([4, 5, 6], [0.0, 0.0, 1.0])]);
+    let min_z = part.brep.vertices.iter().map(|v| v.point[2]).fold(f64::INFINITY, f64::min);
+    assert_eq!(min_z, 0.0, "the exterior triangle is at z=0");
+    assert!(part.sheet, "the facets are open surfaces");
+    assert_eq!(counts(&part.brep), [1, 5, 5, 15, 15]);
+    assert_recovered_facet_area(&part, 6.0);
+}
+
+/// A separate flat shell entirely inside the tetrahedron should still be dropped.
+#[test]
+fn an_exterior_doubled_void_does_not_recover_an_unrelated_interior_void() {
+    let part = tetrahedron_with_doubled_voids(&[([4, 5, 6], [0.0, 0.0, 1.0]), ([7, 8, 9], [0.0, 0.0, 1.0])]);
+    assert!(part.sheet);
+    assert_eq!(counts(&part.brep), [1, 5, 5, 15, 15], "only the exterior shell adds a face");
+    assert!(part.brep.vertices.iter().any(|v| v.point[2] == 0.0), "the exterior triangle is visible");
+    assert!(part.brep.vertices.iter().all(|v| v.point[2] != 11.0), "the interior triangle stays omitted");
+    assert_recovered_facet_area(&part, 6.0);
+}
+
+/// The triangle within the outer bounds continues the exterior sheet along their shared edge.
+#[test]
+fn an_exterior_doubled_void_keeps_an_edge_connected_shell_within_the_outer_bounds() {
+    let part = tetrahedron_with_doubled_voids(&[([10, 11, 13], [-8.0, -8.0, 8.0]), ([7, 8, 9], [0.0, 0.0, 1.0]), ([10, 11, 12], [20.0, 20.0, 2.0])]);
+    assert!(part.sheet);
+    assert_eq!(counts(&part.brep), [1, 6, 6, 18, 18]);
+    assert!(part.brep.vertices.iter().any(|v| v.point == [8.0, 6.0, 14.0]), "the connected triangle is visible");
+    assert!(part.brep.vertices.iter().all(|v| v.point[2] != 11.0), "the interior triangle stays omitted");
+    assert_recovered_facet_area(&part, 201.0_f64.sqrt() + 4.0 * 3.0_f64.sqrt());
+}
+
 #[test]
 fn a_solid_with_a_void() {
     let mut w = W::default();
