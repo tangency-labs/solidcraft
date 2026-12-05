@@ -520,7 +520,7 @@ not read-only, `destructiveHint` and `openWorldHint` are true.
 
 ### Client configuration
 
-`solidcraft-cli` is on `PATH` after every package install: the Windows installer adds its folder, the deb, rpm and FreeBSD packages install it in `/usr/bin`, the Homebrew cask links it, the AppImage writes a small `solidcraft-cli` launcher into `~/.local/bin` on its first run, and the macOS app links it into `/opt/homebrew/bin` or `/usr/local/bin` when it starts (Help > Install solidcraft-cli command does it with an administrator prompt when those are not writable). Two packages keep it out of `PATH` by design: Snap exposes it as `solidcraft.cli`, and Flatpak runs it as `flatpak run --command=solidcraft-cli io.tangencylabs.solidcraft`; use those as the client's `command` (with `mcp` as the arguments).
+`solidcraft-cli` is on `PATH` after every package install: the Windows installer adds its folder, the deb, rpm and FreeBSD packages install it in `/usr/bin`, the Homebrew cask links it, the AppImage writes a small `solidcraft-cli` launcher into `~/.local/bin` on its first run (also the command SolidCraft and `mcp setup` put into your AI apps when they run from the AppImage; without that launcher they change nothing there), and the macOS app links it into `/opt/homebrew/bin` or `/usr/local/bin` when it starts (Help > Install solidcraft-cli command does it with an administrator prompt when those are not writable). Two packages keep it out of `PATH` by design: Snap exposes it as `solidcraft.cli`, and Flatpak runs it as `flatpak run --command=solidcraft-cli io.tangencylabs.solidcraft`; use those as the client's `command` (with `mcp` as the arguments).
 
 The quickest way: **Help > Connect AI assistants…** in the app, or
 
@@ -1206,6 +1206,8 @@ whole numbers from 1 to 40000000 and defaults to 512. The source is never enlarg
 For example, add `"resolution": 2048` to a region or legacy `at` call. The same chosen
 resolution is used for tracing; this parameter is independent of SVG insertion's
 resolution option. Programmatic calls do not open the Trace Region card.
+For explicit regions, set `"keep_small_contours": true` to retain small
+contours. Omitting it or setting it to false preserves existing filtering.
 
 The interactive Trace Region card keeps its shared slider: edits apply to all
 selected regions, and additional picks inherit the current tolerance. Independent

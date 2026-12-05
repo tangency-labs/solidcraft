@@ -416,11 +416,11 @@ pub(crate) fn rows(
             let mut dir = usize::from(*symmetric);
             render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
             *symmetric = dir == 1;
-            enter |= render(host, [Field::choice("th_op", "Operation", operation, &OP_LABELS)]);
+            enter |= render(host, [Field::choice("th_op", "Operation", operation, &OP_LABELS).reveals(&[crate::dialogs::targets::TARGETS])]);
         }
         Surf::Extend { distance, to_object } => {
             let mut extent = usize::from(*to_object);
-            render(host, [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS)]);
+            render(host, [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS).reveals(&[EXTEND_TO])]);
             *to_object = extent == 1;
             drafts.pick(inputs, active, EXTEND_TO, EXTEND_TARGETS, *to_object);
             if !*to_object {
@@ -457,7 +457,7 @@ pub(crate) fn rows(
                 0
             };
             let old_extent = extent;
-            render(host, [Field::choice("se_ext", "Extent Type", &mut extent, &EXTRUDE_EXTENTS)]);
+            render(host, [Field::choice("se_ext", "Extent Type", &mut extent, &EXTRUDE_EXTENTS).reveals(&[crate::dialogs::TO_OBJECT])]);
             *to_object = extent == 1;
             *to_next = extent == 2;
             // The To Object input, the same one Extrude picks its object in.

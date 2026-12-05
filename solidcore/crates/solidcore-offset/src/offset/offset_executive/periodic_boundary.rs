@@ -16,7 +16,8 @@ use super::p1::OffsetExecutive;
 use super::p2::OffsetNotifications;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::Curve;
-use crate::error::{EntityRef, Result, SolidError};
+use crate::error::offset::OffsetFailure;
+use crate::error::{EntityRef, Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::NotifyOperation;
@@ -450,8 +451,29 @@ impl OffsetExecutive {
         events: &[BoundaryEnd],
         notifications: &OffsetNotifications<'_>,
     ) -> Result<Plan> {
+        // (solidcraft#22792) any incidence but one closed rim at two ends is refused by name,
+        // with the seam's face, its ends and the rims they lie on
+        let incidence = || -> Result<SolidError> {
+            let mut rims: Vec<EdgeId> = Vec::new();
+            for e in events {
+                let rim = edge_of(original, e.across)?;
+                if !rims.contains(&rim) {
+                    rims.push(rim);
+                }
+            }
+            Ok(Failure::new(
+                OP,
+                OffsetFailure::PeriodicSeamIncidence {
+                    face: source_face,
+                    seam,
+                    ends: events.len(),
+                    rims: rims.len(),
+                },
+            )
+            .into_error())
+        };
         let [a, z] = events else {
-            return Err(unsupported("periodic rim needs exactly two boundary ends"));
+            return Err(incidence()?);
         };
         let rim = edge_of(original, a.across)?;
         let near = a.vertex;
@@ -468,9 +490,7 @@ impl OffsetExecutive {
             || original.edge(rim)?.vertices.first() != original.edge(rim)?.vertices.last()
             || edge_of(original, a.edgeuse)? == edge_of(original, z.edgeuse)?
         {
-            return Err(unsupported(
-                "periodic boundary event is not a seam adjoining one closed rim",
-            ));
+            return Err(incidence()?);
         }
         let f = self.periodic_face_image(original, source_face)?;
         let mut fu = required!(face::upward_faceuse(b, f)?)?;
