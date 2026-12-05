@@ -951,7 +951,19 @@ fn compact_button_presentation(ui: &mut Ui, glyph: &str, tooltip: &str, enabled:
                     crate::icons::paint_ink(ui.painter(), icon, "chevron", ink);
                 }
             } else {
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(t.font_label), ink);
+                let font = egui::FontId::proportional(t.font_label);
+                let galley = ui.painter().layout_no_wrap(glyph.into(), font.clone(), ink);
+                let bounds = galley.mesh_bounds;
+                if bounds.is_positive() && bounds.is_finite() {
+                    // CENTER_CENTER aligns the font's metrics box, but no bundled face draws the
+                    // star: a system fallback draws it, and its ink rides high inside that box
+                    // (#26755). Centre the ink itself on the button; the horizontal placement
+                    // stays as it was.
+                    let pos = egui::pos2(rect.center().x - galley.rect.width() / 2.0, rect.center().y - bounds.center().y);
+                    ui.painter().galley(pos, galley, ink);
+                } else {
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, font, ink);
+                }
             }
             response.widget_info(|| {
                 if toggle {

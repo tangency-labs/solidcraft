@@ -3838,6 +3838,9 @@ mod found_sphere_certificates {
     /// 1e-13 here, far inside the margins). WR-459 keeps the target's own faces, which splits
     /// the round into two edges with the same start: the one checked here is edge 41 in
     /// `e1-r0.5` (37 before) and edge 40 in `e4-r0.5` (36 before), as main renumbered them.
+    /// The edge's interval starts at 3.503 of its curve since the fillet trace's extension
+    /// back from its start runs its full distance (#26569); before, that extension ran one
+    /// step and the interval started at 4.0e-3.
     #[test]
     fn sphere_diff_r05_round_ends_are_within_tolerance() {
         use solidcore::topology::edge::{end_vertex, start_vertex};
@@ -3851,7 +3854,7 @@ mod found_sphere_certificates {
             let edge = b.edge(e).unwrap();
             assert_eq!(
                 (edge.tolerance, edge.interval.min()),
-                (4e-5, 4.000_000_000_004_888_5e-3),
+                (4e-5, 3.503_151_123_046_876_6),
                 "{case}"
             );
             let c = edge.curve.as_ref().unwrap();
@@ -4094,8 +4097,9 @@ mod wr459_sphere_rows {
     /// 1e-4 of the seam that the check reported, each with main's bits; the hash of the round surface
     /// (`fnv1a64` of its `Debug` form: main's, but for e1 r0.1, e1 r0.5 and e4 r0.5, whose
     /// definitions' leader and seed curves and nets moved by at most 1.03e-13 relative when
-    /// the offset's extension became the default, each round re-certified against its
-    /// definition) and of main's other faces (`fnv1a64` of their sorted `geometry_text`s,
+    /// the offset's extension became the default, and for all four since the fillet trace's
+    /// extension back from its start runs its full distance (#26569), each round
+    /// re-certified against its definition) and of main's other faces (`fnv1a64` of their sorted `geometry_text`s,
     /// joined by newlines); and main's one sphere face.
     struct Row {
         name: &'static str,
@@ -4150,7 +4154,7 @@ mod wr459_sphere_rows {
             added_on: 8,
             vertex: (27, [0x403627cf90d5c75d, 0xbe31ee9f830c0a25, 0xc0454a5b0aeac7b9], 4.2e-9),
             others: &[],
-            round_surface: 17087500646884337043,
+            round_surface: 8460072187258183031,
             main_faces: 14750437352760065621,
             main_sphere: 8,
         },
@@ -4160,7 +4164,7 @@ mod wr459_sphere_rows {
             added_on: 8,
             vertex: (27, [0x4036bf0d23081593, 0xbe56aa7ba247c332, 0xc0452256756ad4f1], 2.12e-8),
             others: &[],
-            round_surface: 4904801595854769515,
+            round_surface: 8690337995766458053,
             main_faces: 14750437352760065621,
             main_sphere: 8,
         },
@@ -4170,7 +4174,7 @@ mod wr459_sphere_rows {
             added_on: 1,
             vertex: (25, [0x403627cf90d5c76b, 0xbe31ee9f8404242c, 0x40454a5b0aeac7b6], 4.2e-9),
             others: &[E4_V2],
-            round_surface: 2325416645222036088,
+            round_surface: 11575901589550942582,
             main_faces: 16065100554185304934,
             main_sphere: 0,
         },
@@ -4180,7 +4184,7 @@ mod wr459_sphere_rows {
             added_on: 1,
             vertex: (25, [0x4036bf0d230815a1, 0xbe56aa7bab70d538, 0x40452256756ad4ed], 2.12e-8),
             others: &[E4_V2],
-            round_surface: 12247167273146979092,
+            round_surface: 6337099935713463915,
             main_faces: 16065100554185304934,
             main_sphere: 0,
         },
