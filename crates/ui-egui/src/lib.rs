@@ -2152,6 +2152,9 @@ impl SolveApp {
             return Err("a file operation is in progress".into());
         }
         if self.session.forms_prototype.is_some() {
+            if id == "edit.undo" && forms_prototype::undo_insert_point(self) {
+                return self.session.execute("form.prototype.inspect", &params).map_err(|e| e.to_string());
+            }
             let prototype_command = match id {
                 "edit.undo" => Some("form.prototype.undo"),
                 "edit.redo" => Some("form.prototype.redo"),
