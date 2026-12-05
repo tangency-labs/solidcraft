@@ -26,6 +26,20 @@ def rect(header, key):
     return tuple(int(q) for q in a.flatten())
 
 
+def compare_metadata(expected, actual):
+    """Compare the declaration, not just values that both files happen to carry."""
+    if expected.keys() != actual.keys():
+        raise ValueError("color or pixel aspect metadata presence differs")
+    for key in expected:
+        a, b = (np.asarray(m[key], dtype=np.float64) for m in (expected, actual))
+        shape = (8,) if key == "chromaticities" else ()
+        if (a.shape != shape or b.shape != shape or not np.isfinite(a).all() or
+                not np.isfinite(b).all() or (key == "pixelAspectRatio" and min(a, b) <= 0)):
+            raise ValueError(f"invalid {key} metadata")
+        if not np.allclose(a, b, rtol=0, atol=1e-6):
+            raise ValueError(f"{key} mismatch")
+
+
 def read(path):
     kwargs = {"separate_channels": True, "num_threads": 1}
     probe = OpenEXR.File(str(path), header_only=True, **kwargs)
@@ -59,7 +73,10 @@ def read(path):
     alpha = xy.pop()
     if (((alpha < 0) | (alpha > 1)).any()):
         raise ValueError(f"{path.name}: alpha outside [0,1]")
-    metadata = {k: head[k] for k in ("chromaticities", "pixelAspectRatio") if k in head}
+    keys = ("chromaticities", "pixelAspectRatio")
+    metadata = {k: head[k] for k in keys if k in head}
+    loaded = img.header()
+    compare_metadata(metadata, {k: loaded[k] for k in keys if k in loaded})
     return np.stack(xy, axis=-1), alpha, bbox, display, metadata
 
 
@@ -120,10 +137,8 @@ def evaluate(raw, derivative, reference, args):
     r, rl, r_box, r_disp, mr = reference
     if not (bbox == b_box == r_box and disp == b_disp == r_disp):
         raise ValueError("data/display windows must match exactly")
-    for key in ("chromaticities", "pixelAspectRatio"):
-        values = [m[key] for m in (ma, mb, mr) if key in m]
-        if values and any(not np.allclose(v, values[0], rtol=0, atol=1e-6) for v in values):
-            raise ValueError(f"{key} mismatch")
+    compare_metadata(ma, mb)
+    compare_metadata(ma, mr)
     alpha_diff = np.count_nonzero(al != bl)
     ref_alpha = float(np.mean(np.abs(al - rl), dtype=np.float64))
     # In a premultiplied master preserving zero coverage includes preserving

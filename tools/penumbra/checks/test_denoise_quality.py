@@ -14,12 +14,12 @@ import OpenEXR
 GATE = Path(__file__).with_name("check_denoise_quality.py")
 
 
-def exr(path, rgb, alpha, comment=""):
+def exr(path, rgb, alpha, comment="", **metadata):
     channels = {n: np.ascontiguousarray(rgb[..., i], dtype=np.float32) for i, n in enumerate("RGB")}
     if alpha is not None:
         channels["A"] = np.ascontiguousarray(alpha, dtype=np.float32)
     OpenEXR.File({"type": OpenEXR.scanlineimage, "compression": OpenEXR.ZIP_COMPRESSION,
-                  "comments": comment}, channels, num_threads=1).write(str(path))
+                  "comments": comment, **metadata}, channels, num_threads=1).write(str(path))
 
 
 class GateTests(unittest.TestCase):
@@ -125,6 +125,11 @@ class GateTests(unittest.TestCase):
         dst = self.root / "copy.exr"
         dst.write_bytes(self.filtered.read_bytes())
         return dst
+
+    def test_one_missing_color_declaration_cannot_certify_a_derivative(self):
+        exr(self.filtered, self.clean + self.noise*.03, self.alpha,
+            chromaticities=(.64, .33, .30, .60, .15, .06, .3127, .3290))
+        self.assertIn("metadata presence differs", self.gate(code=2)["input_error"])
 
     def test_flat_reference_is_inconclusive(self):
         plane = np.broadcast_to(np.array([.3, .4, .5], np.float32), self.clean.shape).copy()

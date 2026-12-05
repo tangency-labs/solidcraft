@@ -7,14 +7,47 @@ is not itself counted as flicker. It does not measure optical-flow accuracy.
 """
 import argparse
 import json
+import re
 from pathlib import Path
 
 import numpy as np
 
-from check_denoise_quality import digest, read
+from check_denoise_quality import compare_metadata, digest, read
 
 ROLES = ("raw", "derivative", "reference")
 MAX_FRAMES = 240
+MAX_MANIFEST_BYTES = 1 << 20
+SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate manifest field")
+        result[key] = value
+    return result
+
+
+def read_manifest(path):
+    if not path.is_file():
+        raise ValueError("expected a regular sequence manifest")
+    with path.open("rb") as f:
+        data = f.read(MAX_MANIFEST_BYTES + 1)
+    if len(data) > MAX_MANIFEST_BYTES:
+        raise ValueError("sequence manifest exceeds metadata bound")
+    value = json.loads(data, object_pairs_hook=unique_fields)
+    if type(value) is not dict:
+        raise ValueError("sequence manifest must be an object")
+    return value
+
+
+def frame_source(base, value):
+    if (type(value) is not dict or set(value) != {"path", "sha256"} or
+            type(value["path"]) is not str or not value["path"] or
+            type(value["sha256"]) is not str or not SHA256.fullmatch(value["sha256"])):
+        raise ValueError("malformed frame source")
+    return (base / value["path"]).resolve(), value["sha256"]
 
 
 def transition(previous, current, static_floor, motion_floor, skip=128):
@@ -35,7 +68,7 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
         covered = np.logical_and.reduce([f[j][1][sl] == 1 for f in (previous, current)
                                          for j in (0, 2)])
         still = covered & (norm2 <= static_floor**2)
-        active = covered & (norm2 >= motion_floor**2)
+        active = covered & (np.sqrt(norm2) >= motion_floor)
         # Score exposure/disocclusion at coverage-changing silhouettes.
         # A reference whose coverage is incompatible with the raw capture
         # cannot certify the derivative at that pixel.
@@ -78,22 +111,19 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
 
 
 def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
-    if not (0 <= static_floor < motion_floor < 1 and minimum > 0):
+    if not (0 <= static_floor < motion_floor < 1 and type(minimum) is int and minimum > 0):
         raise ValueError("invalid temporal thresholds")
     base = manifest.parent
-    data = json.loads(manifest.read_text())
-    frames = data["frames"]
+    frames = read_manifest(manifest).get("frames")
     if not (isinstance(frames, list) and 3 <= len(frames) <= MAX_FRAMES):
         raise ValueError("expected 3 to 240 ordered frames")
     history = []
     previous = None
     witnessed_motion = False
     for i, frame in enumerate(frames):
-        if type(frame.get("index")) is not int or frame["index"] != i:
+        if type(frame) is not dict or type(frame.get("index")) is not int or frame["index"] != i:
             raise ValueError("frame indices must be consecutive from zero")
-        pinned = [frame[k] for k in ROLES]
-        paths = [(base / x["path"]).resolve() for x in pinned]
-        hashes = [x["sha256"] for x in pinned]
+        paths, hashes = zip(*(frame_source(base, frame.get(k)) for k in ROLES))
         if len(set(paths)) != 3 or len(set(hashes)) != 3:
             raise ValueError("expected distinct raw, derivative and independent reference")
         if any(digest(p) != h for p, h in zip(paths, hashes)):
@@ -104,11 +134,7 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
         for f in current + (previous or []):
             if f[2:4] != current[0][2:4]:
                 raise ValueError("frame windows differ")
-            if set(f[4]) != set(current[0][4]) or any(
-                not np.allclose(v, current[0][4][k], rtol=0, atol=1e-6)
-                for k, v in f[4].items()
-            ):
-                raise ValueError("frame color or pixel aspect metadata differs")
+            compare_metadata(current[0][4], f[4])
             if np.any((f[1] == 0) & np.any(f[0] != 0, axis=-1)):
                 raise ValueError("RGB leaks into zero coverage")
         if not np.array_equal(current[0][1], current[1][1]):
@@ -143,10 +169,10 @@ def main():
     p.add_argument("manifest", type=Path)
     try:
         result = gate(p.parse_args().manifest)
-    except (ValueError, KeyError, TypeError, OSError, RuntimeError) as e:
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError, RecursionError) as e:
         print(json.dumps({"input_error": str(e), "accepted": False}))
         return 2
-    print(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2, allow_nan=False))
     return 0 if result["accepted"] else 1
 
 

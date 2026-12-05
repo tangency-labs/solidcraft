@@ -7,7 +7,7 @@ import unittest
 import numpy as np
 
 from check_denoise_quality import digest
-from check_denoise_temporal import gate, ROLES
+from check_denoise_temporal import gate, ROLES, MAX_MANIFEST_BYTES
 from test_denoise_quality import exr
 
 
@@ -108,6 +108,21 @@ class TemporalTests(unittest.TestCase):
             self.assertGreater(x["reference_coverage_edge_pixels"], 16)
             self.assertEqual(x["coverage_edge_pixels"], 0)
             self.assertFalse(x["coverage_edge_pass"])
+
+    def test_invalid_frame_receipts_fail_before_decoding(self):
+        m = self.root / "malformed.json"
+        cases = [
+            ('{"frames":[],"frames":null}', "duplicate manifest field"),
+            ('{"frames":[null,null,null]}', "frame indices"),
+            ('{"frames":[{"index":0,"raw":{"path":"x","sha256":"not a hash"}},0,0]}',
+             "malformed frame source"),
+            (' ' * (MAX_MANIFEST_BYTES + 1), "metadata bound"),
+        ]
+        for data, error in cases:
+            with self.subTest(error=error):
+                m.write_text(data)
+                with self.assertRaisesRegex(ValueError, error):
+                    gate(m)
 
     def test_changed_alpha_and_content_are_refused(self):
         with self.assertRaisesRegex(ValueError, "alpha"):
