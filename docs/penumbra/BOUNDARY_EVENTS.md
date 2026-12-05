@@ -197,3 +197,23 @@ The control with a perpendicular offset is retained only when the
 nonzero origin radius is included. This is not a calibration of
 production BVH/node bounds or a claim that the path is already integrated.
 The separate llvmpipe 25.0.7 software Vulkan run matched every aggregate and bound check.
+
+### Precision queue and nearest-event arbitration
+
+The reference arbiter in `candidate_queue.py` is deliberately separate from
+the box and triangle tests. Among conservative candidates, a certified
+positive hit contributes an upper travel bound. A different candidate can
+be dropped only when its proven lower bound is **strictly** beyond that
+upper bound. Exact equality and unavailable bounds reach precision
+arbitration. A single certified hit can take the fast route only when
+every other candidate was certified absent or strictly farther. The same
+rules retain a third independent surface and don't infer a bond from equal
+distance. A full precision queue is reported explicitly, never treated as
+a miss or filled with an invented representative hit.
+
+Twenty-eight reference tests now include 1,100 deterministic multi-candidate
+sets compared against exhaustive exact first events with reversed candidate
+order, plus explicit equal-distance seams, bonded/refused contacts, unknown
+lower bounds, malformed records and queue overflow. This describes the
+required semantics of a future native precision queue, not its capacity,
+memory layout, traversal integration or performance.
