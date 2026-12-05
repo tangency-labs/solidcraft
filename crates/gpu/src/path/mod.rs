@@ -1092,6 +1092,12 @@ struct Task {
     uniform: wgpu::Buffer,
     accumulation: wgpu::Buffer,
     pages: Vec<image_pages::FilmPage>,
+    /// Pages whose first dispatch has run under error scopes (see [`Task::dispatch`]).
+    validated_pages: Vec<bool>,
+    /// Whether a sample batch has run under error scopes.
+    validated_batch: bool,
+    #[cfg(test)]
+    scoped_submissions: u32,
     page_layout: image_pages::Layout,
     failures: wgpu::Buffer,
     readback: wgpu::Buffer,
@@ -1374,6 +1380,10 @@ impl Task {
             cancel,
             uniform,
             accumulation,
+            validated_pages: vec![false; pages.len()],
+            validated_batch: false,
+            #[cfg(test)]
+            scoped_submissions: 0,
             pages,
             page_layout,
             failures,
@@ -1597,6 +1607,7 @@ impl Task {
         }
         let dispatch_started = Instant::now();
         let pixels = self.request.width * self.request.height;
+        let page_index = (self.offset / self.page_layout.max_core_pixels()) as usize;
         let page = self.current_page()?;
         let remaining = page
             .start
@@ -1609,11 +1620,12 @@ impl Task {
         let count = self.dispatch_budget.count(remaining).min(tile_limit).min(self.context.warm.max(dispatch::Kind::Path));
         let context = &self.context;
         self.write_parameters(count, |_| Ok(()))?;
-        // Resources and pipelines are fixed for the job, so any validation failure of a
-        // dispatch shows on the first tile of a pass. Later tiles skip the error scopes
-        // (three pushes and pops each); an uncaptured error still retires the executor,
-        // which `wait` reports.
-        let scopes = (self.offset == 0).then(|| scopes(&context.device));
+        // Resources and pipelines are fixed for the job, and each film page has its own bind group,
+        // so any validation failure of a dispatch shows on the first tile that runs on a page.
+        // That one carries the error scopes (three pushes and pops); later tiles and samples skip
+        // them, and an uncaptured error still retires the executor, which `wait` reports.
+        let scoped = !self.validated_pages.get(page_index).copied().unwrap_or(false);
+        let scopes = scoped.then(|| scopes(&context.device));
         let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("path tile") });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("path tile"), timestamp_writes: None });
@@ -1630,6 +1642,13 @@ impl Task {
         let submission = context.queue.submit([encoder.finish()]);
         if let Some(scopes) = scopes {
             checked(scopes)?;
+            if let Some(validated) = self.validated_pages.get_mut(page_index) {
+                *validated = true;
+            }
+            #[cfg(test)]
+            {
+                self.scoped_submissions += 1;
+            }
         }
         context.wait(submission, TIMEOUT)?;
         let elapsed = dispatch_started.elapsed();
@@ -1704,7 +1723,9 @@ impl Task {
         self.sample = first;
         encoded?;
         let context = self.context.clone();
-        let scopes = scopes(&context.device);
+        // The first batch of the job validates its staging buffer and parameter copies; the
+        // resources are the same afterwards.
+        let scopes = (!self.validated_batch).then(|| scopes(&context.device));
         let staging = match &self.batch_parameters {
             Some(buffer) => buffer.clone(),
             None => {
@@ -1737,7 +1758,14 @@ impl Task {
             }
         }
         let submission = context.queue.submit([encoder.finish()]);
-        checked(scopes)?;
+        if let Some(scopes) = scopes {
+            checked(scopes)?;
+            self.validated_batch = true;
+            #[cfg(test)]
+            {
+                self.scoped_submissions += 1;
+            }
+        }
         context.wait(submission, TIMEOUT)?;
         let elapsed = started.elapsed();
         self.dispatch_budget.observe(pixels.saturating_mul(samples), elapsed);

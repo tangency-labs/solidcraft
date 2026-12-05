@@ -8558,3 +8558,28 @@ fn sample_batching_benchmark() {
         }
     }
 }
+
+/// Every film page is dispatched under error scopes once, its first time, and never again: a
+/// paged film validates its later pages too, and a sample costs no scope push or pop.
+#[test]
+fn error_scopes_cover_each_film_page_once_per_job() {
+    let Some(executor) = executor() else { return };
+    let scene = sphere(white());
+    let image = request(40);
+    let options = JobOptions { samples: 5, max_depth: 2, seed: 3, ..Default::default() };
+    let mut paged =
+        Task::new_with_page_rows(executor.context.clone(), scene.clone(), image.clone(), options, CancelToken::default(), Some(16)).unwrap();
+    assert_eq!(paged.pages.len(), 3);
+    for _ in 0..options.samples {
+        paged.complete_sample().unwrap();
+    }
+    assert_eq!(paged.scoped_submissions, 3, "one scoped dispatch per page, none per sample");
+    assert!(paged.validated_pages.iter().all(|&validated| validated));
+
+    let mut single = Task::new(executor.context.clone(), scene, image, options, CancelToken::default()).unwrap();
+    single.complete_sample().unwrap();
+    while single.sample < options.samples {
+        single.dispatch_batch(MAX_BATCH_SAMPLES).unwrap();
+    }
+    assert_eq!(single.scoped_submissions, 2, "the first dispatch and the first batch, then nothing");
+}
