@@ -4,6 +4,9 @@ use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{self, Container, Edge, Surface};
 use egui::{Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
+use solidcraft_engine::cmd::state::{self, COMPONENT_COLORS, StateOverlay, command_state, ribbon_pressed};
+#[cfg(test)]
+use solidcraft_engine::cmd::state::{PERSISTENT_COMMANDS, persistent_command};
 
 use crate::ribbon::{self, BUTTON_MIN_WIDTH, ButtonSize, GROUP_HEIGHT, ICON_GROUP_HEIGHT};
 use crate::{SolveApp, app_bar};
@@ -123,23 +126,17 @@ fn open_window(app: &SolveApp, id: &str) -> Option<&'static OpenWindow> {
     OPEN_WINDOWS.iter().find(|w| w.commands.contains(&id) && (w.open)(app))
 }
 
-/// Whether command `id`'s tool, dialog or window is open now. Several can be: the tool or
-/// command dialog, and each window of [`OPEN_WINDOWS`] beside it.
-fn command_open(app: &SolveApp, id: &str) -> bool {
-    running_command(app).as_deref() == Some(id) || open_window(app, id).is_some()
+fn state_overlay(app: &SolveApp) -> StateOverlay {
+    StateOverlay {
+        running: running_command(app),
+        open: OPEN_WINDOWS.iter().filter(|w| (w.open)(app)).flat_map(|w| w.commands.iter().map(|id| (*id).to_owned())).collect(),
+    }
 }
 
-/// Whether the toolbar shows command `id` pressed: its tool, dialog or window is open, or it
-/// turned on the view analysis on now (one at a time, `Session::active_analysis`), its tool
-/// running or not.
+/// Query the engine with the same live facts supplied to the ribbon.
+#[cfg(test)]
 pub(crate) fn shows_pressed(app: &SolveApp, id: &str) -> bool {
-    command_open(app, id) || app.session.active_analysis() == Some(id)
-}
-
-/// [`shows_pressed`] for a ribbon button: a command with a persistent effect is pressed only while
-/// its tool runs, since `persistent_ribbon_pressed` alone decides how its effect is shown.
-fn ribbon_shows_pressed(app: &SolveApp, id: &str) -> bool {
-    if persistent_available(app, id) { running_command(app).as_deref() == Some(id) } else { shows_pressed(app, id) }
+    command_state(&app.session, &state_overlay(app), id).pressed
 }
 
 /// An application-bar chip for something on offer (Update) at the right of `span` (the bar's free
@@ -1274,38 +1271,14 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
     app.set_localized_status(line, false);
 }
 
-/// Commands opt into persistent presentation; the engine status list remains the only truth.
-const PERSISTENT_COMMANDS: &[&str] = &[
-    "inspect.accessibility",
-    "inspect.continuity",
-    "inspect.curvature_map",
-    "inspect.draft",
-    "inspect.environment_map",
-    "inspect.section",
-    "inspect.thickness",
-    "inspect.zebra",
-];
-
-/// Component Colors is a plain on/off display setting: it shows pressed like the effects above,
-/// but is no status item (nothing to clear with Esc), so it stays out of the list.
-const COMPONENT_COLORS: &str = "inspect.colored_components";
-
-fn persistent_command(id: &str) -> bool {
-    PERSISTENT_COMMANDS.contains(&id) || id == COMPONENT_COLORS
-}
-
 fn persistent_available(app: &SolveApp, id: &str) -> bool {
-    persistent_command(id) && (id != "inspect.section" || app.preferences.viewport_section_status)
+    state::persistent_available(id, app.preferences.viewport_section_status)
 }
 
 pub(crate) fn persistent_pressed(app: &SolveApp, id: &str) -> bool {
     app.preferences.persistent_ribbon_pressed
         && persistent_available(app, id)
-        && if id == COMPONENT_COLORS {
-            app.session.colored_components.is_some()
-        } else {
-            app.session.status_items().iter().any(|item| item.command == id)
-        }
+        && command_state(&app.session, &StateOverlay::default(), id).checked == Some(true)
 }
 
 /// The text a ribbon button's width is measured from. A command's is its own label, as the
@@ -1503,15 +1476,11 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
     clicked
 }
 
-pub(crate) fn shell_layout(app: &SolveApp) -> crate::ui_kit::LayoutMode {
-    if crate::render_workspace::active(app) { crate::ui_kit::LayoutMode::Floating } else { app.ui.layout }
-}
-
 pub(crate) fn shell_cards(app: &SolveApp, available: Rect) -> crate::ui_kit::Cards {
     if crate::render_workspace::active(app) {
-        crate::ui_kit::StageBar::cards(available)
+        crate::ui_kit::StageBar::cards(available, app.ui.layout)
     } else {
-        crate::ui_kit::Cards::new(available, shell_layout(app), reserved_height(app), WORKSPACE_WIDTH)
+        crate::ui_kit::Cards::new(available, app.ui.layout, reserved_height(app), WORKSPACE_WIDTH)
     }
 }
 
@@ -1559,15 +1528,23 @@ pub(crate) fn pop_out_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, content: Rec
     }
     crate::workspace::sync_context(app);
     let t = Tokens::get();
-    let layout = shell_layout(app);
+    let layout = app.ui.layout;
     let floating = Container::for_layout(layout, Surface::Panel).floating();
-    let height = ribbon_height(app.preferences.ribbon_labels);
-    let margin = Container::for_layout(layout, Surface::Chrome).gap();
+    let render = crate::render_workspace::active(app);
+    let (height, margin) = if render {
+        (crate::ui_kit::StageBar::HEIGHT, crate::ui_kit::StageBar::gap(layout))
+    } else {
+        (ribbon_height(app.preferences.ribbon_labels), Container::for_layout(layout, Surface::Chrome).gap())
+    };
     let top = reveal_top.unwrap_or(content.top());
     let slide = (height + 2.0 * margin) * (1.0 - fraction);
     let available = Rect::from_min_max(egui::pos2(content.left(), top - slide), content.right_bottom());
-    let cards = crate::ui_kit::Cards::new(available, layout, height, WORKSPACE_WIDTH);
-    let r = if floating {
+    let cards = if render {
+        crate::ui_kit::StageBar::cards(available, layout)
+    } else {
+        crate::ui_kit::Cards::new(available, layout, height, WORKSPACE_WIDTH)
+    };
+    let r = if floating || render {
         Rect::from_min_max(cards.workspace.min, cards.ribbon.max)
     } else {
         Rect::from_min_size(available.min, vec2(content.width(), height))
@@ -1606,23 +1583,24 @@ pub(crate) fn pop_out_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, content: Rec
 pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     crate::workspace::sync_context(app);
-    let layout = shell_layout(app);
+    let layout = app.ui.layout;
     let floating = Container::for_layout(layout, Surface::Panel).floating();
+    let use_card_bounds = floating || crate::render_workspace::active(app);
     let folded = tabs_only(app);
     if !folded {
         app.ui.ribbon_open = false;
     }
     let available = ui.available_rect_before_wrap();
     let cards = shell_cards(app, available);
-    let height = if floating { cards.bottom - available.top() } else { reserved_height(app) };
+    let height = if use_card_bounds { cards.bottom - available.top() } else { reserved_height(app) };
     let fill = if floating { Color32::TRANSPARENT } else { t.toolbar };
     let host = Container::for_layout(layout, Surface::Chrome);
     let ribbon = host.edge("sc_toolbar", Edge::Top);
     let frame = host.edge_frame(fill);
     let mut tab_click = None;
     let chrome = host.show_edge(ui, ribbon.exact_size(height).show_separator_line(false), frame, |ui| {
-        let r = if floating { Rect::from_min_max(cards.workspace.min, cards.ribbon.max) } else { frame.outer_rect(ui.max_rect()) };
-        let ws = if floating { cards.workspace } else { Rect::from_min_size(r.left_top(), vec2(WORKSPACE_WIDTH, height - 1.0)) };
+        let r = if use_card_bounds { Rect::from_min_max(cards.workspace.min, cards.ribbon.max) } else { frame.outer_rect(ui.max_rect()) };
+        let ws = if use_card_bounds { cards.workspace } else { Rect::from_min_size(r.left_top(), vec2(WORKSPACE_WIDTH, height - 1.0)) };
         tab_click = ribbon_contents(app, ui, RibbonShape { floating, cards, r, ws, folded });
     });
     if floating {
@@ -1644,7 +1622,7 @@ pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// Escape is pressed or the open tab is clicked again (#10112).
 fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: Rect) {
     let t = Tokens::get();
-    let layout = shell_layout(app);
+    let layout = app.ui.layout;
     let floating = Container::for_layout(layout, Surface::Panel).floating();
     let full = ribbon_height(app.preferences.ribbon_labels);
     let cards = crate::ui_kit::Cards::new(available, layout, full, WORKSPACE_WIDTH);
@@ -1774,7 +1752,8 @@ struct RibbonPanels {
 }
 
 impl RibbonPanels {
-    fn new(app: &SolveApp, ui: &egui::Ui, tab: &str, lists: &[PanelList], painter: &egui::Painter, running: Option<String>) -> Self {
+    fn new(app: &SolveApp, ui: &egui::Ui, tab: &str, lists: &[PanelList], painter: &egui::Painter) -> Self {
+        let overlay = state_overlay(app);
         let labels = app.preferences.ribbon_labels;
         let open_menu = ui.ctx().data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open")));
         let panels = lists
@@ -1808,7 +1787,8 @@ impl RibbonPanels {
                         icon: if selected.id == "sketch.finish" { "finish" } else { info.icon },
                         size,
                         enabled: can_start(app, selected),
-                        pressed: ribbon_shows_pressed(app, selected.id) && !(persistent && app.preferences.persistent_ribbon_pressed),
+                        pressed: ribbon_pressed(&app.session, &overlay, selected.id, app.preferences.viewport_section_status)
+                            && !(persistent && app.preferences.persistent_ribbon_pressed),
                         // The buttons that leave the sketch or the edit never show pressed; a
                         // tool pinned into their group does.
                         exit: finish
@@ -1839,7 +1819,7 @@ impl RibbonPanels {
                         icon: info.icon,
                         size: ButtonSize { width: 0.0, min_width: 0.0 },
                         enabled: can_start(app, c),
-                        pressed: ribbon_shows_pressed(app, c.id),
+                        pressed: ribbon_pressed(&app.session, &overlay, c.id, app.preferences.viewport_section_status),
                         exit: false,
                         persistent: false,
                         disabled: info.disabled_reason,
@@ -1852,8 +1832,7 @@ impl RibbonPanels {
                     .into_iter()
                     .map(|c| {
                         let info = crate::render_workspace::interactive_command_info(app, c);
-                        let checked =
-                            (persistent_available(app, c.id) && app.preferences.persistent_ribbon_pressed).then(|| persistent_pressed(app, c.id));
+                        let checked = info.state.checked.filter(|_| persistent_available(app, c.id) && app.preferences.persistent_ribbon_pressed);
                         let mut item = ui_kit::Item::action(c.id, info.label, info.icon)
                             .key(&crate::keymap::display_starting(app, c.id).unwrap_or_default())
                             .on_if(can_start(app, c));
@@ -1909,7 +1888,7 @@ impl RibbonPanels {
             panels,
             plugins,
             exit,
-            running: if app.preferences.ribbon_reveal { running } else { None },
+            running: if app.preferences.ribbon_reveal { overlay.running } else { None },
             small_icons: app.preferences.ribbon_small_icons,
         }
     }
@@ -2065,7 +2044,7 @@ type PanelList = (&'static str, Vec<&'static solidcraft_engine::CommandSpec>, Ve
 /// One pass of the ribbon in `shape`. Returns `Some(already shown)` when a tab was clicked.
 fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) -> Option<bool> {
     let t = Tokens::get();
-    let layout = shell_layout(app);
+    let layout = app.ui.layout;
     let host = Container::for_layout(layout, Surface::Chrome);
     let labels = app.preferences.ribbon_labels;
     let group_height = if labels { GROUP_HEIGHT } else { ICON_GROUP_HEIGHT };
@@ -2150,8 +2129,6 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         }
         // Panels.
         let tab = app.ui.tab.clone();
-        // The command whose tool or dialog is open right now, shown pressed in the toolbar.
-        let running = running_command(app);
         // The command the search points out (#7287): a preview while a result is hovered, or the
         // short pulse after starting one.
         let now = ui.input(|i| i.time);
@@ -2209,7 +2186,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             ribbon::text(ui, at, tr!(app, "ui.toolbar_tabs_hidden"), t.font_body, t.text_dim, false);
             crate::scenario::publish_handle("ribbon:tabs_hidden", at);
         }
-        let panels = RibbonPanels::new(app, ui, &tab, &lists, &painter, running.clone());
+        let panels = RibbonPanels::new(app, ui, &tab, &lists, &painter);
         let more_tip = solidcraft_ui_text::tr_label("More toolbar panels");
         let accent = crate::workspace::tab_accent(&t, &tab);
         let mut row = panels.row(accent, labels, reveal.as_ref().map(|r| ribbon::Reveal { id: r.id, preview: r.preview, strength: pulse }), more_tip);
@@ -2601,18 +2578,14 @@ struct RowData {
     hint: bool,
 }
 
-fn dropdown_checkable(app: &SolveApp, id: &str) -> bool {
-    id == "view.shots_strip" || (persistent_available(app, id) && app.preferences.persistent_ribbon_pressed)
-}
-
 impl RowData {
     fn new(app: &SolveApp, c: &'static solidcraft_engine::CommandSpec) -> Self {
         let info = crate::render_workspace::interactive_command_info(app, c);
         let label = app.tr_command(c.id, info.label).to_string();
         let checked = if c.id == "view.shots_strip" {
-            Some(app.preferences.render_shots_strip)
+            command_state(&app.session, &state_overlay(app), c.id).checked
         } else {
-            dropdown_checkable(app, c.id).then(|| persistent_pressed(app, c.id))
+            info.state.checked.filter(|_| persistent_available(app, c.id) && app.preferences.persistent_ribbon_pressed)
         };
         let shortcut = crate::keymap::display_starting(app, c.id).unwrap_or_default();
         // A disabled row says why; a documented command also shows its help (#2758).
@@ -6359,7 +6332,7 @@ mod app_bar_tests {
         let examine = |h: &crate::scenario::Harness| {
             let mut result = None;
             crate::test_support::frame(&h.ctx, egui::RawInput::default(), |ui| {
-                let data = RibbonPanels::new(&h.app, ui, "MODEL", &[], ui.painter(), None);
+                let data = RibbonPanels::new(&h.app, ui, "MODEL", &[], ui.painter());
                 let plugin = data.plugins.as_ref().expect("plugins stay accessible on the Model tab");
                 result = Some((
                     plugin.buttons.iter().map(|b| b.id.clone()).collect::<Vec<_>>(),
@@ -8099,6 +8072,41 @@ mod fill_width_tests {
     }
 
     #[test]
+    fn pop_out_render_stage_bar_follows_layout_without_reserving_view_bounds() {
+        use crate::ui_kit::LayoutMode;
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        crate::workspace::enter(&mut h.app, "render").unwrap();
+        h.app.shell.cards.clear();
+        let view = Rect::from_min_size(pos2(0.0, 42.0), vec2(900.0, 650.0));
+        let screen = Rect::from_min_max(egui::Pos2::ZERO, view.max);
+        for (layout, gap) in [(LayoutMode::Docked, 0.0), (LayoutMode::Floating, 8.0)] {
+            h.app.ui.layout = layout;
+            for labels in [false, true] {
+                h.app.preferences.ribbon_labels = labels;
+                crate::scenario::clear_handles();
+                h.ctx
+                    .run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        pop_out_ribbon(&mut h.app, ui, view, 1.0, false, None);
+                    })
+                    .drop_without_applying_deltas();
+                let switcher = crate::scenario::rect_of("workspace_switcher").unwrap();
+                let bar = crate::scenario::rect_of("render:stage_bar").unwrap();
+                assert_eq!(switcher.size(), vec2(104.0, 88.0));
+                assert_eq!(switcher.min, view.min + vec2(gap, gap));
+                assert_eq!(bar.top(), switcher.top());
+                assert_eq!(bar.height(), switcher.height());
+                assert_eq!(bar.left(), switcher.right() + gap);
+                assert_eq!(bar.right(), view.right() - gap);
+                assert_eq!(h.app.shell.ribbon_overlay, Some(switcher.union(bar)));
+                assert!(crate::shell::covered(&h.app, bar.center()));
+                assert_eq!(crate::shell::panel_bounds(&h.app, view), view);
+            }
+        }
+    }
+
+    #[test]
     fn toolbar_fills_its_width_from_wide_to_narrow_windows() {
         // Either header layout: the ribbon fits the same way with search in the bar.
         for (sketch, layout) in [false, true].into_iter().flat_map(|s| [(s, HeaderLayout::DESKTOP), (s, HeaderLayout::COMPACT)]) {
@@ -8824,7 +8832,11 @@ mod persistent_ribbon_tests {
             h.app.session.execute("view.status_items", &json!({})).unwrap();
             assert!(h.app.session.execute("inspect.draft", &json!({"pull":[0,0,0]})).is_err());
             assert_eq!(h.app.session.status_items(), before);
-            let panel = if matches!(id, "inspect.draft" | "inspect.accessibility" | "inspect.thickness") { "CHECK" } else { "SURFACE QUALITY" };
+            let panel = if matches!(id, "inspect.draft" | "inspect.accessibility" | "inspect.overhang" | "inspect.thickness") {
+                "CHECK"
+            } else {
+                "SURFACE QUALITY"
+            };
             open_status_menu(&mut h, panel);
             assert_status_menu(&h, id, true, Some(egui::accesskit::Toggled::True));
             assert_eq!(h.app.session.section, cut, "analysis replacement leaves Section independent");

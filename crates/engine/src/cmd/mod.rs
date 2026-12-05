@@ -59,6 +59,7 @@ mod drawing_hardware_callout;
 mod drawing_image;
 mod drawing_model_dimensions;
 mod drawing_note;
+mod drawing_object;
 mod drawing_revision;
 mod drawing_scene;
 mod drawing_sheet;
@@ -85,6 +86,8 @@ pub(crate) use bom::occurrence_bom_type;
 pub(crate) use bom::record_item_numbers;
 pub(crate) use browser::find_kinds;
 pub(crate) use browser::find_text;
+pub use canvas_sketch::PreparedTrace;
+pub use canvas_sketch::TracePlacement;
 pub(crate) use component::follow_expressed_moves;
 pub(crate) use component::path_ids;
 pub(crate) use component::refuse_filled_virtual;
@@ -172,6 +175,7 @@ pub use file::use_import_cache_dir;
 pub use file::use_step_import_store;
 pub use frame::member_section_view;
 pub use frame_end_plate::{end_plate_refusal, end_plate_refusals};
+pub use gears::gear_diameters;
 pub(crate) use inspect::color_param;
 pub use join_pieces::Addition;
 pub use join_pieces::addition;
@@ -236,6 +240,8 @@ mod frame_end_plate;
 mod frame_gusset;
 mod frame_rotate_member;
 mod free_occurrences;
+mod gear_profile;
+mod gears;
 mod generator;
 #[cfg(test)]
 mod generator_tests;
@@ -288,6 +294,8 @@ pub(crate) use measure_shape::Shape;
 pub(crate) use point_cloud::filters as point_cloud_filters;
 pub(crate) use script::step_params;
 #[cfg(test)]
+mod gears_tests;
+#[cfg(test)]
 mod kernel_heal_tests;
 mod package_flatten;
 mod panels;
@@ -328,6 +336,8 @@ pub(crate) use sheet::flat_reply;
 pub(crate) use sheet::fold_points;
 pub(crate) use sheet::fold_position;
 pub(crate) use sheet::fold_stays;
+pub(crate) use sheet::jog_measure;
+pub(crate) use sheet::jog_position;
 pub(crate) use sheet::material_side;
 pub(crate) use sheet::perforation_cut;
 pub(crate) use sheet::perforation_pattern;
@@ -376,6 +386,7 @@ mod sketch_rational;
 pub mod sketch_selection;
 mod sketch_store;
 mod socket_reach;
+pub mod state;
 mod surface;
 mod surface_analysis;
 mod surface_boundary;
@@ -679,13 +690,14 @@ impl CommandSpec {
             shortcut: self.shortcut,
             params: self.params,
             enabled: e.is_ok(),
+            state: state::command_state(s, &state::StateOverlay::default(), self.id),
             disabled_reason: e.err(),
             planned: self.planned,
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct CommandInfo {
     pub id: &'static str,
     pub label: &'static str,
@@ -695,6 +707,7 @@ pub struct CommandInfo {
     pub shortcut: Option<&'static str>,
     pub params: &'static str,
     pub enabled: bool,
+    pub state: state::CommandState,
     pub disabled_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planned: Option<&'static str>,
@@ -807,6 +820,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(motion_simulate::load_case::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());
     v.extend(config::COMMANDS.iter());
+    v.extend(gears::COMMANDS.iter());
     v.extend(parts::COMMANDS.iter());
     v.extend(pulleys::COMMANDS.iter());
     v.extend(shaft_spline::COMMANDS.iter());
@@ -858,6 +872,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_image::COMMANDS.iter());
     v.extend(drawing_hardware_callout::COMMANDS.iter());
     v.extend(drawing_note::COMMANDS.iter());
+    v.extend(drawing_object::COMMANDS.iter());
     v.extend(drawing_symbol::COMMANDS.iter());
     v.extend(drawing_dimension::COMMANDS.iter());
     v.extend(drawing_model_dimensions::COMMANDS.iter());

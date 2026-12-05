@@ -135,10 +135,12 @@ use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_E
 use crate::geom::context::{MarkLock, MarkType};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::line_line_closest_point;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::ObjectRef;
 use crate::geom::solution_array::{SolutionArray, SolutionObject};
+use crate::geom::tol::zone_tol3d;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_drop_lib::p3::DropSolveContext;
@@ -1834,6 +1836,39 @@ impl FilletBrep {
         Ok(())
     }
 
+    /// Whether every point of rail `e`'s curve lies farther from `new_box` (a proved box
+    /// holding the split-off face) than the zone tolerance [`classify_face_point`] allows,
+    /// so that none of its points can be classified as on `new_face`. `false` when the
+    /// curve has no proved box, and then the point is classified as upstream.
+    fn rail_is_apart_from(
+        &self,
+        k: &Kernel,
+        e: EdgeId,
+        target: &Brep,
+        orig_face: FaceId,
+        new_box: &Extent3d,
+    ) -> Result<bool> {
+        // `should_swap_faces` classifies a point of the curve only when the edge has an
+        // interval or a curve classification; without either it classifies the fillet
+        // corner's vertex, which the rail's box says nothing about.
+        let interval = self.brep().edge(e)?.interval;
+        if !(interval.is_init() || interval.has_negative_length())
+            && self.fillet_edge(e)?.curve_class().is_none()
+        {
+            return Ok(false);
+        }
+        let Some(curve) = self.brep().edge(e)?.curve.as_ref() else {
+            return Ok(false);
+        };
+        let rail_box = match curve.certified_bounding_box(k, &curve.natural_interval()) {
+            Ok(Some(b)) => b,
+            Err(error) if error.is_unported_or_cancelled() => return Err(error),
+            Ok(None) | Err(_) => return Ok(false),
+        };
+        let zone = zone_tol3d(k, face2::tolerance(target, orig_face)?);
+        Ok(rail_box.min_distance(new_box) > zone)
+    }
+
     /// `SmFilletEdge::ShouldSwapFaces(pOrigFace, pNewFace)`: whether fillet edge `e`
     /// lies on `new_face` and not `orig_face` (both of `target`), by classifying a
     /// point of it (`sm_ClassifyFacePoint`): its curve at the middle of its interval
@@ -1857,6 +1892,28 @@ impl FilletBrep {
         target: &mut Brep,
         corners: &[FilletCorner],
     ) -> Result<bool> {
+        self.should_swap_faces_apart_from(k, e, orig_face, new_face, target, corners, None)
+    }
+
+    /// [`Self::should_swap_faces`] with a proved box holding `new_face` (grown by its
+    /// tolerances): a rail whose curve lies farther than the classification's zone
+    /// tolerance from it cannot be on `new_face`, so it stays on `orig_face` without
+    /// classifying a point. A saving only; not upstream (#2811).
+    pub(crate) fn should_swap_faces_apart_from(
+        &self,
+        k: &Kernel,
+        e: EdgeId,
+        orig_face: FaceId,
+        new_face: FaceId,
+        target: &mut Brep,
+        corners: &[FilletCorner],
+        new_face_box: Option<&Extent3d>,
+    ) -> Result<bool> {
+        if let Some(new_box) = new_face_box {
+            if self.rail_is_apart_from(k, e, target, orig_face, new_box)? {
+                return Ok(false);
+            }
+        }
         let fe = self.fillet_edge(e)?;
         let interval = self.brep().edge(e)?.interval;
 

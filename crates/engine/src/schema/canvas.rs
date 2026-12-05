@@ -341,11 +341,19 @@ pub struct CanvasToSketchParams {
     #[serde(default)]
     #[schemars(range(min = 0.0, max = 100.0))]
     pub tolerance: Option<f64>,
+    /// Longest working side in pixels, 1 to 40000000. Default: 512. A smaller source is
+    /// never enlarged. Larger values preserve finer details but use more time and memory.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 40000000))]
+    pub resolution: Option<u32>,
     /// Regions traced together with their own colour tolerances. Takes 1 to 64 regions.
     /// Cannot be combined with `at` or `tolerance`.
     #[serde(default)]
     #[schemars(length(min = 1, max = 64))]
     pub regions: Option<Vec<TraceRegion>>,
+    /// Keep small contours when tracing explicit regions. Omitted or false keeps existing filtering.
+    #[serde(default)]
+    pub keep_small_contours: Option<bool>,
 }
 
 fn trace_region_exclusivity(schema: &mut Schema) {

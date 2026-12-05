@@ -816,6 +816,31 @@ pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
     rename_where(s, old, new, is_reference)
 }
 
+/// Render a diagnostic formula with its parameter names replaced. A definition or point
+/// member has additional user text, and an unknown function name is not safe to share.
+pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option<String> {
+    if definition(s).is_some() {
+        return None;
+    }
+    let spans = lex_spans(s).ok()?;
+    let tokens: Vec<_> = spans.iter().map(|(token, _, _)| token.clone()).collect();
+    let mut result = String::with_capacity(s.len());
+    let mut last = 0;
+    for (index, (token, start, end)) in spans.iter().enumerate() {
+        let Tok::Id(name) = token else { continue };
+        if is_member_part(&tokens, index) || (is_call(&tokens, index) && reserved_kind(name) != Some("function")) {
+            return None;
+        }
+        if is_reference(&tokens, index, name) {
+            result.push_str(s.get(last..*start)?);
+            result.push_str(&replace(name));
+            last = *end;
+        }
+    }
+    result.push_str(s.get(last..)?);
+    Some(result)
+}
+
 /// [`rename_reference`] as a build in which `old` was not a unit read the expression: every
 /// `old` that isn't called is renamed (`2 g` was 2 × the parameter `g`). It renames an older
 /// design's parameter named after what is now a unit.

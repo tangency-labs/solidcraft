@@ -1580,6 +1580,11 @@ pub struct GpuImage {
     pub opacity: f32,
 }
 
+/// Texture dimensions are adapter limits, independently of the source image's tracing grid.
+fn canvas_image_bytes_fit([w, h]: [u32; 2], bytes: usize, limit: u32) -> bool {
+    w != 0 && h != 0 && w <= limit && h <= limit && (w as usize).checked_mul(h as usize).and_then(|pixels| pixels.checked_mul(4)) == Some(bytes)
+}
+
 /// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32).
 const IMG_SIZE: usize = 24;
 
@@ -1813,6 +1818,11 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
             [1.0, stripes as f32, width.clamp(0.05, 0.95) as f32, 0.0, direction.x as f32, direction.y as f32, direction.z as f32, 0.0]
         }
         Some(A::Draft { pull, angle }) => [2.0, angle as f32, 0.0, 0.0, pull.x as f32, pull.y as f32, pull.z as f32, 0.0],
+        Some(A::Overhang { direction, angle, plate_level: Some(level) }) => {
+            let (sine, cosine) = angle.to_radians().sin_cos();
+            let uniform = [7.0, sine as f32, cosine as f32, level as f32, direction.x as f32, direction.y as f32, direction.z as f32, 0.0];
+            if uniform.iter().all(|v| v.is_finite()) { uniform } else { [0.0; 8] }
+        }
         Some(A::Curvature { radius }) => [3.0, radius as f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         Some(A::Environment) => [4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         Some(A::Values { low, high }) => [6.0, low as f32, high as f32, 0.0, 0.0, 0.0, 1.0, 0.0],
@@ -1820,7 +1830,7 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
             let (scale, size, eps) = access.map(|m| (m.scale, m.size as f32, 1.5 / m.scale.max(1e-9))).unwrap_or((0.0, 0.0, 0.0));
             [5.0, eps, scale, size, dir.x as f32, dir.y as f32, dir.z as f32, 0.0]
         }
-        None => [0.0; 8],
+        Some(A::Overhang { plate_level: None, .. }) | None => [0.0; 8],
     }
 }
 
@@ -3526,6 +3536,9 @@ pub struct Renderer {
     glass_near: wgpu::RenderPipeline,
     ghost: wgpu::RenderPipeline,
     xray: wgpu::RenderPipeline,
+    /// A preview's opaque faces again, over the x-ray highlights, where they are nearest (depth
+    /// test ≤ against their own depth, no depth write).
+    preview_over: wgpu::RenderPipeline,
     line: wgpu::RenderPipeline,
     /// Lines behind the model (depth test >).
     line_hidden: wgpu::RenderPipeline,
@@ -4522,6 +4535,7 @@ impl Renderer {
                 marks(TriSource::Planned),
                 solid("sc_tris_instanced", "fs_solid", None, opaque(), TriSource::Instanced),
                 marks(TriSource::Instanced),
+                solid("sc_preview_over", "fs_solid", None, pushed(wgpu::CompareFunction::LessEqual, false, FACE_BIAS), TriSource::Built),
             )
         };
         let caps = || (cap(TriSource::Built), cap(TriSource::Planned), cap(TriSource::Instanced));
@@ -4660,7 +4674,7 @@ impl Renderer {
             let blits = jobs.spawn(blits);
             let resets = jobs.spawn(resets);
             let studio = jobs.spawn(crate::environment::tables);
-            let (tri, tri_marks, tri_planned, planned_marks, tri_instanced, instanced_marks) = tris.join();
+            let (tri, tri_marks, tri_planned, planned_marks, tri_instanced, instanced_marks, preview_over) = tris.join();
             let (tri_cap, planned_cap, instanced_cap) = caps.join();
             let (tri_instanced_flat, flat_marks) = flat.join();
             let (tri_hl_hover, tri_hl_hover_built, tri_hl_hover_instanced, tri_hl_hover_instanced_flat) = hover.join();
@@ -4815,6 +4829,7 @@ impl Renderer {
                 glass_near,
                 ghost,
                 xray,
+                preview_over,
                 line,
                 line_hidden,
                 edge_pipes,
@@ -5572,7 +5587,7 @@ impl Renderer {
         res.quads.clear();
         for img in &cb.images {
             let [w, h] = img.size;
-            if w == 0 || h == 0 || img.rgba.len() != (w as usize) * (h as usize) * 4 {
+            if !canvas_image_bytes_fit(img.size, img.rgba.len(), device.limits().max_texture_dimension_2d) {
                 continue;
             }
             if res.textures.get(&img.id).is_none_or(|t| t.0 != img.version) {
@@ -6186,6 +6201,14 @@ impl Renderer {
         lines(pass, &res.overlay, &sk.overlays);
         pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
         lines(pass, &res.overlay, &h.overlays);
+        // A picked profile or face x-rayed through the bodies covering it is not drawn over the
+        // preview grown from it: the preview's faces again where they are nearest, then its edges.
+        if h.xray.is_some() && (pv.tris.is_some() || pv.open_tris.is_some()) {
+            pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+            tris(pass, &res.preview_over, &pv.tris);
+            tris(pass, &res.preview_over, &pv.open_tris);
+            lines(pass, &res.line, &pv.lines);
+        }
     }
 
     /// The model's see-through surfaces into the order-independent transparency's targets, then
@@ -7677,6 +7700,16 @@ mod tests {
         assert!(placed_box_in_view(&super::motions::after(&motions.of(3), &placement), &near, &vp), "the placement moved into the view");
     }
 
+    #[test]
+    fn canvas_images_obey_device_dimensions_and_checked_byte_counts() {
+        assert!(super::canvas_image_bytes_fit([4, 2], 32, 4));
+        assert!(!super::canvas_image_bytes_fit([5, 1], 20, 4));
+        assert!(!super::canvas_image_bytes_fit([1, 5], 20, 4));
+        assert!(!super::canvas_image_bytes_fit([0, 1], 0, 4));
+        assert!(!super::canvas_image_bytes_fit([4, 2], 31, 4));
+        assert!(!super::canvas_image_bytes_fit([u32::MAX, u32::MAX], usize::MAX, u32::MAX));
+    }
+
     fn image(version: u64) -> super::GpuImage {
         super::GpuImage { id: 1, version, size: [2, 2], rgba: std::sync::Arc::new(vec![0; 16]), corners: [[0.0; 3]; 4], opacity: 1.0 }
     }
@@ -8073,6 +8106,65 @@ mod glass_tests {
         assert_ne!(middle_pixel(scene(1.5, 0.0, true), false), Some(red), "no hidden marker where it is seen");
     }
 
+    /// A picked profile drawn through the bodies covering it (x-ray) shows over a body in front
+    /// of it, but not over the preview of the feature grown from it: there the preview's own
+    /// face is drawn, as it is with nothing picked. Skipped without a GPU.
+    #[test]
+    fn an_x_rayed_pick_shows_through_a_body_but_not_over_the_preview() {
+        let square = |sc: &mut GpuScene, z: f32, colour: [u8; 4], xray: bool| {
+            let c = sc.color(colour);
+            let at = |x: f32, y: f32| [x, y, z];
+            for t in [[at(-9.0, -9.0), at(9.0, -9.0), at(9.0, 9.0)], [at(-9.0, -9.0), at(9.0, 9.0), at(-9.0, 9.0)]] {
+                for p in t {
+                    if xray {
+                        sc.xray_tri(p, [0.0, 0.0, 1.0], c);
+                    } else {
+                        sc.tri(p, [0.0, 0.0, 1.0], c);
+                    }
+                }
+            }
+        };
+        // The body the profile lies on, at z 0 (the eye looks down from +z), and a body covering
+        // everything at z 10.
+        let model = |cover: bool| {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.0, [128, 128, 128, 255], false);
+            if cover {
+                square(&mut sc, 10.0, [128, 128, 128, 255], false);
+            }
+            sc
+        };
+        // The picked profile, x-rayed, just above the face it lies on.
+        let pick = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.1, [255, 128, 0, 160], true);
+            Some(sc)
+        };
+        // The preview's top face, 5 mm up.
+        let preview = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 5.0, [0, 0, 255, 255], false);
+            Some(sc)
+        };
+        // With order-independent transparency and without.
+        for oit in [false, true] {
+            let pixel = |cover: bool, [highlight, pv]: [Option<GpuScene>; 2]| {
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model(cover), GpuScene::default(), [highlight, pv], oit, 1, [0.0; 4])
+            };
+            let Some(preview_alone) = pixel(false, [None, preview()]) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            assert_eq!(pixel(false, [pick(), preview()]), Some(preview_alone), "the preview covers the pick it grows from (oit {oit})");
+            assert_ne!(
+                pixel(true, [pick(), preview()]),
+                pixel(true, [None, preview()]),
+                "a body in front of both still shows the pick through it (oit {oit})"
+            );
+            assert_ne!(pixel(false, [pick(), None]), pixel(false, [None, None]), "with no preview the pick shows as before (oit {oit})");
+        }
+    }
+
     /// A flat colour comes out as the same bytes whether the window's surface is sRGB or not,
     /// near black too: the shader decodes for an sRGB surface with sRGB's straight segment, which
     /// the surface's encoding then undoes. Without that segment, 1/255 showed as 13/255.
@@ -8252,6 +8344,21 @@ mod glass_tests {
         samples: u32,
         clip: [f32; 4],
     ) -> Option<[u8; 4]> {
+        middle_pixel_with_layers(format, depth_override, scene, sketch, [None, None], oit, samples, clip)
+    }
+
+    /// [`middle_pixel_on_depth`] with a highlight scene and a preview scene (`[highlight, preview]`).
+    #[allow(clippy::too_many_arguments)]
+    fn middle_pixel_with_layers(
+        format: wgpu::TextureFormat,
+        depth_override: Option<wgpu::TextureFormat>,
+        scene: GpuScene,
+        sketch: GpuScene,
+        [highlight, preview]: [Option<GpuScene>; 2],
+        oit: bool,
+        samples: u32,
+        clip: [f32; 4],
+    ) -> Option<[u8; 4]> {
         const SIZE: u32 = 64;
         let (_, device, queue) = crate::open_headless(crate::test_env::policy()).ok()?;
         let depth = depth_override.unwrap_or_else(|| crate::depth_format(&device, true));
@@ -8260,7 +8367,6 @@ mod glass_tests {
         if !oit {
             r.oit = None;
         }
-        let none = || Arc::new(Mutex::new(None));
         let frame = Frame {
             hover_body: None,
             product_lights: None,
@@ -8270,10 +8376,10 @@ mod glass_tests {
             slot: Arc::new(Mutex::new(Some(scene))),
             sketch_key: 2,
             sketch_slot: Arc::new(Mutex::new(Some(sketch))),
-            hl_key: 0,
-            hl_slot: none(),
-            pv_key: 0,
-            pv_slot: none(),
+            hl_key: if highlight.is_some() { 3 } else { 0 },
+            hl_slot: Arc::new(Mutex::new(highlight)),
+            pv_key: if preview.is_some() { 4 } else { 0 },
+            pv_slot: Arc::new(Mutex::new(preview)),
             pv_hide: false,
             preview_bounds: None,
             view_proj: [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]],
