@@ -298,7 +298,7 @@ use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::corner::CornerDefinition;
 use crate::surface::procedural_blend::exact::ExactRound;
 use crate::surface::procedural_blend::{
-    BlendRef, KeptDefinition, NetScope, ProceduralBlend, PROCEDURAL_BLEND_TYPE,
+    BlendRef, KeptDefinition, ProceduralBlend, PROCEDURAL_BLEND_TYPE,
 };
 use crate::surface::procedural_sweep::{DefinitionRef, ProceduralSweep, SweepRef};
 use crate::surface::sphere::Sphere;
@@ -2441,7 +2441,9 @@ impl Surface {
             }
             // SmProceduralBlend::Evaluate writes its array only once it succeeds
             SurfaceKind::ProceduralBlend(s) => {
-                if NetScope::is_active(k) {
+                // (the net where it answers the scope, as `ProceduralBlend::evaluate` takes it:
+                // a scope asking for a tolerance below the net's bound is answered by S)
+                if s.net_answers(k) {
                     s.net()
                         .evaluate_ignoring_status(uv, highest_u_deriv, highest_v_deriv, flags)
                 } else if flags.only_upper_half && highest_u_deriv != highest_v_deriv {
