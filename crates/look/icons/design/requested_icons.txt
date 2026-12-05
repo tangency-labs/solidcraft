@@ -159,6 +159,7 @@ emboss	false
 end_cap	false
 end_cap_inward	false
 end_cap_outward	false
+end_plate	false
 environment_map	false
 equation_curve	false
 eraser	false
@@ -212,6 +213,7 @@ intersection_curve	false
 iso_analysis	false
 iso_curve	false
 isolate	false
+jog	false
 joint	false
 joint_origin	false
 kofi	false
@@ -241,6 +243,7 @@ offset_face	false
 open	false
 orbit	false
 origin	false
+overhang_analysis	false
 pan	false
 panel_dock_bottom	false
 panel_dock_left	false

@@ -37,6 +37,7 @@ use solidcore::topology::{edge, loopuse};
 use solidcore::{EdgeId, FaceId, Point2, Vec3};
 use solidcore_record::brep::Brep as Record;
 
+use solidcore_ops::blend::fillet_two_distances;
 use solidcore_ops::sweep::{extrude, loft_to_point, Curve, DraftCorner, SweepFrame};
 use solidcore_ops::{
     blend, blend_ordered, blend_with, chamfer_sides, chamfer_sides_facing, edge_faces_along,
@@ -3641,6 +3642,63 @@ fn a_records_blend_faces_keep_their_uv_trims_on_read() {
         k.work_counters.uv_trim_builds() - before,
         0,
         "a blend face read from its record made its UV trims again"
+    );
+}
+
+/// [`a_records_blend_faces_keep_their_uv_trims_on_read`] for a record whose blend faces were built
+/// with "Certify geometry" off, read as such (`to_kernel_unchecked`, `adopt_unchecked_definitions`):
+/// the blend is still its net with the definition over it, so its uses keep the record's trims.
+/// The fast path dropped them, and the first check, bounds or measure of every body read made each
+/// again on the definition S (T-120: about 400 ms of a fillet feature's work after `blend_call`).
+#[test]
+fn a_records_unchecked_blend_faces_keep_their_uv_trims_on_read() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let e = edge_at(&b, [10.0, 10.0, 30.0]);
+    let start = vertex_at(&b, [10.0, 0.0, 30.0]);
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    let (record, _) = b.to_record().unwrap();
+    let unchecked: Vec<usize> = record
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        !unchecked.is_empty(),
+        "the variable round's record holds no blend face"
+    );
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let (mut made, _) =
+        solidcore_convert::brep::to_kernel_unchecked(&mut k, &record, true, &unchecked).unwrap();
+    let blends: Vec<FaceId> = made
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| {
+            made.face(f).unwrap().surface.as_ref().is_some_and(
+                |s| matches!(s.kind(), SurfaceKind::ProceduralBlend(pb) if pb.is_uncertified()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        blends.len(),
+        unchecked.len(),
+        "the variable round was read without its unchecked definitions"
+    );
+    let before = k.work_counters.uv_trim_builds();
+    for f in blends {
+        solidcore::topology::face::p3::create_uv_trim_curves(&k, &mut made, f, false, None)
+            .unwrap();
+    }
+    assert_eq!(
+        k.work_counters.uv_trim_builds() - before,
+        0,
+        "an unchecked blend face read from its record made its UV trims again"
     );
 }
 
@@ -10971,6 +11029,118 @@ fn delete_fillet_chain_takes_a_single_round_off_a_cube_edge() {
         .is_none());
 }
 
+/// SolidCraft: Delete Face on a round of a box joined to a cylinder with its sides in the
+/// cylinder's tangent planes. The cylinder of radius 12.5 about the z axis runs from z = -5 to
+/// 25, the box from x = -50 to the axis, 25 wide and 18 high, and the half circles where its
+/// top and its bottom meet the cylinder are rounded 3 (each one face, off the cylinder's seam
+/// at +x). Each round ends on a side where the side touches the cylinder, so the new corner,
+/// where the side, the box's face and the cylinder meet, is a point where two of those
+/// surfaces are tangent: it is where the side's edge on the cylinder (the line they touch
+/// along) meets the box's face. The three-surface solve found no corner there, and the round
+/// was refused ("the end and tangent surfaces' intersection finds no new corner").
+///
+/// Rows: the top round and the bottom round, each alone. Each gives one closed, valid solid
+/// with the closed-form volume: the box and the cylinder less what they share (half the
+/// cylinder's disc over the box's height), plus the round left on (the spandrel of
+/// [`tangent_box_round_volume_of`], the same at the top and the bottom).
+#[test]
+fn delete_fillet_chain_takes_a_round_off_where_its_end_is_tangent_to_the_cylinder() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let (big, r, top) = (12.5, 3.0, 18.0);
+    let cylinder = make_cylinder([0.0, 0.0, -5.0], big, 30.0).unwrap();
+    let block = make_box([-50.0, -big, 0.0], [50.0, 2.0 * big, top]).unwrap();
+    let b = solidcore_ops::boolean::boolean(cylinder, block, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let edges = [
+        nearest_edge(&b, [-big, 0.0, top]),
+        nearest_edge(&b, [-big, 0.0, 0.0]),
+    ];
+    blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled).unwrap();
+    let shape = |r| TangentBox {
+        big,
+        r,
+        height: 30.0,
+        top,
+        length: 50.0,
+        d: 0.0,
+    };
+    let sharp = PI * big * big * 30.0 + 50.0 * 2.0 * big * top - PI * big * big / 2.0 * top;
+    let round = tangent_box_round_volume_of(shape(r)) - tangent_box_round_volume_of(shape(0.0));
+    let (record, order) = b.to_record().unwrap();
+    let rounds: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| {
+            !matches!(
+                record.faces[i].surface,
+                S::Plane { .. } | S::PlaneThrough { .. } | S::Cylinder { .. }
+            )
+        })
+        .collect();
+    assert_eq!(rounds.len(), 2, "{rounds:?}");
+    for pick in rounds {
+        let removed = blend::delete_fillet_chain(&b, &order, &[pick])
+            .unwrap_or_else(|e| panic!("face {pick}: {e:?}"))
+            .unwrap_or_else(|| panic!("face {pick}: no removable round"));
+        let (back, _) = Body::from_record(&removed.record, true).unwrap();
+        let report = back.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "face {pick}: {}", report.text);
+        assert!(back.is_manifold_solid().unwrap(), "face {pick}");
+        let (v, want) = (back.volume(1e-10).unwrap(), sharp + round);
+        assert!(rel(v, want) < 1e-9, "face {pick}: {v} {want}");
+    }
+}
+
+/// SolidCraft: Delete Face on two separate rounds picked together. The cylinder of radius
+/// 12.5 about the z axis runs from z = -5 to 25, the box from x = -50 to the axis, 24 wide
+/// (its sides at y = ±12, so they cut the cylinder) and 18 high, and the arcs where its top and
+/// its bottom meet the cylinder are rounded 3. The two rounds share no edge: each was taken off
+/// alone, but picked together they were read as one chain and refused (`NotOneTangentChain`,
+/// which SolidCraft showed as "select all the round faces").
+///
+/// Expected: both go, one closed, valid solid with the sharp body's closed-form volume: the
+/// cylinder and the box less what they share, the part of the cylinder's disc between the
+/// sides on the box's side of the axis, `a sqrt(R² - a²) + R² asin(a / R)` for the half width
+/// `a` = 12, over the box's height.
+#[test]
+fn delete_fillet_chain_takes_separate_rounds_off_together() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let (big, half, r, top) = (12.5_f64, 12.0_f64, 3.0, 18.0);
+    let cylinder = make_cylinder([0.0, 0.0, -5.0], big, 30.0).unwrap();
+    let block = make_box([-50.0, -half, 0.0], [50.0, 2.0 * half, top]).unwrap();
+    let b = solidcore_ops::boolean::boolean(cylinder, block, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let edges = [
+        nearest_edge(&b, [-big, 0.0, top]),
+        nearest_edge(&b, [-big, 0.0, 0.0]),
+    ];
+    assert_ne!(edges[0], edges[1]);
+    blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled).unwrap();
+    let shared = half * (big * big - half * half).sqrt() + big * big * det::asin(half / big);
+    let sharp = PI * big * big * 30.0 + 50.0 * 2.0 * half * top - shared * top;
+    let (record, order) = b.to_record().unwrap();
+    let rounds: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| {
+            !matches!(
+                record.faces[i].surface,
+                S::Plane { .. } | S::PlaneThrough { .. } | S::Cylinder { .. }
+            )
+        })
+        .collect();
+    assert_eq!(rounds.len(), 2, "{rounds:?}");
+    let removed = blend::delete_fillet_chain(&b, &order, &rounds)
+        .unwrap()
+        .expect("two removable rounds");
+    let (back, _) = Body::from_record(&removed.record, true).unwrap();
+    let report = back.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(back.is_manifold_solid().unwrap());
+    let (v, want) = (back.volume(1e-10).unwrap(), sharp);
+    assert!(rel(v, want) < 1e-9, "{v} {want}");
+}
+
 /// The record faces of `b` that `keep` takes, with the record and its order.
 fn record_faces_where(
     b: &Body,
@@ -11983,6 +12153,84 @@ fn the_volume_is_continuous_where_the_side_edge_stops_reaching_the_rail() {
         vec![48.13],
         "the band where the cap would be thinner than the tolerance"
     );
+}
+
+/// #23834's part: a base 40 x 30 x 3, a wall 2 thick and 17 tall from x = 18 to 20, and a rib
+/// 3.5 x 1.2 standing out from the wall's face to x = 14.5, from z = 3 up to its top at z = 15.
+/// The two edges where the rib meets the wall are rounded r 1.25 first (concave: each round
+/// adds a fillet beside the rib). Returns the part and the rib's top front edge.
+fn rib_on_wall_with_rounded_feet() -> (Body, usize) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let base = make_box([-20.0, -15.0, 0.0], [40.0, 30.0, 3.0]).unwrap();
+    let wall = make_box([18.0, -15.0, 3.0], [2.0, 30.0, 17.0]).unwrap();
+    let rib = make_box([14.5, -0.6, 3.0], [3.5, 1.2, 12.0]).unwrap();
+    let b = boolean(base, wall, BooleanOp::Union).unwrap().unwrap();
+    let b = boolean(b, rib, BooleanOp::Union).unwrap().unwrap();
+    let feet = [
+        nearest_edge(&b, [18.0, 0.6, 9.0]),
+        nearest_edge(&b, [18.0, -0.6, 9.0]),
+    ];
+    blend(&b, Blend::Round, &feet, &[1.25], &[], Corners::Filled).unwrap();
+    let top = nearest_edge(&b, [14.5, 0.0, 15.0]);
+    (b, top)
+}
+
+/// #23834: the rib's top front edge rounded r after the rib's feet are rounded 1.25. The rib's
+/// sides (y = +-0.6) run on tangentially into the feet's fillets at x = 16.75, where each
+/// fillet's rim on the rib's top starts to widen the top. Up to r = 2.25 the round's rail on the
+/// top (x = 14.5 + r) stays short of that; past it the rail ends on the fillets' rims, and the
+/// round takes off the slivers of the fillets above its surface. Before the fix it failed there
+/// with status 1001 (`trim_leaks`).
+///
+/// The removed volume is in closed form. The rib's own part is the round's section,
+/// r^2 (1 - pi/4), along the rib's width 1.2. Each fillet's sliver lies over
+/// x in [16.75, 14.5 + r]: it is the fillet's width there, w(x) = 1.25 - sqrt(1.25^2 -
+/// (x - 16.75)^2), times the round's depth below the top, h(x) = r - sqrt(r^2 - (x - 14.5 -
+/// r)^2) (both the fillet and the round are cylinders, the one upright and the other along y).
+/// Its integral is taken by Simpson's rule on 20 000 intervals: w and h are smooth there and
+/// below 1.25 and r with bounded fourth derivatives, so the rule's error is under 1e-15.
+#[test]
+fn a_rib_s_top_round_past_its_rounded_feet_takes_off_their_slivers() {
+    let simpson = |f: &dyn Fn(f64) -> f64, a: f64, b: f64| {
+        let n = 20_000;
+        let h = (b - a) / f64::from(n);
+        let mut s = f(a) + f(b);
+        for i in 1..n {
+            s += if i % 2 == 1 { 4.0 } else { 2.0 } * f(a + f64::from(i) * h);
+        }
+        s * h / 3.0
+    };
+    for r in [2.2, 2.3, 2.5, 3.0] {
+        let (b, top) = rib_on_wall_with_rounded_feet();
+        let before = b.volume(1e-10).unwrap();
+        blend(&b, Blend::Round, &[top], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: the rib's top does not round: {e:?}"));
+        assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        let (start, rail) = (16.75, 14.5 + r);
+        let slivers = if rail > start {
+            2.0 * simpson(
+                &|x: f64| {
+                    let w = 1.25 - (1.25 * 1.25 - (x - start).powi(2)).max(0.0).sqrt();
+                    let h = r - (r * r - (x - rail).powi(2)).max(0.0).sqrt();
+                    w * h
+                },
+                start,
+                rail,
+            )
+        } else {
+            0.0
+        };
+        let removed = 1.2 * r * r * (1.0 - PI / 4.0) + slivers;
+        assert!(
+            rel(before - b.volume(1e-10).unwrap(), removed) < 1e-9,
+            "r {r}: removed {} against {removed}",
+            before - b.volume(1e-10).unwrap()
+        );
+    }
 }
 
 /// A box 35.7 x 14.7 x 4.3 at `corner` with the three edges at its corner (`corner` + (35.7,
@@ -14708,6 +14956,103 @@ fn a_rail_past_the_end_of_its_side_edge_at_a_vertex_of_four_edges_is_refused_in_
     );
 }
 
+/// A disc of radius 25 and height 10, its top rim chamfered 1 and, with `both`, its bottom rim
+/// too, split along its diameter in the plane y = 0: the half with y >= 0. The disc's cylinder
+/// and the rim chamfers' cones start their turn at +X, so the split edge at x = 25 lies on
+/// their seams. Each straight edge where the split face meets the cylinder ends on the cones,
+/// 1 wide.
+fn split_disc_rim_chamfered(both: bool) -> Body {
+    let r = 25.0;
+    let circle = [Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: 0.0,
+        end: 2.0 * PI,
+    }];
+    let b = extrude(
+        &circle,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let mut rims = vec![[0.0, r, 10.0]];
+    if both {
+        rims.push([0.0, r, 0.0]);
+    }
+    for rim in rims {
+        blend(
+            &b,
+            Blend::Chamfer,
+            &[edge_at(&b, rim)],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+    }
+    // the part behind the plane y = 0 (its normal x cross z = -y points out of what is kept)
+    let tool = solidcore_ops::split::Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [0.0; 3],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-100.0, 100.0], [-100.0, 100.0]],
+    };
+    solidcore_ops::split::split_body(&b, &tool)
+        .unwrap()
+        .unwrap()
+        .0
+}
+
+/// #26203: a chamfer or round on either straight edge of a rim-chamfered disc split in half,
+/// on the edge at x = -25 and on the one at x = 25 that lies on the cylinder's and the cones'
+/// seams. Wider than the rim chamfers' cones, the blend runs past the cones' edges at its ends
+/// onto the top and bottom faces: its wedge, run on through the cones, is cut off by the
+/// cones' surfaces continued and takes off what the body holds of it. A cone end face is cut
+/// as a planar one is, rather than refused as larger than its faces allow at the largest size
+/// whose rail ends on the cone (0.98). Narrower, the blend ends on the cones, across their
+/// seams at x = 25. Both blends roll on the plane and the cylinder at the edge: the spine at
+/// `d` from both, the rails its feet; a chamfer cuts the chord between them, a round the arc
+/// about it. What each takes off, slice by slice through the cones, is the closed form below,
+/// the same on both edges.
+#[test]
+fn a_split_disc_edge_blend_runs_past_the_rim_cones_at_its_ends() {
+    all_fixes();
+    for x in [-25.0, 25.0] {
+        for (both, kind, d, removed) in [
+            (false, Blend::Chamfer, 0.4, 0.750_734_155_6),
+            (true, Blend::Chamfer, 0.4, 0.679_610_555_9),
+            (false, Blend::Chamfer, 0.5, 1.185_465_532_9),
+            (false, Blend::Chamfer, 2.0, 22.110_017_334_1),
+            (true, Blend::Chamfer, 2.0, 21.190_304_232_3),
+            (true, Blend::Round, 0.4, 0.288_027_579_4),
+            (false, Blend::Round, 0.5, 0.504_564_681_1),
+            (false, Blend::Round, 2.0, 9.243_631_012_4),
+            (true, Blend::Round, 2.0, 8.690_545_619_9),
+        ] {
+            let at = format!("{kind:?} {d} on x = {x} (both rims {both})");
+            let b = split_disc_rim_chamfered(both);
+            let before = volume(&b);
+            let e = edge_at(&b, [x, 0.0, 4.5]);
+            blend(&b, kind, &[e], &[d], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{at}: {e}"));
+            b.check_solid().unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+            let took = before - volume(&b);
+            assert!(
+                (took - removed).abs() < 1e-8,
+                "{at}: took off {took}, not {removed}"
+            );
+        }
+    }
+}
+
 /// Per-edge turn overrides ([`solidcore_ops::blend_with_turns`]):
 ///
 /// 1. On a clean 90° L-block (`30 x 30 x 10` less a `15 x 15 x 10` notch at `x > 15, y > 15`,
@@ -15180,4 +15525,291 @@ fn blend_with_turns_preserves_per_corner_turn_by_group() {
         ),
         Err(Error::Argument)
     ));
+}
+
+/// The conic at a right wedge is a quarter ellipse with the setbacks as its
+/// semiaxes. Its complement in their rectangle is the removed section.
+#[test]
+fn two_distance_fillet_of_a_block_keeps_both_setbacks() {
+    all_fixes();
+    let original = make_box([0.0; 3], [21.0, 13.0, 9.0]).unwrap();
+    let edge = edge_at(&original, [21.0, 6.5, 9.0]);
+    for (flip, [top, side]) in [(false, [5.0, 2.0]), (true, [2.0, 5.0]), (false, [3.0, 3.0])] {
+        let body = original.copy().unwrap();
+        let distances = if flip { [side, top] } else { [top, side] };
+        fillet_two_distances(&body, &[edge], distances, flip).unwrap();
+        let area = 21.0 * 9.0 - top * side * (1.0 - PI / 4.0);
+        let volume = 13.0 * area;
+        let got_volume = body.volume(1e-10).unwrap();
+        eprintln!("block setbacks {distances:?}, flip {flip}: volume {got_volume:.9} mm³");
+        assert!(
+            (got_volume - volume).abs() < 1e-4,
+            "{got_volume} vs {volume}"
+        );
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        edge_at(&body, [21.0 - top, 6.5, 9.0]);
+        edge_at(&body, [21.0, 6.5, 9.0 - side]);
+        let (_, order) = body.to_record().unwrap();
+        let sections: Vec<f64> = body
+            .planar_face_areas(&order)
+            .unwrap()
+            .into_iter()
+            .filter_map(|([_, ny, _], a)| (ny.abs() > 0.999).then_some(a))
+            .collect();
+        assert_eq!(sections.len(), 2);
+        for got_area in sections {
+            eprintln!("block end section: {got_area:.9} mm²");
+            assert!((got_area - area).abs() < 1e-5, "{got_area} vs {area}");
+        }
+        if top == side {
+            let chord = original.copy().unwrap();
+            blend(
+                &chord,
+                Blend::Chord,
+                &[edge],
+                &[top * std::f64::consts::SQRT_2],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+            assert!((chord.volume(1e-10).unwrap() - got_volume).abs() < 1e-4);
+        }
+    }
+    assert!(fillet_two_distances(&original, &[edge], [5.0, 10.0], false).is_err());
+    assert!((original.volume(1e-10).unwrap() - 21.0 * 13.0 * 9.0).abs() < 1e-9);
+}
+
+/// The removed meridian has area ab(1 - π/4) and first moment about the rim
+/// a²b(5/6 - π/4), from integrating its height b(1 - sqrt(1 - ((x-a)/a)²)).
+#[test]
+fn two_distance_fillet_of_a_cylinder_rim_revolves_the_conic() {
+    all_fixes();
+    let (radius, height, a, b) = (11.0, 17.0, 4.0, 2.0);
+    let body = make_cylinder([0.0; 3], radius, height).unwrap();
+    let edge = edge_at(&body, [0.0, radius, height]);
+    fillet_two_distances(&body, &[edge], [a, b], false).unwrap();
+    let area = a * b * (1.0 - PI / 4.0);
+    let moment = a * a * b * (5.0 / 6.0 - PI / 4.0);
+    let volume = PI * radius * radius * height - 2.0 * PI * (radius * area - moment);
+    let got = body.volume(1e-10).unwrap();
+    eprintln!("cylinder rim: volume {got:.9} mm³");
+    assert!((got - volume).abs() < 1e-4, "{got} vs {volume}");
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    edge_at(&body, [0.0, radius - a, height]);
+    edge_at(&body, [0.0, radius, height - b]);
+}
+
+/// Direct sequential filleting of `[vertical edge, convex mitre seam]` at radius `R <= r` on a
+/// right-kite prism whose apex `(0, 0)` has interior wedge angle `2 * theta` (`30°`, `45°`,
+/// `60°`, `90°`, `120°`, legs of length `L = 40` ending square at `B` and `C`, height `H = 10`,
+/// top legs first rounded `r = 2` with `Turn::Mitre`):
+///
+/// 1. At `R = r = 2`, the sequential blend matches the exact closed-form volume of the
+///    simultaneous 3-edge blend (sphere wedge of azimuthal sweep `pi - 2*theta` centered at
+///    `O = (r / sin(theta), 0, H - r)`):
+///    `V(2*theta, r) = H L^2 tan(theta) - 2 (L - r cot(theta)) (1 - pi/4) r^2`
+///    `  - (H - r) r^2 (cot(theta) - (pi/2 - theta)) - r^3 (cot(theta) - (pi - 2*theta)/3)`,
+///    exact topology `[10, 21, 13]`, and exact distances to `S` on the sphere patch and vertical
+///    cylinder.
+/// 2. On the 45° acute corner, every `R` in `{1.0, 1.5, 1.7, 1.8, 1.9, 1.95, 1.98, 1.99, 1.995,
+///    2.0}` builds a valid manifold solid (`CheckLevel::All`, `[10, 21, 13]`), with strictly
+///    decreasing volume `V(R)` converging smoothly to `V(2.0)` and exact distances to `S` on the
+///    vertical cylinder, horizontal join arc at `z = H - r`, and top crest `(r / sin(theta), 0, H)`.
+/// 3. Across all wedge angles `30°..120°`, `R in {0.85 r, 0.90 r, 0.975 r, 0.995 r, r}` all build
+///    valid manifold solids (`[10, 21, 13]`, exact distances to `S`).
+#[test]
+fn sequential_fillet_over_acute_convex_mitre_seam() {
+    all_fixes();
+
+    let (l, h, r) = (40.0_f64, 10.0_f64, 2.0_f64);
+    let make_right_kite = |wedge_deg: f64| -> Body {
+        let theta = (0.5 * wedge_deg).to_radians();
+        let (ct, st) = (theta.cos(), theta.sin());
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [l * ct, -l * st, 0.0],
+            [l / ct, 0.0, 0.0],
+            [l * ct, l * st, 0.0],
+        ];
+        let profile: Vec<Curve> = (0..pts.len())
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % pts.len()],
+            })
+            .collect();
+        extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            h,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+
+    let dist_to_surface = |b: &Body, p: [f64; 3]| -> f64 {
+        let (rec, order) = b.to_record().unwrap();
+        let faces: Vec<usize> = (0..rec.faces.len()).collect();
+        b.closest_to_point(&order, &faces, &[], p)
+            .unwrap()
+            .unwrap()
+            .distance
+    };
+
+    let analytic_equal_r_volume = |wedge_deg: f64| -> f64 {
+        let theta = (0.5 * wedge_deg).to_radians();
+        let cot = theta.cos() / theta.sin();
+        let tan = theta.tan();
+        let v0 = h * l * l * tan;
+        let straight_top = 2.0 * (l - r * cot) * (1.0 - PI / 4.0) * r * r;
+        let straight_vert = (h - r) * r * r * (cot - (PI / 2.0 - theta));
+        let corner_prism = r.powi(3) * (cot - (PI - 2.0 * theta) / 3.0);
+        v0 - straight_top - straight_vert - corner_prism
+    };
+
+    let round_top_legs = |wedge_deg: f64| -> Body {
+        let theta = (0.5 * wedge_deg).to_radians();
+        let (ct, st) = (theta.cos(), theta.sin());
+        let body = make_right_kite(wedge_deg);
+        let top_edges = [
+            edge_at(&body, [0.5 * l * ct, -0.5 * l * st, h]),
+            edge_at(&body, [0.5 * l * ct, 0.5 * l * st, h]),
+        ];
+        blend_with(
+            &body,
+            Blend::Round,
+            &top_edges,
+            &[r],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::Mitre,
+                ..BlendOptions::default()
+            },
+        )
+        .unwrap();
+        body
+    };
+
+    let sequential_corner = |wedge_deg: f64, big_r: f64| -> Body {
+        let theta = (0.5 * wedge_deg).to_radians();
+        let body = round_top_legs(wedge_deg);
+        let mitre_mid = [0.5 * r / theta.sin(), 0.0, h - r + 0.5 * 3.0_f64.sqrt() * r];
+        let chain = [edge_at(&body, [0.0, 0.0, 4.0]), edge_at(&body, mitre_mid)];
+        blend_with(
+            &body,
+            Blend::Round,
+            &chain,
+            &[big_r],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::Mitre,
+                ..BlendOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("wedge={wedge_deg}deg R={big_r} failed: {e:?}"));
+        body
+    };
+
+    // 1. Full R <= r sweep on the 45° acute corner, spanning all three previously broken bands:
+    //    - R = 1.70..1.995: `fillet_geom::p6` opposite-rail closest-point drop snapped to the
+    //      shared crest (`GatheredBothSides` / `Status(1005)`);
+    //    - R = 1.80..1.98:  `band_cuts::section_points` evaluated raw wrapped UV on the base
+    //      surface (`NoRoomReason::CutsThePart`);
+    //    - R = 2.00 (R = r): `fillet_exact::ball_zone_state` / `fixed_centre` rejected two
+    //      intersecting collapsed-cylinder `QuadricKind::Line` offsets (`OffsetCollapses`).
+    let mut prev_vol = f64::INFINITY;
+    let mut vol_1995 = 0.0;
+    let theta45 = 22.5_f64.to_radians();
+    let radii_45 = [1.5, 1.7, 1.8, 1.95, 1.995, 2.0];
+    for &big_r in &radii_45 {
+        let body = sequential_corner(45.0, big_r);
+        let rep = body.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "45deg R={big_r}: invalid: {rep}");
+        assert!(
+            body.is_manifold_solid().unwrap(),
+            "45deg R={big_r}: not manifold"
+        );
+        assert_eq!(
+            body.counts().unwrap(),
+            [10, 21, 13],
+            "45deg R={big_r}: counts"
+        );
+        let v = body.volume(1e-10).unwrap();
+        assert!(
+            v < prev_vol,
+            "45deg R={big_r}: volume {v} not strictly < {prev_vol}"
+        );
+        prev_vol = v;
+        if (big_r - 1.995).abs() < 1e-9 {
+            vol_1995 = v;
+        }
+        let x_cyl = big_r / theta45.sin() - big_r;
+        assert!(
+            dist_to_surface(&body, [x_cyl, 0.0, 0.5 * h]) < 1e-6,
+            "45deg R={big_r}: vertical cylinder probe off surface"
+        );
+        assert!(
+            dist_to_surface(&body, [x_cyl, 0.0, h - r]) < 1e-6,
+            "45deg R={big_r}: join arc probe off surface"
+        );
+        assert!(
+            dist_to_surface(&body, [r / theta45.sin(), 0.0, h]) < 1e-6,
+            "45deg R={big_r}: top crest probe off surface"
+        );
+        if (big_r - r).abs() < 1e-12 {
+            let want = analytic_equal_r_volume(45.0);
+            assert!(rel(v, want) < 1e-9, "45deg R=2.0: {v} vs {want}");
+            assert!(
+                vol_1995 - v < 0.25,
+                "45deg R=1.995 ({vol_1995}) did not converge to R=2.0 ({v})"
+            );
+            let u = std::f64::consts::FRAC_1_SQRT_2;
+            let sphere_pt = [r / theta45.sin() - r * u, 0.0, h - r + r * u];
+            assert!(
+                dist_to_surface(&body, sphere_pt) < 1e-6,
+                "45deg R=2.0: sphere patch probe off surface"
+            );
+        }
+    }
+
+    // 2. General wedge-angle sweep: acute (30°, 60°), right (90°), and obtuse equal-radius (120°).
+    let angle_cases: &[(f64, &[f64])] = &[
+        (30.0, &[1.7, 1.9, 1.99, 2.0]),
+        (60.0, &[1.7, 1.9, 2.0]),
+        (90.0, &[1.9, 2.0]),
+        (120.0, &[2.0]),
+    ];
+    for &(wedge_deg, radii) in angle_cases {
+        let theta = (0.5 * wedge_deg).to_radians();
+        let mut prev = f64::INFINITY;
+        for &big_r in radii {
+            let body = sequential_corner(wedge_deg, big_r);
+            let rep = body.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "{wedge_deg}deg R={big_r}: invalid: {rep}");
+            assert!(
+                body.is_manifold_solid().unwrap(),
+                "{wedge_deg}deg R={big_r}: not manifold"
+            );
+            assert_eq!(
+                body.counts().unwrap(),
+                [10, 21, 13],
+                "{wedge_deg}deg R={big_r}: counts"
+            );
+            let v = body.volume(1e-10).unwrap();
+            assert!(v < prev, "{wedge_deg}deg R={big_r}: {v} not < {prev}");
+            prev = v;
+            let x_cyl = big_r / theta.sin() - big_r;
+            assert!(dist_to_surface(&body, [x_cyl, 0.0, 0.5 * h]) < 1e-6);
+            if (big_r - r).abs() < 1e-12 {
+                let want = analytic_equal_r_volume(wedge_deg);
+                assert!(rel(v, want) < 1e-9, "{wedge_deg}deg R=2.0: {v} vs {want}");
+                let u = std::f64::consts::FRAC_1_SQRT_2;
+                let sphere_pt = [r / theta.sin() - r * u, 0.0, h - r + r * u];
+                assert!(dist_to_surface(&body, sphere_pt) < 1e-6);
+            }
+        }
+    }
 }

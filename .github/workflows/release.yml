@@ -746,10 +746,23 @@ jobs:
     name: GitHub Release or dry-run artifacts
     needs: [version, linux, flatpak, arch, snap, freebsd, macos, windows, web, python]
     # Not for the release gate (packages_only): it builds and checks the packages, nothing more.
-    if: needs.version.outputs.build == 'true' && !inputs.packages_only
+    # Every package job must pass except the Flatpak: a failed Flatpak build (a Flathub outage, an
+    # aarch64 failure) leaves its bundle out with a warning instead of holding the release back.
+    # While the release is a draft, "Re-run failed jobs" on this run rebuilds the Flatpak and runs
+    # this job again, which stages the draft with it; see docs/releasing.md.
+    if: >-
+      !cancelled() && needs.version.result == 'success' && needs.version.outputs.build == 'true' &&
+      !inputs.packages_only && needs.linux.result == 'success' &&
+      (needs.flatpak.result == 'success' || needs.flatpak.result == 'failure') &&
+      needs.arch.result == 'success' && needs.snap.result == 'success' &&
+      needs.freebsd.result == 'success' && needs.macos.result == 'success' &&
+      needs.windows.result == 'success' && needs.web.result == 'success' &&
+      needs.python.result == 'success'
     runs-on: blacksmith-8vcpu-ubuntu-2404
     permissions:
       contents: write
+      # The Snap Store step reads this run's earlier attempts.
+      actions: read
     env:
       VERSION: ${{ needs.version.outputs.version }}
       PRERELEASE: ${{ needs.version.outputs.prerelease }}
@@ -762,6 +775,27 @@ jobs:
           pattern: release-*
           path: artifacts
           merge-multiple: true
+      - name: Flatpak bundles (a missing one does not block the release)
+        env:
+          FLATPAK_RESULT: ${{ needs.flatpak.result }}
+        working-directory: artifacts
+        run: |
+          missing=()
+          for arch in x86_64 aarch64; do
+            test -s "solidcraft-$VERSION-linux-$arch.flatpak" || missing+=("$arch")
+          done
+          if [ "${#missing[@]}" = 0 ]; then exit 0; fi
+          echo "::warning title=Flatpak left out::No ${missing[*]} Flatpak bundle (the Flatpak job: $FLATPAK_RESULT). Everything else is staged. To add it while the release is a draft: Re-run failed jobs on this run (gh run rerun $GITHUB_RUN_ID --failed). See docs/releasing.md."
+          {
+            echo "### Flatpak left out: ${missing[*]}"
+            echo
+            echo "The Flatpak job ended in \`$FLATPAK_RESULT\`; the other packages are staged without it."
+            echo "While the release is still a draft, re-run the failed jobs of this run to add it:"
+            echo
+            echo "    gh run rerun $GITHUB_RUN_ID --repo $GH_REPO --failed"
+            echo
+            echo "Once published, the Flatpak repository keeps its previous build for that architecture until a release carries one."
+          } >>"$GITHUB_STEP_SUMMARY"
       - name: Version-less copies for permanent download links
         # The README links to releases/latest/download/<name>, which must not change between
         # releases: solidcraft-<version>-windows-x64.msi is also uploaded as
@@ -892,6 +926,16 @@ jobs:
           SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
         working-directory: artifacts
         run: |
+          # A re-run (such as one that adds a failed Flatpak to the draft) reuses the first
+          # attempt's snaps: when an earlier attempt of this run uploaded them, they are not sent again.
+          for ((earlier = 1; earlier < GITHUB_RUN_ATTEMPT; earlier++)); do
+            uploaded="$(gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$earlier/jobs" \
+              --jq '.jobs[] | select(.name == "GitHub Release or dry-run artifacts") | .steps[] | select(.name == "Upload the snaps to the Snap Store" and .conclusion == "success") | .name')"
+            if [ -n "$uploaded" ]; then
+              echo "Attempt $earlier of this run already uploaded these snaps to the Snap Store." >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
           for attempt in 1 2 3 4 5; do
             sudo snap install snapcraft --classic && break
             if [ "$attempt" = 5 ]; then exit 1; fi
