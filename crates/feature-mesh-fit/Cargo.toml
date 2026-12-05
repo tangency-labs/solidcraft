@@ -2,7 +2,7 @@
 # Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
 include = ["**"]
 name = "solidcraft-feature-mesh-fit"
-description = "SolidCraft scan alignment"
+description = "SolidCraft mesh fitting and scan alignment: bodies rebuilt from meshes, and the Untessellator reconstruction (Convert Mesh's Reconstruct)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -22,3 +22,10 @@ solidcraft-kernel-api = { workspace = true }
 solidcraft-math = { workspace = true }
 cad-values = { workspace = true }
 serde = { workspace = true }
+# the Untessellator module's work spread over rayon's threads (in the pool the caller runs it in); without it, on
+# the calling thread
+rayon = { workspace = true, optional = true }
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]

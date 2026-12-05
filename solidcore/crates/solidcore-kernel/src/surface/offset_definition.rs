@@ -881,7 +881,7 @@ mod tests {
     use crate::nurbs::math::{CPoint, NOW};
     use crate::offset::construction::sheets::certified_offset;
     use crate::surface::procedural_blend::convert::{
-        definition_surface, face_definition, surface_of, surface_record,
+        definition_surface, face_definition, offset_record_bound, surface_of, surface_record,
     };
     use crate::surface::procedural_blend::record::FaceDefinition;
 
@@ -1122,5 +1122,57 @@ mod tests {
         assert_eq!(read.certified_bound(), bound);
         let definition = read.offset_definition().expect("the definition is kept");
         assert_eq!(definition.distance, 2.0);
+    }
+
+    /// #24991: a sheet moved by a rigid motion (here translated 10 000 along x) is proved again
+    /// for its moved numbers. The move rounds every number, so the reader's proof of the moved
+    /// numbers is not the unmoved one: here it comes out about 2e-12 above it, and the unmoved
+    /// bound, kept as it was, is refused by the reader. A moved record stores the reader's proof
+    /// of its moved numbers ([`offset_record_bound`]), as the kernel's writer does: a reader on a
+    /// kernel of its own proves the same, bit for bit, and takes the face.
+    #[test]
+    fn a_moved_sheet_stores_its_readers_proof_of_the_moved_numbers() {
+        let k = Kernel::new(&KernelOptions::default());
+        let (s, bound) = sheet(&k);
+        let mut moved = s.clone();
+        let shift = Axis2Placement::new(
+            Point3::new(10_000.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        moved.transform(&k, &shift, None).unwrap();
+        let (rec, net) = written(&k, &moved);
+        let FaceDefinition::Offset(stored) = &rec else {
+            panic!("an offset");
+        };
+        let SurfaceKind::BSpline(nurb) = net.kind() else {
+            panic!("a B-spline net");
+        };
+        let numbers = surface_record(nurb).unwrap();
+        // the writer's bound is the one a record moved outside the kernel stores
+        assert_eq!(
+            offset_record_bound(&k, stored, &numbers).unwrap().to_bits(),
+            stored.bound.to_bits()
+        );
+        // a reader on a kernel of its own (nothing remembered) proves it again, bit for bit
+        let fresh = Kernel::new(&KernelOptions::default());
+        assert_eq!(
+            offset_record_bound(&fresh, stored, &numbers)
+                .unwrap()
+                .to_bits(),
+            stored.bound.to_bits()
+        );
+        let read = definition_surface(&fresh, &rec, &net).unwrap().unwrap();
+        assert_eq!(read.certified_bound(), stored.bound);
+        // the moved numbers prove above the unmoved bound: kept as it was, it is refused
+        assert!(stored.bound > bound, "{} vs {bound}", stored.bound);
+        let mut kept = rec.clone();
+        if let FaceDefinition::Offset(o) = &mut kept {
+            o.bound = bound;
+        }
+        assert!(
+            matches!(definition_surface(&fresh, &kept, &net), Ok(Err(eps)) if eps == stored.bound),
+            "the unmoved bound is refused for the moved numbers"
+        );
     }
 }

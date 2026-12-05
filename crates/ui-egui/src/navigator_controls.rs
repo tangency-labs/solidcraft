@@ -28,7 +28,15 @@ fn control(app: &mut SolveApp, ui: &mut egui::Ui, bounds: Rect, action: &str, to
     let response = ui.interact(bounds, ui.scope_id().with(("navigator", action)), Sense::click()).backing_on_hover_text(tooltip);
     let hover = response.hovered();
     if response.clicked() {
-        navigate(app, Some(action), None);
+        match action {
+            // Home is not a turn from the camera as it is: it goes to the design's own Home view
+            // when the design keeps one (#19972), else to the iso view framing the model. The axis
+            // view's house, the navigation bar and the keyboard all go through `view.home` for
+            // that; a `view.navigate` turn only knows the iso view, so the custom navigator's Home
+            // button ignored a Home view the person had set (#25913).
+            "home" => app.animate_view("home"),
+            _ => navigate(app, Some(action), None),
+        }
     }
     // The control takes the right-click from the viewport under it: open the gizmo's menu.
     if response.secondary_clicked()
@@ -71,7 +79,9 @@ fn inverted_roll(action: &str) -> Option<&'static str> {
 pub(super) fn home(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, c: Pos2, scale: f32, active: bool, t: Tokens) {
     let home = Rect::from_center_size(c + vec2(-65.0, -65.0) * scale, vec2(26.0, 26.0) * scale);
     crate::scenario::publish_target("axis_view:home", home);
-    let home_hover = control(app, ui, home, "home", "Home: isometric view and fit model");
+    // The same words as the axis view's Home: this button goes to the design's Home view when the
+    // design keeps one, so it does not always show the isometric view (#25913).
+    let home_hover = control(app, ui, home, "home", solidcraft_ui_text::tr_label("Home view"));
     if active {
         icons::paint_icon(painter, home.shrink(4.0 * scale), "home", f32::from((if home_hover { t.accent } else { t.navigator_face }).a()) / 255.0);
     }

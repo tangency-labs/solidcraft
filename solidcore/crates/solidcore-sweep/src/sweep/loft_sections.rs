@@ -50,8 +50,10 @@
 //! **Runs of one curve.** A loft's result depends on the curves as they were drawn, not on how a
 //! curve is stored: the segments of one drawn curve (a spline's spans) are one curve for the
 //! loft. [`match_loft_section_runs`] takes which segments come from one drawn curve, keeps the
-//! vertices inside such a run out of the pairing (they pair with nothing; where they land on
-//! another section only keeps the segments one for one, spread evenly), starts the pairing at the
+//! vertices inside such a run out of the pairing (they pair with no feature; where they land on
+//! another section only keeps the segments one for one, spread evenly, and between two pairs
+//! they pair among themselves, so a section keeps as many as the section with more, not the
+//! vertices of every section paired before it), starts the pairing at the
 //! first section with a feature, starts a section that is one smooth run at its point nearest the
 //! start of the section it is paired with, and gives the runs to [`runs`], which joins each into
 //! one curve at the speed its pieces meet with.
@@ -1904,6 +1906,20 @@ fn by_share(g: &Grid, events: &[(Place, Place)], pairs: &[usize]) -> Result<Vec<
         };
         let (la, lone_a) = shares(g.a.run(i0, i1)).ok_or_else(unpaired)?;
         let (lb, lone_b) = shares(g.b.run(j0, j1)).ok_or_else(unpaired)?;
+        // Lone vertices that are all inside runs of one curve pair with nothing that shows: they
+        // only keep the loops' segments one for one. Paired among themselves, each loop keeps as
+        // many as the loop with more has, not both loops' together: cut by every section paired
+        // before it, a section would otherwise gather every section's soft vertices (#25995).
+        let soft = |side: &Side, run: &[(usize, f64)]| {
+            run.iter()
+                .all(|&(k, _)| !side.hard.get(k).copied().unwrap_or(true))
+        };
+        if !lone_a.is_empty() && !lone_b.is_empty() && soft(&g.a, &lone_a) && soft(&g.b, &lone_b) {
+            let a: Vec<usize> = lone_a.iter().map(|&(k, _)| k).collect();
+            let b: Vec<usize> = lone_b.iter().map(|&(k, _)| k).collect();
+            out.extend(soft_paired(&a, &b, i0, j0).ok_or_else(unpaired)?);
+            continue;
+        }
         let mut on_a = Cursor {
             side: &g.a,
             seg: i0,
@@ -1943,6 +1959,72 @@ fn by_share(g: &Grid, events: &[(Place, Place)], pairs: &[usize]) -> Result<Vec<
         }
     }
     Ok(out)
+}
+
+/// The soft lone vertices `a` and `b` of one strip between two pairs (`a` from after `a`'s vertex
+/// `i0`, `b` from after `b`'s vertex `j0`, both in order) as events: each vertex of the loop with
+/// fewer paired with one of the other's, spread evenly among them, and each vertex left lands on
+/// the other loop's segment after the vertex it last paired with (the strip's first, `i0` or
+/// `j0`, before any), the landings of one segment evenly apart. `None` only when a count
+/// overflows.
+fn soft_paired(a: &[usize], b: &[usize], i0: usize, j0: usize) -> Option<Vec<(Place, Place)>> {
+    let a_long = a.len() >= b.len();
+    let (long, short) = if a_long { (a, b) } else { (b, a) };
+    // Short vertex y pairs with long vertex (y + 1)(l + 1) / (s + 1) - 1: increasing by at least
+    // one from y to y + 1 (l >= s), from at least 0 to below l.
+    let (l, sh) = (long.len(), short.len());
+    let mut partner: Vec<usize> = Vec::new();
+    for y in 1..=sh {
+        partner.push(spread_partner(y, l, sh)?);
+    }
+    // Each long vertex with the short vertex it pairs with, if any.
+    let mut slots: Vec<(usize, Option<usize>)> = Vec::new();
+    let mut next = partner.iter().zip(short).peekable();
+    for (x, &k) in long.iter().enumerate() {
+        let with = next.next_if(|(&px, _)| px == x).map(|(_, &kb)| kb);
+        slots.push((k, with));
+    }
+    let mut out = Vec::new();
+    let mut seg = if a_long { j0 } else { i0 };
+    let mut lone: Vec<usize> = Vec::new();
+    let flush = |out: &mut Vec<(Place, Place)>, lone: &mut Vec<usize>, seg: usize| {
+        let count = lone.len() as f64 + 1.0;
+        for (r, k) in std::mem::take(lone).into_iter().enumerate() {
+            let on = Place::On(seg, (r as f64 + 1.0) / count);
+            out.push(if a_long {
+                (Place::Vertex(k), on)
+            } else {
+                (on, Place::Vertex(k))
+            });
+        }
+    };
+    for (k, with) in slots {
+        match with {
+            Some(kb) => {
+                flush(&mut out, &mut lone, seg);
+                out.push(if a_long {
+                    (Place::Vertex(k), Place::Vertex(kb))
+                } else {
+                    (Place::Vertex(kb), Place::Vertex(k))
+                });
+                seg = kb;
+            }
+            None => lone.push(k),
+        }
+    }
+    flush(&mut out, &mut lone, seg);
+    Some(out)
+}
+
+/// The long vertex short vertex `y` (counted from 1) pairs with, of `l` long and `s` short:
+/// `y (l + 1) / (s + 1) - 1`, the product in 128 bits, so no count of a section overflows it on
+/// any target. `None` only when `s` is 0 or `y` past it.
+fn spread_partner(y: usize, l: usize, s: usize) -> Option<usize> {
+    let wide = |v: usize| u128::try_from(v).ok();
+    let x = wide(y)?
+        .checked_mul(wide(l)?.checked_add(1)?)?
+        .checked_div(wide(s)?.checked_add(1)?)?;
+    usize::try_from(x).ok()?.checked_sub(1)
 }
 
 /// How [`keep_in_order`] places the landings on one segment: from the side (0 for `a`, 1 for `b`),
@@ -2878,7 +2960,9 @@ fn started_by_share(l: &Traced, here: Vec2, other: &Traced, there: Vec2) -> Opti
 /// loft (see "Runs of one curve" in the module notes): `joins[s][i]` says that segment `i` of
 /// section `s` comes from the drawn curve of the segment before it (segment 0 from that of the
 /// last). A vertex where a segment joins the one before it without a corner is no feature: it
-/// pairs with no vertex of another section, and only cuts it, as a lone vertex does. Every other
+/// pairs with no feature of another section. Between two pairs, such vertices of both sections
+/// pair among themselves, spread evenly, and only those the other section has fewer of cut it,
+/// as a lone vertex does: a section keeps as many as the one with more (#25995). Every other
 /// vertex, and every cut a feature makes, pairs as before. A section that is one smooth run has
 /// no feature at all: the first such section keeps its own start, and each later one starts at
 /// its point nearest the start of the section before it, both seen from their centroids in the
@@ -3222,7 +3306,9 @@ fn match_runs(
         };
         let c = correspond(prev, fa, &l, w.frame, k, pair_starts)?;
         let prev_segs = prev.segs.clone();
-        for &q in &paired {
+        // A pairing that cuts nothing of the section before leaves every earlier one as it is.
+        let cuts_before = c.a_cuts.iter().any(|v| !v.is_empty());
+        for &q in paired.iter().filter(|_| cuts_before) {
             if let Some(r) = done.get_mut(q).and_then(Option::as_mut) {
                 // The cuts are the previous section's parameters: each earlier section is cut at
                 // the same shares of its own segments' lengths.
@@ -5186,6 +5272,273 @@ mod tests {
                 "{:?}",
                 m.shown
             );
+        }
+    }
+
+    /// Catmull-Rom spans through `fit` (tangent joins, cubic spans): closed round them all, or
+    /// open from the first to the last, its end slopes along the end chords.
+    fn catmull_rom(fit: &[Vec2], closed: bool) -> Vec<Seg2> {
+        let n = fit.len();
+        let at = |i: isize| -> Vec2 {
+            if closed {
+                fit[i.rem_euclid(n as isize) as usize]
+            } else {
+                fit[i.clamp(0, n as isize - 1) as usize]
+            }
+        };
+        let slope = |i: isize| (at(i + 1) - at(i - 1)) * 0.5;
+        let spans = if closed { n } else { n - 1 };
+        (0..spans as isize)
+            .map(|i| Seg2::Cubic {
+                p0: at(i),
+                p1: at(i) + slope(i) * (1.0 / 3.0),
+                p2: at(i + 1) - slope(i + 1) * (1.0 / 3.0),
+                p3: at(i + 1),
+            })
+            .collect()
+    }
+
+    /// Smooth closed sections of 9 and 6 spans in turn, each turned a little against the one
+    /// before (#25995): their span joints are no features, and between the starts they pair
+    /// among themselves, so every section keeps the 9 spans and the cut where a smooth section
+    /// starts, all one run. Each joint cut every other section before, and every section paired
+    /// before it: of 8 sections, the first gathered several times as many.
+    #[test]
+    fn smooth_sections_keep_the_spans_of_the_one_with_most() {
+        let given: Vec<LoftSection> = (0..8)
+            .map(|s| {
+                let n = if s % 2 == 0 { 9 } else { 6 };
+                let (rx, ry, turn) = (
+                    20.0 + f64::from(s),
+                    10.0 + 0.5 * f64::from(s),
+                    0.07 * f64::from(s),
+                );
+                let fit: Vec<Vec2> = (0..n)
+                    .map(|i| {
+                        let a = turn + std::f64::consts::TAU * f64::from(i) / f64::from(n);
+                        p(rx * det::cos(a), ry * det::sin(a))
+                    })
+                    .collect();
+                at(10.0 * f64::from(s), catmull_rom(&fit, true))
+            })
+            .collect();
+        let joins: Vec<Vec<bool>> = given.iter().map(|g| vec![true; g.segs.len()]).collect();
+        let m = match_loft_section_runs(&given, &joins, &[], &[], 1000).unwrap();
+        sound(&m.sections);
+        traces_the_given(&given, &joins, &m.sections);
+        for s in &m.sections {
+            assert!(s.segs.len() <= 10, "{:?}", s.from);
+            assert_eq!(s.joins.iter().filter(|j| !**j).count(), 1, "{:?}", s.joins);
+        }
+    }
+
+    /// The issue's dome (#25995): a spline over the top of each section (spans of 12 and 8 in
+    /// turn) and three straight sides below it, the sections growing. The corners pair; between
+    /// them the spline's joints pair among themselves, so each section keeps the 12 spans of the
+    /// spline with most and its 3 sides: 15 segments, 4 runs.
+    #[test]
+    fn spline_domes_keep_their_spans_between_the_corners() {
+        let given: Vec<LoftSection> = (0..10)
+            .map(|s| {
+                let n = if s % 2 == 0 { 12 } else { 8 };
+                let (r, h) = (19.0 + f64::from(s), 5.0 + 0.4 * f64::from(s));
+                let fit: Vec<Vec2> = (0..=n)
+                    .map(|i| {
+                        let x = r - 2.0 * r * f64::from(i) / f64::from(n);
+                        p(x, -1.0 + (h + 1.0) * (1.0 - (x / r) * (x / r)))
+                    })
+                    .collect();
+                let mut segs = catmull_rom(&fit, false);
+                segs.extend(
+                    poly(&[(-r, -1.0), (-r, -20.0), (r, -20.0), (r, -1.0)])
+                        .into_iter()
+                        .take(3),
+                );
+                at(13.0 * f64::from(s), segs)
+            })
+            .collect();
+        let joins: Vec<Vec<bool>> = given
+            .iter()
+            .map(|g| {
+                let spans = g.segs.len() - 3;
+                (0..g.segs.len()).map(|i| i > 0 && i < spans).collect()
+            })
+            .collect();
+        let m = match_loft_section_runs(&given, &joins, &[], &[], 1000).unwrap();
+        sound(&m.sections);
+        traces_the_given(&given, &joins, &m.sections);
+        for s in &m.sections {
+            assert_eq!(s.segs.len(), 15, "{:?}", s.from);
+            assert_eq!(s.joins.iter().filter(|j| !**j).count(), 4, "{:?}", s.joins);
+        }
+    }
+
+    /// The spread pairing's partner of a short vertex: evenly among the long ones, increasing,
+    /// below `l`, and found for counts whose product passes the word (65,536 squared on a 32-bit
+    /// target, as on wasm32; past 64 bits here).
+    #[test]
+    fn soft_vertices_spread_evenly_for_any_count() {
+        assert_eq!(spread_partner(1, 9, 6), Some(0));
+        assert_eq!(spread_partner(6, 9, 6), Some(7));
+        let partners: Vec<usize> = (1..=6).map(|y| spread_partner(y, 9, 6).unwrap()).collect();
+        assert!(partners.windows(2).all(|w| w[1] > w[0]), "{partners:?}");
+        let big = usize::MAX / 2;
+        assert_eq!(spread_partner(big, big, big), Some(big - 1));
+        assert_eq!(spread_partner(1, big, big), Some(0));
+    }
+
+    /// How far `q` is from `s`: the nearest of 256 samples, refined by a ternary search.
+    fn off(s: &Seg2, q: Vec2) -> f64 {
+        let d = |t: f64| dist(s.point_at(t), q);
+        let k = (0..=256u32)
+            .min_by(|&a, &b| d(f64::from(a) / 256.0).total_cmp(&d(f64::from(b) / 256.0)))
+            .unwrap();
+        let (mut lo, mut hi) = (
+            (f64::from(k) - 1.0).max(0.0) / 256.0,
+            (f64::from(k) + 1.0).min(256.0) / 256.0,
+        );
+        for _ in 0..100 {
+            let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+            if d(a) < d(b) {
+                hi = b;
+            } else {
+                lo = a;
+            }
+        }
+        d(0.5 * (lo + hi))
+    }
+
+    /// The matching keeps every section's shape: each matched segment lies on the given
+    /// segments it runs over, the segments join end to end, the length is the given length,
+    /// and every vertex between two runs (a corner, or the start of a curve) is still a vertex.
+    fn traces_the_given(given: &[LoftSection], joins: &[Vec<bool>], m: &[MatchedSection]) {
+        for ((g, j), s) in given.iter().zip(joins).zip(m) {
+            let n = s.segs.len();
+            for (k, (seg, from)) in s.segs.iter().zip(&s.from).enumerate() {
+                for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let q = seg.point_at(t);
+                    let e = from
+                        .iter()
+                        .map(|&f| off(&g.segs[f], q))
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(e < 1e-9, "segment {k} at {t} is {e} off the given");
+                }
+                let gap = dist(seg.end(), s.segs[(k + 1) % n].start());
+                assert!(gap < 1e-9, "segment {k} ends {gap} from the next");
+            }
+            let (have, want) = (
+                s.segs.iter().map(length).sum::<f64>(),
+                g.segs.iter().map(length).sum::<f64>(),
+            );
+            assert!((have - want).abs() < 1e-9 * want, "length {have} of {want}");
+            for (seg, _) in g.segs.iter().zip(j).filter(|(_, j)| !**j) {
+                let v = seg.start();
+                assert!(
+                    s.segs.iter().any(|x| dist(x.start(), v) < 1e-9),
+                    "{v:?} is no longer a vertex"
+                );
+            }
+        }
+    }
+
+    /// Fit points spread unevenly, a different number on every section (#25995): each section
+    /// keeps its shape and its corners, the corners run straight up in columns, and between
+    /// them every section has as many spans as the spline with most.
+    #[test]
+    fn domes_of_uneven_fit_points_keep_their_shape_and_their_corners() {
+        let counts = [13u32, 7, 21, 5, 13, 9, 17, 4, 11, 21, 6, 13];
+        let mut seed = 7;
+        let given: Vec<LoftSection> = counts
+            .iter()
+            .zip(0u32..)
+            .map(|(&n, s)| {
+                let (r, h) = (19.0 + 3.0 * f64::from(s), 5.0 + 1.5 * f64::from(s));
+                let gaps: Vec<f64> = (0..n).map(|_| 0.5 + next(&mut seed)).collect();
+                let all: f64 = gaps.iter().sum();
+                let mut u = 0.0;
+                let mut fit = vec![p(r, -1.0)];
+                for g in &gaps {
+                    u += g / all;
+                    let x = r - 2.0 * r * u.min(1.0);
+                    fit.push(p(x, -1.0 + (h + 1.0) * (1.0 - (x / r) * (x / r))));
+                }
+                let mut segs = catmull_rom(&fit, false);
+                segs.extend(
+                    poly(&[(-r, -1.0), (-r, -20.0), (r, -20.0), (r, -1.0)])
+                        .into_iter()
+                        .take(3),
+                );
+                at(13.0 * f64::from(s), segs)
+            })
+            .collect();
+        let joins: Vec<Vec<bool>> = given
+            .iter()
+            .map(|g| {
+                let spans = g.segs.len() - 3;
+                (0..g.segs.len()).map(|i| i > 0 && i < spans).collect()
+            })
+            .collect();
+        let m = match_loft_section_runs(&given, &joins, &[], &[], 1000).unwrap();
+        sound(&m.sections);
+        traces_the_given(&given, &joins, &m.sections);
+        for s in &m.sections {
+            assert_eq!(s.segs.len(), 21 + 3, "{:?}", s.from);
+            assert_eq!(s.joins.iter().filter(|j| !**j).count(), 4, "{:?}", s.joins);
+        }
+        let corner = |x: f64, y: f64| -> Vec<(f64, f64)> {
+            (0..counts.len())
+                .map(|s| (x * (19.0 + 3.0 * s as f64), y))
+                .collect()
+        };
+        for (x, y) in [(1.0, -1.0), (-1.0, -1.0), (-1.0, -20.0), (1.0, -20.0)] {
+            assert!(column_at(&m.sections, &corner(x, y)).is_some(), "{x} {y}");
+        }
+    }
+
+    /// Sections of three curves and straight lines, with a corner only every other section
+    /// has (#25995): each curve's joints pair among themselves, the corner a section lacks
+    /// still cuts its floor as before, and every section keeps its shape.
+    #[test]
+    fn sections_of_several_curves_keep_each_curve_and_every_corner() {
+        let given: Vec<LoftSection> = (0..8u32)
+            .map(|s| {
+                let n = if s % 2 == 0 { 10u32 } else { 6 };
+                let (r, h) = (20.0 + f64::from(s), 6.0 + 0.5 * f64::from(s));
+                let crown: Vec<Vec2> = (0..=n)
+                    .map(|i| {
+                        let x = r - 2.0 * r * f64::from(i) / f64::from(n);
+                        p(x, -1.0 + (h + 1.0) * (1.0 - (x / r) * (x / r)))
+                    })
+                    .collect();
+                let left = [p(-r, -1.0), p(-r - 2.0, -10.0), p(-r, -20.0)];
+                let right = [p(r, -20.0), p(r + 2.0, -10.0), p(r, -1.0)];
+                let mut segs = catmull_rom(&crown, false);
+                segs.extend(catmull_rom(&left, false));
+                if s % 2 == 0 {
+                    segs.push(line((-r, -20.0), (r, -20.0)));
+                } else {
+                    segs.push(line((-r, -20.0), (0.0, -20.0)));
+                    segs.push(line((0.0, -20.0), (r, -20.0)));
+                }
+                segs.extend(catmull_rom(&right, false));
+                at(10.0 * f64::from(s), segs)
+            })
+            .collect();
+        let joins: Vec<Vec<bool>> = given
+            .iter()
+            .map(|g| {
+                let c = g.segs.len() - if g.segs.len() % 2 == 0 { 6 } else { 5 };
+                (0..g.segs.len())
+                    .map(|i| (i > 0 && i < c) || i == c + 1 || i == g.segs.len() - 1)
+                    .collect()
+            })
+            .collect();
+        let m = match_loft_section_runs(&given, &joins, &[], &[], 1000).unwrap();
+        sound(&m.sections);
+        traces_the_given(&given, &joins, &m.sections);
+        for s in &m.sections {
+            assert_eq!(s.segs.len(), 10 + 2 + 2 + 2, "{:?}", s.from);
+            assert_eq!(s.joins.iter().filter(|j| !**j).count(), 5, "{:?}", s.joins);
         }
     }
 
