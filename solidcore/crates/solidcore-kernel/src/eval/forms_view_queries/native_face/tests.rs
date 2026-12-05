@@ -1682,7 +1682,8 @@ fn translated_collapsed_side_has_a_bounded_native_preimage_cover() {
         uv,
         [c, c, 0.].map(Interval::point),
         Interval::point(r).square(),
-        &mut 64_000,
+        // A 4x4 grid has four distinct U restrictions to evaluate.
+        &mut 16_000,
     )
     .unwrap()
     .unwrap();

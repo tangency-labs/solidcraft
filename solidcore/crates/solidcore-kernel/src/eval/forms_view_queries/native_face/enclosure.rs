@@ -105,14 +105,17 @@ impl<'a> ChartSpan<'a> {
     }
 
     pub(super) fn bounds(&self, uv: [[f64; 2]; 2], remaining: &mut usize) -> Result<[Interval; 3]> {
+        let rows = self.u_rows(uv[0], remaining)?;
+        self.v_bounds(rows, uv[1], remaining)
+    }
+
+    /// Every V restriction above this U interval uses the same row enclosures.
+    pub(super) fn u_rows(&self, range: [f64; 2], remaining: &mut usize) -> Result<Vec<Control>> {
         let [p, q] = self.net.degree();
         let [nu, _] = self.net.count();
         let [u, v] = self.ends;
-        let [ku, kv] = self.net.knots();
-        spend(
-            remaining,
-            8 * ((q + 1) * (p + 1) * (p + 1) + (q + 1) * (q + 1)),
-        )?;
+        let [ku, _] = self.net.knots();
+        spend(remaining, 8 * (q + 1) * (p + 1) * (p + 1))?;
         let mut rows = Vec::with_capacity(q + 1);
         for j in v - q..=v {
             let start = j * nu + u - p;
@@ -122,9 +125,21 @@ impl<'a> ChartSpan<'a> {
                 .get(start..=start + p)
                 .ok_or("missing Form join source row")?;
             let row = source.iter().map(|h| h.map(Interval::point)).collect();
-            rows.push(de_boor(row, ku, u, |_| uv[0])?);
+            rows.push(de_boor(row, ku, u, |_| range)?);
         }
-        let [x, y, z, w] = de_boor(rows, kv, v, |_| uv[1])?;
+        Ok(rows)
+    }
+
+    pub(super) fn v_bounds(
+        &self,
+        rows: Vec<Control>,
+        range: [f64; 2],
+        remaining: &mut usize,
+    ) -> Result<[Interval; 3]> {
+        let [_, q] = self.net.degree();
+        let [_, kv] = self.net.knots();
+        spend(remaining, 8 * (q + 1) * (q + 1))?;
+        let [x, y, z, w] = de_boor(rows, kv, self.ends[1], |_| range)?;
         let result = [x, y, z].map(|v| v.div(w));
         if w.lo <= 0.0 || result.iter().any(|v| !v.is_finite()) {
             return Err("native Form join rational bound is unresolved".into());

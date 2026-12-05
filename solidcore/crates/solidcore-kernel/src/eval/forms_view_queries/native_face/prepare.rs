@@ -660,9 +660,14 @@ fn preimage_cover(
         }
         let mut next = None;
         for u in quarters(part[0]) {
+            let rows = chart.u_rows(u, remaining)?;
             for v in quarters(part[1]) {
                 let cell = [u, v];
-                if !ball_misses_box(chart.bounds(cell, remaining)?, center, radius_squared) {
+                if !ball_misses_box(
+                    chart.v_bounds(rows.clone(), v, remaining)?,
+                    center,
+                    radius_squared,
+                ) {
                     next = Some(next.map_or(cell, |cover| join_rectangles(cover, cell)));
                 }
             }
