@@ -2131,6 +2131,7 @@ mod no_answer_tests {
     #[test]
     fn passed_status_is_the_status_the_consumer_passes_on() {
         use super::passed_status;
+        use solidcore::error::nurbs::BSplineFailure;
         use solidcore::error::SM_ERR_AXIS_INSIDE_FACE;
         let upstream = SolidError::Upstream {
             operation: OP,
@@ -2181,7 +2182,6 @@ mod no_answer_tests {
         let small = GeomFailure::ToleranceTooSmall { tolerance: 0.0 };
         assert_eq!(passed_status(&geom(small)), Some(1007));
         // one failure of each other family the consumer's tests pin (crates/smlib/src/core/blend.rs)
-        use solidcore::error::nurbs::BSplineFailure;
         let op = "nurbs::b_spline_surface::p2::BSplineSurface::split_at";
         let b_spline = Failure::new(op, NurbsFailure::BSpline(BSplineFailure::ZeroAxis));
         assert_eq!(passed_status(&b_spline.into_error()), Some(1007));
