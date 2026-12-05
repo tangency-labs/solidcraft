@@ -138,7 +138,7 @@ Preference metadata (type, default, page, range, control, help key) moves to a t
 ### D13. Quality gates for every migration PR
 - Classic on desktop is **visually unchanged** unless the PR says otherwise; the author captures before/after screenshots (AGENTS rule).
 - Each module has a `test`-host unit test driving it only by intents, and shows up in `ui.describe`.
-- Bench (`cargo bench -p ui-egui --bench ui_modules`): warm scroll, selection change, and cold rebuild, measured separately on a 5k-row fixture plus the full ribbon, including allocations. A PR may not regress warm frames by more than 5% against the baseline recorded in M1.
+- Bench (`cargo bench -p solidcraft-ui-egui --bench ui_modules --features bench-support`, `docs/design/ui-architecture-bench.md`): warm idle, warm scroll, selection change, cold rebuild and ribbon-only frames on a ~5k-row fixture. Timings vary up to ~20% between runs, so the **hard gate is allocations and bytes per frame** (deterministic): no warm scenario may rise by more than 5%. Timing is compared by interleaved A/B (base and head alternately, at least 5 rounds each, same session); the median of per-round medians may not regress by more than 10%.
 - Browser caching splits revision-keyed structure (session UID, `doc_revision`, `model_revision`, locale, theme, link mode) from per-frame overlays (selection, hover, search, folds). No selection generation is promised until `selection` is wrapped.
 - `cargo xtask ui-modules`, `layers`, `ui-in-situ`, `wasm` pass.
 
