@@ -2749,9 +2749,24 @@ fn by_nesting(
             .or_default()
             .push((*whole, *piece));
     }
-    let mut given_votes = vec![0i64; shell_tris.len()];
+    // Copies of one facet given (the same corners) are followed once: each counts +1 where it
+    // runs as the first of them, -1 where it runs against it, and the sum weighs the vote the
+    // first one gets (so copies given opposite ways cancel, and a majority counts as many).
+    let mut copies: HashMap<Tri, (Tri, i64)> = HashMap::new();
     for g in given {
         charge(&mut work, 1, cancelled)?;
+        let (first, count) = copies.entry(sorted_tri(*g)).or_insert((*g, 0));
+        *count += if runs_forward(*first) == runs_forward(*g) {
+            1
+        } else {
+            -1
+        };
+    }
+    let mut given_votes = vec![0i64; shell_tris.len()];
+    for (g, count) in copies.values() {
+        if *count == 0 {
+            continue;
+        }
         // The facet, then its pieces, each turned to run round the way `g` runs.
         let mut ways: Vec<(usize, bool)> = Vec::new();
         let mut todo = vec![*g];
@@ -2781,7 +2796,11 @@ fn by_nesting(
         };
         if ways.iter().all(|w| *w == first) {
             if let Some(slot) = given_votes.get_mut(first.0) {
-                *slot += if first.1 { 1 } else { -1 };
+                *slot = slot.saturating_add(if first.1 {
+                    *count
+                } else {
+                    count.saturating_neg()
+                });
             }
         }
     }
@@ -2922,7 +2941,8 @@ fn by_nesting(
                     ];
                     if nudge == 0.0 {
                         charge(&mut work, 1, cancelled)?;
-                        if side_of_plane(&snapped, *t, snap(at)) != Some(0) {
+                        // In the corners as given, as the reading below weighs it first.
+                        if side_of_plane(points, *t, at) != Some(0) {
                             continue;
                         }
                     }
@@ -3307,20 +3327,26 @@ enum Reading {
     Unknown,
 }
 
-/// A shell's facets seen from above (along z), by the cells of a grid over the plane: each cell
-/// as long and as wide as the facets typically are (their median extents), each facet listed in
-/// the cells its shadow's bounds cover, and one that would cover more than
-/// [`FacetGrid::MOST_CELLS`] listed for every point (`wide`).
+/// A shell's facets seen from above (along z), by the cells of grids over the plane: the first
+/// with each cell as long and as wide as the facets typically are (their median extents), each
+/// next one with cells [`FacetGrid::COARSER`] times as long and as wide. Each facet is listed in
+/// the cells its shadow's bounds cover in the first grid where that is at most
+/// [`FacetGrid::MOST_CELLS`], so a point looks only at the facets whose shadows are near it,
+/// however wide; one too wide for every grid is listed for every point (`wide`).
 struct FacetGrid {
     lo: [f64; 2],
     cell: [f64; 2],
-    cells: HashMap<[i64; 2], Vec<usize>>,
+    levels: Vec<HashMap<[i64; 2], Vec<usize>>>,
     wide: Vec<usize>,
 }
 
 impl FacetGrid {
     /// Most cells a facet is listed in.
     const MOST_CELLS: u64 = 64;
+    /// How many times longer and wider each grid's cells are than the last one's.
+    const COARSER: f64 = 8.0;
+    /// Most grids (the last one's cells `8^19` times the first's).
+    const LEVELS: usize = 20;
 
     /// The grid over `facets`; each facet, and each cell it is listed in, is charged to `work`.
     fn new(
@@ -3365,7 +3391,7 @@ impl FacetGrid {
         let mut grid = Self {
             lo,
             cell,
-            cells: HashMap::new(),
+            levels: Vec::new(),
             wide: Vec::new(),
         };
         for (i, t) in facets.iter().enumerate() {
@@ -3373,32 +3399,46 @@ impl FacetGrid {
             let Some((l, h)) = shadow(t) else {
                 continue;
             };
-            let ([ax, ay], [bx, by]) = (grid.at(l), grid.at(h));
-            let count = [(ax, bx), (ay, by)].iter().fold(1u64, |n, (a, b)| {
-                n.saturating_mul(b.saturating_sub(*a).unsigned_abs().saturating_add(1))
-            });
-            if count > Self::MOST_CELLS {
-                grid.wide.push(i);
-                continue;
-            }
-            charge(work, count, cancelled)?;
-            for x in ax..=bx {
-                for y in ay..=by {
-                    grid.cells.entry([x, y]).or_default().push(i);
+            let mut placed = false;
+            for level in 0..Self::LEVELS {
+                let ([ax, ay], [bx, by]) = (grid.at(l, level), grid.at(h, level));
+                let count = [(ax, bx), (ay, by)].iter().fold(1u64, |n, (a, b)| {
+                    n.saturating_mul(b.saturating_sub(*a).unsigned_abs().saturating_add(1))
+                });
+                if count > Self::MOST_CELLS {
+                    continue;
                 }
+                charge(work, count, cancelled)?;
+                while grid.levels.len() <= level {
+                    grid.levels.push(HashMap::new());
+                }
+                if let Some(cells) = grid.levels.get_mut(level) {
+                    for x in ax..=bx {
+                        for y in ay..=by {
+                            cells.entry([x, y]).or_default().push(i);
+                        }
+                    }
+                }
+                placed = true;
+                break;
+            }
+            if !placed {
+                grid.wide.push(i);
             }
         }
         Ok(grid)
     }
 
-    /// The cell a point (its first two coordinates) lies in; past the grid's reach, saturated.
-    fn at(&self, p: [f64; 2]) -> [i64; 2] {
+    /// The cell of grid `level` a point (its first two coordinates) lies in; past the grid's
+    /// reach, saturated.
+    fn at(&self, p: [f64; 2], level: usize) -> [i64; 2] {
+        let scale = (0..level).fold(1.0, |s, _| s * Self::COARSER);
         [0, 1].map(|i| {
             let (Some(v), Some(lo), Some(cell)) = (p.get(i), self.lo.get(i), self.cell.get(i))
             else {
                 return 0;
             };
-            let k = ((v - lo) / cell).floor();
+            let k = ((v - lo) / (cell * scale)).floor();
             if k.is_nan() {
                 0
             } else {
@@ -3406,12 +3446,29 @@ impl FacetGrid {
             }
         })
     }
+
+    /// The facets listed for the point `p`: those of its cell in each grid, and the wide ones;
+    /// each grid looked in is charged to `work`.
+    fn near(
+        &self,
+        p: [f64; 2],
+        work: &mut u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<usize>, RepairError> {
+        let mut found = Vec::new();
+        for (level, cells) in self.levels.iter().enumerate() {
+            charge(work, 1, cancelled)?;
+            found.extend(cells.get(&self.at(p, level)).into_iter().flatten());
+        }
+        found.extend(&self.wide);
+        Ok(found)
+    }
 }
 
 /// How many times the closed, outward `facets` wind round `at`, read along a ray straight up
 /// from it: each facet the ray passes through counts +1 where it faces up (the ray leaves the
-/// material) and -1 where it faces down. Only the facets listed in `at`'s cell of `grid` are
-/// looked at, each charged to `work`. Where `at` lies in a facet's shadow, and on which side of
+/// material) and -1 where it faces down. Only the facets listed for `at` in `grid` are looked
+/// at ([`FacetGrid::near`]), each charged to `work`. Where `at` lies in a facet's shadow, and on which side of
 /// its plane, is decided exactly where rounding could tell it wrong ([`orient_xy`],
 /// [`side_of_plane`]). A ray through an edge or a corner of the shadows is taken as moved an
 /// infinitesimal step along x (and a smaller one along y) ([`turn_of_move`], Edelsbrunner and
@@ -3429,9 +3486,8 @@ fn ray_reading(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Reading, RepairError> {
     let p = [at[0], at[1]];
-    let listed = grid.cells.get(&grid.at(p)).into_iter().flatten();
     let mut number = 0i64;
-    for i in listed.chain(&grid.wide) {
+    for i in &grid.near(p, work, cancelled)? {
         charge(work, 1, cancelled)?;
         let Some(t) = facets.get(*i) else {
             continue;

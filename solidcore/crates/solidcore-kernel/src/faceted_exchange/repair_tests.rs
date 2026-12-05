@@ -404,6 +404,33 @@ fn a_bore_whose_cap_centres_round_off_its_plane_stays_a_bore() {
 }
 
 #[test]
+fn a_bore_a_hair_off_zero_is_placed_by_centres_on_its_caps_as_given() {
+    // CodeRabbit's case: the bore above moved up 0.7 * 2^-266 mm instead (exactly the same
+    // rounding, scaled), so its bottom caps lie below 1e-80 mm. Snapped, a bottom cap's centre
+    // lies on its cap; as given, it rounds a hair below it, and a ray up from there reads
+    // outside the outer prism. The centre is checked in the corners as given, the way it is
+    // read, so it is not used, and the bore stays a bore.
+    let (mut points, mut triangles) = cylinder(64, 5.0, 10.0);
+    let (inner, inner_triangles) = cylinder(64, 3.0, 10.0);
+    let base = points.len() as u32;
+    points.extend(inner);
+    triangles.extend(
+        inner_triangles
+            .iter()
+            .map(|&[a, b, c]| [a + base, c + base, b + base]),
+    );
+    let up = 0.7 * f64::from_bits((1023 - 266) << 52);
+    for p in &mut points {
+        p[2] += up;
+    }
+    let given = volume(&points, &triangles);
+    assert!(given > 0.0);
+    let mut tris = triangles.clone();
+    by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
+    assert!(tris == triangles, "the bore was turned out");
+}
+
+#[test]
 fn a_cancel_after_the_last_reading_is_seen_before_the_mesh_returns() {
     // A box with a cavity given looking in: the cavity is read once and kept, in far fewer
     // than 4,096 units, so the cancel is asked twice: once before the shells are read, and
@@ -2626,7 +2653,8 @@ fn probes_up_the_axis_of_a_fan_are_read_without_a_full_scan() {
     // a centre passes through the top cap's centre corner: taken as moved an infinitesimal
     // step, it passes through exactly one of the fan's facets, so the cavities are found inside
     // and kept. Each reading looks at the facets over the axis (the two fans, 60,000), not at
-    // all 120,000 (with 6,000 tetrahedra, 720 million units, past the limit).
+    // all 120,000 (with 6,000 tetrahedra, 720 million units, past the limit); the grids, each
+    // fan facet listed in up to 64 cells, are made once.
     let (mut points, mut triangles) = cylinder(30_000, 10.0, 7000.0);
     let mut expected = triangles.clone();
     for k in 0..60u32 {
@@ -2653,7 +2681,7 @@ fn probes_up_the_axis_of_a_fan_are_read_without_a_full_scan() {
     let mut tris = triangles.clone();
     let work = by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
     assert!(tris == expected, "a cavity on the axis was turned out");
-    assert!(work < 60 * 100_000, "{work}");
+    assert!(work < 60 * 100_000 + 4_000_000, "{work}");
     eprintln!("work for 60 probes up a fan's axis: {work}");
 }
 
@@ -2814,6 +2842,139 @@ fn shells_nested_round_one_centre_are_looked_up_without_a_full_scan() {
     assert!(tris == given, "a cube was turned");
     assert!(work < 1_000_000, "{work}");
     eprintln!("work for 3,001 nested cubes: {work}");
+}
+
+#[test]
+fn copies_of_one_facet_split_into_many_pieces_are_followed_once() {
+    // CodeRabbit's case, smaller: a box and a tetrahedron beside it whose facet A-B-C was split
+    // at 5,000 corners along A-B (its neighbour B-A-D with it), given 5,000 times over, all one
+    // way round, and once the other way. The copies are followed through the 5,001 pieces once,
+    // not once each (25 million units), and their sum (4,999 one way) still counts for the
+    // facet: the tetrahedron, given that way, stays as it was given.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    let base = points.len() as u32;
+    let (a, b, c, d) = (base, base + 1, base + 2, base + 3);
+    points.extend([
+        [20.0, 0.0, 0.0],
+        [5020.0, 0.0, 0.0],
+        [20.0, 10.0, 0.0],
+        [20.0, 0.0, 10.0],
+    ]);
+    let mut tetra = vec![[a, c, b], [a, b, d], [b, c, d], [c, a, d]];
+    if volume(&points, &tetra) < 0.0 {
+        for x in &mut tetra {
+            x.swap(1, 2);
+        }
+    }
+    let on: Vec<u32> = (1..=5000u32)
+        .map(|k| {
+            points.push([20.0 + f64::from(k) * 0.999_8, 0.0, 0.0]);
+            base + 3 + k
+        })
+        .collect();
+    let (abc, abd) = (tetra[0], tetra[1]);
+    let mut pieces = split_records(abc, a, b, &on);
+    let mut splits = pieces.clone();
+    let side = split_records(abd, a, b, &on);
+    splits.extend(&side);
+    pieces.extend(side);
+    let mut given = triangles.clone();
+    given.extend(std::iter::repeat_n(abc, 5000));
+    given.push([abc[0], abc[2], abc[1]]);
+    given.extend([tetra[2], tetra[3]]);
+    triangles.extend(pieces.iter().map(|(_, piece)| *piece));
+    triangles.extend([tetra[2], tetra[3]]);
+    let mut tris = triangles.clone();
+    let work = by_nesting(&points, &mut tris, &given, &splits, NEVER).unwrap();
+    assert!(tris == triangles, "the tetrahedron was turned");
+    assert!(work < 1_000_000, "{work}");
+    eprintln!("work for 5,001 copies of a facet split in 5,001 pieces: {work}");
+}
+
+#[test]
+fn parts_over_the_wide_roof_of_a_wedge_are_read_without_a_full_scan() {
+    // CodeRabbit's case: a wedge 1,000 by 20,000 mm, its roof falling from z = 10 to 5 along x,
+    // roof, floor and long sides cut into 10,000 strips along y, the sides once more at mid-
+    // height, so its facets are typically no wider than 0 mm along x and the 40,000 roof and
+    // floor strips each span 1,000 cells.
+    // Over the roof, inside the wedge's bounds, 16,000 tetrahedra given inward, and under it a
+    // cavity given inward. Each probe looks only at the strips near it, in a coarser grid,
+    // not at all 40,000 (640 million units, past the limit): the tetrahedra over the roof are
+    // turned out, the cavity stays.
+    let strips = 10_000u32;
+    let (length, width) = (20_000.0, 1_000.0);
+    // Each cross-section: floor, the low side cut at mid-height, roof, the high side cut at
+    // mid-height; so most facets (the sides', 80,000) are no wider than 0 mm along x.
+    let ring = 6u32;
+    let mut points: Vec<V3> = Vec::new();
+    for i in 0..=strips {
+        let y = length * f64::from(i) / f64::from(strips);
+        points.extend([
+            [0.0, y, 0.0],
+            [width, y, 0.0],
+            [width, y, 2.5],
+            [width, y, 5.0],
+            [0.0, y, 10.0],
+            [0.0, y, 5.0],
+        ]);
+    }
+    let mut wedge: Vec<Tri> = Vec::new();
+    for i in 0..strips {
+        let (s, n) = (ring * i, ring * i + ring);
+        for k in 0..ring {
+            let (p, q) = (s + k, s + (k + 1) % ring);
+            let (pn, qn) = (n + k, n + (k + 1) % ring);
+            wedge.extend([[p, q, qn], [p, qn, pn]]);
+        }
+    }
+    // The ends, fanned round a centre each.
+    for (s, y, near) in [(0, 0.0, true), (ring * strips, length, false)] {
+        let centre = points.len() as u32;
+        points.push([width / 2.0, y, 4.0]);
+        for k in 0..ring {
+            let (p, q) = (s + k, s + (k + 1) % ring);
+            wedge.push(if near { [centre, q, p] } else { [centre, p, q] });
+        }
+    }
+    if volume(&points, &wedge) < 0.0 {
+        for t in &mut wedge {
+            t.swap(1, 2);
+        }
+    }
+    let mut triangles = wedge.clone();
+    let mut expected = wedge.clone();
+    let mut tetra_at =
+        |o: V3, triangles: &mut Vec<Tri>, keep_inward: bool, expected: &mut Vec<Tri>| {
+            let base = points.len() as u32;
+            points.extend([
+                o,
+                [o[0] + 1.0, o[1], o[2]],
+                [o[0], o[1] + 1.0, o[2]],
+                [o[0], o[1], o[2] + 0.5],
+            ]);
+            let mut out: Vec<Tri> = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]
+                .map(|t: Tri| t.map(|c| c + base))
+                .to_vec();
+            if volume(&points, &out) < 0.0 {
+                for t in &mut out {
+                    t.swap(1, 2);
+                }
+            }
+            let inward: Vec<Tri> = out.iter().map(|t| [t[0], t[2], t[1]]).collect();
+            triangles.extend(&inward);
+            expected.extend(if keep_inward { &inward } else { &out });
+        };
+    for k in 0..8000u32 {
+        let y = 1.0 + 2.5 * f64::from(k);
+        tetra_at([900.0, y, 7.0], &mut triangles, false, &mut expected);
+        tetra_at([910.0, y, 7.0], &mut triangles, false, &mut expected);
+    }
+    tetra_at([100.0, 5000.0, 2.0], &mut triangles, true, &mut expected);
+    let mut tris = triangles.clone();
+    let work = by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
+    assert!(tris == expected, "a tetrahedron was placed wrong");
+    assert!(work < 100_000_000, "{work}");
+    eprintln!("work for 16,000 tetrahedra over a wedge's roof: {work}");
 }
 
 #[test]
@@ -3120,10 +3281,11 @@ fn a_solid_split_at_a_t_junction_keeps_the_way_it_was_given() {
         let mut all = triangles.clone();
         all.extend(tetra);
         let r = repaired(&points, &all);
-        // Lifting M changes the tetrahedron's volume by less than 1e-3 mm³; turned inward, it
-        // would take 4/3 mm³ away instead of adding it.
-        let within = if lift > 0.0 { 1e-3 } else { 1e-9 };
-        assert_solid(&r, 1000.0 + 8.0 / 6.0, within);
+        // Lifting M by h takes the tetrahedron C-A-B-M away from it, 2h/3 mm³ (its base A-B-M
+        // in the plane y = 4, h high, 2 mm from C): so M stays where it was (a split that put
+        // it back on A-B would add that back); turned inward, the tetrahedron would take 4/3
+        // mm³ away instead of adding it.
+        assert_solid(&r, 1000.0 + 8.0 / 6.0 - 2.0 * lift / 3.0, 1e-9);
     }
 }
 
