@@ -2848,8 +2848,10 @@ fn by_nesting(
             // comes out near a half: that facet says nothing, and the next is tried. A centre is
             // used only where it lies in its own facet's plane exactly: one that rounding put a
             // hair off it might lie a hair past a facet of the other in that plane, and read the
-            // wrong side of it. Only when
-            // every centre is such is one nudged a hair into this shell's own material (it faces
+            // wrong side of it. Next, this shell's corners are read, exactly where they are: a
+            // corner that lies on the other shell (where two shells touch) says nothing. Only
+            // when every centre and corner is such is one centre nudged a hair into this
+            // shell's own material (it faces
             // out after `orient`), a millionth of the facet's size but no more than a
             // thousandth of the shell's thinnest extent, and it is used only where this shell's
             // own winding number says it did land in that material (a concave shell may be
@@ -2861,7 +2863,28 @@ fn by_nesting(
             // unread only where it lies on the other shell; a shell all of whose probes do (two
             // shells on one surface) cannot be placed, and keeps the way it was given (below).
             let mut inside = None;
-            'probe: for nudge in [0.0, 1e-6] {
+            'probe: for stage in 0..3u8 {
+                if stage == 1 {
+                    let mut seen: BTreeSet<u32> = BTreeSet::new();
+                    for corner in mine.iter().flatten() {
+                        charge(&mut work, 1, cancelled)?;
+                        if !seen.insert(*corner) {
+                            continue;
+                        }
+                        let Some(at) = points.get(*corner as usize).copied() else {
+                            continue;
+                        };
+                        let reading = read_at(other, theirs, at, &mut grids, &mut work)?;
+                        if let Reading::Number(w) = reading {
+                            if (w - 0.5).abs() > 0.25 {
+                                inside = Some(w > 0.5);
+                                break 'probe;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let nudge = if stage == 0 { 0.0 } else { 1e-6 };
                 for t in mine {
                     let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize)) else {
                         continue;

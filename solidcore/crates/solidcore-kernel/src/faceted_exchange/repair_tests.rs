@@ -2414,6 +2414,72 @@ fn a_shell_given_inward_in_the_notch_of_a_concave_one_is_turned_out() {
 }
 
 #[test]
+fn a_shell_whose_centres_all_round_off_its_planes_is_still_placed() {
+    // CodeRabbit's case: the L-shaped prism above, and in its notch a tetrahedron whose corners
+    // are such that no facet centre lies in its facet's plane exactly once rounded, so every
+    // centre is passed over before the prism is read. Its corners, read exactly, place it
+    // outside the prism, and it is turned out; given looking in inside the prism's material,
+    // it stays a cavity.
+    let outline = [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 4.0],
+        [4.0, 4.0],
+        [4.0, 10.0],
+        [0.0, 10.0],
+    ];
+    let mut points: Vec<V3> = outline.iter().map(|p| [p[0], p[1], 0.0]).collect();
+    points.extend(outline.iter().map(|p| [p[0], p[1], 10.0]));
+    let mut prism = Vec::new();
+    for i in 1..5u32 {
+        prism.push([0, i + 1, i]);
+        prism.push([6, 6 + i, 6 + i + 1]);
+    }
+    for i in 0..6u32 {
+        let j = (i + 1) % 6;
+        prism.push([i, j, 6 + j]);
+        prism.push([i, 6 + j, 6 + i]);
+    }
+    let corners = [
+        [0.1, 0.2, 0.3],
+        [1.3, 0.05, 0.1],
+        [0.15, 1.4, 0.25],
+        [0.2, 0.3, 1.35],
+    ];
+    let mut faces: Vec<Tri> = vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+    if volume(&corners, &faces) < 0.0 {
+        for t in &mut faces {
+            t.swap(1, 2);
+        }
+    }
+    for (o, inside) in [([6.0, 6.0, 4.0], false), ([1.0, 1.0, 4.0], true)] {
+        let mut points = points.clone();
+        let base = points.len() as u32;
+        points.extend(corners.map(|c| [c[0] + o[0], c[1] + o[1], c[2] + o[2]]));
+        let out: Vec<Tri> = faces.iter().map(|t| t.map(|c| c + base)).collect();
+        for t in &out {
+            let [a, b, c] = t.map(|i| points[i as usize]);
+            let centre = [0, 1, 2].map(|k| (a[k] + b[k] + c[k]) / 3.0);
+            assert_ne!(side_of_plane(&points, *t, centre), Some(0), "{t:?}");
+        }
+        let mut given = prism.clone();
+        given.extend(out.iter().map(|t| [t[0], t[2], t[1]]));
+        let mut expected = prism.clone();
+        if inside {
+            expected.extend(out.iter().map(|t| [t[0], t[2], t[1]]));
+        } else {
+            expected.extend(&out);
+        }
+        let mut tris = given.clone();
+        by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+        assert!(
+            tris == expected,
+            "the tetrahedron at {o:?} was turned the wrong way"
+        );
+    }
+}
+
+#[test]
 fn parts_in_a_torus_opening_are_read_without_a_full_scan() {
     // CodeRabbit's case: a torus of 120,000 facets (major radius 500 mm, minor 50 mm) looking
     // out, 6,000 unit tetrahedra in a 100 × 60 grid at 2 mm pitch in its opening, and one in
