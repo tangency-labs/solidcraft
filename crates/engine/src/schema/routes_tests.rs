@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::{RouteCreateParams, RouteDeleteParams, RouteEditParams, RouteListed};
+use super::{RouteCreateParams, RouteDeleteParams, RouteEditParams, RouteListParams, RouteListed};
 use crate::schema::route_check::RouteCheckParams;
 use crate::schema::tests::{assert_keys, conforms};
 use crate::schema::{input_schema_for, output_schema_for};
@@ -9,6 +9,9 @@ use crate::schema::{input_schema_for, output_schema_for};
 fn route_params_list_their_keys() {
     assert_keys(input_schema_for::<RouteCreateParams>(), &["anchors", "name", "od"]);
     assert_keys(input_schema_for::<RouteEditParams>(), &["anchors", "name", "od", "route"]);
+    let list = input_schema_for::<RouteListParams>();
+    assert_eq!(list.as_value()["type"], "object");
+    assert_keys(list, &[]);
     assert_keys(input_schema_for::<RouteDeleteParams>(), &["route"]);
 }
 

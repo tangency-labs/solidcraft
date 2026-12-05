@@ -231,7 +231,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("list")
         .noundo()
         .read_only()
-        .contract(&TypedContract::<serde_json::Value>::new())
+        .contract(&TypedContract::<crate::schema::routes::RouteListParams>::new())
         .output(output_schema_for::<crate::schema::routes::RouteListed>)
         .params(routes::LIST_DOC),
     CommandSpec::new("route.edit", "Edit Cable Route", crate::checked!("route.edit", routes::edit))

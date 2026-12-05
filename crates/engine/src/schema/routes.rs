@@ -47,6 +47,11 @@ pub struct RouteEditParams {
     pub od: Option<Option<f64>>,
 }
 
+/// List the saved routes. Takes an empty object.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct RouteListParams {}
+
 /// Delete a saved route. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = route_required)]
