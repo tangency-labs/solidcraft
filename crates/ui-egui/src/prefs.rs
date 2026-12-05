@@ -16178,7 +16178,8 @@ mod settings_search_tests {
         let search = crate::scenario::handle_at("prefs:search").expect("search field");
         let hit = h.widget("Reverse zoom direction").expect("zoom row");
         let gap = hit[1] - f64::from(search.y);
-        assert!(gap < 520.0, "search results leave a {gap:.0}px gap under the field");
+        // The mouse-mapping legend's zoom rows come first: the wheel and Fusion's Ctrl+Shift+middle drag.
+        assert!(gap < 560.0, "search results leave a {gap:.0}px gap under the field");
         assert!(h.widget("Translation X").is_none(), "unmatched pages do not stack on the result");
         h.app.prefs_window.shell.filter = "extrude".into();
         h.frames(20);
