@@ -565,3 +565,34 @@ run and no Radeon reset or ring timeout. Two-order end-to-end fixture
 times ranged from 4.00 s to 54.45 s. The synthetic slab, curved glass,
 occluders and off-cone spot also passed on Radeon and llvmpipe; slab mean linear RGB
 error remained below 1.4e-8.
+
+### Automatic per-light candidate cache
+
+The diagnostic reuses the 8,192 fixed light-to-shell facet nominations
+through a job-local 65,544-byte GPU buffer. It stores ordered packed
+facet pairs or MISS, never visibility, a finished optical path or
+radiance. Native receiver-specific source/receiver scouts, the exact
+refraction solve and all three visibility checks remain live. Immutable
+geometry, BVH and light data are owned by the Run; its frozen optical
+record must match on tile reset. A new light, material or geometry
+snapshot creates a new Run and cannot see stale candidates.
+
+The fast prefix attempts live scouts first. Only an unresolved receiver
+triggers the lazy prepass; its 128-invocation submissions are bounded
+and cancellable. The extra binding and bytes are checked against the
+adapter and reserved in admission. A six-storage-binding device
+automatically keeps the uncached staged implementation with unchanged
+candidate order. The ordinary renderer, other profiles and saved
+defaults do not change.
+
+The two-order Radeon suite reproduced all five uncached EXRs exactly,
+including the partially covered hard crop. Across these five small
+probes the cached wall-clock suite was about 49 s versus 149 s for the
+earlier staged uncached run; on the hard probe a same-session uncached
+repeat took 52.19 s versus 27.30 s cached. These are isolated job times
+including preparation/export, not whole-scene or 4K speedup. With the
+same Radeon artificially limited to six storage bindings, the fallback
+produced the exact reference image in both packing orders. The native
+synthetic slab, curved glass, occluder and off-cone controls pass. No
+driver timeout was logged during this pass. A full-size solution still
+needs spatial candidate reduction and unbiased multi-branch weighting.

@@ -1532,35 +1532,39 @@ fn delta_mesh_visible(receiver:vec3<f32>,source_point:vec3<f32>,path:DeltaConnec
     return last.index==MISS && last.error==0u;
 }
 
-fn delta_mesh_scout(receiver:vec3<f32>,source_point:vec3<f32>,aim:vec3<f32>,ior:f32,owner:f32,
-                   receiver_tri:u32,from_receiver:bool)->DeltaConnection {
-    let invalid=DeltaConnection(false,vec3(0.0),vec3(0.0),vec3(0.0),vec3(0.0),0.0,0.0,0.0);
-    let origin=select(source_point,receiver,from_receiver);
+fn delta_mesh_pair(origin:vec3<f32>,aim:vec3<f32>,ior:f32,owner:f32,excluded:u32)->vec2<u32> {
     let toward=aim-origin;
-    if !(dot(toward,toward)>1e-10) {return invalid;}
+    if !(dot(toward,toward)>1e-10) {return vec2(MISS);}
     let d=normalize(toward);
-    let first=delta_mesh_trace(origin,d,vec3(0.0),FAR,select(MISS,receiver_tri,from_receiver));
-    if first.error!=0u || first.index>=arrayLength(&triangles) {return invalid;}
+    let first=delta_mesh_trace(origin,d,vec3(0.0),FAR,excluded);
+    if first.error!=0u || first.index>=arrayLength(&triangles) {return vec2(MISS);}
     let first_face=delta_mesh_face(first.index);
-    if first_face.a.w!=owner || first_face.glass.w<1.0 {return invalid;}
+    if first_face.a.w!=owner || first_face.glass.w<1.0 {return vec2(MISS);}
     let normal=normalize(cross(first_face.b.xyz-first_face.a.xyz,first_face.c.xyz-first_face.a.xyz));
-    if dot(d,normal)>=-1e-6 {return invalid;}
+    if dot(d,normal)>=-1e-6 {return vec2(MISS);}
     let b=smooth_interface(d,normal,1.0,ior,1.0);
-    if !b.transmitted {return invalid;}
+    if !b.transmitted {return vec2(MISS);}
     let anchor=delta_mesh_anchor(origin,d,vec3(0.0),first_face,first.distance);
     let second=delta_mesh_trace(anchor.hi,b.direction,anchor.lo,FAR,first.index);
-    if second.error!=0u || second.index>=arrayLength(&triangles) || second.index==first.index {return invalid;}
+    if second.error!=0u || second.index>=arrayLength(&triangles) || second.index==first.index {return vec2(MISS);}
     let second_face=delta_mesh_face(second.index);
-    if second_face.a.w!=owner || second_face.glass.w<1.0 {return invalid;}
-    let entry=select(second.index,first.index,from_receiver);
-    let exit=select(first.index,second.index,from_receiver);
+    if second_face.a.w!=owner || second_face.glass.w<1.0 {return vec2(MISS);}
+    return vec2(first.index,second.index);
+}
+
+fn delta_mesh_verify_pair(receiver:vec3<f32>,source:vec3<f32>,ior:f32,owner:f32,
+                          receiver_tri:u32,pair:vec2<u32>)->DeltaConnection {
+    let invalid=DeltaConnection(false,vec3(0.0),vec3(0.0),vec3(0.0),vec3(0.0),0.0,0.0,0.0);
+    if any(pair>=vec2(arrayLength(&triangles))) {return invalid;}
+    let entry=pair.x;
+    let exit=pair.y;
     let a=delta_mesh_face(entry);
     let z=delta_mesh_face(exit);
     let path=delta_connection(
         delta_frame(a.a.xyz-receiver,a.b.xyz-receiver,a.c.xyz-receiver),
         delta_frame(z.a.xyz-receiver,z.b.xyz-receiver,z.c.xyz-receiver),
-        source_point-receiver,ior);
-    if !delta_mesh_visible(receiver,source_point,path,owner,receiver_tri,entry,exit) {return invalid;}
+        source-receiver,ior);
+    if !delta_mesh_visible(receiver,source,path,owner,receiver_tri,entry,exit) {return invalid;}
     return path;
 }
 
@@ -1610,8 +1614,13 @@ fn delta_scout_projected(footprint:DeltaScoutFootprint,i:u32)->vec3<f32> {
 // the first verified irradiance and a completion bit in w. shadow_origin.w
 // is the exact small integer scout cursor. Shade then resumes ownership of
 // both fields. No receiver result or cursor is shared with another path.
+const DELTA_LIGHT_CACHE_ENABLED: bool = false;
 const DELTA_SCOUT_STRIDE: u32 = 0u;
 const DELTA_SCOUT_PER_ENDPOINT: u32 = 0u;
+
+// PENUMBRA_DELTA_LIGHT_CACHE
+fn delta_cached_pair(i:u32)->vec2<u32> {return vec2(MISS);}
+fn delta_cache_ready()->bool {return true;}
 
 @compute @workgroup_size(64)
 fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -1635,16 +1644,31 @@ fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
     let from_source=select(0u,DELTA_SCOUT_PER_ENDPOINT,source_box.valid);
     let total=fast_count+from_source+select(0u,DELTA_SCOUT_PER_ENDPOINT,receiver_box.valid);
     let start=u32(ray.shadow_origin.w);
-    let end=min(start+DELTA_SCOUT_STRIDE,total);
+    // The first window uses only live fast seeds until an unresolved
+    // receiver requests the optional prepass. Ordinary/solved paths do
+    // not have to pay to build a table that they never consult.
+    let available=select(fast_count,total,delta_cache_ready());
+    let end=min(start+DELTA_SCOUT_STRIDE,available);
     for(var j=start;j<end;j++){
         let at=max(j,reserved)-reserved;
         let coordinate=vec2(f32(at%3u),f32(at/3u))-vec2(1.0);
         var aim=select(center+vec3(coordinate*span*0.22,0.0),p,j==0u);
         if seeded && j==1u {aim=glass.planes[0].xyz;}
-        let reverse=j>=fast_count+from_source;
-        if reverse {aim=delta_scout_projected(receiver_box,j-fast_count-from_source);}
-        else if j>=fast_count {aim=delta_scout_projected(source_box,j-fast_count);}
-        let path=delta_mesh_scout(p,source,aim,glass.attenuation_ior.w,glass.lo.w,receiver,reverse);
+        var pair=vec2(MISS);
+        if j<fast_count {
+            pair=delta_mesh_pair(source,aim,glass.attenuation_ior.w,glass.lo.w,MISS).yx;
+        } else if j<fast_count+from_source {
+            if DELTA_LIGHT_CACHE_ENABLED {
+                pair=delta_cached_pair(j-fast_count);
+            } else {
+                aim=delta_scout_projected(source_box,j-fast_count);
+                pair=delta_mesh_pair(source,aim,glass.attenuation_ior.w,glass.lo.w,MISS).yx;
+            }
+        } else {
+            aim=delta_scout_projected(receiver_box,j-fast_count-from_source);
+            pair=delta_mesh_pair(p,aim,glass.attenuation_ior.w,glass.lo.w,receiver);
+        }
+        let path=delta_mesh_verify_pair(p,source,glass.attenuation_ior.w,glass.lo.w,receiver,pair);
         if !path.valid {continue;}
         let cone=select(1.0,smoothstep(lamp.v.y,lamp.v.z,dot(lamp.u.xyz,-path.w)),lamp.v.w>0.0);
         let rgb=lamp.rgb.xyz*(lamp.v.x*cone*path.geometry*max(0.0,path.u.z)*path.transmission);

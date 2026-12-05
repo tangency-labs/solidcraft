@@ -742,6 +742,10 @@ impl ImageExecutor for TiledExecutor {
         };
         a.encoded_limit = pixels * 8 + 65536;
         a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes();
+        if matches!(self.optics, TiledOptics::DeltaMeshWitness { .. })
+            && self.base.gpu.supports_delta_light_cache() {
+            a.pixel_scratch_bytes += super::core::DELTA_LIGHT_CACHE_BYTES;
+        }
         a.preparation_bytes += u64::from(request.width) * 16 + 4096;
         a.estimated_total_bytes = a.geometry_bytes
             + a.pixel_scratch_bytes

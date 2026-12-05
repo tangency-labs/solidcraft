@@ -21,6 +21,13 @@ fn aging_program() -> Result<&'static str> {
 const SHADER: &str = concat!(include_str!("wavefront.wgsl"), "\n", include_str!("closed_carrier_forward.wgsl"), "\n", include_str!("smooth_interface.wgsl"), "\n", include_str!("rough_interface.wgsl"), "\n", include_str!("hdr_stub.wgsl"));
 const DELTA_SCOUT_STRIDE: u32 = 128;
 const DELTA_SCOUT_PER_ENDPOINT: u32 = 8192;
+const DELTA_LIGHT_CACHE_GROUPS: u32 = 2;
+const DELTA_LIGHT_CACHE_BATCHES: u32 = DELTA_SCOUT_PER_ENDPOINT.div_ceil(64 * DELTA_LIGHT_CACHE_GROUPS);
+// Atomic counter, alignment padding, then one vec2<u32> per scout.
+pub(super) const DELTA_LIGHT_CACHE_BYTES: u64 = 8 + DELTA_SCOUT_PER_ENDPOINT as u64 * 8;
+const DELTA_CAMERA_KEY: std::ops::Range<usize> =
+    (super::tile_capture::FILM_WINDOW_OFFSET - super::OPTICAL_VOLUME_CAP * 144)
+    ..(super::tile_capture::FILM_WINDOW_OFFSET - (super::OPTICAL_VOLUME_CAP - 1) * 144);
 const DELTA_SCOUT_BATCHES: u32 = (11 + 2 * DELTA_SCOUT_PER_ENDPOINT).div_ceil(DELTA_SCOUT_STRIDE);
 
 pub(super) const LIGHT_CAP: usize = 16;
@@ -526,6 +533,10 @@ impl Device {
     pub(super) fn supports_texture_storage(&self) -> bool {
         self.device.limits().max_storage_buffers_per_shader_stage>=7
     }
+    pub(super) fn supports_delta_light_cache(&self) -> bool {
+        self.device.limits().max_storage_buffers_per_shader_stage >= 7
+            && self.geometry_binding_limit() >= DELTA_LIGHT_CACHE_BYTES
+    }
     pub(super) fn geometry_binding_limit(&self) -> u64 {
         let limits = self.device.limits();
         limits.max_buffer_size.min(limits.max_storage_buffer_binding_size as u64)
@@ -702,6 +713,15 @@ impl Device {
         if self.available() { Ok(()) } else { Err("experimental Render v2 device is unavailable".into()) }
     }
 }
+struct DeltaLightStage {
+    pipeline: wgpu::ComputePipeline,
+    optical_key: [u8; 144],
+    ready: bool,
+}
+struct DeltaScatterPipelines {
+    scout: wgpu::ComputePipeline,
+    light_cache: Option<DeltaLightStage>,
+}
 pub(super) struct Run {
     contact_capture: Option<super::tile_capture::TileCapture>,
     gpu: Arc<Device>,
@@ -715,7 +735,7 @@ pub(super) struct Run {
     odd: wgpu::BindGroup,
     primary: wgpu::ComputePipeline,
     intersect: wgpu::ComputePipeline,
-    delta_scout: Option<wgpu::ComputePipeline>,
+    delta_scout: Option<DeltaScatterPipelines>,
     shade: wgpu::ComputePipeline,
     shadow: wgpu::ComputePipeline,
     sum: wgpu::ComputePipeline,
@@ -844,15 +864,26 @@ impl Run {
         } else {source};
         let witness_at=super::CAMERA_DELTA_WITNESS_OFFSET;
         let delta_witness=camera.get(witness_at..witness_at+4).is_some_and(|word| word!=[0;4]);
+        let cache_enabled = delta_witness && gpu.supports_delta_light_cache();
         let source=if delta_witness {
+            if caustic_data.is_some() || texture_data.is_some() || hdr_data.is_some() {
+                return Err("unsupported Penumbra delta witness storage combination".into());
+            }
+            let cache_stub = "// PENUMBRA_DELTA_LIGHT_CACHE\nfn delta_cached_pair(i:u32)->vec2<u32> {return vec2(MISS);}\nfn delta_cache_ready()->bool {return true;}";
             let switch="const DELTA_MESH_WITNESS: bool = false;";
+            let cache_switch = "const DELTA_LIGHT_CACHE_ENABLED: bool = false;";
             let stride = "const DELTA_SCOUT_STRIDE: u32 = 0u;";
             let budget = "const DELTA_SCOUT_PER_ENDPOINT: u32 = 0u;";
-            if [switch, stride, budget].into_iter().any(|marker| !source.contains(marker)) {
+            if [switch, stride, budget, cache_stub, cache_switch].into_iter().any(|marker| !source.contains(marker)) {
                 return Err("missing native delta mesh specialization markers".into());
             }
-            std::borrow::Cow::Owned(source
-                .replace(switch,"const DELTA_MESH_WITNESS: bool = true;")
+            let source = if cache_enabled {
+                std::borrow::Cow::Owned(source.replace(cache_stub,include_str!("delta_light_cache.wgsl"))
+                    .replace(cache_switch,"const DELTA_LIGHT_CACHE_ENABLED: bool = true;"))
+            } else {
+                source
+            };
+            std::borrow::Cow::Owned(source.replace(switch,"const DELTA_MESH_WITNESS: bool = true;")
                 .replace(stride,&format!("const DELTA_SCOUT_STRIDE: u32 = {DELTA_SCOUT_STRIDE}u;"))
                 .replace(budget,&format!("const DELTA_SCOUT_PER_ENDPOINT: u32 = {DELTA_SCOUT_PER_ENDPOINT}u;")))
         }else{source};
@@ -880,6 +911,10 @@ impl Run {
         // create_buffer_init writes into its mapped allocation before
         // returning; these CPU staging vectors have no later reader.
         let params = init("camera", &camera, B::UNIFORM | B::COPY_DST);
+        let optical_key = if cache_enabled {
+            Some(camera.get(DELTA_CAMERA_KEY).ok_or("missing delta cache optical key")?
+                .try_into()?)
+        } else { None };
         drop(camera);
         let triangles = init("triangles", &geo, B::STORAGE);
         drop(geo);
@@ -900,7 +935,10 @@ impl Run {
         drop((caustic_data, texture_data));
         let hdr = hdr_data.as_ref().map(|data|init("immutable HDRI table",data,B::STORAGE));
         drop(hdr_data);
-        let entries: Vec<_> = (0..(8 + u32::from(auxiliary.is_some()) + u32::from(hdr.is_some())))
+        let delta_light_cache = cache_enabled.then(|| empty(
+            "delta light candidate cache", DELTA_LIGHT_CACHE_BYTES, B::STORAGE
+        ));
+        let entries: Vec<_> = (0..(8 + u32::from(auxiliary.is_some()) + u32::from(hdr.is_some()) + u32::from(cache_enabled)))
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -908,7 +946,7 @@ impl Run {
                     ty: if binding == 0 || binding == 7 {
                         wgpu::BufferBindingType::Uniform
                     } else {
-                        wgpu::BufferBindingType::Storage { read_only: binding <= 2 || binding >= 8 }
+                        wgpu::BufferBindingType::Storage { read_only: binding <= 2 || (binding >= 8 && !cache_enabled) }
                     },
                     has_dynamic_offset: false,
                     min_binding_size: None,
@@ -923,6 +961,7 @@ impl Run {
             let mut all = vec![&params, &triangles, &bvh, &paths, a, b, &film, &lights];
             all.extend(auxiliary.iter());
             all.extend(hdr.iter());
+            all.extend(delta_light_cache.iter());
             let entries: Vec<_> =
                 all.iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect();
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries })
@@ -941,7 +980,14 @@ impl Run {
         };
         let primary = pipe("primary");
         let intersect = pipe("intersect");
-        let delta_scout = delta_witness.then(|| pipe("scout_delta_mesh"));
+        let delta_scout = delta_witness.then(|| DeltaScatterPipelines {
+            scout: pipe("scout_delta_mesh"),
+            light_cache: optical_key.map(|optical_key| DeltaLightStage {
+                pipeline: pipe("build_delta_light_cache"),
+                optical_key,
+                ready: false,
+            }),
+        });
         let shade = pipe("shade");
         let shadow = pipe("shadow");
         let sum = pipe("accumulate");
@@ -956,6 +1002,11 @@ impl Run {
         if self.adaptive.is_some() || pixels == 0 || u64::from(pixels)*16 > self.film_bytes
             || camera.len() as u64 != self.params.size() {
             return Err("invalid wavefront tile reset".into());
+        }
+        if let Some(cache) = self.delta_scout.as_ref().and_then(|p| p.light_cache.as_ref()) {
+            if camera.get(DELTA_CAMERA_KEY) != Some(cache.optical_key.as_slice()) {
+                return Err("delta light cache optical identity changed between tiles".into());
+            }
         }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&self.film, 0, None);
@@ -1001,6 +1052,29 @@ impl Run {
         cancel.check()?;
         result.map_err(super::device_error)
     }
+    fn ensure_delta_light_cache(&mut self, cancel: Option<&solidcraft_render::job::CancelToken>) -> Result<()> {
+        if let Some(cache) = self.delta_scout.as_ref().and_then(|p| p.light_cache.as_ref()) {
+            if !cache.ready {
+                for _ in 0..DELTA_LIGHT_CACHE_BATCHES {
+                    if let Some(cancel) = cancel { cancel.check()?; }
+                    let mut batch = self.gpu.device.create_command_encoder(&Default::default());
+                    {
+                        let mut pass = batch.begin_compute_pass(&Default::default());
+                        pass.set_pipeline(&cache.pipeline);
+                        pass.set_bind_group(0, &self.even, &[]);
+                        pass.dispatch_workgroups(DELTA_LIGHT_CACHE_GROUPS, 1, 1);
+                    }
+                    self.wait(self.gpu.queue.submit([batch.finish()]))?;
+                }
+                self.delta_scout.as_mut().and_then(|p| p.light_cache.as_mut())
+                    .expect("delta cache still owned").ready = true;
+            }
+        }
+        Ok(())
+    }
+    fn bounce_buffers(&self, bounce: u32) -> (&wgpu::BindGroup, &wgpu::Buffer) {
+        if bounce % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) }
+    }
     fn pass_inner(&mut self, cancel: Option<&solidcraft_render::job::CancelToken>) -> Result<()> {
         self.gpu.ensure_available()?;
         let block_count = self.pixels.div_ceil(64);
@@ -1010,29 +1084,33 @@ impl Run {
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(block_count, 1, 1);
         };
-        let queue = &self.gpu.queue;
+        let gpu = self.gpu.clone();
+        let queue = &gpu.queue;
         queue.write_buffer(&self.params, super::tile_capture::SAMPLE_ORDINAL_OFFSET, &self.sample.to_le_bytes());
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         if self.adaptive.is_some() && self.sample>=24 {encoder.clear_buffer(&self.q0,0,Some(4));}
         dispatch(&mut encoder, &self.even, &self.primary);
         for b in 0..self.depth {
-            let (bind, next) = if b % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) };
+            let (bind, next) = self.bounce_buffers(b);
             encoder.clear_buffer(next, 0, Some(4));
             dispatch(&mut encoder, bind, &self.intersect);
-            if let Some(scout) = &self.delta_scout {
+            if self.delta_scout.is_some() {
                 // Submit and wait between windows; a command buffer with
                 // all 16K scouts would undo the watchdog protection.
                 self.wait(queue.submit([encoder.finish()]))?;
                 for _ in 0..DELTA_SCOUT_BATCHES {
                     if let Some(cancel) = cancel { cancel.check()?; }
                     let mut batch = self.gpu.device.create_command_encoder(&Default::default());
+                    let (bind, next) = self.bounce_buffers(b);
                     batch.clear_buffer(next, 0, Some(4));
-                    dispatch(&mut batch, bind, scout);
+                    dispatch(&mut batch, bind, &self.delta_scout.as_ref().expect("scout pipeline still owned").scout);
                     if !self.scout_pending(batch, next)? { break; }
+                    self.ensure_delta_light_cache(cancel)?;
                 }
                 encoder = self.gpu.device.create_command_encoder(&Default::default());
-                encoder.clear_buffer(next, 0, Some(4));
+                encoder.clear_buffer(self.bounce_buffers(b).1, 0, Some(4));
             }
+            let (bind, _) = self.bounce_buffers(b);
             dispatch(&mut encoder, bind, &self.shade);
             dispatch(&mut encoder, bind, &self.shadow);
         }
