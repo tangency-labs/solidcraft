@@ -71,7 +71,7 @@ pub fn vec3(v: &Value) -> Option<Vec3> {
 pub fn opt_vec2(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec2>> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => vec2(v).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y] of numbers"))),
+        Some(v) => vec2(v).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y] of numbers (each below 1e9 in size)"))),
     }
 }
 
@@ -79,7 +79,7 @@ pub fn opt_vec2(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec2>> {
 pub fn opt_vec3(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec3>> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => vec3(v).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y, z] of numbers"))),
+        Some(v) => vec3(v).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y, z] of numbers (each below 1e9 in size)"))),
     }
 }
 
