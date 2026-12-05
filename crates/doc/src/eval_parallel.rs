@@ -622,7 +622,9 @@ fn stamp_local(
 ) {
     let mats = own_copies(doc, vals, before, f).unwrap_or_default();
     let mats = match &f.kind {
-        FeatureKind::Pattern { features, bodies, components, .. } if bodies.is_empty() && components.is_empty() => {
+        FeatureKind::Pattern { features, bodies, components, .. }
+            if bodies.is_empty() && components.is_empty() && !doc.is_component_pattern(f.id) =>
+        {
             copy_instances(doc, vals, before, f, features, &mats).unwrap_or(mats)
         }
         FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => copy_instances(doc, vals, before, f, features, &mats).unwrap_or(mats),
@@ -690,6 +692,7 @@ mod tests {
             vec![kernel::StepNode {
                 name: name.into(),
                 transform: crate::IDENTITY,
+                metadata: Default::default(),
                 bodies: vec![0],
                 items: Vec::new(),
                 left_out: Vec::new(),
@@ -744,7 +747,8 @@ mod tests {
                     axis: solidcraft_geom::UnitVec3::new(Vec3::Z).unwrap(),
                     start: 0.0,
                     end: 8.0,
-                    form: crate::thread_forms::ThreadForm::default(),
+                    series: crate::thread_forms::default_series(),
+                    class: None,
                     hand: crate::thread_forms::ThreadHand::default(),
                     starts: 1,
                 }]];

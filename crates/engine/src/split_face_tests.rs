@@ -91,6 +91,26 @@ fn a_tool_that_misses_is_refused() {
     assert_eq!(s.doc.features.len(), n);
 }
 
+/// #15583: with several faces picked, the faces the tool crosses are split and those it misses
+/// (here the box's ends, parallel to the plane) are left whole, with a warning naming them; a
+/// tool that misses every picked face is still refused.
+#[test]
+fn faces_the_tool_misses_are_left_whole_beside_those_it_splits() {
+    let mut s = boxed();
+    let plane = json!({"origin": [20, 0, 0], "normal": [1, 0, 0]});
+    let r = run(&mut s, "solid.split_face", json!({"faces": [[10, 15, 20], [40, 15, 10], [0, 15, 10]], "body": "B", "plane": plane}));
+    let warning = r["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("does not cross 2 of the 3 picked faces"), "{r}");
+    assert!(warning.contains("(40.000, 15.000, 10.000)") && warning.contains("(0.000, 15.000, 10.000)"), "{warning}");
+    let (f, v) = faces_volume(&mut s, "B");
+    assert_eq!(f, 7, "only the top is split");
+    assert!((v - 24000.0).abs() < 1e-6 * 24000.0, "{v}");
+    let n = s.doc.features.len();
+    let ends = json!({"faces": [[40, 15, 10], [0, 15, 10]], "body": "B", "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}});
+    assert!(s.execute("solid.split_face", &ends).is_err_and(|e| e.to_string().contains("does not cross")));
+    assert_eq!(s.doc.features.len(), n);
+}
+
 #[test]
 fn export_keeps_split_faces_through_later_features() {
     let mut s = boxed();
@@ -130,7 +150,7 @@ fn split_pieces_count_and_move_apart() {
 fn face_at(s: &Session, b: &str, p: [f64; 3]) -> (usize, String) {
     let st = s.model.state();
     let body = st.body(b).unwrap();
-    let i = solidcraft_doc::appearance::face_index_at(body, solidcore_record::Vec3::new(p[0], p[1], p[2])).unwrap();
+    let i = solidcraft_doc::appearance::face_index_at(body, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2])).unwrap();
     (i, solidcraft_doc::naming::face_names(body)[i].clone())
 }
 
@@ -243,7 +263,9 @@ fn a_design_saved_before_finds_split_pieces_by_their_former_names() {
     let mut sides: Vec<String> = [[0., 15., 10.], [40., 15., 10.], [20., 0., 10.], [20., 30., 10.]].iter().map(|p| face_at(&s, "B", *p).1).collect();
     sides.sort();
     let ring_old = format!("{top}#[{}]", sides.join(","));
-    let at = |n: &str, p: [f64; 3]| solidcraft_doc::naming::locate_face(&st, n, solidcore_record::Vec3::new(p[0], p[1], p[2])).map(|h| h.face);
+    let at = |n: &str, p: [f64; 3]| {
+        solidcraft_doc::naming::locate_face(&st, n, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2])).map(|h| h.face)
+    };
     assert_eq!(at(&ring_old, [2., 2., 20.]), Some(ring));
     assert_eq!(at(&top, [20., 15., 22.]), Some(disc));
 }
@@ -374,7 +396,7 @@ fn split_face_by_a_3d_spline_across_a_curved_sheet() {
     assert!(near_enough(a[0], near) && near_enough(a[1], sheet_area() - near), "{a:?} against {near} and {}", sheet_area() - near);
     assert!(close(a[0] + a[1], sheet_area()));
     let solidcraft_doc::FeatureKind::SplitFace { wires, direction, .. } = &s.doc.features.last().unwrap().kind else { panic!("a Split Face") };
-    assert_eq!((wires.clone(), direction.map(|d| d.0)), (vec![w], Some(solidcore_record::Vec3::Y)));
+    assert_eq!((wires.clone(), direction.map(|d| d.0)), (vec![w], Some(solidcraft_kernel::api::record::Vec3::Y)));
 }
 
 /// The sheet's own cross-section at z = 15 as a 3D arc from edge to edge: swept along the mean
@@ -430,7 +452,7 @@ fn split_face_by_3d_curves_refuses_a_tangent_sweep_and_a_miss() {
 /// and 30 · 30 = 900 mm². The curve is read in the body's stored frame, not at its world x = 110.
 #[test]
 fn split_face_by_a_3d_line_on_a_placed_body() {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     let mut s = boxed();
     s.doc_mut().body_offsets.insert("B".into(), solidcraft_doc::rigid(Vec3::new(100.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
     s.refresh();
@@ -461,7 +483,7 @@ fn body_faces(s: &mut Session, b: &str) -> Vec<f64> {
 /// Moving another body, or setting the same offset again, leaves the split as it was.
 #[test]
 fn split_face_by_a_3d_line_follows_its_body_offset() {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     let mut s = boxed();
     run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Other"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));

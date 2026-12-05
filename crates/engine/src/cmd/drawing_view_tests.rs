@@ -69,7 +69,17 @@ pub(crate) fn three_views_of(mut s: Session) -> (Session, [u64; 3]) {
     let (sheet, source) = (d.sheets[0].id, d.sources[0].id);
     let mut add = |d: &mut Drawing, kind: ViewKind, place: ViewPlace, settings: ViewOverrides| {
         let id = d.allocate_id(&mut id_source).unwrap();
-        d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent: 0.0, centre_marks: None, label: None })]);
+        d.add_views([Arc::new(View {
+            id,
+            sheet,
+            kind,
+            place,
+            settings,
+            reference_shown_percent: 0.0,
+            centre_marks: None,
+            label: None,
+            rotation: 0.0,
+        })]);
         id
     };
     let front_settings =
@@ -210,8 +220,8 @@ fn an_edit_is_one_undo_step_and_names_its_followers() {
 /// back in. An edit that changes no size or place lists nothing.
 /// Standard views: the main view, its top view above and its right view to the right of it in third
 /// angle (below and to the left in first), lined up with it, and an isometric view in the corner
-/// between, at the largest preset at which all of them fit, a gap apart; one undo step. A scale too
-/// large lists the views that leave the sheet; a bad gap is refused.
+/// between, at the largest preset at which all of them fit with room for a row of dimensions round them; one
+/// undo step. A scale too large lists the views that leave the sheet; a bad gap is refused.
 #[test]
 fn standard_views_are_laid_out_together_in_the_drawings_projection() {
     let mut s = block();
@@ -227,8 +237,8 @@ fn standard_views_are_laid_out_together_in_the_drawings_projection() {
     let (main, top, right, iso) = (view(&mut s, "view"), view(&mut s, "top"), view(&mut s, "right"), view(&mut s, "iso"));
     let min = |v: &Value| point(&v["boundary_mm"]["min"]);
     let max = |v: &Value| point(&v["boundary_mm"]["max"]);
-    assert!((min(&top).y - max(&main).y - 20.0).abs() < 1e-6, "top view 20 mm above: {top}");
-    assert!((min(&right).x - max(&main).x - 20.0).abs() < 1e-6, "right view 20 mm to the right: {right}");
+    assert!(min(&top).y - max(&main).y >= 2.0 * ROW_MM - 1e-6, "top view two rows above: {top}");
+    assert!(min(&right).x - max(&main).x >= 2.0 * ROW_MM - 1e-6, "right view two rows to the right: {right}");
     assert!((boundary(&top).1.x - boundary(&main).1.x).abs() < 1e-6 && (boundary(&right).1.y - boundary(&main).1.y).abs() < 1e-6, "lined up");
     assert!(min(&iso).x > max(&main).x && min(&iso).y > max(&main).y, "the iso view in the corner between: {iso}");
     assert_eq!((top["kind"].clone(), top["side"].clone(), right["side"].clone()), (json!("projected"), json!("above"), json!("right")));
@@ -243,8 +253,8 @@ fn standard_views_are_laid_out_together_in_the_drawings_projection() {
     assert!(reply.get("iso").is_none(), "{reply}");
     let view = |s: &mut Session, key: &str| inspect_view(s, ids::decode(reply[key].as_str().unwrap()).unwrap());
     let (main, top, right) = (view(&mut first, "view"), view(&mut first, "top"), view(&mut first, "right"));
-    assert!((min(&main).y - max(&top).y - 10.0).abs() < 1e-6, "top view 10 mm below: {top}");
-    assert!((min(&main).x - max(&right).x - 10.0).abs() < 1e-6, "right view 10 mm to the left: {right}");
+    assert!(min(&main).y - max(&top).y >= 20.0 - 1e-6, "top view at least twice gap_mm below: {top}");
+    assert!(min(&main).x - max(&right).x >= 20.0 - 1e-6, "right view at least twice gap_mm to the left: {right}");
     // A scale too large leaves the sheet, and says so; a gap out of range is refused.
     let huge = run(&mut first, STANDARD, json!({"sheet": "Sheet 1", "scale": "10:1"}));
     assert_eq!(huge["scale"]["fitted"], false);
@@ -252,6 +262,240 @@ fn standard_views_are_laid_out_together_in_the_drawings_projection() {
     for gap in [-1.0, 1000.5, 1e308] {
         let e = first.execute(STANDARD, &json!({"sheet": "Sheet 1", "gap_mm": gap})).unwrap_err().to_string();
         assert!(e.contains("gap_mm"), "{gap}: {e}");
+    }
+}
+
+/// The standard views' boundaries on their sheet (main, top, right, then the isometric view when there is
+/// one), and the room they keep clear of.
+fn standard_boxes(s: &mut Session, reply: &Value) -> (Vec<Aabb2>, Room) {
+    let ids = ["view", "top", "right", "iso"].into_iter().filter_map(|key| reply[key].as_str()).map(|id| ids::decode(id).unwrap());
+    let boxes = ids.map(|id| inspect_view(s, id)).map(|v| Aabb2 { min: point(&v["boundary_mm"]["min"]), max: point(&v["boundary_mm"]["max"]) });
+    let boxes = boxes.collect();
+    let d = s.drawing(STANDARD).unwrap();
+    (boxes, Room::on(crate::drawing_view::sheet(d, d.sheets[0].id, STANDARD).unwrap(), STANDARD).unwrap())
+}
+
+/// How far apart two boxes are: the larger of their gaps across and up, negative when they overlap.
+fn apart(a: &Aabb2, b: &Aabb2) -> f64 {
+    (b.min.x - a.max.x).max(a.min.x - b.max.x).max(b.min.y - a.max.y).max(a.min.y - b.max.y)
+}
+
+/// The least gap from `b` to the edges of `space`, from inside.
+fn to_edges(b: &Aabb2, space: &Aabb2) -> f64 {
+    (b.min.x - space.min.x).min(space.max.x - b.max.x).min(b.min.y - space.min.y).min(space.max.y - b.max.y)
+}
+
+/// Standard views keep the room one row of dimensions takes ([`ROW_MM`]) to the border and the title
+/// block, and twice that between them, where two views' dimensions meet. Where the room is tight the gap
+/// between is exactly twice the edge gap. The same in first angle, and with a `gap_mm` of its own.
+#[test]
+fn standard_views_keep_twice_the_edge_gap_between_them() {
+    for (projection, gap) in [("third", None), ("first", None), ("third", Some(10.0))] {
+        let mut s = block();
+        run(&mut s, "drawing.create", json!({"projection": projection}));
+        let mut p = json!({"sheet": "Sheet 1"});
+        if let Some(gap) = gap {
+            p["gap_mm"] = json!(gap);
+        }
+        let reply = run(&mut s, STANDARD, p);
+        let (b, room) = standard_boxes(&mut s, &reply);
+        let (floor, block) = (gap.unwrap_or(ROW_MM), room.block.unwrap());
+        let edge = b.iter().map(|v| to_edges(v, &room.space).min(apart(v, &block))).fold(f64::INFINITY, f64::min);
+        let (main_top, main_right) = (apart(&b[0], &b[1]), apart(&b[0], &b[2]));
+        let case = format!("{projection} {gap:?}: edge {edge}, main-top {main_top}, main-right {main_right}");
+        assert!(edge >= floor - 1e-6, "{case}");
+        assert!(main_top >= 2.0 * floor - 1e-6 && main_right >= 2.0 * floor - 1e-6, "{case}");
+        assert!((main_top.min(main_right) - 2.0 * edge).abs() < 1e-6, "the tight gap between is twice the edge gap: {case}");
+        let iso = b[3];
+        assert!(b[..3].iter().all(|v| apart(v, &iso) >= 2.0 * edge - 1e-6), "the isometric view as far from the others: {case}");
+        if projection == "first" {
+            assert!(b[1].max.y < b[0].min.y && b[2].max.x < b[0].min.x, "top view below, right view to the left: {case}");
+        }
+    }
+}
+
+/// The main view takes at most a third of the sheet's width when the views pick their own scale: the
+/// 320 mm bar's front view on A3 (420 mm wide) is 160 mm at 1:2, so it goes 1:3, though 1:2 keeps a row
+/// of room round the views. A given scale has no such cap.
+#[test]
+fn standard_views_keep_the_main_view_to_a_third_of_the_sheets_width() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 320, "width": 20, "height": 20, "body_name": "Bar"}));
+    run(&mut s, "drawing.create", json!({}));
+    let reply = run(&mut s, STANDARD, json!({"sheet": "Sheet 1"}));
+    assert_eq!(reply["scale"]["text"], "1:3", "{reply}");
+    let (b, room) = standard_boxes(&mut s, &reply);
+    assert!(b[0].size().x <= 420.0 * MAX_VIEW_SHARE + 1e-6, "{:?}", b[0]);
+    let grid = |factor: f64| Grid { size: std::array::from_fn(|i| b[i].size() * (factor * 3.0)), side_left: false, side_below: false };
+    assert!(grid(0.5).size[0].x > 420.0 * MAX_VIEW_SHARE, "1:2 is over the cap");
+    assert!(spread(&grid(0.5), room, ROW_MM).is_some(), "but would keep a row of room: the cap chose the scale");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 320, "width": 20, "height": 20, "body_name": "Bar"}));
+    run(&mut s, "drawing.create", json!({}));
+    let given = run(&mut s, STANDARD, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    assert!(given.get("outside").is_none(), "a given scale is kept: {given}");
+}
+
+/// Four views 100 x 30, 100 x 30, 30 x 30 and 30 x 30 at 1:1, in a room with no title block and a sheet too wide
+/// for the cap to matter.
+fn small_four() -> impl Fn(f64) -> Grid {
+    |factor: f64| grid([(100.0, 30.0), (100.0, 30.0), (30.0, 30.0), (30.0, 30.0)].map(|(x, y)| (x * factor, y * factor)))
+}
+
+/// Where the views go at each scale: always, unless they leave the room.
+fn anywhere(room: Room, at: impl Fn(f64) -> Grid) -> impl FnMut(Scale, [Vec2; 4]) -> Result<Option<[Vec2; 4]>> {
+    move |scale, middles| Ok(at(scale.factor()).boxes(middles).iter().all(|b| room.holds(b)).then_some(middles))
+}
+
+/// A row of room round the views is kept down to two thirds of the scale at which they fit packed 20 mm apart.
+/// In 400 x 150 they fit packed at 2:1 (rows 60 + 20 <= 150 / 2); a row of room needs 150 - 60k >= 4 x 14.5, so
+/// k <= 1.53: 1.5:1 keeps it, and is over 2/3 x 2. In 200 x 100 they fit packed at 1:1 ((100 - 20) / 60 = 1.33);
+/// a row of room needs k <= 0.7, under 2/3, so they go packed, centred, 20 mm apart.
+#[test]
+fn standard_views_keep_a_row_of_room_down_to_two_thirds_of_the_packed_scale() {
+    let at = small_four();
+    let shrunk = room((400.0, 150.0), None);
+    let (scale, middles) = self_scaled(&at, shrunk, 1000.0, anywhere(shrunk, small_four())).unwrap().unwrap();
+    assert_eq!(scale.to_string(), "1.5:1");
+    assert_eq!(Some(middles), spread(&at(1.5), shrunk, ROW_MM).map(|(m, _)| m), "a row of room round them");
+    let tight = room((200.0, 100.0), None);
+    let (scale, middles) = self_scaled(&at, tight, 1000.0, anywhere(tight, small_four())).unwrap().unwrap();
+    assert_eq!(scale.to_string(), "1:1");
+    assert!(spread(&at(1.0), tight, ROW_MM).is_none());
+    assert_eq!(Some(middles), packed(&at(1.0), tight, DEFAULT_GAP_MM), "packed, as before they kept room");
+    let b = at(1.0).boxes(middles);
+    assert!((apart(&b[0], &b[1]) - DEFAULT_GAP_MM).abs() < 1e-9 && (apart(&b[0], &b[2]) - DEFAULT_GAP_MM).abs() < 1e-9, "{b:?}");
+    // The cap: on a sheet 300 mm wide the 100 mm main view may be 100 mm at most, so 1:1, not 2:1.
+    let wide = room((400.0, 150.0), None);
+    let (scale, _) = self_scaled(&at, wide, 300.0, anywhere(wide, small_four())).unwrap().unwrap();
+    assert_eq!(scale.to_string(), "1:1");
+}
+
+/// Packed views go above or below a title block, else beside it, centred in that room; none when neither holds
+/// them. A room that holds nothing gives no scale, and a refusal from `place` is passed on.
+#[test]
+fn packed_views_go_beside_the_title_block_and_nothing_fits_nowhere() {
+    let g = grid([(100.0, 30.0), (100.0, 30.0), (30.0, 30.0), (30.0, 30.0)]);
+    // A block across the bottom 40 mm: the group (150 x 80) centred in the 400 x 160 above it.
+    let low = room((400.0, 200.0), Some(((0.0, 0.0), (400.0, 40.0))));
+    let b = g.boxes(packed(&g, low, 20.0).unwrap());
+    assert!((b[0].min.x - 125.0).abs() < 1e-9 && (b[0].min.y - 80.0).abs() < 1e-9, "{b:?}");
+    // A block up the right 300 mm and full height: the group in the 100 x 200 left of it is too wide; none.
+    let tall = room((400.0, 200.0), Some(((100.0, 0.0), (400.0, 200.0))));
+    assert_eq!(packed(&g, tall, 20.0), None);
+    let none = room((0.0, 0.0), None);
+    assert!(self_scaled(small_four(), none, 1000.0, anywhere(none, small_four())).unwrap().is_none());
+    let refused = self_scaled(small_four(), room((400.0, 150.0), None), 1000.0, |_, _| -> Result<Option<()>> { Err(bad(STANDARD, "no")) });
+    assert!(refused.is_err());
+}
+
+/// On A5 the default title block is as wide as the drawing space. The views still go on it, inside the room,
+/// with the main view at most a third of the sheet's width; a caller's own `gap_mm` is refused instead.
+#[test]
+fn standard_views_on_a5_go_inside_the_room() {
+    let a5 = json!({"first_sheet_paper": {"size": {"standard": "a5"}, "orientation": "landscape"}});
+    let mut s = block();
+    run(&mut s, "drawing.create", a5.clone());
+    let reply = run(&mut s, STANDARD, json!({"sheet": "Sheet 1"}));
+    let (b, room) = standard_boxes(&mut s, &reply);
+    assert!(b.iter().all(|v| room.holds(v)), "{b:?}");
+    assert!(b[0].size().x <= 210.0 * MAX_VIEW_SHARE + 1e-6, "{:?} at {}", b[0], reply["scale"]["text"]);
+    let mut s = block();
+    run(&mut s, "drawing.create", a5);
+    assert!(s.execute(STANDARD, &json!({"sheet": "Sheet 1", "gap_mm": BAND_MM})).is_err(), "a given gap_mm is kept or refused");
+}
+
+/// A grid of four views from their sizes, third angle.
+fn grid(size: [(f64, f64); 4]) -> Grid {
+    Grid { size: size.map(|(x, y)| Vec2::new(x, y)), side_left: false, side_below: false }
+}
+
+/// The same grid mirrored across, up and down or both: the side column left, the side row below.
+fn mirrored(g: &Grid, side_left: bool, side_below: bool) -> Grid {
+    Grid { size: g.size, side_left, side_below }
+}
+
+fn room(max: (f64, f64), block: Option<((f64, f64), (f64, f64))>) -> Room {
+    let corner = |(x, y): (f64, f64)| Vec2::new(x, y);
+    Room { space: Aabb2 { min: Vec2::ZERO, max: corner(max) }, block: block.map(|(min, max)| Aabb2 { min: corner(min), max: corner(max) }) }
+}
+
+/// With no title block the free room goes 1 : 2 : 1 across and up. The tight axis (up here, 120 mm
+/// spare) sets the edge gap, 30 mm; across, 220 mm spare goes 55 : 110 : 55.
+#[test]
+fn spread_shares_the_room_one_two_one() {
+    let g = grid([(100.0, 20.0), (100.0, 50.0), (50.0, 20.0), (80.0, 60.0)]);
+    let (middles, edge) = spread(&g, room((400.0, 200.0), None), 0.0).unwrap();
+    assert!((edge - 30.0).abs() < 1e-9, "{edge}");
+    let b = g.boxes(middles);
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(near(b[0].min.x, 55.0) && near(b[2].min.x - b[0].max.x, 110.0) && near(400.0 - b[3].max.x, 55.0), "{b:?}");
+    assert!(near(b[0].min.y, 30.0) && near(b[1].min.y - b[0].max.y, 60.0) && near(200.0 - b[3].max.y, 30.0), "{b:?}");
+}
+
+/// A title block under the right view. Over a wide block the views rise clear of it; beside a tall one
+/// the right view moves left of it. Either way every view keeps the edge gap from the block. A block in any
+/// other corner, with the views mirrored to match, gives the same gaps.
+#[test]
+fn spread_keeps_the_views_clear_of_the_title_block() {
+    let g = grid([(100.0, 20.0), (100.0, 50.0), (50.0, 20.0), (80.0, 60.0)]);
+    // A low block across most of the width: raised, 15 mm higher, so the edge gap is (120 - 15) / 4.
+    // A taller block at the right: moved left, the right view's edge at 150 + 3e clears 250 - e.
+    for (((x0, y0), (x1, y1)), expected) in [(((100.0, 0.0), (400.0, 15.0)), 26.25), (((250.0, 0.0), (400.0, 40.0)), 25.0)] {
+        for (side_left, side_below) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (min_x, max_x) = if side_left { (400.0 - x1, 400.0 - x0) } else { (x0, x1) };
+            let (min_y, max_y) = if side_below { (200.0 - y1, 200.0 - y0) } else { (y0, y1) };
+            let (g, r) = (mirrored(&g, side_left, side_below), room((400.0, 200.0), Some(((min_x, min_y), (max_x, max_y)))));
+            let (middles, edge) = spread(&g, r, 0.0).unwrap();
+            let case = format!("block {:?}: edge {edge} for {expected}", r.block);
+            assert!((edge - expected).abs() < 1e-9, "{case}");
+            let block = r.block.unwrap();
+            assert!(g.boxes(middles).iter().all(|b| apart(b, &block) >= edge - 1e-9), "{case}: {:?}", g.boxes(middles));
+        }
+    }
+}
+
+/// The gap between the views on one axis is at most [`MAX_GAP_RATIO`] times the other's. The room that frees
+/// goes to that axis's two outside gaps in their proportion, so every view moves inward; the total is kept.
+/// With no outside gap it is split evenly.
+#[test]
+fn the_gaps_between_the_views_stay_within_a_ratio() {
+    let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+    // Across 100 between against 10 up: at 2.5 it keeps 25, and the 75 freed goes 10 : 30 to the outside.
+    let (gx, gy) = within_ratio([10.0, 100.0, 30.0], [5.0, 10.0, 5.0], 2.5);
+    assert!(near(gx, [28.75, 25.0, 86.25]) && near(gy, [5.0, 10.0, 5.0]), "{gx:?} {gy:?}");
+    // The other way round, and at 1 the two are equal.
+    let (gx, gy) = within_ratio([5.0, 10.0, 5.0], [0.0, 50.0, 0.0], 1.0);
+    assert!(near(gx, [5.0, 10.0, 5.0]) && near(gy, [20.0, 10.0, 20.0]), "{gx:?} {gy:?}");
+    // Within the ratio already: unchanged.
+    let (gx, gy) = within_ratio([10.0, 20.0, 10.0], [10.0, 30.0, 10.0], 2.0);
+    assert!(near(gx, [10.0, 20.0, 10.0]) && near(gy, [10.0, 30.0, 10.0]));
+    // Spread keeps it: 400 x 200 with no block puts 110 between across against 60 up before the ratio.
+    let g = grid([(100.0, 20.0), (100.0, 50.0), (50.0, 20.0), (80.0, 60.0)]);
+    for r in [room((400.0, 200.0), None), room((900.0, 200.0), None), room((300.0, 600.0), None)] {
+        let (middles, edge) = spread(&g, r, 0.0).unwrap();
+        let b = g.boxes(middles);
+        let (across, up) = (b[2].min.x - b[0].max.x, b[1].min.y - b[0].max.y);
+        let case = format!("{:?}: across {across}, up {up}, edge {edge}", r.space);
+        assert!(across <= MAX_GAP_RATIO * up + 1e-9 && up <= MAX_GAP_RATIO * across + 1e-9, "{case}");
+        assert!(b.iter().all(|v| to_edges(v, &r.space) >= edge - 1e-9), "{case}");
+    }
+}
+
+/// The floor: met exactly, the views are spread; a hair over, they aren't. Hostile sizes and an empty room
+/// give nothing or a finite answer, never a panic.
+#[test]
+fn spread_meets_its_floor_and_never_panics() {
+    let g = grid([(100.0, 20.0), (100.0, 50.0), (50.0, 20.0), (80.0, 60.0)]);
+    let r = room((400.0, 200.0), Some(((250.0, 0.0), (400.0, 40.0))));
+    let (_, best) = spread(&g, r, 0.0).unwrap();
+    assert!(spread(&g, r, best).is_some() && spread(&g, r, best + 1e-6).is_none(), "{best}");
+    for size in [0.0, f64::NAN, f64::INFINITY, -1.0, 1e12, f64::MIN_POSITIVE] {
+        for r in [r, room((0.0, 0.0), None), room((400.0, 200.0), None)] {
+            if let Some((middles, edge)) = spread(&grid([(size, size); 4]), r, 0.0) {
+                assert!(edge.is_finite() && middles.iter().all(|m| m.x.is_finite() && m.y.is_finite()), "{size}: {middles:?}");
+            }
+        }
     }
 }
 
@@ -531,7 +775,7 @@ fn a_base_view_fits_its_sheet_and_saves_the_scale() {
     assert_eq!(view.settings, ViewOverrides { scale: Some("2:1".parse().unwrap()), ..ViewOverrides::default() }, "the fitted scale is saved");
     assert_eq!(inspect_view(&mut s, front)["settings"]["scale"], json!({"value": "2:1", "from": "this", "set": "2:1"}));
     let near_the_left = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [108, 148.5]})).0;
-    assert_eq!(near_the_left["scale"]["text"], "1:1", "98 mm to the drawing border: 196 mm of room (the paper's edge would give 216)");
+    assert_eq!(near_the_left["scale"]["text"], "1.5:1", "98 mm to the drawing border, a band in: 153 mm of room, 150 at 1.5:1, 200 at 2:1");
     let p = json!({"sheet": "Sheet 1", "view": "top", "scale": "1:5", "position_mm": [100, 100], "visual_style": "visible_hidden", "reference_shown_percent": 50});
     let (given, top) = create(&mut s, BASE, p);
     assert_eq!((given["scale"]["text"].as_str(), given["scale"]["fitted"].as_bool()), (Some("1:5"), Some(false)));
@@ -623,9 +867,9 @@ fn a_base_view_fits_what_its_percent_shows() {
     }
 }
 
-/// A 100 mm square view at the A3 sheet's middle would be 2:1 (200 mm across, 277 mm of room).
-/// A block in any corner reaching into that box brings it to 1:1, one whose side only meets it leaves
-/// it, one under the middle fits nothing, whatever preset, and no block is what the border alone says.
+/// A 100 mm square view at the A3 sheet's middle would be 2:1 (200 mm across, 234 mm of room a band in).
+/// A block in any corner coming within a band of that box brings it to 1:1, one exactly a band from it
+/// leaves it, one under the middle fits nothing, whatever preset, and no block is what the border alone says.
 #[test]
 fn a_fitted_view_keeps_off_a_block_in_any_corner() {
     let model = Aabb2 { min: Vec2::ZERO, max: Vec2::new(100.0, 100.0) };
@@ -640,12 +884,12 @@ fn a_fitted_view_keeps_off_a_block_in_any_corner() {
     for block in corners {
         assert_eq!(scaled(block).unwrap(), "1:1", "{block:?}");
     }
-    assert_eq!(scaled(at(230.0, 10.0, 410.0, 48.5)).unwrap(), "2:1", "a side on the box's is clear");
-    assert_eq!(scaled(at(310.0, 10.0, 410.0, 287.0)).unwrap(), "2:1", "a side on the box's is clear");
+    assert_eq!(scaled(at(230.0, 10.0, 410.0, 48.5 - BAND_MM)).unwrap(), "2:1", "a band below the box is clear");
+    assert_eq!(scaled(at(310.0 + BAND_MM, 10.0, 410.0, 287.0)).unwrap(), "2:1", "a band beside the box is clear");
     // The drawing space's whole, and past it: nothing is clear of them.
     for block in [at(20.0, 10.0, 410.0, 287.0), at(0.0, 0.0, 420.0, 297.0), at(200.0, 140.0, 220.0, 150.0)] {
         let refusal = scaled(block).unwrap_err().to_string();
-        assert!(refusal.contains("off its title block, at no preset scale from 50:1 to 1:10000"), "{refusal}");
+        assert!(refusal.contains("21.5 mm from its border and title block, at no preset scale from 50:1 to 1:10000"), "{refusal}");
     }
     // A view of a point has no box to keep off anything clear of the middle.
     let point = Aabb2 { min: Vec2::ZERO, max: Vec2::ZERO };
@@ -653,7 +897,7 @@ fn a_fitted_view_keeps_off_a_block_in_any_corner() {
     assert_eq!(fit(&dot, point, middle, Room { space, block: corners[0] }, BASE).unwrap().to_string(), "50:1");
 }
 
-/// With no block the fit is what the border alone gives, scale for scale, at every size and place.
+/// With no block the fit is what the border alone gives, a band in, scale for scale, at every size and place.
 #[test]
 fn a_fit_with_no_block_is_the_borders() {
     let space = Aabb2 { min: Vec2::new(20.0, 10.0), max: Vec2::new(410.0, 287.0) };
@@ -664,28 +908,30 @@ fn a_fit_with_no_block_is_the_borders() {
         let extents = Extents { model, error_mm: 0.0, bodies: 1 };
         let at = Vec2::new(x, y);
         let got = fit(&extents, model, at, Room { space, block: None }, BASE).ok();
-        let within = Vec2::new(2.0 * (at.x - space.min.x).min(space.max.x - at.x), 2.0 * (at.y - space.min.y).min(space.max.y - at.y));
+        let inner = space.inflated(-BAND_MM);
+        let within = Vec2::new(2.0 * (at.x - inner.min.x).min(inner.max.x - at.x), 2.0 * (at.y - inner.min.y).min(inner.max.y - at.y));
         assert_eq!(got, Scale::fit(model.size(), within), "{w} x {h} at {at:?}");
     }
 }
 
 /// The base view on a real sheet, its built-in block 180 x 61 mm on the border's lower-right corner
-/// (230 to 410 across, 10 to 71 up): at 2:1 the 100 x 20 view at (210, 82) would reach down to 62, so
-/// it is 1:1, and listed as nothing. Over the block no scale will do, and that says so; with a scale
-/// given it goes there and is listed, as ever. A sheet with no block fits as the border says, however
-/// small, and a block the paper can't hold is refused where it's set.
+/// (230 to 410 across, 10 to 71 up): at 2:1 the 100 x 20 view at (210, 110) would reach down to 90, within
+/// a band of the block (92.5), so it is 1.5:1, down to 95, and listed as nothing. Over the block no scale will do, and that says
+/// so; with a scale given it goes there and is listed, as ever. A sheet with no block fits as the border
+/// says, a band in; one too small for a band fits nothing; and a block the paper can't hold is refused
+/// where it's set.
 #[test]
 fn a_base_view_fits_around_the_sheets_block() {
     let mut s = block_drawing();
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "built-in"}));
-    let (off, _) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [210, 82]}));
-    assert_eq!(off["scale"]["text"], "1:1", "{off}");
-    assert_box(&off, [160.0, 72.0], [260.0, 92.0]);
+    let (off, _) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [210, 110]}));
+    assert_eq!(off["scale"]["text"], "1.5:1", "{off}");
+    assert_box(&off, [135.0, 95.0], [285.0, 125.0]);
     assert!(off.get("outside").is_none(), "{off}");
     let (roomy, _) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [210, 148.5]}));
     assert_eq!(roomy["scale"]["text"], "2:1", "{roomy}");
     let refusal = create_refused(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [320, 35]}));
-    assert!(refusal.contains("off its title block, at no preset scale"), "{refusal}");
+    assert!(refusal.contains("21.5 mm from its border and title block, at no preset scale"), "{refusal}");
     let (given, over) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [320, 35], "scale": "1:1"}));
     assert_eq!(outside(&given).1, [over]);
 
@@ -695,15 +941,36 @@ fn a_base_view_fits_around_the_sheets_block() {
         s.execute(BASE, &json!({"sheet": "Sheet 1", "position_mm": at}))
     };
     let free = bare(&mut s, [420.0, 297.0], [320.0, 35.0]).unwrap();
-    assert_eq!(free["scale"]["text"], "1:1", "the border's room: 180 x 50 mm: {free}");
-    let tiny = bare(&mut s, [45.0, 30.0], [22.5, 15.0]).unwrap();
-    assert_eq!(tiny["scale"]["text"], "1:5", "25 x 10 mm of room: {tiny}");
-    let past = bare(&mut s, [45.0, 30.0], [0.0, 15.0]).unwrap_err().to_string();
-    assert!(past.contains("drawing area at no preset scale"), "{past}");
+    assert_eq!(free["scale"]["text"], "1:3", "the border's room a band in: 137 x 7 mm, 6.7 high at 1:3, 10 at 1:2: {free}");
+    let tiny = bare(&mut s, [45.0, 30.0], [22.5, 15.0]).unwrap_err().to_string();
+    assert!(tiny.contains("drawing area, 21.5 mm from its border, at no preset scale"), "25 x 10 mm of room has none a band in: {tiny}");
     let mut big = solidcraft_geom::title_block::default_block();
     big.size_mm = Vec2::new(5000.0, 49.0);
     let refused = s.execute("drawing.sheet.set", &json!({"sheet": "Sheet 1", "title_block": big})).unwrap_err().to_string();
     assert!(refused.contains("a title block"), "{refused}");
+}
+
+/// A fitted view keeps one band of room for its dimensions ([`BAND_MM`]) to the border and to the title block,
+/// and the scale is picked after that room: the 100 x 20 front view 110 mm from the left border would fit the
+/// border at 2:1 (200 of 220 mm) but not a band clear of it (177 mm), so it is 1.5:1 (150 mm); over the built-in
+/// block, its middle a band and 15 mm above the block's top, 2:1 would reach 5 mm into the band (20 mm below the
+/// middle), so it is 1.5:1 there too, reaching the band's edge. The snapshot fits the same way.
+#[test]
+fn a_fitted_view_keeps_a_band_to_the_border_and_the_block() {
+    let mut s = block_drawing();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "built-in"}));
+    let d = s.drawing(BASE).unwrap();
+    let room = Room::on(crate::drawing_view::sheet(d, d.sheets[0].id, BASE).unwrap(), BASE).unwrap();
+    let (space, block) = (room.space, room.block.unwrap());
+    let by_the_border = [space.min.x + 110.0, 148.5];
+    for at in [by_the_border, [270.0, block.max.y + BAND_MM + 15.0]] {
+        let (made, _) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": at}));
+        assert_eq!((made["scale"]["text"].as_str(), made["scale"]["fitted"].as_bool()), (Some("1.5:1"), Some(true)), "{made}");
+        let b = Aabb2 { min: point(&made["boundary_mm"]["min"]), max: point(&made["boundary_mm"]["max"]) };
+        assert!(to_edges(&b, &space) >= BAND_MM - 1e-6 && apart(&b, &block) >= BAND_MM - 1e-6, "{at:?}: {b:?}");
+    }
+    let snapped = snap(&mut s, json!({"position_mm": by_the_border}));
+    assert_eq!(snapped["scale"]["text"], "1.5:1", "{snapped}");
 }
 
 /// What view creation refuses, each with the drawing and the undo steps unchanged: no drawing, a
@@ -865,8 +1132,8 @@ fn a_blocks_boundary_in_each_view_is_its_size_at_the_scale() {
     assert_eq!(iso["view"]["named"], "iso_front_right");
 }
 
-/// With no scale the view takes the largest preset scale that fits the sheet's drawing border,
-/// centred on the sheet: the 100 x 20 front view on A3 landscape at 2:1 (5:1 would be 500 mm
+/// With no scale the view takes the largest preset scale at which it keeps a band of room to the sheet's
+/// drawing border, centred on the sheet: the 100 x 20 front view on A3 landscape at 2:1 (5:1 would be 500 mm
 /// wide), boundary 110..310 x 128.5..168.5. A scale given is used as it is, even when it overhangs.
 #[test]
 fn without_a_scale_the_view_fits_and_centres_on_its_sheet() {
@@ -876,9 +1143,9 @@ fn without_a_scale_the_view_fits_and_centres_on_its_sheet() {
     assert!((point(&v["boundary_mm"]["min"]) - Vec2::new(110.0, 128.5)).len() < EPS, "{v}");
     assert!((point(&v["boundary_mm"]["max"]) - Vec2::new(310.0, 168.5)).len() < EPS, "{v}");
     let a4 = snap(&mut s, json!({"sheet": {"size": {"standard": "a4"}, "orientation": "portrait"}}));
-    assert_eq!(a4["scale"]["text"], "1:1", "A4 portrait has 95 mm to the border each side: 190 mm of room, so 2:1 (200 mm) doesn't fit");
+    assert_eq!(a4["scale"]["text"], "1:1", "A4 portrait has 95 mm to the border each side: 147 mm of room a band in, so 2:1 (200 mm) doesn't fit");
     let near_the_left = snap(&mut s, json!({"position_mm": [80, 148.5]}));
-    assert_eq!(near_the_left["scale"]["text"], "1:1", "70 mm to the left border: 140 mm of room");
+    assert_eq!(near_the_left["scale"]["text"], "1:2", "70 mm to the left border: 97 mm of room a band in, so 1:1 (100 mm) doesn't fit");
     let overhanging = snap(&mut s, json!({"scale": "5:1"}));
     assert!((boundary(&overhanging).0 - Vec2::new(500.0, 100.0)).len() < EPS);
     let off_the_border = refused(&mut s, json!({"position_mm": [5, 148.5]}));
@@ -1552,9 +1819,8 @@ fn chords_and_accuracy_checks_out_of_range_are_refused() {
 
 /// A stadium of cubic segments, two straight sides and four quarter circles, extruded 20: seen from
 /// the front, its straight sides meet its round ends at tangent edges, drawn, and saying they are
-/// tangent, only when the view shows tangent edges. (The kernel marks a join smooth only between
-/// faces swept from cubic segments, and one between two pieces of one surface, as in the middle of
-/// a round end, is a seam, never drawn; a fillet's round keeps its edges, as the viewport draws it.)
+/// tangent, only when the view shows tangent edges. (One between two pieces of one surface, as in
+/// the middle of a round end, is a seam, never drawn.)
 #[test]
 fn tangent_edges_are_drawn_only_when_the_view_shows_them() {
     let mut s = Session::default();
@@ -1583,6 +1849,37 @@ fn tangent_edges_are_drawn_only_when_the_view_shows_them() {
         let upright = segments(&v, "visible").into_iter().filter(|(a, b)| (a.x - x).abs() < 1e-6 && (b.x - x).abs() < 1e-6);
         let tall: f64 = upright.map(|(a, b)| a.dist(b)).sum();
         assert!((tall - 20.0).abs() < 1e-6, "{x}: {tall}: {v}");
+    }
+}
+
+/// A 40 x 20 rectangle with corners rounded 5, extruded 10 (#24560), from the front at 1:1: its
+/// flat front face meets the two front rounds at tangent edges, 5 mm in from either end (195 and
+/// 225 on the sheet, the view centred on 210), and the outline's upright sides are the rounds'
+/// silhouettes, at 190 and 230. A tangent edge only shares its tangent plane, its faces bending
+/// apart across it (flat on one side, radius 5 on the other), but it is still a tangent edge: left
+/// out when the view hides tangent edges, drawn 10 mm tall and flagged tangent when it shows them.
+/// The silhouettes are drawn either way.
+#[test]
+fn a_rounds_tangent_edges_are_left_out_when_the_view_hides_them() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [40, 20], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Rounded"}));
+    let upright = |v: &Value, x: f64| -> f64 {
+        let on = segments(v, "visible").into_iter().filter(|(a, b)| (a.x - x).abs() < 1e-6 && (b.x - x).abs() < 1e-6);
+        on.map(|(a, b)| a.dist(b)).sum()
+    };
+    let tangent = |v: &Value| v["lines"].as_array().unwrap().iter().filter(|l| l["source"]["tangent"] == true).count();
+    for (setting, seams) in [("hide", 0.0), ("show", 10.0)] {
+        let v = snap(&mut s, json!({"scale": "1:1", "tangent_edges": setting}));
+        for x in [190.0, 230.0] {
+            assert!((upright(&v, x) - 10.0).abs() < 1e-6, "{setting}, silhouette at {x}: {}: {v}", upright(&v, x));
+        }
+        for x in [195.0, 225.0] {
+            assert!((upright(&v, x) - seams).abs() < 1e-6, "{setting}, tangent edge at {x}: {}: {v}", upright(&v, x));
+        }
+        assert_eq!(tangent(&v) > 0, setting == "show", "{setting}: {v}");
     }
 }
 
@@ -3901,6 +4198,7 @@ fn section_of(
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     };
     d.add_views([Arc::new(view)]);
     d.validate().unwrap();
@@ -4501,6 +4799,8 @@ fn nothing_on_a_flat_pattern_view_points_at_the_model() {
     let why = "a flat pattern view draws its body's flat, not the model's edges: nothing on it points at the model";
     let edge = json!({"point": [50, 60, 2], "path": []});
     let plain = run(&mut s, "drawing.note.add", json!({"anchor": {"view": on_flat}, "at": [0, -50], "content": "FLAT"}));
+    // With no leader it points at nothing in the model: laid out where the sheet draws it.
+    assert!(plain.get("layout").is_some() && plain.get("layout_why").is_none(), "{plain}");
     let plain = ids::decode(plain["note"].as_str().unwrap()).unwrap();
     let asks = [
         ("drawing.dimension.add", json!({"view": on_flat, "kind": {"length": {"edge": edge}}})),
@@ -4560,6 +4860,8 @@ fn nothing_on_a_flat_pattern_view_points_at_the_model() {
     assert_eq!((note(plain).drawn, note(plain).why.as_deref()), (true, None));
     let [balloon] = built.balloons.as_slice() else { panic!("one balloon: {:?}", built.balloons) };
     assert_eq!((balloon.view, balloon.drawn, balloon.why.as_deref()), (flat, false, Some(crate::drawing_scene::NO_PLACE)));
+    let read = run(&mut s, "drawing.note.inspect", json!({"note": ids::encode(noted)}));
+    assert_eq!((read.get("layout"), &read["layout_why"]), (None, &json!(crate::drawing_scene::NO_PLACE)), "{read}");
 }
 
 /// A bend up is ISO 128's long dash and dot (type 04), a bend down its long dash and two dots (type
@@ -4632,7 +4934,7 @@ fn bends_up_and_down_draw_in_two_line_types_and_end_on_the_outline() {
     let drawn = |dashes: &Option<Vec<f64>>| strokes.iter().filter(|(_, d)| d == dashes).map(|(path, _)| path).collect::<Vec<_>>();
     assert_eq!((drawn(&up).len(), drawn(&down).len()), (1, 1), "{strokes:?}");
     // Unturned at 1:1, the flat only moves onto the sheet: its box's corner goes to the boundary's.
-    let flat = crate::drawing_view::flat_from(&reply, QuarterTurn::None, FLAT).unwrap().model;
+    let flat = crate::drawing_view::flat_from(&reply, QuarterTurn::None, 0.0, FLAT).unwrap().model;
     let on_sheet = |p: &Value| point(p) - flat.min + point(&view["boundary_mm"]["min"]);
     for bend in bends {
         let dashes = if bend["direction"] == "up" { &up } else { &down };
@@ -4886,6 +5188,106 @@ fn hostile_auxiliary_view_creation_is_refused() {
     assert!(side.contains("isn't flat"), "{side}");
 }
 
+/// An auxiliary view in `along_reference` mode looks along what it is given. On the block (100 by 50
+/// by 20) the front view's top face, which it sees edge-on, gives the top view: the face at its true
+/// 100 by 50 (halved at 1:2), paper x along +X and y along +Y, so each corner keeps its place in X
+/// and in Y; it sits above the front view on the side it is seen from (third angle), its boundary 20 mm
+/// past it, and saves the unit it looks along, (0, 0, -1). The block's top right edge along Y, which the
+/// front view sees end-on, is seen end-on again; its direction is its own. Folded mode is unchanged.
+#[test]
+fn auxiliary_along_reference_looks_along_a_face_and_an_edge() {
+    let mut s = block();
+    run(&mut s, "drawing.create", json!({}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [120.0, 120.0]}));
+    let parent = ids::encode(front);
+    let (made, top) = create(&mut s, AUXILIARY, json!({"parent": parent, "mode": "along_reference", "face": [50.0, 25.0, 20.0]}));
+    let ViewKind::Looking { parent: of, toward, look } = saved(&s, top).kind else { panic!("{:?}", saved(&s, top).kind) };
+    assert_eq!(of, front);
+    assert!((toward[0]).abs() < EPS && (toward[1] - 1.0).abs() < EPS, "above: {toward:?}");
+    assert!(look[0].abs() < EPS && look[1].abs() < EPS && (look[2] + 1.0).abs() < EPS, "down: {look:?}");
+    let corner = on_paper(&s, top, Vec3::new(0.0, 0.0, 20.0));
+    let along_x = on_paper(&s, top, Vec3::new(100.0, 0.0, 20.0)) - corner;
+    let along_y = on_paper(&s, top, Vec3::new(0.0, 50.0, 20.0)) - corner;
+    assert!((along_x - Vec2::new(50.0, 0.0)).len() < EPS, "{along_x:?}");
+    assert!((along_y - Vec2::new(0.0, 25.0)).len() < EPS, "{along_y:?}");
+    let theirs = inspect_view(&mut s, front);
+    let (their_hi, lo) = (point(&theirs["boundary_mm"]["max"]), point(&made["boundary_mm"]["min"]));
+    assert!((lo.y - their_hi.y - 20.0).abs() < EPS, "{made} {theirs}");
+    assert_eq!(inspect_view(&mut s, top)["kind"], "auxiliary");
+    // The same view, picked by its face's other points and sent to the other side, then undone.
+    let (_, below) = create(&mut s, AUXILIARY, json!({"parent": parent, "mode": "along_reference", "face": [10.0, 10.0, 20.0], "toward": [0, -3]}));
+    let ViewKind::Looking { toward, .. } = saved(&s, below).kind else { panic!("{:?}", saved(&s, below).kind) };
+    assert!((toward[0]).abs() < EPS && (toward[1] + 1.0).abs() < EPS, "toward is made a unit: {toward:?}");
+
+    // The edge along Y at the top right: end-on in the front view, so no side to see it from is
+    // implied and one is asked for; given one, both its ends show as one point.
+    let edge = json!([100.0, 25.0, 20.0]);
+    let message = create_refused(&mut s, AUXILIARY, json!({"parent": parent, "mode": "along_reference", "edge": edge}));
+    assert!(message.contains("own axis"), "{message}");
+    let (_, end_on) = create(&mut s, AUXILIARY, json!({"parent": parent, "mode": "along_reference", "edge": edge, "toward": [1, 0]}));
+    let (near, far) = (on_paper(&s, end_on, Vec3::new(100.0, 0.0, 20.0)), on_paper(&s, end_on, Vec3::new(100.0, 50.0, 20.0)));
+    assert!((near - far).len() < EPS, "end-on: {near:?} {far:?}");
+    let ViewKind::Looking { look, .. } = saved(&s, end_on).kind else { panic!("{:?}", saved(&s, end_on).kind) };
+    assert!(look[0].abs() < EPS && (look[1].abs() - 1.0).abs() < EPS && look[2].abs() < EPS, "along Y: {look:?}");
+    // A side face (the right end, normal +X) seen from the front is edge-on: looking onto it from +X gives the
+    // right view (paper x along +Y, y along +Z).
+    let (_, right) = create(&mut s, AUXILIARY, json!({"parent": parent, "mode": "along_reference", "face": [100.0, 25.0, 10.0]}));
+    let basis = s.drawing("test").unwrap().resolve_view(right).unwrap().basis;
+    assert_eq!((basis.x, basis.y), (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)));
+}
+
+/// A view looking along a reference isn't made from a turned view yet, as an auxiliary view isn't: its
+/// side is drawn on the parent's paper. The command is refused and the drawing is as it was.
+#[test]
+fn a_view_looking_along_a_reference_isnt_made_from_a_turned_view() {
+    let mut s = block();
+    run(&mut s, "drawing.create", json!({}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [120.0, 120.0]}));
+    let parent = ids::encode(front);
+    run(&mut s, EDIT, json!({"view": parent, "set": {"rotation": 30}}));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let why = create_refused(&mut s, AUXILIARY, json!({"parent": parent, "mode": "along_reference", "face": [10.0, 10.0, 20.0]}));
+    assert!(why.contains("of a turned view"), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// What `along_reference` refuses, with the drawing unchanged: neither or both of edge and face, a
+/// toward of no length or not numbers, a place lined up, nothing at the pick, an unknown mode, a pick
+/// that isn't an edge or isn't flat. It reads nothing from `mode` when it is not given: the slope's
+/// folded view is the one the folded tests make.
+#[test]
+fn hostile_along_reference_auxiliary_views_are_refused() {
+    let mut s = block();
+    run(&mut s, "drawing.create", json!({}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let parent = json!(ids::encode(front));
+    let top = json!([50.0, 25.0, 20.0]);
+    for (p, says) in [
+        (json!({"parent": parent, "mode": "along_reference"}), "one of them"),
+        (json!({"parent": parent, "mode": "along_reference", "edge": [100.0, 25.0, 20.0], "face": top}), "one of them"),
+        (json!({"parent": parent, "mode": "along_reference", "face": top, "toward": [0, 0]}), "no length"),
+        (json!({"parent": parent, "mode": "along_reference", "face": top, "toward": [f64::NAN, 1.0]}), ""),
+        (json!({"parent": parent, "mode": "along_reference", "face": top, "place": {"aligned": 10.0}}), "is placed at a point"),
+        (json!({"parent": parent, "mode": "along_reference", "face": top, "place": {"at": [1e300, 0]}}), ""),
+        (json!({"parent": parent, "mode": "along_reference", "face": [500, 500, 500]}), ""),
+        (json!({"parent": parent, "mode": "along_reference", "edge": [50.0, 25.0, 20.0]}), ""),
+        (json!({"parent": parent, "mode": "sideways", "face": top}), ""),
+        (json!({"parent": parent, "mode": null, "face": top}), ""),
+        (json!({"parent": ids::encode(99), "mode": "along_reference", "face": top}), ""),
+    ] {
+        let message = create_refused(&mut s, AUXILIARY, p.clone());
+        assert!(message.contains(says), "{p}: {message}");
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20}));
+    run(&mut s, "drawing.create", json!({}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let rim = create_refused(&mut s, AUXILIARY, json!({"parent": ids::encode(front), "mode": "along_reference", "edge": [0.0, 10.0, 20.0]}));
+    assert!(rim.contains("isn't straight"), "{rim}");
+    let side = create_refused(&mut s, AUXILIARY, json!({"parent": ids::encode(front), "mode": "along_reference", "face": [0.0, 10.0, 10.0]}));
+    assert!(side.contains("isn't flat"), "{side}");
+}
+
 /// An auxiliary view is inspected with its kind, its parent and its side, looking along the slope's
 /// normal; the drawing lists it after its parent, with its parent and its label; copied alone it is
 /// a base view looking the way it did.
@@ -4931,7 +5333,7 @@ fn an_auxiliary_view_inspects_lists_and_copies() {
 fn a_quarter_turn_turns_a_flat_view() {
     let mut s = sheet_plate();
     let reply = flat_pattern(&mut s);
-    let turned = |turn| crate::drawing_view::flat_from(&reply, turn, FLAT).unwrap().model;
+    let turned = |turn| crate::drawing_view::flat_from(&reply, turn, 0.0, FLAT).unwrap().model;
     let flat = turned(QuarterTurn::None);
     // A box centred on the plane's origin would turn to the same box at 90 and 270 degrees.
     assert!(flat.min.x != -flat.max.x || flat.min.y != -flat.max.y, "{flat:?}");
@@ -4955,6 +5357,37 @@ fn a_quarter_turn_turns_a_flat_view() {
     }
     let error = s.execute(FLAT, &json!({"sheet": "Sheet 1", "scale": "1:1", "turn": 45})).unwrap_err().to_string();
     assert!(error.contains("0, 90, 180 or 270"), "{error}");
+}
+
+/// A flat view turned on its sheet (#13044) turns its lines and its box, not only its label. Turned 90
+/// degrees, its box is the one its flat's own quarter turn gives; turned 30 degrees, it is the box of
+/// the flat's outline points turned 30 degrees anticlockwise, and its drawn lines fill that box. Turned
+/// back, it is as it was.
+#[test]
+fn a_turned_flat_view_turns_its_lines_and_its_box() {
+    let mut s = sheet_plate();
+    let reply = flat_pattern(&mut s);
+    let size = |s: &mut Session, view: u64| boundary(&inspect_view(s, view)).0;
+    let (quarter, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1", "turn": 90}));
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let unturned = size(&mut s, id);
+    edit_view(&mut s, id, json!({"rotation": 90}));
+    let (turned, want) = (size(&mut s, id), size(&mut s, quarter));
+    assert!((turned - want).len() < EPS, "{turned:?}, want {want:?}");
+
+    edit_view(&mut s, id, json!({"rotation": 30}));
+    let (sin, cos) = 30f64.to_radians().sin_cos();
+    let points = reply["outline"].as_array().unwrap().iter().flat_map(|ring| ring.as_array().unwrap().iter().map(point));
+    let want: Aabb2 = points.map(|p| Vec2::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos)).collect();
+    let turned = size(&mut s, id);
+    assert!((turned - (want.max - want.min)).len() < EPS, "{turned:?}, want {want:?}");
+    let (strokes, status) = flat_strokes(&s, id);
+    assert_eq!(status.name(), "drawn", "{status:?}");
+    let drawn = strokes.iter().flat_map(|(path, _)| path).fold(Aabb2::EMPTY, |b, seg| b.union(&seg.bounds()));
+    assert!(((drawn.max - drawn.min) - turned).len() < EPS, "{drawn:?}, want {turned:?}");
+
+    edit_view(&mut s, id, json!({"rotation": 0}));
+    assert!((size(&mut s, id) - unturned).len() < EPS);
 }
 
 /// A body that isn't sheet metal is refused in `sheet.flat_pattern`'s words, and so is a design with
@@ -5332,7 +5765,7 @@ fn drawn_hatches(s: &Session, id: u64) -> (ShownSet, Vec<crate::drawing_view::Bo
     let view = crate::drawing_view::drawn_view(s, s.drawing("test").unwrap(), id).unwrap();
     let shown = crate::drawing_view::shown(s);
     let (set, extents) = crate::drawing_view::measured(&shown, &view).unwrap();
-    let frame = crate::drawing_view::frame(view.basis, view.scale.value, &extents.model, Vec2::ZERO, "test").unwrap();
+    let frame = crate::drawing_view::view_frame(&view, &extents.model, Vec2::ZERO, "test").unwrap();
     let hatching = crate::drawing_view::hatches(&set, view.cut.as_ref().unwrap(), &frame, view.line_group.value);
     assert_eq!(hatching.refused, vec![], "every cut body is hatched");
     assert_eq!(hatching.doubted, vec![], "no body is hatched in doubt");
@@ -5684,6 +6117,26 @@ fn a_sheet_draws_a_sections_hatching_and_says_so() {
     assert!(want.iter().all(|h| h["strokes"].as_u64().unwrap() > 0), "{want:?}");
 }
 
+/// A section view turned a quarter turn is still cut, and measured on its turned axes (#13044): each
+/// body's cut faces on paper are the unturned ones turned a quarter turn about the view's middle, and
+/// they are hatched inside, at the hatcher's 45° on paper.
+#[test]
+fn a_turned_section_view_is_cut_and_hatched_where_it_turns() {
+    let (mut s, _, cut) = drilled_with_tab();
+    let (set, flat) = drawn_hatches(&s, cut);
+    edit_view(&mut s, cut, json!({"rotation": 90}));
+    let (_, turned) = drawn_hatches(&s, cut);
+    assert_eq!(turned.len(), flat.len());
+    for (a, b) in flat.iter().zip(&turned) {
+        let (was, now) = (hatch_box(a), hatch_box(b));
+        let quarter = Aabb2 { min: Vec2::new(-was.max.y, was.min.x), max: Vec2::new(-was.min.y, was.max.x) };
+        let body = &set.bodies[a.shown].body;
+        assert!(now.min.dist(quarter.min) < 1e-6 && now.max.dist(quarter.max) < 1e-6, "{body}: {now:?}, not {quarter:?}");
+        assert!(!b.strokes.is_empty() && (b.angle - a.angle).abs() < 1e-12, "{body}");
+        assert_hatching_inside(b);
+    }
+}
+
 /// A flange `scale` times the size of a 100 mm one: a 30 mm bore and eight 10 mm holes on a 70 mm
 /// circle, 10 mm thick.
 fn flange(scale: f64) -> Session {
@@ -5737,6 +6190,134 @@ fn hatch_lines_end_on_the_true_outline_within_the_flattening() {
             assert!(off <= FLATTEN_MM + 1e-9, "a hatch line ends {off} mm off the outline at {p:?}");
         }
     }
+}
+
+/// A view turned on its sheet (#13044) turns its box about its centre: a quarter turn swaps the
+/// box's width and height. It saves its turn, inspect and the edit's reply say it, and it gets its
+/// letter, its label reading the angle. Turned while lined up with it, the right view is placed apart
+/// where it was, with its letter. Turned back with 0, the front view keeps its place. A turn is kept
+/// as 0 up to 360, and one that isn't a number is refused.
+#[test]
+fn a_turned_view_turns_its_box_and_what_lines_up_with_it_is_placed_apart() {
+    let (mut s, [front, right, top]) = three_views();
+    let (size, centre) = boundary(&inspect_view(&mut s, front));
+    let right_centre = boundary(&inspect_view(&mut s, right)).1;
+    let reply = edit_view(&mut s, front, json!({"rotation": 90}));
+    assert!(reply["changed"].as_array().unwrap().contains(&json!("rotation")), "{reply}");
+    let turned = inspect_view(&mut s, front);
+    assert_eq!((&turned["rotation"], &turned["label"]["text"]), (&json!(90.0), &json!("VIEW A 90°")), "{turned}");
+    let (turned_size, turned_centre) = boundary(&turned);
+    assert!((turned_size - Vec2::new(size.y, size.x)).len() < EPS && (turned_centre - centre).len() < EPS, "{turned}");
+    let apart = saved(&s, right);
+    let ViewPlace::At(at) = apart.place else { panic!("{:?}", apart.place) };
+    assert!((Vec2::from(at) - right_centre).len() < EPS && apart.label.is_some(), "{apart:?}");
+    assert_eq!(saved(&s, right).rotation, 0.0, "a turn isn't inherited");
+
+    edit_view(&mut s, front, json!({"rotation": 0}));
+    let back = inspect_view(&mut s, front);
+    assert_eq!(back["rotation"], json!(0.0));
+    let (back_size, back_centre) = boundary(&back);
+    assert!((back_size - size).len() < EPS && (back_centre - centre).len() < EPS, "{back}");
+    // Kept to 0.01°, as the label prints it: a turn too small to print is none, so no label says 0° or 360°.
+    let kept_cases = [(-90.0, 270.0), (720.5, 0.5), (360.0, 0.0), (30.004, 30.0), (12.346, 12.35), (0.004, 0.0), (359.996, 0.0), (-0.004, 0.0)];
+    for (given, kept) in kept_cases {
+        edit_view(&mut s, top, json!({"rotation": given}));
+        assert_eq!(saved(&s, top).rotation, kept, "{given}");
+        let text = s.drawing("test").unwrap().label_text(top).unwrap_or_default();
+        assert!(!text.contains(" 0°") && !text.contains("360°"), "{given}: {text}");
+    }
+    let why = edit_refused(&mut s, top, json!({"rotation": "30"}));
+    assert!(why.contains("rotation"), "{why}");
+}
+
+/// A turn changes a view's box, so the edit lists the view when the turn takes it off its sheet, as a
+/// new scale or place does. The top view, 25 mm wide and 50 mm high, fits by the right edge of the A3
+/// drawing space (x 410); turned 90 degrees it is 50 mm wide and reaches x 420. Turned back, it fits.
+#[test]
+fn a_turn_that_takes_a_view_off_its_sheet_lists_it() {
+    let (mut s, [_, _, top]) = three_views();
+    let placed = edit_view(&mut s, top, json!({"place": {"at": [395.0, 250.0]}}));
+    assert!(outside(&placed).1.is_empty(), "{placed}");
+    let turned = edit_view(&mut s, top, json!({"rotation": 90}));
+    let (listed, views) = outside(&turned);
+    assert_eq!(views, [top], "{turned}");
+    assert_box(&listed[0], [370.0, 237.5], [420.0, 262.5]);
+    let back = edit_view(&mut s, top, json!({"rotation": 0}));
+    assert!(outside(&back).1.is_empty(), "{back}");
+}
+
+/// A view's notes and balloons turn with it: their places are paper offsets from its centre, so a turn
+/// of 90 degrees takes one at (40, 25) to (-25, 40), turning back takes it home, and an edit that
+/// keeps the same turn (450 degrees is 90) moves nothing. A note on the sheet stays where it is.
+#[test]
+fn a_turned_views_notes_and_balloons_turn_with_it() {
+    let (mut s, view, [_, second], _) = exploded_pair();
+    let (on_view, edge) = (ids::encode(view), json!({"point": [35, 0, 0], "path": [second]}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let id = |reply: Value, key: &str| ids::decode(reply[key].as_str().unwrap()).unwrap();
+    let balloon = id(run(&mut s, "drawing.balloon.add", json!({"view": on_view, "edge": edge, "at": [40, 25]})), "balloon");
+    let note = json!({"anchor": {"edge": {"view": on_view, "edge": edge}}, "at": [40, 25], "content": "Deburr"});
+    let note = id(run(&mut s, "drawing.note.add", note), "note");
+    let on_sheet = id(run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [100, 100], "content": "Sheet"})), "note");
+    let places = |s: &Session| {
+        let d = s.drawing("test").unwrap();
+        [d.balloons.by_id(balloon).unwrap().at, d.notes.by_id(note).unwrap().at, d.notes.by_id(on_sheet).unwrap().at]
+    };
+    for (rotation, want) in [(90, [-25.0, 40.0]), (450, [-25.0, 40.0]), (0, [40.0, 25.0])] {
+        edit_view(&mut s, view, json!({"rotation": rotation}));
+        assert_eq!(places(&s), [want, want, [100.0, 100.0]], "{rotation}");
+    }
+}
+
+/// A view that has an auxiliary view isn't turned, as its side is drawn on its paper: the edit is
+/// refused and the drawing is as it was.
+#[test]
+fn a_view_with_an_auxiliary_view_isnt_turned() {
+    let (mut s, [front, _, _]) = three_views();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let id = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(13044)).unwrap();
+    let kind = ViewKind::Auxiliary { parent: front, toward: [0.0, 1.0] };
+    let sheet = d.sheets[0].id;
+    let settings = ViewOverrides::default();
+    d.add_views([Arc::new(View {
+        id,
+        sheet,
+        kind,
+        place: ViewPlace::At([60.0, 250.0]),
+        settings,
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        label: None,
+        rotation: 0.0,
+    })]);
+    s.doc_mut().put_drawing(Arc::new(d));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let why = edit_refused(&mut s, front, json!({"rotation": 30}));
+    assert!(why.contains("not supported yet: a section, auxiliary, looking or detail view of a turned view"), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// A detail view's region is saved on its parent's unturned plane, so a detail and a turn don't meet
+/// yet: no detail of a turned view, no turn for a view with a detail, and no turned detail view. Each
+/// is refused and the drawing is as it was.
+#[test]
+fn a_detail_view_and_a_turned_view_are_kept_apart() {
+    let (mut s, [_, _, top]) = three_views();
+    let detail_of_top =
+        json!({"parent": ids::encode(top), "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 10.0}}, "place": {"at": [60.0, 60.0]}});
+    let refusal = "not supported yet: a section, auxiliary, looking or detail view of a turned view";
+    run(&mut s, EDIT, json!({"view": ids::encode(top), "set": {"rotation": 30}}));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let why = s.execute("drawing.view.detail", &detail_of_top).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(why.contains(refusal), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    run(&mut s, EDIT, json!({"view": ids::encode(top), "set": {"rotation": 0}}));
+    let detail = ids::decode(run(&mut s, "drawing.view.detail", detail_of_top)["view"].as_str().unwrap()).unwrap();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    assert!(edit_refused(&mut s, top, json!({"rotation": 30})).contains(refusal));
+    let why = edit_refused(&mut s, detail, json!({"rotation": 30}));
+    assert!(why.contains("not supported yet: a turned detail view"), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
 /// #20733: a section the mesh projection draws (a modelled thread) shows its cut body: the bore's

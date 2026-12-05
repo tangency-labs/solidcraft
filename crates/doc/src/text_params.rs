@@ -331,9 +331,9 @@ impl Document {
 
     /// Resolve a thread size with the sketch text evaluator, preserving literal designations.
     pub fn eval_thread_designation(&self, source: &str, vals: &BTreeMap<String, Value>) -> String {
-        if crate::parse_tapped_thread(source).is_some()
-            || crate::thread_forms::ThreadForm::of_designation(source).is_some_and(|form| form.parse(source, 1).is_ok())
-        {
+        // A designation the thread service reads is literal, whatever words it shares with a
+        // parameter's name.
+        if crate::read_thread(source).is_ok() {
             return source.to_string();
         }
         self.eval_words(source, vals).unwrap_or_else(|_| source.to_string())

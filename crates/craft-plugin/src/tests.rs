@@ -657,6 +657,23 @@ fn field_order_annotation_only_accepts_declared() {
 }
 
 #[test]
+fn preview_annotation_only_accepts_false() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object"}}]);
+    assert!(parse(&value).unwrap().runtime.unwrap().entries[0].offers_preview(), "a dialog previews by default");
+    value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-preview"] = json!(false);
+    assert!(!parse(&value).unwrap().runtime.unwrap().entries[0].offers_preview(), "false leaves the Preview box out");
+    for preview in [json!(true), json!("false"), json!(0), Value::Null, json!([false]), json!({})] {
+        value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-preview"] = preview.clone();
+        assert!(
+            matches!(parse(&value), Err(HostError::InvalidManifest { field, reason })
+                if field == "runtime.entries.make.input_schema.x-solidcraft-preview" && reason.contains("false")),
+            "invalid preview annotation: {preview}"
+        );
+    }
+}
+
+#[test]
 fn network_permission_is_a_typed_refusal() {
     let mut value = manifest();
     value["runtime"]["permissions"] = json!({"net":true});
@@ -1017,6 +1034,12 @@ fn panel_layouts_are_bounded_trees_with_declared_actions() {
     let mut bad_zones = valid.clone();
     bad_zones["runtime"]["ui"]["panels"][0]["zones"] = json!(["left", "left"]);
     assert!(parse(&bad_zones).is_err());
+    assert!(declarations.panels[0].initially_visible, "a panel starts visible unless it says otherwise");
+    let mut hidden = valid.clone();
+    hidden["runtime"]["ui"]["panels"][0]["initially_visible"] = json!(false);
+    assert!(!parse(&hidden).unwrap().runtime.unwrap().ui.unwrap().panels[0].initially_visible);
+    hidden["runtime"]["ui"]["panels"][0]["initially_visible"] = json!("false");
+    assert!(parse(&hidden).is_err());
     let mut importing = importer();
     importing["capabilities"] = json!(["formats@0.2", "ui@0.1"]);
     importing["runtime"]["ui"] = json!({"ui_version":1,"panels":[],"workspaces":[]});
@@ -1449,7 +1472,8 @@ fn an_importer_claims_extensions_needs_formats_and_never_mixes_with_commands() {
     refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["xb_"]), "extensions");
     refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["_"]), "extensions");
     refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["X_B"]), "extensions");
-    refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["x-b"]), "extensions");
+    refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["-xb"]), "extensions");
+    refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["xb-"]), "extensions");
     let mut underscored = importer();
     underscored["runtime"]["entries"][0]["extensions"] = json!(["x_b", "x_t", "xmt_txt"]);
     let u_runtime = parse(&underscored).unwrap().runtime.unwrap();
@@ -1492,6 +1516,20 @@ fn exporter() -> Value {
                     "input_schema":{"type":"object","properties":{"units":{"type":"string","enum":["mm","in"]}}}}],
         "limits":{"fuel":1000,"memory_mib":512,"deadline_ms":300000}
     }})
+}
+
+#[test]
+fn import_and_export_slots_match_hyphenated_extensions() {
+    let file = Path::new("Part.Sample-Bundle");
+    let mut importing = importer();
+    importing["runtime"]["entries"][0]["extensions"] = json!(["sample-bundle"]);
+    let runtime = parse(&importing).unwrap().runtime.unwrap();
+    assert_eq!(runtime.importer_for(file).map(|entry| entry.name.as_str()), Some("convert"));
+
+    let mut exporting = exporter();
+    exporting["runtime"]["entries"][0]["extensions"] = json!(["sample-bundle"]);
+    let runtime = parse(&exporting).unwrap().runtime.unwrap();
+    assert!(runtime.entries[0].writes(file));
 }
 
 #[test]

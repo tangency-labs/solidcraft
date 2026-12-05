@@ -22,6 +22,7 @@ mod dxf;
 mod dxf_out;
 mod e57;
 mod excellon;
+pub mod export_stamp;
 pub mod formats;
 mod gerber;
 mod gerber_area;
@@ -32,6 +33,7 @@ pub use design::DesignCompression;
 pub use design::DesignContainerReader;
 pub use design::DesignFile;
 pub use design::DesignPreview;
+pub use design::DesignStampFacts;
 pub use design::FileKind;
 pub use design::ImportCache;
 pub use design::MAX_FORM_DRAFT_BYTES;
@@ -44,10 +46,14 @@ pub use design::ProvenanceSave;
 pub use design::ProvenanceSigner;
 pub use design::ProvenanceStatus;
 pub use design::ProvenanceSummary;
+pub use design::SAVED_MODEL_LEVEL;
+pub use design::SAVED_MODEL_LEVELS;
 pub use design::SignatureSource;
 pub use design::Signer;
 pub use design::THUMBNAIL_SIZE;
 pub use design::design_content_sha256;
+pub use design::design_stamp_facts;
+pub use design::design_stamp_facts_file;
 pub use design::design_text;
 pub use design::file_kind;
 pub use design::has_design_provenance;
@@ -74,8 +80,10 @@ pub use design::read_design_with_model;
 pub use design::read_drawing;
 pub use design::read_drawing_file;
 pub use design::read_recovery_container;
+pub use design::saved_model_level;
 pub use design::take_last_cache_partial;
 pub use design::take_last_cache_refusal;
+pub use design::with_saved_model_level;
 pub use design::write_design_container;
 pub use design::write_design_container_as_is;
 pub use design::write_design_container_reusing;
@@ -306,10 +314,10 @@ pub use vrml_in::VrmlMesh;
 pub use vrml_in::is_vrml_path;
 pub use vrml_in::read_vrml;
 
-use solidcore_record::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{MassProperties, Mesh};
+use solidcraft_geom::{MassProperties, Mesh, weld_distance};
+use solidcraft_kernel::api::record::Vec3;
 
 /// Source commit of the checkout at build time, or `"unknown"` without Git.
 /// Identifies committed source; uncommitted changes are not marked.
@@ -1310,11 +1318,6 @@ fn weld_eps(b: &solidcraft_kernel::Body) -> f64 {
     weld_distance(b.size())
 }
 
-/// [`weld_eps`] for a body of characteristic size (bounding box diagonal) `size`.
-fn weld_distance(size: f64) -> f64 {
-    (size * 1e-6).max(1e-7)
-}
-
 /// Unit-density [`MassProperties`] of a body from its welded display mesh at standard quality,
 /// the mesh URDF links take their inertia from; `None` when that mesh does not close (an open
 /// surface).
@@ -1623,25 +1626,97 @@ fn selected<'a>(state: &'a ModelState, bodies: &[String]) -> Result<Vec<&'a soli
     Ok(sel)
 }
 
+/// How many mesh bodies a refusal of an all-mesh STEP or IGES export names before it counts the
+/// rest (#25828): a design of a few hundred meshes named them all, thousands of characters, a
+/// message too tall for the view's toast to show at all.
+const NAMED_MESHES: usize = 3;
+
 /// The bodies of `sel` that STEP or IGES (`format`) can write, with a note for each mesh body
 /// left out (#24825): a mesh has no exact surfaces for those formats, so one mesh body no longer
 /// stops the solids beside it, hidden or shown, from being written. Each note is led by the
 /// body's name, as the mesh exports' skip notes are. When every body is a mesh there is nothing
-/// to write: the error names them and says how to make them solids.
+/// to write: the error names them, the first [`NAMED_MESHES`] and a count of the rest, and says
+/// how to make them solids.
 fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Result<(Vec<&'a solidcraft_doc::ModelBody>, Vec<String>)> {
     let (meshes, exact): (Vec<&solidcraft_doc::ModelBody>, Vec<&solidcraft_doc::ModelBody>) = sel.iter().copied().partition(|b| b.body.is_mesh());
     if exact.is_empty() && !meshes.is_empty() {
-        let names = meshes.iter().map(|b| format!("`{}`", b.name)).collect::<Vec<_>>().join(", ");
-        return Err(IoError::Invalid(format!(
-            "{format} export writes solids and surfaces, and {names} {} mesh: convert it to a solid with Convert Mesh first, or export it as STL, OBJ or 3MF",
-            if meshes.len() == 1 { "is a" } else { "are each a" }
-        )));
+        let n = meshes.len();
+        let mut names: Vec<String> = meshes.iter().take(NAMED_MESHES).map(|b| format!("`{}`", b.name)).collect();
+        let what = if n == 1 {
+            format!("{} is a mesh: convert it to a solid with Convert Mesh first, or export it as STL, OBJ or 3MF", names.concat())
+        } else {
+            let named = if n > NAMED_MESHES {
+                format!("the {n} bodies to export are all meshes ({} and {} more)", names.join(", "), n - NAMED_MESHES)
+            } else {
+                let last = names.pop().unwrap_or_default();
+                format!("{} and {last} are each a mesh", names.join(", "))
+            };
+            format!("{named}: convert them to solids with Convert Mesh first, or export them as STL, OBJ or 3MF")
+        };
+        return Err(IoError::Invalid(format!("{format} export writes solids and surfaces, and {what}")));
     }
     let notes = meshes
         .iter()
         .map(|b| format!("{}: skipped: a mesh body is not written to {format}; convert it with Convert Mesh to include it", b.name))
         .collect();
     Ok((exact, notes))
+}
+
+/// Names for flat STEP export by placed body name and persistent face reference.
+pub type StepFaceNames = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
+/// Resolve face references on the exported bodies before writing anything.
+pub fn export_named_step(
+    state: &ModelState,
+    bodies: &[String],
+    names: &StepFaceNames,
+    name: &str,
+    meta: &Metadata,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    export_step_bodies(&selected(state, bodies)?, name, meta, Some(names))
+}
+
+fn export_step_bodies(
+    selected: &[&solidcraft_doc::ModelBody],
+    name: &str,
+    meta: &Metadata,
+    names: Option<&StepFaceNames>,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    let (bodies, notes) = exact_bodies(selected, "STEP")?;
+    let header = step_header(format!("{name}.step"), meta);
+    let exported: Vec<_> =
+        bodies.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
+    let Some(names) = names else {
+        return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes));
+    };
+    let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let mut resolved = std::collections::BTreeMap::new();
+    for (body, wanted) in names {
+        let index = *by_body.get(body.as_str()).ok_or_else(|| IoError::Invalid(format!("STEP face names: body {body} is outside the export")))?;
+        let placed = bodies.get(index).ok_or(IoError::Empty)?;
+        let refs = solidcraft_doc::naming::face_names(placed);
+        let mut seen = std::collections::BTreeSet::new();
+        for (face, reference) in refs.iter().enumerate() {
+            if let Some(label) = wanted.get(reference) {
+                if label.trim().is_empty() || label.chars().any(char::is_control) || reference.is_empty() || !seen.insert(reference) {
+                    return Err(IoError::Invalid(format!("STEP face names: invalid name or ambiguous reference on {body}, face {reference}")));
+                }
+                resolved.insert((index, face), label.as_str());
+            }
+        }
+        if let Some(missing) = wanted.keys().find(|key| !seen.contains(key)) {
+            return Err(IoError::Invalid(format!("STEP face names: body {body} has no face {missing}")));
+        }
+    }
+    let out = solidcraft_kernel::step_export_bodies_with_face_names(&exported, &header, |body, face| {
+        resolved.get(&(body, face)).copied().unwrap_or_default().to_owned()
+    })?;
+    for ((body, face), label) in resolved {
+        if out.face_ids.get(body).and_then(|ids| ids.get(face)).copied().unwrap_or(0) == 0 {
+            return Err(IoError::Invalid(format!("STEP face names: the face named {label} belongs to no exported shell")));
+        }
+    }
+    Ok((out.text.into_bytes(), notes))
 }
 
 /// The OBJ export of the given bodies of a model (all when `bodies` is empty): the mesh file
@@ -1776,7 +1851,7 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
 fn placed_vertices_match(original: &solidcraft_kernel::Body, copy: &solidcraft_kernel::Body, m: &solidcraft_doc::Mat) -> bool {
     let (a, b) = (original.record(), copy.record());
     let eps = weld_distance(copy.size());
-    let at = |q: &solidcore_record::brep::Vertex| Vec3::new(q.point[0], q.point[1], q.point[2]);
+    let at = |q: &solidcraft_kernel::api::record::brep::Vertex| Vec3::new(q.point[0], q.point[1], q.point[2]);
     let moved: Vec<Vec3> = a.vertices.iter().map(|p| solidcraft_doc::apply_point(m, at(p))).collect();
     let boxed = |ps: &mut dyn Iterator<Item = Vec3>| {
         ps.fold(solidcraft_geom::Aabb3::EMPTY, |mut x, p| {
@@ -1813,14 +1888,36 @@ fn per_placed_body<'a, R: Send>(
 ) -> Result<(Vec<(&'a solidcraft_doc::ModelBody, R)>, Vec<String>)> {
     let meshed = shared_placements(sel);
     let pairs: Vec<(&solidcraft_doc::ModelBody, &Placed)> = sel.iter().copied().zip(&meshed).collect();
-    let thread_results = solidcraft_kernel::map_on_threads(&pairs, EXPORT_THREADS, |(b, body)| f(b, body));
+    let watch = solidcraft_kernel::watch::current();
+    let cancelled = || watch.as_ref().is_some_and(|watch| watch.cancelled());
+    let completed = std::sync::Mutex::new(0);
+    if let Some(watch) = &watch {
+        watch.progress("mesh_export", 0, sel.len());
+    }
+    let thread_results = solidcraft_kernel::map_on_threads(&pairs, EXPORT_THREADS, |(b, body)| {
+        if cancelled() {
+            return None;
+        }
+        let result = f(b, body);
+        // In-flight bodies may finish on different threads. Publish the counts in order.
+        if let Some(watch) = &watch
+            && let Ok(mut done) = completed.lock()
+        {
+            *done += 1;
+            watch.progress("mesh_export", *done, sel.len());
+        }
+        Some(result)
+    });
+    if cancelled() {
+        return Err(IoError::Invalid("mesh export cancelled".into()));
+    }
 
     let mut successful = Vec::new();
     let mut notes = Vec::new();
     let mut first_err = None;
 
     for (r, b) in thread_results.into_iter().zip(sel) {
-        match r {
+        match r.flatten() {
             Some(Ok((val, item_notes))) => {
                 successful.push((*b, val));
                 notes.extend(item_notes);
@@ -1986,12 +2083,7 @@ pub fn export_with_parts_noted(
             let meshes: Vec<(String, Mesh)> = items.into_iter().map(|(b, m)| (b.name.clone(), m)).collect();
             (obj(&meshes).into_bytes(), notes)
         }
-        Format::Step => {
-            let (exact, notes) = exact_bodies(&sel, "STEP")?;
-            let bs: Vec<solidcraft_kernel::ExportBody> =
-                exact.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
-            (solidcraft_kernel::step_export_bodies(&bs, &step_header(format!("{name}.step"), meta))?.into_bytes(), notes)
-        }
+        Format::Step => export_step_bodies(&sel, name, meta, None)?,
         Format::Iges => {
             let (exact, notes) = exact_bodies(&sel, "IGES")?;
             let bs: Vec<solidcraft_kernel::ExportBody> =
@@ -2443,8 +2535,8 @@ mod test_unmeshable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
     use solidcraft_doc::{FeatureKind, Model, Operation, point_expr};
+    use solidcraft_kernel::api::record::Vec3;
 
     #[test]
     fn blend_editable_cages_preserve_units_faces_creases_and_multiple_objects() {
@@ -3030,6 +3122,40 @@ mod tests {
         }
         let text = String::from_utf8(export(&st, &[], Format::Step, "t").unwrap()).unwrap();
         assert!(text.contains("CLOSED_SHELL") && text.contains(&solid), "{solid}");
+
+        let solid_body = st.bodies.iter().find(|b| b.name == solid).unwrap();
+        let face = solidcraft_doc::naming::face_names(solid_body)[0].clone();
+        let names = [(solid.clone(), [(face.clone(), "outer".to_string())].into())].into();
+        let (bytes, notes) = export_named_step(&st, &[], &names, "t", &Metadata::default()).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap().matches("ADVANCED_FACE('outer',").count(), 1);
+        assert!(matches!(notes.as_slice(), [note] if note.starts_with(&format!("{mesh}: skipped: "))));
+        let names = [(mesh, [(face, "outer".to_string())].into())].into();
+        assert!(export_named_step(&st, &[], &names, "t", &Metadata::default()).is_err());
+    }
+
+    /// A refusal of an all-mesh STEP or IGES export names the first three meshes and counts the
+    /// rest (#25828): a few hundred mesh bodies made a message of thousands of characters.
+    #[test]
+    fn an_all_mesh_refusal_names_three_meshes_and_counts_the_rest() {
+        let (mut doc, mut m) = model();
+        let stl = export(&m.state(), &[], Format::StlBinary, "t").unwrap();
+        for i in 0..5 {
+            doc.add_feature(mesh_import_feature(&stl, &format!("scan{i}.stl")).unwrap().kind, None).unwrap();
+        }
+        m.evaluate(&doc);
+        let st = m.state();
+        let meshes: Vec<String> = st.bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect();
+        assert_eq!(meshes.len(), 5, "{meshes:?}");
+        for format in [Format::Step, Format::Iges] {
+            let five = export(&st, &meshes, format, "t").unwrap_err().to_string();
+            assert!(five.contains("the 5 bodies to export are all meshes") && five.contains("and 2 more)"), "{five}");
+            for (i, name) in meshes.iter().enumerate() {
+                assert_eq!(five.contains(&format!("`{name}`")), i < 3, "{name}: {five}");
+            }
+            assert!(five.contains("convert them to solids with Convert Mesh first"), "{five}");
+            let two = export(&st, &meshes[..2], format, "t").unwrap_err().to_string();
+            assert!(two.contains(&format!("`{}` and `{}` are each a mesh: convert them", meshes[0], meshes[1])), "{two}");
+        }
     }
 
     #[test]
@@ -3191,6 +3317,7 @@ mod tests {
         .unwrap();
         doc.add_feature(
             FeatureKind::Fillet {
+                faces: Vec::new(),
                 edges: vec![solidcraft_doc::Position(Vec3::new(0.0, 0.0, 5.0))],
                 radius: "4".into(),
                 body: None,
@@ -3500,6 +3627,7 @@ mod tests {
         .unwrap();
         doc.add_feature(
             FeatureKind::Fillet {
+                faces: Vec::new(),
                 edges: vec![solidcraft_doc::Position(Vec3::new(0.1, -0.3, 5.0 + 1.0 / 3.0))],
                 radius: "4".into(),
                 body: None,

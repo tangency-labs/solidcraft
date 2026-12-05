@@ -291,7 +291,7 @@ fn a_snapshot_shows_the_part_where_the_camera_puts_it() {
         let vp = c.view_proj(f64::from(SIZE.0) / f64::from(SIZE.1), 1000.0);
         let (mut elo, mut ehi) = ([f64::MAX; 2], [f64::MIN; 2]);
         for k in 0..8 {
-            let p = solidcore_record::Vec3::new(
+            let p = solidcraft_engine::kernel::api::record::Vec3::new(
                 corner[0] + size[0] * f64::from(k & 1),
                 corner[1] + size[1] * f64::from((k >> 1) & 1),
                 corner[2] + size[2] * f64::from((k >> 2) & 1),
@@ -454,13 +454,17 @@ fn linux_software_policy_finds_opengl_llvmpipe_without_vulkan_icd() {
     if !cfg!(target_os = "linux") {
         return;
     }
-    let o = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
-        .args(["gpu", "--policy", "software"])
-        .env("VK_DRIVER_FILES", "/nonexistent")
-        .env("LIBGL_ALWAYS_SOFTWARE", "1")
-        .env_remove("WGPU_BACKEND")
-        .output()
-        .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"));
+    command.args(["gpu", "--policy", "software"]).env("VK_DRIVER_FILES", "/nonexistent").env("LIBGL_ALWAYS_SOFTWARE", "1").env_remove("WGPU_BACKEND");
+    // `LIBGL_ALWAYS_SOFTWARE` is a Mesa setting. Where libglvnd would load another vendor's EGL
+    // first (the NVIDIA driver's), ask for Mesa's, as on a machine whose OpenGL is Mesa's (#26297).
+    if let Some(mesa) = ["/usr/share/glvnd/egl_vendor.d/50_mesa.json", "/etc/glvnd/egl_vendor.d/50_mesa.json"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists())
+    {
+        command.env("__EGL_VENDOR_LIBRARY_FILENAMES", mesa);
+    }
+    let o = command.output().unwrap();
     if !o.status.success() {
         let stderr = String::from_utf8_lossy(&o.stderr);
         if stderr.contains("No OpenGL context") || stderr.contains("libGL.so") || stderr.contains("libEGL.so") {

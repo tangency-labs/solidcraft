@@ -753,10 +753,11 @@ pub(crate) fn group_chip(
     strip: &Strip,
 ) -> f32 {
     let name = name(app, group.component);
+    let display_name = crate::i18n::tr_name(&name);
     let state = history.inside(group.start, group.end, group.open);
     let chip = HistoryGroupChip {
         icon: "component",
-        name: &name,
+        name: &display_name,
         count: group.end - group.start,
         open: group.open,
         selected: state.selected,
@@ -777,7 +778,7 @@ pub(crate) fn group_chip(
     };
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .backing_on_hover_text(format!("{name}: {} features, {tip}", group.end - group.start));
+        .backing_on_hover_text(format!("{display_name}: {} features, {tip}", group.end - group.start));
     if response.clicked() {
         fold(app, group, &history.view);
     }

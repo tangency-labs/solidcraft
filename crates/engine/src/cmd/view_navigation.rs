@@ -11,8 +11,8 @@ use crate::schema::view_navigation::{
     LayoutMode, LayoutParams, LayoutResult, NavigateParams, NavigateResult, NavigationBarParams, NavigationBarResult, NavigationTool,
     NavigatorParams, NormalToParams, PerspectiveParams, PerspectiveResult, PresetQuality, RenderBrowser, RenderFocus, RenderLive,
     RenderPanelVisibilityParams, RenderPanelVisibilityResult, RenderSelect, RenderStageParams, RenderStageResult, RibbonTabsOnly,
-    RibbonTabsOnlyParams, StandardViewParams, TabStep, TabStepParams, ToolParams, ToolResult, ToolbarResetAll, ToolbarResetAllParams, VisualStyle,
-    VisualStyleParams, VisualStyleResult, ZoomTool,
+    RibbonTabsOnlyParams, StandardViewParams, TabStep, TabStepParams, TimelinePanelParams, TimelinePanelResult, ToolParams, ToolResult,
+    ToolbarResetAll, ToolbarResetAllParams, VisualStyle, VisualStyleParams, VisualStyleResult, ZoomTool,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Sel, Session};
@@ -32,6 +32,7 @@ const NORMAL_TO_CONTRACT: TypedContract<NormalToParams> = TypedContract::new();
 const RIBBON_TABS_ONLY_CONTRACT: TypedContract<RibbonTabsOnlyParams> = TypedContract::new();
 const TOOLBAR_RESET_ALL_CONTRACT: TypedContract<ToolbarResetAllParams> = TypedContract::new();
 const BROWSER_TREE_CONTRACT: TypedContract<BrowserTreeParams> = TypedContract::new();
+const TIMELINE_PANEL_CONTRACT: TypedContract<TimelinePanelParams> = TypedContract::new();
 const LAYOUT_CONTRACT: TypedContract<LayoutParams> = TypedContract::new();
 const HISTORY_LAYOUT_CONTRACT: TypedContract<HistoryLayoutParams> = TypedContract::new();
 const GRAPHICS_PRESET_CONTRACT: TypedContract<GraphicsPresetParams> = TypedContract::new();
@@ -79,6 +80,10 @@ CommandSpec::new("view.browser", "Browser Tree", crate::checked!("view.browser",
     .icon("list").noundo().doc_only()
     .contract(&BROWSER_TREE_CONTRACT).output(output_schema_for::<BrowserTreeResult>)
     .params("visible?: bool (omitted: toggle) → visible?; show or hide the Browser tree panel, the design's tree of components, bodies and sketches (window setting)"),
+CommandSpec::new("view.timeline", "History Timeline", crate::checked!("view.timeline", timeline_panel))
+    .icon("list").noundo().doc_only()
+    .contract(&TIMELINE_PANEL_CONTRACT).output(output_schema_for::<TimelinePanelResult>)
+    .params("visible?: bool (omitted: toggle) → visible?; show or hide the History timeline bar with the design's features (window setting)"),
 CommandSpec::new("view.fit", "Fit", crate::checked!("view.fit", fit))
     // F6 also fits: the window handles it itself (`keymap::RESERVED`), so End is the key that can change.
     .icon("fit").key("End").noundo().doc_only().any_part()
@@ -200,7 +205,7 @@ CommandSpec::new("view.navigate", "Navigate View", crate::checked!("view.navigat
     .doc_only()
     .contract(&NAVIGATE_CONTRACT)
     .output(output_schema_for::<NavigateResult>)
-    .params("camera: Camera; direction?: [x,y,z] in the camera's up-axis frame; or action: left|right|up|down|clockwise|counterclockwise|turn_around|home|fit, degrees?: 0..180 (how far left|right|up|down turn; default 90), fit?: bool (frame the whole model from the new direction as well, as home does; default false); or motion: pan|orbit|zoom, delta?: [dx,dy] (pixels, each ±10000), free_orbit?: bool (orbit through poles, default false), viewport?: [width,height] (1..1000000, required for pan or pivot), pivot?: [x,y,z], factor?: 0.05..20 (required for zoom), anchor?: [x,y,z] → camera, fit, continuous?"),
+    .params("camera: Camera; direction?: [x,y,z] in the camera's up-axis frame; or action: left|right|up|down|clockwise|counterclockwise|turn_around|home|fit, degrees?: 0..180 (how far left|right|up|down|clockwise|counterclockwise turn; default 90), fit?: bool (frame the whole model from the new direction as well, as home does; default false); or motion: pan|orbit|zoom, delta?: [dx,dy] (pixels, each ±10000), free_orbit?: bool (orbit through poles, default false), viewport?: [width,height] (1..1000000, required for pan or pivot), pivot?: [x,y,z] (also keeps a pivot fixed across direction or turn actions), factor?: 0.05..20 (required for zoom), anchor?: [x,y,z] → camera, fit, continuous?"),
 CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.normal_to", normal_to))
         .icon("camera")
         .noundo()
@@ -460,6 +465,19 @@ fn browser_tree(_s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(BrowserTreeResult { visible: request.visible, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// `view.timeline`: the History timeline bar is a window setting, so the engine only checks the
+/// request and echoes it. The window opens or closes the panel; the design is not changed.
+fn timeline_panel(_s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "view.timeline";
+    let p = match p {
+        Value::Null => json!({}),
+        Value::Object(_) => p.clone(),
+        _ => return Err(bad(cmd, "parameters must be an object")),
+    };
+    let request: TimelinePanelParams = serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
+    serde_json::to_value(TimelinePanelResult { visible: request.visible, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+}
+
 fn ribbon_tabs_only(_s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.ribbon_tabs_only";
     let p = match p {
@@ -654,6 +672,9 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
         return continuous(cam, p);
     }
     let mut fit = framed;
+    let pivot = p.get("pivot").map(|_| req_vec3(cmd, p, "pivot")).transpose()?;
+    let keep = pivot.map(|pt| (pt, cam.frame_coords(pt)));
+    let mut is_turn = true;
     if let Some(value) = p.get("direction") {
         let dir = direction3(value)
             .filter(|v| v.is_finite() && v.len() <= 2.0)
@@ -678,12 +699,17 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
         };
         // The navigator's arrows (no `degrees`) turn about the screen's own axis and keep the roll, so
         // four clicks one way go all the way round, over the top too (#15633). The arrow keys'
-        // steps stand the view upright about the world's up axis.
+        // steps stand the view upright about the world's up axis unless the camera is already rolled.
         let quarter = p.get("degrees").is_none();
+        let step_rad = if quarter { FRAC_PI_2 } else { sin.atan2(cos) };
+        let upright = {
+            let roll = cam.roll.rem_euclid(std::f64::consts::TAU);
+            roll < 1e-6 || std::f64::consts::TAU - roll < 1e-6
+        };
         let turn = |toward: solidcore_record::Vec3, about: solidcore_record::Vec3| {
-            if quarter {
+            if quarter || !upright {
                 let mut to = cam;
-                to.rotate_in_view(about * FRAC_PI_2);
+                to.rotate_in_view(about * step_rad);
                 to
             } else {
                 cam.looking_from(b * cos + toward * sin)
@@ -693,10 +719,10 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
         // stays. Turning toward the camera's right instead also tilts a pitched view, because
         // that turn runs in a leaning plane (#12995). Left raises the yaw.
         let step = |sign: f64| {
-            if quarter {
+            if quarter || !upright {
                 None
             } else {
-                let yaw = cam.yaw + sign * sin.atan2(cos);
+                let yaw = cam.yaw + sign * step_rad;
                 Some(Camera { yaw: yaw.sin().atan2(yaw.cos()), roll: 0.0, ..cam })
             }
         };
@@ -707,16 +733,23 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
             Some("right") => cam = step(-1.0).unwrap_or_else(|| turn(r, y)),
             Some("up") => cam = turn(u, -x),
             Some("down") => cam = turn(-u, x),
-            Some("clockwise") => cam.roll = (cam.roll + FRAC_PI_2).rem_euclid(std::f64::consts::TAU),
-            Some("counterclockwise") => cam.roll = (cam.roll - FRAC_PI_2).rem_euclid(std::f64::consts::TAU),
+            Some("clockwise") => cam.roll = (cam.roll + step_rad).rem_euclid(std::f64::consts::TAU),
+            Some("counterclockwise") => cam.roll = (cam.roll - step_rad).rem_euclid(std::f64::consts::TAU),
             Some("turn_around") => cam.rotate_in_view(solidcore_record::Vec3::new(0.0, std::f64::consts::PI, 0.0)),
             Some("home") => {
                 cam.set_view(StandardView::Iso);
                 fit = true;
+                is_turn = false;
             }
-            Some("fit") => fit = true,
+            Some("fit") => {
+                fit = true;
+                is_turn = false;
+            }
             _ => return Err(bad(cmd, "unknown navigation action")),
         }
+    }
+    if is_turn && let Some((pt, coords)) = keep {
+        cam.place(pt, coords);
     }
     typed_reply(cmd, NavigateResult { camera: cam, fit, continuous: None, param_warnings: Vec::new() })
 }
@@ -913,6 +946,30 @@ mod tests {
             json!([]),
         ] {
             assert!(s.execute("view.browser", &params).is_err(), "{params}");
+        }
+        assert_eq!(s.doc.to_json(), before);
+        assert!(s.undo.is_empty());
+    }
+
+    #[test]
+    fn timeline_panel_echoes_the_request_without_editing_the_design() {
+        let mut s = Session::default();
+        let before = s.doc.to_json();
+        assert_eq!(s.execute("view.timeline", &json!({})).unwrap(), json!({}));
+        assert_eq!(s.execute("view.timeline", &Value::Null).unwrap(), json!({}));
+        for visible in [false, true] {
+            assert_eq!(s.execute("view.timeline", &json!({"visible": visible})).unwrap(), json!({"visible": visible}));
+        }
+        for params in [
+            json!({"visible": 0}),
+            json!({"visible": "true"}),
+            json!({"visible": null}),
+            json!({"visible": []}),
+            json!({"unexpected": true}),
+            json!(true),
+            json!([]),
+        ] {
+            assert!(s.execute("view.timeline", &params).is_err(), "{params}");
         }
         assert_eq!(s.doc.to_json(), before);
         assert!(s.undo.is_empty());
@@ -1331,6 +1388,55 @@ mod tests {
                 assert!(s.undo.is_empty());
             }
         }
+    }
+
+    /// #26176: passing `pivot` to a turn action or `direction` keeps that pivot at the same
+    /// camera-frame coordinates (and screen pixel) instead of orbiting around an off-center target.
+    #[test]
+    fn turns_and_directions_preserve_pivot_in_camera_frame() {
+        let mut s = Session::default();
+        let pivot = Vec3::new(20.0, 10.0, 5.0);
+        // Simulate Home after panel framing: target is offset from the model center.
+        let cam = Camera { yaw: 0.785, pitch: 0.615, target: Vec3::new(15.0, 6.4, 6.4), distance: 60.0, fov: 0.6, ..Default::default() };
+        let coords = cam.frame_coords(pivot);
+        for params in [
+            json!({"camera": cam, "action": "left", "pivot": pivot}),
+            json!({"camera": cam, "action": "up", "pivot": pivot}),
+            json!({"camera": cam, "action": "left", "degrees": 15.0, "pivot": pivot}),
+            json!({"camera": cam, "action": "clockwise", "pivot": pivot}),
+            json!({"camera": cam, "action": "turn_around", "pivot": pivot}),
+            json!({"camera": cam, "direction": [0, 1, 0], "pivot": pivot}),
+        ] {
+            let res = s.execute("view.navigate", &params).unwrap();
+            let to: Camera = serde_json::from_value(res["camera"].clone()).unwrap();
+            assert!(to.frame_coords(pivot).dist(coords) < 1e-8, "{params}: {:?} vs {:?}", to.frame_coords(pivot), coords);
+            let (ax, ay, _) = cam.to_screen(pivot, 800.0, 600.0, 200.0).unwrap();
+            let (bx, by, _) = to.to_screen(pivot, 800.0, 600.0, 200.0).unwrap();
+            assert!((ax - bx).abs() < 1e-6 && (ay - by).abs() < 1e-6, "{params}: ({ax},{ay}) -> ({bx},{by})");
+        }
+        assert!(s.execute("view.navigate", &json!({"camera": cam, "action": "left", "pivot": [1, 2]})).is_err());
+    }
+
+    /// #26173: roll actions honor `degrees` (default 90°), and fine-step turns preserve an existing roll.
+    #[test]
+    fn roll_actions_honor_degrees_and_rolled_views_keep_roll_on_step() {
+        let mut s = Session::default();
+        let cam = Camera { yaw: 0.2, pitch: 0.3, roll: 0.0, distance: 100.0, ..Default::default() };
+        for (action, sign) in [("clockwise", 1.0), ("counterclockwise", -1.0)] {
+            let res = s.execute("view.navigate", &json!({"camera": cam, "action": action, "degrees": 9.0})).unwrap();
+            let to: Camera = serde_json::from_value(res["camera"].clone()).unwrap();
+            let diff =
+                (to.roll - cam.roll - sign * 9.0_f64.to_radians() + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            assert!(diff.abs() < 1e-9, "{action}: roll {}", to.roll);
+        }
+        // A rolled camera keeps continuous screen-axis rotation on fine steps instead of snapping roll to 0.
+        let rolled = Camera { yaw: 0.0, pitch: 0.0, roll: std::f64::consts::FRAC_PI_2, distance: 100.0, ..Default::default() };
+        let res = s.execute("view.navigate", &json!({"camera": rolled, "action": "left", "degrees": 9.0})).unwrap();
+        let to: Camera = serde_json::from_value(res["camera"].clone()).unwrap();
+        let mut expected = rolled;
+        expected.rotate_in_view(Vec3::new(0.0, -9.0_f64.to_radians(), 0.0));
+        assert!(to.back().dist(expected.back()) < 1e-9);
+        assert!(to.basis().0.dist(expected.basis().0) < 1e-9);
     }
 
     #[test]

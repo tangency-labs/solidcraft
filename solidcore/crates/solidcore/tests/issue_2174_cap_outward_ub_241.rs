@@ -6,7 +6,7 @@
 //! `SmBrep::GlueVertices`). In the result merge, `GlueCoincidentBrepVertices` meets two
 //! coincident Brep 1 vertices joined by more than one long common edge. It glues them
 //! for the first edge, which deletes the second vertex, and glues them again for the next
-//! (`plan/upstream-issues/UB-241--addendum-2026-11-01-*.md`). The port stops after the
+//! (`UB-241`). The port stops after the
 //! first glue (the fork's da8d05e, unconditional). It reaches that stop on this input
 //! once, for Brep 1, and returns a result.
 //!

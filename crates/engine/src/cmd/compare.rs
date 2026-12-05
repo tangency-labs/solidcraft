@@ -8,10 +8,10 @@
 use std::time::Duration;
 
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::compare::{self, CompareOptions, Side};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
 use crate::params::bad;

@@ -11,14 +11,14 @@
 //!   may remove ([`remove_stale`]) while a live one never is. It is not a design file, so
 //!   the file browser, Open and the recent lists never list it, and failing to write one (a
 //!   read-only folder) never stops a design from opening.
-//! - **File stamps.** A design remembers its file's size and modification time when it is opened
-//!   or saved ([`FileStamp`]); a different stamp at the next Save means another program or
-//!   computer wrote the file meanwhile.
+//! - **File stamps.** A design remembers its file's size, modification time and content digest.
+//!   If only the timestamp differs at the next Save, the digest distinguishes an outside edit
+//!   from a sync service adjusting the file time (#24609).
 //!
 //! The browser build keeps neither: it has no shared folders, and no clock in `std`.
 
 use serde::{Deserialize, Serialize};
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 /// How often an open design's lock is written again.
@@ -28,12 +28,40 @@ pub const STALE_SECS: u64 = 3 * REFRESH_SECS;
 /// Largest lock file read (a real one is a few hundred bytes).
 const MAX_LOCK_BYTES: u64 = 4096;
 
-/// A file's size and modification time, to tell whether something else wrote it.
+/// A file's size and modification time, with a digest when its contents are known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStamp {
     pub len: u64,
     /// Nanoseconds since the Unix epoch (`None` where the file system keeps no time).
     pub modified_ns: Option<u128>,
+    sha256: Option<[u8; 32]>,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        let modified_ns = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
+        meta.is_file().then_some(Self { len: meta.len(), modified_ns, sha256: None })
+    }
+
+    pub(crate) fn from_file(file: &std::fs::File) -> Option<Self> {
+        Self::from_metadata(&file.metadata().ok()?)
+    }
+
+    pub(crate) fn with_bytes(self, bytes: &[u8]) -> Self {
+        Self { len: bytes.len() as u64, sha256: Some(solidcraft_format::container::sha256(bytes)), ..self }
+    }
+
+    /// Hash at most the stamped length. If the file changes during the read or cannot be read,
+    /// keep the original stamp so a subsequent save still warns about the change.
+    pub(crate) fn with_file_digest(mut self, file: &mut std::fs::File) -> Self {
+        if Self::from_file(file) == Some(self) && file.rewind().is_ok() {
+            let digest = crate::safe_write::content_digest(file.take(self.len)).ok();
+            if Self::from_file(file) == Some(self) {
+                self.sha256 = digest;
+            }
+        }
+        self
+    }
 }
 
 /// The stamp of the file at `path` now (`None`: it doesn't exist or can't be read; always `None`
@@ -42,15 +70,32 @@ pub fn stamp(path: &str) -> Option<FileStamp> {
     if cfg!(target_arch = "wasm32") {
         return None;
     }
-    let meta = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
-    let modified_ns = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
-    Some(FileStamp { len: meta.len(), modified_ns })
+    FileStamp::from_metadata(&std::fs::metadata(path).ok()?)
 }
 
 /// The file at `path` is not the one stamped `known`: something else wrote it since. A file that
 /// is gone counts as unchanged (saving puts it back and replaces nobody's work).
 pub fn changed_since(path: &str, known: &FileStamp) -> bool {
-    stamp(path).is_some_and(|now| now != *known)
+    if cfg!(target_arch = "wasm32") {
+        return false;
+    }
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    let Some(now) = FileStamp::from_metadata(&meta) else { return true };
+    if now.len != known.len {
+        return true;
+    }
+    if now.modified_ns == known.modified_ns {
+        return false;
+    }
+    let Some(expected) = known.sha256 else { return true };
+    if crate::vfs::check(path).is_err() {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return true };
+    now.with_file_digest(&mut file).sha256 != Some(expected) || stamp(path) != Some(now)
 }
 
 /// The lock file of the design at `path`: `.~<file name>.lock` in the same folder.

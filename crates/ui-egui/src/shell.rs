@@ -125,6 +125,7 @@ fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: 
     // receives transient warnings, so include it only when checking input shields.
     if !fitting {
         rects.extend(app.viewport.dialog_rect);
+        rects.extend(crate::end_plate_canvas::window_rect(app));
     }
     if include_confirm {
         rects.extend(crate::view_confirm::rect(app));
@@ -136,6 +137,17 @@ fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: 
 
 pub(crate) fn covered(app: &SolveApp, p: egui::Pos2) -> bool {
     occluding_rects(app, false, true, true).iter().any(|r| r.contains(p))
+}
+
+/// Whether `p` is over a workspace panel (the Browser, the Bill of Materials, History) with no
+/// card, ribbon, top bar overlay, dialog, floating window or status bar in front of it there.
+pub(crate) fn over_panel(app: &SolveApp, p: egui::Pos2) -> bool {
+    let regions = app.universal_panel_frame().map(|f| f.layout.input.iter().copied().map(crate::panel_runtime::egui_rect).collect::<Vec<_>>());
+    let panel = regions.unwrap_or_default().iter().chain(app.shell.workspace_panels.values()).any(|r| r.contains(p));
+    let fronts = [app.shell.ribbon_overlay, app.viewport.dialog_rect, app.shell.status_bar.filter(|_| crate::status_bar::shown(app))];
+    let windows = app.viewport.host_windows.iter().flatten();
+    let in_front = app.shell.cards.iter().chain(fronts.iter().flatten()).chain(app.shell.top_bar_overlays.iter().flatten()).chain(windows);
+    panel && !in_front.into_iter().any(|r| r.contains(p))
 }
 
 /// The full workspace remains the anchor for independent controls.
@@ -183,6 +195,26 @@ pub(crate) fn bottom_readout_rect(app: &SolveApp, mut viewport: Rect) -> Rect {
         }
     }
     viewport
+}
+
+/// The panels along the left of the shared host this frame: the docked ones and a floating
+/// Browser in the left half. Read from the host's layout, which is there before the view paints
+/// (`shell.browser` is only filled in after it).
+pub(crate) fn left_panels(app: &SolveApp) -> Vec<Rect> {
+    use solidcraft_engine::panels::Zone;
+    let Some(frame) = app.universal_panel_frame() else { return Vec::new() };
+    let middle = app.viewport.rect.map_or(f32::INFINITY, |view| view.center().x);
+    frame
+        .layout
+        .sections
+        .iter()
+        .filter(|section| {
+            let browser = matches!(section.instance.0.as_str(), "browser" | "render-browser");
+            section.zone == Zone::Left || (section.zone == Zone::Floating && browser)
+        })
+        .map(|section| crate::panel_runtime::egui_rect(section.outer))
+        .filter(|bounds| bounds.is_positive() && bounds.center().x < middle)
+        .collect()
 }
 
 /// Tool sheets may cover Browser and History, while shell chrome and Assistant stay clear.

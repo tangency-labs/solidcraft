@@ -431,6 +431,34 @@ fn timeline_add_accepts_inspect_result_and_type_names() {
     assert!(added_by_type_name["error"].is_null(), "{added_by_type_name}");
 }
 
+/// #24962: a Form keeps its cage in its own field `definition`, the key `timeline.inspect` nests
+/// a feature's fields under. The Form's script step and its `timeline.inspect` result both add it.
+#[test]
+fn a_form_replays_from_its_script_and_its_inspect_result() {
+    let mut s = Session::default();
+    run(&mut s, "form.prototype.create", json!({"primitive": "box", "dimensions": [40, 40, 40], "segments": [1, 1, 1]}));
+    run(&mut s, "form.prototype.commit", json!({"tolerance": 0.02}));
+    assert!(volume(&mut s) > 0.0, "the Form makes a body");
+    let sc = script(&mut s);
+    let mut t = replay(&sc);
+    same(&mut s, &mut t);
+
+    // A Form step without its cage is still refused, and adds nothing.
+    let step = sc["commands"].as_array().unwrap().iter().find(|c| c["command"] == "timeline.add").unwrap();
+    let mut broken = step["params"]["feature"].clone();
+    broken["definition"] = json!({});
+    let mut v = Session::default();
+    assert!(v.execute("timeline.add", &json!({"feature": broken})).is_err());
+    assert!(v.doc.features.is_empty());
+
+    let name = s.doc.features[0].name.clone();
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": name}));
+    let mut u = Session::default();
+    let added = run(&mut u, "timeline.add", json!({"feature": inspected}));
+    assert!(added["error"].is_null(), "{added}");
+    same(&mut s, &mut u);
+}
+
 #[test]
 fn the_script_is_written_to_a_file_that_replays() {
     let mut s = Session::default();

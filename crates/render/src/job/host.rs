@@ -77,10 +77,15 @@ impl ImageExecutor for CpuExecutor {
 
 // Completion notification precedes destruction of the worker's temporary handle.
 // Lease tests join their owned, idle worker before checking exact retained bytes.
-#[cfg(all(test, feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
 impl ImageHost {
-    pub(super) fn join_worker_for_test(&mut self) -> Result<()> {
-        self.0.shared.stop_worker();
+    /// Stop the worker and wait until it has exited, dropping the work it held. `Drop` leaves the
+    /// worker detached so a closing host never stalls the window; a test that returns while the
+    /// worker still drops a GPU job races the driver's exit handlers (a SIGSEGV with NVIDIA).
+    pub fn join_worker_for_test(&mut self) -> Result<()> {
+        if !self.close(std::time::Duration::from_secs(60)) {
+            return Err(JobError::new(ErrorCode::Internal, "test worker did not stop"));
+        }
         let inner = Arc::get_mut(&mut self.0).ok_or_else(|| JobError::new(ErrorCode::Internal, "test must own its host"))?;
         if let Some(worker) = inner._worker.take() {
             worker.join().map_err(|_| JobError::new(ErrorCode::Internal, "test worker panicked"))?;
@@ -697,6 +702,25 @@ impl JobHandle {
         }
         self.0.notify();
         self.status()
+    }
+
+    /// Cancel as [`Self::cancel`] does, without waiting for the status lock. The worker running
+    /// this job holds that lock while it releases the job's work, a GPU job's driver calls
+    /// included, and a closing host never waits on those (#26384). While the lock is held, only the
+    /// job's cancel flag is set: the worker reads it under that lock before it publishes anything,
+    /// and ends the job as cancelled at its next step.
+    fn cancel_without_waiting(&self) {
+        match self.0.data.try_lock() {
+            Ok(mut data) => {
+                if !data.progress.phase.terminal() {
+                    self.0.cancel.cancel();
+                    data.preview = None;
+                    data.progress.phase = if data.progress.phase == Phase::Queued { Phase::Cancelled } else { Phase::Cancelling };
+                }
+            }
+            Err(_) => self.0.cancel.cancel(),
+        }
+        self.0.notify();
     }
 
     /// Native application helper; engine status commands remain non-blocking.
@@ -1731,18 +1755,27 @@ struct Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        self.shut_down();
+        // Detaching cannot stall the UI; the bounded worker observes stop/cancel at its next unit.
+    }
+}
+
+impl Owner {
+    /// Cancel every job and tell the worker to stop, without waiting for it.
+    fn shut_down(&self) {
         self.shared.stop.store(true, Ordering::Release);
         if let Ok(active) = self.shared.active.lock()
             && let Some(record) = active.as_ref().and_then(Weak::upgrade)
         {
-            let _ = JobHandle(record).cancel();
+            JobHandle(record).cancel_without_waiting();
         }
-        if let Ok(mut queue) = self.shared.queue.lock() {
-            for work in queue.iter() {
-                let _ = work.handle.cancel();
-            }
-            queue.clear();
+        // Taken out under the queue lock and cancelled after it: a job's status lock may be held
+        // for a while, and the worker needs the queue lock to see the stop.
+        let queued = self.shared.queue.lock().map(|mut queue| std::mem::take(&mut *queue)).unwrap_or_default();
+        for work in &queued {
+            let _ = work.handle.cancel();
         }
+        drop(queued);
         if let Ok(mut running) = self.running.lock()
             && let Some(work) = running.take()
         {
@@ -1751,7 +1784,6 @@ impl Drop for Owner {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.shared.stop_worker();
-        // Detaching cannot stall the UI; the bounded worker observes stop/cancel at its next unit.
     }
 }
 
@@ -1871,6 +1903,83 @@ impl ImageHost {
             .spawn(move || native_worker(worker_shared))
             .map_err(|e| JobError::new(ErrorCode::HostUnavailable, format!("could not start image worker: {e}")))?;
         Ok(Self(Arc::new(Owner { executor: Some(executor), shared, kind: HostKind::NativeWorker, running: Mutex::new(None), _worker: Some(worker) })))
+    }
+
+    /// For a process about to exit: cancel every job, stop the worker and wait up to `within`
+    /// for it to exit. → whether it has exited, with the work it held dropped.
+    ///
+    /// Dropping a host only detaches its worker, so that closing one never stalls the window.
+    /// That is not enough as the process exits: a worker still releasing a GPU job, and maybe
+    /// the device, while the driver's exit handlers run can crash the process (seen on Linux
+    /// with NVIDIA, #26384). A cancelled job stops at its next unit of work, so the wait is
+    /// short; the limit is for a driver call that never returns.
+    ///
+    /// The limit covers the whole close. Cancelling takes each job's status lock, and anyone may
+    /// hold one, so it runs on a thread of its own, and the close waits for that thread as it waits
+    /// for the worker. Should that thread not start, the close only signals what it can without
+    /// waiting for a lock ([`Self::signal_stop_until`]), and queued jobs are left as they are.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn close(&self, within: std::time::Duration) -> bool {
+        self.close_with(within, |cancel| std::thread::Builder::new().name("solidcraft-render-close".into()).spawn(cancel))
+    }
+
+    /// [`Self::close`], starting its cancelling thread with `spawn`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn close_with(
+        &self,
+        within: std::time::Duration,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        let owner = Arc::clone(&self.0);
+        let cancelling = match spawn(Box::new(move || owner.shut_down())) {
+            Ok(thread) => Some(thread),
+            Err(_) => {
+                if !self.signal_stop_until(deadline) {
+                    return false;
+                }
+                None
+            }
+        };
+        let finished = |thread: Option<&std::thread::JoinHandle<()>>| thread.is_none_or(std::thread::JoinHandle::is_finished);
+        while !finished(self.0._worker.as_ref()) || !finished(cancelling.as_ref()) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// Stop the worker without waiting for a lock past `deadline`: the stop flag, the running
+    /// job's cancel ([`JobHandle::cancel_without_waiting`]), and the worker's wake, sent under the
+    /// queue lock as [`Shared::stop_worker`] sends it, tried until `deadline`. → whether the wake
+    /// was sent.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn signal_stop_until(&self, deadline: std::time::Instant) -> bool {
+        let shared = &self.0.shared;
+        shared.stop.store(true, Ordering::Release);
+        if let Ok(active) = shared.active.try_lock()
+            && let Some(record) = active.as_ref().and_then(Weak::upgrade)
+        {
+            JobHandle(record).cancel_without_waiting();
+        }
+        loop {
+            match shared.queue.try_lock() {
+                Ok(_queue) => {
+                    shared.wake.notify_all();
+                    return true;
+                }
+                Err(std::sync::TryLockError::Poisoned(_queue)) => {
+                    shared.wake.notify_all();
+                    return true;
+                }
+                Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => return false,
+            }
+        }
     }
 
     pub fn kind(&self) -> HostKind {
@@ -3045,8 +3154,12 @@ mod retained_request_tests {
         request.raytrace.as_mut().unwrap().emissions = Some(values);
         let expected = retained_request_bytes(&request).unwrap() + request.retained_resource_metadata_bytes();
         let mesh = solidcraft_geom::Mesh {
-            positions: vec![solidcore_record::Vec3::ZERO, solidcore_record::Vec3::X, solidcore_record::Vec3::Y],
-            normals: vec![solidcore_record::Vec3::Z; 3],
+            positions: vec![
+                solidcraft_kernel_api::record::Vec3::ZERO,
+                solidcraft_kernel_api::record::Vec3::X,
+                solidcraft_kernel_api::record::Vec3::Y,
+            ],
+            normals: vec![solidcraft_kernel_api::record::Vec3::Z; 3],
             triangles: vec![[0, 1, 2]],
             tri_face: vec![0],
             ..Default::default()
@@ -3084,8 +3197,8 @@ mod retained_request_tests {
     fn cpu_map_capture_fixture(mapped: bool, corrupt: bool) -> (ProductScene, ImageRequest, std::sync::Weak<Vec<u8>>) {
         use super::super::textures::{BaseColorMode, PlanarFrame, RuntimeTextures, TextureBinding, TextureMap};
         use image::ImageEncoder;
-        use solidcore_record::Vec3;
         use solidcraft_geom::Mesh;
+        use solidcraft_kernel_api::record::Vec3;
         let mut encoded = Vec::new();
         image::codecs::png::PngEncoder::new(&mut encoded).write_image(&[128, 64, 255, 255], 1, 1, image::ExtendedColorType::Rgba8).unwrap();
         if corrupt {
@@ -3424,7 +3537,8 @@ mod surface_request_metadata_tests {
                 bump_amplitude_mm: 0.0,
             });
         }
-        let scene = ProductScene { meshes, bounds: Aabb3 { min: solidcore_record::Vec3::ZERO, max: solidcore_record::Vec3::ZERO } };
+        let scene =
+            ProductScene { meshes, bounds: Aabb3 { min: solidcraft_kernel_api::record::Vec3::ZERO, max: solidcraft_kernel_api::record::Vec3::ZERO } };
         let mut request = request();
         request.integrator = Integrator::Raytrace;
         request.raytrace = Some(super::super::RaytraceOptions { surface_effects: Some(effects), ..Default::default() });

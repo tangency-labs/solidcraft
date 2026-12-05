@@ -54,9 +54,12 @@ mod drawing_check;
 mod drawing_dimension;
 pub(crate) mod drawing_export;
 mod drawing_fill;
+pub(crate) mod drawing_gdt;
+mod drawing_hardware_callout;
 mod drawing_image;
 mod drawing_model_dimensions;
 mod drawing_note;
+mod drawing_object;
 mod drawing_revision;
 mod drawing_scene;
 mod drawing_sheet;
@@ -67,6 +70,7 @@ mod drawing_ui;
 mod drawing_view;
 mod edit;
 mod envelopes;
+mod export_stamp;
 mod face;
 mod fastener_rationalize;
 mod features;
@@ -74,6 +78,7 @@ mod features_more;
 mod hole_stacks;
 mod holes;
 mod join_pieces;
+mod loft_handles;
 mod tab_slot;
 mod thread_engagement;
 pub(crate) use bom::SAME_AS_COMPONENT;
@@ -81,6 +86,8 @@ pub(crate) use bom::occurrence_bom_type;
 pub(crate) use bom::record_item_numbers;
 pub(crate) use browser::find_kinds;
 pub(crate) use browser::find_text;
+pub use canvas_sketch::PreparedTrace;
+pub use canvas_sketch::TracePlacement;
 pub(crate) use component::follow_expressed_moves;
 pub(crate) use component::path_ids;
 pub(crate) use component::refuse_filled_virtual;
@@ -89,8 +96,10 @@ pub(crate) use construct::GeoForm;
 pub(crate) use construct::GeoFormError;
 pub(crate) use construct::REF as GEO_REF_FORMS;
 pub(crate) use construct::SKETCH_PART;
+pub(crate) use construct::SketchPart;
 pub(crate) use construct::geo_form;
 pub(crate) use construct::is_model_axis;
+pub(crate) use construct::is_sketch_curve_ref;
 pub(crate) use construct::picked_plane;
 pub use construct::picked_plane_refs;
 pub use construct_auto::construct_method;
@@ -107,6 +116,7 @@ pub(crate) use face::FaceRefForm;
 pub(crate) use face::face_ref_form;
 pub(crate) use face::transform_face_owner;
 pub(crate) use features::EdgeRefForm;
+pub(crate) use features::MAX_LOFT_CONNECTORS;
 pub(crate) use features::PLANE_FORMS;
 pub(crate) use features::and_list;
 pub use features::auto_operation;
@@ -118,17 +128,25 @@ pub(crate) use features::axis_line_object;
 pub(crate) use features::axis_param;
 pub use features::clearance_diameter;
 pub use features::clearance_sizes;
+pub(crate) use features::copy_pairs_for;
+pub(crate) use features::copy_sources_of;
 pub(crate) use features::edge_ref_form;
 pub(crate) use features::explicit_plane;
 pub use features::extrude_reach;
+pub use features::feature_to_object_target;
 pub use features::head_counterbore;
 pub use features::head_countersink;
-pub use features::large_thread_size;
+pub use features::joinable_body;
+pub(crate) use features::loft_connectors_form;
+pub(crate) use features::loft_handles;
+pub(crate) use features::loft_handles_of;
+pub(crate) use features::loft_leave_form;
 pub(crate) use features::move_matrix_params;
 pub(crate) use features::plane_name_problem;
 pub(crate) use features::profiles as feature_profiles;
 pub use features::shown_scope;
 pub use features::shown_scope_for;
+pub use features::sketch_join_target;
 pub(crate) use features::sketch_key;
 pub(crate) use features::sweep_orientation;
 pub(crate) use features::transform_face_motion;
@@ -154,7 +172,9 @@ pub use file::staged_step_body_index;
 pub(crate) use file::up_form;
 pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
+pub use file::use_step_import_store;
 pub use frame::member_section_view;
+pub use frame_end_plate::{end_plate_refusal, end_plate_refusals};
 pub use gears::gear_diameters;
 pub(crate) use inspect::color_param;
 pub use join_pieces::Addition;
@@ -177,6 +197,8 @@ pub use shaft_spline::shaft_spline_preview;
 pub use sketch::dimension_roles;
 pub(crate) use sketch::face::face_pick_form;
 pub(crate) use sketch::finish_model_edit;
+pub use sketch_3d::extend_wire_preview;
+pub use sketch_3d::trim_wire_piece;
 pub use sketch_construction::ConstructionLine;
 pub use sketch_construction::construction_line_choice;
 pub use sketch_construction::construction_line_mode;
@@ -185,6 +207,7 @@ pub use sketch_construction::construction_line_takes_length;
 pub use sketch_construction::construction_segment;
 pub use sketch_create::tangent_arc_preview;
 pub use sketch_create::tangent_arc_starts_at;
+pub(crate) use sketch_group::close_unedited;
 pub use sketch_import::drawing_import_command;
 pub use sketch_modify::TrimHover;
 pub use sketch_modify::break_shared_end;
@@ -204,6 +227,7 @@ mod config;
 mod design_link;
 mod documents;
 mod file;
+pub use file::save_all_skip_reason;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
 mod file_library;
@@ -212,11 +236,15 @@ mod file_locks;
 mod forms_prototype;
 pub mod frame;
 mod frame_end_cap;
+mod frame_end_plate;
 mod frame_gusset;
 mod frame_rotate_member;
 mod free_occurrences;
 mod gear_profile;
 mod gears;
+mod generator;
+#[cfg(test)]
+mod generator_tests;
 mod hole_callout;
 pub(crate) mod inspect;
 mod interference;
@@ -235,6 +263,7 @@ mod metadata;
 mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
+mod named_selection;
 mod notes;
 mod parts;
 mod plugin;
@@ -268,6 +297,7 @@ pub(crate) use script::step_params;
 mod gears_tests;
 #[cfg(test)]
 mod kernel_heal_tests;
+mod package_flatten;
 mod panels;
 mod parameter_sweep;
 mod parameters;
@@ -306,6 +336,8 @@ pub(crate) use sheet::flat_reply;
 pub(crate) use sheet::fold_points;
 pub(crate) use sheet::fold_position;
 pub(crate) use sheet::fold_stays;
+pub(crate) use sheet::jog_measure;
+pub(crate) use sheet::jog_position;
 pub(crate) use sheet::material_side;
 pub(crate) use sheet::perforation_cut;
 pub(crate) use sheet::perforation_pattern;
@@ -332,6 +364,7 @@ mod sketch_constraints;
 mod sketch_construction;
 mod sketch_corner_freeform;
 mod sketch_create;
+mod sketch_group;
 pub(crate) use sketch_create::AT_MUST;
 pub(crate) use sketch_create::MAX_TEXT_EDITS;
 mod sketch_divide;
@@ -362,6 +395,7 @@ mod surface_offset_curve;
 mod sweep_clearance;
 mod tab_layouts;
 mod tab_views;
+pub(crate) mod threads;
 mod tolerance_stack;
 mod vertex_chamfer;
 mod view_dxf;
@@ -605,6 +639,21 @@ impl CommandSpec {
             _ => (self.enabled)(s),
         }
     }
+    /// [`CommandSpec::allowed`] for one call: a model sketch tool whose `sketch` parameter names
+    /// a sketch works on that sketch with none open, and leaves the editing state as it was
+    /// (#25959). Listing the command, with no call, still asks for an open sketch.
+    pub fn allowed_for(&self, s: &Session, p: &Value) -> std::result::Result<(), String> {
+        let names_sketch = p.get("sketch").is_some_and(|v| !v.is_null());
+        if names_sketch
+            && self.part != Part::Drawing
+            && !s.sheet_sketching()
+            && std::ptr::fn_addr_eq(self.enabled, in_sketch as Enabled)
+            && self.contract.is_some_and(|c| c.allowed_keys().contains("sketch"))
+        {
+            return Ok(());
+        }
+        self.allowed(s)
+    }
     /// Run inside another command: when it is allowed, its `run` (the caller's command owns the
     /// undo step and the evaluation).
     pub(crate) fn run_nested(&self, s: &mut Session, p: &Value) -> Result<Value> {
@@ -706,6 +755,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sketch_merge_lines::COMMANDS.iter());
     v.extend(sketch_equation::COMMANDS.iter());
     v.extend(sketch_constraints::COMMANDS.iter());
+    v.extend(sketch_group::COMMANDS.iter());
     v.extend(sketch_pierce::COMMANDS.iter());
     v.extend(sketch_import::COMMANDS.iter());
     v.extend(sketch_inspect::COMMANDS.iter());
@@ -743,6 +793,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame::COMMANDS.iter());
     v.extend(forms_prototype::COMMANDS.iter());
     v.extend(frame_end_cap::COMMANDS.iter());
+    v.extend(frame_end_plate::COMMANDS.iter());
     v.extend(frame_gusset::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
@@ -754,6 +805,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(clearance::COMMANDS.iter());
     v.extend(free_occurrences::COMMANDS.iter());
     v.extend(hole_stacks::COMMANDS.iter());
+    v.extend(loft_handles::COMMANDS.iter());
     v.extend(holes::COMMANDS.iter());
     v.extend(machinability::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
@@ -778,6 +830,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
     v.extend(selection::COMMANDS.iter());
+    v.extend(named_selection::COMMANDS.iter());
     v.extend(clipboard::COMMANDS.iter());
     v.extend(sketch_clipboard::COMMANDS.iter());
     v.extend(script::COMMANDS.iter());
@@ -802,6 +855,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(tab_layouts::COMMANDS.iter());
     v.extend(tab_views::COMMANDS.iter());
     v.extend(documents::COMMANDS.iter());
+    v.extend(generator::COMMANDS.iter());
     v.extend(view_pick::COMMANDS.iter());
     v.extend(view_dxf::COMMANDS.iter());
     v.extend(drawing::COMMANDS.iter());
@@ -811,12 +865,16 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_centre_line::COMMANDS.iter());
     v.extend(drawing_centre_mark::COMMANDS.iter());
     v.extend(drawing_check::COMMANDS.iter());
+    v.extend(drawing_gdt::COMMANDS.iter());
     v.extend(drawing_image::COMMANDS.iter());
+    v.extend(drawing_hardware_callout::COMMANDS.iter());
     v.extend(drawing_note::COMMANDS.iter());
+    v.extend(drawing_object::COMMANDS.iter());
     v.extend(drawing_symbol::COMMANDS.iter());
     v.extend(drawing_dimension::COMMANDS.iter());
     v.extend(drawing_model_dimensions::COMMANDS.iter());
     v.extend(drawing_export::COMMANDS.iter());
+    v.extend(export_stamp::COMMANDS.iter());
     v.extend(drawing_fill::COMMANDS.iter());
     v.extend(drawing_revision::COMMANDS.iter());
     v.extend(drawing_table::COMMANDS.iter());

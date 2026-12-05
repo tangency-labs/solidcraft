@@ -5,8 +5,10 @@ use serde_json::{Value, json};
 use solidcraft_engine::doc::SpurGear;
 
 use crate::SolveApp;
-use crate::dialogs::{Kind, form_row};
+use crate::dialogs::Kind;
+use crate::dialogs::tool_body::ToolBody;
 use crate::selection::SelInput;
+use crate::tool_form::{Field, Numeric};
 
 /// The values the form edits. `component` is the gear being edited, or `None` for a new one.
 /// `teeth` is a number field's value: it is rounded when OK runs.
@@ -160,94 +162,94 @@ pub fn title(g: &Gear) -> &'static str {
     if g.component.is_some() { "EDIT GEAR" } else { "INSERT GEAR" }
 }
 
-fn number(ui: &mut egui::Ui, label_key: &str, handle: &str, v: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64, suffix: &str) {
-    form_row(ui, solidcraft_ui_text::tr(label_key), |ui| {
-        let r = crate::ui_kit::number_field(ui, v, range, speed, suffix);
-        crate::scenario::publish_handle(handle, r.rect.center());
-    });
-}
-
-pub fn rows(ui: &mut egui::Ui, g: &mut Gear) {
+pub fn rows(host: &mut impl ToolBody, g: &mut Gear) {
+    use solidcraft_ui_text::tr;
+    let internal = g.internal;
+    let backlash = g.backlash > 0.0;
+    let helical = g.helix_angle != 0.0;
+    let bore = g.bore_diameter > 0.0;
+    let mut clicked = [false; 5];
     {
-        ui.label(solidcraft_ui_text::tr("gear.presets"));
-        ui.horizontal_wrapped(|ui| {
-            for (key, handle, p) in [
-                ("gear.preset_spur", "dialog:gear:preset_spur", Preset::Spur),
-                ("gear.preset_helical", "dialog:gear:preset_helical", Preset::Helical),
-                ("gear.preset_herringbone", "dialog:gear:preset_herringbone", Preset::Herringbone),
-                ("gear.preset_ring", "dialog:gear:preset_ring", Preset::Ring),
-            ] {
-                let r = crate::ui_kit::button(ui, solidcraft_ui_text::tr(key), crate::ui_kit::Button::Normal);
-                crate::scenario::publish_handle(handle, r.rect.center());
-                if r.clicked() {
-                    g.preset(p);
-                }
-            }
-            let r = crate::ui_kit::button(ui, solidcraft_ui_text::tr("gear.reset"), crate::ui_kit::Button::Normal);
-            crate::scenario::publish_handle("dialog:gear:reset", r.rect.center());
-            if r.clicked() {
-                g.reset();
-            }
-        });
-    }
-    form_row(ui, "", |ui| {
-        let r = crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("gear.internal"), &mut g.internal);
-        crate::scenario::publish_handle("dialog:gear:internal", r.rect.center());
-    });
-    number(ui, "gear.module", "dialog:gear:module", &mut g.module, 0.001..=1000.0, 0.1, " mm");
-    number(ui, "gear.teeth", "dialog:gear:teeth", &mut g.teeth, 6.0..=1000.0, 1.0, "");
-    number(ui, "gear.pressure_angle", "dialog:gear:pressure_angle", &mut g.pressure_angle, 0.1..=35.0, 0.5, "\u{b0}");
-    number(ui, "gear.face_width", "dialog:gear:face_width", &mut g.face_width, 0.001..=1e6, 0.5, " mm");
-    if !g.internal {
-        number(ui, "gear.profile_shift", "dialog:gear:profile_shift", &mut g.profile_shift, -2.0..=2.0, 0.05, "");
-    }
-    number(ui, "gear.backlash", "dialog:gear:backlash", &mut g.backlash, 0.0..=100.0, 0.01, " mm");
-    if g.backlash > 0.0 {
-        form_row(ui, "", |ui| {
-            let r = crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("gear.backlash_thicker"), &mut g.backlash_thicker);
-            crate::scenario::publish_handle("dialog:gear:backlash_thicker", r.rect.center());
-        });
-    }
-    number(ui, "gear.clearance", "dialog:gear:clearance", &mut g.clearance, 0.0..=0.6, 0.01, "");
-    number(ui, "gear.flank_points", "dialog:gear:flank_points", &mut g.flank_points, 2.0..=64.0, 1.0, "");
-    number(ui, "gear.helix_angle", "dialog:gear:helix_angle", &mut g.helix_angle, -45.0..=45.0, 0.5, "\u{b0}");
-    if g.internal {
-        number(ui, "gear.rim_thickness", "dialog:gear:rim_thickness", &mut g.rim_thickness, 0.001..=1e6, 0.5, " mm");
-    } else {
-        form_row(ui, "", |ui| {
+        let [spur, helix, herringbone, ring, reset] = &mut clicked;
+        let mut fields = vec![
+            Field::labeled_action("gear_preset_spur", tr("gear.presets"), tr("gear.preset_spur"), true, spur).target("dialog:gear:preset_spur"),
+            Field::action("gear_preset_helical", tr("gear.preset_helical"), true, helix).target("dialog:gear:preset_helical"),
+            Field::action("gear_preset_herringbone", tr("gear.preset_herringbone"), true, herringbone).target("dialog:gear:preset_herringbone"),
+            Field::action("gear_preset_ring", tr("gear.preset_ring"), true, ring).target("dialog:gear:preset_ring"),
+            Field::action("gear_reset", tr("gear.reset"), true, reset).target("dialog:gear:reset"),
+            Field::toggle("gear_internal", tr("gear.internal"), &mut g.internal).target("dialog:gear:internal"),
+            number("gear.module", "dialog:gear:module", &mut g.module, 0.001..=1000.0, 0.1, " mm"),
+            number("gear.teeth", "dialog:gear:teeth", &mut g.teeth, 6.0..=1000.0, 1.0, ""),
+            number("gear.pressure_angle", "dialog:gear:pressure_angle", &mut g.pressure_angle, 0.1..=35.0, 0.5, "\u{b0}"),
+            number("gear.face_width", "dialog:gear:face_width", &mut g.face_width, 0.001..=1e6, 0.5, " mm"),
+        ];
+        if !internal {
+            fields.push(number("gear.profile_shift", "dialog:gear:profile_shift", &mut g.profile_shift, -2.0..=2.0, 0.05, ""));
+        }
+        fields.push(number("gear.backlash", "dialog:gear:backlash", &mut g.backlash, 0.0..=100.0, 0.01, " mm"));
+        if backlash {
+            fields.push(
+                Field::toggle("gear_backlash_thicker", tr("gear.backlash_thicker"), &mut g.backlash_thicker).target("dialog:gear:backlash_thicker"),
+            );
+        }
+        fields.push(number("gear.clearance", "dialog:gear:clearance", &mut g.clearance, 0.0..=0.6, 0.01, ""));
+        fields.push(number("gear.flank_points", "dialog:gear:flank_points", &mut g.flank_points, 2.0..=64.0, 1.0, ""));
+        fields.push(number("gear.helix_angle", "dialog:gear:helix_angle", &mut g.helix_angle, -45.0..=45.0, 0.5, "\u{b0}"));
+        if internal {
+            fields.push(number("gear.rim_thickness", "dialog:gear:rim_thickness", &mut g.rim_thickness, 0.001..=1e6, 0.5, " mm"));
+        } else {
             // Two mirrored helical halves need a helix angle to mirror.
-            ui.add_enabled_ui(g.helix_angle != 0.0, |ui| {
-                let r = crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr("gear.double_helical"), &mut g.double_helical);
-                crate::scenario::publish_handle("dialog:gear:double_helical", r.rect.center());
-            });
-        });
-        number(ui, "gear.bore_diameter", "dialog:gear:bore_diameter", &mut g.bore_diameter, 0.0..=1e6, 0.5, " mm");
-        if g.bore_diameter > 0.0 {
-            number(ui, "gear.bore_offset", "dialog:gear:bore_offset", &mut g.bore_offset, -1e6..=1e6, 0.5, " mm");
+            fields.push(
+                Field::toggle("gear_double_helical", tr("gear.double_helical"), &mut g.double_helical)
+                    .enabled(helical)
+                    .target("dialog:gear:double_helical"),
+            );
+            fields.push(number("gear.bore_diameter", "dialog:gear:bore_diameter", &mut g.bore_diameter, 0.0..=1e6, 0.5, " mm"));
+            if bore {
+                fields.push(number("gear.bore_offset", "dialog:gear:bore_offset", &mut g.bore_offset, -1e6..=1e6, 0.5, " mm"));
+            }
+        }
+        host.show(fields);
+    }
+    let [spur, helix, herringbone, ring, reset] = clicked;
+    for (hit, p) in [(spur, Preset::Spur), (helix, Preset::Helical), (herringbone, Preset::Herringbone), (ring, Preset::Ring)] {
+        if hit {
+            g.preset(p);
         }
     }
-    ui.separator();
-    diameters(ui, g);
+    if reset {
+        g.reset();
+    }
+    diameters(host, g);
+}
+
+/// One number field, with its text key and its handle.
+fn number<'a>(
+    label_key: &'static str,
+    handle: &'static str,
+    v: &'a mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    speed: f64,
+    suffix: &'a str,
+) -> Field<'a> {
+    Field::numeric(label_key, Numeric::Number(solidcraft_ui_text::tr(label_key), v, range, speed, suffix)).target(handle)
 }
 
 /// The profile's diameters, from the values as they are now. They follow the form, so they show
 /// before anything is inserted.
-fn diameters(ui: &mut egui::Ui, g: &Gear) {
+fn diameters(host: &mut impl ToolBody, g: &Gear) {
     let teeth = g.teeth.round().clamp(0.0, 1e6) as u32;
     let Some(d) = solidcraft_engine::cmd::gear_diameters(g.module, teeth, g.pressure_angle, g.profile_shift, g.clearance, g.internal) else {
         return;
     };
-    for (key, handle, v) in [
-        ("gear.pitch_diameter", "dialog:gear:pitch_diameter", d[0]),
-        ("gear.base_diameter", "dialog:gear:base_diameter", d[1]),
-        ("gear.tip_diameter", "dialog:gear:tip_diameter", d[2]),
-        ("gear.root_diameter", "dialog:gear:root_diameter", d[3]),
-    ] {
-        form_row(ui, solidcraft_ui_text::tr(key), |ui| {
-            let r = ui.label(format!("{v:.3} mm"));
-            crate::scenario::publish_handle(handle, r.rect.center());
-        });
-    }
+    host.separator();
+    let text = d.map(|v| format!("{v:.3} mm"));
+    host.show([
+        Field::value("gear_pitch_diameter", solidcraft_ui_text::tr("gear.pitch_diameter"), &text[0]).target("dialog:gear:pitch_diameter"),
+        Field::value("gear_base_diameter", solidcraft_ui_text::tr("gear.base_diameter"), &text[1]).target("dialog:gear:base_diameter"),
+        Field::value("gear_tip_diameter", solidcraft_ui_text::tr("gear.tip_diameter"), &text[2]).target("dialog:gear:tip_diameter"),
+        Field::value("gear_root_diameter", solidcraft_ui_text::tr("gear.root_diameter"), &text[3]).target("dialog:gear:root_diameter"),
+    ]);
 }
 
 /// The command OK runs. Every value is sent, so an edit replaces what was saved. A value the

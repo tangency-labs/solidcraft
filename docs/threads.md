@@ -2,9 +2,8 @@
 
 `solid.thread` puts a thread on a cylindrical face: cosmetic (an annotation, `model.threads`
 lists it) or modelled (the groove between the teeth cut into the body along a helix, SMLib's exact
-screw sweep). This page gives the forms, the values each uses and where they come from, and how a
-thread's extent is decided. The code is `crates/doc/src/thread_forms.rs` (forms, sizes,
-designations) and `crates/doc/src/eval_thread.rs` (the thread on its face, the cut).
+screw sweep). A tapped `solid.hole` carries the same thread in its wall. This page says what a
+thread is, where its numbers come from, and how its extent, runout and tip are decided.
 
 Scaling a threaded body with `solid.scale` drops the thread records of the bodies it scales and
 warns whenever the scale moves or resizes the thread beyond the identity tolerance (a factor of 1,
@@ -13,75 +12,59 @@ record), since a scaled thread is no longer a standard thread; bodies it does no
 theirs. A design saved before this change keeps the records through its
 Scale features, as it did when it was saved.
 
-## Forms
+## One model: the thread service
 
-Every groove is a polygon in an axial half-plane: straight flanks, flat crest and root. Crest and
-root radii (the ISO metric root radius, the buttress root radius R, DIN 405 knuckle and Whitworth
-rounds) are not modelled. External threads are cut from the shaft's surface (a little past it, so
-no skin is left) down to the external thread's minor diameter; internal threads from the hole
-wall out to the internal thread's root. Pitch-diameter allowances and tolerance classes are not
-modelled: a modelled thread is the maximum-material design profile below.
+Every thread in a design is read by one service: the kernel's thread catalogue (solidcore's
+`threads` module, `solidcore/crates/solidcore-kernel/src/threads/`, which the app reaches as
+`solidcraft_kernel::threads`). A thread is its **series** and its **designation** as the service
+reads it. There is no other table of sizes, drills, classes or profiles in the app, and no rule of
+its own: every size, drill, tolerance class, limit of size and groove is the service's, worked out
+from the rules and true inputs of the standards (the module documentation names each source), and
+so is every rule the tools follow: the size of a series that fits a face, the drills a tapped hole
+accepts, the spelling of a designation, a groove's width, section and reach past the face.
 
-| Form | `form` | Designation | Flanks | Depth | Crest flat | External minor | Internal minor, root |
-|---|---|---|---|---|---|---|---|
-| ISO metric | `metric` | `M10`, `M10x1`, `M16xPh3P1.5`, `M10-6g` | 30° / 30° | 5H/8, H = P √3/2 | P/8 at d, P/4 at D1 | d − 5H/4 | D1 = d − 5H/4, D = d |
-| Unified inch | `unified` | `1/4-20 UNC-2A`, `#10-32 UNF` | 30° / 30° | 5H/8, H = P √3/2 | P/8 at d, P/4 at D1 | d − 5H/4 | D1 = d − 5H/4, D = d |
-| Trapezoidal | `trapezoidal` | `Tr20x4`, `Tr40x14(P7)` | 15° / 15° | H1 = P/2 | P/2 (1 − tan 15°) = 0.366 P | d3 = d − 2 (H1 + ac) | D1 = d − P, D4 = d + 2 ac |
-| Acme (general purpose) | `acme` | `1/2-10 ACME` | 14.5° / 14.5° | h = P/2 | P/2 (1 − tan 14.5°) = 0.3707 P | d − P − 0.020″ (0.010″ finer than 10 tpi) | D − P, D + 0.020″ (0.010″) |
-| Metric buttress | `buttress` | `S20x4`, `S40x14(P7)` | 3° (load) / 30° | H1 = 0.75 P | (P − 0.75 P (tan 3° + tan 30°))/2 = 0.26384 P | d3 = d − 2 × 0.86777 P | D1 = d − 1.5 P, D = d |
-| Buttress inch | `buttress_asme` | `2.5-8 BUTT` | 7° (load) / 45° | h = 0.6 P | (P − 0.6 P (tan 7° + 1))/2 = 0.16316 P | d − 1.2 P (basic) | d − 1.2 P, d (basic) |
+- `crates/doc/src/thread_forms.rs` reads a designation through the service, words its refusals,
+  lists the series and their sizes, and asks the service for a face's size and a tapped hole's
+  drills and class.
+- `crates/doc/src/eval_thread.rs` puts the thread on its face and cuts it.
 
-| Parallel pipe | `bspp` | `G 1/2` | 27.5° / 27.5° | h = 0.640327 P of H = 0.960491 P | (H − h) tan 27.5° = 0.1667 P, both | d − 2h | d − 2h, d |
-| Parallel internal (ISO 7-1) | `rp` | `Rp 1/2` | 27.5° / 27.5° | h = 0.640327 P of H = 0.960491 P | (H − h) tan 27.5° = 0.1667 P, both | (internal only) | d − 2h, d |
-| Taper pipe (ISO 7-1) | `bspt` | `R 1/2`, `Rc 1/2` | 27.5° / 27.5° | h = 0.640327 P of H = 0.960237 P | (H − h) tan 27.5°, both | d − 2h at the gauge plane | d − 2h, d at the gauge plane |
-| NPT | `npt` | `1/2-14 NPT` | 30° / 30° | h = 0.8 P of H = 0.866025 P | (H − h) tan 30° = 0.038 P, both | E − h at the plane of E | E − h, E + h |
+A Thread feature saves its `series`, its `designation` (none: the size of the series that fits
+the face), its `class`, `hand`, `starts` and the options below. A tapped hole saves its `thread`
+designation and `thread_class`; its series is its designation's. A design saved before series
+existed is read into them as it opens: its `form` names the series it meant
+(`crates/doc/src/format/pending/thread-series.rs`).
 
-The pipe threads' crest and root rounds (ISO 228-1/7-1 r = 0.137329 P, 0.137278 P taper) are
-modelled as flats at the basic height, as the other forms' radii; NPT takes the minimum truncation
-0.033 P at both. The flanks' bisector is square to the axis in all three.
+## Series
 
-**Custom profile** (`custom`, `C10x1.5x90`): not a standard, the user's own profile, named as such
-in the callout. The designation is `C<major diameter>x<pitch>x<included angle>`, in mm and
-degrees. The profile is the ISO 68-1 basic profile with its fundamental triangle at that angle:
-H = P / (2 tan(α/2)), basic depth 5H/8, flats P/8 at d and P/4 at D1. At 60° it is the ISO
-metric profile, and at 90° the depth is 0.3125 P. The angle is 20° to 90°, and the minor
-diameter d − 5H/4 must be above zero. It has no size table, and a chamfered tip is refused
-(ISO 4753's is for metric threads). Above 73.7° the external groove's section reaches past the
-crest by less than 0.05 P, so the groove is never wider than 0.95 P there.
+The series are the catalogue's 30 items, in its five groups:
 
-**Taper pipe threads** (`bspt`, `npt`): the diameters change 1 in 16 along the axis. The thread
-starts at a free end, the pipe's end or the hole's mouth (`from`), with the diameter its standard
-puts there: an external thread its major diameter at the gauge (reference) plane its gauge length
-in from the small end (ISO 7-1: the basic gauge length, R 1/2 20.955 mm at 8.2 mm; NPT: E1 + h at
-the hand-tight length L1, E1 = E0 + L1/16), an internal one the reference diameter at its face
-(ISO 7-1's gauge plane; NPT's E1 at the large end). The groove is SMLib's screw sweep with its
-section moved 1/32 of the axial travel off the axis per unit length (the radial law that also
-makes runouts), its walls within the sweep's tolerance of the true surfaces; its section reaches
-just past the crest, and the material beyond the major cone (external) or inside the minor cone
-(internal) is cut with it, as the die or tap cuts the crests. Past the major cone the crests
-vanish into the pipe's surface (ISO 7-1's incomplete thread). An external taper thread runs its
-standard length unless `length` or `up_to` says otherwise (ISO 7-1's useful thread for the basic
-gauge length, NPT's effective thread L2); an internal one the face. A pipe thread has one start and
-turns one way. A taper thread's chamfered tip (`tip`, with its `chamfer_depth`) is measured from the
-major diameter the taper has at that end. ISO 228-1's G sizes are ISO 7-1's gauge-plane diameters
-(1/16 to 6); ISO 228-1's extra sizes (5/8, 7/8, …) are not tabulated yet. ISO 7-1's parallel
-internal thread Rp (`rp`, `Rp 1/2`), the one an R screws into, has the parallel form (H = 0.960491
-P) at the gauge diameters; it is internal only.
+| Group | Series |
+|---|---|
+| Metric and unified fastener threads | ISO metric coarse (M), ISO metric fine (M), MJ, UNC, UNF, UNEF, UN constant pitch, UNS special sizes, UNJ |
+| Pipe and sealing threads | NPT, NPTF, NPSM, NPSL, NPSH, BSPP (G), BSPT (R, Rp, Rc), Pg |
+| Power transmission and motion threads | Acme, Stub Acme, Trapezoidal (Tr), Square, Buttress, metric (DIN 513), Buttress, inch (ANSI B1.9) |
+| Speciality and legacy threads | Whitworth BSW, Whitworth BSF, BA, Knuckle (Rd, DIN 405), STI, inch, STI, metric |
+| Custom threads | Custom: a thread off the standards' lists ([Custom threads](#custom-threads)) |
 
-Trapezoidal clearance ac (ISO 2904): 0.15 mm for P = 1.5, 0.25 mm for P 2 to 5, 0.5 mm for P 6 to
-12, 1 mm for P 14 to 44.
+A series' **sizes** are the catalogue's threads of it, by major diameter and then from the
+coarsest pitch, as each side takes them: what the Size lists offer and what automatic sizing picks
+from. BSPT lists each size by its external thread R for a shaft, and for a hole each size's
+internal threads, Rc (taper) and then Rp (parallel), as ISO 7-1 writes them. Custom lists none.
+The catalogue says which sides each series has threads on; a tapped hole offers every series with
+internal threads, Custom among them.
 
-The square thread is refused: no current ISO, ASME or DIN standard defines one. Machinery's
-Handbook gives only historical proportions (depth and width P/2; the "modified square" 10°); the
-trapezoidal and Acme forms replaced it.
+## Designations
 
-**Sizes.** Without a designation the thread takes the standard size that fits the face: a shaft
-its major diameter, a hole its drill (metric: the tap maker's drill, `docs/thread-catalogue.md`;
-Unified: its catalogued tap drill, else the internal minor diameter;
-the other forms: the internal minor diameter). Metric uses the ISO 261/262 coarse pitches (M1.6 to M56); trapezoidal and metric
-buttress the ISO 2902 middle pitch of each diameter (Tr8x1.5 to Tr130x14; buttress from S10x2),
-the series DIN 513-2 shares; Acme ASME B1.5's preferred sizes (1/4-16 to 5-2). Buttress inch has
-no size table here: its pitch is always given.
+A designation is read by the service in the catalogue's spelling (`M8`, `1 1/8-7 UNC`, `G 1/2`,
+`R 1/2`, `1/2-14 NPT`, `Tr 20x4`) or any spelling its family reads (`M8x1.25`, `1-1/8-7 UNC`,
+`Tr20x4`, `1/2-10 ACME`, `S20x4`, `2.5-8 BUTT`, `Rc 1/2`, `Rp 1/2`). A size off the catalogue's
+lists is worked out by its family's rule (`M7x0.9`, `1/4-21 UNS`, `1 1/4-6 ACME`). What a
+designation says besides its size is the service's reading too:
+
+- a lead, which gives the starts: `M16xPh3P1.5` (ISO 965-1: lead 3, pitch 1.5, two starts),
+  `Tr40x14(P7)` (ISO 2903);
+- a tolerance class after the size: `1/4-20 UNC-2A`, `M8x1-6g`, `1/2-10 ACME-2G`;
+- a trailing `LH`: a left-hand thread.
 
 **Sizes from parameters.** `solid.thread` also accepts a text parameter or text expression
 in `designation`, using the same text expressions as `sketch.text`. For example, add
@@ -94,49 +77,211 @@ such as `"M8x1"` keeps its existing meaning. An unknown evaluated size is refuse
 the evaluated text in the existing error message. The cylindrical face must still fit
 the selected size.
 
+A Thread of a design saved before threads saved their series, with no form and a designation
+that is a text parameter or expression, is marked `series_from_designation` as it opens
+(`crates/doc/src/format/pending/thread-series.rs`) and, as the last release did, takes its
+series on each rebuild from the size its designation comes to then:
+`'Tr' + number(Lead) + 'x4'` with `Lead` at 20 is trapezoidal, and `Size` changed from
+`Tr20x4` to `M20` builds M20. It never takes a Unified series that way, so an inch callout
+with no form is refused as metric, as before. Editing such a thread saves the series it is
+built in and drops the mark; a thread made now never has it.
+
 Tapped holes accept the same text expressions in their `thread` field. Their thread
 designation always follows the evaluated size when parameters or configurations change.
 The bore follows it only when neither `diameter` nor `clearance` was given.
 
-**Unified inch (ASME B1.1).** Designations are `<size>-<TPI> UNC|UNF|UNEF|UN`,
-optionally followed by `-<class>`, for example `1/4-20 UNC-2A`, `#10-32 UNF`,
-`0.25-32 UNEF-3A` or `3/8-20 UN`. Size is the major diameter in inches, either
-fractional (including mixed fractions such as `1 1/4`) or decimal; numbered sizes
-`#0` through `#12` have major `(0.060 + 0.013 × number)` inches. Inch majors convert
-by 25.4 mm/in and pitch is exactly 25.4/TPI. The 60° basic profile is shared with
-ISO metric; the retained class changes the callout, without modelling tolerance
-allowances. Classes `1A`, `2A`, `3A` require an external thread (shaft); `1B`, `2B`,
-`3B` require an internal thread (hole). A class on the wrong side is refused.
+A Thread's designation names a thread of its series; a tapped hole's, a thread with an internal
+side. A designation the service doesn't read is refused with its reason.
 
-Automatic sizing remains metric unless `form: "unified"` is selected. Unified then
-chooses the nearest fitting UNC entry from the existing tapped-hole catalogue;
-its Size list also offers the catalogued UNF entries. A hole may use the catalogue's
-tap drill (1/4-20 UNC: 5.1054 mm). Explicit designations also accept UNEF, UN and
-sizes outside that catalogue. The same strings work in the dialog, scripts and
-MCP. A size that does not fit is refused with a fitting catalogue suggestion when
-available: a 10 mm shaft refuses `1/4-20 UNC` and suggests `3/8-16 UNC`.
+## Custom threads
 
-**ISO metric tolerance class (ISO 965-1).** A metric designation may end in its tolerance
-class after a hyphen, as ISO 965-1 writes it: `M8-6g`, `M8x1-6H`, `M10x1.25-5g6g`. A class is a
-grade (a digit) then a position (a letter): `e`, `f`, `g` or `h` for an external thread (shaft),
-`G` or `H` for an internal thread (hole). Two classes name the pitch diameter, then the crest
-diameter (major for a shaft, minor for a hole), with one position. A shaft's pitch diameter takes
-grades 3 to 9 and its major diameter 4, 6 or 8; a hole's pitch and minor diameters take 4 to 8.
-One class stands for both diameters (`6g` is 6g6g), so it needs a grade both take: `5g` alone is
-refused, `5g6g` is accepted. A repeated class (`6g6g`) is refused too, so each class has one
-spelling, as for a tapped hole's class. The rule follows the 1998 and 2013 editions; a class a
-later edition adds may be refused. The class is kept in the callout and refused on the wrong
-side. It changes no geometry: the groove is the basic profile for both sides, and fits with a
-clearance are not modelled yet (#17785). `-LH` (use Hand), the engagement groups `-S` and `-L`
-and fits such as `6H/6g` are not accepted.
+The last series, **Custom**, is a thread off the standards' lists (a 90° V, a trapezoidal screw
+of a pitch ISO 2902 doesn't give its diameter, a buttress of any size), made by the same service
+from its designation alone, written as the standards write theirs, with the diameter d and the
+pitch P in millimetres: a V as `Custom <d>x<P>x<angle>`, its included angle last, and every other
+profile as `Custom <symbol><d>x<P>`. The service reads it in any case and spacing, with `x` or `×`
+(`custom tr 20 x 2.5`), and writes it back as `Custom 10x1.5x60`, `Custom Tr20x2.5` or
+`Custom Acme25.4x5.08`. Each profile is its standard's construction, at any diameter and pitch:
+
+| Profile | Construction |
+|---|---|
+| V (`<d>x<P>x<angle>`), 20° to 90° | ISO 68-1's basic profile with its fundamental triangle at that included angle: H = P / (2 tan(angle / 2)), the external crest flat P/8 at d, the root flat P/4, the basic depth 5H/8, the internal minor diameter D1 = d − 2 × 5H/8. At 60° it is the ISO metric profile. |
+| `Tr` | ISO 2904's 30° profile: H1 = P/2 and the crest clearance a_c of its table (0.15 mm under 2 mm of pitch, 0.25 from 2 to 5, 0.5 over 5 to 12, 1 above), the external minor diameter d − P − 2 a_c, the internal minor d − P and major d + 2 a_c. |
+| `Acme` | ASME B1.5's 29° general purpose profile: h = P/2, with its flats and allowances. |
+| `S` | DIN 513's 3°/30° buttress profile: H1 = 0.75 P, the external minor diameter d − 2 × 0.86777 P. |
+| `Butt` | The 7°/45° inch buttress profile: h = 0.6 P, the external thread 0.66271 P deep, its crest flat 0.16316 P. |
+| `Square` | Half a pitch deep on each side, groove and tooth each half a pitch wide. |
+
+A custom thread has no sizes, so a Thread of the series needs its designation, and no tolerance
+classes. Its hand and starts are the Thread's options, as any thread's, and so is a buttress
+profile's steep flank. A tapped hole takes a custom designation as its `thread` and is drilled to
+the internal thread's basic minor diameter, which no drill table has. A designation the rules
+reject (an angle off 20° to 90°, a pitch too coarse for the diameter, a number that is none or not
+above zero) is refused, saying why.
+
+In the Thread window, Series Custom shows **Profile** (60° V, 55° V, 30° trapezoidal, 29° Acme,
+3°/30° buttress, 7°/45° buttress, Square or V at an angle), **Diameter** and **Pitch**, and
+**Angle** for a V at an angle, in place of Size and Class. They start at a 60° V of the picked
+face's diameter with the coarse pitch of the ISO metric size nearest it (else 1 mm); the
+Designation row shows the thread they make, as the service writes it, and a custom designation
+typed there fills them, from the profile, diameter and pitch the service reads in it.
+
+The Hole window's tapped hole offers Series Custom too, with the same rows in place of Size. They
+start at the diameter of the size chosen before, a 60° V at the coarse pitch of the ISO metric size
+nearest it (from M5: `Custom 5x0.8x60`), and the hole is drilled to the service's drill for the
+thread, its internal thread's basic minor diameter (`Custom Tr12x3`: ISO 2904's D1 = d − P =
+9 mm). Editing the hole brings the rows back.
+
+## Sizes, sides, classes and limits
+
+Without a designation the Thread takes the size of its series that the service fits to the face,
+by the standards' formulas: a shaft the size whose basic major diameter is nearest its diameter; a
+hole the size whose basic major diameter it has (to 1e-6 mm, a hole drawn at the nominal: a 12 mm
+hole is M12), else the size whose standard tap drill is nearest it (a thread saved before the
+nominal rule keeps matching by drill alone, its `old_auto_size`). The face must lie within a
+size's basic span, from its minor diameter to its major: a cylinder below the smallest size's
+minor diameter or past the largest size's major takes none. Past a series' last size the face
+takes the sizes its family lists beyond it, at the coarsest pitch the family lists at each
+diameter: ISO metric coarse's pitch is the coarsest ISO 261 lists at every diameter up to M68, so
+past it a 75 mm shaft takes M75x4 (ISO 261 lists no 75 x 6), a 100 mm one M100x6 and a 150 mm one
+M150x8, up to M300; the Unified series likewise past UNC's last size. A custom thread has no sizes
+to take: a Thread of the Custom series without a designation is refused.
+
+A designation given takes a face within one pitch of the thread's own diameters, which a
+modelled thread then sets to its size: a shaft within a pitch of its major diameter (M8: 6.75 to
+9.25 mm), a hole from its minor diameter less a pitch to its major plus a pitch (M8: 5.397 to
+9.25 mm), or a face it is the nearest size for. A face further off is refused naming the size it
+takes; a shaft more than a pitch thinner than a modelled thread's major, but no more than the
+thread's depth below its root, is told what to make it (a 17.2 mm shaft for M20: make the shaft
+20 mm, or thread it M18).
+
+A thread is made on the sides its classes are for: an R thread is a shaft's (its hole is Rc), an
+Rp, Rc or STI thread a hole's; a thread whose standard gives no class (Square, BA, the metric
+buttress, Pg, the knuckle thread) is made both ways, as a custom thread is. The **class** is one of those the service
+gives the thread on the face's side (`2A` on a shaft, `2B` in a hole; `6g`, `6H`), given as the
+Thread's `class` (a tapped hole's `thread_class`) or written in its designation; a class of the
+other side is refused, naming those it takes. A pipe thread's one tolerance a side (the service
+names it `internal` or `external`) is no class to choose. With a class, the Thread window shows
+the limits of size the service gives it (major, pitch and minor diameter, mm), and the Hole window
+the drills it accepts under the drill. A modelled thread is made at the middle of its class
+([Grooves](#grooves)); on a cosmetic thread the class is carried for drawings.
+
+## Grooves
+
+A modelled thread first sets the cylindrical face it is cut on to the thread's own size, with the
+kernel's face move (Offset Face's), which takes the whole face and carries the faces next to it,
+so what opens in it (a cross hole, a slot) stays open: a shaft's face to the thread's major
+diameter, a hole's to its minor. With a tolerance class that is the middle of the class's limits,
+and the groove the service's at the middle of the class (its pitch diameter at the middle of the
+class's limits, with the basic flanks); with no class the basic size and groove. A 6.2 mm shaft
+threaded M6 becomes an M6 shaft, 6 mm over its crests (5.884 mm in 6g). A taper thread's crests
+are its crest cone's, cut from its small end wherever the cone lies inside the face, as the die
+cuts them, so the pipe it is cut on is at least its major diameter (ASME B1.20.1's pipe diameter
+D, 0.840 in for 1/2 NPT; ISO 7-1's gauge diameter, 20.955 mm for R 1/2): a thinner shaft, whose
+crests the cone would never reach, is set to that first, and a thicker pipe (ISO 65's 21.3 mm for
+R 1/2) stays as it is, its crests complete further along. Past where the cone meets the pipe the
+crests are the pipe's surface, both standards' incomplete threads (1/2 NPT on its 0.840 in pipe:
+from 9.93 mm in). Inside, the tap's minor cone cuts the crests wherever it lies outside the hole,
+so a hole the thread is not drilled for, wider than the thread's tap drill, is set to that drill
+first: the minor diameter at the small end of its standard length (1/2 NPT: 17.473 mm, L2 in; Rc
+1/2: 17.806 mm, 13.2 mm in), as the Hole command drills a tapped hole, so the bore follows the
+cone. A narrower hole stays as it is, and a tapped hole keeps the drill it was made with. A face
+the kernel cannot move to the size (something next to it in the way) is refused, saying why. Faces
+one feature threads together, holes lying apart or shafts whose grooves meet nothing, are all set to
+size before the first groove is cut, those moving the same distance in one face move.
+
+A design saved before modelled threads set their face to the thread's size opens with the shape it
+was saved with: as it opens, its modelled threads (a Thread's, a tapped hole's) are marked
+`face_as_drawn` (`crates/doc/src/format/pending/thread-series.rs`) and cut into their faces as
+drawn, with the basic groove (a hole as wide as the thread filled in to its minor diameter first,
+saying so; a tapped hole cut from its drill). Editing such a thread drops the mark, and it is made
+at the thread's size; a thread made now never has it.
+
+With no class it cuts the service's **basic groove** of its side: the standard's basic profile
+of that side's member between its crest and its root, in an axial half-plane, with straight
+flanks at the form's angles and flat crests and roots, each tooth half a pitch wide at the pitch
+diameter. Rounds (the ISO metric root radius, the Whitworth and pipe rounds, the buttress root
+radius) are not modelled, so every groove is a polygon the screw sweep carries exactly. Its
+diameters are the family's basic dimensions:
+
+- the 60° fastener threads (ISO metric, unified, STI) and the rounded V forms (Whitworth, BA, G, R,
+  Rc, Rp, Pg): the one basic profile both sides share (ISO 68-1, ASME B1.1, ISO 228-1, ISO 7-1),
+  the external root at the internal thread's minor diameter and the internal root at the major;
+- MJ, UNJ, trapezoidal and buttress threads: each side to its own root (ISO 2904's d3 and D4 with
+  the crest clearance; DIN 513's d3; the handbook's dimensions for the inch buttress);
+- Acme and Stub Acme: the basic minor less, and the basic major plus, the handbook's clearance;
+- NPT and NPTF: the basic form of height 0.8 P about the pitch diameter E1 at the hand-tight
+  plane; NPSM and NPSL the same form, parallel;
+- the square thread: square flanks, half a pitch deep.
+
+A **knuckle** thread's round form is no polygon: it can only be cosmetic, and a modelled one is
+refused saying so.
+
+External threads are cut from the shaft's surface down to the groove's root; internal threads from
+the hole wall out to the groove's root. The cutting section reaches past the face into the air by
+the groove's reach, so no skin is left: 0.05 P outside a shaft and 0.1 P inside a hole, never more
+than half the distance past the crest at which the groove would meet its neighbouring turn, crest
+flat / (2 (tan flank 1 + tan flank 2)). Every ISO metric and Unified thread takes the whole 0.05 P
+or 0.1 P; a narrower crest takes less (a 90° V's P/32). A section whose width at the face would reach a pitch is refused: its turns would meet. A
+hole drilled wider or narrower than the thread's minor diameter (a tapped hole's drill too) is set
+to it first, over the whole face, so the groove has a wall to cut into.
+
+**Taper pipe threads** (R, Rc, NPT, NPTF): the diameters change 1 in 16 along the axis. The
+thread starts at a free end, the pipe's end or the hole's mouth (`from`), with the diameter its
+standard puts there: an external thread at its small end, its gauge length before the gauge plane
+(ISO 7-1's basic gauge length; NPT's hand-tight engagement L1, so E0 + h), an internal one at the
+gauge diameter at its face. The groove is SMLib's screw sweep with its section moved off the axis
+by half the groove's taper (1/32 for a taper of 1 in 16) of the axial travel per unit length (the
+radial law that also makes runouts); its section reaches past the crest by the groove's reach, its
+edge following the cone of the groove's own taper, and the material beyond the major cone
+(external) or inside the minor cone (internal) is cut with it, as the die or tap cuts the crests,
+the crest cone at the standard's crest diameter forming the crest. An external taper thread runs
+its standard length unless `length` or `up_to` says otherwise (ISO 7-1's useful thread, NPT's
+effective thread L2); an internal one the face. A pipe thread has one start and turns one way. A
+taper thread's chamfered tip is measured from the major diameter the taper has at that end. A taper
+thread's lines are not drawn in drawing views (they are not parallel to its axis).
+
+**Drills.** A tapped hole is drilled with the service's drill ([tapped holes](thread-catalogue.md)):
+the federal handbook H28's drill for classes 1B and 2B nearest 75% of thread, ISO 2306's from its
+tables or by its rule, the Pg rule's; else the internal minor diameter to 0.001 mm, a taper
+thread's at its small end, a custom thread's its basic minor diameter. The Hole window shows the
+drill in its table's unit: inches for an inch drill table (the handbook's), else millimetres. A
+drill typed instead must be one the standards accept, the drilled hole being the internal thread's
+minor diameter: in a tolerance class whose limits give that diameter, within them (1/4-20 UNC 2B:
+4.9784 to 5.2578 mm, ASME B1.1; M8 6H: 6.647 to 6.912 mm, ISO 965-1); with no class, from the
+basic minor diameter to the standard's drill (M8: 6.647 to 6.8 mm, ISO 724 and ISO 2306); a taper
+thread's from its drill to its minor diameter at the gauge plane (Rc 1/2: 17.806 to 18.631 mm,
+ISO 7-1). A Thread in a hole that does not fit says which size of the series the hole takes.
+
+A design saved before the drills came from the thread service keeps the drills its tapped holes
+were saved with, even one the service's range would not take (the last release drilled 1/4-28 UNF
+5.45 mm, from its own table; the service drills it 5.4102 mm): as it opens, each tapped hole with a
+drill is marked `saved_drill_for`, the size its thread comes to then
+(`crates/doc/src/format/pending/thread-series.rs`), and is drilled with its saved drill while its
+thread comes to that size. A hole whose drill was left to a thread given by a text parameter or
+expression is marked where its saved drill is that size's (not one saved for a size the parameter
+had before), and takes the service's drill when its thread comes to another size, as a newly
+picked size does. The Hole window shows the saved drill and OK keeps it, as does an edit of the
+hole's other fields; an edit that picks another size or drill drops the mark, and a hole made now
+never has it.
+
+**A tolerance class in the designation.** A designation may end in its tolerance class after a
+hyphen, as its standard writes it: `M8-6g`, `M8x1-6H`, `M10x1.25-5g6g`, `1/4-20 UNC-2A`. The
+classes a thread takes are the ones the thread service gives that thread on that side, from the
+same sourced data as its limits (ISO metric: the free sample pages of ISO 261, 724 and 965 and
+FED-STD-H28/21B; Unified: the federal handbook H28). A class the service does not give the
+thread, or one for the other side, is refused. The class is kept in the callout, and a modelled
+thread is made at the middle of it ([Grooves](#grooves)). A trailing `-LH` makes the thread
+left-handed, as the Hand option does.
 
 **Hand.** `hand: right | left | both`. A left-handed groove is the right-handed one's mirror image
 (the screw motion about the reversed axis, rising along it); `both` cuts a right- and a
-left-handed groove crossing on the face (a reversing screw).
+left-handed groove crossing on the face (a reversing screw). A designation ending in `LH` is
+left-handed.
 
-**Buttress direction.** `steep_flank: end | start` says which way the steep (load) flank of the
-screw's teeth faces along the thread's axis; a nut cut with the same setting mates with it (its
-own steep flanks face the other way).
+**Buttress direction.** `steep_flank: end | start` (the buttress series) says which way the steep
+(load) flank of the screw's teeth faces along the thread's axis; a nut cut with the same setting
+mates with it (its own steep flanks face the other way).
 
 ## Extent
 
@@ -155,7 +300,8 @@ whose corners reach past the root, a blind hole's bottom are not.
   root reaches the shoulder at every angle of the last turn, so a nut bottoms out on it, and
   nothing past the plane is cut. A fillet or chamfer at the base stays whole: the groove ends where
   the cylinder does. With no runout, each slice along the axis loses the same, so the groove takes
-  exactly length / P turns.
+  exactly length / P turns. A modelled internal thread asked to (`to_bottom`) runs down to a blind
+  hole's bottom the same way.
 - At any other closed end (a shoulder rising back along the face, a blind hole's bottom, a
   taper's far end, a length stopping within half a pitch of the end) it stops with its section
   clear of the end: its centre as far inside as the section reaches that way, so it stays out of
@@ -193,48 +339,36 @@ end. The start never fades: it runs off its free end, cut by the end face, plain
 (`tip`); `ease_in` is refused. Where the section moves, the sweep's walls are within its tolerance
 (1e-4 P) of the true surfaces; full-depth turns are exact radially.
 
-**Tip** (ISO 4753's chamfered end; `tip: start` the end the thread starts from, which must be
-free, `tip: both` each free end it reaches): at those ends of a modelled external thread, after the groove, the material outside a cone `chamfer_angle` to the axis (45°) reaching
-d_f = d − 2 `chamfer_depth` at the end is cut, the last teeth tapering into it. ISO 4753 bounds
-d_f by the minor diameter; the default is that bound, the external minor diameter d3 = d −
-1.226869 P of ISO 724 (8.160 for M10), which lies below the modelled basic root d1. The cone
-therefore crosses the root and leaves the end a whole disk of d3 inside a whole conical ring; a
-cone ending on the root itself would pinch to nothing wherever the groove reaches the end. ISO
-4753 is for ISO metric threads, so the other forms give `chamfer_depth`. An internal thread takes
-the hole's countersink instead.
+**Tip** (`tip: start` the end the thread starts from, which must be free, `tip: both` each free
+end it reaches; the Thread window's Chamfer row): those ends of any thread, cosmetic or modelled,
+are chamfered by a cone `chamfer_angle` to the axis (45°). On a shaft it is ISO 4753's chamfered
+end: the material outside the cone reaching d_f = d − 2 `chamfer_depth` at the end is cut, the
+last teeth tapering into it. In a hole each is a countersink (at the start, the hole's entry):
+the material inside the cone that opens to the minor diameter plus 2 `chamfer_depth` at the face
+is cut, the first teeth tapering out of it. ISO 4753 bounds a shaft's d_f by the minor diameter; for
+the series whose catalogue entry names ISO 4753 for its tip (ISO metric coarse and fine) a shaft's
+default is that bound, the external thread's root diameter d3 = d − 17H/12 of ISO 724's design
+profile (H = √3/2 P, 8.160 for M10), built from the exact profile as the groove is (ISO 724 prints
+it rounded, d − 1.226869 P), which lies below the modelled basic root d1 = d − 5H/4.
+The cone therefore crosses the root and leaves the end a whole disk of d3 inside a whole conical
+ring; a cone ending on the root itself would pinch to nothing wherever the groove reaches the end.
+No standard gives the chamfer's depth for any other thread, nor for a hole, so there the default
+goes as far past the root in proportion to the thread's depth from crest to root as that one
+does: (d − d3) / (d − d1) = 1.226869 / 1.082532 of the depth, below a shaft's root (a Tr20x4, 2.25
+deep, is chamfered 2.55 deep) and past a hole's major diameter. A cosmetic thread is only listed,
+but its chamfered ends are cut into the part all the same, their default depth taken from the
+thread's basic groove: they are the ends a threaded part has. A knuckle thread, whose round form
+has no groove to measure the depth on, is refused a tip.
 
 ## Sources
 
-- ISO 68-1 (basic profile), ISO 261/262 (sizes), ISO 965-1 (multi-start designation `Ph`, tolerance classes).
-- ASME B1.1 (Unified 60° basic profile, numbered major diameters and classes); the UNC/UNF
-  sizes and cutting-tap drills reuse the [tapped-hole catalogue](thread-catalogue.md).
-- ISO 2901 to 2904 (trapezoidal: basic and design profiles, series, basic dimensions); the
-  design diameters checked against the Bornemann Gewindetechnik tables of DIN 103
-  (Tr10x2: d3 7.5, D4 10.5, D1 8; Tr40x7: 32, 41, 33; Tr100x20: 78, 102, 80):
-  <https://www.bornemann-gewindetechnik.de/de/produkte/trapezgewinde/daten/>.
-- DIN 513-1/-2 (metric buttress): the formulas (ac = 0.11777 P, h3 = 0.86777 P, flat w =
-  0.26384 P, D1 = d − 2 H1) and the diameter-pitch table as IS 4696 (Part 3): 2004 publishes them
-  in line with DIN 513 (<https://law.resource.org/pub/in/bis/S01/is.4696.3.2004.pdf>), and the
-  Bornemann tables (S10x2: d3 6.529, D1 7; S40x7: 27.851, 29.5):
-  <https://www.bornemann-gewindetechnik.de/de/produkte/saegengewinde/daten/>.
-- ASME B1.5 (Acme): flat 0.3707 P, h = P/2, the 0.020″/0.010″ minor and major allowances and the
-  preferred sizes, as reproduced at <https://torqbolt.com/unified-acme-threads-dimensions-specifications>.
-- ASME B1.9 (buttress inch): 7°/45°, basic height of engagement 0.6 P; the flat follows from the
-  fundamental triangle H = P / (tan 7° + tan 45°) = 0.89064 P truncated equally at crest and root.
+- The thread service: solidcore's `threads` module and its family modules, from the federal
+  handbooks H28 (1944, 1957, 1969) and FED-STD-H28, the military specifications, the free sample
+  pages of the ISO standards (ISO 68-1, 261, 724, 965, 2306, 2902 to 2904, 7-1, 228-1) and DIN 513;
+  each module names its sources and rules, and its tests regenerate the reference database's
+  files.
 - ISO 3508 (thread runouts) and ISO 4753 (ends of parts with external threads) for the runout and
   the chamfered tip. ISO 4753:2011, figure 1 b) (chamfered end CH; the public preview at
   <https://cdn.standards.iteh.ai/samples/55928/38ddde12863b4c2db35dc929fd502a4d/ISO-4753-2011.pdf>):
   the end's diameter "Maximum diameter at the minor thread diameter", the angle ≤ 50°, the
   incomplete thread u ≤ 2 P.
-- ISO 7-1:1978 (taper and parallel 55° profiles: H = 0.960237 P / 0.960491 P, h = 0.640327 P,
-  r = 0.137278 P / 0.137329 P, figures 1 and 2; Table 1, columns 1 to 8 and 15: threads per 25.4
-  mm, major diameter at the gauge plane, basic gauge length, useful thread), from the public
-  preview <https://cdn.standards.iteh.ai/samples/2856/96e1948d3d734f28b2563bcab2920245/ISO-7-1-1978.pdf>;
-  the same diameters as G sizes in <https://en.wikipedia.org/wiki/British_Standard_Pipe> and the
-  Yamawa YEU23 tables `pipe_thread_catalog.rs` cites.
-- ASME B1.20.1 (NPT) as NBS Handbook H28 (1957) Part II, section VII publishes it: 60°, H =
-  0.866025 p, h = 0.800 p, truncation at least 0.033 p, taper 1 in 16, E0 = D − (0.05 D + 1.1) p,
-  E1 = E0 + 0.0625 L1, L2 = (0.80 D + 6.8) p, and Table VII.2 (D, n, E0, L1, L2 for 1/16 to 12):
-  <https://nvlpubs.nist.gov/nistpubs/Legacy/hb/nbshandbook28supp1957pt2.pdf>.
-- ISO 724 (external minor diameter d3 = d1 − H/6 = d − 1.226869 P, M10x1.5: 8.16), as given at
-  <https://www.valvias.com/miscellanea-metric-thread-din-13.php>.
