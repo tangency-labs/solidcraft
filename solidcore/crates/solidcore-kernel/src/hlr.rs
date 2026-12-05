@@ -1562,7 +1562,7 @@ pub fn silhouettes_on(
         }
     }
     let sampled = ctx.map(&tracks, 16, |t| screen_samples(t, &ctx))?;
-    let mut out = Vec::with_capacity(tracks.len());
+    let mut out = Vec::new();
     for (mut track, (samples, sags)) in tracks.into_iter().zip(sampled) {
         let Source::Silhouette { face } = track.source else {
             continue;
