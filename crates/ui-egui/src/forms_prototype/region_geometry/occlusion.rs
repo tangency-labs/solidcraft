@@ -624,6 +624,31 @@ impl Snapshot {
             Err(_) => "own ray memo unavailable".to_owned(),
         }
     }
+    /// Prove visibility of every point in a narrow world enclosure on one
+    /// retained screen ray. Context rays depend on the exact world point.
+    pub(super) fn box_visible(&self, world: [[f64; 2]; 3], budget: &mut usize) -> Result<bool, String> {
+        charge(budget, 128)?;
+        if self.sources.len() != 1 || self.chart.perspective {
+            return Ok(false);
+        }
+        let world = world.map(|[lo, hi]| I { lo, hi });
+        let Some([[x, xmax], [y, ymax]]) = self.screen_keys(world) else { return Ok(false) };
+        if x != xmax || y != ymax {
+            return Ok(false);
+        }
+        let screen = egui::pos2(x, y);
+        let (origin, direction) = self.proj.ray(screen);
+        let (near, _) = self.proj.ray(screen + egui::vec2(2.0, 0.0));
+        if !origin.is_finite() || !direction.is_finite() || !near.is_finite() {
+            return Ok(false);
+        }
+        let bias = (near - origin).len().max(3.0 * self.fit.max(0.05));
+        let threshold = dot(sub(world, v(origin)), v(direction)).sub(I::at(bias));
+        if !bias.is_finite() || !threshold.finite() {
+            return Ok(false);
+        }
+        Ok(self.own_hit(screen, budget)?.is_none_or(|hit| hit.is_finite() && hit >= threshold.hi))
+    }
     /// Same rays, biases and retained-context filter as surface::visible.
     pub(super) fn visible(&self, point: Vec3, budget: &mut usize) -> Result<bool, String> {
         if !point.is_finite() {

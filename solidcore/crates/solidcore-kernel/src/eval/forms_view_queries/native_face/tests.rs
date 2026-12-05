@@ -449,6 +449,41 @@ fn square_with_hole() -> PreparedFace {
     }
 }
 #[test]
+fn screen_line_crossings_certify_the_world_enclosure_and_respect_trim_holes() {
+    let face = square_with_hole();
+    for (a, b) in [([1.0, 3.0], [19.0, 3.0]), ([3.0, 1.0], [3.0, 19.0])] {
+        let area = region(true, a, b);
+        assert!(face
+            .visible_line_crossing(&projection(), &area, &mut 100_000, &mut |world, _| {
+                assert!(world[2][0] <= 0. && 0. <= world[2][1]);
+                assert!(world[..2].iter().all(|&[lo, hi]| lo > 0. && hi < 20.));
+                Ok(true)
+            })
+            .unwrap());
+        assert!(!face
+            .visible_line_crossing(&projection(), &area, &mut 100_000, &mut |_, _| Ok(false))
+            .unwrap());
+    }
+    // The projected line crosses only the hole at this trace's station.
+    assert!(!face
+        .visible_line_crossing(
+            &projection(),
+            &region(true, [9., 10.], [11., 10.]),
+            &mut 100_000,
+            &mut |_, _| panic!("the trim hole has no material witness")
+        )
+        .unwrap());
+    assert!(!face
+        .visible_line_crossing(
+            &projection(),
+            &region(true, [30., 10.], [40., 10.]),
+            &mut 100_000,
+            &mut |_, _| panic!("the crossing is outside the drag segment")
+        )
+        .unwrap());
+}
+
+#[test]
 fn face_regions_find_material_without_touching_an_outline_and_exclude_holes() {
     let face = square_with_hole();
     assert_eq!(face.native_face, 7);

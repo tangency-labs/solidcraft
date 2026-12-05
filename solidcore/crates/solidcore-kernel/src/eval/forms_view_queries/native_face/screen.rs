@@ -94,6 +94,29 @@ pub fn project_hull(
     Ok(Some(result))
 }
 
+fn clip_coordinate(proj: &Proj, world: [Interval; 4], row: usize) -> Interval {
+    world
+        .into_iter()
+        .zip(proj.matrix)
+        .fold(Interval::ZERO, |s, (v, column)| s.add(v.scale(column[row])))
+}
+
+// Homogeneous numerator of (screen[axis] - coordinate). A zero with positive
+// clip weight is exactly on the user's line, regardless of perspective.
+pub(super) fn line_level(
+    proj: &Proj,
+    axis: usize,
+    coordinate: f64,
+    world: [Interval; 4],
+) -> Interval {
+    let half = f64::from(proj.size[axis]) * 0.5;
+    let centre = Interval::point(f64::from(proj.origin[axis])).sub(Interval::point(-half));
+    centre
+        .sub(Interval::point(coordinate))
+        .mul(clip_coordinate(proj, world, 3))
+        .add(clip_coordinate(proj, world, axis).scale(if axis == 0 { half } else { -half }))
+}
+
 /// Positive clip weights make the projection of the rational patch a convex
 /// combination of the projected controls. Enclose each matrix product and sum,
 /// perspective division and viewport mapping before taking their coordinate hull.
@@ -115,17 +138,9 @@ pub(super) fn project_bounds(
         if world.iter().any(|v| !v.is_finite()) || world[3].lo < f64::MIN_POSITIVE {
             return Err("invalid Form surface projection coefficients".into());
         }
-        let clip = |row: [f64; 4]| {
-            world
-                .into_iter()
-                .zip(row)
-                .fold(Interval::ZERO, |sum, (v, coefficient)| {
-                    sum.add(v.scale(coefficient))
-                })
-        };
-        let cx = clip(proj.matrix.map(|[x, _, _, _]| x));
-        let cy = clip(proj.matrix.map(|[_, y, _, _]| y));
-        let cw = clip(proj.matrix.map(|[_, _, _, w]| w));
+        let cx = clip_coordinate(proj, world, 0);
+        let cy = clip_coordinate(proj, world, 1);
+        let cw = clip_coordinate(proj, world, 3);
         let near = world[3].scale(1e-9);
         if cw.hi <= near.lo {
             behind = true;

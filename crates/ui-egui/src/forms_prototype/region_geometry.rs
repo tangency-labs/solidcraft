@@ -442,6 +442,26 @@ impl Query {
             );
             return uncertain.map_or(Ok(false), Err);
         }
+        // A horizontal or vertical crossing can lie between every representable
+        // witness. Intersect eligible traces with that exact screen line first.
+        if self.region.crossing && self.region.lasso.is_empty() && (self.region.rect.width() == 0.0 || self.region.rect.height() == 0.0) {
+            let proj = super::curves::projection(&self.projection);
+            for face in &prepared {
+                self.check_running()?;
+                let hit = face.visible_line_crossing(&proj, &self.region, work, &mut |world, budget| {
+                    if self.stop.as_ref().is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                        return Err(native_face::QueryError::Cancelled);
+                    }
+                    self.visibility.box_visible(world, budget).map_err(native_face::QueryError::Callback)
+                });
+                match hit {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(error @ (native_face::QueryError::Cancelled | native_face::QueryError::Budget)) => return Err(error.to_string()),
+                    Err(error) => uncertain = Some(error.to_string()),
+                }
+            }
+        }
         let visibility = native_face::group_has_visible(
             &prepared,
             &self.projection,
@@ -783,6 +803,10 @@ mod tests {
         assert_eq!(body.face_count(), 2);
         let a = projection.to_screen(Vec3::new(-2.0, -2.0, 2.0)).unwrap();
         let b = projection.to_screen(Vec3::new(2.0, 2.0, 2.0)).unwrap();
+        // At the default isometric yaw these opposite XY corners project to a
+        // horizontal drag. Preserve both directions on the exact same endpoints.
+        assert_eq!(a.y, b.y);
+        assert!(a.x < b.x);
         for crossing in [false, true] {
             let mut region = crate::selection::BoxSel::from_drag(a.min(b), a.max(b));
             region.crossing = crossing;

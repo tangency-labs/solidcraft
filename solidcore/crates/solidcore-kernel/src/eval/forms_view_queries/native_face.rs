@@ -1034,6 +1034,86 @@ impl FaceVisibilitySearch<'_> {
     }
 }
 
+impl PreparedFace {
+    /// Prove that a linear native isoparametric curve intersects a screen-line
+    /// drag and that the full world enclosure of that intersection is visible.
+    /// An inconclusive candidate leaves the ordinary subdivision search available.
+    pub fn visible_line_crossing(
+        &self,
+        proj: &Proj,
+        region: &impl RegionBoundary,
+        remaining: &mut usize,
+        visible_box: &mut impl FnMut([[f64; 2]; 3], &mut usize) -> Result<bool>,
+    ) -> Result<bool> {
+        if !region.crossing() || region.vertices().len() != 0 {
+            return Ok(false);
+        }
+        let rect = region.rect_bounds();
+        let screen_axis = match (rect[0] == rect[2], rect[1] == rect[3]) {
+            (true, false) => 0,
+            (false, true) => 1,
+            _ => return Ok(false),
+        };
+        screen::validate(region, remaining)?;
+        self.qualify_join_bands(proj, region, remaining)?;
+        for tile in &self.tiles {
+            for axis in 0..2 {
+                spend(remaining, 1)?;
+                if tile.degree[axis] != 1 {
+                    continue;
+                }
+                spend(
+                    remaining,
+                    8 * tile.controls.len() * (tile.degree[1 - axis] + 2),
+                )?;
+                let mut local = [0.5; 2];
+                local[axis] = 0.0;
+                let a = enclosed_tile_value(tile, local)?;
+                local[axis] = 1.0;
+                let b = enclosed_tile_value(tile, local)?;
+                let level = |h| screen::line_level(proj, screen_axis, rect[screen_axis], h);
+                let (fa, fb) = (level(a), level(b));
+                if !((fa.hi < 0. && fb.lo > 0.) || (fb.hi < 0. && fa.lo > 0.)) {
+                    continue;
+                }
+                // The homogeneous numerator is affine in this parameter even
+                // for a rational surface and perspective camera. Opposite signs
+                // prove existence and enclose the unique zero at fa/(fa-fb).
+                let Some(t) = fa.div(fa.sub(fb)).intersect(Interval::UNIT) else {
+                    continue;
+                };
+                let pair = |a: Interval, b: Interval, t: Interval| a.add(t.mul(b.sub(a)));
+                let h = zip(a, b, |a, b| pair(a, b, t));
+                let Some(box_) = screen::project_bounds(proj, std::iter::once(h))? else {
+                    continue;
+                };
+                let other = 1 - screen_axis;
+                if box_[other] < rect[other] || box_[other + 2] > rect[other + 2] {
+                    continue;
+                }
+                let params = std::array::from_fn::<_, 2, _>(|i| {
+                    let [lo, hi] = tile.uv[i].map(Interval::point);
+                    pair(lo, hi, if i == axis { t } else { Interval::point(0.5) })
+                });
+                if params.iter().any(|r| !r.is_finite())
+                    || !self.trim_clear(params.map(Interval::pair), remaining)?
+                    || self.inside(params.map(Interval::midpoint), remaining)? != Some(true)
+                {
+                    continue;
+                }
+                let [x, y, z, w] = h;
+                let world = [x, y, z].map(|r| r.div(w));
+                if world.iter().all(|r| r.is_finite())
+                    && visible_box(world.map(Interval::pair), remaining)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 fn projected_bounds(controls: &[HPoint]) -> Result<[f64; 4]> {
     let mut result = [
         f64::INFINITY,
