@@ -103,7 +103,7 @@ fn compute_trace(
     prepared: Option<Arc<PreparedTrace>>,
     old: Vec<RegionMask>,
 ) -> TraceResult {
-    let prepared = prepared.or_else(|| PreparedTrace::new(c.bytes()).map(Arc::new));
+    let prepared = prepared.or_else(|| PreparedTrace::new(c.bytes(), c.orientation).map(Arc::new));
     let mut result = TraceResult { source: c.data.clone(), prepared, masks: Vec::new(), error: false };
     let Some(image) = result.prepared.as_ref() else {
         result.error = true;
@@ -853,7 +853,7 @@ mod tests {
     fn preview_reuses_other_masks_and_active_region_wins_overlaps_in_both_render_paths() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let p = placement.point(super::Vec2::new(20.0, 20.0));
         let q = placement.point(super::Vec2::new(60.0, 20.0));
@@ -902,7 +902,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.run("component.create", json!({"name": "Picture"})).unwrap();
         let c = colored_canvas(&mut h);
-        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let prepared = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let p = placement.point(super::Vec2::new(20.0, 20.0));
         let regions = vec![([p.x, p.y], 20.0)];
@@ -941,7 +941,7 @@ mod tests {
     fn completed_old_tolerance_is_not_mistaken_for_the_current_request() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let prepared = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let p = placement.point(super::Vec2::new(20.0, 20.0));
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
