@@ -1896,8 +1896,8 @@ impl SolidError {
     /// [`SolidError::upstream_status`] lists). Named on the variant and the reason without
     /// reading the status, and `upstream_status()` reads the status through it, so it is
     /// true exactly when `upstream_status()` is `Some`. Unlike
-    /// [`SolidError::is_operation_failure`] it is false for a phrase failure, the refused
-    /// blends and the reasons that never replaced a status. Callers that skip a call failing
+    /// [`SolidError::is_operation_failure`] it is false for a [`Reason::Failed`] phrase, the
+    /// refused blends and the causes that never replaced a status. Callers that skip a call failing
     /// this way use it (RFC 0024 step 2d). Both matches are exhaustive, so a new variant or
     /// reason is decided here.
     #[must_use]
@@ -3780,9 +3780,10 @@ mod tests {
 
     /// `is_failed_routine` names, without reading a status, the errors `upstream_status()`
     /// gave a status before it read it through the predicate: `Upstream`, and a `Failed`
-    /// whose reason replaced an `Upstream` site. One error per variant and per reason (for
-    /// a sweep, curve, offset and blend cause, one on each side of its own predicate), and
-    /// `upstream_status()` is the status exactly for those (RFC 0024 step 2d).
+    /// whose reason replaced an `Upstream` site. One error per variant and per reason (a
+    /// sweep, curve and offset cause on each side of its own predicate; every blend cause
+    /// replaced a status), and `upstream_status()` is the status exactly for those (RFC 0024
+    /// step 2d).
     #[test]
     fn a_failed_routine_is_what_upstream_status_reads() {
         use crate::blend::round_room::RoundRefusal;
@@ -3819,7 +3820,15 @@ mod tests {
             failed(datum::DatumFailure::ParallelPlanes.into()),
             failed(develop::DevelopFailure::NotExactClass.into()),
             failed(fill::FillFailure::NoTouchingLine.into()),
-            failed(teeth::TeethFailure::NotASpline.into()),
+            failed(
+                teeth::TeethFailure::OutOfRange {
+                    what: "module",
+                    value: -1.0,
+                    above: 0.0,
+                    up_to: 100.0,
+                }
+                .into(),
+            ),
             failed(threads::ThreadFailure::NotFinite { what: "diameter" }.into()),
             failed(Reason::FootPastDomainEnd {
                 support: 0,
@@ -3834,7 +3843,7 @@ mod tests {
             }),
             failed(sweep::SweepFailure::LoftEndAngle { end: 0, angle: 2.0 }.into()),
             failed(curve::CurveFailure::OffsetCurveOutsideModel.into()),
-            failed(offset::OffsetFailure::LaminaEdgeOtherSide.into()),
+            failed(offset::OffsetFailure::FacesApart { face }.into()),
             SolidError::FilletRefused {
                 operation: op,
                 code: SM_ERR,
