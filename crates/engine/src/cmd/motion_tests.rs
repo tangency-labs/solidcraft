@@ -3982,6 +3982,58 @@ fn saved_route_requires_exact_nested_paths_and_lists_round_trip_inputs() {
     assert_eq!(s.doc.cable_routes[0], before);
 }
 
+/// A component name does not name one of its top-level copies. A saved route must not
+/// attach to the first copy and mask that choice by showing the supplied world point.
+#[test]
+fn saved_route_requires_one_placement_for_a_component_name() {
+    let mut s = arm();
+    let copies = run(&mut s, "solid.pattern.rectangular", json!({"components": ["B"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 50}));
+    let copy = copies["occurrences"][0].as_u64().unwrap();
+    let name = s.occurrence_placement(&[copy]).unwrap().name;
+    let mut anchors = json!([
+        {"occurrence": [], "point": [0, 0, 0]},
+        {"occurrence": "B", "point": [50, 30, 5]}
+    ]);
+    let e = s.execute("route.create", &json!({"anchors": anchors})).unwrap_err().to_string();
+    assert!(e.contains("full occurrence path"), "{e}");
+    assert!(s.doc.cable_routes.is_empty());
+    // The old ad-hoc shorthand still means the first placement.
+    let ad_hoc =
+        |s: &mut Session, anchors: &Value| run(s, "route.check", json!({"anchors": anchors, "joint": "Turn", "from": 0, "to": 90, "samples": 2}));
+    let legacy = ad_hoc(&mut s, &anchors);
+    let first = occ(&s, "B");
+    anchors[1]["occurrence"] = json!([first]);
+    assert_eq!(legacy, ad_hoc(&mut s, &anchors));
+
+    anchors[1]["occurrence"] = json!([copy]);
+    let made = run(&mut s, "route.create", json!({"anchors": anchors}));
+    let route = &made["route"];
+    let before = s.doc.cable_routes[0].clone();
+    let undo = s.undo.len();
+    for selector in [json!(copy), json!(copy.to_string()), json!(name)] {
+        anchors[1]["occurrence"] = selector;
+        run(&mut s, "route.edit", json!({"route": route, "anchors": anchors}));
+        assert_eq!(s.doc.cable_routes[0], before);
+    }
+    anchors[1]["occurrence"] = json!("B");
+    let e = s.execute("route.edit", &json!({"route": route, "anchors": anchors})).unwrap_err().to_string();
+    assert!(e.contains("full occurrence path"), "{e}");
+    assert_eq!(s.doc.cable_routes[0], before);
+    assert_eq!(s.undo.len(), undo);
+
+    run(&mut s, "timeline.suppress", json!({"feature": copies["feature"], "suppressed": true}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["anchors"][1]["reason"], "path");
+    anchors[1]["occurrence"] = json!(copy);
+    let e = s.execute("route.edit", &json!({"route": route, "anchors": anchors})).unwrap_err().to_string();
+    assert!(e.contains("no active occurrence"), "{e}");
+    anchors[1]["occurrence"] = json!("B");
+    anchors[1]["point"] = json!([0, 30, 5]);
+    run(&mut s, "route.edit", json!({"route": route, "anchors": anchors}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["anchors"][1]["path"], json!([first]));
+}
+
 /// The world point is on the shown part, so capturing a pending move does not add its offset
 /// to an anchor a second time.
 #[test]

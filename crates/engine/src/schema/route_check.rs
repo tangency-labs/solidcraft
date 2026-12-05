@@ -40,7 +40,7 @@ pub(super) fn route_schema(_: &mut SchemaGenerator) -> Schema {
 
 fn anchor_occurrence_schema(generator: &mut SchemaGenerator) -> Schema {
     let mut schema = occurrence_schema(generator);
-    schema.insert("description".into(), json!("The occurrence's id or name (0 or \"root\": root), or its full occurrence path (up to 64 ids; [] is root). When saving an anchor, a shorthand occurrence with more than one placement needs its full path. An ad-hoc check uses the first placement."));
+    schema.insert("description".into(), json!("An occurrence or component id or name (0 or \"root\": root), or the full occurrence path (up to 64 ids; [] is root). When saving an anchor, the reference must resolve to one placement; use an occurrence id or full path to resolve ambiguity. An ad-hoc check uses the first placement."));
     schema
 }
 

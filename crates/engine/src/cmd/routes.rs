@@ -21,8 +21,8 @@ use super::route_check::{Bends, anchor_count, radius};
 pub(super) const CREATE_DOC: &str = "anchors: [{occurrence: id|name or occurrence path, point: [x,y,z] world point on it, \
      radius?: mm, round?: true}…] (2…64, in order along the route, as `route.check` takes them); name? (default: Route and the \
      first number no route has); od?: the cable's outside diameter (mm, above 0) → route (its id), name, anchors. Each anchor is \
-     resolved to the part as shown and kept in that part's local coordinates. If its occurrence has several placements, give the full \
-     occurrence path in `occurrence`. A rounded corner needs its own `radius`. A part under a linked source also keeps the source's \
+     resolved to the part as shown and kept in that part's local coordinates. A component name must select one placement. If an \
+     occurrence has several parent placements, give the full occurrence path. A rounded corner needs its own `radius`. A part under a linked source also keeps the source's \
      fingerprint, so a re-sourced link breaks the anchor instead of silently moving the point. One undo step";
 
 pub(super) const LIST_DOC: &str = "→ routes: [{route, name, od?, anchors: [{state: at, anchor, occurrence: name, path, at: [x,y,z] world, radius?, round} | \
@@ -121,28 +121,48 @@ fn route_index(s: &Session, key: &Value, cmd: &str) -> Result<usize> {
     .ok_or_else(|| bad(cmd, format!("no route `{key}`")))
 }
 
-/// A saved anchor needs one exact placement. Resolve the shorthand's occurrence the legacy
-/// way, but follow all its active parent placements, not just the first. Suppressed parents
-/// cannot add ambiguity, and a distinct occurrence id still selects one top-level copy.
+/// A saved anchor needs one exact placement. An occurrence reference selects that leaf
+/// under every placement of its parent. A component reference selects every placement of
+/// the component itself, not the first occurrence as in an ad-hoc check.
 fn exact_anchor_path(s: &Session, given: &Value, cmd: &str) -> Result<Vec<u64>> {
     if let Some(ids) = given.as_array() {
         return ids.iter().map(|v| v.as_u64().ok_or_else(|| bad(cmd, "an occurrence path lists occurrence ids"))).collect();
     }
-    let id = super::occurrence_id(s, Some(given), cmd)?;
-    if id == 0 {
+    let key = match given {
+        Value::Number(n) => n.to_string(),
+        Value::String(name) => name.clone(),
+        _ => return Err(bad(cmd, "an occurrence must be an id or a name")),
+    };
+    if key == "0" || key.eq_ignore_ascii_case("root") {
         return Ok(Vec::new());
     }
-    let occurrence = s.doc.active_occurrences().find(|o| o.id == id).ok_or_else(|| bad(cmd, "no active occurrence"))?;
-    if occurrence.parent == 0 {
-        return Ok(vec![id]);
+    let doc = &s.doc;
+    let id = key.parse::<u64>().ok().filter(|id| id.to_string() == key);
+    // A known id takes priority over names even if the occurrence is not active. Never
+    // redirect an explicit id to a namesake when the intended part is suppressed.
+    let occurrence = if id.is_some_and(|id| doc.occurrences.iter().any(|o| o.id == id)) {
+        Some(doc.active_occurrences().find(|o| Some(o.id) == id).ok_or_else(|| bad(cmd, "no active occurrence"))?)
+    } else if given.is_string() {
+        unique_reference(cmd, "occurrence", &key, doc.active_occurrences().filter(|o| o.name == key).map(|o| (o.id, o)))?
+    } else {
+        None
+    };
+    let (owner, leaf) = if let Some(o) = occurrence {
+        (o.parent, Some(o.id))
+    } else {
+        let component =
+            doc.resolve_component(&key).map_err(|e| bad(cmd, e.to_string()))?.ok_or_else(|| bad(cmd, format!("no occurrence `{key}`")))?;
+        (component, None)
+    };
+    if owner == 0 {
+        return Ok(leaf.into_iter().collect());
     }
-    let paths = s
-        .doc
-        .component_placement_paths(occurrence.parent)
+    let paths = doc
+        .component_placement_paths(owner)
         .ok_or_else(|| bad(cmd, "cannot establish a unique placement; give its full occurrence path in `occurrence`"))?;
     match paths.as_slice() {
         [] => Err(bad(cmd, "the occurrence has no placement in the design")),
-        [path] => Ok(path.iter().copied().chain([id]).collect()),
+        [path] => Ok(path.iter().copied().chain(leaf).collect()),
         _ => Err(bad(cmd, "the occurrence has multiple placements; give its full occurrence path in `occurrence`")),
     }
 }
