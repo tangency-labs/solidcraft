@@ -134,7 +134,6 @@ fn render_scanlines(
         request.camera.target,
         GeometryBudget::Fixed,
         false,
-        None,
     )?;
     let [fw, fh] = plan.sampled_size();
     let [width, height] = plan.output;
@@ -286,34 +285,26 @@ fn prepare_run(
     origin: Vec3,
     geometry_budget: GeometryBudget,
     layered_metallic: bool,
-    prepared: Option<FilmTraceInputs>,
+) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
+    let inputs = prepare_trace_inputs(
+        executor, scene, request, tile_request, options, plan, raw_only, cancel,
+        origin, geometry_budget, layered_metallic,
+    )?;
+    run_from_inputs(executor, scene.meshes.len(), request, options, plan, cancel, origin, inputs)
+}
+
+fn run_from_inputs(
+    executor: &Executor,
+    mesh_count: usize,
+    request: &ImageRequest,
+    options: JobOptions,
+    plan: FilmPlan,
+    cancel: &CancelToken,
+    origin: Vec3,
+    inputs: FilmTraceInputs,
 ) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
     let [tw, th] = plan.sampled_tile_size();
-    let FilmTraceInputs {
-        studio,
-        sun,
-        rgb,
-        glass,
-        geometry,
-        lights,
-        camera,
-        environment,
-    } = match prepared {
-        Some(inputs) => inputs,
-        None => prepare_trace_inputs(
-        executor,
-        scene,
-        request,
-        tile_request,
-        options,
-        plan,
-        raw_only,
-        cancel,
-        origin,
-        geometry_budget,
-        layered_metallic,
-        )?,
-    };
+    let FilmTraceInputs { studio, sun, rgb, glass, geometry, lights, camera, environment } = inputs;
     let textures = request
         .textures
         .as_deref()
@@ -321,7 +312,7 @@ fn prepare_run(
             textured::pack(
                 &executor.gpu,
                 maps,
-                scene.meshes.len(),
+                mesh_count,
                 origin,
                 cancel,
                 executor.workload.atlas_for(maps),
@@ -560,21 +551,20 @@ impl ImageExecutor for TiledExecutor {
         let (plan, tile, local_options) = Self::layout(&request, options)?;
         self.admit(&scene, &request, options)?;
         let origin = self.trace_origin(&request);
-        let (run, studio, sun, rgb, glass) = prepare_run(
-            &self.base,
-            &scene,
-            &request,
-            &tile,
-            local_options,
-            plan,
-            false,
-            &cancel,
-            origin,
-            self.geometry_budget,
-            self.layered_metallic,
-            prepared,
-        )?;
+        let inputs = match prepared {
+            Some(inputs) => inputs,
+            None => prepare_trace_inputs(
+                &self.base, &scene, &request, &tile, local_options, plan, false, &cancel,
+                origin, self.geometry_budget, self.layered_metallic,
+            )?,
+        };
+        let mesh_count = scene.meshes.len();
+        // Lowering owns all transport inputs. Atlas packing uses only body
+        // count, so source-only metadata/mesh ownership can retire now.
         drop(scene);
+        let (run, studio, sun, rgb, glass) = run_from_inputs(
+            &self.base, mesh_count, &request, local_options, plan, &cancel, origin, inputs,
+        )?;
         let display = Presentation {
             exposure_ev: options.exposure_ev,
             tone_map: options.tone_map,

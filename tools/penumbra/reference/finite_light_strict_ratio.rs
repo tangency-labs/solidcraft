@@ -74,6 +74,46 @@ mod tests {
     }
 
     #[test]
+    fn guarded_normalized_products_keep_extreme_source_order_and_scale() {
+        fn unit(sig: u32) -> u32 {
+            0x3f80_0000 | sig & 0x7f_ffff
+        }
+        fn represented(peak: f32, factor: f32, denominator: f32) -> (u32, i32) {
+            let (peak, pe) = normalized(peak.to_bits());
+            let (factor, fe) = normalized(factor.to_bits());
+            let (den, de) = normalized(denominator.to_bits());
+            let (product, product_e) =
+                normalized((f32::from_bits(unit(peak)) * f32::from_bits(unit(factor))).to_bits());
+            let (quotient, quotient_e) = normalized(strict_ratio(unit(product), unit(den)));
+            (quotient, pe + fe - de + product_e + quotient_e)
+        }
+        let recover = |(sig, exp): (u32, i32)| f64::from(sig) * 2.0_f64.powi(exp - 23);
+        let factor = f32::from_bits(1);
+        let den = 1e-12;
+        let small = recover(represented(0.125, factor, den));
+        let large = recover(represented(0.375, factor, den));
+        assert_eq!(0.125 * factor, 0.0);
+        assert!(small > 0.0 && large > small);
+        let scaled = (small / large) as f32;
+        // The intermediate normalized quotient is still binary32; the
+        // final guarded rescale may differ from fp64 by one float ULP.
+        assert!((scaled.to_bits() as i32 - (1.0_f32 / 3.0).to_bits() as i32).abs() <= 1);
+        // Both nearest adjacent f32 ratios map to the same exact fixture
+        // ticket interval after the reserved uniform support.
+        for value in [scaled, 1.0_f32 / 3.0] {
+            let lower = value.to_bits() & 0x7f_ffff | 0x80_0000;
+            let aligned = (lower + 2) >> 2;
+            let mass = (1 << 20)
+                + ((u64::from(aligned) * (7 << 21) + u64::from(aligned + 0x80_0000) / 2)
+                    / u64::from(aligned + 0x80_0000)) as u32;
+            assert_eq!(mass, 4_718_592);
+        }
+        let extreme = recover(represented(2.0, f32::MAX, 0.25));
+        assert_eq!(extreme, 8.0 * f64::from(f32::MAX));
+        assert!(extreme.is_finite() && extreme > f64::from(f32::MAX));
+    }
+
+    #[test]
     fn exact_subnormal_ties_and_exceptional_inputs() {
         let two = 2.0_f32.to_bits();
         for (a, out) in [

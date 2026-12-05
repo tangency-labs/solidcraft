@@ -59,6 +59,16 @@ def frame_source(base, value):
     return (base / value["path"]).resolve(), value["sha256"]
 
 
+def coverage_alignment(raw, reference):
+    # Normalize by visible coverage, not canvas area. An aligned empty
+    # background neither hides a missing object nor adds false disagreement.
+    union = np.sum(np.maximum(raw, reference), dtype=np.float64)
+    if union == 0:
+        return None
+    mismatch = np.sum(np.abs(raw - reference), dtype=np.float64)
+    return float(mismatch / union)
+
+
 def transition(previous, current, static_floor, motion_floor, skip=128):
     # For motion use the RGB projection along the reference change; a frozen
     # or lagged output cannot get a good score merely for being temporally flat.
@@ -233,6 +243,7 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16, *, provenanc
     sources = clip_sources(base, frames)
     provenance = capture_provenance(frames, sources, required=provenance_sha256 is not None)
     history = []
+    coverage_history = []
     previous = None
     witnessed_motion = False
     for i, (paths, hashes) in enumerate(sources):
@@ -247,6 +258,12 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16, *, provenanc
                 raise ValueError("RGB leaks into zero coverage")
         if not np.array_equal(current[0][1], current[1][1]):
             raise ValueError("candidate altered alpha")
+        coverage_error = coverage_alignment(current[0][1], current[2][1])
+        coverage_history.append({
+            "frame": i,
+            "visible_coverage_disagreement": coverage_error,
+            "coverage_pass": coverage_error is not None and coverage_error <= .02,
+        })
         if previous is not None and i not in cuts:
             m = transition(previous, current, static_floor, motion_floor)
             m["frame"] = i
@@ -278,7 +295,8 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16, *, provenanc
             witnessed_motion |= m["motion_pass"] is True
             history.append(m)
         previous = current
-    return {"accepted": witnessed_motion and all(m["static_pass"] and
+    return {"accepted": witnessed_motion and all(f["coverage_pass"] for f in coverage_history)
+            and all(m["static_pass"] and
                 m["motion_pass"] is not False and m["subtle_motion_pass"] is not False and
                 m["coverage_edge_pass"] is not False
                 for m in history),
@@ -287,6 +305,8 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16, *, provenanc
                 "pinned_producer_declarations" if provenance_sha256 is not None else
                 "unpinned_producer_declarations" if provenance else "absent"
             ),
+            "per_frame_coverage": coverage_history,
+            "max_visible_coverage_disagreement": .02,
             "transitions": history}
 
 

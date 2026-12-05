@@ -54,7 +54,7 @@ def shader(dot_trial="intrinsic", receipt_field="proxy", ratio_trial="native"):
         raise ValueError("production proxy dot expression changed")
     weights = weights.replace(intrinsic, DOT_TRIALS[dot_trial])
     ratio = ""
-    if ratio_trial == "strict":
+    if ratio_trial in {"strict", "scaled"}:
         original = "select(peak*e.v.x/max(e.u.w,geometry),peak*area/geometry,area>0.0)"
         if weights.count(original) != 1:
             raise ValueError("production proxy division changed")
@@ -62,6 +62,33 @@ def shader(dot_trial="intrinsic", receipt_field="proxy", ratio_trial="native"):
                                             "select(peak*e.v.x,peak*area,area>0.0),"
                                             "select(max(e.u.w,geometry),geometry,area>0.0))")
         ratio = Path(__file__).with_name("finite_light_strict_ratio.wgsl").read_text()
+    scaled_before = scaled_after = ""
+    if ratio_trial == "scaled":
+        ratio += Path(__file__).with_name("finite_light_scaled_proxy.wgsl").read_text()
+        scaled_before = "var unscaled: array<RatioBinary32,16>; var largest = RatioBinary32(0u, 0);"
+        scaled_after = """
+        for (var i = 0u; i < n; i++) {
+            proxy[i] = proxy_pack(proxy_same_scale(unscaled[i], largest));
+            /* SCALED DIAGNOSTIC */
+        }
+        """
+        needle = "proxy[i]=w;"
+        if weights.count(needle) != 1:
+            raise ValueError("production proxy assignment changed")
+        weights = weights.replace(needle, """
+            let peak_bits = max(proxy_nonnegative_bits(e.rgb.x),
+                max(proxy_nonnegative_bits(e.rgb.y),proxy_nonnegative_bits(e.rgb.z)));
+            let factor_bits = select(bitcast<u32>(e.v.x),bitcast<u32>(area),area>0.0);
+            let d = select(max(e.u.w,geometry),geometry,area>0.0);
+            let binary = proxy_product_ratio(peak_bits, factor_bits, d);
+            unscaled[i] = binary;
+            if binary.sig != 0u && binary.sig != 0xffffffffu &&
+               (largest.sig == 0u || binary.exp > largest.exp ||
+                (binary.exp == largest.exp && binary.sig > largest.sig)) {
+                largest = binary;
+            }
+            proxy[i]=w;
+        """)
     field = {
         "proxy": "w",
         "denominator": "select(max(e.u.w,geometry),geometry,area>0.0)",
@@ -72,6 +99,9 @@ def shader(dot_trial="intrinsic", receipt_field="proxy", ratio_trial="native"):
     if weights.count("proxy[i]=w;") != 1:
         raise ValueError("production proxy assignment changed")
     weights = weights.replace("proxy[i]=w;", f"proxy[i]=w; stage_value[i]={field};")
+    if ratio_trial == "scaled":
+        if receipt_field == "proxy":
+            scaled_after = scaled_after.replace("/* SCALED DIAGNOSTIC */", "stage_value[i]=proxy[i];")
     kernel = r"""
 struct ReplayStudio { lights: array<Light, 16> }
 struct Query { hit_and_transport: vec4<u32>, rig_and_count: vec4<u32> }
@@ -86,7 +116,9 @@ fn production_proxies(studio: ReplayStudio, hit: vec3<f32>, n: u32) -> ProxyRepl
     var total=0.0;
     var dominant=0u;
     var dominant_weight=0.0;
+    /* SCALE BEFORE */
     /* WEIGHTS */
+    /* SCALE AFTER */
     return ProxyReplay(proxy, stage_value);
 }
 @compute @workgroup_size(64)
@@ -118,7 +150,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 """
     tickets = Path(__file__).with_name("finite_light_tickets.wgsl").read_text()
-    return light + rng + "\n" + hashing + "\n" + tickets + ratio + kernel.replace("/* WEIGHTS */", weights)
+    return (light + rng + "\n" + hashing + "\n" + tickets + ratio + kernel.replace("/* WEIGHTS */", weights)
+        .replace("/* SCALE BEFORE */", scaled_before).replace("/* SCALE AFTER */", scaled_after))
 
 
 def vectors(path):
@@ -177,12 +210,12 @@ def exact_pick(bits, ticket):
     raise ValueError("valid ticket escaped its table")
 
 
-def check(queries, path, *, require_stress_parity=False):
+def check(queries, path, *, require_stress_parity=False, stress_proxy_ulp=0):
     raw = path.read_bytes()
     if len(raw) != len(queries) * RECEIPT.size:
         raise ValueError("bad receipt size")
     stats = {tier: dict(rows=0, rng=0, gpu_cdf=0, inverse=0, proxy_drift=0, source_drift=0,
-                            mass_drift=0, max_mass_delta=0)
+                            mass_drift=0, max_mass_delta=0, max_proxy_ulp=0, proxy_over_budget=0)
              for tier in ("ordinary", "stress")}
     for (tier, q, ref, expected_proxy), got in zip(queries, RECEIPT.iter_unpack(raw)):
         rec = stats[tier]
@@ -195,6 +228,9 @@ def check(queries, path, *, require_stress_parity=False):
         # WGSL division may differ by one representable binary32 value.
         rec["inverse"] += abs(got[7] - expected_inverse) > (1 if pick[1] else 0)
         rec["proxy_drift"] += actual != expected_proxy
+        max_ulp_delta = max(abs(a - b) for a, b in zip(actual, expected_proxy))
+        rec["max_proxy_ulp"] = max(rec["max_proxy_ulp"], max_ulp_delta)
+        rec["proxy_over_budget"] += max_ulp_delta > (stress_proxy_ulp if tier == "stress" else 0)
         rec["source_drift"] += got[2] != ref[2]
         rec["mass_drift"] += got[3] != ref[3]
         rec["max_mass_delta"] = max(rec["max_mass_delta"], abs(got[3] - ref[3]))
@@ -203,7 +239,7 @@ def check(queries, path, *, require_stress_parity=False):
     exact_arithmetic = not any(s["rng"] or s["gpu_cdf"] or s["inverse"] for s in stats.values())
     tiers = ("ordinary", "stress") if require_stress_parity else ("ordinary",)
     proxy_parity = not any(stats[tier][key] for tier in tiers
-                           for key in ("proxy_drift", "source_drift", "mass_drift"))
+                           for key in ("proxy_over_budget", "source_drift", "mass_drift"))
     return exact_arithmetic and proxy_parity
 
 
@@ -255,16 +291,18 @@ def main():
     parser.add_argument("target", type=Path)
     parser.add_argument("--require-stress-parity", action="store_true",
                         help="fail also on any GPU/CPU stress proxy or pick drift")
-    parser.add_argument("--ratio", choices=["native", "strict"], default="native")
+    parser.add_argument("--ratio", choices=["native", "strict", "scaled"], default="native")
     parser.add_argument("--proxy-dot", choices=DOT_TRIALS, default="intrinsic")
     parser.add_argument("--receipt-field", choices=["proxy", "denominator", "numerator"], default="proxy",
                         help="replace tail proxy bits with stage diagnostic bits; use the same setting to check")
+    parser.add_argument("--stress-proxy-ulp", type=int, choices=[0, 1], default=0,
+                        help="report but permit 1 ULP of stress proxy drift; selection and exact mass still must match")
     args = parser.parse_args()
     rigs, queries = vectors(args.vectors)
     if args.command == "check":
         if args.receipt_field != "proxy":
             return 0 if diagnose(rigs, queries, args.target, args.receipt_field, args.proxy_dot) else 1
-        return 0 if check(queries, args.target, require_stress_parity=args.require_stress_parity) else 1
+        return 0 if check(queries, args.target, require_stress_parity=args.require_stress_parity, stress_proxy_ulp=args.stress_proxy_ulp) else 1
     args.target.mkdir(parents=True, exist_ok=True)
     (args.target / "replay.wgsl").write_text(shader(args.proxy_dot, args.receipt_field, args.ratio))
     (args.target / "studios.bin").write_bytes(b"".join(raw for _, _, raw in rigs))

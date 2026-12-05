@@ -6,6 +6,26 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## 17:51 UTC review: chained crossing evidence and earlier allocation retirement
+
+| Priority | Checked and improved in this round | Still open |
+| --- | --- | --- |
+| 1. Authored optical handoff | **Chained Radeon and llvmpipe diagnostic:** reuse the 134 actual Opus V candidate pairs. The real ownership readback is checked against the exact CPU result, then bound to independent signed-forward distance for Beer attenuation. All 33 inside-support and 101 glass-first events match; maximum attenuation discrepancy below 1.76e-7 with explicit fixture extinction. | Ordinary intersect/shade still rejects before this path; GPU work was isolated and the host supplied the brackets. Integrate exact provenance and typed shading without scene admission changes. |
+| 2. Memory and staging | **Integrated:** free each copied CPU upload buffer directly after synchronous initialization, and drop the lowered Tiled source scene before packing the atlas/allocating GPU Run. The combined native suite returned all reserved credit and its eight EXR/PNG pairs match the previous variant on both adapters. | Measure real RSS and device peaks at dense scale. Serialized triangle/node bytes can stop overlapping later allocations; memory totals and acceptance limits remain unchanged. |
+| 3. Finite-light sampling | **Actual isolated replay:** scale input significands/exponents before range loss. Both adapters match the expected source, exact ticket mass, stable RNG and reciprocal gate across 250 ordinary + 250 stress rows each. Stress has 60 proxy rows differing by at most one ULP per adapter under the explicit bounded check. | General numerical and runtime performance/quality beyond these fixtures. Strict bit parity and production enable remain separate; no ordinary default change. |
+| 4. Layered materials | **CPU oracle:** stable projected substrate, real threshold at 127/128, ordered wear, retained dielectric IOR, and once-attenuated clearcoat shared by evaluation and sampling. Seven Rust tests and eight optional candidate Naga variants checked. | Actual combined coated/projected/weathered native images, multi-bounce and resource bounds. The optional weathered patch remains unapplied and does not widen admission. |
+| 5. HDRI | **Verified file reopen and native controls:** real new Session recovers embedded HDRI after source file removal, retaining saved identity/rotation/intensity and options under no-GPU preflight executors. The native staging refactor preserves all ten same-adapter HDRI differential images. | Actual interactive cold reopen, glossy HDRI MIS and workspace parity. These are separate file and render fixtures. |
+| 6. Temporal denoise | **Fixed stationary coverage blind spot:** compare raw/reference absolute alpha disagreement against their union visible area, independent of background size. Missing fixed regions refuse even when motion metrics otherwise pass. Archived 4K raw/filtered coverage remains exact. | Independent native reference on a short actual animated clip; no archived still is temporal proof. |
+| 7. Animation capture | **Bounded experiment:** the previously verified staged CPU PNG and typed captures still stand. An additional CPU EXR probe was stopped at its linker deadline without rendering; no false claim of EXR or new installed binary. | Use the proven scratch-owner route and a lean reproducible build to verify the Penumbra camera/light/geometry EXRs and sequence receipt. |
+| 8. Desktop UX | **Actual persisted-shot reopen beyond build.** Confirmed the real native saved document and embedded environment can be reopened in fresh sessions; neither the experimental UI nor desktop GPU preview was launched. | Run interactive opt-in Quick/Final and fallback before declaring desktop acceptance. |
+| 9. Opus V gate integration | **Concrete handoff plan:** existing parked-ray hooks, once-only typed claim, split hit/medium origin, separate geometric parameter vs physical distance, first qualify an absorber then explicit optical constants. Ordinary refusal stays intact. | Wire it into a qualification-only native trace/claim/shade loop with companion paths and failure-atomic controls; then the nine historical regions and actual full image. |
+| 10. Review graph and release | **Rechecked:** all 12 expected split drafts retain pinned heads and parent refs; clean merge mechanics is not CI. Verified changes go to the experimental umbrella. | Composed CI, desktop/Opus acceptance, migration and intentional readiness. No merge, default switch or release. |
+
+**453 focused tests passed; two skipped:** 73 Node, 248 boundary Python,
+45 Opus Python, 77 quality Python and 10 standalone Rust. Separate device
+replays, actual cold reopen, and native render pairs are not counted in
+that number. The original source model stays untouched.
+
 ## 17:44 UTC review: curved-ray evidence and desktop build
 
 | Priority | Checked and improved in this round | Still open |

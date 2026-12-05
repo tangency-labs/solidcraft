@@ -835,11 +835,16 @@ impl Run {
         let module =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wavefront proof"), source: wgpu::ShaderSource::Wgsl(source) });
         use wgpu::BufferUsages as B;
-        let init = |label, contents, usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let init = |label: &str, contents: &[u8], usage: B| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
         let empty = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+        // create_buffer_init writes into its mapped allocation before
+        // returning; these CPU staging vectors have no later reader.
         let params = init("camera", &camera, B::UNIFORM | B::COPY_DST);
+        drop(camera);
         let triangles = init("triangles", &geo, B::STORAGE);
+        drop(geo);
         let bvh = init("nodes", &node, B::STORAGE);
+        drop(node);
         let paths = empty("path states", u64::from(pixels) * PATH_BYTES, B::STORAGE);
         let q0 = empty("even queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
         let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
@@ -847,9 +852,12 @@ impl Run {
         let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC | B::COPY_DST);
         let readback = empty("readback", film_bytes, B::COPY_DST | B::MAP_READ);
         let lights = init("studio lights", &light_data, B::UNIFORM);
+        drop(light_data);
         let auxiliary = caustic_data.as_ref().map(|data| init("fixture caustic irradiance", data, B::STORAGE))
             .or_else(||texture_data.as_ref().map(|data|init("immutable planar textures",data,B::STORAGE)));
+        drop((caustic_data, texture_data));
         let hdr = hdr_data.as_ref().map(|data|init("immutable HDRI table",data,B::STORAGE));
+        drop(hdr_data);
         let entries: Vec<_> = (0..(8 + u32::from(auxiliary.is_some()) + u32::from(hdr.is_some())))
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,

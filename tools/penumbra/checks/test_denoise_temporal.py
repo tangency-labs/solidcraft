@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 
 from check_denoise_quality import digest, read
-from check_denoise_temporal import gate, read_pinned_frame, ROLES, MAX_MANIFEST_BYTES
+from check_denoise_temporal import coverage_alignment, gate, read_pinned_frame, ROLES, MAX_MANIFEST_BYTES
 from test_denoise_quality import exr
 
 
@@ -63,8 +63,13 @@ class TemporalTests(unittest.TestCase):
             if profile == "color":
                 d = np.array([-.10, .54, 0.], dtype=np.float32)
                 filtered[10:20, x:x+8] += d
+            if profile == "constant_coverage_mismatch":
+                alpha[20:30, 20:40] = .5
+                ref[20:30, 20:40] *= .5
             # Same raw and derivative alpha but no coverage match to reference.
-            input_alpha = self.alpha if profile == "incompatible" else alpha
+            input_alpha = self.alpha if profile in (
+                "incompatible", "constant_coverage_mismatch"
+            ) else alpha
             output_alpha = input_alpha.copy() if profile == "alpha" else input_alpha
             if profile == "alpha":
                 output_alpha[2, 4] = .9
@@ -155,6 +160,25 @@ class TemporalTests(unittest.TestCase):
         exr(path, rgb, self.alpha, colorInteropID="data")
         with self.assertRaisesRegex(ValueError, "declares non-color data"):
             read(path)
+
+    def test_constant_reference_mask_cannot_hide_a_visible_region(self):
+        r = gate(self.sequence("constant_coverage_mismatch"))
+        self.assertFalse(r["accepted"])
+        self.assertTrue(all(x["static_pass"] and x["motion_pass"]
+                            and x["coverage_edge_pass"] is None for x in r["transitions"]))
+        self.assertTrue(all(x["visible_coverage_disagreement"] > .06
+                            and not x["coverage_pass"] for x in r["per_frame_coverage"]))
+
+    def test_coverage_declared_empty_does_not_count_as_matched_evidence(self):
+        raw = np.zeros((300, 400), dtype=np.float32)
+        ref = raw.copy()
+        self.assertIsNone(coverage_alignment(raw, ref))
+        raw[6, 6] = 1
+        ref[7, 7] = 1
+        self.assertEqual(coverage_alignment(raw, ref), 1)
+        ref[6, 6] = 1
+        ref[7, 7] = 0
+        self.assertEqual(coverage_alignment(raw, ref), 0)
 
     def test_motion_preserved_while_flicker_falls(self):
         r = gate(self.sequence("preserved"))

@@ -1086,3 +1086,17 @@ quantization, without publishing any source geometry or claiming to have
 executed curved-glass native transport. The isolated compute gate handles
 the opaque-before-glass and glass-before-opaque decisions, not the actual
 live trace/shade integration. Admission and the original assets are unchanged.
+
+
+### Chained physical attenuation on the authored crossing fixture
+
+The isolated ownership readbacks from both Vulkan devices were checked
+against the exact authored-pair replay before constructing the attenuation
+dispatch. Each distance enclosure was keyed to the exact pending ray,
+and each subsequent receipt identifies its previous owner and destination
+facet. The visible branch counts are unchanged (33 opaque-first, 101
+glass-first). Signed-forward physical distance is distinct from the
+intersection parameter; no uncertain/omitted ray is forced into a
+branch. Declared fixture RGB extinction—not a new calibration of coating
+or conductor material—matched the independent Beer result to 1.76e-7.
+This is a chained diagnostic, not yet Penumbra's ordinary shader path.
