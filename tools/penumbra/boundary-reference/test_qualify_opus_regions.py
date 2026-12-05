@@ -87,6 +87,9 @@ class GateTests(unittest.TestCase):
         for key in ("scene_sha256","camera_lattice_sha256","build_sha256"):
             self.reject_modified("wrong scene",job=self.job|{key:"f"*64})
         self.reject_modified("wrong native",job=self.job|{"scale":2})
+        self.reject_modified("wrong native",job=self.job|{"frame":[7.0,8]})
+        self.reject_modified("tile is partial",shape=[3.0,3])
+        self.reject_modified("entire sample domain",pixel_sample_count=36.0)
         self.reject_modified("stale manifest",manifest_sha256="f"*64)
         self.reject_modified("lattice",origin=[1,0])
         self.reject_modified("Radeon",job=self.job|{"device":"llvmpipe Vulkan"})
@@ -107,6 +110,8 @@ class GateTests(unittest.TestCase):
             self.reject_modified(pattern,linear_sha256=hashlib.sha256(changed).hexdigest())
         path.write_bytes(raw[:-16])
         self.reject_modified("truncated")
+        path.write_bytes(raw + bytes(16))
+        self.reject_modified("truncated")
         self.reject_modified("filename",linear_buffer="../sample-0.bin")
 
     def test_failures_print_no_coordinates_names_or_file_paths(self):
@@ -126,7 +131,7 @@ class GateTests(unittest.TestCase):
             self.skipTest("OpenEXR/numpy not available")
         path=self.root/"full.exr"
         pixels={c:np.full((8,7),v,dtype=np.float32) for c,v in zip("RGBA",(.125,.25,.5,1))}
-        OpenEXR.File({"compression":OpenEXR.ZIP_COMPRESSION},pixels).write(str(path))
+        OpenEXR.File({"compression":OpenEXR.ZIP_COMPRESSION},dict(pixels)).write(str(path))
         receipt=dict(schema="penumbra-opus-v-master-v1",job=self.job,manifest_sha256=self.pin,
                      phase="Completed",tiles_completed=9,tile_sample_count=36,diagnostics=self.diags,
                      raw_exr="full.exr",raw_exr_sha256=gate.hash_file(path))
@@ -135,9 +140,18 @@ class GateTests(unittest.TestCase):
         self.assertTrue(result["raw_master_verified"])
         self.assertTrue(result["denoise_candidate_eligible"])
         self.assertFalse(result["user_delivery_permitted"])
+        with patch.object(gate, "MAX_MASTER_BYTES", 24):
+            with self.assertRaisesRegex(gate.Refused, "artifact size"):
+                gate.qualify(self.manifest,self.names,"master.json")
+        too_small = {channel: data[:-1] for channel,data in pixels.items()}
+        OpenEXR.File({"compression":OpenEXR.ZIP_COMPRESSION},too_small).write(str(path))
+        self.save("master.json",receipt|{"raw_exr_sha256":gate.hash_file(path)})
+        with self.assertRaisesRegex(gate.Refused, "wrong dimensions"):
+            gate.qualify(self.manifest,self.names,"master.json")
+        self.save("master.json",receipt)
         pixels["R"] = np.full((8,7),.125,dtype=np.float32)
         pixels["R"][7,6]=.75
-        OpenEXR.File({"compression":OpenEXR.ZIP_COMPRESSION},pixels).write(str(path))
+        OpenEXR.File({"compression":OpenEXR.ZIP_COMPRESSION},dict(pixels)).write(str(path))
         with self.assertRaisesRegex(gate.Refused,"altered raw master"):
             gate.qualify(self.manifest,self.names,"master.json")
         self.save("master.json",receipt|{"raw_exr_sha256":gate.hash_file(path)})

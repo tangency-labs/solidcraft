@@ -53,6 +53,8 @@ class Instrument(unittest.TestCase):
             self.source+"\nfn bad_size_reset(){atomicStore(&outgoing.size,0u); }\n",
             self.source.replace("array<OpticalVolume, 50>", "array<OpticalVolume, 49>"),
             self.source+"\nfn bad_optical_index(){ let q=camera.optical[0u]; }\n",
+            self.source.replace("let material=camera.optical[0].planes[2];",
+                                "let material=camera.optical[u32(a)].planes[2];"),
             self.source+"\nfn bad_node_index(){ let q=nodes[0u]; }\n",
             self.source+"\n@group(0) @binding(12) var<uniform> other:vec4<u32>;\n",
             self.source.replace("let i=incoming.ids[id.x];","let i=incoming.ids[id.x+1u];",1),

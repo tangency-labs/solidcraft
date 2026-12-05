@@ -19,6 +19,7 @@ FRAME = (7680, 4320)
 TILE = (256, 128)
 SAMPLES = 64
 REGIONS = 9
+MAX_MASTER_BYTES = 1 << 30
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}\Z")
 F32_RGBA = struct.Struct("<4f")
@@ -79,6 +80,15 @@ def grid(value):
     return x, y, min(TILE[0], FRAME[0]-x), min(TILE[1], FRAME[1]-y)
 
 
+def exact_int(value, expected):
+    return type(value) is int and value == expected
+
+
+def exact_dimensions(value, expected):
+    return (type(value) is list and len(value) == 2 and
+            all(exact_int(v, e) for v, e in zip(value, expected)))
+
+
 def expected_job(value):
     need(type(value) is dict and set(value) == {
         "build_sha256", "scene_sha256", "camera_lattice_sha256", "seed",
@@ -87,9 +97,9 @@ def expected_job(value):
     for key in ("build_sha256", "scene_sha256", "camera_lattice_sha256"):
         digest(value[key])
     need(type(value["seed"]) is int and 0 <= value["seed"] < 2**32, "invalid render seed")
-    need(type(value["samples"]) is type(value["scale"]) is int
-         and (value["frame"], value["tile"], value["samples"], value["scale"], value["sampling"])
-         == (list(FRAME), list(TILE), SAMPLES, 1, "uniform"), "wrong native 8K lattice or sampling")
+    need(exact_dimensions(value["frame"], FRAME) and exact_dimensions(value["tile"], TILE)
+         and exact_int(value["samples"], SAMPLES) and exact_int(value["scale"], 1)
+         and value["sampling"] == "uniform", "wrong native 8K lattice or sampling")
     need(type(value["device"]) is str and "RX 9070 XT" in value["device"]
          and "Vulkan" in value["device"] and not any(
              s in value["device"].lower() for s in ("software", "llvmpipe")),
@@ -116,12 +126,12 @@ def tiles(manifest_path, report_paths):
     root = manifest_path.resolve().parent
     census, census_sha = read_json(child(root, manifest.get("rejected_census")))
     need(census_sha == digest(manifest.get("rejected_census_sha256"))
-         and census.get("minimum_rejected_tiles") == REGIONS and census.get("export_permitted") is False
+         and exact_int(census.get("minimum_rejected_tiles"), REGIONS) and census.get("export_permitted") is False
          and type(census.get("receipt")) is dict and census["receipt"].get("phase") == "Failed",
          "original failed census is missing, altered or not a rejection")
     witnesses = census.get("witnesses")
     need(type(witnesses) is list and len(witnesses) == REGIONS
-         and all(type(w) is dict and w.get("samples") == SAMPLES for w in witnesses)
+         and all(type(w) is dict and exact_int(w.get("samples"), SAMPLES) for w in witnesses)
          and {grid(w.get("tile")) for w in witnesses} == wanted,
          "target regions do not exactly cover the original failed census")
     for report_path in report_paths:
@@ -134,17 +144,19 @@ def tiles(manifest_path, report_paths):
         need(key in wanted and key not in records, "foreign or duplicate tile")
         _, _, width, height = key
         pixels = width * height
-        need(report.get("shape") == [width, height] and report.get("pixel_format") == "linear-rgba32f-le",
+        need(exact_dimensions(report.get("shape"), (width, height)) and report.get("pixel_format") == "linear-rgba32f-le",
              "tile is partial or has wrong representation")
-        need(report.get("phase") == "Completed" and report.get("pixel_sample_count") == SAMPLES*pixels,
+        need(report.get("phase") == "Completed" and exact_int(report.get("pixel_sample_count"), SAMPLES*pixels),
              "tile did not complete its entire sample domain")
         ordinals = report.get("sample_ordinals")
         need(type(ordinals) is list and all(type(i) is int for i in ordinals)
              and ordinals == list(range(SAMPLES)), "skipped, repeated or selective sample ordinals")
         diagnostics(report.get("diagnostics"))
         raw_path = child(root, report.get("linear_buffer"))
-        need(raw_path.stat().st_size == pixels*F32_RGBA.size, "corrupt or truncated linear tile")
-        raw = raw_path.read_bytes()
+        expected_size = pixels * F32_RGBA.size
+        with raw_path.open("rb") as f:
+            raw = f.read(expected_size + 1)
+        need(len(raw) == expected_size, "corrupt or truncated linear tile")
         need(hashlib.sha256(raw).hexdigest() == digest(report.get("linear_sha256")), "altered linear tile")
         for r, g, b, a in F32_RGBA.iter_unpack(raw):
             need(all(0 <= v < math.inf for v in (r,g,b,a)) and a <= 1,
@@ -162,21 +174,35 @@ def verify_master(root, pin, job, records, name):
     need(expected_job(receipt.get("job")) == job and receipt.get("phase") == "Completed",
          "master did not complete with the qualified job")
     total = math.ceil(FRAME[0]/TILE[0]) * math.ceil(FRAME[1]/TILE[1])
-    need(receipt.get("tiles_completed") == total and receipt.get("tile_sample_count") == total*SAMPLES,
+    need(exact_int(receipt.get("tiles_completed"), total) and exact_int(receipt.get("tile_sample_count"), total*SAMPLES),
          "whole-frame ledger incomplete; a completed work counter alone is insufficient")
     diagnostics(receipt.get("diagnostics"))
     master = child(root, receipt.get("raw_exr"))
     master_sha = digest(receipt.get("raw_exr_sha256"))
+    need(0 < master.stat().st_size <= MAX_MASTER_BYTES, "raw master exceeds bounded artifact size")
     need(hash_file(master) == master_sha, "altered raw master")
-    # OpenEXR verifies the actual content, not just its header or the claimed dimensions.
     import OpenEXR
     import numpy as np
-    with OpenEXR.File(str(master), separate_channels=True) as image:
+
+    expected = [[0, 0], [FRAME[0]-1, FRAME[1]-1]]
+
+    def check_header(image):
         need(len(image.parts) == 1, "master must be a single EXR part")
-        header, channels = image.header(), image.channels()
-        expected = [[0, 0], [FRAME[0]-1, FRAME[1]-1]]
+        header = image.header()
+        need(header.get("type") == OpenEXR.scanlineimage, "master must be a flat scanline EXR")
         need(all(np.array_equal(header.get(k), expected) for k in ("dataWindow", "displayWindow")),
              "master displays or decodes at the wrong dimensions")
+        desc = header.get("channels", ())
+        need(len(desc) == 4 and {c.name for c in desc} == set("RGBA")
+             and all(c.xSampling == c.ySampling == 1 for c in desc), "master is not full-resolution RGBA")
+
+    limits = {"separate_channels": True, "num_threads": 1}
+    with OpenEXR.File(str(master), header_only=True, **limits) as probe:
+        check_header(probe)
+    # Independently verify decoded pixels, not just declared metadata.
+    with OpenEXR.File(str(master), **limits) as image:
+        check_header(image)
+        channels = image.channels()
         need(set(channels) == set("RGBA")
              and all(c.pixels.shape == (FRAME[1], FRAME[0]) and c.pixels.dtype == np.float32
                      and getattr(c, "xSampling", 1) == getattr(c, "ySampling", 1) == 1

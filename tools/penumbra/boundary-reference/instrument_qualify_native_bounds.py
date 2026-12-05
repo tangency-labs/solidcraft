@@ -15,10 +15,16 @@ def instrument(source, lane):
     # A new raw address in one of them must be reviewed, not silently left
     # outside the instrumentation. Other buffer families remain unqualified.
     for family,count in [(r"incoming\.ids",4),(r"outgoing\.ids",4),(r"nodes",1),
-                         (r"studio\.lights",5),(r"proxy",3),(r"triangles",7),
-                         (r"camera\.optical",48)]:
+                         (r"studio\.lights",5),(r"proxy",3),(r"triangles",7)]:
         if len(re.findall(r"\b"+family+r"\s*\[",source))!=count:
             raise ValueError("unrecognized native bounds index family")
+    # The rough conductor helper adds one fixed index-zero load. Treat
+    # literal slot zero separately from all data-dependent indices; a new
+    # dynamic read must never be accepted by increasing an aggregate count.
+    optical = re.findall(r"\bcamera\.optical\s*\[([^\]]+)\]", source)
+    if (len(optical) != 49 or optical.count("0") != 18 or
+            source.count("let material=camera.optical[0].planes[2];") != 1):
+        raise ValueError("unrecognized native bounds optical index family")
     if len(re.findall(r"\boutgoing\.size\b", source)) != 4:
         raise ValueError("unrecognized outgoing queue counter use")
     for shape in (r"\boptical\s*:\s*array<OpticalVolume,\s*50>",
