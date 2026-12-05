@@ -5045,21 +5045,25 @@ mod corners {
         assert_not_built(&err, WeldGap::ConvexNotProved);
     }
 
-    /// [`outside_leaning`] with the upright wall's outer face (the plane `y = 0`) written as a
-    /// B-spline surface (some exporters write every plane so), its first control point moved
-    /// `off` along the normal.
+    /// [`outside_leaning`] with the upright wall's outer face (the plane `y = 0`, whatever
+    /// surface the sweep made it) written as a B-spline surface (some exporters write every
+    /// plane so), its first control point moved `off` along the normal.
     fn outside_leaning_spline_wall(k: &mut Kernel, lean: f64, off: f64) -> Brep {
         use solidcore::nurbs::b_spline_curve::ControlPointForm;
         use solidcore::surface::surface::p2::SurfaceKind;
         use solidcore::surface::surface::Surface;
         let mut b = outside_leaning(k, lean);
         let faces: Vec<FaceId> = b.face_list().to_vec();
+        let mut bent = 0;
         for f in faces {
             let old = b.face(f).unwrap().surface.clone().unwrap();
-            let SurfaceKind::Plane(p) = old.kind() else {
-                continue;
+            // the swept walls are planes, extrusions or splines depending on the sweep
+            let mut spline = match old.kind() {
+                SurfaceKind::Plane(p) => p.base_with_nurb().unwrap().into_owned(),
+                SurfaceKind::SurfOfExtrusion(e) => e.base_with_nurb(k).unwrap().into_owned(),
+                SurfaceKind::BSpline(s) => s.clone(),
+                _ => continue,
             };
-            let mut spline = p.base_with_nurb().unwrap().into_owned();
             let net = spline.control_point_net().unwrap();
             let [p00, p01, p10, ..] = net.points[..] else {
                 panic!("a bilinear net");
@@ -5074,7 +5078,12 @@ mod corners {
             let mut new = Surface::from(spline);
             new.set_owner(old.owner());
             b.face_mut(f).unwrap().surface = Some(new);
+            bent += 1;
         }
+        assert_eq!(
+            bent, 1,
+            "the upright wall's outer face (y = 0) was not found"
+        );
         b
     }
 
