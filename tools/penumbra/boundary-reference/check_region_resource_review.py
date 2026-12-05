@@ -2,7 +2,7 @@
 
 Use `python check_region_resource_review.py REPO INVENTORY SHA256` for the
 4K/8K ladder. SHA256 must be authorized independently of INVENTORY. JSON schema:
-penumbra-capacity-inventory-v1; scope: synthetic or authored_opus; SHA-256
+penumbra-capacity-inventory-v1; scope: synthetic, authored_opus, or authored_cad; SHA-256
 build_sha256 and scene_sha256; integer bodies, triangles, vertices, faces,
 binding_bytes (negotiated device minimum), preparation_extra_bytes (texture,
 HDRI and other known charges); and boolean glass. Missing inputs are not
@@ -97,14 +97,16 @@ class FilmEnvelope:
                 "triangle_binding_upper":t*144, "node_binding_upper":t*2*32}
 
 
-def project_output_ladder(repo, inventory, trusted_pin):
-    """Project independent gates for 4K native, 8K native and true 2x 8K."""
+def project_output_ladder(repo, inventory, trusted_pin, *, geometry_policy="fixed"):
+    """Project independent 4K and 8K gates for one explicit host policy."""
+    if geometry_policy not in ("fixed", "device"):
+        raise gate.Refused("unknown geometry policy")
     case = pinned_json(inventory, trusted_pin, "capacity inventory")
     fields = {"schema", "scope", "build_sha256", "scene_sha256", "bodies",
               "triangles", "vertices", "faces", "glass", "binding_bytes",
               "preparation_extra_bytes"}
     if (set(case) != fields or case["schema"] != "penumbra-capacity-inventory-v1"
-            or case["scope"] not in ("synthetic", "authored_opus")):
+            or case["scope"] not in ("synthetic", "authored_opus", "authored_cad")):
         raise gate.Refused("unknown or incomplete capacity inventory")
     for key in ("build_sha256", "scene_sha256"):
         gate.digest(case[key])
@@ -116,12 +118,20 @@ def project_output_ladder(repo, inventory, trusted_pin):
     if not 0 < binding <= 256 * MIB:
         raise gate.Refused("invalid negotiated Tiled Final binding size")
     stride = verify_current_source(repo)
+    if geometry_policy == "device":
+        # Mirror the opt-in host's independent conservative upper bounds.
+        # The full feature/film byte estimator below still applies.
+        ceilings = dict(triangles=min(binding // 144, binding // 64, TILED_HOST_LIMIT // (164 + 488)),
+                        vertices=TILED_HOST_LIMIT // 48, faces=TILED_HOST_LIMIT // 256)
+    else:
+        ceilings = dict(triangles=TRIANGLE_LIMIT, vertices=3 * TRIANGLE_LIMIT, faces=TRIANGLE_LIMIT)
+
     def project(w,h,s):
         envelope = FilmEnvelope(w,h,s,case["triangles"],case["vertices"],case["faces"],case["glass"])
         b = envelope.bytes(stride,case["preparation_extra_bytes"],0)
         reasons = []
-        if not (0 < case["bodies"] <= 4096 and 0 < case["triangles"] <= TRIANGLE_LIMIT
-                and case["vertices"] <= 3 * TRIANGLE_LIMIT and case["faces"] <= TRIANGLE_LIMIT):
+        if not (0 < case["bodies"] <= 4096 and 0 < case["triangles"]
+                and all(case[k] <= ceiling for k, ceiling in ceilings.items())):
             reasons.append("geometry_count")
         if b["triangle_binding_upper"] > binding:
             reasons.append("triangle_binding")
@@ -155,7 +165,9 @@ def project_output_ladder(repo, inventory, trusted_pin):
                 "largest_16_9_output_within_projection": [16*lo,9*lo] if lo else None}
 
     return {"scope": case["scope"], "kind": "capacity_projection_with_raw_exr",
-            "limits": {"host_bytes": TILED_HOST_LIMIT, "binding_bytes": binding},
+            "geometry_policy": geometry_policy,
+            "limits": {"host_bytes": TILED_HOST_LIMIT, "binding_bytes": binding,
+                       "geometry_ceilings": ceilings},
             "rows": [project(*args) for args in LADDER],
             "projection_headroom": [find_headroom(scale) for scale in (1,2)],
             "native_execution_authorized": False, "render_qualified": False,
@@ -190,6 +202,10 @@ def verify_current_source(repo:Path):
         "const GEOMETRY_VERTEX_BYTES: u64 = 48;",
         "const GEOMETRY_FACE_BYTES: u64 = 256;",
         "const GEOMETRY_PREP_TRIANGLE_BYTES: u64 = 488;",
+        "binding / core::TRIANGLE_BYTES)",
+        ".min(binding / (2 * core::NODE_BYTES))",
+        ".min(memory / (GEOMETRY_TRIANGLE_BYTES + GEOMETRY_PREP_TRIANGLE_BYTES));",
+        "[triangles, memory / GEOMETRY_FACE_BYTES, memory / GEOMETRY_VERTEX_BYTES]",
         "triangles * GEOMETRY_TRIANGLE_BYTES + vertices * GEOMETRY_VERTEX_BYTES + faces * GEOMETRY_FACE_BYTES",
         "pixels * (240 + core::PATH_EXTRA_BYTES)",
         "(128 << 20) + triangles * 144 + (16 << 20)",
@@ -208,9 +224,11 @@ def main(argv=None):
     cli.add_argument("repo", type=Path)
     cli.add_argument("private_inventory", type=Path)
     cli.add_argument("trusted_sha256")
+    cli.add_argument("--geometry-policy", choices=["fixed", "device"], default="fixed")
     args = cli.parse_args(argv)
     try:
-        result = project_output_ladder(args.repo, args.private_inventory, args.trusted_sha256)
+        result = project_output_ladder(args.repo, args.private_inventory, args.trusted_sha256,
+                                       geometry_policy=args.geometry_policy)
     except (OSError, ValueError, TypeError):
         cli.exit(2, "Capacity projection refused; check input provenance, type and source limits.\n")
     print(json.dumps(result, indent=2, allow_nan=False))

@@ -136,6 +136,35 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(blocked["rows"][0]["modeled_additional_binding_bytes"],
                          144*case["triangles"] - 128*review.MIB)
 
+    def test_device_policy_tracks_negotiation_without_promoting_default(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        repo = Path(__file__).resolve().parents[3]
+        manifest = root / "capacity.json"
+        case = dict(schema="penumbra-capacity-inventory-v1", scope="authored_cad",
+                    build_sha256="b"*64, scene_sha256="c"*64, bodies=1072,
+                    triangles=1_320_000, vertices=3_960_000, faces=0, glass=False,
+                    binding_bytes=256*review.MIB, preparation_extra_bytes=0)
+
+        def project(**kwargs):
+            raw=json.dumps(case, sort_keys=True).encode()
+            manifest.write_bytes(raw)
+            return review.project_output_ladder(repo,manifest,hashlib.sha256(raw).hexdigest(),
+                                                **kwargs)
+        baseline = project()
+        device = project(geometry_policy="device")
+        self.assertIn("geometry_count", baseline["rows"][0]["projected_refusal_reasons"])
+        self.assertEqual(device["rows"][0]["projected_refusal_reasons"], [])
+        self.assertEqual(device["limits"]["geometry_ceilings"]["triangles"], 1_864_135)
+        self.assertFalse(device["native_execution_authorized"])
+        self.assertFalse(device["render_qualified"])
+        case["binding_bytes"] = 128*review.MIB
+        smaller = project(geometry_policy="device")
+        self.assertEqual(smaller["limits"]["geometry_ceilings"]["triangles"], 932_067)
+        self.assertIn("triangle_binding", smaller["rows"][0]["projected_refusal_reasons"])
+        self.assertIsNone(smaller["projection_headroom"][0]["largest_16_9_output_within_projection"])
+        with self.assertRaisesRegex(review.gate.Refused, "unknown geometry policy"):
+            project(geometry_policy="unbounded")
+
     def test_large_or_untrusted_region_manifest_refused_before_hashing_full_file(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         oversized = root/"large-manifest.json"
