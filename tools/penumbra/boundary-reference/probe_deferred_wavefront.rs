@@ -32,14 +32,40 @@ fn readback(
     Ok(slice.get_mapped_range()?.to_vec())
 }
 
+fn word(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
 fn main() -> Result<()> {
     let input = std::io::stdin();
     let mut input = input.lock();
     let output = std::io::stdout();
     let mut output = output.lock();
-    let mut initial = [0; 8016 + 144 + 32 + 8];
-    input.read_exact(&mut initial)?;
-    let armed = initial[8192] == 1;
+    let glass = std::env::args().nth(1).as_deref() == Some("--glass");
+    let mut camera_bytes = [0; 8016];
+    input.read_exact(&mut camera_bytes)?;
+    let width = word(&camera_bytes, 112);
+    let height = word(&camera_bytes, 116);
+    assert_eq!((width, height), (2, 1));
+    let mut shapes = [0; 8];
+    if glass {
+        input.read_exact(&mut shapes)?;
+    }
+    let (geo_len, node_len) = if glass {
+        let n = word(&shapes, 0) as usize;
+        let m = word(&shapes, 4) as usize;
+        assert!((1..=16).contains(&n) && (1..=2 * n).contains(&m));
+        (n * 144, m * 32)
+    } else {
+        (144, 32)
+    };
+    let mut geometry = vec![0; geo_len];
+    let mut tree = vec![0; node_len];
+    let mut flags = [0; 8];
+    input.read_exact(&mut geometry)?;
+    input.read_exact(&mut tree)?;
+    input.read_exact(&mut flags)?;
+    let armed = !glass && word(&flags, 0) == 1;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -66,16 +92,36 @@ fn main() -> Result<()> {
         .ok_or("missing aging mask boundary")?
         .0;
     // Keep the parked Ray in its original GPU buffer throughout the CPU round-trip.
+    let (source, fixture) = if glass {
+        let classify = "// PENUMBRA_DEFERRED_CLASSIFY";
+        assert_eq!(base.matches(classify).count(), 1);
+        let interval = include_str!("enclosed_triangle.wgsl")
+            .split_once("@compute @workgroup_size(64)")
+            .ok_or("missing interval helper boundary")?
+            .0
+            .lines()
+            .filter(|line| !line.starts_with("@group("))
+            .collect::<Vec<_>>()
+            .join("\n");
+        (
+            base.replace(classify, "if glass_wait(i,ray,h) { return; }"),
+            interval + "\n" + include_str!("deferred_glass_wavefront.wgsl"),
+        )
+    } else {
+        (
+            base.replace(marker, "if fixture_wait(i,ray) { return; }"),
+            include_str!("deferred_wavefront_fixture.wgsl").to_owned(),
+        )
+    };
     let source = [
-        base.replace(marker, "if fixture_wait(i,ray) { return; }")
-            .as_str(),
+        source.as_str(),
         include_str!("../../../crates/gpu/src/wavefront/closed_carrier_forward.wgsl"),
         include_str!("../../../crates/gpu/src/wavefront/smooth_interface.wgsl"),
         include_str!("../../../crates/gpu/src/wavefront/rough_interface.wgsl"),
         include_str!("../../../crates/gpu/src/wavefront/hdr_stub.wgsl"),
         masks,
         include_str!("../../../crates/gpu/src/wavefront/aging_wavefront.wgsl"),
-        include_str!("deferred_wavefront_fixture.wgsl"),
+        fixture.as_str(),
     ]
     .join("\n");
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -123,7 +169,11 @@ fn main() -> Result<()> {
     let [primary, intersect, resume, shade, shadow, sum] = [
         "primary",
         "intersect",
-        "resume_fixture",
+        if glass {
+            "resume_glass"
+        } else {
+            "resume_fixture"
+        },
         "shade",
         "shadow",
         "accumulate",
@@ -139,14 +189,14 @@ fn main() -> Result<()> {
             usage,
         })
     };
-    let mut ctl = [0; 48];
-    ctl[..8].copy_from_slice(&initial[8192..]);
-    let camera = create(&initial[..8016], B::UNIFORM);
-    let triangles = create(&initial[8016..8160], B::STORAGE);
-    let nodes = create(&initial[8160..8192], B::STORAGE);
+    let mut ctl = vec![0; if glass { 144 } else { 48 }];
+    ctl[..8].copy_from_slice(&flags);
+    let camera = create(&camera_bytes, B::UNIFORM);
+    let triangles = create(&geometry, B::STORAGE);
+    let nodes = create(&tree, B::STORAGE);
     let paths = create(&[0; 352], B::STORAGE | B::COPY_SRC);
     let q0 = create(&[0; 12], B::STORAGE | B::COPY_DST);
-    let q1 = create(&[0; 12], B::STORAGE);
+    let q1 = create(&[0; 12], B::STORAGE | B::COPY_DST);
     let film = create(&[0; 32], B::STORAGE | B::COPY_SRC);
     let lights = create(&[0; 9744], B::UNIFORM);
     let deferred = create(&ctl, B::STORAGE | B::COPY_SRC | B::COPY_DST);
@@ -180,6 +230,58 @@ fn main() -> Result<()> {
         }
         queue.submit([encoder.finish()]);
     };
+    if glass {
+        let capacity = word(&flags, 0);
+        assert!(capacity == 1 || capacity == 2);
+        dispatch(&even, &[&primary]);
+        for bounce in 0..3 {
+            let epoch = (9000u32 + bounce).to_le_bytes();
+            ctl.fill(0);
+            ctl[..4].copy_from_slice(&epoch);
+            ctl[4..8].copy_from_slice(&capacity.to_le_bytes());
+            queue.write_buffer(&deferred, 0, &ctl);
+            let (bind, outgoing) = if bounce % 2 == 0 {
+                (&even, &q1)
+            } else {
+                (&odd, &q0)
+            };
+            queue.write_buffer(outgoing, 0, &[0; 4]);
+            dispatch(bind, &[&intersect]);
+            let receipt = readback(&device, &queue, &deferred, 80)?;
+            let waiting = [16, 48].map(|i| word(&receipt, i) == 1);
+            output.write_all(&receipt)?;
+            output.write_all(&readback(&device, &queue, &paths, 352)?)?;
+            output.flush()?;
+            if word(&receipt, 8) != 0 {
+                output.write_all(&readback(&device, &queue, &film, 32)?)?;
+                return Ok(());
+            }
+            if waiting.iter().any(|&active| active) {
+                let mut answers = [0; 64];
+                input.read_exact(&mut answers)?;
+                queue.write_buffer(&deferred, 80, &answers);
+                dispatch(bind, &[&resume]);
+                let result = readback(&device, &queue, &deferred, 80)?;
+                output.write_all(&result)?;
+                output.flush()?;
+                if ![16, 48]
+                    .into_iter()
+                    .zip(waiting)
+                    .all(|(offset, was_waiting)| {
+                        word(&result, offset) == if was_waiting { 2 } else { 0 }
+                    })
+                {
+                    output.write_all(&readback(&device, &queue, &paths, 352)?)?;
+                    output.write_all(&readback(&device, &queue, &film, 32)?)?;
+                    return Ok(());
+                }
+            }
+            dispatch(bind, &[&shade, &shadow]);
+        }
+        dispatch(&even, &[&sum]);
+        output.write_all(&readback(&device, &queue, &film, 32)?)?;
+        return Ok(());
+    }
     dispatch(&even, &[&primary, &intersect]);
     if armed {
         let observed = readback(&device, &queue, &deferred, 48)?;

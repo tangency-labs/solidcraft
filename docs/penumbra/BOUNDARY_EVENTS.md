@@ -1249,3 +1249,42 @@ the workspace's built `wgpu` and `pollster` libraries (edition 2024), then
 pass the executable to `run_deferred_wavefront.py` (Python with NumPy).
 Set `PEN_TEST_REQUIRE_SOFTWARE=1` and select the llvmpipe Vulkan ICD for
 the software check; the hardware check explicitly requires RX 9070 XT.
+
+### Automatically deferred closed-mesh exits
+
+The next qualification uses the actual WGSL primary, intersection, shade,
+shadow, and accumulation stages, with a test-only hook after traversal.
+Two paths enter an oriented closed glass mesh through the regular shader.
+A bounded interval tests each *nominal* interior exit; it parks a path when
+its travel cannot be proved rather than inferring a miss. This is not a
+complete native candidate classifier: it does not prove that the fast
+nominal path wins over all possible alternatives in a production scene.
+
+For a parked path, the host replays the camera-to-source prefix over the
+same immutable, completely certified packed BVH and uses the observed
+post-shade direction. The exact ray must leave the occupied medium through
+a unique oriented boundary. A GPU reply is bound to the paused slot's
+epoch, global pixel, sample, previous face, and medium. A bad reply or
+capacity overflow releases no path. Real shading runs only after the
+whole batch has been accepted.
+
+On RX 9070 XT and forced llvmpipe the thick glass control did not defer.
+The two exits through the 2^-22 mm closed mesh deferred without a selected
+pixel list and produced the same linear RGB/alpha bitwise as the thick
+control at matched Beer optical depth. Reversing the packed triangles
+preserved the result. A stale reply in the second slot, a wrong source
+face, crossed replies, and a one-slot capacity limit could not commit
+a partial pass. This uses synthetic axis-aligned geometry and a strict
+scalar hit lane; it is not a statement about normal material thickness,
+mixed contacts or arbitrary refraction.
+
+On the retained real Opus V history set, packed-BVH replay re-attested all
+92 direction-driven first events across 19 paths: 22 entries, 21 exits and
+49 opaque events. The next reported event in the 19 targeted chains is
+opaque. All 21 glass exits require a corrected source origin; maximum
+native anchor error was 0.000303865136 mm. The exact origins can be enclosed
+by split binary32 high/low words plus a residual no larger than
+4.431300e-13 mm in this set. This is CPU evidence; none of those 21 exits
+was sent down the scalar test lane as if its origin were exactly owned.
+The absence of exact anchor transport and mixed contact shading in the
+production dispatcher still blocks a full Opus V render.

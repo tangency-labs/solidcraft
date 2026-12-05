@@ -353,3 +353,19 @@ neighboring path. Five wrong replies leave the ray and film untouched. This
 closes synthetic exterior shader re-entry only; the app's normal work queue
 is unchanged, and automatic interval-driven dispatch, inside-glass replay,
 all Opus V regions and the final render are still open.
+
+### Automatically deferred glass-exit qualification
+
+A bounded two-path native control now detects uncertain travel from inside
+a closed glass mesh, verifies the source history and exit over the exact
+packed BVH, and resumes real shade with Beer attenuation. Linear
+RGBA matches the thick, no-defer control bitwise on Radeon and llvmpipe;
+reversed packing, malformed-batch atomicity and overflow were tested.
+The ordinary app does not select this qualification path.
+
+A separate real Opus V packed-BVH replay re-attested 92 events across 19
+recorded paths. All 21 glass exits in those histories require correction
+to the native source origin. The CPU can enclose those anchors with split
+words and an explicit residual. The remaining production gate is to carry
+that bound through native rays and shade, not to round or silently widen
+it. This block does not qualify the 8K image.

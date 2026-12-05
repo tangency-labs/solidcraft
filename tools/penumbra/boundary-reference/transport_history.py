@@ -35,13 +35,47 @@ class History:
 
 
 def replay(incident, steps, inventory, revision, *, certified_bonds=frozenset()):
-    if not isinstance(incident, Ray):
-        raise TypeError("expected an exact incident ray")
-    steps, inventory = tuple(steps), tuple(inventory)
-    if not steps or not inventory:
-        raise ValueError("missing recorded steps or retained inventory")
+    inventory = tuple(inventory)
+    if not inventory:
+        raise ValueError("missing retained inventory")
     if len({t.primitive for t in inventory}) != len(inventory):
         raise Unresolved("duplicate primitive in retained inventory")
+
+    def first(ray, carry):
+        if carry is not None:
+            return carry.first_event(inventory, revision, certified_bonds)
+        event = classify(ray, [intersection(ray, t) for t in inventory],
+                         certified_bonds=certified_bonds)
+        if event is not None and not event.hits[0].t:
+            raise Unresolved("initial ray touches an unowned boundary")
+        return event
+
+    return _replay(incident, steps, revision, first)
+
+
+def replay_packed(incident, steps, snapshot, *, candidate_limit=8192):
+    """Prove a captured prefix over the complete packed BVH, not face hints.
+
+    Finite capacity is per incident query. Refusal preserves only the
+    already-proved prefix; it never becomes a miss or authorizes a suffix.
+    """
+    from certified_bvh import CertifiedBvh
+    if not isinstance(snapshot, CertifiedBvh):
+        raise TypeError("expected certified immutable packed geometry")
+
+    def first(ray, carry):
+        return snapshot.first_event(ray, continuation=carry,
+                                    max_candidates=candidate_limit).event
+
+    return _replay(incident, steps, snapshot.revision, first)
+
+
+def _replay(incident, steps, revision, first):
+    if not isinstance(incident, Ray):
+        raise TypeError("expected an exact incident ray")
+    steps = tuple(steps)
+    if not steps:
+        raise ValueError("missing recorded steps")
     if any(not isinstance(s, Step) for s in steps) or any(s.branch is None for s in steps[:-1]):
         raise ValueError("only the final step may stop at its hit")
     carry = None
@@ -49,13 +83,7 @@ def replay(incident, steps, inventory, revision, *, certified_bonds=frozenset())
     committed = []
     for i, step in enumerate(steps):
         try:
-            if carry is None:
-                event = classify(incident, [intersection(incident, t) for t in inventory],
-                                 certified_bonds=certified_bonds)
-                if event is not None and not event.hits[0].t:
-                    raise Unresolved("initial ray touches an unowned boundary")
-            else:
-                event = carry.first_event(inventory, revision, certified_bonds)
+            event = first(ray, carry)
             if event is None:
                 raise Unresolved("recorded hit is an exact miss")
             if tuple(h.triangle.primitive for h in event.hits) != step.expected_facets:

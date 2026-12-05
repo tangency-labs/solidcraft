@@ -834,6 +834,7 @@ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
     // PENUMBRA_DEFERRED_INTERSECT
     let low=ray.transport_low.xyz;
     let h=trace(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low);
+    // PENUMBRA_DEFERRED_CLASSIFY
     rays[i]=install_intersection(ray,h);
 }
 // Compensated F32 pairs for reconstructing a rounded-outside hit on a
