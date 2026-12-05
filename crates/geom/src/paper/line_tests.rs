@@ -62,3 +62,16 @@ fn a_line_group_is_saved_by_its_wide_line() {
     }
     assert_eq!(LineGroup::default(), LineGroup::DEFAULT);
 }
+
+/// ASME/US paper sizes default to line group 0.7 (0.7 / 0.35 mm, ASME Y14.2-2014 §3.1), while
+/// ISO 216 A-series and custom sheets stay on 0.5 (0.5 / 0.25 mm).
+#[test]
+fn default_line_group_follows_sheet_standard() {
+    for paper in PaperSize::ALL {
+        let is_iso = matches!(paper, PaperSize::A0 | PaperSize::A1 | PaperSize::A2 | PaperSize::A3 | PaperSize::A4 | PaperSize::A5);
+        let want = if is_iso { LineGroup::Mm0_5 } else { LineGroup::Mm0_7 };
+        assert_eq!(LineGroup::default_for(SheetSize::Standard(paper)), want, "{paper:?}");
+    }
+    assert_eq!(LineGroup::default_for(SheetSize::Custom { sides_mm: [300.0, 200.0] }), LineGroup::Mm0_5);
+    assert_eq!((LineKind::Visible.width_mm(LineGroup::ASME_DEFAULT), LineKind::Centre.width_mm(LineGroup::ASME_DEFAULT)), (0.7, 0.35));
+}

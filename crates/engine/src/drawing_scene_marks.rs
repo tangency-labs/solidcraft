@@ -9,6 +9,7 @@ use solidcraft_doc::drawing::auto_marks::{CircularEdge, MAX_GROUP_EDGES, MarkCan
 use solidcraft_doc::drawing::view::ResolvedView;
 use solidcraft_feature_drawing::drawing_centre_mark;
 use solidcraft_geom::drawing_view::ViewFrame;
+use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 
@@ -17,9 +18,12 @@ use crate::drawing_view::{self, ShownSet, Unmeasured};
 use crate::params::bad;
 use crate::{Result, Session};
 
-// Paper millimetres, independent of view scale. A future drawing style owns these choices.
-const WIDTH_MM: f64 = 0.18;
+// Paper millimetres, independent of view scale.
 const AUTO_OVERSHOOT_MM: f64 = 2.0;
+
+fn view_line_group(drawing: &Drawing, view: u64) -> LineGroup {
+    drawing.resolve_view(view).map_or(drawing.line_group, |resolved| resolved.line_group.value)
+}
 fn apart_why(apart: &str) -> String {
     format!("not supported yet: automatic centre marks on {apart}")
 }
@@ -70,7 +74,8 @@ pub(super) fn groups(
                 (Some((frame, at)), Ok(found)) => match found.get(i) {
                     Some(found) => match (found.centre, found.radius_mm) {
                         (Some(centre), Some(radius)) => {
-                            group(mark.id, frame.to_paper(centre) + *at, radius * frame.scale().factor(), mark.overshoot_mm)
+                            let line_group = view_line_group(drawing, mark.view);
+                            group(mark.id, frame.to_paper(centre) + *at, radius * frame.scale().factor(), mark.overshoot_mm, line_group)
                                 .map_err(|e| e.to_string())
                         }
                         _ => Err(missing(found.status.clone())),
@@ -95,8 +100,9 @@ pub(super) fn groups(
                 (Some((frame, at)), Ok(found)) => match found.get(i) {
                     Some(found) => match found.points {
                         Some(points) => {
+                            let line_group = view_line_group(drawing, line.view);
                             drawing_centre_mark::centre_line(frame.to_paper(points[0]) + *at, frame.to_paper(points[1]) + *at, line.overshoot_mm)
-                                .map(|segment| Group { object: line.id, kind: ObjectKind::CentreLine, items: vec![stroke(segment)] })
+                                .map(|segment| Group { object: line.id, kind: ObjectKind::CentreLine, items: vec![stroke(segment, line_group)] })
                                 .map_err(|e| e.to_string())
                         }
                         None => Err(missing(found.status.clone())),
@@ -154,7 +160,7 @@ pub(super) fn groups(
                 })
                 .map(|mark| {
                     let centre = frame.to_paper(view.basis.to_world(mark.center)) + *at;
-                    let result = group(*id, centre, mark.radius * frame.scale().factor(), AUTO_OVERSHOOT_MM);
+                    let result = group(*id, centre, mark.radius * frame.scale().factor(), AUTO_OVERSHOOT_MM, view.line_group.value);
                     automatic(*id, result.map_err(|e| e.to_string()))
                 })
                 .collect())
@@ -249,20 +255,23 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
 }
 
 /// The common paper construction for manual marks and later automatic marks.
-pub(super) fn group(id: u64, centre: Vec2, radius: f64, overshoot: f64) -> Result<Group> {
+pub(super) fn group(id: u64, centre: Vec2, radius: f64, overshoot: f64, line_group: LineGroup) -> Result<Group> {
     let lines = drawing_centre_mark::strokes(centre, radius, overshoot).map_err(|e| bad(CMD, e.to_string()))?;
-    let items = lines.into_iter().map(stroke).collect();
+    let items = lines.into_iter().map(|line| stroke(line, line_group)).collect();
     Ok(Group { object: id, kind: ObjectKind::CentreMark, items })
 }
 
-fn stroke(line: solidcore_record::Seg2) -> Item {
+fn stroke(line: solidcore_record::Seg2, line_group: LineGroup) -> Item {
     let (a, b) = (line.start(), line.end());
     let length = solidcraft_feature_drawing::ops::paper_gaps::straight_length([a.x, a.y], [b.x, b.y]);
-    let long = 3.6;
-    let lengths_mm = vec![long, 0.54, 0.18, 0.54];
+    let d = LineKind::Centre.width_mm(line_group);
+    let long = 20.0 * d;
+    let lengths_mm = vec![long, 3.0 * d, d, 3.0 * d];
     let period = lengths_mm.iter().sum();
     let phase_mm = (long / 2.0 - length / 2.0).rem_euclid(period);
-    Item::Stroke { path: vec![line], closed: false, width_mm: WIDTH_MM, pattern: Some(Dashes { lengths_mm, phase_mm }) }
+    // rem_euclid can round up to the period itself, which a pattern's phase never reaches.
+    let phase_mm = if phase_mm < period { phase_mm } else { 0.0 };
+    Item::Stroke { path: vec![line], closed: false, width_mm: d, pattern: Some(Dashes { lengths_mm, phase_mm }) }
 }
 
 /// Apply the same sheet obstacles to manual and automatic centre strokes at assembly time.

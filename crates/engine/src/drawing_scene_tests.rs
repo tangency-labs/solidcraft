@@ -4742,7 +4742,7 @@ fn manual_centre_mark_is_shared_by_one_shot_and_cached_scenes() {
         assert!((path[0].length() - 10.0).abs() < 1e-6);
         let pattern = pattern.as_ref().unwrap();
         let middle = (pattern.phase_mm + path[0].length() / 2.0).rem_euclid(pattern.lengths_mm.iter().sum());
-        assert!((middle - 1.8).abs() < 1e-6);
+        assert!((middle - 2.5).abs() < 1e-6);
     }
     let exported = run(&mut s, "drawing.export", json!({"sheet": ids::encode(sheet)}));
     assert!(exported["svg"].as_str().unwrap().contains("stroke-dasharray="));
@@ -4888,6 +4888,63 @@ fn centre_annotations_coexist_with_dimensions_and_title_block() {
     assert_eq!(group_of(&edited_dimension.scene, dimension), group_of(&edited_line.scene, dimension));
     assert_eq!(edited_dimension.dimensions, edited_line.dimensions);
     assert_eq!(bytes(&edited_line.scene), bytes(&built(&s, sheet).scene));
+}
+
+/// Manual centre marks, manual centre lines and automatic centre marks take their stroke width and
+/// dash proportions from their view's resolved `LineGroup` (`LineKind::Centre.width_mm`, ASME
+/// Y14.2-2014 §3.1 Table 2 and ISO 128-20), matching thin dimension lines across drawing, sheet
+/// and view overrides in both one-shot and cached scenes.
+#[test]
+fn centre_marks_and_lines_follow_view_line_group() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 6, "height": 52, "base": [40, -1, 10], "axis": "Y", "operation": "cut", "targets": ["Block"], "name": "Hole"}),
+    );
+    let state = s.model.state();
+    let mesh = state.body("Block").unwrap().mesh();
+    let centre = solidcore_record::Vec3::new(40.0, 0.0, 10.0);
+    let edge = mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    let mark =
+        run(&mut s, "drawing.center_mark.add", json!({"view": ids::encode(front), "edge": {"body": "Block", "index": edge}, "overshoot_mm": 2.0}));
+    let mark_id = ids::decode(mark["mark"].as_str().unwrap()).unwrap();
+    let line = run(&mut s, "drawing.center_line.add", json!({"view": ids::encode(front), "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2.0}));
+    let line_id = ids::decode(line["line"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
+    let check = |s: &mut Session, expected: LineGroup| {
+        let want = LineKind::Centre.width_mm(expected);
+        let want_pattern = [20.0 * want, 3.0 * want, want, 3.0 * want];
+        let once = built(s, sheet).scene;
+        let cached = settled(s, sheet).scene;
+        assert_eq!(bytes(&once), bytes(&cached));
+        for scene in [&once, &cached] {
+            let manual_mark = scene.groups.iter().find(|g| g.kind == ObjectKind::CentreMark && g.object == mark_id).unwrap();
+            let manual_line = scene.groups.iter().find(|g| g.kind == ObjectKind::CentreLine && g.object == line_id).unwrap();
+            let auto_marks = automatic_scene_groups(scene, front);
+            assert_eq!(auto_marks.len(), 1);
+            for group in [manual_mark, manual_line, &auto_marks[0]] {
+                assert!(!group.items.is_empty());
+                for item in &group.items {
+                    let Item::Stroke { width_mm, pattern: Some(pattern), .. } = item else { panic!("expected dashed stroke: {item:?}") };
+                    assert_eq!(*width_mm, want, "{expected:?} {:?}", group.kind);
+                    assert_eq!(pattern.lengths_mm.len(), 4);
+                    for (got, want_len) in pattern.lengths_mm.iter().zip(want_pattern) {
+                        assert!((got - want_len).abs() < 1e-12, "{expected:?}: {got} vs {want_len}");
+                    }
+                }
+            }
+        }
+    };
+    check(&mut s, LineGroup::Mm0_5);
+    run(&mut s, "drawing.set", json!({"line_group": "0.7"}));
+    check(&mut s, LineGroup::Mm0_7);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "line_group": "1"}));
+    check(&mut s, LineGroup::Mm1);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.35"}}));
+    check(&mut s, LineGroup::Mm0_35);
 }
 
 /// View notes, centre annotations and sheet notes share the scene and export without losing one
@@ -7733,10 +7790,11 @@ fn centre_line_gaps_follow_dimension_edits_and_survive_svg_export() {
     let xml = svg.split_once(&marker).unwrap().1.split_once("</g>").unwrap().0;
     let Item::Stroke { path, .. } = &cut.items[0] else { panic!("expected stroke") };
     let x = path[0].start().x;
-    // The A3 sheet is 297 mm high, and SVG reverses the paper y axis. The pieces start 0.82 mm and
-    // 3.22 mm into the pattern. Under the round caps each dash is stroked a line width (0.18 mm)
-    // shorter about its middle, so the offsets written are 0.09 mm less: 0.73 and 3.13.
-    for (d, phase) in [(format!("M{x} 182L{x} 133"), "0.73"), (format!("M{x} 131L{x} 112"), "3.13")] {
+    // The A3 sheet is 297 mm high, and SVG reverses the paper y axis. In line group 0.5 (d = 0.25 mm,
+    // pattern [5.0, 0.75, 0.25, 0.75], period 6.75 mm), the pieces start 1.25 mm and 5.0 mm into the
+    // pattern. Under the round caps each dash is stroked a line width (0.25 mm) shorter about its
+    // middle, so the offsets written are 0.125 mm less: 1.125 and 4.875.
+    for (d, phase) in [(format!("M{x} 182L{x} 133"), "1.125"), (format!("M{x} 131L{x} 112"), "4.875")] {
         assert!(
             xml.split("<path ")
                 .filter_map(|path| path.split_once('>'))
@@ -7807,7 +7865,7 @@ fn centre_marks_draw_on_a_sheet_with_six_hundred_holes() {
         for row in 0..20 {
             for column in 0..30 {
                 let centre = Vec2::new(35.0 + 10.0 * f64::from(column), 35.0 + 10.0 * f64::from(row));
-                let group = marks::group(view, centre, 2.0, 0.5).unwrap();
+                let group = marks::group(view, centre, 2.0, 0.5, drawing.line_group).unwrap();
                 annotations.push(Mark { object: view, view, kind: ObjectKind::CentreMark, group: Some(group), why: None });
                 let crossing = centre + Vec2::X;
                 assembly.gap_obstacles.lines.push((crossing - Vec2::Y * 0.5, crossing + Vec2::Y * 0.5));
@@ -7827,7 +7885,7 @@ fn centre_marks_draw_on_a_sheet_with_six_hundred_holes() {
 #[test]
 fn centre_gap_pieces_keep_the_original_dash_phase() {
     use solidcraft_feature_drawing::drawing_centre_mark::{GapCutter, GapObstacles};
-    let original = marks::group(42, Vec2::ZERO, 5.0, 2.0).unwrap();
+    let original = marks::group(42, Vec2::ZERO, 5.0, 2.0, LineGroup::DEFAULT).unwrap();
     let obstacles = GapObstacles { lines: vec![(Vec2::new(2.0, -1.0), Vec2::new(2.0, 1.0))], boxes: Vec::new() };
     let cut = marks::cut_gaps(original.clone(), &mut GapCutter::new(&obstacles, 1.0)).unwrap();
     assert_eq!(cut.items.len(), 3);
@@ -7886,17 +7944,17 @@ fn automatic_centre_mark_gaps_follow_dimension_and_export_the_same_pattern() {
     assert!((vertical[0].0.end().y - 151.0).abs() < 1e-8);
     assert!((vertical[1].0.start().y - 153.0).abs() < 1e-8);
     assert!((vertical[1].0.end().y - 155.0).abs() < 1e-8);
-    assert!((vertical[0].1.phase_mm - 1.66).abs() < 1e-8);
-    assert!((vertical[1].1.phase_mm - 4.8).abs() < 1e-8);
+    assert!((vertical[0].1.phase_mm - 4.25).abs() < 1e-8);
+    assert!((vertical[1].1.phase_mm - 5.5).abs() < 1e-8);
     assert_eq!(bytes(&crossing.scene), bytes(&built(&s, sheet).scene));
     let svg = run(&mut s, "drawing.export", json!({"sheet":ids::encode(sheet)}));
     let svg = svg["svg"].as_str().unwrap();
     let marker = format!("<g data-object=\"{front}\" data-kind=\"centre_mark\">");
     let xml = svg.split_once(&marker).unwrap().1.split_once("</g>").unwrap().0;
     assert!(xml.contains("M150 152L150 146") && xml.contains("M150 144L150 142"), "{xml}");
-    // Under the round caps each dash is stroked a line width (0.18 mm) shorter about its middle, so
-    // the offsets written are 0.09 mm less than the pattern's 1.66 and 4.8.
-    assert!(xml.contains("stroke-dashoffset=\"1.57\"") && xml.contains("stroke-dashoffset=\"4.71\""), "{xml}");
+    // Under the round caps each dash is stroked a line width (0.25 mm in line group 0.5) shorter
+    // about its middle, so the offsets written are 0.125 mm less than the pattern's 4.25 and 5.5.
+    assert!(xml.contains("stroke-dashoffset=\"4.125\"") && xml.contains("stroke-dashoffset=\"5.375\""), "{xml}");
     run(&mut s, "drawing.dimension.edit", json!({"dimension":ids::encode(dimension),"set":{"offset_mm":-4.0}}));
     let moved = settled(&mut s, sheet);
     assert_ne!(automatic_scene_groups(&moved.scene, front), groups);
