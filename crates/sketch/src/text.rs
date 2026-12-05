@@ -833,6 +833,31 @@ mod tests {
         assert!(matches!(out[1], LinkGeom::Line(..)));
     }
 
+    /// #26442: a cubic whose handle on an end lies on that end (as some fonts draw the point
+    /// where two curves of a letter meet) stays the cubic it is, its handles as given: no
+    /// polynomial or rational curve traces the same points with a non-zero speed there, and the
+    /// kernel takes the zero-speed end as it is.
+    #[test]
+    fn cubics_with_a_collapsed_handle_stay_exact() {
+        use ttf_parser::OutlineBuilder as _;
+        let mut ob = Outline { loops: Vec::new(), start: Vec2::ZERO, cur: Vec2::ZERO, map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))) };
+        ob.move_to(0.0, 0.0);
+        ob.curve_to(6.0, 0.0, 10.0, 10.0, 10.0, 10.0);
+        ob.curve_to(10.0, 10.0, 6.0, 20.0, 0.0, 20.0);
+        ob.close();
+        let out: Vec<LinkGeom> = ob.loops.iter().flatten().filter_map(LinkGeom::from_seg).collect();
+        let v = Vec2::new;
+        let tip = v(10.0, 10.0);
+        let cubic = |g: &LinkGeom| match g {
+            LinkGeom::Spline { pts, control: true, degree: 3, .. } => Some(pts.clone()),
+            _ => None,
+        };
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(cubic(&out[0]), Some(vec![v(0.0, 0.0), v(6.0, 0.0), tip, tip]));
+        assert_eq!(cubic(&out[1]), Some(vec![tip, tip, v(6.0, 20.0), v(0.0, 20.0)]));
+        assert!(matches!(out[2], LinkGeom::Line(..)));
+    }
+
     /// A CFF2 glyph's last contour comes without `close` (#20813): walking it ends with its closing
     /// line all the same, and a contour the font did close gets nothing more.
     #[test]
