@@ -3138,8 +3138,16 @@ mod tests {
     }
 
     /// Frames until `done` says stop, collecting the addresses opened in the browser.
-    /// A condition that is still false after 15 seconds fails in the open.
-    fn frames_until(app: &mut SolveApp, ctx: &egui::Context, mut done: impl FnMut(&SolveApp) -> bool) -> Vec<String> {
+    /// A condition that is still false after 30 seconds (an upload on a loaded test host takes
+    /// well under one) fails in the open at the caller's line.
+    #[track_caller]
+    fn frames_until(app: &mut SolveApp, ctx: &egui::Context, done: impl FnMut(&SolveApp) -> bool) -> Vec<String> {
+        frames_within(app, ctx, std::time::Duration::from_secs(30), done)
+    }
+
+    /// [`frames_until`] with its own time limit.
+    #[track_caller]
+    fn frames_within(app: &mut SolveApp, ctx: &egui::Context, limit: std::time::Duration, mut done: impl FnMut(&SolveApp) -> bool) -> Vec<String> {
         let mut opened = Vec::new();
         let started = std::time::Instant::now();
         loop {
@@ -3147,8 +3155,8 @@ mod tests {
             if done(app) {
                 break;
             }
-            if started.elapsed() >= std::time::Duration::from_secs(15) {
-                panic!("the frame condition never became true");
+            if started.elapsed() >= limit {
+                panic!("the frame condition never became true within {limit:?}");
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
@@ -3162,7 +3170,7 @@ mod tests {
     fn a_report_frame_wait_fails_in_the_open_when_its_condition_never_arrives() {
         let ctx = crate::fonts::test_context();
         let (mut app, _, _, _) = ticket_app(true, None);
-        frames_until(&mut app, &ctx, |_| false);
+        frames_within(&mut app, &ctx, std::time::Duration::from_millis(100), |_| false);
     }
 
     fn agent_status(app: &mut SolveApp, id: &str) -> serde_json::Value {
