@@ -53,6 +53,11 @@
 //!   without edge uses trims too. Where the snap moves a rail end, the geometry's end
 //!   curves at that vertex follow it (`end_curves_follow_rail_end`); upstream's end curves
 //!   stay where the vertex is.
+//! - **Exact rail lines (not upstream, solidcraft#10850).** The rail's UV line on the
+//!   fillet surface that `TrimRailCurves` and `TrimCliffRails` make ends exactly on its
+//!   interval (`iso_v_line`), and after its trim with the rail its ends are put back on the
+//!   interval the trim kept (`trim_iso_v_line`). Upstream's `CreateLineSegment` and the
+//!   trim's knot insertion leave the ends an ulp or so off that interval.
 //! - **Object model.** As in `blend.fillet_geom_p1` / `_p4`, a fillet vertex, edge or
 //!   geometry is an id of the [`FilletBrep`] (`self`, upstream's pseudo B-rep
 //!   `pPseudoBrep`). `GetFilletSolver()` is an opaque [`FilletSolverId`] resolved in
@@ -499,6 +504,53 @@ fn smax(a: f64, b: f64) -> f64 {
 /// `SmPoint3d(SmPoint2d)`: `z = 0`.
 const fn p3(uv: Point2) -> Point3 {
     Point3::new(uv.x, uv.y, 0.0)
+}
+
+/// A rail's UV curve on the fillet surface, the iso-v line `v = iso_v` over `ivl`
+/// (`CreateLineSegment` from `(ivl.min(), iso_v)` to `(ivl.max(), iso_v)`, then
+/// `EditParameterization(ivl)`), with its ends and knots exactly `ivl`'s ends. Not
+/// upstream (solidcraft#10850): `CreateLineSegment` puts the far end at
+/// `start + (end - start)`, which can round off `end` (`1.1 + (7.3 - 1.1)` is
+/// 7.299999999999999), and `EditParameterization` leaves the knots as they are when the
+/// interval is within its scaled zero of them. Here the far end is moved onto `end`
+/// (`EditEndPoint`) and the knots set to `ivl` itself (`ScaleKnotVector`).
+///
+/// # Errors
+///
+/// Those of `CreateLineSegment` (ends closer than `SM_EFF_ZERO`).
+fn iso_v_line(ivl: &Extent1d, iso_v: f64) -> Result<Curve> {
+    let end = Point3::new(ivl.max(), iso_v, 0.0);
+    let mut line = BSplineCurve::create_line_segment(2, Point3::new(ivl.min(), iso_v, 0.0), end)?;
+    line.edit_end_point(end, false, None)?;
+    line.scale_knot_vector(ivl.min(), ivl.max())?;
+    Ok(Curve::from(line))
+}
+
+/// Trims `uv_curve`, an [`iso_v_line`] at `iso_v`, to `trim_ivl` as any curve is trimmed
+/// (`Trim`: its ends may snap, and `trim_ivl` takes the snapped values), then puts the
+/// line's ends exactly at `(min, iso_v)` and `(max, iso_v)` of the interval the trim kept
+/// (its knots). Not upstream (solidcraft#10850): knot insertion puts each new end at an
+/// affine combination of the old ends, whose `u` can round an ulp off the kept interval
+/// (a line on [0, 30] cut to [2, 20] ended at 20.000000000000004); its `v` stays, as both
+/// old ends have it. Upstream keeps those ends.
+///
+/// # Errors
+///
+/// Those of the trim and of `EditEndPoint`.
+fn trim_iso_v_line(
+    k: &Kernel,
+    uv_curve: &mut Curve,
+    trim_ivl: &mut Extent1d,
+    zone_tol: f64,
+    iso_v: f64,
+) -> Result<()> {
+    uv_curve.trim_with_zone_tol(k, trim_ivl, TrimMode::Notify, zone_tol)?;
+    let kept = uv_curve.natural_interval();
+    if let CurveKind::BSpline(line) = uv_curve.kind_mut() {
+        line.edit_end_point(Point3::new(kept.min(), iso_v, 0.0), true, None)?;
+        line.edit_end_point(Point3::new(kept.max(), iso_v, 0.0), false, None)?;
+    }
+    Ok(())
 }
 
 /// `SM_CAST_PTR(SmBSplineCurve, pCurve) != NULL`: the kinds derived from
@@ -3134,18 +3186,14 @@ impl FilletBrep {
                 }
             }
 
-            // set rail->PrimaryEdgeuse->UVTrimCurve endPoint values
-            let start_uv = Point2::new(trim_ivl.min(), test_uv.y);
-            let end_uv = Point2::new(trim_ivl.max(), test_uv.y);
-
             // clean out existing primaryEdgeuse->UVTrimCurve; create the filletSurface
-            // UV-Min/Max Line for this rail->PrimaryEdgeuse->UVTrimCurve
+            // UV-Min/Max Line for this rail->PrimaryEdgeuse->UVTrimCurve, from
+            // (trim_ivl.min(), v) to (trim_ivl.max(), v), exact (#10850)
             self.set_edgeuse_uv_curve(prim, None, true, true)?;
-            let mut uv_curve = BSplineCurve::create_line_segment(2, p3(start_uv), p3(end_uv))?;
-            uv_curve.edit_parameterization(&trim_ivl)?;
+            let uv_curve = iso_v_line(&trim_ivl, test_uv.y)?;
 
             // Save UV curve in rail->PrimaryEdgeuse->UVTrimCurve
-            self.set_uv(prim, Some(Curve::from(uv_curve)))?;
+            self.set_uv(prim, Some(uv_curve))?;
 
             // when the two trim points differ by more than tolerance
             let mut param1 = trim_ivl.min();
@@ -3300,7 +3348,7 @@ impl FilletBrep {
 
                 // Trim 3D curve and both UVTrimCurves (each may snap sIvl by tol to
                 // existing knots)
-                self.trim_rail_and_uv_curves(k, rail, prim, mate, &mut trim_ivl)?;
+                self.trim_rail_and_uv_curves(k, rail, prim, mate, &mut trim_ivl, iso_v)?;
             } else {
                 // Rail could be either closed, degenerate or self-intersected
                 // No further processing if closed or degenerate
@@ -3332,7 +3380,7 @@ impl FilletBrep {
                     trim_ivl.add_value(param2);
 
                     // trim curve and UVTrimCurves to interval
-                    self.trim_rail_and_uv_curves(k, rail, prim, mate, &mut trim_ivl)?;
+                    self.trim_rail_and_uv_curves(k, rail, prim, mate, &mut trim_ivl, iso_v)?;
                 }
                 // else: more than 1 self intersection found on rail curve - case not
                 // handled yet
@@ -3425,6 +3473,8 @@ impl FilletBrep {
     /// curve (the original face's, when it has one), then its primary use's UV curve,
     /// each with the (possibly snapped) interval. Each trim reads
     /// `SmTol::GetZoneTol3d(curve)` of the curve's holder ([`held_curve_zone_tol_3d`]).
+    /// The primary use's UV curve is the iso-v line `v = iso_v` `TrimRailCurves` made; it
+    /// is built again on the interval its trim kept ([`trim_iso_v_line`]).
     fn trim_rail_and_uv_curves(
         &mut self,
         k: &Kernel,
@@ -3432,6 +3482,7 @@ impl FilletBrep {
         prim: EdgeuseId,
         mate: EdgeuseId,
         trim_ivl: &mut Extent1d,
+        iso_v: f64,
     ) -> Result<()> {
         let rail_tol = held_curve_zone_tol_3d(k, self.brep(), Some(rail))?;
         let mate_edge = self.brep().edgeuse(mate)?.edge;
@@ -3453,13 +3504,13 @@ impl FilletBrep {
         {
             c.trim_with_zone_tol(k, trim_ivl, TrimMode::Notify, mate_tol)?;
         }
-        self.brep_mut()
+        let prim_uv = self
+            .brep_mut()
             .edgeuse_mut(prim)?
             .uv_trim_curve
             .as_mut()
-            .ok_or_else(|| broken_link(OP_TRIM, PRIM_NO_UV))?
-            .trim_with_zone_tol(k, trim_ivl, TrimMode::Notify, prim_tol)?;
-        Ok(())
+            .ok_or_else(|| broken_link(OP_TRIM, PRIM_NO_UV))?;
+        trim_iso_v_line(k, prim_uv, trim_ivl, prim_tol, iso_v)
     }
 
     /// `SmFilletGeom::TrimCliffRails`: the rails of a cliff-rollover geometry `g`: for
@@ -3533,7 +3584,7 @@ impl FilletBrep {
             set_edge_curve(self.brep_mut(), main_rail, None)?;
 
             // build pFilletUVCurve = IsoLineTrimCurve for pRailEU
-            let fillet_uv_curve = {
+            let (fillet_uv_curve, iso_v) = {
                 let t = orig_rail_ivl.evaluate(0.34567);
                 let mut iso_v = fil_srf_domain.min().y;
                 let mut test_uv = Point2::new(t, iso_v);
@@ -3547,11 +3598,8 @@ impl FilletBrep {
                         return Err(defect(OP_CLIFF, RAIL_NOT_ISO));
                     }
                 }
-                let start_uv = Point2::new(orig_rail_ivl.min(), iso_v);
-                let end_uv = Point2::new(orig_rail_ivl.max(), iso_v);
-                let mut c = BSplineCurve::create_line_segment(2, p3(start_uv), p3(end_uv))?;
-                c.edit_parameterization(&orig_rail_ivl)?;
-                Curve::from(c)
+                // from (min, v) to (max, v) of the rail's interval, exact (#10850)
+                (iso_v_line(&orig_rail_ivl, iso_v)?, iso_v)
             };
 
             let mut all_curves_this_rail = vec![main_rail];
@@ -3712,7 +3760,11 @@ impl FilletBrep {
                     edge::set_interval(self.brep_mut(), rail, &trim_ivl)?;
 
                     let mut copy_fillet_uv = fillet_uv_curve.copy(k)?;
-                    copy_fillet_uv.trim(k, &mut trim_ivl, TrimMode::Notify)?;
+                    let zone_tol = crate::geom::tol::zone_tol_3d(
+                        k,
+                        crate::geom::tol::SmallTopoType::NormalSize,
+                    );
+                    trim_iso_v_line(k, &mut copy_fillet_uv, &mut trim_ivl, zone_tol, iso_v)?;
                     self.set_uv(prim, Some(copy_fillet_uv))?;
                     if let Some(base) = &base_uv_trim_curve {
                         let mut copy_base = base.copy(k)?;
@@ -4272,6 +4324,74 @@ mod tests {
             );
         }
         assert!(p[4..].iter().all(|q| q.y == 0.0), "{p:?}");
+    }
+
+    /// A degree-1 UV line's two control points and its knot interval.
+    fn line_ends(c: &Curve) -> (Point3, Point3, [f64; 2]) {
+        let CurveKind::BSpline(b) = c.kind() else {
+            panic!("not a B-spline: {c:?}")
+        };
+        assert_eq!(b.degree().unwrap(), 1);
+        let (p, _) = b.control_polygon().unwrap();
+        assert_eq!(p.len(), 2, "{p:?}");
+        let ivl = c.natural_interval();
+        (p[0], p[1], [ivl.min(), ivl.max()])
+    }
+
+    fn interval(lo: f64, hi: f64) -> Extent1d {
+        let mut ivl = Extent1d::default();
+        ivl.set_min_max(lo, hi).unwrap();
+        ivl
+    }
+
+    /// solidcraft#10850 item 3: a rail's UV line `v = 0.25` on the fillet surface, made on
+    /// the rail's interval [0, 30] and cut with the rail to [2, 20]. Knot insertion puts the
+    /// cut line's far end at `alf * 30 + (1 - alf) * 2` with `alf = 18 / 28`, which rounds
+    /// to 20.000000000000004 (`v` stays exact: both old ends have it). The line is built
+    /// again on the interval the trim kept: its ends are exactly (2, 0.25) and (20, 0.25),
+    /// on knots 2 and 20.
+    #[test]
+    fn a_trimmed_rail_line_ends_exactly_on_its_interval() {
+        let k = kernel();
+        let zone = crate::geom::tol::zone_tol_3d(&k, crate::geom::tol::SmallTopoType::NormalSize);
+        let line = iso_v_line(&interval(0.0, 30.0), 0.25).unwrap();
+        // the trim alone (upstream's line)
+        let mut cut = interval(2.0, 20.0);
+        let mut knot_inserted = line.clone();
+        knot_inserted
+            .trim_with_zone_tol(&k, &mut cut, TrimMode::Notify, zone)
+            .unwrap();
+        let (_, end, ivl) = line_ends(&knot_inserted);
+        assert_eq!(
+            (end.x, end.y, ivl),
+            (20.000_000_000_000_004, 0.25, [2.0, 20.0])
+        );
+        // the line built again on the kept interval
+        let mut cut = interval(2.0, 20.0);
+        let mut exact = line;
+        trim_iso_v_line(&k, &mut exact, &mut cut, zone, 0.25).unwrap();
+        let (start, end, ivl) = line_ends(&exact);
+        assert_eq!(
+            (start.x, start.y, end.x, end.y, ivl),
+            (2.0, 0.25, 20.0, 0.25, [2.0, 20.0])
+        );
+        assert_eq!((cut.min(), cut.max()), (2.0, 20.0));
+    }
+
+    /// solidcraft#10850 item 3: the line itself is made exact. On the rail interval
+    /// [1.1, 7.3], `CreateLineSegment`'s far end `1.1 + (7.3 - 1.1)` rounds to
+    /// 7.299999999999999; [`iso_v_line`] ends at 7.3 exactly, on knots 1.1 and 7.3.
+    #[test]
+    fn a_rail_line_is_made_exactly_on_its_interval() {
+        let far = Point3::new(7.3, 0.75, 0.0);
+        let plain = BSplineCurve::create_line_segment(2, Point3::new(1.1, 0.75, 0.0), far).unwrap();
+        let (_, end, _) = line_ends(&Curve::from(plain));
+        assert_eq!((end.x, end.y), (7.299_999_999_999_999, 0.75));
+        let (start, end, ivl) = line_ends(&iso_v_line(&interval(1.1, 7.3), 0.75).unwrap());
+        assert_eq!(
+            (start.x, start.y, end.x, end.y, ivl),
+            (1.1, 0.75, 7.3, 0.75, [1.1, 7.3])
+        );
     }
 
     /// The copies stand for upstream's pointers (`pFace->GetSurface()`,

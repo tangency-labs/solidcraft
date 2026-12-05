@@ -3380,6 +3380,7 @@ pub struct CanvasPanel {
     pub(crate) trace_tolerances: Vec<f64>,
     /// Trace Region: the highlighted row; selecting it does not change the shared tolerance.
     pub(crate) trace_active: Option<usize>,
+    pub(crate) trace_resolution: u32,
     pub(crate) trace_preview: std::sync::Arc<std::sync::Mutex<crate::browser_canvas::TracePreview>>,
     /// Undo depth when the panel opened.
     pub(crate) depth: usize,
@@ -3417,6 +3418,7 @@ impl CanvasPanel {
             tolerance: 20.0,
             trace_tolerances: Vec::new(),
             trace_active: None,
+            trace_resolution: solidcraft_engine::cmd::PreparedTrace::DEFAULT_RESOLUTION,
             trace_preview: Default::default(),
             depth: app.session.undo.len(),
             a,
