@@ -20,7 +20,7 @@ pub use map::Mapping;
 
 use cad_values::Vec3;
 use solidcraft_kernel::body::Body;
-use solidcraft_kernel::{MESH_MIN_ANGLE, MeshSpec, probe};
+use solidcraft_kernel::{FaceSurface, MESH_MIN_ANGLE, MeshSpec, face_surface, probe};
 
 use map::FaceMap;
 
@@ -29,6 +29,13 @@ pub const DEFAULT_MAX_TRIANGLES: usize = 400_000;
 
 /// The most times finer than the resolution a steep wall's triangles are.
 const FINER: f64 = 2.0;
+
+/// The chord tolerance of the body's other faces, as a share of its size: a standard export's
+/// (`MeshQuality::Standard` in the io crate).
+const EXPORT_CHORD: f64 = 2e-4;
+
+/// The finest chord tolerance the other faces take (mm), as an export's (`MIN_CHORD` there).
+const MIN_CHORD: f64 = 1e-3;
 
 /// How fast the asked triangle side grows with the distance from the image's slopes: half a
 /// millimetre more side for each two millimetres farther.
@@ -157,7 +164,14 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
         let steep = steepness.get(cy as usize * image.width() + cx as usize).copied().unwrap_or(0.0);
         r.resolution / steep.clamp(1.0, finer.max(1.0)) + GRADE * (outside + at) * pixel_mm
     };
-    let spec = MeshSpec { chord: (r.resolution * 0.05).max(body.size() * 1e-6), size: None, min_angle: MESH_MIN_ANGLE };
+    // A twentieth of the resolution off the surface at most. A flat face has no curve to follow,
+    // and its triangles are as fine as the size field asks: the body's other faces are then
+    // meshed as a standard export meshes them (unless that is finer), not to the relief's
+    // tolerance. A curved face takes the relief's tolerance everywhere, the others with it.
+    let face_chord = (r.resolution * 0.05).max(body.size() * 1e-6);
+    let flat = matches!(face_surface(body, r.face), Some(FaceSurface::Plane { .. }));
+    let chord = if flat { face_chord.max(body.size() * EXPORT_CHORD).max(MIN_CHORD) } else { face_chord };
+    let spec = MeshSpec { chord, size: None, min_angle: MESH_MIN_ANGLE };
     let field: Option<&(dyn Fn(Vec3) -> f64 + Sync)> = if detail.is_some() { Some(&size_at) } else { None };
     let (mesh, _) = body.welded_mesh(&spec, field).map_err(|e| ReliefError::Kernel(e.to_string()))?;
     if mesh.triangles.len() > r.max_triangles {

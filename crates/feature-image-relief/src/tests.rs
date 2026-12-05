@@ -374,3 +374,34 @@ fn a_steep_wall_takes_finer_triangles_turned_along_it() {
     let ((n_fine, fine, _), (n_coarse, plain, _)) = (wall(&turned), wall(&coarse));
     assert!(n_fine > n_coarse && fine < 0.75 * plain, "{fine} mm against {plain} mm");
 }
+
+/// An image on the flat top of a plate with holes: only the top follows the relief's tolerance
+/// (a twentieth of the resolution). The holes' walls and the bottom take a standard export's
+/// (2e-4 of the body's size, 0.028 mm here): about as many triangles as such an export gives them
+/// (a few more where a hole's rim, shared with the top, takes the image's finer sides), not the
+/// several times more the relief's 0.005 mm asks of the holes.
+#[test]
+fn the_other_faces_are_meshed_as_an_export_meshes_them() {
+    let mut body = box_solid(v(0.0, 0.0, 0.0), v(100.0, 100.0, 10.0)).unwrap();
+    for i in 0..3 {
+        for j in 0..3 {
+            let hole = cylinder(v(20.0 + 30.0 * i as f64, 20.0 + 30.0 * j as f64, -1.0), v(0.0, 0.0, 1.0), 3.0, 12.0).unwrap();
+            body = boolean(&body, &hole, BoolOp::Cut).unwrap().unwrap();
+        }
+    }
+    let at = v(35.0, 35.0, 10.0);
+    let n = 32;
+    let image =
+        Grey::new(n, n, (0..n * n).map(|k| if ((k % n) as f64 - 15.5).hypot((k / n) as f64 - 15.5) < 10.0 { 1.0 } else { 0.0 }).collect()).unwrap();
+    let r = Relief { face: face_at(&body, at), anchor: at, width: 20.0, resolution: 0.1, ..top_relief() };
+    let m = relief(&body, &image, &r).unwrap();
+    assert!(closed(&m));
+    let below =
+        |positions: &[Vec3], triangles: &[[u32; 3]]| triangles.iter().filter(|t| t.iter().all(|&i| positions[i as usize].z < 10.0 - 1e-9)).count();
+    let spec = |chord: f64| MeshSpec { chord, size: None, min_angle: MESH_MIN_ANGLE };
+    let export = body.welded_mesh(&spec(body.size() * 2e-4), None).unwrap().0;
+    let fine = body.welded_mesh(&spec(0.005), None).unwrap().0;
+    let (ours, theirs, finest) =
+        (below(&m.positions, &m.triangles), below(&export.positions, &export.triangles), below(&fine.positions, &fine.triangles));
+    assert!(ours * 20 <= theirs * 21 && 2 * ours < finest, "{ours} below the top, against {theirs} exported and {finest} at the relief's tolerance");
+}
