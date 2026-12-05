@@ -3730,7 +3730,7 @@
   "nav.free_orbit_key.label": "Freies Drehen mit gehaltener Taste",
   "nav.free_orbit_upright.help": "Seitliches Ziehen mit der Maus dreht das Modell um die senkrechte Achse der Welt; Ziehen nach oben und unten neigt es ohne Begrenzung über den Pol hinweg.",
   "nav.free_orbit_upright.label": "Um die senkrechte Achse drehen",
-  "nav.fusion.help": "Mittlere Maustaste verschiebt, Umschalt+Mitte dreht, rechte Maustaste dreht",
+  "nav.fusion.help": "Mittlere Maustaste verschiebt, Umschalt+Mitte dreht, Strg+Umschalt+Mitte zoomt, rechte Maustaste dreht",
   "nav.hfss.help": "Alt+Linksziehen verschiebt, Umschalt+Alt+Linksziehen zoomt, Strg+Linksziehen auf leerer Fläche dreht",
   "nav.inventor.help": "Mittlere Maustaste verschiebt, Umschalt+Mitte dreht, Strg+Mitte zoomt, rechte Maustaste dreht",
   "nav.mark_orbit_point.help": "Während die Ansicht um den Ursprung oder um den Punkt unter dem Zeiger gedreht wird, markiert ein kleiner Punkt den Drehpunkt. Aus: Es wird nichts gezeichnet.",

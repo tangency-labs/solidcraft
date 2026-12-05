@@ -3779,7 +3779,7 @@
   "nav.free_orbit_key.label": "按住按键时自由旋转",
   "nav.free_orbit_upright.help": "左右拖动鼠标时模型绕世界竖直轴旋转；上下拖动可不受限制地越过顶部倾斜。",
   "nav.free_orbit_upright.label": "绕竖直轴旋转",
-  "nav.fusion.help": "中键拖动平移，Shift+中键拖动旋转，右键拖动旋转",
+  "nav.fusion.help": "中键拖动平移，Shift+中键拖动旋转，Ctrl+Shift+中键拖动缩放，右键拖动旋转",
   "nav.hfss.help": "Alt+左键拖动平移，Shift+Alt+左键拖动缩放，在空白处 Ctrl+左键拖动旋转",
   "nav.inventor.help": "中键拖动平移，Shift+中键拖动旋转，Ctrl+中键拖动缩放，右键拖动旋转",
   "nav.mark_orbit_point.help": "围绕原点或光标下的点旋转时，用一个小圆点标出视图所绕的点。关闭后不绘制任何内容。",
