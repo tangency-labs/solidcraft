@@ -725,6 +725,19 @@ fn between_faces_snap_pt(app: &SolveApp, param: &Value) -> Option<SnapPt> {
     })
 }
 
+/// Joint Origin's Mode, above the picks: each mode has its own (a snap, or two faces and a snap
+/// between them).
+pub(crate) fn joint_origin_mode_row(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) {
+    let Kind::Assembly(Asm::JointOrigin { between_faces, .. }) = &mut d.kind else { return };
+    let mut mode = usize::from(*between_faces);
+    let modes = [tr!("joint_origin.mode_simple"), tr!("joint_origin.mode_between_faces")];
+    host.show([Field::choice("jo_mode", tr!("joint_origin.mode"), &mut mode, &modes)]);
+    if (mode == 1) != *between_faces {
+        *between_faces = mode == 1;
+        sync_joint_origin_inputs(app, *between_faces, &mut d.inputs, &mut d.active);
+    }
+}
+
 fn sync_joint_origin_inputs(app: &SolveApp, between_faces: bool, inputs: &mut Vec<SelInput>, active: &mut usize) {
     let planar = |sel: &Sel| match sel {
         Sel::Face { body, index, .. } => crate::dialogs::planar_face(&app.session, body, *index).is_some(),
@@ -2163,14 +2176,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 host.request_frame_after(std::time::Duration::from_millis(30));
             }
         }
-        Asm::JointOrigin { name, frame, between_faces, .. } => {
-            let mut mode = usize::from(*between_faces);
-            let modes = [tr!("joint_origin.mode_simple"), tr!("joint_origin.mode_between_faces")];
-            host.show([Field::choice("jo_mode", tr!("joint_origin.mode"), &mut mode, &modes)]);
-            if (mode == 1) != *between_faces {
-                *between_faces = mode == 1;
-                sync_joint_origin_inputs(app, *between_faces, inputs, active);
-            }
+        Asm::JointOrigin { name, frame, .. } => {
+            // Its Mode stands above the picks it chooses (`joint_origin_mode_row`).
             enter |= host.show([
                 Field::text("origin_name", "Name", name, solidcraft_ui_text::tr_label("Joint Origin1")),
                 Field::toggle("robot_frame", "Export as a robot frame", frame),

@@ -22,7 +22,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::expr("diameter", "Diameter", diameter, "").with_quantity(Quantity::Length),
                 Field::choice("pipe_type", "Type", hollow, &super::PIPE_TYPES),
                 Field::expr("wall", "Wall", wall, "").with_quantity(Quantity::Length).enabled(tube),
-                Field::choice("pp_op", "Operation", operation, &super::OP_LABELS),
+                Field::choice("pp_op", "Operation", operation, &super::OP_LABELS).reveals(&[super::targets::TARGETS]),
             ]
         }
         Kind::Scale { factor, per_axis, factor_x, factor_y, factor_z } => {
