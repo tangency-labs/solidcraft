@@ -212,6 +212,8 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/block_hole_two_half_arc_rims.step", "8310504fe42be5b0"),
     ("tests/step-regressions/block_hole_two_half_arc_rims_reversed.step", "38a80d0b4a2e8441"),
     ("tests/step-regressions/block_vertex_off_its_edges.step", "72efdd244485d69a"),
+    ("tests/step-regressions/cone_band_rims_same_winding.step", "5b6e4ab61f0e83df"),
+    ("tests/step-regressions/cone_band_split_rim_same_winding.step", "d0cb565cdcb2a360"),
     ("tests/step-regressions/cylinder_rim_off_its_wall.step", "87df449c1ae0a37d"),
     ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "8f0205848faca50c"),
     ("tests/step-regressions/cylinder_spline_rims.step", "ed34ee7908eddf1d"),
