@@ -28,3 +28,12 @@ denoise and raw retention. The native status elides default supersampling
 1; an omitted value never satisfies a request for 2. A mismatch before
 submission refuses to start; a mismatch after submission exposes its
 exact job for cancellation rather than discarding it.
+
+Final export requires a completed native Penumbra image, retained linear EXR
+and matching frame identity, dimensions and provenance. The adapter snapshots
+the status receipt, requests exactly one no-overwrite write for the same job,
+then requires the destination, byte count, colour/alpha convention, master hash
+and parent frame to agree with the native write receipt. A discrepant reply is
+not an export success and is never automatically retried: the file may already
+exist and should be checked. The Node suite replays metadata and negative
+controls; it does not write an EXR or qualify a desktop Final run.

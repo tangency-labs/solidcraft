@@ -6,6 +6,31 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## 16:02 UTC review: ten implementation lanes
+
+The delivered Radeon still is a real 3840 × 2160, 128-sample
+render of a separate CAD benchmark with 1,317,152 unchanged triangles.
+It qualifies that opaque scene and a checked OIDN HIP derivative, **not**
+the full original 511-body Opus, Opus V optics, true temporal denoising,
+or an 8K/4K video. The experimental renderer and PR stack remain opt-in.
+
+| Priority | Current scoped result | Still required |
+| --- | --- | --- |
+| 1. Boundary ownership | Fixed-origin port built from the optical review base and exercised without changing retained geometry or optical refusals. | Carry the exact previous owner/side through ordinary trace/shade; complete the uncertain candidate fallback and same-submission bounds proof. |
+| 2. Finite light and receiver identity | The CPU receipt check binds an independently pinned receiver grid to scene, receiver, ordered emitter, launch set and path/side identity. Rejects mislabeled or altered results and invalid deposits. | Bind production native readbacks to their actual job, integrate branches into one estimator and prove no double-counted lighting. This is digest binding, not a signature or production caustic. |
+| 3. Capacity and regional receipts | Updated the independent still projection to distinguish a fixed policy from the actual device-budget opt-in. The sharded memory reference admits 2.6M triangles over four modeled bindings when the monolith refuses. | Partition immutable geometry on the native path, verify global nearest hit across shards, host/device lifetime peaks and durable film resume. Do not waive geometry, binding or combined memory limits. |
+| 4. Sampling | Prepared a CPU finite-light proposal from the real packed Studio layout. It hoists source-invariant data, recomputes receiver-dependent light weights and carries actual discrete ticket masses. | Drive it through the native renderer, compare image error and time on matched cases, and keep the old chooser until the integrated result wins. |
+| 5. CAD materials | Seven rough clearcoated layer tests per adapter cover a sampled continuation from the first surface to a uniform sky. An isolated one-bounce control is black, coverage remains exact, clear pixels remain clean, and the metallic midpoint matches to 0.000389 maximum mean linear RGB error. | Qualify multi-surface GI, maps, calibrated rough/colored glass and material library editing. Flakes and unsupported mixed modes still refuse. |
+| 6. HDRI and aging | The display-only RGBE panorama now shares the bounded native EXR decoder instead of re-opening and independently reparsing the film. On archived Radeon and software masters, rotation changes the PNG, preserves 1,293 opaque pixels and leaves both masters intact. | Native desktop lighting/backdrop editing, cold reopen, and broad material/aging/optics interactions. This is not a new HDRI shader effect. |
+| 7. Color and denoising | Separate integrity check verifies raw and derivative digests, declarations, bit-exact alpha and protected detail. The delivered 4K pair keeps 6,669,659 silhouette/background pixels and 18,885 high-contrast pixels bit-exact, with 1,608,999 opaque pixels filtered. | Independent high-sample references, stable motion/silhouettes, guide design and calibrated detail metrics on actual clips. The preservation pass alone does not establish denoiser accuracy. |
+| 8. Native animation | Generic native engine samples finite point/spot/rectangle position and RGB output on the same grid as saved cameras and CAD joints. Exact seeks and easing pass. Open-only exploded view now reaches its fully open pose on the last visible frame. | Native light orientation keys, authoring controls and desktop timeline; create every actual Opus track through SolidCraft tools, not fixture transforms. |
+| 9. Desktop and migration | The headless Final adapter binds the no-overwrite write receipt to a frozen status master; inconsistent backend, frame, route or digest is not treated as published or silently retried. | Actual desktop Quick/Final capability and job lease lifecycle, saved project reopen, parity, fallback and migration. |
+| 10. Opus and review stack | Original and derivative remain distinct. The 12 draft PRs still have their verified bases and heads; clean merge mechanics do not replace full CI. The fixed-origin stack candidate still refuses the known authored optical overlap without bypassing it. | Qualify all nine historical 8K regions and the full unmodified reference scene before full Opus V optical rendering, then render the requested one-minute clip only after image and temporal acceptance. |
+
+No changes to the renderer default, CAD viewport, merge queue or release
+status. The prior review blocks below are historical snapshots, not the
+current acceptance matrix.
+
 ## Current ten-lane integration review (2026-12-05, 14:17 UTC round)
 
 Opus V's extended story scene has **981 bodies and 1,204,191

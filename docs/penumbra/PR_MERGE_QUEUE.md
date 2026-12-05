@@ -55,11 +55,16 @@ branch, not the aggregate umbrella diff.
   `06-tiled-workspace` → `archive-experiments` (`8b233ee73c`), adds
   71 historical patch files. It is an optional archive, not a lane or
   required successor.
-- The latest fixed-origin native transport work is verified on the
-  umbrella; it does not apply cleanly to the #26454, #26457 or #26458
-  snapshots. Do not create a duplicate overlapping optics PR. After the
-  tiled base settles, port a minimal kernel change and regressions onto
-  that base, then rebuild and requalify both device paths and real regions.
+- The umbrella fixed-origin patch cannot be applied verbatim to
+  #26454, #26457 or #26458 because the older branches prepare, validate
+  and reset tiles differently. A narrow isolated re-port built against
+  the exact #26458 GPU source and the pinned qualification harness.
+  Two distinct camera targets keep framing and match the original
+  route's image and alpha exactly on Radeon and llvmpipe; maximum
+  linear RGB difference is 1.193e-7. The retained authored moving-camera
+  controls reach the same earlier optical overlap refusal, without
+  dropping geometry or submitting a render. This is not a full native
+  frame or full-branch build and merge, and no new PR was queued here.
 - Keep Opus as an acceptance fixture for general SolidCraft joints and
   Animation Workspace, not a separate user animation engine. #26810 is
   a contract and control-reuse plan; #26815 provides native read-only

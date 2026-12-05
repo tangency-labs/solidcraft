@@ -43,12 +43,16 @@ test('race across preflight/start keeps exact submitted stale job for cancel/sta
   assert.deepEqual(calls.slice(2),['render.cancel','render.status'].map(k=>[k,{job:a.start.job}]));
 });
 
+const receipt=(status,params)=>({job:status.job, path:params.path, format:'exr',
+  bytes:status.linear_master.bytes, encoding:status.linear_master.encoding,
+  alpha:status.linear_master.alpha, frame:status.frame, linear_master:status.linear_master});
+
 test('simulated Final request retains raw master and exports only exact completed Final',async()=>{
   // Override Preview metadata explicitly: no claim that this capture was Final.
   const final=structuredClone(raw.status);
   final.resolved.profile.mode='final';
   const calls=[];
-  const w=new WorkspaceRpc((name,p)=>{calls.push([name,p]); return final;});
+  const w=new WorkspaceRpc((name,p)=>{calls.push([name,p]); return name==='render.export'?receipt(final,p):final;});
   const f={mode:'final',job:final.job,generation:final.scene_generation};
   await w.start({...intent,mode:'final'});
   assert.equal(calls[0][1].settings.mode,'final');
@@ -104,4 +108,59 @@ test('quality drift after positive preflight preserves the accepted job for canc
   assert.equal(a.stale,true);
   assert.deepEqual(a.start.job,final.job);
   await assert.rejects(w.start({...intent,settings:{...intent.settings,job:{method:'gpu_path'}}}),/no saved job/);
+});
+
+
+test('Final rejects wrong native operation, frame dimensions or retention before writing',async()=>{
+  for (const corrupt of [
+    s=>{s.resolved.profile.operation='viewport';},
+    s=>{s.frame.width--;},
+    s=>{s.frame.backend='other';},
+    s=>{s.options.linear_exr=false;},
+  ]) {
+    const final=structuredClone(raw.status);
+    final.resolved.profile.mode='final';
+    corrupt(final);
+    const calls=[];
+    const w=new WorkspaceRpc(name=>{calls.push(name);return final;});
+    await assert.rejects(w.exportFinal({job:final.job,mode:'final',generation:1},'x.exr'),/incompatible|matching retained/);
+    assert.deepEqual(calls,['render.status']);
+  }
+});
+
+test('wrong write receipts never validate or trigger a duplicate write',async()=>{
+  for (const corrupt of [
+    r=>{r.job.serial++;},
+    r=>{r.path='y.exr';},
+    r=>{r.format='png';},
+    r=>{r.bytes--;},
+    r=>{r.linear_master.sha256='f'.repeat(64);},
+    r=>{r.frame.png_sha256='f'.repeat(64);},
+    r=>{r.frame.height--;},
+    r=>{r.alpha='straight';},
+  ]) {
+    const final=structuredClone(raw.status);
+    final.resolved.profile.mode='final';
+    const calls=[];
+    const w=new WorkspaceRpc((name,p)=>{
+      calls.push(name);
+      if (name==='render.status') return final;
+      const r=structuredClone(receipt(final,p));
+      corrupt(r);
+      return r;
+    });
+    await assert.rejects(w.exportFinal({job:final.job,mode:'final',generation:1},'x.exr'),/could not be verified/);
+    assert.deepEqual(calls,['render.status','render.export']);
+  }
+});
+
+test('export snapshots the status receipt before a reused RPC buffer can change it',async()=>{
+  const final=structuredClone(raw.status);
+  final.resolved.profile.mode='final';
+  const w=new WorkspaceRpc((name,p)=>{
+    if (name==='render.status') return final;
+    final.linear_master.sha256='f'.repeat(64);
+    return receipt(final,p);
+  });
+  await assert.rejects(w.exportFinal({job:final.job,mode:'final',generation:1},'x.exr'),/could not be verified/);
 });

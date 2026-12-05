@@ -6,6 +6,9 @@ const requiredJob=job=>{
   if (!nativeId(job)) throw new TypeError('exact native job ID required');
   return structuredClone(job);
 };
+const sameFrame=(a,b)=>a && b &&
+  sameJob(a.job,b.job) && ['scene_generation','backend','executor','width','height',
+    'encoding','alpha','png_bytes','png_sha256'].every(k=>a[k]===b[k]);
 const masterValid=m=>m?.encoding==='scene_linear_srgb_d65' &&
   m.alpha==='coverage_premultiplied' && Number.isSafeInteger(m.bytes) && m.bytes>0 &&
   typeof m.sha256==='string' && /^[a-f0-9]{64}$/.test(m.sha256);
@@ -35,7 +38,7 @@ export class WorkspaceRpc {
 
   matches(reply,mode,generation) {
     return reply?.scene_generation===generation && reply.resolved?.executor==='penumbra'
-      && reply.resolved?.profile?.mode===mode;
+      && reply.resolved?.profile?.mode===mode && reply.resolved.profile.operation==='image';
   }
   matchesQuality(reply,req) {
     const o=reply?.options, r=reply?.resolved;
@@ -54,12 +57,25 @@ export class WorkspaceRpc {
   async cancel(job) {return this.execute('render.cancel',{job:requiredJob(job)});}
   async exportFinal({job,mode,generation},path) {
     if (mode!=='final') throw new Error('preview is not a Final export');
+    job=requiredJob(job);
     const status=await this.poll(job);
     this.verify(status,mode,generation);
-    const f=status.frame;
-    if (status.progress?.phase!=='completed' || !masterValid(status.linear_master) ||
-        !sameJob(status.job,job) || !sameJob(f?.job,job) || f.scene_generation!==generation || f.executor!=='penumbra')
+    const f=status.frame, m=status.linear_master, resolved=status.resolved;
+    if (status.progress?.phase!=='completed' || status.options?.linear_exr!==true || !masterValid(m) ||
+        !sameJob(status.job,job) || !sameJob(f?.job,job) || f.scene_generation!==generation ||
+        f.executor!=='penumbra' || f.backend!==resolved.backend || f.width!==resolved.width ||
+        f.height!==resolved.height || ![f.width,f.height,f.png_bytes].every(n=>Number.isSafeInteger(n)&&n>0) ||
+        f.encoding!=='srgb' || f.alpha!=='straight' || !/^[a-f0-9]{64}$/.test(f.png_sha256))
       throw new Error('no matching retained Final EXR');
-    return this.execute('render.export',{job:requiredJob(job),format:'exr',path,overwrite:false});
+    const expectedFrame=structuredClone(f), expectedMaster=structuredClone(m);
+    const written=await this.execute('render.export',{job:requiredJob(job),format:'exr',path,overwrite:false});
+    // A native command may already have written the file. An inconsistent
+    // acknowledgement is never a success and must not trigger an automatic retry.
+    if (!sameJob(written?.job,job) || written.path!==path || written.format!=='exr' ||
+        written.bytes!==expectedMaster.bytes || written.encoding!==expectedMaster.encoding || written.alpha!==expectedMaster.alpha ||
+        !masterValid(written.linear_master) || written.linear_master.sha256!==expectedMaster.sha256 ||
+        written.linear_master.bytes!==expectedMaster.bytes || !sameFrame(written.frame,expectedFrame))
+      throw new Error('Final EXR write could not be verified; check the destination before retrying');
+    return written;
   }
 }
