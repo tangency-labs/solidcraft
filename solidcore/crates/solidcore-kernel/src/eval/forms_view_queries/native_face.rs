@@ -45,6 +45,9 @@ pub enum QueryError {
     /// A surface, projection or trim did not qualify for an exact decision.
     #[error("{0}")]
     Geometry(String),
+    /// Building the native surface evaluator failed.
+    #[error("Form surface evaluation failed: {0}")]
+    Surface(#[from] crate::eval::EvalError),
     /// The display visibility query could not certify a witness or hull.
     #[error("{0}")]
     Callback(String),
@@ -243,8 +246,9 @@ impl PreparedFace {
     }
     /// Iterative deepening gives every native piece and root the same depth
     /// before descending farther. Roots remain borrowed. A pass retains only
-    /// one depth-first branch and its siblings: at most 2 * (MAX_DEPTH + 1)
-    /// owned nets, each bounded by (MAX_DEGREE + 1)^2 coefficients. Thus a wide
+    /// one depth-first branch and its siblings, at most 2 * (MAX_DEPTH + 1)
+    /// tiles. Each stores at most (MAX_DEGREE + 1)^2 nominal coefficients and
+    /// an equally sized interval net when rounding requires one. Thus a wide
     /// unresolved silhouette cannot evict a later exact visible witness.
     /// A bounded, query-local proof cache avoids reclassifying known subtrees.
     /// Eviction causes recomputation only; it never discards an unresolved path.

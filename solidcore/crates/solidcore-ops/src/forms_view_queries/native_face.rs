@@ -77,7 +77,7 @@ pub fn prepare(body: &Brep, native_face: usize, remaining: &mut usize) -> Result
     spend(remaining, face.loops.len())?;
     preflight_surface(face.parameters(), remaining)?;
     let source = solidcore_convert::surface(face.parameters()).map_err(|e| e.to_string())?;
-    let surface = SurfaceEval::new(&source).map_err(|e| e.to_string())?;
+    let surface = SurfaceEval::new(&source)?;
     let mut builder = FaceBuilder::new(surface, face.domain, native_face, remaining)?;
     for wire in &face.loops {
         let Loop::Edges { edges } = wire else {
@@ -219,6 +219,40 @@ mod tests {
             "raw Form tensor has an invalid or excessive coefficient shape"
         );
         assert_eq!(budget, usize::MAX);
+    }
+
+    #[test]
+    fn prepare_retains_the_original_surface_evaluation_error() {
+        use solidcore::eval::EvalError;
+        use solidcore_record::brep::{Face, VERSION};
+        use std::error::Error;
+
+        // A 2x2 net needs at least four U knots for a degree-one surface.
+        // The size/shape checks pass so that the surface evaluator sees it.
+        let face = Face {
+            surface: Surface::Spline {
+                u_knots: vec![0.0, 1.0],
+                v_knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: vec![vec![[0.0; 3]; 2]; 2],
+            },
+            nurbs: None,
+            domain: [[0.0, 1.0]; 2],
+            loops: vec![Loop::Edges { edges: Vec::new() }],
+        };
+        let body = Brep {
+            version: VERSION,
+            tolerance: 1e-6,
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces: vec![face],
+            edges: Vec::new(),
+            vertices: Vec::new(),
+        };
+        let error = prepare(&body, 0, &mut 1_000).err().unwrap();
+        let cause = error
+            .source()
+            .and_then(|cause| cause.downcast_ref::<EvalError>());
+        assert_eq!(cause, Some(&EvalError::Invalid("spline degree".into())));
     }
 
     #[test]
