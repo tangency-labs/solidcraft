@@ -53,10 +53,13 @@ def closed_and_volume(mesh):
 def verify(data):
     l,r=groups(data['glass']),groups(data['opaque'])
     gl,me=[],[]
+    lineage={tuple(row) for row in data['carrier_derived_faces']}
+    assert len(lineage)==len(data['carrier_derived_faces'])==len(SUPPORTS)
     for bond,(key,area) in enumerate(SUPPORTS.items(),1):
         ids=[[id for id,ts in g.items() if on_support(ts,key)] for g in (l,r)]
         assert all(len(q)==1 for q in ids)
         (a,), (b,) = ids
+        assert (a,b) in lineage
         lf,rf=l.pop(a),r.pop(b)
         s=partition(lf,rf)
         _,_,axis,_,_=chart(lf[0])

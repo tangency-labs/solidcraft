@@ -516,3 +516,20 @@ surfaces still reflect from air and an exposed glass surface still exits
 into air. This certifies the fixture-level topology and contact selection,
 not its shading or the ability to extract and tessellate arbitrary
 curved shared CAD surfaces. It does not update the Opus scene.
+
+### Contact provenance from the Boolean result
+
+The native planar fixture now exports the checked Boolean face lineage:
+each cut face includes the originating carrier face recorded by the
+operation. The overlay requires those identities as well as independent
+analytic support and area checks. A missing pair or a swapped carrier
+face refuses before that patch can be admitted. This is a separate
+condition from intersection and closure, not a way to widen a tolerance.
+
+A read-only trial on a private copied curved glass/carrier cut recovered
+native lineage for all 89 result faces: 77 derived from the glass and
+12 from distinct carrier faces. The authoritative carrier pairs matched
+the 12 independently proposed geometric candidates in this fixture.
+This identifies where to extract the shared trims without guessing
+which faces pair up; it neither reconciles the independently rounded
+samples nor stitches the real curved assembly yet.

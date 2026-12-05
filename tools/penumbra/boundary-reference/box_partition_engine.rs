@@ -50,7 +50,21 @@ fn main(){
                "triangles":m.triangles,"triangle_faces":m.tri_face})
     };
     if std::env::args().nth(1).as_deref()==Some("--mesh") {
-        println!("{}",json!({"glass":mesh("GlassFixture"),"opaque":mesh("OpaqueFixture")}));
+        use solidcraft_kernel::history::FaceOrigin;
+        let st=scene.model.state();
+        let glass=&st.body("GlassFixture").unwrap().body;
+        let metal=&st.body("OpaqueFixture").unwrap().body;
+        let history=glass.history().expect("checked native Boolean face history");
+        assert_eq!(history.operands,2);
+        let mut contacts=Vec::new();
+        for (face,data) in history.faces.iter().enumerate() {
+            match data.origins.as_slice() {
+                [FaceOrigin::Face { operand:0,.. }] => {}
+                [FaceOrigin::Face { operand:1,face:other }] if *other<metal.face_count() => contacts.push([face,*other]),
+                _ => panic!("missing or ambiguous fixture face history"),
+            }
+        }
+        println!("{}",json!({"glass":mesh("GlassFixture"),"opaque":mesh("OpaqueFixture"),"carrier_derived_faces":contacts}));
         return;
     }
     println!("{}",json!({"glass_before":before,"glass_after":glass,"opaque_after":metal,"shared_analytic_point_glass":cg,
