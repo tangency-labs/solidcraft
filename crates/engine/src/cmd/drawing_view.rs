@@ -1656,18 +1656,19 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     staged.validate().map_err(|e| bad(BASE, e.to_string()))?;
     check_apart(&staged, std::iter::once(id), BASE)?;
     let resolved = staged.resolve_view(id).map_err(|e| bad(BASE, e.to_string()))?;
-    let shown = crate::drawing_view::shown_by(&mut ViewSessions::new(s), &resolved);
+    let mut sessions = ViewSessions::new(s);
+    let shown = crate::drawing_view::shown_by(&mut sessions, &resolved);
     check_bodies(&shown, view.settings.hide_bodies.as_deref().unwrap_or_default(), BASE)?;
     check_shows_bodies(&shown, &resolved, BASE)?;
     let mut fitted = false;
     if view.settings.scale.is_none() {
         let room = Room::on(crate::drawing_view::sheet(&staged, sheet, BASE)?, BASE)?;
-        let measured = crate::drawing_view::measured(&shown, &crate::drawing_view::DrawnView::new(s, resolved.clone())).ok();
+        // Fitted to the box it is placed by, its overlays included.
+        let drawn = crate::drawing_view::DrawnView::new(s, resolved.clone());
+        let measured = crate::drawing_view::measured(&shown, &drawn).ok();
         fitted = measured.is_some();
         view.settings.scale = Some(match measured {
-            Some((set, extents)) => {
-                fit(&extents, crate::drawing_view::shows(&set, &resolved.drawn(), &extents, view.reference_shown_percent), position, room, BASE)?
-            }
+            Some((set, extents)) => fit(&extents, crate::drawing_view::drawn_box(&mut sessions, &drawn, &set, &extents), position, room, BASE)?,
             None => one,
         });
     }

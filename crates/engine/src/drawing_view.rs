@@ -1202,13 +1202,18 @@ pub fn on_sheet_from(sessions: &mut ViewSessions, drawing: &Drawing, id: u64, cm
     }
     let centre = drawing.view_centre(id).map_err(|e| bad(cmd, e.to_string()))?;
     let shown = shown_by(sessions, &view);
-    let measured = measured(&shown, &view).map(|(set, e)| {
-        let turned = view.drawn();
-        let around = shows(&set, &turned, &e, view.reference_shown_percent);
-        let overlays = overlays(sessions, &view, &set);
-        (e, reach(around, overlays.iter().filter_map(|(_, set)| set.as_ref().ok()), &turned))
-    });
+    let measured = measured(&shown, &view).map(|(set, e)| (e, drawn_box(sessions, &view, &set, &e)));
     placed(&view, measured, centre, cmd)
+}
+
+/// The box view `view` draws on its plane: what [`shows`] grows `extents` of `set`, the parts it
+/// measured ([`measured`]), to, grown by its overlays' [`reach`], each made from `sessions`. What a
+/// view is placed by, and fitted to when it is made without a scale.
+pub fn drawn_box(sessions: &mut ViewSessions, view: &DrawnView, set: &ShownSet, extents: &Extents) -> Aabb2 {
+    let turned = view.drawn();
+    let around = shows(set, &turned, extents, view.reference_shown_percent);
+    let overlays = overlays(sessions, view, set);
+    reach(around, overlays.iter().filter_map(|(_, set)| set.as_ref().ok()), &turned)
 }
 
 /// Flat pattern view `id` of `drawing` on its sheet, from its `flat` as already read: [`on_sheet`] for

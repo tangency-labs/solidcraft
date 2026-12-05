@@ -3435,6 +3435,22 @@ fn an_overlay_grows_its_views_boundary_and_projected_views_follow_it() {
     assert_eq!((&own["value"], &own["from"]), (&json!([]), &json!("this")), "{own}");
 }
 
+/// A base view with no scale is fitted to what it draws, its overlays included, as its boundary
+/// holds them: the hinge posed with its leaf up (40 x 20 mm from the top) with an overlay of the
+/// design's placement (the leaf flat beyond it, off the model's middle) takes a smaller preset than
+/// the posed hinge alone, and its boundary stays inside the sheet's drawing space.
+#[test]
+fn a_base_view_fits_its_overlays_as_well_as_its_own_parts() {
+    let (mut s, ..) = hinge_pair();
+    let up = json!([{"joint": "Hinge", "values": [90]}]);
+    let posed = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "top", "pose": up})).0;
+    let overlaid = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "top", "pose": up, "overlays": ["designed"]})).0;
+    let factor = |made: &Value| made["scale"]["factor"].as_f64().unwrap();
+    assert!(factor(&overlaid) < factor(&posed), "{overlaid} {posed}");
+    assert_eq!(overlaid["scale"]["fitted"], true, "{overlaid}");
+    assert!(overlaid.get("outside").is_none(), "{overlaid}");
+}
+
 /// Overlays keep their limits when asked for, as on reading: a 9th is refused before any joint is
 /// looked up, and each is a position `pose` takes. A shaded view doesn't draw overlays yet: an edit
 /// that would give one to it, or make an overlaid view shaded, is refused, and the view is unchanged.

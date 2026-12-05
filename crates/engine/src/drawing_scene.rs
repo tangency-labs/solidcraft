@@ -1105,6 +1105,22 @@ impl Lettering {
 /// the parts that position moves ([`crate::drawing_view::overlays`]), or why it can't be drawn.
 type Overlay<'a> = std::result::Result<(&'a Session, ShownSet), Unmeasured>;
 
+/// What the sheet says beside view `view` drawn from `s` ([`ViewState::why`]): its state
+/// ([`crate::drawing_view::state_reason`], with its row's `failing` features), what a section draws
+/// `uncut`, and each overlay it leaves out, with why: `left_out` holds each overlay's, in order, or
+/// none for one it draws. A drawn view and a kept one ([`keep_what_shows_the_same`]) say it alike.
+fn view_reason(
+    s: &Session,
+    view: &ResolvedView,
+    failing: &[String],
+    uncut: Option<String>,
+    left_out: impl IntoIterator<Item = Option<Unmeasured>>,
+) -> Option<String> {
+    let left_out = left_out.into_iter().enumerate().filter_map(|(at, why)| why.map(|why| format!("its overlay {}: {why}", at + 1)));
+    let said: Vec<String> = crate::drawing_view::state_reason(s, view, failing).into_iter().chain(uncut).chain(left_out).collect();
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
 /// `overlays` with the session each draws from, from `sessions`, which made them.
 fn with_sessions<'a>(sessions: &'a ViewSessions, overlays: Vec<(Choice, std::result::Result<ShownSet, Unmeasured>)>) -> Vec<Overlay<'a>> {
     let one = |(choice, set): (Choice, std::result::Result<ShownSet, Unmeasured>)| {
@@ -1152,9 +1168,7 @@ fn draw(
         (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
         (closed, uncut) => closed.or(uncut),
     };
-    let left_out = overlays.iter().enumerate().filter_map(|(at, overlay)| overlay.as_ref().err().map(|why| format!("its overlay {}: {why}", at + 1)));
-    let said: Vec<String> = crate::drawing_view::state_reason(s, view, failing).into_iter().chain(uncut).chain(left_out).collect();
-    let why = (!said.is_empty()).then(|| said.join("; "));
+    let why = view_reason(s, view, failing, uncut, overlays.iter().map(|overlay| overlay.as_ref().err().copied()));
     let none = |status| Drawn {
         group: None,
         status,
@@ -4016,15 +4030,12 @@ fn set_waiting_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, V
 /// Each is worked out only when a view drawing it is behind. A view of another configuration is left
 /// behind: its copy evaluates the design, which only its job does ([`Job::run`]).
 fn keep_what_shows_the_same(s: &mut Session, on: impl Iterator<Item = u64> + Clone, state: &Arc<ModelState>) {
-    // Each with what it says now: a joint deleted may leave its picture as it was. A view whose row
-    // fails to build features is of another configuration, which is left behind.
-    let says = |view: &ResolvedView| crate::drawing_view::state_reason(s, view, &[]);
     // Each by the key of the session it draws from, so a view of the active row is the design's.
-    let behind: Vec<(u64, Choice, DrawnView, Option<String>)> = {
+    let behind: Vec<(u64, Choice, DrawnView)> = {
         let sessions = ViewSessions::new(s);
         on.filter_map(|id| {
             let entry = s.drawing_scenes.views.get(&id).filter(|e| e.shows.is_some() && !Arc::ptr_eq(&e.state, state))?;
-            Some((id, sessions.choice(&entry.view), entry.view.clone(), says(&entry.view.view)))
+            Some((id, sessions.choice(&entry.view), entry.view.clone()))
         })
         .collect()
     };
@@ -4041,7 +4052,7 @@ fn keep_what_shows_the_same(s: &mut Session, on: impl Iterator<Item = u64> + Clo
     let mut keys = Vec::with_capacity(behind.len());
     {
         let mut sessions = ViewSessions::new(s);
-        for (id, choice, view, why) in behind {
+        for (id, choice, view) in behind {
             if choice.evaluates() {
                 continue;
             }
@@ -4050,6 +4061,11 @@ fn keep_what_shows_the_same(s: &mut Session, on: impl Iterator<Item = u64> + Clo
                 Ok(set) => crate::drawing_view::overlays(&mut sessions, &view, &set.of_view(&view)),
                 Err(_) => Vec::new(),
             };
+            // What it says now: a joint deleted may leave its picture as it was, and an overlay that
+            // still can't be drawn is still said, as a fresh drawing says it. A view whose row fails to
+            // build features is of another configuration, which is left behind, so none fail here. A
+            // section's uncut note isn't read again here, as before.
+            let why = view_reason(s, &view, &[], None, overlays.iter().map(|(_, set)| set.as_ref().err().copied()));
             let overlays = overlays.iter().map(|(_, set)| set.as_ref().map_err(|why| *why));
             keys.push((id, SourceKey::of(shown, overlays), why));
         }
