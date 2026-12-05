@@ -3431,6 +3431,189 @@ fn route_check_reports_the_turn_at_a_middle_anchor() {
     assert!((checked["length"]["max_mm"].as_f64().unwrap_or(f64::NAN) - 40.0).abs() < 1e-6, "{checked}");
 }
 
+/// `round` marks a corner the cable may round past at its radius. Two 10 mm legs at a right
+/// angle, rounded at R5: each span keeps 10 − 5 mm and the arc adds 5π/2, so the centreline
+/// is 10 + 5π/2 at both poses (the anchors sit on the grounded part, so the joint moves
+/// nothing). The polyline report stays as it was.
+#[test]
+fn route_check_rounds_a_marked_corner_into_the_length() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [0, 0, 0]},
+                {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let rounded = &checked["rounded"];
+    assert_eq!(rounded["corners"], json!([1]));
+    let expected = 10.0 + 5.0 * std::f64::consts::PI / 2.0;
+    for sample in rounded["samples"].as_array().into_iter().flatten() {
+        assert_eq!(sample["result"], "fits", "{checked}");
+        assert!((sample["length_mm"].as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-9, "{checked}");
+    }
+    assert!((rounded["length"]["min_mm"].as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-9, "{checked}");
+    assert!((rounded["length"]["swing_mm"].as_f64().unwrap_or(f64::NAN)).abs() < 1e-9, "{checked}");
+    assert_eq!(checked["lengths_mm"], json!([20.0, 20.0]));
+}
+
+/// Two bends share the span between them: at R4 each right-angle bend takes 4 mm of straight
+/// off each span it joins, so the shared span must hold 8 mm. At 7 mm the route is short by
+/// 1 mm and gets no length; at 8 the arcs would join tangentially with no straight between
+/// them, which the numbers cannot settle, so the pose reads unresolved; at 9 one straight mm
+/// remains. The two bends lie in different planes.
+#[test]
+fn route_check_needs_the_shared_span_to_hold_both_bends() {
+    for (shared, expected) in [(7.0, "short_span"), (8.0, "unresolved_span"), (9.0, "fits")] {
+        let mut s = arm();
+        let checked = run(
+            &mut s,
+            "route.check",
+            json!({
+                "anchors": [
+                    {"occurrence": "A", "point": [0, 0, 0]},
+                    {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                    {"occurrence": "A", "point": [10, shared, 0], "round": true},
+                    {"occurrence": "A", "point": [10, shared, 10]}
+                ],
+                "radius": 4,
+                "joint": "Turn", "from": 0, "to": 90, "samples": 2
+            }),
+        );
+        let rounded = &checked["rounded"];
+        assert_eq!(rounded["corners"], json!([1, 2]));
+        for sample in rounded["samples"].as_array().into_iter().flatten() {
+            assert_eq!(sample["result"], expected, "{checked}");
+            if expected != "fits" {
+                assert_eq!(sample["span"], 1, "{checked}");
+            }
+            if expected == "short_span" {
+                assert!((sample["deficit_mm"].as_f64().unwrap_or(f64::NAN) - 1.0).abs() < 1e-9, "{checked}");
+            }
+        }
+        if expected == "fits" {
+            let length = 13.0 + 4.0 * std::f64::consts::PI;
+            assert!((rounded["length"]["max_mm"].as_f64().unwrap_or(f64::NAN) - length).abs() < 1e-9, "{checked}");
+        } else {
+            assert!(rounded.get("length").is_none(), "{checked}");
+        }
+    }
+}
+
+/// A corner without `round` stays on the path: only the marked corner's arc replaces its
+/// corner, and the unmarked one keeps its span whole on the end no arc takes from. The
+/// straights are 5 + 5 + 10 with the R5 arc: 20 + 5π/2.
+#[test]
+fn route_check_leaves_an_unmarked_corner_on_the_path() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [0, 0, 0]},
+                {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 10, 0]},
+                {"occurrence": "A", "point": [20, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let rounded = &checked["rounded"];
+    assert_eq!(rounded["corners"], json!([1]));
+    let expected = 20.0 + 5.0 * std::f64::consts::PI / 2.0;
+    for sample in rounded["samples"].as_array().into_iter().flatten() {
+        assert_eq!(sample["result"], "fits", "{checked}");
+        assert!((sample["length_mm"].as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-9, "{checked}");
+    }
+}
+
+/// Every pose is judged on its own spans: over the same motion, the pose with the larger
+/// turn fits (its shorter leg is 10 mm) while the pose with the smaller turn does not (its
+/// outgoing leg is 1 mm, shorter than the 5/3 mm the arc takes off it).
+#[test]
+fn route_check_judges_each_pose_on_its_own_spans() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [-10.6, -10.8, 0]},
+                {"occurrence": "A", "point": [-10.6, -0.8, 0], "round": true},
+                {"occurrence": "B", "point": [0, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let samples = &checked["rounded"]["samples"];
+    assert_eq!(samples[0]["result"], "fits", "{checked}");
+    assert_eq!(samples[1]["result"], "short_span", "{checked}");
+    assert_eq!(samples[1]["span"], 1, "{checked}");
+    assert!((samples[1]["deficit_mm"].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6, "{checked}");
+    assert!(checked["rounded"].get("length").is_none(), "{checked}");
+}
+
+/// `round` on an end of the route, or on a corner with no radius to round at, is refused
+/// before the motion is walked.
+#[test]
+fn route_check_refuses_round_on_an_end_or_without_a_radius() {
+    let mut s = arm();
+    let e = s
+        .execute(
+            "route.check",
+            &json!({"anchors": [
+                {"occurrence": "A", "point": [0, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 0, 0]}
+            ], "radius": 5, "joint": "Turn", "from": 0, "to": 90}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("anchor 0 is an end of the route"), "{e}");
+    let e = s
+        .execute(
+            "route.check",
+            &json!({"anchors": [
+                {"occurrence": "A", "point": [0, 0, 0]},
+                {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 10, 0]}
+            ], "joint": "Turn", "from": 0, "to": 90}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("anchor 1 is marked `round` with no bend radius"), "{e}");
+}
+
+/// Without a corner marked `round` the reply is the same as before, flag or no flag,
+/// including with the spare-length and clearance reports.
+#[test]
+fn route_check_without_round_replies_as_it_did() {
+    let mut s = arm();
+    let mut motion = json!({"radius": 10, "cut_length": 40, "od": 2, "against": ["A"], "joint": "Turn", "from": 0, "to": 360, "samples": 5});
+    motion["anchors"] = json!([
+        {"occurrence": "A", "point": [10, 0, 5]},
+        {"occurrence": "B", "point": [0, 15, 5]},
+        {"occurrence": "B", "point": [0, 30, 5]}
+    ]);
+    let plain = run(&mut s, "route.check", motion.clone());
+    motion["anchors"] = json!([
+        {"occurrence": "A", "point": [10, 0, 5], "round": false},
+        {"occurrence": "B", "point": [0, 15, 5], "round": false},
+        {"occurrence": "B", "point": [0, 30, 5], "round": false}
+    ]);
+    let flagged = run(&mut s, "route.check", motion);
+    assert_eq!(plain, flagged);
+    assert!(plain.get("rounded").is_none(), "{plain}");
+}
+
 #[test]
 fn route_check_refuses_what_is_no_route() {
     let mut s = arm();

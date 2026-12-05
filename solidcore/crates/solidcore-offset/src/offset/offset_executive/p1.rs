@@ -302,6 +302,12 @@ pub struct OffsetExecutive {
     /// uses whose edge `EdgeuseOffset` could not mate (`MateEdges` failed); the merge
     /// intersects their faces' offsets as upstream does, not taking them as mated.
     pub(super) unmated_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (#22792): a seam end of the edge being mated waits for the boundaries
+    /// at its far corner (`PeriodicEnd::Pending`), noted during one `MateEdges`.
+    pub(super) periodic_pending: bool,
+    /// Not upstream (#22792): the original edge-use pairs left unmated only because a seam
+    /// end waited ([`OffsetExecutive::periodic_pending`]), mated again after every other edge.
+    pub(super) pending_periodic_mates: Vec<(EdgeuseId, EdgeuseId)>,
     /// Source uses whose paired edge curves were successfully installed.
     pub(super) mated_edgeuses: BTreeSet<EdgeuseId>,
     /// Not upstream (#26099): in a local operation, the original edge uses whose offset
@@ -403,6 +409,8 @@ impl OffsetExecutive {
             periodic_boundary_ends: Vec::new(),
             wall_extensions: Vec::new(),
             unmated_edgeuses: BTreeSet::new(),
+            periodic_pending: false,
+            pending_periodic_mates: Vec::new(),
             mated_edgeuses: BTreeSet::new(),
             closed_edgeuses: BTreeMap::new(),
             unreached_edgeuses: BTreeSet::new(),
@@ -612,6 +620,34 @@ impl OffsetExecutive {
                 .extend([primary, mate].into_iter().flatten());
         }
         Ok(())
+    }
+
+    /// Not upstream (solidcraft#18252): whether offset face `face` of a local operation came
+    /// only from original faces that keep their surfaces: each given a copy of its own by
+    /// [`Self::set_local_surfaces`] and none among its moved faces. Such a face lies where
+    /// its source did: it is offset by nothing. `false` for any other operation, and for a
+    /// face with no source.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::NotFound`] for a dangling face use of `original`.
+    pub(super) fn offset_face_keeps_surface(&self, original: &Brep, face: FaceId) -> Result<bool> {
+        if self.operation != OffsetOperation::LocalOperation {
+            return Ok(false);
+        }
+        let sources = self.faceuse_to_faces.firsts(face);
+        if sources.is_empty() {
+            return Ok(false);
+        }
+        for &fu in &sources {
+            let Some(source) = original.faceuse(fu)?.face else {
+                return Ok(false);
+            };
+            if !self.local_faces.contains(&source) || self.moved_faces.contains(&source) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Not upstream: whether the offsets of original edge use `edgeuse` keep their face's
@@ -4996,20 +5032,35 @@ mod tests {
             seam: EdgeuseId::from_index(4),
             ..first
         };
+        // A second seam edge meeting the same branch vertex at the same root is another
+        // constraint (#22792 review).
+        let other_seam = BoundaryEnd {
+            seam: EdgeuseId::from_index(5),
+            ..first
+        };
+        // seam uses 1 and 4 are the two chart sides of edge 0; use 5 is edge 1's
+        let seam_edge = |u: EdgeuseId| -> Result<EdgeId> {
+            Ok(EdgeId::from_index(u32::from(u == EdgeuseId::from_index(5))))
+        };
         for observations in [
-            [first, other_support, other_root, duplicate],
-            [duplicate, other_root, other_support, first],
+            [first, other_support, other_root, duplicate, other_seam],
+            [other_seam, duplicate, other_root, other_support, first],
         ] {
             let mut events = Vec::new();
             for event in observations {
-                record_boundary_end(&mut events, event);
+                record_boundary_end(&mut events, event, seam_edge).unwrap();
             }
-            assert_eq!(events.len(), 3);
+            assert_eq!(events.len(), 4);
             for expected in [first, other_support, other_root] {
                 assert!(events.iter().any(|event| {
-                    event.across == expected.across && event.point == expected.point
+                    event.across == expected.across
+                        && event.point == expected.point
+                        && seam_edge(event.seam).unwrap() == EdgeId::from_index(0)
                 }));
             }
+            assert!(events
+                .iter()
+                .any(|event| seam_edge(event.seam).unwrap() == EdgeId::from_index(1)));
         }
     }
 
