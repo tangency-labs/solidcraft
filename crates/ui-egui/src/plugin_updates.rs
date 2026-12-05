@@ -8,7 +8,9 @@
 //! do the rest; a failure leaves the installed version.
 //!
 //! The requests carry nothing but the repository names. The app's update check setting (and the
-//! organization's policy over it) turns the checks off, as for the app's own update.
+//! organization's policy over it) turns the checks off, as for the app's own update. The Mac App
+//! Store build never checks or offers plugin updates: it installs plugins from a file only
+//! ([`crate::plugin_install::from_addresses`]).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -76,6 +78,9 @@ fn subscribed(plugins: &[Plugin]) -> Vec<(String, String)> {
 
 /// The Update button shows on `plugin`'s card: a newer release was found and nothing is updating it.
 pub(crate) fn offered<'a>(app: &'a SolveApp, plugin: &Plugin) -> Option<&'a Offer> {
+    if !crate::plugin_install::from_addresses() {
+        return None;
+    }
     let state = &app.plugin_updates;
     let busy = state.download.as_ref().is_some_and(|d| d.id == plugin.id) || state.pending.as_ref().is_some_and(|p| p.id == plugin.id);
     let offer = state.offers.get(&plugin.id)?;
@@ -85,6 +90,7 @@ pub(crate) fn offered<'a>(app: &'a SolveApp, plugin: &Plugin) -> Option<&'a Offe
 
 fn checks_allowed(app: &SolveApp) -> bool {
     crate::plugin_install::available()
+        && crate::plugin_install::from_addresses()
         && app.services.http_get.is_some()
         && crate::policy::check_updates(app)
         && !std::env::var("SOLIDCRAFT_UPDATE_CHECK").is_ok_and(|v| v == "0")

@@ -49,6 +49,48 @@ fn face(b: &Body, order: &Order, pick: impl Fn(&Extent3d) -> bool) -> usize {
         .unwrap()
 }
 
+/// #22792's 10 s part: a ball r 20 cut flat at z = 12 (the flat r 16), a notch r 2 from z = 0
+/// up through the flat's rim, its axis 3 along the rim from the sphere's seam on either side
+/// (10.742 degrees), shelled 1.6 inward with the flat open. The sphere's offset loses its seam,
+/// which meets the face's boundary at one end only (the notch's wall cuts the rim beside it),
+/// and the boundary is rebuilt only where a seam meets one closed rim at two ends: refused,
+/// naming the face, the seam and how it meets the boundary (it read "periodic rim needs exactly
+/// two boundary ends", which named none of them).
+#[test]
+#[allow(clippy::disallowed_methods)] // the notch's placement, not ops geometry
+fn a_cut_sphere_notched_beside_its_seam_names_how_the_seam_meets_its_boundary() {
+    all_fixes();
+    for deg in [10.742_f64, -10.742] {
+        let sphere = make_sphere([0.0; 3], 20.0).unwrap();
+        let cut = crate::boolean::boolean(
+            sphere,
+            make_box([-30.0, -30.0, 12.0], [60.0, 60.0, 20.0]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let (s, c) = deg.to_radians().sin_cos();
+        let b = crate::boolean::boolean(
+            cut,
+            make_cylinder([16.0 * c, 16.0 * s, 0.0], 2.0, 12.0).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let o = order(&b);
+        let flat = face(&b, &o, |bx| {
+            (bx.min().z - 12.0).abs() < 1e-9 && (bx.max().z - 12.0).abs() < 1e-9
+        });
+        let before = volume(&b);
+        let e = shell(&b, &o, &[flat], -1.6).unwrap_err().to_string();
+        assert!(
+            e.contains("loses its surface's seam") && e.contains("at 1 end on 1 rim:"),
+            "{deg}: {e}"
+        );
+        assert!(rel(volume(&b), before) < 1e-12, "{deg}");
+    }
+}
+
 /// The block's top, `z = 10`, by its record index.
 fn top(b: &Body, order: &Order) -> usize {
     face(b, order, |bx| {
@@ -4100,11 +4142,13 @@ fn the_offset_refusals_are_typed() {
                 face: FaceId::from_index(3),
                 distance: -11.0,
                 largest: 10.0,
+                at: Some([1.0, 2.0, 3.0]),
             }),
             &none,
         ),
         Error::WallFolds {
-            largest: Some(10.0)
+            largest: Some(10.0),
+            at: Some([1.0, 2.0, 3.0]),
         }
     );
     assert_eq!(
@@ -4426,7 +4470,10 @@ fn an_unnamed_offset_refusal_keeps_the_kernels_words() {
     );
     assert_eq!(
         super::by_kind(solidcore::error::ErrorKind::OffsetFolds),
-        Some(Error::WallFolds { largest: None })
+        Some(Error::WallFolds {
+            largest: None,
+            at: None
+        })
     );
     assert_eq!(
         super::by_kind(solidcore::error::ErrorKind::OffsetEdgeVanishes),
@@ -4483,9 +4530,13 @@ fn a_kernel_offset_refusal_is_typed_for_a_caller_without_an_order() {
         super::refusal(&failed(OffsetFailure::Folds {
             face,
             distance: 2.0,
-            largest: 1.0
+            largest: 1.0,
+            at: None,
         })),
-        Some(Error::WallFolds { largest: Some(1.0) })
+        Some(Error::WallFolds {
+            largest: Some(1.0),
+            at: None
+        })
     );
     assert_eq!(super::refusal(&solidcore::SolidError::sm_err("x")), None);
     // `status` and `refusal` agree: `status` is the refusal, else the kernel's status
@@ -4496,6 +4547,7 @@ fn a_kernel_offset_refusal_is_typed_for_a_caller_without_an_order() {
             face,
             distance: 2.0,
             largest: 1.0,
+            at: None,
         }),
         failed(OffsetFailure::NotCertified {
             face,
@@ -4841,21 +4893,35 @@ fn a_box_with_a_lofted_tunnel_shells_open_at_its_floor_or_top() {
     }
 }
 
-/// #17608: the shelled box with a lofted tunnel of
-/// [`a_box_with_a_lofted_tunnel_shells_open_at_its_side`] passes SMLib's full check. It
-/// fails test #36 ("Face Near missing Seam"): the offset loft face's seam edge ends 4e-9 of
-/// the loft's turn beside the seam at the floor vertex.
+/// #17608: the box with a lofted tunnel passes the full check when shelled with the floor,
+/// top or side open. The offset loft's seam must end at the rim's vertex: a vertex more than
+/// 1e-9 beside the net's seam fails test #36 ("Face Near missing Seam").
 #[test]
-#[ignore = "fails until #17608 is fixed"]
 fn a_box_with_a_lofted_tunnel_shelled_passes_the_full_check() {
     all_fixes();
-    for t in [0.5, 1.0, 2.0] {
+    let floor = [60.0, -25.0, 0.0];
+    let top = [60.0, -25.0, 50.0];
+    let side = [69.0, -25.0, 10.0];
+    let cases = [
+        (floor, 1.0),
+        (floor, 2.0),
+        (top, 1.0),
+        (top, 2.0),
+        (side, 0.5),
+        (side, 1.0),
+        (side, 2.0),
+    ];
+    let mut failed = Vec::new();
+    for (open, t) in cases {
         let b = box_with_a_lofted_tunnel();
         let o = order(&b);
-        shell(&b, &o, &[through(&b, &o, [69.0, -25.0, 10.0])], -t).unwrap();
+        shell(&b, &o, &[through(&b, &o, open)], -t).unwrap();
         let report = b.check(crate::CheckLevel::All).unwrap();
-        assert_eq!(report.failures, 0, "t {t}: {}", report.text);
+        if report.failures != 0 {
+            failed.push(format!("{open:?} t {t}: {}", report.text));
+        }
     }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 /// #23056's sections: the 16 control points of a closed uniform cubic spline round an ellipse
@@ -6497,18 +6563,17 @@ mod drafts {
     /// r 1.2 about (0, 10) from z = 40 up through its rim, its side drafted 3 degrees about
     /// z = 0, leaning in: r = 25 - k z, k = tan(atan(0.3) + 3 degrees). The notch spans radii 8.8
     /// to 11.2 from the axis, and the drafted side is inside 8.8 above z = 16.2 / k = 45.25: there
-    /// the side and the notch's wall share no point, so the edge between them, which runs up to
-    /// z = 50, has nowhere to go. The right body keeps the notch only as a bite in the side
-    /// between z = 40 and 45.25 (44645.6729051: the drafted frustum, 44654.4707451, less the
-    /// notch's overlap with it); building it means cutting the notch's wall back, which the local
-    /// operation does not do. So the draft is refused naming the notch's wall and how far from
-    /// the edge's end the two are proved apart (not "no certified bound"), and the part is left
-    /// as it was. Building it is #18252's open part (the kernel rig's
-    /// `booleans/18252-draft-cone-side-past-a-notch-in-its-rim`). The same draft builds without
-    /// the notch and with the notch inside the top (about (0, 5)).
+    /// the side and the notch's wall share no point. The right body keeps the notch only as a
+    /// bite in the side between z = 40 and 45.25: the drafted frustum, 44654.4707451, less the
+    /// notch's overlap with it, the lens where the notch's disc (r 1.2, 10 off the axis) meets
+    /// the drafted section (R = 25 - k z) integrated from z = 40 to 45.25, 8.7978399 (30-digit
+    /// quadrature): 44645.6729051. The notch's wall and floor lie inside the old cone, so the
+    /// draft is the body inside the drafted cone (the kernel's radial sweep, as for a whole
+    /// side). The same draft builds without the notch and with the notch inside the top
+    /// (about (0, 5)).
     #[test]
     #[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
-    fn a_cones_side_drafted_past_a_notch_in_its_rim_is_refused_naming_the_notchs_wall() {
+    fn a_cones_side_drafted_in_past_a_notch_in_its_rim_builds_to_its_closed_form() {
         // tan(atan(0.3) + 3 degrees)
         const K: f64 = 0.358_036_955_809_613_87;
         all_fixes();
@@ -6524,7 +6589,6 @@ mod drafts {
             }
             let o = order(&b);
             let side = face(&b, &o, |bx| bx.max().x > 24.0 && bx.max().z > 49.0);
-            let before = volume(&b);
             let got = draft(&b, &o, &[side], [0.0; 3], Z, Z, THREE);
             match centre {
                 // no notch: the drafted frustum
@@ -6539,30 +6603,11 @@ mod drafts {
                     let want = drafted - PI * 1.2 * 1.2 * 10.0;
                     assert!(rel(volume(&b), want) < 1e-9, "{}", volume(&b));
                 }
+                // the notch through the rim: a bite in the drafted side up to z = 45.25
                 _ => {
-                    let e = got.unwrap_err();
-                    let Error::OffsetRefused {
-                        face: refused_at,
-                        why:
-                            crate::OffsetRefusal::SideMissesFace {
-                                side: Some(wall),
-                                clear,
-                                ..
-                            },
-                    } = &e
-                    else {
-                        panic!("{e:?}");
-                    };
-                    assert_eq!(*refused_at, Some(side));
-                    let notch = face(&b, &o, |bx| {
-                        bx.min().y > 8.7 && bx.max().z - bx.min().z > 5.0
-                    });
-                    assert_eq!(*wall, notch);
-                    // the edge's ends are at z = 40 to 50, and nothing of the two above 45.25
-                    // meets: the proof holds at least past the tolerance, at most past 50 - 45.25
-                    assert!(*clear > 1e-5 && *clear < 50.0 - 16.2 / K, "{clear}");
-                    assert!(e.to_string().contains("never meets its new surface"), "{e}");
-                    assert!(rel(volume(&b), before) < 1e-12);
+                    assert_eq!(got, Ok(()));
+                    let want = 44_645.672_905_127_042;
+                    assert!(rel(volume(&b), want) < 1e-9, "{}", volume(&b));
                 }
             }
         }
@@ -7231,6 +7276,7 @@ fn typed_offset_refusals_keep_their_nested_kernel_cause() {
             face: solidcore::FaceId::from_index(2),
             distance: 2.0,
             largest: 1.0,
+            at: None,
         },
     )
     .caused_by(error)
@@ -7238,7 +7284,10 @@ fn typed_offset_refusals_keep_their_nested_kernel_cause() {
     let diagnostic = super::diagnostic(&error);
     assert_eq!(
         diagnostic.refusal,
-        Some(Error::WallFolds { largest: Some(1.0) })
+        Some(Error::WallFolds {
+            largest: Some(1.0),
+            at: None
+        })
     );
     assert_eq!(diagnostic.detail, error.to_string());
 }
@@ -7313,7 +7362,9 @@ fn shell_of_g2_corner_names_largest_wall() {
     }
     let (top, _) = top.expect("a top face at z = 10");
     match shell(&b, &order, &[top], -1.0) {
-        Err(Error::WallFolds { largest: Some(l) }) => {
+        Err(Error::WallFolds {
+            largest: Some(l), ..
+        }) => {
             assert!(
                 (l - 0.9674).abs() < 1e-3,
                 "largest wall {l}, expected 0.9674"
@@ -7846,9 +7897,15 @@ fn a_boss_crossing_a_rounds_edge_on_the_open_face_shells_to_its_closed_form() {
 /// cusp, so the lump would touch the walls only along that curve. That is refused by name,
 /// before anything is offset (`offset_executive/overhang.rs`); it was refused as an end of the
 /// tangent step off its edge. x = 17.5999 is stress corpus S9698's (its side 0.0001 inside the
-/// original rim). A boss over the circle by 0.00001 (x = 13.60001) is not this shape: the union
-/// takes an overhang within the tolerance as touching and leaves no underside face, so the
-/// part has the touching boss's six faces.
+/// original rim).
+///
+/// A boss over the circle by 0.00001, 0.0001 or 0.01 (x = 13.60001, 13.6001, 13.61) is the same
+/// shape with an underside of no width: the round under it falls away from the top's plane by
+/// at most 0.01^2 / 8, within the tolerance, so the union leaves no underside face (the part has
+/// the touching boss's six faces) and the boss's foot rests on the round along an edge on the
+/// top's plane. The lump would be held along that edge, so it is refused by name as well; it
+/// was refused as a step along the tangent edge carried on past an edge, not built yet. The
+/// boss touching the circle at one point (x = 13.6) rests on no such edge and builds.
 ///
 /// The bosses on the opening build as before, to the same closed form at each x:
 /// - the part: the cylinder, pi 400 60, less the round's corner swept about the axis,
@@ -7875,6 +7932,9 @@ fn a_boss_standing_on_the_open_face_over_a_round_is_refused_by_name() {
         (13.5999, true),
         (13.59999, true),
         (13.6, true),
+        (13.60001, false),
+        (13.6001, false),
+        (13.61, false),
         (14.0, false),
         (15.0, false),
         (17.5999, false),
@@ -7917,12 +7977,58 @@ fn a_boss_standing_on_the_open_face_over_a_round_is_refused_by_name() {
                 "{at:?}"
             );
             assert!(e.to_string().contains("overhangs a round"), "{e}");
+            // (one sentence, its source lines joined without their indent)
+            assert!(!e.to_string().contains("  "), "{e}");
             assert!(
                 rel(volume(&b), before) < 1e-12,
                 "boss at x = {x}: the part is left as it was"
             );
         }
     }
+}
+
+/// The box 0 <= x <= 20, 0 <= y <= 10, 0 <= z <= 10, its top split at x = 10 into two faces on
+/// one plane, shelled 1 inward open at the left half. The right half is the open face's
+/// neighbour on its plane, its normal the open face's, and its edge with the front face lies
+/// on that plane: the overhang check's shape, but with no round and no feature standing on the
+/// top, so it is not refused as an overhang (the right half has no vertex off the top's plane).
+///
+/// Closed form: the box, 20 10 10, less the cavity, the inset walls 1 <= x <= 19, 1 <= y <= 9
+/// from z = 1, up to the opening at z = 10 under the left half (1 <= x <= 10), 9 8 9, and up to
+/// the right half's inset at z = 9 under it (10 <= x <= 19), 9 8 8: 2000 - 648 - 576 = 776.
+#[test]
+fn a_box_whose_open_top_is_split_from_its_other_half_on_one_plane_is_no_overhang() {
+    all_fixes();
+    let whole = make_box([0.0, 0.0, 0.0], [20.0, 10.0, 10.0]).unwrap();
+    let o = order(&whole);
+    let top = face(&whole, &o, |bx| (bx.min().z - 10.0).abs() < 1e-9);
+    let x10 = crate::split::Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [10.0, 0.0, 0.0],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-5.0, 15.0], [-5.0, 15.0]],
+    };
+    let (b, made) = crate::split::split_faces(&whole, &o, &[top], &[x10])
+        .unwrap()
+        .unwrap();
+    assert!(!made.is_empty(), "the top is split");
+    let o = order(&b);
+    let left = face(&b, &o, |bx| {
+        (bx.min().z - 10.0).abs() < 1e-9 && (bx.max().x - 10.0).abs() < 1e-9
+    });
+    let r = shell(&b, &o, &[left], -1.0);
+    if let Err(Error::OffsetRefused {
+        why: crate::OffsetRefusal::FeatureOverhangsOpening { at },
+        ..
+    }) = &r
+    {
+        panic!("refused as an overhang at {at:?}");
+    }
+    r.unwrap_or_else(|e| panic!("{e:?}"));
+    let got = volume(&b);
+    assert!(rel(got, 776.0) < 1e-9, "{got} vs 776");
 }
 
 /// solidcraft#17882 (seed 12's shape): the box 0 <= x <= 24, |y| <= 7, 0 <= z <= 11, its top edge

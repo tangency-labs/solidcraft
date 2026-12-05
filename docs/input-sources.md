@@ -39,3 +39,53 @@ The desktop app gets every main-window event from eframe (`App::repaint_on_windo
 4. Push each event into a `PointerFrame` (it sanitizes and caps). If the platform also turns contacts into egui touches, name their sources with `note_touch_source`. Set `lost` when contacts end without being heard.
 5. Hand the frame over before each frame: `SolveApp::raw_input_hook_with_input` (with Pencil mode's filtering) or `raw_input_hook_with_pointers` (without it).
 6. Add conversion tests with synthetic platform events next to the platform's reader, as `pointer_stream.rs` and `winit_pointers.rs` do.
+
+## Discovering pen buttons
+
+Pointer Events describe each event's held buttons, not the buttons a pen could have. A hover
+press with `buttons=2` or `4` and pressure zero is still evidence of a barrel button. The raw pen
+listener requests a frame itself: eframe listens to compatibility mouse movement and recognised
+mouse buttons, so a pen-only hover event must not wait for the next tip tap to drain the queue. Eraser bits
+alone do not prove contact: an eraser with zero pressure can hover too. Some platforms report an
+eraser button only when the tip touches, so there is no earlier pointer event to discover.
+
+There is no browser-wide button inventory in Pointer Events. Its `persistentDeviceId` can
+identify a pen within a browsing session, but does not enumerate capabilities.
+[InputDeviceCapabilities](https://wicg.github.io/input-device-capabilities/) describes touch
+compatibility events and scrolling, without a pen button list. See the
+[Pointer Events interface](https://www.w3.org/TR/pointerevents4/).
+
+Preferences offers **Detect my pen** when the host exposes WebHID. It asks the user to choose a
+digitizer (`usagePage=0x0D`), then reads WebHID's parsed descriptor collections from every
+returned interface. A touch interface can be listed before the pen interface on the same device. It never calls
+`open`, receives input reports, sends reports, or uses vendor/product IDs. Input report usages
+Barrel Switch (0x44), Secondary Barrel Switch (0x5A), Eraser (0x45), Invert (0x3C), In Range
+(0x32), and Tip Pressure (0x30) describe capabilities before a button is pressed. Padding, finger and puck collections do not count as pen capabilities. A digitizer descriptor can describe several compatible pens;
+these are supported capabilities, not proof that the pen in hand has every button. In Range
+support is not proof of hover. Descriptor discovery never manufactures a last pen sample.
+
+WebHID is an optional Chromium desktop capability (Chrome and Edge); browser policy and device
+permissions can prevent detection. Linux uses hidraw; device permissions can limit access.
+Chromium has no blanket Digitizers-page blocklist rule. Windows gives Raw Input Manager
+exclusive input access to pen digitizers, so direct input reports cannot be relied on. Its HID
+backend falls back to a handle with no read/write access and still obtains preparsed descriptor
+information. Descriptor discovery does not need input access or an open WebHID connection.
+If the selected interface exposes no pen usages, Preferences says it could not read a pen
+descriptor; it never guesses from the device's name or a vendor interface.
+
+Sources checked on 2026-12-03:
+
+- [Chrome WebHID documentation](https://developer.chrome.com/docs/capabilities/hid)
+- [USB HID Digitizer usage definitions](https://www.usb.org/sites/default/files/hut1_21_0.pdf)
+- [WebHID blocklist](https://github.com/whatwg/hid/blob/main/blocklist.txt)
+- [Chromium Windows HID enumeration and OpenDevice fallback](https://chromium.googlesource.com/chromium/src/+/main/services/device/hid/hid_service_win.cc)
+- [Windows exclusive HID clients](https://learn.microsoft.com/en-us/windows-hardware/drivers/hid/hid-architecture#hid-clients-supported-in-windows)
+- [WebHID discussion of Windows digitizer access](https://github.com/whatwg/hid/issues/125)
+
+For a future native implementation, libinput's `libinput_tablet_tool_has_button(tool,
+BTN_STYLUS)` and `BTN_STYLUS2` report supported barrel buttons before their first press, once
+the tool enters proximity. `libinput_tablet_tool_get_type` identifies an eraser tool; eraser
+button mode capabilities can distinguish firmware buttons that virtually invert the pen.
+These capabilities still depend on what the driver and tool expose. No native discovery path
+is implemented here. See [libinput tablet events](https://wayland.freedesktop.org/libinput/doc/latest/api/group__event__tablet.html)
+and [tablet eraser buttons](https://wayland.freedesktop.org/libinput/doc/latest/tablet-support.html).

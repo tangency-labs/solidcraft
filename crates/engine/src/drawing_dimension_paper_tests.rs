@@ -25,7 +25,7 @@ fn edge() -> ModelEdge {
 }
 
 fn corner() -> ModelPoint {
-    ModelPoint { body: "B".into(), origin_feature: 1, edges: vec!["e".into(), "f".into()], centre: false, end_of_first: false, path: Vec::new() }
+    ModelPoint { body: "B".into(), origin_feature: 1, edges: vec!["e".into(), "f".into()], centre: false, end_of_first: None, path: Vec::new() }
 }
 
 fn face() -> ModelFace {
@@ -568,8 +568,8 @@ fn the_marks_are_found_in_the_font_and_a_missing_glyph_is_reported() {
         scene.add_fonts(on.fonts);
         scene.validate().unwrap();
     }
-    // An unassigned code point: no font anywhere has a glyph for it.
-    let on = laid(&dimension(circle, 10.0, TextPlace::Centred), &read(&points, "\u{378}"), &view_at("1:1")).unwrap();
+    // U+FFFF, a noncharacter no font maps: Unifont draws a box for unassigned code points (#26297).
+    let on = laid(&dimension(circle, 10.0, TextPlace::Centred), &read(&points, "\u{FFFF}"), &view_at("1:1")).unwrap();
     assert!(on.why.as_deref().is_some_and(|why| why.contains("no glyph")), "{:?}", on.why);
     assert!(runs(&on.group).is_empty() && on.fonts.is_empty());
     assert_eq!(parts(&on.group).1.len(), 2, "its arrows");
@@ -808,13 +808,13 @@ fn a_chains_layout_has_each_shared_extension_line_once_and_a_box_per_member() {
     }
 }
 
-/// A text the font can't set ("\u{378}": no font has a glyph for it) leaves its lines and arrows laid
+/// A text the font can't set (U+FFFF, a noncharacter no font maps) leaves its lines and arrows laid
 /// out, but no box; the group's `why` says why.
 #[test]
 fn a_text_the_font_cant_set_has_no_box() {
     let circle = DimensionKind::Radial { edge: edge(), diameter: true };
     let points = [[0.0, 0.0], [6.0, 0.0], [-6.0, 0.0], [6.0, 0.0]];
-    let on = laid(&dimension(circle, 10.0, TextPlace::Centred), &read(&points, "\u{378}"), &view_at("1:1")).unwrap();
+    let on = laid(&dimension(circle, 10.0, TextPlace::Centred), &read(&points, "\u{FFFF}"), &view_at("1:1")).unwrap();
     assert!(on.why.as_deref().is_some_and(|why| why.contains("no glyph")), "{:?}", on.why);
     assert!(on.layout.text_boxes.is_empty(), "{:?}", on.layout);
     assert_eq!(on.layout.arrows.len(), 2, "{:?}", on.layout);

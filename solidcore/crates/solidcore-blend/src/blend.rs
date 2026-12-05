@@ -36,7 +36,6 @@ pub use solidcore_kernel::blend::foot_blend;
 pub use solidcore_kernel::blend::hcr;
 pub mod identify_fillet;
 pub use solidcore_kernel::blend::ids;
-pub mod keep_edge_section;
 pub mod law_corners;
 pub use solidcore_kernel::blend::round_room;
 pub mod run_out;
