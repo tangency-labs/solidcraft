@@ -1449,23 +1449,28 @@ fn path_at(path: &PathRun, t: f64) -> Result<(Vec3, Vec3)> {
 /// How many pieces [`facing_out`] samples a path in to find its plane and its middle.
 const PATH_SAMPLES: u32 = 16;
 
-/// The normal of a plane that lies along `path` at `p`, where the path runs along `tangent`:
+/// The normal of a plane that lies along the path `run` at `p`, where it runs along `tangent`:
 /// square to the tangent and in the path's own plane (the plane its points span, by Newell's
 /// sum over points spread along it), pointing away from the path's middle. On the rim of an
-/// upright wall, the wall's normal there. A straight path spans no plane and is refused.
-fn facing_out(ctx: &Ctx, path: &GeoRef, chain: bool, p: Vec3, tangent: Vec3) -> Result<Vec3> {
+/// upright wall, the wall's normal there. A path that spans no plane, measured against its own
+/// size, is straight and is refused.
+fn facing_out(run: &PathRun, p: Vec3, tangent: Vec3) -> Result<Vec3> {
     let mut points = Vec::with_capacity(PATH_SAMPLES as usize + 1);
     for k in 0..=PATH_SAMPLES {
-        points.push(along(ctx, path, f64::from(k) / f64::from(PATH_SAMPLES), chain)?.0);
+        points.push(path_at(run, f64::from(k) / f64::from(PATH_SAMPLES))?.0);
     }
     let middle = kernel::datum::centroid(&points)?;
+    let reach = points.iter().map(|q| q.dist(middle)).fold(0.0, f64::max);
     let mut spanned = Vec3::ZERO;
     for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
         spanned = spanned + (*a - middle).cross(*b - middle);
     }
     let straight = || bad("a straight path spans no plane for the plane to lie in: pick a curved edge or sketch curve, or a chain of edges");
-    let span = spanned.normalized().ok_or_else(straight)?;
-    let out = tangent.cross(span).normalized().ok_or_else(straight)?;
+    let size = spanned.len();
+    if !(size.is_finite() && reach.is_finite() && size > 1e-9 * reach * reach && reach > 0.0) {
+        return Err(straight());
+    }
+    let out = tangent.cross(spanned * (1.0 / size)).normalized().ok_or_else(straight)?;
     Ok(if out.dot(p - middle) < 0.0 { out * -1.0 } else { out })
 }
 
@@ -1789,8 +1794,9 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
         }
         PlaneRef::AlongPath { path, t, chain, lie_along: true } => {
             let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
-            let (p, tan) = along(ctx, path, t, *chain)?;
-            let out = facing_out(ctx, path, *chain, p, tan)?;
+            let run = resolve_path(ctx, path, *chain)?;
+            let (p, tan) = path_at(&run, t)?;
+            let out = facing_out(&run, p, tan)?;
             Plane::from_normal(p, out).ok_or_else(degenerate)
         }
         PlaneRef::AlongPath { path, t, chain, .. } => {
