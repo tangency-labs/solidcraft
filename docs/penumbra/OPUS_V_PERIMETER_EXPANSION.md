@@ -136,3 +136,9 @@ triangles, preserving the 511 stable Opus IV body records. The full audit
 still measures 3.85 mm minimum static track clearance and 8.00 mm minimum
 across the 344 sampled car-envelope intervals. The complete checked
 example passed all 22 CPU tests.
+
+Radeon RX 9070 XT completed all six composition stills: overview, the
+two character cutaways, and chase frames 51, 60 and 69. Each has a PNG
+and a raw linear EXR. The chase frames use different real vehicle poses
+and time-dependent spot intensity. Thirty optical materials were
+temporarily shown as opaque, and aging was omitted in these diagnostics.
