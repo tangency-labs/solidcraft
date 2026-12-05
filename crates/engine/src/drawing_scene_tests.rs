@@ -8812,16 +8812,15 @@ fn a_section_view_draws_its_cutting_line_with_arrows_and_letter_on_its_parent() 
         .iter()
         .find(|g| g.object == section && g.kind == ObjectKind::ViewLabel && g.items.iter().any(|i| matches!(i, Item::Fill { .. })))
         .expect("the cutting line on the parent");
-    let thin = LineKind::Thin.width_mm(LineGroup::DEFAULT);
-    let line = cut.items.iter().find_map(|i| match i {
-        Item::Stroke { path, closed: false, width_mm, .. } => Some((path, *width_mm)),
-        _ => None,
-    });
-    let (path, width_mm) = line.expect("the cutting line itself");
-    assert_eq!(width_mm, thin);
+    let (path, pattern) = chain_of(cut);
     assert_eq!(path.len(), 1, "one straight cut: {path:?}");
     let Seg2::Line { a, b } = path[0] else { panic!("a straight cut: {path:?}") };
     assert!((a - Vec2::new(150.0, 140.0)).len() < 1e-9 && (b - Vec2::new(150.0, 180.0)).len() < 1e-9, "{a:?} {b:?}");
+    // A long-dash dotted line (#26788): its first long dash centred on the cut's middle.
+    assert_eq!(pattern, &crate::drawing_view::chain_line(1, LineGroup::DEFAULT, 40.0));
+    // A wide piece at each end, one long dash (24 narrow widths, 6 mm) along the line.
+    let v = Vec2::new;
+    assert_eq!(wide_pieces_of(cut), vec![vec![(v(150.0, 140.0), v(150.0, 146.0))], vec![(v(150.0, 174.0), v(150.0, 180.0))]]);
     // An arrow at each end: its base on the line's end, its tip 3 mm the arrows' way (+x on paper).
     let side = 3.0 * (std::f64::consts::PI / 18.0).tan();
     let fills: Vec<Vec<Vec2>> = cut
@@ -8852,6 +8851,73 @@ fn a_section_view_draws_its_cutting_line_with_arrows_and_letter_on_its_parent() 
     assert!(letters.iter().all(|text| text.text == "A"), "each run reads the letter");
     let (a, b) = (letters[0].origin, letters[1].origin);
     assert!((b.x - a.x).abs() < 1e-9 && (b.y - a.y - 40.0).abs() < 1e-9, "the letters at the two ends: {a:?} {b:?}");
+}
+
+/// A section view's cutting line on its parent (#26788): the narrow chain line along its whole path,
+/// as the open stroke as wide as a thin line, and its pattern.
+fn chain_of(cut: &Group) -> (&Vec<Seg2>, &Dashes) {
+    let thin = LineKind::Thin.width_mm(LineGroup::DEFAULT);
+    cut.items
+        .iter()
+        .find_map(|i| match i {
+            Item::Stroke { path, closed: false, width_mm, pattern: Some(pattern) } if *width_mm == thin => Some((path, pattern)),
+            _ => None,
+        })
+        .expect("the cutting line, a chain line as wide as a thin line")
+}
+
+/// The wide pieces of a section view's cutting line (#26788), each as its segments' ends, rounded to
+/// 1e-9 mm so they compare: solid strokes as wide as a visible edge.
+fn wide_pieces_of(cut: &Group) -> Vec<Vec<(Vec2, Vec2)>> {
+    let wide = LineKind::Visible.width_mm(LineGroup::DEFAULT);
+    let round = |p: Vec2| Vec2::new((p.x * 1e9).round() / 1e9, (p.y * 1e9).round() / 1e9);
+    cut.items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Stroke { path, closed: false, width_mm, pattern: None } if *width_mm == wide => {
+                Some(path.iter().map(|seg| (round(seg.start()), round(seg.end()))).collect())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// An offset section's cutting line (#26788) is one chain line through all its points, wide at both
+/// ends and at each turn. A turn's piece runs half a long dash (3 mm) along each of its segments; an
+/// end's piece runs a long dash (6 mm), but no further than its segment's middle.
+#[test]
+fn an_offset_sections_cutting_line_is_a_chain_line_wide_at_its_ends_and_turns() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    // Up at x 30, across at y 10, up at x 70: on the front's paper (1:2 about (150, 150)) legs of
+    // 10 mm at x 140 and 160 and a step of 20 mm at y 150.
+    let line = json!({"kind": "offset", "points": [[30.0, -10.0], [30.0, 10.0], [70.0, 10.0], [70.0, 30.0]], "arrows": "right"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [300.0, 60.0]}}));
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let scene = built(&s, sheet);
+    let cut = scene
+        .scene
+        .groups
+        .iter()
+        .find(|g| g.object == section && g.kind == ObjectKind::ViewLabel && g.items.iter().any(|i| matches!(i, Item::Fill { .. })))
+        .expect("the cutting line on the parent");
+    let (path, pattern) = chain_of(cut);
+    let ends: Vec<(Vec2, Vec2)> = path.iter().map(|seg| (seg.start(), seg.end())).collect();
+    let want = [(140.0, 140.0), (140.0, 150.0), (160.0, 150.0), (160.0, 160.0)].map(|(x, y)| Vec2::new(x, y));
+    assert_eq!(ends.len(), 3, "one path through the four points: {ends:?}");
+    for (k, (a, b)) in ends.iter().enumerate() {
+        assert!((*a - want[k]).len() < 1e-9 && (*b - want[k + 1]).len() < 1e-9, "segment {k}: {a:?} {b:?}");
+    }
+    assert_eq!(pattern, &crate::drawing_view::chain_line(1, LineGroup::DEFAULT, 40.0), "one pattern along the whole path");
+    let v = Vec2::new;
+    assert_eq!(
+        wide_pieces_of(cut),
+        vec![
+            vec![(v(140.0, 140.0), v(140.0, 145.0))],
+            vec![(v(140.0, 147.0), v(140.0, 150.0)), (v(140.0, 150.0), v(143.0, 150.0))],
+            vec![(v(157.0, 150.0), v(160.0, 150.0)), (v(160.0, 150.0), v(160.0, 153.0))],
+            vec![(v(160.0, 155.0), v(160.0, 160.0))],
+        ]
+    );
 }
 
 /// A detail view's region is given on the sheet as well as on the parent's plane, and both make the
