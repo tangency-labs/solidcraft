@@ -200,13 +200,14 @@ Each cell is named "{column}, {row key}" for accessibility and publishes `grid:{
 ## Stage bars
 
 `StageBar` composes two clipped, horizontally scrollable rows inside the shell's
-shared floating `Container` (`Surface::Chrome`). Its 36 pt first row contains numbered
+shared `Container` (`Surface::Chrome`). Its 36 pt first row contains numbered
 stage chips with the current workspace accent, shared primary/normal buttons and
 the existing command-search editor. The second row fills the remaining card height.
 The feature supplies labels, enabled reasons and command dispatch; the kit owns
 chip geometry, row spacing, typography and colour. Stage selection is navigation;
-the kit never invents completion badges. The shared compact workspace card is 104 × 88 pt; its icon, label and caption are
-centred vertically. The stage bar is 88 pt high with an 8 pt gap from that card.
+the kit never invents completion badges. The workspace selector is 104 × 88 pt,
+with its icon, label and caption centred vertically. The 88 pt stage bar is
+separated from the selector by 8 pt in Floating and joins it in Compact.
 Its 36 pt header and 52 pt tools band share a 1 pt divider. Tools use 8 pt side
 padding, icon-text segments, icon-label actions and an information chip, all with
 `theme::Tokens` colours in both themes. Render retains its Inspector controls
@@ -247,6 +248,15 @@ rules. Its compass is 110 pt; the 48 pt Shots strip clears the docks by 8 pt.
   with a 10 pt gutter, derived from the compact 70 pt basis and spacing tokens.
   Compact rows retain their 8 pt gutter. Labels widen from the appropriate basis
   to at most 1.6 times that width and never exceed half the row.
+- A command dialog's pick boxes stand at the top of its form, except one a control shows
+  (an Extent Type's To Object, an option's Pivot, an Operation's Target Bodies): that box opens
+  right under the control.
+  The control adds the box with `set_object_accepting` (or `ModeDrafts::pick`), which marks it
+  `follows_control`, and names it on its own field with `Field::reveals`. The host presents it
+  right after that field, in a section too, so a closed section hides it. A control that keeps
+  its box out of sight for now says so with `ToolBody::hide_picks`. A box that stops showing
+  stops being the active pick. A box no field revealed is presented at the end of the form and
+  counted as `dialog:unplaced_picks`, which the form checks require to be 0.
 - `expr_row`, `hint_row`, `text_row` and `choice_row` compose `row` with the existing
   expression, hinted expression, plain text and dropdown controls. They preserve row order,
   labels, focus IDs and completion; callers keep Enter/change ownership and explicit dropdown IDs.
@@ -292,6 +302,16 @@ rules. Its compass is 110 pt; the 48 pt Shots strip clears the docks by 8 pt.
   padded content and optional 48 pt footer. `show_with_left` pins a left action beside
   the right-aligned buttons. `show_pages` accepts declarative `WindowPage` entries
   (icon, i18n label key, optional group heading, stable handle, scroll policy and draw callback).
+  Every window drawn through `show_pages` / `show_pages_with_header` folds: the frame keeps
+  the fold state per window (in egui's memory, under the window's Id) and its title bar
+  draws a `dialog:collapse` chevron left of the close button, so the caller passes nothing.
+  While folded the window is its title bar — the search strip, the page list, the pages and
+  the footer stay hidden — with the window's width, its top-left corner and no rule under
+  the bar. `Window::unfold` expands a window again; a page opened programmatically (the
+  control channel, a search result) and a window opened again come back unfolded. Every
+  `Window` keeps its top-left when its content size changes: egui anchors a window at its
+  pivot point, which the opening placement centres, so a card that grew or shrank would
+  otherwise slide to keep its old centre.
   Its 188 pt soft page list (150 pt below a 700 pt window width) has 32 pt icon/label rows,
   selected tint/ink and a divider. Page windows use the navigation board's border/radius
   and the shared menu shadow; other windows retain their shared card surface.

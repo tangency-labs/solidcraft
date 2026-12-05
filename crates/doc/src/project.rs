@@ -1514,21 +1514,81 @@ fn saved_spline_copies(sk: &Sketch, id: &str, geom: Vec<LinkGeom>) -> Vec<LinkGe
 /// Keeping its span lets downstream offsets and profiles keep their original curve IDs.
 fn saved_numbered_arc(st: &ModelState, plane: &Plane, sk: &Sketch, link: &Link, pick: Vec3, fresh: &Resolved) -> Option<LinkGeom> {
     let [LinkGeom::Circle(center, radius)] = fresh.geom.as_slice() else { return None };
-    let [index] = sk.link_curves(&link.id)[..] else { return None };
-    let LinkGeom::Arc { c, a, b } = sk.curve_link_geom(index)? else { return None };
     let whole = crate::name_lookup::numbered_edge_whole_faces(link.edge_name.as_deref()?)?.join("|");
     let current = resolved_edge_name(st, fresh)?;
     if !crate::persistent_name::same_edge(&whole, &current) {
         return None;
     }
-    let pick = plane.to_local(pick);
+    saved_arc_on_circle(sk, link, plane.to_local(pick), *center, *radius)
+}
+
+fn saved_arc_on_circle(sk: &Sketch, link: &Link, pick: Vec2, center: Vec2, radius: f64) -> Option<LinkGeom> {
+    let [index] = sk.link_curves(&link.id)[..] else { return None };
+    let LinkGeom::Arc { c, a, b } = sk.curve_link_geom(index)? else { return None };
     let tol = 1e-8 * (1.0 + radius);
-    if radius.is_finite() && c.dist(*center) <= tol && [a, b, pick].iter().all(|p| (p.dist(c) - radius).abs() <= tol) {
+    if radius.is_finite() && c.dist(center) <= tol && [a, b, pick].iter().all(|p| (p.dist(c) - radius).abs() <= tol) {
         let start = (a - c).angle();
         let turn = |p: Vec2| ((p - c).angle() - start).rem_euclid(std::f64::consts::TAU);
         return (a.dist(b) > tol && (turn(pick) <= turn(b) || a.dist(pick) <= tol)).then_some(LinkGeom::Arc { c, a, b });
     }
     None
+}
+
+/// Old extrusions could give pieces of a round wall the wrong profile curve's name. Recover
+/// a projected arc only when its saved cap still meets a side from the same extrusion and
+/// profile, through the exact saved pick, on one full circle carrying the saved arc.
+fn recover_old_extruded_rim(
+    doc: &Document,
+    st: &ModelState,
+    plane: &Plane,
+    sk: &Sketch,
+    link: &Link,
+    source: &LinkSource,
+) -> Option<(Resolved, LinkGeom)> {
+    use crate::persistent_name::{Base, EdgeName, Role, Suffix};
+    use solidcraft_kernel::EdgeCurveKind;
+
+    let LinkSource::Edge { body, at } = source else { return None };
+    let at = *at;
+    let name = link.edge_name.as_deref()?;
+    let read = EdgeName::parse(name).ok()?;
+    let [left, right] = read.faces.as_slice() else { return None };
+    let (side, cap) = if matches!(left.base, Base::Made { role: Role::Side { .. }, .. }) { (left, right) } else { (right, left) };
+    let Base::Made { feature, role: Role::Side { profile, .. } } = &side.base else { return None };
+    if read.tie.is_some()
+        || !matches!(side.suffixes.as_slice(), [Suffix::Numbered(_)])
+        || !matches!(cap.base, Base::Made { role: Role::Top | Role::Bottom | Role::Start | Role::End, .. })
+        || !matches!(doc.feature(feature.0)?.kind, crate::FeatureKind::Extrude { operation: crate::Operation::Join, .. })
+        || !at.is_finite()
+    {
+        return None;
+    }
+    let target = st.body(body).filter(|b| !b.body.is_mesh())?;
+    let names = crate::naming::edge_name_index(target);
+    if names.find_exact(name).is_some() {
+        return None;
+    }
+    let cap = cap.stem();
+    let mut candidates = names.names.iter().enumerate().filter_map(|(edge, name)| {
+        let current = EdgeName::parse(name).ok()?;
+        let [left, right] = current.faces.as_slice() else { return None };
+        let (side, other) = if left.stem() == cap { (right, left) } else { (left, right) };
+        let Base::Made { feature: made_by, role: Role::Side { profile: current_profile, .. } } = &side.base else { return None };
+        if current.tie.is_some() || other.stem() != cap || made_by != feature || current_profile != profile || !side.suffixes.is_empty() {
+            return None;
+        }
+        let EdgeCurveKind::Circle { radius, span, .. } = target.body.edge_curve(edge)?.kind() else { return None };
+        let tol = 1e-8 * (1.0 + radius);
+        let distance = solidcraft_kernel::edge_distance(&target.body, edge, at).ok().flatten()?;
+        if (span - std::f64::consts::TAU).abs() > 1e-8 || !distance.is_finite() || distance > tol {
+            return None;
+        }
+        let resolved = resolve_named_edge(st, plane, LinkKind::Project, body, edge, at).ok()?;
+        let [LinkGeom::Circle(center, radius)] = resolved.geom.as_slice() else { return None };
+        let arc = saved_arc_on_circle(sk, link, plane.to_local(at), *center, *radius)?;
+        Some((resolved, arc))
+    });
+    candidates.next().filter(|_| candidates.next().is_none())
 }
 
 /// How far (times 1 + the spline's size) a held spline may lie from a fresh reading and still be
@@ -1764,6 +1824,54 @@ fn link_of_piece(g: solidcraft_kernel::projection::OutlinePiece) -> LinkGeom {
 }
 
 /// Each of `edges` projected on its own ([`projected_edges_named`] without the ends brought together).
+/// A piece's two ends that [`at_vertices`] may move: a line's, an arc's or a conic's, and a
+/// control spline's first and last point.
+fn movable_ends(piece: &LinkGeom) -> [Option<Vec2>; 2] {
+    match piece {
+        LinkGeom::Line(a, b) | LinkGeom::Arc { a, b, .. } | LinkGeom::Conic { a, b, .. } => [Some(*a), Some(*b)],
+        LinkGeom::Spline { pts, control: true, periodic: false, .. } if pts.len() >= 2 => [pts.first().copied(), pts.last().copied()],
+        _ => [None, None],
+    }
+}
+
+/// End `end` (0 or 1) of [`movable_ends`], to move.
+fn movable_end_mut(piece: &mut LinkGeom, end: usize) -> Option<&mut Vec2> {
+    match piece {
+        LinkGeom::Line(a, b) | LinkGeom::Arc { a, b, .. } | LinkGeom::Conic { a, b, .. } => Some(if end == 0 { a } else { b }),
+        LinkGeom::Spline { pts, control: true, periodic: false, .. } if pts.len() >= 2 => {
+            if end == 0 {
+                pts.first_mut()
+            } else {
+                pts.last_mut()
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Which piece end (`(piece, end, point, tolerance)` of `candidates`) each vertex moves: the
+/// nearest pairs within the end's tolerance first, each vertex and each end at most once.
+/// Returns `(vertex, piece, end)`.
+fn vertex_end_pairs(vertices: &[Vec2], candidates: &[(usize, usize, Vec2, f64)]) -> Vec<(usize, usize, usize)> {
+    let mut pairs: Vec<(f64, usize, usize, usize)> = Vec::new();
+    for &(k, end, p, tol) in candidates {
+        for (vi, v) in vertices.iter().enumerate() {
+            let d = p.dist(*v);
+            if d <= tol {
+                pairs.push((d, vi, k, end));
+            }
+        }
+    }
+    pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut out: Vec<(usize, usize, usize)> = Vec::new();
+    for (_, vi, k, end) in pairs {
+        if !out.iter().any(|&(v, pk, pe)| v == vi || (pk, pe) == (k, end)) {
+            out.push((vi, k, end));
+        }
+    }
+    out
+}
+
 /// With each piece, the edge (of `edges`) it comes from.
 fn projected_edges_owned(body: &crate::ModelBody, mesh: &Mesh, plane: &Plane, edges: &[usize]) -> Result<(Vec<LinkGeom>, Vec<usize>)> {
     let mut out = Vec::new();
@@ -1793,7 +1901,10 @@ fn projected_edges_owned(body: &crate::ModelBody, mesh: &Mesh, plane: &Plane, ed
 /// the two ends, not taken for one point, left the loop open, so an offset of one curve found
 /// no chain to follow. The vertex is the point both edges share.
 fn at_vertices(body: &crate::ModelBody, plane: &Plane, e: usize, g: &mut [LinkGeom]) {
-    let Some(ends) = body.body.topology().edge_vertices(e) else { return };
+    let Some(mut ends) = body.body.topology().edge_vertices(e).map(|v| v.to_vec()) else { return };
+    // A closed edge starts and ends at one vertex: it moves one end, as any vertex does, and
+    // the other stays where the curve has it (a fillet rim saved as one spline keeps its shape).
+    ends.dedup();
     let vertices: Option<Vec<_>> = ends.iter().map(|v| body.body.vertex_point(*v as usize)).collect();
     let Some(vertices) = vertices else { return };
     let Some(edge_tolerance) = body.body.edge_tolerance(e) else { return };
@@ -1805,35 +1916,41 @@ fn at_vertices(body: &crate::ModelBody, plane: &Plane, e: usize, g: &mut [LinkGe
         .edge_curve(e)
         .is_some_and(|c| matches!(c.kind(), solidcraft_kernel::EdgeCurveKind::Line | solidcraft_kernel::EdgeCurveKind::Polyline));
     let roundoff = vertices.iter().fold(plane.origin.len().max(1.), |s, v| s.max(v.len())) * f64::EPSILON * 256.;
-    // Each vertex moves the piece end nearest it (the pieces' order and direction need not be
-    // the edge's).
-    for v in vertices.into_iter().map(|v| plane.to_local(v)) {
-        let mut best: Option<(f64, &mut Vec2)> = None;
-        for piece in g.iter_mut() {
-            let tol = source_tolerance + if matches!(piece, LinkGeom::Spline { .. }) { roundoff } else { body.body.planar_edges_tolerance() };
-            let ends = match piece {
-                // A collapsed free-form curve may attain a bound in its interior. Moving
-                // it to a nearby source vertex could cut that extremum off again.
-                LinkGeom::Line(..) if !straight => None,
-                LinkGeom::Line(a, b) | LinkGeom::Arc { a, b, .. } | LinkGeom::Conic { a, b, .. } => Some((a, b)),
-                // A control spline's end points are its ends.
-                LinkGeom::Spline { pts, control: true, periodic: false, .. } => match pts.as_mut_slice() {
-                    [a, .., b] => Some((a, b)),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some((a, b)) = ends {
-                for p in [a, b] {
-                    let d = p.dist(v);
-                    if d <= tol && best.as_ref().is_none_or(|(bd, _)| d < *bd) {
-                        best = Some((d, p));
-                    }
-                }
+    // Where the edge's curve itself ends, in the sketch: a free-form edge read as a line moves
+    // only such an end. A STEP sliver's curve ended 4e-3 mm from its vertex (within its 1e-2 mm
+    // tolerance), was read as a line, and with that end kept the face's loop stayed open.
+    let curve_ends: Vec<Vec2> = if straight {
+        Vec::new()
+    } else {
+        body.body
+            .edge_curve(e)
+            .map(|c| {
+                let [t0, t1] = c.interval();
+                [t0, t1].into_iter().filter_map(|t| c.point(t)).map(|p| plane.to_local(p)).collect()
+            })
+            .unwrap_or_default()
+    };
+    let at_curve_end = |p: Vec2| curve_ends.iter().any(|c| c.dist(p) <= body.body.planar_edges_tolerance() + roundoff);
+    // Each vertex moves a piece end near it (the pieces' order and direction need not be the
+    // edge's), nearest pairs first, and no end moves to two vertices: on a line shorter than the
+    // tolerance, the second vertex would otherwise take back the end the first one moved.
+    let vertices: Vec<Vec2> = vertices.into_iter().map(|v| plane.to_local(v)).collect();
+    let mut candidates: Vec<(usize, usize, Vec2, f64)> = Vec::new();
+    for (k, piece) in g.iter().enumerate() {
+        let tol = source_tolerance + if matches!(piece, LinkGeom::Spline { .. }) { roundoff } else { body.body.planar_edges_tolerance() };
+        // A collapsed free-form curve may attain a bound in its interior. Moving it to a nearby
+        // source vertex could cut that extremum off again; an end where the curve itself ends is
+        // its end, and moves.
+        let curve_line = !straight && matches!(piece, LinkGeom::Line(..));
+        for (end, p) in movable_ends(piece).into_iter().enumerate() {
+            if let Some(p) = p.filter(|p| !curve_line || at_curve_end(*p)) {
+                candidates.push((k, end, p, tol));
             }
         }
-        if let Some((_, p)) = best {
-            *p = v;
+    }
+    for (vi, k, end) in vertex_end_pairs(&vertices, &candidates) {
+        if let (Some(v), Some(p)) = (vertices.get(vi), g.get_mut(k).and_then(|piece| movable_end_mut(piece, end))) {
+            *p = *v;
         }
     }
     // An arc is its centre and two ends on one circle: with its ends moved, its centre moves to
@@ -2794,14 +2911,22 @@ pub(crate) fn refresh_sketch_links_with(
         // An edge the link keeps by name is that edge of its body, wherever it went. When no
         // edge has the name any more no other edge is taken for it: the sketch fails.
         let mut named_edge = None;
+        let mut recovered_rim = None;
         if let (Some(name), LinkSource::Edge { body, at }) = (&l.edge_name, &source) {
-            let Some((body, hit)) = locate_named_edge(st, l.kind, body, name, *at) else {
-                lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
-                continue;
-            };
-            warn.extend(hit.note(name).map(|note| format!("projected {note}")));
-            named_edge = Some((body, hit.edge, *at, hit.verified && hit.on_point));
+            let found = locate_named_edge(st, l.kind, body, name, *at);
+            if l.kind == LinkKind::Project && relative.is_none() && !found.as_ref().is_some_and(|(_, hit)| hit.verified && hit.on_point) {
+                recovered_rim = recover_old_extruded_rim(doc, st, plane, sk, l, &source);
+            }
+            if recovered_rim.is_none() {
+                let Some((body, hit)) = found else {
+                    lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
+                    continue;
+                };
+                warn.extend(hit.note(name).map(|note| format!("projected {note}")));
+                named_edge = Some((body, hit.edge, *at, hit.verified && hit.on_point));
+            }
         }
+        let (recovered_edge, recovered_arc) = recovered_rim.map_or((None, None), |(edge, arc)| (Some(edge), Some(arc)));
         // A vertex the link keeps by name is that vertex of its body, wherever it went. When no
         // vertex has the name any more no other vertex is taken for it: the sketch fails.
         let mut named_vertex = None;
@@ -2832,10 +2957,22 @@ pub(crate) fn refresh_sketch_links_with(
                 }
             }
         };
-        let resolved = if matches!(source, LinkSource::Text { .. }) {
-            // A text needs nothing outside its sketch; one on a path follows a curve of it. One
-            // whose font this computer lacks is set in another, and the sketch says so (#19230).
-            sk.saved_text_source_geometry(&source).map_err(DocError::from).and_then(|(geom, note)| {
+        let resolved = if let LinkSource::Text { style, exprs, .. } = &source {
+            let outlines = sk.saved_text_source_geometry(&source);
+            // A static text's stored source describes its stored curves. Explicit edits generate
+            // new curves before recording a new source. Keep the old curve IDs only when this
+            // refresh is for the same source and would otherwise substitute a font (#23843).
+            if let Ok((_, Some(note))) = &outlines
+                && source == l.source
+                && style.path.is_none()
+                && exprs.is_empty()
+                && !l.lost
+                && !sk.link_curves(&l.id).is_empty()
+            {
+                warn.push(format!("{}: kept saved outlines: {}", source.describe(), note.reason()));
+                continue;
+            }
+            outlines.map_err(DocError::from).and_then(|(geom, note)| {
                 if geom.is_empty() {
                     return Err(DocError::Invalid(format!("the {} makes no outline", source.describe())));
                 }
@@ -2876,6 +3013,8 @@ pub(crate) fn refresh_sketch_links_with(
                 })
         } else if let Some((body, index, at)) = named_face {
             resolve_named_face(st, plane, l.kind, &body, index, at, &skip)
+        } else if let Some(edge) = recovered_edge {
+            Ok(edge)
         } else if let Some((body, index, at, _)) = &named_edge {
             resolve_named_edge(st, plane, l.kind, body, *index, *at)
         } else if let Some((body, index, at)) = named_vertex {
@@ -2897,10 +3036,10 @@ pub(crate) fn refresh_sketch_links_with(
                 {
                     link.vertex_name = Some(name);
                 }
-                let saved_arc = match &named_edge {
+                let saved_arc = recovered_arc.or_else(|| match &named_edge {
                     Some((_, _, at, true)) if relative.is_none() && l.kind == LinkKind::Project => saved_numbered_arc(st, plane, sk, l, *at, &r),
                     _ => None,
-                };
+                });
                 // Retain the arc's saved pick. The resolved point is on the display polyline.
                 if saved_arc.is_none() {
                     sk.set_link_source(&l.id, r.source);
@@ -5417,6 +5556,113 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, preserve_arcs: bool, out: &mut V
 mod exact_loop_tests {
     use super::*;
     use solidcore_record::brep::Curve2;
+
+    /// A line 1.5e-3 mm long whose ends are each 4e-3 mm off their vertices (tolerance 1e-2 mm):
+    /// every end is within the tolerance of both vertices, and each vertex still takes its own
+    /// end, so neither is left without one. Taking the nearest end per vertex in turn moved the
+    /// second vertex onto the end the first had just taken.
+    #[test]
+    fn two_vertices_near_a_short_line_take_one_end_each() {
+        let vertices = [Vec2::new(0., 0.), Vec2::new(1.5e-3, 0.)];
+        let candidates = [(0, 0, Vec2::new(0., 4e-3), 1e-2), (0, 1, Vec2::new(1.5e-3, 4e-3), 1e-2)];
+        let pairs = vertex_end_pairs(&vertices, &candidates);
+        assert_eq!(pairs.len(), 2, "{pairs:?}");
+        assert_ne!(pairs[0].0, pairs[1].0, "{pairs:?}");
+        assert_ne!(pairs[0].2, pairs[1].2, "{pairs:?}");
+        // Moving the first vertex's end onto it leaves the other end for the second vertex.
+        let mut line = LinkGeom::Line(candidates[0].2, candidates[1].2);
+        for (vi, _, end) in &pairs {
+            if let Some(p) = movable_end_mut(&mut line, *end) {
+                *p = vertices[*vi];
+            }
+        }
+        let (a, b) = match line {
+            LinkGeom::Line(a, b) => (a, b),
+            other => panic!("unexpected piece {other:?}"),
+        };
+        for v in vertices {
+            assert!(a.dist(v) < 1e-15 || b.dist(v) < 1e-15, "{a:?} {b:?} miss {v:?}");
+        }
+    }
+
+    /// A STEP edge's curve need only pass within the edge's tolerance of its vertices. A box's
+    /// top edge made a straight cubic that starts 4e-3 mm off its vertex, tolerance 1e-2 mm (as
+    /// a sliver of an imported part had it): the top face's projection is read as a line from the
+    /// curve's own end, which is moved onto the vertex, and the outline closes.
+    #[test]
+    fn a_curved_edge_read_as_a_line_off_its_vertex_still_closes_its_face() {
+        use solidcraft_kernel::api::record::brep as rec;
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+        let mut brep = solid.record().clone();
+        let point = |r: &rec::Brep, v: u32| {
+            let p = r.vertices[v as usize].point;
+            Vec3::new(p[0], p[1], p[2])
+        };
+        let e = (0..brep.edges.len())
+            .find(|e| {
+                let edge = &brep.edges[*e];
+                matches!(edge.curve, rec::Curve::Line { .. }) && edge.vertices.iter().all(|v| (point(&brep, *v).z - 10.).abs() < 1e-9)
+            })
+            .unwrap();
+        let [s, t] = brep.edges[e].vertices.map(|v| point(&brep, v));
+        let along = t - s;
+        let start = s + Vec3::new(-along.y, along.x, 0.).normalized().unwrap() * 4e-3;
+        let [a, b] = brep.edges[e].interval;
+        let edge = &mut brep.edges[e];
+        edge.curve = rec::Curve::Spline {
+            knots: vec![a, a, a, a, b, b, b, b],
+            points: (0..4).map(|k| start + (t - start) * (f64::from(k) / 3.)).map(|p| [p.x, p.y, p.z]).collect(),
+        };
+        edge.nurbs = None;
+        edge.tolerance = 1e-2;
+        let mut records = solidcraft_kernel::ImportRecords::new(
+            vec![solidcraft_kernel::RecordBody {
+                name: "B".into(),
+                path: Vec::new(),
+                instance: None,
+                color: None,
+                paint: None,
+                hidden: false,
+                placement: None,
+                face_origin: (0..brep.faces.len() as u64).collect(),
+                brep: Some(brep),
+                mesh: None,
+                copy_of: None,
+                sheet: false,
+                unchecked_faces: Vec::new(),
+            }],
+            Vec::new(),
+            Vec::new(),
+            String::new(),
+        );
+        records.native = true;
+        let body = solidcraft_kernel::records_import(&records).unwrap().bodies.remove(0).body;
+        let model = crate::ModelBody::new("B".into(), body, 1);
+        let mesh = model.mesh();
+        let top = (0..mesh.tri_face.iter().max().map_or(0, |f| f + 1))
+            .find(|f| {
+                let mut tris = mesh.triangles.iter().zip(&mesh.tri_face).filter(|(_, tf)| **tf == *f).filter_map(|(t, _)| mesh.tri(t)).peekable();
+                tris.peek().is_some() && tris.all(|tri| tri.iter().all(|p| (p.z - 10.).abs() < 1e-6))
+            })
+            .unwrap();
+        let mut state = crate::ModelState::default();
+        state.bodies.push(model);
+        let plane = Plane { origin: Vec3::new(0., 0., 10.), ..Plane::XY };
+        let resolved = resolve_face_indices(&state, &plane, LinkKind::Project, "B", &[top as usize], &Default::default(), None).unwrap();
+        let ends: Vec<Vec2> = resolved
+            .geom
+            .iter()
+            .flat_map(|g| match g {
+                LinkGeom::Line(a, b) | LinkGeom::Arc { a, b, .. } => vec![*a, *b],
+                LinkGeom::Spline { pts, .. } => vec![pts[0], pts[pts.len() - 1]],
+                other => panic!("unexpected piece {other:?}"),
+            })
+            .collect();
+        assert_eq!(resolved.geom.len(), 4, "{:?}", resolved.geom);
+        for p in &ends {
+            assert_eq!(ends.iter().filter(|q| q.dist(*p) < 1e-9).count(), 2, "{p:?} is an open end of {:?}", resolved.geom);
+        }
+    }
 
     #[test]
     fn a_full_rational_circle_has_an_exact_signed_area() {

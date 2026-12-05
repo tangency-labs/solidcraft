@@ -113,6 +113,10 @@ pub(crate) fn fillet_variable_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     imp::variable_chain(body, edges, start, spline)
 }
 
+/// How a pick near no edge is refused ([`picked_edges`]): the start of its message, for a caller
+/// that takes that miss as "not on this body" ([`crate::bead::edge_near`]).
+pub(crate) const NO_EDGE_NEAR: &str = "no edge near the pick";
+
 /// The edges `picks` select, in the body's edge order, as a blend resolves them, and per edge
 /// whether a pick passes it over (a seam or a smooth join: never a blend's edge), for a caller
 /// that selects edges to blend ([`crate::tangent_chain`]).
@@ -201,7 +205,7 @@ mod imp {
                 (a, _) => a,
             };
             let Some((_, i)) = chosen.filter(|(d, _)| *d <= reach) else {
-                return Err(KernelError::Invalid(format!("no edge near the pick at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)));
+                return Err(KernelError::Invalid(format!("{} at ({:.3}, {:.3}, {:.3})", super::NO_EDGE_NEAR, p.x, p.y, p.z)));
             };
             let mid = exact_middle(body, i).unwrap_or_else(|| crate::body::polyline_mid(mesh.edges.get(i).map(Vec::as_slice).unwrap_or(&[])).0);
             out.edges.push(i);
@@ -511,6 +515,9 @@ mod imp {
             let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
             let (r, extra) = op(&tagged).map_err(|e| crate::failure::translated(e, |e| match e {
                 SmError::Unsupported => super::unsupported(&format!("this {what}, which SMLib cannot build exactly")),
+                SmError::Refused(solidcore_ops::Error::EdgeNotBlendable { reason: solidcore_ops::Unblendable::NotTwoFaces, .. }) => {
+                    KernelError::Invalid("This open rim belongs to only one face. Pick an edge shared by two faces, or thicken the surface first.".into())
+                }
                 SmError::CornerRefused { corner } => match corners.get(corner) {
                     // The same words as `super::unsupported`, the reason after them.
                     Some(p) => KernelError::Invalid(format!(
