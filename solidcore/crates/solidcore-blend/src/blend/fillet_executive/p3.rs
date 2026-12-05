@@ -3049,6 +3049,13 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         comment: &str,
         cause: SolidError,
     ) -> Result<()> {
+        self.note_corner_failure(view, comment);
+        Err(failure_after(cause))
+    }
+
+    /// Notes a corner's failure (`SM_FILERR_VERTEX_PROBLEM`) in the error info: the corner,
+    /// its vertex and `comment`.
+    fn note_corner_failure(&mut self, view: CornerView<O>, comment: &str) {
         self.error.code = 3; // SM_FILERR_VERTEX_PROBLEM
         self.error.status = 2; // SM_FIL_FAILURE
         self.error.corner_type = view.corner_type;
@@ -3059,7 +3066,6 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         self.error.fillet_vertices = [None, None];
         self.error.comment = comment.into();
         self.error.entity_name = view.name;
-        Err(failure_after(cause))
     }
 
     /// Notes a solver's failure (`SM_FILERR_EDGE_PROBLEM`) and returns the executive's
@@ -4077,12 +4083,17 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 {
                     return Err(failure_after(stage));
                 }
-                return self.corner_vertex_failure(
-                    access,
-                    corner,
+                // (not upstream) noted as the other corner steps are, and failing as the step it
+                // is ([`BlendFailure::CornerEdgesNotComputed`]), so a caller tells it by its kind
+                let view = access.vertices_error_info(corner, self)?;
+                self.note_corner_failure(
+                    view,
                     "Fillet Corner Error: Corner Edge Computation Failure",
-                    stage,
                 );
+                return Err(keeping_cause(
+                    SolidError::blend(OP, BlendFailure::CornerEdgesNotComputed),
+                    stage,
+                ));
             }
             index += 1;
         }
