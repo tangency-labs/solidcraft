@@ -10854,6 +10854,41 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::tools::on_hover(app, &proj, p, mods.shift);
         crate::tools::on_click(app, &proj, p, mods.shift);
     }
+    // Pencil mode can suppress the finger's egui click. Use the reported contact's lift,
+    // and verify both ends belong to this canvas before taking the dialog's OK path.
+    let finish_tap = ui.is_enabled()
+        && app.dialog.is_some()
+        && app.tool.is_none()
+        && app.applying.is_none()
+        && !held
+        && !brush_pointer
+        && !navigating
+        && app.viewport.boxsel.is_none()
+        && !sketch_dragging(app)
+        && !dragging_layer
+        && !design_dragged
+        && primary_nav.is_none()
+        && mode.is_none()
+        && !manipulator_dragging
+        && !app.viewport.draw_drag_handled
+        && app.pointers.tool_tap(ui.input(|i| i.pointer.could_any_button_be_click())).is_some_and(|(start, p)| {
+            [start, p].into_iter().all(|at| {
+                let widgets = ui.ctx().widget_hits_at(at);
+                rect.contains(at)
+                    && !axes.contains(at)
+                    && !crate::shell::covered(app, at)
+                    && widgets.click.is_some_and(|w| w.id == resp.id)
+                    && widgets.drag.is_none_or(|w| w.id == resp.id)
+                    && !crate::canvas::owns_pointer(app, &proj, at)
+                    && crate::sketch3d::drawn_at(app, &proj, at).is_none()
+                    && picks_with_feedback(app, &proj, at, false, Some(ui.ctx())).is_some_and(|hits| hits.is_empty())
+                    && crate::snap_wake::hits(app, &proj, at).is_empty()
+            })
+        })
+        && crate::dialogs::finish_on_empty_tap(app);
+    if finish_tap {
+        ui.ctx().request_repaint();
+    }
     if let Some(p) = hover.filter(|_| inside && !finger_double_tap) {
         let pen_select =
             app.preferences.pencil_mode && resp.clicked_by(egui::PointerButton::Primary) && crate::pencil::is_pen_release(app.pen_release, p);
@@ -10936,7 +10971,15 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
             && crate::dim_view::accept_outside_click(app);
-        if resp.clicked() && !ink_color_pick && !held && !reference_pick && !dim_accept && !joint_handle_pointer && !app.viewport.draw_drag_handled {
+        if resp.clicked()
+            && !finish_tap
+            && !ink_color_pick
+            && !held
+            && !reference_pick
+            && !dim_accept
+            && !joint_handle_pointer
+            && !app.viewport.draw_drag_handled
+        {
             if crate::browser_canvas::click(app, &proj, p, add) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
