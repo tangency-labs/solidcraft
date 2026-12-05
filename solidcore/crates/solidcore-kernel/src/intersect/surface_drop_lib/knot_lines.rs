@@ -20,14 +20,15 @@
 //!
 //! **The lines.** For a B-spline surface, every interior knot of multiplicity at least
 //! the degree in its direction that lies inside the drop domain by more than the
-//! parameter zero. No other kind is given lines: an analytic surface is evaluated from
-//! its definition, which has no such line.
+//! parameter zero. No other kind is given lines by [`KnotLines::of`]: an analytic surface
+//! is evaluated from its definition, which has no such line.
 //!
 //! **In the marcher.** Where the surface/surface trace stalls beside a line across which
 //! a first derivative jumps, the curve turns a corner on it ([`KnotLines::of_trace`],
 //! `intersect::surface_intersector`, `corner_at_stall`; #18488). There a surface of
 //! extrusion has the lines of its B-spline base, whose knots in the profile's direction
-//! are the profile's.
+//! are the profile's. The marcher takes only the lines where a derivative jumps
+//! ([`KnotLines::jumps_at`]); "Smooth lines only" below is the drop's rule.
 //!
 //! **On a line.** A parameter within the kernel's parameter zero ([`EFF_ZERO_PARAM`]) of
 //! a knot, relative to the surface's knot range in that direction, is the knot

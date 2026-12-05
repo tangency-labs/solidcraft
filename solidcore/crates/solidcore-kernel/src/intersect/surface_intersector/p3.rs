@@ -1434,26 +1434,32 @@ impl SurfaceIntersector<'_> {
         let mut goes = came;
         // the sign of the UV tangent's component that leaves each line into its other side
         let mut leaving: [(Option<f64>, Option<f64>); 2] = [(None, None); 2];
-        for (i, s) in surfaces.into_iter().enumerate() {
+        let per_surface = surfaces
+            .into_iter()
+            .zip(&self.uv_domains)
+            .zip(uvs.iter_mut())
+            .zip(came.iter_mut().zip(goes.iter_mut()))
+            .zip(leaving.iter_mut());
+        for ((((s, domain), uv), (came, goes)), leaving) in per_surface {
             let along = last.uv_deriv(s);
-            let lines = KnotLines::of_trace(self.surface(s), &self.uv_domains[i])?;
-            let Some(line) = lines.ahead_within_zero(uvs[i], along) else {
+            let lines = KnotLines::of_trace(self.surface(s), domain)?;
+            let Some(line) = lines.ahead_within_zero(*uv, along) else {
                 continue;
             };
-            if !line.jumps_at(k, self.surface(s), uvs[i])? {
+            if !line.jumps_at(k, self.surface(s), *uv)? {
                 continue;
             }
-            let (from, to, sign) = if line.offset(uvs[i]) < 0.0 {
+            let (from, to, sign) = if line.offset(*uv) < 0.0 {
                 (Side::Right, Side::Left, 1.0)
             } else {
                 (Side::Left, Side::Right, -1.0)
             };
             if line.direction == SurfParamType::U {
-                (came[i].0, goes[i].0, leaving[i].0) = (from, to, Some(sign));
+                (came.0, goes.0, leaving.0) = (from, to, Some(sign));
             } else {
-                (came[i].1, goes[i].1, leaving[i].1) = (from, to, Some(sign));
+                (came.1, goes.1, leaving.1) = (from, to, Some(sign));
             }
-            uvs[i] = line.put_on(uvs[i]);
+            *uv = line.put_on(*uv);
         }
         if leaving == [(None, None); 2] {
             return Ok(None);
@@ -1499,21 +1505,25 @@ impl SurfaceIntersector<'_> {
             return Ok(None);
         }
 
-        // the span ending at `at` is tested again with `at` on the lines
+        // the span ending at `at` is tested again with `at` on the lines, and `at` takes
+        // that span's deviation
         *self.point_mut(at)? = on;
         let before = match self.curve_points.as_slice() {
             [.., before, last_id] if *last_id == at => Some(*before),
             _ => None,
         };
         if let Some(before) = before {
-            let good = match self.test_span_accuracy(k, before, at) {
-                Ok(acc) => acc.found_good_point,
+            let acc = match self.test_span_accuracy(k, before, at) {
+                Ok(acc) => Some(acc),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => false,
+                Err(_) => None,
             };
-            if !good {
+            let Some(acc) = acc.filter(|acc| acc.found_good_point) else {
                 *self.point_mut(at)? = last;
                 return Ok(None);
+            };
+            if let Some(d) = acc.deviation_found {
+                self.point_mut(at)?.deviation = d;
             }
         }
         Ok(Some(corner))
