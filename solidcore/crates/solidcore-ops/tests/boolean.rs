@@ -8342,11 +8342,11 @@ fn a_turned_concave_neck_rod_joins_its_bored_ring() {
         let t = (degrees - 5.0).to_radians();
         let at = |x: f64, y: f64| {
             v(
-                (35.0 + (x - 35.0) * t.cos() - y * t.sin())
+                (35.0 + (x - 35.0) * det::cos(t) - y * det::sin(t))
                     .mul_add(1e6, 0.0)
                     .round()
                     / 1e6,
-                ((x - 35.0) * t.sin() + y * t.cos())
+                ((x - 35.0) * det::sin(t) + y * det::cos(t))
                     .mul_add(1e6, 0.0)
                     .round()
                     / 1e6,
@@ -8368,13 +8368,13 @@ fn a_turned_concave_neck_rod_joins_its_bored_ring() {
                 a.x + (u2 * w.y - w2 * u.y) / det,
                 a.y + (u.x * w2 - w.x * u2) / det,
             );
-            let start = (a.y - center.y).atan2(a.x - center.x);
-            let mut sweep = ((b.y - center.y).atan2(b.x - center.x) - start).rem_euclid(TAU);
-            let middle = ((m.y - center.y).atan2(m.x - center.x) - start).rem_euclid(TAU);
+            let start = det::atan2(a.y - center.y, a.x - center.x);
+            let mut sweep = (det::atan2(b.y - center.y, b.x - center.x) - start).rem_euclid(TAU);
+            let middle = (det::atan2(m.y - center.y, m.x - center.x) - start).rem_euclid(TAU);
             if middle > sweep {
                 sweep -= TAU;
             }
-            let radius = (a.x - center.x).hypot(a.y - center.y);
+            let radius = det::hypot(a.x - center.x, a.y - center.y);
             let area = (cross(center, v(b.x - a.x, b.y - a.y)) + radius * radius * sweep) / 2.0;
             (
                 Seg2::Arc {
