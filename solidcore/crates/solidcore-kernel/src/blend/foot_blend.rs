@@ -158,6 +158,10 @@ pub struct FootBlend {
     /// of the face lies in it, which bounds how far the face reaches from a root
     /// ([`FootBlend::reach_below`]). `None` where there is no face.
     boxes: [Option<crate::geom::extent3d::Extent3d>; 2],
+    /// Whether the joint's start, and its end, is a corner where its bead meets another
+    /// (`weld_bead`'s corners): a span that reaches it ends square there, whatever shape the
+    /// weld asks for its ends ([`FootBlend::span_shapes`]).
+    square_at: [bool; 2],
 }
 
 /// One station of a foot blend: the root and the two feet, with each foot's surface
@@ -668,6 +672,70 @@ impl FootBlend {
         Ok(blend)
     }
 
+    /// The blend with its leader carried `by[0]` past its start and `by[1]` past its end along
+    /// its own line, on the same supports: a bead's part past a corner's vertex, which the
+    /// corner then cuts (an outside corner of three or more beads, mitred:
+    /// `solidcore_blend::blend::weld_bead::beads_among`). The supports are planes, so the
+    /// stations past the joint are the same plane geometry: each plane's domain (a face's may
+    /// end at the face) is grown to hold every point within `reach` (the farthest a foot
+    /// stands from the root) of the carried leader, its origin, axes and scales kept, so a
+    /// point keeps its parameters. The faces are not read (no toe past the joint is checked
+    /// here).
+    ///
+    /// (not upstream: bead corners, T26.)
+    ///
+    /// # Errors
+    ///
+    /// Native invalid input for a length or a reach that is negative or not finite, and for a
+    /// joint that is closed or not straight between two planes
+    /// ([`FootBlend::straight_between_planes`]); those of the line and of the planes' forms.
+    pub fn carried_past(&self, k: &Kernel, by: [f64; 2], reach: f64) -> Result<Self> {
+        if !by
+            .iter()
+            .chain([&reach])
+            .all(|b| b.is_finite() && *b >= 0.0)
+        {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a bead carried past its joint by a length or a reach that is negative or not finite",
+            ));
+        }
+        if self.closed || !self.straight_between_planes()? {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a bead is carried past its joint only on a straight open joint between two planes",
+            ));
+        }
+        let [before, after] = by;
+        let start = self.curve.evaluate_point(k, self.interval.min())?;
+        let end = self.curve.evaluate_point(k, self.interval.max())?;
+        let dir = (end - start).unitize()?;
+        let line = Curve::from(crate::primitive::api_curves::create_line_segment(
+            start - dir * before,
+            end + dir * after,
+        )?);
+        let mut carried = self.clone();
+        carried.leader = leader_of(&line)?;
+        carried.curve = Curve::from(carried.leader.clone());
+        carried.interval = line.natural_interval();
+        let ends = [start - dir * before, end + dir * after];
+        for side in &mut carried.sides {
+            if let crate::surface::surface::p2::SurfaceKind::Plane(plane) = side.surface.kind_mut()
+            {
+                let mut domain = plane.step_uv_domain();
+                let scale = plane.uv_scale();
+                let (du, dv) = (reach / scale.x.abs(), reach / scale.y.abs());
+                for p in ends {
+                    let uv = plane.project_point_to_uv_domain(p);
+                    domain.add_point(Point2::new(uv.x - du, uv.y - dv));
+                    domain.add_point(Point2::new(uv.x + du, uv.y + dv));
+                }
+                plane.adjust_step_uv_domain(&domain)?;
+            }
+        }
+        Ok(carried)
+    }
+
     /// A foot blend from its parts, without a part: the leader, its interval, the supports'
     /// surfaces (`None` until set) and their sides. Support surfaces left `None` are planes
     /// through the origin; set them with [`FootBlend::sides`] before any station.
@@ -727,7 +795,46 @@ impl FootBlend {
             bodies: false,
             planar: None,
             boxes: [None, None],
+            square_at: [false; 2],
         })
+    }
+
+    /// This blend with its bead square at the joint's start, its end, where `at` says: a
+    /// corner there, where its bead meets another ([`FootBlend::span_shapes`]).
+    #[must_use]
+    pub const fn with_square_ends(mut self, at: [bool; 2]) -> Self {
+        self.square_at = at;
+        self
+    }
+
+    /// The shapes at the start and the end of span `j` of `spans` (the weld's spans as the
+    /// leader's parameters) for a weld whose spans end as `ends` says: square where two spans
+    /// meet across a closed joint's seam ([`FootBlend::meets_across_seam`]) and where the span
+    /// reaches a joint end that is a corner ([`FootBlend::with_square_ends`]), `ends` elsewhere. The
+    /// build ([`FootBlend::add_span_capped`]'s caller), the toes' check and the ends' fit all
+    /// read them here, so they agree.
+    #[must_use]
+    pub fn span_shapes(&self, spans: &[[f64; 2]], j: usize, ends: [BeadEnd; 2]) -> [BeadEnd; 2] {
+        let across = self.meets_across_seam(spans);
+        let (a, b) = (self.interval.min(), self.interval.max());
+        let gap = 1e-12 * (1.0 + a.abs().max(b.abs()));
+        let [square_start, square_end] = self.square_at;
+        let Some(&[from, to]) = spans.get(j) else {
+            return ends;
+        };
+        let [start, end] = ends;
+        [
+            if (across && j == 0) || (square_start && (from - a).abs() <= gap) {
+                BeadEnd::Square
+            } else {
+                start
+            },
+            if (across && j + 1 == spans.len()) || (square_end && (to - b).abs() <= gap) {
+                BeadEnd::Square
+            } else {
+                end
+            },
+        ]
     }
 
     /// The root `e(t)` and the leader's unit tangent there.
@@ -2328,9 +2435,9 @@ impl FootBlend {
 
     /// The shaped ends' zones a weld's toes are checked under ([`Self::toes_on_faces_except`]):
     /// the segments with a leg law of each span of `within` (none: the whole interval), as
-    /// [`FootBlend::add_span_capped`] cuts them for the ends `ends`, with no shaped end where
-    /// two spans meet across a closed joint's seam ([`FootBlend::meets_across_seam`]) and none
-    /// on a ring. Each zone is the one a flat bead of the legs `legs` takes: a zone's length is
+    /// [`FootBlend::add_span_capped`] cuts them for the shapes [`FootBlend::span_shapes`]
+    /// gives each span from the ends `ends` (square across a closed joint's seam and at a
+    /// corner), and none on a ring. Each zone is the one a flat bead of the legs `legs` takes: a zone's length is
     /// the whole section's height or reach at the span's end, the most of the section's
     /// points, which a concave arc (between the chord and the root) leaves at the feet and a
     /// convex one raises, so the flat zone is the shortest of any sagitta, and its share at
@@ -2353,25 +2460,12 @@ impl FootBlend {
         }
         let whole = [[self.interval.min(), self.interval.max()]];
         let spans: &[[f64; 2]] = if within.is_empty() { &whole } else { within };
-        let across = self.meets_across_seam(spans);
         let mut laws = Vec::new();
         for (j, &span) in spans.iter().enumerate() {
             if self.cuts(span).1 {
                 continue;
             }
-            let [start, end] = ends;
-            let shapes = [
-                if across && j == 0 {
-                    BeadEnd::Square
-                } else {
-                    start
-                },
-                if across && j + 1 == spans.len() {
-                    BeadEnd::Square
-                } else {
-                    end
-                },
-            ];
+            let shapes = self.span_shapes(spans, j, ends);
             match self.span_segments(k, legs, 0.0, span, shapes) {
                 Ok(segments) => laws.extend(segments.into_iter().filter(|s| s.2.is_some())),
                 Err(e) if e.is_cancelled() => return Err(e),
@@ -2419,6 +2513,24 @@ impl FootBlend {
         target: &mut Brep,
         legs: [f64; 2],
         within: &[[f64; 2]],
+    ) -> Result<()> {
+        self.toe_normals_clear_except(k, target, legs, within, &|_| false)
+    }
+
+    /// [`FootBlend::toe_normals_clear`], a face met where `excused` holds not counted: where
+    /// the bead is cut afterwards (a neighbour's wall at an inside corner below 90 degrees,
+    /// whose face stands over this bead near the corner).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::toe_normals_clear`].
+    pub fn toe_normals_clear_except(
+        &self,
+        k: &Kernel,
+        target: &mut Brep,
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+        excused: &dyn Fn(Point3) -> bool,
     ) -> Result<()> {
         use crate::query::brep::{face_hits, Ray};
         check_legs(legs)?;
@@ -2489,7 +2601,7 @@ impl FootBlend {
                     || met
                         .take_while(|hit| hit.distance <= first.distance + past)
                         .any(|hit| Some(hit.face) == other);
-                if first.distance > length || at_support {
+                if first.distance > length || at_support || excused(first.point) {
                     continue;
                 }
                 let gap = crate::error::blend::WeldGap::FaceBeyondToe;
@@ -3815,7 +3927,7 @@ impl FootBlend {
     /// # Errors
     ///
     /// Those of reading the leader's control points.
-    fn straight_between_planes(&self) -> Result<bool> {
+    pub fn straight_between_planes(&self) -> Result<bool> {
         let flat = |side: &FootSide| {
             matches!(
                 side.surface.geometry().kind(),
@@ -4563,8 +4675,8 @@ impl FootBlend {
 
     /// Whether every span of `within` (the weld's spans as leader parameters) is long enough
     /// for its shaped ends at the sagitta `sagitta`, with the shapes the build gives each span
-    /// ([`FootBlend::add_span_capped`]: none where two spans meet across a closed joint's seam,
-    /// none on the whole of a closed joint). A refusal for a sagitta too large names a fit
+    /// ([`FootBlend::span_shapes`]: none where two spans meet across a closed joint's seam or
+    /// at a corner, none on the whole of a closed joint). A refusal for a sagitta too large names a fit
     /// whose retry is built at that sagitta; an end's zone depends on the sagitta (a taper's is
     /// the bead's height, a rounded end's its reach), so the fit is checked here before it is
     /// named (#23931).
@@ -4584,21 +4696,8 @@ impl FootBlend {
         if ends == [BeadEnd::Square; 2] {
             return Ok(());
         }
-        let across = self.meets_across_seam(within);
-        let [start, end] = ends;
         for (j, &span) in within.iter().enumerate() {
-            let shapes = [
-                if across && j == 0 {
-                    BeadEnd::Square
-                } else {
-                    start
-                },
-                if across && j + 1 == within.len() {
-                    BeadEnd::Square
-                } else {
-                    end
-                },
-            ];
+            let shapes = self.span_shapes(within, j, ends);
             if !self.cuts(span).1 {
                 self.span_segments(k, legs, sagitta, span, shapes)?;
             }
