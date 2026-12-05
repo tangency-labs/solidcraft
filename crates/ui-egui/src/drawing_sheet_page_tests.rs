@@ -984,6 +984,8 @@ fn the_title_block_window_changes_nothing_on_cancel_or_escape_and_clears_typed_t
 fn the_title_block_window_names_where_each_cell_comes_from() {
     use crate::drawing_workspace::title_block;
     use solidcraft_engine::geom::title_block::{CellKind, default_block};
+    // The messages are read by their checked ids, so the catalogs must be installed, as the app does.
+    crate::i18n::install();
     let block = default_block();
     let from = |name: &str| {
         let cell = block.cells.iter().find(|cell| cell.name == name).unwrap();
