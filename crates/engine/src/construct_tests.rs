@@ -813,6 +813,41 @@ fn along_path_with_chain_runs_from_end_to_end_of_an_open_chain() {
 }
 
 #[test]
+fn plane_along_a_path_can_lie_along_it_and_touch_the_wall() {
+    // The cylinder's top rim (radius 5 about (60, 0), at z = 10): a plane along it at any
+    // position touches the cylinder, its normal pointing out from the axis (#26900).
+    let mut s = part();
+    let rim = json!({"edge": [65, 0, 10]});
+    for (name, t) in [("Quarter", 0.25), ("Half", 0.5)] {
+        run(&mut s, "construct.plane.along_path", json!({"path": rim, "t": t, "orientation": "along", "name": name}));
+        let p = plane(&s, name);
+        let axis = Vec3::new(60.0, 0.0, 10.0);
+        let n = p.normal();
+        assert!(n.z.abs() < 1e-6, "{name}: {p:?}");
+        assert!(((p.origin - axis).dot(n) - 5.0).abs() < 1e-3, "{name}: {p:?}");
+    }
+    // Across (the default) still stands square to the rim there.
+    run(&mut s, "construct.plane.along_path", json!({"path": rim, "t": 0.25, "orientation": "across", "name": "Across"}));
+    let across = plane(&s, "Across");
+    assert!(((across.origin - Vec3::new(60.0, 0.0, 10.0)).dot(across.normal())).abs() < 1e-3, "{across:?}");
+    // A straight edge spans no plane to lie in, and only the two words are taken.
+    assert!(s.execute("construct.plane.along_path", &json!({"path": {"edge": [20, 0, 0]}, "orientation": "along"})).is_err());
+    assert!(s.execute("construct.plane.along_path", &json!({"path": rim, "orientation": "sideways"})).is_err());
+}
+
+#[test]
+fn plane_along_a_chain_lies_against_the_back_wall_halfway_round() {
+    // The rounded box's rim as a chain: halfway round it is on the back edge, so a plane lying
+    // along it there is the back wall's plane, facing +Y (#26900).
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 5}));
+    run(&mut s, "construct.plane.along_path", json!({"path": {"edge": [20, 0, 20]}, "t": 0.5, "chain": true, "orientation": "along", "name": "Back"}));
+    let p = plane(&s, "Back");
+    assert!(parallel(p.normal(), Vec3::Y) && p.normal().y > 0.0 && on_plane(&p, Vec3::new(20.0, 30.0, 0.0)), "{p:?}");
+}
+
+#[test]
 fn construction_on_a_3d_wire_ignores_its_sketch_plane_and_follows_edits() {
     let mut s = Session::default();
     let sketch = run(&mut s, "sketch.create", json!({"plane":{"origin":[100,200,300],"x_dir":[0,1,0],"y_dir":[0,0,1]}}))["sketch"].as_u64().unwrap();

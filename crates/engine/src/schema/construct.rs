@@ -265,8 +265,24 @@ pub struct PlaneAlongPathParams {
     /// Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain: Option<bool>,
+    /// Which way the plane stands: `across` the path, square to it (the default), or `along`
+    /// it, holding the path's tangent and facing out from the path's own plane, so that on the
+    /// rim of an upright wall it touches the wall. A straight path has no side to face, so
+    /// `along` needs a curved path or a chain of edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<PathPlaneOrientation>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
+}
+
+/// Which way a plane along a path stands.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PathPlaneOrientation {
+    /// Square to the path.
+    Across,
+    /// Holding the path's tangent, facing out from the path.
+    Along,
 }
 
 /// Add a construction plane that holds a line and is square to a plane.

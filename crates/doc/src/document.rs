@@ -179,6 +179,11 @@ pub enum PlaneRef {
         t: Expr,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         chain: bool,
+        /// The plane lies along the path instead of across it: it holds the path's tangent and
+        /// stands square to the path's own plane, facing out from the path (#26900). On the rim
+        /// of an upright wall it touches the wall.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lie_along: bool,
     },
     /// Through a straight edge (or line, axis) and square to a plane (or planar face).
     Perpendicular { plane: Box<GeoRef>, line: Box<GeoRef> },

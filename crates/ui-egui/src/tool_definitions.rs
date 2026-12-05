@@ -62,9 +62,11 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         Kind::Draft { angle } => vec![Field::expr("angle", "Angle", angle, "")],
         Kind::OffsetPlane { offset } if !through_point => vec![Field::expr("offset", "Distance", offset, "")],
         Kind::TangentPlane { angle } if d.inputs.get(1).is_some_and(|i| !i.items.is_empty()) => vec![Field::expr("angle", "Angle", angle, "")],
-        Kind::PathPlane { t, chain, .. } => {
-            vec![Field::expr("position", "Position (0 to 1)", t, ""), Field::toggle("chain", "Tangent chain", chain)]
-        }
+        Kind::PathPlane { t, chain, lie_along, .. } => vec![
+            Field::expr("position", "Position (0 to 1)", t, ""),
+            Field::binary("orientation", "ui.orientation", lie_along, ["ui.path_plane_across", "ui.path_plane_along"]),
+            Field::toggle("chain", "Tangent chain", chain),
+        ],
         Kind::Construct { t: Some(t), chain, .. } => {
             let mut fields = vec![Field::expr("position", "Position (0 to 1)", t, "")];
             if let Some(chain) = chain {

@@ -560,7 +560,13 @@ fn plane_along(s: &mut Session, p: &Value) -> Result<Value> {
     let path = geo(s, p.get("path"), cmd, "path")?;
     let t = t_param(s, p, cmd)?;
     let chain = chain_param(p, cmd)?;
-    plane(s, p, PlaneRef::AlongPath { path: Box::new(path), t, chain })
+    let lie_along = match p.get("orientation") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(o)) if o == "across" => false,
+        Some(Value::String(o)) if o == "along" => true,
+        Some(_) => return Err(bad(cmd, "`orientation` must be \"across\" or \"along\"")),
+    };
+    plane(s, p, PlaneRef::AlongPath { path: Box::new(path), t, chain, lie_along })
 }
 
 fn plane_perpendicular(s: &mut Session, p: &Value) -> Result<Value> {
