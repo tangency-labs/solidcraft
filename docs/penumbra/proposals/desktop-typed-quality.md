@@ -18,3 +18,7 @@ draft and runtime-only file/ordinal cases, and verify unsupported requests
 still fail without fallback or mutation. Check that the retained linear
 master setting follows the user's authored saved job in manual mode and
 that explicit Final still yields a valid master on the actual executor.
+
+An extracted Rust request function compiled against the real SolidCraft
+engine/doc libraries and passed two tests, including a real named settings
+round-trip. The host/UI bridge was stubbed. This is not a full app build.

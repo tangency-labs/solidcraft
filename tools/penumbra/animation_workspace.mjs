@@ -1,4 +1,5 @@
 // Opus-first Animation Workspace readiness contract. Not an engine command.
+import {nativeId,sameJob} from "./workspace_live_contract.mjs";
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 export const OPUS_DELIVERY_PRESET = Object.freeze({ seconds: 60, fps: 24, width: 3840, height: 2160 });
@@ -103,6 +104,44 @@ export function verifyFrameReceipts(plan, receipts, observedDigests) {
         row.width !== plan.width || row.height !== plan.height || row.format !== plan.format ||
         typeof row.sha256 !== "string" || !SHA256.test(row.sha256) || observedDigests[i] !== row.sha256)
       fail(`Frame ${i} does not match the frozen sequence`);
+  }
+  return plan.frames;
+}
+
+// Before submitting each native frame, its assembled scene and destination
+// are bound by the caller to the clip index. After WorkspaceRpc.exportFinal
+// acknowledges the write, require the actual receipt and independent file
+// readback to match, instead of trusting an index renamed by the exporter.
+export function verifyNativeAnimationFinal(plan, expectedJobs, writes, observedFiles) {
+  if (plan?.mode!=="final" || plan.format!=="exr" || !Number.isSafeInteger(plan.frames) ||
+      plan.frames<2 || plan.frames>3600 || typeof plan.clip!=="string" || !plan.clip ||
+      !Number.isSafeInteger(plan.generation) || plan.generation<0 ||
+      ![plan.width,plan.height].every(n=>Number.isSafeInteger(n) && n>0) ||
+      ![expectedJobs,writes,observedFiles].every(rows=>Array.isArray(rows) && rows.length===plan.frames))
+    fail("Native Final requires a complete EXR sequence and pre-bound frame jobs");
+  const jobs=new Set(), paths=new Set();
+  for (let index=0; index<plan.frames; ++index) {
+    const expected=expectedJobs[index], write=writes[index], actual=observedFiles[index];
+    const frame=write?.frame, master=write?.linear_master;
+    if (!expected || expected.index!==index || expected.clip!==plan.clip ||
+        expected.clipGeneration!==plan.generation || !nativeId(expected.job) ||
+        !Number.isSafeInteger(expected.sceneGeneration) || expected.sceneGeneration<0 ||
+        typeof expected.path!=="string" || !expected.path.toLowerCase().endsWith(".exr") ||
+        !sameJob(write?.job,expected.job) || !sameJob(frame?.job,expected.job) ||
+        frame.scene_generation!==expected.sceneGeneration || frame.executor!=="penumbra" ||
+        frame.width!==plan.width || frame.height!==plan.height ||
+        write.path!==expected.path || write.format!=="exr" ||
+        !Number.isSafeInteger(write.bytes) || write.bytes<=0 ||
+        write.encoding!=="scene_linear_srgb_d65" || write.alpha!=="coverage_premultiplied" ||
+        master?.bytes!==write.bytes || master.encoding!==write.encoding || master.alpha!==write.alpha ||
+        typeof master.sha256!=="string" || !SHA256.test(master.sha256) ||
+        actual?.path!==expected.path || actual.bytes!==write.bytes || actual.sha256!==master.sha256)
+      fail(`Native Final frame ${index} did not match its bound job, export or file readback`);
+    const job=JSON.stringify([expected.job.session,expected.job.serial,expected.job.generation]);
+    if (jobs.has(job) || paths.has(expected.path))
+      fail(`Native Final frame ${index} reused a job or destination`);
+    jobs.add(job);
+    paths.add(expected.path);
   }
   return plan.frames;
 }

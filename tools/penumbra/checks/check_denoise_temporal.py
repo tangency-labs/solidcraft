@@ -60,9 +60,10 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
     # Restrict to full coverage in both reference/raw frames; report this
     # explicitly rather than treating silhouettes as tested.
     sums = [0.0, 0.0]
-    static_n = edge_n = reference_edge_n = color_outlier_n = 0
+    static_n = subtle_n = edge_n = reference_edge_n = color_outlier_n = 0
     edge_sums = [0.0, 0.0]
     motion_sums = [0.0, 0.0]
+    subtle_sums = [0.0, 0.0]
     motion = []
     for y in range(0, len(current[0][0]), skip):
         sl = slice(y, y + skip)
@@ -73,7 +74,11 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
         covered = np.logical_and.reduce([f[j][1][sl] == 1 for f in (previous, current)
                                          for j in (0, 2)])
         still = covered & (norm2 <= static_floor**2)
-        active = covered & (np.sqrt(norm2) >= motion_floor)
+        active = covered & (norm2 >= motion_floor**2)
+        # A soft reflection or dark texture can move without reaching the
+        # contrast needed for reliable signed-projection percentiles.
+        subtle = covered & ~(still | active)
+        subtle_n += int(subtle.sum())
         # Score exposure/disocclusion at coverage-changing silhouettes.
         # A reference whose coverage is incompatible with the raw capture
         # cannot certify the derivative at that pixel.
@@ -88,10 +93,11 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
         for i in range(2):
             diff = delta[i] - dr
             static_error, edge_error = diff[still], diff[changing_edge]
-            motion_error = diff[active]
+            motion_error, subtle_error = diff[active], diff[subtle]
             sums[i] += float(np.sum(static_error * static_error))
             edge_sums[i] += float(np.sum(edge_error * edge_error))
             motion_sums[i] += float(np.sum(motion_error * motion_error))
+            subtle_sums[i] += float(np.sum(subtle_error * subtle_error))
         d = delta[1][active]
         ref_change, strength2 = dr[active], norm2[active]
         projection = np.einsum("...i,...i->...", d, ref_change) / strength2
@@ -105,6 +111,9 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
     return {
         "static_pixels": static_n,
         "moving_pixels": len(values),
+        "subtle_motion_pixels": subtle_n,
+        "raw_subtle_motion_rmse": (subtle_sums[0] / (3 * subtle_n))**.5 if subtle_n else None,
+        "candidate_subtle_motion_rmse": (subtle_sums[1] / (3 * subtle_n))**.5 if subtle_n else None,
         "raw_motion_rmse": (motion_sums[0] / (3 * len(values)))**.5 if len(values) else None,
         "candidate_motion_rmse": (motion_sums[1] / (3 * len(values)))**.5 if len(values) else None,
         "coverage_edge_pixels": edge_n,
@@ -210,6 +219,10 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
                                 and m["motion_no_regression"]
                                 and m["orthogonal_motion_outlier_pixels"] * 20 <= m["moving_pixels"]
                                 if m["moving_pixels"] else None)
+            m["subtle_motion_pass"] = (
+                m["candidate_subtle_motion_rmse"] <= .002 + m["raw_subtle_motion_rmse"]
+                if m["subtle_motion_pixels"] >= minimum else None
+            )
             m["coverage_edge_pass"] = (
                 m["coverage_edge_pixels"] >= minimum and
                 m["coverage_edge_pixels"] * 20 >= 19 * m["reference_coverage_edge_pixels"] and
@@ -220,7 +233,8 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
             history.append(m)
         previous = current
     return {"accepted": witnessed_motion and all(m["static_pass"] and
-                m["motion_pass"] is not False and m["coverage_edge_pass"] is not False
+                m["motion_pass"] is not False and m["subtle_motion_pass"] is not False and
+                m["coverage_edge_pass"] is not False
                 for m in history),
             "motion_observed": witnessed_motion, "declared_camera_cuts": sorted(cuts), "transitions": history}
 

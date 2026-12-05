@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { makeClip, previewFrame, exportPlan, verifyFrameReceipts, OPUS_DELIVERY_PRESET }
+import { makeClip, previewFrame, exportPlan, verifyFrameReceipts, verifyNativeAnimationFinal, OPUS_DELIVERY_PRESET }
   from "./animation_workspace.mjs";
 
 const snapshot = () => ({ document: "opus-v", generation: 61, revision: "tracks-9", renderRevision: "final-shot-3",
@@ -89,4 +89,39 @@ test("one complete EXR sequence is required before encoding; no PNG fallback or 
     assert.throws(() => verifyFrameReceipts(plan, [valid[0], { ...valid[1], ...patch }, valid[2]], observed), /Frame 1/);
   }
   assert.equal(exportPlan(clip, source, { mode: "preview" }).format, "png");
+});
+
+test("native Final encoding requires independent file evidence and unique jobs for exact clip frames",()=>{
+  const source=snapshot(), clip=makeClip(source,{...settings,frames:3});
+  const p=exportPlan(clip,source,{mode:"final",qualification:authorization(clip)});
+  const expected=Array.from({length:p.frames},(_,index)=>({index,clip:p.clip,clipGeneration:p.generation,
+    // These are different from the clip generation and from JobID.generation.
+    sceneGeneration:200+index,job:{session:4,serial:index+1,generation:0},path:`frame-${index}.exr`}));
+  const writes=expected.map(e=>({job:{...e.job},path:e.path,format:"exr",bytes:100,
+    encoding:"scene_linear_srgb_d65",alpha:"coverage_premultiplied",
+    frame:{job:{...e.job},scene_generation:e.sceneGeneration,width:p.width,height:p.height,executor:"penumbra"},
+    linear_master:{bytes:100,encoding:"scene_linear_srgb_d65",alpha:"coverage_premultiplied",sha256:"ab".repeat(32)}
+  }));
+  const files=writes.map(w=>({path:w.path,bytes:w.bytes,sha256:w.linear_master.sha256}));
+  // A static scene may produce equal files. The distinct submissions/destinations are what matter.
+  assert.equal(verifyNativeAnimationFinal(p,expected,writes,files),3);
+  assert.throws(()=>verifyNativeAnimationFinal({...p,mode:"preview"},expected,writes,files),/complete EXR/);
+  assert.throws(()=>verifyNativeAnimationFinal(p,expected,writes,files.slice(1)),/complete EXR/);
+  for (const corrupt of [
+    (e,w)=>{w[1]=w[0];},
+    (e,w)=>{w[1].frame.scene_generation=e[1].clipGeneration;},
+    (e,w)=>{w[1].frame.executor="gpu-path";},
+    (e,w)=>{w[1].frame.height--;},
+    (e,w)=>{w[1].alpha="straight";},
+    (e,w,f)=>{f[1].sha256="cd".repeat(32);},
+    (e,w,f)=>{f[1].bytes--;},
+    (e,w,f)=>{f[1].path="other.exr";},
+    (e)=>{e[1].clipGeneration++;},
+    (e,w)=>{ e[1].job=e[0].job; w[1].job=e[0].job; w[1].frame.job=e[0].job; },
+    (e,w,f)=>{ e[1].path=e[0].path; w[1].path=e[0].path; f[1].path=e[0].path; },
+  ]) {
+    const args=structuredClone([expected,writes,files]);
+    corrupt(...args);
+    assert.throws(()=>verifyNativeAnimationFinal(p,...args),/Native Final frame 1/);
+  }
 });

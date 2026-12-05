@@ -37,3 +37,12 @@ and parent frame to agree with the native write receipt. A discrepant reply is
 not an export success and is never automatically retried: the file may already
 exist and should be checked. The Node suite replays metadata and negative
 controls; it does not write an EXR or qualify a desktop Final run.
+
+For a native animation Final, the separate `verifyNativeAnimationFinal`
+contract binds each staged EXR to its clip index, original capture, exact
+native job and destination. Before sequence encoding, the caller must compare
+each export receipt with the independently reread file size and SHA-256, using
+canonical staging paths. Reusing an earlier frame's job or destination is
+refused even if the bytes and dimensions are correct. Equal hashes for
+correctly submitted static frames are allowed. The adapter does not write or
+encode the sequence, and these checks do not qualify a GPU run.

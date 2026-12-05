@@ -28,6 +28,8 @@ class TemporalTests(unittest.TestCase):
             ref = np.full((32, 48, 3), .13, dtype=np.float32)
             x = 10 + (0 if profile == "static" else 3*i)
             ref[10:20, x:x+8] = [.4, .18, .9]
+            if profile in ("subtle_preserved", "subtle_frozen"):
+                ref[22:28, x:x+8, 0] += .035
             if profile == "cut" and i >= 4:
                 ref[:, 23:36] += .4
             noise = rng.normal(0, .03, ref.shape).astype(np.float32)
@@ -39,6 +41,11 @@ class TemporalTests(unittest.TestCase):
                 # Small grade offset is constant within this shot. If the
                 # hard cut is scored as motion, it skews the changed region.
                 filtered[:, 23:36] -= .16
+            if profile in ("subtle_preserved", "subtle_frozen"):
+                raw[22:28] = ref[22:28] + noise[22:28] * .01
+                if profile == "subtle_frozen":
+                    filtered[22:28, x:x+8, 0] -= .035
+                    filtered[22:28, 10:18, 0] += .035
             if profile == "mild_motion_loss":
                 raw = ref + noise * .01
                 filtered[10:20, x:x+8] -= (.15 * (ref[10:20, x:x+8] - .13))
@@ -94,6 +101,19 @@ class TemporalTests(unittest.TestCase):
             self.assertGreater(x["candidate_motion_rmse"], .002 + x["raw_motion_rmse"])
             self.assertFalse(x["motion_no_regression"])
             self.assertFalse(x["motion_pass"])
+
+    def test_frozen_low_contrast_texture_is_not_a_stable_clip(self):
+        preserved = gate(self.sequence("subtle_preserved"))
+        self.assertTrue(preserved["accepted"])
+        self.assertTrue(all(x["subtle_motion_pass"] for x in preserved["transitions"]))
+        frozen = gate(self.sequence("subtle_frozen"))
+        self.assertFalse(frozen["accepted"])
+        for x in frozen["transitions"]:
+            self.assertTrue(x["static_pass"] and x["motion_pass"])
+            self.assertEqual(x["subtle_motion_pixels"], 36)
+            self.assertGreater(x["candidate_subtle_motion_rmse"], .019)
+            self.assertLess(x["raw_subtle_motion_rmse"], .001)
+            self.assertFalse(x["subtle_motion_pass"])
 
     def test_motion_lag_fails_even_with_quiet_static_context(self):
         r = gate(self.sequence("lagging"))

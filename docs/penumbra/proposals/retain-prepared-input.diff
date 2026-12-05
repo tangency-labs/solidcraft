@@ -1,0 +1,206 @@
+--- a/crates/render/src/job/mod.rs
++++ b/crates/render/src/job/mod.rs
+@@ -458,6 +458,21 @@
+     fn validate_prepared(&self, _scene: &crate::ProductScene, _request: &ImageRequest, _options: JobOptions, cancel: &CancelToken) -> Result<()> {
+         cancel.check()
+     }
++    /// Optional opaque executor preparation carried privately by ImageHost.
++    /// The existing work reservation must cover this state and all execution
++    /// allocations that overlap its lifetime. Do not retain it outside the job.
++    #[doc(hidden)]
++    fn prepare_executor_input(&self, scene: &crate::ProductScene, request: &ImageRequest, options: JobOptions, cancel: &CancelToken) -> Result<Option<Box<dyn std::any::Any + Send>>> {
++        self.validate_prepared(scene, request, options, cancel)?;
++        Ok(None)
++    }
++    #[doc(hidden)]
++    fn begin_prepared(&self, scene: crate::ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken, prepared: Option<Box<dyn std::any::Any + Send>>) -> Result<Box<dyn ImageWork>> {
++        if prepared.is_some() {
++            return Err(JobError::new(ErrorCode::Internal, "unexpected registered executor preparation"));
++        }
++        self.begin(scene, request, options, cancel)
++    }
+     fn begin(&self, scene: crate::ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>>;
+ }
+
+--- a/crates/render/src/job/host.rs
++++ b/crates/render/src/job/host.rs
+@@ -887,6 +887,7 @@
+ /// Captured, completely validated input under the existing host budget. This
+ /// has no job identity, document or camera mutation, and cannot be cloned.
+ pub struct PreparedSubmission {
++    executor_input: Option<Box<dyn std::any::Any + Send>>,
+     scene: ProductScene,
+     public_request: ImageRequest,
+     work_request: Option<ImageRequest>,
+@@ -986,6 +987,7 @@
+ }
+
+ struct Work {
++    executor_input: Option<Box<dyn std::any::Any + Send>>,
+     #[cfg(feature = "raytrace-cpu")]
+     proof: Vec<crate::raytrace::image::CertifiedOptics>,
+     #[cfg(feature = "raytrace-cpu")]
+@@ -1409,7 +1411,7 @@
+                 super::regrade::RegradeTask::new(source, presentation, work.handle.0.cancel.clone()).and_then(TaskSlot::new).map(WorkTask::Regrade)
+             } else if let Some(executor) = work.executor {
+                 let request = work.request.ok_or_else(|| JobError::new(ErrorCode::Internal, "missing registered executor request"))?;
+-                executor.begin(work.scene, request, options, work.handle.0.cancel.clone()).map(WorkTask::Registered)
++                executor.begin_prepared(work.scene, request, options, work.handle.0.cancel.clone(), work.executor_input).map(WorkTask::Registered)
+             } else {
+                 // CPU textures are work-owned just like registered resources. The
+                 // public/status request has already had those Arcs removed.
+@@ -2445,6 +2447,7 @@
+         // Move all captured ownership under fields that drop before the leases
+         // before any remaining fallible certificate/options allocation.
+         let mut prepared = PreparedSubmission {
++            executor_input: None,
+             scene,
+             public_request,
+             work_request,
+@@ -2484,7 +2487,8 @@
+             }
+         }
+         if let Some(executor) = &self.0.executor {
+-            executor.validate_prepared(&prepared.scene, prepared.request(), options, &prepared.cancel)?;
++            let input = executor.prepare_executor_input(&prepared.scene, prepared.request(), options, &prepared.cancel)?;
++            prepared.executor_input = input;
+         }
+         prepared.cancel.check()?;
+         prepared.options = if options.is_structural_default() { None } else { Some(RetainedOptions::new(options)?) };
+@@ -2539,6 +2543,7 @@
+         }
+         let prepared = slot.take().ok_or_else(|| JobError::new(ErrorCode::Internal, "prepared render vanished before enqueue"))?;
+         let PreparedSubmission {
++            executor_input,
+             scene,
+             public_request,
+             work_request,
+@@ -2585,6 +2590,7 @@
+             done: Condvar::new(),
+         }));
+         queue.push_back(Work {
++            executor_input,
+             regrade: None,
+             #[cfg(feature = "raytrace-cpu")]
+             proof,
+@@ -2726,6 +2732,7 @@
+         }));
+         handle.settle_request_metadata()?;
+         queue.push_back(Work {
++            executor_input: None,
+             #[cfg(feature = "raytrace-cpu")]
+             proof: Vec::new(),
+             #[cfg(feature = "raytrace-cpu")]
+--- a/crates/gpu/src/wavefront/film.rs
++++ b/crates/gpu/src/wavefront/film.rs
+@@ -134,6 +134,7 @@
+         request.camera.target,
+         GeometryBudget::Fixed,
+         false,
++        None,
+     )?;
+     let [fw, fh] = plan.sampled_size();
+     let [width, height] = plan.output;
+@@ -183,9 +184,9 @@
+     cancel.check()
+ }
+
+-// The matching, immutable CPU inputs for one tiled trace. Admission and
+-// execution share validation; this value is NOT retained across host stages.
+-// Retaining it would need an owned budget lease in PreparedSubmission.
++// Immutable CPU inputs; ImageHost may move these under its existing work
++// reservation into the registered execution stage. Raw-only callers prepare
++// and consume them in the same scope as before.
+ struct FilmTraceInputs {
+     studio: Studio,
+     sun: V3,
+@@ -285,6 +286,7 @@
+     origin: Vec3,
+     geometry_budget: GeometryBudget,
+     layered_metallic: bool,
++    prepared: Option<FilmTraceInputs>,
+ ) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
+     let [tw, th] = plan.sampled_tile_size();
+     let FilmTraceInputs {
+@@ -296,7 +298,9 @@
+         lights,
+         camera,
+         environment,
+-    } = prepare_trace_inputs(
++    } = match prepared {
++        Some(inputs) => inputs,
++        None => prepare_trace_inputs(
+         executor,
+         scene,
+         request,
+@@ -308,7 +312,8 @@
+         origin,
+         geometry_budget,
+         layered_metallic,
+-    )?;
++        )?,
++    };
+     let textures = request
+         .textures
+         .as_deref()
+@@ -502,11 +507,20 @@
+         options: JobOptions,
+         cancel: &CancelToken,
+     ) -> Result<()> {
++        self.prepare_executor_input(scene, request, options, cancel).map(drop)
++    }
++    fn prepare_executor_input(
++        &self,
++        scene: &ProductScene,
++        request: &ImageRequest,
++        options: JobOptions,
++        cancel: &CancelToken,
++    ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
+         let (plan, tile, options) = Self::layout(request, options)?;
+         self.admit(scene, request, options)?;
+         // Exercise the same CPU preparation with the reserved work lease.
+         // GPU texture resources and pipeline setup remain execution-only.
+-        prepare_trace_inputs(
++        let inputs = prepare_trace_inputs(
+             &self.base,
+             scene,
+             request,
+@@ -519,7 +533,8 @@
+             self.geometry_budget,
+             self.layered_metallic,
+         )?;
+-        cancel.check()
++        cancel.check()?;
++        Ok(Some(Box::new(inputs)))
+     }
+     fn begin(
+         &self,
+@@ -528,6 +543,20 @@
+         options: JobOptions,
+         cancel: CancelToken,
+     ) -> Result<Box<dyn ImageWork>> {
++        self.begin_prepared(scene, request, options, cancel, None)
++    }
++    fn begin_prepared(
++        &self,
++        scene: ProductScene,
++        request: ImageRequest,
++        options: JobOptions,
++        cancel: CancelToken,
++        prepared: Option<Box<dyn std::any::Any + Send>>,
++    ) -> Result<Box<dyn ImageWork>> {
++        cancel.check()?;
++        let prepared = prepared.map(|v| v.downcast::<FilmTraceInputs>()
++            .map(|v| *v)
++            .map_err(|_| invalid("Penumbra received incompatible prepared input"))).transpose()?;
+         let (plan, tile, local_options) = Self::layout(&request, options)?;
+         self.admit(&scene, &request, options)?;
+         let origin = self.trace_origin(&request);
+@@ -543,6 +572,7 @@
+             origin,
+             self.geometry_budget,
+             self.layered_metallic,
++            prepared,
+         )?;
+         drop(scene);
+         let display = Presentation {

@@ -1404,8 +1404,8 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let dielectric_f0=t.na.w;
     let opaque_dielectric=dielectric_f0>0.0;
     let authored_mix=t.glass.w<0.0;
-    let authored_metallic=-t.glass.w;
-    var metallic=select(0.0,1.0,ggx>0.0 && !opaque_dielectric);
+    let legacy_metallic=select(0.0,1.0,ggx>0.0 && !opaque_dielectric);
+    var metallic=select(legacy_metallic,-t.glass.w,authored_mix);
     var albedo=t.color.xyz;
     let v=-ray.d.xyz;
     // PENUMBRA_TEXTURE_SHADE
@@ -1425,7 +1425,9 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let opaque_coat=t.glass.w==0.0 && evaluated_coat.x>0.0;
     let weather_f0=select(0.04,dielectric_f0,opaque_dielectric);
     // PENUMBRA_FIXTURE_SHADE
-    let mixed_metal=metallic>0.0 && metallic<1.0;
+    // Authored mixed lobes have their own sampler. Keep the legacy mixed
+    // selector's random draw out of that path, even after scalar resolution.
+    let mixed_metal=!authored_mix && metallic>0.0 && metallic<1.0;
     // Keep endpoint programs and RNG draws unchanged. The conductor and
     // Lambert terms share the final authored normal and geometry gates.
     if metallic==0.0 && !opaque_dielectric && !aged {ggx=0.0;}
@@ -1440,11 +1442,13 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     ray.o=vec4(to_scene,ray.o.w);
     ray.shadow_origin=vec4(to_scene,0.0);
     let count=u32(camera.back.w);
-    let hdr_diffuse=HDR_ENABLED && ggx==0.0;
+    // Until glossy HDRI MIS is qualified, only the Lambert closure owns NEE
+    // and excludes an immediate environment escape from its continuation.
+    let hdr_lambert_nee=HDR_ENABLED && ggx==0.0 && !authored_mix;
     let analytic=count>0u || any(camera.sun_rgb.xyz>vec3<f32>(0));
     var hdri_rng=hash32(ray.state.x ^ 0x48445249u);
-    let sample_map=hdr_diffuse && (!analytic || random(&hdri_rng)<0.5);
-    let inv_source=select(1.0,2.0,hdr_diffuse && analytic);
+    let sample_map=hdr_lambert_nee && (!analytic || random(&hdri_rng)<0.5);
+    let inv_source=select(1.0,2.0,hdr_lambert_nee && analytic);
     if sample_map {
         let pick=sample_hdr(&hdri_rng);
         let c=max(0.0,dot(n,pick.direction));
@@ -1514,7 +1518,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
                 if end>2.0*EPS {
                     ray.shadow_segment=vec4(segment/end,end-EPS);
                     if authored_mix {
-                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_layered_metallic(ggx_frame,v,omega,albedo,dielectric_f0,authored_metallic,evaluated_coat)*(pick.inverse_pmf*geometry),0);
+                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_layered_metallic(ggx_frame,v,omega,albedo,dielectric_f0,metallic,evaluated_coat)*(pick.inverse_pmf*geometry),0);
                     } else if aged {
                         ray.shadow=vec4(incoming_weight*light.rgb.xyz*evaluate_weathered(ggx_frame,v,omega,albedo,metallic,weather_f0,evaluated_coat,ms_blend)*(pick.inverse_pmf*geometry),0);
                     } else if opaque_coat {
@@ -1539,7 +1543,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         if cos_sun>0.0 && (!use_normals || dot(ng,camera.sun.xyz)>0.0) && any(camera.sun_rgb.xyz>vec3<f32>(0)) {
             ray.shadow_segment=vec4(camera.sun.xyz,FAR);
             if authored_mix {
-                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_layered_metallic(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0,authored_metallic,evaluated_coat),0);
+                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_layered_metallic(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0,metallic,evaluated_coat),0);
             } else if aged {
                 ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*evaluate_weathered(ggx_frame,v,camera.sun.xyz,albedo,metallic,weather_f0,evaluated_coat,ms_blend),0);
             } else if opaque_coat {
@@ -1558,7 +1562,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             ray.state.z=1u;
         }
     }
-    if hdr_diffuse && !sample_map && ray.state.z==1u {ray.shadow=vec4(ray.shadow.xyz*inv_source,0);}
+    if hdr_lambert_nee && !sample_map && ray.state.z==1u {ray.shadow=vec4(ray.shadow.xyz*inv_source,0);}
     var rng=ray.state.x;
     var sample_conductor=select(ggx>0.0,metallic==1.0,aged);
     if mixed_metal {
@@ -1568,7 +1572,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         sample_conductor=random(&rng)<metallic;
     }
     if authored_mix {
-        let draw=sample_layered_metallic(ggx_frame,v,albedo,dielectric_f0,authored_metallic,evaluated_coat,&rng);
+        let draw=sample_layered_metallic(ggx_frame,v,albedo,dielectric_f0,metallic,evaluated_coat,&rng);
         ray.d=vec4(draw.direction,0.0);
         ray.weight=vec4(incoming_weight*draw.weight,1.0);
     } else if aged {
@@ -1616,7 +1620,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         if mixed_metal {ray.weight=vec4(incoming_weight*albedo,1);}
         ray.d=vec4(cosine_direction(n,&rng),0);
     }
-    if hdr_diffuse {ray.weight.w=0.0;}
+    if hdr_lambert_nee {ray.weight.w=0.0;}
     ray.state.x=rng;
     if (!use_normals || dot(ng,ray.d.xyz)>0.0) && any(ray.weight.xyz>vec3<f32>(0)) {
         let q=atomicAdd(&outgoing.size,1u);

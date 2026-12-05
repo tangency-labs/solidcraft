@@ -6,6 +6,27 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## 17:21 UTC review: native rendering differentials
+
+| Priority | Checked and improved in this round | Still open |
+| --- | --- | --- |
+| 1. True optical overlap | **CPU continuation reference:** retain the current dielectric when an independently owned opaque crossing occurs first inside glass; keep true exit distinct; refuse ambiguous or exact ties. Tested complete overlapping boxes and ±2⁻⁷⁰ ordering. | Connect to curved authored geometry and the ordinary trace/shade path without weakening bounding, cancellation or ownership. This does not resolve Opus V admission. |
+| 2. Capacity and held preparation | **Native candidate:** Render and GPU built together with one work-owned prepared trace capsule. The isolated patch kept all 46 direct and sky frames bit-exact on Radeon and llvmpipe. | Concurrent job, cancellation, peak-memory and optical refusal parity on merged heavy workloads. Patch remains separate; no claim of a GPU allocation reduction or cross-job BLAS reuse. |
+| 3. Finite-light sampling | **Actual Vulkan replay:** 500 lifted shader queries per adapter match independent integer tickets and inverse PMF for their measured proxies; RNG continuation is exact. In 250 ordinary cases Radeon changed 195 proxy rows by at most one ULP and 16 interval masses by one ticket, but no source choices; llvmpipe matched the CPU. Extreme stress changed 127 choices on each adapter and failed the guarded CPU proxy parity. | Stabilize native proxy arithmetic (rounding/subnormals) before enabling the exact chooser within normal rendering. Do not equate exact tickets for measured inputs with full CPU/GPU equivalence. |
+| 4. Layered PBR and aging | **Integrated refactor:** direct light, sun and continuation now use one resolved working metallic value; old mixed-path RNG sequence is preserved with the same admission gates. Two rebuilt variants are bit-exact in all 32 direct and 14 sky comparisons, with no alpha or PNG changes. | Native mapped-metallic plus ordered aging and multi-surface coverage before changing any material admission. |
+| 5. HDRI | **Integrated scoped clarification:** only Lambert NEE owns the immediate sky escape, not the authored layered branch. All 10 native HDRI baseline/candidate pairs are bit-exact on the same adapters. | Layered/glossy HDRI MIS with real mixed materials, energy and independent backdrop. The existing HDRI fixtures are not glossy qualification. |
+| 6. Temporal denoise | **Fixed blind spot:** score low-contrast motion between static and strong-motion bands against raw and reference; the test catches 36 subtly moving pixels frozen by a derivative that passes the old scores. | Actual independent Opus motion clips, including fine wood texture or rough highlights. |
+| 7. Animation and export | **Fixed headless binding:** require each Final EXR to match its exact submitted frame/job, unique scene generation and destination, and independently verified byte count/hash. | Real editor-authored camera/light/joint motion in one native pilot; then temporal acceptance and 4K video. |
+| 8. Desktop UX | **Isolated Rust check:** extracted typed quality candidate compiled with real SolidCraft engine/doc and passed two request/session tests for named, dirty and runtime branches. UI bridge was stubbed. | Full desktop build, cold reopen, Quick/Final and fallback; the actual UI patch is not applied. |
+| 9. Opus geometry benchmark | **Rechecked authored source:** hardened read-only pair audit, including under Python optimization. On 134 archived Opus IV candidates (both Float64 and packed Float32), 131 had no surface witness, two contacts were transverse and one had coplanar area plus boundary events. No class-count differences. | Keep these classifications distinct in native transport; repeat on the current Opus V scene and qualify all nine high-resolution regions. No full render in this round. |
+| 10. Review graph and release | **Draft only:** shader refactor integrated on umbrella; separately qualify related patches together before changing split PRs, migration or default policy. | Composed CI, measured risk and desktop review; no merge or release. |
+
+The focused automated suites passed **443 checks with two skips**:
+70 Node, 233 boundary Python, 45 Opus Python, 71 quality Python,
+three comparator self-tests, 19 standalone Rust tests, and two isolated
+desktop request tests. The native 56 render pairs, capsule 46 pairs,
+1,000 replay rows, and staged 134 geometric comparisons are separate.
+
 ## 16:39 UTC review: matched native build and ten integration lanes
 
 | Priority | Checked and improved in this round | Still open |

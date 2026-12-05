@@ -27,3 +27,8 @@ submitted rather than from request syntax or an assumed 1 SPP fallback.
 This headless check uses an archived actual native completion fixture
 and synthetic sparse replies following the Rust producer. It does not
 change desktop behavior or replace native lease/texture checks.
+
+Accepted checkpoint/completion decisions now carry their exact frozen job,
+capture generation, dimensions and SPP target. A retained completion or sample
+from an earlier job must never suppress the first valid frame of its replacement;
+same-job duplicate checkpoints remain hidden.
