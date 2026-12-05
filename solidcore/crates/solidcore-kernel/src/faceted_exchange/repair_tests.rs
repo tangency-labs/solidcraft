@@ -3001,6 +3001,144 @@ fn shells_nested_with_tied_votes_take_their_count_from_the_shell_round_them() {
     eprintln!("work for 15,000 nested cubes with tied votes: {work}");
 }
 
+/// A prism over the quadrilateral `ring` (its corners counterclockwise seen from above), from
+/// `z = low` to `z = high`, facing out.
+fn prism(ring: [[f64; 2]; 4], low: f64, high: f64) -> (Vec<V3>, Vec<Tri>) {
+    let mut points: Vec<V3> = ring.iter().map(|[x, y]| [*x, *y, low]).collect();
+    points.extend(ring.iter().map(|[x, y]| [*x, *y, high]));
+    let mut tris = vec![[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7]];
+    for k in 0..4u32 {
+        let next = (k + 1) % 4;
+        tris.extend([[k, next, next + 4], [k, next + 4, k + 4]]);
+    }
+    (points, tris)
+}
+
+/// A square ring 1 mm tall, `inner` to `outer` mm from its axis (z), facing out.
+fn square_ring(inner: f64, outer: f64) -> (Vec<V3>, Vec<Tri>) {
+    let square = |h: f64| [[-h, -h], [h, -h], [h, h], [-h, h]];
+    let mut points: Vec<V3> = Vec::new();
+    for (h, z) in [(outer, 0.0), (outer, 1.0), (inner, 0.0), (inner, 1.0)] {
+        points.extend(square(h).map(|[x, y]| [x, y, z]));
+    }
+    // Outer bottom 0..4, outer top 4..8, inner bottom 8..12, inner top 12..16.
+    let mut tris = Vec::new();
+    for k in 0..4u32 {
+        let n = (k + 1) % 4;
+        tris.extend([
+            [k, n, n + 4],
+            [k, n + 4, k + 4],
+            [k + 8, n + 12, n + 8],
+            [k + 8, k + 12, n + 12],
+            [k + 4, n + 4, n + 12],
+            [k + 4, n + 12, k + 12],
+            [k, n + 8, n],
+            [k, k + 8, n + 8],
+        ]);
+    }
+    (points, tris)
+}
+
+#[test]
+fn a_centre_rounded_off_its_facet_is_not_read() {
+    // CodeRabbit's case: X = 2^29, u = 2^-23 (a unit in the last place at X). A tetrahedron
+    // with its base (X, 0, 0), (X, 1, 0), (X + u, 8, 0) and apex (X, 0, 0.0005), given looking
+    // in, its base first, in a prism from z = -1 to 2 over (X - u, -5.5), (X + 10, -5.5),
+    // (X + 10, 10.5), (X + u, 10.5), whose slanted side passes a hair from the base. The base's
+    // centre rounds to (X, 3, 0): in its plane, but beside the base and outside the prism. It
+    // is not read, and a probe on its facet places the tetrahedron inside the prism: a cavity,
+    // as it was given. Read, the rounded centre made it a solid.
+    let x = f64::from_bits((1023 + 29) << 52);
+    let u = f64::from_bits((1023 - 23) << 52);
+    let (mut points, mut triangles) = prism(
+        [
+            [x - u, -5.5],
+            [x + 10.0, -5.5],
+            [x + 10.0, 10.5],
+            [x + u, 10.5],
+        ],
+        -1.0,
+        2.0,
+    );
+    let base = points.len() as u32;
+    points.extend([
+        [x, 0.0, 0.0],
+        [x, 1.0, 0.0],
+        [x + u, 8.0, 0.0],
+        [x, 0.0, 0.0005],
+    ]);
+    let (a, b, c, d) = (base, base + 1, base + 2, base + 3);
+    // Signed volume of facets, read from the tetrahedron's first corner (small differences,
+    // exact).
+    let shifted = |tris: &[Tri]| {
+        let o = points[a as usize];
+        let moved: Vec<V3> = points.iter().map(|p| sub(*p, o)).collect();
+        volume(&moved, tris)
+    };
+    // Looking in: the base first.
+    let mut tetra = vec![[a, b, c], [a, d, b], [b, d, c], [c, d, a]];
+    if shifted(&tetra) > 0.0 {
+        for t in &mut tetra {
+            t.swap(1, 2);
+        }
+    }
+    assert!(shifted(&tetra) < 0.0);
+    assert!(tetra[0].iter().all(|k| *k != d), "the base comes first");
+    triangles.extend(&tetra);
+    let mut tris = triangles.clone();
+    by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
+    let start = triangles.len() - 4;
+    assert!(shifted(&tris[start..]) < 0.0, "the cavity was turned out");
+    assert!(shifted(&tris[..start]) > 0.0, "the prism was turned in");
+}
+
+#[test]
+fn rings_round_one_axis_are_passed_over_without_reading_each_pair() {
+    // CodeRabbit's case: 25,000 square rings 1 mm tall round one axis, ring i from 3i + 1 to
+    // 3i + 2 mm from it (800,000 facets), given looking in. Each ring's bounds hold the bounds
+    // of every smaller one, though no ring lies inside another. Past a few shells found by
+    // bounds, only the shells a ray up from a corner of the ring meets are read: none, so
+    // each ring is a solid, turned out, at about 25 million units, not one unit per pair of
+    // rings (625 million, past the limit). Then the same rings in a box given looking out:
+    // the ray meets the box's lid, so each ring is the box's cavity, and stays so.
+    let n = 25_000u32;
+    let (mut points, mut rings) = (Vec::new(), Vec::new());
+    for i in 0..n {
+        let r = f64::from(3 * i);
+        let (p, ring) = square_ring(r + 1.0, r + 2.0);
+        let base = points.len() as u32;
+        points.extend(p);
+        rings.extend(ring.iter().map(|x| x.map(|c| c + base)));
+    }
+    let solid = volume(&points, &rings);
+    assert!(solid > 0.0);
+    let given: Vec<Tri> = rings.iter().map(|x| [x[0], x[2], x[1]]).collect();
+    let mut tris = given.clone();
+    let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+    let v = volume(&points, &tris);
+    assert!((v - solid).abs() < 1e-6 * solid, "{v} vs {solid}");
+    assert!(work < 100_000_000, "{work}");
+    eprintln!("work for 25,000 rings round one axis: {work}");
+    // In a box, given looking out: each ring is a cavity.
+    let edge = f64::from(3 * n) + 5.0;
+    let (p, lid) = cuboid([-edge, -edge, -1.0], [edge, edge, 2.0]);
+    let base = points.len() as u32;
+    points.extend(p);
+    let mut given = given;
+    given.extend(lid.iter().map(|x| x.map(|c| c + base)));
+    let mut tris = given.clone();
+    let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+    let whole = (2.0 * edge) * (2.0 * edge) * 3.0;
+    let v = volume(&points, &tris);
+    assert!(
+        (v - (whole - solid)).abs() < 1e-6 * whole,
+        "{v} vs {}",
+        whole - solid
+    );
+    assert!(work < 200_000_000, "{work}");
+    eprintln!("work for 25,000 rings in a box: {work}");
+}
+
 #[test]
 fn a_side_a_move_would_change_is_not_read_moved() {
     // CodeRabbit's case, h = 2^-266 mm: a wedge over y = 1..9, its floor at z = -1 and its roof

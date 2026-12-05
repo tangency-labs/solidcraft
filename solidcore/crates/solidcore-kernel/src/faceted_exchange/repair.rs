@@ -2847,9 +2847,9 @@ fn by_nesting(
         // touch or share a plane (a bore's caps in the outer caps' planes), a centre may lie
         // on a facet of the other, where the solid angle reads 0, not a half, and the number
         // comes out near a half: that facet says nothing, and the next is tried. A centre is
-        // used only where it lies in its own facet's plane exactly: one that rounding put a
-        // hair off it might lie a hair past a facet of the other in that plane, and read the
-        // wrong side of it. Next, this shell's corners are read, exactly where they are: a
+        // used only where it lies on its own facet exactly: one that rounding put a hair off
+        // it (off its plane, or in it but beside it) might lie a hair past a facet of the
+        // other, and read the wrong side of it. Next, this shell's corners are read, exactly where they are: a
         // corner that lies on the other shell (where two shells touch) says nothing. Only
         // when every centre and corner is such is one centre nudged a hair into this
         // shell's own material (it faces
@@ -2913,8 +2913,12 @@ fn by_nesting(
                 ];
                 if nudge == 0.0 {
                     charge(work, 1, cancelled)?;
-                    // In the corners as given, as the reading below weighs it first.
-                    if side_of_plane(points, *t, at) != Some(0) {
+                    // In the corners as given, as the reading below weighs it first, and on the
+                    // facet itself: rounding may put a centre of a long, thin facet beside it in
+                    // its plane, where it may lie past a facet of the other shell.
+                    if side_of_plane(points, *t, at) != Some(0)
+                        || in_facet(points, *t, at) != Some(true)
+                    {
                         continue;
                     }
                 }
@@ -2941,9 +2945,95 @@ fn by_nesting(
             l.iter().zip(h).map(|(l, h)| h - l).sum::<f64>()
         })
     };
-    // The shells that hold the bounds of shell `me`, smallest first ([`Holding`]), each one
+    // The shells that hold the bounds of shell `me`, smallest first ([`Round`]), each one
     // charged.
-    let round = |me: usize| Holding::new(bounds.get(me).copied().unwrap_or(([0.0; 3], [0.0; 3])));
+    let round = |me: usize| Round {
+        holding: Holding::new(bounds.get(me).copied().unwrap_or(([0.0; 3], [0.0; 3]))),
+        given: 0,
+        last: None,
+        listed: None,
+    };
+    // The shells a ray up from a corner of shell `me` meets, whose bounds hold its, after
+    // `last`, smallest first; `None` where more than [`Views::FEW`] facets lie by the ray. A
+    // shell `me` lies inside holds that corner, so the ray leaves it through a facet over the
+    // corner: one whose shadow's bounds hold the corner's, with a corner no lower. So a shell
+    // with no such facet holds no corner of `me`, and is passed over, however its bounds lie
+    // (a ring round `me`, its hole holding `me`, holds `me`'s bounds and not `me`).
+    let crossed = |me: usize,
+                   last: Option<(u64, usize)>,
+                   grids: &mut Views,
+                   work: &mut u64|
+     -> Result<Option<Vec<usize>>, RepairError> {
+        let (Some(corner), Some((lo, hi))) = (
+            shell_tris
+                .get(me)
+                .and_then(|(_, mine)| mine.first())
+                .and_then(|t| points.get(t[0] as usize))
+                .copied(),
+            bounds.get(me).copied(),
+        ) else {
+            return Ok(None);
+        };
+        if grids.all.is_none() {
+            let mut facets = Vec::new();
+            let mut owners = Vec::new();
+            for (shell, (_, mine)) in shell_tris.iter().enumerate() {
+                for t in mine {
+                    charge(work, 1, cancelled)?;
+                    facets.push(*t);
+                    owners.push(shell);
+                }
+            }
+            let grid = FacetGrid::new(points, &facets, work, cancelled)?;
+            grids.all = Some((grid, facets, owners));
+        }
+        let Some((grid, facets, owners)) = grids.all.as_ref() else {
+            return Ok(None);
+        };
+        let Some(near) = grid.near([corner[0], corner[1]], Views::FEW, work, cancelled)? else {
+            return Ok(None);
+        };
+        let mut found: BTreeSet<(u64, usize)> = BTreeSet::new();
+        for i in near {
+            charge(work, 1, cancelled)?;
+            let (Some(t), Some(shell)) = (facets.get(i), owners.get(i)) else {
+                continue;
+            };
+            let over = t
+                .iter()
+                .filter_map(|c| points.get(*c as usize))
+                .any(|q| q[2] >= corner[2]);
+            let holds = bounds.get(*shell).is_some_and(|(l, h)| {
+                l.iter().zip(&lo).all(|(a, b)| a <= b) && h.iter().zip(&hi).all(|(a, b)| b <= a)
+            });
+            let key = (Holding::key(size(*shell)), *shell);
+            if *shell != me && over && holds && last.is_none_or(|l| key > l) {
+                found.insert(key);
+            }
+        }
+        Ok(Some(found.into_iter().map(|(_, shell)| shell).collect()))
+    };
+    // The next shell round `me` in the search `r`.
+    let next_round = |me: usize,
+                      r: &mut Round,
+                      grids: &mut Views,
+                      work: &mut u64|
+     -> Result<Option<usize>, RepairError> {
+        if r.listed.is_none() && r.given >= Round::MANY {
+            if let Some(listed) = crossed(me, r.last, grids, work)? {
+                r.listed = Some(listed.into_iter());
+            }
+        }
+        if let Some(listed) = r.listed.as_mut() {
+            return Ok(listed.next());
+        }
+        let next = r.holding.next(&tree, work, cancelled)?;
+        if let Some(shell) = next {
+            r.given = r.given.saturating_add(1);
+            r.last = Some((Holding::key(size(shell)), shell));
+        }
+        Ok(next)
+    };
     // How many shells `me` lies inside, each shell round it read; with `first`, it stops at
     // the first it lies inside. `None` where one could not be told.
     let count_round = |me: usize,
@@ -2953,7 +3043,7 @@ fn by_nesting(
      -> Result<Option<u64>, RepairError> {
         let mut depth = 0u64;
         let mut holding = round(me);
-        while let Some(other) = holding.next(&tree, work, cancelled)? {
+        while let Some(other) = next_round(me, &mut holding, grids, work)? {
             charge(work, 1, cancelled)?;
             if other == me {
                 continue;
@@ -2984,7 +3074,7 @@ fn by_nesting(
      -> Result<Result<usize, Option<u64>>, RepairError> {
         let mut found: Option<usize> = None;
         let mut holding = round(me);
-        while let Some(other) = holding.next(&tree, work, cancelled)? {
+        while let Some(other) = next_round(me, &mut holding, grids, work)? {
             charge(work, 1, cancelled)?;
             if other == me {
                 continue;
@@ -3318,6 +3408,25 @@ impl Holding {
     }
 }
 
+/// A search for the shells round a shell, for [`by_nesting`], smallest first: by their bounds
+/// ([`Holding`]) while that gives few, then, past [`Round::MANY`], only the shells a ray up from
+/// one of its corners meets (shells whose bounds hold its but that lie apart from it, as rings
+/// round it do, are passed over without being read).
+struct Round {
+    holding: Holding,
+    /// How many shells the search by bounds has given.
+    given: usize,
+    /// The last shell given, by its size's key and its index.
+    last: Option<(u64, usize)>,
+    /// The shells the ray meets, still to give.
+    listed: Option<std::vec::IntoIter<usize>>,
+}
+
+impl Round {
+    /// How many shells the search by bounds gives before the ray is asked.
+    const MANY: usize = 32;
+}
+
 /// How many units of [`by_nesting`]'s work pass between asking whether to stop.
 const WINDING_POLL: u64 = 4096;
 
@@ -3383,6 +3492,9 @@ struct Views {
     /// A grid of each shell's facets seen along each axis, by shell and axis (0 along z, 1
     /// along x, 2 along y).
     grids: HashMap<(usize, usize), FacetGrid>,
+    /// A grid of every shell's facets seen along z, with the facets and the shell of each,
+    /// made the first time a search for the shells round one gives many ([`Round`]).
+    all: Option<(FacetGrid, Vec<Tri>, Vec<usize>)>,
 }
 
 impl Views {
