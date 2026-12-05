@@ -68,3 +68,32 @@ scattered wood clusters. This explicit layout pass uses opaque proxies
 for 30 translucent appearances and omits the native aging settings;
 it does not certify the authored optical or weathering workflow. The
 original authored setup and archived Opus IV source remain unchanged.
+
+## Stage-wide wood offcuts and FDM forest
+
+The scene contains exactly 256 loose wood pieces and 512 FDM trees,
+including the 78 offcuts and 20 larger trees already in their authored
+stations. New placements use fixed seeds and quotas in twenty sectors:
+wood crosses open interiors and outer districts, while the little trees
+form loose, irregular groves with scattered outliers. Their material
+batches preserve optical scene capacity without compromising individual
+placement checks. Both the silhouette and the relief are geometric, not
+just color or a smooth artist texture.
+
+Construction verifies that every generated vertex lies in its piece's
+reserved footprint, each piece rests within 0.30 mm of the stage plane,
+and no triangle connects unrelated footprints. The original source
+bodies, station footprints, sampled track centerline and the swept
+envelope of adjacent car poses constrain placement. The final circuit
+audit uses each of the 670 new footprints, not the AABBs of shared
+material batches. This is a conservative sampled clearance check, not a
+continuous vehicle-physics simulation.
+
+The reopened derivative contains 967 bodies and 1,201,763 triangles.
+The extra wood contributes 31,852 triangles, and the extra FDM trees
+94,464. The more restricted sectors remain clear where existing bodies
+occupy the ground. The track and 344 sampled car envelopes retain at
+least 3.85 mm and 8.00 mm modeled clearance, respectively. All 18
+gallery/example unit tests passed, including wood grounding and tree
+determinism. Opus IV's 511 stable body records and its original saved
+render settings remain unchanged.

@@ -475,11 +475,198 @@ fn swept_car_bounds(v:&Value,floor:f64)->R<Vec<BoundsPair>> {
 }
 
 /// Add material and display props only after measuring the real saved stage.
+const SCATTER_LABEL: &str = "perimeter scatter batches";
+type ScatterSite = (f64, f64, f64, u32);
+
+#[derive(Clone, Copy)]
+struct ScatterKind {
+    extra: usize,
+    preserved: usize,
+    radius: f64,
+    height: f64,
+    seed: u64,
+    grove: bool,
+}
+const WOOD_SCATTER: ScatterKind = ScatterKind {
+    extra: 178,
+    preserved: 78,
+    radius: 16.,
+    height: 18.,
+    seed: 1,
+    grove: false,
+};
+const TREE_SCATTER: ScatterKind = ScatterKind {
+    extra: 492,
+    preserved: 20,
+    radius: 20.,
+    height: 65.,
+    seed: 19,
+    grove: true,
+};
+
+struct PerimeterAssembly {
+    stations: ProductScene,
+    batches: ProductScene,
+    scatter_bounds: Vec<BoundsPair>,
+    stations_audit: Value,
+    scatter_audit: Value,
+}
+
+fn scatter_sample(n: u64) -> f64 {
+    let n = (n ^ (n >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    let n = (n ^ (n >> 27)).wrapping_mul(0x94d049bb133111eb);
+    ((n ^ (n >> 31)) >> 11) as f64 / (1_u64 << 53) as f64
+}
+
+const SCATTER_COLUMNS: usize = 5;
+const SCATTER_SECTORS: usize = SCATTER_COLUMNS * 4;
+
+fn open_scatter_site(
+    sector: usize,
+    k: u64,
+    kind: ScatterKind,
+    floor: f64,
+    ordinal: usize,
+    occupied: &[BoundsPair],
+    swept: &[BoundsPair],
+    centerline: &[(f64, f64, f64)],
+) -> Option<(ScatterSite, BoundsPair)> {
+    let left = -2000. + 780. * (sector % SCATTER_COLUMNS) as f64;
+    let bottom = -1120. + 700. * (sector / SCATTER_COLUMNS) as f64;
+    let seed = kind.seed + ((sector as u64 + 1) << 32);
+    let q = |sample| scatter_sample(seed + sample * 0x9e3779b9);
+    let (u, v) = (q(2 + 5 * k), q(3 + 5 * k));
+    // Loose groves and occasional outliers, rather than a rectangular grid.
+    let (u, v) = if kind.grove && k % 5 != 0 && k < 1100 {
+        (
+            0.31 + 0.38 * q(0) + (u - 0.5) * 0.66,
+            0.30 + 0.40 * q(1) + (v - 0.5) * 0.67,
+        )
+    } else {
+        (u, v)
+    };
+    let x = left + 40. + 700. * u.clamp(0., 1.);
+    let y = bottom + 40. + 620. * v.clamp(0., 1.);
+    let r = kind.radius;
+    let bounds = (
+        [x - r, y - r, floor],
+        [x + r, y + r, floor + kind.height + 0.20],
+    );
+    if occupied.iter().copied().any(|b| axis_gap(bounds, b) < 5.)
+        || swept.iter().copied().any(|b| axis_gap(bounds, b) < 8.)
+        || centerline.iter().any(|&(cx, cy, _)| {
+            let dx = (bounds.0[0] - cx).max(cx - bounds.1[0]).max(0.);
+            let dy = (bounds.0[1] - cy).max(cy - bounds.1[1]).max(0.);
+            dx.hypot(dy) < 49.
+        })
+    {
+        return None;
+    }
+    Some(((x, y, floor, (kind.preserved + ordinal) as u32), bounds))
+}
+
+fn scatter_plan(
+    kind: ScatterKind,
+    floor: f64,
+    occupied: &mut Vec<BoundsPair>,
+    swept: &[BoundsPair],
+    centerline: &[(f64, f64, f64)],
+) -> R<(Vec<ScatterSite>, Vec<BoundsPair>, Vec<usize>)> {
+    let mut sites = Vec::with_capacity(kind.extra);
+    let mut boxes = Vec::with_capacity(kind.extra);
+    let mut histogram = vec![0; SCATTER_SECTORS];
+    let mut attempt = [0_u64; SCATTER_SECTORS];
+    // Districts can occupy an entire ground sector. Distribute their unused
+    // quotas in round-robin passes rather than weakening clearance.
+    for pass in 0..=SCATTER_SECTORS {
+        let old_count = sites.len();
+        for sector in 0..SCATTER_SECTORS {
+            let quota = if pass == 0 {
+                kind.extra / SCATTER_SECTORS + usize::from(sector < kind.extra % SCATTER_SECTORS)
+            } else {
+                1
+            };
+            let target = histogram[sector] + quota;
+            while attempt[sector] < 1400 && histogram[sector] < target && sites.len() < kind.extra {
+                let k = attempt[sector];
+                attempt[sector] += 1;
+                if let Some((site, bounds)) = open_scatter_site(
+                    sector,
+                    k,
+                    kind,
+                    floor,
+                    sites.len(),
+                    occupied,
+                    swept,
+                    centerline,
+                ) {
+                    sites.push(site);
+                    boxes.push(bounds);
+                    occupied.push(bounds);
+                    histogram[sector] += 1;
+                }
+            }
+        }
+        if sites.len() == kind.extra {
+            return Ok((sites, boxes, histogram));
+        }
+        if old_count == sites.len() {
+            break;
+        }
+    }
+    Err(format!(
+        "only {} of {} requested scatter footprints clear all obstacles",
+        sites.len(),
+        kind.extra
+    )
+    .into())
+}
+
+/// Verify actual mesh vertices, grounding of each item, and that material
+/// batching did not create a triangle joining two independent footprints.
+fn verify_scatter(meshes: &[ProductMesh], sites: &[ScatterSite], kind: ScatterKind) -> R<()> {
+    let mut order: Vec<_> = (0..sites.len()).collect();
+    order.sort_by(|&a, &b| sites[a].0.total_cmp(&sites[b].0));
+    let mut feet = vec![f64::INFINITY; sites.len()];
+    let r = kind.radius + 1e-7;
+    for m in meshes {
+        let mut owners = Vec::with_capacity(m.mesh.positions.len());
+        for p in &m.mesh.positions {
+            if ![p.x, p.y, p.z].into_iter().all(f64::is_finite) {
+                return Err("invalid scatter coordinate".into());
+            }
+            let start = order.partition_point(|&i| sites[i].0 < p.x - r);
+            let within = order[start..]
+                .iter()
+                .copied()
+                .take_while(|&i| sites[i].0 <= p.x + r)
+                .find(|&i| (p.x - sites[i].0).hypot(p.y - sites[i].1) <= r)
+                .ok_or("scatter geometry exceeds its XY footprint")?;
+            let height = p.z - sites[within].2;
+            if height < -1e-7 || height > kind.height + 0.20 {
+                return Err("scatter geometry exceeds its vertical footprint".into());
+            }
+            feet[within] = feet[within].min(height);
+            owners.push(within);
+        }
+        for t in &m.mesh.triangles {
+            let [a, b, c] = t.map(|i| owners.get(i as usize).copied());
+            if a.is_none() || a != b || a != c {
+                return Err("scatter triangle spans distinct footprints".into());
+            }
+        }
+    }
+    if feet.iter().any(|z| *z > 0.30) {
+        return Err("scatter item missing or unsupported".into());
+    }
+    Ok(())
+}
+
 /// Near-track placements are compact; outer stations are larger. Neither
 /// class can occupy the sampled track corridor or another saved body.
 fn perimeter_gallery(
     v: &Value, source: &Value, stages: &[(String,ProductScene)], floor: f64,phase:f64,
-) -> R<(ProductScene,Value)> {
+) -> R<PerimeterAssembly> {
     let source_rows=source["bodies"].as_array().ok_or("missing source bodies")?;
     let mut occupied: Vec<BoundsPair> = source_rows.iter().map(|b| {
         Ok::<_,serde_json::Error>((serde_json::from_value(b["bounds"]["min"].clone())?,
@@ -593,7 +780,19 @@ fn perimeter_gallery(
         receipt.push(json!({"station":name,"inside":inside,"center_mm":[base[0],base[1]],
             "scale":scale,"sampled_centerline_gap_mm":gap,"sampled_swept_car_gap_mm":swept_gap}));
     }
-    Ok((vehicle::scene(meshes),Value::Array(receipt)))
+    let (wood,mut scatter_bounds,woods_per_sector) = scatter_plan(WOOD_SCATTER,floor,&mut occupied,&swept,&centerline)?;
+    let (trees,tree_bounds,trees_per_sector) = scatter_plan(TREE_SCATTER,floor,&mut occupied,&swept,&centerline)?;
+    scatter_bounds.extend(tree_bounds);
+    let (w,t) = stations::scatter_materials(&wood,&trees)?;
+    verify_scatter(&w,&wood,WOOD_SCATTER)?;
+    verify_scatter(&t,&trees,TREE_SCATTER)?;
+    let triangles = |meshes: &[ProductMesh]| meshes.iter().map(|m| m.mesh.triangles.len()).sum::<usize>();
+    let stats = json!({"sectors":woods_per_sector.len(),"wood":{"preserved":WOOD_SCATTER.preserved,"added":wood.len(),"total":WOOD_SCATTER.preserved+wood.len(),"per_sector_added":woods_per_sector,"triangles_added":triangles(&w)},
+        "fdm_trees":{"preserved":TREE_SCATTER.preserved,"added":trees.len(),"total":TREE_SCATTER.preserved+trees.len(),"per_sector_added":trees_per_sector,"triangles_added":triangles(&t)}});
+    Ok(PerimeterAssembly {
+        stations:vehicle::scene(meshes), batches:vehicle::scene(w.into_iter().chain(t).collect()),
+        scatter_bounds, stations_audit:Value::Array(receipt), scatter_audit:stats,
+    })
 }
 
 /// Conservative CAD-specific audit: original body AABBs and each station,
@@ -604,6 +803,7 @@ fn check_perimeter(
     input: &Value,
     additions: &[(String, ProductScene)],
     floor: f64,
+    scatter_bounds: &[BoundsPair],
 ) -> R<Value> {
     if !ground_route(v) {
         return Ok(Value::Null);
@@ -620,7 +820,7 @@ fn check_perimeter(
         })
         .collect::<Result<_, _>>()?;
     for (label, m) in additions {
-        if label == "vehicle" || label == "backdrop" {
+        if label == "vehicle" || label == "backdrop" || label == SCATTER_LABEL {
             continue;
         }
         for p in &m.meshes {
@@ -628,6 +828,7 @@ fn check_perimeter(
             obstacles.push(([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z]));
         }
     }
+    obstacles.extend_from_slice(scatter_bounds);
     let measured_gap = |bounds| {
         obstacles
             .iter()
@@ -771,12 +972,17 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     let floor_z = (-47.0_f64).min(base_floor - 2.0);
     let mut additions = style_groups(v, 0.35, floor_z)?;
     let mut gallery_audit=Value::Null;
+    let mut scatter_audit=Value::Null;
+    let mut scatter_bounds=Vec::new();
     if ground_route(v) {
-        let (props,placements)=perimeter_gallery(v,&source_scene,&additions,floor_z,0.35)?;
-        additions.push(("perimeter gallery".into(),props));
-        gallery_audit=placements;
+        let gallery=perimeter_gallery(v,&source_scene,&additions,floor_z,0.35)?;
+        additions.push(("perimeter gallery".into(),gallery.stations));
+        additions.push((SCATTER_LABEL.into(),gallery.batches));
+        gallery_audit=gallery.stations_audit;
+        scatter_audit=gallery.scatter_audit;
+        scatter_bounds=gallery.scatter_bounds;
     }
-    let route_audit = check_perimeter(v, &source_scene, &additions, floor_z)?;
+    let route_audit = check_perimeter(v, &source_scene, &additions, floor_z, &scatter_bounds)?;
     let mut extra_names = BTreeSet::new();
     let mut optical_new = BTreeMap::new();
     let mut coatings = BTreeMap::new();
@@ -938,7 +1144,7 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
         serde_json::to_vec_pretty(&json!({
             "name":"Opus V","base_bodies":rows.len(),"base_triangles":729874,"added_bodies":extra_names.len(),
             "total_triangles":body_count(&saved)?,"groups":additions.iter().map(|g|g.0.as_str()).collect::<Vec<_>>(),"original_unchanged":true,
-            "original_saved_setup_unchanged":true,"phase":0.35,"road_clearance":route_audit,"gallery_placement":gallery_audit,"scenic_phase":0.35,"whole_scene_check":attempted
+            "original_saved_setup_unchanged":true,"phase":0.35,"road_clearance":route_audit,"gallery_placement":gallery_audit,"scatter":scatter_audit,"scenic_phase":0.35,"whole_scene_check":attempted
         }))?,
     )?;
     Ok(())

@@ -1074,6 +1074,12 @@ fn direction_marker(id: &str) -> R<Vec<ProductMesh>> {
     ])
 }
 
+pub(super) fn scatter_materials(
+    wood: &[(f64, f64, f64, u32)], trees: &[(f64, f64, f64, u32)],
+) -> R<(Vec<ProductMesh>, Vec<ProductMesh>)> {
+    Ok((gallery_wood_scatter::scattered(wood)?, gallery_forest::scattered(trees)?))
+}
+
 pub(super) fn build_at(kind: &str, id: &str, phase: f64) -> R<Vec<ProductMesh>> {
     if kind == "crane" {
         return gallery_crane::crane(id, phase);

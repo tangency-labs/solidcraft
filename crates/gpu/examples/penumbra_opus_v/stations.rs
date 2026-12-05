@@ -9,6 +9,12 @@ use std::{error::Error, f64::consts::TAU, sync::Arc};
 #[path = "perimeter_gallery.rs"]
 mod perimeter_gallery;
 
+pub fn scatter_materials(
+    wood: &[(f64, f64, f64, u32)], trees: &[(f64, f64, f64, u32)],
+) -> R<(Vec<ProductMesh>, Vec<ProductMesh>)> {
+    perimeter_gallery::scatter_materials(wood, trees)
+}
+
 pub fn perimeter_props_at(kind:&str,name:&str,phase:f64)->R<Vec<ProductMesh>> {
     perimeter_gallery::build_at(kind,name,phase)
 }

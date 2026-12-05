@@ -192,3 +192,143 @@ mod tests {
         }
     }
 }
+
+pub(super) fn scattered(placements: &[(f64, f64, f64, u32)]) -> R<Vec<ProductMesh>> {
+    scatter::scattered(placements)
+}
+
+mod scatter {
+    //! Low-budget, layer-stepped FDM model trees. Keep the 20 hero trees separate.
+    use super::super::{R, append, pipe, solid, tri, tube};
+    use solidcraft_geom::Mesh;
+    use solidcraft_kernel_api::Vec3;
+    use solidcraft_render::ProductMesh;
+
+    const FINISHES: [(&str, [u8; 3], f64); 6] = [
+        ("pine-green matte conifers", [57, 91, 63], 0.79),
+        ("blue-spruce satin conifers", [66, 104, 100], 0.58),
+        ("lichen-green filled conifers", [101, 114, 68], 0.86),
+        ("fern matte broadleaf", [80, 107, 60], 0.74),
+        ("amber satin broadleaf", [150, 104, 56], 0.57),
+        ("auburn recyclable broadleaf", [128, 77, 62], 0.82),
+    ];
+
+    fn hash(mut n: u32) -> u32 {
+        n ^= n >> 16;
+        n = n.wrapping_mul(0x7feb_352d);
+        n ^= n >> 15;
+        n = n.wrapping_mul(0x846c_a68b);
+        n ^ (n >> 16)
+    }
+
+    fn tree(dst: &mut Mesh, x: f64, y: f64, z: f64, seed: u32, kind: usize) {
+        let pick = f64::from(seed & 255) / 255.;
+        let height = 37. + 25. * pick;
+        let radius = if kind < 3 {
+            11.6 + f64::from((seed >> 8) & 31) / 31. * 3.2
+        } else {
+            14. + f64::from((seed >> 8) & 31) / 31. * 4.65
+        };
+        let rot = std::f64::consts::TAU * f64::from((seed >> 13) & 255) / 256.;
+        let trunk_z = height * if kind < 3 { 0.34 } else { 0.43 };
+        let root = Vec3::new(x, y, z + 0.10);
+        pipe(
+            dst,
+            root,
+            root + Vec3::new(0., 0., trunk_z + 1.10),
+            if kind < 3 { 2.15 } else { 2.85 },
+            6,
+        );
+
+        // Each level has a flat raised rim followed by an inset face rather
+        // than a texture-only line. Different radius laws produce fir skirts
+        // and rounded broadleaf crowns using the same closed profile topology.
+        let mut profile = Vec::with_capacity(14);
+        let base = trunk_z + 0.38;
+        for i in 0..6 {
+            let q = f64::from(i) / 5.;
+            let level = base + (height - base - 2.) * q;
+            let width = if kind < 3 {
+                radius * (1. - 0.84 * q)
+            } else {
+                radius * [0.54, 0.79, 1., 0.9, 0.67, 0.39][i as usize]
+            };
+            profile.extend([(width, level), (width * 0.92, level + 0.76 + 0.42 * pick)]);
+        }
+        // A small interior axis closure keeps all faces nondegenerate.
+        profile.extend([(radius * 0.07, height), (radius * 0.07, base)]);
+        let mut canopy = Mesh::default();
+        tube(&mut canopy, &profile, 6);
+        let (sin, cos) = rot.sin_cos();
+        let mut spun = Mesh::default();
+        for t in &canopy.triangles {
+            tri(
+                &mut spun,
+                t.map(|i| {
+                    let p = canopy.positions[i as usize];
+                    Vec3::new(cos * p.x - sin * p.y, sin * p.x + cos * p.y, p.z)
+                }),
+            );
+        }
+        append(dst, &spun, root);
+    }
+
+    pub(super) fn scattered(placements: &[(f64, f64, f64, u32)]) -> R<Vec<ProductMesh>> {
+        if placements.len() > 492 {
+            return Err("scattered FDM trees may add at most 492 to the 20 hero trees".into());
+        }
+        let mut batches: [Mesh; 6] = std::array::from_fn(|_| Mesh::default());
+        let mut ordinals = std::collections::BTreeSet::new();
+        for &(x, y, z, ordinal) in placements {
+            if ![x, y, z].iter().all(|v| v.is_finite()) || !ordinals.insert(ordinal) {
+                return Err(
+                    "scattered FDM tree placement needs finite coordinates and unique ordinal"
+                        .into(),
+                );
+            }
+            let seed = hash(ordinal);
+            let kind = (seed % 6) as usize;
+            tree(&mut batches[kind], x, y, z, seed, kind);
+        }
+        let mut out = Vec::new();
+        for ((name, color, roughness), mesh) in FINISHES.into_iter().zip(batches) {
+            if !mesh.triangles.is_empty() {
+                out.push(solid(
+                    format!("Scattered FDM · {name}"),
+                    mesh,
+                    color,
+                    0.,
+                    roughness,
+                    1.5,
+                )?);
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn forest_is_repeatable_and_adds_492_trees_without_asset_or_mesh_excess() {
+            let places: Vec<_> = (0..492).map(|i| (f64::from(i) * 50., 0., 0., i)).collect();
+            let trees = scattered(&places).unwrap();
+            let repeat = scattered(&places).unwrap();
+            assert_eq!(trees.len(), 6);
+            for (a, b) in trees.iter().zip(&repeat) {
+                assert_eq!(a.mesh.triangles, b.mesh.triangles);
+                assert_eq!(a.mesh.positions, b.mesh.positions);
+            }
+            let count: usize = trees.iter().map(|m| m.mesh.triangles.len()).sum();
+            assert_eq!(count, 492 * (14 * 6 * 2 + 6 * 4));
+            assert!(count <= 100_000);
+            for m in trees {
+                for q in &m.mesh.positions {
+                    let x = q.x - (q.x / 50.).round() * 50.;
+                    assert!(x.hypot(q.y) <= 20. && (0. ..=65.).contains(&q.z));
+                }
+            }
+            assert!(scattered(&[(0., 0., 0., 5), (1., 1., 0., 5)]).is_err());
+        }
+    }
+}
