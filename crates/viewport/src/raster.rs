@@ -452,16 +452,22 @@ impl Span {
     }
 }
 
-/// [`Span`] of the ray `at + dir·t`; None when the section has no planes or the ray runs
-/// alongside a plane on its hidden side.
 fn kept_span(at: Vec3, dir: Vec3, clip: &[(Vec3, f64)], margin: f64) -> Option<Span> {
     if clip.is_empty() {
         return None;
     }
+    let ([lo, hi], by) = section_ray_span(dir, clip.iter().map(|(n, d)| (*n, d + margin - n.dot(at))))?;
+    Some(Span { lo, hi, by })
+}
+
+/// Depth interval retained by all the section planes along a viewing or picking ray,
+/// and the index of its entry plane. Each plane supplies its normal and the remaining
+/// signed distance along that normal at the ray origin. Supplying ray-relative
+/// distances also works for a small part placed far from world zero.
+pub fn section_ray_span(dir: Vec3, planes: impl IntoIterator<Item = (Vec3, f64)>) -> Option<([f64; 2], Option<usize>)> {
     let mut s = Span { lo: f64::NEG_INFINITY, hi: f64::INFINITY, by: None };
-    for (k, (n, d)) in clip.iter().enumerate() {
-        // n·(at + dir·t) <= d + margin: t·dn <= r.
-        let (dn, r) = (n.dot(dir), d + margin - n.dot(at));
+    for (k, (n, r)) in planes.into_iter().take(crate::MAX_SECTION_PLANES).enumerate() {
+        let dn = n.dot(dir);
         if dn.abs() < 1e-12 {
             if r < 0.0 {
                 return None;
@@ -472,7 +478,7 @@ fn kept_span(at: Vec3, dir: Vec3, clip: &[(Vec3, f64)], margin: f64) -> Option<S
             (s.lo, s.by) = (r / dn, Some(k));
         }
     }
-    Some(s)
+    (s.lo < s.hi).then_some(([s.lo, s.hi], s.by))
 }
 
 /// The part of segment `p`–`q` the section keeps: what lies inside every plane (within
@@ -568,6 +574,14 @@ mod tests {
     use std::sync::Arc;
 
     /// Lines are cut by the section in 3D: the kept piece ends on the plane.
+    #[test]
+    fn section_ray_span_retains_the_entry_plane_and_both_limits() {
+        assert_eq!(section_ray_span(Vec3::X, []), Some(([f64::NEG_INFINITY, f64::INFINITY], None)));
+        assert_eq!(section_ray_span(Vec3::X, [(Vec3::X, 4.0), (-Vec3::X, -1.0)]), Some(([1.0, 4.0], Some(1))));
+        assert_eq!(section_ray_span(Vec3::X, [(Vec3::X, 1.0), (-Vec3::X, -2.0)]), None);
+        assert_eq!(section_ray_span(Vec3::Y, [(Vec3::X, -1.0)]), None);
+    }
+
     #[test]
     fn section_clips_lines_at_the_plane() {
         let clip = [(Vec3::X, 2.0)];

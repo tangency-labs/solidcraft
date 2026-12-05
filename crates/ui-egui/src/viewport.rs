@@ -1403,8 +1403,7 @@ fn ink_highlight(t: &Tokens) -> Color32 {
     t.hover_profile_edge.lerp_to_gamma(Color32::BLACK, 0.24)
 }
 
-#[cfg(test)]
-fn sketch_scene_key(app: &SolveApp, proj: &Proj) -> u64 {
+pub(crate) fn sketch_scene_key(app: &SolveApp, proj: &Proj) -> u64 {
     sketch_scene_keys(app, proj, scene_key(app)).0
 }
 
@@ -4188,7 +4187,6 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             sc.line(a.to_f32(), b.to_f32(), faint.1, 1.3, false);
         }
     }
-    let mut fill_budget = 131_072;
     // The open sketch's plane in the model this frame shows.
     let sketch_plane = crate::sketch_view::active_sketch(app).and_then(|id| st.sketch(id)).map(|ss| ss.plane).or_else(|| previewed_sketch_plane(app));
     // An open sketch has its grid whatever the Grid switch says, unless the sketch's own Sketch
@@ -4281,6 +4279,22 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             }
         }
     }
+    let mut sc = document_sketches(app, proj, sc);
+    let guide_unit = grid_step(app.cam.half_height()).0;
+    let warning = sc.color(c4(tk.warning));
+    for points in crate::sketch_attachment_ui::display_guide_lines(app, proj) {
+        for (a, b) in dashes(&points, &[guide_unit * 0.25, guide_unit * 0.15], 0.0) {
+            sc.line(a.to_f32(), b.to_f32(), warning, 1.5, true);
+        }
+    }
+    sc
+}
+
+/// Document sketch geometry at its visible placements, shared by Design and Forms.
+pub(crate) fn document_sketches(app: &SolveApp, proj: &Proj, mut sc: GpuScene) -> GpuScene {
+    let tk = Tokens::get();
+    let st = crate::open_meshing::shown_world(app);
+    let mut fill_budget = 131_072;
     // While a dimension's value is typed, the open sketch as that value leaves it. Sampled past
     // the display cache, which holds the design's own solve for picking.
     let typed = crate::dim_view::preview_world(app);
@@ -4440,13 +4454,6 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         }
         // A selected spline's tangent guides follow the selection, which this cached scene does
         // not: `overlays` draws them every frame (#6502).
-    }
-    let guide_unit = grid_step(app.cam.half_height()).0;
-    let warning = sc.color(c4(tk.warning));
-    for points in crate::sketch_attachment_ui::display_guide_lines(app, proj) {
-        for (a, b) in dashes(&points, &[guide_unit * 0.25, guide_unit * 0.15], 0.0) {
-            sc.line(a.to_f32(), b.to_f32(), warning, 1.5, true);
-        }
     }
     sc
 }
@@ -13557,6 +13564,18 @@ fn paint_device_pivot(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
 }
 
+/// Paint visible standalone sketch points after the viewport scene in either editor.
+pub(crate) fn paint_standalone_sketch_points(app: &SolveApp, painter: &egui::Painter, proj: &Proj, section: &[SectionPlane]) {
+    for (sketch, p) in standalone_sketch_points(app) {
+        if crate::view_pick::section_keeps(section, p)
+            && let Some(sp) = proj.to_screen(p)
+        {
+            let [r, g, b, a] = standalone_point_colour(app, sketch);
+            painter.rect_filled(Rect::from_center_size(sp, vec2(4.0, 4.0)), 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
+        }
+    }
+}
+
 fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let t = Tokens::get();
     let st = crate::open_meshing::shown_world(app);
@@ -13590,12 +13609,7 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.circle_stroke(pos, 6.0, Stroke::new(2.0, t.sel_edge));
         }
     }
-    for (sketch, p) in standalone_sketch_points(app) {
-        if let Some(sp) = proj.to_screen(p) {
-            let [r, g, b, a] = standalone_point_colour(app, sketch);
-            painter.rect_filled(Rect::from_center_size(sp, vec2(4.0, 4.0)), 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
-        }
-    }
+    paint_standalone_sketch_points(app, painter, proj, &[]);
     let Some(sid) = crate::sketch_view::active_sketch(app) else { return };
     // While a dimension's value is typed, its points where that value puts them.
     let st = crate::dim_view::preview_world(app).unwrap_or(st);

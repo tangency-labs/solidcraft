@@ -21,6 +21,18 @@ pub(super) fn sync(app: &mut SolveApp) {
 }
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
+    // At narrow widths the Browser shares the editor column. Neither layout
+    // puts a floating tree over the Form's hit targets.
+    let wide = ui.available_width() >= 3.5 * t.form_card_width;
+    let browser = app.forms_prototype.browser.unwrap_or(wide && app.ui.show_browser && !app.session.doc.features.is_empty());
+    if wide && browser {
+        Container::new(ui.ctx(), Surface::Panel)
+            .edge("solidcraft_forms_browser", Edge::Left)
+            .default_size(t.form_card_width)
+            .size_range(t.form_card_width * 0.65..=t.form_card_width * 1.25)
+            .resizable(true)
+            .show(ui, |ui| browser_contents(app, ui));
+    }
     let frame = ui_kit::Panel::feature_frame(ui.ctx(), app.ui.layout, crate::frame::Side::Right).inner_margin(t.space_12);
     Container::new(ui.ctx(), Surface::Feature)
         .edge("solidcraft_forms_panel", Edge::Right)
@@ -36,6 +48,15 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             let mut content = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             content.set_clip_rect(ui.clip_rect().intersect(rect));
             ui_kit::scope(&mut content, |ui| {
+                if !wide && browser {
+                    let back = ui_kit::button(ui, tr!(app, "ui.back"), ui_kit::Button::Normal);
+                    crate::scenario::publish_handle("forms_browser_back", back.rect.center());
+                    if back.clicked() {
+                        app.forms_prototype.browser = Some(false);
+                    }
+                    browser_contents(app, ui);
+                    return;
+                }
                 let profile = app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some());
                 let pipe = app.session.forms_prototype.as_ref().is_some_and(|f| f.pipe.is_some());
                 let imported = app.session.forms_prototype.as_ref().is_some_and(|f| f.imported.is_some());
@@ -48,7 +69,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 } else {
                     msg!("forms.prototype.edit_title")
                 }));
-                header_actions(app, ui);
+                header_actions(app, ui, browser);
                 if app.session.forms_prototype.is_none() {
                     return;
                 }
@@ -219,7 +240,23 @@ fn repair_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 
-fn header_actions(app: &mut SolveApp, ui: &mut egui::Ui) {
+fn browser_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let rect = ui.available_rect_before_wrap();
+    let mut child =
+        ui.new_child(egui::UiBuilder::new().max_rect(rect).ui_stack_info(egui::UiStackInfo::default().with_tag("forms_reference_browser")));
+    child.set_clip_rect(ui.clip_rect().intersect(rect));
+    let ui = &mut child;
+    ui.heading(tr!(app, "ui.browser_title"));
+    let section = ui_kit::button(ui, tr!(app, "ui.section_analysis"), ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_section_analysis", section.rect.center());
+    if section.clicked() {
+        app.start("inspect.section");
+    }
+    crate::browser::publish_row_prefs(app, ui.ctx());
+    egui::ScrollArea::vertical().id_salt("forms_browser_rows").show(ui, |ui| crate::browser::panel_contents(app, ui));
+}
+
+fn header_actions(app: &mut SolveApp, ui: &mut egui::Ui, browser: bool) {
     ui.horizontal(|ui| {
         let busy = app.forms_prototype.pending.is_some()
             || app.forms_prototype.interchange.is_some()
@@ -239,6 +276,11 @@ fn header_actions(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.forms_prototype.interchange = None;
             app.forms_prototype.tool_panel = None;
             run(app, "form.prototype.close", json!({}));
+        }
+        let r = ui_kit::button(ui, tr!(app, "ui.browser_title"), ui_kit::Button::Normal);
+        crate::scenario::publish_handle("forms_browser_toggle", r.rect.center());
+        if r.clicked() {
+            app.forms_prototype.browser = Some(!browser);
         }
     });
 }

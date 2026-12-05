@@ -4,7 +4,8 @@ use super::{form, geometry::Curve, pcurve::insert_guide_knot};
 type Result<T> = std::result::Result<T, String>;
 /// Largest knot or control array admitted to native guide extraction.
 pub const MAX_CONTROLS: usize = 16_384;
-const MAX_DEGREE: usize = 32;
+/// Maximum spline degree admitted to native Form guide extraction.
+pub const MAX_DEGREE: usize = 32;
 
 fn spend(remaining: &mut usize, work: usize) -> Result<()> {
     *remaining = remaining

@@ -310,6 +310,16 @@ struct Source {
     index: Arc<MeshIndex>,
     own: bool,
 }
+impl Source {
+    fn visible_depth(&self, section: &[solidcraft_engine::SectionPlane], o: Vec3, d: Vec3, budget: &mut usize) -> Result<Option<f64>, String> {
+        let Some(ray) = crate::view_pick::section_ray(section, o, d)
+            .and_then(|(span, _)| solidcraft_kernel::services::forms_view_queries::SectionRay::new(o, d, span))
+        else {
+            return Ok(None);
+        };
+        Ok(self.index.raycast_bounded(&self.mesh, ray.origin(), d, budget).map_err(str::to_owned)?.and_then(|(hit, _)| ray.depth(hit)))
+    }
+}
 #[derive(Clone, Copy)]
 struct Item {
     bounds: Bounds,
@@ -442,6 +452,7 @@ impl Drop for MemoBypass<'_> {
 }
 
 pub(super) struct Snapshot {
+    section: Vec<solidcraft_engine::SectionPlane>,
     proj: Proj,
     chart: Chart,
     sources: Vec<Source>,
@@ -470,6 +481,7 @@ impl Snapshot {
         }
         Ok(Self {
             proj: *proj,
+            section: app.forms_prototype.section.clone(),
             chart,
             sources,
             fit: controls::tolerance(app).unwrap_or(0.01),
@@ -494,6 +506,11 @@ impl Snapshot {
         for (source, s) in self.sources.iter().enumerate() {
             for triangle in 0..s.mesh.triangle_count() {
                 let Some((_, world)) = world_triangle(&s.mesh, triangle) else { continue };
+                // Only a whole, retained triangle can certify continuous
+                // occlusion. Point rays also test surviving partial triangles.
+                if !world.iter().all(|p| crate::view_pick::section_keeps(&self.section, *p)) {
+                    continue;
+                }
                 let mut bounds = Bounds::empty();
                 let mut usable = true;
                 for p in world {
@@ -528,11 +545,7 @@ impl Snapshot {
         let source = self.sources.first().ok_or("missing own Form occlusion source")?;
         #[cfg(test)]
         if self.memo_bypass.load(std::sync::atomic::Ordering::Relaxed) {
-            return source
-                .index
-                .raycast_bounded(&source.mesh, origin, direction, budget)
-                .map(|hit| hit.map(|(distance, _)| distance))
-                .map_err(str::to_owned);
+            return source.visible_depth(&self.section, origin, direction, budget);
         }
         let key = [screen.x.to_bits(), screen.y.to_bits()];
         {
@@ -553,14 +566,14 @@ impl Snapshot {
                 memo.raycasts += 1;
             }
         }
-        let hit = match source.index.raycast_bounded(&source.mesh, origin, direction, budget) {
-            Ok(hit) => hit.map(|(distance, _)| distance),
+        let hit = match source.visible_depth(&self.section, origin, direction, budget) {
+            Ok(hit) => hit,
             Err(error) => {
                 #[cfg(test)]
                 if let Ok(mut memo) = self.own_rays.lock() {
                     memo.errors += 1;
                 }
-                return Err(error.to_owned());
+                return Err(error);
             }
         };
         let mut memo = self.own_rays.lock().map_err(|_| "own Form ray memo is unavailable")?;
@@ -610,7 +623,7 @@ impl Snapshot {
     }
     /// Same rays, biases and retained-context filter as surface::visible.
     pub(super) fn visible(&self, point: Vec3, budget: &mut usize) -> Result<bool, String> {
-        if !point.is_finite() {
+        if !point.is_finite() || !crate::view_pick::section_keeps(&self.section, point) {
             return Ok(false);
         }
         let Some(p) = self.proj.to_screen(point).filter(|p| p.is_finite()) else { return Ok(false) };
@@ -627,7 +640,7 @@ impl Snapshot {
         let (origin, direction, depth) = visibility.context_ray();
         for source in self.sources.iter().skip(1) {
             charge(budget, 1)?;
-            if let Some((hit, _)) = source.index.raycast_bounded(&source.mesh, origin, direction, budget).map_err(str::to_owned)?
+            if let Some(hit) = source.visible_depth(&self.section, origin, direction, budget)?
                 && solidcraft_kernel::services::forms_view_queries::occludes(origin, depth, hit)
             {
                 return Ok(false);
@@ -859,6 +872,19 @@ impl Snapshot {
     fn occludes_with_depth(&self, controls: &[HPoint], tight_endpoint: bool, budget: &mut usize) -> Result<bool, String> {
         if self.tree.is_none() {
             return Err("prepare Form occlusion on the region worker before querying it".into());
+        }
+        if !self.section.is_empty() && !controls.is_empty() && controls.len() <= MAX_CONTROLS {
+            for plane in &self.section {
+                charge(budget, controls.len())?;
+                if solidcraft_kernel::services::forms_view_queries::section_excludes_hull(
+                    plane.origin,
+                    plane.normal,
+                    crate::view_pick::SECTION_EPS,
+                    controls.iter().map(|p| [p.x, p.y, p.z, p.w]),
+                ) {
+                    return Ok(true);
+                }
+            }
         }
         let Some(hull) = self.hull(controls, budget)? else {
             #[cfg(test)]
@@ -1850,6 +1876,7 @@ mod tests {
             .collect();
         let mut result = Snapshot {
             proj,
+            section: Vec::new(),
             chart: Chart::new(&proj).unwrap(),
             sources,
             fit: 0.01,
@@ -1866,6 +1893,20 @@ mod tests {
             .enumerate()
             .map(|(i, (x, z))| HPoint::weighted(Vec3::new(x, y, z), [1.0, 2.0, 0.5, 1.5][i]))
             .collect()
+    }
+
+    #[test]
+    fn a_section_discards_the_front_skin_for_region_pick_rays_and_hulls() {
+        let mut scene = snapshot(projection(false), vec![quad(-2.0, -2.0, 2.0)]);
+        assert!(!scene.visible(Vec3::ZERO, &mut 10_000).unwrap());
+        scene.section = vec![solidcraft_engine::SectionPlane { id: 1, origin: -Vec3::Y, normal: -Vec3::Y }];
+        scene.tree = None;
+        scene.clear_own_ray_cache_for_test().unwrap();
+        scene.prepare(&mut 10_000).unwrap();
+        assert!(scene.visible(Vec3::ZERO, &mut 10_000).unwrap());
+        assert!(!scene.visible(-Vec3::Y * 2.0, &mut 10_000).unwrap());
+        assert!(scene.occludes_hull(&hull(-2.0), &mut 10_000).unwrap());
+        assert!(!scene.occludes_hull(&hull(0.0), &mut 10_000).unwrap());
     }
     fn tilted_hull(perspective: bool, gap: f64) -> (Snapshot, Vec<HPoint>) {
         let mut proj = projection(perspective);
@@ -2549,6 +2590,7 @@ mod tests {
         assert!(s.visible(Vec3::ZERO, &mut 0).is_err());
         let mut unprepared = Snapshot {
             proj: s.proj,
+            section: Vec::new(),
             chart: Chart::new(&s.proj).unwrap(),
             sources: Vec::new(),
             fit: 0.01,
@@ -2578,6 +2620,7 @@ mod tests {
             color: None,
             exact: None,
             detached_companion: false,
+            mesh_reference: false,
         });
         for perspective in [false, true] {
             let proj = projection(perspective);
