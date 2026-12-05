@@ -13998,6 +13998,24 @@ mod tests {
     }
 
     #[test]
+    fn fusion_preset_zooms_with_ctrl_shift_middle_drag_and_keeps_its_other_bindings() {
+        // #26242: Fusion zooms with Ctrl/Cmd+Shift+middle drag; Shift+middle alone still orbits.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"nav": "fusion"})).unwrap();
+        let none = Modifiers::default();
+        let shift = Modifiers { shift: true, ..Default::default() };
+        let ctrl = Modifiers { ctrl: true, ..Default::default() };
+        let ctrl_shift = Modifiers { shift: true, ctrl: true, command: true, ..Default::default() };
+        let cmd_shift = Modifiers { shift: true, command: true, mac_cmd: true, ..Default::default() };
+        assert_eq!(nav_mode(&app, NavButton::Middle, ctrl_shift), Some(NavMode::Zoom));
+        assert_eq!(nav_mode(&app, NavButton::Middle, cmd_shift), Some(NavMode::Zoom), "Cmd on macOS");
+        assert_eq!(nav_mode(&app, NavButton::Middle, none), Some(NavMode::Pan));
+        assert_eq!(nav_mode(&app, NavButton::Middle, shift), Some(NavMode::Orbit));
+        assert_eq!(nav_mode(&app, NavButton::Middle, ctrl), Some(NavMode::Pan));
+        assert_eq!(nav_mode(&app, NavButton::Right, none), Some(NavMode::Orbit));
+    }
+
+    #[test]
     fn presets_map_the_mouse_and_prefs_round_trip() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         let shift = Modifiers { shift: true, ..Default::default() };
