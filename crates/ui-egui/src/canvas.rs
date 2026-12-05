@@ -3595,14 +3595,15 @@ fn draw_angle_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, 
 /// How many even steps of position a Plane Along Path's handle samples its path in.
 const PATH_PLANE_STEPS: u32 = 64;
 
-/// The samples a Plane Along Path's handle stands on, kept for one path, chain and model:
-/// the dialog's only slot, so memory stays bounded, and the model held so another design or
-/// a later model never matches by chance. A path that gave no samples is kept too.
+/// The samples a Plane Along Path's handle stands on, kept for one path, chain and model in
+/// the dialog's only slot, so memory stays bounded. The model is held weakly: it is not kept
+/// alive for this, and while the slot holds it no later model can take its place in memory and
+/// match by chance. A path that gave no samples is kept too.
 #[derive(Clone)]
 struct PathPlaneSamples {
-    path: String,
+    path: solidcraft_engine::doc::construct::GeoRef,
     chain: bool,
-    world: std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    world: std::sync::Weak<solidcraft_engine::doc::ModelState>,
     samples: Option<std::sync::Arc<Vec<(f64, Vec3)>>>,
 }
 
@@ -3613,32 +3614,43 @@ struct PathPlaneSamples {
 fn path_plane_samples(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<std::sync::Arc<Vec<(f64, Vec3)>>> {
     use solidcraft_engine::doc::construct::GeoRef;
     let Kind::PathPlane { sketch, chain, .. } = &d.kind else { return None };
+    // A reopened plane keeps its saved edge, name included, until another is picked.
+    let saved = d
+        .extra
+        .get("path")
+        .and_then(|saved| serde_json::from_value::<GeoRef>(saved.clone()).ok())
+        .filter(|saved| matches!(saved, GeoRef::Edge { .. }));
     let path = match d.inputs.first()?.items.first()? {
-        // A reopened plane keeps its saved edge, name included, until another is picked.
-        Sel::Edge { point, .. } => d
-            .extra
-            .get("path")
-            .and_then(|saved| serde_json::from_value::<GeoRef>(saved.clone()).ok())
-            .unwrap_or(GeoRef::Edge { at: *point, name: None }),
+        Sel::Edge { point, .. } => saved.clone().unwrap_or(GeoRef::Edge { at: *point, name: None }),
         Sel::SketchCurve { id, sketch: named } => GeoRef::SketchCurve { sketch: named.or(*sketch)?, curve: id.clone() },
         _ => return None,
     };
-    let key = format!("{path:?}");
     let world = crate::open_meshing::session_world(&app.session);
-    let slot = egui::Id::new("sc_path_plane_samples");
+    let slot = egui::Id::unique("sc_path_plane_samples");
     if let Some(kept) = ctx.data(|m| m.get_temp::<PathPlaneSamples>(slot))
-        && kept.path == key
+        && kept.path == path
         && kept.chain == *chain
-        && std::sync::Arc::ptr_eq(&kept.world, &world)
+        && std::ptr::eq(kept.world.as_ptr(), std::sync::Arc::as_ptr(&world))
     {
         return kept.samples;
     }
+    // The saved edge's point is in its plane's component's frame, and the handle reads the
+    // model placed in the world.
+    let mut found = path.clone();
+    let component = d.editing.and_then(|(id, _)| app.session.doc.feature(id)).map_or(0, |f| f.component);
+    if saved.is_some()
+        && component != 0
+        && let GeoRef::Edge { at, .. } = &mut found
+    {
+        *at = solidcraft_engine::doc::apply_point(&crate::dialogs::feature_frame(&app.session, component), *at);
+    }
     let positions: Vec<f64> = (0..=PATH_PLANE_STEPS).map(|k| f64::from(k) / f64::from(PATH_PLANE_STEPS)).collect();
-    let samples = solidcraft_engine::doc::construct::along_path_points(&app.session.doc, &world, &path, *chain, &positions)
+    let samples = solidcraft_engine::doc::construct::along_path_points(&app.session.doc, &world, &found, *chain, &positions)
         .ok()
         .filter(|s| s.len() > 1)
         .map(std::sync::Arc::new);
-    ctx.data_mut(|m| m.insert_temp(slot, PathPlaneSamples { path: key, chain: *chain, world, samples: samples.clone() }));
+    let kept = PathPlaneSamples { path, chain: *chain, world: std::sync::Arc::downgrade(&world), samples: samples.clone() };
+    ctx.data_mut(|m| m.insert_temp(slot, kept));
     samples
 }
 
@@ -3693,9 +3705,15 @@ fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             && let Some(at) = path_point_at(&screen, now)
         {
             let tokens = Tokens::get();
-            painter.add(egui::Shape::line(screen.iter().map(|(_, q)| *q).collect(), Stroke::new(1.0, tokens.origin_plane_edge.linear_multiply(0.35))));
+            painter
+                .add(egui::Shape::line(screen.iter().map(|(_, q)| *q).collect(), Stroke::new(1.0, tokens.origin_plane_edge.linear_multiply(0.35))));
             crate::scenario::publish_handle("path_plane", at);
-            let response = crate::motion::handle(ui, egui::Rect::from_center_size(at, vec2(20.0, 20.0)), egui::Id::new("sc_path_plane_handle"), egui::Sense::DRAG);
+            let response = crate::motion::handle(
+                ui,
+                egui::Rect::from_center_size(at, vec2(20.0, 20.0)),
+                egui::Id::unique("sc_path_plane_handle"),
+                egui::Sense::DRAG,
+            );
             let hot = response.hovered() || response.dragged();
             let color = if hot { tokens.accent } else { tokens.manipulator };
             painter.circle(at, if hot { 7.0 } else { 5.5 }, color, Stroke::new(1.5, Color32::WHITE));
@@ -4583,6 +4601,26 @@ mod tests {
         let side_by_side = egui::Rect::from_min_size(egui::pos2(560.0, 340.0), egui::vec2(280.0, 24.0));
         let kept = clear_of_dialog(side_by_side, BoxPlace { dialog: Some(dialog), view: Some(view), handles: Some(handles), ..Default::default() });
         assert!(!kept.intersects(handles), "the box {kept:?} still covers the handles {handles:?}");
+    }
+
+    #[test]
+    fn the_path_plane_handle_reads_and_finds_positions_along_its_screen_path() {
+        // An L on the screen: right from (0, 0) to (100, 0) for positions 0 to 0.5, then down to
+        // (100, 100) for 0.5 to 1 (#26900).
+        let path = [(0.0, egui::pos2(0.0, 0.0)), (0.5, egui::pos2(100.0, 0.0)), (1.0, egui::pos2(100.0, 100.0))];
+        assert_eq!(path_point_at(&path, 0.25), Some(egui::pos2(50.0, 0.0)));
+        assert_eq!(path_point_at(&path, 0.75), Some(egui::pos2(100.0, 50.0)));
+        // Past either end, the handle stays on that end.
+        assert_eq!(path_point_at(&path, -1.0), Some(egui::pos2(0.0, 0.0)));
+        assert_eq!(path_point_at(&path, 2.0), Some(egui::pos2(100.0, 100.0)));
+        // The pointer finds the nearest point of the nearest segment, as a position between that
+        // segment's samples, and off an end it finds that end.
+        assert_eq!(path_position_near(&path, egui::pos2(50.0, -20.0)), Some(0.25));
+        assert_eq!(path_position_near(&path, egui::pos2(130.0, 50.0)), Some(0.75));
+        assert_eq!(path_position_near(&path, egui::pos2(-30.0, -30.0)), Some(0.0));
+        // A path of fewer than two samples has no segment to find a position on.
+        assert_eq!(path_position_near(&path[..1], egui::pos2(0.0, 0.0)), None);
+        assert_eq!(path_point_at(&[], 0.5), None);
     }
 }
 
