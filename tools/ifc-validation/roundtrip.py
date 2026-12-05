@@ -221,14 +221,17 @@ def verify(row):
                 check(a.Name == b.Name, f"name {a.Name}")
                 if a.is_a() != b.is_a():
                     notes.append(f"{a.is_a()} -> {b.is_a()}")
-                allowed = {
-                    "IfcFurniture": "IfcFurnishingElement",
-                    "IfcFlowSegment": "IfcDistributionElement",
-                    "IfcDuctSegment": "IfcDistributionElement",
-                }
+                # Export keeps a class the target schema holds. IFC2X3 has no IfcFurniture or IfcDuctSegment,
+                # and its IfcReinforcingBar needs a diameter and a section area, which only the IFC2X3 fixture
+                # gives; the others are written with the family mapping there.
+                expected = a.is_a()
                 if row["schema"] == "ifc2x3":
-                    allowed["IfcReinforcingBar"] = "IfcBuildingElementProxy"
-                check(b.is_a() == allowed.get(a.is_a(), a.is_a()), f"class {a.Name} {a.is_a()} -> {b.is_a()}")
+                    expected = {"IfcFurniture": "IfcFurnishingElement", "IfcDuctSegment": "IfcDistributionElement"}.get(
+                        expected, expected
+                    )
+                    if expected == "IfcReinforcingBar" and None in (a.NominalDiameter, a.CrossSectionArea):
+                        expected = "IfcBuildingElementProxy"
+                check(b.is_a() == expected, f"class {a.Name} {a.is_a()} -> {b.is_a()}")
                 for extract, what in [(element.get_container, "storey"), (element.get_material, "material")]:
                     va, vb = extract(a), extract(b)
                     check((va.Name if va else None) == (vb.Name if vb else None), f"{what} {a.Name}")
