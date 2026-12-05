@@ -28,8 +28,8 @@ fn first_sheet_caption_matches_the_preferred_template_and_projection() {
     source.app.run("drawing.template.save", json!({"path":file})).unwrap();
 
     for (assembly, expected, width, height) in [
-        (false, "Standard view layout Â· fixture.scdwg Â· First angle", 960, 640),
-        (true, "Standard view layout Â· ISO A1 Â· First angle Â· Model units", 1280, 720),
+        (false, "Standard view layout · fixture.scdwg · First angle", 960, 640),
+        (true, "Standard view layout · ISO A1 · First angle · Model units", 1280, 720),
     ] {
         let mut h = Harness::new();
         h.app.home.open = false;
