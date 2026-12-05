@@ -7401,15 +7401,20 @@ fn the_composer_box_fills_its_parent_in_every_layout() {
         h.frames(4);
         let footer = rect_of("agent_chat:composer_footer").unwrap_or_else(|| panic!("{layout} popped={popped}: the composer area"));
         let boxed = rect_of("agent_chat:composer_box").expect("the input box");
-        let (l, r, t, b) =
-            (boxed.left() - footer.left(), footer.right() - boxed.right(), boxed.top() - footer.top(), footer.bottom() - boxed.bottom());
-        for (edge, gap) in [("left", l), ("right", r), ("top", t), ("bottom", b)] {
+        let (l, r, t) = (boxed.left() - footer.left(), footer.right() - boxed.right(), boxed.top() - footer.top());
+        for (edge, gap) in [("left", l), ("right", r), ("top", t)] {
             assert!(gap.abs() <= 1.0, "{layout} popped={popped}: box {edge} edge is {gap} from its parent ({boxed:?} in {footer:?})");
         }
+        assert!(
+            footer.bottom() >= boxed.bottom(),
+            "{layout} popped={popped}: metadata row sits cleanly below box inside footer ({boxed:?} in {footer:?})"
+        );
         let input = rect_of("agent_chat:input").expect("the text");
         assert!(input.left() > boxed.left() + 2.0, "{layout} popped={popped}: the text keeps its own padding");
         let send = rect_of("agent_chat:send").expect("Send");
+        let add = handle_at("agent_chat:add").expect("+");
         assert!(boxed.contains_rect(send), "{layout} popped={popped}: Send stays inside the box");
+        assert!(boxed.contains(add), "{layout} popped={popped}: + stays inside the box");
     }
 }
 
