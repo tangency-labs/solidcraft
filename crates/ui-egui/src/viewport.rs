@@ -10871,7 +10871,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && mode.is_none()
         && !manipulator_dragging
         && !app.viewport.draw_drag_handled
-        && app.pointers.tool_tap().is_some_and(|(start, p)| {
+        && app.pointers.tool_tap(ui.input(|i| i.pointer.could_any_button_be_click())).is_some_and(|(start, p)| {
             [start, p].into_iter().all(|at| {
                 let widgets = ui.ctx().widget_hits_at(at);
                 rect.contains(at)

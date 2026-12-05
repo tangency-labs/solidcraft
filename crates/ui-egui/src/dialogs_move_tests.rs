@@ -3394,6 +3394,47 @@ fn pen_and_finger_taps_finish_move_only_on_empty_canvas() {
 }
 
 #[test]
+fn empty_taps_follow_eguis_click_slop() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    for (slop, movement, finishes) in [(2.0, 5.0, false), (30.0, 20.0, true)] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.pencil_mode = false;
+        h.app.preferences.touchscreen_navigation = false;
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        h.app.start("solid.move");
+        if let Kind::Move { x, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            *x = "10 mm".into();
+        }
+        h.frames(4);
+        h.ctx.options_mut(|options| options.input_options.max_click_dist = slop);
+        let from = h.app.viewport.layout.as_ref().unwrap().drawable.left_top() + egui::vec2(40.0, 80.0);
+        let to = from + egui::vec2(movement, 0.0);
+        for (phase, at, time) in [(Phase::Down, from, 1.0), (Phase::Move, to, 1.05), (Phase::Up, to, 1.1)] {
+            let mut event = PointerEvent::new(Source::Touch, 1, phase, at, time);
+            event.buttons = u16::from(phase != Phase::Up);
+            event.button = (phase != Phase::Move).then_some(0);
+            let mut events = vec![egui::Event::PointerMoved(at)];
+            if phase != Phase::Move {
+                events.push(egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: phase == Phase::Down,
+                    modifiers: Default::default(),
+                });
+            }
+            h.frame_with_input(events, PointerFrame { events: vec![event], ..Default::default() });
+            if phase == Phase::Move {
+                assert_eq!(h.ctx.input(|input| input.pointer.could_any_button_be_click()), finishes, "egui classifies the contact");
+            }
+        }
+        h.frames_after_preview(4);
+        assert_eq!(h.app.dialog.is_none(), finishes, "egui's click decision controls empty-tap completion");
+    }
+}
+
+#[test]
 fn an_empty_tap_waits_for_typing_and_is_dropped_on_contact_loss() {
     use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
     for (source, pencil) in [(Source::Pen, false), (Source::Touch, true)] {

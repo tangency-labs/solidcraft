@@ -7323,6 +7323,9 @@ pub(crate) fn confirm(app: &mut SolveApp) {
 pub(crate) fn finish_on_empty_tap(app: &mut SolveApp) -> bool {
     use crate::sketch_modify_ui::Mod;
     let supported = app.dialog.as_ref().is_some_and(|d| {
+        if matches!(d.kind, Kind::SketchModify(Mod::PatternCirc { .. })) && d.active == 1 {
+            return false;
+        }
         matches!(
             d.kind,
             Kind::Move { .. }
