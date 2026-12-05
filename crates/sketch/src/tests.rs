@@ -2766,6 +2766,58 @@ fn a_spline_with_its_own_knots_is_its_spans_exactly() {
     );
 }
 
+/// T-4688: a projected rim the kernel carries as a rational cubic (an ellipse's quarters raised
+/// from conics, each joint knot three times) is its conics exactly, one a span, not 24 chords a
+/// span: an extrusion of the chords had a flat wall each (11,522 faces, 144 s). A rational cubic
+/// that is not a raised conic still has no exact pieces.
+#[test]
+fn a_rational_cubic_raised_from_conics_is_its_conics() {
+    let mut sk = Sketch::new();
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    // Two quarters of the ellipse of semi-axes 5 and 2 about (9, 1), each the conic (a, apex, b)
+    // of middle weight w, raised to a cubic in homogeneous points.
+    let (c, a, b) = (v(9.0, 1.0), v(5.0, 0.0), v(0.0, 2.0));
+    let quarters = [[c + a, c + a + b, c + b], [c + b, c + b - a, c - a]];
+    let mut ctrl = Vec::new();
+    let mut weights = Vec::new();
+    for (k, [p0, p1, p2]) in quarters.iter().enumerate() {
+        let h = [(*p0, 1.0), (*p1, w), (*p2, 1.0)];
+        let raised = [h[0], blend(h[0], h[1], 2.0 / 3.0), blend(h[1], h[2], 1.0 / 3.0), h[2]];
+        for (i, (p, wt)) in raised.iter().enumerate() {
+            if k == 1 && i == 0 {
+                continue; // the joint, shared
+            }
+            ctrl.push(*p);
+            weights.push(*wt);
+        }
+    }
+    fn blend((p, wp): (Vec2, f64), (q, wq): (Vec2, f64), t: f64) -> (Vec2, f64) {
+        let wt = wp * (1.0 - t) + wq * t;
+        ((p * (wp * (1.0 - t)) + q * (wq * t)) * (1.0 / wt), wt)
+    }
+    let nurbs = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0], weights };
+    let pts: Vec<usize> = ctrl.iter().map(|q| sk.add_point(*q, None).unwrap()).collect();
+    let s = sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs.clone()), handles: Vec::new() }, None).unwrap();
+    let pieces = sk.exact_pieces(s);
+    assert_eq!(pieces.len(), 2, "one conic a span: {pieces:?}");
+    for (piece, [p0, p1, p2]) in pieces.iter().zip(&quarters) {
+        let Seg2::Conic { a, apex, b, w: cw } = *piece else { panic!("{piece:?}") };
+        for (got, want) in [(a, *p0), (apex, *p1), (b, *p2)] {
+            assert!(got.dist(want) < 1e-12, "{got:?} {want:?}");
+        }
+        assert!((cw - w).abs() < 1e-12, "{cw}");
+    }
+    // Every point of the spline lies on the ellipse.
+    for k in 0..=40 {
+        let q = nurbs.point(&ctrl, 3, k as f64 / 40.0).unwrap() - c;
+        assert!(((q.x / 5.0).powi(2) + (q.y / 2.0).powi(2) - 1.0).abs() < 1e-12, "{k}");
+    }
+    // One weight moved: a cubic no conic was raised to, which keeps no exact pieces.
+    let mut bent = nurbs.clone();
+    bent.weights[1] *= 1.01;
+    assert!(bent.segs(&ctrl, 3).is_none());
+}
+
 /// #8639: two rounded rectangles drawn as closed control-point splines with the same straight
 /// sides and different corners (as a DXF can carry an outline twice). Where the sides lie on each
 /// other the two curves' sampled pieces end a few millionths apart; every profile must still close
