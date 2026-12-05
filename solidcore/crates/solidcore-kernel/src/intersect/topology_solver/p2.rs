@@ -202,7 +202,7 @@ impl<O: SolutionObject> TopologySolver<'_, '_, O> {
             crate::geom::tol::zone_tol_3d(k, crate::geom::tol::SmallTopoType::NormalSize);
         Some(QuerySegment {
             ends: [start, end],
-            slack: query_tol.max(0.0) + default_zone.max(0.0),
+            slack: sum_of_tolerances(&[query_tol, default_zone])?,
         })
     }
 
@@ -250,7 +250,10 @@ impl<O: SolutionObject> TopologySolver<'_, '_, O> {
         let Some(object_tol) = object_tol else {
             return true;
         };
-        let reach = self.base.tolerance_3d.max(0.0) + object_tol.max(0.0) + segment.slack;
+        let Some(reach) = sum_of_tolerances(&[self.base.tolerance_3d, object_tol, segment.slack])
+        else {
+            return true;
+        };
         segment_meets_box(segment.ends, bbox, reach)
     }
 
@@ -273,6 +276,18 @@ impl<O: SolutionObject> TopologySolver<'_, '_, O> {
             _ => None,
         }
     }
+}
+
+/// (not upstream, #26758) The sum of the tolerances an answer of the segment cull may
+/// have, a negative one counted as zero; `None` when one is NaN or infinite, so the
+/// caller keeps the object for its exact solve rather than cull on a value it cannot
+/// trust.
+fn sum_of_tolerances(tolerances: &[f64]) -> Option<f64> {
+    if tolerances.iter().any(|t| !t.is_finite()) {
+        return None;
+    }
+    let sum = tolerances.iter().map(|t| t.max(0.0)).sum::<f64>();
+    sum.is_finite().then_some(sum)
 }
 
 /// (not upstream, #26758) Whether the segment `segment` may come within `tol` of `bbox`;
@@ -1548,6 +1563,19 @@ pub(crate) mod tests {
 
     fn unit_box() -> Extent3d {
         Extent3d::from_points(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 1.0, 1.0))
+    }
+
+    /// A tolerance the cull cannot trust (NaN or infinite) gives no reach, so the object
+    /// is kept for its exact solve; `f64::max(NaN, 0.0)` is 0.0, which would have culled
+    /// with no tolerance at all. Negative tolerances count as zero.
+    #[test]
+    fn a_tolerance_that_is_nan_or_infinite_gives_no_reach() {
+        assert_eq!(sum_of_tolerances(&[1e-6, 2e-6, 0.0]), Some(1e-6 + 2e-6));
+        assert_eq!(sum_of_tolerances(&[1e-6, -5.0]), Some(1e-6));
+        assert_eq!(sum_of_tolerances(&[1e-6, f64::NAN]), None);
+        assert_eq!(sum_of_tolerances(&[f64::NAN, 1e-6]), None);
+        assert_eq!(sum_of_tolerances(&[1e-6, f64::INFINITY]), None);
+        assert_eq!(sum_of_tolerances(&[f64::MAX, f64::MAX]), None);
     }
 
     /// A segment through the box, one ending inside it, and one along a face meet it; a
