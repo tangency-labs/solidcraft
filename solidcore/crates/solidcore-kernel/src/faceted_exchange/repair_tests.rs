@@ -762,7 +762,6 @@ fn a_needle_whose_collapse_would_double_a_facet_stays() {
             &mut tris,
             &mut reach,
             &mut dropped,
-            &mut HashMap::new(),
             &mut Vec::new()
         ),
         0
@@ -922,39 +921,108 @@ fn a_collapse_that_would_take_a_corner_past_the_limit_is_not_made() {
     let mut reach = vec![0.0; points.len()];
     reach[8] = 0.006;
     let mut tris = triangles.clone();
-    let mut names = HashMap::new();
+    let mut moves = Vec::new();
     assert_eq!(
-        remove_slivers(
-            &points,
-            &mut tris,
-            &mut reach,
-            &mut dropped,
-            &mut names,
-            &mut Vec::new()
-        ),
+        remove_slivers(&points, &mut tris, &mut reach, &mut dropped, &mut moves),
         0
     );
     assert_eq!(tris, triangles);
     assert!(
-        names.is_empty(),
-        "a collapse not made is not recorded: {names:?}"
+        moves.is_empty(),
+        "a collapse not made is not recorded: {moves:?}"
     );
-    // From where it was, the collapse is made, corner 4 now reaches 5 µm, and the renaming of
-    // corner 8 into 4 is recorded for step 7.
+    // From where it was, the collapse is made, corner 4 now reaches 5 µm, and the facets it
+    // moved are recorded for step 7 (see the next test).
     let mut reach = vec![0.0; points.len()];
     assert_eq!(
-        remove_slivers(
-            &points,
-            &mut tris,
-            &mut reach,
-            &mut dropped,
-            &mut names,
-            &mut Vec::new()
-        ),
+        remove_slivers(&points, &mut tris, &mut reach, &mut dropped, &mut moves),
         1
     );
     assert!((reach[4] - 0.005).abs() < 1e-12, "{}", reach[4]);
-    assert_eq!(names, HashMap::from([(8, 4)]));
+    assert!(!moves.is_empty());
+}
+
+#[test]
+fn a_collapse_records_each_facet_it_moves() {
+    // The needle from corner 8 to corner 4 on the cube's top front edge collapsed: each facet
+    // that had corner 8 and keeps an area is recorded beside the facet it became (8 put as 4,
+    // the corners in their order), so step 7 follows a facet given over corner 8 to it; the
+    // two facets on the needle's edge go, and are not recorded.
+    let (points, triangles) = cube_with_a_flat_facet(0.0005);
+    let mut tris = triangles.clone();
+    let (mut reach, mut dropped) = (vec![0.0; points.len()], 0);
+    let mut splits = Vec::new();
+    assert_eq!(
+        remove_slivers(&points, &mut tris, &mut reach, &mut dropped, &mut splits),
+        1
+    );
+    let moved: Vec<(Tri, Tri)> = triangles
+        .iter()
+        .filter(|t| t.contains(&8) && !t.contains(&4))
+        .map(|t| (*t, t.map(|c| if c == 8 { 4 } else { c })))
+        .collect();
+    assert!(!moved.is_empty());
+    assert_eq!(splits, moved);
+    for (_, after) in &moved {
+        assert!(tris.contains(after), "{after:?}");
+    }
+}
+
+#[test]
+fn a_facet_renamed_split_and_renamed_again_keeps_its_vote() {
+    // CodeRabbit's case: a facet A-B-C, its corner A collapsed into D (A-B-C became D-B-C),
+    // D-B-C then split on D-B at M, and D then collapsed into C: of the pieces, M-B-C lives
+    // on. The records follow it over the corners of each time, so the facet's vote reaches
+    // M-B-C exactly, whatever the corners were called after. Here M-B-C is a facet of a tetrahedron
+    // M-B-C-E in a box: with that vote for its way and one other facet given each way, it
+    // stays a solid; without it the votes tie, and parity makes it a cavity.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [20.0; 3]);
+    let base = points.len() as u32;
+    let (a, b, c, d, m, e) = (base, base + 1, base + 2, base + 3, base + 4, base + 5);
+    points.extend([
+        [5.0, 5.0, 5.0],
+        [15.0, 5.0, 5.0],
+        [5.0, 15.0, 5.0],
+        [5.0, 5.0, 5.0],
+        [10.0, 5.0, 5.0],
+        [10.0, 8.0, 12.0],
+    ]);
+    let mut tetra = vec![[m, b, c], [m, c, e], [b, m, e], [c, b, e]];
+    if volume(&points, &tetra) < 0.0 {
+        for t in &mut tetra {
+            t.swap(1, 2);
+        }
+    }
+    let solid = volume(&points, &tetra);
+    let up = tetra[0];
+    // The given facet, the way that leaves M-B-C running as it does in the tetrahedron.
+    let given_abc = if runs_forward(up) == runs_forward([m, b, c]) {
+        [a, b, c]
+    } else {
+        [a, c, b]
+    };
+    let moved_once = given_abc.map(|x| if x == a { d } else { x });
+    let mut splits = vec![(given_abc, moved_once)];
+    splits.extend(split_records(moved_once, d, b, &[m]));
+    let pieces: Vec<Tri> = splits.iter().skip(1).map(|(_, p)| *p).collect();
+    for piece in pieces {
+        let after = piece.map(|x| if x == d { c } else { x });
+        if after[0] != after[1] && after[1] != after[2] && after[2] != after[0] {
+            splits.push((piece, after));
+        }
+    }
+    let mut given = triangles.clone();
+    let flip = |x: Tri| [x[0], x[2], x[1]];
+    given.extend([given_abc, tetra[1], flip(tetra[2])]);
+    triangles.extend(&tetra);
+    let mut tris = triangles.clone();
+    by_nesting(&points, &mut tris, &given, &splits, NEVER).unwrap();
+    let v = volume(&points, &tris);
+    assert!(
+        (v - (8000.0 + solid)).abs() < 1e-9,
+        "{v} vs {}",
+        8000.0 + solid
+    );
 }
 
 /// A comb-shaped rim with `teeth` teeth: each tooth's tip is a convex corner, and each gap
@@ -1924,9 +1992,10 @@ fn a_pyramid_whose_apex_a_needle_collapse_moves_keeps_its_way() {
 #[test]
 fn a_facet_whose_corner_the_passes_renamed_keeps_its_way() {
     // A tetrahedron inside a box, as the passes leave it, and its facets as given: two of them
-    // named corner E, 5.7 µm from D, which a collapse made D (`names`). Moved to D they lie up
+    // named corner E, 5.7 µm from D, which a collapse made D (recorded for each facet it
+    // moved, as `remove_slivers` records it). Moved to D they lie up
     // to 4.6 µm off the planes they were given in, too far to be found there; followed through
-    // the renaming, they are found whole and keep their votes. A-C-B, B-C-E and C-A-E look out
+    // the records, they are found whole and keep their votes. A-C-B, B-C-E and C-A-E look out
     // and A-B-D looks in, so the tetrahedron stays a solid; without B-C-E and C-A-E the vote
     // would tie and its nesting would turn it inward.
     let (mut points, triangles) = cuboid([0.0; 3], [10.0; 3]);
@@ -1952,10 +2021,14 @@ fn a_facet_whose_corner_the_passes_renamed_keeps_its_way() {
     }
     let mut mesh = triangles;
     mesh.extend(tetra.iter().copied());
-    let names = HashMap::from([(e, d)]);
+    let moves: Vec<(Tri, Tri)> = given
+        .iter()
+        .filter(|t| t.contains(&e))
+        .map(|t| (*t, t.map(|x| if x == e { d } else { x })))
+        .collect();
     let solid = volume(&points, &tetra);
     let mut tris = mesh.clone();
-    by_nesting(&points, &mut tris, &renamed(&given, &names), &[], NEVER).unwrap();
+    by_nesting(&points, &mut tris, &given, &moves, NEVER).unwrap();
     assert!(
         (volume(&points, &tris) - (1000.0 + solid)).abs() < 1e-9,
         "{}",
@@ -1968,15 +2041,6 @@ fn a_facet_whose_corner_the_passes_renamed_keeps_its_way() {
         (volume(&points, &tris) - (1000.0 - solid)).abs() < 1e-9,
         "{}",
         volume(&points, &tris)
-    );
-}
-
-#[test]
-fn renaming_follows_a_chain_and_drops_what_it_folds() {
-    let names = HashMap::from([(7, 5), (5, 2)]);
-    assert_eq!(
-        renamed(&[[7, 3, 4], [5, 2, 9], [1, 3, 4]], &names),
-        vec![[2, 3, 4], [1, 3, 4]]
     );
 }
 
@@ -2597,9 +2661,10 @@ fn probes_up_the_axis_of_a_fan_are_read_without_a_full_scan() {
 fn a_facet_two_of_whose_corners_became_one_still_counts_by_its_piece() {
     // CodeRabbit's case: the base A-C-B of a tetrahedron split at M, a weld off A-B, into
     // A-C-M and M-C-B, and C then collapsed into A: the base has no area left, and A-C-M none,
-    // but M-C-B lives on as M-A-B, a facet of the thin tetrahedron A-M-B-D left in a box. With
-    // A-M-D given looking out and M-B-D looking in, the base's vote, by M-A-B, decides: the
-    // tetrahedron stays a solid. Without it the votes tie, and parity makes it a cavity.
+    // but M-C-B lives on as M-A-B (recorded as the collapse moved it), a facet of the thin
+    // tetrahedron A-M-B-D left in a box. With A-M-D given looking out and M-B-D looking in, the
+    // base's vote, by M-A-B, decides: the tetrahedron stays a solid. Without it the votes tie,
+    // and parity makes it a cavity.
     let (mut points, mut triangles) = cuboid([0.0; 3], [20.0; 3]);
     let base = points.len() as u32;
     let (a, b, c, d, m) = (base, base + 1, base + 2, base + 3, base + 4);
@@ -2628,16 +2693,23 @@ fn a_facet_two_of_whose_corners_became_one_still_counts_by_its_piece() {
     } else {
         [a, b, c]
     };
-    let splits = split_records(whole, a, b, &[m]);
+    let mut splits = split_records(whole, a, b, &[m]);
+    // The collapse of C into A, recorded for each piece it moved and left with an area.
+    let moves: Vec<(Tri, Tri)> = splits
+        .iter()
+        .map(|(_, piece)| (*piece, piece.map(|x| if x == c { a } else { x })))
+        .filter(|(_, moved)| moved[0] != moved[1] && moved[1] != moved[2] && moved[2] != moved[0])
+        .collect();
+    assert_eq!(moves.len(), 1);
+    splits.extend(moves);
     let side = |x: Tri| if outward(x) { x } else { [x[0], x[2], x[1]] };
     let amd = side([a, m, d]);
     let mbd = side([m, b, d]);
     let mut given = triangles.clone();
     given.extend([whole, amd, [mbd[0], mbd[2], mbd[1]]]);
     triangles.extend(&tetra);
-    let names = HashMap::from([(c, a)]);
     let mut tris = triangles.clone();
-    by_nesting_named(&points, &mut tris, &given, &splits, &names, NEVER).unwrap();
+    by_nesting(&points, &mut tris, &given, &splits, NEVER).unwrap();
     let v = volume(&points, &tris);
     assert!(
         (v - (8000.0 + solid)).abs() < 1e-9,
@@ -2666,6 +2738,25 @@ fn a_silhouette_corner_reads_on() {
     assert_eq!(
         ray_reading(&points, &triangles, &grid, [1.5, 0.0, 0.0], &mut 0, NEVER),
         Ok(Reading::Number(0.0))
+    );
+    // And its other case: the tetrahedron (0, 0, 0), (4, 0, 1), (0, 4, 2), (1, 1, 4) at its
+    // corner of greatest x.
+    let points = vec![
+        [0.0, 0.0, 0.0],
+        [4.0, 0.0, 1.0],
+        [0.0, 4.0, 2.0],
+        [1.0, 1.0, 4.0],
+    ];
+    let mut triangles = vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+    if volume(&points, &triangles) < 0.0 {
+        for t in &mut triangles {
+            t.swap(1, 2);
+        }
+    }
+    let grid = FacetGrid::new(&points, &triangles, &mut 0, NEVER).unwrap();
+    assert_eq!(
+        ray_reading(&points, &triangles, &grid, points[1], &mut 0, NEVER),
+        Ok(Reading::On)
     );
 }
 
@@ -3538,7 +3629,6 @@ fn two_caps_in_one_round_never_share_a_diagonal() {
         &mut tris,
         &mut reach,
         &mut dropped,
-        &mut HashMap::new(),
         &mut Vec::new(),
     );
     assert!(edge_uses(&tris).values().all(|n| *n <= 2), "{tris:?}");

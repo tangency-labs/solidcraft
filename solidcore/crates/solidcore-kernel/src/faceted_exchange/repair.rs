@@ -278,7 +278,6 @@ fn keep_whole(
             Given {
                 facets: Vec::new(),
                 splits: Vec::new(),
-                names: HashMap::new(),
             },
         )
     });
@@ -311,18 +310,16 @@ fn keep_whole(
     // given inside out is turned whatever its cavities.
     // When the rest stays open, the held pieces (closed) are turned among themselves alone.
     let held_given = held_tris.clone();
-    // Their corners are past the repaired mesh's, so no name the passes gave reaches them.
     given.facets.extend(held_tris.iter().copied());
     let start = mesh.triangles.len();
     mesh.positions.extend(held_points);
     mesh.triangles.extend(held_tris);
     if edge_uses(&mesh.triangles).values().all(|n| *n == 2) {
-        by_nesting_named(
+        by_nesting(
             &mesh.positions,
             &mut mesh.triangles,
             &given.facets,
             &given.splits,
-            &given.names,
             cancelled,
         )?;
     } else if let Some(held) = mesh.triangles.get_mut(start..) {
@@ -378,14 +375,13 @@ fn same_points(positions: &[V3]) -> Result<Vec<u32>, RepairError> {
 /// Each facet the passes split, beside a piece it gave, both running the same way round.
 type Splits = Vec<(Tri, Tri)>;
 
-/// The facets as given, over the welded corners, with what the passes made of them: the facets
-/// they split, each beside a piece it gave (over the corners as they were then), and the corner
-/// each corner they took out became. [`by_nesting`] follows each given facet through these to
-/// the facets of the repaired mesh, to count the way it ran.
+/// The facets as given, over the welded corners, with what the passes made of them: each facet
+/// they split beside a piece it gave, and each facet a collapse or a merge moved beside the
+/// facet it became, over the corners as they were then. [`by_nesting`] follows each given facet
+/// through these to the facets of the repaired mesh, to count the way it ran.
 struct Given {
     facets: Vec<Tri>,
     splits: Splits,
-    names: HashMap<u32, u32>,
 }
 
 /// What one round of the repair comes to.
@@ -472,10 +468,9 @@ fn attempt(
             *slot = f64::max(*slot, dot(sub(*at, *p), sub(*at, *p)).sqrt());
         }
     }
-    // Which corner each corner the passes took out became (a sliver's short edge collapsed, a
-    // crowded fold merged): the facets as given are followed through it to step 7.
-    let mut names: HashMap<u32, u32> = HashMap::new();
-    // Each facet the passes split and the pieces it gave (see [`split_at_corners`]).
+    // Each facet the passes split and the pieces it gave (see [`split_at_corners`]), and each
+    // facet a collapse or a merge moved and the facet it became: the facets as given are
+    // followed through these to step 7.
     let mut pieces: Vec<(Tri, Tri)> = Vec::new();
     one_pass(
         &points,
@@ -483,7 +478,6 @@ fn attempt(
         &mut report,
         &mut work,
         &mut reach,
-        &mut names,
         &mut pieces,
         &stop,
     )?;
@@ -496,8 +490,8 @@ fn attempt(
         if report.sheets_left_open > 0 {
             break;
         }
-        let (tris_before, report_before, names_before, pieces_before) =
-            (tris.clone(), report.clone(), names.clone(), pieces.len());
+        let (tris_before, report_before, pieces_before) =
+            (tris.clone(), report.clone(), pieces.len());
         let merged = merge_crowded_folds(
             &points,
             &mut tris,
@@ -526,14 +520,20 @@ fn attempt(
             break;
         }
         report.corners_merged += merged.len();
-        names.extend(merged.iter().map(|(from, to)| (*from, *to)));
+        // Each facet the merge moved, recorded as it became (as a collapse's are).
+        for t in &tris_before {
+            let moved = t.map(to);
+            let [a, b, c] = moved;
+            if moved != *t && a != b && b != c && c != a {
+                pieces.push((*t, moved));
+            }
+        }
         match one_pass(
             &points,
             &mut tris,
             &mut report,
             &mut work,
             &mut reach,
-            &mut names,
             &mut pieces,
             &stop,
         ) {
@@ -541,7 +541,7 @@ fn attempt(
             // The whole mesh was one fold (a solid of next to no thickness): merging its corners
             // leaves nothing, so the merge is undone and the mesh kept as the last pass left it.
             Err(RepairError::Invalid) => {
-                (tris, report, names) = (tris_before, report_before, names_before);
+                (tris, report) = (tris_before, report_before);
                 pieces.truncate(pieces_before);
                 break;
             }
@@ -554,22 +554,14 @@ fn attempt(
     let uses = edge_uses(&tris);
     report.open_edges = uses.values().filter(|n| **n == 1).count();
     report.crowded_edges = uses.values().filter(|n| **n > 2).count();
-    // The facets as given and the splits are followed as they were made, through the names the
-    // passes gave (a facet the passes folded away may have a piece left).
+    // The facets as given are followed through the splits and moves as they were made (a facet
+    // the passes folded away may have a piece left).
     let given = Given {
         facets: given_turn,
         splits: pieces,
-        names,
     };
     if report.closed() {
-        by_nesting_named(
-            &points,
-            &mut tris,
-            &given.facets,
-            &given.splits,
-            &given.names,
-            cancelled,
-        )?;
+        by_nesting(&points, &mut tris, &given.facets, &given.splits, cancelled)?;
     }
     let mesh = Mesh {
         positions: points,
@@ -587,7 +579,6 @@ fn one_pass(
     report: &mut RepairReport,
     work: &mut u64,
     reach: &mut [f64],
-    names: &mut HashMap<u32, u32>,
     pieces: &mut Vec<(Tri, Tri)>,
     stop: &dyn Fn() -> Result<(), RepairError>,
 ) -> Result<(), RepairError> {
@@ -676,25 +667,13 @@ fn one_pass(
     // 6. Slivers taken out and folds laid flat, so that the solid built on the mesh passes its
     // checks.
     stop()?;
-    report.slivers_removed += remove_slivers(
-        points,
-        tris,
-        reach,
-        &mut report.triangles_removed,
-        names,
-        pieces,
-    );
+    report.slivers_removed +=
+        remove_slivers(points, tris, reach, &mut report.triangles_removed, pieces);
     let laid = unfold(points, tris, &mut report.triangles_removed);
     report.folds_laid_flat += laid;
     if laid > 0 {
-        report.slivers_removed += remove_slivers(
-            points,
-            tris,
-            reach,
-            &mut report.triangles_removed,
-            names,
-            pieces,
-        );
+        report.slivers_removed +=
+            remove_slivers(points, tris, reach, &mut report.triangles_removed, pieces);
     }
     Ok(())
 }
@@ -2129,14 +2108,14 @@ fn stays_clean(points: &[V3], before: Tri, after: Tri) -> bool {
 /// one) has its short edge collapsed, where that keeps every edge to two facets (the link
 /// condition: the corners next to both ends of the edge are the two across it). Each facet split
 /// at a cap's corner is recorded in `splits` with its two pieces, as [`split_at_corners`] records
-/// its splits, so [`by_nesting`] still counts it; the cap itself goes, and is not recorded.
+/// its splits, and each facet a collapse moves with the facet it became, so [`by_nesting`] still
+/// counts it; the cap itself goes, and is not recorded.
 /// Returns how many slivers went.
 fn remove_slivers(
     points: &[V3],
     tris: &mut Vec<Tri>,
     reach: &mut [f64],
     dropped: &mut usize,
-    names: &mut HashMap<u32, u32>,
     splits: &mut Vec<(Tri, Tri)>,
 ) -> usize {
     let mut removed = 0;
@@ -2326,13 +2305,19 @@ fn remove_slivers(
             keep
         });
         for t in tris.iter_mut() {
+            let before = *t;
             for c in t.iter_mut() {
                 if let Some(to) = renamed.get(c) {
                     *c = *to;
                 }
             }
+            // A facet a collapse moved is recorded as it became, so step 7 follows it over the
+            // corners as they were at each split; one left with a corner twice goes.
+            let [a, b, c] = *t;
+            if *t != before && a != b && b != c && c != a {
+                splits.push((before, *t));
+            }
         }
-        names.extend(renamed);
         // The two facets on a collapsed edge are left with a corner twice.
         let before = tris.len();
         tris.retain(|[a, b, c]| a != b && b != c && c != a);
@@ -2703,22 +2688,6 @@ fn by_nesting(
     splits: &[(Tri, Tri)],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<u64, RepairError> {
-    by_nesting_named(points, tris, given, splits, &HashMap::new(), cancelled)
-}
-
-/// [`by_nesting`], where `given` and `splits` are over the corners as they were when given and
-/// when split, and `names` gives the corner each corner the passes took out became. A given
-/// facet is followed through its splits as they were made, and compared with the mesh's facets
-/// over the corners as they ended; so a facet two of whose corners became one (it has no area
-/// left) still counts, by the pieces of it that have.
-fn by_nesting_named(
-    points: &[V3],
-    tris: &mut [Tri],
-    given: &[Tri],
-    splits: &[(Tri, Tri)],
-    names: &HashMap<u32, u32>,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<u64, RepairError> {
     difference::orient(points, tris).map_err(|_| RepairError::Invalid)?;
     let piece = pieces(tris);
     let mut shells: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -2772,13 +2741,11 @@ fn by_nesting_named(
             present.insert(sorted_tri(*t), (me, runs_forward(*t)));
         }
     }
-    // Each split by its facet over the corners as they ended.
-    let now = |t: Tri| t.map(|c| end_of(c, names));
     let mut split_into: HashMap<Tri, Vec<(Tri, Tri)>> = HashMap::new();
     for (whole, piece) in splits {
         charge(&mut work, 1, cancelled)?;
         split_into
-            .entry(sorted_tri(now(*whole)))
+            .entry(sorted_tri(*whole))
             .or_default()
             .push((*whole, *piece));
     }
@@ -2791,25 +2758,22 @@ fn by_nesting_named(
         let mut seen: BTreeSet<Tri> = BTreeSet::new();
         while let Some(t) = todo.pop() {
             charge(&mut work, 1, cancelled)?;
-            if !seen.insert(sorted_tri(t)) {
+            let key = sorted_tri(t);
+            if !seen.insert(key) {
                 continue;
             }
-            let ended = now(t);
-            let key = sorted_tri(ended);
-            let [a, b, c] = ended;
-            if a != b && b != c && c != a {
-                if let Some((me, forward)) = present.get(&key) {
-                    ways.push((*me, *forward == runs_forward(ended)));
-                    continue;
-                }
+            if let Some((me, forward)) = present.get(&key) {
+                ways.push((*me, *forward == runs_forward(t)));
+                continue;
             }
             for (whole, piece) in split_into.get(&key).into_iter().flatten() {
                 charge(&mut work, 1, cancelled)?;
-                let Some(same) = same_way(t, *whole, names) else {
-                    continue;
-                };
                 let [p, q, r] = *piece;
-                todo.push(if same { *piece } else { [p, r, q] });
+                todo.push(if runs_forward(*whole) == runs_forward(t) {
+                    *piece
+                } else {
+                    [p, r, q]
+                });
             }
         }
         let Some(first) = ways.first().copied() else {
@@ -3003,68 +2967,6 @@ fn by_nesting_named(
         return Err(RepairError::Cancelled);
     }
     Ok(work)
-}
-
-/// The corner `c` became (`names`, followed to its end).
-fn end_of(mut c: u32, names: &HashMap<u32, u32>) -> u32 {
-    // A corner is renamed only to one still in use, so a chain is no longer than the map.
-    for _ in 0..=names.len() {
-        match names.get(&c) {
-            Some(to) if *to != c => c = *to,
-            _ => break,
-        }
-    }
-    c
-}
-
-/// Whether facets `t` and `w`, one facet over the corners as they were at two times of the
-/// passes, run round the same way: where they have the same corners, by their order; otherwise
-/// by matching each corner of one with the one it became or came from (`names`), which only one
-/// way round may do. `None` where both ways or neither may.
-fn same_way(t: Tri, w: Tri, names: &HashMap<u32, u32>) -> Option<bool> {
-    let [a, b, c] = t;
-    if sorted_tri(t) == sorted_tri(w) && a != b && b != c && c != a {
-        return Some(runs_forward(t) == runs_forward(w));
-    }
-    let reaches = |mut x: u32, y: u32| {
-        for _ in 0..=names.len() {
-            if x == y {
-                return true;
-            }
-            match names.get(&x) {
-                Some(to) if *to != x => x = *to,
-                _ => return false,
-            }
-        }
-        false
-    };
-    let related = |x: u32, y: u32| reaches(x, y) || reaches(y, x);
-    let fits = |order: [u32; 3]| {
-        (0..3).any(|r| {
-            (0..3).all(|i| {
-                let (Some(x), Some(y)) = (order.get((i + r) % 3), w.get(i)) else {
-                    return false;
-                };
-                related(*x, *y)
-            })
-        })
-    };
-    match (fits([a, b, c]), fits([a, c, b])) {
-        (true, false) => Some(true),
-        (false, true) => Some(false),
-        _ => None,
-    }
-}
-
-/// `given` with each corner the passes took out put as the corner it became (`names`, followed
-/// to its end), and the facets that left with two corners one dropped.
-#[cfg(test)]
-fn renamed(given: &[Tri], names: &HashMap<u32, u32>) -> Vec<Tri> {
-    given
-        .iter()
-        .map(|t| t.map(|c| end_of(c, names)))
-        .filter(|[a, b, c]| a != b && b != c && c != a)
-        .collect()
 }
 
 /// `n` more units of work for [`by_nesting`]: past [`MOST_FILL_WORK`] the repair refuses, and
