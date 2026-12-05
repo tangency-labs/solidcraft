@@ -915,6 +915,80 @@ fn a_thin_half_torus_is_sized_by_its_edges_not_its_vertices() {
     }
 }
 
+/// A thread's crest: a rounded band 0.6 mm wide across `u` (quadratic, three rows) wound two
+/// turns of pitch 5 about z at a radius of 45 mm along `v` (cubic), cut off at both ends
+/// obliquely as a plane across the thread cuts it (each end runs 45° along the turn while it
+/// crosses the band). In (u, v) scaled to millimetres it is about 0.6 by 570 mm, with corners of
+/// about 1° and 179°: no box, no four corners, and no room for a point of its own, while its
+/// division across has lines inside (it is rounded across). The butterfly's patches seeded its
+/// lengthwise cuts at the spacing across: 572 680 triangles at a chord of 0.05 mm, folded over
+/// each other, where the trimmed grid takes 4 382 (1 872 at the display tolerance). Planned at
+/// both: within a bound of what its sampled boundary needs, and within the tolerance.
+#[test]
+fn a_threads_crest_cut_off_obliquely_is_not_cut_into_patches() {
+    let (radius, pitch, turns, width, rise) = (45.0, 5.0, 2.0, 0.6, 0.25);
+    // v along: a cubic through points on the turns (control points on the helix, uniform knots).
+    let nv = 129usize;
+    let clamped = |p: usize, n: usize| {
+        let mut k = vec![0.0; p + 1];
+        let inner = n - p - 1;
+        k.extend((1..=inner).map(|i| i as f64 / (inner + 1) as f64));
+        k.extend(vec![1.0; p + 1]);
+        k
+    };
+    let profile = [(0.0, -0.5 * width), (rise, 0.0), (0.0, 0.5 * width)];
+    let mut ctrl = Vec::with_capacity(3 * nv);
+    for j in 0..nv {
+        let t = j as f64 / (nv - 1) as f64;
+        let a = std::f64::consts::TAU * turns * t;
+        for &(dr, dz) in &profile {
+            let r = radius + dr;
+            ctrl.push([r * det::cos(a), r * det::sin(a), pitch * turns * t + dz, 1.0]);
+        }
+    }
+    let eval = EvalSurface::nurbs([2, 3], [vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], clamped(3, nv)], [3, nv], ctrl);
+    let face = poles::Face::new(eval, 1e-6);
+    // The loop counter-clockwise in (u, v): each end cut across the band over 45° of the turns.
+    let cut = 45.0 / (360.0 * turns);
+    let (a, b) = (0.02, 0.98);
+    let side = |n: usize, from: [f64; 2], to: [f64; 2]| -> Vec<[f64; 2]> {
+        (0..n)
+            .map(|k| {
+                let f = k as f64 / n as f64;
+                [from[0] + f * (to[0] - from[0]), from[1] + f * (to[1] - from[1])]
+            })
+            .collect()
+    };
+    let mut uvs = side(24, [0.0, a], [1.0, a + cut]);
+    uvs.extend(side(320, [1.0, a + cut], [1.0, b]));
+    uvs.extend(side(24, [1.0, b], [0.0, b - cut]));
+    uvs.extend(side(320, [0.0, b - cut], [0.0, a]));
+    let pts = uvs.iter().map(|&[u, v]| face.derivs(u, v).expect("evaluates").0).collect();
+    let loops = vec![seam::Loop { uv: uvs, pts }];
+    let size = 2.0 * radius * 2f64.sqrt();
+    for t in [crate::MeshTolerance::chord(0.05), crate::MeshTolerance::display_of(size)] {
+        let (chord, turn) = t.rules(size);
+        let rules = size::Rules::new(chord, size, turn);
+        let face_size = size::face_size(&face, &uv::domain(&face), &rules);
+        let (planned, stats) =
+            plan_or_fill(0, "spline", &face, &loops, &rules, face_size, 0.0, None, Purpose::Display).expect("plans");
+        assert!(stats.lenient.is_empty() && stats.unmeshed.is_empty(), "{t:?}: {stats:?}");
+        let Planned::Face(fp) = planned else { panic!("display plan") };
+        // Two triangles a boundary node is a fan of the strip; the refinement across it as many
+        // again for each line across it asks for (a few here).
+        assert!(
+            !fp.triangles.is_empty() && fp.triangles.len() <= 20 * fp.fixed.len(),
+            "{t:?}: {} triangles on {} boundary nodes",
+            fp.triangles.len(),
+            fp.fixed.len()
+        );
+        assert!(stats.over_tolerance.iter().all(|o| o.within), "{t:?}: {:?}", stats.over_tolerance);
+        let fixed: Vec<Vec3> = fp.fixed.iter().map(|p| kernel::vec3(*p)).collect();
+        let (sag, unmeasured) = sag::worst(&face, &sag::Poles::new(&face, 0.0), &fixed, &fp.uv, &fp.triangles);
+        assert!(sag <= chord && unmeasured == 0, "{t:?}: sag {sag} over {chord}, {unmeasured} unmeasured");
+    }
+}
+
 /// A dense periodic wavy B-spline face (361 x 12 control points, 24 circumferential ripples)
 /// trimmed by 12 interior holes plans cleanly at display tolerance with exact boundary coverage
 /// and zero refused faces, and `Curve2::evaluator` agrees with `Curve2::eval` on dense pcurves.
