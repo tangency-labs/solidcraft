@@ -1,6 +1,6 @@
 // Diagnostic geometry dispatch; not enabled for image paths.
 struct BondProbeRay { origin:vec4<f32>, direction:vec4<f32> };
-struct BondProbeResult { point:vec4<f32>, tag:vec4<u32>, reflected:vec4<f32>, rgb:vec4<f32> };
+struct BondProbeResult { point:vec4<f32>, tag:vec4<u32>, reflected:vec4<f32>, rgb:vec4<f32>, reflected_origin:vec4<f32>, exit_tag:vec4<u32> };
 // xy and zw contain the successive CCW corners of the F32 footprint.
 struct BondProbeSupport { header:vec4<f32>, first:vec4<f32>, last:vec4<f32>, index_n:vec4<f32>, index_k:vec4<f32>, sigma:vec4<f32> };
 @group(0) @binding(8) var<storage,read> bond_probe_rays:array<BondProbeRay>;
@@ -90,7 +90,7 @@ fn bond_probe(@builtin(global_invocation_id) id:vec3<u32>){
     let q=bond_probe_rays[i];
     let h=trace(q.origin.xyz,q.direction.xyz,FAR,false,1.0,MISS,vec3(0.0));
     if h.index>=arrayLength(&triangles) {
-        bond_probe_hits[i]=BondProbeResult(vec4(0.0),vec4(0u,0u,h.error|1u,0u),vec4(0.0),vec4(0.0));
+        bond_probe_hits[i]=BondProbeResult(vec4(0.0),vec4(0u,0u,h.error|1u,0u),vec4(0.0),vec4(0.0),vec4(0.0),vec4(0u));
         return;
     }
     let primitive=triangles[h.index];
@@ -98,6 +98,8 @@ fn bond_probe(@builtin(global_invocation_id) id:vec3<u32>){
     let event=bond_event(q,h);
     var reflected=vec4(0.0);
     var rgb=vec4(0.0);
+    var reflected_origin=vec4(0.0);
+    var exit_tag=vec4(0u);
     if event!=0u && bond_probe_support.header.w==1.0 {
         let axis=u32(bond_probe_support.header.x);
         let outward=bond_probe_support.header.z;
@@ -112,7 +114,22 @@ fn bond_probe(@builtin(global_invocation_id) id:vec3<u32>){
         let draw=rough_conductor_draw(normal,-q.direction.xyz,index_k.w,index_n.w,index_n.xyz,index_k.xyz,uv);
         reflected=vec4(draw.direction,segment);
         rgb=vec4(draw.weight*homogeneous_attenuation(bond_probe_support.sigma.xyz,segment),0.0);
+        if any(draw.weight>vec3(0.0)) {
+            var start=q.origin.xyz+segment*q.direction.xyz;
+            start[axis]=bond_probe_support.header.y;
+            // Do not skip other bodies: a nearer opaque hit is an explicit
+            // refusal here, not a glass exit. The carrier is outside the
+            // support, and a point on the source plane is not a new bounce.
+            let next=trace(start,draw.direction,FAR,false,1.0,MISS,vec3(0.0));
+            reflected_origin=vec4(start,next.distance);
+            exit_tag.z=next.error;
+            if next.index<arrayLength(&triangles) {
+                let t=triangles[next.index];
+                exit_tag.x=u32(t.a.w);
+                exit_tag.y=u32(t.na.x);
+            }
+        }
     }
     bond_probe_hits[i]=BondProbeResult(vec4(p,h.distance),
-        vec4(u32(primitive.a.w),u32(primitive.na.x),h.error,event),reflected,rgb);
+        vec4(u32(primitive.a.w),u32(primitive.na.x),h.error,event),reflected,rgb,reflected_origin,exit_tag);
 }

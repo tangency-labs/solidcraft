@@ -34,6 +34,8 @@ pub struct BondOpticsProbe {
     pub zero_weight_samples: usize,
     pub max_linear_rgb_error: f64,
     pub max_segment_mm_error: f64,
+    pub verified_glass_exits: usize,
+    pub max_glass_exit_mm_error: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -125,6 +127,93 @@ fn fresnel_reference(c: f64, n: f64, k: f64) -> f64 {
         ((p - r).powi(2) + (q - t).powi(2)) / ((p + r).powi(2) + (q + t).powi(2))
     };
     0.5 * (ratio(c, 0., mu, mv) + ratio(n * c, k * c, u, v))
+}
+
+// Independent FP64 Möller–Trumbore reference for the reflected ray on
+// the exact represented payload; no call into the packed GPU predicates.
+// This bounded diagnostic does not authorize an ambiguous endpoint.
+fn first_reflected_exit(shell: &[[Vec3; 3]], origin: Vec3, ray: Vec3) -> Result<(usize, f64)> {
+    let mut best = None::<(usize, f64, bool)>;
+    let mut ambiguous = false;
+    for (i, &[a, b, c]) in shell.iter().enumerate() {
+        let e = b - a;
+        let f = c - a;
+        let p = ray.cross(f);
+        let det = e.dot(p);
+        if det.abs() < 1.0e-14 {
+            continue;
+        }
+        let s = origin - a;
+        let q = s.cross(e);
+        let (u, v, t) = (s.dot(p) / det, ray.dot(q) / det, f.dot(q) / det);
+        if t <= 1.0e-8 || u < 0. || v < 0. || u + v > 1. {
+            continue;
+        }
+        match best {
+            Some((_, distance, _)) if (t - distance).abs() <= 1.0e-8 => ambiguous = true,
+            Some((_, distance, _)) if t > distance => {}
+            _ => {
+                best = Some((i, t, det < 0.));
+                ambiguous = false;
+            }
+        }
+    }
+    let Some((ordinal, t, true)) = best else {
+        return Err(scene_error(
+            "Reflected ray lacks an outward certified shell crossing",
+        ));
+    };
+    if ambiguous {
+        return Err(scene_error(
+            "Reflected continuation has an ambiguous positive endpoint",
+        ));
+    }
+    Ok((ordinal, t))
+}
+
+fn verify_continuation(
+    h: &super::core::BondDiagnosticHit,
+    ray: (V3, V3),
+    axis: usize,
+    plane: f64,
+    shell: &[[Vec3; 3]],
+    result: &mut BondOpticsProbe,
+) -> Result<()> {
+    let ([x, y, z, travel], [owner, ordinal, error]) = h.continuation;
+    let [rx, ry, rz, _, _, _, _, _] = h.optical;
+    if [rx, ry, rz] == [0.; 3] {
+        if h.continuation != ([0.; 4], [0; 3]) {
+            return Err(scene_error("A zero-weight event continued a ray"));
+        }
+        return Ok(());
+    }
+    if owner != 1 || ordinal == 0 || error != 0 || travel <= 0. {
+        return Err(scene_error(format!(
+            "Reflected path did not retain the certified glass occurrence: owner={owner}, error={error}"
+        )));
+    }
+    let o = [x, y, z];
+    let (a, d) = ray;
+    let inc = (plane - f64::from(a[axis])) / f64::from(d[axis]);
+    if f64::from(o[axis]) != plane
+        || (0..3)
+            .any(|k| (f64::from(o[k]) - f64::from(a[k]) - inc * f64::from(d[k])).abs() > 5.0e-5)
+    {
+        return Err(scene_error(
+            "Reflected origin moved away from certified support",
+        ));
+    }
+    let (expected, exact) = first_reflected_exit(shell, numeric(o), numeric([rx, ry, rz]))?;
+    let delta = (exact - f64::from(travel)).abs();
+    if expected != ordinal as usize - 1 || delta > 5.0e-5 {
+        return Err(scene_error(format!(
+            "Reflected exit mismatch with independent retained triangle reference: ordinal match={}, travel error={delta}",
+            expected == ordinal as usize - 1
+        )));
+    }
+    result.verified_glass_exits += 1;
+    result.max_glass_exit_mm_error = result.max_glass_exit_mm_error.max(delta);
+    Ok(())
 }
 
 fn f64point(p: V3) -> [f64; 3] {
@@ -225,6 +314,7 @@ fn probe(
         support[20..23].copy_from_slice(&o.sigma);
     }
     let mut optics = optical.map(|_| BondOpticsProbe::default());
+    let world: Vec<_> = glass.iter().map(|t| t.map(numeric)).collect();
     let mut verify_optical = |h: &super::core::BondDiagnosticHit, ray| -> Result<()> {
         if let (Some(material), Some(result), Some(_)) = (optical, optics.as_mut(), h.bond_ordinal)
         {
@@ -235,8 +325,9 @@ fn probe(
                 plane,
                 if high { 1. } else { -1. },
                 result,
-            )
-        } else if h.optical != [0.; 8] {
+            )?;
+            verify_continuation(h, ray, axis, plane, &world, result)
+        } else if h.optical != [0.; 8] || h.continuation != ([0.; 4], [0; 3]) {
             Err(scene_error(
                 "Uncertified bond emitted a rough optical receipt",
             ))
@@ -268,7 +359,6 @@ fn probe(
     eye[axis] -= 1.0;
     let planes: Vec<f32> =
         super::closed_mesh::certify_extended_placement(glass, eye, lo, hi, cancel)?;
-    let world: Vec<_> = glass.iter().map(|t| t.map(numeric)).collect();
     let dir = std::array::from_fn(|k| {
         if k != axis {
             0.
@@ -465,21 +555,22 @@ fn probe(
         ));
     }
     let oblique_rays: Vec<_> = oblique.iter().map(|(ray, _)| *ray).collect();
-    let mut verify_oblique = |g: Vec<Triangle>| -> Result<Vec<[f32; 8]>> {
-        let hits = gpu
-            .capture_bond_diagnostic(&params, g, &oblique_rays, support)
-            .map_err(device_error)?;
-        for (h, &(ray, ordinal)) in hits.iter().zip(&oblique) {
-            verify_optical(h, ray)?;
-            if h.bond_ordinal != Some(ordinal) {
-                return Err(scene_error(format!(
-                    "Unexpected oblique bond identity: expected {ordinal}, got {:?}",
-                    h.bond_ordinal
-                )));
+    let mut verify_oblique =
+        |g: Vec<Triangle>| -> Result<Vec<([f32; 8], super::core::BondContinuation)>> {
+            let hits = gpu
+                .capture_bond_diagnostic(&params, g, &oblique_rays, support)
+                .map_err(device_error)?;
+            for (h, &(ray, ordinal)) in hits.iter().zip(&oblique) {
+                verify_optical(h, ray)?;
+                if h.bond_ordinal != Some(ordinal) {
+                    return Err(scene_error(format!(
+                        "Unexpected oblique bond identity: expected {ordinal}, got {:?}",
+                        h.bond_ordinal
+                    )));
+                }
             }
-        }
-        Ok(hits.iter().map(|h| h.optical).collect())
-    };
+            Ok(hits.iter().map(|h| (h.optical, h.continuation)).collect())
+        };
     let blockers: Vec<_> = strict
         .iter()
         .map(|&(mut o, d)| {
@@ -501,6 +592,7 @@ fn probe(
             .map_err(device_error)?
         {
             if hit.optical != [0.; 8]
+                || hit.continuation != ([0.; 4], [0; 3])
                 || hit.bond_ordinal.is_some()
                 || (hit.occurrence == 3) != need_blocker
             {
@@ -558,14 +650,20 @@ fn probe(
     };
     let (first_glass, first_carrier) = reconcile(&joint)?;
     reconcile(&rev)?;
-    if !joint.iter().zip(&rev).all(|(a, b)| a.optical == b.optical) {
+    if !joint
+        .iter()
+        .zip(&rev)
+        .all(|(a, b)| a.optical == b.optical && a.continuation == b.continuation)
+    {
         return Err(scene_error(
             "Rough normal optical receipt depends on traversal order",
         ));
     }
     if let Some(result) = &optics {
         let all_certified = 2 * (inside + angle_counts.into_iter().sum::<usize>());
-        if result.checked_samples != all_certified || result.zero_weight_samples > all_certified / 4
+        if result.checked_samples != all_certified
+            || result.zero_weight_samples > all_certified / 4
+            || result.verified_glass_exits + result.zero_weight_samples != all_certified
         {
             return Err(scene_error(
                 "Bond optics receipt lost or suppressed certified reflection samples",

@@ -930,3 +930,28 @@ material, queue and scene identity and retain the incident medium across
 subsequent bounces. The overlapped toroid and other unresolved contacts,
 finite-light curved refraction and the authored Opus full render remain
 independent acceptance gates.
+
+### Reflected S2 continuation within the original glass
+
+The measured-reference probe now carries its sampled reflected direction
+into another traversal of the same retained assembly while the incident
+medium remains S2 glass. The axial coordinate starts on the exact retained
+support plane, with the tangential coordinates represented in Float32.
+Traversal includes every body in this two-body test; it does not select a
+plausible glass exit by filtering other geometry. A result returned with
+the wrong occurrence, an error, a miss, or a zero-weight branch continuing
+a ray fails before any output is reported. The diagnostic currently stops
+at the next outward surface; it does not shade that subsequent interface.
+
+Each backend found the independently predicted next glass primitive for
+all 798 nonzero samples; neither of the two zero-weight samples advanced.
+The FP64 triangle replay over the retained glass agreed with the travel
+distance within 1.593e-5 mm on RX 9070 XT and 1.178e-5 mm on llvmpipe.
+Changing packing order preserved the per-ray continuation receipts on
+both devices. The bounded replay uses the GPU's represented origin and
+direction, not a certificate for every possible near-seam production ray.
+
+This is not admission for other opaque contacts or for a job. The next
+stage still must preserve a certified carried origin and uncertainty bound
+through ordinary full-scene traversal and integrate exit Fresnel,
+absorption and queue ownership in the renderer's real shade stage.
