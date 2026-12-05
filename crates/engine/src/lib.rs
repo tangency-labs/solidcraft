@@ -1207,6 +1207,9 @@ pub struct Session {
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
     joints_settled: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
+    /// The components a Move/Copy just moved bodies inside: the next refresh lets the joints on
+    /// their occurrences keep the parts where they are before it solves them (#26624).
+    hold_after_body_move: std::collections::BTreeSet<u64>,
     /// The design and model the last body-name pinning pass saw: a command that changes neither
     /// the features nor the model's results (a joint drag frame) has no new body to pin.
     names_pinned: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
@@ -1894,6 +1897,7 @@ impl Session {
             world_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
+            hold_after_body_move: std::collections::BTreeSet::new(),
             names_pinned: None,
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
@@ -3086,8 +3090,12 @@ impl Session {
             self.sync_capture_position_state();
         }
         self.prune_sheet_sketch_edit();
+        let held = std::mem::take(&mut self.hold_after_body_move);
         // Joints follow the geometry their origins snap to.
         if !self.doc.assembly.joints.is_empty() {
+            if !held.is_empty() {
+                cmd::joints::hold_after_body_move(self, &held);
+            }
             // A solve that moves parts changes what features reading where a part is placed
             // (a mirror of a placed body) make: the model is evaluated again for the placements
             // the design now holds, and the joints solved for that model, a few times at most.
@@ -4900,6 +4908,7 @@ impl Session {
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
+            hold_after_body_move: self.hold_after_body_move.clone(),
             // Read again by the copy: handing it these references measured more peak memory on a
             // large design (the rover, evaluated ahead) for no change in what it pins.
             made_bodies: MadeBodies::new(),

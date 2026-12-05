@@ -3980,6 +3980,13 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !copy_frames.is_empty() && (copy_frames.len() != bodies.len() || copy_frames.iter().any(|m| !solidcraft_doc::valid_transfer_matrix(m))) {
         return Err(bad(cmd, "invalid copy placements"));
     }
+    // The joints on the parts whose bodies move keep them where they are moved (#26624): the
+    // refresh that adds the feature solves them.
+    if !copy && !s.doc.assembly.joints.is_empty() {
+        let st = s.model.state();
+        let moved: Vec<u64> = st.bodies.iter().filter(|b| bodies.contains(&b.name)).map(|b| s.doc.model_body_component(b)).collect();
+        s.hold_after_body_move.extend(moved);
+    }
     let reply = add_feature(
         s,
         p,
@@ -3995,7 +4002,10 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             carry: construction_ids(s, cmd, p, "carry")?,
             leave: construction_ids(s, cmd, p, "leave")?,
         },
-    )?;
+    );
+    // A Move that was refused leaves no hold for a later refresh.
+    s.hold_after_body_move.clear();
+    let reply = reply?;
     if copy {
         copy_keeps_appearance(s, &reply, &bodies, cmd)?;
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);
