@@ -1100,6 +1100,10 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TreeFolderKeys")]
     pub tree_folders: Option<TreeFolderKeys>,
+    /// With `tree_folders` of groups only: also the groups inside them and every item in them,
+    /// in one step. Default: false.
+    #[serde(default)]
+    pub contents: Option<bool>,
     /// Exact placements and their descendants, each by its occurrence ids.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlacementPaths")]
@@ -1405,9 +1409,57 @@ impl JsonSchema for FoldComponent {
     }
 }
 
+/// A browser folder `browser.expand_all` and `browser.collapse_all` can scope to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoldFolder(pub &'static str);
+
+impl<'de> Deserialize<'de> for FoldFolder {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        match value.as_str() {
+            Some("bodies") => Ok(FoldFolder("bodies")),
+            Some("sketches") => Ok(FoldFolder("sketches")),
+            Some("construction") => Ok(FoldFolder("construction")),
+            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches or construction"))),
+        }
+    }
+}
+
+impl JsonSchema for FoldFolder {
+    fn schema_name() -> Cow<'static, str> {
+        "FoldFolder".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "A component folder whose branch is expanded or collapsed.",
+            "type": "string",
+            "enum": ["bodies", "sketches", "construction"]
+        })
+    }
+}
+
+/// The group id `browser.expand_all` and `browser.collapse_all` read: a whole number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoldGroup(pub u64);
+
+impl<'de> Deserialize<'de> for FoldGroup {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d)?.as_u64().map(FoldGroup).ok_or_else(|| D::Error::custom(whole("`group` must be a group id")))
+    }
+}
+
+impl JsonSchema for FoldGroup {
+    fn schema_name() -> Cow<'static, str> {
+        "FoldGroup".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "A browser group's id.", "type": "integer", "minimum": 0})
+    }
+}
+
 /// Open every row of the Browser below a row (`browser.expand_all`) or close them, the row
 /// itself staying open (`browser.collapse_all`). Display only: not saved with the design and not
-/// an undo step. Give `path` or `component`, not both; neither takes the whole tree.
+/// an undo step. Give `path` or `component`, not both; and `folder` or `group`, not both.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserFoldParams {
@@ -1419,6 +1471,14 @@ pub struct BrowserFoldParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FoldComponent")]
     pub component: Option<FoldComponent>,
+    /// A folder (`bodies`, `sketches` or `construction`) to fold, scoped by `path` or `component`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FoldFolder")]
+    pub folder: Option<FoldFolder>,
+    /// A browser group to fold along with its nested subgroups, optionally scoped by `path` or `component`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FoldGroup")]
+    pub group: Option<FoldGroup>,
 }
 
 /// What `browser.expand_all` and `browser.collapse_all` return: which Browser rows start open
@@ -2175,7 +2235,7 @@ impl JsonSchema for FindKinds {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let ids: Vec<&str> = Kind::ALL.iter().map(|k| k.id()).collect();
         json_schema!({
-            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint, a canvas, or a feature. An empty list means every kind.",
+            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint, a canvas, a feature, or a group. An empty list means every kind.",
             "type": "array",
             "items": {"enum": ids},
             "maxItems": Kind::ALL.len()

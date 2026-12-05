@@ -1130,7 +1130,15 @@ fn commands(s: &mut Session, _p: &Value) -> Result<Value> {
 
 fn model_threads(s: &mut Session, _p: &Value) -> Result<Value> {
     let st = s.world_state()?;
-    reply("model.threads", ModelThreads { threads: st.threads.iter().map(ModelThread::from).collect(), param_warnings: Vec::new() })
+    // Cosmetic and modelled threads, in timeline order: a modelled thread is the body's groove,
+    // not a cosmetic marking, and it is listed here too (#26387).
+    let mut threads: Vec<ModelThread> = st.threads.iter().map(ModelThread::from).collect();
+    threads.extend(st.modelled_threads.values().flatten().map(ModelThread::from));
+    // Timeline order is the feature's place in the design, not its id (a reordered feature keeps
+    // its id): a feature's own rows keep their order.
+    let order: std::collections::HashMap<u64, usize> = s.doc.features.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+    threads.sort_by_key(|t| order.get(&t.feature).copied().unwrap_or(usize::MAX));
+    reply("model.threads", ModelThreads { threads, param_warnings: Vec::new() })
 }
 
 fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {

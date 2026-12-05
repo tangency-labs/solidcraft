@@ -3765,6 +3765,7 @@ mod tests {
             face,
             distance: -11.0,
             largest: 10.0,
+            at: None,
         };
         assert_eq!(folds.comparison_status(), SM_ERR);
         assert_eq!(folds.kind(), ErrorKind::OffsetFolds);
