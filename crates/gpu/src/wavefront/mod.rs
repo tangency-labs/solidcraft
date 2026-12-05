@@ -974,6 +974,16 @@ const LEGACY_OPTICAL_ARRAY_CAP: usize = 32;
 const OPTICAL_VOLUME_CAP: usize = 50;
 // Each slot gets six IDs in the analytic-hit range, below the emitter and miss IDs.
 const _: () = assert!(OPTICAL_VOLUME_CAP <= 64 && 0xffff_fe00_u32 + 6 * OPTICAL_VOLUME_CAP as u32 <= 0xffff_fff0_u32);
+fn optical_body_error(error: JobError, name: &str, index: usize) -> JobError {
+    if !matches!(error.code, ErrorCode::InvalidRequest | ErrorCode::InvalidScene) {
+        return error;
+    }
+    JobError::new(
+        error.code,
+        format!("optical body {name:?} (scene ordinal {}): {}", index + 1, error.message),
+    )
+}
+
 fn optical_volumes(scene: &ProductScene, request: &ImageRequest, o: JobOptions, workload: Workload) -> Result<Vec<OpticalVolume>> {
     if !scene.has_transmission() {
         return Ok(Vec::new());
@@ -993,7 +1003,13 @@ fn optical_volumes(scene: &ProductScene, request: &ImageRequest, o: JobOptions, 
             _ => "Penumbra tiled final admits at most 50 certified optical bodies",
         }));
     }
-    let volumes = candidates.into_iter().map(|index| optical_volume(scene, index, request, o, workload)).collect::<Result<Vec<_>>>()?;
+    let volumes = candidates
+        .into_iter()
+        .map(|index| {
+            optical_volume(scene, index, request, o, workload)
+                .map_err(|error| optical_body_error(error, &scene.meshes[index].name, index))
+        })
+        .collect::<Result<Vec<_>>>()?;
     if !workload.disjoint_meshes() && volumes.len() != 1 && volumes.iter().any(|v| v.mesh) {
         return Err(scene_error("Penumbra permits one general closed mesh without other optical volumes"));
     }
@@ -1213,17 +1229,17 @@ fn lower_scene_profile(
             let vertices: Vec<_> = triangles[start..].iter().map(|t| t.vertices).collect();
             if glass.mesh {
                 let plane_ids = if glass.tiled_placement {
-                    closed_mesh::certify_tiled_placement(&vertices,glass.eye,glass.lo,glass.hi,cancel)?
+                    closed_mesh::certify_tiled_placement(&vertices,glass.eye,glass.lo,glass.hi,cancel)
                 } else if glass.extended_placement {
-                    closed_mesh::certify_extended_placement(&vertices,glass.eye,glass.lo,glass.hi,cancel)?
+                    closed_mesh::certify_extended_placement(&vertices,glass.eye,glass.lo,glass.hi,cancel)
                 } else if glass.authored_large {
-                    closed_mesh::certify_authored_large_mesh(&vertices,glass.eye,glass.lo,glass.hi,cancel)?
+                    closed_mesh::certify_authored_large_mesh(&vertices,glass.eye,glass.lo,glass.hi,cancel)
                 } else if vertices.len() > closed_mesh::MAX_FACES {
-                    closed_mesh::certify_large(&vertices, glass.eye, glass.lo, glass.hi, cancel)?
+                    closed_mesh::certify_large(&vertices, glass.eye, glass.lo, glass.hi, cancel)
                 } else {
-                    closed_mesh::certify(&vertices, glass.eye, glass.lo, glass.hi, cancel)?;
-                    closed_mesh::plane_ids(&vertices, cancel)?
-                };
+                    closed_mesh::certify(&vertices, glass.eye, glass.lo, glass.hi, cancel)
+                        .and_then(|_| closed_mesh::plane_ids(&vertices, cancel))
+                }.map_err(|error| optical_body_error(error, &body.name, index))?;
                 for (t, id) in triangles[start..].iter_mut().zip(plane_ids) {
                     t.brush[0] = id; // disjoint from the opaque GGX brush lane
                 }
@@ -1235,7 +1251,8 @@ fn lower_scene_profile(
                 optical[glass_slot.expect("selected optical body")].prism_planes = Some(planes);
             } else {
                 let extent = if glass.tiled_placement { closed_mesh::TILED_PLACEMENT_EXTENT_MM } else { 256.0 };
-                certify_glass_box(&vertices, glass.eye, glass.lo, glass.hi, extent)?;
+                certify_glass_box(&vertices, glass.eye, glass.lo, glass.hi, extent)
+                    .map_err(|error| optical_body_error(error, &body.name, index))?;
             }
         }
     }

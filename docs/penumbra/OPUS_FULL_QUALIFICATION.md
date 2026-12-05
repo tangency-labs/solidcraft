@@ -810,3 +810,15 @@ python3 tools/penumbra/checks/check_opus_punctual.py ./opus-light-radeon ./opus-
 ```
 
 Generate the two JSON inputs from `render.scene` and `render.settings.get` on a separately obtained original Opus IV design. The experimental native example can also run `--full-preflight INPUT.sc "OPUS Master" NEW_RECEIPT.json`, which checks the untouched named setup without launching a render. See [the full-scene inventory audit](../../tools/penumbra/evidence/opus-full-original-audit.json) and [the verified native light controls](../../tools/penumbra/evidence/opus-punctual-native.json).
+
+### Current canonical preflight: original body identified
+
+The unchanged 511-body, 729,874-triangle original with `OPUS Master`
+was opened and preflighted again on RX 9070 XT and forced llvmpipe using
+the same current GPU source. Both refused before launch: optical body
+**M2, five-sided smoked glass filter** (scene ordinal 381) still reports
+a self-intersection or non-topological contact between retained
+triangles 25 and 45. The error now names the owning body while
+preserving the failure code and geometry checks. No archived bytes
+changed. The separate raw-only 8K stream was validated on a synthetic
+fixture and does not change this original-scene refusal.
