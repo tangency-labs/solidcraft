@@ -87,14 +87,11 @@ fn make_now(app: &mut SolveApp, design: &str, drawing: String) {
 /// keep it in its drawing file and show it in Drawing. A step that fails says why on the status
 /// line; the drawing made stays in the design, as New Drawing leaves one.
 pub(crate) fn after_open(app: &mut SolveApp) {
-    let waiting = app
-        .pending_drawing_file
-        .as_ref()
-        .is_some_and(|(design, _)| app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, design)));
-    if !waiting {
+    // Only the next design shown answers: one that failed to open leaves nothing waiting.
+    let Some((design, drawing)) = app.pending_drawing_file.take() else { return };
+    if !app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &design)) {
         return;
     }
-    let Some((_, drawing)) = app.pending_drawing_file.take() else { return };
     let made = app.run("drawing.create", json!({})).and_then(|made| {
         app.run("drawing.save_file", json!({"path": drawing})).map(|saved| (made, saved))
     });
@@ -123,7 +120,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let another = tr!(app, "ui.new_drawing").to_string();
     let cancel = app.tr_label("Cancel").to_string();
     let message = tr!(app, "new_linked.existing_message", drawing = &file_name(&drawing), design = &file_name(&design)).to_string();
-    let (closed, action) = ui_kit::Confirm::new(egui::Id::new("sc_existing_drawing_file"), "new", &title)
+    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_existing_drawing_file"), "new", &title)
         .actions(&open, &cancel, Some(&another))
         .secondary_left()
         .show(ctx, true, |ui| {

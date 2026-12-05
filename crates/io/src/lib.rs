@@ -3205,7 +3205,13 @@ mod tests {
         assert_eq!(Format::from_name("NEW.SC").unwrap(), Format::Design);
         assert!(!is_design_path("/d/old.SOLVECRAFT") && is_design_path("older.solidcraft") && is_design_path("new.sc") && !is_design_path("a.step"));
         assert_eq!(DESIGN_EXT, "sc");
-        assert_eq!(DESIGN_EXTS, ["sc", "solidcraft"], "new extension first, then every older one");
+        assert_eq!(DESIGN_EXTS, ["sc", "scprt", "scasm", "solidcraft"], "the extensions saved today first, then every older one");
+        // A part and an assembly file are design files under another name.
+        for name in ["bracket.scprt", "FRAME.SCASM"] {
+            assert!(is_design_path(name) && is_design_container_path(std::path::Path::new(name)), "{name}");
+            assert_eq!(Format::from_name(name).unwrap(), Format::Design, "{name}");
+        }
+        assert!(!is_design_path("bracket.scdwg") && is_drawing_path("bracket.scdwg"), "a drawing file is no design");
         assert!(read_stl(&[0u8; 10]).is_err());
         let mut fake = vec![0u8; 84];
         fake[80..84].copy_from_slice(&u32::MAX.to_le_bytes());

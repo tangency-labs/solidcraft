@@ -609,9 +609,9 @@ pub const DESIGN_SAVE_EXTS: [&str; 4] = [crate::SAVED_DESIGN_EXTS[0], crate::SAV
 pub fn design_type_label(ext: &str) -> &'static str {
     match ext.to_ascii_lowercase().as_str() {
         "json" => "Plain JSON design",
-        e if e == crate::PART_EXT => "SolidCraft part",
-        e if e == crate::ASSEMBLY_EXT => "SolidCraft assembly",
-        e if e == crate::DRAWING_EXT => "SolidCraft drawing",
+        e if e == crate::PART_EXT => "SolidCraft Part",
+        e if e == crate::ASSEMBLY_EXT => "SolidCraft Assembly",
+        e if e == crate::DRAWING_EXT => "SolidCraft Drawing",
         _ => "SolidCraft design",
     }
 }
@@ -716,6 +716,20 @@ mod tests {
             let name = export.format.unwrap_or(f.extensions[0]);
             assert!(crate::Format::from_name(name).is_ok(), "{}: file.export does not resolve {name}", f.id);
         }
+    }
+
+    /// Save As offers each type a design is saved as today, the name's own first; a drawing file
+    /// opens (with Open, never Import) as its own row.
+    #[test]
+    fn design_save_filters_put_the_names_type_first() {
+        let exts = |name| design_save_filters(name).into_iter().map(|(_, e)| e).collect::<Vec<_>>();
+        assert_eq!(exts("Plate.sc"), ["sc", "scprt", "scasm", "json"]);
+        assert_eq!(exts("Frame.SCASM"), ["scasm", "sc", "scprt", "json"]);
+        assert_eq!(exts("Plate.json"), ["json", "sc", "scprt", "scasm"]);
+        assert_eq!(exts("Plate"), ["sc", "scprt", "scasm", "json"]);
+        assert_eq!(design_save_filters("Plate.scprt")[0], ("SolidCraft Part", "scprt"));
+        assert_eq!(import_for_path("a.SCDWG").and_then(|f| f.import.as_ref()).map(|i| i.target), Some(ImportTarget::Drawing));
+        assert!(open_extensions(true).contains(&"scdwg") && !import_extensions(true).contains(&"scdwg"));
     }
 
     #[test]
