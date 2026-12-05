@@ -309,7 +309,7 @@ pub fn commands(g: &Gear) -> Result<Vec<(String, Value)>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scenario::{Harness, handle_at};
+    use crate::scenario::{Harness, handle_at, rect_of};
 
     fn gear(h: &Harness) -> Option<(u64, SpurGear)> {
         h.app.session.doc.gears.iter().next().map(|(c, g)| (*c, g.clone()))
@@ -503,8 +503,10 @@ mod tests {
         let mut h = Harness::new();
         h.app.start("gear.insert");
         h.frames(3);
+        // The readouts sit below the fold of the tool panel, so check that their rows are laid
+        // out (a clipped row publishes its rect but no click point).
         for k in ["pitch", "base", "tip", "root"] {
-            assert!(handle_at(&format!("dialog:gear:{k}_diameter")).is_some(), "{k}");
+            assert!(rect_of(&format!("dialog:gear:{k}_diameter")).is_some(), "{k}");
         }
         assert!(h.app.session.doc.gears.is_empty(), "nothing is inserted to show them");
     }
