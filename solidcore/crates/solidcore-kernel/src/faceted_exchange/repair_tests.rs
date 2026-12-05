@@ -2647,6 +2647,29 @@ fn a_facet_two_of_whose_corners_became_one_still_counts_by_its_piece() {
 }
 
 #[test]
+fn a_silhouette_corner_reads_on() {
+    // CodeRabbit's case: a tetrahedron whose corner (1, 0, 0) lies on its shadow's outline. The
+    // ray up from it, moved an infinitesimal step, misses every facet round it, but the corner
+    // lies on the shell: On, not 0. A point beside it, (1.5, 0, 0), reads 0.
+    let points = vec![
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let triangles = vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    let grid = FacetGrid::new(&points, &triangles, &mut 0, NEVER).unwrap();
+    assert_eq!(
+        ray_reading(&points, &triangles, &grid, points[0], &mut 0, NEVER),
+        Ok(Reading::On)
+    );
+    assert_eq!(
+        ray_reading(&points, &triangles, &grid, [1.5, 0.0, 0.0], &mut 0, NEVER),
+        Ok(Reading::Number(0.0))
+    );
+}
+
+#[test]
 fn parts_in_a_torus_opening_are_read_without_a_full_scan() {
     // CodeRabbit's case: a torus of 120,000 facets (major radius 500 mm, minor 50 mm) looking
     // out, 6,000 unit tetrahedra in a 100 × 60 grid at 2 mm pitch in its opening, and one in

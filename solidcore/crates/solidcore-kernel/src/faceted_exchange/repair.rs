@@ -3422,10 +3422,11 @@ impl FacetGrid {
 /// looked at, each charged to `work`. Where `at` lies in a facet's shadow, and on which side of
 /// its plane, is decided exactly where rounding could tell it wrong ([`orient_xy`],
 /// [`side_of_plane`]). A ray through an edge or a corner of the shadows is taken as moved an
-/// infinitesimal step along x (and a smaller one along y) ([`turn_moved`], Edelsbrunner and
+/// infinitesimal step along x (and a smaller one along y) ([`turn_of_move`], Edelsbrunner and
 /// Mücke's simulation of simplicity), so it passes through exactly one of the facets round
 /// that edge or corner on each side, and each crossing counts once. A point on a facet reads
-/// [`Reading::On`]; a side that cannot be decided exactly reads [`Reading::Unknown`] (and the
+/// [`Reading::On`], whether the moved ray passes through that facet or not (a point on the rim
+/// of its shadow, as at a silhouette's corner, is looked for in its plane); a side that cannot be decided exactly reads [`Reading::Unknown`] (and the
 /// caller weighs every facet's solid angle instead).
 fn ray_reading(
     points: &[V3],
@@ -3471,14 +3472,37 @@ fn ray_reading(
             }
             continue;
         }
-        let (Some(s1), Some(s2), Some(s3)) = (
-            turn_moved(a2, b2, p),
-            turn_moved(b2, c2, p),
-            turn_moved(c2, a2, p),
-        ) else {
+        let (Some(e1), Some(e2), Some(e3)) =
+            (turn_at(a2, b2, p), turn_at(b2, c2, p), turn_at(c2, a2, p))
+        else {
             return Ok(Reading::Unknown);
         };
-        if s1 != up || s2 != up || s3 != up {
+        let moved = [(e1, a2, b2), (e2, b2, c2), (e3, c2, a2)].map(|(e, x, y)| {
+            if e == 0 {
+                turn_of_move(x, y)
+            } else {
+                e
+            }
+        });
+        if moved.iter().any(|s| *s != up) {
+            // The moved ray misses the facet; the point itself may still lie on its rim (a
+            // corner or an edge of the shadow the move leaves, as at a silhouette's corner).
+            let on_rim = [e1, e2, e3].contains(&0) && ![e1, e2, e3].contains(&-up);
+            if on_rim {
+                // Seen from above at one of the facet's corners, the only point of it there is
+                // that corner (it is not seen edge on).
+                if [a2, b2, c2].contains(&p) {
+                    if [a, b, c].iter().any(|corner| **corner == at) {
+                        return Ok(Reading::On);
+                    }
+                    continue;
+                }
+                match side_of_plane(points, *t, at) {
+                    None => return Ok(Reading::Unknown),
+                    Some(0) => return Ok(Reading::On),
+                    Some(_) => {}
+                }
+            }
             continue;
         }
         // Under the facet's shadow: through it if the facet lies above the point (behind it
@@ -3539,25 +3563,24 @@ fn in_facet(points: &[V3], t: Tri, at: V3) -> Option<bool> {
     Some(false)
 }
 
-/// The turn from `a` to `b` to `p` with `p` moved an infinitesimal step `e` along x and `e²`
-/// along y: [`orient_xy`] where it is not 0; where it is, the turn the move makes, which is the
-/// sign of `a.y - b.y`, or where that is 0 of `b.x - a.x` (0 only where `a` and `b` are one
-/// point).
-fn turn_moved(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> Option<i32> {
-    // At a corner (a ray up a fan's centre), 0 without exact arithmetic.
-    let turn = if p == a || p == b {
-        0
-    } else {
-        orient_xy(a, b, p)?
-    };
-    if turn != 0 {
-        return Some(turn);
+/// The turn from `a` to `b` to `p` ([`orient_xy`]); at `a` or `b` itself (a ray up a fan's
+/// centre) 0 without exact arithmetic.
+fn turn_at(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> Option<i32> {
+    if p == a || p == b {
+        return Some(0);
     }
+    orient_xy(a, b, p)
+}
+
+/// The turn from `a` to `b` to a point on their line once it is moved an infinitesimal step `e`
+/// along x and `e²` along y: the sign of `a.y - b.y`, or where that is 0 of `b.x - a.x` (0 only
+/// where `a` and `b` are one point).
+fn turn_of_move(a: [f64; 2], b: [f64; 2]) -> i32 {
     let sign = |d: f64| i32::from(d > 0.0) - i32::from(d < 0.0);
     if a[1] != b[1] {
-        return Some(sign(a[1] - b[1]));
+        return sign(a[1] - b[1]);
     }
-    Some(sign(b[0] - a[0]))
+    sign(b[0] - a[0])
 }
 
 /// The turn from `a` to `b` to `c` in the plane, exactly: `1` counter-clockwise, `-1`
