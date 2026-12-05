@@ -3511,6 +3511,25 @@ fn a_dimension_inside_a_closed_group_can_measure_it() {
     assert_eq!(driven(&s), before + 1, "a reference dimension on the group's top edge");
 }
 
+/// A dimension suppressed before its curves become a fixed group is not held by the group, and
+/// unsuppressing it is refused (the group already determines it): it stays suppressed, so a
+/// suppressed constraint never locks a closed group's shape.
+#[test]
+fn unsuppressing_a_dimension_inside_a_fixed_group_is_refused_and_it_stays_suppressed() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 5], "p1": [50, 25]}));
+    let made = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+    let dim = ids(&made["created"]["dimensions"]).first().cloned().expect("the dimension's id");
+    run(&mut s, "sketch.suppress", json!({"constraints": [dim], "suppressed": true}));
+    let group = run(&mut s, "sketch.group.make", json!({"curves": ["l1", "l2", "l3", "l4"], "scale": "fixed", "name": "Plate"}));
+    assert!(!ids(&group["held"]).contains(&dim), "a suppressed dimension is not held: {group}");
+    let why = refused(&mut s, "sketch.suppress", json!({"constraints": [dim], "suppressed": false}));
+    assert!(why.contains("already determined"), "{why}");
+    let sk = sketch(&s);
+    let c = sk.constraints.iter().find(|c| c.id == dim).expect("the dimension is kept");
+    assert!(c.suppressed, "it stays suppressed: {c:?}");
+}
+
 /// Rounding a corner refuses a group's curve only when the curve meets that corner, not when it
 /// meets the far end of one of the corner's lines.
 #[test]
