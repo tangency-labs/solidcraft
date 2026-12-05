@@ -1558,6 +1558,16 @@ fn end_plate_mating_faces_line_counts_conflicts() {
     }
     h.frames(2);
     assert!(h.widget(line).is_none());
+    // One kind on one end, clear: no conflict count, and no plural.
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        (k.mating, k.mating_kind) = (true, 0);
+    }
+    let mut report = h.app.preview.report.clone().expect("the preview's reply");
+    report["mating"] = json!([kind("UC 203×203×46 flange", json!([1]), 11.0, false, 0)]);
+    h.app.preview.report = Some(report);
+    h.frames(2);
+    assert!(h.widget("1 kind · 1 end").is_some(), "the Mating Faces line, clear");
+    assert!(h.widget("Mating Faces: 1 kind · 1 end").is_none() && h.widget("1 kind · 1 end · 0 in conflict").is_none());
 }
 
 /// An edited type saved with a Mating Surface opens with it ticked; Face Plate ticked and unticked
@@ -1680,8 +1690,9 @@ fn end_plate_mating_holes_in_conflict_paint_red() {
     assert_eq!(reds("shared"), 0, "a shared bolt is not");
 }
 
-/// The strip shows the preview's last answer: stepping through the kinds asks nothing again,
-/// and while the next answer is out (none yet, or a failed preview) the last one stays.
+/// The strip shows the preview's last answer: inspect is asked for the scan lines of the kind shown
+/// only, stepping to another kind asks again, and while the next answer is out (none yet, or a
+/// failed preview) the last one stays.
 #[test]
 fn end_plate_mating_window_keeps_the_last_answer_while_waiting() {
     let mut h = editor();
@@ -1694,8 +1705,13 @@ fn end_plate_mating_window_keeps_the_last_answer_while_waiting() {
     assert!(h.widget("Column flange ×2  1").is_some(), "the flange's chip");
     assert!(h.widget("Beam web ×1  ✓").is_some(), "the web's chip");
     let cmds = |h: &crate::scenario::Harness| h.app.dialog.as_ref().and_then(|d| crate::dialogs::preview_commands(&h.app, d).ok());
+    let kind_asked = |h: &crate::scenario::Harness| {
+        let cmds = cmds(h).unwrap_or_default();
+        cmds.iter().find(|(c, _)| c == "frame.end_plate.inspect").map(|(_, p)| p.get("mating_kind").cloned())
+    };
+    assert_eq!(kind_asked(&h), Some(Some(json!(0))), "the kind shown's lines");
     let asked = cmds(&h);
-    // › shows the next kind; the preview's commands, and so its inspect, stay as they were.
+    // › shows the next kind, and asks inspect for its lines.
     let next = h.widget("Next face").expect("the next face arrow");
     h.step(&json!({"click": next})).unwrap();
     h.frames(2);
@@ -1704,7 +1720,9 @@ fn end_plate_mating_window_keeps_the_last_answer_while_waiting() {
         k => panic!("{k:?}"),
     };
     assert_eq!(shown(&h), 1, "› shows the web");
-    assert_eq!(cmds(&h), asked, "stepping faces asks inspect nothing new");
+    assert_eq!(kind_asked(&h), Some(Some(json!(1))), "the web's lines");
+    assert_ne!(cmds(&h), asked, "stepping faces asks inspect again");
+    let asked = cmds(&h);
     // The answer is out (computing, or failed): the last one stays on screen.
     h.app.preview.report = None;
     h.frames(2);
@@ -1715,6 +1733,15 @@ fn end_plate_mating_window_keeps_the_last_answer_while_waiting() {
         k.params["holes"] = json!([{"x": "5 mm", "y": "5 mm"}]);
     }
     assert_ne!(cmds(&h), asked, "a hole moved asks again");
+    // No lines asked for on the End Plate side, nor with the window closed.
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.mating = false;
+    }
+    assert_eq!(kind_asked(&h), Some(None), "the End Plate side");
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        (k.mating, k.canvas.window) = (true, false);
+    }
+    assert_eq!(kind_asked(&h), Some(None), "the window closed");
 }
 
 #[test]
@@ -1724,7 +1751,7 @@ fn end_plate_mating_other_faces_in_conflict_line() {
     // The flange shown is the only face in conflict: nothing else to say.
     assert_eq!(others_in_conflict(Some(&inspect), 0), None);
     // The web shown: the flange is the other one.
-    assert_eq!(others_in_conflict(Some(&inspect), 1).as_deref(), Some("1 other mating faces in conflict"));
+    assert_eq!(others_in_conflict(Some(&inspect), 1).as_deref(), Some("1 other mating face in conflict"));
     // A third kind in conflict: two others.
     let mut third = inspect["mating"][0].clone();
     third["label"] = json!("Rafter web");

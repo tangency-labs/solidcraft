@@ -254,29 +254,40 @@ fn fill_plate(params: &mut Value, inspect: &Value, generated: &mut Option<Value>
     }
 }
 
-/// The inspect reply's checks to show, as (level, text): at most [`MAX_CHECKS`] lines per plate
-/// (the face plate's start "Face plate: "), the final line (the placeholder note) always kept and
-/// counted with the end plate's.
-fn shown_checks(inspect: &Value) -> Vec<(String, String)> {
-    let all: Vec<(String, String)> = inspect
+/// The inspect reply's checks to show, as (level, text): the Mating Surface's lines (first) about
+/// the kind of mating face shown (`kind`) or about no one kind, at most [`MAX_CHECKS`] of them, and
+/// after them how many other kinds are in conflict; at most MAX_CHECKS lines each for the end plate
+/// and the face plate (whose start "Face plate: "), the final line (the placeholder note) always
+/// kept and counted with the end plate's.
+fn shown_checks(inspect: &Value, kind: usize) -> Vec<(String, String)> {
+    let shown = |c: &&Value| c["mating"] != true || c.get("kind").and_then(Value::as_u64).is_none_or(|k| k == kind as u64);
+    let all: Vec<(String, String, bool)> = inspect
         .get("checks")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .map(|c| (c["level"].as_str().unwrap_or("info").to_string(), c["text"].as_str().unwrap_or("").to_string()))
+        .filter(shown)
+        .map(|c| (c["level"].as_str().unwrap_or("info").to_string(), c["text"].as_str().unwrap_or("").to_string(), c["mating"] == true))
         .collect();
-    let Some((last, rest)) = all.split_last() else { return all };
-    let (mut end, mut face) = (1, 0);
+    let Some((last, rest)) = all.split_last() else { return Vec::new() };
+    // The end plate's, the face plate's and the Mating Surface's.
+    let mut counts = [1, 0, 0];
     let mut out: Vec<(String, String)> = rest
         .iter()
-        .filter(|(_, text)| {
-            let n = if text.starts_with("Face plate: ") { &mut face } else { &mut end };
-            *n += 1;
-            *n <= MAX_CHECKS
+        .filter(|(_, text, mating)| {
+            let bucket = if *mating { 2 } else { usize::from(text.starts_with("Face plate: ")) };
+            counts.get_mut(bucket).is_some_and(|n| {
+                *n += 1;
+                *n <= MAX_CHECKS
+            })
         })
-        .cloned()
+        .map(|(level, text, _)| (level.clone(), text.clone()))
         .collect();
-    out.push(last.clone());
+    if let Some(others) = crate::end_plate_canvas::others_in_conflict(Some(inspect), kind) {
+        let at = counts.get(2).map_or(0, |n| (*n).min(MAX_CHECKS)).min(out.len());
+        out.insert(at, ("warn".into(), others));
+    }
+    out.push((last.0.clone(), last.1.clone()));
     out
 }
 
@@ -480,13 +491,24 @@ fn edit_hole(host: &mut impl ToolBody, params: &mut Value, face: bool, mating: b
 }
 
 /// The inspect reply's Mating Faces line: its kinds of mating face, their ends and the kinds with
-/// conflicts, and whether any kind has one. None before the reply has them.
+/// conflicts (when any kind has one), and whether any kind has one. None before the reply has them.
 fn mating_faces(app: &SolveApp, inspect: &Value) -> Option<(String, bool)> {
     let kinds = inspect.get("mating")?.as_array()?;
     let ends: usize = kinds.iter().map(|k| k["ends"].as_array().map_or(0, Vec::len)).sum();
     let conflicts = kinds.iter().filter(|k| k["conflicts"].as_u64().is_some_and(|c| c > 0)).count();
-    let line = tr!(app, "ui.end_plate.mating_faces", kinds = &kinds.len().to_string(), ends = &ends.to_string(), conflicts = &conflicts.to_string());
-    Some((line.to_string(), conflicts > 0))
+    let kinds = match kinds.len() {
+        1 => tr!(app, "ui.end_plate.mating_kinds_one").to_string(),
+        n => tr!(app, "ui.end_plate.mating_kinds_other", n = &n.to_string()).to_string(),
+    };
+    let ends = match ends {
+        1 => tr!(app, "ui.end_plate.mating_ends_one").to_string(),
+        n => tr!(app, "ui.end_plate.mating_ends_other", n = &n.to_string()).to_string(),
+    };
+    let line = match conflicts {
+        0 => tr!(app, "ui.end_plate.mating_faces_clear", kinds = &kinds, ends = &ends).to_string(),
+        n => tr!(app, "ui.end_plate.mating_faces", kinds = &kinds, ends = &ends, conflicts = &n.to_string()).to_string(),
+    };
+    Some((line, conflicts > 0))
 }
 
 /// The kind of mating face shown, as (Showing, Thickness): its ends and label, and its wall (both
@@ -587,7 +609,7 @@ pub(crate) fn rows(
             let label = tr!(app, "ui.end_plate.mating_faces_strip");
             if conflicts {
                 // In the warning colour: a row's value can't take one.
-                host.show([Field::warning("end_plate_mating_faces", &format!("{label}: {line}"))]);
+                host.show([Field::warning("end_plate_mating_faces", &tr!(app, "ui.end_plate.labelled", label = label, value = &line))]);
             } else {
                 host.show([Field::value("end_plate_mating_faces", label, &line)]);
             }
@@ -649,7 +671,7 @@ pub(crate) fn rows(
     enter |= edit_hole(host, &mut k.params, face, mating, tr!(app, "ui.end_plate.hole_bottom"), second);
     if let Some(inspect) = &k.inspect {
         host.show([Field::content("end_plate_checks", Content::Heading("ui.end_plate.checks"))]);
-        for (i, (level, text)) in shown_checks(inspect).iter().enumerate() {
+        for (i, (level, text)) in shown_checks(inspect, k.mating_kind).iter().enumerate() {
             let id = format!("end_plate_check_{i}");
             host.show([match level.as_str() {
                 "err" => Field::error_status(&id, text),
@@ -697,7 +719,13 @@ pub fn commands(app: &SolveApp, k: &EndPlate, inputs: &[SelInput], extra: &Map<S
 /// the new type becomes (the design's next id, which `frame.end_plate` takes).
 pub fn preview(app: &SolveApp, k: &EndPlate, cmds: &mut Vec<(String, Value)>) {
     let feature = k.feature.unwrap_or_else(|| app.session.doc.next_id.max(1));
-    cmds.push(("frame.end_plate.inspect".into(), json!({ "feature": feature })));
+    let mut inspect = json!({ "feature": feature });
+    // Only while the Edit Plate window shows the Mating Surface: the kind shown, whose scan lines
+    // inspect then asks the kernel for (stepping to another kind asks again).
+    if k.canvas.window && crate::end_plate_canvas::mating_view(k) {
+        inspect["mating_kind"] = json!(crate::end_plate_canvas::shown_kind(k));
+    }
+    cmds.push(("frame.end_plate.inspect".into(), inspect));
 }
 
 pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
@@ -823,10 +851,46 @@ mod tests {
         let mut checks: Vec<Value> = (0..14).map(|i| json!({"level": "warn", "text": format!("Hole {i}")})).collect();
         checks.extend((0..12).map(|i| json!({"level": "warn", "text": format!("Face plate: Hole {i}")})));
         checks.push(json!({"level": "info", "text": "These checks are placeholders; the standards rules come later"}));
-        let shown = shown_checks(&json!({ "checks": checks }));
+        let shown = shown_checks(&json!({ "checks": checks }), 0);
         assert_eq!(shown.iter().filter(|(_, t)| t.starts_with("Hole")).count(), 9);
         assert_eq!(shown.iter().filter(|(_, t)| t.starts_with("Face plate: ")).count(), 10);
         assert!(shown.last().is_some_and(|(l, t)| l == "info" && t.starts_with("These checks are placeholders")));
+    }
+
+    /// The Mating Surface's lines are a bucket of their own, ahead of the plate's, which they never
+    /// crowd out: the shown kind's and those about no one kind, then the other kinds in conflict.
+    #[test]
+    fn end_plate_mating_checks_show_the_kind_shown_in_their_own_bucket() {
+        crate::i18n::install();
+        let line = |text: String, kind: Option<u64>| json!({"level": "warn", "text": text, "mating": true, "kind": kind});
+        let mut checks: Vec<Value> = (0..12).map(|i| line(format!("EP-1.1: hole {i} sits on the root radius"), Some(0))).collect();
+        checks.extend((0..3).map(|i| line(format!("EP-1.2: hole {i} sits off the member"), Some(1))));
+        checks.push(line("EP-1.3: couldn't check the mating face".into(), None));
+        checks.extend((0..9).map(|i| json!({"level": "warn", "text": format!("Hole {i}")})));
+        checks.push(json!({"level": "info", "text": "These checks are placeholders"}));
+        let kind = |conflicts: u64| json!({"label": "", "ends": [1], "conflicts": conflicts});
+        let inspect = json!({"checks": checks, "mating": [kind(12), kind(3), kind(0)]});
+        let texts = |kind: usize| shown_checks(&inspect, kind).into_iter().map(|(_, t)| t).collect::<Vec<_>>();
+        // Ten of the shown kind's twelve, then the other kind in conflict; the plate's own all stay.
+        let shown = texts(0);
+        assert_eq!(shown.iter().filter(|t| t.starts_with("EP-1.1:")).count(), 10, "{shown:?}");
+        assert!(!shown.iter().any(|t| t.starts_with("EP-1.2:")), "{shown:?}");
+        assert_eq!(shown.get(10).map(String::as_str), Some("1 other mating face in conflict"), "{shown:?}");
+        assert_eq!(shown.iter().filter(|t| t.starts_with("Hole")).count(), 9, "{shown:?}");
+        // The other kind: its three and the line about no one kind.
+        let shown = texts(1);
+        assert_eq!(
+            shown.iter().take(4).cloned().collect::<Vec<_>>(),
+            [
+                "EP-1.2: hole 0 sits off the member",
+                "EP-1.2: hole 1 sits off the member",
+                "EP-1.2: hole 2 sits off the member",
+                "EP-1.3: couldn't check the mating face",
+            ]
+        );
+        assert_eq!(shown.get(4).map(String::as_str), Some("1 other mating face in conflict"), "{shown:?}");
+        // A kind with no conflicts: both others.
+        assert!(texts(2).contains(&"2 other mating faces in conflict".to_string()), "{:?}", texts(2));
     }
 
     #[test]

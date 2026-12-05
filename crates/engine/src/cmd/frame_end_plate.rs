@@ -33,7 +33,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .contract(&INSPECT_CONTRACT)
         .output(output_schema_for::<InspectResult>)
-        .params("feature: id|name of an Endplate Connector → mark, variant (the profile and cut it fits), section: the profile's section on the end face in plate mm (outline first, then holes; from the first end that resolves), ends: [{number, body}] (body: the end plate's, null while the end is skipped), checks: [{level: ok|info|warn|err, text}], fitting: [{body, index, point}] (member end faces, as the design is now, that would fit and no Endplate Connector has yet; at most 256), mating: [{label, ends, thickness, tube, taper, gap, outline, lines: [{from, to, runs: [{at, verdict}]}], holes: [{state, clearance}], plate: [verdict], conflicts}] (the kinds of mating face, most ends first, in plate mm; verdicts flat|root_radius|corner_radius|behind|off|open|proud; hole states clear|shared|on_root|on_corner|behind|off|no_partner|overlap)"),
+        .params("feature: id|name of an Endplate Connector, mating_kind?: the kind of mating face (its place in the reply's mating) to give scan lines and hole clearances for (default none: no kind's) → mark, variant (the profile and cut it fits), section: the profile's section on the end face in plate mm (outline first, then holes; from the first end that resolves), ends: [{number, body}] (body: the end plate's, null while the end is skipped), checks: [{level: ok|info|warn|err, text, mating?, kind?}], fitting: [{body, index, point}] (member end faces, as the design is now, that would fit and no Endplate Connector has yet; at most 256), mating: [{label, ends, thickness, tube, taper, gap, outline, lines: [{from, to, runs: [{at, verdict}]}], holes: [{state, clearance}], plate: [verdict], conflicts}] (the kinds of mating face, most ends first, in plate mm; verdicts flat|root_radius|corner_radius|behind|off|open|proud; hole states clear|shared|on_root|on_corner|behind|off|no_partner|overlap); a check line of the Mating Surface's has mating: true, and kind when it is about one kind"),
     CommandSpec::new("frame.end_plate.split", "Split Endplate Connector", crate::checked!("frame.end_plate.split", split))
         .icon("end_plate")
         .contract(&SPLIT_CONTRACT)
@@ -473,7 +473,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.end_plate.inspect";
-    serde_json::from_value::<InspectParams>(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: InspectParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let id = super::edit::feature_id(s, p.get("feature"), cmd)?;
     let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "no such feature"))?;
     let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, mating, .. } = &f.kind else {
@@ -535,10 +535,16 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         },
         None => None,
     };
-    // Its check lines come first: the info ones are its own two.
+    // Its check lines come first, each kind's naming it: the info ones are its own two.
     let info = |t: &str| t.ends_with(": nothing behind this plate") || t.ends_with(": taper washers needed");
-    let mating_checks =
-        report.into_iter().flat_map(|r| &r.lines).map(|t| InspectCheck { level: if info(t) { "info" } else { "warn" }.into(), text: t.clone() });
+    let mating_checks = report.into_iter().flat_map(|r| {
+        r.lines.iter().map(|t| InspectCheck {
+            level: if info(t) { "info" } else { "warn" }.into(),
+            text: t.clone(),
+            mating: true,
+            kind: r.kinds.iter().position(|k| k.checks.contains(t)),
+        })
+    });
     let checks = mating_checks
         .chain(end_plate::checks(&ep, fp.as_ref(), &at, d, &section).into_iter().map(|c| {
             InspectCheck {
@@ -550,12 +556,18 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 .into(),
                 text: c.text,
+                mating: false,
+                kind: None,
             }
         }))
         .collect();
-    // Each kind with its scan lines, asked of the kernel now; without them when it refuses.
+    // Each kind; the one asked for with its scan lines and clearances, asked of the kernel now
+    // (without them when it refuses).
     let mating = report
-        .map(|r| (0..r.kinds.len()).filter_map(|k| r.scanned(k).or_else(|| r.kinds.get(k).cloned())).map(inspect_kind).collect())
+        .map(|r| {
+            let scanned = |k: usize| (args.mating_kind == Some(k)).then(|| r.scanned(k)).flatten();
+            r.kinds.iter().enumerate().map(|(k, kind)| inspect_kind(scanned(k).unwrap_or_else(|| kind.clone()))).collect()
+        })
         .unwrap_or_default();
     let out = InspectResult {
         mark: mark.clone(),

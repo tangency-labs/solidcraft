@@ -172,6 +172,10 @@ pub struct EndPlateResult {
 #[serde(deny_unknown_fields)]
 pub struct InspectParams {
     pub feature: FeatureRef,
+    /// The kind of mating face (its place in the reply's `mating`) to give scan lines and hole
+    /// clearances for; none: no kind's.
+    #[serde(default)]
+    pub mating_kind: Option<usize>,
 }
 
 /// One end of the type: its number, the end plate's body (none while the end is skipped) and
@@ -188,6 +192,12 @@ pub struct InspectEnd {
 pub struct InspectCheck {
     pub level: String,
     pub text: String,
+    /// A line of the Mating Surface's (not the plates' own).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mating: bool,
+    /// A Mating Surface line about one kind of mating face: its place in the reply's `mating`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<usize>,
 }
 
 /// A member end face that would fit the type and no Endplate Connector has yet: its body, face
@@ -233,7 +243,7 @@ pub struct InspectMating {
     pub gap: f64,
     /// The face's loops, outer first then its holes, per region.
     pub outline: Vec<Vec<[f64; 2]>>,
-    /// The scan lines across the face, each way.
+    /// The scan lines across the face, each way: only for the kind asked for (`mating_kind`).
     pub lines: Vec<InspectScanLine>,
     /// One per hole of the type.
     pub holes: Vec<InspectMatingHole>,
@@ -260,7 +270,8 @@ pub struct InspectRun {
 }
 
 /// A mating hole: its state (clear, shared, on_root, on_corner, behind, off, no_partner or
-/// overlap) and, when clear, its clearance to the nearest area that isn't flat plate.
+/// overlap) and, when clear on the kind asked for (`mating_kind`), its clearance to the nearest
+/// area that isn't flat plate.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct InspectMatingHole {
     pub state: String,

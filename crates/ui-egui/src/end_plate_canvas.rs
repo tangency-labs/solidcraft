@@ -247,7 +247,7 @@ fn mating_hole(params: &Value, vals: &Vals) -> (f64, f64, f64, f64) {
 /// The point `t` of the way from `a` to `b`, as the kernel evaluates that line
 /// ([`segment_point`](solidcraft_kernel::affine::segment_point)).
 fn on_line(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
-    use solidcore_record::{Seg2, Vec2};
+    use solidcraft_kernel::api::{Seg2, Vec2};
     let p = solidcraft_kernel::affine::segment_point(&Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) }, t);
     [p.x, p.y]
 }
@@ -373,7 +373,11 @@ fn clearance_dim(params: &Value, vals: &Vals, kind: &Value, i: usize, t: &Tokens
 /// conflicts, when there are any.
 pub(crate) fn others_in_conflict(inspect: Option<&Value>, shown: usize) -> Option<String> {
     let n = mating_faces(inspect).iter().enumerate().filter(|(i, f)| *i != shown && f.conflicts > 0).count();
-    (n > 0).then(|| tr!("ui.end_plate.other_faces_in_conflict", n = &n.to_string()).to_string())
+    match n {
+        0 => None,
+        1 => Some(tr!("ui.end_plate.other_faces_in_conflict_one").to_string()),
+        n => Some(tr!("ui.end_plate.other_faces_in_conflict_other", n = &n.to_string()).to_string()),
+    }
 }
 
 /// The dimensions shown: over the Mating Surface, not the plate's hole size and slot (the

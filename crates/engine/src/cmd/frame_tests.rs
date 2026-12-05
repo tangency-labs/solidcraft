@@ -12306,7 +12306,13 @@ fn end_plate_mating_cuts_the_column_and_inspect_lists_its_kind() {
     let lost = before - measured(&mut s, "C").1;
     let want = 4.0 * PI * 11.0 * 11.0 * 12.0;
     assert!(rel(lost, want) < 1e-3, "{lost} vs {want}");
+    // Without a kind asked for, no kind's scan lines or clearances: the counts and verdicts only.
     let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    let k = &r["mating"][0];
+    assert!(k["lines"].as_array().unwrap().is_empty(), "{k}");
+    assert!(k["holes"].as_array().unwrap().iter().all(|h| h["state"] == "clear" && h["clearance"].is_null()), "{k}");
+    assert_eq!(k["conflicts"], 0, "{k}");
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id, "mating_kind": 0}));
     let kinds = r["mating"].as_array().unwrap();
     assert_eq!(kinds.len(), 1, "{r}");
     let k = &kinds[0];
@@ -12363,6 +12369,32 @@ fn end_plate_edits_keep_the_mating_surface() {
     assert_eq!(mating_of(&s, "Plates"), None);
 }
 
+/// Mating numbers that won't do never drop the holes silently: a size out of range is a warning
+/// line, an expression that won't evaluate (a deleted parameter) fails the connector.
+#[test]
+fn end_plate_mating_sizes_that_dont_evaluate_say_so() {
+    let (mut s, end) = beam_onto_column();
+    let id = run(&mut s, "frame.end_plate", mating_params(&end))["feature"].as_u64().unwrap();
+    let cut = measured(&mut s, "C").1;
+    run(&mut s, "timeline.edit", json!({"feature": "Plates", "set": {"mating.hole": "0 mm"}}));
+    let r = s.model.result(id).unwrap();
+    assert!(r.error.is_none(), "{:?}", r.error);
+    let warning = r.warning.clone().unwrap_or_default();
+    assert!(warning.contains("EP-1: the mating holes' sizes don't evaluate"), "{warning}");
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": "Plates"}));
+    let line = r["checks"].as_array().unwrap().iter().find(|c| c["text"].as_str().unwrap().starts_with("EP-1: the mating holes' sizes"));
+    assert_eq!(line.map(|c| (&c["level"], &c["mating"], c.get("kind"))), Some((&json!("warn"), &json!(true), None)), "{r}");
+    // Nothing is cut while it says so.
+    assert!(measured(&mut s, "C").1 > cut + 1.0, "no holes are cut");
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "22 mm"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Plates", "set": {"mating.hole": "D"}}));
+    assert!(s.model.result(id).unwrap().error.is_none());
+    s.doc_mut().params.retain(|p| p.name != "D");
+    s.refresh();
+    let error = s.model.result(id).unwrap().error.clone().unwrap_or_default();
+    assert!(error.contains('D'), "a deleted parameter fails the connector: {error:?}");
+}
+
 /// A design opened with the model its file keeps has no mating report until the connector
 /// evaluates again: inspect finds the mating faces anyway.
 #[test]
@@ -12400,6 +12432,18 @@ fn end_plate_face_and_mating_together_are_refused() {
         assert!(e.contains("a face plate or a mating surface, not both"), "{cmd}: {e}");
         assert_eq!(s.doc.to_json(), before, "{cmd}");
     }
+}
+
+/// A face plate with `"mating": null` (what the editor sends once Face Plate unticks the Mating
+/// Surface) is taken: a face plate, no Mating Surface.
+#[test]
+fn end_plate_face_plate_with_mating_null_is_accepted() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let face_plate = json!({"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 8});
+    run(&mut s, "frame.end_plate", json!({"faces": [top], "face_plate": face_plate, "mating": null, "name": "Plates"}));
+    assert_eq!(mating_of(&s, "Plates"), None);
+    assert!(rel(measured(&mut s, "EP-1.1 FP").1, 80.0 * 80.0 * 8.0) < 0.1, "the face plate is built");
 }
 
 /// Three ends of `EP-1` (Plates) on two tube posts, 12 thick with an M12 hole, the second plate
