@@ -1,13 +1,15 @@
 //! A chamfer's offsets on faces that bend in the section: the offsets `r_1`, `r_2`
-//! whose point has its feet at the asked setbacks measured along the faces' own curves.
+//! whose point has its feet at the asked setbacks, each the straight line from the edge to its
+//! foot on the face's own curve, in the plane square to the edge.
 //!
 //! [`ChamferDefinition::offsets`](crate::surface::procedural_blend::chamfer::ChamferDefinition)
 //! reads the sizes on two straight sections, so a face that bends in the plane square to the
 //! edge (a sphere meeting a cylinder, a cylinder meeting a plane along its axis) puts the
 //! feet of those offsets at the wrong distances. Here each support is the circle of its normal
 //! curvature at the edge, which is the section itself only where the section is a circle or a
-//! line (the caller decides that from the faces' kinds), a setback is the arc length along it
-//! from the edge, and an angle is the angle between the chamfer's line and the tangent of the face the
+//! line (the caller decides that from the faces' kinds), a setback is the straight distance from
+//! the edge to its foot on it (a chord of the circle: the foot is `2 asin(kappa d / 2) / kappa`
+//! of arc round from the edge), as a drawing dimensions it, and an angle is the angle between the chamfer's line and the tangent of the face the
 //! distance is on at that distance's foot. The feet are `F_i = C_i(d_i)` with the offsets'
 //! point `P = F_i + r_i m_i(d_i)`, `m_i` the circle's normal towards its centre; two
 //! equations for two offsets, solved exactly.
@@ -29,6 +31,9 @@ const OP: &str = "blend::chamfer_section";
 pub(crate) const STRAIGHT: f64 = 1e-12;
 
 type V = [f64; 2];
+
+/// Why a setback has no foot: the face's circle is not that far across.
+const LONGER_THAN_ACROSS: &str = "a setback is longer than the face's curve is across";
 
 fn invalid(why: &'static str) -> SolidError {
     SolidError::invalid_input(OP, why)
@@ -98,6 +103,18 @@ impl Support {
     fn inward(&self, s: f64) -> V {
         let a = self.kappa * s;
         add(scale(self.m, det::cos(a)), scale(self.t, -det::sin(a)))
+    }
+
+    /// The arc length along the face to the point the straight distance `d` from the edge (a
+    /// chord `d` of its circle), or `None` where the circle is not `d` across (`|kappa| d > 2`).
+    fn arc_at(&self, d: f64) -> Option<f64> {
+        let k = self.kappa;
+        if k.abs() < STRAIGHT {
+            return Some(d);
+        }
+        let half = 0.5 * k * d;
+        // at the diameter itself `half` may round a few ulps past 1
+        (half.abs() <= 1.0 + 4.0 * f64::EPSILON).then(|| 2.0 * det::asin(half.clamp(-1.0, 1.0)) / k)
     }
 
     /// The arc length of the point `p` on the face's circle (from the edge), or `None` where
@@ -194,10 +211,11 @@ fn ray_meets(b: &Support, from: V, dir: V) -> Option<f64> {
         .find_map(|l| b.arc_of(add(from, scale(dir, l))))
 }
 
-/// The chord between the feet of equal setbacks `d`.
-fn chord_at(a: &Support, b: &Support, d: f64) -> f64 {
-    let v = sub(b.point(d), a.point(d));
-    dot(v, v).sqrt()
+/// The chord between the feet of equal setbacks `d` (straight distances from the edge), or
+/// `None` where a face's circle is not `d` across.
+fn chord_at(a: &Support, b: &Support, d: f64) -> Option<f64> {
+    let v = sub(b.point(b.arc_at(d)?), a.point(a.arc_at(d)?));
+    Some(dot(v, v).sqrt())
 }
 
 /// The offsets of a chamfer of `size` between supports of wedge `wedge` (radians, in
@@ -217,42 +235,64 @@ pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<
     }
     let [a, b] = supports(wedge, kappa);
     let (fa, fb) = match size {
-        ChamferSize::Distances([da, db]) => (da, db),
+        ChamferSize::Distances([da, db]) => match (a.arc_at(da), b.arc_at(db)) {
+            (Some(fa), Some(fb)) => (fa, fb),
+            _ => return Ok(Section::NoChamfer(LONGER_THAN_ACROSS)),
+        },
         ChamferSize::DistanceAngle { distance, angle } => {
-            let from = a.point(distance);
-            let toward_edge = scale(a.tangent(distance), -det::cos(angle));
-            let up = scale(a.inward(distance), det::sin(angle));
+            let Some(fa) = a.arc_at(distance) else {
+                return Ok(Section::NoChamfer(LONGER_THAN_ACROSS));
+            };
+            let from = a.point(fa);
+            let toward_edge = scale(a.tangent(fa), -det::cos(angle));
+            let up = scale(a.inward(fa), det::sin(angle));
             let dir = add(toward_edge, up);
             let Some(db) = ray_meets(&b, from, dir) else {
                 return Ok(Section::NoChamfer(
                     "the chamfer's line does not meet the other face",
                 ));
             };
-            (distance, db)
+            (fa, db)
         }
         ChamferSize::Chord(c) => {
             // the chord grows from nothing with the equal setbacks: bracket, then bisect
-            let mut hi = c / (2.0 * det::sin(0.5 * wedge));
+            // no setback passes a curved face's diameter, 2 / |kappa|
+            let across = [a.kappa, b.kappa]
+                .iter()
+                .filter(|k| k.abs() >= STRAIGHT)
+                .map(|k| 2.0 / k.abs())
+                .fold(f64::INFINITY, f64::min);
+            let mut hi = (c / (2.0 * det::sin(0.5 * wedge))).min(across);
             let mut grown = 0;
-            while chord_at(&a, &b, hi) < c {
-                hi *= 2.0;
-                grown += 1;
-                if grown > 60 || !hi.is_finite() {
-                    return Ok(Section::NoChamfer(
-                        "the chamfer's chord does not fit the faces",
-                    ));
+            loop {
+                match chord_at(&a, &b, hi) {
+                    Some(x) if x >= c => break,
+                    Some(_) if hi < across && grown < 60 && (2.0 * hi).is_finite() => {
+                        hi = (2.0 * hi).min(across);
+                        grown += 1;
+                    }
+                    _ => {
+                        return Ok(Section::NoChamfer(
+                            "the chamfer's chord does not fit the faces",
+                        ));
+                    }
                 }
             }
             let mut lo = 0.0;
             for _ in 0..200 {
                 let mid = 0.5 * (lo + hi);
-                if chord_at(&a, &b, mid) < c {
+                // up to `hi` every setback has its feet, and the chord grows with it there
+                if chord_at(&a, &b, mid).is_some_and(|x| x < c) {
                     lo = mid;
                 } else {
                     hi = mid;
                 }
             }
-            (0.5 * (lo + hi), 0.5 * (lo + hi))
+            let d = 0.5 * (lo + hi);
+            match (a.arc_at(d), b.arc_at(d)) {
+                (Some(fa), Some(fb)) => (fa, fb),
+                _ => return Ok(Section::NoChamfer(LONGER_THAN_ACROSS)),
+            }
         }
     };
     if !(fa.is_finite() && fb.is_finite() && fa > 0.0 && fb > 0.0) {
@@ -295,15 +335,20 @@ mod tests {
         assert!(close(q1, (d2 - c) / s) && close(q2, (1.0 - d2 * c) / s));
     }
 
+    /// The feet are the asked straight distance from the edge: on the sphere's circle r 3 the
+    /// chord 0.3 from the edge is `2 x 3 asin(0.3 / 6)` of arc round it.
     #[test]
-    fn a_sphere_s_feet_are_at_the_asked_arc() {
+    fn a_sphere_s_feet_are_the_asked_distance_from_the_edge() {
         // a cylinder r 2 with a spherical end r 3: they meet at 131.81 degrees inside
         let w = 2.3;
         let kappa = [0.0, 1.0 / 3.0];
         let [ra, rb] = fits(w, kappa, ChamferSize::Distances([0.3, 0.3]));
         let [a, b] = supports(w, kappa);
+        let on_sphere = 6.0 * det::asin(0.3 / 6.0);
+        let foot = b.point(on_sphere);
+        assert!(close(dot(foot, foot).sqrt(), 0.3));
         let pa = add(a.point(0.3), scale(a.inward(0.3), ra));
-        let pb = add(b.point(0.3), scale(b.inward(0.3), rb));
+        let pb = add(foot, scale(b.inward(on_sphere), rb));
         assert!(close(pa[0], pb[0]) && close(pa[1], pb[1]));
     }
 

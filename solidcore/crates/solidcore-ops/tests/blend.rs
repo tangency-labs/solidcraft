@@ -7494,9 +7494,9 @@ fn both_flat_face_loops_of_a_notched_half_torus_round() {
 /// The round is fixed by where the circle's and the line's offsets by `r` meet, the centre
 /// (x, r) with |x - a| = sqrt((b - r)^2 - r^2): the circle about it.
 ///
-/// The chamfer's distance is measured along each face: `r` along the line from the
-/// rim, to `(rim - side r, 0)`, and `r` of arc round the tube's circle, a turn of `r / b`, to
-/// `(a + side b cos(r / b), b sin(r / b))`. The chamfer joins the two feet, a straight line
+/// The chamfer's distance is measured on each face, as the straight line from the rim to its
+/// foot: `r` along the line from the rim, to `(rim - side r, 0)`, and the chord `r` round the
+/// tube's circle, a turn of `t = 2 asin(r / 2b)`, to `(a + side b cos t, b sin t)`. The chamfer joins the two feet, a straight line
 /// in the meridian.
 ///
 /// By Pappus, the volume is 2 pi times the first moment about the axis of the region between
@@ -7504,7 +7504,7 @@ fn both_flat_face_loops_of_a_notched_half_torus_round() {
 /// the square roots' ends smoothly).
 fn half_torus_rim_blend_takes(a: f64, b: f64, r: f64, side: f64, chamfer: bool) -> f64 {
     let x = a + side * (det::powi(b - r, 2) - r * r).sqrt();
-    let turn = r / b;
+    let turn = 2.0 * det::asin(r / (2.0 * b));
     let (start, foot) = if chamfer {
         (
             a + side * b - side * r,
@@ -9314,16 +9314,16 @@ fn a_round_where_a_sphere_meets_a_face_through_its_poles_builds() {
 }
 
 /// What a chamfer `d` of the rim of a sphere of radius `r` centred on a plate's face adds as a
-/// nub (or takes off as a socket), measured along both faces, by Pappus about the axis square
-/// to the face. In a half-plane through that axis (rho along the face, the edge at
-/// E = (r, 0)) the chamfer's line runs from F1 = (r + d, 0) on the face to F2 = (r cos t,
-/// r sin t), t = d / r round the sphere; the section is the triangle E F1 F2 less the circle's
+/// nub (or takes off as a socket), each foot the straight distance `d` from the edge, by Pappus
+/// about the axis square to the face. In a half-plane through that axis (rho along the face,
+/// the edge at E = (r, 0)) the chamfer's line runs from F1 = (r + d, 0) on the face to F2 =
+/// (r cos t, r sin t), the chord `d` from E round the sphere, t = 2 asin(d / 2r); the section is the triangle E F1 F2 less the circle's
 /// segment between E and F2, which the sphere already holds. Its moment about the axis is the
 /// triangle's area times its centroid's rho, (r + r + d + r cos t) / 3, less the segment's,
 /// the sector's r^3 sin t / 3 less the triangle O E F2's (r^2 sin t / 2) (r + r cos t) / 3:
 /// r^3 sin t (1 - cos t) / 6. A socket mirrors the section across the face.
 fn sphere_on_plane_chamfer(r: f64, d: f64) -> f64 {
-    let t = d / r;
+    let t = 2.0 * det::asin(d / (2.0 * r));
     let (s, c) = det::sin_cos(t);
     let triangle = 0.5 * d * r * s * (2.0 * r + d + r * c) / 3.0;
     let segment = r * r * r * s * (1.0 - c) / 6.0;
@@ -9333,8 +9333,8 @@ fn sphere_on_plane_chamfer(r: f64, d: f64) -> f64 {
 /// A chamfer of a sphere's rim where the sphere is centred on a plate's face through its
 /// poles (square to x or y), as a nub and as a socket: the rim is split at the poles, so every
 /// edge of it ends at one, where the sphere's parameters pinch and the edge's binormal on the
-/// sphere is found by stepping off the vertex. Its chamfer is still measured along the faces
-/// (the face square to the sphere's turn about the face's normal, an exact section) and builds
+/// sphere is found by stepping off the vertex. Its chamfer is still measured on the faces' own
+/// curves (the face square to the sphere's turn about the face's normal, an exact section) and builds
 /// one valid solid that adds or takes off the closed form ([`sphere_on_plane_chamfer`]) of the
 /// whole rim, which no end of an edge at a pole changes.
 #[test]
@@ -9860,14 +9860,14 @@ fn capsule_section(plane: f64, round: f64, ball: bool) -> (f64, f64) {
     (area, moment)
 }
 
-/// [`capsule_section`] for a chamfer whose distances are measured along the faces:
-/// `on_plane` along the cut face from the edge (5, 0), to the foot (`5 - on_plane`, 0), and
-/// `on_arc` of arc round the circle of radius 5, a turn `th = on_arc / 5`, to the foot
-/// 5 (cos th, sin th). The chamfer takes the triangle of the edge and the two feet, with the
+/// [`capsule_section`] for a chamfer whose distances are measured on the faces, each the
+/// straight line from the edge to its foot: `on_plane` along the cut face from the edge (5, 0),
+/// to the foot (`5 - on_plane`, 0), and the chord `on_arc` round the circle of radius 5, a turn
+/// `th = 2 asin(on_arc / 10)`, to the foot 5 (cos th, sin th). The chamfer takes the triangle of the edge and the two feet, with the
 /// circle's segment between angles 0 and `th`: its area, and its first moment about x = 0.
 fn capsule_chamfer_section(on_plane: f64, on_arc: f64) -> (f64, f64) {
     let r = 5.0_f64;
-    let th = on_arc / r;
+    let th = 2.0 * det::asin(on_arc / (2.0 * r));
     let t = th;
     let sa = 0.5 * r * r * (t - det::sin(t));
     let d = 4.0 * r * det::powi(det::sin(0.5 * t), 3) / (3.0 * (t - det::sin(t)));
@@ -9891,8 +9891,8 @@ const HALF_CAPSULE: f64 = 0.5 * PI * 25.0 * 10.0 + 2.0 * PI * 125.0 / 3.0;
 /// arc that holds the pole bounds no cosine however often it is halved: the bound was a half
 /// turn, and a chamfer at a wedge of pi has no definition. A sphere's normal is now enclosed
 /// by its definition, `S - c`, and every arc is bounded at a right angle. At that wedge the
-/// first size is the setback along the cut face and the second is arc length round the curved
-/// faces. The chamfer takes off the section of [`capsule_chamfer_section`] along the two
+/// first size is the setback along the cut face and the second the chord from the edge round
+/// the curved faces. The chamfer takes off the section of [`capsule_chamfer_section`] along the two
 /// lines (10 each) and, by Pappus, turned through pi about each sphere's centre.
 #[test]
 fn an_unequal_chamfer_of_a_half_capsule_s_outline_is_measured_at_a_right_angle() {
@@ -10383,8 +10383,8 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
 /// the pole, where the longitude is undetermined, and found none. The step is now taken in
 /// 3D. Each end is the section in the plane through the pole square to the edge, so the blend
 /// takes off [`capsule_section`] along the line (10) and, by Pappus, turned through pi/2 about
-/// each sphere's centre. An equal chamfer of 1 is 1 along the cut face and 1 of arc round the
-/// circle ([`capsule_chamfer_section`]).
+/// each sphere's centre. An equal chamfer of 1 is 1 along the cut face and the chord 1 round
+/// the circle ([`capsule_chamfer_section`]).
 #[test]
 fn a_chamfer_or_round_of_a_half_capsule_s_outline_from_pole_to_pole_builds() {
     all_fixes();
@@ -10419,21 +10419,22 @@ fn a_chamfer_or_round_of_a_half_capsule_s_outline_from_pole_to_pole_builds() {
 /// sphere of radius 15 about the origin cut by the coaxial cylinder of radius 10 (z axis), so
 /// the cylinder wall runs to the circle at radius 10, height h = sqrt(125), and a spherical
 /// cap rises from it to the pole (0, 0, 15). The chamfer of 2 is 2 along the cylinder's
-/// generator and 2 of arc along the sphere's meridian, joined by a straight line.
+/// generator and the chord 2 on the sphere's meridian, each the straight line from the edge to
+/// its foot, joined by a straight line.
 ///
 /// In the half plane (rho, z) the edge is E = (10, h). The sphere's meridian leaves it at
-/// angle a = asin(10/15) from the axis, so the foot on the sphere is B at angle b = a - d/15:
-/// (15 sin b, 15 cos b); the foot on the cylinder is A = (10, h - d). What is taken off is the
-/// triangle A E B and the circular segment between the chord E B and the arc (radius 15,
-/// angle t = d/15: area (R^2 / 2)(t - sin t), centroid at 4 R sin^3(t/2) / (3 (t - sin t))
+/// angle a = asin(10/15) from the axis, so the foot on the sphere is B at angle
+/// b = a - 2 asin(d / 30): (15 sin b, 15 cos b); the foot on the cylinder is A = (10, h - d).
+/// What is taken off is the triangle A E B and the circular segment between the chord E B and
+/// the arc (radius 15, angle t = 2 asin(d / 30): area (R^2 / 2)(t - sin t), centroid at 4 R sin^3(t/2) / (3 (t - sin t))
 /// from the centre along the bisector, angle (a + b) / 2). By Pappus, the volume is 2 pi
 /// times the first moments about the axis. The body less that is the cylinder wall
 /// (pi 100 2h) and two caps (pi H^2 (3 R - H) / 3, H = 15 - h).
 ///
 /// The old definition took the chamfer from offsets: the point c = (10 - d, z) with
 /// |c| = 15 - d, so z = sqrt(169 - 64) = 10.247 and the feet (10, z) on the cylinder (0.933
-/// down the wall, not 2) and 15 c / |c| on the sphere. Its volume differs from the along-the-
-/// face one by far more than the 1e-9 tolerance (checked below, from the same section).
+/// down the wall, not 2) and 15 c / |c| on the sphere. Its volume differs from the one measured
+/// on the faces by far more than the 1e-9 tolerance (checked below, from the same section).
 #[test]
 fn a_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_along_both_faces() {
     use solidcore_ops::boolean::boolean;
@@ -10454,7 +10455,7 @@ fn a_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_along_both_faces() {
     };
     let cap = |height: f64| PI * height * height * (3.0 * r - height) / 3.0;
     let whole = PI * rho * rho * 2.0 * h + 2.0 * cap(r - h);
-    let along = taken(h - d, a - d / r);
+    let along = taken(h - d, a - 2.0 * det::asin(d / (2.0 * r)));
     let c = (rho - d, ((r - d) * (r - d) - (rho - d) * (rho - d)).sqrt());
     let offsets = taken(c.1, det::atan2(c.0, c.1));
     assert!(
@@ -15344,20 +15345,21 @@ fn split_disc_rim_chamfered(both: bool) -> Body {
 /// cones' surfaces continued and takes off what the body holds of it. A cone end face is cut
 /// as a planar one is, rather than refused as larger than its faces allow at the largest size
 /// whose rail ends on the cone (0.98). Narrower, the blend ends on the cones, across their
-/// seams at x = 25. Both blends roll on the plane and the cylinder at the edge: the spine at
-/// `d` from both, the rails its feet; a chamfer cuts the chord between them, a round the arc
-/// about it. What each takes off, slice by slice through the cones, is the closed form below,
+/// seams at x = 25. The round rolls on the plane and the cylinder at the edge: the spine at
+/// `d` from both, the rails its feet, the arc about it. The chamfer's feet are the straight
+/// distance `d` from the edge on each face, `(25 - d, 0)` on the plane and the chord `d` round
+/// the cylinder, a turn of `2 asin(d / 50)`; it cuts the chord between them. What each takes off, slice by slice through the cones, is the closed form below,
 /// the same on both edges.
 #[test]
 fn a_split_disc_edge_blend_runs_past_the_rim_cones_at_its_ends() {
     all_fixes();
     for x in [-25.0, 25.0] {
         for (both, kind, d, removed) in [
-            (false, Blend::Chamfer, 0.4, 0.750_734_155_6),
-            (true, Blend::Chamfer, 0.4, 0.679_610_555_9),
-            (false, Blend::Chamfer, 0.5, 1.185_465_532_9),
-            (false, Blend::Chamfer, 2.0, 22.110_017_334_1),
-            (true, Blend::Chamfer, 2.0, 21.190_304_232_3),
+            (false, Blend::Chamfer, 0.4, 0.732_605_918_7),
+            (true, Blend::Chamfer, 0.4, 0.663_104_063_5),
+            (false, Blend::Chamfer, 0.5, 1.149_630_105_2),
+            (false, Blend::Chamfer, 2.0, 19.412_855_411_6),
+            (true, Blend::Chamfer, 2.0, 18.574_922_451_9),
             (true, Blend::Round, 0.4, 0.288_027_579_4),
             (false, Blend::Round, 0.5, 0.504_564_681_1),
             (false, Blend::Round, 2.0, 9.243_631_012_4),

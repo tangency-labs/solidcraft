@@ -2037,19 +2037,20 @@ mod tests {
     /// The pick on the boss's concave base edge of [`boss_on_rounded_plate`].
     const BOSS_EDGE: Vec3 = Vec3::new(26.796894836538296, -10.5, -12.0);
 
-    /// The chamfer `d` of the boss's base edge on the rounded plate, measured along each face
-    /// `d` along the plate's front face (the plane y = -10.5) and `d` of arc round the
-    /// boss's circle. Its contact on the plane `p` and on the boss's circle `q` (in xy), and the
+    /// The chamfer `d` of the boss's base edge on the rounded plate, each foot the straight
+    /// distance `d` from the edge: `d` along the plate's front face (the plane y = -10.5) and the
+    /// chord `d` round the boss's circle. Its contact on the plane `p` and on the boss's circle `q` (in xy), and the
     /// area of its section between the plane, the chamfer's line from `p` to `q` and the circle.
     fn boss_chamfer_section(d: f64) -> ((f64, f64), (f64, f64), f64) {
         boss_chamfer_sides_section(d, d)
     }
 
     /// [`boss_chamfer_section`] of the two-distance chamfer `plate` along the plate's front face
-    /// and `boss` of arc along the boss's circle: the foot on the plane is `plate` from the edge
-    /// along it, the foot on the circle a turn of `boss / radius` from the edge.
+    /// and `boss` on the boss's circle: the foot on the plane is `plate` from the edge along it,
+    /// the foot on the circle the chord `boss` from the edge, a turn of `2 asin(boss / 2 radius)`.
     fn boss_chamfer_sides_section(plate: f64, boss: f64) -> ((f64, f64), (f64, f64), f64) {
-        boss_section_by_turn(plate, boss / 12.90348790056394)
+        let radius = 12.90348790056394_f64;
+        boss_section_by_turn(plate, 2.0 * (boss / (2.0 * radius)).asin())
     }
 
     /// The section of the chamfer with `plate` along the plane and the circle's foot a `turn` (radians) from the edge.
@@ -2394,16 +2395,18 @@ mod tests {
     }
 
     /// The boss curves away behind the line of its base edge: its circle is back at the edge's x
-    /// (26.797) 7.08 in front of the plate. A chamfer whose contact on the boss lies past there
-    /// (equal distances from 12.92 on) stands over the boss there, not over the plate's face,
-    /// and is whole there all the same: chamfered 13, 14 and 16 its material is its section over
-    /// the boss's 24 mm less the part past the corner's arc, its contact line on the boss runs
-    /// the boss's height, and it is one face.
+    /// (26.797) 7.08 in front of the plate, the chord 7.08 from the edge. A chamfer whose contact
+    /// on the boss lies past there (equal distances from 7.08 on) stands over the boss there, not
+    /// over the plate's face, and is whole there all the same: chamfered 13, 14 and 14.5 its
+    /// material is its section over the boss's 24 mm less the part past the corner's arc, its
+    /// contact line on the boss runs the boss's height, and it is one face. (From 14.91 on, the
+    /// line from the foot on the plate to the foot on the boss meets the boss before its foot, and
+    /// the section is no longer the triangle less the boss's segment.)
     #[test]
     fn a_concave_chamfer_is_whole_where_it_stands_over_the_boss() {
         let body = boss_on_rounded_plate();
         let before = crate::measure(&body).unwrap().volume;
-        for d in [13.0, 14.0, 16.0] {
+        for d in [13.0, 14.0, 14.5] {
             assert!(matches!(chamfer(&body, &[BOSS_EDGE], d), Err(KernelError::TooLarge(_))), "SMLib refuses {d}");
             let out = chamfer_carrying_face(&body, &[BOSS_EDGE], d).unwrap_or_else(|e| panic!("{d}: {e}"));
             let (p, q, area) = boss_chamfer_section(d);
@@ -2716,7 +2719,7 @@ mod tests {
         assert!(m.centroid.x.abs() < 1e-9, "asymmetric chamfer: centroid {:?}", m.centroid);
     }
 
-    /// With 5 of arc round the boss, 5.70 along the plate is the largest that fits the plate's face
+    /// With 5 round the boss, 5.70 along the plate is the largest that fits the plate's face
     /// (its contact at x 32.497, the face ending 5.7031 from the edge) and is SMLib's body; 5.72
     /// SMLib fails as an operation and 5.75 it refuses as too large. Carried on they build, and the chamfer grows with its first distance
     /// through there, its material the section less the part past the arc.
@@ -2742,7 +2745,7 @@ mod tests {
     }
 
     /// A two-distance chamfer whose contact on the boss lies behind the line of the edge stands
-    /// over the boss there and is whole: 10 and 12, 11 and 13, 12 and 14 (plate and arc round the boss) run
+    /// over the boss there and is whole: 10 and 12, 11 and 13, 12 and 14 (plate and boss) run
     /// past the plate's face, and carried on each is its section over the boss's 24 mm less the
     /// part past the corner's arc, its contact line on the boss runs the boss's height, and it
     /// is one face. 5.5 and 12 fits the plate's face and stands over the boss too: SMLib builds
@@ -2767,17 +2770,33 @@ mod tests {
         };
         assert!(chamfer_sides(&body, &[BOSS_EDGE], 5.5, ChamferSide::Distance(12.0), false).is_ok(), "SMLib builds 5.5 and 12");
         let fits = added(5.5, 12.0);
-        // 6 and 12, which SMLib failed inside the blend while the sizes were offsets, builds
-        // measured along the faces, to the same closed form.
-        // 6 and 12, which SMLib failed inside the blend (status 1001) while the sizes were
-        // offsets, is refused as too large now that they are measured along the faces, plain and
-        // carried on. 5 and 16 is the two-sided chamfer that still fails inside the blend
+        // 6 and 12 SMLib refuses as too large (its foot on the plate is past the face's 5.7031).
+        // Carried on it builds, and its line from the foot on the plate to the chord 12 round the
+        // boss meets the boss first at t = 0.883 of the way: what it adds is the triangle of the
+        // edge, the foot on the plate and that meeting, less the boss's segment up to it (the boss
+        // is kept whole), over the 24 mm less the part past the corner's arc. 5.5 and 12, whose
+        // line also meets the boss first, SMLib builds to its feet instead, taking off the sliver
+        // of the boss past the chamfer's face (`fits` above). 5 and 16 is the two-sided chamfer
+        // that still fails inside the blend
         // (`a_two_sided_chamfer_that_is_not_carried_on_keeps_smlibs_error`).
         assert!(matches!(chamfer_sides(&body, &[BOSS_EDGE], 6.0, ChamferSide::Distance(12.0), false), Err(KernelError::TooLarge(_))), "6 and 12");
-        assert!(
-            matches!(chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 6.0, ChamferSide::Distance(12.0), false), Err(KernelError::TooLarge(_))),
-            "6 and 12 carried on"
-        );
+        {
+            let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 6.0, ChamferSide::Distance(12.0), false).unwrap();
+            let (p, q, _) = boss_chamfer_sides_section(6.0, 12.0);
+            // |p + t (q - p) - c| = big, the nearer root
+            let (cx, cy, big) = (14.388009991673611, -14.038301415494109, 12.90348790056394);
+            let (dx, dy, fx, fy) = (q.0 - p.0, q.1 - p.1, p.0 - cx, p.1 - cy);
+            let (a, b, c) = (dx * dx + dy * dy, 2.0 * (fx * dx + fy * dy), fx * fx + fy * fy - big * big);
+            let t = (-b - (b * b - 4.0 * a * c).sqrt()) / (2.0 * a);
+            let meet = (p.0 + t * dx, p.1 + t * dy);
+            let ex = cx + (big * big - (-10.5 - cy).powi(2)).sqrt();
+            let turn = (-10.5 - cy).atan2(ex - cx) - (meet.1 - cy).atan2(meet.0 - cx);
+            let (_, _, area) = boss_section_by_turn(6.0, turn);
+            let want = 24.0 * area - past_corner_arc(p, meet);
+            let m = crate::measure(&out).unwrap();
+            assert!(t < 1.0 && m.shells == 1 && out.validity().is_empty(), "6 and 12 carried on: t {t}");
+            assert!((m.volume - before - want).abs() < 1e-4, "6 and 12 carried on: added {} of {want}", m.volume - before);
+        }
         for (d1, d2) in [(10.0, 12.0), (11.0, 13.0), (12.0, 14.0)] {
             assert!(
                 matches!(chamfer_sides(&body, &[BOSS_EDGE], d1, ChamferSide::Distance(d2), false), Err(KernelError::TooLarge(_))),
@@ -2933,7 +2952,7 @@ mod tests {
     }
 
     /// What carrying the face on does not build keeps SMLib's own error: 5 along the plate with
-    /// 16 of arc round the boss, whose contact on the plate fits its face (x 31.797). SMLib fails it for
+    /// 16 round the boss, whose contact on the plate fits its face (x 31.797). SMLib fails it for
     /// the boss's side, which carrying the plate's face on does not change.
     #[test]
     fn a_two_sided_chamfer_that_is_not_carried_on_keeps_smlibs_error() {
@@ -4274,16 +4293,17 @@ mod tests {
         crate::measure(&sphere_ended_pin()).unwrap().volume - crate::measure(out).unwrap().volume
     }
 
-    /// Equal distances on a cylinder meeting a sphere are measured along each face's own curve:
-    /// 0.3 along the cylinder and 0.3 along the sphere's arc, 0.4314074 off the pin
-    /// (the closed form), where the planar offsets took 0.5731503. 0.1 takes 0.0472649.
+    /// Equal distances on a cylinder meeting a sphere are measured on each face's own curve, as
+    /// the straight line from the edge to the foot: 0.3 along the cylinder and the chord 0.3 on
+    /// the sphere (a turn of 2 asin(0.3 / 6) about its centre), 0.4315941 off the pin (the closed
+    /// form), where the planar offsets took 0.5731503. 0.1 takes 0.0472672.
     #[test]
     fn an_equal_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_along_both_faces() {
         let pin = sphere_ended_pin();
         let end = 2.0 + 5.0_f64.sqrt();
         for d in [0.3, 0.1] {
             let foot = |on_sphere: f64| {
-                let a = 2.0_f64.atan2(5.0_f64.sqrt()) - on_sphere / 3.0;
+                let a = 2.0_f64.atan2(5.0_f64.sqrt()) - 2.0 * (on_sphere / 6.0).asin();
                 [2.0 + 3.0 * a.cos(), 3.0 * a.sin()]
             };
             let want = pin_removed([end - d, 2.0], foot(d));
@@ -4293,16 +4313,16 @@ mod tests {
             assert!(out.validity().is_empty(), "{:?}", out.validity());
         }
         let want = pin_removed([end - 0.3, 2.0], {
-            let a = 2.0_f64.atan2(5.0_f64.sqrt()) - 0.1;
+            let a = 2.0_f64.atan2(5.0_f64.sqrt()) - 2.0 * 0.05_f64.asin();
             [2.0 + 3.0 * a.cos(), 3.0 * a.sin()]
         });
-        assert!((want - 0.4314074).abs() < 1e-6, "{want}");
+        assert!((want - 0.4315941).abs() < 1e-6, "{want}");
     }
 
     /// A distance and an angle with the distance along the cylinder (0.3, line at 30 degrees to
     /// it, which meets the sphere at x = 4.4824) takes 0.5839245 off the pin, whichever way the
-    /// sides are flipped to put the distance there; the distance along the sphere's arc
-    /// with the angle to the sphere's tangent there takes what its own section does.
+    /// sides are flipped to put the distance there; the distance on the sphere (the chord 0.3
+    /// from the edge) with the angle to the sphere's tangent there takes what its own section does.
     #[test]
     fn a_distance_and_angle_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_on_the_faces() {
         let pin = sphere_ended_pin();
@@ -4310,9 +4330,10 @@ mod tests {
         let angle = 30.0_f64.to_radians();
         let on_cylinder = pin_removed([end - 0.3, 2.0], sphere_foot_of_slope(end - 0.3, angle));
         assert!((on_cylinder - 0.5839245).abs() < 1e-6, "{on_cylinder}");
-        // distance on the sphere: the foot is 0.3 of arc round from the edge; the line leaves
-        // its tangent there at 30 degrees, back towards the cylinder's r = 2
-        let a = 2.0_f64.atan2(5.0_f64.sqrt()) - 0.1;
+        // distance on the sphere: the foot is the chord 0.3 from the edge, a turn of
+        // 2 asin(0.3 / 6); the line leaves its tangent there at 30 degrees, back towards the
+        // cylinder's r = 2
+        let a = 2.0_f64.atan2(5.0_f64.sqrt()) - 2.0 * 0.05_f64.asin();
         let foot = [2.0 + 3.0 * a.cos(), 3.0 * a.sin()];
         // its line leaves the tangent back towards the edge, turned in by the angle: direction
         // (-sin(a + angle), cos(a + angle)) from the foot, up to the cylinder's r = 2
@@ -4335,7 +4356,7 @@ mod tests {
         );
     }
 
-    /// A distance along the sphere's arc with a shallow angle to it (0.3 at 5 degrees, 1 at 5
+    /// A distance on the sphere with a shallow angle to it (0.3 at 5 degrees, 1 at 5
     /// and at 15 degrees): measured on the faces' curves, its offsets make no chamfer the edge's
     /// definition can hold (the setbacks they stand for fold at this wedge). So its sizes are
     /// read on the straight section, as they were before the curves were measured, and it
@@ -4354,13 +4375,13 @@ mod tests {
     }
 
     /// The same two distances asked of the two faces unequal (0.3 on the cylinder, 0.2 on the
-    /// sphere's arc), both ways round.
+    /// sphere, each the straight line from the edge to its foot), both ways round.
     #[test]
     fn a_two_distance_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_on_the_faces() {
         let pin = sphere_ended_pin();
         let end = 2.0 + 5.0_f64.sqrt();
         let foot = |on_sphere: f64| {
-            let a = 2.0_f64.atan2(5.0_f64.sqrt()) - on_sphere / 3.0;
+            let a = 2.0_f64.atan2(5.0_f64.sqrt()) - 2.0 * (on_sphere / 6.0).asin();
             [2.0 + 3.0 * a.cos(), 3.0 * a.sin()]
         };
         let want = pin_removed([end - 0.3, 2.0], foot(0.2));
@@ -4378,8 +4399,8 @@ mod tests {
     }
 
     /// A sphere of radius 3 cut flat at z = 2 (revolved about z), the rim of the flat on the
-    /// sphere chamfered by equal distances: 0.3 along the plane and 0.3 along the
-    /// sphere's arc. The section is the plane's foot, the sphere's foot and the arc between
+    /// sphere chamfered by equal distances: 0.3 along the plane and the chord 0.3 on the sphere
+    /// (a turn of 2 asin(0.3 / 6) about its centre). The section is the plane's foot, the sphere's foot and the arc between
     /// the sphere's foot and the rim, `pi` times the integral of `r^2 dz` round it.
     #[test]
     fn an_equal_chamfer_of_a_plane_meeting_a_sphere_is_measured_along_both_faces() {
@@ -4394,14 +4415,15 @@ mod tests {
         let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
         let body = crate::revolve_whole(&Plane::XZ, &[region], Vec2::ZERO, Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().pop().unwrap();
         for d in [0.3, 0.1] {
-            let a = top - d / 3.0;
+            let turn = 2.0 * (d / 6.0_f64).asin();
+            let a = top - turn;
             let foot = [3.0 * a.cos(), 3.0 * a.sin()];
             let chord = (rim - d, 2.0);
             let straight = (chord.0 * chord.0 + chord.0 * foot[0] + foot[0] * foot[0]) / 3.0 * (foot[1] - 2.0);
             let n = 200_000;
             let mut arc = 0.0;
             for i in 0..n {
-                let (a0, a1) = (a + d / 3.0 * i as f64 / n as f64, a + d / 3.0 * (i + 1) as f64 / n as f64);
+                let (a0, a1) = (a + turn * i as f64 / n as f64, a + turn * (i + 1) as f64 / n as f64);
                 let am = 0.5 * (a0 + a1);
                 let r2 = |q: f64| 9.0 * q.cos() * q.cos();
                 let z = |q: f64| 3.0 * q.sin();
@@ -4415,9 +4437,10 @@ mod tests {
     }
 
     /// The lens where two balls overlap (radius 3 about the origin, radius 2.5 about (4, 0, 0),
-    /// turned about the x axis), its rim chamfered by equal distances along both spheres' arcs
-    /// The section is the rim `E`, the arc on each sphere to its foot (angles
-    /// `phi - d / R` and `phi + d / R` about the centres), and the chord between the feet:
+    /// turned about the x axis), its rim chamfered by equal distances on both spheres, each the
+    /// chord `d` from the rim. The section is the rim `E`, the arc on each sphere to its foot
+    /// (angles `phi - 2 asin(d / 2R)` and `phi + 2 asin(d / 2R)` about the centres), and the
+    /// chord between the feet:
     /// `pi` times the integral of `r^2 dx` round it is what the chamfer takes off.
     #[test]
     fn an_equal_chamfer_of_a_sphere_meeting_a_sphere_is_measured_along_both_faces() {
@@ -4455,7 +4478,7 @@ mod tests {
             sum
         };
         for d in [0.3, 0.1] {
-            let (a1, a2) = (phi1 - d / r1, phi2 + d / r2);
+            let (a1, a2) = (phi1 - 2.0 * (d / (2.0 * r1)).asin(), phi2 + 2.0 * (d / (2.0 * r2)).asin());
             let f1 = [r1 * a1.cos(), r1 * a1.sin()];
             let f2 = [gap + r2 * a2.cos(), r2 * a2.sin()];
             let chord = (f1[1] * f1[1] + f1[1] * f2[1] + f2[1] * f2[1]) / 3.0 * (f2[0] - f1[0]);

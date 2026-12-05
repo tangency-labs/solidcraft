@@ -1,10 +1,10 @@
 {
  "sources": [],
- "what": "the concave edge where a pipe dips into a plate chamfered 2: the chord between the lines 2 from the edge along the plane and along the pipe",
+ "what": "the concave edge where a pipe dips into a plate chamfered 2: the chord between the lines 2 in a straight line from the edge on the plane and on the pipe",
  "source": "analytic",
- "method": "plate 60x40x10 (z 0..10) joined to a pipe R10 along x (0..60) whose axis is at (y, z) = (20, 16): the pipe dips 4 into the plate and leaves it along y = 20 +- 8, z = 10, the edges ending on the planar faces x = 0 and 60. V0 = 24000 + 60 (100 pi - (100 acos 0.6 - 48)) = 40165.7846. The concave edge E = (y, z) = (28, 10): the chamfer 2 runs 2 along each face from it, to F1 = (30, 10) on the plate and, along the pipe's arc (2 / 10 = 0.2 rad from E at atan2(-6, 8)), to F2 = (20 + 10 cos(atan2(-6, 8) + 0.2), 16 + 10 sin(atan2(-6, 8) + 0.2)) = (29.032549, 11.708955). The chord F1 F2 adds the triangle E F1 F2, (F2z - 10) = 1.708955, less the circular segment between the chord E F2 and the arc, 50 (0.2 - sin 0.2) = 0.066533: 1.642422, so V = 40165.7846 + 60 * 1.642422 = 40264.3299. Both seams G0.",
+ "method": "plate 60x40x10 (z 0..10) joined to a pipe R10 along x (0..60) whose axis is at (y, z) = (20, 16): the pipe dips 4 into the plate and leaves it along y = 20 +- 8, z = 10, the edges ending on the planar faces x = 0 and 60. V0 = 24000 + 60 (100 pi - (100 acos 0.6 - 48)) = 40165.7846. The concave edge E = (y, z) = (28, 10): the chamfer 2 has each foot the straight distance 2 from it, F1 = (30, 10) on the plate and, the chord 2 round the pipe (a turn of 2 asin(2 / 20) = 0.200335 rad from E at atan2(-6, 8)), F2 = (20 + 10 cos(atan2(-6, 8) + 0.200335), 16 + 10 sin(atan2(-6, 8) + 0.200335)) = (29.033985, 11.711980). The chord F1 F2 adds the triangle E F1 F2, (F2z - 10) = 1.711980, less the circular segment between the chord E F2 and the arc, 50 (0.200335 - sin 0.200335) = 0.066868: 1.645112, so V = 40165.7846 + 60 * 1.645112 = 40264.4913. Both seams G0.",
  "body_count": 1,
- "volume_mm3": 40264.3299166731,
+ "volume_mm3": 40264.4913427859,
  "continuity": {
   "order": "g0",
   "exact": true
