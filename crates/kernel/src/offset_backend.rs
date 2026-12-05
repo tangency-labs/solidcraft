@@ -52,7 +52,7 @@ fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
              which the {op} does not build; move the feature clear of the edge"
         )),
         // solidcore's one construction: a face curves tighter than the wall is thick.
-        SmError::WallFolds { largest } => KernelError::WallFolds { op: op.to_string(), largest },
+        SmError::WallFolds { largest, at } => KernelError::WallFolds { op: op.to_string(), largest, at },
         // A face the drafted face runs into without meeting it, a hole's wall near the side
         // (#19686): the draft trims only the faces around the drafted one.
         SmError::DraftCutsThrough { at: [x, y, z], depth } => KernelError::Invalid(format!(
@@ -220,8 +220,13 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
         Err(first) => {
             let code = crate::failure::code_for(&first);
             let failure = seen.borrow().clone();
+            // A fast run's refusal that the evaluation drops for a certified run of the same
+            // shell needs no hint: each wall tried is a whole shell, and the certified run's
+            // refusal, the one shown, tries them itself.
             let error = match failure {
-                Some(f) if shell_may_be_thinner(&f) => thinner_shell_hint(thickness, &f, first, |t| attempt(t).is_ok()),
+                Some(f) if shell_may_be_thinner(&f) && !crate::rigor::certified_retry_follows() => {
+                    thinner_shell_hint(thickness, &f, first, |t| attempt(t).is_ok())
+                }
                 _ => first,
             };
             return Err(crate::failure::remember(error, code));
@@ -256,7 +261,7 @@ pub(crate) fn thinner_walls(thickness: f64, largest: Option<f64>) -> Vec<f64> {
 /// of the wall or of how the faces curve, and saying it is would blame valid input.
 pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: KernelError, mut builds: impl FnMut(f64) -> bool) -> KernelError {
     let largest = match failure {
-        SmError::WallFolds { largest } => *largest,
+        SmError::WallFolds { largest, .. } => *largest,
         _ => None,
     };
     let walls = thinner_walls(thickness, largest);
@@ -519,37 +524,36 @@ fn faces_under(b: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
 
 /// A point inside each face `faces` of `b`, on the face itself: SMLib's own
 /// (`SmFace::CalculateAnInternalPoint`), as SMLib takes the face nearest each point (#21721).
+/// Where the record numbers SMLib's faces, `faces` alone are asked: a face elsewhere on the body
+/// that SMLib finds no point inside (a flat-flank thread's) does not refuse the operation.
 fn face_points(op: &str, b: &Body, faces: &[usize]) -> Result<Vec<Vec3>> {
     let (sb, order) = smlib_body_ordered(b)?;
-    let inside: Vec<Vec3> =
-        sb.face_points().map_err(|e| failed(op, "a point inside each face", e))?.into_iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
-    // The SMLib face of each kernel face; numbered apart from its record, by the face each point lies on.
-    let smlib_face: Vec<Option<usize>> = match &order {
-        Some(o) if o.faces.is_empty() => faces.iter().map(|f| Some(*f)).collect(),
-        Some(o) => faces.iter().map(|f| o.faces.iter().position(|c| c == f)).collect(),
-        None => {
-            let reach = exact_pick_reach(b);
-            let mut found = vec![None; faces.len()];
-            for (i, p) in inside.iter().enumerate() {
-                if found.iter().all(Option::is_some) {
-                    break;
-                }
-                if let Some(g) = b.face_within(*p, reach)? {
-                    for (slot, f) in found.iter_mut().zip(faces) {
-                        if *f == g {
-                            slot.get_or_insert(i);
-                        }
+    let vecs = |pts: Vec<[f64; 3]>| pts.into_iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect::<Vec<_>>();
+    let missing = |f: &usize| KernelError::Failed(format!("{op}: face {f} has no point inside it"));
+    let Some(o) = order else {
+        // Numbered apart from its record: the SMLib face of each kernel face is the one each point lies on.
+        let inside = vecs(sb.face_points().map_err(|e| failed(op, "a point inside each face", e))?);
+        let reach = exact_pick_reach(b);
+        let mut found = vec![None; faces.len()];
+        for p in &inside {
+            if found.iter().all(Option::is_some) {
+                break;
+            }
+            if let Some(g) = b.face_within(*p, reach)? {
+                for (slot, f) in found.iter_mut().zip(faces) {
+                    if *f == g {
+                        slot.get_or_insert(*p);
                     }
                 }
             }
-            found
         }
+        return faces.iter().zip(found).map(|(f, p)| p.ok_or_else(|| missing(f))).collect();
     };
-    faces
+    let smlib_faces: Vec<usize> = faces
         .iter()
-        .zip(smlib_face)
-        .map(|(f, i)| i.and_then(|i| inside.get(i).copied()).ok_or_else(|| KernelError::Failed(format!("{op}: face {f} has no point inside it"))))
-        .collect()
+        .map(|f| if o.faces.is_empty() { Some(*f) } else { o.faces.iter().position(|c| c == f) }.ok_or_else(|| missing(f)))
+        .collect::<Result<_>>()?;
+    Ok(vecs(sb.face_points_of(&smlib_faces).map_err(|e| failed(op, "a point inside each chosen face", e))?))
 }
 
 fn area([a, b, c]: &[Vec3; 3]) -> f64 {
