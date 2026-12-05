@@ -158,7 +158,13 @@ pub(crate) fn pen_hold_menu(app: &mut SolveApp, ctx: &egui::Context, raw: &mut R
     });
     let (limit, slop) = ctx.options(|o| (o.input_options.max_click_duration, o.input_options.max_click_dist));
     let (Some(since), Some(at)) = (since, origin) else { return };
-    let moved = raw.events.iter().any(|e| matches!(e, Event::PointerMoved(p) if p.distance(at) > slop));
+    let moved = raw.events.iter().any(|e| match e {
+        Event::PointerMoved(p) => {
+            solidcraft_kernel::points::point_distance([f64::from(p.x), f64::from(p.y), 0.0], [f64::from(at.x), f64::from(at.y), 0.0])
+                .map_or(true, |distance| distance.value > f64::from(slop))
+        }
+        _ => false,
+    });
     if !still || moved {
         return;
     }
