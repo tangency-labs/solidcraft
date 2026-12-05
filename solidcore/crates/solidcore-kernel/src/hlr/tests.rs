@@ -5208,6 +5208,27 @@ fn a_prepared_bodys_heap_counts_its_curves_and_surfaces() {
     assert!(def.heap_bytes() >= face.trim.heap_bytes() + surface);
 }
 
+/// A perforated plate's prepared body holds each point of its boundary in the chart about once
+/// (SolidCraft B27: a plate of 1 mm holes at a 2 mm pitch took about 2 MB of memory a hole to
+/// draw). Each hole's two rims are sampled at 16 breaks of `trim_samples` points in the chart of
+/// the plate's top or bottom. A chart segment is one point (16 bytes) and about one entry in the
+/// parity index (8): about 24 bytes and some for the vertical crossings. Holding it as a pair of
+/// points (32), once more as a shifted copy in the index (32 and the list's slack) and its bucket
+/// entries took about 100. The bound sits between.
+#[test]
+fn a_perforated_plates_prepared_body_holds_each_chart_point_about_once() {
+    let def = prepare(&holed_plate(5, 2., 0.5, 1.), &Options::default()).unwrap();
+    let segments: usize = def.faces.iter().map(|f| f.trim.segment_count()).sum();
+    // 25 holes, each with a rim in the top's chart and one in the bottom's.
+    let rims = 25 * 2 * 16 * Options::default().trim_samples;
+    assert!(segments >= rims, "{segments}");
+    let bytes = def.heap_bytes();
+    assert!(
+        bytes < 48 * segments,
+        "{bytes} bytes for {segments} chart segments"
+    );
+}
+
 /// A straight edge is one segment in the chart and one chord in space, not `trim_samples` of each,
 /// and so is a cylinder's rim on its side, straight in the side's chart; the points along it a
 /// silhouette search starts from are still every sample's, on the boundary. Circles on a plate
@@ -5240,7 +5261,53 @@ fn a_straight_edge_is_one_segment_and_one_chord() {
         side.trim.segment_count()
     );
     let plate = prepare(&holed_plate(4, 10., 3., 2.), &Options::default()).unwrap();
-    assert!(plate.faces[1].trim.boundary_chords().count() > 16 * n);
+    // The plate's circles are kept as themselves, not as thousands of chords.
+    let top = &plate.faces[1].trim;
+    assert!(
+        top.boundary_chords().count() < 100,
+        "{}",
+        top.boundary_chords().count()
+    );
+}
+
+/// A circular edge is measured on the circle: the distance from a point to a tube's boundary (its
+/// two rims and its seam) is the least of the rims' own and the seam's, not a chord's.
+#[test]
+fn a_circular_edge_is_measured_on_the_circle() {
+    let (r, h) = (5., 20.);
+    let def = prepare(&cylinder(r, h), &Options::default()).unwrap();
+    let side = &def.faces[0].trim;
+    // A prepared body is centred on its box: the tube's axis runs through the box's middle.
+    let c = (side.lo + side.hi) * 0.5;
+    let (z0, z1) = (side.lo.z, side.hi.z);
+    assert!(((z1 - z0) - h).abs() < 1e-9);
+    let rim = |p: Vec3, z: f64| {
+        let radial = ((p.x - c.x) * (p.x - c.x) + (p.y - c.y) * (p.y - c.y)).sqrt();
+        ((radial - r) * (radial - r) + (p.z - z) * (p.z - z)).sqrt()
+    };
+    let seam =
+        |p: Vec3| p.dist_to_segment(Vec3::new(c.x + r, c.y, z0), Vec3::new(c.x + r, c.y, z1));
+    for offset in [
+        Vec3::new(0., 0., 0.),
+        Vec3::new(0., 0., -7.),
+        Vec3::new(-2., 1., -10.),
+        Vec3::new(-5.000001, 0., -10.),
+        Vec3::new(-3., 4.5, -12.),
+        Vec3::new(0.3, -9., 11.),
+    ] {
+        let p = c + offset;
+        let want = rim(p, z0).min(rim(p, z1)).min(seam(p));
+        let d = side.distance(p);
+        assert!(
+            (d - want).abs() <= 1e-12 * (1. + want),
+            "{p:?}: {d} against {want}"
+        );
+    }
+    assert!(
+        side.boundary_chords().count() < 8,
+        "{}",
+        side.boundary_chords().count()
+    );
 }
 
 #[test]
@@ -5248,7 +5315,8 @@ fn the_chord_grid_finds_what_a_scan_of_every_chord_finds() {
     // The plate's top face: 16 circles and a square, thousands of chords.
     let def = prepare(&holed_plate(4, 10., 3., 2.), &Options::default()).unwrap();
     let trim = &def.faces[1].trim;
-    assert!(trim.boundary_chords().count() > 1000);
+    // Its circles are kept as themselves, in pieces on the grid.
+    assert!(trim.boundary_chords().count() < 100);
     let (lo, hi) = (trim.lo, trim.hi);
     let mut checked = [0usize; 2];
     for i in 0..=60 {
@@ -5259,9 +5327,7 @@ fn the_chord_grid_finds_what_a_scan_of_every_chord_finds() {
                 lo.z + 1e-9 * (i % 3) as f64,
             );
             for tol in [1e-12, 1e-6, 0.01, 0.3, 2., 50.] {
-                let scan = trim
-                    .boundary_chords()
-                    .any(|(a, b)| p.dist_to_segment(a, b) <= tol);
+                let scan = trim.distance(p) <= tol;
                 assert_eq!(trim.near(p, tol), scan, "point {p:?}, tol {tol}");
                 checked[usize::from(scan)] += 1;
             }
