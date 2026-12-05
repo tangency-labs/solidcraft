@@ -297,6 +297,32 @@ fn a_plate_s_corner_arc_alone_reports_the_radius_that_fits() {
     assert_eq!(b.solid_count().unwrap(), 1);
 }
 
+#[test]
+fn a_bore_near_the_corner_blocks_the_wall_height_certificate() {
+    use solidcore_ops::{boolean, make_cylinder, BooleanOp, Error, FitKind};
+
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (plate, _) = rounded_plate(1.1);
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    let z = 7.4 * diagonal;
+    let bore = make_cylinder([22.0 + z, -12.0 - z, -1.0], 0.18, 3.0).unwrap();
+    let plate = boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let corner = [22.0 + 8.0 * diagonal, -12.0 - 8.0 * diagonal, 1.1];
+    let arc = edges_at(&plate.to_smb(false).unwrap(), &[corner])[0];
+    let refusal = blend(&plate, Blend::Round, &[arc], &[1.3], &[], Corners::Filled).unwrap_err();
+    if let Error::TooLarge {
+        size,
+        kind: FitKind::Radius,
+        ..
+    } = refusal
+    {
+        assert!(
+            (size - 1.09).abs() > 1e-9,
+            "the cap rail meets the bore before the wall's foot sets its limit"
+        );
+    }
+}
+
 /// A round whose G^n section certificate starts with every first span unproved builds within
 /// its work budget (SolidCraft's fuzz `atomic_commands`, seed 2: its body `b27` as the rig's
 /// export gives it, edges 28 and 22 of the five-edge tangent chain at their record indices,
