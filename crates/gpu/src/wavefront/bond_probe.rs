@@ -41,6 +41,7 @@ pub struct BondOpticsProbe {
     pub total_internal_reflections: usize,
     pub max_exit_direction_error: f64,
     pub max_two_leg_rgb_error: f64,
+    pub reflected_opaque_refusals_per_order: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -403,6 +404,7 @@ fn probe(
         support[16..20].copy_from_slice(&k);
         support[20..23].copy_from_slice(&o.sigma);
     }
+    let optics_enabled = optical.is_some();
     let mut optics = optical.map(|_| BondOpticsProbe::default());
     let world: Vec<_> = glass.iter().map(|t| t.map(numeric)).collect();
     let mut verify_optical = |h: &super::core::BondDiagnosticHit, ray| -> Result<()> {
@@ -707,6 +709,7 @@ fn probe(
             "Rough oblique optical receipt depends on traversal order",
         ));
     }
+    let clean_geometry = optics_enabled.then(|| geometry.clone());
     geometry.extend(fill(&blockers, 3, None, None));
     reject(geometry.clone(), &strict, true)?;
     geometry.reverse();
@@ -756,7 +759,84 @@ fn probe(
             "Rough normal optical receipt depends on traversal order",
         ));
     }
-    if let Some(result) = &optics {
+    if let Some(result) = &mut optics {
+        let required = inside.min(4);
+        let clean_geometry = clean_geometry
+            .ok_or_else(|| scene_error("Missing clean reflected control geometry"))?;
+        for (i, (baseline, &(incident, _))) in joint.iter().zip(&rays).enumerate() {
+            cancel.check()?;
+            let ([x, y, z, travel], [owner, _, _]) = baseline.continuation;
+            if owner != 1 || travel < 0.01 {
+                continue;
+            }
+            let start = [x, y, z];
+            let ray: V3 = std::array::from_fn(|k| baseline.optical[k]);
+            let mut center: V3 = std::array::from_fn(|k| start[k] + travel * 0.5 * ray[k]);
+            // Compare the represented blocker plane against the independent
+            // incident line. Avoid any witness that could change the first hit.
+            let t = (f64::from(center[axis]) - f64::from(incident[axis])) / f64::from(dir[axis]);
+            let incident_clearance = [u, v]
+                .into_iter()
+                .map(|k| (f64::from(center[k]) - f64::from(incident[k])).abs())
+                .fold(0., f64::max);
+            if t > 0. && incident_clearance < 0.008 {
+                continue;
+            }
+            if ray[axis].abs() < 0.02 {
+                continue;
+            }
+            let expected_travel =
+                (f64::from(center[axis]) - f64::from(start[axis])) / f64::from(ray[axis]);
+            if expected_travel <= 0. || expected_travel >= f64::from(travel) {
+                continue;
+            }
+            for k in [u, v] {
+                center[k] = (f64::from(start[k]) + expected_travel * f64::from(ray[k])) as f32;
+            }
+            let mut triangle = [center; 3];
+            for (p, du, dv) in [(0, -0.002, -0.002), (1, 0.004, -0.002), (2, -0.002, 0.004)] {
+                triangle[p][u] += du;
+                triangle[p][v] += dv;
+            }
+            let mut with_blocker = clean_geometry.clone();
+            with_blocker.extend(fill(&[triangle], 3, None, None));
+            for reverse in [false, true] {
+                if reverse {
+                    with_blocker.reverse();
+                }
+                // Keep the original dispatch index, which seeds the GGX draw.
+                let hits = gpu
+                    .capture_bond_diagnostic(&params, with_blocker.clone(), &rays[..=i], support)
+                    .map_err(device_error)?;
+                let hit = hits
+                    .get(i)
+                    .ok_or_else(|| scene_error("Missing reflected blocker receipt"))?;
+                let ([ox, oy, oz, found], [next_owner, next_ordinal, error]) = hit.continuation;
+                if hit.point != baseline.point
+                    || hit.bond_ordinal != baseline.bond_ordinal
+                    || hit.optical != baseline.optical
+                    || [ox, oy, oz] != start
+                    || next_owner != 3
+                    || next_ordinal != 1
+                    || error != 0
+                    || (f64::from(found) - expected_travel).abs() > 5.0e-5
+                    || hit.exit_shading != [0.; 8]
+                {
+                    return Err(scene_error(format!(
+                        "Reflected opaque witness did not suppress the glass exit: owner={next_owner}, ordinal={next_ordinal}, error={error}, travel={found}, expected={expected_travel}"
+                    )));
+                }
+            }
+            result.reflected_opaque_refusals_per_order += 1;
+            if result.reflected_opaque_refusals_per_order == required {
+                break;
+            }
+        }
+        if result.reflected_opaque_refusals_per_order != required || required == 0 {
+            return Err(scene_error(
+                "Not enough independent reflected opaque witnesses",
+            ));
+        }
         let all_certified = 2 * (inside + angle_counts.into_iter().sum::<usize>());
         if result.checked_samples != all_certified
             || result.zero_weight_samples > all_certified / 4

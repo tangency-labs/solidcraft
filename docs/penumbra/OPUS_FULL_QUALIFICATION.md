@@ -983,3 +983,26 @@ explicit measured brass *reference*. It does not activate this path in
 the desktop or perform subsequent scene-wide transport or finite-light
 caustics. Preserve the still pending precision/ownership and production
 admission gates.
+
+### Reflected-leg opaque occlusion control
+
+For the supported S2 diagnostic, insert one opaque witness at a time
+between the measured-reference reflection and the independently verified
+glass exit. The witness is synthetic; the underlying S2 glass and carrier
+are the original retained geometry. A separate Float64 plane intersection
+computes its travel on the exact represented reflected ray. The incident
+ray must miss the witness, and the original bond event and sampled
+reflection must stay unchanged. A nearer opaque occurrence must win in
+both packing orders and emit no glass-exit direction or weight. This tests
+the second leg, not the existing incident-leg blocker control.
+
+RX 9070 XT and forced llvmpipe each passed four S2 and two synthetic
+controls per packing order, alongside the prior 798 S2 exit comparisons,
+two structural tests and twelve byte-identical image files per backend.
+The witnesses exercise a local refusal, not optical shading of arbitrary
+opaque materials inside a medium. Nothing is admitted to normal scene
+transport, and this result does not qualify the original full render.
+
+An isolated shader mutation relabeling the second-leg blocker as glass
+failed the specific occurrence check on both backends. The mutation is
+not part of the renderer.
