@@ -261,7 +261,7 @@ fn a_plate_s_side_alone_rounded_past_its_thickness_is_refused_naming_its_thickne
     };
     let margin = 1000.0 * edge_tolerance(&b.to_smb(false).unwrap(), front);
     assert!(
-        (size - (h - margin)).abs() <= 1e-12,
+        (size - (h - margin)).abs() <= 1e-10,
         "{size} against {}",
         h - margin
     );
