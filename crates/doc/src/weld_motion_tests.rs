@@ -405,10 +405,13 @@ fn a_stud_weld_follows_its_stud_and_plate_read_back() {
     same_moved(&build(false), &build(true), "stud");
 }
 
+/// The run of the V groove's 30° bevel across an 8 mm plate: 8 tan 30°, written out.
+const BEVEL: f64 = 4.618_802_153_517_006;
+
 /// The two 8 mm plates of a V groove 2 apart, 120 long along z, their tops at y = 0, with a 30°
 /// bevel each and no land; here, or moved and read back.
 fn vee_plates(there: bool) -> (Body, Body) {
-    let o = 8.0 * 30f64.to_radians().tan();
+    let o = BEVEL;
     let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
     let plate = |s: f64| {
         let outline = [
@@ -429,7 +432,7 @@ fn vee_plates(there: bool) -> (Body, Body) {
 fn a_groove_s_passes_follow_their_plates_read_back() {
     let build = |there: bool| -> Vec<Body> {
         let (left, right) = vee_plates(there);
-        let o = 8.0 * 30f64.to_radians().tan();
+        let o = BEVEL;
         let y = dir([0.0, 1.0, 0.0], there);
         let lf = [left.face_hits_by_ray(at([0.0, -4.0, 60.0], there), dir([-1.0, 0.0, 0.0], there)).unwrap()[0].face];
         let rf = [right.face_hits_by_ray(at([0.0, -4.0, 60.0], there), dir([1.0, 0.0, 0.0], there)).unwrap()[0].face];
