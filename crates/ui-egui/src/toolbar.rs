@@ -1281,6 +1281,7 @@ const PERSISTENT_COMMANDS: &[&str] = &[
     "inspect.curvature_map",
     "inspect.draft",
     "inspect.environment_map",
+    "inspect.overhang",
     "inspect.section",
     "inspect.thickness",
     "inspect.zebra",
@@ -8824,7 +8825,11 @@ mod persistent_ribbon_tests {
             h.app.session.execute("view.status_items", &json!({})).unwrap();
             assert!(h.app.session.execute("inspect.draft", &json!({"pull":[0,0,0]})).is_err());
             assert_eq!(h.app.session.status_items(), before);
-            let panel = if matches!(id, "inspect.draft" | "inspect.accessibility" | "inspect.thickness") { "CHECK" } else { "SURFACE QUALITY" };
+            let panel = if matches!(id, "inspect.draft" | "inspect.accessibility" | "inspect.overhang" | "inspect.thickness") {
+                "CHECK"
+            } else {
+                "SURFACE QUALITY"
+            };
             open_status_menu(&mut h, panel);
             assert_status_menu(&h, id, true, Some(egui::accesskit::Toggled::True));
             assert_eq!(h.app.session.section, cut, "analysis replacement leaves Section independent");
