@@ -4739,15 +4739,13 @@ pub(crate) fn is_template_for(name: &str, assembly: bool) -> bool {
     template::BUILT_INS.contains(&name) && template::assembly(name) == Some(assembly)
 }
 
-/// Whether `name` is a drawing template file's path (`drawing.template.save`'s `.scdwg`, or an older
-/// `.json`), which `drawing.create` reads as its template (#22120). It may serve either kind.
+/// Whether `name` is a drawing template file's path (`drawing.template.save`'s `.scdwgt`, a `.scdwg`
+/// drawing or an older `.json`), which `drawing.create` reads as its template (#22120). It may serve either kind.
 pub(crate) fn is_template_file(name: &str) -> bool {
     const MAX_PATH_BYTES: usize = 4096;
-    // The path as saved and as `drawing.create` reads it: a trailing space is no `.scdwg`.
-    let extension = std::path::Path::new(name).extension();
-    !name.trim().is_empty()
-        && name.len() <= MAX_PATH_BYTES
-        && extension.is_some_and(|e| e.eq_ignore_ascii_case("scdwg") || e.eq_ignore_ascii_case("json"))
+    // The path as saved and as `drawing.create` reads it: a trailing space is no `.scdwgt`.
+    let json = std::path::Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    !name.trim().is_empty() && name.len() <= MAX_PATH_BYTES && (json || solidcraft_io::is_template_path(name))
 }
 
 /// Whether the template for new drawings of a part or an assembly may be `name`: one of that kind's
@@ -4922,7 +4920,7 @@ fn prepare_preferences(
     {
         if !is_new_drawing_template(chosen, assembly) {
             let kind: Vec<&str> = template::BUILT_INS.iter().copied().filter(|name| is_template_for(name, assembly)).collect();
-            return Err(format!("`{key}` must be one of {}, or a .scdwg or .json template file", kind.join(", ")));
+            return Err(format!("`{key}` must be one of {}, or a .scdwgt, .scdwg or .json template file", kind.join(", ")));
         }
     }
     if !accepted::home_fit_size(&new) {
