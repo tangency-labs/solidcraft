@@ -277,7 +277,7 @@ pub fn blended_revolve(
     )?;
     for (a, b) in &pairs {
         k.check_cancelled(OP)?;
-        let mut cyl = Vec::with_capacity(a.points.len());
+        let mut cyl = Vec::new();
         for (&p, &q) in a.points.iter().zip(&b.points) {
             let pa = in_half_plane(p, origin, axis, e0, slack).ok_or_else(|| {
                 bad("the first profile is not within one half-plane through the axis")
