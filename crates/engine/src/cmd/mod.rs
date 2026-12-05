@@ -72,6 +72,7 @@ mod edit;
 mod envelopes;
 mod export_stamp;
 mod face;
+mod fastener_checks;
 mod fastener_rationalize;
 mod features;
 mod features_more;
@@ -810,6 +811,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(machinability::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
+    v.extend(fastener_checks::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());

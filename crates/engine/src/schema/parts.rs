@@ -55,9 +55,22 @@ pub struct PartsInsertParams {
     /// out of the face; with `point`, its +Z against `direction` (default false).
     #[serde(default)]
     pub flip: Option<bool>,
-    /// Physical material for the generated solid (default: "Steel").
+    /// Physical material for the generated solid (default: "Steel"; "Stainless Steel" with a
+    /// stainless `property_class`).
     #[serde(default)]
     pub material: Option<String>,
+    /// The coating, such as "zinc", "black oxide" or "passivated": at most 200 characters, kept as
+    /// the component's `finish` (the bill of materials' finish).
+    #[serde(default)]
+    pub finish: Option<String>,
+    /// Who sells it: at most 200 characters, kept as the component's `supplier` property.
+    #[serde(default)]
+    pub supplier: Option<String>,
+    /// The supplier's part number: at most 200 characters, kept as the component's
+    /// `catalog_part_number` property (dropped, with a warning, when `parts.resize` changes the
+    /// part's size or length).
+    #[serde(default)]
+    pub catalog_part_number: Option<String>,
     /// For a part with a metric thread: `cosmetic` (default: recorded on the face, the body
     /// unchanged) or `modeled` (cut into the body over the standard's thread length from the tip,
     /// the start chamfered; slower, and refused past 80 turns).
@@ -68,8 +81,11 @@ pub struct PartsInsertParams {
     #[serde(default)]
     #[schemars(schema_with = "hardness_class_schema")]
     pub hardness_class: Option<String>,
-    /// For a screw or bolt: its property class (ISO 898-1), saved as a part property. A washer
-    /// of 200 HV under a screw of 10.9 or 12.9 makes the insert warn.
+    /// The strength class, saved as a part property and added to the part number and description.
+    /// Metric screws and bolts: `4.6`, `4.8`, `5.6`, `5.8`, `6.8`, `8.8`, `9.8`, `10.9`, `12.9`
+    /// (ISO 898-1); metric nuts: `5`, `6`, `8`, `10`, `12` (ISO 898-2); both: the stainless
+    /// `A2-70`, `A4-80` (ISO 3506). A washer of 200 HV under a screw of 10.9 or 12.9 makes the
+    /// insert warn.
     #[serde(default)]
     #[schemars(schema_with = "property_class_schema")]
     pub property_class: Option<String>,
@@ -100,6 +116,14 @@ pub struct PartsInsertParams {
     /// thread pitches of protrusion (default false).
     #[serde(default)]
     pub through_bolt: Option<bool>,
+    #[serde(default, deserialize_with = "super::fastener_checks::min_edge_distance")]
+    #[schemars(schema_with = "super::fastener_checks::min_edge_distance_schema")]
+    pub min_edge_distance_mm: Option<f64>,
+    /// Also check that a socket or hex key can reach each placed fastener's head or drive
+    /// (default false: not checked). The reply gets `checks`, and `warnings` for what is blocked;
+    /// the part is placed either way.
+    #[serde(default)]
+    pub check_tool_clearance: Option<bool>,
 }
 
 fn hardness_class_schema(_: &mut SchemaGenerator) -> Schema {
@@ -112,9 +136,9 @@ fn hardness_class_schema(_: &mut SchemaGenerator) -> Schema {
 
 fn property_class_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "For a screw or bolt: its property class (ISO 898-1), saved as a part property. A washer of 200 HV under a 10.9 or 12.9 screw makes the insert warn.",
+        "description": "The strength class. Metric screws and bolts: `4.6`, `4.8`, `5.6`, `5.8`, `6.8`, `8.8`, `9.8`, `10.9`, `12.9` (ISO 898-1); metric nuts: `5`, `6`, `8`, `10`, `12` (ISO 898-2); both: the stainless `A2-70`, `A4-80` (ISO 3506). Saved as a part property and added to the part number and description. A washer of 200 HV under a 10.9 or 12.9 screw makes the insert warn.",
         "type": ["string", "null"],
-        "enum": ["4.6", "4.8", "5.6", "5.8", "6.8", "8.8", "9.8", "10.9", "12.9", null]
+        "enum": ["4.6", "4.8", "5.6", "5.8", "6.8", "8.8", "9.8", "10.9", "12.9", "5", "6", "8", "10", "12", "A2-70", "A4-80", null]
     })
 }
 
@@ -365,20 +389,25 @@ pub struct InsertedPart {
     /// The washer's hardness class (`200 HV`, `300 HV` or `380 HV`), when one was given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hardness_class: Option<String>,
-    /// The screw's property class, when one was given.
+    /// The part's property class, when one was given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub property_class: Option<String>,
-    /// Non-blocking notes on what was placed: a washer under 300 HV with a screw of property
-    /// class 10.9 or 12.9. Left out when there are none.
     /// With `auto_length`: the length it chose, in mm (left out when none was).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length_mm: Option<f64>,
-    /// With `auto_length`: what kept it from a length, or from the engagement asked for.
+    /// Non-blocking notes on what was placed: what `auto_length` did, a washer under 300 HV with a
+    /// screw of property class 10.9 or 12.9, and, with `min_edge_distance_mm` or
+    /// `check_tool_clearance`, a line for each hole nearer the outside than asked, each tool that
+    /// is blocked and each check that could not be made. Left out when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// With `min_edge_distance_mm` or `check_tool_clearance`: what `inspect.fastener_checks`
+    /// says of each part just placed, in placement order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<super::fastener_checks::FastenerCheck>>,
 }
 
 /// What `parts.resize` returns.
