@@ -53,7 +53,7 @@ use solidcore::blend::blend_refusal::{
     chains_among, BlendRefusal, NotBlendable, SetbackTooShortWhy,
 };
 use solidcore::blend::chain_seams::{
-    seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
+    round_end_seam_turns_off_chain, seam_turns_for_open_round, seam_turns_off_chain, seams_back,
     turn_seams, TurnedSeam,
 };
 use solidcore::blend::chamfer_side::{faces_along, sides_kept_along_chains, wedge_at_middle};
@@ -1215,9 +1215,9 @@ struct Made {
 /// entity only the turn made (a piece of an edge the turned seam split, away from the chain) is
 /// named by none, as any entity the body does not hold. `stopped` keeps what the pass whose
 /// result is given noted (the first pass's notes are dropped with it): the chain's edges and vertices, whose identities the turn keeps. Only
-/// cylinders are turned so: see `chain_seams`. A sphere is turned only where a round ends on it
-/// across its seam, after the first pass fails so ([`side_face_across_seam`], #25576), and that
-/// pass is kept only where its result is as sound as the body it was given
+/// cylinders are turned so: see `chain_seams`. A sphere or a true cone is turned only where a
+/// round ends on it across its seam, after the first pass fails so ([`side_face_across_seam`],
+/// #25576), and that pass is kept only where its result is as sound as the body it was given
 /// ([`pass_turning_seams_sound`]); else the first pass's refusal is given.
 fn pass(
     k: &mut Kernel,
@@ -1249,14 +1249,14 @@ fn pass(
         }
     }
     let turns = seam_turns_off_chain(k, b, p.edges)?;
-    let spheres = sphere_seam_turns_off_chain(k, b, p.edges)?;
-    if turns.is_empty() && spheres.is_empty() {
+    let ends = round_end_seam_turns_off_chain(k, b, p.edges)?;
+    if turns.is_empty() && ends.is_empty() {
         return pass_on(k, b, p, stopped, &[], None);
     }
     // the failures a turn answers: a rail across a cylinder's seam (with cylinders to turn), or
-    // (#25576) a round's end on a sphere across its seam (with spheres to turn)
+    // (#25576) a round's end on a sphere or a cone across its seam (with those to turn)
     let answered = |e: &Error| {
-        (!turns.is_empty() && seam_crossing(e)) || (!spheres.is_empty() && side_face_across_seam(e))
+        (!turns.is_empty() && seam_crossing(e)) || (!ends.is_empty() && side_face_across_seam(e))
     };
     let (given, note) = (stopped.clone(), crate::session::note());
     let first = b.with_rollback(
@@ -1272,10 +1272,10 @@ fn pass(
     if !turns.is_empty() && seam_crossing(&failed) {
         return pass_turning_seams(k, b, p, stopped, turns);
     }
-    // a sphere turned for a round ending on it: kept only where the result is as sound as the
-    // body it was given; otherwise the first pass's refusal stands, the body as it was
+    // a sphere or cone turned for a round ending on it: kept only where the result is as sound
+    // as the body it was given; otherwise the first pass's refusal stands, the body as it was
     let (given, note) = (stopped.clone(), crate::session::note());
-    if let Ok(made) = pass_turning_seams_sound(k, b, p, stopped, spheres)? {
+    if let Ok(made) = pass_turning_seams_sound(k, b, p, stopped, ends)? {
         return Ok(Ok(made));
     }
     *stopped = given;
@@ -1283,12 +1283,12 @@ fn pass(
     Ok(Err(Refused::Error(failed)))
 }
 
-/// (solidcraft#25576) [`pass_turning_seams`] with the spheres `turns` (a round ending on one
-/// across its seam, [`sphere_seam_turns_off_chain`]), kept only where the result is as sound as
-/// the body it was given: no failure of the kernel's check at its full level that `b`'s check
-/// did not have, and a manifold solid where `b` was one ([`validation::standing`]). Turned so, a
-/// closed chain round a hole through a sphere builds an invalid blend (`chain_seams`); that pass
-/// is undone. An unsound pass is [`Refused::Error`] (`SM_ERR`), `b` as it was given.
+/// (solidcraft#25576) [`pass_turning_seams`] with the sphere and cone `turns` (a round ending on
+/// one across its seam, [`round_end_seam_turns_off_chain`]), kept only where the result is as
+/// sound as the body it was given: no failure of the kernel's check at its full level that `b`'s
+/// check did not have, and a manifold solid where `b` was one ([`validation::standing`]). Turned
+/// so, a closed chain round a hole through a sphere builds an invalid blend (`chain_seams`); that
+/// pass is undone. An unsound pass is [`Refused::Error`] (`SM_ERR`), `b` as it was given.
 ///
 /// # Errors
 /// Those of [`pass_turning_seams`] and of the checks.
@@ -1325,8 +1325,8 @@ fn pass_turning_seams_sound(
     )
 }
 
-/// (solidcraft#25576) Whether `e` is how a pass fails when a round's end on a sphere crosses the
-/// sphere's seam: its end curve there, the fillet surface's intersection with the sphere, has no
+/// (solidcraft#25576) Whether `e` is how a pass fails when a round's end on a sphere or a cone
+/// crosses its seam: its end curve there, the fillet surface's intersection with it, has no
 /// one piece through both its ends ("failure to calculate intersection of fillet surface with
 /// side face", status 1001).
 fn side_face_across_seam(e: &Error) -> bool {
