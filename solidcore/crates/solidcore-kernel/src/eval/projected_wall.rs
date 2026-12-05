@@ -64,7 +64,7 @@ fn turns(curve: &Curve, [lo, hi]: [f64; 2], axis: Vec3) -> Option<[Option<f64>; 
         _ => return None,
     };
     let slack = 32.0 * f64::EPSILON * (1.0 + lo.abs().max(hi.abs()));
-    if !(hi - lo <= TAU + slack) {
+    if hi - lo > TAU + slack {
         return None;
     }
     let x = Vec3::from_array(frame.x_axis).dot(axis) * rx;
@@ -113,7 +113,7 @@ pub fn wall(
     reach: f64,
 ) -> Option<ProjectedWall> {
     let [[lo_t, lo], [hi_t, hi]] = heights;
-    if lo < -reach && hi > reach {
+    if !reach.is_finite() || reach < 0.0 || lo < -reach && hi > reach {
         return None;
     }
     let (t, height) = if lo.abs() > hi.abs() {
@@ -158,7 +158,8 @@ pub fn wall(
     let start = project(eval.point(lo)?, origin, normal).0;
     let end = project(eval.point(hi)?, origin, normal).0;
     let chord = end - start;
-    if !(chord.len() > 10.0 * reach) {
+    let length = chord.len();
+    if !length.is_finite() || length <= 10.0 * reach {
         return None;
     }
     let x = chord.normalized()?;
