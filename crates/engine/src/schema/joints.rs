@@ -171,6 +171,15 @@ pub struct EditJointParams {
     /// the number.
     #[serde(default, deserialize_with = "present")]
     pub translate_world: Option<Point3>,
+    /// Keep both occurrences at their current world placements when changing `a`, `b`,
+    /// alignment or `type` (default false): derives `flip`, `offset`, `offset_x`, `offset_y`,
+    /// `angle` and relation values from the current poses instead of moving the ungrounded
+    /// occurrence. Refuses if combined with explicit placement overrides (`offset`, `offset_x`,
+    /// `offset_y`, `angle`, `flip`, `translate_world`), expression-driven offsets/angle, or
+    /// origins/constraints that cannot hold the current poses.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub keep_in_place: Option<bool>,
     /// Suppress the joint (true) or bring it back (false).
     #[serde(default, deserialize_with = "present")]
     pub suppressed: Option<bool>,
@@ -2099,6 +2108,10 @@ pub struct DriveJointResult {
     /// The occurrence joined to nothing grounded, when that is the reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconnected: Option<String>,
+    /// A value asked for beyond its joint's limits is held at the limit: one warning for each such
+    /// value, saying how far past which limit it was. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

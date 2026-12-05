@@ -5,8 +5,9 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::{Plane, Vec3};
+use solidcraft_derive::json;
 
 use crate::Session;
 use crate::view::construction_planes;
@@ -279,6 +280,92 @@ fn the_axis_keeps_its_turn_whichever_way_the_edge_runs() {
     };
     let (top, bottom) = (quarter([45.0, 0.0, 10.0]), quarter([45.0, 0.0, 0.0]));
     assert!(top.min.dist(bottom.min) < 1e-6 && top.max.dist(bottom.max) < 1e-6, "{top:?} vs {bottom:?}");
+}
+
+/// A 40 x 30 x `h` box (h a parameter, 20 mm) at the origin.
+fn tall_box() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": "h", "body_name": "Base"}));
+    s
+}
+
+/// #17274: with no base, a sketch `axis` must be a line of a flat sketch; anything else, the options
+/// that need a base, and a face or world axis alone are refused in plain words and leave the
+/// design as it was.
+#[test]
+fn plane_at_angle_from_one_sketch_line_refuses_arcs_wires_faces_and_options_that_need_a_base() {
+    let mut s = shaft();
+    let flat = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Flat"}))["sketch"].as_u64().unwrap();
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [10, 20]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let wire_sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wire"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let wire = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 30]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let before = s.doc.to_json();
+    for (p, says) in [
+        // A face, a world axis, a 3D sketch line, a sketch arc and a curve that isn't there.
+        (json!({"axis": {"face": [45, 0, 5]}, "angle": 10}), "`base` is required"),
+        (json!({"axis": "X", "angle": 10}), "`base` is required"),
+        (json!({"axis": {"sketch": wire_sketch, "curve": wire}, "angle": 10}), "3D sketch line"),
+        (json!({"axis": {"sketch": flat, "curve": arc}, "angle": 10}), "not a line"),
+        (json!({"axis": {"sketch": flat, "curve": "nope"}, "angle": 10}), "nope"),
+        // The options that turn about a base.
+        (json!({"axis": {"sketch": flat, "curve": "l"}, "angle": 10, "direction_only": true}), "`direction_only` needs `base`"),
+        (json!({"axis": {"sketch": flat, "curve": "l"}, "angle": 10, "pivot": {"point": [0, 0, 0]}}), "`pivot` needs `base`"),
+        // A sketch line with a base: the line places the plane alone.
+        (json!({"base": "XY", "axis": {"sketch": flat, "curve": "l"}, "angle": 10}), "leave out `base`"),
+        (json!({"axis": {"sketch": flat, "curve": "l"}, "angle": "1 mm"}), "angle"),
+    ] {
+        let e = s.execute("construct.plane.at_angle", &p).expect_err("refused").to_string();
+        assert!(e.contains(says), "{p}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{p} left the design as it was");
+    }
+}
+
+/// #17274: Plane at Angle from one line takes hostile lines, sketches, curves, bases and angles
+/// without panicking: each call is refused and leaves the design as it was, or builds planes that
+/// are all finite.
+#[test]
+fn plane_at_angle_from_one_line_survives_hostile_lines_and_angles() {
+    let mut s = tall_box();
+    let flat = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Flat"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 40], [10, 40]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let line = json!({"sketch": flat, "curve": "l"});
+    let mut calls = vec![
+        json!({"axis": {"type": "sketch_curve", "sketch": u64::MAX, "curve": "l"}, "angle": 10}),
+        json!({"axis": {"edge": [1e308, -1e308, 1e308]}, "angle": "1e300 deg"}),
+        json!({"axis": {"type": "edge", "at": [20, 0, 20], "name": "nope"}, "angle": 10}),
+    ];
+    for v in crate::tests::hostile_values() {
+        calls.push(json!({"axis": line, "angle": v}));
+        calls.push(json!({"axis": {"edge": [20, 0, 20]}, "angle": v}));
+        calls.push(json!({"axis": {"sketch": v, "curve": "l"}, "angle": 10}));
+        calls.push(json!({"axis": {"sketch": flat, "curve": v}, "angle": 10}));
+        calls.push(json!({"axis": {"type": "sketch_curve", "sketch": v, "curve": "l"}, "angle": 10}));
+        calls.push(json!({"axis": {"edge": v}, "angle": 10}));
+        calls.push(json!({"axis": v, "angle": 10}));
+        calls.push(json!({"base": v, "axis": line, "angle": 10}));
+    }
+    let before = s.doc.to_json();
+    for p in calls {
+        let mut t = s.scratch();
+        match t.execute("construct.plane.at_angle", &p) {
+            Err(crate::EngineError::Internal(_, msg)) => panic!("{p} panicked: {msg}"),
+            Err(_) => assert_eq!(t.doc.to_json(), before, "{p} left the design as it was"),
+            Ok(_) => {
+                for (_, name, plane) in construction_planes(&t) {
+                    assert!(plane.origin.is_finite() && plane.normal().is_finite(), "{p}: {name} {plane:?}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

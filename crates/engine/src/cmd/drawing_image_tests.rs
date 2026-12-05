@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use serde_json::json;
+use solidcraft_derive::json;
 use solidcraft_geom::paper::MAX_IMAGE_PIXELS;
 use solidcraft_io::vfs::{self, PathScope};
 

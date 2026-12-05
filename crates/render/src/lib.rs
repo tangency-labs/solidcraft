@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anisotropic_surface;
+mod apng;
 mod backend;
 mod curve_display;
 pub mod film;
@@ -18,6 +19,7 @@ pub mod optical_boundary;
 mod product;
 #[cfg(feature = "raytrace-cpu")]
 pub mod raytrace;
+pub mod screen_sheet;
 pub mod sheet_image;
 mod silhouette;
 pub mod stage;
@@ -30,6 +32,8 @@ pub mod texture_sampling;
 pub mod transmission;
 mod visual_style;
 
+pub use apng::ApngEncoder;
+pub use apng::apng;
 pub use backend::Availability;
 pub use backend::BackendDescriptor;
 pub use backend::BackendId;

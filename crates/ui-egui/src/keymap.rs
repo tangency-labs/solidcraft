@@ -1450,7 +1450,9 @@ mod tests {
                     );
                 });
                 output.textures_delta.clear();
-                let selected = if hovered { t.selected_bg.lerp_to_gamma(t.form_primary, 0.08) } else { t.selected_bg };
+                // The card token's selection: the selection colour with a touch of the primary, a little more under the pointer.
+                let chosen = t.selected_bg.blend(t.form_primary.gamma_multiply(0.15));
+                let selected = if hovered { chosen.lerp_to_gamma(t.form_primary, 0.08) } else { chosen };
                 assert_eq!(
                     output
                         .shapes
@@ -1465,7 +1467,7 @@ mod tests {
                         .shapes
                         .iter()
                         .filter(|s| matches!(&s.shape, egui::Shape::Rect(r)
-                    if r.rect == rect && r.fill == t.text.gamma_multiply(0.06)))
+                    if r.rect == rect && r.fill == t.hover))
                         .count(),
                     usize::from(hovered && !recording)
                 );
@@ -3139,6 +3141,10 @@ mod tests {
 #[cfg(test)]
 #[path = "sketch_shortcut_tests.rs"]
 mod sketch_shortcut_tests;
+
+#[cfg(test)]
+#[path = "keyboard_profile_blender_tests.rs"]
+mod keyboard_profile_blender_tests;
 
 #[cfg(test)]
 mod card_tests {

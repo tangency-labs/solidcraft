@@ -1,9 +1,10 @@
 //! `sketch.point.divide` (#8969): points dividing sketch curves into equal lengths, held at their
 //! shares of the length as the curves change.
 
-use serde_json::{Value, json};
-use solidcore_record::Vec2;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::Vec2Geom as _;
+use solidcraft_kernel::api::record::Vec2;
 use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
 use crate::Session;

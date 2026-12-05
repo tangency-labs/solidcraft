@@ -39,13 +39,20 @@
 //! rounding of the exact angle), and the result follows by 1e-9 to 1.5e-8 relative in the mass and
 //! the geometry blocks, with one topology hash (`edges6-13`). The values are a Linux run's, as this
 //! unit's last bits differ between machines; the rows' trim-count checks stay.
+//! The two `issue_2176_tabbed_plate` lines carry the polar circle that spans its surface of
+//! revolution's sweep interval (`surface::surf_of_revolution::p1`, #18461): `disc_wall`'s
+//! centroid x and products 10 and 11, zero by the plate's mirror symmetry, move by rounding
+//! (8e-18, 4.7e-14 and 7.9e-13 absolute), and `corner_arc` lists the same edges in another
+//! order: the round's contact arc on the top face (edge 24) comes 19th, its uses from the top
+//! face first, with the same geometry, so only the topology hash and the weighted sum of
+//! geometry block 1 move. Linux values; the trim-count checks stay.
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
 use crate::case::{repo_root, CaseContext};
-use crate::golden::{diff, encode};
+use crate::golden_format1::{diff, encode};
 use crate::output::Output;
 use crate::rng::fnv1a64;
 use crate::UnitDiff;
@@ -201,12 +208,12 @@ const ROWS: &[Row] = &[
     ),
     (
         "issue_2176_tabbed_plate_corner_arc_r0_5",
-        0x8709_bb82_003d_7825,
+        0x49e5_eede_bf78_f122,
         &[(0, 2, 1), (2, 2, 1), (8, 2, 1), (9, 2, 1)],
     ),
     (
         "issue_2176_tabbed_plate_disc_wall_r0_5",
-        0x3ced_fb2d_75dd_9353,
+        0x4f7d_71f0_386f_74b1,
         &[
             (1, 2, 1),
             (2, 2, 1),

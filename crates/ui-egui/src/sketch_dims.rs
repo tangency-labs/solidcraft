@@ -141,6 +141,14 @@ fn arc_through(s: Vec2, e: Vec2, h: Vec2, radius: Option<f64>, sweep: Option<f64
     arcs::arc_third_point(s.into(), e.into(), h.into(), radius, sweep).map(Vec2::from)
 }
 
+/// The shared modifier or a size typed while it was held keeps a rectangle square. Two typed
+/// sides define their own rectangle, so no Equal constraint should compete with them.
+pub(crate) fn square_rectangle(t: &Tool) -> bool {
+    (t.square || crate::tool_modifiers::square_rectangle())
+        && matches!(t.cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded" | "sketch.rectangle.three_point")
+        && !(has_locked(t, "Width") && has_locked(t, "Height"))
+}
+
 /// The next point the tool would place for the cursor at `h`, honouring locked values.
 pub fn effective(app: &SolveApp, t: &Tool, h: Vec2) -> Vec2 {
     if let Some(at) = construction_offset_at(app, t, h) {
@@ -159,13 +167,21 @@ pub fn effective(app: &SolveApp, t: &Tool, h: Vec2) -> Vec2 {
             let ang = lk("Angle").unwrap_or_else(|| v.angle());
             a + Vec2::from_angle(ang) * half
         }
-        ("sketch.rectangle.two_point" | "sketch.rectangle.rounded", 1) => {
-            let d = h - a;
-            Vec2::new(a.x + lk("Width").map_or(d.x, |w| w * sign(d.x)), a.y + lk("Height").map_or(d.y, |hh| hh * sign(d.y)))
+        ("sketch.rectangle.two_point" | "sketch.rectangle.rounded" | "sketch.rectangle.center", 1) => {
+            solidcraft_engine::kernel::affine::rectangle_corner(
+                [a.x, a.y],
+                [h.x, h.y],
+                t.cmd == "sketch.rectangle.center",
+                square_rectangle(t),
+                lk("Width"),
+                lk("Height"),
+            )
+            .map_or(h, |[x, y]| Vec2::new(x, y))
         }
-        ("sketch.rectangle.center", 1) => {
-            let d = h - a;
-            Vec2::new(a.x + lk("Width").map_or(d.x, |w| w * 0.5 * sign(d.x)), a.y + lk("Height").map_or(d.y, |hh| hh * 0.5 * sign(d.y)))
+        ("sketch.rectangle.three_point", 2) if square_rectangle(t) => {
+            let first = t.pts.first().map_or(a, |p| p.0);
+            solidcraft_engine::kernel::affine::rectangle_three_point([first.x, first.y], [a.x, a.y], [h.x, h.y], true)
+                .map_or(h, |corners| Vec2::new(corners[2][0], corners[2][1]))
         }
         // The edge's end: its box is the whole edge, centred on the first point.
         ("sketch.rectangle.edge_center", 1) => {
@@ -238,6 +254,10 @@ pub fn placed(app: &SolveApp, t: &Tool, p: &(Vec2, Option<String>)) -> (Vec2, Op
     // start where it snapped: the length runs from there.
     if t.dims.iter().any(|b| b.locked && !construction_length(t, b)) {
         return (effective(app, t, p.0), None);
+    }
+    if square_rectangle(t) {
+        let point = effective(app, t, p.0);
+        return if point == p.0 { p.clone() } else { (point, None) };
     }
     // A line snapped through a circle's centre stays on that radial line. The axis snap would
     // pull a near-horizontal diameter off the centre.
@@ -667,6 +687,7 @@ pub fn reset(t: &mut Tool) {
     t.dim_history.clear();
     t.dims_stage = usize::MAX;
     t.dims_focus = false;
+    t.square = false;
 }
 
 /// After a draw-drag press that only placed the first point, a short release (or one that lands
@@ -1137,6 +1158,9 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                         // cleared box is the infinite length again (#17052).
                         b.value = text.replace(INFINITE, "");
                         b.locked = true;
+                        if matches!(b.label, "Width" | "Height") && crate::tool_modifiers::square_rectangle() {
+                            t.square = true;
+                        }
                     }
                     if focus && i == 0 {
                         r.request_focus();

@@ -149,6 +149,8 @@ mod tests {
         // A loop of offset curves, or one whose sides can't be told, is read by its curves alone
         // (#23291).
         assert!(validate_raw(&pick(json!([[{"curve":"c1","side":"inside"}],[]]))).is_ok());
+        // A line that cuts a ring open has the ring on both of its sides.
+        assert!(validate_raw(&pick(json!([[{"curve":"c1","side":"inside"}],[{"curve":"l1","side":"both"},{"curve":"l2","side":"right"}]]))).is_ok());
         for bad in [
             json!([[{"curve":"c1","side":"inside"}]]),
             json!([[{"curve":"c1","side":"up"}],[]]),

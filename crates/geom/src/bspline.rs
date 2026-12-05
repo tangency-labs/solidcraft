@@ -288,7 +288,34 @@ pub fn segment(p: usize, knots: &[f64], ctrl: &[HPoint], a: f64, b: f64) -> Spli
     if !(lo <= a && a < b && b <= hi) {
         return invalid(format!("[{a}, {b}] is not a piece of the domain [{lo}, {hi}]"));
     }
-    let (mut k, mut c) = (knots.to_vec(), ctrl.to_vec());
+    // Only the spans [a, b] meets shape the segment: their control points, from the one p before
+    // the span of `a` to the last of the span `b` ends, and the knots between. The insertions
+    // run on them alone (knot insertion changes control points only within p spans of the
+    // knot), where copying the whole curve for each insertion made cutting a curve into its
+    // spans quadratic in them.
+    let ia = knots.get(..n).map_or(p, |k| k.partition_point(|&x| x <= a)).saturating_sub(1).max(p);
+    let ib = knots.get(p + 1..=n).map_or(n, |k| p + 1 + k.partition_point(|&x| x < b)).min(n);
+    let (lk, lc) = match (knots.get(ia - p..ib + p + 1), ctrl.get(ia - p..ib)) {
+        (Some(k), Some(c)) => (k, c),
+        _ => (knots, ctrl),
+    };
+    // The knots a cut reads are the window's: a knot equal to `a` or `b` lies in it (the window
+    // runs p knots past each end's span), so counting there gives the multiplicity, and no step
+    // reads a knot outside it. Every cut checks them, inserting or not; the whole curve's knot
+    // count with the insertions still below the most is its length alone. A cut costs O(p)
+    // besides the two binary searches, however many spans the curve has; validating the whole
+    // knot vector is its constructor's job (the importers check it once per curve).
+    check_knots(lk)?;
+    let insertions: usize = [a, b].iter().map(|&t| p.saturating_sub(lk.iter().filter(|&&x| x == t).count())).sum();
+    if insertions > 0 {
+        if knots.len() > MAX_KNOTS {
+            return Err(SplineError::TooLarge(format!("{} knots (at most {MAX_KNOTS})", knots.len())));
+        }
+        if knots.len() + insertions > MAX_KNOTS {
+            return Err(SplineError::TooLarge("too many knots".into()));
+        }
+    }
+    let (mut k, mut c) = (lk.to_vec(), lc.to_vec());
     for t in [a, b] {
         // At most p insertions each.
         for _ in 0..p {
@@ -706,6 +733,7 @@ fn restrict_row(p: usize, knots: &[f64], ctrl: &[HPoint], range: [f64; 2]) -> Sp
 pub(crate) mod tests {
     use super::*;
     use crate::prelude::*;
+    use solidcore_record::brep::Curve;
 
     fn packed_rim_piece(controls: &[HPoint], range: [f64; 2], cuts: &[f64], reverse: bool, elevate: bool) -> ([f64; 2], CurveN<4>) {
         let degree = controls.len() - 1 + usize::from(elevate);
@@ -908,7 +936,6 @@ pub(crate) mod tests {
     #[test]
     fn a_segment_is_the_same_curve_on_its_interval() {
         use crate::brep::eval::CurveEval;
-        use solidcore_record::brep::Curve;
         let p = 3;
         let mut rng = Lcg(11);
         let ctrl: Vec<HPoint> = (0..KNOTS.len() - p - 1)
@@ -933,6 +960,61 @@ pub(crate) mod tests {
         assert!(segment(p, &KNOTS, &ctrl, 0.5, 0.5).is_err());
         assert!(segment(p, &KNOTS, &ctrl, -0.1, 0.5).is_err());
         assert!(segment(p, &KNOTS, &ctrl, 0.2, f64::NAN).is_err());
+    }
+
+    /// Every span of a dense cubic (400 spans, a double knot among them, as a fitted trim of a
+    /// modelled thread has) cut out on its own is the curve on that span, its ends exactly the
+    /// span's: the pieces an import cuts a dense pcurve into, one after another.
+    #[test]
+    fn every_span_of_a_dense_curve_is_its_own_segment() {
+        use crate::brep::eval::CurveEval;
+        let p = 3;
+        let mut knots = vec![0.0; p + 1];
+        knots.extend((1..400).map(|i| f64::from(i) / 400.0));
+        knots.push(0.5);
+        knots.sort_by(f64::total_cmp);
+        knots.extend([1.0; 4]);
+        let mut rng = Lcg(23);
+        let ctrl: Vec<HPoint> = (0..knots.len() - p - 1)
+            .map(|_| HPoint::weighted(Vec3::new(rng.unit() * 10.0, rng.unit() * 10.0, rng.unit()), 0.5 + rng.unit()))
+            .collect();
+        let record =
+            |k: &[f64], c: &[HPoint]| Curve::RationalSpline { knots: k.to_vec(), homogeneous: c.iter().map(|h| [h.x, h.y, h.z, h.w]).collect() };
+        let whole = CurveEval::new(&record(&knots, &ctrl)).unwrap();
+        let mut ends: Vec<f64> = knots.clone();
+        ends.dedup();
+        for w in ends.windows(2) {
+            let &[a, b] = w else { continue };
+            let (k, c) = segment(p, &knots, &ctrl, a, b).unwrap();
+            assert_eq!(c.len(), p + 1, "[{a}, {b}]: one Bezier piece");
+            let piece = CurveEval::new(&record(&k, &c)).unwrap();
+            for x in [0.0, 0.3, 0.7, 1.0] {
+                let t = a + (b - a) * x;
+                let (q, r) = (whole.point(t).unwrap(), piece.point(t).unwrap());
+                assert!(q.dist(r) < 1e-12, "[{a}, {b}] at {t}: {q:?} vs {r:?}");
+            }
+        }
+    }
+
+    /// A segment reads only the knots of the spans it cuts (and p past each end): a bad knot
+    /// there is refused, one far from the cut is not read. So cutting a curve into its spans
+    /// costs the same per cut however long the curve is.
+    #[test]
+    fn a_segment_checks_the_knots_it_cuts() {
+        let p = 3;
+        let mut knots = vec![0.0; p + 1];
+        knots.extend((1..40).map(|i| f64::from(i) / 40.0));
+        knots.extend([1.0; 4]);
+        let ctrl: Vec<HPoint> = (0..knots.len() - p - 1).map(|i| HPoint::weighted(Vec3::new(i as f64, 0.0, 0.0), 1.0)).collect();
+        let (a, b) = (0.1 + 0.01, 0.2 - 0.01);
+        let mut far = knots.clone();
+        far[30] = 0.71; // out of order, far from [a, b]
+        assert!(segment(p, &far, &ctrl, a, b).is_ok());
+        let mut near = knots.clone();
+        near[6] = 0.12; // out of order, inside the cut
+        assert!(segment(p, &near, &ctrl, a, b).is_err());
+        // Also when the cut needs no insertion (both ends already have multiplicity p).
+        assert!(segment(p, &near, &ctrl, 0.0, 1.0).is_err());
     }
 
     #[test]

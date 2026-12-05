@@ -8,7 +8,7 @@
 macro_rules! appearance_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
-            /// An accent colour (`#rrggbb`) over a theme that accepts one; empty (the default): the theme's.
+            /// Retired: a `#rrggbb` here is folded into the accent option of the theme in use, and this is emptied.
             accent: String = String::new(), PAGE_APPEARANCE;
             /// A picture behind the model in place of the view's background; empty for none.
             background_image: String = String::new(), PAGE_APPEARANCE;

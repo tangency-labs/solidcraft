@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
 
 use super::{
@@ -320,6 +321,56 @@ fn model_faces_report_rounds_corner_patches_and_spline_faces() {
     let faces = listed_faces(&mut s, "Transition");
     faces.iter().for_each(kind_and_data_agree);
     assert_eq!(kinds(&faces), [["plane"; 2].as_slice(), &["spline"; 4]].concat(), "{faces:?}");
+}
+
+/// A plate 40 × 10 × 3 whose top edge carries an arc bump of radius `r` and sweep `theta`
+/// about the middle of that edge, so `model.edges` lists the bump's arc twice (bottom and top).
+fn plate_with_arc_bump(r: f64, theta: f64) -> Session {
+    let half = 0.5 * theta;
+    let (reach, sagitta) = (r * half.sin(), r * (1.0 - half.cos()));
+    let top = 10.0;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bump"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20.0, 0.0], [20.0, 0.0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[20.0, 0.0], [20.0, top]]}));
+    run(&mut s, "sketch.line", json!({"points": [[20.0, top], [reach, top]]}));
+    run(
+        &mut s,
+        "sketch.arc.center_point",
+        json!({"center": [0.0, top + sagitta - r], "start": [reach, top], "end": [-reach, top], "clockwise": false}),
+    );
+    run(&mut s, "sketch.line", json!({"points": [[-reach, top], [-20.0, top]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-20.0, top], [-20.0, 0.0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 3, "body_name": "Bump"}));
+    s
+}
+
+/// #25739: `model.edges` gives an arc's length and its `mid` from the arc, not from a polyline
+/// that left it as a chord. The expected values are closed forms: L = rθ, and `mid` stands
+/// r(1 − cos(θ/2)) off the chord's midpoint, on the arc. The first sweep is the issue's clipped
+/// 0.1 mm fillet (2·asin(0.0312/0.1) ≈ 36.4°), the second its 90° corner arc, and the third a
+/// sweep under a display facet's turn.
+#[test]
+fn model_edges_report_a_short_arc_by_its_radius_and_sweep() {
+    const R: f64 = 0.1;
+    for theta in [2.0 * (0.0312_f64 / R).asin(), std::f64::consts::FRAC_PI_2, 10.0_f64.to_radians()] {
+        let degrees = theta.to_degrees();
+        let mut s = plate_with_arc_bump(R, theta);
+        let edges = run(&mut s, "model.edges", json!({"body": "Bump"}));
+        let edges = edges["edges"].as_array().cloned().unwrap_or_default();
+        let arcs: Vec<&Value> = edges.iter().filter(|e| num(&e["length"]) < 1.0).collect();
+        assert_eq!(arcs.len(), 2, "{degrees}°: the bump's arc on each face: {edges:?}");
+        let sagitta = R * (1.0 - (0.5 * theta).cos());
+        for e in arcs {
+            let (start, end, mid) = (triple(&e["start"]), triple(&e["end"]), triple(&e["mid"]));
+            let off = [0, 1, 2].map(|i| mid[i] - 0.5 * (start[i] + end[i]));
+            let off = (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]).sqrt();
+            assert!((num(&e["length"]) - R * theta).abs() < 1e-6, "{degrees}°: length {} is not rθ = {}: {e}", num(&e["length"]), R * theta);
+            assert!((off - sagitta).abs() < 1e-6, "{degrees}°: mid {mid:?} is {off} off the chord, not {sagitta}: {e}");
+            assert!(mid[0].abs() < 1e-6 && (mid[1] - (10.0 + sagitta)).abs() < 1e-6, "{degrees}°: mid {mid:?} is not the arc's middle: {e}");
+        }
+    }
 }
 
 #[test]
@@ -712,6 +763,44 @@ fn document_inspect_gives_a_short_timeline_and_body_names_when_asked() {
         let e = off.execute("document.inspect", &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains(want), "{p}: {e}");
     }
+}
+
+#[test]
+fn document_inspect_lists_timeline_folders_and_their_direct_members() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let initial = run(&mut s, "document.inspect", json!({"bodies": false}));
+    assert_eq!(initial["timeline_folders"], json!([]));
+
+    run(&mut s, "solid.box", json!({"name": "Box", "length": 10, "width": 10, "height": 10}));
+    let feature = s.doc.features[0].id;
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    let hinge = run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Part", "name": "Hinge"}));
+    let joint = hinge["joint"].as_u64().unwrap();
+    let parent = run(&mut s, "timeline.group", json!({"name": "Parent"}))["group"].as_u64().unwrap();
+    let child = run(&mut s, "timeline.group", json!({"name": "Features", "features": [feature], "parent": parent}))["group"].as_u64().unwrap();
+    let empty = run(&mut s, "timeline.group", json!({"name": "Empty"}))["group"].as_u64().unwrap();
+    let joint_folder = run(&mut s, "timeline.group", json!({"name": "Joints", "joints": [joint]}))["group"].as_u64().unwrap();
+    let expected = [
+        json!({"id": parent, "name": "Parent", "parent": null, "features": [], "joints": []}),
+        json!({"id": child, "name": "Features", "parent": parent, "features": [feature], "joints": []}),
+        json!({"id": empty, "name": "Empty", "parent": null, "features": [], "joints": []}),
+        json!({"id": joint_folder, "name": "Joints", "parent": null, "features": [], "joints": [joint]}),
+    ];
+
+    for params in [json!({"bodies": false}), json!({"timeline": "summary", "bodies": false})] {
+        let reply = run(&mut s, "document.inspect", params);
+        matches::<DocumentInspectResult>("document.inspect", &reply, false);
+        let folders = reply["timeline_folders"].as_array().unwrap();
+        assert_eq!(folders.len(), expected.len(), "{reply}");
+        for folder in &expected {
+            assert!(folders.contains(folder), "{folder} missing from {reply}");
+        }
+        assert!(reply["timeline"].as_array().unwrap().iter().any(|row| row["id"] == feature), "{reply}");
+    }
+
+    let reply = run(&mut s, "document.inspect", json!({"timeline": false, "bodies": false}));
+    matches::<DocumentInspectResult>("document.inspect", &reply, false);
+    assert!(reply.get("timeline_folders").is_none(), "{reply}");
 }
 
 /// #16740: `document.revision` answers the design's id and the revision its contents were last

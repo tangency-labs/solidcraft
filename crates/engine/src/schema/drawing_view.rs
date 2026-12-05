@@ -209,7 +209,7 @@ impl JsonSchema for ScaleParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let ws = super::types::whitespace_class();
         json_schema!({
-            "description": "The scale as paper:model text, such as \"1:2\" or \"5:1\", from 1:100000 to 1000:1; spaces round each number are ignored. When not given, the largest ISO 5455 scale at which the view fits the sheet's drawing area.",
+            "description": "The scale as paper:model text, such as \"1:2\" or \"5:1\", from 1:100000 to 1000:1; spaces round each number are ignored. When not given, the largest preset scale at which the view keeps the room two rows of dimensions take to the sheet's drawing border and title block.",
             "type": "string",
             "pattern": format!("^[{ws}]*[0-9]+(\\.[0-9]+)?[{ws}]*:[{ws}]*[0-9]+(\\.[0-9]+)?[{ws}]*$")
         })
@@ -638,6 +638,13 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "f64")]
     pub reference_shown_percent: Option<f64>,
+    /// How far it is turned on its sheet about its centre, in degrees anticlockwise (#13044): any angle,
+    /// kept as 0 up to 360 to 0.01°; 0 turns it back. Its lines, dimensions, notes and balloons turn with
+    /// it, the way it looks doesn't, and a view lined up with it, or it with its parent, is placed apart
+    /// where it is.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "f64")]
+    pub rotation: Option<f64>,
     /// A base view's direction.
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "ViewParam")]
@@ -831,7 +838,7 @@ pub struct DrawnJointResult {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ChoicesResult {
     pub visual_style: Vec<String>,
-    /// ISO 5455's preset scales, largest first.
+    /// The preset scales, largest first: ISO 5455's, with 1.5:1, 1:3, 1:4, 1:6 and 1:8.
     pub scale: Vec<String>,
 }
 
@@ -881,6 +888,8 @@ pub struct InspectResult {
     /// now. Empty when the design places nothing it can read (`extents.provenance` says why).
     pub bodies: Vec<ViewBodyResult>,
     pub reference_shown_percent: f64,
+    /// How far it is turned on its sheet about its centre, in degrees anticlockwise: 0 unturned.
+    pub rotation: f64,
     /// Where it sits on its sheet: its extents grown by `reference_shown_percent`, at its scale,
     /// with the model's middle on its centre; a placeholder 20 mm each way when there's nothing to measure.
     pub boundary_mm: BoxResult,
@@ -937,12 +946,15 @@ pub struct StandardParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ViewParam")]
     pub view: Option<ViewParam>,
-    /// The scale they are all drawn at (when not given, the largest preset at which all of them lie
-    /// inside the sheet's drawing space and off its title block); saved either way.
+    /// The scale they are all drawn at (when not given, the largest preset at which they keep `gap_mm` to the
+    /// sheet's border and title block and twice it between them); saved either way.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
-    /// The paper gap between neighbouring views, 0 to 1000 mm (20 when not given).
+    /// The least paper gap from each view to the sheet's border and title block, 0 to 1000 mm (when not given,
+    /// the room one row of dimensions takes, with the main view at most a third of the sheet's width, down to two
+    /// thirds of the scale at which they fit 20 mm apart; else 20 mm between the views and none to the border); the
+    /// views keep twice it between them.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub gap_mm: Option<f64>,
@@ -1055,8 +1067,8 @@ pub struct BaseParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ViewParam")]
     pub view: Option<ViewParam>,
-    /// Its scale (when not given, the largest preset at which it lies inside the sheet's drawing
-    /// space, or 1:1 with nothing to measure); saved either way.
+    /// Its scale (when not given, the largest preset at which it keeps the room two rows of dimensions
+    /// take to the sheet's drawing border and title block, or 1:1 with nothing to measure); saved either way.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
@@ -1129,6 +1141,16 @@ pub struct ProjectedParams {
     pub axonometry: Option<AxonometryParam>,
 }
 
+/// How an auxiliary view looks at the edge or face it is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AuxiliaryMode {
+    /// Folded from its parent, square to the edge or along an edge-on face's normal.
+    Folded,
+    /// Looking along the edge or the face's normal.
+    AlongReference,
+}
+
 /// What `drawing.view.auxiliary` takes: its parent, the edge or the face it looks square to (one of
 /// them), the side of its parent it sits on, and where.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1136,6 +1158,12 @@ pub struct ProjectedParams {
 #[schemars(deny_unknown_fields)]
 pub struct AuxiliaryParams {
     pub parent: ViewIdParam,
+    /// `folded` (when not given): the view looks square to the edge or along the normal of an
+    /// edge-on face, as its parent folds. `along_reference`: the view looks along the edge (seen
+    /// end-on) or square onto the face (at its true shape), whichever way the parent sees it.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AuxiliaryMode")]
+    pub mode: Option<AuxiliaryMode>,
     /// A straight edge the parent shows as a line: the view looks square to it, so it shows at its
     /// true length.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -1171,8 +1199,8 @@ pub struct FlatParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub body: Option<String>,
-    /// Its scale (when not given, the largest preset at which it lies inside the sheet's drawing
-    /// space); saved either way.
+    /// Its scale (when not given, the largest preset at which it keeps the room two rows of dimensions
+    /// take to the sheet's drawing border and title block); saved either way.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,

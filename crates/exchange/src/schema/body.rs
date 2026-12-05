@@ -41,7 +41,7 @@ pub struct Body {
     /// The exact B-rep, when asked for ([`crate::Options::with_record`]): solidcore's record, its
     /// faces, edges and vertices in the order of [`Self::faces`], [`Self::edges`] and
     /// [`Self::vertices`]. None for a mesh body.
-    pub record: Option<solidcore_record::brep::Brep>,
+    pub record: Option<solidcraft_kernel::api::record::brep::Brep>,
 }
 
 /// A body's mass properties, as the kernel measures them (converged tessellations, closer than

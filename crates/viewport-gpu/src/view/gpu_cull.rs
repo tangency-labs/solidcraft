@@ -661,7 +661,7 @@ mod tests {
             Batches, GpuScene, GpuTarget, INSTANCE_SIZE, InstanceLook, InstancedMesh, Motions, PaletteIndex, Renderer, SceneSlot, SharedEdges,
             SharedTris,
         };
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use std::sync::{Arc, Mutex};
         let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
             Ok(opened) => opened,
@@ -940,7 +940,7 @@ fn fs() -> @builtin(frag_depth) f32 {
         use super::super::{
             Batches, GpuScene, GpuTarget, InstanceLook, InstancedMesh, PaletteIndex, Renderer, SceneSlot, SharedTris, gpu_view_proj_turned, hiz,
         };
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use std::sync::{Arc, Mutex};
         let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else { return };
         if !super::supported(&device) {
@@ -1029,7 +1029,7 @@ fn fs() -> @builtin(frag_depth) f32 {
     #[test]
     fn a_placement_reaching_an_odd_frames_clear_edge_is_not_left_out() {
         use super::super::{Batches, GpuScene, GpuTarget, InstanceLook, InstancedMesh, PaletteIndex, Renderer, SceneSlot, SharedTris, hiz};
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use std::sync::{Arc, Mutex};
         let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else { return };
         if !super::supported(&device) {
@@ -1118,7 +1118,7 @@ fn fs() -> @builtin(frag_depth) f32 {
         use super::super::{
             Batches, GpuScene, GpuTarget, InstanceLook, InstancedMesh, Motions, PaletteIndex, Renderer, SceneSlot, SharedEdges, SharedTris,
         };
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use std::sync::{Arc, Mutex};
         let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
             Ok(opened) => opened,

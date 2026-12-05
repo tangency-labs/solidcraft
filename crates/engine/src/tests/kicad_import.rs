@@ -2,7 +2,7 @@
 //! chosen by the options, the board's own thickness unless overridden, and every option checked
 //! before the board is read.
 
-use serde_json::json;
+use solidcraft_derive::json;
 
 use super::{run, volume};
 use crate::*;
@@ -317,6 +317,26 @@ fn the_board_a_caller_named_stays_allowed_when_the_window_takes_the_design() {
     window.accept_computed(worker).unwrap();
     assert_eq!(window.doc.links.len(), 1);
     assert_eq!(state(&mut window), (json!(true), json!(null)));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// `representation: "brep"` names the default: it opens the board as a solid, as leaving it out
+/// does, instead of being refused as unsupported.
+#[test]
+fn a_board_asked_for_as_a_solid_opens_as_one() {
+    let path = board_file("named-brep", 2.0);
+    for representation in ["brep", "B-rep"] {
+        let mut s = Session::default();
+        let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "representation": representation}));
+        assert_eq!(opened["board_solid"], json!(true), "{representation}: {opened}");
+        let component = *s.doc.links.keys().next().expect("the board is linked");
+        let options = &s.doc.links[&component].importer.as_ref().expect("the link keeps its options").options;
+        assert!(options.get("representation").is_none(), "the default is left out of the link: {options}");
+    }
+    let mut s = Session::default();
+    let error = s.execute("doc.open", &json!({"path": path.to_string_lossy(), "representation": "nurbs"})).unwrap_err();
+    assert!(format!("{error}").contains(r#""brep" or "mesh""#), "the refusal names both values: {error}");
+    assert!(s.doc.features.is_empty(), "a refused option left a feature behind");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 

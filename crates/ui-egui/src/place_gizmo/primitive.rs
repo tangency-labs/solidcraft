@@ -25,9 +25,9 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use solidcraft_engine::Sel;
 
@@ -330,7 +330,7 @@ fn move_to(app: &SolveApp, d: &mut Dialog, hits: &[Hit], _: usize) -> bool {
 /// radius of its place), for the dialog to take it as usual.
 pub(super) fn pick_held(app: &SolveApp, d: &mut Dialog, sel: &Sel) -> bool {
     let s = &app.session;
-    if !matches!(d.kind, Kind::Primitive { cmd: "solid.cylinder", .. }) || d.active != 0 {
+    if !matches!(d.kind, Kind::Primitive { cmd, .. } if crate::hole_refs::stands(cmd)) || d.active != 0 {
         return false;
     }
     let Sel::Face { body, index, point } = sel else { return false };

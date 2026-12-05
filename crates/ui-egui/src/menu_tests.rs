@@ -167,6 +167,77 @@ fn a_sketch_curve_in_the_viewport_offers_the_sketch_menu() {
     assert!(!editing.iter().any(|i| i.label == "Edit Sketch"), "{:?}", labels(&editing));
 }
 
+/// A right-click on a line of the open sketch that is not selected picks it, and its menu offers
+/// the line types of the sketch panel's Line Type buttons, Centerline among them (#24827).
+#[test]
+fn right_click_on_an_unselected_sketch_line_offers_its_line_types() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    let sketch = app.session.active_sketch.expect("the sketch is open");
+    app.run("sketch.line", json!({"points": [[0, 0], [40, 0]]})).unwrap();
+    app.run("select.clear", json!({})).unwrap();
+    app.viewport.hover = Some(Hit::SketchCurve { sketch, id: "l1".into(), straight: true, point: Vec3::new(20.0, 0.0, 0.0), ink_frame: None });
+    context_menu::open(&mut app, pos2(400.0, 300.0), Default::default());
+    assert!(app.session.selection.iter().any(|s| matches!(s, solidcraft_engine::Sel::SketchCurve { id, .. } if id == "l1")));
+    let items = context_menu::items(&app, &Target::Viewport);
+    for label in ["Normal / Construction", "Centerline", "Infinite Line"] {
+        assert!(find(&items, label).enabled, "{label}");
+    }
+    context_menu::run_item(&mut app, &find(&items, "Centerline"), pos2(0.0, 0.0));
+    let sk = app.session.doc.sketch(sketch).expect("the sketch");
+    assert!(sk.curves.iter().any(|c| c.id == "l1" && c.centerline), "the menu's Centerline makes the line a centerline");
+}
+
+/// A right-click inside a finished sketch's closed shape (a profile) keeps Extrude and Revolve for
+/// that profile, and also offers the sketch's own entries, Edit Sketch and Redefine Sketch Plane
+/// among them (#22106).
+#[test]
+fn a_sketch_profile_in_the_viewport_offers_the_sketch_menu() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let sketch = app.session.world_state().unwrap().sketches.first().expect("the design has one sketch").feature;
+    app.run("select.set", json!({"items": [{"type": "profile", "sketch": sketch, "index": 0}]})).unwrap();
+    let items = context_menu::items(&app, &Target::Viewport);
+    let labels = items.iter().map(|i| i.label.clone()).collect::<Vec<_>>();
+    // Extrude and Revolve act on the selected profile, as before, and appear once each.
+    assert_eq!(find(&items, "Extrude").id, "solid.extrude");
+    assert_eq!(find(&items, "Revolve").id, "solid.revolve");
+    assert_eq!(labels.iter().filter(|l| *l == "Extrude").count(), 1, "{labels:?}");
+    assert_eq!(labels.iter().filter(|l| *l == "Revolve").count(), 1, "{labels:?}");
+    let redefine = find(&items, "Redefine Sketch Plane");
+    assert_eq!(redefine.params, Some(json!({"sketch": sketch})));
+    let edit = find(&items, "Edit Sketch");
+    assert_eq!(edit.params, Some(json!({"sketch": sketch})));
+    assert!(edit.enabled);
+    context_menu::run_item(&mut app, &edit, pos2(0.0, 0.0));
+    assert_eq!(app.session.active_sketch, Some(sketch), "Edit Sketch opens the sketch whose profile was right-clicked");
+}
+
+/// With profiles of two sketches selected, the sketch entries follow the profile under the
+/// right-click, not the first one selected (#22106).
+#[test]
+fn a_profile_menu_with_two_sketches_selected_follows_the_profile_under_the_pointer() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, p0, p1) in [("First", [0, 0], [40, 30]), ("Second", [60, 0], [100, 30])] {
+        app.run("sketch.create", json!({"plane": "XY", "name": name})).unwrap();
+        app.run("sketch.rectangle.two_point", json!({"p0": p0, "p1": p1})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+    }
+    let id = |app: &SolveApp, name: &str| app.session.doc.features.iter().find(|f| f.name == name).unwrap().id;
+    let (first, second) = (id(&app, "First"), id(&app, "Second"));
+    let items = json!([{"type": "profile", "sketch": first, "index": 0}, {"type": "profile", "sketch": second, "index": 0}]);
+    app.run("select.set", json!({"items": items})).unwrap();
+    let edit_params = |app: &SolveApp| find(&context_menu::items(app, &Target::Viewport), "Edit Sketch").params;
+    // No profile under the pointer (the menu opened another way): the first selected one.
+    assert_eq!(edit_params(&app), Some(json!({"sketch": first})));
+    app.menu.profile_sketch = Some(second);
+    assert_eq!(edit_params(&app), Some(json!({"sketch": second})));
+    let redefine = find(&context_menu::items(&app, &Target::Viewport), "Redefine Sketch Plane");
+    assert_eq!(redefine.params, Some(json!({"sketch": second})));
+}
+
 #[test]
 fn brush_3d_from_the_context_menu_discards_an_untouched_empty_sketch() {
     let mut h = crate::scenario::Harness::new();
@@ -945,6 +1016,33 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     }
     assert!(!app.tree.collapsed.contains("c0"), "the design row stays open: {:?}", app.tree.collapsed);
     assert!(!app.tree.expanded.contains("origin"), "{:?}", app.tree.expanded);
+}
+
+#[test]
+fn hide_all_sketches_from_the_design_menu_is_one_undo_step() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let sketch = |app: &mut SolveApp, name, x| {
+        let id = app.run("sketch.create", json!({"plane": "XY", "name": name})).unwrap()["sketch"].as_u64().unwrap();
+        app.run("sketch.circle.center", json!({"center": [x, 0], "radius": 5})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        id
+    };
+    let root_sketch = sketch(&mut app, "RootSketch", 0);
+    let component = app.run("component.create", json!({"name": "Part"})).unwrap()["component"].as_u64().unwrap();
+    let nested_sketch = sketch(&mut app, "PartSketch", 20);
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    assert_eq!(app.session.doc.feature(root_sketch).unwrap().component, 0);
+    assert_eq!(app.session.doc.feature(nested_sketch).unwrap().component, component);
+
+    let shown = |app: &SolveApp| [root_sketch, nested_sketch].map(|id| solidcraft_engine::view::sketch_shown(&app.session, id));
+    assert_eq!(shown(&app), [true, true]);
+    let undo = app.session.undo.len();
+    act(&mut app, &Target::Component { id: 0 }, "Hide All Sketches");
+    assert_eq!(shown(&app), [false, false]);
+    assert_eq!(app.session.undo.len(), undo + 1);
+
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(shown(&app), [true, true]);
 }
 
 #[test]
@@ -1877,12 +1975,12 @@ fn rename_shows_f2_and_f2_with_a_menu_open_renames_what_the_menu_is_for() {
     ] {
         assert_eq!(rename_key(&h.app, &target), "F2", "Rename shows F2: {target:?}");
     }
-    assert_eq!(rename_key(&h.app, &Target::NamedView { name: "Top".into() }), "", "F2 does not rename a saved view");
+    assert_eq!(rename_key(&h.app, &Target::NamedView { name: "Top".into() }), "F2", "F2 renames a saved view (#15331)");
     let sample = solidcraft_engine::sample::samples().into_iter().find(|s| s.name == "Hinge Assembly").unwrap();
     let mut assembly = SolveApp::new(Session::default(), Services::default());
     assembly.session.run_script(&(sample.script)()).unwrap();
     let joint = assembly.session.doc.assembly.joints[0].id;
-    assert_eq!(rename_key(&assembly, &Target::Joint { id: joint }), "", "F2 does not rename a joint");
+    assert_eq!(rename_key(&assembly, &Target::Joint { id: joint }), "F2", "F2 renames a joint (#15331)");
 
     let press_f2 = |h: &mut crate::scenario::Harness| {
         for pressed in [true, false] {
@@ -2615,6 +2713,46 @@ fn appearance_browser_selection_reaches_the_editor_without_other_bodies() {
             assert_eq!(app.session.doc.appearances.bodies[name].color, color, "clicked {clicked}, body {name}");
         }
     }
+}
+
+/// #26303 and #12746: a selected Browser row acts on all selected bodies, and a row
+/// outside the selection acts only on itself.
+#[test]
+fn a_browser_body_menu_keeps_every_selected_body() {
+    let names = ["One", "Two", "Other"];
+    for (selection, clicked, expected) in [(&names[..], "Two", &names[..]), (&names[..2], "Other", &names[2..])] {
+        let mut app = appearance_selection_app();
+        let selected: Vec<_> = selection.iter().map(|name| json!({"type": "body", "name": name})).collect();
+        app.run("select.set", json!({"items": selected})).unwrap();
+        let row = Target::Body { name: clicked.into() };
+
+        act(&mut app, &row, "Move/Copy");
+        let dialog = app.dialog.take().expect("Move/Copy opens");
+        let moved = crate::dialogs_move::params(&app, &dialog).unwrap();
+        assert_eq!(moved["bodies"], json!(expected), "Move/Copy on {clicked}");
+
+        app.run("select.set", json!({"items": selected})).unwrap();
+        act(&mut app, &row, "Create Components from Bodies");
+        let listed = app.run("component.list", json!({})).unwrap();
+        let components = listed["components"].as_array().unwrap();
+        assert_eq!(components.len(), expected.len() + 1, "one component per target plus the root");
+        for name in expected {
+            assert!(components.iter().any(|c| c["id"] != 0 && c["bodies"] == json!([name])), "missing component for {name}");
+        }
+        let root = components.iter().find(|c| c["id"] == 0).unwrap();
+        let remaining: Vec<_> = names.iter().filter(|name| !expected.contains(name)).collect();
+        assert_eq!(root["bodies"], json!(remaining));
+    }
+}
+
+#[test]
+fn a_browser_move_cannot_include_a_locked_sibling() {
+    let mut app = appearance_selection_app(); // One and Two are selected.
+    app.session.visibility.locked_bodies.push("One".into());
+    let can_move = |name: &str| find(&context_menu::items(&app, &Target::Body { name: name.into() }), "Move/Copy").enabled;
+    assert!(!can_move("One"));
+    assert!(!can_move("Two"));
+    assert!(can_move("Other"));
 }
 
 /// #12334: Save As Mesh and Send to Slicer on a selected browser row open their dialog with every

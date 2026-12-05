@@ -435,9 +435,14 @@ pub fn flush(files: &Rc<Files>) {
 /// A prepared Save has no effect on the engine's files or the file list until the browser
 /// closes its writable stream (or local storage accepts the value).
 pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiver<SaveOutcome> {
+    let (done, reply) = std::sync::mpsc::channel();
+    if let Err(error) = disk::design_save_route(&path) {
+        let shown = solidcraft_ui_egui::display_user_path(&path);
+        let _ = done.send(Err(format_write_error(shown, error)));
+        return reply;
+    }
     flush(files);
     let snapshot = vfs::snapshot(&path);
-    let (done, reply) = std::sync::mpsc::channel();
     enqueue(files, Write { path, bytes, done: Some((snapshot, done)) });
     reply
 }

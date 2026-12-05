@@ -68,8 +68,16 @@ impl egui::Plugin for KeepSelection {
                     self.held.insert(viewport, event);
                     continue;
                 }
-                Event::PointerButton { button: PointerButton::Primary, pressed: true, .. }
-                | Event::Key { key: egui::Key::Escape, pressed: true, .. } => {
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers } => {
+                    self.settled.remove(&viewport);
+                    // egui updates an existing selection inside `cursor_for` before reading
+                    // `old_range`, so starting a new unshifted selection while another label is
+                    // selected leaves `selection_is_dirty` false and skips `TextSelectionSettled`.
+                    if !modifiers.shift && in_area(*pos) {
+                        ctx.plugin::<LabelSelectionState>().lock().clear_selection();
+                    }
+                }
+                Event::Key { key: egui::Key::Escape, pressed: true, .. } => {
                     self.settled.remove(&viewport);
                 }
                 _ => {}
