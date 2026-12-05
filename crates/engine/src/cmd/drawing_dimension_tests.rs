@@ -374,6 +374,45 @@ fn an_offset_given_keeps_its_sign() {
     assert_eq!(offset_of(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}), json!({"offset_mm": -5})), -5.0, "into the box");
 }
 
+/// The front view of the box (80 x 30 at 1:1) moved to the lower left of its sheet's drawing space,
+/// its bottom and left side 2 mm in from the border and clear of the title block.
+fn front_view_at_the_bottom() -> (Session, u64) {
+    let (mut s, view) = front_view();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let room = crate::drawing_view::Room::on(crate::drawing_view::sheet(&d, d.sheets[0].id, "test").unwrap(), "test").unwrap();
+    let low = room.space.min + Vec2::new(2.0, 2.0);
+    let outline = solidcraft_geom::Aabb2 { min: low, max: low + Vec2::new(80.0, 30.0) };
+    assert!(room.holds(&outline), "the view is inside the drawing space: {outline:?}");
+    let at = low + Vec2::new(40.0, 15.0);
+    Arc::make_mut(d.views.iter_mut().find(|v| v.id == view).unwrap()).place = ViewPlace::At([at.x, at.y]);
+    s.doc_mut().put_drawing(Arc::new(d));
+    (s, view)
+}
+
+/// What `drawing.check` lists outside the sheet, by kind and id.
+fn outside(s: &mut Session) -> Vec<(String, String)> {
+    let check = run(s, "drawing.check", json!({}));
+    let found = check["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "outside_sheet");
+    found.map(|f| (f["object"]["kind"].as_str().unwrap().to_owned(), f["object"]["id"].as_str().unwrap().to_owned())).collect()
+}
+
+/// An ordinate set along the bottom edge of a view 2 mm above the border would stand below the
+/// box, away from it, with its leaders and numbers running off the paper. Its other side, above the
+/// box, clears what it measures too, and the sheet's drawing space holds it there, so a new set
+/// takes it (ISO 5457 and ASME Y14.1: the drawing stays inside the border). An offset given is kept
+/// even when it leaves the paper, and `drawing.check` lists that set.
+#[test]
+fn a_set_that_would_leave_the_drawing_space_takes_its_other_side() {
+    let (mut s, view) = front_view_at_the_bottom();
+    let set = json!({"ordinate": {"origin": [0, 0, 0], "targets": [[80, 0, 0]], "direction": "horizontal"}});
+    assert_eq!(offset_of(&mut s, view, set.clone(), json!({})), 10.0, "above the box, inside the drawing space");
+    assert_eq!(outside(&mut s), Vec::<(String, String)>::new(), "nothing lies off the sheet");
+    let given = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": set, "offset_mm": -10}));
+    assert_eq!(given["record"]["offset_mm"], json!(-10.0), "an offset given keeps its sign");
+    let id = given["dimension"].as_str().unwrap().to_owned();
+    assert_eq!(outside(&mut s), vec![("dimension".to_owned(), id)], "below the box it lies off the paper");
+}
+
 /// A copied view's dimensions are copies with ids of their own, measuring the same, and one undo
 /// step takes the copy and them out.
 #[test]
