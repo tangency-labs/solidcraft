@@ -274,7 +274,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             .add_enabled_ui(count > 0, |ui| {
                 let label = if redraw { tr!("ui.drawing_break.redraw") } else { tr!("ui.drawing_break.clear") };
                 let response = ui_kit::button(ui, label, Button::Normal);
-                crate::scenario::publish_rect("drawing:break:clear", response.rect);
+                crate::scenario::publish_target("drawing:break:clear", response.rect);
                 response.clicked()
             })
             .inner;

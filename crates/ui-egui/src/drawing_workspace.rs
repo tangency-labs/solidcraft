@@ -2238,6 +2238,13 @@ mod tests {
         assert_eq!(native_break_count(&h, view), 1);
         let saved = h.app.session.drawing("test").unwrap().view(view).unwrap().breaks.as_ref().unwrap();
         assert_eq!(saved.line_angle, -std::f64::consts::FRAC_PI_2, "existing cuts keep their original normal");
+        assert!(inspector_visible(&h.app));
+        assert!(h.widget("Redraw all breaks").is_some(), "the inspector exposes its redraw button to accessibility");
+        assert_eq!(
+            crate::scenario::handle_at("drawing:break:clear"),
+            crate::scenario::rect_of("drawing:break:clear").map(|rect| rect.center()),
+            "the visible redraw button is also an interaction target"
+        );
         h.step(&json!({"click":{"handle":"drawing:break:clear"}})).unwrap();
         h.frames(2);
         assert_eq!(native_break_count(&h, view), 0);
