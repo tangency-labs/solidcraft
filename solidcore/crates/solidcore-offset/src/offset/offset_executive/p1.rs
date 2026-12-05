@@ -304,6 +304,10 @@ pub struct OffsetExecutive {
     pub(super) unmated_edgeuses: BTreeSet<EdgeuseId>,
     /// Source uses whose paired edge curves were successfully installed.
     pub(super) mated_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (#26099): in a local operation, the original edge uses whose offset
+    /// closes to a point, and that point (`trim_extended_edge`); the gap search squeezes
+    /// their offset edges out (`squeeze_edges_closed_at_points`).
+    pub(super) closed_edgeuses: BTreeMap<EdgeuseId, crate::math::Point3>,
     /// Not upstream: the source uses whose mated offset reached no neighbour's offset at
     /// either end (the trim took the drop of both its vertices): where both edges of a
     /// face of two edges are such, the face's offset is empty (`eliminate_empty_lenses`).
@@ -400,6 +404,7 @@ impl OffsetExecutive {
             wall_extensions: Vec::new(),
             unmated_edgeuses: BTreeSet::new(),
             mated_edgeuses: BTreeSet::new(),
+            closed_edgeuses: BTreeMap::new(),
             unreached_edgeuses: BTreeSet::new(),
             eliminated_lenses: BTreeSet::new(),
             dropped_ends: BTreeSet::new(),
@@ -860,6 +865,7 @@ impl OffsetExecutive {
         self.crossing_edgeuses.clear();
         self.periodic_boundary_ends.clear();
         self.mated_edgeuses.clear();
+        self.closed_edgeuses.clear();
         self.unreached_edgeuses.clear();
         self.wall_extensions.clear();
         self.kept_extension_restored.clear();
@@ -1973,6 +1979,35 @@ impl OffsetExecutive {
         Err(Failure::new(OP, reason).into_error())
     }
 
+    /// Not upstream (solidcraft#26414): whether the offset of `faceuse`'s face is proved to
+    /// meet the round on `edge` only where the edge and the face are one point of the body.
+    ///
+    /// The offset's points are `a + s |d| n(a)` over the face, and the round's are at
+    /// distance `|d|` from a point `b` of the edge. Where `s (b - a) . n(a) <= eta` all over
+    /// both (`query::tangent_side::edge_behind_tangent_planes`: the edge behind every
+    /// tangent plane of the face), a common point has `|a - b|^2 <= 2 |d| eta`. With that
+    /// within the body's tolerance squared, the two surfaces have no curve in common,
+    /// wherever else the edge's face runs: their pair needs no intersection. Otherwise
+    /// nothing is proved (a face that comes back in front of the first, a concave one) and
+    /// the pair is intersected.
+    fn offset_clears_edge_round(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        faceuse: FaceuseId,
+        edge: EdgeId,
+    ) -> Result<bool> {
+        use crate::query::tangent_side::{edge_behind_tangent_planes, Behind};
+        let outward = (self.offset_distance >= 0.0) != self.inset();
+        let tol = original.tolerance();
+        // `2 |d| eta <= tol^2`
+        let want = tol * tol / (2.0 * self.offset_distance.abs());
+        Ok(matches!(
+            edge_behind_tangent_planes(kernel, original, faceuse, edge, outward, want)?,
+            Behind::Proved { .. }
+        ))
+    }
+
     /// The geometry creator this executive's scalars stand for
     /// (`m_rGeometryCreation`), with its angular tolerance.
     fn geometry_creator(&self) -> OffsetGeometryCreation {
@@ -2569,18 +2604,24 @@ impl OffsetExecutive {
                             .any(|eu| self.unmated_edgeuses.contains(eu));
                         // (not upstream: a kept edge's offsets keep their own curves)
                         let kept = self.kept_edges.contains(&edge_id);
+                        // (not upstream, solidcraft#26414) whether the edge is a smooth seam by
+                        // the tangency test itself, not taken as mated for another reason
+                        let mut smooth = false;
                         if kept
                             || relates_mated_offsets(self.extend_convex_edges(), unmated, || {
-                                eu2::is_tangent_sector(
+                                smooth = eu2::is_tangent_sector(
                                     kernel,
                                     original,
                                     primary,
                                     self.tangency_tol_degrees(),
                                     false,
                                     true,
-                                )
+                                )?;
+                                Ok(smooth)
                             })?
                         {
+                            let start = edge::vertex(original, edge_id)?;
+                            let end = edge::other_vertex(original, edge_id, start)?;
                             for edgeuse in edge::edgeuses(original, edge_id, None, None)? {
                                 if eu::faceuse(original, edgeuse)? == Some(faceuse) {
                                     let radial = input_edgeuse_radial(original, edgeuse)?;
@@ -2593,6 +2634,38 @@ impl OffsetExecutive {
                                             offset_face,
                                             radial_face,
                                         )?;
+                                    }
+                                    if !smooth {
+                                        continue;
+                                    }
+                                    // (not upstream, solidcraft#26414) at an end of a smooth
+                                    // seam where no vertex face is built, this offset meets
+                                    // the edge faces of the face across the seam only at
+                                    // that end, where that is proved
+                                    // (`offset_clears_edge_round`): no curve to find
+                                    let across = input_faceuse_face(original, radial_faceuse)?;
+                                    for v in [start, end].into_iter().flatten() {
+                                        if self.vertex_to_faces.second(v).is_some() {
+                                            continue;
+                                        }
+                                        for other in vertex::edges(original, v, Some(across))? {
+                                            let edge_faces = self.edge_to_faces.seconds(other);
+                                            if edge_faces.is_empty()
+                                                || !self.offset_clears_edge_round(
+                                                    kernel, original, faceuse, other,
+                                                )?
+                                            {
+                                                continue;
+                                            }
+                                            for edge_face in edge_faces {
+                                                relate_surface_pair(
+                                                    result,
+                                                    &mut no_ssi,
+                                                    offset_face,
+                                                    edge_face,
+                                                )?;
+                                            }
+                                        }
                                     }
                                 }
                             }

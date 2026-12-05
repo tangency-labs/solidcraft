@@ -583,7 +583,7 @@ pub fn edge_circle(b: &Body, edge: usize) -> Option<EdgeCircle> {
     if let crate::EdgeCurveKind::Circle { center, axis, radius, span } = c.kind() {
         return Some(EdgeCircle { center, axis, radius, start, end, angle: span });
     }
-    let tol = (b.size() * 1e-7).max(1e-9) * 100.0;
+    let tol = crate::body::round_edge_tolerance_at(b.size());
     let samples: Vec<Vec3> = (0..=24).map(|i| c.point(t0 + (t1 - t0) * f64::from(i) / 24.0)).collect::<Option<_>>()?;
     circle_through(&samples, tol)
 }
