@@ -1397,8 +1397,8 @@ impl SurfaceIntersector<'_> {
         Ok(res)
     }
 
-    /// Not upstream (#18488): where the trace stalls at its last point `at` (the step it
-    /// tried, `reach` long, no longer moves the point, or every shorter one is refused)
+    /// Not upstream (#18488): where the trace stalls at its last point `at` (its step no
+    /// longer moves the point, or every shorter one is refused)
     /// beside a `C0` knot line of a surface across which a first derivative jumps, `at` is
     /// put on that line and the point the trace goes on from is returned: `at` again,
     /// evaluated from the line's other side.
@@ -1407,8 +1407,8 @@ impl SurfaceIntersector<'_> {
     /// that surface's parameters, jump: a degree-1 profile's corner, or a degree-1 surface's
     /// crease. The trace cannot step across the corner, since every step past the line is
     /// solved from the wrong side's derivatives, and stops a rounding error before the line.
-    /// A line counts when `at` is within the parameter zero of it and the tried step crosses
-    /// it ([`KnotLines::reached_within_zero`]); within that zero a parameter is the knot, as
+    /// A line counts when `at` is within the parameter zero of it and the trace heads for it
+    /// ([`KnotLines::ahead_within_zero`]); within that zero a parameter is the knot, as
     /// the drop takes it (`KnotLines::settle`). `at` keeps its curve parameter, is evaluated
     /// from the side it came from, and must stay a crossing point whose two surface points
     /// are within the approximation tolerance, with the span from the point before it
@@ -1421,12 +1421,7 @@ impl SurfaceIntersector<'_> {
     ///
     /// Unported callees and cancellation in the evaluations; an unknown point id is
     /// [`SolidError::InvalidInput`].
-    pub(crate) fn corner_at_stall(
-        &mut self,
-        k: &Kernel,
-        at: TsectId,
-        reach: f64,
-    ) -> Result<Option<TsectPnt>> {
+    pub(crate) fn corner_at_stall(&mut self, k: &Kernel, at: TsectId) -> Result<Option<TsectPnt>> {
         let last = self.point(at)?.clone();
         if last.point_type != IntersectionPointType::Crossing {
             return Ok(None);
@@ -1442,7 +1437,7 @@ impl SurfaceIntersector<'_> {
         for (i, s) in surfaces.into_iter().enumerate() {
             let along = last.uv_deriv(s);
             let lines = KnotLines::of_trace(self.surface(s), &self.uv_domains[i])?;
-            let Some(line) = lines.reached_within_zero(uvs[i], uvs[i] + along * reach) else {
+            let Some(line) = lines.ahead_within_zero(uvs[i], along) else {
                 continue;
             };
             if !line.jumps_at(k, self.surface(s), uvs[i])? {
@@ -1467,20 +1462,28 @@ impl SurfaceIntersector<'_> {
         // `at` on the lines, from `sides`: the same UV points, a crossing point, both
         // surface points within the tolerance
         let tol = self.this_approx_tol_3d;
-        let evaluate = |previous: &TsectPnt, sides: [(Side, Side); 2]| -> Result<Option<TsectPnt>> {
-            let mut p = last.clone();
-            match self.compute_point_values_on(k, uvs, &mut p, Some(previous), None, sides) {
-                Ok(()) => {}
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => return Ok(None),
-            }
-            let kept = surfaces.into_iter().zip(uvs).all(|(s, uv)| p.uv_pos(s) == uv);
-            let gap = p.srf_pos(SrfIndex::First).distance(p.srf_pos(SrfIndex::Second));
-            p.curve_parameter = last.curve_parameter;
-            p.deviation = last.deviation;
-            Ok((kept && gap <= tol && p.point_type == IntersectionPointType::Crossing)
-                .then_some(p))
-        };
+        let evaluate =
+            |previous: &TsectPnt, sides: [(Side, Side); 2]| -> Result<Option<TsectPnt>> {
+                let mut p = last.clone();
+                match self.compute_point_values_on(k, uvs, &mut p, Some(previous), None, sides) {
+                    Ok(()) => {}
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => return Ok(None),
+                }
+                let kept = surfaces
+                    .into_iter()
+                    .zip(uvs)
+                    .all(|(s, uv)| p.uv_pos(s) == uv);
+                let gap = p
+                    .srf_pos(SrfIndex::First)
+                    .distance(p.srf_pos(SrfIndex::Second));
+                p.curve_parameter = last.curve_parameter;
+                p.deviation = last.deviation;
+                Ok(
+                    (kept && gap <= tol && p.point_type == IntersectionPointType::Crossing)
+                        .then_some(p),
+                )
+            };
         let Some(on) = evaluate(&last, came)? else {
             return Ok(None);
         };

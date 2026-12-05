@@ -53,7 +53,7 @@
 
 use crate::error::{ignored, Result};
 use crate::geom::extent2d::Extent2d;
-use crate::geom::vector2d::Point2;
+use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::math::{EFF_ZERO_PARAM, EFF_ZERO_SQRT};
@@ -324,14 +324,29 @@ impl KnotLines {
         first.map(|(_, line)| line)
     }
 
-    /// The line a trace step from `from` to `to` crosses first, when `from` is within the
-    /// parameter zero of it ([`KnotLines::is_within_zero`]): the line a trace that stalls
-    /// at `from` stalls beside (#18488). `None` when the step crosses no line, or when
-    /// `from` is further from the first than that.
+    /// The line within the parameter zero of `from` ([`KnotLines::is_within_zero`]) that a
+    /// trace at `from` with the UV tangent `along` heads for: `from` strictly before it
+    /// and `along` pointing at it. The line a trace that stalls at `from` stalls beside
+    /// (#18488); the nearest when two are that close.
     #[must_use]
-    pub fn reached_within_zero(&self, from: Point2, to: Point2) -> Option<KnotLine> {
-        self.crossed(from, to)
-            .filter(|&line| self.is_within_zero(line, from))
+    pub fn ahead_within_zero(&self, from: Point2, along: Vec2) -> Option<KnotLine> {
+        let mut nearest: Option<KnotLine> = None;
+        for (direction, knots, x, dx) in [
+            (SurfParamType::U, &self.u, from.x, along.x),
+            (SurfParamType::V, &self.v, from.y, along.y),
+        ] {
+            for &knot in knots {
+                let line = KnotLine { direction, knot };
+                let ahead = (x < knot && dx > 0.0) || (x > knot && dx < 0.0);
+                if ahead
+                    && self.is_within_zero(line, from)
+                    && nearest.is_none_or(|n| line.offset(from).abs() < n.offset(from).abs())
+                {
+                    nearest = Some(line);
+                }
+            }
+        }
+        nearest
     }
 }
 
@@ -481,8 +496,8 @@ mod tests {
     /// a first derivative jumps (#18488). With `jump` one does across both lines of the
     /// patch, flat or folded; without, the patch is `C1` across them and nothing jumps. A
     /// trace stalls beside a line when its last point is within the parameter zero of it
-    /// (4.8e-8 over the knot range 4) and the step it tried crosses it; a point on the
-    /// line, further from it, or stepping away from it, stalls beside none.
+    /// (4.8e-8 over the knot range 4) and heads for it; a point on the line, further from
+    /// it, or heading away from it, stalls beside none.
     #[test]
     fn a_derivative_jumps_across_a_line_and_a_stalled_step_reaches_it() {
         let k = Kernel::default();
@@ -502,12 +517,14 @@ mod tests {
         let lines = KnotLines::of(&flat, &whole).unwrap();
         assert_eq!(KnotLines::of_trace(&flat, &whole).unwrap(), lines);
         let p = |x: f64, y: f64| Point2::new(x, y);
-        let reach = |from: Point2, to: Point2| lines.reached_within_zero(from, to);
-        assert_eq!(reach(p(1.0 - 1e-9, 0.4), p(1.1, 0.4)), Some(U_LINE));
-        assert_eq!(reach(p(1.0 + 1e-9, 0.4), p(0.9, 0.4)), Some(U_LINE));
-        assert_eq!(reach(p(0.4, 1.0 - 1e-9), p(0.4, 1.1)), Some(V_LINE));
-        assert_eq!(reach(p(1.0 - 1e-7, 0.4), p(1.1, 0.4)), None);
-        assert_eq!(reach(p(1.0, 0.4), p(1.1, 0.4)), None);
-        assert_eq!(reach(p(1.0 - 1e-9, 0.4), p(0.9, 0.4)), None);
+        let ahead = |from: Point2, x: f64, y: f64| lines.ahead_within_zero(from, Vec2::new(x, y));
+        assert_eq!(ahead(p(1.0 - 1e-9, 0.4), 1.0, 0.2), Some(U_LINE));
+        assert_eq!(ahead(p(1.0 + 1e-9, 0.4), -1.0, 0.2), Some(U_LINE));
+        assert_eq!(ahead(p(0.4, 1.0 - 1e-9), 0.0, 1.0), Some(V_LINE));
+        // within the zero of both: the nearer
+        assert_eq!(ahead(p(1.0 - 2e-9, 1.0 - 1e-9), 1.0, 1.0), Some(V_LINE));
+        assert_eq!(ahead(p(1.0 - 1e-7, 0.4), 1.0, 0.0), None);
+        assert_eq!(ahead(p(1.0, 0.4), 1.0, 0.0), None);
+        assert_eq!(ahead(p(1.0 - 1e-9, 0.4), -1.0, 0.0), None);
     }
 }
