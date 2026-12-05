@@ -13,7 +13,7 @@ pub use closed_mesh::{OpticalShellAudit, audit_optical_shell};
 mod core;
 mod film;
 mod hdr_environment;
-pub use film::{FilmPlan, render_linear_scanlines, render_tiled_linear_scanlines, tiled_final_host, tiled_final_host_with_fixed_origin, tiled_final_host_with_device_geometry_budget};
+pub use film::{FilmPlan, render_linear_scanlines, render_tiled_linear_scanlines, tiled_final_host, tiled_final_host_with_fixed_origin, tiled_final_host_with_device_geometry_budget, tiled_final_host_with_layered_metallic};
 mod preview_capture;
 mod prism;
 mod textured;
@@ -844,13 +844,14 @@ struct Finish {
     ggx_alpha: f32,
     dielectric_f0: f32,
     clear_coat: [f32; 3], // weight, GGX alpha, neutral dielectric F0
+    metallic_mix: f32, // positive only for authored, strictly interior mixtures
 }
 fn is_opaque_dielectric(surface: OpaqueSurface) -> bool {
     surface.metallic() == 0.0 && (1.01..=2.0).contains(&surface.dielectric_ior())
         && (0.045..=1.0).contains(&surface.roughness())
         && !surface.has_flakes() && !surface.metal_energy_compensation()
 }
-fn appearance(name: &str, color: [u8; 3], opacity: f64, surface: Option<OpaqueSurface>, transmission: bool) -> Result<Finish> {
+fn appearance(name: &str, color: [u8; 3], opacity: f64, surface: Option<OpaqueSurface>, transmission: bool, layered_metallic: bool) -> Result<Finish> {
     if opacity != 1.0 || transmission {
         return Err(scene_error(format!("{name}: experimental Render v2 requires opaque appearances; transmission is not yet available")));
     }
@@ -858,11 +859,14 @@ fn appearance(name: &str, color: [u8; 3], opacity: f64, surface: Option<OpaqueSu
         let dielectric = is_opaque_dielectric(surface);
         let conductor = surface.metallic() == 1.0 && (0.045..=1.0).contains(&surface.roughness());
         let index_matched = surface.metallic() == 0.0 && surface.dielectric_ior() == 1.0;
+        let mix = layered_metallic && 0.0 < surface.metallic() && surface.metallic() < 1.0
+            && (1.01..=2.0).contains(&surface.dielectric_ior())
+            && (0.045..=1.0).contains(&surface.roughness());
         let coat = surface.clear_coat().filter(|coat| coat.weight() > 0.0 && coat.ior() != 1.0);
-        if coat.is_some_and(|coat| !(dielectric || conductor) || !(1.01..=2.0).contains(&coat.ior())) {
+        if coat.is_some_and(|coat| !(dielectric || conductor || mix) || !(1.01..=2.0).contains(&coat.ior())) {
             return Err(scene_error(format!("{name}: Penumbra clear coat requires an isotropic opaque dielectric or pure conductor and coat IOR 1.01..2")));
         }
-        if surface.has_flakes() || surface.metal_energy_compensation() || !(conductor || index_matched || dielectric)
+        if surface.has_flakes() || surface.metal_energy_compensation() || !(conductor || index_matched || dielectric || mix)
         {
             return Err(scene_error(format!(
                 "{name}: experimental Render v2 accepts uncoated pure metal, diffuse or opaque dielectric IOR 1.01..2, not a mixture or flakes"
@@ -872,15 +876,16 @@ fn appearance(name: &str, color: [u8; 3], opacity: f64, surface: Option<OpaqueSu
         let eta = surface.dielectric_ior();
         return Ok(Finish {
             color: [c.x as f32, c.y as f32, c.z as f32],
-            ggx_alpha: if conductor || dielectric { surface.roughness().powi(2) as f32 } else { 0.0 },
-            dielectric_f0: if dielectric { ((eta - 1.0) / (eta + 1.0)).powi(2) as f32 } else { 0.0 },
+            ggx_alpha: if conductor || dielectric || mix { surface.roughness().powi(2) as f32 } else { 0.0 },
+            dielectric_f0: if dielectric || mix { ((eta - 1.0) / (eta + 1.0)).powi(2) as f32 } else { 0.0 },
+            metallic_mix: if mix { surface.metallic() as f32 } else { 0.0 },
             clear_coat: coat.map_or([0.0; 3], |layer| {
                 let t = (layer.ior() - 1.0) / (layer.ior() + 1.0);
                 [layer.weight() as f32, layer.roughness().powi(2) as f32, (t * t) as f32]
             }),
         });
     }
-    Ok(Finish { color: color.map(|c| srgb8_to_linear(c) as f32), ggx_alpha: 0.0, dielectric_f0: 0.0, clear_coat: [0.0; 3] })
+    Ok(Finish { color: color.map(|c| srgb8_to_linear(c) as f32), ggx_alpha: 0.0, dielectric_f0: 0.0, metallic_mix: 0.0, clear_coat: [0.0; 3] })
 }
 
 fn vec(v: Vec3) -> V3 {
@@ -1145,6 +1150,19 @@ fn lower_scene_profile(
     scene: &ProductScene, origin: Vec3, n: usize, compensation: bool, optical: &mut [OpticalVolume],
     cancel: &CancelToken, extended_opaque_narrow_triangles: bool,
 ) -> Result<Vec<Triangle>> {
+    lower_scene_profile_finish(scene, origin, n, compensation, optical, cancel, extended_opaque_narrow_triangles, false)
+}
+
+fn lower_scene_profile_finish(
+    scene: &ProductScene,
+    origin: Vec3,
+    n: usize,
+    compensation: bool,
+    optical: &mut [OpticalVolume],
+    cancel: &CancelToken,
+    extended_opaque_narrow_triangles: bool,
+    layered_metallic: bool,
+) -> Result<Vec<Triangle>> {
     let mut triangles = Vec::new();
     triangles.try_reserve_exact(n).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
     for (index, body) in scene.meshes.iter().enumerate() {
@@ -1155,9 +1173,9 @@ fn lower_scene_profile(
         let glass_slot = optical.iter().position(|entry| entry.body == index);
         let glass_here = glass_slot.map(|slot| optical[slot]);
         let base = if glass_here.is_some() {
-            Finish { color: [0.0; 3], ggx_alpha: 0.0, dielectric_f0: 0.0, clear_coat: [0.0; 3] }
+            Finish { color: [0.0; 3], ggx_alpha: 0.0, dielectric_f0: 0.0, metallic_mix: 0.0, clear_coat: [0.0; 3] }
         } else {
-            appearance(&body.name, body.color, body.opacity, body.surface, body.transmission.is_some())?
+            appearance(&body.name, body.color, body.opacity, body.surface, body.transmission.is_some(), layered_metallic)?
         };
         let start = triangles.len();
 
@@ -1166,7 +1184,7 @@ fn lower_scene_profile(
             return Err(scene_error("experimental Render v2 requires complete native face identity for overrides"));
         }
         for f in body.faces.iter().filter(|_| glass_here.is_none()) {
-            let item = appearance(&body.name, f.color, f.opacity, f.surface, f.transmission.is_some())?;
+            let item = appearance(&body.name, f.color, f.opacity, f.surface, f.transmission.is_some(), layered_metallic)?;
             if faces.insert(f.face, item).is_some() {
                 return Err(scene_error("duplicate captured face appearance"));
             }
@@ -1220,10 +1238,11 @@ fn lower_scene_profile(
                 multiple_scattering: compensation && finish.ggx_alpha > 0.0 && finish.dielectric_f0 == 0.0,
                 vertices: p,
                 normals: shading,
-                // The fourth word discriminates glasses from opaque layer
-                // records. Checked optical surfaces never share a coat.
+                // Positive fourth word is an optical IOR, zero the original
+                // opaque closure, and negative an explicitly authored
+                // scalar metallic mixture. Optical surfaces never use it.
                 optics_or_coat: glass_here.map_or([
-                    finish.clear_coat[0], finish.clear_coat[1], finish.clear_coat[2], 0.0
+                    finish.clear_coat[0], finish.clear_coat[1], finish.clear_coat[2], if finish.metallic_mix > 0.0 { -finish.metallic_mix } else { 0.0 }
                 ], |g| g.attenuation_ior),
                 color: [finish.color[0], finish.color[1], finish.color[2], 0.0],
             });

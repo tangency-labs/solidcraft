@@ -133,6 +133,7 @@ fn render_scanlines(
         cancel,
         request.camera.target,
         GeometryBudget::Fixed,
+        false,
     )?;
     let [fw, fh] = plan.sampled_size();
     let [width, height] = plan.output;
@@ -207,6 +208,7 @@ fn prepare_trace_inputs(
     cancel: &CancelToken,
     origin: Vec3,
     geometry_budget: GeometryBudget,
+    layered_metallic: bool,
 ) -> Result<FilmTraceInputs> {
     let limits = executor.admit_at_with_geometry(scene, tile_request, options, origin, geometry_budget)?;
     if raw_only {
@@ -227,7 +229,7 @@ fn prepare_trace_inputs(
         &executor.gpu,
     )?;
     let mut glass = optical_volumes_at(scene, tile_request, options, executor.workload, origin)?;
-    let geometry = lower_scene_profile(
+    let geometry = lower_scene_profile_finish(
         scene,
         origin,
         limits.triangles as usize,
@@ -235,6 +237,7 @@ fn prepare_trace_inputs(
         &mut glass,
         cancel,
         executor.workload.recover_opaque_triangle(),
+        layered_metallic,
     )?;
     if executor.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
         retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
@@ -281,6 +284,7 @@ fn prepare_run(
     cancel: &CancelToken,
     origin: Vec3,
     geometry_budget: GeometryBudget,
+    layered_metallic: bool,
 ) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
     let [tw, th] = plan.sampled_tile_size();
     let FilmTraceInputs {
@@ -303,6 +307,7 @@ fn prepare_run(
         cancel,
         origin,
         geometry_budget,
+        layered_metallic,
     )?;
     let textures = request
         .textures
@@ -347,7 +352,7 @@ const _: () = assert!(super::LIMITS.max_dimension <= 8192);
 /// registered interactive executor or the document's renderer selection.
 #[doc(hidden)]
 pub fn tiled_final_host() -> Result<ImageHost> {
-    tiled_final_host_from(None, GeometryBudget::Fixed)
+    tiled_final_host_from(None, GeometryBudget::Fixed, false)
 }
 
 /// Opt-in host for a caller-provided immutable world origin. Use the same
@@ -361,7 +366,7 @@ pub fn tiled_final_host_with_fixed_origin(origin: Vec3) -> Result<ImageHost> {
     {
         return Err(invalid("Penumbra fixed origin must be finite"));
     }
-    tiled_final_host_from(Some(origin), GeometryBudget::Fixed)
+    tiled_final_host_from(Some(origin), GeometryBudget::Fixed, false)
 }
 
 /// Qualification only: derive the dense geometry admission ceilings from
@@ -369,10 +374,18 @@ pub fn tiled_final_host_with_fixed_origin(origin: Vec3) -> Result<ImageHost> {
 /// triangle count. All ordinary film, geometry and material gates apply.
 #[doc(hidden)]
 pub fn tiled_final_host_with_device_geometry_budget() -> Result<ImageHost> {
-    tiled_final_host_from(None, GeometryBudget::Device)
+    tiled_final_host_from(None, GeometryBudget::Device, false)
 }
 
-fn tiled_final_host_from(origin: Option<Vec3>, geometry_budget: GeometryBudget) -> Result<ImageHost> {
+/// Qualification only: native scalar metallic mixtures under one optional
+/// isotropic clearcoat. Texture, aging, flakes and compensation are not
+/// qualified with this host. Existing Final and legacy admission are unchanged.
+#[doc(hidden)]
+pub fn tiled_final_host_with_layered_metallic() -> Result<ImageHost> {
+    tiled_final_host_from(None, GeometryBudget::Device, true)
+}
+
+fn tiled_final_host_from(origin: Option<Vec3>, geometry_budget: GeometryBudget, layered_metallic: bool) -> Result<ImageHost> {
     let gpu = Arc::new(Device::open_tiled_final().map_err(device_error)?);
     let base = Executor {
         gpu,
@@ -381,12 +394,13 @@ fn tiled_final_host_from(origin: Option<Vec3>, geometry_budget: GeometryBudget) 
         brush: Vec::new(),
         layout: None,
     };
-    ImageHost::with_executor(Arc::new(TiledExecutor { base, origin, geometry_budget }))
+    ImageHost::with_executor(Arc::new(TiledExecutor { base, origin, geometry_budget, layered_metallic }))
 }
 struct TiledExecutor {
     base: Executor,
     origin: Option<Vec3>,
     geometry_budget: GeometryBudget,
+    layered_metallic: bool,
 }
 impl TiledExecutor {
     fn trace_origin(&self, request: &ImageRequest) -> Vec3 {
@@ -447,6 +461,12 @@ impl ImageExecutor for TiledExecutor {
         options: JobOptions,
     ) -> Result<Admission> {
         let (plan, tile, options) = Self::layout(request, options)?;
+        if self.layered_metallic
+            && (scene.has_transmission() || request.textures.is_some()
+                || options.aging.active() || options.metal_energy_compensation)
+        {
+            return Err(invalid("Penumbra layered-metallic qualification is opaque-only and does not combine textures, aging or metal compensation"));
+        }
         let mut a = self
             .base
             .admit_at_with_geometry(scene, &tile, options, self.trace_origin(request), self.geometry_budget)?;
@@ -494,6 +514,7 @@ impl ImageExecutor for TiledExecutor {
             cancel,
             self.trace_origin(request),
             self.geometry_budget,
+            self.layered_metallic,
         )?;
         cancel.check()
     }
@@ -518,6 +539,7 @@ impl ImageExecutor for TiledExecutor {
             &cancel,
             origin,
             self.geometry_budget,
+            self.layered_metallic,
         )?;
         drop(scene);
         let display = Presentation {

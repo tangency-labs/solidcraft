@@ -749,6 +749,43 @@ fn sample_coated_opaque(f:SurfaceFrame,v:vec3<f32>,color:vec3<f32>,f0:f32,layer:
     return DielectricSample(l,weight);
 }
 
+// Authored scalar metallic mix. The isotropic optional coat is applied
+// once to a linear mixture of the validated opaque substrate endpoints.
+fn eval_layered_metallic(f:SurfaceFrame,v:vec3<f32>,l:vec3<f32>,color:vec3<f32>,
+                         f0:f32,metallic:f32,layer:vec3<f32>)->vec3<f32> {
+    let base=mix(eval_opaque_dielectric(f,v,l,color,f0),eval_conductor(f,v,l,color),metallic);
+    if layer.x==0.0 || layer.z==0.0 {return base;}
+    let nv=clamp(dot(f.n,v),0.0,1.0);
+    let nl=clamp(dot(f.n,l),0.0,1.0);
+    if nv==0.0 || nl==0.0 {return vec3(0.0);}
+    let attenuation=(1.0-layer.x*coat_directional_bound(layer.z,nv))*(1.0-layer.x*coat_directional_bound(layer.z,nl));
+    let coat=SurfaceFrame(f.n,f.t,f.b,vec2(layer.y));
+    return base*attenuation+layer.x*eval_conductor(coat,v,l,vec3<f32>(layer.z));
+}
+
+fn sample_layered_metallic(f:SurfaceFrame,v:vec3<f32>,color:vec3<f32>,f0:f32,
+                           metallic:f32,layer:vec3<f32>,rng:ptr<function,u32>)->DielectricSample {
+    let pcoat=layer.x*0.5;
+    let pdiff=(1.0-pcoat)*(1.0-metallic)*0.5;
+    let pbase=1.0-pcoat-pdiff;
+    let coat=SurfaceFrame(f.n,f.t,f.b,vec2(layer.y));
+    let x=random(rng);
+    var l=vec3(0.0);
+    if x<pcoat {
+        l=reflect(-v,ggx_half_normal(coat,v,vec2(random(rng),random(rng))));
+    } else if x<pcoat+pdiff {
+        l=cosine_direction(f.n,rng);
+    } else {
+        l=reflect(-v,ggx_half_normal(f,v,vec2(random(rng),random(rng))));
+    }
+    let nl=max(0.0,dot(f.n,l));
+    var pdf=pdiff*nl/PI+pbase*ggx_pdf_iso(f,v,l);
+    if pcoat>0.0 {pdf+=pcoat*ggx_pdf_iso(coat,v,l);}
+    var weight=vec3(0.0);
+    if pdf>0.0 {weight=eval_layered_metallic(f,v,l,color,f0,metallic,layer)/pdf;}
+    return DielectricSample(l,weight);
+}
+
 // Direct proposal for one chosen analytic rectangle only. Analytic panels do not
 // exist in the transport BVH; the continuation estimator never counts this endpoint.
 fn hit_analytic_rect(origin:vec3<f32>,d:vec3<f32>,light:Light)->vec4<f32> {
@@ -1366,6 +1403,8 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     var ggx=t.b.w;
     let dielectric_f0=t.na.w;
     let opaque_dielectric=dielectric_f0>0.0;
+    let authored_mix=t.glass.w<0.0;
+    let authored_metallic=-t.glass.w;
     var metallic=select(0.0,1.0,ggx>0.0 && !opaque_dielectric);
     var albedo=t.color.xyz;
     let v=-ray.d.xyz;
@@ -1474,7 +1513,9 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
                 let end=length(segment);
                 if end>2.0*EPS {
                     ray.shadow_segment=vec4(segment/end,end-EPS);
-                    if aged {
+                    if authored_mix {
+                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_layered_metallic(ggx_frame,v,omega,albedo,dielectric_f0,authored_metallic,evaluated_coat)*(pick.inverse_pmf*geometry),0);
+                    } else if aged {
                         ray.shadow=vec4(incoming_weight*light.rgb.xyz*evaluate_weathered(ggx_frame,v,omega,albedo,metallic,weather_f0,evaluated_coat,ms_blend)*(pick.inverse_pmf*geometry),0);
                     } else if opaque_coat {
                         ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_coated_opaque(ggx_frame,v,omega,albedo,dielectric_f0,t.glass.xyz,ms_blend)*(pick.inverse_pmf*geometry),0);
@@ -1497,7 +1538,9 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         let cos_sun=max(0.0,dot(n,camera.sun.xyz));
         if cos_sun>0.0 && (!use_normals || dot(ng,camera.sun.xyz)>0.0) && any(camera.sun_rgb.xyz>vec3<f32>(0)) {
             ray.shadow_segment=vec4(camera.sun.xyz,FAR);
-            if aged {
+            if authored_mix {
+                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_layered_metallic(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0,authored_metallic,evaluated_coat),0);
+            } else if aged {
                 ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*evaluate_weathered(ggx_frame,v,camera.sun.xyz,albedo,metallic,weather_f0,evaluated_coat,ms_blend),0);
             } else if opaque_coat {
                 ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_coated_opaque(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0,t.glass.xyz,ms_blend),0);
@@ -1524,7 +1567,11 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         // selection PDF; its internal directional PDF remains unchanged.
         sample_conductor=random(&rng)<metallic;
     }
-    if aged {
+    if authored_mix {
+        let draw=sample_layered_metallic(ggx_frame,v,albedo,dielectric_f0,authored_metallic,evaluated_coat,&rng);
+        ray.d=vec4(draw.direction,0.0);
+        ray.weight=vec4(incoming_weight*draw.weight,1.0);
+    } else if aged {
         let draw=sample_weathered(ggx_frame,v,albedo,sample_conductor,weather_f0,evaluated_coat,ms_blend,&rng);
         ray.d=vec4(draw.direction,0.0);
         ray.weight=vec4(incoming_weight*draw.weight,1.0);
