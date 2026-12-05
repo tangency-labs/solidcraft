@@ -229,10 +229,20 @@ fn next_type_mark(doc: &solidcraft_engine::doc::Document, own: &str) -> String {
     (1u64..=10_000).map(|n| format!("EP-{n}")).find(|m| !taken(m)).unwrap_or_default()
 }
 
+/// The kind of mating face shown, as the last inspect reply has it.
+fn shown_face(k: &EndPlate) -> Option<&Value> {
+    let kinds = k.inspect.as_ref()?.get("mating")?.as_array()?;
+    kinds.get(shown_kind(k).min(kinds.len().saturating_sub(1)))
+}
+
 /// The kind of mating face the window shows, while it shows the Mating Surface.
 fn shown_answer(k: &EndPlate) -> Option<&Value> {
-    let kinds = k.inspect.as_ref()?.get("mating")?.as_array()?;
-    mating_view(k).then(|| kinds.get(shown_kind(k).min(kinds.len().saturating_sub(1)))).flatten()
+    mating_view(k).then(|| shown_face(k)).flatten()
+}
+
+/// The member's face whose outline the End Plate side shows while the Mating Surface is ticked.
+fn member_outline(k: &EndPlate) -> Option<&Value> {
+    (!mating_view(k) && crate::dialogs_end_plate::mating_on(&k.params)).then(|| shown_face(k)).flatten()
 }
 
 /// The Mating Surface's holes: radius, slot centre to centre, top and bottom chamfers (mm). Its
@@ -312,12 +322,7 @@ fn paint_face(painter: &egui::Painter, rect: Rect, view: &View, kind: &Value, t:
         return;
     }
     let ink = t.end_plate_mating;
-    for lp in kind["outline"].as_array().into_iter().flatten().take(MAX_RUNS) {
-        let pts: Vec<Pos2> = lp.as_array().into_iter().flatten().take(4 * MAX_RUNS).filter_map(point).map(|q| view.screen(q)).collect();
-        if pts.len() > 1 {
-            painter.add(Shape::closed_line(pts, Stroke::new(2.0, ink)));
-        }
-    }
+    paint_outline(painter, view, kind, t);
     let mut labels: Vec<(String, f64, [f64; 2], Color32)> = Vec::new();
     for (verdict, a, b) in runs(kind) {
         let (line, label) = verdict_look(verdict, t);
@@ -340,6 +345,16 @@ fn paint_face(painter: &egui::Painter, rect: Rect, view: &View, kind: &Value, t:
     let thick = kind["thickness"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
     let what = format!("{} · {}", kind["label"].as_str().unwrap_or(""), tr!("ui.end_plate.profile_thick", t = &fmt(thick)));
     painter.text(rect.left_bottom() + vec2(8.0, -6.0), egui::Align2::LEFT_BOTTOM, what, FontId::proportional(t.font_small), ink);
+}
+
+/// The member face's loops, in its own colour.
+fn paint_outline(painter: &egui::Painter, view: &View, kind: &Value, t: &Tokens) {
+    for lp in kind["outline"].as_array().into_iter().flatten().take(MAX_RUNS) {
+        let pts: Vec<Pos2> = lp.as_array().into_iter().flatten().take(4 * MAX_RUNS).filter_map(point).map(|q| view.screen(q)).collect();
+        if pts.len() > 1 {
+            painter.add(Shape::closed_line(pts, Stroke::new(2.0, t.end_plate_mating)));
+        }
+    }
 }
 
 /// The selected hole `i`'s clearance to the nearest area that isn't flat plate on `kind`: a
@@ -752,7 +767,8 @@ struct Guide {
 /// The parameters drawn: `params`, the plate `face`, read with the design's `vals`; `vertical` is
 /// the slot direction a new hole takes while the type has none; `marks`: the centrelines, the hole
 /// numbers and centre marks (not in the dialog's preview); `mating`: the kind of mating face
-/// shown, drawing the Mating Surface over it (its holes, the end plate dashed).
+/// shown, drawing the Mating Surface over it (its holes, the end plate dashed); `member`: that
+/// kind's outline alone, under the end plate (its own side, the Mating Surface ticked).
 struct Drawn<'a> {
     params: &'a Value,
     face: bool,
@@ -760,6 +776,7 @@ struct Drawn<'a> {
     vertical: bool,
     marks: bool,
     mating: Option<&'a Value>,
+    member: Option<&'a Value>,
 }
 
 /// Draw the sketch of `drawn` in `rect`: the selected hole `sel` with its dimensions `shown`, the
@@ -774,7 +791,7 @@ fn paint(
     sel: Option<usize>,
     guide: Option<Guide>,
 ) {
-    let Drawn { params, face, vals, vertical: new_vertical, marks, mating } = *drawn;
+    let Drawn { params, face, vals, vertical: new_vertical, marks, mating, member } = *drawn;
     let t = Tokens::get();
     let screen = |pts: Vec<[f64; 2]>| pts.into_iter().map(|q| view.screen(q)).collect::<Vec<_>>();
     let all = holes(params, vals);
@@ -789,6 +806,8 @@ fn paint(
     }
     if let Some(kind) = mating {
         paint_face(painter, rect, view, kind, &t);
+    } else if let Some(kind) = member {
+        paint_outline(painter, view, kind, &t);
     }
     // The other plate under this one: its outline dashed.
     let other = plate(params, !face, vals).filter(|_| params.get("face_plate").is_some());
@@ -1010,7 +1029,7 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, t.radius_sm, t.control_fill);
     let kind = shown_answer(k).or_else(|| mating_view(k).then_some(&NO_FACES));
-    let shown = Drawn { params: drawn, face: k.face, vals: &vals, vertical: k.canvas.vertical, marks: true, mating: kind };
+    let shown = Drawn { params: drawn, face: k.face, vals: &vals, vertical: k.canvas.vertical, marks: true, mating: kind, member: member_outline(k) };
     paint(&painter, rect, &view, &shown, &section, &painted, sel, guide);
     // The selected hole's clearance to the nearest area that isn't flat plate.
     if let Some((d, text)) = kind.zip(sel).and_then(|(kind, i)| clearance_dim(drawn, &vals, kind, i, &t)) {
@@ -1247,7 +1266,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
         dims(&k.params, k.face, &section, &vals, None, f64::from(view.scale)).into_iter().filter(|d| matches!(d.key, "w" | "h")).collect();
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, t.radius_sm, t.control_fill);
-    let drawn = Drawn { params: &k.params, face: k.face, vals: &vals, vertical: k.canvas.vertical, marks: false, mating: None };
+    let drawn = Drawn { params: &k.params, face: k.face, vals: &vals, vertical: k.canvas.vertical, marks: false, mating: None, member: None };
     paint(&painter, rect, &view, &drawn, &section, &shown, None, None);
     if let Some(label) = hole_label(k, &vals) {
         let at = rect.left_top() + vec2(t.space_8, t.space_8);

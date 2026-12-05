@@ -476,7 +476,7 @@ fn end_plate_sketch_draws_the_other_plates_holes_over_this_plates() {
     for (face, r, slot) in [(false, 9.0, 0.0), (true, 9.0, 20.0)] {
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let drawn = Drawn { params: &p, face, vals: &none(), vertical: false, marks: false, mating: None };
+            let drawn = Drawn { params: &p, face, vals: &none(), vertical: false, marks: false, mating: None, member: None };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
         // This shape-only test has no renderer to consume the frame's font texture delta.
@@ -1678,7 +1678,7 @@ fn end_plate_mating_holes_in_conflict_paint_red() {
                           "holes": [{"state": state, "clearance": null}], "plate": ["flat"], "conflicts": 0});
         let ctx = egui::Context::default();
         let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: true, mating: Some(&kind) };
+            let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: true, mating: Some(&kind), member: None };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
         // The hole's outline at the Mating Surface's Ø22, in the error red.
@@ -1890,7 +1890,7 @@ fn end_plate_mating_side_draws_the_end_plate_dashed() {
     let solid = |mating: Option<&Value>| {
         let ctx = egui::Context::default();
         let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: false, mating };
+            let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: false, mating, member: None };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
         out.shapes
@@ -1899,4 +1899,36 @@ fn end_plate_mating_side_draws_the_end_plate_dashed() {
     };
     assert!(solid(None), "the end plate's own side: solid");
     assert!(!solid(Some(&NO_FACES)), "the Mating Surface side: dashed");
+}
+
+/// With the Mating Surface ticked, the End Plate side draws the member's face as well: its outline
+/// only, in the mating face's ink; the hatching and scan lines stay on the Mating Surface side.
+#[test]
+fn end_plate_side_draws_the_mating_members_outline() {
+    let t = Tokens::get();
+    let mut h = crate::scenario::Harness::new();
+    let mut p = params();
+    crate::dialogs_end_plate::set_mating(&mut p, true);
+    let mut k = EndPlate { params: p, inspect: Some(mating_inspect()), ..EndPlate::default() };
+    // (the member's outline, the hatching) the Edit Plate window's sketch paints.
+    let mut painted = |k: &mut EndPlate| {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| sketch(&mut h.app, ui, k, egui::vec2(400.0, 400.0)));
+        out.textures_delta.clear();
+        let outline = out.shapes.iter().any(|c| {
+            matches!(&c.shape, Shape::Path(q) if q.closed && q.stroke.width == 2.0 && q.stroke.color == egui::epaint::ColorMode::Solid(t.end_plate_mating))
+        });
+        let hatch = out.shapes.iter().any(|c| {
+            matches!(&c.shape, Shape::LineSegment { stroke, .. }
+                if stroke.width == 1.0 && [t.error, t.text_dim].iter().any(|i| stroke.color == i.gamma_multiply(0.7)))
+        });
+        (outline, hatch)
+    };
+    assert_eq!(painted(&mut k), (true, false), "the End Plate side: the outline only");
+    k.mating = true;
+    assert_eq!(painted(&mut k), (true, true), "the Mating Surface side: the outline and the hatching");
+    // No Mating Surface: no member face.
+    k.mating = false;
+    crate::dialogs_end_plate::set_mating(&mut k.params, false);
+    assert_eq!(painted(&mut k), (false, false), "no Mating Surface");
 }
