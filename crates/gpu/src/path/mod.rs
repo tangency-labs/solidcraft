@@ -927,6 +927,9 @@ impl ImageExecutor for Executor {
         true
     }
     fn preview_samples(&self, options: JobOptions) -> Option<u32> {
+        if options.no_previews {
+            return None;
+        }
         options.preview_target().ok()
     }
     fn supports_aging(&self) -> bool {
@@ -1013,7 +1016,9 @@ impl ImageExecutor for Executor {
     fn begin(&self, scene: ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
         self.admit(&scene, &request, options)?;
         let mut task = Task::new(self.context.clone(), scene, request, options, cancel)?;
-        task.preview_enabled = true;
+        // A job whose client reads only the final image chains whole samples between submissions
+        // (`Task::dispatch_batch`) and never reads the film back before the end.
+        task.preview_enabled = !options.no_previews;
         Ok(Box::new(task))
     }
 }

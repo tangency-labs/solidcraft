@@ -208,6 +208,14 @@ pub struct JobOptions {
     /// the job keeps its PNG and digest, and so does every job without this flag.
     #[serde(skip)]
     pub live_preview: bool,
+    /// Runtime-only, like [`Self::live_preview`]: the client of this job reads nothing but its
+    /// final image (the headless CLI waits for completion and exports). An executor that
+    /// honours it ([`ImageExecutor::preview_samples`] answers `None`) publishes no provisional
+    /// pass at all: no readback, tone map, PNG encoding or digest per sample, and no preview
+    /// slots prepaid. Samples, seed and random streams are untouched, so the final PNG, its
+    /// digest and the raw master are bit-for-bit those of the same job with previews.
+    #[serde(skip)]
+    pub no_previews: bool,
 }
 
 /// Bounds of [`JobOptions::clamp_indirect`]. Both ends are normal `f32` values, so the shader
@@ -241,6 +249,7 @@ impl Default for JobOptions {
             denoise_diagnostics: false,
             supersampling: 1,
             live_preview: false,
+            no_previews: false,
         }
     }
 }

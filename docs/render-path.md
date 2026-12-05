@@ -63,6 +63,11 @@ packs exposure, tone map, RGB gain, contrast, saturation, vignette and the backg
 into sRGB RGBA8 (within 1/255 of the CPU encoder), so 4 bytes per pixel are read back and no PNG or digest is
 made for a provisional picture. Looks, bloom, the photographic stack, X2 supersampling, adaptive
 sampling and paged films keep the PNG route. The completed image, exports and every other job keep their PNG and SHA-256.
+A client that only waits for the end and exports (the headless `solidcraft-cli render`) marks its session the opposite
+way (a runtime-only `JobOptions::no_previews`, likewise never part of a request or a saved setup): the GPU
+executor then publishes no provisional pass, so no film readback, tone map, PNG or digest is made per sample, no
+preview slot is prepaid, and whole samples chain in one submission. Samples, seed and random streams are
+unchanged, so the final PNG, its `png_sha256` and the raw master are bit-for-bit those of a job with previews.
 Adaptive jobs also publish each complete pilot pass and production iteration. Pilot
 images show the pilot mean; those samples remain excluded from the final master.
 Production images normalize unfinished sums by their completed iteration count and

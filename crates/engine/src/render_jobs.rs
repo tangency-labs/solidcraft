@@ -98,6 +98,9 @@ pub(crate) struct Jobs {
     /// Runtime-only: jobs started by this session are interactive-viewport jobs
     /// (`JobOptions::live_preview`). Never copied into a scratch or saved anywhere.
     pub(crate) live_preview: bool,
+    /// Runtime-only: jobs started by this session are read for their final image alone
+    /// (`JobOptions::no_previews`). Never copied into a scratch or saved anywhere.
+    pub(crate) no_previews: bool,
 }
 
 impl Default for Jobs {
@@ -120,6 +123,7 @@ impl Default for Jobs {
             native_epoch: 0,
             comparison: None,
             live_preview: false,
+            no_previews: false,
         }
     }
 }
@@ -744,6 +748,14 @@ impl crate::Session {
     /// Their final image, digests and every other job are unchanged.
     pub fn set_render_live_preview(&mut self, live: bool) {
         self.render_jobs.live_preview = live;
+    }
+
+    /// Mark this session's clients as reading only final images (the headless CLI waits for a
+    /// job and exports it): its `render.start` jobs publish no provisional passes
+    /// (`JobOptions::no_previews`). Their final image and digests are unchanged. A session that
+    /// polls `render.status` for previews must not set it.
+    pub fn set_render_final_images_only(&mut self, only: bool) {
+        self.render_jobs.no_previews = only;
     }
 
     /// Explicit native CLI waiting is separate from non-blocking status commands.
