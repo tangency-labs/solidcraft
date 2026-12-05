@@ -852,13 +852,13 @@ fn probe<T>(result: Result<T>) -> Result<Option<T>> {
 /// the round's edge ([`sides_wholly_off`]), beyond a smooth far edge of that face, while it would
 /// end at an open end of the round's edge (a vertex no other round's edge has, `ends` being each
 /// round's edge's vertices and `i` this round's) where no face but the round's own two meets any
-/// face beyond such an edge (shares an edge with it, or has the vertex on it). Rolled onto the
-/// face beyond, or not, the round then has no face to end on there: the faces that cut its end
-/// off do not reach the face its rail lies over (it would have to roll on that face and back onto
-/// the face it rolled off past the vertex, which is not built yet). Then the largest radius of the
-/// ball at which that rail does not lie past its face all along the edge (by bisection on the
-/// ball's radius, [`LIMIT_BISECTIONS`] steps of [`sides_wholly_off`]); `None` otherwise. The
-/// solver is as before after.
+/// face beyond such an edge (shares an edge with it; a face beyond at the vertex itself counts as
+/// met). A convex round only. Rolled onto the face beyond, or not, the round then has no face to
+/// end on there: the faces that cut its end off do not reach the face its rail lies over (it
+/// would have to roll on that face and back onto the face it rolled off past the vertex, which
+/// is not built yet). Then the largest radius of the ball at which that rail does not lie past
+/// its face all along the edge (by bisection on the ball's radius, [`LIMIT_BISECTIONS`] steps of
+/// [`sides_wholly_off`]); `None` otherwise. The solver is as before after.
 ///
 /// # Errors
 /// Those of the topology queries; [`SolidError::Unported`] and a cancellation from the probes;
@@ -956,6 +956,12 @@ fn rolled_end_unbuilt(
         }
     }
     if !sides_unbuilt.contains(&true) {
+        return Ok(None);
+    }
+    // a convex round only: a concave one whose contact runs off over a sharp cliff is the cliff
+    // overflow's (its test builds edge uses' UV trims: asked on a copy)
+    let mut copy = target.clone_standing_for_self()?;
+    if !edge_bounds_material(&copy, inputs.edge)? || is_concave_edge(k, &mut copy, inputs.edge)? {
         return Ok(None);
     }
     // a side so placed whose rail lies past its face all along the edge
