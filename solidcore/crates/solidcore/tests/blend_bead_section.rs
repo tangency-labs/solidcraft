@@ -6159,12 +6159,14 @@ mod among {
     /// corner. The inside pair is joined as it is (90 degrees); the outside pair is mitred to a
     /// sharp point, each bead carried past the corner and cut on the plane between the two;
     /// beads on the two sides of one sheet touch along it. Sound, every part's file unchanged,
-    /// each bead's section face keeping its definition. Flat, the volume is the closed form
+    /// each bead's section face keeping its definition and rebuilding from its record. Flat, the volume is the closed form
     /// `4 W L^2 / 2`: the inside pair's overlap at the corner (`L^3 / 3`) is what the mitre adds
     /// (each bead's part past the corner, `integral of s dA = L^3 / 6` over its section, `s`
     /// the distance from the sheet).
     #[test]
     fn an_l_of_sheets_welded_on_both_sides_mitres_outside_and_joins_inside() {
+        use solidcore::surface::procedural_blend::convert::foot_blend_rebuild;
+        use solidcore::surface::procedural_blend::record::FootBlendRecord;
         for h in [0.0, 1.0, -0.5] {
             let mut k = kernel();
             let mut parts = l_of_sheets(&mut k);
@@ -6176,7 +6178,17 @@ mod among {
             let after: Vec<Vec<u8>> = parts.iter().map(|p| smb(&k, p)).collect();
             assert!(before == after, "h {h}: a part changed");
             assert_sound(&mut k, &mut body, &format!("the L welded on both sides, h {h}"));
-            assert_eq!(records(&k, &body).len(), 4, "h {h}: section faces with their definition");
+            let recs = records(&k, &body);
+            assert_eq!(recs.len(), 4, "h {h}: section faces with their definition");
+            // T32: each record (a mitred bead's is its carried edge; the mitre is a trim) reads
+            // back and rebuilds with the legs and the sagitta asked
+            for json in &recs {
+                let rec: FootBlendRecord = serde_json::from_str(json).unwrap();
+                let rebuilt = foot_blend_rebuild(&k, &rec).unwrap();
+                let def = rebuilt.procedural_blend().unwrap().foot_blend().unwrap();
+                assert_eq!(def.legs(), [L; 2], "h {h}");
+                assert_eq!(def.sagitta(), h, "h {h}");
+            }
             let v = volume(&k, &mut body);
             if h == 0.0 {
                 let want = 4.0 * 25.0 * L * L / 2.0;

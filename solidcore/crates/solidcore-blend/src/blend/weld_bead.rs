@@ -1325,6 +1325,7 @@ fn planar_and_foot(
             &[],
             square,
             &[],
+            &[],
         )?);
     }
     let mut body: Option<Brep> = None;
@@ -2360,8 +2361,9 @@ fn corner_beads(
                     if let Some(c) = cuts.get_mut(me) {
                         c.push(WallCut::new(vertex, n, 2.0 * (carry + lead))?);
                     }
-                    if let Some(by) = carried.get_mut(me)
-                        && let Some(end) = by.get_mut(usize::from(!at_start))
+                    if let Some(end) = carried
+                        .get_mut(me)
+                        .and_then(|by| by.get_mut(usize::from(!at_start)))
                     {
                         *end = end.max(carry);
                     }

@@ -671,7 +671,7 @@ impl FootBlend {
     /// The blend with its leader carried `by[0]` past its start and `by[1]` past its end along
     /// its own line, on the same supports: a bead's part past a corner's vertex, which the
     /// corner then cuts (an outside corner of three or more beads, mitred:
-    /// `solidcraft_features_weld::weld_bead::beads_among`). The supports are planes, so the
+    /// `solidcore_blend::blend::weld_bead::beads_among`). The supports are planes, so the
     /// stations past the joint are the same plane geometry: each plane's domain (a face's may
     /// end at the face) is grown to hold every point within `reach` (the farthest a foot
     /// stands from the root) of the carried leader, its origin, axes and scales kept, so a
