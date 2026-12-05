@@ -607,11 +607,11 @@ fn partials_on(
         }
     };
     let mut crossed = false;
-    for (f, n) in d.sup_n.iter().enumerate() {
+    for ((f, n), ends) in d.sup_n.iter().enumerate().zip(d.ends) {
         let xu = e.x.get(2 * f).map_or_else(Ivl::whole, |x| x.at(0, 0));
         let xv = e.x.get(2 * f + 1).map_or_else(Ivl::whole, |x| x.at(0, 0));
-        crossed |= crosses_a_knot(&n.u, n.p, n.nu, xu.lo, xu.hi)
-            || crosses_a_knot(&n.v, n.q, n.nv, xv.lo, xv.hi);
+        crossed |= crosses_a_knot(&n.u, n.p, n.nu, xu.lo, xu.hi, ends.u)
+            || crosses_a_knot(&n.v, n.q, n.nv, xv.lo, xv.hi, ends.v);
     }
 
     // the arc from the first rail to the second about the ball's centre, weights 1,

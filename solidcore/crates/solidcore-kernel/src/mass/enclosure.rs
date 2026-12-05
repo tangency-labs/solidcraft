@@ -87,8 +87,8 @@ use crate::blend::fillet_section::certificate::{
     curve_derivs_over, nurbs_partials_within_span_centred, partials_hull, NurbsCurve,
 };
 use crate::blend::fillet_section::definition_box::{
-    definition_enclosable, definition_partials_over_box, definition_partials_smooth_over_box,
-    gn_def_face_of, GnDefFace,
+    definition_enclosable, definition_partials_naive, definition_partials_over_box,
+    definition_partials_smooth_over_box, gn_def_face_of, GnDefFace,
 };
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::{v_hull, MAX_S, V3, VZ};
@@ -4490,17 +4490,26 @@ impl<'a> Work<'a> {
         let mut d = def
             .try_borrow_mut()
             .map_err(|_| defect("a definition read while it is read"))?;
+        let fatal = |e: &SolidError| e.is_defect() || matches!(e, SolidError::Cancelled { .. });
+        let (cn, (ua, ub, va, vb)) = (&fg.cn, (u.lo, u.hi, v.lo, v.hi));
         let got = if smooth {
-            definition_partials_smooth_over_box(
-                self.k, &mut d, &fg.cn, ku, kv, u.lo, u.hi, v.lo, v.hi, lk,
-            )
+            definition_partials_smooth_over_box(self.k, &mut d, cn, ku, kv, ua, ub, va, vb, lk)
         } else {
-            definition_partials_over_box(self.k, &mut d, &fg.cn, ku, kv, u.lo, u.hi, v.lo, v.hi, lk)
+            // the centred form needs its middle's feet proved too; where they are not, the
+            // direct enclosure alone
+            definition_partials_over_box(self.k, &mut d, cn, ku, kv, ua, ub, va, vb, lk)
+                .or_else(|e| {
+                    if fatal(&e) {
+                        Err(e)
+                    } else {
+                        definition_partials_naive(self.k, &mut d, cn, ku, kv, ua, ub, va, vb, lk)
+                    }
+                })
                 .map(Some)
         };
         match got {
             Ok(p) => Ok(p),
-            Err(e) if e.is_defect() || matches!(e, SolidError::Cancelled { .. }) => Err(e),
+            Err(e) if fatal(&e) => Err(e),
             Err(_) => Ok(None),
         }
     }
