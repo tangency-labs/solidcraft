@@ -5,6 +5,7 @@
 //! `SM_API/SmApiHeal`.
 
 pub mod bad_gaps;
+pub mod coincident_edges;
 pub mod face_props;
 pub mod gap;
 pub mod heal_data;
