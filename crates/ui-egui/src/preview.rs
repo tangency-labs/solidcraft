@@ -2,14 +2,16 @@
 //! scratch copy of the session ([`solidcraft_engine::Session::preview`]), off the UI thread
 //! where threads exist, and the result is drawn in place of the bodies it changes: new surface
 //! tinted (unless Graphics' Tint new surface in a preview is off, when a changed body is drawn
-//! as itself), removed material as a translucent ghost. The last good preview stays up while
-//! the next one computes; once the current inputs make the feature fail, nothing is previewed
-//! and the error shows in the dialog (#3254).
+//! as itself), and where material is removed, the faces that cut it in red. The last good
+//! preview stays up while the next one computes; once the current inputs make the feature fail,
+//! nothing is previewed and the error shows in the dialog (#3254).
 //! Nothing here touches the document or the undo history.
 //!
 //! A feature that adds or removes a tool body (join, cut, intersect) shows only its tool. That
 //! is all its preview builds: its boolean, which can take seconds (a text joined onto a part),
-//! runs once, on OK, and an error it finds shows then, the dialog staying open.
+//! runs once, on OK, and an error it finds shows then, the dialog staying open. A Join the
+//! window's operation check evaluated ahead ([`crate::op_auto`]) shows as the joined body once
+//! that is done, taken from that evaluation (no second boolean), and OK takes it too (T-4536).
 //!
 //! A combine, whose tools already exist, shows its result selected: a join as the joined body,
 //! a cut with its tools red, an intersect with the tools' material it drops yellow.
@@ -58,14 +60,14 @@ pub struct Colors {
     /// (Graphics' Tint new surface in a preview). Off: that body is drawn as itself, and which
     /// of its faces are new is never worked out.
     pub tint_new: bool,
-    /// Whether removed material is filled in the cut colour (Graphics' Show removed material in
-    /// red): the see-through cut and the ghost of the shape a feature replaces. Off: those fills
-    /// are left out altogether, so they are fully transparent and only outlines are drawn. A
-    /// combine's ghosts always show.
+    /// Whether removed material is shown in the cut colour (Graphics' Show removed material in
+    /// red): the faces a feature cuts into a body it changes, drawn red, and the ghost of a body
+    /// it removes. Off: those faces are drawn as the rest of the new surface and the ghost is left
+    /// out, so only outlines are drawn. A combine's ghosts always show.
     pub cut_tint: bool,
-    /// Whether the old shape of a body the preview replaces is drawn as a ghost, and a body that
-    /// lost volume shows its new faces in the cut colour. Off (Scale): only the new body shows,
-    /// in its own colour, so a smaller result is never hidden inside or tinted by its old self.
+    /// Whether a body that lost volume shows its new faces in the cut colour, and a body the
+    /// preview removes is drawn as a ghost. Off (Scale): only the new body shows, in its own
+    /// colour, so a smaller result is never tinted as cut.
     pub replaced_ghost: bool,
     /// Whether bodies the preview creates are drawn see-through, in `new_body` and its alpha
     /// (Ghost Frame Members: this Frame Member's own new members, #15705).
@@ -247,6 +249,9 @@ pub struct JointInteraction {
 struct PreviewWork {
     progress: Arc<Progress>,
     fallback: Option<Vec<(String, Value)>>,
+    /// The commands are a Join the window's check already evaluated: their whole result, not
+    /// only the tool, taken from that evaluation ([`joined_ahead`]).
+    joined: bool,
 }
 
 #[derive(Default)]
@@ -279,6 +284,9 @@ pub struct PreviewState {
     /// The running job is a plugin dialog's preview: once obsolete, it is cancelled between the
     /// plugin's host calls instead of waited for (#22297).
     running_plugin: bool,
+    /// No pointer button is held: the inputs change by typing, not by dragging an arrow. A value
+    /// typed on leaves the running job for the one before behind (see [`PreviewState::poll_at`]).
+    typing: bool,
     /// A plugin dialog's preview inputs (their key) and when they last changed: its run starts
     /// once they have stood for [`PLUGIN_QUIET_MS`].
     plugin_inputs: Option<(u64, f64)>,
@@ -723,10 +731,14 @@ impl PreviewState {
         // A joint pose for a value the slider has left, still running after `STALE_MOTION_MS`:
         // stop it and start the latest value (#14264).
         let stale_motion = self.running_motion && stream_key.is_some() && now - self.started >= STALE_MOTION_MS;
+        // A size typed on within one setup (a radius "1" on the way to "10"): its result would
+        // only be replaced, so the latest value starts now instead of after it (T-4536). Dragged
+        // (a button held), each finished result still shows while the next computes.
+        let typed_over = self.typing && !self.running_tool && !self.running_motion && stream_key.is_some() && self.running_stream_key == stream_key;
         // A plugin preview for inputs since changed: its result would only be dropped, and the
         // plugin stops at its next host call (#22297).
         if self.running.as_ref().is_some_and(|(k, _)| *k != key)
-            && (other_setup || stale_motion || self.running_plugin)
+            && (other_setup || stale_motion || typed_over || self.running_plugin)
             && self.detached.len() < DETACHED
         {
             self.detach();
@@ -872,7 +884,17 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
         colors.replaced_ghost = false;
         colors.tint_new = false;
     }
+    if app.dialog.as_ref().and_then(|d| d.command()).is_some_and(rounds_edges) {
+        colors.cut_tint = false;
+    }
     colors
+}
+
+/// A fillet or chamfer previews its result as any other feature does, with no removed material
+/// in red: the material it takes off an edge is a thin strip, and drawn red down a long rim it
+/// read as a large broken shape.
+fn rounds_edges(command: &str) -> bool {
+    matches!(command, "solid.fillet" | "solid.chamfer" | "solid.vertex_chamfer")
 }
 
 /// Keep the preview in step with the open dialog: start a computation when its inputs changed,
@@ -950,6 +972,11 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     // its fallback. Neither rejection nor leaving the candidate can author a reference.
     let candidate = app.dialog.as_ref().and_then(|d| crate::dialogs_assembly::alignment_hover_commands(app, d));
     let fallback = candidate.filter(|candidate| candidate != &cmds).map(|candidate| std::mem::replace(&mut cmds, candidate));
+    // A Join the window's check evaluated: its result is shown, from that evaluation.
+    let joined = if fallback.is_none() && plugin.is_none() { joined_ahead(app, &cmds) } else { None };
+    if let Some((ok, _)) = &joined {
+        cmds = ok.clone();
+    }
     let mut key = if let Some(base) = &fallback {
         job_key(&[cmds.clone(), base.clone()].concat(), app.session.revision, colors)
     } else {
@@ -968,8 +995,14 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         (key, crate::move_preview::layered(app)).hash(&mut h);
         key = h.finish();
     }
+    // The joined result and the tool alone are different pictures of the same commands.
+    if joined.is_some() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, "joined").hash(&mut h);
+        key = h.finish();
+    }
     let stream_key = stream_key(&cmds, app.session.revision, colors);
-    let tool = as_new_body(&cmds).is_some();
+    let tool = as_new_body(&cmds).is_some() && joined.is_none();
     // What poses the preview, and the design it was computed against: a reader of the pose knows
     // what posed it and which design it belongs to.
     let source = if review {
@@ -980,7 +1013,13 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     let revision = app.session.design_revision();
     let pv = &mut app.preview;
     pv.set_source(source, revision);
+    pv.typing = !ctx.input(|i| i.pointer.any_down());
     pv.poll(key, stream_key);
+    // The Join is in: a tool still building for these inputs (the window's operation turned to
+    // Join as the check came in) is not waited for, the joined body being ready to show.
+    if joined.is_some() && pv.running_tool && pv.running.as_ref().is_some_and(|(k, _)| *k != key) && pv.detached.len() < DETACHED {
+        pv.detach();
+    }
     insert_preview_bounds(app);
     crate::dialogs_assembly::update_alignment_order(app);
     let pv = &mut app.preview;
@@ -994,9 +1033,9 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         pv.running_stream_key = stream_key;
         pv.running_motion = motion_key(&cmds, app.session.revision, colors).is_some();
         let mut straight = std::mem::take(&mut app.preview.straight);
-        let mut job = straight.compute(app, &cmds, colors);
+        let mut job = if joined.is_none() { straight.compute(app, &cmds, colors) } else { None };
         app.preview.straight = straight;
-        if job.is_none() {
+        if job.is_none() && joined.is_none() {
             let mut moving = std::mem::take(&mut app.preview.moving);
             job = moving.compute(app, &cmds, colors);
             app.preview.moving = moving;
@@ -1010,7 +1049,10 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some((_, id, _)) = &plugin {
             crate::plugin_menu::dry_run(&mut scratch, id);
         }
-        spawn(&mut app.preview, key, scratch, cmds, colors, tool, PreviewWork { fallback, ..PreviewWork::default() });
+        if let Some((_, evaluated)) = &joined {
+            scratch.prime(evaluated);
+        }
+        spawn(&mut app.preview, key, scratch, cmds, colors, tool, PreviewWork { fallback, joined: joined.is_some(), ..PreviewWork::default() });
         app.preview.running_plugin = plugin.is_some() && app.preview.running.is_some();
     }
     app.preview.busy = app.preview.running.is_some() || waiting;
@@ -1089,6 +1131,20 @@ fn insert_preview_bounds(app: &mut SolveApp) {
     app.preview.bounds = bounds;
 }
 
+/// The commands OK runs and the Join the window's operation check evaluated for them, when the
+/// window previews a Join (`cmds`, a tool's commands) and that check is done (T-4536). The
+/// preview then shows the joined body from that evaluation, rather than the tool alone.
+fn joined_ahead(app: &SolveApp, cmds: &[(String, Value)]) -> Option<(Vec<(String, Value)>, solidcraft_engine::Evaluated)> {
+    let (_, op) = as_new_body(cmds)?;
+    if op != "join" {
+        return None;
+    }
+    let d = app.dialog.as_ref().filter(|d| d.previews() && d.preview_enabled && d.editing.is_none())?;
+    let ok = crate::dialogs::apply_commands(app, d).ok()?;
+    let evaluated = app.op_check.joined_for(&ok, app.session.revision)?;
+    Some((ok, evaluated))
+}
+
 /// What tells one preview computation from another: its commands, the document revision they
 /// run on and the colours.
 fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
@@ -1102,14 +1158,14 @@ fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
 /// Start computing the preview of `cmds`: for a tool feature (`tool`), only its tool.
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
-    let PreviewWork { progress, fallback } = work;
+    let PreviewWork { progress, fallback, joined } = work;
     let (tx, rx) = std::sync::mpsc::channel();
     // Watched by `progress`, so a job left behind for other inputs skips its remaining features.
     let watched = progress.clone();
     let spawned = std::thread::Builder::new().name("preview".into()).spawn(move || {
-        let job = scratch
-            .stop_token()
-            .within(|| solidcraft_engine::doc::progress::watch(watched, || compute_candidate(&scratch, &cmds, colors, tool, fallback.as_deref())));
+        let job = scratch.stop_token().within(|| {
+            solidcraft_engine::doc::progress::watch(watched, || compute_candidate(&scratch, &cmds, colors, tool, joined, fallback.as_deref()))
+        });
         let _ = tx.send(job);
     });
     match spawned {
@@ -1125,12 +1181,25 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
 /// No threads on the web: compute right away.
 #[cfg(target_arch = "wasm32")]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
-    let PreviewWork { progress: _progress, fallback } = work;
-    pv.apply(key, compute_candidate(&scratch, &cmds, colors, tool, fallback.as_deref()));
+    let PreviewWork { progress: _progress, fallback, joined } = work;
+    pv.apply(key, compute_candidate(&scratch, &cmds, colors, tool, joined, fallback.as_deref()));
 }
 
-fn compute_candidate(scratch: &Session, cmds: &[(String, Value)], colors: Colors, tool: bool, fallback: Option<&[(String, Value)]>) -> Job {
-    let result = if tool { compute_tool(scratch, cmds, colors) } else { compute(scratch, cmds, colors) };
+fn compute_candidate(
+    scratch: &Session,
+    cmds: &[(String, Value)],
+    colors: Colors,
+    tool: bool,
+    joined: bool,
+    fallback: Option<&[(String, Value)]>,
+) -> Job {
+    let result = if tool {
+        compute_tool(scratch, cmds, colors)
+    } else if joined {
+        compute_whole(scratch, cmds, colors)
+    } else {
+        compute(scratch, cmds, colors)
+    };
     if result.is_err()
         && let Some(base) = fallback
     {
@@ -1205,63 +1274,74 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             b.error = s.preview(cmds).err().map(|e| e.to_string());
             Ok(b)
         }
-        None => {
-            let p = match crate::dialogs::pattern_edit_all_copies(cmds) {
-                Some(all) => s.preview(&all).or_else(|_| s.preview(cmds)),
-                None => s.preview(cmds),
-            }
-            .map_err(|e| e.to_string())?;
-            let guard =
-                |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
-            let mut combine = combine_of(cmds);
-            // A placed tool's ghost is drawn where the placement puts its copy, not where the
-            // tool body is (#23542).
-            if let Some(k) = combine.as_mut() {
-                k.placed = combine_feature(cmds, &p).and_then(|id| p.model.combine_tool_move(&p.doc, id));
-            }
-            // A plugin run's new bodies in the colours Run gives them (#19707).
-            let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
-            let looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
-            let kept = kept_template(cmds);
-            let mut b = guard(&|| {
-                let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
-                if let Some(name) = &kept {
-                    ghost_kept(&mut b, &p.before, &p.after, name, colors);
-                }
-                b
-            })?;
-            b.bounds = state_bounds(&p.after);
-            // The radius a previewed fillet used when it reduced the one asked for (a new
-            // fillet or an edited one: the feature the replies name).
-            let features = || p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64));
-            b.applied = features().find_map(|id| p.after.fitted_range(id));
-            // What the features warn of while they build: the sheet metal hardware dialog says so.
-            let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
-            b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
-            b.tapered = features().find_map(|id| p.after.tapered(id)).map(<[_]>::to_vec).unwrap_or_default();
-            if let Some((id, grown)) = features().find_map(|id| Some((id, p.after.grown_faces(id)?))) {
-                mark_grown(&mut b.scene, &p.model.state_before(id), grown, colors);
-                b.grown = Some(grown.clone());
-            }
-            b.centrelines = crate::dialogs_frame::centrelines(&p);
-            b.placed = combine_freedom(cmds, &p);
-            if let Some((command, params)) = cmds.first() {
-                let editing = if command == "timeline.redefine" { params.get("feature").and_then(Value::as_u64) } else { None };
-                if command == "sheet.flange"
-                    || command == "timeline.redefine" && params.get("command").and_then(Value::as_str) == Some("sheet.flange")
-                {
-                    b.flange_corners = crate::dialogs_sheet::flange_corner_sources(&p.before, &p.after, editing);
-                    b.flange_faces = flange_faces(&p.after, &b.flange_corners);
-                }
-            }
-            b.report = cmds.iter().zip(&p.replies).find(|((c, _), _)| REPORTS.contains(&c.as_str())).map(|(_, r)| r.clone());
-            Ok(b)
-        }
+        None => compute_whole(s, cmds, colors),
     }
 }
 
+/// The whole result of `cmds`, drawn in place of the bodies it changes (a Join as the joined body,
+/// not only its tool).
+fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
+    let p = match crate::dialogs::pattern_edit_all_copies(cmds) {
+        Some(all) => s.preview(&all).or_else(|_| s.preview(cmds)),
+        None => s.preview(cmds),
+    }
+    .map_err(|e| e.to_string())?;
+    let guard = |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
+    let mut combine = combine_of(cmds);
+    // A placed tool's ghost is drawn where the placement puts its copy, not where the
+    // tool body is (#23542).
+    if let Some(k) = combine.as_mut() {
+        k.placed = combine_feature(cmds, &p).and_then(|id| p.model.combine_tool_move(&p.doc, id));
+    }
+    // A plugin run's new bodies in the colours Run gives them (#19707).
+    let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
+    let looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
+    let kept = kept_template(cmds);
+    let mut b = guard(&|| {
+        let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
+        if let Some(name) = &kept {
+            ghost_kept(&mut b, &p.before, &p.after, name, colors);
+        }
+        b
+    })?;
+    b.bounds = state_bounds(&p.after);
+    // The radius a previewed fillet used when it reduced the one asked for (a new
+    // fillet or an edited one: the feature the replies name).
+    let features = || p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64));
+    b.applied = features().find_map(|id| p.after.fitted_range(id));
+    // What the features warn of while they build: the sheet metal hardware dialog says so.
+    let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
+    b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+    b.tapered = features().find_map(|id| p.after.tapered(id)).map(<[_]>::to_vec).unwrap_or_default();
+    if let Some((id, grown)) = features().find_map(|id| Some((id, p.after.grown_faces(id)?))) {
+        mark_grown(&mut b.scene, &p.model.state_before(id), grown, colors);
+        b.grown = Some(grown.clone());
+    }
+    b.centrelines = crate::dialogs_frame::centrelines(&p);
+    b.placed = combine_freedom(cmds, &p);
+    if let Some((command, params)) = cmds.first() {
+        let editing = if command == "timeline.redefine" { params.get("feature").and_then(Value::as_u64) } else { None };
+        if command == "sheet.flange" || command == "timeline.redefine" && params.get("command").and_then(Value::as_str) == Some("sheet.flange") {
+            b.flange_corners = crate::dialogs_sheet::flange_corner_sources(&p.before, &p.after, editing);
+            b.flange_faces = flange_faces(&p.after, &b.flange_corners);
+        }
+    }
+    b.report = report(cmds, &p.replies);
+    Ok(b)
+}
+
 /// The commands whose preview reply a dialog reports on ([`Built::report`]).
-const REPORTS: &[&str] = &["solid.tab_slot"];
+const REPORTS: &[&str] = &["solid.tab_slot", "frame.end_plate.inspect"];
+
+/// The reply a dialog reports on. An Endplate Connector's inspect reply also carries the ends
+/// its feature command (the first) left out.
+fn report(cmds: &[(String, Value)], replies: &[Value]) -> Option<Value> {
+    let mut r = cmds.iter().zip(replies).find(|((c, _), _)| REPORTS.contains(&c.as_str())).map(|(_, r)| r.clone())?;
+    if let (Some(o), Some(left_out)) = (r.as_object_mut(), replies.first().and_then(|f| f.get("left_out"))) {
+        o.insert("left_out".into(), left_out.clone());
+    }
+    Some(r)
+}
 
 /// The tool body of a feature that adds or removes one, built on its own (as a new body): what
 /// its live preview shows, without the boolean. When even the tool fails, the feature's own
@@ -1701,7 +1781,7 @@ fn build_scene(
     let added_plane = sc.color([c.added[0], c.added[1], c.added[2], 64]);
     let body_color = sc.color(c.body);
     let new_body = sc.color(c.new_body);
-    let removed = sc.color(c.removed);
+    let cut_face = sc.color([c.removed[0], c.removed[1], c.removed[2], 255]);
     let selected = sc.color(c.selected);
     let edge = sc.color(c.edge);
     let tint_new = c.tint_new && combine.is_none();
@@ -1709,6 +1789,9 @@ fn build_scene(
     // it shows of what it does, so they always show.
     let cut_tint = c.cut_tint || combine.is_some() || (motion && c.ghost);
     let mut replaced = Vec::new();
+    // Bodies a feature took material off: drawn with their cut faces red (or, for a fillet or
+    // chamfer, as they are), never with a ghost of the old shape.
+    let mut shrunk = Vec::new();
     let mut outlines = Vec::new();
     let mut points = Vec::new();
     for construct in &after.construct {
@@ -1741,16 +1824,19 @@ fn build_scene(
         if old.as_ref().is_some_and(|bm| same(bm, &am)) {
             continue;
         }
-        // Material removed from a body (a hole, a pocket): its new faces also show through the
-        // body in the cut colour, so the cut is seen from any side. A combine's cut shows its
-        // tools instead, as ghosts that bodies in front of them hide.
+        // Material removed from a body (a hole, a pocket, a round on an outside edge): its new
+        // faces are drawn in the cut colour, opaque, where they are, so the faces the feature cuts
+        // show red. No ghost of the old shape and nothing seen through the body: a translucent
+        // ghost of the removed material draped down a long rounded rim, and the cut faces seen
+        // through the part from any side, read as a large broken shape. A combine's cut
+        // shows its tools instead, as ghosts that bodies in front of them hide.
         // Not for a body only resized (Scale): smaller is not cut material, and the tint would
         // colour the whole result.
-        let cut = !moved
-            && c.cut_tint
-            && c.replaced_ghost
-            && combine.is_none()
-            && old.as_ref().is_some_and(|bm| am.measure().volume < bm.measure().volume - 1e-6);
+        let lost = !moved && combine.is_none() && old.as_ref().is_some_and(|bm| am.measure().volume < bm.measure().volume - 1e-6);
+        if lost {
+            shrunk.push(a.name.clone());
+        }
+        let cut = lost && c.cut_tint && c.replaced_ghost;
         // Which of the body's faces the feature made, asked only when something is drawn from
         // the answer: the cut above, and the tint the preference offers. A changed body is
         // otherwise drawn as itself, so a preview looks like the model and nothing has to be
@@ -1798,8 +1884,13 @@ fn build_scene(
         let glass = picked.is_none() && old.is_none() && c.glass_new;
         for (t, f) in am.triangles.iter().zip(&am.tri_face) {
             let new = new_face.get(*f as usize).copied().unwrap_or(false);
-            let col = if new && tint_new { added_color } else { kept };
-            let through = cut && new;
+            let col = if new && cut {
+                cut_face
+            } else if new && tint_new {
+                added_color
+            } else {
+                kept
+            };
             for k in t {
                 let i = *k as usize;
                 if let (Some(p), Some(n)) = (am.positions.get(i), am.normals.get(i)) {
@@ -1807,9 +1898,6 @@ fn build_scene(
                         sc.glass_tri(p.to_f32(), n.to_f32(), col);
                     } else {
                         sc.tri(p.to_f32(), n.to_f32(), col);
-                    }
-                    if through {
-                        sc.xray_tri(p.to_f32(), n.to_f32(), removed);
                     }
                 }
             }
@@ -1857,8 +1945,11 @@ fn build_scene(
             outlines.push((b.name.clone(), m.clone()));
         }
         // What a combine takes away: a cut, its tools whole; an intersect, its tools' material
-        // outside what remains; a join, nothing. Its target's old shape is not ghosted.
+        // outside what remains; a join, nothing. Its target's old shape is not ghosted. Nor is
+        // the old shape of a body a feature took material off (its cut faces are drawn red
+        // instead, above); a body it removes or moves, and a part's old pose, are.
         let fill = match combine {
+            None if !motion && shrunk.contains(&b.name) => None,
             None => Some(c.removed),
             Some(k) => match (k.op.as_str(), tool) {
                 ("cut", true) => Some(c.removed),
@@ -2722,6 +2813,42 @@ mod tests {
         assert!(pv.running.is_some() && !progress.is_cancelled());
     }
 
+    /// A fillet radius typed on (T-4536): the job for the value left behind ("1" on the way to
+    /// "10") is cancelled at once, so the latest value starts without waiting for it. While an
+    /// arrow is dragged (a button held), the running job is waited for and shows when done.
+    #[test]
+    fn a_typed_over_radius_preview_is_cancelled_not_waited_for() {
+        let start = |pv: &mut PreviewState| {
+            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            let progress = Arc::new(Progress::default());
+            pv.running = Some((1, rx));
+            pv.running_progress = Some(progress.clone());
+            pv.running_stream_key = Some(42);
+            pv.started = 1000.0;
+            (tx, progress)
+        };
+        let mut pv = PreviewState { typing: true, ..PreviewState::default() };
+        let (_tx, progress) = start(&mut pv);
+        pv.poll_at(1, Some(42), 1000.0);
+        assert!(pv.running.is_some() && !progress.is_cancelled(), "the current value keeps running");
+        pv.poll_at(2, Some(42), 1000.0);
+        assert!(pv.running.is_none(), "the value typed on starts at once");
+        assert!(progress.is_cancelled(), "the value left behind is asked to stop");
+        assert_eq!(pv.detached.len(), 1);
+
+        // Dragged: the running value is waited for, and shows while the next computes.
+        let mut pv = PreviewState { typing: false, ..PreviewState::default() };
+        let (_tx, progress) = start(&mut pv);
+        pv.poll_at(2, Some(42), 1000.0);
+        assert!(pv.running.is_some() && !progress.is_cancelled());
+
+        // Another setup (other edges) was already left behind at once, typed or not.
+        let mut pv = PreviewState::default();
+        let (_tx, progress) = start(&mut pv);
+        pv.poll_at(2, Some(43), 1000.0);
+        assert!(pv.running.is_none() && progress.is_cancelled());
+    }
+
     /// A plugin preview for inputs since changed is cancelled at once (#22297): its result would
     /// only be dropped, and the plugin stops at its next host call. The current one keeps running.
     #[test]
@@ -3058,6 +3185,11 @@ mod tests {
         assert!((b.max.z - 18.0).abs() < 1e-6 && (b.max.y - 30.0).abs() < 1e-6, "on top, not at right angles: {b:?}");
     }
 
+    /// The colour a preview draws the faces a feature cuts in: the cut colour, opaque.
+    fn cut_face(c: Colors) -> [u8; 4] {
+        [c.removed[0], c.removed[1], c.removed[2], 255]
+    }
+
     fn count(scene: &GpuScene, bytes: &[u8], stride: usize, col: [u8; 4]) -> usize {
         bytes
             .chunks(stride)
@@ -3200,17 +3332,23 @@ mod tests {
     }
 
     #[test]
-    fn a_hole_shows_its_cut_through_the_body() {
+    fn a_hole_shows_its_cut_faces_red() {
         let mut s = solidcraft_engine::Session::default();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let p = s.preview(&[("solid.hole".to_string(), json!({"position": [20, 15, 20], "diameter": 5, "depth": 10}))]).unwrap();
-        let b = build(&p.before, &p.after, colors());
-        // The hole's walls are drawn see-through in the cut colour (seen from any side).
-        assert!(count(&b.scene, &b.scene.xray, crate::gpu::TRI_SIZE, colors().removed) > 0);
+        let c = colors();
+        let b = build(&p.before, &p.after, c);
+        // The hole's walls are drawn red where they are, depth-tested like the rest of the body:
+        // nothing of the cut is seen through the part, and the old shape is not ghosted.
+        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(c)) > 0, "the hole's faces, red");
+        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0, "the rest of the box as itself");
+        assert!(b.scene.xray.is_empty(), "nothing drawn through the body");
+        assert!(b.scene.ghost.is_empty(), "no ghost of the old shape");
         // A feature that only adds material shows no cut.
         let p = s.preview(&[("solid.box".to_string(), json!({"length": 10, "width": 10, "height": 30, "operation": "join"}))]).unwrap();
-        let b = build(&p.before, &p.after, colors());
-        assert_eq!(count(&b.scene, &b.scene.xray, crate::gpu::TRI_SIZE, colors().removed), 0);
+        let b = build(&p.before, &p.after, c);
+        assert_eq!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(c)), 0);
+        assert_eq!(count(&b.scene, &b.scene.xray, crate::gpu::TRI_SIZE, c.removed), 0);
     }
 
     /// Graphics' Show removed material in red, off: the cut and the ghost of the shape the
@@ -3223,9 +3361,10 @@ mod tests {
         let p = s.preview(&cmds).unwrap();
         let plain = colors();
         let b = build(&p.before, &p.after, plain);
-        assert!(count(&b.scene, &b.scene.ghost, crate::gpu::TRI_SIZE, plain.removed) > 0, "the replaced shape is ghosted while the tint is on");
+        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(plain)) > 0, "the cut faces are red while the tint is on");
         let quiet = Colors { cut_tint: false, ..plain };
         let b = build(&p.before, &p.after, quiet);
+        assert_eq!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(quiet)), 0, "no red faces");
         assert_eq!(count(&b.scene, &b.scene.xray, crate::gpu::TRI_SIZE, quiet.removed), 0, "no see-through cut");
         assert_eq!(count(&b.scene, &b.scene.ghost, crate::gpu::TRI_SIZE, quiet.removed), 0, "no ghost of the old shape");
         assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, quiet.body) > 0, "the body is still drawn");
@@ -3250,9 +3389,10 @@ mod tests {
         let (before, after) = (a.model.state(), b.model.state());
         let c = colors();
         let generic = build(&before, &after, c);
-        assert!(count(&generic.scene, &generic.scene.xray, 28, c.removed) > 0, "reproduce the cut heuristic's false positive");
+        assert!(count(&generic.scene, &generic.scene.tris, 28, cut_face(c)) > 0, "reproduce the cut heuristic's false positive");
         let motion = build_motion(&before, &after, Colors { added: c.body, new_body: c.body, ..c });
         assert_eq!(count(&motion.scene, &motion.scene.xray, 28, c.removed), 0);
+        assert_eq!(count(&motion.scene, &motion.scene.tris, 28, cut_face(c)), 0);
         assert!(count(&motion.scene, &motion.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0);
         assert!(count(&motion.scene, &motion.scene.ghost, 28, c.removed) > 0);
         assert_eq!(motion.replaced, ["Body1"]);
@@ -3338,18 +3478,18 @@ mod tests {
         assert!(small > 0 && big <= 8 * small, "900 faces measured {small} triangles, 3 600 measured {big}");
     }
 
-    /// A fillet preview stands in for the body: the round face is new, the rest is kept, and the
-    /// old body is the ghost. The session is unchanged.
+    /// A fillet preview stands in for the body: the round, which cuts the edge away, is drawn
+    /// red, the rest is kept, and the old body is not ghosted. The session is unchanged.
     #[test]
     fn fillet_preview_scene() {
         let s = plate();
         let (rev, undo) = (s.revision, s.undo.len());
         let b = compute(&s, &[("solid.fillet".into(), json!({"edges": [[0, 0, 10]], "radius": 3}))], colors()).unwrap();
         assert_eq!(b.replaced, vec!["Body1".to_string()]);
-        let added = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, colors().added);
+        let cut = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(colors()));
         let kept = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, colors().body);
-        assert!(added > 0 && kept > 0, "added {added} kept {kept}");
-        assert!(!b.scene.ghost.is_empty());
+        assert!(cut > 0 && kept > 0, "cut {cut} kept {kept}");
+        assert!(b.scene.ghost.is_empty() && b.scene.xray.is_empty());
         assert_eq!(s.revision, rev);
         assert_eq!(s.undo.len(), undo);
     }
@@ -3365,31 +3505,77 @@ mod tests {
         assert!(!b.scene.tris.is_empty(), "the scaled body is drawn");
         assert!(b.scene.ghost.is_empty(), "no ghost of the old body");
         assert!(b.scene.xray.is_empty(), "the smaller body is not shown as cut material");
-        let ghosted = compute(&s, &cmds, colors()).unwrap();
-        assert!(!ghosted.scene.ghost.is_empty(), "other tools keep the ghost");
+        assert_eq!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(colors())), 0, "nor drawn red");
     }
 
-    /// A fillet running into a boss: the boss's cylinder face keeps its surface but is meshed
-    /// anew (the fillet's end moves its boundary), so the ghost leaves it out. Drawn as ghost it
-    /// crossed the new triangulation and showed through the face in slivers.
+    /// A fillet on the outside edges of a part draws the round red where it is, opaque and
+    /// depth-tested, instead of a see-through ghost of the material it removes. That ghost,
+    /// draped down a long rounded rim, and the round seen through the part from every side,
+    /// read as a large broken shape. Running into a boss, the boss stays the body's colour.
     #[test]
-    fn a_fillet_preview_ghosts_only_the_removed_material() {
+    fn a_fillet_preview_draws_its_cut_faces_red_without_a_ghost() {
         let s = session_of(&[
             ("solid.box", json!({"length": 60, "width": 40, "height": 30, "center": [0, 0, 15]})),
             ("solid.cylinder", json!({"radius": 12, "height": 50, "base": [10, -20, 0], "operation": "join"})),
         ]);
-        let b = compute(&s, &[("solid.fillet".into(), json!({"edges": [[-16, -20, 30]], "radius": 4}))], colors()).unwrap();
+        let c = colors();
+        let b = compute(&s, &[("solid.fillet".into(), json!({"edges": [[-16, -20, 30]], "radius": 4}))], c).unwrap();
         assert_eq!(b.replaced, vec!["Body1".to_string()]);
-        // Ghost triangles on the boss's side, well away from the fillet.
-        let on_boss = b.scene.ghost.as_chunks::<{ crate::gpu::TRI_SIZE }>().0.as_chunks::<3>().0.iter().filter(|t| {
-            t.iter().all(|v| {
-                let f = |k: usize| f32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]]) as f64;
-                let (x, y, z) = (f(0), f(1), f(2));
-                (((x - 10.0).powi(2) + (y + 20.0).powi(2)).sqrt() - 12.0).abs() < 1e-3 && z > 36.0
+        assert!(b.scene.ghost.is_empty(), "no ghost of the removed material");
+        assert!(b.scene.xray.is_empty(), "nothing drawn through the part");
+        let red: Vec<[f64; 3]> = b
+            .scene
+            .tris
+            .as_chunks::<{ crate::gpu::TRI_SIZE }>()
+            .0
+            .iter()
+            .filter(|v| {
+                v.get(24..28).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).and_then(|i| b.scene.palette.get(crate::gpu::PaletteIndex(i)))
+                    == Some(cut_face(c))
             })
-        });
-        assert_eq!(on_boss.count(), 0, "the boss keeps its surface: no ghost on it");
-        assert!(!b.scene.ghost.is_empty(), "the edge the fillet removes is still shown as ghost");
+            .map(|v| {
+                let f = |k: usize| f32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]]) as f64;
+                [f(0), f(1), f(2)]
+            })
+            .collect();
+        assert!(!red.is_empty(), "the round is drawn red");
+        // Every red point is on the round: within its radius of the edge it replaced (y = -20,
+        // z = 30), never down the walls or over the top.
+        for [_, y, z] in &red {
+            assert!((y + 20.0).abs() <= 4.0 + 1e-3 && (30.0 - z) <= 4.0 + 1e-3, "red away from the round at y {y} z {z}");
+        }
+        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0, "the rest of the part, and the boss, as themselves");
+    }
+
+    /// Fillet and Chamfer show their result as any other feature does: no removed material in
+    /// red at all (no ghost, nothing seen through the part, no red faces), the round tinted as
+    /// new surface. A shell or a hole keeps its cut faces red, and the preference still turns the
+    /// red off everywhere.
+    #[test]
+    fn fillet_and_chamfer_previews_show_no_removed_material() {
+        use crate::scenario::Harness;
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        for (command, red) in
+            [("solid.fillet", false), ("solid.chamfer", false), ("solid.vertex_chamfer", false), ("solid.shell", true), ("solid.hole", true)]
+        {
+            h.app.start(command);
+            assert!(h.app.dialog.is_some(), "{command} opens its dialog");
+            assert_eq!(super::colors(&h.app).cut_tint, red, "{command}");
+            h.app.dialog = None;
+        }
+        h.app.preferences.cut_preview_tint = false;
+        h.app.start("solid.shell");
+        assert!(!super::colors(&h.app).cut_tint, "the preference turns the red off for every feature");
+        h.app.dialog = None;
+        // The scene the fillet's colours draw: the round as new surface, nothing red.
+        let s = plate();
+        let c = Colors { cut_tint: false, ..colors() };
+        let b = compute(&s, &[("solid.fillet".into(), json!({"edges": [[0, 0, 10]], "radius": 3}))], c).unwrap();
+        assert!(b.scene.ghost.is_empty() && b.scene.xray.is_empty(), "no ghost and nothing through the part");
+        assert_eq!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(c)), 0, "no red faces");
+        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.added) > 0, "the round, tinted as new surface");
+        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0, "the rest as itself");
     }
 
     /// Graphics' Tint new surface in a preview, off: the changed body is drawn as itself, and
@@ -3423,7 +3609,8 @@ mod tests {
         // millimetre: a 0.5 mm round never leaves it, bulging 0.15 mm at the most.
         let tinted = Colors { tint_new: true, ..colors() };
         let b = compute(&s, &[("solid.fillet".into(), json!({"edges": [[100, 0, 10]], "radius": 0.5}))], tinted).unwrap();
-        let added = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, tinted.added);
+        // The round cuts the edge away, so it is new surface in the cut colour.
+        let added = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(tinted));
         assert!(added > 0, "the round is drawn as new surface, not as part of the old body");
         assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, tinted.body) > 0, "the rest of the plate is kept");
     }

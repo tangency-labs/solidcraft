@@ -289,13 +289,13 @@ impl Traced {
         self
     }
 
-    /// This tool, the named faces a pipe made also answering to their place in its body
+    /// This tool, its named faces also answering to their place in its body
     /// (`face:<k>`), as a linked tool's do ([`linked_tool_from`]): a design saved before the faces
     /// had roles refers to them so (#12485). The faces `feature` made, and those of a copy of what
-    /// another feature made, get them when `pipe` says that feature (by id) is a pipe. For a tool
+    /// another feature made, get them when that feature used numbered names before it had roles. For a tool
     /// that is a body of its own; one joined to or cut from a body was numbered by its faces'
     /// places in the result, which its own faces don't tell.
-    pub fn with_numbered_names(mut self, feature: u64, pipe: impl Fn(u64) -> bool) -> Traced {
+    pub fn with_numbered_names(mut self, feature: u64, was_numbered: impl Fn(u64) -> bool) -> Traced {
         let numbered = |roles: &[Vec<String>]| -> Vec<Vec<String>> {
             roles
                 .iter()
@@ -313,9 +313,9 @@ impl Traced {
         if let Some(lineage) = self.lineage.as_mut() {
             for operand in &mut lineage.operands {
                 let renamed = match operand.as_ref() {
-                    Operand::Made(roles) if pipe(feature) => Operand::Made(numbered(roles)),
+                    Operand::Made(roles) if was_numbered(feature) => Operand::Made(numbered(roles)),
                     // A copy's faces were numbered as its source's, after the copy (`@F<pattern>.<k>`).
-                    Operand::CopiedTool { roles, feature, instance } if pipe(*feature) => {
+                    Operand::CopiedTool { roles, feature, instance } if was_numbered(*feature) => {
                         Operand::CopiedTool { roles: numbered(roles), feature: *feature, instance: *instance }
                     }
                     _ => continue,
@@ -615,14 +615,26 @@ pub(crate) fn box_tool(body: Body) -> Traced {
     Traced::made(body, roles)
 }
 
-/// A cylinder primitive: its wall `side`, its caps `bottom` (at the base) and `top`.
+/// The profile of a cylinder makes its `side` and the caps are its `bottom` and `top`.
 pub(crate) fn cylinder_tool(body: Body) -> Traced {
+    round_primitive_tool(body, &["side"])
+}
+
+/// The sphere's profile makes its `side`. Its second role records the spherical origin even in
+/// a saved model without feature history, so an older numbered pick can find that sphere again.
+pub(crate) fn sphere_tool(body: Body) -> Traced {
+    round_primitive_tool(body, &["side", "sphere"])
+}
+
+fn round_primitive_tool(body: Body, profile_roles: &[&str]) -> Traced {
     let roles = body.history().filter(|h| h.operands == 0).map(|h| {
         h.faces
             .iter()
             .map(|f| match f.origins.as_slice() {
                 [FaceOrigin::Cap { end }] => vec![if *end { "top" } else { "bottom" }.to_string()],
-                origins if !origins.is_empty() && origins.iter().all(|o| matches!(o, FaceOrigin::Profile { .. })) => vec!["side".to_string()],
+                origins if !origins.is_empty() && origins.iter().all(|o| matches!(o, FaceOrigin::Profile { .. })) => {
+                    profile_roles.iter().map(|role| (*role).to_string()).collect()
+                }
                 _ => Vec::new(),
             })
             .collect()

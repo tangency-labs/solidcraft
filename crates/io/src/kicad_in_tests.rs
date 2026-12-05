@@ -852,7 +852,29 @@ fn hidden_text_is_skipped_and_text_boxes_are_warned_about() {
       (gr_text_box "AB" (start 2 2) (end 10 5) (layer "F.SilkS")
         (effects (font (size 1 1) (thickness 0.15)))))"#;
     let imported = read_kicad(boxes.as_bytes(), "boxes.kicad_pcb", &options, &mut load).unwrap();
-    assert!(imported.feature.warnings.iter().any(|w| w.contains("text boxes")), "{:?}", imported.feature.warnings);
+    assert!(
+        imported.feature.warnings.iter().any(|w| w == "not modelled yet, so their text is not drawn: 1 text box"),
+        "{:?}",
+        imported.feature.warnings
+    );
+
+    // The warning counts each kind, a footprint's text box with the board's, and names only the
+    // kinds the board has.
+    let many = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (gr_text_box "AB" (start 2 2) (end 10 5) (layer "F.SilkS"))
+      (footprint "Lib:Part" (layer "F.Cu") (at 5 5)
+        (fp_text_box "CD" (start 0 0) (end 2 1) (layer "F.SilkS")))
+      (dimension (type aligned) (layer "F.SilkS"))
+      (dimension (type aligned) (layer "F.SilkS"))
+      (dimension (type leader) (layer "F.SilkS")))"#;
+    let board = parse_kicad_board(many.as_bytes(), "many.kicad_pcb").unwrap();
+    assert_eq!(board.warnings, ["not modelled yet, so their text is not drawn: 2 text boxes, 3 dimensions"]);
+    let table = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (table (column_count 2) (layer "F.SilkS")))"#;
+    let board = parse_kicad_board(table.as_bytes(), "table.kicad_pcb").unwrap();
+    assert_eq!(board.warnings, ["not modelled yet, so their text is not drawn: 1 table"]);
 }
 
 #[test]
@@ -2376,6 +2398,94 @@ fn three_arc_outline_bridges_every_small_gap() {
     board.outline_profiles = profiles;
     let (bodies, holes_lost, _) = board_bodies(&board, 1.6, false).unwrap();
     assert!(!bodies.is_empty() && !holes_lost);
+}
+
+#[test]
+fn an_outline_sliver_shorter_than_the_kernel_extrudes_is_welded_shut() {
+    // A tab of two tangent arcs (radii 1 and 3, touching at the origin) with a sliver line a
+    // nanometre long between them, as KiCad's drawing tools leave in a real board. The kernel
+    // refuses a profile with an edge that short ("SMLib extrude: SMLib's result is not a closed
+    // solid"), so the sliver is welded away and the arcs meet where their circles touch.
+    let curves = vec![
+        Seg2::Arc { center: Vec2::new(-10.0, 0.0), radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_2 },
+        Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(0.0, -0.000009) },
+        Seg2::Arc { center: Vec2::new(30.0, 0.0), radius: 30.0, start: std::f64::consts::PI + 3.0e-7, sweep: -std::f64::consts::FRAC_PI_2 - 3.0e-7 },
+        Seg2::Line { a: Vec2::new(30.0, 30.0), b: Vec2::new(-10.0, -10.0) },
+    ];
+    let mut warnings = Vec::new();
+    let profiles = join_outline_segments(curves, &mut warnings);
+    assert_eq!(profiles.len(), 1, "{warnings:?}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let [arc, other, line] = profiles[0].segs.as_slice() else { panic!("the sliver is gone: {:?}", profiles[0].segs) };
+    assert!(matches!((arc, other, line), (Seg2::Arc { .. }, Seg2::Arc { .. }, Seg2::Line { .. })), "{profiles:?}");
+    // The arcs meet exactly where their circles touch: neither keeps an end a nanometre out.
+    assert!(arc.end().dist(Vec2::ZERO) < 1e-9 && other.start().dist(Vec2::ZERO) < 1e-9, "{profiles:?}");
+    assert!(profiles[0].segs.iter().all(|s| s.length() > OUTLINE_MIN_EDGE), "{profiles:?}");
+    let mut board = parse_kicad_board(b"(kicad_pcb)", "sliver.kicad_pcb").unwrap();
+    board.outline_profiles = profiles;
+    let (bodies, holes_lost, _) = board_bodies(&board, 1.6, false).unwrap();
+    assert!(!bodies.is_empty() && !holes_lost);
+}
+
+#[test]
+fn a_nanometre_gap_between_arcs_is_welded_where_their_circles_meet() {
+    // The same tab without the sliver: the two arcs end a nanometre apart, a gap the joining
+    // walks over and the bridge closes with a line as short as the gap — too short for the
+    // kernel. The weld takes the bridge out and the arcs meet at the circles' touch point.
+    let curves = vec![
+        Seg2::Arc { center: Vec2::new(-10.0, 0.0), radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_2 },
+        Seg2::Arc { center: Vec2::new(30.0, 0.0), radius: 30.0, start: std::f64::consts::PI + 3.0e-7, sweep: -std::f64::consts::FRAC_PI_2 - 3.0e-7 },
+        Seg2::Line { a: Vec2::new(30.0, 30.0), b: Vec2::new(-10.0, -10.0) },
+    ];
+    let mut warnings = Vec::new();
+    let profiles = join_outline_segments(curves, &mut warnings);
+    assert_eq!(profiles.len(), 1, "{warnings:?}");
+    assert!(profiles[0].segs.len() == 3, "the bridge is gone: {:?}", profiles[0].segs);
+    assert!(profiles[0].segs.iter().all(|s| s.length() > OUTLINE_MIN_EDGE), "{profiles:?}");
+    let mut board = parse_kicad_board(b"(kicad_pcb)", "gap.kicad_pcb").unwrap();
+    board.outline_profiles = profiles;
+    let (bodies, holes_lost, _) = board_bodies(&board, 1.6, false).unwrap();
+    assert!(!bodies.is_empty() && !holes_lost);
+}
+
+#[test]
+fn arcs_whose_circles_cross_only_far_away_keep_their_short_piece() {
+    // Two arcs on nearly the same circle (centres a nanometre* apart) end a millionth of a
+    // millimetre apart at x = 10, but their circles cross only near (0, ±10): no meeting point
+    // is local to the gap, so the short bridge stays, the kernel refuses the profile, and the
+    // board arrives as the mesh it used to.
+    let curves = vec![
+        Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_2 },
+        Seg2::Arc { center: Vec2::new(0.000001, 0.0), radius: 10.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 },
+        Seg2::Line { a: Vec2::new(0.000001, 10.0), b: Vec2::new(0.0, -10.0) },
+    ];
+    let mut warnings = Vec::new();
+    let profiles = join_outline_segments(curves, &mut warnings);
+    assert_eq!(profiles.len(), 1, "{warnings:?}");
+    // The bridge over the gap is still there, and nothing was welded to a far crossing.
+    assert!(profiles[0].segs.iter().any(|s| s.length() <= OUTLINE_MIN_EDGE), "{profiles:?}");
+    let mut board = parse_kicad_board(b"(kicad_pcb)", "remote.kicad_pcb").unwrap();
+    board.outline_profiles = profiles;
+    assert!(board_bodies(&board, 1.6, false).is_err(), "the kernel refuses the profile, as before");
+}
+
+#[test]
+fn a_board_file_with_a_nanometre_sliver_in_its_outline_opens_as_a_solid() {
+    // The same tab as KiCad writes it. The board's substrate is one solid, not the mesh the
+    // kernel's refusal used to leave.
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_arc (start -10 10) (mid -2.928932 7.071068) (end 0 0) (layer "Edge.Cuts"))
+      (gr_line (start 0 0) (end 0 0.000009) (layer "Edge.Cuts"))
+      (gr_arc (start 0 0.000009) (mid 8.786797 -21.213203) (end 30 -30) (layer "Edge.Cuts"))
+      (gr_line (start 30 -30) (end -10 10) (layer "Edge.Cuts")))"#;
+    let board = parse_kicad_board(source.as_bytes(), "tab.kicad_pcb").unwrap();
+    assert!(board.warnings.is_empty(), "{:?}", board.warnings);
+    assert_eq!(board.outline_profiles.len(), 1);
+    let (bodies, holes_lost, _) = board_bodies(&board, board.thickness, false).unwrap();
+    assert!(!bodies.is_empty() && !holes_lost);
+    let measured = bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().volume).sum::<f64>();
+    // The tab's area is 228.318530 mm² (two tangent-arc flanks and a closing line), so 1.6 mm thick.
+    assert!((measured - 365.309648).abs() < 1e-2, "{measured}");
 }
 
 #[test]

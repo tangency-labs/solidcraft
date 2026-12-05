@@ -113,12 +113,12 @@ pub struct ExtrudeParams {
     #[serde(default)]
     pub distance: Option<LengthExpr>,
     /// The sketch to extrude, by id or name. Default: the active sketch, else the last one.
-    /// Ignored when `face` is given.
+    /// Must be omitted when `face` is given.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
-    /// Which of the sketch's profiles to extrude. Default: all of them. Ignored when `face` is
-    /// given; not allowed with `thin`.
+    /// Which of the sketch's profiles to extrude. Default: all of them.
+    /// Must be omitted when `face` is given. Not allowed with `thin`.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
@@ -127,7 +127,8 @@ pub struct ExtrudeParams {
     /// whole drawn profile. The dialogs send `true`: they highlight the regions they pick.
     #[serde(default)]
     pub exact_regions: Option<bool>,
-    /// A point on a planar body face to extrude instead of a sketch profile.
+    /// A point on a planar body face to extrude instead of a sketch profile. When `face` is given,
+    /// omit `sketch` and `profiles`.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "Point3")]
     pub face: Option<Point3>,
@@ -1042,13 +1043,23 @@ pub struct MirrorParams {
     pub common: FeatureCommon,
 }
 
+/// Faces or edges, and the size the fillet's `type` needs ([`fillet_size`]).
+fn fillet_selection(schema: &mut Schema) {
+    fillet_size(schema);
+    schema.insert("anyOf".into(), json!([{"required": ["faces"]}, {"required": ["edges"]}]));
+}
+
 /// Round edges of a body: a constant radius by default, or a chord, a curvature-continuous
 /// section, two face setbacks or a radius varying along each edge (`type`).
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = fillet_size)]
+#[schemars(deny_unknown_fields, transform = fillet_selection)]
 pub struct FilletParams {
+    /// Faces whose boundary edges are found again on replay.
+    #[serde(default)]
+    pub faces: Option<FaceRefs>,
     /// The edges to round: a point on each, or `{body, index}`.
-    pub edges: EdgeRefs,
+    #[serde(default)]
+    pub edges: Option<EdgeRefs>,
     /// The radius; the chord's width with `type: chord`, the equivalent circular setback with
     /// `type: curvature`, the start radius with `type: variable` or `spline`.
     #[serde(default)]
@@ -2398,8 +2409,8 @@ pub struct ThreadFeatureResult {
     pub feature: u64,
     /// The new feature's name.
     pub name: String,
-    /// The cosmetic thread as `model.threads` lists it (the first face's, with `faces`), or `null`
-    /// for a modelled thread.
+    /// The cosmetic thread on the first face, if any, or `null` for a modelled thread (which is the
+    /// body's groove, not an annotation). `model.threads` lists both kinds.
     pub thread: Option<super::inspect::ModelThread>,
     /// With `faces`: each face's cosmetic thread, in the order given (empty for a modelled thread).
     /// Left out with `face`.

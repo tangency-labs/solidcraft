@@ -217,6 +217,7 @@ fn schemas_and_the_key_check_agree() {
             "distance2",
             "edge_radii",
             "edges",
+            "faces",
             "fit",
             "flip",
             "knots",
