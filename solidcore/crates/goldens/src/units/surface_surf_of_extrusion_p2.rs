@@ -2728,6 +2728,23 @@ mod tests {
         }
     }
 
+    /// A regression case by name: a generated row (`genNNNN`) from the unit's seeded
+    /// generator alone, which needs no fixture file, any other from the whole case list.
+    fn generated_or_fixture_case(name: &str) -> Case {
+        if name.starts_with("gen") {
+            let ctx = CaseContext {
+                root: crate::case::repo_root(),
+                seeds: MIN_GENERATED,
+            };
+            return ctx
+                .generated_cases(Runner.id(), |rng| Runner.generate(rng))
+                .into_iter()
+                .find(|case| case.name == name)
+                .unwrap_or_else(|| panic!("missing generated {name}"));
+        }
+        crate::case::regression_case(&Runner, name)
+    }
+
     /// The surfaces, domains and answer of a `GlobalSurfaceIntersect` regression case, as
     /// the case runs it (a plane target not taken as a surface through the extrusion's
     /// plane path).
@@ -2739,7 +2756,7 @@ mod tests {
         [Extent2d; 2],
         ExtrusionIntersection,
     ) {
-        let case = crate::case::regression_case(&Runner, name);
+        let case = generated_or_fixture_case(name);
         let Inputs::Op { src, op } = case.parse().unwrap() else {
             panic!("{name}: expected an operation");
         };
@@ -2804,11 +2821,13 @@ mod tests {
 
     /// tangency-labs/solidcraft#17720: the rows whose curve count the default from both
     /// surfaces moved, replayed through the tube certificate: each curve is one
-    /// component, except in these known rows (tangency-labs/solidcraft#18488):
-    /// - `gen0197`, `gen0401`, `gen0467`, `gen0510`: the intersector splits one component
-    ///   at a knot line of a degree-1 profile, and the pieces meet end to end on it;
-    /// - `gen0188`: curves 1 and 2 end inside both domains, with an arc of their component
-    ///   in no curve between them (main leaves the same arc uncovered).
+    /// component. Five of them were known rows of tangency-labs/solidcraft#18488, where
+    /// the intersection turns a corner on a knot line and now stays one curve across it:
+    /// - `gen0197`, `gen0401`, `gen0467`, `gen0510`: a knot line of a degree-1 profile
+    ///   (the trace ended on the line from both sides, and the pieces met end to end on
+    ///   it);
+    /// - `gen0188`: a knot line of the degree-1 B-spline surface, where the two traces
+    ///   ended a tolerance apart and left an arc of the component in no curve.
     ///
     /// `gen1119` had the same gap until #22991: the extrusion's drops along that arc
     /// settled 3e-3 to 2.3e-2 off it, where a foot within 4e-5 lies on another part of the
@@ -2831,15 +2850,21 @@ mod tests {
             ("gen1119", each(2), vec![]),
             ("gen1140", each(2), vec![]),
             ("global_cylinder_class", each(2), vec![]),
-            ("gen0197", vec![vec![0, 1]], vec![]),
-            ("gen0401", vec![vec![0, 2, 1]], vec![]),
-            ("gen0467", vec![vec![0, 1]], vec![]),
-            ("gen0510", vec![vec![0, 1]], vec![]),
-            ("gen0188", each(1), vec![1, 2]),
+            ("gen0197", each(1), vec![]),
+            ("gen0401", each(1), vec![]),
+            ("gen0467", each(1), vec![]),
+            ("gen0510", each(1), vec![]),
+            ("gen0188", each(2), vec![]),
         ];
         for (name, chains, open) in rows {
             let k = Kernel::default();
             let (s, d, r) = global_answer(&k, name);
+            // (gen1119's three touching points lay on the arc no curve covered)
+            assert!(
+                !r.curve_types.contains(&solidcore::surface::surface::p2::TsectCurveType::Touching),
+                "{name}: {:?}",
+                r.curve_types
+            );
             let chains: Vec<&[usize]> = chains.iter().map(Vec::as_slice).collect();
             crate::units::intersect_surface_intersector_p5::assert_certified_components(
                 &k,

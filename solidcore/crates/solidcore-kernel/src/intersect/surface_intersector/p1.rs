@@ -1536,14 +1536,30 @@ impl<'s> SurfaceIntersector<'s> {
         a: &TsectPnt,
         b: &TsectPnt,
     ) -> Result<bool> {
+        Ok(self.span_kept_deviation(k, a, b)?.is_some())
+    }
+
+    /// [`Self::span_keeps_accuracy`] with what it measured: the largest distance its five
+    /// samples found (zero for a span too short to sample) when the span passes, `None`
+    /// when it does not.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::span_keeps_accuracy`].
+    pub(super) fn span_kept_deviation(
+        &self,
+        k: &Kernel,
+        a: &TsectPnt,
+        b: &TsectPnt,
+    ) -> Result<Option<f64>> {
         let step_size = b.curve_parameter - a.curve_parameter;
         // a span this short passes the sampled tests; on a sphere it is still certified
         // (#16669: a snapped seam point can be a whole period away in u)
         if step_size <= EFF_ZERO * 100.0 {
-            return Ok(self.span_images_certified(a, b, step_size));
+            return Ok(self.span_images_certified(a, b, step_size).then_some(0.0));
         }
         if a.crv_deriv().angle_between(b.crv_deriv())? > self.this_ang_tol_rad {
-            return Ok(false);
+            return Ok(None);
         }
         let uv_crv0 = HermiteCurve::from_2d(
             a.uv_pos(SrfIndex::First),
@@ -1567,6 +1583,7 @@ impl<'s> SurfaceIntersector<'s> {
             3,
         );
         let tol_sq = self.this_approx_tol_3d * self.this_approx_tol_3d;
+        let mut max_dist_sq = 0.0_f64;
         for i in 0..NUM_SPAN_TEST_POINTS {
             let param = (i as f64 + 1.0) / (NUM_SPAN_TEST_POINTS as f64 + 1.0);
             let uv3d0 = uv_crv0.evaluate_point(param);
@@ -1582,10 +1599,13 @@ impl<'s> SurfaceIntersector<'s> {
                 pnt1.distance_squared(crv_pnt),
             );
             if dist_sq > tol_sq {
-                return Ok(false);
+                return Ok(None);
             }
+            max_dist_sq = max_dist_sq.max(dist_sq);
         }
-        Ok(self.span_images_certified(a, b, step_size))
+        Ok(self
+            .span_images_certified(a, b, step_size)
+            .then(|| sqrt(max_dist_sq)))
     }
 
     /// Not upstream (#16669): whether, on each surface that is an analytic sphere, the UV
@@ -2050,6 +2070,29 @@ impl<'s> SurfaceIntersector<'s> {
                         == Some(true)
                 {
                     return Ok(true);
+                }
+
+                // Not upstream (tangency-labs/solidcraft#18488): the drop above answers
+                // with the first curve point it finds within ten tolerances, not the
+                // nearest. Beside a corner of the curve (`knot_corner`) that can be a
+                // point of the other leg, further than the tolerance, while the point
+                // lies on this one: a curve point within the tolerance is asked for at
+                // the tolerance
+                if success && dist >= self.this_approx_tol_3d {
+                    let near = curve.drop_point_in(
+                        k,
+                        &ivl,
+                        point,
+                        None,
+                        self.this_approx_tol_3d,
+                        None,
+                        SolverOperation::Intersect,
+                        caches,
+                        jj,
+                    )?;
+                    if near.success && near.distance < self.this_approx_tol_3d {
+                        return Ok(true);
+                    }
                 }
             }
         }

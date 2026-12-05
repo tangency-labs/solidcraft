@@ -393,6 +393,30 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   runs along the seam there, the solve is run again to rounding, and a root inside the domain is
   the trace's point (`root_beside_seam`, `p3.rs`): the curve reaches a seam only where the
   intersection does, and does not end at one it runs beside.
+- **Corners on knot lines** (not upstream, `surface_intersector/knot_corner.rs`). Across a `C0`
+  knot line of a surface where the normal jumps (the knot of a degree-1 profile swept into an
+  extrusion or revolved, a fold of a degree-1 B-spline surface), n1 × n2 jumps, so no span across
+  the line passes the span test's angle limit however short it is. The trace shortened its steps toward the
+  line until one was below `100 SM_EFF_ZERO` and ended the curve there: one component came back as
+  several curves meeting on the line, and an arc with no start point of its own was not traced.
+  Only where the trace ends that way, the last point is moved along its tangents onto the line
+  (less than 1e-8 of its size away) and evaluated from both sides of it; when both are crossing
+  points and the tangent turns by more than the angle limit, the curve gets the point twice at one
+  parameter, with the tangents of each side, and the trace goes on from the second. `flush_curve`
+  puts no span between the two: the cubic's triple knot carries the corner. A step across a knot
+  line that passes the span test (a loft's section lines, `C0` in the parameters and `G1` in the
+  geometry) is taken as upstream takes it. A curve that has turned a sharp corner runs back beside
+  its own first leg, so `is_point_on_curve` (`p1.rs`) asks for a curve point within the tolerance
+  when the drop at ten tolerances answered with a point of the other leg. The surfaces whose lines
+  are looked at are B-spline surfaces and surfaces of extrusion and of revolution, whose lines are
+  those of the B-spline they are evaluated on (`KnotLines::of_evaluated`).
+- **Another branch beside a found curve** (not upstream, `is_beside_found_curves`, `p4.rs`). The
+  trace ends when its second point is on a curve found already, and `is_point_on_curve` takes a
+  point up to ten tolerances away for one when the surfaces do not part in between. Two branches
+  a few tolerances apart do not part them, and the second branch was left out. A point further
+  than `2 tol / sin(a / 2)` from its nearest, interior point of every found curve near it, where
+  the surfaces cross at the angle `a`, is on another branch (the bound is derived in the
+  function's docs), and its trace goes on.
 - **Output.** `flush_curve` (`p2.rs`) writes the points as a piecewise cubic C0 B-spline in 3D and
   in each UV domain, one knot vector for all three, with the curve type and the largest deviation
   seen.

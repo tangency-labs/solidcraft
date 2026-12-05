@@ -6,6 +6,7 @@
 //! units (`intersect.surface_intersector_p1`, `_p2`, ...); each lives in its own
 //! submodule and adds methods to [`SurfaceIntersector`] (or free functions).
 
+pub(crate) mod knot_corner;
 pub mod p1;
 pub mod p2;
 pub mod p3;
