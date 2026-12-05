@@ -99,6 +99,7 @@ doc.recovery_list                 opening and recovering documents
 document.activate                 shows an open design: no geometry, tested in the UI's documents tests
 document.certify_geometry         how the design's blends are built, not what: the rig runs off with --certify=off (scripts/dev/certify-off-compare.py); tested in the engine's browser tests and the kernel's rigor tests
 document.close                    closes the active clean design: no geometry, tested in the engine's documents tests and the UI's documents, control, and agent_chat tests
+document.kind                     what the design may hold, not its geometry: tested in the engine's file_kind tests
 document.list                     lists the open designs: no geometry, tested in the engine's documents tests and the UI's documents tests
 document.metadata                 document metadata and revisions
 document.metadata.remove          document metadata and revisions

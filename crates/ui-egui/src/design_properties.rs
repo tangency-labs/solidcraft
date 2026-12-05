@@ -1,4 +1,4 @@
-//! The Design Properties window (#1015): the design's project, part number, revision, author,
+//! The Design Properties window (#1015): the design's kind (hybrid, part or assembly: #22732), its project, part number, revision, author,
 //! organization, description, material, finish (with a list of common finishes to pick from; a
 //! design that is one part carries them itself, #20114) and licence, and a read-only list of the data other tools keep in
 //! the design, and how hard its saves compress the saved model (#19988). OK applies the edited
@@ -17,6 +17,7 @@ use std::sync::Arc;
 use egui::{Align2, FontId, Stroke};
 use serde_json::{Map, Value, json};
 use solidcore_record::Vec3;
+use solidcraft_engine::doc::file_kind::FileKind;
 use solidcraft_engine::doc::metadata::{CACHE_LEVEL, DESCRIPTION, FINISH, Owner, keys};
 use solidcraft_engine::doc::progress::Progress;
 
@@ -41,10 +42,15 @@ pub struct DesignProperties {
     pub opened_level: Option<u8>,
     /// The level as picked.
     pub level: Option<u8>,
+    /// The design's kind when the window opened (#22732): `None` for a hybrid design.
+    pub opened_kind: Option<FileKind>,
+    /// The kind as picked.
+    pub kind: Option<FileKind>,
     /// The last refusal from `document.metadata.set`.
     pub error: Option<String>,
-    /// What the fields and the level were when OK was refused: `error` stays only while they still are.
-    refused: Option<(Vec<String>, Option<u8>)>,
+    /// What the fields, the level and the kind were when OK was refused: `error` stays only while
+    /// they still are.
+    refused: Option<(Vec<String>, Option<u8>, Option<FileKind>)>,
 }
 
 impl DesignProperties {
@@ -52,12 +58,22 @@ impl DesignProperties {
         let m = &app.session.doc.metadata;
         let opened: Vec<String> = keys(Owner::Design).map(|k| m.text(k.name).unwrap_or_default().to_string()).collect();
         let opened_level = m.cache_level();
-        DesignProperties { fields: opened.clone(), opened, opened_level, level: opened_level, error: None, refused: None }
+        let opened_kind = app.session.doc.kind;
+        DesignProperties {
+            fields: opened.clone(),
+            opened,
+            opened_level,
+            level: opened_level,
+            opened_kind,
+            kind: opened_kind,
+            error: None,
+            refused: None,
+        }
     }
 
     /// Show why OK was refused, for as long as the fields stay as they are.
     fn refuse(&mut self, error: String) {
-        self.refused = Some((self.fields.clone(), self.level));
+        self.refused = Some((self.fields.clone(), self.level, self.kind));
         self.error = Some(error);
     }
 
@@ -81,8 +97,20 @@ pub fn open(app: &mut SolveApp) {
     app.design_properties = Some(DesignProperties::new(app));
 }
 
-/// Apply the edits; the window stays open with the reason when they are refused.
+/// Apply the edits; the window stays open with the reason when they are refused. A changed kind
+/// goes first through `document.kind`, which refuses, naming it, what the design holds that the
+/// new kind may not; then nothing else is applied either.
 fn apply(app: &mut SolveApp, d: &mut DesignProperties) -> bool {
+    if d.kind != d.opened_kind {
+        let id = d.kind.map_or("hybrid", FileKind::id);
+        match app.run("document.kind", serde_json::json!({ "kind": id })) {
+            Ok(_) => d.opened_kind = d.kind,
+            Err(e) => {
+                d.refuse(e);
+                return false;
+            }
+        }
+    }
     let values = d.changes();
     if values.is_empty() {
         return true;
@@ -136,11 +164,32 @@ fn compression_row(app: &SolveApp, ui: &mut egui::Ui, d: &mut DesignProperties) 
     }
 }
 
+/// The "Kind" row (#22732): a hybrid design holds anything; a part holds no components; an
+/// assembly makes no bodies of its own; a drawing holds only linked designs. The tooltip says so.
+fn kind_row(app: &SolveApp, ui: &mut egui::Ui, d: &mut DesignProperties) {
+    let kinds: [Option<FileKind>; 4] = [None, Some(FileKind::Part), Some(FileKind::Assembly), Some(FileKind::Drawing)];
+    let options = [
+        tr!(app, "ui.design_properties.kind_hybrid").to_string(),
+        tr!(app, "ui.design_properties.kind_part").to_string(),
+        tr!(app, "ui.design_properties.kind_assembly").to_string(),
+        tr!(app, "ui.design_properties.kind_drawing").to_string(),
+    ];
+    let labels: Vec<&str> = options.iter().map(String::as_str).collect();
+    let was = kinds.iter().position(|kind| *kind == d.kind).unwrap_or(0);
+    let mut selected = was;
+    let label = tr!(app, "ui.design_properties.kind").to_string();
+    let tip = tr!(app, "ui.design_properties.kind_tip").to_string();
+    ui_kit::row(ui, &label, |ui| ui_kit::dropdown(ui, "sc_design_properties_kind", &mut selected, &labels)).on_hover_text(tip);
+    if selected != was {
+        d.kind = kinds.get(selected).copied().flatten();
+    }
+}
+
 /// Draw the window when it is open. Called once per frame.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut d) = app.design_properties.take() else { return };
     // A refused OK's message is about the fields it ran with (#641): once they change, it goes.
-    if d.refused.as_ref().is_some_and(|(fields, level)| *fields != d.fields || *level != d.level) {
+    if d.refused.as_ref().is_some_and(|(fields, level, kind)| *fields != d.fields || *level != d.level || *kind != d.kind) {
         d.error = None;
         d.refused = None;
     }
@@ -150,6 +199,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let (pivot, at) = crate::shell::floating_editor_anchor(app, ctx);
     let window = window.placed(pivot, at);
     let (closed, action) = window.show(ctx, true, |ui| {
+        kind_row(app, ui, &mut d);
         for (i, k) in keys(Owner::Design).enumerate() {
             let (key, label) = (k.name, solidcraft_ui_text::tr_by_id(k.label));
             let Some(field) = d.fields.get_mut(i) else { continue };
@@ -1339,6 +1389,41 @@ mod tests {
         h.step(&json!({"widget": "OK"})).unwrap();
         assert_eq!(h.app.session.doc.metadata.cache_level(), Some(4));
         assert_eq!(h.app.session.undo.len(), undo, "nothing changed, no undo step");
+    }
+
+    /// #22732: the Kind row makes the design a part or an assembly through `document.kind`; a kind
+    /// the design can't be is refused, naming what it holds, and the window stays open.
+    #[test]
+    fn the_window_sets_the_designs_kind_and_names_what_refuses_it() {
+        use solidcraft_engine::doc::file_kind::FileKind;
+        let mut h = Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        crate::design_properties::open(&mut h.app);
+        h.frames(2);
+        assert!(h.widget("Hybrid design").is_some(), "every design is hybrid until it says otherwise");
+        h.step(&json!({"widget": "Hybrid design"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Part"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.design_properties.is_none());
+        assert_eq!(h.app.session.doc.kind, Some(FileKind::Part));
+
+        // A box makes a body, which an assembly may not: refused, naming it, nothing changed.
+        crate::design_properties::open(&mut h.app);
+        h.app.design_properties.as_mut().unwrap().kind = Some(FileKind::Assembly);
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        let d = h.app.design_properties.as_ref().expect("still open");
+        assert!(d.error.as_deref().is_some_and(|e| e.contains("an assembly") && e.contains("makes a body")), "{:?}", d.error);
+        assert_eq!(h.app.session.doc.kind, Some(FileKind::Part));
+        // Picking another kind takes the refusal away.
+        h.app.design_properties.as_mut().unwrap().kind = None;
+        h.frames(2);
+        assert_eq!(h.app.design_properties.as_ref().expect("still open").error, None);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert_eq!(h.app.session.doc.kind, None);
     }
 
     #[test]

@@ -754,6 +754,10 @@ enum FileAction {
     Back,
     Section(Section),
     New(&'static str),
+    /// A new design that is a part or an assembly (#22732), in the preferred units.
+    NewKind(solidcraft_engine::doc::file_kind::FileKind),
+    /// A drawing file of a design file the user picks (#22732).
+    NewDrawingFile,
     Open,
     Import,
     Save,
@@ -956,6 +960,8 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
 }
 
 fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
+    use solidcraft_engine::doc::file_kind::FileKind;
+    let kinds_on = app.preferences.file_kinds == crate::prefs::FileKinds::PartsAndAssemblies;
     let banner = app.recoverable.first().filter(|_| !app.home.recovery_banner_hidden).map(|entry| {
         let filename = entry
             .path
@@ -981,22 +987,56 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
     });
     let shortcut = if cfg!(target_os = "macos") { "⌘O" } else { "Ctrl+O" };
     let open_hint = tr!("home.open_hint", shortcut = shortcut);
-    let tiles = [
-        ("home:new_mm", "new", tr!(app, "home.new_mm"), start_page::Label::from(tr!(app, "home.new_mm_hint")), true, FileAction::New("mm")),
-        ("home:new_inches", "new", tr!(app, "home.new_inches"), tr!(app, "home.new_inches_hint").into(), false, FileAction::New("in")),
-        ("home:open_tile", "open", tr!(app, "home.open"), open_hint.into(), false, FileAction::Open),
-        ("home:import", "import", tr!(app, "home.import"), tr!(app, "home.import_hint").into(), false, FileAction::Import),
-    ]
-    .into_iter()
-    .map(|(id, icon, title, hint, primary, chosen)| start_page::Tile {
-        id: id.into(),
-        icon: start_page::Icon::Kit(icon),
-        title: title.into(),
-        hint,
-        primary,
-        chosen,
-    })
-    .collect();
+    // With parts, assemblies and drawings (#22732), New makes those, in place of the hybrid
+    // designs; a hybrid design is still in the rail's New window.
+    let new = if kinds_on {
+        vec![
+            (
+                "home:new_part",
+                "box",
+                tr!(app, "home.new_part"),
+                start_page::Label::from(tr!(app, "home.new_part_hint")),
+                true,
+                FileAction::NewKind(FileKind::Part),
+            ),
+            (
+                "home:new_assembly",
+                "component",
+                tr!(app, "home.new_assembly"),
+                tr!(app, "home.new_assembly_hint").into(),
+                false,
+                FileAction::NewKind(FileKind::Assembly),
+            ),
+            (
+                "home:new_drawing",
+                "drawing_base_view",
+                tr!(app, "home.new_drawing"),
+                tr!(app, "new_kind.drawing_hint").into(),
+                false,
+                FileAction::NewDrawingFile,
+            ),
+        ]
+    } else {
+        vec![
+            ("home:new_mm", "new", tr!(app, "home.new_mm"), start_page::Label::from(tr!(app, "home.new_mm_hint")), true, FileAction::New("mm")),
+            ("home:new_inches", "new", tr!(app, "home.new_inches"), tr!(app, "home.new_inches_hint").into(), false, FileAction::New("in")),
+        ]
+    };
+    let tiles = new
+        .into_iter()
+        .chain([
+            ("home:open_tile", "open", tr!(app, "home.open"), open_hint.into(), false, FileAction::Open),
+            ("home:import", "import", tr!(app, "home.import"), tr!(app, "home.import_hint").into(), false, FileAction::Import),
+        ])
+        .map(|(id, icon, title, hint, primary, chosen)| start_page::Tile {
+            id: id.into(),
+            icon: start_page::Icon::Kit(icon),
+            title: title.into(),
+            hint,
+            primary,
+            chosen,
+        })
+        .collect();
     let recent = app.home.recent.iter().enumerate().map(|(index, path)| recent_entry(app, index, path)).collect();
     let samples = solidcraft_engine::sample::samples()
         .iter()
@@ -1218,10 +1258,20 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
                 }
             }
         }
+        // The rail's New asks for the kind when Preferences offers parts and assemblies (#22732);
+        // the tiles already say what they make.
+        FileAction::New("preferred") => crate::new_kind_chooser::new_design(app),
         FileAction::New(units) => {
             crate::documents::new_design(app);
             if units != "preferred" && !app.home.open && crate::documents::active_is_blank(app) {
                 crate::prefs::apply_new_design_units(app, units);
+            }
+        }
+        FileAction::NewDrawingFile => crate::new_kind_chooser::make(app, crate::new_kind_chooser::Choice::Drawing),
+        FileAction::NewKind(kind) => {
+            crate::documents::new_design(app);
+            if !app.home.open && crate::documents::active_is_blank(app) {
+                crate::prefs::apply_new_design_kind(app, Some(kind));
             }
         }
         FileAction::Open => app.pick_open(|app, path| {
@@ -1986,6 +2036,44 @@ mod tests {
         }
     }
 
+    /// #22732: File kinds' Hybrid only, the default, keeps New as it was: New design, in inches,
+    /// Open and Import. Parts, assemblies and drawings makes those in place of the hybrid designs:
+    /// New part, New assembly, New drawing, then Open and Import.
+    #[test]
+    fn file_view_offers_parts_and_assemblies_only_when_preferences_ask() {
+        let tiles = |app: &crate::SolveApp| start_body(app).actions.tiles.iter().map(|t| t.id.to_string()).collect::<Vec<_>>();
+        let h = crate::scenario::Harness::new();
+        assert_eq!(h.app.preferences.file_kinds, crate::prefs::FileKinds::Hybrid, "hybrid only by default");
+        assert_eq!(tiles(&h.app), ["home:new_mm", "home:new_inches", "home:open_tile", "home:import"]);
+        let mut h = h;
+        h.app.preferences.file_kinds = crate::prefs::FileKinds::PartsAndAssemblies;
+        assert_eq!(tiles(&h.app), ["home:new_part", "home:new_assembly", "home:new_drawing", "home:open_tile", "home:import"]);
+    }
+
+    /// #22732: New part and New assembly make a clean design of that kind in a new tab; New after
+    /// them is a hybrid design again, even where it keeps the blank tab.
+    #[test]
+    fn file_view_new_part_and_assembly_tiles_choose_the_kind() {
+        use solidcraft_engine::doc::file_kind::FileKind;
+        for (id, kind) in [("home:new_part", FileKind::Part), ("home:new_assembly", FileKind::Assembly)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.file_kinds = crate::prefs::FileKinds::PartsAndAssemblies;
+            h.app.run("solid.box", serde_json::json!({"length":10,"width":12,"height":14})).unwrap();
+            h.app.home.show(0);
+            click_file(&mut h, id);
+            assert!(!h.app.home.open);
+            assert_eq!(h.app.docs.count(), 2);
+            assert_eq!(h.app.session.doc.kind, Some(kind), "{id}");
+            assert!(!h.app.session.is_dirty(), "{id}: a new empty design is initially clean");
+            assert!(h.app.session.undo.is_empty(), "{id}: the kind is how it starts, not an edit");
+            h.app.preferences.file_kinds = crate::prefs::FileKinds::Hybrid;
+            h.app.home.show(0);
+            click_file(&mut h, "home:new_mm");
+            assert_eq!(h.app.docs.count(), 2, "{id}: the blank tab is kept");
+            assert_eq!(h.app.session.doc.kind, None, "{id}: New is a hybrid design");
+        }
+    }
+
     #[test]
     fn file_view_open_and_import_cancel_preserve_the_current_design_and_history() {
         for id in ["home:open_tile", "home:import"] {
@@ -2203,6 +2291,19 @@ mod tests {
             assert!((rect.top() - first.top()).abs() < 0.5, "{id}: action tiles must share a row");
             assert!(page.contains_rect(rect), "{id}: card is off screen");
         }
+        // With parts, assemblies and drawings (#22732), their tiles lead the row in place of the
+        // hybrid designs', Open beside them.
+        h.app.preferences.file_kinds = crate::prefs::FileKinds::PartsAndAssemblies;
+        h.frames(3);
+        let part = crate::scenario::rect_of("home:new_part").unwrap();
+        assert!((part.left() - first.left()).abs() < 0.5 && (part.top() - first.top()).abs() < 0.5, "{part:?}: where New design was");
+        for id in ["home:new_part", "home:new_assembly", "home:new_drawing", "home:open_tile"] {
+            let rect = crate::scenario::rect_of(id).unwrap();
+            assert!((rect.top() - part.top()).abs() < 0.5, "{id}: the new tiles must share a row");
+            assert!(page.contains_rect(rect), "{id}: card is off screen");
+        }
+        h.app.preferences.file_kinds = crate::prefs::FileKinds::Hybrid;
+        h.frames(3);
         let first = crate::scenario::rect_of("home:sample:0").unwrap();
         for i in 0..6 {
             let rect = crate::scenario::rect_of(&format!("home:sample:{i}")).unwrap();

@@ -1549,6 +1549,14 @@ pub(crate) fn design_opened(app: &mut SolveApp, path: &str) {
     {
         view_open(app, kind, None, true);
     }
+    // A drawing file opens on its drawing, in Drawing (#22732): that is all it is for.
+    if app.session.doc.kind == Some(solidcraft_engine::doc::file_kind::FileKind::Drawing)
+        && !app.session.doc.drawings.is_empty()
+        && !crate::drawing_workspace::active(app)
+        && let Err(e) = crate::workspace::enter(app, "drawing")
+    {
+        app.set_status(e, true);
+    }
 }
 
 /// Close the view `id` of the shown design (never the last one; Reopen brings it back).
@@ -2574,6 +2582,8 @@ pub fn new_design(app: &mut SolveApp) {
     app.home.open = false;
     if active_is_blank(app) {
         crate::prefs::apply_new_design(app);
+        // A blank part or assembly kept for New is a hybrid design again, as a new one is (#22732).
+        crate::prefs::apply_new_design_kind(app, None);
         return;
     }
     if let Err(e) = open_tab(app, Session::default()) {

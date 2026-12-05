@@ -295,6 +295,7 @@ pub use solidcraft_ui_kit::navigation_bar;
 mod navigation_bar_tests;
 mod navigation_bar_view;
 pub mod navigation_slots;
+pub mod new_kind_chooser;
 pub mod new_window;
 pub use navigation::WebWheelGestures;
 pub mod network_prompt;
@@ -964,6 +965,11 @@ pub struct SolveApp {
     pub params: Option<params_dialog::ParamsDialog>,
     /// The Design Properties window, when open.
     pub design_properties: Option<design_properties::DesignProperties>,
+    /// Whether the New design window, which asks for the kind of design to make, is open (#22732).
+    pub new_kind_chooser: bool,
+    /// A design file to draw and the drawing file already beside it, while the question whether
+    /// to open that drawing or make another is open (#22732).
+    pub existing_drawing: Option<(String, String)>,
     /// The Sketch report window (`sketch.inspect` from the ribbon), when open.
     pub sketch_report: Option<sketch_report::SketchReport>,
     /// The Inspect Design window, when it is open (#20662).
@@ -1451,6 +1457,8 @@ impl SolveApp {
             last_fillet_radius: String::new(),
             params: None,
             design_properties: None,
+            new_kind_chooser: false,
+            existing_drawing: None,
             sketch_report: None,
             design_report: None,
             bom: None,
@@ -5890,6 +5898,8 @@ impl SolveApp {
                 // The unit of an imported mesh is asked on the screen the import starts: the
                 // start page asks it too, or the file would wait for an answer nobody sees (#15598).
                 mesh_units::show(self, ui.ctx());
+                // The File view's New asks for the kind of design there (#22732).
+                new_kind_chooser::show(self, ui.ctx());
                 file_load::show_refusal(self, ui.ctx());
                 return;
             }
@@ -5917,6 +5927,7 @@ impl SolveApp {
         issue_report::CadInput::block(self, ui, report_input);
         params_dialog::show(self, ui.ctx());
         design_properties::show(self, ui.ctx());
+        new_kind_chooser::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());

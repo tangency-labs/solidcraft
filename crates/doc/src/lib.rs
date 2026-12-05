@@ -46,6 +46,7 @@ pub mod expr;
 pub mod face_anchor;
 mod feature_geometry;
 mod feature_refs;
+pub mod file_kind;
 mod flush_join;
 pub use face_anchor::FaceAnchor;
 pub use face_anchor::FaceAttachmentStatus;

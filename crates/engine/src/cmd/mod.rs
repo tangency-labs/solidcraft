@@ -230,6 +230,7 @@ mod file;
 pub use file::save_all_skip_reason;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
+pub mod file_kind;
 mod file_library;
 pub(crate) use file_library::uses_file as file_library_uses_file;
 mod file_locks;
@@ -625,6 +626,10 @@ impl CommandSpec {
         {
             return Err("finish or cancel the sheet sketch before switching drawings".into());
         }
+        // A part or an assembly greys out what its kind may not hold (#22732).
+        if let Some(why) = file_kind::refusal(s, self) {
+            return Err(why.into());
+        }
         // Nothing a drawing does holds the model's commands: an open drawing, or a sheet sketch
         // being edited in it, leaves them working, and the views they change wait for the
         // drawing's Update. The model drives the drawing, never the reverse.
@@ -837,6 +842,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(parameters::COMMANDS.iter());
     v.extend(parameter_sweep::COMMANDS.iter());
     v.extend(file::COMMANDS.iter());
+    v.extend(file_kind::COMMANDS.iter());
     v.extend(file_library::COMMANDS.iter());
     v.extend(file_locks::COMMANDS.iter());
     v.extend(board_import::COMMANDS.iter());
