@@ -725,23 +725,30 @@ pub fn group_bodies(app: &SolveApp, id: u64) -> Vec<String> {
 pub(crate) fn group_contents_shown(app: &SolveApp, id: u64, scope: &str) -> bool {
     let doc = &app.session.doc;
     let path = scope_path(scope);
+    let state = app.session.model.state();
+    // In a placement, one index names every body (`WorldNames`), not a scan of the design each.
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(doc, &state));
+    let placed = names.as_ref().map(|names| (names, path.as_slice()));
     doc.browser_groups
         .iter()
         .filter(|g| doc.group_within(g.id, id))
-        .all(|g| !app.session.folder_hidden(&format!("{scope}/g{}", g.id)) && g.item_keys().all(|key| group_item_shown(app, g, key, &path)))
+        .all(|g| !app.session.folder_hidden(&format!("{scope}/g{}", g.id)) && g.item_keys().all(|key| group_item_shown(app, g, key, placed)))
 }
 
 /// Whether a group's item shows itself (its own eye), by the key the group lists it under. In a
-/// placement (`path` not empty) a body is the one that placement shows, under its placed name.
-fn group_item_shown(app: &SolveApp, g: &solidcraft_engine::doc::BrowserGroup, key: &str, path: &[u64]) -> bool {
+/// placement (`placed`: the design's names and the placement's path) a body is the one that
+/// placement shows, under its placed name.
+fn group_item_shown(
+    app: &SolveApp,
+    g: &solidcraft_engine::doc::BrowserGroup,
+    key: &str,
+    placed: Option<(&solidcraft_engine::doc::WorldNames<'_>, &[u64])>,
+) -> bool {
     let v = &app.session.visibility;
-    match g.folder.as_str() {
-        "bodies" if !path.is_empty() => {
-            let placed = app.session.doc.world_body_name(&app.session.model.state(), key, g.component, path);
-            !v.hidden_bodies.contains(&placed)
-        }
-        "bodies" => !v.hidden_bodies.iter().any(|b| b == key),
-        "sketches" => key.parse().is_ok_and(|id| sketch_visible(app, id)),
+    match (g.folder.as_str(), placed) {
+        ("bodies", Some((names, path))) => !v.hidden_bodies.contains(&names.name(key, g.component, path)),
+        ("bodies", None) => !v.hidden_bodies.iter().any(|b| b == key),
+        ("sketches", _) => key.parse().is_ok_and(|id| sketch_visible(app, id)),
         _ => key.parse().ok().and_then(|id| app.session.doc.feature(id)).is_none_or(|f| !v.hidden_origin.contains(&f.name)),
     }
 }
@@ -809,6 +816,11 @@ pub fn group_items(app: &SolveApp, id: u64, scope: &str) -> Vec<Item> {
     if g.folder == "bodies" {
         v.push(isolate_bodies_item(app, &group_bodies(app, id)));
     }
+    let path = scope_path(scope);
+    let fold_params = if path.is_empty() { json!({ "group": id }) } else { json!({ "path": path, "group": id }) };
+    v.push(Item::sep());
+    v.push(Item::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
+    v.push(Item::action("browser.collapse_all", tr!("ui.browser_collapse_below"), "folder").with(fold_params));
     v
 }
 
@@ -847,6 +859,14 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
     v.push(Item::sep());
     v.push(Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/{folder}") })));
     v.push(Item::action("ui.showAll", "Show All", "eye"));
+    if matches!(folder, "bodies" | "sketches" | "construction") {
+        let path = scope_path(scope);
+        let fold_params =
+            if path.is_empty() { json!({ "component": component, "folder": folder }) } else { json!({ "path": path, "folder": folder }) };
+        v.push(Item::sep());
+        v.push(Item::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
+        v.push(Item::action("browser.collapse_all", tr!("ui.browser_collapse_below"), "folder").with(fold_params));
+    }
     v
 }
 
@@ -1458,8 +1478,12 @@ pub(crate) fn toggle_fold(app: &mut SolveApp, key: &str, default: bool) {
 /// They count as folded by hand: the next Find in Browser leaves them as they are.
 pub fn apply_fold(app: &mut SolveApp, open: bool, open_by_default: &[String], closed_by_default: &[String]) {
     app.tree.found_rows.retain(|(row, _)| !open_by_default.contains(row) && !closed_by_default.contains(row));
+    let searching = app.tree.search.on();
     for key in open_by_default.iter().chain(closed_by_default) {
         set_open(app, key, false, open);
+        if !open && searching {
+            app.tree.search.close(key);
+        }
     }
 }
 
@@ -3356,6 +3380,7 @@ pub struct CanvasPanel {
     pub(crate) trace_tolerances: Vec<f64>,
     /// Trace Region: the highlighted row; selecting it does not change the shared tolerance.
     pub(crate) trace_active: Option<usize>,
+    pub(crate) trace_preview: std::sync::Arc<std::sync::Mutex<crate::browser_canvas::TracePreview>>,
     /// Undo depth when the panel opened.
     pub(crate) depth: usize,
     pub a: [f64; 2],
@@ -3392,6 +3417,7 @@ impl CanvasPanel {
             tolerance: 20.0,
             trace_tolerances: Vec::new(),
             trace_active: None,
+            trace_preview: Default::default(),
             depth: app.session.undo.len(),
             a,
             b,
@@ -3947,14 +3973,21 @@ fn folder_level(
             }
             cache::Row::Group(g) => g,
         };
-        if app.tree.search.hits().is_some_and(|h| !group.any_entry(&|e| h.row(at, fstatic, &e.key))) {
+        let (id, gkey) = (group.id, &group.key);
+        let group_matches = app.tree.search.hits().is_some_and(|h| h.group(at, fstatic, id));
+        let has_match_inside = app
+            .tree
+            .search
+            .hits()
+            .is_none_or(|h| group.any_entry(&|e| h.row(at, fstatic, &e.key)) || group.any_group(&|gid| h.group(at, fstatic, gid)));
+        if searching && !group_matches && !has_match_inside {
             continue;
         }
-        let (id, gkey) = (group.id, &group.key);
         let gopen = is_open(app, gkey, start_open);
         let gshown = !app.session.folder_hidden(gkey);
         let group_faded = faded || !gshown;
         let label = group.label.as_str();
+        let emphasis = app.tree.search.hits().filter(|_| group_matches).and_then(|h| h.span(label));
         // Keep the group's exact name in the label and show its item count in the muted
         // trailing count column, so a two-item group does not look like a duplicate "(2)" rename (#25301).
         let count = if render {
@@ -3985,14 +4018,15 @@ fn folder_level(
             },
             Row {
                 depth,
-                fold: Some(gopen),
+                fold: (!searching || has_match_inside).then_some(gopen),
                 eye: (!render || gopen).then_some(gshown),
                 icon: if render { "" } else { "folder" },
                 label,
                 name: true,
                 rename: true,
-                dim: group_faded || (render && !gopen) || searching,
+                dim: group_faded || (render && !gopen) || (searching && !group_matches),
                 count: &count,
+                emphasis,
                 mark: if acts.lit.any() { acts.lit.branch(app, group.entries()) } else { Mark::None },
                 ..Default::default()
             },
@@ -4059,7 +4093,7 @@ fn folder_level(
                 },
             );
         }
-        if gopen {
+        if gopen && (!searching || has_match_inside) {
             folder_level(app, rows, comp, path, fstatic, prefix, &group.rows, Some(id), depth + 1, top, group_faded, acts);
         }
     }
