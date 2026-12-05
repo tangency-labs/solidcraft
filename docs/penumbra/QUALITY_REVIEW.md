@@ -6,6 +6,30 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## Current ten-lane integration review (2026-12-05, afternoon CET)
+
+Read this update before the historical snapshots below. The current story
+derivative has **981 bodies, 1,204,191 triangles and 3,612,573 positions**,
+not the 701-body optical qualification fixture. The 511-body original
+inventory is preserved. Work is divided by product risk, not by the size of
+a feature or the number of images it has generated.
+
+| # | Lane | Current state and evidence | Next acceptance |
+|---|---|---|---|
+| 1 | Continuation and medium ownership | **In progress.** The bounded native test walks the complete certified 205-facet BVH on Radeon and software, retains a rival before the nominal exit, and aborts on an incomplete walk. New CPU reference binds exact incident camera/actor/submission state. | Make the normal bounce dispatch wait before shade, carry split anchors and exact source ownership, and replay the recorded first failures without capture injection. |
+| 2 | Shared boundaries, real contacts and finite illumination | **In progress.** A finite-source CPU test distinguishes a blocker one retained float32 ULP before the source from a hit exactly at it or beyond it, and refuses wrong geometry/spot IDs. This is not integrated curved transport; finite lights and HDRI cannot substitute for refractive caustics. | Verify real contacts and rough/dispersive glass under native lighting, with physical metal data and no double-counted caustic power. |
+| 3 | Region and receipt integrity | **Improved, nonproduction.** The independently pinned region review now reads a bounded manifest and rejects untrusted or incompatible dimensions. | Prove complete native bounds-and-path receipts on all nine original failing 8K regions, plus independent controls. |
+| 4 | Tiled Final and allocation limits | **Partly verified.** Synthetic 8K and 2x supersampling were rendered. The current Opus geometry projects about 1,462, 2,135 and 2,161 MiB for optical EXR at 4K, 8K and 8K 2x, respectively, before textures and HDR. This is a conservative model, not measured allocations. An individual 165 MiB triangle binding can also fail a 128 MiB device limit independently of the 2,048 MiB ledger. | Retain a single prepared scene and budgeted leases, split per-device geometry bindings, then prove streaming, cancel/resume, EXR and one complete raw native frame. |
+| 5 | Sampling and convergence | **Mixed.** Owen Sobol is camera-only; transport remains PCG. The archived 48-run adaptive test favored uniform112 at equal scene comparisons: 0.753 s vs 1.028 s, lower RGB and partial-edge alpha error. | Compare independent seeds at matched wall time and actual visible error before promoting MIS/adaptive changes. |
+| 6 | Denoising and color | **Improved gate, not qualified effect.** Colored halos orthogonal to an edge now fail even if blur and global RMSE pass. Five pinned native Opus OIDN holdouts still fail and were not regenerated. Current still checker pixel cap is below native 8K. | Implement bounded 8K linear decode and require independent raw references, alpha, high-frequency detail and changing-coverage temporal checks. |
+| 7 | CAD materials | **Partly verified.** Native starter PBR fixtures reopen bitwise; calibrated print relief and directional procedural wood were checked. Photo oak planar evidence does not establish a species-matched end grain or automatic CAD appearance editing. | Validate actual desktop-library save/reopen, stable face bindings and a documented editable OpenPBR subset; no Substance parity claim. |
+| 8 | HDRI and ordered aging | **Improved controls.** Four archived native aging cases pass the expanded exact 16-variant verifier. The HDRI controls distinguish lighting from backdrop and preserve the raw master. | Integrate visible display-only HDRI panorama in desktop with cold reopen, then exercise actual aging/HDRI/optical interactions. |
+| 9 | Render Workspace and migration | **In progress.** The headless gate refuses incomplete or contradictory migration receipts and compares actual coats, denoising and clamp intent. The desktop opt-in is still the regular host; Live does not explicitly select Penumbra and tiled Final is not registered there. | Test independent scene and quality presets, automatic Quick and true Final, explicit fallbacks and saved-project rollback before changing defaults. |
+| 10 | Opus V acceptance, reproducibility and review stack | **Composition verified; full fidelity pending.** Six authentic Radeon story stills and 29 rendered chase frames (640 × 360, 24 fps, no interpolation) use 30 opaque stand-ins and omit aging. The story input guard checks exact design/timeline, geometry-checked camera poses and named light intent. No full optical master, 60-second 4K film, production default change or legacy removal. | Preserve source archive, produce native full optical stills and temporal evidence, then qualify the release stack against the actual upstream merge result. |
+
+
+## Historical snapshots
+
 ## Verified / complete in scope
 
 - The canonical command and runtime selector is `penumbra`. The old
