@@ -1152,3 +1152,30 @@ reply. It then verifies support ownership and its controlled conductor
 response, followed by the subsequent owner exit or internal reflection.
 Both hardware and software agree. This still uses a two-ray test camera,
 not a whole image crop or an admission policy for the original material.
+
+## December 5, 19:09 UTC: native camera-grid and first exterior hit
+
+`probe_deferred_wavefront.rs --camera-grid` allocates a bounded tile of at
+most 4,096 rays and executes the real WGSL primary and exterior intersect
+stages. It takes camera uniforms, never injected host rays. The host checks
+every queue address and post-primary PCG state, then compares the first hit
+against an independent exact CPU replay of the actual native f32 ray.
+A separate native regional dispatch must match the corresponding full-grid
+path and first-hit bytes. This qualification mode does not shade, produce an
+image, change production admission or lower the precision requirements.
+
+The retained Opus V pair had 5,132 facets. Two fitted test cameras
+(orthographic and perspective), with two sample ordinals each, supplied 480
+unique addresses: 394 misses, 78 first glass entries and eight opaque first
+hits. Both packing orders and both adapters agreed on the event type at
+every address: 1,920 full-grid ray checks and 560 regional checks. Replaying
+the previously certified two-ray exterior/return fixture still rejected the
+stale response and preserved its two actual reflection/refraction results on
+Radeon RX 9070 XT and software Vulkan. Boundary suite: 267 passed, one skipped.
+
+These are cameras fitted to the actual retained glass/support geometry, not
+the saved Opus V camera, a shaded crop, material/lighting validation or the
+complete scene. Next: use independently pinned saved camera uniforms and
+carry mixed live and deferred addresses through native shading and exact
+support return before attempting a real Opus crop. Do not publish private
+shape, camera, sample or position data.

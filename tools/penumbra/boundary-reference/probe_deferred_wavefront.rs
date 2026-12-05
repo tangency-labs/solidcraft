@@ -46,12 +46,28 @@ fn main() -> Result<()> {
     let camera_leg = run_mode.as_deref() == Some("--retained-camera-return");
     let return_leg = camera_leg || run_mode.as_deref() == Some("--retained-support-return");
     let retained = return_leg || retained_absorber || run_mode.as_deref() == Some("--retained-glass-shade");
-    let glass = retained || run_mode.as_deref() == Some("--glass");
+    let grid = run_mode.as_deref() == Some("--camera-grid");
+    let glass = grid || retained || run_mode.as_deref() == Some("--glass");
     let mut camera_bytes = [0; 8016];
     input.read_exact(&mut camera_bytes)?;
     let width = word(&camera_bytes, 112);
     let height = word(&camera_bytes, 116);
-    assert_eq!((width, height), (2, 1));
+    let pixels = if grid {
+        let [fw, fh, x, y] = [7344, 7348, 7352, 7356].map(|i| word(&camera_bytes, i));
+        let n = width.checked_mul(height).ok_or("camera tile exceeds pixel address space")?;
+        if !(1..=4096).contains(&n) || !(1..=65536).contains(&fw) || !(1..=65536).contains(&fh)
+            || fw.checked_mul(fh).is_none() || x.checked_add(width).is_none_or(|v| v > fw)
+            || y.checked_add(height).is_none_or(|v| v > fh)
+            || word(&camera_bytes, 28) != 0 || word(&camera_bytes, 92) != 0
+            || word(&camera_bytes, 132) != 0
+        {
+            return Err("unbounded or unsupported camera grid".into());
+        }
+        n
+    } else {
+        assert_eq!((width, height), (2, 1));
+        2
+    };
     let mut shapes = [0; 8];
     if glass {
         input.read_exact(&mut shapes)?;
@@ -59,7 +75,7 @@ fn main() -> Result<()> {
     let (geo_len, node_len) = if glass {
         let n = word(&shapes, 0) as usize;
         let m = word(&shapes, 4) as usize;
-        let facet_cap = if retained { 8192 } else { 256 };
+        let facet_cap = if retained || grid { 8192 } else { 256 };
         assert!((1..=facet_cap).contains(&n) && (1..=2 * n).contains(&m));
         (n * 144, m * 32)
     } else {
@@ -202,7 +218,7 @@ fn main() -> Result<()> {
     if let Some(error) = pollster::block_on(scope.pop()) {
         return Err(error.into());
     }
-    let create = |contents, usage| {
+    let create = |contents: &[u8], usage: B| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents,
@@ -214,8 +230,8 @@ fn main() -> Result<()> {
     let camera = create(&camera_bytes, B::UNIFORM);
     let triangles = create(&geometry, B::STORAGE);
     let nodes = create(&tree, B::STORAGE);
-    let mut path_data = [0; 352];
-    let mut incoming = [0; 12];
+    let mut path_data = vec![0; 176 * pixels as usize];
+    let mut incoming = vec![0; 4 * (1 + pixels as usize)];
     if retained {
         // Private input is submitted only after independent exact CPU replay
         // over all geometry. The compact textureless fixture shades the
@@ -230,12 +246,12 @@ fn main() -> Result<()> {
         let paths = word(&ctl, 4);
         assert!(paths == 1 || paths == 2);
         incoming[..4].copy_from_slice(&paths.to_le_bytes());
-        incoming[8..].copy_from_slice(&1u32.to_le_bytes());
+        incoming[8..12].copy_from_slice(&1u32.to_le_bytes());
     }
     let paths = create(&path_data, B::STORAGE | B::COPY_SRC);
     let q0 = create(&incoming, B::STORAGE | B::COPY_DST | B::COPY_SRC);
-    let q1 = create(&[0; 12], B::STORAGE | B::COPY_DST | B::COPY_SRC);
-    let film = create(&[0; 32], B::STORAGE | B::COPY_SRC);
+    let q1 = create(&vec![0; incoming.len()], B::STORAGE | B::COPY_DST | B::COPY_SRC);
+    let film = create(&vec![0; 16 * pixels as usize], B::STORAGE | B::COPY_SRC);
     let lights = create(&[0; 9744], B::UNIFORM);
     let deferred = create(&ctl, B::STORAGE | B::COPY_SRC | B::COPY_DST);
     let bind_queues = |incoming, outgoing| {
@@ -264,10 +280,21 @@ fn main() -> Result<()> {
             let mut p = encoder.begin_compute_pass(&Default::default());
             p.set_pipeline(pipeline);
             p.set_bind_group(0, bind, &[]);
-            p.dispatch_workgroups(1, 1, 1);
+            p.dispatch_workgroups(pixels.div_ceil(64), 1, 1);
         }
         queue.submit([encoder.finish()]);
     };
+    if grid {
+        // Genuine production primary and exterior intersect over the complete
+        // supplied BVH. No packed host-ray injection, optical resume or film.
+        let size = (176 * pixels) as u64;
+        dispatch(&even, &[&primary]);
+        output.write_all(&readback(&device, &queue, &paths, size)?)?;
+        output.write_all(&readback(&device, &queue, &q0, incoming.len() as u64)?)?;
+        dispatch(&even, &[&intersect]);
+        output.write_all(&readback(&device, &queue, &paths, size)?)?;
+        return Ok(());
+    }
     if retained {
         let count = word(&ctl, 4) as usize;
         let size = (176 * count) as u64;
