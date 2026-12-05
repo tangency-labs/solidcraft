@@ -125,7 +125,89 @@ fn maps(count: usize, base_rgba: u8) -> Result<Arc<RuntimeTextures>, Box<dyn Err
     Ok(Arc::new(RuntimeTextures::new(bindings)?))
 }
 
+fn device_budget_probe(output: &Path) -> Result<(), Box<dyn Error>> {
+    const DENSE: usize = 1_320_000;
+    const OVER_NEGOTIATION: usize = 1_900_000;
+    let r = ImageRequest {
+        width: 97,
+        height: 61,
+        ..request()
+    };
+    let opts = JobOptions {
+        samples: 1,
+        max_depth: 2,
+        linear_exr: true,
+        seed: 37,
+        ..Default::default()
+    };
+    let dense = fixture(DENSE);
+    let fixed = wavefront::tiled_final_host()?;
+    let fixed_rejection = fixed
+        .admit(&dense, &r, opts)
+        .expect_err("fixed control admitted 1.32M");
+    assert!(
+        fixed_rejection
+            .message
+            .contains("1320000 triangles > 1250000"),
+        "{fixed_rejection}"
+    );
+    drop(fixed);
+    let host = wavefront::tiled_final_host_with_device_geometry_budget()?;
+    let over = fixture(OVER_NEGOTIATION);
+    let rejected = host
+        .admit(&over, &r, opts)
+        .expect_err("exceeded negotiation ceiling");
+    assert!(
+        rejected
+            .message
+            .contains("device and working-memory budget"),
+        "{rejected}"
+    );
+    println!("over-budget: {rejected}");
+    drop(over);
+    let a = match host.admit(&dense, &r, opts) {
+        Ok(a) => a,
+        Err(e) if e.message.contains("device and working-memory budget") => {
+            println!("adapter's binding budget refused dense fixture: {e}");
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    assert_eq!(a.triangles, DENSE as u64);
+    println!(
+        "native dense admission: {} triangles; {} estimated bytes",
+        a.triangles, a.estimated_total_bytes
+    );
+    let prepared = host.prepare_submission(dense, r, opts, None, CancelToken::default())?;
+    let job = host.submit_prepared(
+        JobId {
+            session: 2604,
+            serial: 40,
+            generation: 1,
+        },
+        1,
+        prepared,
+    )?;
+    let st = job.wait_timeout(Duration::from_secs(90))?;
+    assert_eq!(st.progress.phase, Phase::Completed, "{st:?}");
+    let frame = job.frame()?.ok_or("missing device-budget frame")?;
+    fs::create_dir(output)?;
+    fs::write(output.join("device-budget.png"), frame.png())?;
+    fs::write(
+        output.join("device-budget.exr"),
+        frame.linear_exr().ok_or("missing device-budget EXR")?,
+    )?;
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
+    if let Some(output) = std::env::args_os().nth(2) {
+        if std::env::args_os().nth(1).as_deref()
+            == Some(std::ffi::OsStr::new("--device-budget-probe"))
+        {
+            return device_budget_probe(Path::new(&output));
+        }
+    }
     let output = std::env::args_os()
         .nth(1)
         .ok_or("usage: penumbra_tiled_scene_capacity OUT_DIR")?;

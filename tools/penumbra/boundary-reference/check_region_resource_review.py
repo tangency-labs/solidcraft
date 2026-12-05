@@ -186,10 +186,14 @@ def verify_current_source(repo:Path):
         "max_dimension: 1024, max_pixels: 524_288",
         "if scene.meshes.len() > 4096 || (!self.supports_glass_models()",
         "triangles * core::TRIANGLE_BYTES > binding_limit || 2 * triangles * core::NODE_BYTES > binding_limit",
-        "triangles * 164 + vertices * 48 + faces * 256",
+        "const GEOMETRY_TRIANGLE_BYTES: u64 = 164;",
+        "const GEOMETRY_VERTEX_BYTES: u64 = 48;",
+        "const GEOMETRY_FACE_BYTES: u64 = 256;",
+        "const GEOMETRY_PREP_TRIANGLE_BYTES: u64 = 488;",
+        "triangles * GEOMETRY_TRIANGLE_BYTES + vertices * GEOMETRY_VERTEX_BYTES + faces * GEOMETRY_FACE_BYTES",
         "pixels * (240 + core::PATH_EXTRA_BYTES)",
         "(128 << 20) + triangles * 144 + (16 << 20)",
-        "triangles * 488 + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes + hdr_bytes")
+        "triangles * GEOMETRY_PREP_TRIANGLE_BYTES + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes + hdr_bytes")
     pin("crates/render/src/job/linear_exr.rs","Ok(w * h * 16 + h * 16 + 4096)",
         "w > 8192 || h > 8192 || w * h > super::MAX_OUTPUT_PIXELS")
     pin("crates/render/src/job/quality.rs","MAX_OUTPUT_PIXELS: u64 = 33_554_432;")

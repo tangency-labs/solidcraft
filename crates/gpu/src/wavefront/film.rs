@@ -132,6 +132,7 @@ fn render_scanlines(
         workload == Workload::TiledFinal,
         cancel,
         request.camera.target,
+        GeometryBudget::Fixed,
     )?;
     let [fw, fh] = plan.sampled_size();
     let [width, height] = plan.output;
@@ -205,8 +206,9 @@ fn prepare_trace_inputs(
     raw_only: bool,
     cancel: &CancelToken,
     origin: Vec3,
+    geometry_budget: GeometryBudget,
 ) -> Result<FilmTraceInputs> {
-    let limits = executor.admit_at(scene, tile_request, options, origin)?;
+    let limits = executor.admit_at_with_geometry(scene, tile_request, options, origin, geometry_budget)?;
     if raw_only {
         // Keep the conservative base tile's encoded allowance. Only a
         // reusable scanline band and encoder row are added; no full film.
@@ -278,6 +280,7 @@ fn prepare_run(
     raw_only: bool,
     cancel: &CancelToken,
     origin: Vec3,
+    geometry_budget: GeometryBudget,
 ) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
     let [tw, th] = plan.sampled_tile_size();
     let FilmTraceInputs {
@@ -299,6 +302,7 @@ fn prepare_run(
         raw_only,
         cancel,
         origin,
+        geometry_budget,
     )?;
     let textures = request
         .textures
@@ -343,7 +347,7 @@ const _: () = assert!(super::LIMITS.max_dimension <= 8192);
 /// registered interactive executor or the document's renderer selection.
 #[doc(hidden)]
 pub fn tiled_final_host() -> Result<ImageHost> {
-    tiled_final_host_from(None)
+    tiled_final_host_from(None, GeometryBudget::Fixed)
 }
 
 /// Opt-in host for a caller-provided immutable world origin. Use the same
@@ -357,10 +361,18 @@ pub fn tiled_final_host_with_fixed_origin(origin: Vec3) -> Result<ImageHost> {
     {
         return Err(invalid("Penumbra fixed origin must be finite"));
     }
-    tiled_final_host_from(Some(origin))
+    tiled_final_host_from(Some(origin), GeometryBudget::Fixed)
 }
 
-fn tiled_final_host_from(origin: Option<Vec3>) -> Result<ImageHost> {
+/// Qualification only: derive the dense geometry admission ceilings from
+/// the selected adapter and bounded working memory instead of a fixed
+/// triangle count. All ordinary film, geometry and material gates apply.
+#[doc(hidden)]
+pub fn tiled_final_host_with_device_geometry_budget() -> Result<ImageHost> {
+    tiled_final_host_from(None, GeometryBudget::Device)
+}
+
+fn tiled_final_host_from(origin: Option<Vec3>, geometry_budget: GeometryBudget) -> Result<ImageHost> {
     let gpu = Arc::new(Device::open_tiled_final().map_err(device_error)?);
     let base = Executor {
         gpu,
@@ -369,11 +381,12 @@ fn tiled_final_host_from(origin: Option<Vec3>) -> Result<ImageHost> {
         brush: Vec::new(),
         layout: None,
     };
-    ImageHost::with_executor(Arc::new(TiledExecutor { base, origin }))
+    ImageHost::with_executor(Arc::new(TiledExecutor { base, origin, geometry_budget }))
 }
 struct TiledExecutor {
     base: Executor,
     origin: Option<Vec3>,
+    geometry_budget: GeometryBudget,
 }
 impl TiledExecutor {
     fn trace_origin(&self, request: &ImageRequest) -> Vec3 {
@@ -436,7 +449,7 @@ impl ImageExecutor for TiledExecutor {
         let (plan, tile, options) = Self::layout(request, options)?;
         let mut a = self
             .base
-            .admit_at(scene, &tile, options, self.trace_origin(request))?;
+            .admit_at_with_geometry(scene, &tile, options, self.trace_origin(request), self.geometry_budget)?;
         let pixels = u64::from(request.width) * u64::from(request.height);
         let full_exr = if options.linear_exr {
             solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)?
@@ -480,6 +493,7 @@ impl ImageExecutor for TiledExecutor {
             false,
             cancel,
             self.trace_origin(request),
+            self.geometry_budget,
         )?;
         cancel.check()
     }
@@ -503,6 +517,7 @@ impl ImageExecutor for TiledExecutor {
             false,
             &cancel,
             origin,
+            self.geometry_budget,
         )?;
         drop(scene);
         let display = Presentation {

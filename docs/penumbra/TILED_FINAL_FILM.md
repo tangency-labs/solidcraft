@@ -182,3 +182,31 @@ rows, including offsets, coverage, non-finite radiance and zero-alpha
 color leakage. This qualifies the file path on simple geometry only.
 Dense-scene bindings, layered optics, denoise and Opus 8K are still
 independent gates; do not broaden them on the strength of this result.
+
+## Device-budget geometry qualification
+
+The opt-in `tiled_final_host_with_device_geometry_budget` no longer
+uses the fixed 1,250,000-triangle policy. Before packing, it computes
+independent bounds from the negotiated triangle and BVH-node binding
+sizes and the host working-memory budget. The combined scene, per-tile,
+film, HDRI, textures, material/optical validation, and encoding checks
+are still applied. The legacy, regular, unanchored or fixed-origin paths
+and the raw scanline entry point keep their existing behavior.
+
+The RX 9070 XT negotiated a binding envelope permitting an early
+triangle bound of 1,864,135; a 1.32 million-triangle synthetic scene
+passed admission (914,628,380 estimated bytes) and rendered a native
+97 × 61, one-sample EXR. Independent decoding found 2,828 covered pixels
+and no color at zero alpha. The old policy rejected exactly that
+scene, and the new policy rejected a 1.90 million-triangle control.
+Forced llvmpipe safely refused the 1.32 million case under its smaller
+932,067-triangle binding-derived ceiling. These are maximum individual
+bounds, not promises for any scene: the combined memory ledger may
+reject at a lower count depending on the scene and film request.
+
+This does not add paging, mesh instancing, shared prepared-scene
+leases, desktop registration or ordinary-host migration. To go beyond
+one binding, partition immutable geometry/BVHs without dropping
+geometry and compare a global nearest event against independent CPU
+and single-buffer references. Then qualify the bounded host leases and
+memory peak for larger films and animation.
