@@ -256,7 +256,7 @@ fn finish_sketch_stays_at_the_right_when_groups_collapse() {
             let ribbon = rect_of("toolbar").unwrap();
             let exit = rect_of("ribbon:section:SKETCH:FINISH SKETCH").unwrap();
             let finish = rect_of("button:sketch.finish").unwrap();
-            // Finish follows the last sketch panel; once panels spill into the Ã‚Â» menu it sits at
+            // Finish follows the last sketch panel; once panels spill into the » menu it sits at
             // the right end, after it.
             if count_of("toolbar_more").unwrap_or(0.0) > 0.0 {
                 assert_eq!(exit.right(), ribbon.right() - 4.0, "{layout} at {width}");
