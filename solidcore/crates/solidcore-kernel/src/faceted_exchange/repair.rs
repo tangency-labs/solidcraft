@@ -40,7 +40,10 @@
 //!    facets ran, so a cavity's facets look out of the material round it into the void, and a
 //!    solid given inside another stays a solid. A nested shell whose given facets do not
 //!    decide (none left, or a tie) is turned by parity, and one whose place cannot be told
-//!    keeps the way it was given; [`by_nesting`] has the details.
+//!    keeps the way it was given; [`by_nesting`] has the details. When the repaired mesh
+//!    stays open, its shells cannot be told inside from outside, so the closed pieces held
+//!    whole ([`keep_whole`]) are turned among themselves alone: a held piece is turned as if
+//!    no shell of the open rest lay round it.
 //!
 //! Where the surface still folds over itself after steps 1 to 6, its corners crowd within a few
 //! micrometres with facets overlapping (a common rounding fault of exports); those corners
@@ -2952,6 +2955,7 @@ fn by_nesting(
         given: 0,
         last: None,
         listed: None,
+        dense: false,
     };
     // The shells a ray up from a corner of shell `me` meets, whose bounds hold its, after
     // `last`, smallest first; `None` where more than [`Views::FEW`] facets lie by the ray. A
@@ -3019,9 +3023,10 @@ fn by_nesting(
                       grids: &mut Views,
                       work: &mut u64|
      -> Result<Option<usize>, RepairError> {
-        if r.listed.is_none() && r.given >= Round::MANY {
-            if let Some(listed) = crossed(me, r.last, grids, work)? {
-                r.listed = Some(listed.into_iter());
+        if r.listed.is_none() && !r.dense && r.given >= Round::MANY {
+            match crossed(me, r.last, grids, work)? {
+                Some(listed) => r.listed = Some(listed.into_iter()),
+                None => r.dense = true,
             }
         }
         if let Some(listed) = r.listed.as_mut() {
@@ -3420,6 +3425,10 @@ struct Round {
     last: Option<(u64, usize)>,
     /// The shells the ray meets, still to give.
     listed: Option<std::vec::IntoIter<usize>>,
+    /// Whether the ray was asked and found too many facets by it (`crossed` gave `None`):
+    /// the search by bounds goes on, and the ray is not asked again, since it would find
+    /// the same facets before each shell still to give.
+    dense: bool,
 }
 
 impl Round {

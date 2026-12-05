@@ -132,6 +132,18 @@ fn split_records(whole: Tri, a: u32, b: u32, on: &[u32]) -> Vec<(Tri, Tri)> {
     out
 }
 
+/// Each facet's corners from its smallest corner on, in their cyclic order: two facets with
+/// one winding have one key, so comparing keys compares how every facet is turned.
+fn windings(triangles: &[Tri]) -> Vec<Tri> {
+    triangles
+        .iter()
+        .map(|t| {
+            let first = (0..3).min_by_key(|i| t[*i]).unwrap_or(0);
+            [t[first], t[(first + 1) % 3], t[(first + 2) % 3]]
+        })
+        .collect()
+}
+
 fn repaired(points: &[V3], triangles: &[Tri]) -> Repaired {
     repair(points, triangles, NEVER).unwrap()
 }
@@ -1317,6 +1329,66 @@ fn a_small_flat_part_beside_a_solid_is_kept_and_reported_not_taken_out() {
     triangles.push([8, 9, 10]);
     let r = repaired(&points, &triangles);
     assert_solid(&r, 1000.0, 1e-9);
+}
+
+#[test]
+fn a_held_piece_inside_a_closed_shell_of_an_open_rest_is_turned_among_the_held_alone() {
+    // The documented exception (module contract, step 7): when the repaired rest stays open,
+    // the closed pieces held whole are turned among themselves alone. Here the held needle is
+    // given inside out *inside* the closed box, beside the open flat square: it is turned out,
+    // as if the box did not hold it, and the box is left as it was repaired.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
+    points.extend([
+        [20.0, 0.0, 0.0],
+        [20.1, 0.0, 0.0],
+        [20.1, 0.1, 0.0],
+        [20.0, 0.1, 0.0],
+    ]);
+    triangles.extend([[8, 9, 10], [8, 10, 11]]);
+    let (needle_points, needle_triangles) = needle(0.0005);
+    let base = points.len() as u32;
+    points.extend(
+        needle_points
+            .iter()
+            .map(|p| [p[0] + 4.0, p[1] + 4.0, p[2] + 4.0]),
+    );
+    triangles.extend(
+        needle_triangles
+            .iter()
+            .map(|t| [t[0] + base, t[2] + base, t[1] + base]),
+    );
+    let r = repaired(&points, &triangles);
+    assert!(!r.report.closed());
+    let inside = |t: &Tri| {
+        t.iter().all(|c| {
+            let p = r.mesh.positions[*c as usize];
+            p.iter().all(|x| (3.5..=6.5).contains(x))
+        })
+    };
+    let needle_facets: Vec<Tri> = r
+        .mesh
+        .triangles
+        .iter()
+        .filter(|t| inside(t))
+        .copied()
+        .collect();
+    assert_eq!(needle_facets.len(), 4);
+    assert!(
+        volume(&r.mesh.positions, &needle_facets) > 0.0,
+        "the held needle is turned out, as if no shell of the open rest lay round it"
+    );
+    let box_facets: Vec<Tri> = r
+        .mesh
+        .triangles
+        .iter()
+        .filter(|t| t.iter().all(|c| r.mesh.positions[*c as usize][0] <= 10.0) && !inside(t))
+        .copied()
+        .collect();
+    assert_eq!(box_facets.len(), 12);
+    assert!(
+        (volume(&r.mesh.positions, &box_facets) - 1000.0).abs() < 1e-9,
+        "the box looks out"
+    );
 }
 
 #[test]
@@ -3117,6 +3189,7 @@ fn rings_round_one_axis_are_passed_over_without_reading_each_pair() {
     let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
     let v = volume(&points, &tris);
     assert!((v - solid).abs() < 1e-6 * solid, "{v} vs {solid}");
+    assert_eq!(windings(&tris), windings(&rings), "each ring is turned out");
     assert!(work < 100_000_000, "{work}");
     eprintln!("work for 25,000 rings round one axis: {work}");
     // In a box, given looking out: each ring is a cavity.
@@ -3128,6 +3201,11 @@ fn rings_round_one_axis_are_passed_over_without_reading_each_pair() {
     given.extend(lid.iter().map(|x| x.map(|c| c + base)));
     let mut tris = given.clone();
     let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+    assert_eq!(
+        windings(&tris),
+        windings(&given),
+        "each ring stays a cavity, looking in, and the box looks out"
+    );
     let whole = (2.0 * edge) * (2.0 * edge) * 3.0;
     let v = volume(&points, &tris);
     assert!(
@@ -3137,6 +3215,37 @@ fn rings_round_one_axis_are_passed_over_without_reading_each_pair() {
     );
     assert!(work < 200_000_000, "{work}");
     eprintln!("work for 25,000 rings in a box: {work}");
+}
+
+#[test]
+fn rings_whose_ray_is_dense_ask_the_ray_once() {
+    // CodeRabbit's case on #26759: 600 square rings of the test above turned so their common
+    // axis is x, (x, y, z) -> (z, x, y), given looking in. A ray up from a ring now passes
+    // through the shadows of every larger ring, so it finds too many facets and gives no list,
+    // and the search by bounds goes on. The ray is asked once per ring, not again before every
+    // larger ring still to give (which charged about a billion units for 2,000 rings, past the
+    // limit). Each ring is a solid, turned out.
+    let n = 600u32;
+    let (mut points, mut rings) = (Vec::new(), Vec::new());
+    for i in 0..n {
+        let r = f64::from(3 * i);
+        let (p, ring) = square_ring(r + 1.0, r + 2.0);
+        let base = points.len() as u32;
+        points.extend(p.iter().map(|q| [q[2], q[0], q[1]]));
+        rings.extend(ring.iter().map(|x| x.map(|c| c + base)));
+    }
+    let solid = volume(&points, &rings);
+    assert!(solid > 0.0);
+    let given: Vec<Tri> = rings.iter().map(|x| [x[0], x[2], x[1]]).collect();
+    let mut tris = given.clone();
+    let work = by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+    let v = volume(&points, &tris);
+    assert!((v - solid).abs() < 1e-6 * solid, "{v} vs {solid}");
+    eprintln!("work for {n} rings across the ray: {work}");
+    assert_eq!(windings(&tris), windings(&rings), "each ring is turned out");
+    // 7.1 million units; before the dense search was remembered, 52.1 million (and 2,000
+    // rings went past the limit)
+    assert!(work < 20_000_000, "{work}");
 }
 
 #[test]
