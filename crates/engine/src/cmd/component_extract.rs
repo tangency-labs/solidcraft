@@ -614,6 +614,8 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.saved_sections.clear();
     part.configs = Default::default();
     part.assembly = Default::default();
+    // Routes belong to the host root, even when all their anchors are inside the extracted component.
+    part.cable_routes.clear();
     let features: BTreeMap<u64, u64> = sc.inside.iter().chain(&sc.carried).map(|f| (*f, *f)).collect();
     let body_map: BTreeMap<String, String> =
         bodies.iter().map(String::as_str).chain(removed.keys().map(|(_, name)| *name)).map(|b| (b.to_owned(), b.to_owned())).collect();
@@ -1532,6 +1534,47 @@ mod tests {
         let mut part = Session::default();
         run(&mut part, "doc.open", json!({"path": dir.join("plate.solidcraft")}));
         assert_eq!(part.visibility.disabled_occurrences, vec![vec![inner]], "in the new design");
+    }
+
+    #[test]
+    fn extract_keeps_routes_only_in_the_host_and_undo_restores_their_anchors() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plate.sc");
+        let (mut s, plate, other) = assembly();
+        let outer = s.doc.occurrence_of(plate).unwrap().id;
+        let inner = s.doc.occurrences.iter().find(|o| o.parent == plate).unwrap().id;
+        let outside = s.doc.occurrence_of(other).unwrap().id;
+        run(
+            &mut s,
+            "route.create",
+            json!({"name": "Cable", "anchors": [
+                {"occurrence": "root", "point": [-10, 0, 0]},
+                {"occurrence": [outside], "point": [0, 0, 0]},
+                {"occurrence": [outer], "point": [100, 0, 0]},
+                {"occurrence": [outer, inner], "point": [105, 5, 0]}
+            ]}),
+        );
+        let saved = s.doc.cable_routes.clone();
+        let before = run(&mut s, "route.list", json!({}));
+        let before_anchors = before["routes"][0]["anchors"].as_array().unwrap();
+        assert!(before_anchors.iter().all(|anchor| anchor["state"] == "at"), "{before}");
+
+        run(&mut s, "component.extract", json!({"component": plate, "path": file}));
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        assert_eq!(run(&mut part, "route.list", json!({}))["routes"], json!([]), "the new root must not inherit host routes");
+
+        assert_eq!(s.doc.cable_routes, saved, "extraction must not rewrite host anchors");
+        let after = run(&mut s, "route.list", json!({}));
+        let anchors = after["routes"][0]["anchors"].as_array().unwrap();
+        assert_eq!(anchors[..2], before_anchors[..2], "anchors outside the extraction stay where they were");
+        // Plate keeps its placement but acquires a link; Pin's old placement is gone.
+        assert_eq!(anchors[2], json!({"state": "broken", "anchor": 2, "reason": "source"}));
+        assert_eq!(anchors[3], json!({"state": "broken", "anchor": 3, "reason": "path"}));
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.cable_routes, saved);
+        assert_eq!(run(&mut s, "route.list", json!({})), before, "undo restores the original identities and route");
     }
 
     #[test]
