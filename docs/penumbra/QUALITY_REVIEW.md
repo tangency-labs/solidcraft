@@ -162,3 +162,44 @@ ray coordinates. It cleared the four previous glass failures and generated
 strict local interval admission exposed 54 candidates that need an exact
 fallback. This blocks production promotion despite the clean permissive
 experiment; the next gate is to refine, not suppress, those candidates.
+
+### Follow-up: verified fixes and narrower remaining blockers
+
+- **Production shader:** color throughput and the dielectric IOR now select
+  the band from the same full sampled-raster coordinate. Previously
+  the primary pass used a global index and shade used a tile-local one.
+  A synthetic analytic-glass native regression found 542 different raw
+  pixels on the old software baseline at 1x. The fixed renderer produced
+  all 4,307 output pixels identically between one tile and clipped
+  19 x 17 tiles at both 1x and real 2x, on Radeon and software Vulkan.
+  The dispersive result differed from the nondispersive control on both
+  backends. This is three-band ownership, not a full-spectrum transport claim.
+- **Optical continuation:** exact all-inventory comparison confirmed 35 of
+  54 strictly deferred incidents. The other 19 have an earlier positive
+  hit of the previously selected face and are not admissible. Preserve the
+  previous anchor/side through reconstruction rather than suppressing the
+  prior slot regardless of travel. The half-open exact reference and native
+  endpoint convention now agree.
+- **Native guard coverage:** source instrumentation now checks dynamic
+  triangle addresses from shade and shadow as well as a subset of light,
+  ray, queue, BVH and film accesses. Twelve scopes and seven injected fault
+  bits were observed in a tiny software Vulkan probe. Tagged analytic hits
+  are not treated as out of bounds. More address families and per-submission
+  receipts remain open.
+- **Workspace:** the headless contract waits for the exact native
+  `work_released()` event after terminal status before preparing a replacement
+  Quick or Final. Capture generations and retry callbacks are still
+  checked; the existing desktop integration was not changed.
+- **Opus V vehicle:** the ballistic interval is long enough to show on at
+  least two 24 fps instants and both loops pass timing checks. Although the
+  shared chassis position is continuous, the speed-vector change at each
+  jump join is about 189 mm/s and needs separately qualified suspension or
+  track design. No full vehicle physics or native animation is claimed.
+
+Verification of this tranche: 124 boundary tests, 23 Workspace tests, four
+band ownership tests and three vehicle timing tests passed, plus the native
+1x and 2x dispersion layout regression on both backends. Applying only the
+35 exactly certified decisions in a guarded Radeon replay cleared precisely
+those 35 audit pixels. The nineteen unqualified paths still refused, with
+all other audit records unchanged. No general fallback, desktop release,
+whole Opus export, or denoised master has been qualified.

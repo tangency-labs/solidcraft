@@ -57,6 +57,21 @@ class ExactBoundaryDispatchTests(unittest.TestCase):
         self.assertEqual(proof.point,(TINY,Q(1,4),Q(1,4)))
         self.assertIsNone(proof.bonded_query)
 
+    def test_exact_endpoint_is_neither_a_hit_nor_suppressed_positive_inside(self):
+        target=plane(-TINY,10,2,"opaque",exit=True)
+        r=replace(context(target,exit_direction=(-1,0,0),branch="reflect"),horizon=TINY)
+        miss=run(r,packet(r,Bound(10,"miss")))
+        self.assertEqual(miss.action,"fast_commit")
+        self.assertIsNone(miss.event)
+        self.assertEqual(run(r,packet(r,cert(10,entry=True))).action,"refused")
+        exact=finish(r,begin_exact(r))
+        self.assertEqual(exact.action,"exact_commit")
+        self.assertIsNone(exact.event)
+        within=replace(r,horizon=TINY+Q(1,2**54))
+        inside=run(within,packet(within,cert(10,entry=True)))
+        self.assertEqual(inside.action,"fast_commit")
+        self.assertEqual(inside.event.travel,TINY)
+
     def test_farther_lower_bound_touching_near_upper_needs_exact_retry(self):
         farther=plane(TINY+TINY/8,5,2,"opaque")
         r=context(EXIT,farther)

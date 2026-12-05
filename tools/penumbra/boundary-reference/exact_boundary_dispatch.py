@@ -10,7 +10,7 @@ from fractions import Fraction as Q
 import hashlib
 import json
 
-from boundary import Event, Ray, Unresolved, classify, intersection
+from boundary import Event, Ray, Unresolved, classify, intersection_before
 from candidate_queue import Bound, decide
 from continuation import Continuation
 from precision_replay_gate import HitWitness, SampleKey, Snapshot, prepare
@@ -39,7 +39,7 @@ class Context:
         v = lambda p: tuple(str(Q(q)) for q in p)
         old = self.previous
         packet_key = (
-            "penumbra-boundary-dispatch-v1", self.snapshot.fingerprint, self.sample.record(),
+            "penumbra-boundary-dispatch-v2", self.snapshot.fingerprint, self.sample.record(),
             None if self.horizon is None else str(self.horizon), self.branch,
             v(self.incident.origin), v(self.incident.direction), v(self.outgoing), v(old.point),
             old.kind, old.medium_before, old.medium_if_transmitted,
@@ -109,7 +109,7 @@ def _commit(replay, carry, action):
 
 def _check_bound(bound, tri, ray, horizon):
     try:
-        witness = intersection(ray, tri, t_max=horizon)
+        witness = intersection_before(ray, tri, horizon)
     except Unresolved as exc:
         # A coplanar/no-policy candidate owns no positive lower bound.
         if bound.kind == "defer" and bound.lo in (None, Q(0)):
@@ -162,7 +162,7 @@ def dispatch(context, packet, *, queue_capacity, max_interval_width):
         carry = _validate_prior(context, retained)
         previous = {h.triangle.primitive: h.triangle for h in context.previous.hits}
         for p in consumed:
-            h = intersection(carry.ray, retained[p], t_max=context.horizon)
+            h = intersection_before(carry.ray, retained[p], context.horizon)
             if previous.get(p) != retained[p] or h is None or h.t != 0:
                 raise Unresolved("native zero claim did not name an exact previously owned event")
         for p, bound in table.items():

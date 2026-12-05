@@ -105,12 +105,12 @@ export class LiveWorkspace {
     this.#pending = {...this.#capture, mode:'refine', due:now+this.idleMs};
   }
 
-  // At most one action per call; a cancel acknowledgement is a barrier.
+  // At most one action per call; native work has a separate lease barrier.
   advance(now) {
     this.#advance(now);
     const a = this.#active;
     if (a) {
-      if (!a.cancelling && a.job !== undefined &&
+      if (!a.cancelling && a.job !== undefined && !a.terminal &&
           (!this.#enabled || a.captureMismatch || a.key.session !== this.#session ||
            (this.#pending !== null && this.#pending.due <= now))) {
         a.cancelling = true;
@@ -145,9 +145,21 @@ export class LiveWorkspace {
   // its own identity, never merely by a cancel request being sent.
   ended(key, job) {
     if (!this.#matches(key) || !sameJob(this.#active.job, job)) return false;
+    if (nativeId(job)) return false;
     this.#active = null;
     return true;
   }
+
+  // This is a separate trusted in-process event, only after the exact
+  // JobHandle reports work_released(). It is not a JSON status field.
+  workReleased(key, job, released) {
+    if (released !== true || !nativeId(job) || !this.#matches(key) ||
+        !sameJob(this.#active.job,job)) return false;
+    this.#active=null;
+    return true;
+  }
+
+  get preparationReady() { return this.#active === null; }
 
   // Real engine wire adapter. JobId.generation does not mean scene_generation.
   // An unexpected scene capture still owns a native job which we must cancel.
@@ -155,14 +167,14 @@ export class LiveWorkspace {
     if (!nativeId(status?.job) || !integer(status.scene_generation) ||
         !PHASE.has(status.progress?.phase) || !this.started(key,status.job)) return false;
     this.#active.captureMismatch = status.scene_generation !== key.generation;
-    if (TERMINAL.has(status.progress.phase)) this.ended(key,status.job);
+    if (TERMINAL.has(status.progress.phase)) this.#active.terminal = true;
     return true;
   }
 
   statusNative(key, status, film) {
     const a=this.#active;
     if (!a || !this.#matches(key) || !nativeId(status?.job) ||
-        !sameJob(a.job,status.job) || !PHASE.has(status.progress?.phase)) return false;
+        !sameJob(a.job,status.job) || a.terminal || !PHASE.has(status.progress?.phase)) return false;
     if (status.scene_generation !== key.generation) a.captureMismatch = true;
     const preview = status.preview;
     const frame = preview?.frame;
@@ -173,8 +185,8 @@ export class LiveWorkspace {
       frame?.scene_generation===key.generation && sameJob(frame.job,a.job) &&
       frame.executor===EXECUTOR && this.accept({key,job:status.job,sample:preview.samples_per_pixel,film});
     if (ok) a.sequence = preview.frame_sequence;
-    // A cancel request usually reports cancelling, not a terminal phase.
-    if (TERMINAL.has(status.progress.phase)) this.ended(key,status.job);
+    // Publication is terminal before all native work may have been released.
+    if (TERMINAL.has(phase)) a.terminal = true;
     return !!ok;
   }
 

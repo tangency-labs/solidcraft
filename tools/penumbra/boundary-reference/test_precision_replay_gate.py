@@ -133,16 +133,18 @@ class NativeWitnessTests(unittest.TestCase):
     def test_live_sample_and_horizon_binding(self):
         snap=Snapshot("same",(ENTRY,EXIT))
         a=SampleKey("same frame",200,80,31,2)
-        r=prepare(snap,INCIDENT,PREVIOUS,DIR,"transmit",sample=a,horizon=TINY)
+        r=prepare(snap,INCIDENT,PREVIOUS,DIR,"transmit",sample=a,horizon=TINY*2)
         self.assertTrue(verdict(r,observed(r)).matched)
         for key in (replace(a,x=199),replace(a,sample=32),replace(a,bounce=3),replace(a,frame="else")):
-            v=prepare(snap,INCIDENT,PREVIOUS,DIR,"transmit",sample=key,horizon=TINY)
+            v=prepare(snap,INCIDENT,PREVIOUS,DIR,"transmit",sample=key,horizon=TINY*2)
             with self.assertRaisesRegex(Unresolved,"stale"):
                 verdict(v,observed(r))
         v=prepare(snap,INCIDENT,PREVIOUS,DIR,"transmit",sample=a,horizon=TINY/2)
         self.assertIn("occupying a medium",v.ambiguity)
         with self.assertRaisesRegex(Unresolved,"stale"):
             verdict(v,observed(r))
+        endpoint=prepare(snap,INCIDENT,PREVIOUS,DIR,"transmit",sample=a,horizon=TINY)
+        self.assertIn("occupying a medium",endpoint.ambiguity)
 
     def test_deterministic_exact_first_event_property(self):
         rng=random.Random(92039)

@@ -163,7 +163,15 @@ test('native status validates exact job triple, scene generation and frame execu
   assert(!w.statusNative(a.key,staleTerminal,null));
   assert.equal(w.advance(1),null);
   w.statusNative(a.key,s('cancelled'),null);
+  assert(!w.preparationReady);
+  assert.equal(w.advance(1),null);
+  assert(!w.workReleased(a.key,{...job,session:99},true));
+  assert(!w.workReleased(a.key,job,false));
+  assert(!w.ended(a.key,job));
+  assert(w.workReleased(a.key,{...job},true));
+  assert(w.preparationReady);
   assert.equal(w.advance(1).key.generation,24);
+  assert(!w.workReleased(a.key,job,true));
 });
 
 test('native start with a mismatched scene is tracked only for safe cancellation', () => {
@@ -186,4 +194,35 @@ test('cancelling and failed statuses never publish residual preview metadata', (
   assert(!w.statusNative(a.key,s('running'),'reordered'));
   assert(!w.statusNative(a.key,s('failed'),'residual'));
   assert.equal(w.presentationFrame(),null);
+});
+
+test('terminal first reply after close/reopen still leases the native slot until release', () => {
+  const w=new LiveWorkspace({idleMs:0});
+  w.open(0,proposal(23));
+  const a=w.advance(0), job={session:2,serial:8,generation:0};
+  w.close(1);
+  w.open(1,proposal(24));
+  assert(!w.preparationReady);
+  assert(w.startNative(a.key,{job,scene_generation:23,progress:{phase:'completed'}}));
+  assert.equal(w.advance(1),null);
+  assert(w.workReleased(a.key,job,true));
+  assert.equal(w.advance(1).key.generation,24);
+});
+
+test('older retry or terminal snapshot cannot undo exact work ownership', () => {
+  const w=new LiveWorkspace({idleMs:0});
+  w.open(0,proposal(23));
+  const a=w.advance(0), job={session:1,serial:8,generation:0};
+  const s=phase=>({job,scene_generation:23,progress:{phase}});
+  w.startNative(a.key,s('queued'));
+  assert(!w.statusNative(a.key,s('failed'),null));
+  edit(w,1,24,['camera']);
+  assert.equal(w.advance(1),null);
+  assert(w.workReleased(a.key,job,true));
+  const b=w.advance(1);
+  const next={...job,serial:9};
+  assert(w.startNative(b.key,{job:next,scene_generation:24,progress:{phase:'queued'}}));
+  assert(!w.statusNative(a.key,s('failed'),null));
+  assert(!w.workReleased(b.key,job,true));
+  assert(!w.preparationReady);
 });

@@ -20,6 +20,15 @@ const NATIVE_BOUNDS_FILM_GUIDE:u32 = 128u;
 const NATIVE_BOUNDS_LIGHT_COUNT:u32 = 256u;
 const NATIVE_BOUNDS_LIGHT_INDEX:u32 = 512u;
 
+const NATIVE_BOUNDS_SHADE_TRI:u32 = 1024u;
+const NATIVE_BOUNDS_SHADOW_TRI:u32 = 2048u;
+
+// The upper ID range is reserved for tagged non-triangle hits. It cannot
+// be used as a triangle address even if a future allocation grew that far.
+fn native_bounds_mesh_id(id:u32, physical_count:u32, tagged_base:u32)->bool {
+    return id<physical_count && id<tagged_base;
+}
+
 fn native_bounds_studio_count(value:f32) -> bool {
     // Reject NaN, infinity, negative, fractional or excess values before
     // conversion and before this value controls the dynamic light loops.

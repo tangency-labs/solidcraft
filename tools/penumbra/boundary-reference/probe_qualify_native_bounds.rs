@@ -43,6 +43,15 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>){
         _ = native_bounds_check(NATIVE_BOUNDS_LIGHT_COUNT,closed);
     }
     if x==9u {_ = native_bounds_check(NATIVE_BOUNDS_LIGHT_INDEX,16u<16u);}
+    if x==10u {
+        let ids=array<u32,7>(0u,42u,43u,0xfffffdffu,0xfffffe00u,0xfffffffeu,0xffffffffu);
+        let caps=array<u32,7>(0u,43u,43u,0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu);
+        let expected=array<bool,7>(false,true,false,true,false,false,false);
+        var correct=true;
+        for(var i=0u;i<7u;i++){correct=correct && native_bounds_mesh_id(ids[i],caps[i],0xfffffe00u)==expected[i];}
+        _=native_bounds_check(NATIVE_BOUNDS_SHADE_TRI,correct);
+    }
+    if x==11u {_=native_bounds_check(NATIVE_BOUNDS_SHADOW_TRI,native_bounds_mesh_id(43u,43u,0xfffffe00u));}
 }
 "#
     );
@@ -121,9 +130,9 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>){
         .chunks_exact(4)
         .map(|p| u32::from_le_bytes(p.try_into().unwrap()))
         .collect::<Vec<_>>();
-    assert_eq!(ledger, [419, 1023, 636, 0]);
+    assert_eq!(ledger, [419, 4095, 2684, 0]);
     println!(
-        "Actual live-source WGSL validated. Software Vulkan: 10 guarded domains seen, 6 injected faults sticky, 8 light-count cases agreed."
+        "Actual live-source WGSL validated. Software Vulkan: 12 guarded domains seen, 7 injected faults sticky, 8 light-count and 7 mesh-ID cases agreed."
     );
     Ok(())
 }

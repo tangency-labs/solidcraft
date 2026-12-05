@@ -8,7 +8,7 @@ from fractions import Fraction as Q
 import hashlib
 import json
 
-from boundary import Triangle, Unresolved, classify, intersection
+from boundary import Triangle, Unresolved, classify, intersection_before
 from continuation import Continuation
 
 MAX_TRIANGLES = 100_000
@@ -151,11 +151,11 @@ def prepare(snapshot, incident, previous, outgoing_direction, branch, *, sample=
         raise Unresolved("previous event material or facing metadata is inconsistent")
     carry = Continuation.from_hit(incident, previous, outgoing_direction, branch, snapshot.revision)
     prev_ids = tuple(sorted(h.triangle.primitive for h in previous.hits))
-    token = _digest((snapshot.fingerprint, _ray_key(incident), _ray_key(carry.ray), prev_ids,
+    token = _digest(("half-open-v1", snapshot.fingerprint, _ray_key(incident), _ray_key(carry.ray), prev_ids,
                      previous.kind, previous.medium_before, previous.medium_if_transmitted, branch,
                      None if sample is None else sample.record(), None if cut is None else _v((cut,))))
     try:
-        all_hits = tuple(intersection(carry.ray, t, t_max=cut) for t in snapshot.triangles)
+        all_hits = tuple(intersection_before(carry.ray, t, cut) for t in snapshot.triangles)
         # Other zero hits remain visible to the classifier, even if they look alike.
         forward = tuple(h for h in all_hits if h is not None and h.t > 0)
         nearest = min((h.t for h in forward), default=None)

@@ -1,8 +1,8 @@
 """Instrument a private plain native-shader source copy; no write to renderer.
 
 Guards enumerated edges, including the 16-entry finite studio light table.
-Optical volumes/planes, HDR/texture/aging LUTs, shade/shadow triangle
-references, queue append/auxiliary lanes and shader variants outside the
+Optical volumes/planes, HDR/texture/aging LUTs, queue append/auxiliary
+lanes, optional guide/probe shaders and shader variants outside the
 assembled source remain unqualified. Never emits a global zero receipt.
 """
 import argparse
@@ -15,7 +15,7 @@ def instrument(source, lane):
     # A new raw address in one of them must be reviewed, not silently left
     # outside the instrumentation. Other buffer families remain unqualified.
     for family,count in [(r"incoming\.ids",4),(r"outgoing\.ids",4),(r"nodes",1),
-                         (r"studio\.lights",5),(r"proxy",3)]:
+                         (r"studio\.lights",5),(r"proxy",3),(r"triangles",7)]:
         if len(re.findall(r"\b"+family+r"\s*\[",source))!=count:
             raise ValueError("unrecognized native bounds index family")
     if not re.search(r"\blights\s*:\s*array<Light,\s*16>", source) or not re.search(
@@ -68,6 +68,25 @@ def instrument(source, lane):
         ('        let p=studio.lights[dominant];',
          '''        if !native_bounds_check(NATIVE_BOUNDS_LIGHT_INDEX, dominant<n) {return LightChoice(16u,0.0);}
         let p=studio.lights[dominant];''', 1),
+        ('        let t=triangles[ray.state.y];',
+         '''        if !native_bounds_check(NATIVE_BOUNDS_SHADE_TRI, native_bounds_mesh_id(ray.state.y,arrayLength(&triangles),GLASS_SIDE_BASE)) {rays[i]=ray;return;}
+        let t=triangles[ray.state.y];''', 1),
+        ('            let p0=triangles[ray.state.y].a.xyz;',
+         '''            if !native_bounds_check(NATIVE_BOUNDS_SHADE_TRI, native_bounds_mesh_id(ray.state.y,arrayLength(&triangles),GLASS_SIDE_BASE)) {rays[i]=ray;return;}
+            let p0=triangles[ray.state.y].a.xyz;''', 1),
+        ('    if ray.medium.w>0.0 {ray.state.w|=16u;rays[i]=ray;return;}\n    let t=triangles[ray.state.y];',
+         '''    if ray.medium.w>0.0 {ray.state.w|=16u;rays[i]=ray;return;}
+    if !native_bounds_check(NATIVE_BOUNDS_SHADE_TRI, native_bounds_mesh_id(ray.state.y,arrayLength(&triangles),GLASS_SIDE_BASE)) {rays[i]=ray;return;}
+    let t=triangles[ray.state.y];''', 1),
+        ('        if cross_index==100u || h.index>=arrayLength(&triangles) {return blocked;}',
+         '''        // Tagged analytic hits are unsupported by straight mesh visibility.
+        // They are not attempted triangle addresses and are not an OOB fault.
+        if cross_index==100u || h.index>=GLASS_SIDE_BASE {return blocked;}
+        if !native_bounds_check(NATIVE_BOUNDS_SHADOW_TRI, native_bounds_mesh_id(h.index,arrayLength(&triangles),GLASS_SIDE_BASE)) {return blocked;}''', 1),
+        ('    if ray.state.z==0u {return;}\n    // Only opaque shade schedules a shadow ray.',
+         '''    if ray.state.z==0u {return;}
+    if !native_bounds_check(NATIVE_BOUNDS_SHADOW_TRI, native_bounds_mesh_id(ray.state.y,arrayLength(&triangles),GLASS_SIDE_BASE)) {return;}
+    // Only opaque shade schedules a shadow ray.''', 1),
         ('        count--; let node=nodes[stack[count]];',
          '''        count--;
         let node_slot=stack[count];

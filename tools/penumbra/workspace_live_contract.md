@@ -12,9 +12,12 @@ benchmark, a backend migration, or a scheduler enabled in the application.
   awaiting cancellation. While the slot is busy, the scheduler keeps only
   the newest desired shot and a union of unapplied invalidations. Once a
   start responds, a superseded job can be cancelled by its actual job ID.
-  A cancel request does not free the slot; only a terminal acknowledgment
-  matching the job can do so. Timeout/device-abort enforcement is a separate
-  native host responsibility, not an implicit hard kill.
+  A cancel request or terminal status does not free the native slot. Only
+  the exact JobHandle's independent `work_released()` signal may do so.
+  That signal is not serialized by `render.status`. `preparationReady`
+  is false during an outstanding start and while a submitted job's work
+  remains leased; use it to defer both replacements and Final preparation.
+  Timeout/device-abort enforcement is a separate native host responsibility.
 - Before accepting a frame, verify session, shot revision, scene generation,
   serial, actual native job and monotone sample. Never let a former session's
   completion replace a reopened session's display. Presentation-only
@@ -32,7 +35,7 @@ benchmark, a backend migration, or a scheduler enabled in the application.
   `penumbra`; legacy parsing belongs at the native request boundary. No
   additional desktop command names are implied by this reference.
 
-Run the 11 deterministic lifecycle and preset tests:
+Run the 13 deterministic lifecycle and preset tests:
 
 ```sh
 node --test tools/penumbra/workspace_live_contract.test.mjs

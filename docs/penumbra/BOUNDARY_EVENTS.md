@@ -1007,3 +1007,32 @@ these deferrals is evidence of a wrong normal, corrupt color, non-finite
 film, or excessive recorded travel. The next comparison needs the actual
 incident packets and whole retained inventory, with an exact source-group
 check for edge and zero-travel cases.
+
+### Exact replay of the strictly deferred carrier packets
+
+The native capture reproduced the same 54 interval deferrals and preserved the
+sample audit byte-for-byte. The exact CPU replay conservatively enumerated
+the complete retained scene for every incident ray, including the previous
+primitive at every **positive** distance. Thirty-five selected fronts were
+indeed the uniquely nearest exact hit. The remaining nineteen were different:
+an earlier back-facing hit belongs to the previous primitive at a strictly
+positive distance (15 glass, four opaque). The upper travel bound cannot turn
+such a hit into an owned zero; refusing it is correct until the original
+source anchor is reconstructed on the correct side. If the previous
+primitive is suppressed merely by slot, all 54 look valid, a demonstrated
+false acceptance. The one positive-travel deferral is in the latter group.
+
+The exact replay/reference dispatcher now treats the finite upper endpoint
+as exclusive, matching the native `t < end` rule. A zero event is not hidden
+by the upper-bound change. Tests distinguish a boundary exactly at the
+endpoint from a closer event on either side of the finite gate.
+
+In a controlled native replay, only the 35 CPU-certified incidents were
+allowed to continue after matching the authentic pixel, sample, previous and
+selected identities, incident high/low coordinates, and direction. The GPU
+still computed the outgoing anchors and shaded them normally. Exactly those
+35 refusal pixels cleared, the other 32,733 pixel audit records were byte-
+identical, and the same nineteen uncertified paths still refused. This is a
+capture-guarded validation of the decision, not a shipping per-ray fallback;
+no image was exported. Next reconstruct the previous hit for those nineteen
+paths and qualify the complete chain without captured sample exceptions.

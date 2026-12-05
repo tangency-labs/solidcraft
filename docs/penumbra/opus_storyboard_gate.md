@@ -59,3 +59,21 @@ all 1,440 frame checks pass, including the 12 shot endpoints.
 Worst margins were 7.49% and 9.52% of the NDC half-frame for the opening and
 closing wide shots, and 15.49% for the car follow. Nothing was written to either
 source archive; no preview or final movie was rendered.
+
+### Vehicle stunt timing
+
+Run `opus_vehicle_timing.py --layout perimeter --fps 24` to check the
+scripted stunt timing without a rendered frame. The 107.76 ms ballistic
+interval contains at least two frame instants at 24 fps regardless of grid
+phase. Sampled contiguous intervals with the chassis up vector pointing
+downward contain at least two and three frame instants for the copper and
+violet loops respectively. Off-grid interior flight samples recover the
+prescribed acceleration. The audit refuses under-sampled flight, altered
+flight time, and absent loop phases.
+
+The exported chassis is position-continuous at takeoff and landing, but
+not velocity-continuous: the estimated velocity-vector jump is about
+189.25 mm/s at both joins. This is measured, not declared acceptable as
+vehicle physics; the current motion is a scripted benchmark rather than
+a suspension/contact solver. The audit is read-only and does not change
+route geometry or the shared chassis pose.

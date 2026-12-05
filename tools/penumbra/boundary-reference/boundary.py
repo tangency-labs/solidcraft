@@ -93,6 +93,12 @@ def intersection(ray, tri, *, t_min=ZERO, t_max=None):
     if t<t_min or (t_max is not None and t>t_max): return None
     return Hit(tri,t,(w,u,v),dot(ray.direction,n),n)
 
+def intersection_before(ray, tri, end=None):
+    """Intersect a forward transport segment with an exclusive upper limit."""
+    hit=intersection(ray,tri,t_max=end)
+    return None if hit is not None and end is not None and hit.t==end else hit
+
+
 @dataclass(frozen=True)
 class Event:
     kind: str
