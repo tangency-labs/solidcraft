@@ -8976,16 +8976,15 @@ fn a_section_view_draws_its_cutting_line_with_arrows_and_letter_on_its_parent() 
         .iter()
         .find(|g| g.object == section && g.kind == ObjectKind::ViewLabel && g.items.iter().any(|i| matches!(i, Item::Fill { .. })))
         .expect("the cutting line on the parent");
-    let thin = LineKind::Thin.width_mm(LineGroup::DEFAULT);
-    let line = cut.items.iter().find_map(|i| match i {
-        Item::Stroke { path, closed: false, width_mm, .. } => Some((path, *width_mm)),
-        _ => None,
-    });
-    let (path, width_mm) = line.expect("the cutting line itself");
-    assert_eq!(width_mm, thin);
+    let (path, pattern) = chain_of(cut);
     assert_eq!(path.len(), 1, "one straight cut: {path:?}");
     let Seg2::Line { a, b } = path[0] else { panic!("a straight cut: {path:?}") };
     assert!((a - Vec2::new(150.0, 140.0)).len() < 1e-9 && (b - Vec2::new(150.0, 180.0)).len() < 1e-9, "{a:?} {b:?}");
+    // A long-dash dotted line (#26788): its first long dash centred on the cut's middle.
+    assert_eq!(pattern, &crate::drawing_view::chain_line(1, LineGroup::DEFAULT, 40.0));
+    // A wide piece at each end, one long dash (24 narrow widths, 6 mm) along the line.
+    let v = Vec2::new;
+    assert_eq!(wide_pieces_of(cut), vec![vec![(v(150.0, 140.0), v(150.0, 146.0))], vec![(v(150.0, 174.0), v(150.0, 180.0))]]);
     // An arrow at each end: its base on the line's end, its tip 3 mm the arrows' way (+x on paper).
     let side = 3.0 * (std::f64::consts::PI / 18.0).tan();
     let fills: Vec<Vec<Vec2>> = cut
@@ -9016,6 +9015,73 @@ fn a_section_view_draws_its_cutting_line_with_arrows_and_letter_on_its_parent() 
     assert!(letters.iter().all(|text| text.text == "A"), "each run reads the letter");
     let (a, b) = (letters[0].origin, letters[1].origin);
     assert!((b.x - a.x).abs() < 1e-9 && (b.y - a.y - 40.0).abs() < 1e-9, "the letters at the two ends: {a:?} {b:?}");
+}
+
+/// A section view's cutting line on its parent (#26788): the narrow chain line along its whole path,
+/// as the open stroke as wide as a thin line, and its pattern.
+fn chain_of(cut: &Group) -> (&Vec<Seg2>, &Dashes) {
+    let thin = LineKind::Thin.width_mm(LineGroup::DEFAULT);
+    cut.items
+        .iter()
+        .find_map(|i| match i {
+            Item::Stroke { path, closed: false, width_mm, pattern: Some(pattern) } if *width_mm == thin => Some((path, pattern)),
+            _ => None,
+        })
+        .expect("the cutting line, a chain line as wide as a thin line")
+}
+
+/// The wide pieces of a section view's cutting line (#26788), each as its segments' ends, rounded to
+/// 1e-9 mm so they compare: solid strokes as wide as a visible edge.
+fn wide_pieces_of(cut: &Group) -> Vec<Vec<(Vec2, Vec2)>> {
+    let wide = LineKind::Visible.width_mm(LineGroup::DEFAULT);
+    let round = |p: Vec2| Vec2::new((p.x * 1e9).round() / 1e9, (p.y * 1e9).round() / 1e9);
+    cut.items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Stroke { path, closed: false, width_mm, pattern: None } if *width_mm == wide => {
+                Some(path.iter().map(|seg| (round(seg.start()), round(seg.end()))).collect())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// An offset section's cutting line (#26788) is one chain line through all its points, wide at both
+/// ends and at each turn. A turn's piece runs half a long dash (3 mm) along each of its segments; an
+/// end's piece runs a long dash (6 mm), but no further than its segment's middle.
+#[test]
+fn an_offset_sections_cutting_line_is_a_chain_line_wide_at_its_ends_and_turns() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    // Up at x 30, across at y 10, up at x 70: on the front's paper (1:2 about (150, 150)) legs of
+    // 10 mm at x 140 and 160 and a step of 20 mm at y 150.
+    let line = json!({"kind": "offset", "points": [[30.0, -10.0], [30.0, 10.0], [70.0, 10.0], [70.0, 30.0]], "arrows": "right"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [300.0, 60.0]}}));
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let scene = built(&s, sheet);
+    let cut = scene
+        .scene
+        .groups
+        .iter()
+        .find(|g| g.object == section && g.kind == ObjectKind::ViewLabel && g.items.iter().any(|i| matches!(i, Item::Fill { .. })))
+        .expect("the cutting line on the parent");
+    let (path, pattern) = chain_of(cut);
+    let ends: Vec<(Vec2, Vec2)> = path.iter().map(|seg| (seg.start(), seg.end())).collect();
+    let want = [(140.0, 140.0), (140.0, 150.0), (160.0, 150.0), (160.0, 160.0)].map(|(x, y)| Vec2::new(x, y));
+    assert_eq!(ends.len(), 3, "one path through the four points: {ends:?}");
+    for (k, (a, b)) in ends.iter().enumerate() {
+        assert!((*a - want[k]).len() < 1e-9 && (*b - want[k + 1]).len() < 1e-9, "segment {k}: {a:?} {b:?}");
+    }
+    assert_eq!(pattern, &crate::drawing_view::chain_line(1, LineGroup::DEFAULT, 40.0), "one pattern along the whole path");
+    let v = Vec2::new;
+    assert_eq!(
+        wide_pieces_of(cut),
+        vec![
+            vec![(v(140.0, 140.0), v(140.0, 145.0))],
+            vec![(v(140.0, 147.0), v(140.0, 150.0)), (v(140.0, 150.0), v(143.0, 150.0))],
+            vec![(v(157.0, 150.0), v(160.0, 150.0)), (v(160.0, 150.0), v(160.0, 153.0))],
+            vec![(v(160.0, 155.0), v(160.0, 160.0))],
+        ]
+    );
 }
 
 /// A detail view's region is given on the sheet as well as on the parent's plane, and both make the
@@ -9333,6 +9399,342 @@ fn cross_bore_svg_number(s: &str) -> Option<(f64, &str)> {
         }
     }
     s[..i].parse().ok().map(|n| (n, &s[i..]))
+}
+
+/// A plate 100 across (x), 20 thick (y) and 100 tall (z), with Ø6 holes through it at the given
+/// (x, z) centres, drawn by a front view that looks along y at 1:2 with automatic marks on.
+fn bolted(centres: &[[f64; 2]]) -> (Session, u64, u64) {
+    let holes: Vec<[f64; 3]> = centres.iter().map(|[x, z]| [*x, *z, 3.0]).collect();
+    bolted_sized(&holes)
+}
+
+/// [`bolted`], each hole `[x, z, radius]`.
+fn bolted_sized(holes: &[[f64; 3]]) -> (Session, u64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 100, "body_name": "Plate"}));
+    for (i, [x, z, r]) in holes.iter().enumerate() {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": r, "height": 22, "base": [x, -1, z], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": format!("Bolt{i}")}),
+        );
+    }
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
+    (s, sheet, front)
+}
+
+/// Four holes at (75, 50), (50, 75), (25, 50) and (50, 25) lie 25 from (50, 50) and 90 degrees
+/// apart: a bolt circle of diameter 50 centred on (50, 50). The view is 1:2, so on paper it is a
+/// circle of radius 25 * 0.5 = 12.5 about the middle of the four marks, drawn as two chain-dashed
+/// half circles beside the four crosses.
+#[test]
+fn four_equal_holes_round_one_circle_get_marks_and_a_bolt_circle() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    let scene = settled(&mut s, sheet).scene;
+    assert_eq!(bytes(&scene), bytes(&built(&s, sheet).scene));
+    let groups = automatic_scene_groups(&scene, front);
+    assert_eq!(groups.len(), 5, "four marks and one bolt circle");
+    let (crosses, circles): (Vec<_>, Vec<_>) = groups.iter().partition(|g| {
+        g.items
+            .iter()
+            .all(|i| matches!(i, Item::Stroke { path, .. } if matches!(path.first(), Some(solidcraft_kernel::api::record::Seg2::Line { .. }))))
+    });
+    assert_eq!((crosses.len(), circles.len()), (4, 1));
+    let boxes: Vec<_> = crosses.iter().map(|g| reach(g)).collect();
+    let middle = boxes.iter().fold(Vec2::ZERO, |sum, (lo, hi, _)| sum + (*lo + *hi) * 0.5) * 0.25;
+    for item in &circles[0].items {
+        let Item::Stroke { path, width_mm, pattern, .. } = item else { panic!("a stroke") };
+        let Some(solidcraft_kernel::api::record::Seg2::Arc { center, radius, .. }) = path.first() else { panic!("an arc") };
+        assert!((radius - 12.5).abs() < 1e-6 && center.dist(middle) < 1e-6, "{center:?} {radius}");
+        let want = LineKind::Centre.width_mm(LineGroup::Mm0_5);
+        assert_eq!(*width_mm, want);
+        let Some(pattern) = pattern else { panic!("dashed bolt circle") };
+        assert_eq!(pattern.lengths_mm, vec![20.0 * want, 3.0 * want, want, 3.0 * want]);
+    }
+    assert_eq!(circles[0].items.len(), 2);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.7"}}));
+    let wide = LineKind::Centre.width_mm(LineGroup::Mm0_7);
+    for group in automatic_scene_groups(&settled(&mut s, sheet).scene, front) {
+        for item in &group.items {
+            let Item::Stroke { width_mm, pattern: Some(pattern), .. } = item else { panic!("a dashed stroke") };
+            assert_eq!(*width_mm, wide);
+            assert_eq!(pattern.lengths_mm, vec![20.0 * wide, 3.0 * wide, wide, 3.0 * wide]);
+        }
+    }
+}
+
+/// The view's automatic groups split into crosses (all straight strokes) and bolt circles (all
+/// arcs): each cross's middle, and each circle's centre, radius and the sweep its pieces cover.
+fn crosses_and_circles(scene: &Scene, view: u64) -> (Vec<Vec2>, Vec<(Vec2, f64, f64)>) {
+    let (mut crosses, mut circles) = (Vec::new(), Vec::new());
+    for group in automatic_scene_groups(scene, view) {
+        let arcs: Vec<(Vec2, f64, f64)> = group
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Stroke { path, .. } => match path.first() {
+                    Some(Seg2::Arc { center, radius, sweep, .. }) => Some((*center, *radius, sweep.abs())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        match arcs.first() {
+            Some((centre, radius, _)) => circles.push((*centre, *radius, arcs.iter().map(|a| a.2).sum())),
+            None => {
+                let (lo, hi, _) = reach(&group);
+                crosses.push((lo + hi) * 0.5);
+            }
+        }
+    }
+    (crosses, circles)
+}
+
+/// The bolt circle belongs to the pattern, not to each mark: excluding one hole of four keeps
+/// the circle (diameter 50 at 1:2, radius 12.5 on paper) and drops only that cross; excluding all
+/// four drops the circle too, and including one again brings it back.
+#[test]
+fn excluding_one_hole_keeps_the_bolt_circle_and_excluding_all_drops_it() {
+    let centres = [[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]];
+    let (mut s, sheet, front) = bolted(&centres);
+    let view = ids::encode(front);
+    run(&mut s, "drawing.auto_center_mark.exclude", json!({"view": view, "edge": [78, 0, 50]}));
+    let (crosses, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+    assert_eq!((crosses.len(), circles.len()), (3, 1), "{crosses:?} {circles:?}");
+    assert!((circles[0].1 - 12.5).abs() < 1e-6);
+    for [x, z] in &centres[1..] {
+        run(&mut s, "drawing.auto_center_mark.exclude", json!({"view": view, "edge": [x + 3.0, 0.0, *z]}));
+    }
+    assert!(automatic_scene_groups(&settled(&mut s, sheet).scene, front).is_empty());
+    let inspected = run(&mut s, "drawing.auto_center_mark.inspect", json!({"view": view}));
+    assert_eq!(inspected["bolt_circles"][0]["marks"], 4, "the circle is read before exclusions: {inspected}");
+    assert!((inspected["bolt_circles"][0]["diameter"].as_f64().unwrap() - 50.0).abs() < 1e-6);
+    let reference = inspected["exclusions"][0]["reference"].clone();
+    run(&mut s, "drawing.auto_center_mark.include", json!({"view": view, "reference": reference}));
+    let (crosses, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+    assert_eq!((crosses.len(), circles.len()), (1, 1));
+}
+
+/// Two plates stacked along the view direction, the ring cut through both: each body's four
+/// holes lie on the same circle, which is drawn once. Two plates side by side, each with its own
+/// ring, draw two circles.
+#[test]
+fn stacked_plates_draw_one_bolt_circle_and_side_by_side_plates_two() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 100, "body_name": "Upper", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 100, "corner": [0, 20, 0], "body_name": "Lower", "operation": "new"}));
+    for (i, [x, z]) in [[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]].iter().enumerate() {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 3, "height": 42, "base": [x, -1, z], "axis": "Y", "operation": "cut", "targets": ["Upper", "Lower"], "name": format!("Bolt{i}")}),
+        );
+    }
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
+    let (_, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+    assert_eq!(circles.len(), 1, "{circles:?}");
+    assert!((circles[0].1 - 12.5).abs() < 1e-6);
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 100, "body_name": "Left", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 100, "corner": [150, 0, 0], "body_name": "Right", "operation": "new"}));
+    for (body, dx) in [("Left", 0.0), ("Right", 150.0)] {
+        for (i, [x, z]) in [[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]].iter().enumerate() {
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": 3, "height": 22, "base": [x + dx, -1.0, *z], "axis": "Y", "operation": "cut", "targets": [body], "name": format!("{body}{i}")}),
+            );
+        }
+    }
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
+    let (crosses, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+    assert_eq!((crosses.len(), circles.len()), (8, 2), "{circles:?}");
+    assert!((circles[0].0.dist(circles[1].0) - 75.0).abs() < 1e-6, "150 apart at 1:2");
+}
+
+/// A ring's circle comes from where its holes are, not their sizes: one Ø8 hole among three Ø6
+/// keeps the circle, and eight holes alternating Ø6 and Ø8 round one circle draw it once.
+#[test]
+fn a_ring_of_mixed_hole_sizes_draws_one_bolt_circle() {
+    let ring = |n: usize, r: f64, size: &dyn Fn(usize) -> f64| -> Vec<[f64; 3]> {
+        (0..n)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / n as f64;
+                [50.0 + r * a.cos(), 50.0 + r * a.sin(), size(i)]
+            })
+            .collect()
+    };
+    for (holes, radius) in
+        [(ring(4, 25.0, &|i| if i == 0 { 4.0 } else { 3.0 }), 12.5), (ring(8, 30.0, &|i| if i % 2 == 0 { 3.0 } else { 4.0 }), 15.0)]
+    {
+        let (mut s, sheet, front) = bolted_sized(&holes);
+        let (crosses, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+        assert_eq!((crosses.len(), circles.len()), (holes.len(), 1), "{holes:?}");
+        assert!((circles[0].1 - radius).abs() < 1e-6, "{circles:?}");
+    }
+}
+
+/// A hole 0.01 off the circle (at x = 75.01) breaks the ring: four marks, no circle, and
+/// inspect says why.
+#[test]
+fn a_hole_a_hundredth_off_the_circle_has_no_bolt_circle() {
+    let (mut s, sheet, front) = bolted(&[[75.01, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    let (crosses, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+    assert_eq!((crosses.len(), circles.len()), (4, 0));
+    let inspected = run(&mut s, "drawing.auto_center_mark.inspect", json!({"view": ids::encode(front)}));
+    assert!(inspected.get("bolt_circles").is_none(), "{inspected}");
+    assert_eq!(inspected["no_bolt_circle"][0]["holes"], 4);
+    assert_eq!(inspected["no_bolt_circle"][0]["why"], solidcraft_doc::drawing::auto_marks::ON_NO_CIRCLE);
+}
+
+/// A view turned 30 degrees on its sheet turns its marks and its circle together: the circle
+/// is still centred on the middle of the four crosses, radius 12.5.
+#[test]
+fn a_turned_view_keeps_its_bolt_circle_on_its_marks() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"rotation": 30.0}}));
+    let (crosses, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+    assert_eq!((crosses.len(), circles.len()), (4, 1));
+    let middle = crosses.iter().fold(Vec2::ZERO, |sum, c| sum + *c) * 0.25;
+    assert!(circles[0].0.dist(middle) < 1e-6 && (circles[0].1 - 12.5).abs() < 1e-6, "{circles:?} {middle:?}");
+    for c in &crosses {
+        assert!((c.dist(middle) - 12.5).abs() < 1e-6, "each cross on the circle: {c:?}");
+    }
+}
+
+/// Deleting one hole of four leaves three at 0, 90 and 180 degrees: not even, so no circle.
+#[test]
+fn deleting_a_hole_of_the_ring_drops_its_bolt_circle() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    run(&mut s, "timeline.delete", json!({"feature": "Bolt3"}));
+    let (crosses, circles) = crosses_and_circles(&settled(&mut s, sheet).scene, front);
+    assert_eq!((crosses.len(), circles.len()), (3, 0));
+}
+
+/// A detail view draws its centre marks and bolt circle cut to its window, not whole at the
+/// detail's scale. The window x 65..85, z 40..60 holds the hole at (75, 50) and the part of the
+/// circle (radius 25 about (50, 50)) whose sine is within 10 / 25 of zero: a sweep of
+/// 2 * asin(0.4) radians. The other three holes are outside.
+#[test]
+fn a_detail_view_cuts_its_bolt_circle_and_marks_to_its_window() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    let region = json!({"rectangle": {"min": [65.0, 40.0], "max": [85.0, 60.0]}});
+    let made = run(&mut s, "drawing.view.detail", json!({"parent": ids::encode(front), "boundary": region, "place": {"at": [300.0, 100.0]}}));
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(detail), "enabled": true}));
+    let scene = settled(&mut s, sheet).scene;
+    let (crosses, circles) = crosses_and_circles(&scene, detail);
+    assert_eq!((crosses.len(), circles.len()), (1, 1), "{crosses:?} {circles:?}");
+    assert!((circles[0].2 - 2.0 * 0.4f64.asin()).abs() < 1e-6, "{circles:?}");
+    assert_eq!(bytes(&scene), bytes(&built(&s, sheet).scene));
+}
+
+/// A bolt circle's arcs take gaps at sheet obstacles as a centre line's strokes do, each piece
+/// keeping the dash phase it had: a line across the top of a circle of radius 10 cuts the first
+/// half circle in two and leaves the second whole.
+#[test]
+fn bolt_circle_gaps_keep_the_arcs_dash_phase() {
+    use solidcraft_feature_drawing::drawing_centre_mark::{GapCutter, GapObstacles};
+    let original = marks::bolt_circle_group(42, Vec2::ZERO, 10.0, LineGroup::DEFAULT);
+    let obstacles = GapObstacles { lines: vec![(Vec2::new(0.0, 9.0), Vec2::new(0.0, 11.0))], boxes: Vec::new() };
+    let cut = marks::cut_gaps(original.clone(), &mut GapCutter::new(&obstacles, 1.0)).unwrap();
+    assert_eq!(cut.items.len(), 3, "{cut:?}");
+    assert_eq!(cut.items[2], original.items[1]);
+    let Item::Stroke { pattern: Some(first), .. } = &original.items[0] else { panic!("a patterned stroke") };
+    let period: f64 = first.lengths_mm.iter().sum();
+    let half = std::f64::consts::FRAC_PI_2;
+    for item in &cut.items[..2] {
+        let Item::Stroke { path, pattern: Some(piece), .. } = item else { panic!("a patterned piece") };
+        let Some(Seg2::Arc { start, sweep, radius, .. }) = path.first() else { panic!("an arc piece") };
+        assert!(*start + *sweep < half - 0.05 || *start > half + 0.05, "the gap at the top: {start} {sweep}");
+        assert!((piece.phase_mm - (first.phase_mm + radius * start).rem_euclid(period)).abs() < 1e-9);
+    }
+}
+
+/// Rows, scatters, uneven rings and fewer than three holes have no bolt circle; each hole keeps
+/// its mark. Three holes on a row at x = 20, 50, 80; three that are not evenly round their
+/// circle (at 0, 90 and 180 degrees about (50, 50) at radius 25) are 35.36, 35.36 and 50 apart.
+#[test]
+fn rows_and_uneven_rings_draw_marks_but_no_bolt_circle() {
+    for (centres, marks) in [
+        (vec![[20.0, 50.0], [50.0, 50.0], [80.0, 50.0]], 3),
+        (vec![[75.0, 50.0], [50.0, 75.0], [25.0, 50.0]], 3),
+        (vec![[30.0, 30.0], [70.0, 30.0]], 2),
+    ] {
+        let (mut s, sheet, front) = bolted(&centres);
+        let scene = settled(&mut s, sheet).scene;
+        let groups = automatic_scene_groups(&scene, front);
+        assert_eq!(groups.len(), marks, "{centres:?}");
+        assert!(groups.iter().all(|g| {
+            g.items
+                .iter()
+                .all(|i| matches!(i, Item::Stroke { path, .. } if matches!(path.first(), Some(solidcraft_kernel::api::record::Seg2::Line { .. }))))
+        }));
+    }
+}
+
+/// Without the view's automatic marks, a bolt pattern has neither marks nor a circle; switching
+/// them off again takes both away, and undo and redo bring the same bytes back.
+#[test]
+fn a_view_without_automatic_marks_draws_no_bolt_circle_and_undo_redo_restore_it() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    let view = ids::encode(front);
+    let on = settled(&mut s, sheet).scene;
+    assert_eq!(automatic_scene_groups(&on, front).len(), 5);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": false}));
+    assert!(automatic_scene_groups(&settled(&mut s, sheet).scene, front).is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&on));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(automatic_scene_groups(&settled(&mut s, sheet).scene, front).is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(automatic_scene_groups(&settled(&mut s, sheet).scene, front).len(), 5);
+}
+
+/// A hole of radius 6 about (50, 50) with a keyway 4 wide (z 48 to 52) cut from its wall out to
+/// x = 59 leaves a wall that covers 2 * pi - 2 * asin(2 / 6) = 5.60 radians, over pi + 0.1: still a
+/// round hole, with one mark at its centre and none for the keyway's own straight edges.
+#[test]
+fn a_hole_with_a_keyway_gets_one_mark() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 100, "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 6, "height": 22, "base": [50, -1, 50], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": "Bore"}),
+    );
+    run(&mut s, "solid.box", json!({"corner": [50, -1, 48], "length": 9, "width": 22, "height": 4, "operation": "cut"}));
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true}));
+    let scene = settled(&mut s, sheet).scene;
+    let groups = automatic_scene_groups(&scene, front);
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    let (lo, hi, _) = reach(&groups[0]);
+    // The cross is centred on the hole: its two strokes are the hole's diameter 12 * 0.5 plus
+    // twice the 2 mm overshoot, 10, long.
+    let (width, height) = (hi.x - lo.x, hi.y - lo.y);
+    assert!((width - 10.0).abs() < 1e-6 && (height - 10.0).abs() < 1e-6, "{lo:?} {hi:?}");
+    assert_eq!(bytes(&scene), bytes(&built(&s, sheet).scene));
+}
+
+/// Holes far from the origin and a hostile scale never panic: the sheet is drawn or its marks
+/// fail with a reason.
+#[test]
+fn bolt_patterns_at_extreme_places_never_panic() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    for (scale, radius) in [("1:1000", Some(0.025)), ("1000:1", None), ("1:1", Some(25.0))] {
+        let _ = s.execute("drawing.view.edit", &json!({"view": ids::encode(front), "set": {"scale": scale}}));
+        let scene = built(&s, sheet).scene;
+        if let Some(radius) = radius {
+            let (_, circles) = crosses_and_circles(&scene, front);
+            assert_eq!(circles.len(), 1, "{scale}");
+            assert!((circles[0].1 - radius).abs() < radius * 1e-9, "{scale}: {circles:?}");
+        }
+    }
 }
 
 /// Over-sampled polyline runs (such as 720-segment torus silhouettes or collinear spline chords)

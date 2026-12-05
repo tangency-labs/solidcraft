@@ -1985,6 +1985,43 @@ const MARK_GAP_MM: f64 = 2.0;
 /// paper millimetres.
 const CUT_GAP_MM: f64 = 2.0;
 
+/// A cutting line through `points` on paper in line `group`, as ISO 128 draws a cutting plane
+/// (#26788): a narrow long-dash dotted line (type 04) along the whole path, and on top of it a wide
+/// piece, as wide as a visible edge, at each end and at each turn. An end's piece runs one long dash
+/// of the chain along the line; a turn's piece runs half a long dash along each of its two segments.
+/// No piece runs past the middle of its segment, so the pieces of a short segment never overlap.
+fn cutting_line_strokes(points: &[Vec2], group: LineGroup) -> Vec<Item> {
+    let segs: Vec<Seg2> = points.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
+    let length: f64 = segs.iter().map(Seg2::length).sum();
+    let thin = LineKind::Thin.width_mm(group);
+    let pattern = Some(crate::drawing_view::chain_line(1, group, length));
+    let mut items = vec![Item::Stroke { path: segs.clone(), closed: false, width_mm: thin, pattern }];
+    // The long dash of the chain above: 24 widths of the narrow line.
+    let long = 24.0 * thin;
+    let wide = LineKind::Visible.width_mm(group);
+    // The point `along` mm from `from` towards `to`, never past the segment's middle.
+    let toward = |from: Vec2, to: Vec2, along: f64| {
+        let d = to - from;
+        let size = (d.x * d.x + d.y * d.y).sqrt();
+        let t = if size > 0.0 { (along / size).min(0.5) } else { 0.0 };
+        from + d * t
+    };
+    let piece = |path: Vec<Seg2>| Item::Stroke { path, closed: false, width_mm: wide, pattern: None };
+    let n = points.len();
+    if n < 2 {
+        return items;
+    }
+    items.push(piece(vec![Seg2::Line { a: points[0], b: toward(points[0], points[1], long) }]));
+    for i in 1..n - 1 {
+        let (before, at, after) = (points[i - 1], points[i], points[i + 1]);
+        let a = toward(at, before, long / 2.0);
+        let b = toward(at, after, long / 2.0);
+        items.push(piece(vec![Seg2::Line { a, b: at }, Seg2::Line { a: at, b }]));
+    }
+    items.push(piece(vec![Seg2::Line { a: toward(points[n - 1], points[n - 2], long), b: points[n - 1] }]));
+    items
+}
+
 /// The labels `views` of `d` draw, in their order ([`Drawing::label_text`]), set in `lettering`; and
 /// whether a text waits for a font to fall back to, which only the window's sheet leaves to the
 /// search's thread (`wait` false).
@@ -2353,17 +2390,16 @@ impl Assembly {
     }
 
     /// Adds section view `view`'s `cut` on its parent, where the parent is drawn: the cutting line
-    /// through its points, an arrow at each end pointing the arrows' way (the side the section keeps
-    /// and sees), and its letter past each arrow. Nothing is drawn while the parent isn't on the
-    /// sheet.
+    /// through its points ([`cutting_line_strokes`]), an arrow at each end pointing the arrows' way
+    /// (the side the section keeps and sees), and its letter past each arrow. Nothing is drawn while
+    /// the parent isn't on the sheet.
     fn add_cut_mark(&mut self, view: u64, cut: &SectionCut) {
         let Some((frame, centre)) = self.placed.get(&cut.parent).copied() else { return };
         let map = frame.paper_map();
         let points: Vec<Vec2> = cut.line.points().iter().map(|p| map.apply(*p)).collect();
         let (Some(first), Some(last)) = (points.first(), points.last()) else { return };
         let width_mm = LineKind::Thin.width_mm(cut.line_group);
-        let path: Vec<Seg2> = points.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
-        let mut items = vec![Item::Stroke { path, closed: false, width_mm, pattern: None }];
+        let mut items = cutting_line_strokes(&points, cut.line_group);
         // The arrows' way on paper: the line's own arrows' way, carried through the parent's map,
         // a unit vector by hand (the paper's own arithmetic, no kernel geometry). Nothing to point
         // when the map folds the way onto a point.
