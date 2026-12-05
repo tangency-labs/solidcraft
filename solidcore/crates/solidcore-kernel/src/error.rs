@@ -1501,6 +1501,15 @@ pub enum ErrorKind {
     /// support, or a side edge that stays on the curved face
     /// ([`crate::error::blend::BlendFailure::SplitEndSupportNotPlanar`]).
     SplitEndNotPlanar = 133,
+    /// The edges of a fillet's corner could not be computed: the corner step of the fillet
+    /// executive found no edges where the rounds meeting at a corner cross ("Fillet Corner
+    /// Error: Corner Edge Computation Failure"), where the round's rows meet the corner's
+    /// faces or where a closed round's end row misses its start at its join (#3459). The
+    /// executive's step failing, named apart from its other steps so a caller can tell it from
+    /// them by its kind ([`crate::error::blend::BlendFailure::CornerEdgesNotComputed`]):
+    /// neither a defect nor a refusal on its own, as [`ErrorKind::Failed`] is not, so the
+    /// kept cause decides.
+    CornerEdgesNotComputed = 134,
     /// An offset face's offset folds: the wall is thicker than a radius of curvature.
     OffsetFolds = 200,
     /// Loops of an offset face touch without crossing: the offset walls would meet.
@@ -1672,6 +1681,7 @@ impl ErrorKind {
             Self::NotARemovableFillet => "not_a_removable_fillet",
             Self::SideEdgeDegenerate => "side_edge_degenerate",
             Self::SplitEndNotPlanar => "split_end_not_planar",
+            Self::CornerEdgesNotComputed => "corner_edges_not_computed",
             Self::OffsetFolds => "offset_folds",
             Self::OffsetWallsTouch => "offset_walls_touch",
             Self::OffsetLoopsCross => "offset_loops_cross",
@@ -2919,6 +2929,11 @@ mod tests {
             ),
             (ErrorKind::SideEdgeDegenerate, 132, "side_edge_degenerate"),
             (ErrorKind::SplitEndNotPlanar, 133, "split_end_not_planar"),
+            (
+                ErrorKind::CornerEdgesNotComputed,
+                134,
+                "corner_edges_not_computed",
+            ),
             (ErrorKind::OffsetFolds, 200, "offset_folds"),
             (ErrorKind::OffsetWallsTouch, 201, "offset_walls_touch"),
             (ErrorKind::OffsetLoopsCross, 202, "offset_loops_cross"),
@@ -2976,11 +2991,12 @@ mod tests {
                 ErrorKind::NotARemovableFillet => 46,
                 ErrorKind::SideEdgeDegenerate => 47,
                 ErrorKind::SplitEndNotPlanar => 48,
-                ErrorKind::OffsetFolds => 49,
-                ErrorKind::OffsetWallsTouch => 50,
-                ErrorKind::OffsetLoopsCross => 51,
-                ErrorKind::OffsetEdgeVanishes => 52,
-                ErrorKind::OffsetCollapses => 53,
+                ErrorKind::CornerEdgesNotComputed => 49,
+                ErrorKind::OffsetFolds => 50,
+                ErrorKind::OffsetWallsTouch => 51,
+                ErrorKind::OffsetLoopsCross => 52,
+                ErrorKind::OffsetEdgeVanishes => 53,
+                ErrorKind::OffsetCollapses => 54,
             }
         };
         for (i, &(kind, code, name)) in PINNED.iter().enumerate() {
@@ -2994,13 +3010,22 @@ mod tests {
             "codes are unique and ascending"
         );
         // the blend's classes: 101 to 127 are the record's numbers less 200, with no gap; 128
-        // to 133 follow them
+        // to 134 follow them
         let blend: Vec<u16> = PINNED
             .iter()
             .map(|r| r.1)
             .filter(|c| (101..200).contains(c))
             .collect();
-        assert_eq!(blend, (101..=133).collect::<Vec<u16>>());
+        assert_eq!(blend, (101..=134).collect::<Vec<u16>>());
+        // 134, a step of the executive that failed at a corner's edges, classes nothing, as the
+        // executive's other steps (Failed) do not: the cause it keeps decides
+        let corner = ErrorKind::CornerEdgesNotComputed;
+        assert!(
+            !corner.is_defect()
+                && !corner.is_refusal()
+                && !corner.sized()
+                && !corner.is_port_failure()
+        );
         // defects, refusals and the sized ones
         let defects = [115, 125, 126, 127];
         let unsized_refusals = [102, 128, 130, 131, 132, 133];
