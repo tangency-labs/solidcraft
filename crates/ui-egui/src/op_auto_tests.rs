@@ -114,6 +114,14 @@ fn with_the_preference_off_the_window_keeps_its_operation() {
     assert_eq!(bodies(&h).len(), 1, "the Join apart makes one body in two pieces");
 }
 
+/// Pick Extrude's operation as its form does: by hand, so Extrude's own choice stops too.
+fn pick_extrude(h: &mut Harness, to: usize) {
+    pick(h, to);
+    if let Some(Kind::Extrude { auto_op, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *auto_op = false;
+    }
+}
+
 /// A Join picked by hand is evaluated ahead, off the window thread, and OK takes that evaluation
 /// rather than running the boolean again; New Body picked by hand runs nothing ahead (T-4536).
 #[test]
@@ -126,11 +134,11 @@ fn a_join_picked_by_hand_is_evaluated_ahead_for_ok() {
     }
     checked(&mut h);
     assert_eq!(op(&mut h), JOIN, "the window chooses Join for the block touching the cube");
-    pick(&mut h, NEW);
+    pick_extrude(&mut h, NEW);
     checked(&mut h);
     assert_eq!(op(&mut h), NEW);
     assert!(!h.app.op_check.busy() && h.app.op_check.joined.is_none(), "nothing runs ahead for New Body");
-    pick(&mut h, JOIN);
+    pick_extrude(&mut h, JOIN);
     checked(&mut h);
     assert_eq!(op(&mut h), JOIN);
     let cmds = h.app.dialog.as_ref().and_then(|d| crate::dialogs::apply_commands(&h.app, d).ok()).unwrap_or_default();
