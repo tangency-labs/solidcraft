@@ -1708,8 +1708,16 @@ fn end_plate_mating_window_keeps_the_last_answer_while_waiting() {
     let mut h = editor();
     open_window(&mut h);
     mating_side(&mut h);
-    if let Some(r) = h.app.preview.report.as_mut() {
-        r["mating"] = mating_answer();
+    // Two kinds of mating face, given as the last answer, and the preview off from here: its next
+    // real answer (one post, no mating face) would otherwise replace them as soon as its worker
+    // is done, and send the face shown back to the first.
+    let mut answer = h.app.preview.report.clone().unwrap_or_default();
+    answer["mating"] = mating_answer();
+    if let Some(d) = h.app.dialog.as_mut() {
+        d.preview_enabled = false;
+        if let Kind::EndPlate(k) = &mut d.kind {
+            k.inspect = Some(answer);
+        }
     }
     h.frames(3);
     assert!(h.widget("Column flange ×2  1").is_some(), "the flange's chip");
@@ -1733,8 +1741,8 @@ fn end_plate_mating_window_keeps_the_last_answer_while_waiting() {
     assert_eq!(kind_asked(&h), Some(Some(json!(1))), "the web's lines");
     assert_ne!(cmds(&h), asked, "stepping faces asks inspect again");
     let asked = cmds(&h);
-    // The answer is out (computing, or failed): the last one stays on screen.
-    h.app.preview.report = None;
+    // No answer (the preview off, as while it computes or after it failed): the last one stays.
+    assert!(h.app.preview.report.is_none());
     h.frames(2);
     assert!(h.widget("Beam web ×1  ✓").is_some(), "the last answer stays");
     assert_eq!(shown(&h), 1);
@@ -1814,6 +1822,19 @@ fn types(h: &crate::scenario::Harness) -> Vec<(u64, String, usize)> {
         .collect()
 }
 
+/// Frames, each once the preview's worker has answered, until `done`, for at most about 5 s: OK
+/// computing off the window thread is not waited for by a frame, so a count of frames alone
+/// can run out before it ends.
+fn frames_until(h: &mut crate::scenario::Harness, done: impl Fn(&crate::scenario::Harness) -> bool) {
+    for _ in 0..500 {
+        if done(h) {
+            return;
+        }
+        h.frames_after_preview(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Make EP-2 applies the type as edited (OK), then moves the face's end to EP-2 and opens EP-2's
 /// editor.
 #[test]
@@ -1850,12 +1871,7 @@ fn end_plate_make_type_on_a_refused_ok_moves_no_ends() {
         k.unresolved = vec![9];
     }
     finish.send(()).unwrap();
-    for _ in 0..30 {
-        h.frames_after_preview(1);
-        if h.app.applying.is_none() {
-            break;
-        }
-    }
+    frames_until(&mut h, |h| h.app.applying.is_none());
     h.app.apply_gate = None;
     assert!(types(&h).is_empty(), "nothing applied: {:?}", types(&h));
     match h.app.dialog.as_mut().map(|d| (&mut d.kind, d.editing, d.error.clone())) {
@@ -1870,12 +1886,7 @@ fn end_plate_make_type_on_a_refused_ok_moves_no_ends() {
     // Put right and applied with OK: one type, both ends.
     h.frames_after_preview(30);
     h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
-    for _ in 0..120 {
-        h.frames_after_preview(1);
-        if !types(&h).is_empty() && h.app.dialog.is_none() {
-            break;
-        }
-    }
+    frames_until(&mut h, |h| !types(h).is_empty() && h.app.dialog.is_none());
     assert_eq!(types(&h).into_iter().map(|t| (t.1, t.2)).collect::<Vec<_>>(), [("EP-1".to_string(), 2)], "{:?}", h.app.status);
 }
 
