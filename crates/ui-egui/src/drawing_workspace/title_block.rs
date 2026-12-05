@@ -10,12 +10,13 @@
 //! window opens and after Apply: reading them can weigh the model (a cell that shows its mass).
 
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::doc::drawing::Drawing;
 use solidcraft_engine::doc::ids::encode;
 use solidcraft_engine::doc::metadata::{Owner, keys};
 use solidcraft_engine::geom::cell::{Content, Part, Source};
 use solidcraft_engine::geom::title_block::{CellKind, TitleBlock};
+use solidcraft_kernel::api::record::Vec2;
+use solidcraft_ui_text::Msg;
 
 use crate::{SolveApp, ui_kit};
 
@@ -29,7 +30,7 @@ struct Cell {
     /// The text typed over it, as edited; empty for none.
     typed: String,
     /// Where its value comes from ([`sources`]).
-    sources: Vec<&'static str>,
+    sources: Vec<Msg>,
 }
 
 /// A drawing property the block's cells read, as the window edits it.
@@ -52,10 +53,6 @@ pub(crate) struct Draft {
     error: Option<String>,
 }
 
-fn tr(id: &'static str) -> &'static str {
-    solidcraft_ui_text::tr(id)
-}
-
 /// What text typed over a cell that reads `own` leaves on it: none for no text, or for the cell's
 /// own value typed back (the cell then shows that value again), else the text, trimmed. One rule
 /// for this window and the in-place box.
@@ -76,17 +73,17 @@ pub(crate) fn shown_cells(app: &mut SolveApp, sheet: u64) -> Result<Vec<Value>, 
 
 /// Where `content`'s value comes from, as the window says it: each source once, in the order its
 /// fields come; text with no field is typed text only.
-pub(crate) fn sources(content: &Content) -> Vec<&'static str> {
+pub(crate) fn sources(content: &Content) -> Vec<Msg> {
     let mut out = Vec::new();
     for part in &content.0 {
         let Part::Field { source, key, .. } = part else { continue };
         let id = match source {
-            Source::Component => "ui.drawing_title_block.from_model",
-            Source::Drawing if property(key).is_some() => "ui.drawing_title_block.from_properties",
-            Source::Drawing => "ui.drawing_title_block.from_drawing",
-            Source::Sheet => "ui.drawing_title_block.from_sheet",
-            Source::Revision => "ui.drawing_title_block.from_revision",
-            Source::Prompt => "ui.drawing_title_block.from_prompt",
+            Source::Component => msg!("ui.drawing_title_block.from_model"),
+            Source::Drawing if property(key).is_some() => msg!("ui.drawing_title_block.from_properties"),
+            Source::Drawing => msg!("ui.drawing_title_block.from_drawing"),
+            Source::Sheet => msg!("ui.drawing_title_block.from_sheet"),
+            Source::Revision => msg!("ui.drawing_title_block.from_revision"),
+            Source::Prompt => msg!("ui.drawing_title_block.from_prompt"),
             Source::Row => continue,
         };
         if !out.contains(&id) {
@@ -94,7 +91,7 @@ pub(crate) fn sources(content: &Content) -> Vec<&'static str> {
         }
     }
     if out.is_empty() {
-        out.push("ui.drawing_title_block.typed_only");
+        out.push(msg!("ui.drawing_title_block.typed_only"));
     }
     out
 }
@@ -243,9 +240,9 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(drawing) = drawing.filter(|_| here) else { return };
     let changed = !draft.steps(&drawing).is_empty();
     let (closed, action) =
-        ui_kit::Window::new(egui::Id::unique(("sc_drawing_title_block", draft.sheet)), "drawing_edit_table", tr("ui.drawing_title_block.title"))
+        ui_kit::Window::new(egui::Id::unique(("sc_drawing_title_block", draft.sheet)), "drawing_edit_table", tr!("ui.drawing_title_block.title"))
             .fields()
-            .actions(tr("ui.heading_ok"), tr("ui.cancel"), Some(tr("ui.apply")))
+            .actions(tr!("ui.heading_ok"), tr!("ui.cancel"), Some(tr!("ui.apply")))
             .apply_enabled(changed)
             .show(ctx, true, |ui| body(ui, &mut draft));
     if closed || action == ui_kit::Action::Cancel {
@@ -266,23 +263,23 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
 /// value comes from.
 fn body(ui: &mut egui::Ui, draft: &mut Draft) {
     if !draft.properties.is_empty() {
-        ui_kit::section_heading(ui, tr("ui.drawing_title_block.properties"));
+        ui_kit::section_heading(ui, tr!("ui.drawing_title_block.properties"));
         for property in &mut draft.properties {
             ui.push_id(property.key, |ui| {
-                ui_kit::text_row(ui, tr(property.label), &mut property.value, "");
+                ui_kit::text_row(ui, solidcraft_ui_text::tr_by_id(property.label), &mut property.value, "");
             });
         }
-        ui_kit::text(ui, tr("ui.drawing_title_block.properties_note"), ui_kit::Text::Note("drawing_title_block_properties"));
+        ui_kit::text(ui, tr!("ui.drawing_title_block.properties_note"), ui_kit::Text::Note("drawing_title_block_properties"));
     }
-    ui_kit::section_heading(ui, tr("ui.drawing_title_block.cells"));
+    ui_kit::section_heading(ui, tr!("ui.drawing_title_block.cells"));
     for cell in &mut draft.cells {
         ui.push_id(cell.name.as_str(), |ui| {
             ui_kit::text_row(ui, &cell.label, &mut cell.typed, &cell.own);
-            let from: Vec<&str> = cell.sources.iter().copied().map(tr).collect();
+            let from: Vec<&str> = cell.sources.iter().copied().map(solidcraft_ui_text::tr).collect();
             ui_kit::caption(ui, &cell.label, &from.join(" · "));
             // D26's state word, with what clearing the text brings back.
             if !cell.own.is_empty() && typed_over(&cell.own, &cell.typed).is_some() {
-                ui_kit::caption(ui, &cell.label, &solidcraft_ui_text::format("ui.drawing_title_block.overridden", &[("value", &cell.own)]));
+                ui_kit::caption(ui, &cell.label, &tr!("ui.drawing_title_block.overridden", value = &cell.own));
             }
         });
     }
