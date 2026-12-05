@@ -647,7 +647,11 @@ pub struct SurfaceIntersector<'s> {
     pub start_parallel_tol_radians: f64,
     /// `m_dCurveTraceDirection`: `+1` along `N0 x N1`, `-1` against it.
     pub curve_trace_direction: f64,
-    /// `m_dLastThroughParmeter`.
+    /// `m_dLastThroughParmeter`: while clipping an extension
+    /// ([`Self::doing_extension_clipping`]), where the clipped extension is measured
+    /// from; `0` until the trace reaches it. Not upstream (#26569): during the extension
+    /// back from the start of a trace that reached it, the start's parameter on the
+    /// reversed curve.
     pub last_through_parameter: f64,
     /// `m_dExtensionDistance`.
     pub extension_distance: f64,
