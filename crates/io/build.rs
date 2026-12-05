@@ -6,7 +6,8 @@
 //! interface, the commands or the other file formats, or the version number) computes the same
 //! model. Without `.git` (Docker, Nix or a source archive), the same inputs are hashed from disk;
 //! `"unknown"` only when part of that source cannot be read, which never trusts a cache.
-//! `SOLIDCRAFT_SOURCE_COMMIT`: the commit, recorded with the cache (`"unknown"` without `git`).
+//! `SOLIDCRAFT_SOURCE_COMMIT`: the commit, recorded with the cache (`"unknown"` without `git`,
+//! `"ci"` in the `ci` profile, which does not rebuild for a new commit).
 //!
 //! A git working tree with uncommitted changes has a digest of its own, of those changes: the
 //! trees hashed are the *committed* ones, so without them a build from a changed tree would carry
@@ -566,6 +567,14 @@ fn evaluation_inputs_present(root: &Path) -> bool {
 
 mod package_inputs;
 
+/// Whether `out` (a build script's `OUT_DIR`, `<target>/[<triple>/]<profile>/build/<crate>-<hash>/out`)
+/// is in the `ci` profile's directory: the tests and lints of `cargo xtask ci` and GitHub CI, never
+/// shipped. Such a build stamps `ci` for the commit and does not rerun on a new commit, so a commit,
+/// checkout or reset no longer rebuilds this crate and everything above it (#25666).
+pub(crate) fn ci_profile(out: &std::path::Path) -> bool {
+    out.ancestors().nth(3).and_then(std::path::Path::file_name).is_some_and(|name| name == "ci")
+}
+
 fn main() {
     if let Err(error) = package_inputs::prepare() {
         println!("cargo::warning=package inputs: {error}");
@@ -574,14 +583,22 @@ fn main() {
     let crate_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let root = crate_dir.join("../..");
     let has_git = root.join(".git").exists();
-    let commit = has_git.then(|| git(&crate_dir, &["rev-parse", "HEAD"])).flatten().map(|s| s.trim().to_string()).unwrap_or_else(|| "unknown".into());
+    let ci = std::env::var_os("OUT_DIR").is_some_and(|out| ci_profile(Path::new(&out)));
+    let commit = if ci {
+        "ci".into()
+    } else {
+        has_git.then(|| git(&crate_dir, &["rev-parse", "HEAD"])).flatten().map(|s| s.trim().to_string()).unwrap_or_else(|| "unknown".into())
+    };
     println!("cargo:rustc-env=SOLIDCRAFT_SOURCE_COMMIT={commit}");
     let source = evaluation_source(&root).or_else(|| evaluation_source_from_disk(&root, true)).unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=SOLIDCRAFT_EVALUATION_SOURCE={source}");
     println!("cargo:rustc-env=SOLIDCRAFT_EVALUATION_CRATES={}", EVALUATION_CRATES.join(","));
-    // A new commit in this checkout (or worktree) restamps the build.
+    // A new commit in this checkout (or worktree) restamps the build, except in the `ci` profile:
+    // its digest follows the files below, and after a commit it still names the same source.
     if let Some(dir) = has_git.then(|| git(&crate_dir, &["rev-parse", "--git-dir"])).flatten() {
-        println!("cargo:rerun-if-changed={}/logs/HEAD", dir.trim());
+        if !ci {
+            println!("cargo:rerun-if-changed={}/logs/HEAD", dir.trim());
+        }
         // An edit to what computes models restamps it too: the digest carries uncommitted changes.
         for path in watched(&root) {
             println!("cargo:rerun-if-changed={}", root.join(path).display());

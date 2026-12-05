@@ -3107,6 +3107,23 @@ mod tests {
         assert_eq!(seen.len(), keyed.len(), "{seen:?} computed from, {keyed:?} keyed");
     }
 
+    /// A `ci` profile build (tests and lints, never shipped) stamps `ci` for the commit, so a new
+    /// commit does not rebuild every crate above this one (#25666); any other profile stamps the
+    /// commit. The profile is read from the build script's `OUT_DIR`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_a_ci_profile_build_leaves_the_commit_out() {
+        use crate::build_script::ci_profile;
+        use std::path::Path;
+        assert!(ci_profile(Path::new("target/ci/build/solidcraft-io-0123abcd/out")));
+        assert!(ci_profile(Path::new("/tmp/t/x86_64-unknown-linux-gnu/ci/build/solidcraft-io-0123abcd/out")));
+        for profile in ["debug", "release", "goldens", "clippy-ci"] {
+            assert!(!ci_profile(&Path::new("target").join(profile).join("build/solidcraft-io-0123abcd/out")), "{profile}");
+        }
+        assert!(!ci_profile(Path::new("ci/out")));
+        assert_eq!(crate::SOURCE_COMMIT == "ci", ci_profile(Path::new(env!("OUT_DIR"))), "{}", crate::SOURCE_COMMIT);
+    }
+
     /// Builds without `.git` (Docker, Nix, source archives) still get a deterministic evaluation
     /// source digest from disk, ignoring build/editor artifacts and release version bumps while
     /// changing whenever any model-computing input changes.
