@@ -8449,6 +8449,99 @@ fn a_boss_standing_on_the_open_face_over_a_round_is_refused_by_name() {
     }
 }
 
+/// solidcraft#26773 (stress corpus S7832): a 3 diameter, 4 tall cylinder, its top edge rounded
+/// 0.3 (the round's tangent edge on the top is the circle of radius 1.2), less the notch
+/// |x| <= 0.18, 1.32 <= y <= 1.68, z >= 2.5 down through the round at the rim, shelled 0.15
+/// inward open at the top. The notch's inner wall (y = 1.32) is outside the tangent circle, so the
+/// notch does not reach the top. Inset by 0.15 that wall (y = 1.17) runs on past the round's
+/// inset into the step up to the open top (the cylinder of radius 1.2 from z = 3.85), so the
+/// round's offset loop crosses itself at its edge with that step, an edge the step already
+/// shares. It built up to 0.54.1, at 6.3501179371; #25013's handling of a loop that crosses
+/// itself took it on and refused it ("the face shares an edge with another face").
+///
+/// Closed form, by z-slices: `strip(r, c, a)` is the area of the disc of radius r where y > c
+/// and |x| < a (`x sqrt(r^2 - x^2) / 2 + r^2 asin(x / r) / 2` integrated in closed form).
+/// - the part: the cylinder, pi 2.25 4, less the round's corner swept about the axis,
+///   2 pi (0.3 (1.5^2 - 1.2^2) / 2 - 0.3^3 / 3 - 1.2 pi 0.3^2 / 4), less the notch, the slices
+///   `strip(r_out(z), 1.32, 0.18)` over 2.5..4, r_out 1.5 up to z = 3.7 and on the round
+///   1.2 + sqrt(0.09 - (z - 3.7)^2) above: 28.0117590067;
+/// - less the hollow without the notch: the bore of radius 1.35 from z = 0.15 to 3.7, the inset
+///   round's ring from 3.7 to 3.85, pi (1.44 0.15 + 0.6 pi 0.15^2 + 2 0.15^3 / 3), and the
+///   opening of radius 1.2 from 3.85 to the top: 21.823188032;
+/// - plus the notch's walls and floor thickened by 0.15 where they stand in that hollow (every
+///   edge of the notch is concave, so the insets of its faces meet at sharp edges): the slices
+///   `strip(r_in(z), 1.17, 0.33)` over 2.35..4, r_in the hollow's radius at z: 0.1631508869.
+///
+/// That is 6.3517218615 with the thickened inner wall carried up to the open top, the issue's
+/// hand value. Ending it where it meets the round's inset at z = 3.85, the opening above
+/// staying the whole circle of radius 1.2, as up to 0.54.1, leaves out the sliver
+/// `strip(1.2, 1.17, 0.33)` 0.15 = 0.0016039180: 6.3501179435. The shell is held to that range,
+/// within 1e-8 of the volume.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_notch_through_a_round_under_the_open_top_shells_to_its_closed_form() {
+    all_fixes();
+    let strip = |r: f64, c: f64, a: f64| {
+        if c >= r {
+            return 0.0;
+        }
+        let x = a.min((r * r - c * c).sqrt());
+        let half = |x: f64| 0.5 * (x * (r * r - x * x).max(0.0).sqrt() + r * r * (x / r).asin());
+        2.0 * (half(x) - c * x)
+    };
+    let corner =
+        2.0 * PI * (0.3 * (1.5 * 1.5 - 1.2 * 1.2) / 2.0 - 0.027 / 3.0 - 1.2 * PI * 0.09 / 4.0);
+    // the notch's side walls leave the round where r_out = |(0.18, 1.32)|, its inner wall where
+    // r_out = 1.32
+    let round_z = |r: f64| 3.7 + (0.09 - (r - 1.2) * (r - 1.2)).sqrt();
+    let r_out = |z: f64| 1.2 + (0.09 - (z - 3.7) * (z - 3.7)).max(0.0).sqrt();
+    let side = round_z((0.18_f64 * 0.18 + 1.32 * 1.32).sqrt());
+    let notch = 1.2 * strip(1.5, 1.32, 0.18)
+        + integral(3.7, side, |z| strip(r_out(z), 1.32, 0.18))
+        + integral(side, round_z(1.32), |z| strip(r_out(z), 1.32, 0.18));
+    let part = PI * 2.25 * 4.0 - corner - notch;
+    let t: f64 = 0.15;
+    let hollow = PI * 1.35 * 1.35 * 3.55
+        + PI * (1.44 * t + 0.6 * PI * t * t + 2.0 * t * t * t / 3.0)
+        + PI * 1.44 * t;
+    // the ring's radius passes |(0.33, 1.17)| where the side walls' insets leave it
+    let r_in = |z: f64| 1.2 + (t * t - (z - 3.7) * (z - 3.7)).max(0.0).sqrt();
+    let ring_side = 3.7 + (t * t - ((0.33_f64 * 0.33 + 1.17 * 1.17).sqrt() - 1.2).powi(2)).sqrt();
+    let sliver = strip(1.2, 1.17, 0.33) * t;
+    let back = 1.35 * strip(1.35, 1.17, 0.33)
+        + integral(3.7, ring_side, |z| strip(r_in(z), 1.17, 0.33))
+        + integral(ring_side, 3.85, |z| strip(r_in(z), 1.17, 0.33))
+        + sliver;
+    let hand = part - hollow + back;
+    assert!((part - 28.011_759_006_7).abs() < 1e-8, "{part}");
+    assert!((hand - 6.351_721_861_5).abs() < 1e-8, "{hand}");
+    assert!((sliver - 0.001_603_918_0).abs() < 1e-9, "{sliver}");
+
+    let b = turned_cylinder([0.0, 0.0, 0.0], 1.5, 4.0);
+    let edge = edge_at(&b, [0.0, -1.5, 4.0]);
+    blend(&b, Blend::Round, &[edge], &[0.3], &[], Corners::Filled).unwrap();
+    let cut = make_box([-0.18, 1.32, 2.5], [0.36, 0.36, 1.5]).unwrap();
+    let b = crate::boolean::boolean(b, cut, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert!(rel(volume(&b), part) < 1e-9, "part {}", volume(&b));
+    let o = order(&b);
+    let top = face(&b, &o, |bx| {
+        (bx.min().z - 4.0).abs() < 1e-9 && (bx.max().z - 4.0).abs() < 1e-9
+    });
+    shell(&b, &o, &[top], -t).unwrap_or_else(|e| panic!("{e:?}"));
+    b.check_solid().unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let got = volume(&b);
+    let slack = 1e-8 * hand;
+    assert!(
+        got > hand - sliver - slack && got < hand + slack,
+        "{got} not within {} ..= {hand}",
+        hand - sliver
+    );
+}
+
 /// The box 0 <= x <= 20, 0 <= y <= 10, 0 <= z <= 10, its top split at x = 10 into two faces on
 /// one plane, shelled 1 inward open at the left half. The right half is the open face's
 /// neighbour on its plane, its normal the open face's, and its edge with the front face lies
