@@ -763,6 +763,63 @@ fn triad_drag_ends_where_the_button_was_released() {
     assert_eq!(value(&h), "20 mm", "the drag ends where the button was released");
 }
 
+/// Only the primary button drags the triad (owner, 12-04: a right click on a handle must never
+/// move it). A right click, a right drag and a middle drag on its X arrow leave the move at zero;
+/// the middle drag pans the view instead. A left drag after them still moves it.
+#[test]
+fn only_the_primary_button_drags_the_triad() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 30, "height": 10})).unwrap();
+    h.app.start("solid.move");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    }
+    h.frames(3);
+    let pos = |p: [f64; 2]| egui::pos2(p[0] as f32, p[1] as f32);
+    let press = |button, p: [f64; 2], pressed: bool| egui::Event::PointerButton { pos: pos(p), button, pressed, modifiers: Default::default() };
+    let value = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Move { x, .. } => x.clone(),
+        other => panic!("not a move: {other:?}"),
+    };
+    let start = value(&h);
+    // A right click on the arrow, press and release in place.
+    let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+    h.frame_with(vec![egui::Event::PointerMoved(pos(grip))]);
+    h.frame_with(vec![press(egui::PointerButton::Secondary, grip, true)]);
+    h.frame_with(vec![press(egui::PointerButton::Secondary, grip, false)]);
+    h.frames(2);
+    assert_eq!(value(&h), start, "a right click moved the triad");
+    h.app.viewport.context_menu = None;
+    h.frames(2);
+    for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+        let cam = h.app.cam;
+        let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+        let to = h.at(&json!({"gizmo": "x", "by": [20.0, 0.0, 0.0]})).unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(pos(grip))]);
+        h.frame_with(vec![press(button, grip, true)]);
+        for k in 1..=8 {
+            let t = k as f64 / 8.0;
+            h.frame_with(vec![egui::Event::PointerMoved(pos([grip[0] + (to[0] - grip[0]) * t, grip[1] + (to[1] - grip[1]) * t]))]);
+        }
+        assert_eq!(value(&h), start, "{button:?} drag moved the triad");
+        h.frame_with(vec![press(button, to, false)]);
+        h.frames(2);
+        assert_eq!(value(&h), start, "{button:?} drag moved the triad on release");
+        h.app.viewport.context_menu = None;
+        if button == egui::PointerButton::Middle {
+            assert_ne!(h.app.cam, cam, "the middle drag pans the view");
+        }
+    }
+    let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+    let to = h.at(&json!({"gizmo": "x", "by": [20.0, 0.0, 0.0]})).unwrap();
+    h.frame_with(vec![egui::Event::PointerMoved(pos(grip))]);
+    h.frame_with(vec![press(egui::PointerButton::Primary, grip, true)]);
+    h.frame_with(vec![egui::Event::PointerMoved(pos(to))]);
+    h.frame_with(vec![press(egui::PointerButton::Primary, to, false)]);
+    assert_eq!(value(&h), "20 mm", "a left drag still moves it");
+}
+
 /// On a GPU a Move's bodies are a layer: a step of the triad's drag changes its motion alone, and
 /// the scenes go to the renderer once. Building and uploading every moved triangle again at each
 /// step, with the ghost of where the bodies were, took a large assembly to ten frames a second.
