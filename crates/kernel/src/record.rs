@@ -13,29 +13,29 @@ use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, edge_faces};
 
 /// A face made from all of profile segments `numbers` (in any order, repeats allowed).
-pub(crate) fn profile<'a>(numbers: impl IntoIterator<Item = &'a usize>) -> FaceProv {
+pub fn profile<'a>(numbers: impl IntoIterator<Item = &'a usize>) -> FaceProv {
     let numbers: BTreeSet<usize> = numbers.into_iter().copied().collect();
     generated(numbers.into_iter().map(|segment| FaceOrigin::Profile { segment }).collect())
 }
 
 /// A face of operand `operand` and how this one relates to it.
-pub(crate) fn from_face(operand: usize, face: usize, change: Change) -> FaceProv {
+pub fn from_face(operand: usize, face: usize, change: Change) -> FaceProv {
     FaceProv { origins: vec![FaceOrigin::Face { operand, face }], change }
 }
 
 /// Every face of the one operand (with `count` faces) but `except`, kept as it is, in order:
 /// the faces a builder carries over unchanged when it rebuilds a body around one face.
-pub(crate) fn kept_except(count: usize, except: usize) -> impl Iterator<Item = FaceProv> {
+pub fn kept_except(count: usize, except: usize) -> impl Iterator<Item = FaceProv> {
     (0..count).filter(move |i| *i != except).map(|i| from_face(0, i, Change::Kept))
 }
 
 /// A start (`end == false`) or end cap.
-pub(crate) fn cap(end: bool) -> FaceProv {
+pub fn cap(end: bool) -> FaceProv {
     generated(vec![FaceOrigin::Cap { end }])
 }
 
 /// A face new to the operation, made from `origins`.
-pub(crate) fn generated(origins: Vec<FaceOrigin>) -> FaceProv {
+pub fn generated(origins: Vec<FaceOrigin>) -> FaceProv {
     FaceProv { origins, change: Change::Generated }
 }
 
@@ -72,6 +72,25 @@ pub(crate) fn from_ops_edit(result: &Brep, edit: solidcore_ops::history::History
         .collect();
     let edges: Vec<_> = edit.edges.into_iter().map(|e| pieces_of(0, e)).collect();
     of_faces(result, 1, faces, &edges)
+}
+
+/// Build a [`Body`] from `record` carrying the exact history of a SolidCore single-operand edit
+/// (`edit`, relative to `operand`), marking any single-parent faces in `retrimmed` as modified
+/// and propagating `operand`'s construction face sources through the history.
+pub(crate) fn body_from_ops_edit(
+    record: Brep,
+    edit: solidcore_ops::history::History,
+    retrimmed: &BTreeSet<usize>,
+    operand: &Body,
+) -> crate::Result<Body> {
+    use crate::history::BodyHistory as _;
+
+    let history = from_ops_edit(&record, edit, retrimmed);
+    let sources = operand.face_sources().map(|_| std::sync::Arc::new(history.face_sources(&[operand])));
+    Ok(Body::from_record(record)?
+        .with_history_counts(history, &counts(&[operand]))?
+        .with_face_sources(sources)
+        .inherit_regularization_protection(operand))
 }
 
 /// The origins of a result edge that is (a piece of, or the moved) edges `edges` of operand

@@ -439,7 +439,7 @@ fn boolean_sources_name_no_smlib_symbol_in_a_string() {
     }
     let mut found = Vec::new();
     visit(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/boolean"),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../solidcore-kernel/src/boolean"),
         &mut found,
     );
     assert!(found.is_empty(), "{found:#?}");

@@ -891,6 +891,35 @@ fn panel_profiles_keep_current_placement_without_named_library_or_recovery() {
 }
 
 #[test]
+fn panel_profiles_save_other_settings_when_layout_contains_recovery_data() {
+    use commands::LayoutCatalogue as _;
+
+    let app = remembered_preference_fixture();
+    let runtime = app.panel_runtime.as_ref().unwrap();
+    let registry = runtime.runtime().layout().registry();
+    let mut record = runtime.preference_record().unwrap();
+    let mut catalogue = commands::InMemoryCatalogue::from_snapshot(&record.catalogue, registry).unwrap();
+    let envelope = context_envelope_with_dormant_priority(runtime.runtime().layout().layout().clone());
+    catalogue.remember(&envelope, None, registry).unwrap();
+    record.catalogue = catalogue.state().export().unwrap();
+
+    let mut app = start_with_saved_layouts(&record.value());
+    let before = preferences_value(&app);
+    let current = app.panel_runtime.as_ref().unwrap().current_preference_envelope().unwrap();
+    assert!(!current.quarantine.is_empty(), "the recovered layout is not portable");
+    assert!(profile_value(&app).is_none());
+    for scale in [1.0, 1.5] {
+        app.preferences.ui_scale = scale;
+        app.run("settings.profile.save", serde_json::json!({"name":"Laptop"})).unwrap();
+        let saved = app.run("settings.profile.export", serde_json::json!({"name":"Laptop"})).unwrap();
+        assert!(saved["profile"].get("panel_layout").is_none());
+        assert_eq!(saved["profile"]["preferences"]["ui_scale"], scale);
+        assert_eq!(preferences_value(&app), before, "saving a profile leaves the machine layout intact");
+    }
+    assert!(validate_profile_value(&serde_json::Value::Null).is_err());
+}
+
+#[test]
 fn panel_profiles_restore_each_workspace_and_selection_without_changing_the_machine_library() {
     let mut app = remembered_preference_fixture();
     let first = app.panel_runtime().unwrap().layout().layout().workspace.clone();
@@ -14379,6 +14408,7 @@ fn plugin_table_snapshot() -> solidcraft_engine::plugin::PanelSnapshot {
             id: "tools".into(),
             title: "Tool library".into(),
             zones: vec![DockZone::Bottom],
+            initially_visible: true,
             layout: solidcraft_engine::plugin::ui::Layout {
                 root: 0,
                 nodes: vec![Node {
@@ -14512,6 +14542,82 @@ fn plugin_panel_toolbar_button_receives_selected_table_row() {
             ("edit".into(), UiEvent { panel: "tools".into(), event: EventKind::Press, path: "edit".into(), row: Some("tool-0".into()), value: None }),
         ]
     );
+}
+
+#[test]
+fn plugin_panel_button_after_a_long_table_stays_in_the_panel_as_it_resizes() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.data = PanelData::default();
+    let updates: Vec<_> = (0..80)
+        .flat_map(|row| {
+            [
+                Datum { path: format!("/tools/{row}/id"), value: UiValue::Text(format!("tool-{row}")) },
+                Datum { path: format!("/tools/{row}/name"), value: UiValue::Text(format!("Cutter {row}")) },
+            ]
+        })
+        .collect();
+    panel.data.set_data(&updates).unwrap();
+    panel.data.merge_frame();
+    let table = Node {
+        widget: Widget::Table(TableSpec {
+            bind: "/tools".into(),
+            row_id: "id".into(),
+            columns: vec![Column { key: "name".into(), label: "Tool".into(), unit: None }],
+            select: SelectionMode::Single,
+            on_select: None,
+            on_edit: None,
+        }),
+    };
+    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into() }) };
+    // The issue's layouts (#26057): the button after the table in a group, and below it in a vertical split.
+    let layouts = [
+        vec![Node { widget: Widget::Group(vec![1, 2]) }, table.clone(), apply.clone()],
+        vec![Node { widget: Widget::Split(SplitSpec { vertical: true, first: 1, second: 2 }) }, table, apply],
+    ];
+    for nodes in layouts {
+        panel.panel.layout = Layout { root: 0, nodes };
+        let ctx = crate::fonts::test_context();
+        let mut actions = Vec::new();
+        let mut time = 0.0;
+        for height in [510.0, 300.0, 200.0] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, height));
+            let mut frame = |events: Vec<egui::Event>| {
+                time += 1.0 / 60.0;
+                crate::scenario::clear_handles();
+                let input = egui::RawInput { screen_rect: Some(screen), events, time: Some(time), ..Default::default() };
+                crate::test_support::frame(&ctx, input, |ui| super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0))
+            };
+            frame(Vec::new());
+            let button = crate::scenario::rect_of("plugin-panel:machining:tools:button:apply").unwrap();
+            assert!(screen.contains_rect(button), "at {height} the button after 80 rows is in the panel: {button:?}");
+            // Over the table's rows, just above the button: a row's own rect can sit under the header.
+            frame(vec![
+                egui::Event::PointerMoved(egui::pos2(screen.center().x, button.top() - 40.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -5_000.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                },
+            ]);
+            for _ in 0..120 {
+                frame(Vec::new());
+            }
+            let last = crate::scenario::rect_of("plugin-panel:machining:tools:row:tool-79").unwrap_or_else(|| {
+                panic!("at {height} the last row scrolls into view: {:?}", crate::scenario::rects("plugin-panel:machining:tools:"))
+            });
+            let button = crate::scenario::rect_of("plugin-panel:machining:tools:button:apply").unwrap();
+            assert!(
+                last.bottom() <= button.top() && screen.contains_rect(button),
+                "at {height} the last row {last:?} sits above the button {button:?}"
+            );
+            frame(crate::test_support::pointer(button.center(), true));
+            frame(crate::test_support::pointer(button.center(), false));
+        }
+        assert_eq!(actions.iter().filter(|(entry, event)| entry == "apply" && event.event == EventKind::Press).count(), 3, "{actions:?}");
+    }
 }
 
 #[test]
@@ -14699,6 +14805,23 @@ fn plugin_panels_visibility_requests_are_scoped_to_the_document() {
         !h.app.panel_runtime().unwrap().layout().layout().instance(&instance).unwrap().requested_open,
         "reopening the same document has independent request counters"
     );
+}
+
+#[test]
+fn plugin_panels_declared_hidden_stay_out_of_the_dock_until_the_plugin_shows_them() {
+    let mut h = plugin_panel_harness();
+    let mut panel = plugin_table_snapshot();
+    panel.panel.initially_visible = false;
+    panel.visible = false;
+    let instance = InstanceId(super::plugin::registration(&panel).unwrap().kind.0);
+    install_plugin_panel(&mut h.app, panel);
+    h.frames(3);
+    assert!(h.app.panel_runtime().unwrap().layout().layout().instance(&instance).is_err(), "a hidden panel is not docked at start-up");
+    let package = h.app.session.plugin_state.panels.get_mut("machining").unwrap();
+    package.visible.insert("tools".into(), true);
+    package.visibility_revision.insert("tools".into(), 1);
+    h.frames(2);
+    assert!(h.app.panel_runtime().unwrap().layout().layout().instance(&instance).unwrap().requested_open, "show-panel(true) docks it");
 }
 
 #[test]
@@ -15086,6 +15209,7 @@ fn production_assistant_actions_use_the_existing_confirmation_and_close_retains_
         image: false,
         context: Default::default(),
         files: Vec::new(),
+        quotes: Vec::new(),
     });
     let pending = h.app.agent_chat.pending.clone();
     let state = h.app.agent_chat.state();

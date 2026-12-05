@@ -6,7 +6,7 @@
 //! A part used twice is two bodies, at its two placements: the second a copy of the first
 //! ([`RecordBody::copy_of`]), so the design knows them as one part and the record is kept once. A body no occurrence reaches stays where
 //! it is, under a root named after the file. An occurrence that mirrors or scales is left out with
-//! the reason, as a body whose own placement does is ([`solidcraft_kernel::read_cadir`]), and so are the bodies
+//! the reason, as a body whose own placement does is ([`solidcore_cadir::read_bodies`]), and so are the bodies
 //! of its part and of everything under it: they do not come in where the file defines them.
 
 use std::collections::{HashMap, HashSet};
@@ -80,6 +80,7 @@ pub(crate) fn placed(
         let mut node = StepNode {
             name: product.to_string(),
             transform: IDENTITY,
+            metadata: Default::default(),
             bodies: Vec::new(),
             items: Vec::new(),
             left_out: Vec::new(),
@@ -164,8 +165,15 @@ impl Walk<'_, '_> {
             _ => None,
         };
         let name = definition.map_or_else(|| o.name.as_deref().unwrap_or_default().trim().to_string(), product_name);
-        let mut node =
-            StepNode { name: name.clone(), transform: IDENTITY, bodies: Vec::new(), items: Vec::new(), left_out: Vec::new(), children: Vec::new() };
+        let mut node = StepNode {
+            name: name.clone(),
+            transform: IDENTITY,
+            metadata: Default::default(),
+            bodies: Vec::new(),
+            items: Vec::new(),
+            left_out: Vec::new(),
+            children: Vec::new(),
+        };
         let label = if name.is_empty() { o.id.as_str().to_string() } else { name.clone() };
         if depth > IMPORT_MAX_DEPTH || stack.iter().any(|s| s == o.id.as_str()) {
             self.warnings.push("assembly nested too deeply or recursive: some components were left out".into());

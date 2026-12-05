@@ -467,11 +467,11 @@ fn trial(
         if map.is_empty() || !text.contains(':') || text.len() > 64 * 1024 {
             return None;
         }
-        // Only a name the map moves: anything else is left as it was written.
-        if solidcraft_doc::remap_topology(text, &none, &none_bodies) != text {
-            return None;
-        }
-        solidcraft_doc::remap_topology_faces(text, &none, &none_bodies, &map).ok().filter(|new| new != text)
+        // Only a name the map moves: an order-only canonicalization from `remap_topology` must
+        // neither rewrite untouched strings nor block rewriting an unsorted legacy edge name.
+        let baseline = solidcraft_doc::remap_topology(text, &none, &none_bodies);
+        let mapped = solidcraft_doc::remap_topology_faces(text, &none, &none_bodies, &map).ok()?;
+        (mapped != baseline).then_some(mapped)
     };
     // Features before the base still find the faces the features kept before them made.
     let at = doc.feature_index(base).unwrap_or(usize::MAX);

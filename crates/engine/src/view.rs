@@ -9,7 +9,7 @@ use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_color::AnalysisColors;
 use solidcraft_geom::Aabb3;
 use solidcraft_sketch::{CurveKind, Sketch};
-use solidcraft_viewport::{Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh};
+use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh};
 
 /// The grid's spacing and reach for a view, shared with the other apps that draw a grid.
 pub use solidcraft_viewport::grid::{grid_ext, grid_step};
@@ -17,6 +17,101 @@ pub use solidcraft_viewport::grid::{grid_ext, grid_step};
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
 use crate::{EngineError, Result, SectionPlane, Sel, Session};
+
+/// The automatic build plate for the visible model in one build direction.
+pub(crate) struct OverhangPlate {
+    world: std::sync::Weak<solidcraft_doc::ModelState>,
+    direction: Vec3,
+    hidden_bodies: Vec<String>,
+    hidden_occurrences: Vec<Vec<u64>>,
+    hidden_folders: Vec<String>,
+    opacity: Arc<solidcraft_doc::display_opacity::DisplayOpacity>,
+    active_sketch: Option<u64>,
+    model_revision: u64,
+    level: Option<f64>,
+}
+
+impl Session {
+    /// The requested surface shading with the current geometry it needs.
+    pub fn analysis_mode(&self) -> Option<AnalysisMode> {
+        let mode = self.analysis?.mode();
+        let AnalysisMode::Overhang { direction, angle, .. } = mode else { return Some(mode) };
+        Some(AnalysisMode::Overhang { direction, angle, plate_level: self.overhang_plate_level(direction) })
+    }
+
+    pub(crate) fn overhang_body_visible(&self, b: &solidcraft_doc::ModelBody) -> bool {
+        self.body_visible(&b.name) && self.display_opacity(&b.name) > 0.0 && (b.body.is_mesh() || b.body.face_count() > 0)
+    }
+
+    pub(crate) fn overhang_plate_level(&self, direction: Vec3) -> Option<f64> {
+        let world = self.world_state().ok()?;
+        let key = Arc::downgrade(&world);
+        let model_revision = self.model_revision();
+        let visibility = &self.visibility;
+        if let Ok(slot) = self.overhang_plate.lock()
+            && let Some(plate) = slot.as_ref()
+            && plate.world.ptr_eq(&key)
+            && plate.direction == direction
+            && plate.hidden_bodies == visibility.hidden_bodies
+            && plate.hidden_occurrences == visibility.hidden_occurrences
+            && plate.hidden_folders == visibility.hidden_folders
+            && Arc::ptr_eq(&plate.opacity, &visibility.opacity)
+            && plate.active_sketch == self.active_sketch
+            && plate.model_revision == model_revision
+        {
+            return plate.level;
+        }
+
+        let visible = world.bodies.iter().filter(|b| self.overhang_body_visible(b)).map(|b| &b.body);
+        let level = overhang_plate_for_bodies(visible, direction);
+        if let Ok(mut slot) = self.overhang_plate.lock() {
+            *slot = Some(OverhangPlate {
+                world: key,
+                direction,
+                hidden_bodies: visibility.hidden_bodies.clone(),
+                hidden_occurrences: visibility.hidden_occurrences.clone(),
+                hidden_folders: visibility.hidden_folders.clone(),
+                opacity: visibility.opacity.clone(),
+                active_sketch: self.active_sketch,
+                model_revision,
+                level,
+            });
+        }
+        level
+    }
+}
+
+/// The lowest point of the supplied bodies along a unit build direction.
+pub(crate) fn overhang_plate_for_bodies<'a>(bodies: impl Iterator<Item = &'a solidcraft_kernel::Body>, direction: Vec3) -> Option<f64> {
+    let axis = (direction.x, direction.y, direction.z);
+    let onto_z = match axis {
+        (1.0 | -1.0, 0.0, 0.0) | (0.0, 1.0 | -1.0, 0.0) | (0.0, 0.0, 1.0 | -1.0) => None,
+        _ => {
+            // Use the tight box in the build frame: projecting the corners of the world
+            // box would place the plate too low for a curved body or an oblique direction.
+            let Plane { x, y, .. } = Plane::from_normal(Vec3::ZERO, direction)?;
+            Some([[x.x, y.x, direction.x, 0.0], [x.y, y.y, direction.y, 0.0], [x.z, y.z, direction.z, 0.0], [0.0, 0.0, 0.0, 1.0]])
+        }
+    };
+    let mut level = f64::INFINITY;
+    for body in bodies {
+        let low = if let Some(onto_z) = onto_z {
+            solidcraft_kernel::transform_matrix(body, onto_z).ok()?.exact_bounds().ok()?.min.z
+        } else {
+            let bounds = body.exact_bounds().ok()?;
+            match axis {
+                (1.0, 0.0, 0.0) => bounds.min.x,
+                (-1.0, 0.0, 0.0) => -bounds.max.x,
+                (0.0, 1.0, 0.0) => bounds.min.y,
+                (0.0, -1.0, 0.0) => -bounds.max.y,
+                (0.0, 0.0, -1.0) => -bounds.max.z,
+                _ => bounds.min.z,
+            }
+        };
+        level = level.min(low);
+    }
+    level.is_finite().then_some(level)
+}
 
 /// Colours (shared with the GPU viewport).
 pub mod colors {
@@ -37,6 +132,8 @@ pub mod colors {
     pub const SKETCH_PROJECTED: Rgb = Rgb(150, 60, 190);
     /// Linked geometry whose reference was lost.
     pub const SKETCH_LOST: Rgb = Rgb(200, 60, 90);
+    /// The curves of a sketch group and its axis, while the group is not fully constrained.
+    pub const SKETCH_GROUP: Rgb = Rgb(0, 80, 95);
     pub const PROFILE: Rgb = Rgb(255, 196, 120);
     pub const GRID: Rgb = Rgb(196, 202, 212);
     pub const GRID_MAJOR: Rgb = Rgb(170, 178, 190);
@@ -69,7 +166,7 @@ pub struct Palette {
     pub body: Rgb,
     pub body_selected: Rgb,
     /// Sketch curves: under-constrained, fully constrained (in the active sketch), in a finished
-    /// sketch, fixed, projected, with a lost link, construction, centerline.
+    /// sketch, fixed, projected, with a lost link, construction, centerline, a group's.
     pub sketch: Rgb,
     pub sketch_fixed: Rgb,
     pub sketch_done: Rgb,
@@ -78,6 +175,7 @@ pub struct Palette {
     pub sketch_lost: Rgb,
     pub sketch_construction: Rgb,
     pub sketch_centerline: Rgb,
+    pub sketch_group: Rgb,
     /// The origin axes: X, Y, Z.
     pub axes: [Rgb; 3],
     /// What the section cap is tinted toward.
@@ -108,6 +206,7 @@ impl Palette {
         sketch_lost: colors::SKETCH_LOST,
         sketch_construction: colors::SKETCH_CONSTRUCTION,
         sketch_centerline: colors::SKETCH_CENTERLINE,
+        sketch_group: colors::SKETCH_GROUP,
         axes: [colors::AXIS_X, colors::AXIS_Y, colors::AXIS_Z],
         cap: colors::SECTION_CAP,
         hatch: solidcraft_viewport::SECTION_HATCH,
@@ -753,21 +852,34 @@ fn sketch_lines_in(
     p: &Palette,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
     let mut out = Vec::new();
+    let in_group: std::collections::HashSet<&str> =
+        sk.groups.iter().flat_map(|b| b.curves.iter().chain(std::iter::once(&b.axis))).map(String::as_str).collect();
+    // While a group is open for editing its contents, they take the group's colour and the rest
+    // of the sketch the colour of a sketch not being edited.
+    let open = if active { sk.open_contents().map(|(_, curves)| curves) } else { None };
     for (i, c) in sk.curves.iter().enumerate() {
         if !sketch_curve_visible(sk, i) {
             continue;
         }
+        let determined_now = determined.get(i).copied().unwrap_or(false);
+        let opened = open.as_ref().map(|inside| inside.get(i).copied().unwrap_or(false));
         let col = if c.link.is_some() && !sk.is_text_curve(i) {
             if sk.is_lost_curve(i) { p.sketch_lost } else { p.sketch_projected }
         } else if c.fixed {
             p.sketch_locked
+        } else if opened == Some(true) {
+            p.sketch_group
+        } else if opened == Some(false) {
+            p.sketch_done
+        } else if active && !determined_now && in_group.contains(c.id.as_str()) {
+            p.sketch_group
         } else if c.centerline {
             p.sketch_centerline
         } else if c.construction {
             if active && determined.get(i).copied().unwrap_or(false) { p.sketch_fixed } else { p.sketch_construction }
         } else if !active {
             p.sketch_done
-        } else if determined.get(i).copied().unwrap_or(false) {
+        } else if determined_now {
             p.sketch_fixed
         } else {
             p.sketch
@@ -930,10 +1042,11 @@ pub fn component_color(s: &Session, component: u64) -> Option<[u8; 3]> {
 /// The scene for a headless render, cut by the session's section. A model that cannot be placed
 /// is the error.
 pub fn scene(s: &Session, cam: &Camera) -> Result<Scene> {
-    scene_with_section(s, cam, &s.section)
+    scene_with_section(s, cam, &s.section_cuts())
 }
 
-/// The scene for a headless render, cut by `section` (its planes) instead of the session's:
+/// The scene for a headless render, cut by `section` (its cuts, a slice as its two walls:
+/// [`crate::section_cuts`]) instead of the session's:
 /// the app passes the cut its viewport shows (an open Section Analysis dialog's preview, a
 /// sketch's Slice), so model renders match the window.
 pub fn scene_with_section(s: &Session, cam: &Camera, section: &[SectionPlane]) -> Result<Scene> {
@@ -980,7 +1093,7 @@ pub fn scene_with_guides(s: &Session, cam: &Camera, section: &[SectionPlane], gu
 /// Callers can use the same pixel sampler as a GPU viewport without changing the
 /// body, grid, appearance, section or sketch styling policies of [`scene`].
 pub fn scene_with_sketch_sampler(s: &Session, cam: &Camera, sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>) -> Result<Scene> {
-    scene_with_section_and_sketch_sampler(s, cam, &s.section, sampler)
+    scene_with_section_and_sketch_sampler(s, cam, &s.section_cuts(), sampler)
 }
 
 /// A headless scene with an explicit section and supplied sketch display paths.
@@ -1077,7 +1190,7 @@ fn build_scene(
         cap: Some(p.cap),
         plain_cap: !s.section_hatch,
         part_hatch: Some([p.cap, p.hatch[0], p.hatch[1]]),
-        analysis: s.analysis.map(|a| SceneAnalysis { mode: a.mode(), colors: p.analysis }),
+        analysis: s.analysis_mode().map(|mode| SceneAnalysis { mode, colors: p.analysis }),
         ..Default::default()
     };
     let b = bounds(s)?;
@@ -1242,7 +1355,11 @@ fn build_scene(
             shown,
             closed: body.is_closed(),
             hatch: Default::default(),
-            values: None,
+            // A Thickness analysis's values, measured at this mesh's positions.
+            values: matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
+                .then(|| s.thickness_map(body))
+                .filter(|m| m.skipped.is_none() && Arc::ptr_eq(&m.mesh, &mesh))
+                .map(|m| m.values.clone()),
             motion_slot,
         });
         let at = sc.meshes.len() - 1;
@@ -1999,6 +2116,16 @@ mod tests {
         s.analysis = Some(crate::SurfaceAnalysis::Curvature { radius: 5.0 });
         let a = scene(&s, &cam).unwrap().analysis.unwrap();
         assert_eq!((a.mode, a.colors), (solidcraft_viewport::AnalysisMode::Curvature { radius: 5.0 }, Palette::DEFAULT.analysis));
+        assert!(scene(&s, &cam).unwrap().meshes.iter().all(|m| m.values.is_none()));
+        // A Thickness analysis gives each body the thicknesses measured at its mesh's positions,
+        // negated, which the picture colours by.
+        s.execute("inspect.thickness", &json!({"min": 25})).unwrap();
+        let sc = scene(&s, &cam).unwrap();
+        assert_eq!(sc.analysis.unwrap().mode, solidcraft_viewport::AnalysisMode::Values { low: -50.0, high: -25.0 });
+        let m = &sc.meshes[0];
+        let values = m.values.as_ref().expect("thickness values");
+        assert_eq!(values.len(), m.mesh.positions.len());
+        assert!(values.iter().all(|v| [-20.0, -30.0, -40.0].iter().any(|t| (v - t).abs() < 1e-4)), "{values:?}");
     }
 
     /// The CPU rasterizer (the last tier of headless pictures, `SOLIDCRAFT_GPU=cpu` or no adapter

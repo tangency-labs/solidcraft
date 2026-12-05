@@ -46,7 +46,7 @@ pub(super) fn remembered_view(ctx: &egui::Context) -> View {
 }
 
 pub(super) fn named(r: &Row) -> bool {
-    r.source == "user" || !auto_name(&r.name)
+    r.unnamed.is_none() && (r.source == "user" || !auto_name(&r.name))
 }
 
 fn auto_name(name: &str) -> bool {
@@ -434,6 +434,7 @@ pub(super) fn renamed(app: &SolveApp, d: &mut ParamsDialog, old: &str, new: &str
     d.redesign.selected.insert(new.to_owned());
     d.redesign.naming = None;
     d.redesign.view = View::Named;
+    let old = if is_unnamed_key(old) { tr!("parameters.redesign.unnamed_driven") } else { old };
     d.redesign.toast = Some((app.session.revision, tr!("parameters.redesign.promoted", old = old, name = new)));
 }
 
@@ -809,7 +810,8 @@ fn name_prefix(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sele
             d.error = Some(tr!("parameters.redesign.invalid_name").to_owned());
             return;
         }
-        let targets: Vec<_> = selected.iter().map(|r| (r.name.clone(), format!("{}{}", d.redesign.prefix, r.name))).collect();
+        let targets: Vec<_> =
+            selected.iter().filter(|r| r.unnamed.is_none()).map(|r| (r.name.clone(), format!("{}{}", d.redesign.prefix, r.name))).collect();
         let validation = targets.iter().try_for_each(|(old, new)| validate_name(app, old, new, false));
         d.error = validation.err();
         if d.error.is_none() {
@@ -889,8 +891,8 @@ fn compact(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[R
             ui_kit::text(ui, &r.comment, ui_kit::Text::Hint("key_comment"));
             if r.read_only {
                 let shown = show_value(r);
-                let response = ui_kit::text(ui, &shown, ui_kit::Text::Value(&format!("key_value:{}", r.name), r.error.is_some()))
-                    .backing_on_hover_text(&r.expression);
+                let tip = if r.expression.is_empty() || r.expression == shown { shown.clone() } else { format!("{shown}\n{}", r.expression) };
+                let response = ui_kit::value_cell_with_tooltip(ui, &shown, &format!("key_value:{}", r.name), r.error.is_some(), &tip);
                 crate::scenario::publish_target(&format!("params:key:{}", r.name), response.rect);
                 return;
             }
