@@ -1957,6 +1957,71 @@ fn a_thin_wide_cavity_close_to_its_box_stays_a_cavity() {
 }
 
 #[test]
+fn a_flat_shell_placed_only_by_a_nudge_is_placed() {
+    // A review case on #26759: the thin wide cavity above is placed by a facet centre, so it
+    // never reaches the nudge, and its cap is not tested there. Here nothing else places the
+    // shell. The L-shaped prism of the tests above, and in its notch, outside its material, a
+    // flat tetrahedron 6 mm wide and under 2 µm thick, given looking in. Each corner lies on a
+    // wall of the notch (x = 4 or y = 4), where it reads neither in nor out, and no facet
+    // centre lies in its facet's plane once rounded, so each goes unread. Only a centre nudged
+    // into the tetrahedron's own material places it: outside the prism, so it is turned out.
+    // Without the cap, the nudge (a millionth of a facet's size, about 3 µm) leaves the
+    // tetrahedron, its own winding number rejects every probe, nothing places it, and it keeps
+    // the way it was given, looking in.
+    let outline = [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 4.0],
+        [4.0, 4.0],
+        [4.0, 10.0],
+        [0.0, 10.0],
+    ];
+    let mut points: Vec<V3> = outline.iter().map(|p| [p[0], p[1], 0.0]).collect();
+    points.extend(outline.iter().map(|p| [p[0], p[1], 10.0]));
+    let mut prism = Vec::new();
+    for i in 1..5u32 {
+        prism.push([0, i + 1, i]);
+        prism.push([6, 6 + i, 6 + i + 1]);
+    }
+    for i in 0..6u32 {
+        let j = (i + 1) % 6;
+        prism.push([i, j, 6 + j]);
+        prism.push([i, 6 + j, 6 + i]);
+    }
+    let base = points.len() as u32;
+    points.extend([
+        [4.0, 5.0, 5.0],
+        [9.0, 4.0, 5.000_000_3],
+        [4.0, 9.5, 5.000_000_7],
+        [7.0, 4.0, 5.000_001_9],
+    ]);
+    let mut out: Vec<Tri> = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]
+        .map(|t: Tri| t.map(|c| c + base))
+        .to_vec();
+    if volume(&points, &out) < 0.0 {
+        for t in &mut out {
+            t.swap(1, 2);
+        }
+    }
+    for t in &out {
+        let [a, b, c] = t.map(|i| points[i as usize]);
+        let centre = [0, 1, 2].map(|k| (a[k] + b[k] + c[k]) / 3.0);
+        assert_ne!(side_of_plane(&points, *t, centre), Some(0), "{t:?}");
+    }
+    let mut given = prism.clone();
+    given.extend(out.iter().map(|t| [t[0], t[2], t[1]]));
+    let mut expected = prism.clone();
+    expected.extend(&out);
+    let mut tris = given.clone();
+    by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+    assert_eq!(
+        windings(&tris),
+        windings(&expected),
+        "the prism looks out and the flat tetrahedron in its notch is turned out"
+    );
+}
+
+#[test]
 fn a_cavity_given_with_doubled_facets_keeps_the_way_most_copies_run() {
     // #26138's hollow box, each facet of its inner box given three times: twice looking in and
     // once looking out, and then twice looking out and once, last, looking in. The copies most
