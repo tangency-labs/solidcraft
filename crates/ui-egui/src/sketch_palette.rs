@@ -3,7 +3,8 @@
 //! buttons, or for Canvas and Decal whether the placed image follows a frame in the sketch. Options: the line type of the selected curves (normal, construction, centerline),
 //! Look At, and the display toggles kept with the sketch (grid, snap, slice, profiles, points,
 //! dimensions, constraints, projected geometry, construction geometry, 3D sketch); the sketch's
-//! degrees of freedom. Finish Sketch sits at the bottom, beside the ribbon's Exit group. Toggles run `sketch.options`, line types
+//! degrees of freedom. Finish Sketch sits at the bottom unless a pen has been detected; then
+//! Done leaves the running tool, and Finish Sketch stays on the ribbon. Toggles run `sketch.options`, line types
 //! `sketch.construction` / `sketch.centerline`.
 //!
 //! The line type is also a drawing mode: with nothing selected, Construction (or X) makes what
@@ -506,6 +507,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             ss.ends.untied.len(),
         )
     };
+    let is_fully_constrained = remaining == 0 && solved && geometry;
     let status = constraint_status(remaining, solved, geometry);
     let fraction = constrained_fraction(remaining, total, solved && geometry);
     let option_label = |label: &'static str| {
@@ -541,6 +543,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut construction = false;
     let mut look = false;
     let mut finish = false;
+    let mut finish_tool = false;
+    let pen_footer = app.pen_seen;
+    let tool_out = app.tool.is_some();
     let mut cancel = false;
     let mut slice_changed = false;
     let mut tie = false;
@@ -591,7 +596,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             close_group = button.clicked();
             ui.separator();
         }
-        let status_label = crate::ui_kit::text(ui, &status, crate::ui_kit::Text::Report("sketch_constraints", !solved));
+        let report_style = if is_fully_constrained {
+            crate::ui_kit::Text::SuccessReport("sketch_constraints")
+        } else {
+            crate::ui_kit::Text::Report("sketch_constraints", !solved)
+        };
+        let status_label = crate::ui_kit::text(ui, &status, report_style);
         let meter = crate::ui_kit::progress(ui, "sketch_palette", fraction);
         crate::scenario::publish_target("sketch_palette:status_header", status_label.rect.union(meter.rect).intersect(ui.clip_rect()));
         crate::scenario::publish_rect("sketch_palette:meter", meter.rect);
@@ -722,17 +732,29 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         section_alias("sketch_palette:options_fold", more);
     };
     let mut draw_footer = |ui: &mut egui::Ui| {
-        // Cancel Sketch beside Finish Sketch, Cancel left of OK as in every dialog footer; the same
-        // discard as the ribbon's X (#19961). "Cancel Sketch", not "Cancel": an open dialog's Cancel
-        // stays the only one.
-        let (cancel_button, button) = crate::ui_kit::wide_secondary_and_primary(ui, tr!("cmd.sketch_cancel"), "Finish Sketch");
+        // A detected pen gets a way out of the tool without a keyboard. Mouse-only sessions
+        // keep the existing Finish Sketch footer; the ribbon always keeps Finish Sketch.
+        let (cancel_button, button) = if pen_footer && !tool_out {
+            (crate::ui_kit::wide_secondary_with_empty_primary(ui, tr!("cmd.sketch_cancel")), None)
+        } else {
+            let label = if pen_footer { tr!("ui.dialog_done") } else { "Finish Sketch" };
+            let (cancel, action) = crate::ui_kit::wide_secondary_and_primary(ui, tr!("cmd.sketch_cancel"), label);
+            (cancel, Some(action))
+        };
         crate::panel_runtime::register_content_focus(ui.ctx(), &cancel_button);
-        crate::panel_runtime::register_content_focus(ui.ctx(), &button);
-        for (name, response) in [("sketch_palette:finish", &button), ("sketch_palette:cancel", &cancel_button)] {
-            crate::scenario::publish_rect(name, response.rect);
-            crate::scenario::publish_handle(name, response.rect.center());
+        crate::scenario::publish_rect("sketch_palette:cancel", cancel_button.rect);
+        crate::scenario::publish_handle("sketch_palette:cancel", cancel_button.rect.center());
+        if let Some(button) = button {
+            crate::panel_runtime::register_content_focus(ui.ctx(), &button);
+            let name = if pen_footer { "sketch_palette:done" } else { "sketch_palette:finish" };
+            crate::scenario::publish_rect(name, button.rect);
+            crate::scenario::publish_handle(name, button.rect.center());
+            if pen_footer {
+                finish_tool = button.clicked();
+            } else {
+                finish = button.clicked();
+            }
         }
-        finish = button.clicked();
         cancel = cancel_button.clicked();
         let (at, slice) = crate::ui_kit::button_pair(
             ui,
@@ -845,6 +867,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::viewport::refresh_layout(app, &ctx);
         }
         crate::dialogs::look_at_sketch_again(app);
+    }
+    if finish_tool {
+        crate::toolbar::finish_tool(app);
     }
     if finish {
         app.finish_sketch();
@@ -1019,6 +1044,43 @@ mod tests {
         let at = crate::scenario::handle_at("button:sketch.finish").unwrap();
         h.call("ui.click", json!({"x":at.x,"y":at.y}));
         assert!(h.app.session.active_sketch.is_none());
+    }
+
+    #[test]
+    fn palette_done_requires_a_detected_pen() {
+        for pen_seen in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.pen_seen = pen_seen;
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.settle();
+            assert_eq!(crate::scenario::handle_at("sketch_palette:finish").is_some(), !pen_seen);
+            assert!(crate::scenario::handle_at("sketch_palette:done").is_none());
+            h.app.start("sketch.line");
+            h.settle();
+            assert_eq!(crate::scenario::handle_at("sketch_palette:done").is_some(), pen_seen);
+            assert_eq!(crate::scenario::handle_at("sketch_palette:finish").is_some(), !pen_seen);
+            assert!(crate::scenario::handle_at("button:sketch.finish").is_some());
+        }
+    }
+
+    #[test]
+    fn another_tap_at_done_does_not_discard_the_sketch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.pen_seen = true;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let sketch = h.app.session.active_sketch;
+        h.app.start("sketch.line");
+        h.settle();
+        let at = crate::scenario::handle_at("sketch_palette:done").unwrap();
+        let before = crate::scenario::rect_of("sketch_palette:cancel").unwrap();
+        h.call("ui.click", json!({"x":at.x,"y":at.y}));
+        h.settle();
+        let after = crate::scenario::rect_of("sketch_palette:cancel").unwrap();
+        assert_eq!((before.left(), before.right()), (after.left(), after.right()), "Cancel keeps its place after Done");
+        assert!(!after.contains(at), "Cancel must not replace the button just tapped");
+        h.call("ui.click", json!({"x":at.x,"y":at.y}));
+        h.settle();
+        assert_eq!(h.app.session.active_sketch, sketch);
     }
 
     #[test]
@@ -1619,6 +1681,21 @@ mod tests {
         assert_eq!(dof_text(4, true, true), "4 degrees of freedom");
         assert_eq!(dof_text(4, false, true), "Constraints conflict");
         assert_eq!(dof_text(0, true, false), "No geometry yet");
+    }
+
+    #[test]
+    fn fully_constrained_sketch_styles_finish_button_and_status_text() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.settle();
+        let rectangle = h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        h.settle();
+        assert!(h.widget("Fully constrained").is_none());
+
+        h.app.run("sketch.constraint.fix", json!({"entities": rectangle["curves"]})).unwrap();
+        h.settle();
+        assert!(h.widget("Fully constrained").is_some(), "fully constrained status text is present");
+        assert!(crate::scenario::handle_at("sketch_palette:finish").is_some(), "finish sketch button is present");
     }
 
     /// #2906: a new sketch has no degree of freedom (only the fixed origin), which is not

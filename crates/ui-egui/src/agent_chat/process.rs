@@ -60,9 +60,12 @@ impl ProcessHandle {
     pub fn pid(&self) -> Option<u32> {
         self.0.lock().ok().and_then(|c| c.as_ref().map(Child::id))
     }
+    fn take_child(&self) -> Option<Child> {
+        self.0.lock().ok().and_then(|mut c| c.take())
+    }
     /// End it and everything it started; `wait`: block until done.
     pub fn shutdown(&self, wait: bool) {
-        let Some(child) = self.0.lock().ok().and_then(|mut c| c.take()) else { return };
+        let Some(child) = self.take_child() else { return };
         if wait {
             end_tree(child);
         } else {
@@ -70,6 +73,12 @@ impl ProcessHandle {
             cleanups.retain(|cleanup| !cleanup.is_finished());
             cleanups.push(std::thread::spawn(move || end_tree(child)));
         }
+    }
+    /// Begin ending the process tree on a worker thread and return its join handle when a child
+    /// was still running (#25422).
+    pub fn shutdown_async(&self) -> Option<std::thread::JoinHandle<()>> {
+        let child = self.take_child()?;
+        Some(std::thread::spawn(move || end_tree(child)))
     }
 }
 
@@ -248,10 +257,15 @@ impl AgentProcess {
         self.child.clone()
     }
 
+    /// Close stdin immediately so the child begins exiting (#25422).
+    pub fn close_stdin(&mut self) {
+        self.to_agent = None;
+    }
+
     /// End the agent and its helpers. `wait`: block until they are gone (quitting the app);
     /// otherwise the ending runs on a thread of its own and this returns at once.
     pub fn shutdown(&mut self, wait: bool) {
-        self.to_agent = None;
+        self.close_stdin();
         self.child.shutdown(wait);
     }
 }

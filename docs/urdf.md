@@ -33,8 +33,11 @@ name in the URDF; with `place_meshes` the files are also written where it points
   coordinates, and the decal's image beside it. See [Decals](#decals).
 
 Every path is checked before anything is written, including against the folders an agent may
-use (`allow_paths`). The meshes are written first and the `.urdf` last. If a write fails part
-way, the error names the files already written and the one that failed.
+use (`allow_paths`). On Linux, a sandboxed save picker can give SolidCraft access to just the
+`.urdf` file. If the export needs to put meshes beside that file, it refuses before writing
+anything. Save in Documents or give SolidCraft access to the export folder. The meshes are
+written first and the `.urdf` last. If a write fails part way, the error names the files already
+written and the one that failed.
 
 ## Parameters
 

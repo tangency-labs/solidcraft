@@ -289,6 +289,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             }
             Sm::Hem { length, gap, .. } => vec![length, gap],
             Sm::Fold { radius, .. } => vec![radius],
+            Sm::Jog { offset, radius, .. } => vec![offset, radius],
             Sm::Hardware { length, .. } => vec![length],
             // K factor is the only dimensionless sheet rule value.
             Sm::Rules { values, .. } => values.iter_mut().enumerate().filter(|(i, _)| *i != 1).map(|(_, value)| value).collect(),
@@ -340,6 +341,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             Asm::Coupling(f) => f.sizes.iter_mut().collect(),
             Asm::Cam(f) => vec![&mut f.radius],
             Asm::Interference { clearance, .. } => vec![clearance],
+            Asm::SocketReach { diameter, length, .. } => vec![diameter, length],
             Asm::Trace(f) => f.length_fields(doc),
             _ => vec![],
         },

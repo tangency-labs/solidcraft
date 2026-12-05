@@ -136,6 +136,11 @@ struct BoxStyle {
     /// The first edge starts at a second VERTEX_POINT at its first corner's point, not at the
     /// corner's own vertex, moved by the given distance along x (0 for the same point).
     dup_vertex: Option<f64>,
+    /// The first edge (along y at x = lo, z = hi) written as a cubic B-spline whose poles run
+    /// `off` mm along -x from the edge's line, its two inner poles a further `bow` mm along -x (a
+    /// straight line `off` from the edge when `bow` is 0), evenly from `from` to `to` along the
+    /// edge (0 at its start vertex, 1 at its end vertex: `[0, 1]` runs from vertex to vertex).
+    spline_edge: Option<(f64, f64, [f64; 2])>,
 }
 
 /// The box from `lo` to `hi`: its faces (outward normals) and its top and bottom faces'
@@ -184,6 +189,19 @@ fn box_faces(w: &mut W, lo: V, hi: V, style: BoxStyle, inner: &mut dyn FnMut(&mu
                             let v = w.add(format!("VECTOR('',#{d},1.)"));
                             let l = w.add(format!("LINE('',#{o},#{v})"));
                             w.add(format!("EDGE_CURVE('',#{va},#{vb},#{l},.F.)"))
+                        } else if let Some((off, bow, [from, to])) = style.spline_edge.filter(|_| n == 0) {
+                            let (va, pa) = vs[key.0];
+                            let (vb, pb) = vs[key.1];
+                            let poles: Vec<u64> = (0..4)
+                                .map(|k| {
+                                    let t = from + (to - from) * f64::from(k) / 3.0;
+                                    let x = off + if k == 1 || k == 2 { bow } else { 0.0 };
+                                    w.pt([pa[0] + t * (pb[0] - pa[0]) - x, pa[1] + t * (pb[1] - pa[1]), pa[2] + t * (pb[2] - pa[2])])
+                                })
+                                .collect();
+                            let c = w
+                                .add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", list(&poles)));
+                            w.add(format!("EDGE_CURVE('',#{va},#{vb},#{c},.T.)"))
                         } else if let Some(off) = style.dup_vertex.filter(|_| n == 0) {
                             let at = [vs[key.0].1[0] + off, vs[key.0].1[1], vs[key.0].1[2]];
                             let twin = (w.vertex(at), at);
@@ -369,6 +387,127 @@ fn cancelling_step_import_interrupts_the_shell_volume_check() {
     assert_eq!(counts(&one_solid(&ex).brep), [2, 1, 6, 12, 8]);
 }
 
+/// The whole-file scan is lazy and shared even when separate readers build
+/// different bodies. A box with a duplicate corner still has eight vertices.
+#[test]
+fn edge_partners_are_indexed_once_for_multiple_bodies() {
+    let mut w = W::default();
+    let mut items = Vec::new();
+    for i in 0..3 {
+        let x = 20.0 * f64::from(i);
+        let faces =
+            box_faces(&mut w, [x, 0.0, 0.0], [x + 10.0, 20.0, 30.0], BoxStyle { dup_vertex: Some(0.0), ..Default::default() }, &mut |_, _| {
+                Vec::new()
+            });
+        let shell = closed_shell(&mut w, &faces);
+        items.push(w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})")));
+    }
+    let ex = w.file(&items);
+    let edge_partners = EdgePartners::new();
+    let context = units::Context::default();
+    let mut budget = MAX_FILE_FACES;
+    assert!(edge_partners.get().is_none());
+
+    let mut first = None;
+    for item in items {
+        let mut reader = Reader::new(&ex, context.units);
+        let solid = read_with(&ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false, &edge_partners).unwrap();
+        assert!(!solid.sheet);
+        assert_eq!(counts(&solid.brep), [2, 1, 6, 12, 8]);
+        solidcore_ops::record_check::validate(&solid.brep).unwrap();
+        solidcore_ops::record_check::agreement(&solid.brep).unwrap();
+
+        let partners = edge_partners.get().expect("duplicate corner initializes the index");
+        // Each of the 36 authored edges has two distinct endpoint IDs.
+        assert_eq!(partners.values().map(HashSet::len).sum::<usize>(), 72);
+        if let Some(index) = first {
+            assert!(std::ptr::eq(index, partners));
+        } else {
+            first = Some(partners);
+        }
+    }
+    let all = read_solids(&ex);
+    assert!(all.failures.is_empty(), "{:?}", all.failures);
+    assert_eq!(all.solids.len(), 3);
+    for solid in all.solids {
+        assert_eq!(counts(&solid.brep), [2, 1, 6, 12, 8]);
+    }
+}
+
+/// Separate triangular sheets share two STEP vertex ids at their common
+/// corner. Each sheet has its own incident edges, so each shared id has
+/// one distinct neighbour per sheet. Closing a sheet's loop must not
+/// visit the other sheets' neighbours.
+#[test]
+fn shared_corner_partner_probes_are_bounded_by_local_members() {
+    for n in [1, 32, 128] {
+        let mut w = W::default();
+        let origin = [0.0; 3];
+        let (start, end) = (w.vertex(origin), w.vertex(origin));
+        let mut bounds = Vec::new();
+        let mut items = Vec::new();
+        for i in 0..n {
+            let p = [10.0 + f64::from(i), 0.0, 0.0];
+            let q = [0.0, 20.0, 0.0];
+            let (p, q) = ((w.vertex(p), p), (w.vertex(q), q));
+            let edges = [w.line_edge((start, origin), p, true, 1.0), w.line_edge(p, q, true, 1.0), w.line_edge(q, (end, origin), true, 1.0)];
+            let oes = edges.map(|edge| w.oe(edge, true));
+            let bound = w.bound(&oes, true, true);
+            bounds.push(bound);
+            let plane = w.plane(origin, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            let face = w.face(&[bound], plane, true);
+            let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+            items.push(w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))")));
+        }
+        let ex = w.file(&items);
+        let partners = EdgePartners::new();
+        let mut budget = MAX_FILE_FACES;
+        for bound in bounds {
+            let mut reader = Reader::new(&ex, crate::read::Units::default());
+            let mut b = Builder::new(&ex, &mut reader, 1e-7, &mut budget, None, &partners);
+            let mut edges = 0;
+            b.bound(bound, &mut edges).unwrap();
+            let (a, z) = (b.vertex(start).unwrap(), b.vertex(end).unwrap());
+            assert_eq!(b.find(a), b.find(z), "the duplicate corner joins");
+            assert_eq!(b.edge_partner_probes, 1, "{n} sheets: one local membership probe");
+        }
+        let all = read_solids(&ex);
+        assert!(all.failures.is_empty(), "{:?}", all.failures);
+        assert_eq!(all.solids.len(), n as usize);
+        for s in all.solids {
+            assert!(s.sheet);
+            assert_eq!(counts(&s.brep), [1, 1, 1, 3, 3]);
+            solidcore_ops::record_check::validate(&s.brep).unwrap();
+            solidcore_ops::record_check::agreement(&s.brep).unwrap();
+        }
+    }
+}
+
+/// With many foreign partners, a short edge whose endpoints are within
+/// tolerance but not exactly coincident must still keep its two vertices.
+#[test]
+fn shared_partner_index_keeps_a_short_edge_between_joined_sets() {
+    let mut w = W::default();
+    let p = [0.0; 3];
+    let q = [1.5e-7, 0.0, 0.0];
+    let (a, b, z) = (w.vertex(p), w.vertex(p), w.vertex(q));
+    let circle = w.circle([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 1.0);
+    w.add(format!("EDGE_CURVE('',#{a},#{b},#{circle},.T.)"));
+    w.line_edge((b, p), (z, q), true, 1.0);
+    for i in 0..32 {
+        let r = [10.0 + f64::from(i), 5.0, 0.0];
+        let v = w.vertex(r);
+        w.line_edge((z, q), (v, r), true, 1.0);
+    }
+    let ex = w.file(&[]);
+    with_builder(&ex, |builder| {
+        let (ia, ib, iz) = (builder.vertex(a).unwrap(), builder.vertex(b).unwrap(), builder.vertex(z).unwrap());
+        assert!(builder.meet(ia, ib).unwrap());
+        assert!(!builder.meet(iz, ia).unwrap());
+        assert_ne!(builder.find(iz), builder.find(ib));
+    });
+}
+
 /// Two vertices that really are apart (1 mm, against tolerances of 1e-7 mm) are never one: the
 /// loop stays open and the solid is refused naming it, as before vertices could join.
 #[test]
@@ -383,7 +522,8 @@ fn a_loop_whose_ends_are_apart_is_still_refused() {
 fn with_builder<T>(ex: &p21::Exchange, f: impl FnOnce(&mut Builder<'_, '_>) -> T) -> T {
     let mut reader = crate::read::Reader::new(ex, crate::read::Units::default());
     let mut budget = MAX_FILE_FACES;
-    let mut b = Builder::new(ex, &mut reader, 1e-7, &mut budget, None);
+    let edge_partners = EdgePartners::new();
+    let mut b = Builder::new(ex, &mut reader, 1e-7, &mut budget, None, &edge_partners);
     f(&mut b)
 }
 
@@ -2734,6 +2874,41 @@ fn a_full_circle_edge_between_two_vertices_at_one_point_closes_its_loop() {
     }
 }
 
+/// A disk's full circle starts a little to either side of the quarter grid. The disk is
+/// exact, but clipping a fifth quarter to the seam gives the curve a collapsed spline span.
+#[test]
+fn a_closed_circle_beside_a_quarter_line_keeps_one_edge_and_checks_cleanly() {
+    let radius = 0.05;
+    let center = [10_000.0, 0.0, 0.0];
+    for angle in [0.0, 1e-7, -1e-7, 1e-3] {
+        let mut w = W::default();
+        let point = [center[0] + radius * det::cos(angle), radius * det::sin(angle), 0.0];
+        let vertex = w.vertex(point);
+        let circle = w.circle(center, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], radius);
+        let edge = w.add(format!("EDGE_CURVE('',#{vertex},#{vertex},#{circle},.T.)"));
+        let use_ = w.oe(edge, true);
+        let bound = w.bound(&[use_], true, true);
+        let plane = w.plane(center, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let face = w.face(&[bound], plane, true);
+        let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('disk',(#{open}))"));
+        let disk = one_solid(&w.file_with_uncertainty(&[model], 1e-7));
+
+        assert!(disk.sheet);
+        assert_eq!(counts(&disk.brep), [1, 1, 1, 1, 1]);
+        assert_eq!(disk.brep.vertices[0].point, point);
+        let (body, _) = solidcore_ops::body::Body::from_record(&disk.brep, false).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "start {angle:e}: {report}");
+        let mass = body.mass_properties(1e-10).unwrap();
+        assert!((mass.area - PI * radius * radius).abs() < 1e-10, "start {angle:e}: {}", mass.area);
+        if angle == 1e-3 {
+            let [start, _] = solidcore_ops::label::edge_curve_interval(&disk.brep.edges[0]).unwrap();
+            assert!((start - angle).abs() < 1e-9, "the seam away from the quarter line: {start}");
+        }
+    }
+}
+
 /// A unit square sheet bounded by one closed edge on a closed polygon spline round it (its seam
 /// at (1, 0.5)), from the vertex there to itself, or with `twin_ends` to a second VERTEX_POINT at
 /// the same point.
@@ -2873,6 +3048,62 @@ fn edges_written_twice_on_one_curve_record_are_one_edge() {
     assert!(!s.sheet);
     assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
     assert!(s.notes.iter().any(|n| n.contains("12 edges the file writes twice")), "{:?}", s.notes);
+}
+
+/// A straight edge written as a cubic B-spline with four collinear, evenly spaced poles that run
+/// 0.75 mm off both its vertices, on a 40 x 25 x 12 block in a file stating 1e-5 mm (found while
+/// testing a synthetic part). 1.5 times the gap is over the 1 mm cap on a vertex's tolerance, so
+/// the edge was refused ("a vertex lies 0.75 mm off its curve"), both its faces were left out and
+/// the block came in open, while the same line written as a LINE is read as the segment between
+/// its vertices. The straight spline is read the same way: the block closes with its 6 faces and
+/// the volume 40 * 25 * 12 = 12000 mm^3, the box its six planes bound. So it does when the
+/// spline's span along its line is not the edge's: shorter, both vertices past its ends; past
+/// the same end, at either end, the spline written either way (both vertices then project to one
+/// end of the spline, which was refused as "a degenerate edge on a spline", while a LINE through
+/// the same points tells them apart). A spline that bows 0.5 mm further between the same ends is
+/// a curved edge, not a line: a vertex that far off it is still refused, and two vertices past
+/// one end of it are still a degenerate edge.
+#[test]
+fn a_straight_spline_edge_whose_vertices_lie_off_it_is_the_segment_between_them() {
+    let block = |bow: f64, span: [f64; 2]| {
+        let mut w = W::default();
+        let style = BoxStyle { spline_edge: Some((0.75, bow, span)), ..BoxStyle::default() };
+        let faces = box_faces(&mut w, [0.0; 3], [40.0, 25.0, 12.0], style, &mut |_, _| Vec::new());
+        assert_eq!(w.s.matches("B_SPLINE_CURVE_WITH_KNOTS(").count(), 1);
+        let shell = closed_shell(&mut w, &faces);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('block',#{shell})"));
+        read_solids(&w.file_with_uncertainty(&[solid], 1e-5))
+    };
+    // Include a vertex barely inside either end, where bounded projection can still snap it
+    // to the same end as the other vertex. The edge runs 25 mm along the spline's support line.
+    for span in [[0.0, 1.0], [0.2, 0.8], [1.2, 1.6], [1.6, 1.2], [-0.6, -0.2], [1.0 - 8e-8, 1.4], [1.0 - 8e-11, 1.4], [-0.4, 8e-11]] {
+        let r = block(0.0, span);
+        assert!(r.failures.is_empty(), "{span:?}: {:?}", r.failures);
+        assert_eq!(r.solids.len(), 1, "{span:?}");
+        let s = &r.solids[0];
+        assert!(!s.sheet, "{span:?}: {:?}", s.notes);
+        assert!(!s.notes.iter().any(|n| n.contains("left out") || n.contains("off its curve")), "{span:?}: {:?}", s.notes);
+        assert!(
+            s.notes.iter().any(|n| n == "1 straight B-spline edges whose vertices lie off their curve read as the segment between them"),
+            "{span:?}: {:?}",
+            s.notes
+        );
+        assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8], "{span:?}");
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        solidcore_ops::record_check::agreement(&s.brep).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        assert!(body.is_manifold_solid().unwrap(), "{span:?}");
+        let mass = body.mass_properties(1e-8).unwrap();
+        assert!((mass.volume - 12000.0).abs() < 1e-6 * 12000.0, "{span:?}: volume {} vs 12000", mass.volume);
+    }
+
+    for (span, refusal) in [([0.0, 1.0], "a vertex lies 0.75"), ([1.2, 1.6], "a degenerate edge on a spline")] {
+        let r = block(0.5, span);
+        let said = |m: &str| r.failures.iter().any(|f| f.message.contains(m)) || r.solids.iter().any(|s| s.notes.iter().any(|n| n.contains(m)));
+        assert!(said(refusal), "{span:?}: {:?} {:?}", r.failures, r.solids.iter().map(|s| &s.notes).collect::<Vec<_>>());
+        assert!(!said("straight B-spline edges"), "{span:?}");
+        assert!(r.solids.iter().all(|s| s.sheet || s.brep.faces.len() < 6), "{span:?}");
+    }
 }
 
 /// Two edges on the same vertices whose curves are different records are not merged, however
@@ -7771,4 +8002,80 @@ fn clamping_never_grows_a_spline_past_the_record_cap() {
     assert_eq!(knots.len(), 131_072 + degree + 1);
     let err = crate::assembly::clamped(degree, uniform(131_073), points(131_073)).unwrap_err();
     assert!(err.contains("a B-spline with 131073 control points"), "{err}");
+}
+
+/// A block `poles - 1` x 10 x 10 mm whose top is one cubic B-spline surface of `poles` x 2
+/// control points a millimetre apart, at height 10 + sin(x / 40); its two long edges cubic
+/// B-spline curves on those poles, its other faces planes. Faces face out of the material.
+fn spline_lid_block(poles: usize) -> p21::Exchange {
+    let mut w = W::default();
+    let top = |x: f64| 10.0 + det::sin(x / 40.0);
+    let length = (poles - 1) as f64;
+    let corners: [V; 4] = [[0.0, 0.0, 0.0], [length, 0.0, 0.0], [length, 10.0, 0.0], [0.0, 10.0, 0.0]];
+    let lids: [V; 4] = [[0.0, 0.0, top(0.0)], [length, 0.0, top(length)], [length, 10.0, top(length)], [0.0, 10.0, top(0.0)]];
+    let low: Vec<(u64, V)> = corners.iter().map(|p| (w.vertex(*p), *p)).collect();
+    let high: Vec<(u64, V)> = lids.iter().map(|p| (w.vertex(*p), *p)).collect();
+    let (spans, degree) = (poles - 3, 3);
+    let mults = (0..=spans).map(|i| if i == 0 || i == spans { degree + 1 } else { 1 }.to_string()).collect::<Vec<_>>().join(",");
+    let knots = (0..=spans).map(|i| format!("{i}.")).collect::<Vec<_>>().join(",");
+    let rows: Vec<Vec<u64>> = [0.0, 10.0].iter().map(|&y| (0..poles).map(|i| w.pt([i as f64, y, top(i as f64)])).collect()).collect();
+    let curve = |w: &mut W, ids: &[u64]| {
+        w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',{degree},({}),.UNSPECIFIED.,.F.,.F.,({mults}),({knots}),.UNSPECIFIED.)", list(ids)))
+    };
+    let (front_c, back_c) = (curve(&mut w, &rows[0]), curve(&mut w, &rows[1]));
+    let front = w.add(format!("EDGE_CURVE('',#{},#{},#{front_c},.T.)", high[0].0, high[1].0));
+    let back = w.add(format!("EDGE_CURVE('',#{},#{},#{back_c},.T.)", high[3].0, high[2].0));
+    let mut line = |a: (u64, V), z: (u64, V)| {
+        let d = sub3(z.1, a.1);
+        w.line_edge(a, z, true, len3(d))
+    };
+    let (ab, bc, dc, da) = (line(low[0], low[1]), line(low[1], low[2]), line(low[3], low[2]), line(low[3], low[0]));
+    let (a_up, b_up, c_up, d_up) = (line(low[0], high[0]), line(low[1], high[1]), line(low[2], high[2]), line(low[3], high[3]));
+    let (top_left, top_right) = (line(high[0], high[3]), line(high[1], high[2]));
+    let net = rows[0].iter().zip(&rows[1]).map(|(f, k)| format!("(#{f},#{k})")).collect::<Vec<_>>().join(",");
+    let lid = w
+        .add(format!("B_SPLINE_SURFACE_WITH_KNOTS('',{degree},1,({net}),.UNSPECIFIED.,.F.,.F.,.F.,({mults}),(2,2),({knots}),(0.,1.),.UNSPECIFIED.)"));
+    let face = |w: &mut W, uses: &[(u64, bool)], surface: u64| {
+        let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let bound = w.bound(&oes, true, true);
+        w.face(&[bound], surface, true)
+    };
+    let mut faces = vec![face(&mut w, &[(front, true), (top_right, true), (back, false), (top_left, false)], lid)];
+    let planes: [(V, V, V, [(u64, bool); 4]); 5] = [
+        ([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [(da, false), (dc, true), (bc, false), (ab, false)]),
+        ([0.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [(ab, true), (b_up, true), (front, false), (a_up, false)]),
+        ([0.0, 10.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [(d_up, true), (back, true), (c_up, false), (dc, false)]),
+        ([0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [(a_up, true), (top_left, true), (d_up, false), (da, true)]),
+        ([length, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [(bc, true), (c_up, true), (top_right, false), (b_up, false)]),
+    ];
+    for (o, z, x, uses) in planes {
+        let p = w.plane(o, z, x);
+        faces.push(face(&mut w, &uses, p));
+    }
+    let shell = w.add(format!("CLOSED_SHELL('',({}))", list(&faces)));
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('spline lid',#{shell})"));
+    w.file(&[solid])
+}
+
+/// #25446 let a spline of more than 4096 control points in; the orientation check of a solid
+/// holding one evaluated every cell of its volume enclosure first (27,000 for this block,
+/// 1.5 s; 1,300 s for one real assembly). A shell with such a net is now checked within a work
+/// budget: past it, its sign is not certified and the shell is kept as the file writes it,
+/// as any shell whose sign is not certified is, so the block still reads whole and facing
+/// out (`a_block_with_a_4400_point_spline_lid_imports_whole_facing_out` in the kernel crate
+/// measures it). A shell of small nets is certified as before.
+#[test]
+fn a_shell_with_a_net_past_4096_controls_is_oriented_within_a_work_budget() {
+    let s = one_solid(&spline_lid_block(4_400));
+    assert_eq!(s.brep.faces.len(), 6);
+    let BSurface::Spline { points, .. } = &s.brep.faces[0].surface else { panic!("the lid is not a spline surface") };
+    assert_eq!((points.len(), points[0].len()), (4_400, 2));
+    let (big, estimate) = crate::kernel::sign_cells_estimate(&s.brep, 0);
+    assert!(big && estimate > 6 * 4_000, "{estimate}");
+    let err = crate::kernel::shell_volume_positive(&s.brep, 0).unwrap_err();
+    assert!(err.contains("work budget"), "{err}");
+
+    let small = one_solid(&spline_lid_block(1_000));
+    assert!(!crate::kernel::sign_cells_estimate(&small.brep, 0).0);
+    assert_eq!(crate::kernel::shell_volume_positive(&small.brep, 0), Ok(true));
 }
