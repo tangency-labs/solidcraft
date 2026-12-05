@@ -614,8 +614,22 @@ impl SurfaceEval {
         centre: Vec3,
         reach: f64,
     ) -> Result<bool, EvalError> {
+        Ok(self.iso_reach(uv, d, range, centre, reach)? == Some(true))
+    }
+
+    /// Certify that an iso-line piece lies inside a ball (`Some(true)`) or has a
+    /// point outside it (`Some(false)`). `None` means the enclosure leaves the
+    /// decision open. Takes the same input as [`Self::iso_within`].
+    pub fn iso_reach(
+        &self,
+        uv: [f64; 2],
+        d: usize,
+        range: (f64, f64),
+        centre: Vec3,
+        reach: f64,
+    ) -> Result<Option<bool>, EvalError> {
         match self {
-            SurfaceEval::Eval(e, _) => super::collapse::iso_within(e, uv, d, range, centre, reach),
+            SurfaceEval::Eval(e, _) => super::collapse::iso_reach(e, uv, d, range, centre, reach),
             _ => Err(EvalError::Unevaluable(
                 "an iso-line piece of a surface that is not a spline".into(),
             )),

@@ -199,7 +199,7 @@ fn try_add(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, k: ConstraintKin
     let saved = sk.clone();
     let param = if dim {
         let Some(v) = k.value() else { return Ok(None) };
-        let (unit, e) = if k.is_angle() { ("deg".into(), format!("{} deg", (v.to_degrees() * 1e6).round() / 1e6)) } else { doc.design_length(v) };
+        let (unit, e) = if k.is_angle() { ("deg".into(), format!("{} deg", (v.to_degrees() * 1e6).round() / 1e6)) } else { doc.measured_length(v) };
         Some(doc.new_model_param(&e, &unit)?)
     } else {
         None

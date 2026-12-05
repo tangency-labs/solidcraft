@@ -121,8 +121,6 @@ pub const MAX_LETTERS: usize = 3;
 pub const VIEW_WORDS: &str = "VIEW";
 /// What a detail view's label prints before its letter when made.
 pub const DETAIL_WORDS: &str = "DETAIL";
-/// What a section view's label prints before its letter when made.
-pub const SECTION_WORDS: &str = "SECTION";
 /// What a new label prints before its scale.
 pub const SCALE_WORDS: &str = "SCALE";
 
@@ -1097,37 +1095,35 @@ impl Drawing {
         Ok(())
     }
 
-    /// Names view `id`'s label by its kind in place of [`VIEW_WORDS`]: [`DETAIL_WORDS`] for a detail,
-    /// as ISO 128-30 names one (`DETAIL A`), and [`SECTION_WORDS`] for a section, as ISO 128-44 does
-    /// (`SECTION A-A`, [`Self::label_text`]). A label with words of its own keeps them.
-    pub fn name_by_kind(&mut self, id: u64) {
+    /// Names detail view `id`'s label [`DETAIL_WORDS`] in place of [`VIEW_WORDS`], as ISO 128-30
+    /// names a detail (`DETAIL A`); a label with words of its own keeps them.
+    pub fn name_detail(&mut self, id: u64) {
         let Some(view) = self.view_index(id).and_then(|at| self.views.get_mut(at)) else { return };
-        let words = match view.kind {
-            ViewKind::Detail { .. } => DETAIL_WORDS,
-            ViewKind::Section { .. } => SECTION_WORDS,
-            _ => return,
-        };
+        if !matches!(view.kind, ViewKind::Detail { .. }) {
+            return;
+        }
         if let Some(label) = Arc::make_mut(view).label.as_mut().filter(|label| label.words == VIEW_WORDS) {
-            label.words = words.into();
+            label.words = DETAIL_WORDS.into();
         }
     }
 
     /// What view `id`'s label reads, a line for each part shown: its words and letter (`VIEW B`) and
     /// its turn when it gives it ([`View::shows_turn`]; `VIEW B 30°`, to two decimals at most), its name, then its scale
     /// when that isn't its sheet's ([`Drawing::sheet_scale`]), written as the sheet's scale field writes
-    /// it (`SCALE 2:1`). None when it draws no label: it has none, doesn't need one, is hidden, or
-    /// shows no part.
+    /// it (`SCALE 2:1`). A section is named by its cutting line, so its letter reads twice about a
+    /// dash (`B-B`, #26386): the words a made label carries are not its name and print as none, and
+    /// words of its own print before it. None when it draws no label: it has none, doesn't need one,
+    /// is hidden, or shows no part.
     pub fn label_text(&self, id: u64) -> Option<String> {
         let view = self.view(id).filter(|view| view.needs_letter())?;
         let label = view.label.as_ref().filter(|label| label.shown)?;
         let after = |words: &str, what: String| if words.is_empty() { what } else { format!("{words} {what}") };
         let scale = self.resolve_view(id).ok().map(|resolved| resolved.scale.value).filter(|scale| self.sheet_scale(view.sheet) != Some(*scale));
         let turn = view.shows_turn().then(|| format!("{}°", format!("{:.2}", view.rotation).trim_end_matches('0').trim_end_matches('.')));
-        // A section is named by the letters at both ends of its cutting line: A-A.
-        let letter = label.show_letter.then(|| match view.kind {
-            ViewKind::Section { .. } => after(&label.words, format!("{0}-{0}", label.letter)),
-            _ => after(&label.words, label.letter.clone()),
-        });
+        let section = matches!(view.kind, ViewKind::Section { .. });
+        let words = if section && label.words == VIEW_WORDS { "" } else { label.words.as_str() };
+        let named = if section { format!("{}-{}", label.letter, label.letter) } else { label.letter.clone() };
+        let letter = label.show_letter.then(|| after(words, named));
         let lines: Vec<String> = [
             match (letter, turn) {
                 (Some(letter), Some(turn)) => Some(format!("{letter} {turn}")),

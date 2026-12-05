@@ -764,6 +764,7 @@ fn update_dialog_with_schema(
             forms: Vec::new(),
             form_source: None,
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
         let (_, result) = craft_plugin_wasm::dialog_fields(
@@ -869,6 +870,7 @@ pub fn run_workspace_hook(
                     view: None,
                     param_warnings: vec![],
                     messages: vec![],
+                    usage: None,
                 },
                 PanelUpdates { plugin, approval, ..Default::default() },
             ));
@@ -1014,6 +1016,7 @@ fn run_package(
             forms: Vec::new(),
             form_source: Some((package.manifest.id.clone(), rt.entries.clone())),
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
         let approved = host.granted_folders();
@@ -1036,6 +1039,7 @@ fn run_package(
             view: host.view,
             param_warnings: vec![],
             messages: host.messages,
+            usage: host.usage,
         })
     }
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
@@ -1101,6 +1105,8 @@ pub struct SolidCraftHost {
     forms: Vec<crate::schema::plugin::FormRequest>,
     form_source: Option<(String, Vec<Entry>)>,
     messages: Vec<crate::schema::plugin::PluginMessage>,
+    /// What the finished entry used of its budgets, for the run's reply.
+    usage: Option<craft_plugin::RunUsage>,
     /// User settings staged for this call; never copied into a document or undo snapshot.
     user_data: Option<user_storage::Pending>,
 }
@@ -1464,6 +1470,9 @@ impl PluginHost for SolidCraftHost {
             });
         }
         grant_covers(&self.input_folders, path, false)
+    }
+    fn run_usage(&mut self, usage: craft_plugin::RunUsage) {
+        self.usage = Some(usage);
     }
     fn log(&mut self, message: &str) {
         self.log_level(craft_plugin::LogLevel::Info, message);
