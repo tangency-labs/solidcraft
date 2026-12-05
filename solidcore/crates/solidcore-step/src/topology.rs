@@ -40,6 +40,7 @@
 //! a whole file is bounded (shared shells count each time a solid uses them).
 
 use crate::vec::Vec3Geom as _;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
@@ -262,7 +263,13 @@ pub fn read_solids_with(ex: &Exchange, trims: &dyn Trims) -> Solids {
     read_solids_in(ex, Some(trims))
 }
 
+// Raw EDGE_CURVE endpoints are independent of the reader's units. Index
+// them once, lazily, for all bodies in an exchange. Exact coincidence is
+// still checked in each builder's own geometry context.
+type EdgePartners = OnceCell<HashMap<u64, HashSet<u64>>>;
+
 fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
+    let edge_partners = EdgePartners::new();
     let mut solids: Vec<u64> = ex.entities.iter().filter(|(_, e)| SOLID_ITEMS.contains(&e.name())).map(|(id, _)| *id).collect();
     solids.sort_unstable();
     let mut index = Index::new(ex);
@@ -296,7 +303,7 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
             (Reader::new(ex, c.units), c)
         });
         let context = *context;
-        match read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false) {
+        match read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false, &edge_partners) {
             Ok(mut s) => {
                 s.product = index.product.get(&item).cloned();
                 if s.name.is_empty()
@@ -316,14 +323,14 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
 pub fn read_solid(ex: &Exchange, item: u64, context: units::Context) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false)
+    read_with(ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false, &EdgePartners::new())
 }
 
 /// [`read_solid`], with `trims` making the pcurves of uses that have no closed form.
 pub fn read_solid_with(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), false)
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), false, &EdgePartners::new())
 }
 
 /// [`read_solid_with`] with the faces `left_out` (file face entities: the ADVANCED_FACE or
@@ -333,7 +340,7 @@ pub fn read_solid_with(ex: &Exchange, item: u64, context: units::Context, trims:
 pub fn read_solid_without(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims, left_out: &HashSet<u64>) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), left_out, false)
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), left_out, false, &EdgePartners::new())
 }
 
 /// [`read_solid_with`] as a surface model of open shells (`sheet`) with every face: what a solid
@@ -342,7 +349,7 @@ pub fn read_solid_without(ex: &Exchange, item: u64, context: units::Context, tri
 pub fn read_solid_as_sheets(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), true)
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), true, &EdgePartners::new())
 }
 
 /// The file face a refusal of the reader names first (its "face #id"), if it names one.
@@ -427,16 +434,17 @@ fn read_with<'a>(
     trims: Option<&dyn Trims>,
     left_out: &HashSet<u64>,
     sheets: bool,
+    edge_partners: &EdgePartners,
 ) -> R<Solid> {
     let stated = tolerance(&context);
     let before = *budget;
-    let first = read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets)?;
+    let first = read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners)?;
     let Some(fine) = feature_tolerance(&first.brep, stated) else { return Ok(first) };
     // Read again at the tolerance its own features set; the faces count against the budget once.
     let after = *budget;
     *budget = before;
     let shortest = shortest_edge(&first.brep);
-    match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets) {
+    match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners) {
         // Its edges' own gaps undo the finer read: as the file states it, with a note why.
         Ok(solid) if !fine_read_holds(&solid.brep, shortest) => {
             *budget = after;
@@ -478,10 +486,11 @@ fn read_at<'a>(
     trims: Option<&dyn Trims>,
     left_out: &HashSet<u64>,
     sheets: bool,
+    edge_partners: &EdgePartners,
 ) -> R<Solid> {
     let e = entity(ex, item)?;
     let name = e.params().first().and_then(Param::as_str).unwrap_or("").to_string();
-    let mut b = Builder::new(ex, reader, tol, budget, trims);
+    let mut b = Builder::new(ex, reader, tol, budget, trims, edge_partners);
     b.asm.stated = stated.max(tol);
     // The file's faces, edges, vertices and their geometry read into the builder.
     let (ids, kind) = item_shells(ex, item)?;
@@ -519,13 +528,14 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
     let mut out = Vec::new();
+    let edge_partners = EdgePartners::new();
     for s in shells {
         let (faces, flip) = shell_faces(ex, s)?;
         for f in faces {
             if out.len() >= MAX_FACES {
                 return Err(format!("more than {MAX_FACES} faces"));
             }
-            let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims));
+            let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners);
             let read = b.face(f, 0).and_then(|(face, forward)| b.finish(item, String::new(), vec![vec![(face, forward != flip)]], Kind::Model));
             let named = |m: String| if m.starts_with(&format!("face #{f}")) { m } else { format!("face #{f}: {m}") };
             out.push(match read {
@@ -649,16 +659,24 @@ struct Builder<'b, 'a> {
     vertex_members: HashMap<u32, Vec<u64>>,
     /// Each vertex's VERTEX_POINT.
     vertex_step: HashMap<u32, u64>,
-    /// The other ends of the file's EDGE_CURVEs at each VERTEX_POINT (an edge's own two ends
-    /// are never joined), read at the first join.
-    edge_partners: Option<HashMap<u64, Vec<u64>>>,
+    /// The file's raw EDGE_CURVE partners, shared by all builders of this read.
+    edge_partners: &'b EdgePartners,
+    #[cfg(test)]
+    edge_partner_probes: usize,
     /// The faces that use each EDGE_CURVE the file gives no curve, read at the first such edge
     /// ([`Builder::faces_using`]).
     curveless_edge_faces: Option<HashMap<u64, Vec<u64>>>,
 }
 
 impl<'b, 'a> Builder<'b, 'a> {
-    fn new(ex: &'a Exchange, reader: &'b mut Reader<'a>, tol: f64, budget: &'b mut usize, trims: Option<&'b dyn Trims>) -> Self {
+    fn new(
+        ex: &'a Exchange,
+        reader: &'b mut Reader<'a>,
+        tol: f64,
+        budget: &'b mut usize,
+        trims: Option<&'b dyn Trims>,
+        edge_partners: &'b EdgePartners,
+    ) -> Self {
         Builder {
             ex,
             reader,
@@ -671,7 +689,9 @@ impl<'b, 'a> Builder<'b, 'a> {
             vertex_parent: Vec::new(),
             vertex_members: HashMap::new(),
             vertex_step: HashMap::new(),
-            edge_partners: None,
+            edge_partners,
+            #[cfg(test)]
+            edge_partner_probes: 0,
             curveless_edge_faces: None,
         }
     }
@@ -718,16 +738,17 @@ impl<'b, 'a> Builder<'b, 'a> {
         // the arc between them, however short: a 20.4 um arc between vertices a 20.5 um uncertainty
         // does not tell apart is that arc, not a turn around its face.
         let full = closed || ps == pe;
-        let mut mapped = if matches!(p.get(3), Some(Param::Null)) {
+        let (mut mapped, from_spline) = if matches!(p.get(3), Some(Param::Null)) {
             // Some exporters leave an edge between two faces without its curve (`$`): it is
             // where the two faces' surfaces meet.
             if full {
                 return Err(format!("edge #{id}: an edge with no curve that closes on one vertex"));
             }
-            self.curve_from_faces(id, vs, ve)?
+            (self.curve_from_faces(id, vs, ve)?, false)
         } else {
             let curve = self.edge_geometry(rid(p.get(3), "edge geometry")?, 0)?;
-            map_edge(&curve, ps, pe, same_sense, closed, full, self.asm.tol).map_err(|m| format!("edge #{id}: {m}"))?
+            let mapped = map_edge(&curve, ps, pe, same_sense, closed, full, self.asm.tol).map_err(|m| format!("edge #{id}: {m}"))?;
+            (mapped, matches!(curve, Curve::BSpline(_)))
         };
         // A control polygon that turns back on itself within the tolerance is a wiggle of the
         // file's, taken out before anything is measured on the curve.
@@ -749,14 +770,23 @@ impl<'b, 'a> Builder<'b, 'a> {
         let (mut curve, mut interval) = (mapped.curve, mapped.interval);
         // Topology first: a straight edge whose vertices lie off its LINE (a direction or a
         // magnitude written wrong) is the segment between its vertices, which the faces it
-        // bounds share; any other curve is the edge's shape, and a vertex far off it is refused.
+        // bounds share. So is a B-spline whose control points all lie on one line within the
+        // tolerance: that is a LINE written as a spline. Any other curve is the edge's shape,
+        // and a vertex far off it is refused.
         let far = gaps.iter().any(|g| !(VERTEX_GAP_MARGIN * g <= MAX_TOLERANCE));
-        if far && matches!(curve, BCurve::Line { .. }) && !closed && ps != pe {
-            let [a, z] = vertices;
-            curve = BCurve::Line { start: self.asm.point(a)?, end: self.asm.point(z)? };
-            interval = [0.0, 1.0];
-            gaps = [0.0; 2];
-            self.asm.lines_between_vertices += 1;
+        if far && !closed && ps != pe {
+            let line = matches!(curve, BCurve::Line { .. });
+            if line || straight_spline(&curve, self.asm.tol) {
+                let [a, z] = vertices;
+                curve = BCurve::Line { start: self.asm.point(a)?, end: self.asm.point(z)? };
+                interval = [0.0, 1.0];
+                gaps = [0.0; 2];
+                if line && !from_spline {
+                    self.asm.lines_between_vertices += 1;
+                } else {
+                    self.asm.straight_splines_between_vertices += 1;
+                }
+            }
         }
         for (v, gap) in vertices.into_iter().zip(gaps) {
             self.asm.raise_vertex(v, gap, id)?;
@@ -963,9 +993,10 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// set to one of `other`'s (both roots). An EDGE_CURVE whose two ends are at one point
     /// ([`Builder::at_one_point`]) does not count: its ends are one vertex, not apart.
     fn edge_between(&mut self, small: u32, other: u32) -> bool {
-        if self.edge_partners.is_none() {
+        let index = self.edge_partners;
+        let partners = index.get_or_init(|| {
             let ex = self.ex;
-            let mut partners: HashMap<u64, Vec<u64>> = HashMap::new();
+            let mut partners: HashMap<u64, HashSet<u64>> = HashMap::new();
             for e in ex.entities.values() {
                 if e.name() != "EDGE_CURVE" {
                     continue;
@@ -973,23 +1004,48 @@ impl<'b, 'a> Builder<'b, 'a> {
                 let p = e.params();
                 if let (Some(a), Some(z)) = (p.get(1).and_then(Param::as_ref_id), p.get(2).and_then(Param::as_ref_id))
                     && a != z
-                    && !self.at_one_point(a, z)
                 {
-                    partners.entry(a).or_default().push(z);
-                    partners.entry(z).or_default().push(a);
+                    partners.entry(a).or_default().insert(z);
+                    partners.entry(z).or_default().insert(a);
                 }
             }
-            self.edge_partners = Some(partners);
-        }
-        let mut ends = Vec::new();
+            partners
+        });
+        // Intersect the raw partners with the other joined set, walking
+        // whichever is smaller. A STEP vertex shared by many bodies can
+        // have many foreign partners, but a local corner still needs only
+        // its own member count in membership probes. For large joined sets
+        // with low-degree vertices, retain the cheaper partner walk.
+        let mut other_ids = None;
         for id in self.member_ids(small) {
-            for p in self.edge_partners.as_ref().and_then(|m| m.get(&id)).into_iter().flatten() {
-                if let Some(&v) = self.vertex_ids.get(p) {
-                    ends.push(v);
+            let Some(neighbours) = partners.get(&id) else { continue };
+            if neighbours.len() <= self.members(other) {
+                for p in neighbours {
+                    #[cfg(test)]
+                    {
+                        self.edge_partner_probes += 1;
+                    }
+                    if let Some(&v) = self.vertex_ids.get(p)
+                        && self.find(v) == other
+                        && !self.at_one_point(id, *p)
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                let members = other_ids.get_or_insert_with(|| self.member_ids(other));
+                for p in members {
+                    #[cfg(test)]
+                    {
+                        self.edge_partner_probes += 1;
+                    }
+                    if neighbours.contains(p) && !self.at_one_point(id, *p) {
+                        return true;
+                    }
                 }
             }
         }
-        ends.into_iter().any(|v| self.find(v) == other)
+        false
     }
 
     /// Whether vertices `a` and `b` are one: the same vertex, or two whose points coincide
@@ -1072,6 +1128,11 @@ impl<'b, 'a> Builder<'b, 'a> {
     fn finish(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
         self.join_vertices()?;
         self.asm.source_bytes = self.ex.source_bytes as u64;
+        if kind == Kind::Voids
+            && let Some(facets) = self.asm.exterior_void_facets(&shells)
+        {
+            return self.asm.finish_exterior_facets(item, name, facets);
+        }
         self.asm.finish(item, name, shells, kind)
     }
 
@@ -1765,6 +1826,36 @@ pub(crate) fn unfolded_surface(s: &BSurface, tol: f64) -> Option<(BSurface, usiz
     ))
 }
 
+/// Whether `c` is a B-spline (plain, or rational with positive weights) whose control points
+/// all lie within `tol` (mm) of the line through its first and last, which lie more than `tol`
+/// apart. Every point of such a curve is a convex combination of its control points, so the
+/// curve lies within `tol` of that line: it is a straight line written as a spline.
+pub(crate) fn straight_spline(c: &BCurve, tol: f64) -> bool {
+    let points: Vec<Vec3> = match c {
+        BCurve::Spline { points, .. } => points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect(),
+        BCurve::RationalSpline { homogeneous, .. } => {
+            if !homogeneous.iter().all(|h| h[3] > 0.0) {
+                return false;
+            }
+            homogeneous.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect()
+        }
+        _ => return false,
+    };
+    let (Some(&a), Some(&z)) = (points.first(), points.last()) else { return false };
+    if !points.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+        return false;
+    }
+    let span = Vec3::new(z.x - a.x, z.y - a.y, z.z - a.z);
+    let length = span.len();
+    if !(length > tol) {
+        return false;
+    }
+    points.iter().all(|p| {
+        let off = Vec3::new(p.x - a.x, p.y - a.y, p.z - a.z).cross(span).len() / length;
+        off <= tol
+    })
+}
+
 /// A spline curve whose control polygon turns back on itself by no more than `tol`, with those
 /// steps taken out ([`unfold_line`]), and how many control points were moved; `None` when none
 /// was. Its ends stay where they are.
@@ -2018,27 +2109,30 @@ fn turn(x: f64) -> f64 {
     if r >= TAU { 0.0 } else { r }
 }
 
+/// Place the vertices on the support line and retain the segment between their projections.
+fn map_line(origin: P3, direction: P3, magnitude: f64, ps: P3, pe: P3, same_sense: bool, closed: bool) -> R<Mapped> {
+    if closed {
+        return Err("a closed edge on a line".into());
+    }
+    let m = magnitude;
+    let param = |p: P3| dot(sub(p, origin), direction) / m;
+    let (ts, te) = (param(ps), param(pe));
+    if !((te - ts).abs() * m > 1e-12 * (1.0 + ts.abs().max(te.abs()) * m)) {
+        return Err("a degenerate edge on a line".into());
+    }
+    let with_step = ts < te;
+    let (lo, hi) = if with_step { (ts, te) } else { (te, ts) };
+    let start = crate::geom::add(origin, scale(direction, lo * m));
+    let end = crate::geom::add(start, scale(direction, m));
+    Ok(Mapped { curve: BCurve::Line { start, end }, interval: [0.0, hi - lo], with_step, sense_mismatch: with_step != same_sense })
+}
+
 /// The edge from `ps` to `pe` on `curve`: its schema curve and interval (min → max) and which
 /// way it runs. `closed`: the same vertex at both ends; `full`: the ends are one point (a full
 /// turn on a periodic curve).
 fn map_edge(curve: &Curve, ps: P3, pe: P3, same_sense: bool, closed: bool, full: bool, tol: f64) -> R<Mapped> {
     match curve {
-        Curve::Line { origin, direction, magnitude } => {
-            if closed {
-                return Err("a closed edge on a line".into());
-            }
-            let m = *magnitude;
-            let param = |p: P3| dot(sub(p, *origin), *direction) / m;
-            let (ts, te) = (param(ps), param(pe));
-            if !((te - ts).abs() * m > 1e-12 * (1.0 + ts.abs().max(te.abs()) * m)) {
-                return Err("a degenerate edge on a line".into());
-            }
-            let with_step = ts < te;
-            let (lo, hi) = if with_step { (ts, te) } else { (te, ts) };
-            let start = crate::geom::add(*origin, scale(*direction, lo * m));
-            let end = crate::geom::add(start, scale(*direction, m));
-            Ok(Mapped { curve: BCurve::Line { start, end }, interval: [0.0, hi - lo], with_step, sense_mismatch: with_step != same_sense })
-        }
+        Curve::Line { origin, direction, magnitude } => map_line(*origin, *direction, *magnitude, ps, pe, same_sense, closed),
         Curve::Circle { position, radius } => {
             conic(BCurve::Circle { frame: frame(position), radius: *radius }, position, [*radius; 2], ps, pe, same_sense, full)
         }
@@ -2252,6 +2346,14 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
     let eps = 1e-9 * (b - a);
     if !curve_closed {
         if !((te - ts).abs() > eps) {
+            // Projection onto a bounded spline may snap two separated vertices to one end.
+            // A straight spline has the same support line as a LINE, whose projection is unbounded.
+            let chord = pb - pa;
+            let length = chord.len();
+            if length.is_finite() && length > tol && straight_spline(&curve, tol) {
+                let direction = chord * (1.0 / length);
+                return map_line([pa.x, pa.y, pa.z], [direction.x, direction.y, direction.z], length, ps, pe, same_sense, false);
+            }
             return Err("a degenerate edge on a spline".into());
         }
         let with_step = ts < te;

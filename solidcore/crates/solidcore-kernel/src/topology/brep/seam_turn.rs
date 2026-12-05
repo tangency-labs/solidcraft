@@ -158,12 +158,35 @@ fn join_at(k: &mut Kernel, b: &mut Brep, env: &mut NotifyEnv<'_>, ends: &[Vertex
             Some(*z),
             k.tolerances.ang_tol_deg,
         )?;
-        if !g1 {
+        if !g1 || at_a_pole(k, b, v, &fa)? {
             continue;
         }
         p5::delete_topological_vertex_joining(k, b, true, Some(v), None, Some(&mut *env))?;
     }
     Ok(())
+}
+
+/// Not upstream: whether vertex `v` lies on a pole of the surface of one of `faces`. A face's
+/// pole must be marked by a vertex, so the vertex stays even where the two edges through it
+/// are one curve (a half sphere's rim meridian through its pole, the cap's two faces joined
+/// across the seam that ended there).
+fn at_a_pole(k: &Kernel, b: &Brep, v: VertexId, faces: &[FaceId]) -> Result<bool> {
+    let at = vertex::point(b, v)?;
+    let within = vertex::tolerance(b, v)?.max(k.tolerances.zone_tol_3d);
+    for &f in faces {
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let singular = surface.get_singularities(k, true, false)?;
+        let poles = singular.pole_points.unwrap_or([Point3::UNDEF; 4]);
+        if poles
+            .iter()
+            .any(|p| !p.is_undef() && p.distance(at) <= within)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Faces `faces` of `b`, two faces on one closed surface that its seam splits apart across
@@ -326,6 +349,119 @@ pub fn seam_split(
         turned: turned_by(k, &surface, &position, by)?,
         was: surface,
     }))
+}
+
+/// Not upstream (solidcraft#20980): edge `e` of `b` as a seam split on a sphere, as
+/// [`seam_split`] reads one on a cone: an edge between two faces, neither of them `open`, on one
+/// closed sphere (the second face's sphere the first's, its centre and radius within the body's
+/// tolerance, the same way out), each bounded without a seam edge of its own, the edge's two
+/// vertices on the seam's meridian half-plane (a vertex at a pole, on the axis, included), and
+/// the two faces' edges leaving a gap round the axis. A pole is where every meridian meets: an
+/// edge's control points on the axis hold no angle ([`edges_arc_off_axis`]). A half sphere's cap
+/// left as two faces split along its seam meridian from its rim to its pole is such a split.
+/// `None` for any other edge: that is not a failure.
+///
+/// # Errors
+///
+/// As [`seam_split`].
+pub fn sphere_seam_split(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    open: &[FaceId],
+) -> Result<Option<SeamSplit>> {
+    let faces = edge::faces(b, e, None)?;
+    let &[f, g] = faces.as_slice() else {
+        return Ok(None);
+    };
+    if f == g || open.contains(&f) || open.contains(&g) {
+        return Ok(None);
+    }
+    let Some(surface) = b.face(f)?.surface.clone() else {
+        return Ok(None);
+    };
+    let SurfaceKind::Sphere(sphere) = surface.kind() else {
+        return Ok(None);
+    };
+    let domain = sphere.base.anal_uv_domain.u_interval();
+    if domain.length() < 360.0 {
+        return Ok(None);
+    }
+    let position = *sphere.base.position();
+    let within = b.tolerance();
+    match b.face(g)?.surface.as_ref().map(Surface::kind) {
+        Some(SurfaceKind::Sphere(other))
+            if (other.base.position().origin() - position.origin()).length() <= within
+                && (other.radius - sphere.radius).abs() <= within
+                && other.inside_out() == sphere.inside_out() => {}
+        _ => return Ok(None),
+    }
+    let (Some(s), Some(z)) = edge::start_end_vertices(b, e)? else {
+        return Ok(None);
+    };
+    if s == z {
+        return Ok(None);
+    }
+    // the seam's meridian half-plane: u at the start of the domain, in degrees from the X axis
+    let seam = domain.min().to_radians();
+    let (sin, cos) = det::sin_cos(seam);
+    let ruling = position.x_axis() * cos + position.y_axis() * sin;
+    let across = position.z_axis().cross(ruling);
+    for v in [s, z] {
+        let d = b.vertex(v)?.point - position.origin();
+        let within = vertex::tolerance(b, v)?.max(k.tolerances.zone_tol_3d);
+        let off_axis = det::hypot(d.dot(position.x_axis()), d.dot(position.y_axis()));
+        if off_axis > within && (d.dot(ruling) <= within || d.dot(across).abs() > within) {
+            return Ok(None);
+        }
+    }
+    let mut windows = Vec::new();
+    for face in [f, g] {
+        for fe in face4::edges(b, face, None, false, None)? {
+            if edge::faces(b, fe, None)?.as_slice() == [face] && edge::is_seam(k, b, fe)? {
+                return Ok(None);
+            }
+            match edges_arc_off_axis(k, b, &position, &[fe])? {
+                Some(w) if w.1 < PI => windows.push(w),
+                _ => return Ok(None),
+            }
+        }
+    }
+    let Some(gap) = widest_gap(&mut windows) else {
+        return Ok(None);
+    };
+    let by = (gap.0 + 0.5 * gap.1 - seam).rem_euclid(TURN);
+    Ok(Some(SeamSplit {
+        edge: e,
+        faces: [f, g],
+        ends: [s, z],
+        turned: turned_by(k, &surface, &position, by)?,
+        was: surface,
+    }))
+}
+
+/// Not upstream: [`edges_arc`] of edges on a sphere, whose control points on the axis (a pole,
+/// where every meridian meets) hold no angle and are left out. `None` where an edge has no
+/// trimmed B-spline or a weight that is not positive, or where every control point is on the
+/// axis.
+///
+/// # Errors
+///
+/// As [`edges_arc`].
+pub fn edges_arc_off_axis(
+    k: &Kernel,
+    b: &Brep,
+    position: &Axis2Placement,
+    edges: &[EdgeId],
+) -> Result<Option<(f64, f64)>> {
+    let mut angles = Vec::new();
+    for &e in edges {
+        let Some(points) = control_points(k, b, e)? else {
+            return Ok(None);
+        };
+        angles.extend(points.into_iter().filter_map(|p| angle_about(position, p)));
+    }
+    Ok(covering_arc(&mut angles))
 }
 
 /// `surface`, placed by `position`, turned about its axis by `by` radians.

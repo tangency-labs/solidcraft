@@ -439,6 +439,10 @@ side an outside one: a sign, decided at zero, as the smooth case below is taken 
 - **Smooth:** two edges running on at the vertex (a tangent line and arc, or collinear pieces,
   their directions within the angle zero) already share one square end: joined as they are, no
   piece.
+- **Crossing (T27):** two beads that share no face at the vertex (lapped bars: one bead above the
+  joint, one below, each between one bar's side and the other's face) cross there: each runs
+  through whole, square at its end, and they are joined as they are (a union), no piece; where
+  they overlap the overlap is counted once, and each keeps its own length.
 - **Inside corner, 90 degrees or more:** the bodies joined as they are (a union). Flat equal legs
   at 90 degrees give the 45-degree mitre exactly; three beads at a corner (two on the floor, one
   up the walls' edge) are joined the same way.
@@ -471,11 +475,14 @@ side an outside one: a sign, decided at zero, as the smooth case below is taken 
   is a solid of revolution (a cone and planes for a flat bead; Pappus gives its volume).
 
 The section faces keep their foot blend definitions through the joins and cuts (their records
-are the whole edge's; the cut is the face's trim). Spans or a shaped end at the vertex, an edge
-with both ends there, a third bead or different legs round an outside corner, a floor that is not
+are the whole edge's; the cut is the face's trim). With spans, a corner joins only the beads
+whose span reaches the vertex (the first span starting there, or the last ending there), square
+there whatever end shape the weld asks: tapered and rounded ends go on the chain's free ends.
+Where fewer than two spans reach the vertex there is no corner: each end there is a free end
+with the weld's shape, and the beads are united as they are. An edge with both ends there, a third bead or different legs round an outside corner, a floor that is not
 a plane there, a wall off square to the floor (round an outside corner, or in an inside one
-below 90 degrees), walls that are not planes below 90 degrees, beads with no
-face in common and a bead wholly behind the other's wall are refused, naming the vertex.
+below 90 degrees), walls that are not planes below 90 degrees, two beads that share both faces
+without running on, two that share no face and leave the vertex the same way, and a bead wholly behind the other's wall are refused, naming the vertex.
 
 **Refusals.** Every refusal is typed, with a size that builds where one is proved:
 
@@ -795,12 +802,14 @@ certified. This replaces building a blend and subtracting the overflow afterward
 *Figure 6. Keep the blend: the round keeps its radius and is trimmed in place at its crease with the
 continued cliff face, so the rim moves down.*
 
-For a concave round on a closed edge whose rail leaves its face over a sharp convex far edge, the
-default is edge contact: the ball rolls on that edge and the spine continues as the other offset
-meeting its pipe. The round keeps its radius and the edge stays sharp. Test:
-`tangent_rollover.rs` `a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim`. A straight wall with
-open ends, and a pocket past its walls, are still refused (`wr696_fit_sizes.rs`, `blend.rs`). Convex
-overflow still moves the sharp edge.
+For a concave round whose rail leaves its face over a sharp convex far edge, the default is edge
+contact: the ball rolls on that edge and the spine continues as the other offset meeting its pipe.
+The round keeps its radius and the edge stays sharp. Test: `tangent_rollover.rs`
+`a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim`. On an open edge the round ends on its
+end faces: the rail ends where the edge it rolls on ends on the end face, at the side edge's far
+end (#24374). Tests: `tangent_rollover.rs` `a_round_wider_than_a_strip_rolls_on_the_strip_s_sharp_rim`,
+`wr696_fit_sizes.rs` `a_concave_round_past_a_wall_rolls_on_its_top_edge_and_ends_on_the_end_faces`.
+A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
 that wall by the same construction. Every off-face run's exit and return must cross classified

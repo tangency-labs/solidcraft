@@ -181,6 +181,25 @@ fn a_hole_cut_with_a_cylinder_is_a_hole_too_and_a_body_with_none_reports_none() 
     assert!(close(&h["depth"], 10.0), "{h}");
 }
 
+/// A hole a keyway interrupts is a hole, and so is one that breaks out of the plate's edge but
+/// keeps more than half a turn of wall and 0.1 rad more (at x = 1.5 the edge cuts the Ø6 wall where
+/// cos = -1/2, leaving 240 degrees). A half hole on the far edge is a notch, not a hole.
+#[test]
+fn a_keyway_hole_and_an_edge_breakout_are_holes_but_a_notch_is_not() {
+    let mut s = Session::default();
+    plate(&mut s);
+    for x in [30.0, 1.5, 60.0] {
+        run(&mut s, "solid.cylinder", json!({"base": [x, 20, -1], "radius": 3, "height": 12, "axis": "Z", "operation": "cut", "targets": ["Plate"]}));
+    }
+    run(&mut s, "solid.box", json!({"corner": [29, 20, -1], "length": 2, "width": 5, "height": 12, "operation": "cut", "targets": ["Plate"]}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 2, "{r}");
+    for x in [30.0, 1.5] {
+        let h = at(&r, x, 20.0);
+        assert!(close(&h["diameter"], 6.0), "{h}");
+    }
+}
+
 #[test]
 fn a_blind_hole_with_a_drill_point_is_not_through() {
     let mut s = Session::default();
