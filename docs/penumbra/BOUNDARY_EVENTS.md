@@ -1212,3 +1212,40 @@ the certified BVH and returned decisions in reverse order. Radeon marked
 exactly the 55 valid hits ready in their original slots and left all 31
 refused rays unarmed. This is a true shader/host/shader handoff, but it
 stops before regular wavefront shading, film accumulation and export.
+
+### Real shading after a CPU-certified exterior hit
+
+`probe_deferred_wavefront.rs` assembles Penumbra's real primary, intersection,
+shade, shadow, and accumulation entry points with an isolated pause fixture.
+The host leaves the path and its RNG in the original GPU buffer, fences and
+reads the parked exterior primary, and sends that ray (not a candidate face)
+to the independent exact BVH in `run_deferred_wavefront.py`. A separate compute
+dispatch installs the approved hit using the same `install_intersection` helper
+as ordinary traversal. Shade is not dispatched until the same slot is ready.
+The matte control enters the actual ping-pong queue and completes a second
+bounce. Refusals leave both the parked path and film untouched.
+
+Dedicated tests on RX 9070 XT and forced llvmpipe:
+
+- Ordinary and paused/resumed emissive and matte controls produce bitwise
+  equal path buffers and linear RGBA, including the two-bounce matte case.
+- Five replies (stale epoch, wrong sample, invalid primitive, NaN distance,
+  and wrong path slot) cannot release the parked ray.
+- An exact opaque hit at 2^-20 mm, which ordinary traversal discards at its
+  intersection epsilon, reaches the real shader and film when the fixture
+  pauses that slot. The unselected neighboring path is byte-identical.
+  This is a scale control, not a proposal to lower the production epsilon.
+
+The fixture selects one ray deliberately, uses one opaque triangle, and does
+not certify emitter, secondary-source ownership, or inside-glass events.
+It does not activate the general producer or CPU dispatcher in the app.
+The next integration gate is an actual interval-triggered pause in
+`Run`, with scene/camera leases, a bounded batch, and replay for certified
+secondary transmission. Neither this control nor the earlier Opus slot
+round trip proves an 8K region or exports an image.
+
+Reproduce from the source tree by linking the standalone Rust probe with
+the workspace's built `wgpu` and `pollster` libraries (edition 2024), then
+pass the executable to `run_deferred_wavefront.py` (Python with NumPy).
+Set `PEN_TEST_REQUIRE_SOFTWARE=1` and select the llvmpipe Vulkan ICD for
+the software check; the hardware check explicitly requires RX 9070 XT.

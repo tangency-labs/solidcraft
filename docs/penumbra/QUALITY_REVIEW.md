@@ -341,3 +341,15 @@ On the real retained Opus geometry the Radeon/CPU/Radeon microprobe
 validated 86 deferred requests: 55 exact hits returned to their original
 GPU slots, and 31 refusals did not become ready. Actual wavefront
 resumption and all-region native qualification remain pending.
+
+### Exterior shader re-entry proof
+
+A separate native qualification now retains an original primary Ray on the
+GPU through exact CPU classification, then executes the real Penumbra
+shade, shadow and film code. Emissive and two-bounce matte controls are
+bitwise identical to ordinary traversal on Radeon and llvmpipe. A real hit
+below the ordinary triangle epsilon was recovered without changing the
+neighboring path. Five wrong replies leave the ray and film untouched. This
+closes synthetic exterior shader re-entry only; the app's normal work queue
+is unchanged, and automatic interval-driven dispatch, inside-glass replay,
+all Opus V regions and the final render are still open.

@@ -806,12 +806,8 @@ fn primary(@builtin(global_invocation_id) id: vec3<u32>) {
     incoming.ids[i]=i;
     if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}
 }
-@compute @workgroup_size(64)
-fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x>=atomicLoad(&incoming.size){return;}
-    let i=incoming.ids[id.x]; var ray=rays[i];
-    let low=ray.transport_low.xyz;
-    let h=trace(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low);
+fn install_intersection(incoming_ray: Ray, h: Hit) -> Ray {
+    var ray=incoming_ray;
     ray.state.y=h.index; ray.state.w|=h.error; ray.hit.w=h.distance;
     if h.index!=MISS {ray.hit=vec4(ray.o.xyz+ray.d.xyz*h.distance,h.distance);}
     // The diffuse/rough continuations already account for directly visible
@@ -829,7 +825,16 @@ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    rays[i]=ray;
+    return ray;
+}
+@compute @workgroup_size(64)
+fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x>=atomicLoad(&incoming.size){return;}
+    let i=incoming.ids[id.x]; let ray=rays[i];
+    // PENUMBRA_DEFERRED_INTERSECT
+    let low=ray.transport_low.xyz;
+    let h=trace(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low);
+    rays[i]=install_intersection(ray,h);
 }
 // Compensated F32 pairs for reconstructing a rounded-outside hit on a
 // certified triangle. This does not move the ray through the interface.
