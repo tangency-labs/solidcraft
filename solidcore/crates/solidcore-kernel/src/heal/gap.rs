@@ -2920,6 +2920,22 @@ mod tests {
         let counts = k.blend_counts.get();
         assert!(counts.net_evaluations > 0, "{counts:?}");
         assert!(counts.solves > 0, "{counts:?}");
+        // a single drop takes the net's path, not upstream's: its foot is the middle of the
+        // arc at x = 5, (5, 2 - sqrt 2, 2 - sqrt 2), 2e-4 from the point 2.0002 from the axis
+        let domain = round.natural_uv_domain_with_nurb(&k).unwrap();
+        let (found, uv, dist) = blend_drop(&k, &round, at(5.0, 2e-4), &domain, None)
+            .unwrap()
+            .unwrap();
+        assert!(found);
+        assert!((dist - 2e-4).abs() < 1e-10, "{dist}");
+        let foot = round.evaluate_point(&k, uv).unwrap();
+        let mid = Point3::new(5.0, 2.0 - det::sqrt(2.0), 2.0 - det::sqrt(2.0));
+        assert!(foot.distance(mid) < 1e-9, "{foot:?}");
+        // inside a scope its net answers, the drop is upstream's
+        let _net = NetScope::new(&k);
+        assert!(blend_drop(&k, &round, at(5.0, 2e-4), &domain, None)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
