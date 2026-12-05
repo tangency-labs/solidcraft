@@ -139,11 +139,19 @@ fn a_join_picked_by_hand_is_evaluated_ahead_for_ok() {
     assert_eq!(op(&mut h), NEW);
     assert!(!h.app.op_check.busy() && h.app.op_check.joined.is_none(), "nothing runs ahead for New Body");
     pick_extrude(&mut h, JOIN);
+    // The pick is taken in, and the Join started, on the next frame.
+    h.frames(1);
     checked(&mut h);
     assert_eq!(op(&mut h), JOIN);
     let cmds = h.app.dialog.as_ref().and_then(|d| crate::dialogs::apply_commands(&h.app, d).ok()).unwrap_or_default();
     let joined = h.app.op_check.joined_for(&cmds, h.app.session.revision);
-    assert!(joined.is_some(), "the Join is evaluated ahead");
+    assert!(
+        joined.is_some(),
+        "the Join is evaluated ahead: {cmds:?} vs {:?}, running {}, done {:?}",
+        h.app.op_check.joined.as_ref().map(|(c, r, _)| (c, r)),
+        h.app.op_check.running.is_some(),
+        h.app.op_check.done
+    );
     // Its preview is the joined body, from that evaluation.
     let began = Instant::now();
     while (h.app.preview.busy || !h.app.preview.replaced.iter().any(|b| b == "Base")) && began.elapsed() < Duration::from_secs(60) {
