@@ -37,10 +37,7 @@ struct Built {
 
 /// The bead bodies of `settings` among the model's bodies `parts` (by name), or why none.
 pub(crate) fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Vec<Body>, String> {
-    // Placeholder until weld-record-build merges: then
-    // solidcraft_doc::weld_build::build_weld(settings, parts).map(|b| b.bodies).map_err(|e| e.to_string())
-    let _ = (settings, parts);
-    Err("building a weld from its record is not available yet".into())
+    solidcraft_doc::weld_build::build_weld(settings, parts).map(|built| built.bodies).map_err(|e| e.to_string())
 }
 
 impl Session {
