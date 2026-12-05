@@ -795,8 +795,10 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// Beads whose edges meet at a vertex are joined there (#17916): at an inside corner as they
 /// are, below 90 degrees each cut at the other's wall first; round an outside corner by the
 /// first bead's end section turned to the second's (a wrap-around); where two edges run on
-/// smoothly (a tangent line and arc) as they are, with no piece. Beads that meet no other
-/// are built together in one body, as without corners. See `generic-blend.md` §2.5, Corners.
+/// smoothly (a tangent line and arc) as they are, with no piece; where two beads share no
+/// face (they cross there, as lapped bars' beads above and below the joint) each runs through
+/// whole and they are joined as they are, with no piece. Beads that meet no other are built
+/// together in one body, as without corners. See `generic-blend.md` §2.5, Corners.
 ///
 /// A weld never changes the part it lies on: `target` is left as it was, its file included,
 /// whether the bead is built or refused (it is mutable for the classification of the toes on
@@ -815,7 +817,8 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// there, an edge with both ends there, a third bead or different legs round an outside
 /// corner, an outside corner whose floor (the face both beads lie on) is not a plane or whose
 /// walls are not square to it within the weld's fit tolerance, an inside corner below 90
-/// degrees whose walls are not both planes, beads not on one floor, and a bead so short that
+/// degrees whose walls are not both planes, two beads that share both faces without running on,
+/// and a bead so short that
 /// it lies wholly behind the other's wall; the same naming the edge for a concave bead on a
 /// face where the arc's bound is not proved ([`WeldGap::ConcaveNotProved`]: any face but a
 /// plane and the outside of a cylinder, a cone or a sphere) and a convex bead on such a face
@@ -2019,10 +2022,11 @@ fn turned_gap(a: &Profile, b: &Profile) -> Option<f64> {
 /// ([`beads_together`]), and each bead at a corner alone, an inside corner's beads joined as
 /// they are (below 90° each cut at the other's wall first, its toes in the cut excused), an
 /// outside corner closed by the first bead's end section turned about the floor's normal to
-/// the second's (a wrap-around), and two edges running on smoothly joined as they are. What a
-/// corner needs:
-/// - every corner: square ends there, no spans, each edge with one end at the vertex, and the
-///   beads on one face (the floor), each with its other face (its wall);
+/// the second's (a wrap-around), and two edges running on smoothly, or two beads that share
+/// no face (they cross there: each runs through whole), joined as they are. What a corner
+/// needs:
+/// - every corner: square ends there, no spans, each edge with one end at the vertex, and two
+///   beads that share a face share one (the floor), each with its other face (its wall);
 /// - an outside corner: two beads of the same legs on each face, the floor a plane (its
 ///   normal the turning axis), each wall's foot over the root along that normal (a wall
 ///   square to the floor where the bead meets it; the two feet's offsets together within the
@@ -2160,6 +2164,12 @@ fn corner_beads(
                 .into_iter()
                 .filter(|f| faces_a.contains(f))
                 .collect();
+            // beads that share no face cross at the vertex (lapped bars: one bead above the
+            // joint, one below): each runs through whole and they are joined as they are, the
+            // overlap once (T27, decided 17 Nov)
+            if common.is_empty() {
+                continue;
+            }
             let [face] = common[..] else {
                 return Err(refuse());
             };

@@ -439,6 +439,10 @@ side an outside one: a sign, decided at zero, as the smooth case below is taken 
 - **Smooth:** two edges running on at the vertex (a tangent line and arc, or collinear pieces,
   their directions within the angle zero) already share one square end: joined as they are, no
   piece.
+- **Crossing (T27):** two beads that share no face at the vertex (lapped bars: one bead above the
+  joint, one below, each between one bar's side and the other's face) cross there: each runs
+  through whole, square at its end, and they are joined as they are (a union), no piece; where
+  they overlap the overlap is counted once, and each keeps its own length.
 - **Inside corner, 90 degrees or more:** the bodies joined as they are (a union). Flat equal legs
   at 90 degrees give the 45-degree mitre exactly; three beads at a corner (two on the floor, one
   up the walls' edge) are joined the same way.
@@ -474,8 +478,8 @@ The section faces keep their foot blend definitions through the joins and cuts (
 are the whole edge's; the cut is the face's trim). Spans or a shaped end at the vertex, an edge
 with both ends there, a third bead or different legs round an outside corner, a floor that is not
 a plane there, a wall off square to the floor (round an outside corner, or in an inside one
-below 90 degrees), walls that are not planes below 90 degrees, beads with no
-face in common and a bead wholly behind the other's wall are refused, naming the vertex.
+below 90 degrees), walls that are not planes below 90 degrees, two beads that share both faces
+without running on and a bead wholly behind the other's wall are refused, naming the vertex.
 
 **Refusals.** Every refusal is typed, with a size that builds where one is proved:
 
