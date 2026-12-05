@@ -413,9 +413,7 @@ pub(crate) fn overall_steps(features: (usize, usize), work: Option<(&str, usize,
 /// the file it reads in MB, or the part it converts (`Feature 12 of 40 · 123.4 / 470.0 MB`).
 pub(crate) fn overall_text(features: (usize, usize), work: Option<(&str, usize, usize)>) -> Option<String> {
     let (done, total) = features;
-    let count = |key: &str, d: usize, t: usize| {
-        solidcraft_ui_text::format(key, &[("done", &(d + 1).min(t).to_string()), ("total", &t.to_string())])
-    };
+    let count = |key: &str, d: usize, t: usize| solidcraft_ui_text::format(key, &[("done", &(d + 1).min(t).to_string()), ("total", &t.to_string())]);
     let feature = (total > 0).then(|| count("file_load.step_feature", done, total));
     let inner = work.filter(|(_, d, t)| *t > 0 && d < t).map(|(stage, d, t)| match stage {
         s if bytes_stage(s) => format!("{} / {} MB", mb(d), mb(t)),
