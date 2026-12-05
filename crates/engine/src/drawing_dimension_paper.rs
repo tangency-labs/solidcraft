@@ -14,7 +14,6 @@ use solidcore_record::{Seg2, Vec2};
 use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, TextPlace};
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
-use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::annotate::{ArrowShape, Terminator};
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
@@ -435,41 +434,6 @@ fn across_dragged(
         }
     }
     Err(NotDragged::BetweenEnds)
-}
-
-/// The offset that stands a chain's, a baseline's or an ordinate set's line `gap` past `outline` on
-/// the side of `side`'s sign, never nearer than `gap` past what it measures, read as `resolved` on
-/// the view through `frame`: `outline` is the view's boundary on paper with the view's centre at the
-/// origin, drawn turned by `rotation` degrees. Each set's line stands off from where its layout
-/// measures it: a chain's from the middle of its first and last points, a baseline's or an ordinate
-/// set's from the outermost point on its side. None for any other kind, or a set with no line.
-pub(crate) fn set_offset_past(
-    dimension: &Dimension,
-    resolved: &Resolved,
-    frame: &ViewFrame,
-    rotation: f64,
-    outline: Aabb2,
-    side: f64,
-    gap: f64,
-) -> Option<f64> {
-    let turn = Turn::of(rotation);
-    let on: Vec<Vec2> = resolved.points.iter().map(|p| turn.back(frame.to_paper(*p))).collect();
-    let (first, last) = (*on.first()?, *on.last()?);
-    let side = if side < 0.0 { -1.0 } else { 1.0 };
-    let (coords, from) = match &dimension.kind {
-        DimensionKind::Chain { direction, .. } => {
-            let coords = LineCoords::forward(*direction, last - first)?;
-            (coords, coords.across((first + last) * 0.5))
-        }
-        DimensionKind::Baseline { direction, .. } | DimensionKind::Ordinate { direction, .. } => {
-            let coords = LineCoords::forward(*direction, last - first)?;
-            (coords, coords.reach(&on, side))
-        }
-        _ => return None,
-    };
-    let corners = [outline.min, Vec2::new(outline.max.x, outline.min.y), outline.max, Vec2::new(outline.min.x, outline.max.y)];
-    let edge = corners.iter().map(|c| side * coords.across(turn.back(*c))).fold(f64::NEG_INFINITY, f64::max);
-    edge.is_finite().then(|| side * (edge + gap - side * from).max(gap))
 }
 
 /// A view's turn on paper about its centre, as its picture is turned

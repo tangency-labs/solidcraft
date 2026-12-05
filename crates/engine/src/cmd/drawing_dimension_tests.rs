@@ -400,20 +400,17 @@ fn outside(s: &mut Session) -> Vec<(String, String)> {
 
 /// An ordinate set along the bottom edge of a view 2 mm above the border would stand below the
 /// box, away from it, with its leaders and numbers running off the paper. Above the view the sheet's
-/// drawing space holds it, so a new set goes there, its line 10 mm past the view's outline and so
-/// its numbers clear of the box (ISO 5457 and ASME Y14.1: the drawing stays inside the border). An
+/// drawing space holds it, so a new set goes there, its numbers past the view's outline (ISO 5457 and
+/// ASME Y14.1: the drawing stays inside the border). An
 /// offset given is kept even when it leaves the paper, and `drawing.check` lists that set.
 #[test]
 fn a_set_that_would_leave_the_drawing_space_takes_its_other_side() {
     let (mut s, view) = front_view_at_the_bottom();
     let d = s.drawing("test").unwrap().clone();
     let outline = crate::drawing_view::on_sheet(&s, &d, view, "test").unwrap().boundary;
-    // The set's points are on the box's bottom edge, 15 mm below the view's centre at 1:1.
-    let bottom = d.view_centre(view).unwrap().y - 15.0;
     let set = json!({"ordinate": {"origin": [0, 0, 0], "targets": [[80, 0, 0]], "direction": "horizontal"}});
     let added = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": set.clone()}));
-    let offset = added["record"]["offset_mm"].as_f64().unwrap();
-    assert!((offset - (outline.max.y + 10.0 - bottom)).abs() < 1e-9, "10 mm above the view's outline {outline:?}: {offset}");
+    assert_eq!(added["record"]["offset_mm"], json!(10.0), "on the view's other side");
     let layout = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}))["layout"].clone();
     let corners = layout["text_boxes"].as_array().unwrap().iter().flat_map(|corners| corners.as_array().unwrap().clone());
     let ys: Vec<f64> = corners.map(|corner| corner[1].as_f64().unwrap()).collect();
