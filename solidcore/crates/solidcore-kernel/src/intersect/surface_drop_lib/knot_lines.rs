@@ -51,7 +51,7 @@ use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::math::{EFF_ZERO_PARAM, EFF_ZERO_SQRT};
-use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::knots::Side;
 use crate::surface::surface::p1::evaluate_1st_derivatives;
 use crate::surface::surface::p2::SurfaceKind;
@@ -131,6 +131,48 @@ impl KnotLines {
         let SurfaceKind::BSpline(b) = surface.kind() else {
             return Ok(Self::none());
         };
+        Self::of_b_spline(b, uv_domain)
+    }
+
+    /// The lines of `surface` as it is evaluated: those of [`KnotLines::of`], and for a
+    /// surface of extrusion or of revolution those of the B-spline base its evaluator
+    /// answers from, whose knots along the profile are the profile's
+    /// (tangency-labs/solidcraft#18488: the surface/surface trace turns a corner where a
+    /// degree-1 profile does, `intersect::surface_intersector::knot_corner`). A
+    /// revolution's base also has the sweep circle's double knots, across which it is
+    /// smooth: the trace crosses them as before, and no corner is turned there.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`KnotLines::of`] and of making the base's NURB.
+    pub(crate) fn of_evaluated(
+        k: &Kernel,
+        surface: &Surface,
+        uv_domain: &Extent2d,
+    ) -> Result<Self> {
+        match surface.kind() {
+            SurfaceKind::SurfOfExtrusion(_) => {
+                Self::of_b_spline(surface.extrusion_base_with_nurb(k)?.as_ref(), uv_domain)
+            }
+            SurfaceKind::SurfOfRevolution(_) => {
+                Self::of_b_spline(surface.analytic_base_with_nurb(k)?, uv_domain)
+            }
+            _ => Self::of(surface, uv_domain),
+        }
+    }
+
+    /// The `u = knot` lines ([`SurfParamType::U`]) or the `v = knot` lines, ascending.
+    #[must_use]
+    pub(crate) fn knots(&self, direction: SurfParamType) -> &[f64] {
+        if direction == SurfParamType::U {
+            &self.u
+        } else {
+            &self.v
+        }
+    }
+
+    /// The lines of the B-spline surface `b` inside `uv_domain` (module docs).
+    fn of_b_spline(b: &BSplineSurface, uv_domain: &Extent2d) -> Result<Self> {
         let mut lines = Self::none();
         for (direction, inside) in [
             (SurfParamType::U, uv_domain.u_interval()),
@@ -267,7 +309,6 @@ mod tests {
     use super::*;
     use crate::geom::vector2d::Vec2;
     use crate::math::det;
-    use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::math::{CPoint, NOW};
     use crate::surface::plane::Plane;
 

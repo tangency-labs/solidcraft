@@ -410,6 +410,19 @@ pub trait IntersectorVirtuals<'s> {
     fn landed_on_through_point(&mut self, _next: TsectId, _through: TsectId) -> Result<bool> {
         Ok(false)
     }
+
+    /// Not upstream (tangency-labs/solidcraft#18488): where the trace can step no further
+    /// from the curve's last point, puts the corner the curve turns just ahead on a `C0`
+    /// knot line on the curve, so that the trace goes on past the line
+    /// ([`SurfaceIntersector::turn_corner`]); `false` when there is none. The default
+    /// turns none: its points are not the basic intersector's.
+    ///
+    /// # Errors
+    ///
+    /// The override's.
+    fn turn_corner(&mut self, _k: &Kernel) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// The basic `SmSurfaceIntersector` bodies.
@@ -445,6 +458,10 @@ impl<'s> IntersectorVirtuals<'s> for SurfaceIntersector<'s> {
 
     fn flush_curve(&mut self, k: &Kernel, out: &mut TsectCurves) -> Result<()> {
         SurfaceIntersector::flush_curve(self, k, out)
+    }
+
+    fn turn_corner(&mut self, k: &Kernel) -> Result<bool> {
+        SurfaceIntersector::turn_corner(self, k)
     }
 }
 
@@ -659,6 +676,81 @@ impl SurfaceIntersector<'_> {
             }
         }
         Ok(false)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#18488): whether the traced point `id`, which
+    /// [`SurfaceIntersector::is_point_on_curve`] takes for a point of one of `curves_3d`,
+    /// lies beside them on another branch of the intersection.
+    ///
+    /// `IsPointOnCurve` accepts a point up to ten times the tolerance from a curve when the
+    /// surfaces do not part between the two by more than the points' own gaps. Where two
+    /// branches run that close, at a tolerance that is a good part of their distance, the
+    /// surfaces do not part between them, and the second point of the other branch's trace
+    /// was taken for the found curve: the trace ended there and the branch was left out.
+    ///
+    /// A point within `e` of both surfaces, where they cross at the angle `a`, is within
+    /// `e / sin(a / 2)` of their intersection curve (the far corner of the rhombus the two
+    /// slabs of half-width `e` make across it). A traced point is the middle of two surface
+    /// points within the tolerance `t` of each other, so `e = t / 2`; a point of a found
+    /// curve is within `t` of both surfaces (the span test), so `e = t`. Two points of one
+    /// branch that face each other across it (the one the nearest point of the other, at no
+    /// end of the curve) are therefore within `1.5 t / sin(a / 2)`. A point further than
+    /// `2 t / sin(a / 2)` from its nearest point of every curve it is near, each time an
+    /// interior point of that curve, is on none of them. Where that bound reaches the ten
+    /// tolerances `IsPointOnCurve` looks within (crossings under about 23 degrees) nothing
+    /// is said, nor where a nearest point cannot be found.
+    ///
+    /// # Errors
+    ///
+    /// Those of the drops; an unknown point id is [`SolidError::InvalidInput`].
+    pub(crate) fn is_beside_found_curves(
+        &self,
+        k: &Kernel,
+        id: TsectId,
+        curves_3d: &[Curve],
+    ) -> Result<bool> {
+        let point = self.point(id)?;
+        let tol = self.this_approx_tol_3d;
+        let sine = crate::math::det::sin(point.tangent_plane_angle_rad / 2.0);
+        if sine.is_nan() || sine <= 0.2 {
+            return Ok(false);
+        }
+        let apart = 2.0 * tol / sine;
+        let mut caches = DropPointCaches::default();
+        for (jj, curve) in curves_3d.iter().enumerate() {
+            if curve.is_degenerate(k, EFF_ZERO, None)? {
+                let at = curve.evaluate_point(k, curve.natural_interval().min())?;
+                if at.distance(point.crv_pos()) < tol * 4.0 {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let ivl = curve.natural_interval();
+            let nearest = curve.drop_point_in(
+                k,
+                &ivl,
+                point.crv_pos(),
+                None,
+                EFF_ZERO,
+                None,
+                SolverOperation::Minimize,
+                &mut caches,
+                jj,
+            )?;
+            if !nearest.success {
+                return Ok(false);
+            }
+            if nearest.distance >= tol * 10.0 {
+                continue;
+            }
+            let margin = EFF_ZERO_SQRT * ivl.length();
+            let inside =
+                nearest.parameter > ivl.min() + margin && nearest.parameter < ivl.max() - margin;
+            if nearest.distance <= apart || !inside {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// `(t, end)`: `end` a free end of a non-degenerate found curve, not at the trace's
@@ -1503,6 +1595,12 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 
         // no good point even with smaller steps - quit
         if !st.found_good_point {
+            // Not upstream (#18488): no step however short passes where the curve turns
+            // a corner on a C0 knot line just ahead; the trace goes on from the corner
+            if step_size < EFF_ZERO * 100.0 && v.turn_corner(k)? {
+                step_size = 0.0;
+                continue;
+            }
             break;
         }
 
@@ -1609,6 +1707,11 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         // 4g. a step size this small: stop near the problem
         if step_size < EFF_ZERO * 100.0 {
             // (bDone = TRUE: done tracing)
+            // (not upstream, #18488: or turn the corner just ahead)
+            if v.turn_corner(k)? {
+                step_size = 0.0;
+                continue;
+            }
             break;
         }
 
@@ -1624,14 +1727,21 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         let tol = EFF_ZERO * 100.0 * (1.0 + tsp_pos.max_dimension());
         if dist_moved < tol {
             // (bDone = TRUE: done tracing)
+            // (not upstream, #18488: or turn the corner just ahead)
+            if v.turn_corner(k)? {
+                step_size = 0.0;
+                continue;
+            }
             break;
         }
 
         // the second point of the trace on a curve already found
+        // (not upstream, #18488: and not beside it on another branch)
         if point_count == 0
             && (next_type != IntersectionPointType::Singularity
                 && v.intersector()
                     .is_point_on_curve(k, next_pos, curves_3d, None)?)
+            && !v.intersector().is_beside_found_curves(k, next, curves_3d)?
         {
             // unclipped points have to be on curves already traced
             if !st.clipped {
