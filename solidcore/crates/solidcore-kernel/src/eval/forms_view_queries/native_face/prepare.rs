@@ -600,51 +600,10 @@ fn close_nurbs_native_uv(
         return Err("native Form join has no exact covered connector restriction".into());
     }
     let mut uv = original_rectangle;
-    let mut retained = 0usize;
     for root in native.tiles {
         let chart = enclosure::ChartSpan::new(net, root.uv)?;
-        let mut pending = vec![(root.uv, chart.bounds(root.uv, remaining)?, 0usize)];
-        while let Some((part, bounds, depth)) = pending.pop() {
-            if ball_misses_box(bounds, center, radius_squared) {
-                continue;
-            }
-            let diameter = bounds.into_iter().fold(Interval::ZERO, |sum, bound| {
-                sum.add(
-                    Interval::point(bound.hi)
-                        .sub(Interval::point(bound.lo))
-                        .square(),
-                )
-            });
-            if diameter.hi > radius_squared.lo && depth < MAX_DEPTH {
-                // Refine across a possible pole instead of along its entire length.
-                let mut best = None;
-                for children in (0..2).filter_map(|axis| enclosure::children(part, axis)) {
-                    let mut score = 0.0_f64;
-                    let mut possible = Vec::new();
-                    for child in children {
-                        let bounds = chart.bounds(child, remaining)?;
-                        if !ball_misses_box(bounds, center, radius_squared) {
-                            score += bounds.iter().map(|range| range.hi - range.lo).sum::<f64>();
-                            possible.push((child, bounds, depth + 1));
-                        }
-                    }
-                    if best.as_ref().is_none_or(|(old, _)| score < *old) {
-                        best = Some((score, possible));
-                    }
-                }
-                if let Some((_, children)) = best {
-                    pending.extend(children);
-                    continue;
-                }
-            }
-            retained += 1;
-            if retained > MAX_CONTROLS {
-                return Err("native Form join preimage cover exceeds its tile budget".into());
-            }
-            for (range, [low, high]) in uv.iter_mut().zip(part) {
-                range[0] = range[0].min(low);
-                range[1] = range[1].max(high);
-            }
+        if let Some(part) = preimage_cover(&chart, root.uv, center, radius_squared, remaining)? {
+            uv = join_rectangles(uv, part);
         }
     }
     let world = center.map(|v| [v.sub(radius).lo, v.add(radius).hi]);
@@ -663,6 +622,62 @@ fn close_nurbs_native_uv(
     ]);
     Ok(())
 }
+fn join_rectangles(a: Domain, b: Domain) -> Domain {
+    zip(a, b, |[lo, hi], [u, v]| [lo.min(u), hi.max(v)])
+}
+
+fn quarters([lo, hi]: [f64; 2]) -> impl Iterator<Item = [f64; 2]> {
+    let middle = lo.midpoint(hi);
+    let a = lo.midpoint(middle);
+    let b = middle.midpoint(hi);
+    [[lo, a], [a, middle], [middle, b], [b, hi]]
+        .into_iter()
+        .filter(|[a, b]| a < b)
+}
+
+/// This proof returns one UV bounding rectangle, even for multiple preimages.
+/// Contract that rectangle instead of enumerating all the cells inside it.
+/// Each partition covers the parent, including cuts merged by rounding. Only
+/// a certified miss can remove a cell; the hull of the survivors is therefore
+/// an outer cover of every preimage on this original spline span.
+fn preimage_cover(
+    chart: &enclosure::ChartSpan<'_>,
+    mut part: Domain,
+    center: [Interval; 3],
+    radius_squared: Interval,
+    remaining: &mut usize,
+) -> Result<Option<Domain>> {
+    for _ in 0..MAX_DEPTH {
+        let bounds = chart.bounds(part, remaining)?;
+        if ball_misses_box(bounds, center, radius_squared) {
+            return Ok(None);
+        }
+        let diameter = bounds.into_iter().fold(Interval::ZERO, |sum, b| {
+            sum.add(Interval::point(b.hi).sub(Interval::point(b.lo)).square())
+        });
+        if diameter.hi <= radius_squared.lo {
+            break;
+        }
+        let mut next = None;
+        for u in quarters(part[0]) {
+            for v in quarters(part[1]) {
+                let cell = [u, v];
+                if !ball_misses_box(chart.bounds(cell, remaining)?, center, radius_squared) {
+                    next = Some(next.map_or(cell, |cover| join_rectangles(cover, cell)));
+                }
+            }
+        }
+        let Some(next) = next else {
+            return Ok(None);
+        };
+        if next == part {
+            break;
+        }
+        part = next;
+    }
+    Ok(Some(part))
+}
+
 fn ball_misses_box(bounds: [Interval; 3], center: [Interval; 3], radius_squared: Interval) -> bool {
     let squared = zip(bounds, center, Interval::sub)
         .into_iter()

@@ -1618,3 +1618,40 @@ fn unrepresentable_internal_trim_value_keeps_both_neighboring_numbers() {
         .unwrap());
     }
 }
+
+#[test]
+fn translated_collapsed_side_has_a_bounded_native_preimage_cover() {
+    // S(u,v)=(c+u*v,c+v,0). Every u at v=0 belongs to the ball, while
+    // v>r is excluded by y alone. A translated patch retains these same
+    // native bounds and need not enumerate cells along the whole pole.
+    let c = 1_048_576.;
+    let r = 1. / 262_144.;
+    let EvalSurface::Nurbs(net) = EvalSurface::nurbs_closed(
+        [1, 1],
+        [vec![0., 0., 1., 1.], vec![0., 0., 1., 1.]],
+        [2, 2],
+        vec![
+            [c, c, 0., 1.],
+            [c, c, 0., 1.],
+            [c, c + 1., 0., 1.],
+            [c + 1., c + 1., 0., 1.],
+        ],
+        [false, false],
+    ) else {
+        unreachable!()
+    };
+    let uv = [[0., 1.]; 2];
+    let span = enclosure::ChartSpan::new(&net, uv).unwrap();
+    let bounds = preimage_cover(
+        &span,
+        uv,
+        [c, c, 0.].map(Interval::point),
+        Interval::point(r).square(),
+        &mut 64_000,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(bounds[0], uv[0]);
+    assert_eq!(bounds[1][0], 0.);
+    assert!(bounds[1][1] >= r && bounds[1][1] < 2. * r, "{bounds:?}");
+}

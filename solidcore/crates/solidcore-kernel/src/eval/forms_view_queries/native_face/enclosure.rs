@@ -168,13 +168,22 @@ pub(super) fn de_boor(
                     .div(Interval::point(b).sub(Interval::point(a)))
                     .intersect(Interval::UNIT)
                     .ok_or("unresolved Form join knot ratio")?;
-                let s = Interval::point(1.0).sub(t);
-                *right = zip(*left, *right, |left, right| {
-                    let hull = left.hull(right);
-                    left.mul(s)
-                        .add(right.mul(t))
-                        .intersect(hull)
-                        .unwrap_or(hull)
+                // The blend is affine in a shared parameter. Its extremes over
+                // the parameter interval occur at its two ends, even when the
+                // coefficient intervals have a large common world translation.
+                let lo = Interval::point(t.lo);
+                let hi = Interval::point(t.hi);
+                let one = Interval::point(1.);
+                let (slo, shi) = (one.sub(lo), one.sub(hi));
+                *right = zip(*left, *right, |a, b| {
+                    let hull = a.hull(b);
+                    let low = a.mul(slo).add(b.mul(lo));
+                    let range = if t.lo == t.hi {
+                        low
+                    } else {
+                        low.hull(a.mul(shi).add(b.mul(hi)))
+                    };
+                    range.intersect(hull).unwrap_or(hull)
                 });
             }
         }
