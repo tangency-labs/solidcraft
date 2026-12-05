@@ -351,3 +351,36 @@ receiver shadows, a rectangle light and large placement. An additional
 private authored 4K-lattice tile gave identical validated raw float
 samples. These are storage/addressing regressions, not a claim that the
 previous offsets correctly handle every optical contact.
+
+The native storage regression also completed under software Vulkan:
+all 13 PNGs and all 13 linear EXRs were byte-identical between the two
+layouts on llvmpipe, and the fixture's guarded negative cases passed.
+
+### Native faceted import isolation control
+
+The separate `box_partition_import.rs` fixture starts with a synthetic
+document containing two closed triangle-mesh imports, not pre-existing
+analytic CAD solids. Inspect refuses to certify interference for those
+original meshes and lists both as unchecked. In an independent working
+copy, `mesh.convert` at a specified tolerance makes editable solids,
+the native overlap test confirms one interference, and the same retained
+tool cut removes it. Certified analytic quantities are 8 to 7 mm³
+for the converted glass and 2 mm³ unchanged for the opaque carrier.
+The shared analytic contact point has opposed outward normals. The
+original document still reopens with both meshes intact.
+This qualifies the rectangular closed-mesh workflow, not mesh conversion
+of arbitrary curved Opus assets or render-ready contact tessellation.
+
+### Live native anchor injection control
+
+A private experiment supplied the independently reconstructed origin to
+the new native transport fields at two original camera ordinals. It required
+the retained origin and direction bits, previous face identity, and occupied
+medium to match the recorded tape before replacing anything. The usual
+native triangle traversal then selected the same opaque hit and the same
+close dielectric entrance as the independent full-inventory hybrid check.
+The returned distances were within one binary32 step of the reference.
+The run captured the next event and deliberately refused image export.
+This establishes that the new ABI can carry a correct anchor through the
+live path. It does not construct general anchors inside the production
+renderer or correct an interpenetrating design.
