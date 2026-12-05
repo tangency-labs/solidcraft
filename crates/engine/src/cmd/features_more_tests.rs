@@ -6485,6 +6485,57 @@ fn emboss_and_deboss_wrap_onto_a_tube_with_slots_cut_across_its_end() {
     check_wrapped_badge(s, 20.0);
 }
 
+/// A chamfer as large as the depth of a round pocket debossed into a cylinder wall.
+/// At distance = depth the chamfer's top rail runs along the rim, and where the wall is
+/// circumferential it meets the rim tangentially. A chamfer of distance just under the
+/// depth builds; this limiting case was refused (radius 22) or built a body whose volume
+/// fell (radius 10), though a concave chamfer only adds material.
+///
+/// Oracle: a flat pocket of radius rho gets the chamfer ring of cross-section d^2/2 with
+/// its centroid d/3 inside the rim, V = 2 pi (rho - d/3) d^2/2 = pi (rho d^2 - d^3/3).
+/// Wrapping onto radius R scales lengths by r/R with r in [R - d, R] and tilts the radial
+/// walls by at most rho/R across the outline, so the wrapped ring differs from the flat
+/// one by at most (rho + d)/R + (rho/R)^2 of it.
+#[test]
+fn wrapped_round_pocket_takes_a_chamfer_as_deep_as_the_pocket() {
+    let (rho, depth) = (1.0_f64, 0.2_f64);
+    // Every case runs; the failures are collected and reported together.
+    let mut failures = Vec::new();
+    for radius in [10.0_f64, 22.0] {
+        for distance in [depth, 0.999 * depth] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 20, "body_name": "Sleeve"}));
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, radius, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Badge"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 7], "radius": rho}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "solid.emboss",
+                json!({"sketch": "Badge", "profiles": "all", "face": [0, radius, 7.0], "depth": depth, "mode": "deboss", "targets": ["Sleeve"]}),
+            );
+            let before = exact_cylinder_volume(&s);
+            // A point on the floor edge: sketch (rho, 7) wrapped onto the floor radius.
+            let edge = round_z(radius - depth, rho / radius, 7.0);
+            let case = format!("R {radius}, distance {distance}");
+            if let Err(e) = s.execute("solid.chamfer", &json!({"edges": [edge], "distance": distance, "tangent_chain": true, "body": "Sleeve"})) {
+                failures.push(format!("{case}: refused: {e}"));
+                continue;
+            }
+            let validity = s.model.state().body("Sleeve").unwrap().body.validity();
+            if !validity.is_empty() {
+                failures.push(format!("{case}: invalid body: {validity:?}"));
+            }
+            let added = exact_cylinder_volume(&s) - before;
+            let flat = std::f64::consts::PI * (rho * distance * distance - distance.powi(3) / 3.0);
+            let bound = (rho + distance) / radius + (rho / radius).powi(2);
+            if (added - flat).abs() > bound * flat {
+                failures.push(format!("{case}: added {added}, flat ring {flat}, bound {bound}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A 20 mm square at z = 0 (lines `s1` to `s4`, `s1` along y = −10 from x = −10 to 10) and a
 /// circle `c` of radius 10 at z = 20: the sections of the loft shape control tests (#16528).
 fn square_and_circle() -> Session {
