@@ -452,6 +452,9 @@ desktop app you can raise both:
   leaves that limit at its default. A size the app can't read stops it from starting, with the
   reason. `solidcraft-cli` takes the same flag with any command.
 
+Neither setting changes the **64 MB** limit for DXF and SVG drawings inserted into a sketch. A
+larger drawing is refused with its size and that limit.
+
 Before you raise them:
 
 - **Memory:** a file is read whole, and what is built from it is held in memory beside it. Expect
@@ -706,10 +709,47 @@ region without changing the tolerance or the slider's shared scope.
 **Remove** removes that region from the pending trace. **Trace** creates one sketch
 from the union of the selected regions. Cancel closes the card without tracing.
 
-This step uses the existing 512-pixel working grid. It does not add coloured pixel
-previews, resolution selection or mouse-wheel tolerance adjustment. Regions are
-transient tool options; created sketch geometry is saved normally.
+The image shows a translucent colour overlay for each selected region. The coloured
+dot in a region row matches its overlay. The active region appears more strongly
+and takes priority where overlays overlap. Colours repeat after five regions;
+the numbered rows and markers identify selections independently of colour.
+
+Changing the shared tolerance updates every selected region preview. **Updating region preview…**
+means the selected pixels are being recalculated. The card keeps the status space
+reserved, so the slider stays in place. The region list grows vertically within
+the workspace and then scrolls. **Remove** buttons stay aligned on the right.
+
+The preview shows connected selected pixels at the chosen working resolution.
+The final outline also applies the existing smoothing and small-outline filtering,
+so tiny coloured details may not produce separate curves. If the preview cannot
+be prepared, the card reports the problem; **Trace** still checks the image.
+Regions and preview colours are transient tool options. Created sketch geometry
+is saved normally.
 
 Programmatic callers can supply separate tolerances through the additive `regions`
 input to `canvas.to_sketch`. Independent adjustment in the interactive card is
 reserved for a future optional extension; it is not available in this version.
+
+### Resolution and preview load
+
+**Resolution** controls both preview sampling and the final trace. Choose **512 px**,
+**1024 px**, **2048 px**, **4096 px** or **Source image**. Source image uses the stored
+image's original pixel dimensions. Smaller images are never enlarged. The proposed
+interactive default remains 512 px. Programmatic calls also default to 512 when
+resolution is omitted.
+
+Higher resolutions use more time and memory. The preview indicator reports the
+latest mask preparation and overlay composition measurements. Below 100 ms it shows
+**Fast**; from 100 through 500 ms it shows **Moderate load**; above 500 ms it shows
+**Heavy calculation**. These are provisional thresholds, not a measurement of the
+whole application's responsiveness. You remain free to choose the resolution.
+
+On desktop, larger final traces run beside the window. **Tracing image…** shows
+that work is pending. Region controls are disabled during final tracing. Cancel
+closes the card and drops the pending result. A running calculation may finish in
+the background. A result computed before another design edit cannot replace that edit.
+
+The existing limits of 40 megapixels per decoded image and 64 selected regions
+remain. These are not guarantees that every combination fits available memory.
+The browser path remains synchronous and has additional memory constraints;
+see [the developer assessment](../../../canvas-trace-resolution.md).

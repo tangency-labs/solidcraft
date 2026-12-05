@@ -361,8 +361,6 @@ pub enum Item {
     Notice {
         text: String,
         error: bool,
-        /// Routine per-tool auto-approval note folded into adjacent tool runs.
-        auto_allowed: bool,
     },
 }
 
@@ -918,6 +916,18 @@ impl AgentChat {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn disconnect_document_async(&mut self, session: &mut solidcraft_engine::Session) -> Option<std::thread::JoinHandle<()>> {
+        finish_turn(self, session);
+        self.clear_config();
+        self.usage = None;
+        let handle = self.stop_backend_async();
+        if self.state.is_some() {
+            self.state = Some(State::Off);
+        }
+        handle
+    }
+
     pub(crate) fn clear_model_changes(&mut self) {
         self.model_changes_shown = None;
     }
@@ -1067,6 +1077,14 @@ impl AgentChat {
     pub(crate) fn set_state(&mut self, state: State) {
         self.state = Some(state);
     }
+    #[cfg(test)]
+    pub(crate) fn start_test_turn(&mut self, session: &solidcraft_engine::Session, target_tab: Option<u64>) {
+        start_turn_with_on(self, session, target_tab, "task".into(), false, None, Vec::new(), None, None);
+    }
+    #[cfg(test)]
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped
+    }
     fn push(&mut self, item: Item) {
         if self.items.len() >= MAX_ITEMS {
             let drop = MAX_ITEMS / 10;
@@ -1117,7 +1135,7 @@ impl AgentChat {
         self.notice(text.chars().take(MODELS_NOTE_CAP).collect::<String>(), true);
     }
     fn notice(&mut self, text: impl Into<String>, error: bool) {
-        self.push(Item::Notice { text: text.into(), error, auto_allowed: false });
+        self.push(Item::Notice { text: text.into(), error });
     }
     /// Keep one notice per refusal in a turn, even with other calls between repeats.
     fn gate_refused(&mut self, reason: &str) {
@@ -1147,7 +1165,7 @@ impl AgentChat {
         self.held.len() + self.items.iter().filter(|i| matches!(i, Item::Permission { answer: None, .. })).count()
     }
 
-    fn stop_backend(&mut self, wait: bool) {
+    fn prepare_stop_backend(&mut self) -> Option<Box<dyn ChatBackend>> {
         if let Some(turn) = &self.turn {
             turn.active.store(false, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1157,9 +1175,9 @@ impl AgentChat {
         // The next agent starts without this one's memory of the design.
         self.seen = None;
         self.seen_design = None;
-        if let Some(mut b) = self.backend.take() {
+        let mut backend = self.backend.take();
+        if let Some(b) = backend.as_mut() {
             b.cancel();
-            b.shutdown(wait);
         }
         for h in self.held.drain(..) {
             let _ = h.req.reply.send(json!({"ok": false, "error": "the agent chat stopped"}));
@@ -1172,6 +1190,18 @@ impl AgentChat {
                 *a = Some(tr!("ui.agent_chat_cancel").to_string());
             }
         }
+        backend
+    }
+
+    fn stop_backend(&mut self, wait: bool) {
+        if let Some(mut b) = self.prepare_stop_backend() {
+            b.shutdown(wait);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stop_backend_async(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.prepare_stop_backend().and_then(|mut b| b.shutdown_async())
     }
 
     /// Answer the agent's own permission question at `index` (`None`: cancelled).
@@ -1837,11 +1867,32 @@ pub(super) fn disconnect_endpoint(app: &mut SolveApp, id: &str) {
     crate::documents::disconnect_background_endpoint(app, id);
 }
 
-/// The app is quitting: end the agent and its helpers before the window goes.
-pub fn shutdown(app: &mut SolveApp) {
+/// Begin shutting down every active agent across all tabs and return join handles to wait on
+/// concurrently while other exit cleanup runs (#25422).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn begin_shutdown(app: &mut SolveApp) -> Vec<std::thread::JoinHandle<()>> {
     end_turn(app);
-    app.agent_chat.disconnect_document(&mut app.session, true);
-    crate::documents::disconnect_background_chats(app, true);
+    let mut handles = Vec::new();
+    if let Some(handle) = app.agent_chat.disconnect_document_async(&mut app.session) {
+        handles.push(handle);
+    }
+    handles.extend(crate::documents::disconnect_background_chats_async(app));
+    handles
+}
+
+/// The app is quitting: end the agent and its helpers before the window goes, waiting in parallel
+/// across all tabs (#25422).
+pub fn shutdown(app: &mut SolveApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    for handle in begin_shutdown(app) {
+        let _ = handle.join();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        end_turn(app);
+        app.agent_chat.disconnect_document(&mut app.session, true);
+        crate::documents::disconnect_background_chats(app, true);
+    }
 }
 
 /// Mark the origin only for this synchronous dispatch on a specific conversation and session
@@ -3240,7 +3291,8 @@ pub fn answer_permission(app: &mut SolveApp, index: usize, option: Option<&str>)
 /// remembered answer. A question is Claude Code's when its adapter names one of those tools
 /// (`claude_tool`, [`acp::ClaudeCalls`]), whatever command started it, or when the agent is that
 /// adapter. A question that brings a plan to approve always goes to the user. Otherwise the mode
-/// or an earlier "always allow" may answer, and the chat says so; otherwise the user is asked.
+/// or an earlier "always allow" may answer; otherwise the user is asked. An automatic answer
+/// leaves nothing in the chat (only a debug log line).
 fn on_permission(app: &mut SolveApp, question: Question) {
     let claude = runs_claude_code(app);
     on_permission_on(&mut app.agent_chat, question, &app.preferences, &app.policy, claude);
@@ -3262,7 +3314,7 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         if let Some(b) = chat.backend.as_mut() {
             b.answer_permission(key, reject.map(|o| o.id.as_str()));
         }
-        chat.push(Item::Notice { text: tr!("ui.ai_declined_read", title = &title), error: false, auto_allowed: false });
+        chat.push(Item::Notice { text: tr!("ui.ai_declined_read", title = &title), error: false });
         return;
     }
     if !plan_file && (named(acp::CLAUDE_PLAN_TOOLS) || (writes.is_some() && claude)) {
@@ -3270,7 +3322,7 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         if let Some(b) = chat.backend.as_mut() {
             b.answer_permission(key, decline.as_deref());
         }
-        chat.push(Item::Notice { text: tr!("ui.ai_declined_write", title = &title), error: false, auto_allowed: false });
+        chat.push(Item::Notice { text: tr!("ui.ai_declined_write", title = &title), error: false });
         return;
     }
     let locked = policy.locks("ai_permissions");
@@ -3280,17 +3332,17 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         // A plan to approve is always the user's to read and answer.
         None
     } else if acp::is_bridge_tool(&title, kind.as_deref()) {
-        Some("ui.ai_auto_ours")
+        Some("SolidCraft's own tool")
     } else if attached {
-        Some("ui.ai_auto_attached")
+        Some("attached by path")
     } else if plan_read {
-        Some("ui.ai_auto_plan_read")
+        Some("plan read back")
     } else if plan_file {
-        Some("ui.ai_auto_plan_file")
+        Some("plan file")
     } else if remembered {
-        Some("ui.ai_auto_remembered")
+        Some("remembered answer")
     } else if mode == agents::Mode::All {
-        Some("ui.ai_auto_mode")
+        Some("mode Allow everything")
     } else {
         None
     };
@@ -3302,11 +3354,8 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
             if let Some(b) = chat.backend.as_mut() {
                 b.answer_permission(key, Some(&option));
             }
-            chat.push(Item::Notice {
-                text: tr!("ui.ai_auto_allowed", title = &title, why = solidcraft_ui_text::tr_by_id(why)),
-                error: false,
-                auto_allowed: true,
-            });
+            // Nothing for the user to do, so nothing in the chat; the log keeps it.
+            log::debug!("agent chat: auto-allowed {title} ({why})");
         }
         _ => chat.push(Item::Permission { key, title, options, answer: None, plan }),
     }
@@ -4003,7 +4052,7 @@ fn poll_background_events(
             }
             Some(Outcome::Unasked { tool }) => {
                 let key = if acp::CLAUDE_PLAN_TOOLS.contains(&tool.as_str()) { "ui.ai_unasked_write" } else { "ui.ai_unasked_read" };
-                chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true, auto_allowed: false });
+                chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true });
                 if chat.turn.is_some() {
                     cancel_on(chat);
                 }
@@ -4198,7 +4247,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
                 // Claude Code's reads and writes must ask (its session's ask rule) so that the chat
                 // can check each one; one that didn't means its adapter no longer honours the rule.
                 let key = if acp::CLAUDE_PLAN_TOOLS.contains(&tool.as_str()) { "ui.ai_unasked_write" } else { "ui.ai_unasked_read" };
-                app.agent_chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true, auto_allowed: false });
+                app.agent_chat.push(Item::Notice { text: solidcraft_ui_text::format(key, &[("tool", &tool)]), error: true });
                 if app.agent_chat.turn.is_some() {
                     cancel(app);
                 }
