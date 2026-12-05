@@ -10,7 +10,7 @@ use solidcraft_geom::cell::Projection;
 use solidcraft_geom::revision::Numbering;
 
 use super::check::whole;
-use super::drawing_view::{LineGroupParam, SheetParam};
+use super::drawing_view::{LineGroupParam, SheetParam, TangentEdgesParam};
 use super::types::present;
 
 /// Make a drawing of the design from a template, with ids of its own, and open it.
@@ -55,6 +55,11 @@ pub struct DrawingCreateParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LineGroupParam")]
     pub line_group: Option<LineGroupParam>,
+    /// Whether its views draw tangent edges unless a view chooses: hide or show (the template's when
+    /// not given; hide for the built-ins).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "TangentEdgesParam")]
+    pub tangent_edges: Option<TangentEdgesParam>,
     /// The font family its text is set in, by name, never a file ("": the built-in font).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
@@ -92,6 +97,10 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LineGroupParam")]
     pub line_group: Option<LineGroupParam>,
+    /// Whether its views draw tangent edges unless a view chooses: hide or show.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "TangentEdgesParam")]
+    pub tangent_edges: Option<TangentEdgesParam>,
     /// The font family its text is set in, by name, never a file ("": the built-in font).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
