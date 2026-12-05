@@ -45,8 +45,10 @@ dialog opens. Type 20 and press Enter. Everything after it (shell, fillet, hole 
 rebuilds on the taller block. The Extrude window's **Name** row (the first one) shows what the
 feature is called, the name it will get while you make it: type another to name it yourself, or
 change it when editing (the rename is a step of its own to undo; a name another feature has is
-refused). Left blank it keeps the default name. Right-click › Rename (F2) on the timeline does
-the same for any feature.
+refused). Left blank it keeps the default name. The Fillet, Chamfer, Shell, Offset Face and
+Mirror windows have a **Name** row while you make the feature too: leave it empty for the
+default. Editing, every feature window has one, and Right-click › Rename (F2) on the timeline
+does the same.
 
 <video src="../media/features/edit.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Double-clicking Extrude1 on the timeline, changing its distance to 20: the shell, fillet, hole and pattern rebuild"></video>
 
@@ -392,6 +394,11 @@ Scripts and MCP use the same command, for example on a 20 mm box:
 {"command": "solid.fillet", "params": {"edges": [[20, 0, 10]], "radius": 2, "type": "curvature"}}
 ```
 `type: "g2"` is an alias. Existing fillets still default to circular, constant-radius G1 blends.
+
+**Two distances** gives each adjacent face its own setback on straight edges between
+planes and circular rims between a cylinder and its cap. The conic is tangent to both
+faces and becomes circular when the distances are equal. Distance 1 starts on the
+more upward-facing face. **Flip sides** exchanges the two setbacks.
 
 To round several edges at different radii in one fillet (where rounding them one after another
 cannot meet at their shared corners), scripts give `edge_radii`: one radius per picked edge, in

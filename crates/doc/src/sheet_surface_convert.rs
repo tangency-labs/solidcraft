@@ -1109,7 +1109,8 @@ fn charted_on(f: &Shape, g: &Shape) -> Option<(Shape, Vec2)> {
 
 /// What a loop of a shell's or a plate's face opens onto, followed across the faces round it to
 /// the first faces level with the face: material standing on the face (a boss, at that face, and
-/// the boss's faces: its walls and the faces level with the face in front of it); a floor facing
+/// the boss's faces: its walls and the faces level with the face in front of it; walls of the
+/// sheet bent up from the face, whose faces in front are only their ends, are none); a floor facing
 /// the way the face does behind it (a recess: its walls and floors, a hole through its floor or
 /// not); the face's other side, or a floor facing away (a hole through); or none of these.
 enum Opening {
@@ -1735,7 +1736,24 @@ fn read_surfaces(
             }
         }
         let near = tol * 10.0;
-        if let Some((g, ..)) = levels.iter().find(|(_, depth, _)| *depth < -near) {
+        // Faces standing in front of the face that are only the ends of the sheet's own walls
+        // (each a rim of a wall with the sheet's thickness behind it), walls whose faces behind
+        // run round to the face's other side, are walls bent up from the face (a collar's round
+        // an opening, read from its inside; a tongue's), not material standing on it. A wall that
+        // ends on a floor on both its sides (the face, or a face level with it, facing its way and
+        // not in front of it: the plate's own face inside the walls, or a recess's floor) stands
+        // on the plate, however the others run on; a wall bent up from the face ends on it on one
+        // side only, its other side running on round the bend to the face's other side.
+        let other = behind(f).filter(|h| h.2).map(|h| h.1);
+        let floor = |g: usize| g == f || probe(g).and_then(|sg| level_of(&sf, &sg, tol)).is_some_and(|(depth, same)| same && depth > -near);
+        let on_floor = |g: usize| around.get(g).is_some_and(|a| a.iter().any(|h| floor(*h)));
+        let walls_of_sheet = || {
+            let thick_walls = || walls.iter().copied().filter(|w| thick(*w));
+            levels.iter().filter(|(_, depth, _)| *depth < -near).all(|(s, ..)| thick_walls().any(|w| rim(w, *s)))
+                && other.is_some_and(|h| thick_walls().filter_map(&behind).any(|(_, inside, _)| inside == h || touches(inside, h)))
+                && thick_walls().all(|w| !(on_floor(w) && behind(w).is_some_and(|(_, inside, _)| on_floor(inside))))
+        };
+        if let Some((g, ..)) = levels.iter().find(|(_, depth, _)| *depth < -near).filter(|_| !walls_of_sheet()) {
             let standing = levels.iter().filter(|(_, depth, _)| *depth < -near).map(|x| x.0);
             return Opening::Raised(*g, walls.into_iter().chain(standing).collect());
         }
@@ -1771,7 +1789,8 @@ fn read_surfaces(
     // A face of a recess in face `f` (its wall or its floor): no panel; the recess is read onto
     // `f`'s panel once the sheet is built (see `sheet_surface_cuts`). A face of material standing
     // on `f` (a boss) is none either: the walk does not cross onto it, and `f`'s panel refuses it
-    // as no sheet of even thickness.
+    // as no sheet of even thickness. The sheet's own walls bent up from `f` are no boss (see
+    // `opening`): the walk crosses onto them as onto any panel.
     let recessed = |f: usize, g: usize| -> bool {
         openings
             .get(f)
@@ -2971,6 +2990,7 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
     // How far along its anchors, as the body has them, each bend cut at a corner now runs.
     let mut spans: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
     let (mut gone, mut cut, mut given_up) = (Vec::new(), Vec::<(usize, Vec2)>::new(), 0.0);
+    let mut used: BTreeSet<(usize, bool)> = BTreeSet::new();
     for (x, first) in bends.iter().enumerate() {
         for second in bends.iter().skip(x + 1) {
             let (j1, p, on1, side1, w1, an1, wside1, bend1) = first;
@@ -2978,23 +2998,23 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
             if j1 == j2 || p != q || w1 == w2 || w1 == p || w2 == p {
                 continue;
             }
-            // The ends of the two lines that are one point: the corner, and each line's far end.
-            let ends = |an: &Anchor, len: f64| [(an.origin, an.origin + an.dir * len, false), (an.origin + an.dir * len, an.origin, true)];
-            let shared = ends(on1, bend1.length).into_iter().find_map(|(c1, far1, end1)| {
-                ends(on2, bend2.length).into_iter().find(|(c2, ..)| c1.dist(*c2) <= tol * 100.0).map(|(_, far2, end2)| (c1, far1, end1, far2, end2))
-            });
-            let Some((corner, far1, end1, far2, end2)) = shared else { continue };
-            if cut.iter().any(|(panel, at)| panel == p && at.dist(corner) <= tol * 100.0) {
+            let Some(panel) = model.panels.get(*p) else { continue };
+            let found = solidcraft_feature_sheet_metal::flat::opening_corner_slit(
+                &panel.region.outer,
+                &panel.region.holes,
+                (on1, bend1),
+                (on2, bend2),
+                t,
+                k,
+                gap,
+                tol * 100.0,
+            );
+            let Some((corner, slit, end1, end2)) = found else { continue };
+            // Each bend's end lies at one corner: one already cut (three walls meeting there) is cut once.
+            if used.contains(&(*j1, end1)) || used.contains(&(*j2, end2)) {
                 continue;
             }
-            let Some(region) = model.panels.get(*p).map(|panel| panel.region.clone()) else { continue };
-            let spread = [bend1, bend2].iter().map(|b| b.allowance(t, k) - 2.0 * b.setback(t)).fold(0.0, f64::max);
-            let depth = bend1.setback(t).max(bend2.setback(t)) + t;
-            let Some(slit) =
-                solidcraft_feature_sheet_metal::flat::inside_corner_slit(&region.outer, &region.holes, corner, far1, far2, gap, spread, depth)
-            else {
-                continue;
-            };
+            let region = panel.region.clone();
             // The slit, cut from the panel.
             let cutter = Region2 { outer: Loop2::polygon(&slit).ccw(), holes: Vec::new() };
             let origins = panel_origins.get(*p).cloned().unwrap_or_else(|| RegionOrigins::unknown(&region));
@@ -3068,6 +3088,7 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
                     gone.push(r);
                 }
             }
+            used.extend([(*j1, end1), (*j2, end2)]);
             cut.push((*p, corner));
         }
     }

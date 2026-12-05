@@ -10,9 +10,6 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
-mod keep_edge;
-pub use keep_edge::fillet_keep_edge;
-
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop, OrientedEdge, Shell, Surface};
 use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
@@ -403,6 +400,62 @@ fn carried_on_failure((what, why, cause): FailedStep) -> KernelError {
     }
 }
 
+/// Whether `rounded` (the blend of `carried`, which extended `c_face` past its outline) built by
+/// rolling off `e`'s other face (`other`) onto a sharp edge of `other`: `other` has no surviving
+/// face in `rounded` and the blend face meets `other`'s far edge (parallel to `along`) at an
+/// angle past half the kernel's angle tolerance from `other`'s normal (0.25°, whereas an exact fit
+/// is tangent to `other` within that bound and edge-contact rollover is at least 0.5°).
+fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carried: &Body, rounded: &Body, along: [f64; 3]) -> Result<bool> {
+    use crate::history::FaceOrigin;
+    let Some(other) = rec.faces_of(e).into_iter().map(|f| f as usize).find(|&f| f != c_face) else {
+        return Ok(false);
+    };
+    let (Some(ch), Some(rh)) = (carried.history(), rounded.history()) else {
+        return Ok(false);
+    };
+    let on_carried = |orig: usize| {
+        ch.faces
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.origins.contains(&FaceOrigin::Face { operand: 0, face: orig }))
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>()
+    };
+    let other_on_carried = on_carried(other);
+    let survives = |f: usize| rh.faces.iter().any(|rf| rf.origins.contains(&FaceOrigin::Face { operand: 0, face: f }));
+    if other_on_carried.iter().any(|&oc| survives(oc)) {
+        return Ok(false);
+    }
+    let own_on_carried = on_carried(c_face);
+    let rf = Faces::of(rounded)?;
+    let mut candidates = Vec::new();
+    for (bf, prov) in rh.faces.iter().enumerate() {
+        if !prov.origins.iter().any(|o| matches!(o, FaceOrigin::Edge { operand: 0, .. })) {
+            continue;
+        }
+        for u in rf.uses(bf) {
+            let ue = u.edge as usize;
+            let adj = rf.faces_of(ue);
+            let touches_own = adj.iter().any(|&af| {
+                rh.faces
+                    .get(af as usize)
+                    .is_some_and(|p| own_on_carried.iter().any(|&oc| p.origins.contains(&FaceOrigin::Face { operand: 0, face: oc })))
+            });
+            if !touches_own {
+                candidates.push((bf, ue));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+    let (Some(bform), Some(rform)) = (body.ops_body(), rounded.ops_body()) else {
+        return Ok(false);
+    };
+    solidcore_ops::rolled_off_other_face(&bform.0, &bform.1, other, &rform.0, &rform.1, &candidates, along)
+        .map_err(|err| crate::body::ops_failure("checking the rolled face", err))
+}
+
 /// [`concave_overflow_round`]'s steps.
 fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     use solidcore_record::{Loop2, Plane, Region2, Vec2};
@@ -439,6 +492,8 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
         let what = "joining the slab to the body";
         let carried = crate::boolean(body, &slab, crate::BoolOp::Union).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
         let rounded = blend(&carried).map_err(|_| None)?;
+        let rolled_onto_other =
+            rolled_off_other_face(body, &rec, e, c.face, &carried, &rounded, c.along).map_err(failed("checking the rolled face"))?;
         let what = "cutting the carried-on body from the blended one";
         let fill = crate::boolean(&rounded, &carried, crate::BoolOp::Cut).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
         // the face itself, by its index, for its sheet
@@ -473,6 +528,21 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
             Err(first) => (blended_within(body, &slab, &rounded, &keep, bounds, room).ok_or(first)?, false),
         };
         let joined = closed(body, joined).map_err(failed("checking that the result is closed"))?;
+        if rolled_onto_other {
+            let carried_survives = if history {
+                joined
+                    .history()
+                    .is_some_and(|h| h.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face: c.face })))
+            } else {
+                let what = "checking the carried face";
+                let jform = joined.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into())).map_err(failed(what))?;
+                solidcore_ops::plane_face_survives(&jform.0, c.origin, c.along, c.across)
+                    .map_err(|err| failed(what)(crate::body::ops_failure(what, err)))?
+            };
+            if !carried_survives {
+                return Err(None);
+            }
+        }
         let what = "measuring the result";
         if volume(&joined).map_err(failed(what))? > volume(body).map_err(failed(what))? {
             Ok(if history { over_body_alone(joined, body, e) } else { joined.without_history() })
@@ -1184,6 +1254,18 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
         return Err(KernelError::Invalid("select 1…1000 edges".into()));
     }
     crate::blend_smlib::chamfer(body, edges, distance)
+}
+
+/// A tangent conic fillet with a setback on each adjacent face.
+pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
+    body.require_brep("fillet")?;
+    if !distances.into_iter().all(|d| d.is_finite() && d > 1e-6 && d < 1e6) {
+        return Err(KernelError::Invalid("fillet distances must be positive".into()));
+    }
+    if edges.is_empty() || edges.len() > 1000 {
+        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    }
+    crate::blend_smlib::fillet_two_distances(body, edges, distances, flip)
 }
 
 pub use solidcraft_kernel_api::ChamferSide;
@@ -2412,8 +2494,11 @@ mod tests {
         for c in [10.01, 10.02, 12.0] {
             let r = c * half.tan();
             let plain = fillet(&body, &[WALL_EDGE], r);
-            // in the 60° wedge the ball 12 from the edge reaches the top's sharp end and rolls on it
-            let onto_edge = wedge == 60.0 && c == 12.0;
+            // the ball 12 from the edge reaches the top's sharp end and rolls on it (#24374: its
+            // direction from that end is 15.5°, 9.6° and 5.7° off the top's normal in the 60°,
+            // 90° and 120° wedges); 10.01 and 10.02 from it, it lies within the kernel's angle
+            // tolerance (0.5°) of that normal and SMLib refuses it
+            let onto_edge = c == 12.0;
             match &plain {
                 Ok(_) if onto_edge => {}
                 Err(KernelError::TooLarge(_)) if !onto_edge => {}
@@ -2470,7 +2555,8 @@ mod tests {
 
     /// With the wall's side leaning back 30° (a wedge of 120°) a blend stands over the wall's
     /// foot, behind the line of the edge, and is whole there: where it runs past the top's end
-    /// it continues the blend SMLib builds below it.
+    /// it continues the blend SMLib builds below it; the round 12 from the edge rolls on the
+    /// top's sharp end ([`wall_round_on_the_tops_end`]).
     #[test]
     fn a_blend_in_a_wedge_wider_than_square_is_whole_over_the_other_face() {
         wall_blends_run_on_past_the_tops_end(120.0);
@@ -2478,8 +2564,8 @@ mod tests {
 
     /// With the wall's side upright, or leaning 30° over the top (wedges of 90° and 60°), no
     /// blend stands behind the line of the edge, and the blends run on past the top's end as
-    /// they did, but for the 60° round 12 from the edge, whose ball rolls on the top's sharp
-    /// end ([`wall_round_on_the_tops_end`]).
+    /// they did, but for the round 12 from the edge, whose ball rolls on the top's sharp end
+    /// ([`wall_round_on_the_tops_end`]).
     #[test]
     fn a_blend_in_a_wedge_up_to_square_runs_on_past_its_face() {
         for wedge in [90.0, 60.0] {
@@ -2864,7 +2950,7 @@ mod tests {
             E::OutlineTouches { at, detail: "the kernel's failure".into() },
             E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None },
             E::SetbackTooShort { least: 1.5, at: Some(at), builds: true },
-            E::WallFolds { largest: Some(0.25) },
+            E::WallFolds { largest: Some(0.25), at: None },
             E::Unsupported,
             E::DraftCutsThrough { at, depth: 0.5 },
             E::BlendsNotFollowed { exact: true, why: "a surface that cannot be continued".into() },
@@ -4335,6 +4421,25 @@ mod tests {
         }
         let too_large = crate::chamfer(&body, &pick, 85.0).map(|_| ()).unwrap_err().to_string();
         assert!(too_large.contains("that fits"), "{too_large}");
+    }
+
+    /// An L-bracket with 35 mm inside legs rounded at r = 36 (past both inside faces) must stay
+    /// refused with SMLib's largest fitting radius (34.9), rather than carrying one face on and
+    /// rolling onto the other's sharp top edge; at r = 35 it fits both faces exactly.
+    #[test]
+    fn an_l_bracket_inside_bend_past_both_faces_is_refused() {
+        let foot = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 5.0)).unwrap();
+        let wall = crate::box_solid(Vec3::ZERO, Vec3::new(5.0, 20.0, 40.0)).unwrap();
+        let bracket = crate::boolean(&foot, &wall, crate::BoolOp::Union).unwrap().unwrap();
+        let pick = [Vec3::new(5.0, 10.0, 5.0)];
+        let (fit, _) = fillet_removing(&bracket, &pick, 35.0, FilletTurn::Mitre).unwrap();
+        let want = 7500.0 + 20.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 35.0 * 35.0;
+        assert!((crate::measure(&fit).unwrap().volume - want).abs() < 1e-6);
+        let err = fillet_removing(&bracket, &pick, 36.0, FilletTurn::Mitre).unwrap_err();
+        match err {
+            KernelError::TooLarge(why) => assert!(why.contains("34.9"), "{why}"),
+            other => panic!("expected TooLarge naming 34.9, got {other:?}"),
+        }
     }
 }
 
