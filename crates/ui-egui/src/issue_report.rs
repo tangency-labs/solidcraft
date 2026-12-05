@@ -3206,6 +3206,48 @@ mod tests {
     }
 
     #[test]
+    fn ticket_report_footer_close_closes_it_on_the_form_and_after_sending() {
+        // The footer Close does what the header X does (#24685): on the form and on Thanks.
+        let close = |h: &mut crate::scenario::Harness| {
+            h.frames(2);
+            let at = crate::scenario::handle_at("dialog:cancel").expect("Close is drawn");
+            click_commands_at(h, [f64::from(at.x), f64::from(at.y)]);
+            h.frames(2);
+        };
+        let (mut h, _) = report_harness();
+        close(&mut h);
+        assert!(h.app.issue_report.draft.is_none(), "Close on the form closes the report");
+
+        let send = |h: &mut crate::scenario::Harness| {
+            h.app.issue_report.draft.as_mut().unwrap().ticket.as_mut().unwrap().form.title = "Fillet fails".into();
+            h.frames(2);
+            let ok = crate::scenario::handle_at("dialog:ok").expect("Send is drawn");
+            click_commands_at(h, [f64::from(ok.x), f64::from(ok.y)]);
+        };
+        // A server that never answers keeps the report sending.
+        let (mut h, _) = report_harness();
+        let waiting: Arc<Mutex<Vec<std::sync::mpsc::Sender<tickets::Reply>>>> = Arc::default();
+        let held = waiting.clone();
+        h.app.services.tickets_http = Some(Arc::new(move |_, done| held.lock().unwrap().push(done)));
+        send(&mut h);
+        assert!(h.app.tickets.sending.is_some(), "still sending");
+        close(&mut h);
+        assert!(h.app.issue_report.draft.is_none(), "Close while sending closes the report");
+
+        let (mut h, _) = report_harness();
+        send(&mut h);
+        for _ in 0..200 {
+            if h.app.tickets.sending.is_none() {
+                break;
+            }
+            h.frame();
+        }
+        assert!(h.widget(solidcraft_ui_text::tr_by_id("report.thanks")).is_some(), "Thanks is shown");
+        close(&mut h);
+        assert!(h.app.issue_report.draft.is_none(), "Close on Thanks closes the report");
+    }
+
+    #[test]
     fn ticket_report_failure_shows_the_reason_with_retry() {
         let (mut h, requests) = report_harness();
         h.app.issue_report.draft.as_mut().unwrap().ticket.as_mut().unwrap().form.title = "REFUSE-ME".into();
@@ -3231,7 +3273,7 @@ mod tests {
         let ctx = crate::fonts::test_context();
         help::run(&mut app, &ctx, "report");
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert!(app.issue_report.draft.as_ref().unwrap().ticket.is_none(), "the GitHub draft, shown");
 
         let (mut app, _, _, _) = ticket_app(true, None);
@@ -3239,7 +3281,7 @@ mod tests {
         assert!(ticket::enabled(&app));
         help::run(&mut app, &ctx, "report");
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         let t = app.issue_report.draft.as_ref().unwrap().ticket.as_ref().unwrap();
         assert!(t.ticks == payload::Ticks::default() && t.form.app == "solidcraft" && !t.from_failure && t.form.title.is_empty());
         app.issue_report.draft = None;
@@ -3263,7 +3305,7 @@ mod tests {
         draft.github = true;
         app.issue_report.draft = Some(draft);
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert!(app.issue_report.draft.as_ref().unwrap().ticket.is_none(), "the GitHub draft, as before");
     }
 
@@ -3351,7 +3393,7 @@ mod tests {
         let id = reply["report"].as_str().unwrap().to_string();
         frames_until(&mut app, &ctx, |a| a.issue_report.draft.is_some());
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert_eq!(agent_status(&mut app, &id)["status"], "awaiting_user");
         assert!(requests.lock().unwrap().iter().all(|r| !r.url.contains("/api/drafts") && !r.url.contains("/api/uploads")), "nothing sent");
         let ticket = app.issue_report.draft.as_ref().unwrap().ticket.as_ref().unwrap();

@@ -1,10 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_doc::{FeatureKind, ProfileSel};
 use solidcraft_geom::MeshGeom;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::Session;
 
@@ -173,7 +173,7 @@ fn an_outline_inside_a_dog_bone_rounds_each_notch() {
         let sk = &state.sketch(sketch).unwrap().sketch;
         let record = sk.offsets.last().unwrap();
         assert_eq!(record.outputs.len(), 8, "six copies and a round at each notch");
-        let mut ends: Vec<solidcore_record::Vec2> = Vec::new();
+        let mut ends: Vec<solidcraft_kernel::api::record::Vec2> = Vec::new();
         let mut rounds = Vec::new();
         for id in &record.outputs {
             match sk.curves[sk.curve_index(id).unwrap()].kind {
@@ -184,7 +184,7 @@ fn an_outline_inside_a_dog_bone_rounds_each_notch() {
                     if c.y.abs() < 1e-9 {
                         let start = (a - c).angle();
                         let sweep = ((b - c).angle() - start).rem_euclid(std::f64::consts::TAU);
-                        let middle = c + solidcore_record::Vec2::from_angle(start + sweep * 0.5) * c.dist(a);
+                        let middle = c + solidcraft_kernel::api::record::Vec2::from_angle(start + sweep * 0.5) * c.dist(a);
                         rounds.push((c.x, c.dist(a), c.dist(b), middle));
                     }
                 }
@@ -198,7 +198,7 @@ fn an_outline_inside_a_dog_bone_rounds_each_notch() {
         for ((x, ra, rb, middle), notch) in rounds.into_iter().zip([-20.0, 20.0]) {
             assert!((x - notch).abs() < 1e-9 && (ra - 2.0).abs() < 1e-9 && (rb - 2.0).abs() < 1e-9, "{x} {ra} {rb}");
             // Half a circle into the bone, not out into the notch.
-            assert!(middle.dist(solidcore_record::Vec2::new(notch - 2.0f64.copysign(notch), 0.0)) < 1e-9, "{middle:?}");
+            assert!(middle.dist(solidcraft_kernel::api::record::Vec2::new(notch - 2.0f64.copysign(notch), 0.0)) < 1e-9, "{middle:?}");
         }
     };
     check(&session);

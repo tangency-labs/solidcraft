@@ -236,6 +236,105 @@ fn cut_to_the_far_side_of_a_curved_wall() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+/// A 2 wide slot sketched on the plane y = 0 through a body's axis (z), over x in [-1, 1] and
+/// z in [`z0`, `z1`], named "Slot". Its normal is -y.
+fn axial_slot(s: &mut Session, z0: f64, z1: f64) {
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Slot"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [-1, z0], "p1": [1, z1]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The volume a cut of [`axial_slot`] from y = 0 along -y takes from a body of revolution about z
+/// with outside radius `outer(z)` and a bore of radius `bore`: the integral over z of the
+/// section between the bore and the outside, where the integral of sqrt(r^2 - x^2) over x in
+/// [-1, 1] is sqrt(r^2 - 1) + r^2 asin(1 / r). The integral over z by Simpson's rule on 2000
+/// steps, whose error for these smooth sections is far below 1e-9 relative.
+fn slot_through_wall(outer: impl Fn(f64) -> f64, bore: f64, z0: f64, z1: f64) -> f64 {
+    let under = |r: f64| (r * r - 1.0).sqrt() + r * r * (1.0 / r).asin();
+    let section = |z: f64| under(outer(z)) - under(bore);
+    let n = 2000;
+    let step = (z1 - z0) / n as f64;
+    let inner: f64 = (1..n).map(|i| section(z0 + step * i as f64) * if i % 2 == 1 { 4.0 } else { 2.0 }).sum();
+    (section(z0) + inner + section(z1)) * step / 3.0
+}
+
+/// Cuts [`axial_slot`] To Object up to the point `to` on body `name`'s outside face, with or
+/// without Extend to Face, checks the cut built, and returns the volume it took.
+fn cut_slot_to(s: &mut Session, name: &str, to: [f64; 3], extend: bool) -> f64 {
+    let volume = |s: &mut Session| body(s, name)["volume_mm3"].as_f64().unwrap_or(0.0);
+    let whole = volume(s);
+    run(s, "solid.extrude", json!({"sketch": "Slot", "to": to, "extend_to_face": extend, "operation": "cut"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name} to {to:?} extend {extend}: {:?}", s.model.results);
+    whole - volume(s)
+}
+
+// A slot sketched on the plane through a bored body's axis, cut To Object up to the body's
+// outside face: the middle of the profile is in the bore, so a line from it along the extrusion
+// meets the bore's face before the outside one. The cut ends on the outside face, wherever on it
+// the pick is, and takes the wall under the slot, for a cylinder (the tube), a sphere and a cone
+// alike. Before, where the first face the line met was another one, the end fell back to the
+// pick's own level, so a pick on the sketch plane was refused as "the To object is where the
+// extrude starts".
+
+/// The tube (r 20, bore r 18), the slot over z in [8, 12]: from a pick on the sketch plane and
+/// one at 45 degrees round the face, with and without Extend to Face. (The pick at 45 degrees
+/// ended on the face before too; it stays as a check.)
+#[test]
+fn a_cut_to_a_tube_s_outside_behind_its_bore_ends_on_the_outside() {
+    let want = slot_through_wall(|_| 20.0, 18.0, 8.0, 12.0);
+    let half = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    for extend in [false, true] {
+        for to in [[20.0, 0.0, 10.0], [half, -half, 10.0]] {
+            let mut s = tube();
+            axial_slot(&mut s, 8.0, 12.0);
+            let removed = cut_slot_to(&mut s, "Tube", to, extend);
+            assert!((removed - want).abs() < want * EXACT, "tube to {to:?} extend {extend}: removed {removed}, want {want}");
+        }
+    }
+}
+
+/// A ball r 20 about the origin with a bore r 4 along z, the slot over z in [-2, 2], picked on
+/// the sketch plane.
+#[test]
+fn a_cut_to_a_ball_s_outside_behind_its_bore_ends_on_the_outside() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 20, "body_name": "Ball"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -25], "radius": 4, "height": 50, "operation": "cut", "targets": ["Ball"]}));
+    axial_slot(&mut s, -2.0, 2.0);
+    let removed = cut_slot_to(&mut s, "Ball", [20.0, 0.0, 0.0], false);
+    let want = slot_through_wall(|z| (400.0 - z * z).sqrt(), 4.0, -2.0, 2.0);
+    assert!((removed - want).abs() < want * EXACT, "ball: removed {removed}, want {want}");
+}
+
+/// A frustum of radius 10 + z tan 5 degrees, 20 tall, with a bore r 4 along z, the slot over z
+/// in [8, 12], picked on the sketch plane.
+#[test]
+fn a_cut_to_a_frustum_s_outside_behind_its_bore_ends_on_the_outside() {
+    let tan = 5f64.to_radians().tan();
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 20, "taper": "5 deg", "body_name": "Frustum"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -5], "radius": 4, "height": 30, "operation": "cut", "targets": ["Frustum"]}));
+    axial_slot(&mut s, 8.0, 12.0);
+    let removed = cut_slot_to(&mut s, "Frustum", [10.0 + 10.0 * tan, 0.0, 10.0], false);
+    let want = slot_through_wall(|z| 10.0 + z * tan, 4.0, 8.0, 12.0);
+    assert!((removed - want).abs() < want * EXACT, "frustum: removed {removed}, want {want}");
+}
+
+/// A To face the line from the profile's middle never meets is still refused: the slot beside
+/// the tube (x in [25, 27], outside its radius 20) cut To Object up to the tube's outside face.
+#[test]
+fn a_cut_to_a_face_its_profile_never_meets_is_refused() {
+    let mut s = tube();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Beside"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [25, 8], "p1": [27, 12]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let err = s.execute("solid.extrude", &json!({"sketch": "Beside", "to": [0, -20, 10], "operation": "cut"})).expect_err("refused");
+    assert!(err.to_string().contains("reaches past the To face"), "{err}");
+}
+
 /// A tube r 20 outside, 18 inside, 20 high, named "Tube".
 fn tube() -> Session {
     let mut s = Session::default();
@@ -2084,9 +2183,7 @@ fn a_plain_to_on_an_edge_whose_face_the_profile_never_reaches_is_refused() {
 fn a_design_saved_before_exact_picks_marks_its_to2_extrude_too() {
     let s = posts_on_a_block();
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).expect("json");
-    if let Some(pending) = saved["format_pending"].as_array_mut() {
-        pending.retain(|step| step != "extrude-exact-object-pick");
-    }
+    crate::format_test_util::saved_without(&mut saved, "extrude-exact-object-pick");
     for f in saved["features"].as_array_mut().into_iter().flatten() {
         if let Some(extent) = f["extent"].as_object_mut() {
             extent.remove("pick_clamped");
@@ -2144,9 +2241,7 @@ fn extend_to_face_on_an_edge_keeps_the_snapped_face_in_an_old_design() {
     run(&mut s, "solid.extrude", json!({"sketch": "P", "exact_regions": true, "to": to, "body_name": "Tool", "extend_to_face": true}));
     let mut json: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     // The file as a build before this change saved it: without the change, and without face names.
-    if let Some(pending) = json["format_pending"].as_array_mut() {
-        pending.retain(|change| change != "extend-to-face-edge-picks");
-    }
+    crate::format_test_util::saved_without(&mut json, "extend-to-face-edge-picks");
     for f in json["features"].as_array_mut().unwrap() {
         if f["type"] == "extrude" {
             f["face_names"] = json!([]);

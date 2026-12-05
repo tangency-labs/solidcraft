@@ -44,7 +44,7 @@ use solidcore_record::{Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{self as kernel, PointClass};
 
-use super::super::{ModelState, mirror_matrix, path_pattern_seed, pattern_transforms, point, val};
+use super::super::{ModelState, mirror_matrix, own_copies, point, val};
 use super::{
     Axes, CutEnd, Layout, Reach, copes, frame_ends, frame_member_id, gap_value, layout, member_line_ids, member_lines_of, member_placing,
     member_tool, members_at, overlap_overrides, overlap_parent, overrides, pieced, placer, plans, section_axes, section_reach,
@@ -127,9 +127,8 @@ pub fn earlier_tools(
                 continue;
             }
             FeatureKind::Move { bodies, .. } => (bodies.as_slice(), &[], move_matrix(vals, &g.kind).into_iter().collect()),
-            FeatureKind::Pattern { features, pattern, bodies, .. } => {
-                let seed = path_pattern_seed(doc, st, g);
-                (bodies.as_slice(), features.as_slice(), pattern_transforms(doc, vals, st, g.component, pattern, seed).unwrap_or_default())
+            FeatureKind::Pattern { features, bodies, .. } => {
+                (bodies.as_slice(), features.as_slice(), own_copies(doc, vals, st, g).unwrap_or_default())
             }
             FeatureKind::Mirror { features, plane, bodies, combine: false, .. } => {
                 let mirror = doc.resolve_plane_in(vals, plane, 0, g.component, Some(st)).map(|pl| mirror_matrix(&pl));
@@ -204,15 +203,17 @@ pub fn earlier_tools(
                     None => continue,
                     // A member's own body, whole: its middle, as before overlaps (#4003).
                     Some(_) if !pieces.contains(&b.name) && points.get(1).is_some_and(inside) => false,
-                    // A piece of a tube an overlap split, or a body a cut or a notch left without its middle: the point
-                    // at the middle of the body's own span along the member (points run linearly along it), and the
-                    // tool cut to that span.
+                    // A piece of a tube an overlap split, or a body a cut, a trim or a notch left without its middle:
+                    // the middle of the body's own span along the member, else a quarter of the way into it from either
+                    // end (a notch over a tube crossing it may have taken the middle away), points running linearly
+                    // along it, and the tool cut to that span, so nothing trimmed away is fitted to.
                     Some(_) => {
                         let (pa, pz) = (crate::apply_point(m, a), crate::apply_point(m, z));
                         let Some((lo, hi)) = extent((pa, pz), &bounds, &crate::IDENTITY) else { continue };
-                        let t = (lo + hi) * 0.5 / pa.dist(pz).max(f64::MIN_POSITIVE);
+                        let len = pa.dist(pz).max(f64::MIN_POSITIVE);
                         let [p1, _, p3] = points;
-                        if !inside(&(p1 + (p3 - p1) * ((t - 0.25) / 0.5))) {
+                        let at = |share: f64| p1 + (p3 - p1) * (((lo + (hi - lo) * share) / len - 0.25) / 0.5);
+                        if ![0.5, 0.25, 0.75].iter().any(|&share| inside(&at(share))) {
                             continue;
                         }
                         true
@@ -271,6 +272,7 @@ fn extent((a, b): (Vec3, Vec3), piece: &solidcraft_geom::Aabb3, to: &Mat) -> Opt
 fn span(tool: &Traced, (a, b): (Vec3, Vec3), piece: &solidcraft_geom::Aabb3, to_f: &Mat) -> Result<Traced> {
     let d = (b - a).normalized().ok_or_else(|| DocError::Invalid("an earlier tube's line has no length".into()))?;
     let (from, to) = extent((a, b), piece, to_f).ok_or_else(|| DocError::Invalid("an earlier piece has no span".into()))?;
+    let _span = solidcraft_profile::span("doc", "earlier_span");
     let mut body = tool.body.clone();
     for (at, normal) in [(from, d), (to, -d)] {
         let plane =

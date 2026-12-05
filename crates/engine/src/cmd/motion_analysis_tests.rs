@@ -2,8 +2,8 @@
 //! `motion.interference` on two blocks pushed through each other at a known step.
 
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::{four_bar, occ, part, pin, rocker_pin, run, slider_crank};
 use crate::Session;

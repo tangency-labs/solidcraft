@@ -578,6 +578,42 @@ fn an_unknown_key_is_refused_and_changes_nothing() {
     assert_eq!(s.undo.len(), steps + 1, "one undo step");
 }
 
+/// A drawing writes its lengths as decimals unless told to use fractional inches. `drawing.set`
+/// switches it, with the fraction kept when only the format is named again, and refuses what it
+/// can't round to, with nothing changed. The format is in what `drawing.inspect` reads.
+#[test]
+fn a_drawing_chooses_decimal_or_fractional_inches() {
+    use solidcraft_doc::drawing::length_format::LengthFormat;
+    let mut s = design();
+    run(&mut s, "drawing.create", json!({"name": "Plate", "template": "iso-a4-part", "units": "in"}));
+    assert_eq!(open_one(&s).length_format, LengthFormat::Decimal);
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["length_format"], json!("decimal"));
+    let fraction = |s: &Session| open_one(s).length_format;
+    run(&mut s, "drawing.set", json!({"length_format": "fractional_inch"}));
+    assert_eq!(fraction(&s), LengthFormat::FractionalInch { denominator: 16 }, "16 unless told");
+    run(&mut s, "drawing.set", json!({"fraction_denominator": 64}));
+    assert_eq!(fraction(&s), LengthFormat::FractionalInch { denominator: 64 }, "the fraction alone changes a fractional drawing");
+    run(&mut s, "drawing.set", json!({"length_format": "fractional_inch"}));
+    assert_eq!(fraction(&s), LengthFormat::FractionalInch { denominator: 64 }, "named again, it keeps its fraction");
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["length_format"], json!({"fractional_inch": {"denominator": 64}}));
+    let (steps, before) = (s.undo.len(), open_one(&s));
+    for (p, why) in [
+        (json!({"fraction_denominator": 12}), "1/2, 1/4"),
+        (json!({"fraction_denominator": 128}), "1/2, 1/4"),
+        (json!({"length_format": "fractional_inch", "fraction_denominator": 0}), "1/2, 1/4"),
+        (json!({"length_format": "decimal", "fraction_denominator": 8}), "goes with"),
+        (json!({"length_format": "thirds"}), "decimal or fractional_inch"),
+    ] {
+        let e = refused(&mut s, "drawing.set", p.clone());
+        assert!(e.contains(why), "{p}: {e}");
+        assert!(Arc::ptr_eq(&open_one(&s), &before) && s.undo.len() == steps, "{p}: nothing changed");
+    }
+    run(&mut s, "drawing.set", json!({"length_format": "decimal"}));
+    assert_eq!(fraction(&s), LengthFormat::Decimal);
+    let e = refused(&mut s, "drawing.set", json!({"fraction_denominator": 8}));
+    assert!(e.contains("needs length_format fractional_inch"), "{e}");
+}
+
 /// The model's commands run with a drawing open or not, and the drawing's only while one is:
 /// running a command and listing it say so. A model step taken with the drawing open is the
 /// model's (undo in the drawing leaves it), and the drawing stays open.
@@ -1198,6 +1234,7 @@ fn inspect_lists_each_sheets_views_in_order() {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     // Inspect only lists it, so the part it numbers needn't be in the design.
     let edge = ModelEdge { body: "Block".into(), origin_feature: s.doc.features[0].id, name: "edge".into(), path: vec![1] };
@@ -1339,6 +1376,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     for _ in 1..MAX_VIEW_DEPTH {
         let id = d.allocate_id(&mut source).unwrap();
@@ -1353,6 +1391,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
             reference_shown_percent: 0.0,
             centre_marks: None,
             label: None,
+            rotation: 0.0,
         })]);
         made.push(id);
     }
@@ -1373,6 +1412,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     };
     let more: Vec<Arc<View>> = (d.views.len()..MAX_VIEWS).map(|_| Arc::new(base(d.allocate_id(&mut source).unwrap()))).collect();
     let mut many = d.clone();
@@ -2185,6 +2225,7 @@ fn sheet_fill_profiles_refuse_equation_metadata_without_disabling_sketch_inspect
         curve: record.sketch.curves[0].id.clone(),
         x: None,
         y: "x".into(),
+        z: None,
         start: "0".into(),
         end: "1".into(),
         variable_unit: solidcraft_sketch::VariableUnit::Number,

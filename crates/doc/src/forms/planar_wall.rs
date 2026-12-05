@@ -1,8 +1,8 @@
 //! Planar Form walls assembled from the exact native sheet and its boundary curves.
 use crate::kernel::history::{BodyHistory, Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use crate::{DocError, Result, kernel};
-use solidcore_record::Vec3;
-use solidcore_record::brep::{Curve, Shell};
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::brep::{Curve, Shell};
 use std::collections::BTreeSet;
 
 const MAX_EDGES: usize = 4096;

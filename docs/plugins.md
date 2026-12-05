@@ -1228,6 +1228,12 @@ for field validation. Nothing runs until Apply or an explicit Preview request.
 - The most recently opened dialog on the design is previewed (the one picking in the viewport,
   when one is). While a native tool is open, its own preview is the one shown. Read entries, long jobs and
   importers are not previewed.
+- An entry whose result is not in the design, such as one that saves a setting to a file in a
+  folder it has a write grant for, can leave the box out. It sets `"x-solidcraft-preview": false`
+  on its root `input_schema`, beside `x-solidcraft-field-order`. Its dialog then has no
+  **Preview** box and runs nothing until Run, as a job's dialog does. `false` is the only valid
+  value. Scripts are unaffected: `plugin.run`'s `preview: true` still runs a preview when a script
+  asks for one.
 
 ## Long jobs
 
@@ -1447,6 +1453,11 @@ with an empty set; `show-panel` requests visibility in the current workspace. Ca
 `show-panel(true)` again reopens a panel the user closed. Closing a panel keeps the other
 workspaces' placements and does not cancel a command already running.
 
+A panel with nothing to show until one of the plugin's commands runs can declare
+`"initially_visible": false`. It then stays out of the dock until the plugin calls
+`show-panel(id, true)`. A plugin workspace that places such a panel remembers its place but
+keeps it closed until then. Without the key a panel is docked as soon as the plugin loads.
+
 The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, text,
 progress and empty states. Trees, charts and newer widget versions show a placeholder.
 A panel can keep its layout in a separate JSON file in the package:
@@ -1465,7 +1476,10 @@ The host remembers placement by plugin id, panel id and dock zones. Code and dat
 that placement. Changing the allowed zones or initial zone opens a new section in a legal dock.
 Limits are eight panels per plugin, 512 widgets per layout, 1 MiB of data per panel and 100,000
 rows. The widget count includes every layout node, toolbar button, form field and table column.
-Lists and tables scroll virtually.
+Lists and tables scroll virtually. A list or table leaves room for the controls laid out after it
+in its group or vertical split and scrolls in the height that is left, so a button below a long
+table stays in the panel. It keeps at least four rows, so a panel too short for four rows and the
+controls after it can still hide them.
 
 ### Panels from the UI kit's own controls (preview)
 
@@ -1788,9 +1802,11 @@ values always take precedence. Automated imports therefore do not depend on earl
 - **Failures.** A failure fails that one import, named with the plugin and the file ("Sample
   could not open bracket.smp: ...", or "Sample does not support bracket.smp: ..." for
   `unsupported`), and the next one gets a fresh instance. The compiled component stays in memory, so the next file opens
-  without compiling again. Return `unsupported(reason)` for a
-  deliberate refusal meant for the user: File › Open and drag-and-drop open show the plugin's name
-  and its reason as plain text in a dialog with OK. Traps and other failures use the status line.
+  without compiling again. A refusal is a failure meant for the user: return
+  `unsupported(reason)`, or report `invalid_input` for the file as importers built against the first
+  plugin API did. File › Open and drag-and-drop open show the plugin's name and its reason as plain
+  text in a dialog with OK, for a refusal, a trap or any other importer failure, and the status line
+  says it too.
   Rust engine callers receive a typed `Unsupported` error with the plugin's reason. Answered
   background opens also include `plugin_error: {"kind":"unsupported","plugin":"Sample","reason":"..."}`
   alongside `ok: false` and the readable `error` text. Scripts and MCP do not open a dialog;

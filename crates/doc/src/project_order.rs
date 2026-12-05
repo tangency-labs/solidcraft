@@ -55,7 +55,7 @@ pub(super) fn family_edges(mesh: &Mesh, selected: &std::collections::BTreeSet<us
 }
 
 /// `faces`: the faces the edges bound. Where boundaries touch at a vertex (a pinch: an even number of
-/// boundary edges meet there), the walk stays on the face it came along, or else takes the first
+/// boundary edge ends meet there), the walk stays on the face it came along, or else takes the first
 /// edge in geometric order; either way every loop closes. An odd number is a real branch.
 fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, plane: &Plane) -> Result<Vec<usize>> {
     let bounds = mesh.bounds();
@@ -145,7 +145,17 @@ fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, p
             incident.dedup();
             let mut candidates: Vec<usize> = incident.iter().copied().filter(|e| !used.get(*e).copied().unwrap_or(true)).collect();
             if candidates.len() > 1 {
-                if incident.len() % 2 != 0 {
+                // A closed edge contributes two ends at this vertex, even though it is
+                // only one candidate. Count incidences before deciding this is a branch.
+                let degree = incident
+                    .iter()
+                    .filter_map(|e| mesh.edges.get(*e))
+                    .map(|p| {
+                        usize::from(p.first().is_some_and(|a| a.dist(current) <= join))
+                            + usize::from(p.last().is_some_and(|b| b.dist(current) <= join))
+                    })
+                    .sum::<usize>();
+                if degree % 2 != 0 {
                     return Err(DocError::Invalid("face projection has a branched boundary".into()));
                 }
                 let face_of = |e: usize| -> Vec<u32> {
@@ -496,6 +506,39 @@ mod tests {
     }
 
     #[test]
+    fn closed_edges_touching_a_boundary_count_both_ends() {
+        // A square touches one or two closed triangular edges at (1, 1).
+        // Their shared vertex has degree 4 or 6, despite only 3 or 4 distinct edges.
+        for loops in 1..=2 {
+            for reverse in [false, true] {
+                let v = |x, y| Vec3::new(x, y, 0.);
+                let mut edges = vec![
+                    vec![v(0., 0.), v(1., 0.)],
+                    vec![v(1., 0.), v(1., 1.)],
+                    vec![v(1., 1.), v(0., 1.)],
+                    vec![v(0., 1.), v(0., 0.)],
+                    vec![v(1., 1.), v(2., 1.), v(2., 2.), v(1., 1.)],
+                ];
+                if loops == 2 {
+                    edges.push(vec![v(1., 1.), v(1., 2.), v(0.5, 2.), v(1., 1.)]);
+                }
+                if reverse {
+                    for edge in &mut edges {
+                        edge.reverse();
+                    }
+                    edges.reverse();
+                }
+                let mesh =
+                    Mesh { positions: edges.iter().flatten().copied().collect(), edge_faces: vec![vec![0]; edges.len()], edges, ..Mesh::default() };
+                let ordered = face_edges(&mesh, 0, &Plane::XY).unwrap();
+                let expected: BTreeSet<_> = (0..mesh.edges.len()).collect();
+                assert_eq!(ordered.len(), expected.len());
+                assert_eq!(ordered.into_iter().collect::<BTreeSet<_>>(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn boundaries_touching_at_a_vertex_project() {
         // Two squares of one face family meet only at the corner (1, 1): four boundary edges meet
         // there (a pinch), and the walk keeps each square's loop on its own face.
@@ -564,6 +607,38 @@ mod tests {
         ] {
             assert_eq!(super::super::merge_family_lines(geometry.clone()).unwrap(), geometry);
         }
+    }
+
+    #[test]
+    fn family_line_normalization_large_pocket_plate() {
+        use solidcraft_kernel::api::Vec2;
+        use solidcraft_sketch::LinkGeom;
+        // A plate outline and 600 disjoint square pockets. Split every straight
+        // side at its midpoint to represent coplanar face subdivision: 4808
+        // input pieces exceed the former pairwise-work cap, and yield 2404 sides.
+        let mut geometry = Vec::new();
+        let mut expected = Vec::new();
+        let pockets = (0..600).map(|i| ((i % 30) as f64 * 4., (i / 30) as f64 * 4., 2.));
+        for (x, y, size) in std::iter::once((-2., -2., 130.)).chain(pockets) {
+            let corners = [Vec2::new(x, y), Vec2::new(x + size, y), Vec2::new(x + size, y + size), Vec2::new(x, y + size)];
+            for side in 0..4 {
+                let a = corners[side];
+                let b = corners[(side + 1) % 4];
+                let midpoint = (a + b) * 0.5;
+                geometry.extend([LinkGeom::Line(a, midpoint), LinkGeom::Line(midpoint, b)]);
+                expected.push(LinkGeom::Line(a, b));
+            }
+        }
+        assert_eq!(super::super::merge_family_lines(geometry).unwrap(), expected);
+
+        // Nearby endpoints in adjacent grid cells must still meet.
+        let epsilon = f64::EPSILON * 32.;
+        let a = Vec2::new(1. - epsilon, 0.);
+        let b = Vec2::new(1. + epsilon, 0.);
+        assert_eq!(
+            super::super::merge_family_lines(vec![LinkGeom::Line(Vec2::ZERO, a), LinkGeom::Line(b, Vec2::new(2., 0.))]).unwrap(),
+            vec![LinkGeom::Line(Vec2::ZERO, Vec2::new(2., 0.))]
+        );
     }
 
     fn rectangles() -> Mesh {

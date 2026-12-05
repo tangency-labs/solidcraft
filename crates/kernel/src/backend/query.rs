@@ -83,6 +83,10 @@ impl Queries for Solidcore {
         query.ray(o, d, accept, reach)
     }
 
+    fn face_form_turns(&self, face: &solidcore_record::brep::Face) -> Option<bool> {
+        solidcore_ops::label::form_turns(face)
+    }
+
     fn query_ray_known(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         query.ray_known(o, d, accept, reach)
     }

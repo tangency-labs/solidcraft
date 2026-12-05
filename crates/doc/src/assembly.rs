@@ -759,7 +759,89 @@ pub(crate) fn transform_through<'a>(component: u64, first: impl Fn(u64) -> Optio
     m
 }
 
+const MAX_COMPONENT_PATTERN_DEPTH: usize = 16;
+
 impl Document {
+    /// Classify whether `features` (on a `FeatureKind::Pattern` with empty `bodies` and
+    /// `components`) forms a chained component pattern.
+    ///
+    /// Returns `Ok(true)` when every referenced feature is an earlier component pattern (direct or
+    /// chained), `Ok(false)` when none is, and `Err(DocError::Invalid)` if component patterns are
+    /// mixed with solid/body features, reference themselves in a cycle, exceed the nesting bound,
+    /// or appear at/after `before_index`.
+    pub fn classify_pattern_features(&self, features: &[crate::FeatureId], before_index: Option<usize>) -> crate::Result<bool> {
+        let mut visiting = Vec::new();
+        self.classify_pattern_features_inner(features, before_index, &mut visiting, 0)
+    }
+
+    fn classify_pattern_features_inner(
+        &self,
+        features: &[crate::FeatureId],
+        before_index: Option<usize>,
+        visiting: &mut Vec<u64>,
+        depth: usize,
+    ) -> crate::Result<bool> {
+        if features.is_empty() {
+            return Ok(false);
+        }
+        if depth >= MAX_COMPONENT_PATTERN_DEPTH {
+            return Err(crate::DocError::Invalid(format!("component patterns nest at most {MAX_COMPONENT_PATTERN_DEPTH} deep")));
+        }
+        let mut any_comp = false;
+        let mut any_non_comp = false;
+        for id in features {
+            if visiting.contains(&id.0) {
+                return Err(crate::DocError::Invalid("component patterns cannot reference themselves in a cycle".into()));
+            }
+            let Some(idx) = self.features.iter().position(|f| f.id == id.0) else {
+                any_non_comp = true;
+                continue;
+            };
+            let is_comp = match &self.features[idx].kind {
+                crate::FeatureKind::Pattern { components, .. } if !components.is_empty() => true,
+                crate::FeatureKind::Pattern { features: inner, bodies, .. } if bodies.is_empty() && !inner.is_empty() => {
+                    visiting.push(id.0);
+                    let res = self.classify_pattern_features_inner(inner, Some(idx), visiting, depth + 1);
+                    visiting.pop();
+                    res?
+                }
+                _ => false,
+            };
+            if is_comp {
+                if before_index.is_some_and(|limit| idx >= limit) {
+                    return Err(crate::DocError::Invalid("component pattern must reference earlier pattern features in the timeline".into()));
+                }
+                any_comp = true;
+            } else {
+                any_non_comp = true;
+            }
+        }
+        if any_comp && any_non_comp {
+            return Err(crate::DocError::Invalid("component pattern features cannot be mixed with solid or body features in `features`".into()));
+        }
+        Ok(any_comp)
+    }
+
+    /// Validate whether `feature_id` is a component pattern (direct or chained).
+    pub fn validate_component_pattern(&self, feature_id: u64) -> crate::Result<bool> {
+        let Some(idx) = self.features.iter().position(|f| f.id == feature_id) else {
+            return Ok(false);
+        };
+        match &self.features[idx].kind {
+            crate::FeatureKind::Pattern { components, .. } if !components.is_empty() => Ok(true),
+            crate::FeatureKind::Pattern { features, bodies, .. } if bodies.is_empty() && !features.is_empty() => {
+                let mut visiting = vec![feature_id];
+                self.classify_pattern_features_inner(features, Some(idx), &mut visiting, 0)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether `feature_id` is a component pattern (direct or chained).
+    pub fn is_component_pattern(&self, feature_id: u64) -> bool {
+        self.validate_component_pattern(feature_id).unwrap_or(false)
+    }
+
     /// The occurrences of inactive component patterns. They remain in the design so their
     /// identity and assembly references survive suppression and history rollback.
     pub fn inactive_pattern_occurrences(&self) -> std::collections::BTreeSet<u64> {
@@ -799,10 +881,10 @@ impl Document {
             if index >= marker || feature.suppressed {
                 continue;
             }
-            let crate::FeatureKind::Pattern { components, occurrences, .. } = &feature.kind else {
+            let crate::FeatureKind::Pattern { occurrences, .. } = &feature.kind else {
                 continue;
             };
-            if components.is_empty() {
+            if !self.is_component_pattern(feature.id) {
                 continue;
             }
             for &copy_id in occurrences {
@@ -940,6 +1022,39 @@ impl Document {
         crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|path, o| poses.as_ref().map_or(o.transform, |p| p.local(path, o)))
     }
 
+    /// The paths that place `component`, by walking up through its parents. The paths alone
+    /// suffice for naming a body's copies. An incomplete traversal leaves naming to the full
+    /// placement walk.
+    pub fn component_placement_paths(&self, component: u64) -> Option<Vec<Vec<u64>>> {
+        let mut parents: std::collections::HashMap<u64, Vec<_>> = std::collections::HashMap::new();
+        for occurrence in self.active_occurrences() {
+            parents.entry(occurrence.component).or_default().push(occurrence);
+        }
+        let mut paths = Vec::new();
+        let mut pending = vec![(component, Vec::new())];
+        let mut visited = 0;
+        while let Some((owner, mut path)) = pending.pop() {
+            if owner == 0 {
+                path.reverse();
+                paths.push(path);
+                continue;
+            }
+            if path.len() > MAX_PLACEMENT_DEPTH {
+                return None;
+            }
+            for occurrence in parents.get(&owner).into_iter().flatten() {
+                visited += 1;
+                if visited > MAX_PLACEMENTS || path.contains(&occurrence.id) {
+                    return None;
+                }
+                let mut next = path.clone();
+                next.push(occurrence.id);
+                pending.push((occurrence.parent, next));
+            }
+        }
+        Some(paths)
+    }
+
     /// [`Self::placements`] with every occurrence where the design has it: without the poses
     /// flexible occurrences of linked subassemblies have. What evaluation places bodies by, so
     /// that what a feature builds does not depend on where a joint stands.
@@ -1017,6 +1132,14 @@ impl Document {
         self.body_frames_with_source(st).into_iter().map(|(world, _, component, path, matrix)| (world, component, path, matrix)).collect()
     }
 
+    /// World frame of `body` when its owning component is placed at `placement`.
+    pub fn placed_body_frame(&self, body: &crate::ModelBody, placement: &Mat) -> Mat {
+        match self.model_body_offset(body) {
+            Some(o) => mat_mul(placement, o),
+            None => *placement,
+        }
+    }
+
     /// Body frames with explicit definition names; callers must not infer them from labels.
     pub fn body_frames_with_source(&self, st: &crate::ModelState) -> Vec<(String, String, u64, Vec<u64>, Mat)> {
         let mut out = Vec::new();
@@ -1029,10 +1152,7 @@ impl Document {
         for (comp, path, m) in self.placements() {
             for b in by_component.get(&comp).into_iter().flatten().copied() {
                 let name = names.name(&b.name, comp, &path);
-                let w = match self.model_body_offset(b) {
-                    Some(o) => mat_mul(&m, o),
-                    None => m,
-                };
+                let w = self.placed_body_frame(b, &m);
                 out.push((name, b.definition_name().to_string(), comp, path.clone(), w));
             }
         }

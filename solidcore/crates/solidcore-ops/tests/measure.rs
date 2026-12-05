@@ -22,6 +22,63 @@ fn near(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol * b.abs().max(1.0)
 }
 
+/// #25627 (stress corpus S3569): the cylinder r 20 x 60, its top rim rounded 2, a notch r 2.4
+/// cut down through the round, and an unequal chamfer (4 by 2) on the notch's edge, as
+/// SolidCraft 0.54.0 builds it (its exact B-rep, exported with `export-snapshot --record`).
+/// A translation changes no volume, area or inertia about the centroid, and moves the
+/// centroid by itself, so the body measures the same wherever it is moved: at 0, 1000, 5000
+/// and 10000 along x, to the integration's accuracy. Moved 10000, the mass properties
+/// failed with a bare status 1001. By hand, the volume lies between 74428.2 and 75292.8: the
+/// cylinder pi 20^2 60 = 75398.224, less the rim round's ring r^2 (1 - pi/4) 2 pi (20 -
+/// r (10 - 3 pi) / (3 (4 - pi))) = 105.461 (Pappus), less at most the notch pi 2.4^2 20 =
+/// 361.911 and the chamfer's 2 x 4 triangle all round, 4 2 pi 20 = 502.655.
+#[test]
+fn a_notched_rim_chamfered_body_measures_the_same_moved_far_from_the_origin() {
+    use std::io::Read as _;
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/issue_25627_notched_rim_chamfer.record.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let record: Brep = serde_json::from_str(&text).unwrap();
+    let (at_origin, _) = Body::from_record(&record, true).unwrap();
+    let here = at_origin.mass_properties(1e-8).unwrap();
+    assert!(
+        here.volume > 74428.2 && here.volume < 75292.8,
+        "volume {}",
+        here.volume
+    );
+    for x in [1000.0, 5000.0, 10000.0] {
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        b.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let m = b
+            .mass_properties(1e-8)
+            .unwrap_or_else(|e| panic!("moved {x}: {e:?} ({:?})", session::take_failure_detail()));
+        assert!(
+            near(m.volume, here.volume, 1e-8),
+            "moved {x}: volume {} at the origin {}",
+            m.volume,
+            here.volume
+        );
+        assert!(near(m.area, here.area, 1e-8), "moved {x}: area {}", m.area);
+        assert!(
+            near(m.centroid[0], here.centroid[0] + x, 1e-8),
+            "moved {x}: centroid {:?}",
+            m.centroid
+        );
+    }
+}
+
 #[test]
 fn a_box_mass_properties_are_its_closed_form() {
     all_fixes();

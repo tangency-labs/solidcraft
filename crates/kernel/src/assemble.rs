@@ -30,7 +30,7 @@ fn invalid(m: impl std::fmt::Display) -> KernelError {
 
 /// One edge of the assembly: its curve on `interval`, from `vertices[0]` to `vertices[1]`.
 #[derive(Clone, Debug)]
-pub(crate) struct AEdge {
+pub struct AEdge {
     pub curve: Curve,
     /// The NURBS form the edge's parameter is on, as the record's `Edge::nurbs`.
     pub nurbs: Option<Curve>,
@@ -46,7 +46,7 @@ pub(crate) struct AEdge {
 /// One use of an edge in a face's loop: the loop runs along it from its start (`forward`) or
 /// from its end, with the source record's pcurve where the use is one the record had.
 #[derive(Clone, Debug)]
-pub(crate) struct AUse {
+pub struct AUse {
     pub edge: u32,
     pub forward: bool,
     pub given: Option<Curve2>,
@@ -56,7 +56,7 @@ pub(crate) struct AUse {
 /// material, its loops (outer first) seen from outside, and the shell it belongs to (a shell of
 /// the source record, by index).
 #[derive(Clone, Debug)]
-pub(crate) struct AFace {
+pub struct AFace {
     pub surface: Surface,
     /// The NURBS form the face's parameters are on, as the record's `Face::nurbs`: its domain,
     /// pcurves and `natural_out` are about this surface when it is given.
@@ -70,7 +70,7 @@ pub(crate) struct AFace {
 
 /// A body taken apart: vertices, edges and faces that [`Assembly::finish`] builds into a record.
 #[derive(Clone, Debug)]
-pub(crate) struct Assembly {
+pub struct Assembly {
     pub tolerance: f64,
     pub vertices: Vec<Vertex>,
     pub edges: Vec<AEdge>,
@@ -85,7 +85,7 @@ pub(crate) struct Assembly {
 }
 
 /// A finished record, with where each face of the assembly went in it (`None`: taken away).
-pub(crate) struct Finished {
+pub struct Finished {
     pub record: Brep,
     pub faces: Vec<Option<usize>>,
     /// For each edge of the record, the assembly edge it is.
@@ -96,7 +96,7 @@ impl Assembly {
     /// The record `b` taken apart, every face and edge as it is (face i and edge i of the
     /// assembly are the record's). Only face shells: a record with wire or vertex shells is not
     /// rebuilt here.
-    pub(crate) fn from_record(b: &Brep) -> Result<Assembly> {
+    pub fn from_record(b: &Brep) -> Result<Assembly> {
         let assembly = Self::keeping_vertex_loops(b)?;
         if !assembly.vertex_loops.is_empty() {
             return Err(invalid("a vertex loop"));
@@ -181,7 +181,7 @@ impl Assembly {
     }
 
     /// A new vertex at `p`.
-    pub(crate) fn vertex(&mut self, p: Vec3) -> Result<u32> {
+    pub fn vertex(&mut self, p: Vec3) -> Result<u32> {
         if !p.is_finite() {
             return Err(invalid("a vertex off the finite range"));
         }
@@ -190,18 +190,18 @@ impl Assembly {
     }
 
     /// A vertex's point.
-    pub(crate) fn point(&self, v: u32) -> Option<Vec3> {
+    pub fn point(&self, v: u32) -> Option<Vec3> {
         self.vertices.get(v as usize).map(|v| Vec3::from(v.point))
     }
 
     /// A new edge on `curve` over `interval`, from `a` to `b`.
-    pub(crate) fn edge(&mut self, curve: Curve, interval: [f64; 2], a: u32, b: u32) -> Result<u32> {
+    pub fn edge(&mut self, curve: Curve, interval: [f64; 2], a: u32, b: u32) -> Result<u32> {
         self.edges.push(AEdge { curve, nurbs: None, interval, vertices: [a, b], tolerance: self.tolerance, source: None, of: Vec::new() });
         index(self.edges.len() - 1)
     }
 
     /// A new straight edge from vertex `a` to vertex `b` (t from 0 to 1).
-    pub(crate) fn line(&mut self, a: u32, b: u32) -> Result<u32> {
+    pub fn line(&mut self, a: u32, b: u32) -> Result<u32> {
         let (Some(p), Some(q)) = (self.point(a), self.point(b)) else { return Err(invalid("vertex reference")) };
         if p.dist(q) <= self.tolerance {
             return Err(invalid("a line of no length"));
@@ -211,7 +211,7 @@ impl Assembly {
 
     /// Record that edge `e` is (a piece of, or the moved) edge `of` of the assembly: the source
     /// edges under `of` are under `e`.
-    pub(crate) fn piece(&mut self, e: u32, of: u32) {
+    pub fn piece(&mut self, e: u32, of: u32) {
         let roots: Vec<usize> = match self.edges.get(of as usize) {
             Some(x) => x.source.map(|s| vec![s]).unwrap_or_else(|| x.of.clone()),
             None => Vec::new(),
@@ -226,12 +226,12 @@ impl Assembly {
     }
 
     /// A new face.
-    pub(crate) fn face(&mut self, face: AFace) {
+    pub fn face(&mut self, face: AFace) {
         self.faces.push(Some(face));
     }
 
     /// Where an edge use starts and ends (in the loop's direction).
-    pub(crate) fn ends(&self, u: &AUse) -> Option<(u32, u32)> {
+    pub fn ends(&self, u: &AUse) -> Option<(u32, u32)> {
         let e = self.edges.get(u.edge as usize)?;
         let [a, b] = e.vertices;
         Some(if u.forward { (a, b) } else { (b, a) })
@@ -241,7 +241,7 @@ impl Assembly {
     /// each face's loops stored relative to its surface's natural normal with their pcurves and
     /// parameter box, shells and regions as the source's (a region whose outer shell lost every
     /// face is gone).
-    pub(crate) fn finish(&self) -> Result<Finished> {
+    pub fn finish(&self) -> Result<Finished> {
         // The faces left and added, in assembly order, each in its shell.
         let kept: Vec<usize> = self.faces.iter().enumerate().filter(|(_, f)| f.is_some()).map(|(i, _)| i).collect();
         let mut by_shell: Vec<Vec<u32>> = vec![Vec::new(); self.shells];
@@ -497,7 +497,7 @@ fn domain_of(surface: &Surface, pcurves: &[Vec<Curve2>], kept: Option<[[f64; 2];
 /// edge it is, each re-made one the operand edges it is a piece of, each new one where its two
 /// faces meet ([`crate::record::of_faces`]). The body is the finished record, so its faces and
 /// edges are numbered as the record's.
-pub(crate) fn body_with_history(finished: Finished, assembly: &Assembly, from: &Body, faces: Vec<FaceProv>) -> Result<Body> {
+pub fn body_with_history(finished: Finished, assembly: &Assembly, from: &Body, faces: Vec<FaceProv>) -> Result<Body> {
     // The provenance of each record face, from the assembly's face order.
     let mut provs: Vec<Option<FaceProv>> = vec![None; finished.record.faces.len()];
     let mut given = faces.into_iter();

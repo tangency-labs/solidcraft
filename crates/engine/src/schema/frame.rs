@@ -1385,7 +1385,7 @@ pub enum Target {
     Surface {
         surface: Value,
     },
-    /// A body's name (not a member's): the end is run on past it and coped to it.
+    /// A body's name (a member's too): the end is run on past it and coped to its real shape.
     Body {
         body: String,
     },

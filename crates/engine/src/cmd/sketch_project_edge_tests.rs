@@ -3,9 +3,9 @@
 //! is taken for it when it is split or gone: the sketch fails, naming the projection it lost.
 
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 use solidcraft_sketch::{CurveKind, Link, LinkSource, Shape};
 
 use crate::Session;

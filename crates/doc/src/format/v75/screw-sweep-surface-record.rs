@@ -1,5 +1,5 @@
 //! A design's model cache may hold bodies whose thread flanks and coil walls are saved as a
-//! `sweep` surface (`solidcore_record::brep::sweep`): the wall by its definition (the profile, the
+//! `sweep` surface (`solidcraft_kernel::api::record::brep::sweep`): the wall by its definition (the profile, the
 //! screw motion, the stations and half angles, the map and the bound the kernel held) beside its
 //! B-spline net, where they were saved as the net alone. Nothing in the timeline changes, and a
 //! design without modelled threads or coils saves the same cache as before.

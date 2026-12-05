@@ -7,8 +7,8 @@
 //! dimension and coordinate input fields remain available. Drawing changes no model state.
 
 use egui::Pos2;
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use crate::SolveApp;
 use crate::viewport::Proj;

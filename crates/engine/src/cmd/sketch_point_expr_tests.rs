@@ -2,9 +2,9 @@
 //! where it comes to, and the point follows the parameters without a dimension or a solve.
 
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 
 use crate::Session;
 

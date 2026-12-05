@@ -45,7 +45,7 @@ pub fn within_profile_size(v: f64) -> bool {
 pub const MIN_PROFILE_DIMENSION: f64 = 0.01;
 /// How far from vertical (radians) a member's line may lean and still count as vertical for its
 /// orientation ([`member_axes`]).
-pub const VERTICAL_TOLERANCE: f64 = solidcraft_kernel::FRAME_VERTICAL_TOLERANCE;
+pub const VERTICAL_TOLERANCE: f64 = solidcraft_feature_frames::frames_route::FRAME_VERTICAL_TOLERANCE;
 
 /// A built-in profile and its dimensions (mm). `Option` dimensions take a default worked out from
 /// the profile's size ([`Profile::filled`] says which).
@@ -256,8 +256,13 @@ impl ProfileSpec {
 
     /// The spec of a standard size: its kind and each dimension with its unit.
     pub fn of_size(size: &sizes::StandardSize) -> ProfileSpec {
+        ProfileSpec { size: Some(size.name.clone()), ..ProfileSpec::of_profile(&size.profile) }
+    }
+
+    /// The spec of a profile: its kind and each dimension as a number with its unit.
+    pub fn of_profile(profile: &Profile) -> ProfileSpec {
         let mut dims = BTreeMap::new();
-        if let serde_json::Value::Object(o) = serde_json::to_value(&size.profile).unwrap_or_default() {
+        if let serde_json::Value::Object(o) = serde_json::to_value(profile).unwrap_or_default() {
             for (name, v) in o {
                 if let Some(x) = v.as_f64() {
                     let unit = if dimension_kind(&name) == Kind::Angle { "deg" } else { "mm" };
@@ -265,7 +270,7 @@ impl ProfileSpec {
                 }
             }
         }
-        ProfileSpec { kind: size.profile.kind().to_string(), dims, size: Some(size.name.clone()) }
+        ProfileSpec { kind: profile.kind().to_string(), dims, size: None }
     }
 }
 
@@ -444,7 +449,7 @@ pub enum TrimTarget {
     /// A face of a body, flat or curved: the end is run on past it and cut by the face's
     /// surface, extended; the piece holding the member's middle is kept.
     Surface { surface: crate::ObjectRef },
-    /// A body that is not a member: the end is run on past it and coped to it (a solid cut out
+    /// A body, a member's too: the end is run on past it and coped to it (a solid cut out
     /// of the member, a surface body cutting it); the piece holding the member's middle is kept.
     Body { body: crate::BodyName },
 }
@@ -1067,7 +1072,7 @@ pub fn mirrored(region: &Region2) -> Region2 {
 /// looking back from its end. `None` for a direction of no length. The kernel's member axes take
 /// world +Z as up; another up axis turns the world so that it is +Z and `across` is +X, and back.
 pub fn member_axes(d: Vec3, angle: f64, up: UpAxis) -> Option<(Vec3, Vec3)> {
-    let axes = |d| solidcraft_kernel::member_axes(d, angle).ok().flatten();
+    let axes = |d| solidcraft_feature_frames::frames_route::member_axes(d, angle).ok().flatten();
     if up.is_z() {
         return axes(d);
     }

@@ -592,6 +592,12 @@ mod tests {
         let probe = boxed.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).expect("the probe kernel holds the box");
         assert_eq!((boxed.face_count(), boxed.edge_count()), (6, 12));
         assert!(ball.held_body().is_none_or(|b| b.backend().0 != solidcraft_kernel_probe::NAME), "a sphere is solidcore's");
+        // Its faces carry the construction sources solidcore's box gives the face on the same
+        // plane, found by the planes the probe gives.
+        let want = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let (got, want) = (boxed.face_sources().expect("a held box's sources"), want.face_sources().unwrap());
+        assert_eq!(got.len(), 6);
+        assert!(got.iter().all(|s| s.is_some() && want.contains(s)), "{got:?}");
         assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
         // Outside the scope the router is solidcore alone again.
         let plain = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
@@ -642,6 +648,34 @@ mod tests {
             assert_eq!((probe(&a), probe(&b)), (Some(0), Some(0)), "{:?}", record_reads().sites);
             let apart = crate::box_solid(Vec3::new(50.0, 0.0, 0.0), Vec3::new(60.0, 1.0, 1.0)).unwrap();
             assert!(crate::boolean(&a, &apart, crate::BoolOp::Intersect).unwrap().is_none(), "boxes apart share nothing");
+        });
+    }
+
+    /// A registered kernel splits a body it holds by a plane (the probe: a box by a plane square
+    /// to an axis, into two boxes, the plane's back first), asking no record; its history,
+    /// renumbered, keeps the far face, splits the four around and makes the one on the cut.
+    #[test]
+    fn a_registered_kernel_splits_the_bodies_it_holds() {
+        use crate::history::Change;
+        use solidcore_record::Plane;
+        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
+        crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
+            let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+            let probe = |x: &Body| x.held_body().and_then(|h| h.as_any().downcast_ref::<ProbeBox>()).map(ProbeBox::exports);
+            for (normal_up, want) in [(true, [(0.0, 4.0), (4.0, 10.0)]), (false, [(4.0, 10.0), (0.0, 4.0)])] {
+                let at = Plane { origin: Vec3::new(0.0, 0.0, 4.0), ..Plane::XY };
+                let at = if normal_up { at } else { Plane { y: Vec3::new(0.0, -1.0, 0.0), ..at } };
+                let parts = crate::split_body(&a, &crate::SplitTool::Plane(at)).unwrap();
+                assert_eq!(parts.iter().map(probe).collect::<Vec<_>>(), [Some(0), Some(0)], "{:?}", record_reads().sites);
+                let heights: Vec<_> = parts.iter().map(|p| p.outline_bounds()).map(|b| (b.min.z, b.max.z)).collect();
+                assert_eq!(heights, want, "the plane's back first");
+                for part in &parts {
+                    let history = part.history().expect("the kernel's history, renumbered");
+                    let count = |c: Change| history.faces.iter().filter(|f| f.change == c).count();
+                    assert_eq!((count(Change::Kept), count(Change::Split), count(Change::Generated)), (1, 4, 1));
+                }
+            }
+            assert_eq!(probe(&a), Some(0), "{:?}", record_reads().sites);
         });
     }
 
