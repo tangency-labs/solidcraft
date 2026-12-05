@@ -298,6 +298,11 @@ struct CrossingInputs<'a> {
     /// to the angle tolerance, but passing through each other there, cross
     /// ([`crossed_again_apart`]).
     shallow_crossings: bool,
+    /// (not upstream, #25013) a face of one loop no edge's trim marked inverted: only clear
+    /// crossings of its loop with itself are taken; where it touches itself, runs along
+    /// itself or crosses at a vertex of the loop, the face is left as it is (no crossing),
+    /// not refused.
+    only_clear_crossings: bool,
 }
 
 /// (not upstream, solidcraft#18301) Whether contact `c` (at `p`) of two loops that pass
@@ -465,6 +470,9 @@ fn cut_at_crossings_refusing_touch(
                     }
                 }
                 if solution.solution_type != SolutionType::SingleValue {
+                    if inp.only_clear_crossings {
+                        return Ok(0);
+                    }
                     return Err(walls_touch(WallContact::RunAlong));
                 }
                 contacts.push(LoopContact {
@@ -516,6 +524,9 @@ fn cut_at_crossings_refusing_touch(
                 && !loop_turns_back_at(&dirs_a, &dirs_b, normal)?
                 && crossed_again_apart(kernel, b, inp, &contacts, c, p_a)?)
         {
+            if inp.only_clear_crossings {
+                return Ok(0);
+            }
             return Err(walls_touch(WallContact::Touch));
         }
     }
@@ -534,6 +545,9 @@ fn cut_at_crossings_refusing_touch(
             || p_b.distance(vertex_point(b, edge::start_vertex(b, e_b)?)?) <= tol_3d
             || p_b.distance(vertex_point(b, edge::end_vertex(b, e_b)?)?) <= tol_3d
         {
+            if inp.only_clear_crossings {
+                return Ok(0);
+            }
             return Err(unresolved(LoopCrossing::AtLoopVertex));
         }
         at_mut(cuts, c.a)?.push((c.t_a, num_crossings));
@@ -823,6 +837,87 @@ fn vertex_node(k: usize) -> Result<i64> {
 }
 
 #[track_caller]
+/// (not upstream, #25013) Whether two edges of the one loop in `loop_edgeuses` cross: their
+/// curves, over their edges' intervals, meet at a single point (within `tol`, the offset's
+/// approximation tolerance) more than ten times the larger of `tol` and both edges'
+/// tolerances from every end of both edges, where their tangents make more than the angle
+/// whose sine is `sine`. Only the edges' own curves are read: no UV trim is made. A search
+/// that fails (other than by cancellation) finds no crossing.
+///
+/// # Errors
+///
+/// A cancellation; those of the topology lookups and the curves' evaluations.
+fn loop_crosses_itself(
+    kernel: &Kernel,
+    b: &Brep,
+    loop_edgeuses: &[Vec<EdgeuseId>],
+    tol: f64,
+    sine: f64,
+) -> Result<bool> {
+    let Some(list) = loop_edgeuses.first() else {
+        return Ok(false);
+    };
+    let mut edges: Vec<(EdgeId, Extent1d, [Point3; 2], f64)> = Vec::new();
+    for &edgeuse in list {
+        let e = edge_of(b, edgeuse)?;
+        if edges.iter().any(|(seen, ..)| *seen == e) {
+            continue;
+        }
+        let interval = b.edge(e)?.interval;
+        let curve = edge_curve(b, e)?;
+        let ends = [
+            curve.evaluate_point(kernel, interval.min())?,
+            curve.evaluate_point(kernel, interval.max())?,
+        ];
+        edges.push((e, interval, ends, b.edge(e)?.tolerance));
+    }
+    for (i, (e_a, ivl_a, ends_a, tol_a)) in edges.iter().enumerate() {
+        let curve_a = edge_curve(b, *e_a)?;
+        for (e_b, ivl_b, ends_b, tol_b) in edges.iter().skip(i + 1) {
+            let curve_b = edge_curve(b, *e_b)?;
+            let solutions = match curve_a.global_curve_intersect(
+                kernel,
+                ivl_a,
+                curve_b,
+                ivl_b,
+                tol,
+                &CurveIntersectOptions::<NoObject>::default(),
+            ) {
+                Ok(solutions) => solutions,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => continue,
+            };
+            let near = 10.0 * tol.max(*tol_a).max(*tol_b);
+            for solution in solutions.as_slice() {
+                if solution.solution_type != SolutionType::SingleValue {
+                    continue;
+                }
+                let (t_a, t_b) = (solution.start.param(0)?, solution.start.param(1)?);
+                let p = curve_a.evaluate_point(kernel, t_a)?;
+                if ends_a
+                    .iter()
+                    .chain(ends_b.iter())
+                    .any(|end| p.distance(*end) <= near)
+                {
+                    continue;
+                }
+                let tangent = |c: &Curve, t: f64| -> Result<Option<Vec3>> {
+                    Ok(c.evaluate(kernel, t, 1, false, false)?.get(1).copied())
+                };
+                let (Some(d_a), Some(d_b)) = (tangent(curve_a, t_a)?, tangent(curve_b, t_b)?)
+                else {
+                    continue;
+                };
+                let lengths = d_a.length() * d_b.length();
+                if lengths > 0.0 && d_a.cross(d_b).length() > sine * lengths {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn edge_of(b: &Brep, edgeuse: EdgeuseId) -> Result<EdgeId> {
     present(eu::edge(b, edgeuse)?, EU_NO_EDGE)
 }
@@ -1184,9 +1279,20 @@ impl OffsetExecutive {
             return Ok(());
         }
         // (not upstream) only a face with an edge whose offset is inverted turns inside
-        // out (`TrimmedEdge`); every other face of one loop is left as it is
-        if one_loop && !self.inverted_faces.contains(&f) {
-            return Ok(());
+        // out as a whole (`TrimmedEdge`). (#25013) A face of one loop whose loop crosses
+        // itself is resolved too: where the offsets of the faces on two sides of a band meet
+        // again across it, the band's two edges with them cross, and its offset is the
+        // pieces of the loop between the crossings that wind the right way. Only a loop two
+        // of whose edges are proved to cross, transversally and away from their ends, is
+        // taken on (`loop_crosses_itself`); any other face of one loop is left exactly as it
+        // is, before its edge uses are given UV trims.
+        let inverted_edge = self.inverted_faces.contains(&f);
+        if one_loop && !inverted_edge {
+            let tol = self.approximation_tol_3d();
+            let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
+            if !loop_crosses_itself(kernel, b, &loop_edgeuses, tol, sine)? {
+                return Ok(());
+            }
         }
 
         // Every edge use, in loop order, with its UV trim curve.
@@ -1234,6 +1340,7 @@ impl OffsetExecutive {
                 // (solidcraft#18301) only the local operation cuts walls that pass through
                 // each other at a crossing (`cut_passing_walls`)
                 shallow_crossings: !one_loop && self.operation() == OffsetOperation::LocalOperation,
+                only_clear_crossings: one_loop && !inverted_edge,
                 uv_tol,
             },
             &mut cuts,
@@ -1242,6 +1349,7 @@ impl OffsetExecutive {
             // (not upstream) a loop crossing nowhere bounds the face unless it winds round
             // the other way: the whole face turned inside out
             let inverted = one_loop
+                && inverted_edge
                 && face3::compute_loop_orientation(kernel, b, f, *at(&loops, 0)?, None, false)?
                     == OrientType::Opposite;
             if !inverted {
@@ -3063,7 +3171,9 @@ impl OffsetExecutive {
     /// rule: inside the body, and on the cavity side of every other offset face whose
     /// wall it lies within (its foot on that face is inside the face, less than the wall
     /// from it). A face's cavity side is opposite the body's outward normal at the face
-    /// it was offset from ([`Self::outward_of_body`]).
+    /// it was offset from ([`Self::outward_of_body`]). (not in the fork, solidcraft#18252)
+    /// In a local operation a face that keeps its surface has no wall
+    /// ([`Self::offset_face_keeps_surface`]) and is not asked.
     fn floor_is_cavity(
         &self,
         kernel: &Kernel,
@@ -3126,6 +3236,14 @@ impl OffsetExecutive {
         }
         for other in bp1::faces(b, None)? {
             if other == f {
+                continue;
+            }
+            // (not in the fork, solidcraft#18252) in a local operation a face that keeps its
+            // surface is offset by nothing: it has no wall for the point to lie within, and
+            // which side of it the point is on says nothing about the cavity (two pins whose
+            // feet the drafted side now runs inside: each pin's underside is cavity, though
+            // the point under it is outside the other pin's wall, nearer than `wall`)
+            if self.offset_face_keeps_surface(original, other)? {
                 continue;
             }
             let (other_surface, other_domain) = {

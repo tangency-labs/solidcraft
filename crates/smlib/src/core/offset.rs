@@ -25,7 +25,7 @@ pub(super) fn refused(error: solidcore_ops::Error, diagnostic: String) -> Error 
     }
     match error {
         Ops::WallsTouch => Error::WallsTouch,
-        Ops::WallFolds { largest } => Error::WallFolds { largest },
+        Ops::WallFolds { largest, at } => Error::WallFolds { largest, at },
         // what the kernel cannot handle, in its words, as the draft's refusals keep it (#22792)
         error @ Ops::Unsupported(_) => Error::Refused(error),
         error @ Ops::OffsetRefused {
@@ -190,6 +190,18 @@ pub(crate) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Bo
     const CALL: &str = "smlib_thicken";
     let w = working_copy(CALL, body)?;
     ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken(&w, thickness, symmetric))?;
+    Ok(w)
+}
+
+/// Thickens a closed single-shell sheet into a hollow two-shell solid by `thickness` along its
+/// faces' normals (negative: against them), or half each way when `symmetric`.
+pub(crate) fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_thicken_closed";
+    let w = working_copy(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_closed(&w, thickness, symmetric))?;
     Ok(w)
 }
 

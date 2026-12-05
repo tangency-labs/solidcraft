@@ -39,6 +39,7 @@ pub mod drawing;
 pub mod drawing_view;
 mod driven_own;
 pub mod end_cap;
+pub mod end_plate;
 mod envelope;
 mod eval;
 pub mod expr;
@@ -74,6 +75,7 @@ pub mod joints;
 pub mod json_budget;
 pub mod json_layout;
 mod lineage;
+mod mesh_reconstruct;
 pub mod metadata;
 pub mod midsurface;
 pub use metadata::Metadata;
@@ -137,6 +139,7 @@ mod sheet_surface_convert;
 mod sheet_surface_cuts;
 mod sheet_surface_features;
 mod sheet_surface_fold;
+mod sheet_surface_jog;
 mod sheet_surface_perforation;
 mod sheet_surface_shadow;
 mod sheet_surface_tab;
@@ -164,6 +167,7 @@ pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
 pub mod weld_edge;
+pub mod weld_fillet;
 pub mod weld_fillet_apart;
 pub mod weld_float;
 pub mod weld_fusion;
@@ -218,11 +222,16 @@ pub use eval::EvalCache;
 pub use eval::ExtrudeEnds;
 pub use eval::FeatureChecksProgress;
 pub use eval::FeatureResult;
+pub use eval::GrownFaces;
+pub use eval::KeptEvaluation;
 pub use eval::KeptResults;
 pub use eval::KeptSeparate;
+pub use eval::MAX_PATTERN_INSTANCES;
 pub use eval::Model;
 pub use eval::ModelBody;
 pub use eval::ModelState;
+pub use eval::ObjectEnd;
+pub use eval::PatternBodyLayout;
 pub use eval::PatternRow;
 pub use eval::PatternRowValues;
 pub use eval::PendingChecks;
@@ -250,6 +259,7 @@ pub use eval::emboss_placement;
 pub use eval::face_point_names;
 pub use eval::face_point_state;
 pub use eval::feature_operation;
+pub use eval::feature_pattern_matrices;
 pub use eval::from_slope_height;
 pub use eval::hole_direction_at;
 pub use eval::hole_on_surface;
@@ -260,9 +270,14 @@ pub use eval::keep_one_sided_direction;
 pub use eval::loft_shape::{
     LoftHandleAt, LoftHandleConnector, LoftHandleEnd, LoftHandleLabel, LoftHandlePoint, LoftHandleSection, LoftHandles, loft_handles,
 };
+pub use eval::lost_blend_picks;
 pub use eval::map_wire;
 pub use eval::object_height;
+pub use eval::on_a_face_exactly;
+pub use eval::pattern_instance_markers;
+pub use eval::pattern_marker_info;
 pub use eval::pattern_matrices;
+pub use eval::pattern_member_catalogue;
 pub use eval::pattern_row;
 pub use eval::reconcile_component_patterns;
 pub use eval::refined_symmetric_uses_half_walls;
@@ -290,6 +305,7 @@ pub use eval::through_all_distance;
 pub use eval::through_all_kept_distance;
 pub use eval::through_all_side;
 pub use eval::to_end_is_flat;
+pub use eval::to_object_body;
 pub use eval::with_placed_copies;
 pub use eval::world_body_paths;
 pub use eval::world_state;
@@ -320,7 +336,7 @@ pub use shaft_spline::SplineMaster;
 pub use shaft_spline::SplineNumbers;
 pub use shaft_spline::SplinePlan;
 pub use shaft_spline::SplineRefusal;
-pub use solidcraft_develop as develop;
+pub use solidcraft_feature_sheet_metal as develop;
 pub use solidcraft_kernel as kernel;
 pub use solidcraft_sketch as sketch;
 
@@ -488,6 +504,243 @@ pub fn lost_projection_parts(text: &str) -> Option<LostProjectionsText<'_>> {
     Some(LostProjectionsText { feature: rest.get(..at)?, count: 1, listed: rest.get(at + 2..)?, more: 0 })
 }
 
+/// Which of the profile fallback notes a text holds ([`profile_fallback_parts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileFallbackKind {
+    /// A loop of curves now cuts the picked region; its pieces are taken.
+    CutByCurve,
+    /// The closest loop by shared curves is taken, with a list of what changed.
+    SharedCurves,
+    /// A hairline piece the profile search no longer routes through was left out.
+    Hairline,
+    /// A sided pick whose region was cut; its pieces are taken.
+    SidedCut,
+    /// A sided pick whose closest loop by shared curves is taken.
+    SidedShared,
+}
+
+/// A profile fallback note read back from a feature's warning text, with the untouched text
+/// before and after it (several notes from one evaluation are joined with `"; "`). `None` for
+/// any other message. The curve ids are returned exactly as written, so a translation can keep
+/// them while translating the wording around them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileFallbackText<'a> {
+    pub kind: ProfileFallbackKind,
+    pub before: &'a str,
+    pub after: &'a str,
+    pub sketch: &'a str,
+    /// Backtick-quoted curve ids the saved loop named.
+    pub curves: &'a str,
+    /// The `no longer on it` / `new` changes of [`ProfileFallbackKind::SharedCurves`].
+    pub changes: &'a str,
+    /// The curves left out by [`ProfileFallbackKind::Hairline`].
+    pub gone: &'a str,
+    /// The saved sides (`inside \`l1\`, outside \`l2\``) of a sided fallback.
+    pub sides: &'a str,
+    pub count: usize,
+    pub shared: usize,
+    pub total: usize,
+}
+
+fn profile_fallback_number(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// A saved side clause always starts with one of the sided-pick wordings and names a curve.
+fn profile_fallback_looks_sided(text: &str) -> bool {
+    ["inside ", "outside ", "left of ", "right of ", "on both sides of "].iter().any(|prefix| text.starts_with(prefix)) && text.contains('`')
+}
+
+/// A note's own text ends at its terminator. A later note's marker inside that span means the
+/// terminator belongs to the later warning, so this candidate must be rejected and the next note
+/// start tried; the rejected prefix then stays in `before`.
+fn profile_fallback_crosses_note(between: &str) -> bool {
+    between.contains("; no profile of ") || between.contains("; the profile of ")
+}
+
+/// Find the last occurrence of `needle` outside backticks. Curve ids are entered as given, so one
+/// may itself contain the phrase inside its quotes; a sketch name may contain it unquoted too, and
+/// only the last unquoted clause belongs to the note. Compare bytes, never slice `str` at an
+/// arbitrary offset: a UTF-8 name such as `Équerre` must not panic the parser.
+fn profile_fallback_clause_at(text: &str, needle: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let pat = needle.as_bytes();
+    let mut quoted = false;
+    let mut found = None;
+    let mut at = 0;
+    while at + pat.len() <= bytes.len() {
+        if bytes[at] == b'`' {
+            quoted = !quoted;
+            at += 1;
+        } else if !quoted && &bytes[at..at + pat.len()] == pat {
+            found = Some(at);
+            // Advance one byte, not `pat.len()`: consecutive needles can share a space
+            // (`Plate bounded by bounded by `), and the last one is the structural clause.
+            // Byte indexing never slices `str`, so stepping into a UTF-8 name is safe.
+            at += 1;
+        } else {
+            at += 1;
+        }
+    }
+    found
+}
+
+/// Read a cut / sided-cut note that starts at `start`. Every terminator is tried in order so a
+/// phrase inside a sketch name cannot steal the structural one.
+fn profile_fallback_cut_note(text: &str, start: usize) -> Option<ProfileFallbackText<'_>> {
+    const CUT: &str = " is cut by another curve now; using the ";
+    const PIECES: &str = " pieces inside it (";
+    const MARKER: &str = "the profile of ";
+    let body = start + MARKER.len();
+    for (rel, _) in text[body..].match_indices(CUT) {
+        let at = body + rel;
+        let between = &text[body..at];
+        if profile_fallback_crosses_note(between) {
+            continue;
+        }
+        // Choose the structural clause nearest the cut terminator: a sketch name can itself
+        // contain ` bounded by ` / ` that lies ` wording, and only the last one is structural.
+        let sided = profile_fallback_clause_at(between, " that lies ");
+        let bounded = profile_fallback_clause_at(between, " bounded by ");
+        let (kind, sketch, curves, sides) = match (bounded, sided) {
+            (bounded, Some(sided)) if bounded.is_none_or(|b| sided > b) => {
+                let (sketch, sides) = between.split_at(sided);
+                let sides = &sides[" that lies ".len()..];
+                if sketch.is_empty() || !profile_fallback_looks_sided(sides) {
+                    continue;
+                }
+                (ProfileFallbackKind::SidedCut, sketch, "", sides)
+            }
+            (Some(bounded), _) => {
+                let (sketch, curves) = between.split_at(bounded);
+                let curves = &curves[" bounded by ".len()..];
+                if sketch.is_empty() || !curves.starts_with('`') {
+                    continue;
+                }
+                (ProfileFallbackKind::CutByCurve, sketch, curves, "")
+            }
+            _ => continue,
+        };
+        if sketch.is_empty() {
+            continue;
+        }
+        let Some((count, tail)) = text[at + CUT.len()..].split_once(PIECES) else { continue };
+        let Some(count) = profile_fallback_number(count) else { continue };
+        let Some(after) = tail.strip_prefix("islands inside it stay holes").and_then(|after| after.strip_prefix(')')) else { continue };
+        return Some(ProfileFallbackText {
+            kind,
+            before: &text[..start],
+            after,
+            sketch,
+            curves,
+            changes: "",
+            gone: "",
+            sides,
+            count,
+            shared: 0,
+            total: 0,
+        });
+    }
+    None
+}
+
+/// Read a shared / hairline / sided-shared note that starts at `start`. Terminators are tried in
+/// position order, so a ` any more (` inside a sketch name cannot hide the structural one.
+fn profile_fallback_no_profile_note(text: &str, start: usize) -> Option<ProfileFallbackText<'_>> {
+    const MORE: &str = " any more (";
+    const SIDED_MORE: &str = " any more; using the profile that lies the same way on ";
+    const HAIRLINE: &str = " no longer on it, a hairline piece the profile search now leaves out); using the profile with the rest of its curves";
+    const SHARED: &str = "); using the profile that shares ";
+    const CUT: &str = " is cut by another curve now; using the ";
+    const MARKER: &str = "no profile of ";
+    let body = start + MARKER.len();
+
+    let mut ends: Vec<(usize, bool)> = Vec::new();
+    ends.extend(text[body..].match_indices(MORE).map(|(rel, _)| (body + rel, false)));
+    ends.extend(text[body..].match_indices(SIDED_MORE).map(|(rel, _)| (body + rel, true)));
+    ends.sort_unstable_by_key(|&(at, _)| at);
+
+    for (at, sided) in ends {
+        let between = &text[body..at];
+        if profile_fallback_crosses_note(between) {
+            continue;
+        }
+        if sided {
+            let Some((sketch, sides)) = between.rsplit_once(" lies ").filter(|(_, sides)| profile_fallback_looks_sided(sides)) else { continue };
+            if sketch.is_empty() {
+                continue;
+            }
+            let Some((shared, tail)) = text[at + SIDED_MORE.len()..].split_once(" of those ") else { continue };
+            let Some((total, after)) = tail.split_once(" curves") else { continue };
+            let (Some(shared), Some(total)) = (profile_fallback_number(shared), profile_fallback_number(total)) else { continue };
+            return Some(ProfileFallbackText {
+                kind: ProfileFallbackKind::SidedShared,
+                before: &text[..start],
+                after,
+                sketch,
+                curves: "",
+                changes: "",
+                gone: "",
+                sides,
+                count: 0,
+                shared,
+                total,
+            });
+        }
+        let Some((sketch, curves)) = between.rsplit_once(" is bounded by exactly ").filter(|(_, curves)| curves.starts_with('`')) else { continue };
+        if sketch.is_empty() {
+            continue;
+        }
+        let tail = &text[at + MORE.len()..];
+        let (kind, changes, gone, shared, total, after) = if let Some((gone, after)) = tail.split_once(HAIRLINE)
+            && !gone.contains(SHARED)
+            && !gone.contains(MARKER)
+            && !gone.contains(CUT)
+            && !gone.contains(SIDED_MORE)
+        {
+            (ProfileFallbackKind::Hairline, "", gone, 0, 0, after)
+        } else {
+            let Some((changes, tail)) = tail.split_once(SHARED) else { continue };
+            let Some((shared, tail)) = tail.split_once(" of its ") else { continue };
+            let Some((total, after)) = tail.split_once(" curves") else { continue };
+            let (Some(shared), Some(total)) = (profile_fallback_number(shared), profile_fallback_number(total)) else { continue };
+            (ProfileFallbackKind::SharedCurves, changes, "", shared, total, after)
+        };
+        return Some(ProfileFallbackText { kind, before: &text[..start], after, sketch, curves, changes, gone, sides: "", count: 0, shared, total });
+    }
+    None
+}
+
+/// The profile fallback notes a feature warns with, read back from their English wording so the
+/// interface can say the same thing in its own language while keeping curve ids and names as
+/// given. A sketch name may itself contain the wording, so each note's start is the last matching
+/// marker before the phrase that identifies it; the text outside the note is returned untouched.
+pub fn profile_fallback_parts(text: &str) -> Option<ProfileFallbackText<'_>> {
+    const START_CUT: &str = "the profile of ";
+    const START_NO_PROFILE: &str = "no profile of ";
+
+    // Select by position, not by parser priority: a note joined before a cut note must be read
+    // first so that the interface loop can translate every note in its original order.
+    let cut_starts = text.match_indices(START_CUT).filter_map(|(at, _)| text[..at].strip_suffix("no profile of ").is_none().then_some(at));
+    let no_profile_starts = text.match_indices(START_NO_PROFILE).map(|(at, _)| at);
+    let mut starts: Vec<usize> = cut_starts.chain(no_profile_starts).filter(|&at| at == 0 || text[..at].ends_with("; ")).collect();
+    starts.sort_unstable();
+
+    for start in starts {
+        if text[start..].starts_with(START_CUT) {
+            if let Some(note) = profile_fallback_cut_note(text, start) {
+                return Some(note);
+            }
+        } else if let Some(note) = profile_fallback_no_profile_note(text, start) {
+            return Some(note);
+        }
+    }
+    None
+}
+
 pub type Result<T> = std::result::Result<T, DocError>;
 
 #[cfg(test)]
@@ -501,6 +754,8 @@ mod named_projection_tests;
 #[cfg(test)]
 mod old_cap_anchor_tests;
 #[cfg(test)]
+mod profile_fallback_l10n_tests;
+#[cfg(test)]
 mod saved_text_font_tests;
 #[cfg(test)]
 mod tab_slot_tests;
@@ -513,7 +768,7 @@ mod tolerance_tests;
 mod weld_motion_tests;
 
 mod anchor_frame;
-pub use anchor_frame::state_in_face_anchor_frame;
+pub use anchor_frame::{state_for_face_anchor_bodies, state_for_face_anchor_only, state_in_face_anchor_frame};
 
 /// Shared compile-time input: `crates/doc/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png`.
 pub const SURF_027_BASE_COLOR: &[u8] = include_bytes!("../inputs/assets/render/starter/materials/exports/SURF-027/base_color.png");

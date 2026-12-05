@@ -12,6 +12,9 @@
 //!   crease whose faces turn by delta, a round of radius r lies r (sec(delta/2) - 1) inside
 //!   the edge; below the edge's tolerance it is refused with the smallest radius that rounds
 //!   it, tolerance / (sec(delta/2) - 1).
+//! - A variable round of a closed edge (a cylinder's rim) whose law's end radii differ by the
+//!   body's intersection tolerance or more: `LawEndsApart`, its two balls at the one vertex
+//!   not one; within the tolerance, and on an open edge, no refusal.
 //! - A setback asked for that does not fit on the corner's edges, or stops short of where the
 //!   rails cross (#2310's box corner): `SetbackTooLong { largest }`, `SetbackTooShort { least }`.
 
@@ -341,6 +344,65 @@ fn a_round_refused_as_too_small_leaves_the_body_as_it_was() {
         }
     }
     assert!(refused >= 10, "{refused} refused");
+}
+
+/// A variable round of a closed edge ends twice at its one vertex: a law whose end radii
+/// differ by the body's intersection tolerance or more has two balls there that are not one,
+/// and is refused before the trace, naming the edge, both radii and the tolerance; one whose
+/// radii differ by less is left to the trace. On a cylinder's top rim (r 5, h 10) through the
+/// kernel's query, and through `variable_radius_fillet` (the session's one-law preparation),
+/// which leaves the body as it was. An open edge has two ends, and no such refusal.
+#[test]
+fn a_closed_edge_s_law_ending_at_another_radius_is_refused() {
+    use solidcore::blend::blend_refusal::law_ends_apart;
+    use solidcore::blend::fillet_executive::api::variable_radius_fillet;
+    use solidcore::blend::fillet_standard_solver::p1::FilletLaw;
+    use solidcore::topology::vertex::corner::xsect_tol_3d_of_brep;
+    let mut k = kernel(|_| {});
+    let mut b = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+    let rim = pick(&k, &b, [0.0, 5.0, 10.0]);
+    assert!(edge::is_closed(&b, rim).unwrap());
+    let tol = xsect_tol_3d_of_brep(&k, &b);
+    assert!(tol > 0.0 && tol < 1e-3, "{tol}");
+    let apart = 1.0 + 2.0 * tol;
+    let Some(BlendRefusal::LawEndsApart {
+        edge,
+        start_radius,
+        end_radius,
+        tolerance,
+    }) = law_ends_apart(&k, &b, rim, &FilletLaw::linear(1.0, apart, None)).unwrap()
+    else {
+        panic!("not refused");
+    };
+    assert_eq!((edge, start_radius, tolerance), (rim, 1.0, tol));
+    assert!(
+        (end_radius - apart).abs() <= 4.0 * f64::EPSILON * apart,
+        "{end_radius}"
+    );
+    let within = FilletLaw::linear(1.0, 1.0 + 0.5 * tol, None);
+    assert_eq!(law_ends_apart(&k, &b, rim, &within).unwrap(), None);
+    let mut boxed = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+    let open = pick(&k, &boxed, [5.0, 0.0, 0.0]);
+    let law = FilletLaw::linear(1.0, 0.5, None);
+    assert_eq!(law_ends_apart(&k, &boxed, open, &law).unwrap(), None);
+    let faces = boxed.face_list().len();
+    variable_radius_fillet(&mut k, &mut boxed, &[open], 1.0, 0.5, 1, 1).unwrap();
+    assert_eq!(boxed.face_list().len(), faces + 1);
+    // through the session's one-law preparation: refused, status SM_ERR, the body unchanged
+    let (faces, before) = (b.face_list().len(), volume(&k, &mut b));
+    let err = variable_radius_fillet(&mut k, &mut b, &[rim], 1.0, 0.5, 1, 1).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SolidError::BlendRefused {
+                code: SM_ERR,
+                refusal: BlendRefusal::LawEndsApart { edge, .. },
+                ..
+            } if edge == rim
+        ),
+        "{err:?}"
+    );
+    assert_eq!((b.face_list().len(), volume(&k, &mut b)), (faces, before));
 }
 
 #[test]

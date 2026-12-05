@@ -891,6 +891,35 @@ fn panel_profiles_keep_current_placement_without_named_library_or_recovery() {
 }
 
 #[test]
+fn panel_profiles_save_other_settings_when_layout_contains_recovery_data() {
+    use commands::LayoutCatalogue as _;
+
+    let app = remembered_preference_fixture();
+    let runtime = app.panel_runtime.as_ref().unwrap();
+    let registry = runtime.runtime().layout().registry();
+    let mut record = runtime.preference_record().unwrap();
+    let mut catalogue = commands::InMemoryCatalogue::from_snapshot(&record.catalogue, registry).unwrap();
+    let envelope = context_envelope_with_dormant_priority(runtime.runtime().layout().layout().clone());
+    catalogue.remember(&envelope, None, registry).unwrap();
+    record.catalogue = catalogue.state().export().unwrap();
+
+    let mut app = start_with_saved_layouts(&record.value());
+    let before = preferences_value(&app);
+    let current = app.panel_runtime.as_ref().unwrap().current_preference_envelope().unwrap();
+    assert!(!current.quarantine.is_empty(), "the recovered layout is not portable");
+    assert!(profile_value(&app).is_none());
+    for scale in [1.0, 1.5] {
+        app.preferences.ui_scale = scale;
+        app.run("settings.profile.save", serde_json::json!({"name":"Laptop"})).unwrap();
+        let saved = app.run("settings.profile.export", serde_json::json!({"name":"Laptop"})).unwrap();
+        assert!(saved["profile"].get("panel_layout").is_none());
+        assert_eq!(saved["profile"]["preferences"]["ui_scale"], scale);
+        assert_eq!(preferences_value(&app), before, "saving a profile leaves the machine layout intact");
+    }
+    assert!(validate_profile_value(&serde_json::Value::Null).is_err());
+}
+
+#[test]
 fn panel_profiles_restore_each_workspace_and_selection_without_changing_the_machine_library() {
     let mut app = remembered_preference_fixture();
     let first = app.panel_runtime().unwrap().layout().layout().workspace.clone();
@@ -14516,6 +14545,82 @@ fn plugin_panel_toolbar_button_receives_selected_table_row() {
 }
 
 #[test]
+fn plugin_panel_button_after_a_long_table_stays_in_the_panel_as_it_resizes() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.data = PanelData::default();
+    let updates: Vec<_> = (0..80)
+        .flat_map(|row| {
+            [
+                Datum { path: format!("/tools/{row}/id"), value: UiValue::Text(format!("tool-{row}")) },
+                Datum { path: format!("/tools/{row}/name"), value: UiValue::Text(format!("Cutter {row}")) },
+            ]
+        })
+        .collect();
+    panel.data.set_data(&updates).unwrap();
+    panel.data.merge_frame();
+    let table = Node {
+        widget: Widget::Table(TableSpec {
+            bind: "/tools".into(),
+            row_id: "id".into(),
+            columns: vec![Column { key: "name".into(), label: "Tool".into(), unit: None }],
+            select: SelectionMode::Single,
+            on_select: None,
+            on_edit: None,
+        }),
+    };
+    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into() }) };
+    // The issue's layouts (#26057): the button after the table in a group, and below it in a vertical split.
+    let layouts = [
+        vec![Node { widget: Widget::Group(vec![1, 2]) }, table.clone(), apply.clone()],
+        vec![Node { widget: Widget::Split(SplitSpec { vertical: true, first: 1, second: 2 }) }, table, apply],
+    ];
+    for nodes in layouts {
+        panel.panel.layout = Layout { root: 0, nodes };
+        let ctx = crate::fonts::test_context();
+        let mut actions = Vec::new();
+        let mut time = 0.0;
+        for height in [510.0, 300.0, 200.0] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, height));
+            let mut frame = |events: Vec<egui::Event>| {
+                time += 1.0 / 60.0;
+                crate::scenario::clear_handles();
+                let input = egui::RawInput { screen_rect: Some(screen), events, time: Some(time), ..Default::default() };
+                crate::test_support::frame(&ctx, input, |ui| super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0))
+            };
+            frame(Vec::new());
+            let button = crate::scenario::rect_of("plugin-panel:machining:tools:button:apply").unwrap();
+            assert!(screen.contains_rect(button), "at {height} the button after 80 rows is in the panel: {button:?}");
+            // Over the table's rows, just above the button: a row's own rect can sit under the header.
+            frame(vec![
+                egui::Event::PointerMoved(egui::pos2(screen.center().x, button.top() - 40.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -5_000.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                },
+            ]);
+            for _ in 0..120 {
+                frame(Vec::new());
+            }
+            let last = crate::scenario::rect_of("plugin-panel:machining:tools:row:tool-79").unwrap_or_else(|| {
+                panic!("at {height} the last row scrolls into view: {:?}", crate::scenario::rects("plugin-panel:machining:tools:"))
+            });
+            let button = crate::scenario::rect_of("plugin-panel:machining:tools:button:apply").unwrap();
+            assert!(
+                last.bottom() <= button.top() && screen.contains_rect(button),
+                "at {height} the last row {last:?} sits above the button {button:?}"
+            );
+            frame(crate::test_support::pointer(button.center(), true));
+            frame(crate::test_support::pointer(button.center(), false));
+        }
+        assert_eq!(actions.iter().filter(|(entry, event)| entry == "apply" && event.event == EventKind::Press).count(), 3, "{actions:?}");
+    }
+}
+
+#[test]
 fn plugin_panel_table_double_click_on_cell_text_runs_on_edit() {
     use solidcraft_engine::plugin::ui::*;
 
@@ -16842,4 +16947,25 @@ fn plugin_panel_button_sends_the_picked_row_beside_tables_without_selection() {
     }
     let rows: Vec<_> = actions.iter().map(|(_, event)| event.row.clone()).collect();
     assert_eq!(rows, vec![None, Some("tool-0".to_owned())], "no row before a pick, the picked one after it");
+}
+
+/// #25366: each design opened takes a retained document owner; closing it gives the owner back,
+/// so designs opened one after another, far more than the 32 owners, all keep their panels.
+#[test]
+fn designs_opened_one_after_another_keep_their_panels() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    super::production::enable_production(&mut app).unwrap();
+    let mut retained = None;
+    for opening in 0..40 {
+        crate::documents::new_tab(&mut app);
+        assert_eq!(app.docs.count(), 2, "opening {opening}");
+        let listed = app.run("panel.list", serde_json::json!({}));
+        assert!(listed.is_ok(), "opening {opening}: {listed:?}");
+        app.panel_runtime.as_mut().unwrap().reconcile(&app.session).unwrap();
+        let active = app.docs.active;
+        crate::documents::close(&mut app, active, true);
+        // The controllers kept stay as many as after the first design closed.
+        let count = app.panel_runtime().unwrap().controller_count();
+        assert_eq!(*retained.get_or_insert(count), count, "opening {opening}");
+    }
 }

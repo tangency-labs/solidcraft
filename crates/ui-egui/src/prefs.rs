@@ -9,7 +9,7 @@ use egui::{Modifiers, Pos2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
-pub use solidcraft_engine::doc::display_units::{format_length, length_number, length_precision, unit_scale};
+pub use solidcraft_engine::doc::display_units::{format_length, format_mass, length_number, length_precision, unit_scale};
 use solidcraft_engine::doc::drawing::template;
 use solidcraft_engine::geom::cell::Projection;
 use solidcraft_viewport::Camera;
@@ -36,6 +36,7 @@ mod mouse3d;
 mod navbar;
 pub(crate) mod navigation;
 mod panel_layout;
+mod pen;
 mod platform;
 mod privacy;
 mod security;
@@ -428,6 +429,20 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         ],
         chords: &[],
     },
+    // FreeCAD's default CAD navigation scheme: middle drags pan, and with the middle held the
+    // left or right button orbits (the wiki's two rotate methods); the right button alone stays
+    // for the context menu. https://wiki.freecad.org/Mouse_navigation
+    NavPreset {
+        id: "freecad",
+        label_id: "nav.preset.freecad",
+        help: "Middle drag pans, middle + left or middle + right drag orbits; right drag leaves the camera",
+        reverse_zoom: false,
+        reverse_drag_zoom: false,
+        middle_double_click: None,
+        right_drag_orbits: Some(false),
+        bindings: &[bind(Middle, NavKeys::NONE, Pan)],
+        chords: &[(Left, Orbit), (Right, Orbit)],
+    },
     NavPreset {
         id: "hfss",
         label_id: "nav.preset.hfss",
@@ -573,6 +588,7 @@ pub const PAGES: &[&str] = &[
     "Tools",
     "Navigation",
     "3D mouse",
+    "Pen & Touch",
     "Shortcuts",
     "Assistant",
     "Plugins",
@@ -588,10 +604,11 @@ pub const PAGE_SKETCH: usize = 6;
 pub const PAGE_TOOLS: usize = 7;
 pub const PAGE_NAVIGATION: usize = 8;
 pub const PAGE_MOUSE3D: usize = 9;
-pub const PAGE_SHORTCUTS: usize = 10;
-pub const PAGE_ASSISTANT: usize = 11;
-pub const PAGE_PLUGINS: usize = 12;
-pub const PAGE_PRIVACY: usize = 13;
+pub const PAGE_PEN: usize = 10;
+pub const PAGE_SHORTCUTS: usize = 11;
+pub const PAGE_ASSISTANT: usize = 12;
+pub const PAGE_PLUGINS: usize = 13;
+pub const PAGE_PRIVACY: usize = 14;
 /// What Preferences accepts for `parameter_list_rows`: `parameters.complete` answers at most 200.
 pub const PARAMETER_LIST_ROWS: std::ops::RangeInclusive<u16> = 5..=200;
 const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
@@ -685,6 +702,15 @@ const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
         scroll: true,
         draw: page_draw::<PAGE_MOUSE3D>,
         defaults: page_defaults::<PAGE_MOUSE3D>,
+    }),
+    prefs_window::Page::Host(prefs_window::HostPage {
+        icon: ui_kit::Icon::Kit("prefs_pen"),
+        label: "prefs.structure.pen",
+        group: None,
+        handle: "prefs:page:Pen & Touch",
+        scroll: true,
+        draw: page_draw::<PAGE_PEN>,
+        defaults: page_defaults::<PAGE_PEN>,
     }),
     prefs_window::Page::Host(prefs_window::HostPage {
         icon: ui_kit::Icon::Kit("prefs_shortcuts"),
@@ -1066,6 +1092,55 @@ impl StandUpUnknown {
             Self::Ask => "prefs.stand_up_unknown.ask",
             Self::Note => "prefs.stand_up_unknown.note",
             Self::Off => "prefs.stand_up_unknown.off",
+        }
+    }
+}
+
+/// How hard a save compresses the saved model, the part of a design file that lets it open
+/// without rebuilding (Preferences, General, Files: "Saved model compression", #19988). Only the
+/// file's size and the time a save takes change; every choice opens the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedModelCompression {
+    /// Deflate level 1: the quickest save and the largest file.
+    Fastest,
+    /// Deflate level 9: the smallest file and the slowest save.
+    Smallest,
+    /// Deflate level 6 (the default). A saved value this version doesn't know reads as this, so
+    /// it is the last variant; [`Self::ALL`] has the order the dropdown shows.
+    #[default]
+    #[serde(other)]
+    Balanced,
+}
+
+impl SavedModelCompression {
+    pub const ALL: [Self; 3] = [Self::Fastest, Self::Balanced, Self::Smallest];
+
+    /// The choice as `ui.prefs`, the saved preferences and the `SavedModelCompression` policy
+    /// spell it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Fastest => "fastest",
+            Self::Balanced => "balanced",
+            Self::Smallest => "smallest",
+        }
+    }
+
+    /// The message id of the choice's label.
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::Fastest => "prefs.saved_model_compression.fastest",
+            Self::Balanced => "prefs.saved_model_compression.balanced",
+            Self::Smallest => "prefs.saved_model_compression.smallest",
+        }
+    }
+
+    /// The level `file.save` takes as `cache_level`.
+    pub fn level(self) -> u8 {
+        match self {
+            Self::Fastest => 1,
+            Self::Balanced => 6,
+            Self::Smallest => 9,
         }
     }
 }
@@ -2328,6 +2403,7 @@ pub fn apply_network(p: &Prefs) {
 /// Callers: a launch with no file, New on a design that is already empty, `file.new`, and the
 /// blank design left when the last tab closes. A design that already has features is unchanged.
 pub fn apply_new_design(app: &mut SolveApp) {
+    app.seed_personal_materials();
     apply_new_design_units(app, &app.preferences.default_units.clone());
 }
 
@@ -2543,6 +2619,22 @@ pub fn graphics_backend_label(backend: &str) -> String {
         "metal" => "Metal".into(),
         other => other.to_string(),
     }
+}
+
+/// A mass given in grams, in the preferences' mass unit and decimals (at most 8, as a length's). A saved unit that
+/// isn't a mass unit reads as kilograms, the mass kind's default, and a mass that isn't a number as a dash.
+pub fn show_mass(app: &SolveApp, grams: f64) -> String {
+    use solidcraft_engine::doc::expr;
+    let p = &app.preferences;
+    format_mass(grams, &p.mass_unit, p.mass_decimals)
+        .or_else(|_| format_mass(grams, expr::Kind::Mass.default_unit(), p.mass_decimals))
+        .unwrap_or_else(|_| "—".into())
+}
+
+/// The units the Mass unit preference takes: the expressions' mass units (`g`, `kg`, `lb`).
+pub(crate) fn mass_units() -> Vec<&'static str> {
+    use solidcraft_engine::doc::expr;
+    expr::UNITS.iter().filter(|(_, kind, _)| *kind == expr::Kind::Mass).map(|(name, ..)| *name).collect()
 }
 
 /// The window system choices (`Prefs::window_system`, #3083).
@@ -2996,6 +3088,7 @@ fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, t: &Tokens) {
         PAGE_MOUSE3D => {
             space_mouse_section(app, ui);
         }
+        PAGE_PEN => pen::show(app, ui),
         PAGE_DESIGN => design::show(app, ui),
         PAGE_SECURITY => security::show(app, ui),
         PAGE_PRIVACY => privacy::show(app, ui),
@@ -3165,6 +3258,8 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut long_jobs = crate::space_mouse::button_long_jobs(app, &device);
     let mut numbers: std::collections::BTreeSet<u8> = jobs.keys().copied().collect();
     numbers.extend(app.space_mouse.seen.iter());
+    // A measured device lists all its keys from the start, also those without a job yet.
+    numbers.extend(crate::space_mouse::known_buttons(&device));
     // Readers with long-press reports offer a held job for every button; others only
     // where a held job is saved or a long press has been seen.
     let held_everywhere = device.starts_with("smed ");
@@ -3294,7 +3389,7 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 /// What a button job is called in its picker. No job on a long press means the short press's job.
-fn button_job_label(app: &SolveApp, long: bool, job: Option<&crate::space_mouse::ButtonJob>) -> String {
+pub fn button_job_label(app: &SolveApp, long: bool, job: Option<&crate::space_mouse::ButtonJob>) -> String {
     use crate::space_mouse::{ButtonJob, ButtonKey};
     match job {
         None if long => tr!("ui.3d_mouse_button_as_short").to_string(),
@@ -3336,15 +3431,37 @@ fn button_job_value(job: Option<&crate::space_mouse::ButtonJob>) -> String {
     }
 }
 
-/// A button's job, chosen from nothing, the 3D mouse settings, the views, the keys, then any
-/// command, in the kit's searchable dropdown. `Some` with the new job when one is picked.
-fn button_job_picker(
-    app: &SolveApp,
-    ui: &mut egui::Ui,
-    number: u8,
-    long: bool,
-    current: Option<&crate::space_mouse::ButtonJob>,
-) -> Option<Option<crate::space_mouse::ButtonJob>> {
+/// A job picker's rows as (value, label), told apart where two rows show the same label: a command
+/// among them gets its place in the ribbon as Search commands shows it, "Fillet (SKETCH › MODIFY)",
+/// or its id where it has none (#25978). The other rows keep their label.
+fn distinct_job_labels(app: &SolveApp, mut entries: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (_, label) in &entries {
+        *count.entry(label.clone()).or_default() += 1;
+    }
+    for (value, label) in &mut entries {
+        if count.get(label.as_str()).is_some_and(|&n| n > 1)
+            && let Some(id) = value.strip_prefix("cmd:")
+        {
+            let place = solidcraft_engine::find_command(id).and_then(crate::workspace::destination).map_or_else(
+                || id.to_owned(),
+                |(tab, panel)| format!("{} › {}", app.tr_label(crate::workspace::tab_label(tab)), app.tr_label(panel)),
+            );
+            *label = format!("{label} ({place})");
+        }
+    }
+    entries
+}
+
+/// The label a picker shows for its `current` value: that row's, so a command told apart in the
+/// list stays told apart once picked, else `fallback`.
+fn picked_label(entries: &[(String, String)], current: &str, fallback: impl FnOnce() -> String) -> String {
+    entries.iter().find(|(value, _)| value == current).map_or_else(fallback, |(_, label)| label.clone())
+}
+
+/// A button's jobs, in the order its picker offers them (nothing, the 3D mouse settings, the
+/// views, the keys, then any command), with each job's (value, label).
+fn button_job_entries(app: &SolveApp, long: bool) -> (Vec<Option<crate::space_mouse::ButtonJob>>, Vec<(String, String)>) {
     use crate::space_mouse::{ButtonJob, ButtonKey};
     let views = ["home", "fit", "top", "front", "right", "left", "back", "bottom", "iso"].map(|view| ButtonJob::View(view.into()));
     let keys =
@@ -3353,12 +3470,26 @@ fn button_job_picker(
     let commands = solidcraft_engine::command_specs().into_iter().map(|spec| ButtonJob::Command(spec.id.into()));
     let jobs: Vec<Option<ButtonJob>> =
         [None, Some(ButtonJob::Settings)].into_iter().chain(views.into_iter().chain(keys).chain(commands).map(Some)).collect();
-    let entries: Vec<(String, String)> = jobs.iter().map(|job| (button_job_value(job.as_ref()), button_job_label(app, long, job.as_ref()))).collect();
+    let entries = jobs.iter().map(|job| (button_job_value(job.as_ref()), button_job_label(app, long, job.as_ref()))).collect();
+    (jobs, distinct_job_labels(app, entries))
+}
+
+/// A button's job, chosen in the kit's searchable dropdown from `button_job_entries`. `Some` with
+/// the new job when one is picked.
+fn button_job_picker(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    number: u8,
+    long: bool,
+    current: Option<&crate::space_mouse::ButtonJob>,
+) -> Option<Option<crate::space_mouse::ButtonJob>> {
+    let (jobs, entries) = button_job_entries(app, long);
     let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: None }).collect();
     let filter_id = egui::Id::unique(("sc_space_mouse_button_filter", number, long));
     let mut filter: String = ui.data_mut(|data| data.get_temp(filter_id).unwrap_or_default());
     let id = if long { format!("sc_space_mouse_button_{number}_long") } else { format!("sc_space_mouse_button_{number}") };
-    let chosen = ui_kit::searchable_dropdown(ui, &id, &button_job_label(app, long, current), &mut filter, &options, None, None);
+    let shown = picked_label(&entries, &button_job_value(current), || button_job_label(app, long, current));
+    let chosen = ui_kit::searchable_dropdown(ui, &id, &shown, &mut filter, &options, None, None);
     ui.data_mut(|data| data.insert_temp(filter_id, filter));
     let chosen = chosen?;
     jobs.into_iter().find(|job| button_job_value(job.as_ref()) == chosen)
@@ -4379,6 +4510,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::origin_plane_scale(&p) {
         p.origin_plane_scale = Prefs::default().origin_plane_scale;
     }
+    if !accepted::mass_decimals(&p) {
+        p.mass_decimals = Prefs::default().mass_decimals;
+    }
     if p.orbit_cursor {
         p.orbit_around = OrbitAround::Cursor;
         p.orbit_cursor = false;
@@ -4620,6 +4754,11 @@ fn prepare_preferences(
     {
         return Err("`stand_up_unknown` must be ask, note or off".into());
     }
+    if let Some(v) = p.get("saved_model_compression")
+        && !SavedModelCompression::ALL.iter().any(|c| v.as_str() == Some(c.id()))
+    {
+        return Err("`saved_model_compression` must be fastest, balanced or smallest".into());
+    }
     if let Some(v) = p.get("extrude_start")
         && !ExtrudeStart::ALL.iter().any(|c| v.as_str() == Some(c.id()))
     {
@@ -4691,6 +4830,13 @@ fn prepare_preferences(
     }
     if !accepted::origin_plane_scale(&new) {
         return Err("`origin_plane_scale` must be 0.5…4".into());
+    }
+    if !accepted::mass_decimals(&new) {
+        return Err(format!("`mass_decimals` must be 0…{}", solidcraft_engine::doc::display_units::MAX_DECIMALS));
+    }
+    // A saved unit that isn't a mass reads as kilograms (`show_mass`); one asked for is refused.
+    if p.get("mass_unit").is_some() && !mass_units().contains(&new.mass_unit.as_str()) {
+        return Err(format!("`mass_unit` must be one of {}", mass_units().join(", ")));
     }
     let new = migrate(new);
     crate::plugins::host_limits(&new)
@@ -6999,6 +7145,20 @@ mod tests {
         assert!(h.widget("Fit, held").is_none(), "only for the button that has one");
     }
 
+    /// A measured device's keys are listed before any is pressed, also those without a job (the
+    /// Enterprise's V1 to V3, the Pro's key 4); an Enterprise through smed shows its commands on
+    /// keys 1–12.
+    #[test]
+    fn a_measured_device_lists_every_key_before_any_is_pressed() {
+        let h = space_mouse_buttons_page("smed 256f:c633", None);
+        for key in ["V1", "V3", "1", "12"] {
+            assert!(h.widget(key).is_some(), "smed: the row {key}");
+        }
+        assert!(h.widget("Create Sketch").is_some(), "key 1's command");
+        let h = space_mouse_buttons_page("hid 046d:c62b", None);
+        assert!(h.widget("4").is_some(), "the Pro's key 4, which has no job");
+    }
+
     /// The keys that carry a symbol get their own row names, so the padlock key's row ("Lock key") is
     /// not a second "Rotation lock" beside the checkbox it switches: a click on that name still hits
     /// the checkbox.
@@ -7641,6 +7801,69 @@ mod tests {
         }
     }
 
+    /// A saved mass unit that isn't a mass (an older or hand-edited file) shows on the Design page as
+    /// kilograms, as `show_mass` reads it, and the page saves kilograms.
+    #[test]
+    fn design_mass_unit_that_isnt_a_mass_shows_as_kilograms() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.mass_unit = "mm".into();
+        h.call("ui.prefs", json!({"language":"en","open":"Design"}));
+        h.app.prefs_window.shell.filter = "Mass unit".into();
+        h.frames(5);
+        assert_eq!(h.app.preferences.mass_unit, "kg");
+    }
+
+    /// `ui.prefs` refuses a mass unit that isn't one and more decimals than a mass shows, and the
+    /// Design page shows the most it accepts without changing it (#4866).
+    #[test]
+    fn ui_prefs_refuses_a_mass_unit_or_decimals_it_cant_show() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for bad in [json!({"mass_unit": "oz"}), json!({"mass_unit": "mm"}), json!({"mass_decimals": 9})] {
+            assert!(h.call("ui.prefs", bad.clone())["error"].is_string(), "{bad}");
+        }
+        assert_eq!((h.app.preferences.mass_unit.as_str(), h.app.preferences.mass_decimals), ("kg", 2), "nothing was saved");
+        let out = h.call("ui.prefs", json!({"language": "en", "open": "Design", "mass_unit": "lb", "mass_decimals": 8}));
+        assert!(out["error"].is_null(), "{out}");
+        h.app.prefs_window.shell.filter = "Mass decimals".into();
+        h.frames(5);
+        assert_eq!((h.app.preferences.mass_unit.as_str(), h.app.preferences.mass_decimals), ("lb", 8), "the page keeps 8 decimals");
+    }
+
+    /// #19988: "Saved model compression" is a row of General, Files, Balanced by default; the
+    /// dropdown and `ui.prefs` set it, a word that is none of the three is refused, and
+    /// Restore Defaults on the page puts Balanced back.
+    #[test]
+    fn saved_model_compression_is_a_files_preference_balanced_by_default() {
+        use super::SavedModelCompression as Compression;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        assert_eq!(Compression::ALL.map(Compression::level), [1, 6, 9]);
+        h.call("ui.prefs", json!({"language":"en","open":"General"}));
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Balanced);
+        h.app.prefs_window.shell.filter = "Saved model compression".into();
+        h.frames(5);
+        super::reveal_preference(&mut h, "prefs:saved_model_compression");
+        h.step(&json!({"click":{"handle":"prefs:saved_model_compression"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"dialog:list:prefs.saved_model_compression.smallest"}})).unwrap();
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Smallest);
+        assert_eq!(h.call("ui.prefs", json!({}))["result"]["saved_model_compression"], json!("smallest"));
+        assert_eq!(h.call("ui.prefs", json!({"saved_model_compression": "fastest"}))["ok"], json!(true));
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Fastest);
+        for refused in [json!("best"), json!(9), json!(null)] {
+            let reply = h.call("ui.prefs", json!({"saved_model_compression": refused}));
+            assert_eq!(reply["ok"], json!(false), "{reply}");
+            assert!(reply["error"].as_str().unwrap_or_default().contains("fastest, balanced or smallest"), "{reply}");
+        }
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Fastest);
+        // A value a newer version saved reads as the default instead of losing the preferences.
+        assert_eq!(super::lenient(&json!({"saved_model_compression": "extreme"})).saved_model_compression, Compression::Balanced);
+        super::reset_preferences(&mut h.app.preferences, super::PAGE_GENERAL);
+        assert_eq!(h.app.preferences.saved_model_compression, Compression::Balanced);
+    }
+
     #[test]
     fn design_unknown_program_dropdown_keeps_note_default_and_stand_up_dependency() {
         let mut h = crate::scenario::Harness::new();
@@ -7897,6 +8120,8 @@ mod tests {
             ("nav_bridge_enabled", json!(true), PAGE_MOUSE3D),
             ("nav_bridge_port", json!(9876), PAGE_MOUSE3D),
             ("space_mouse_speed", json!(2.0), PAGE_MOUSE3D),
+            ("mass_unit", json!("lb"), PAGE_DESIGN),
+            ("mass_decimals", json!(3), PAGE_DESIGN),
             ("nav", json!("blender"), PAGE_NAVIGATION),
             ("look_at_anim", json!(false), PAGE_NAVIGATION),
             ("keep_hover_while_navigating", json!(false), PAGE_NAVIGATION),
@@ -7967,6 +8192,71 @@ mod tests {
         assert!(!app.session.project_construction, "off by default (#13142)");
     }
 
+    /// The desktop app reads no pens yet, so its Pen & Touch card says so instead of asking for
+    /// a pen touch that could never arrive; once a pen has been heard, the card shows it.
+    /// The readout shows the pen's raw button bits, a 0.5 pressure as maybe a stand-in, and the
+    /// fingers down. Discovery instructions stay visible after an eraser report.
+    #[test]
+    fn pen_readout_shows_what_the_pen_reports() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", json!({"language": "en"}));
+        h.call("ui.resize", json!({"width": 1600, "height": 2000}));
+        open_at(&mut h.app, PAGE_PEN);
+        let mut frame = PointerFrame::default();
+        let mut barrel =
+            PointerEvent { buttons: 1 | 4, on_canvas: true, ..PointerEvent::new(Source::Pen, 2, Phase::Move, egui::pos2(9.0, 9.0), 0.0) };
+        barrel.sample.pressure = Some(0.5);
+        frame.push(barrel);
+        frame.push(PointerEvent::new(Source::Touch, 8, Phase::Down, egui::pos2(20.0, 20.0), 0.0));
+        h.app.pointers.begin_frame(frame, &[]);
+        h.frames(4);
+        assert!(h.widget("5 = 1 + 4").is_some(), "the raw bits");
+        assert!(h.widget("0.50, exactly 0.5: maybe a stand-in, not a reading").is_some());
+        assert!(h.widget("Touching").is_some());
+        assert!(h.widget("Buttons appear when the pen reports them, including while hovering. Browsers cannot list unpressed buttons through pointer events. Some eraser buttons report only while touching.").is_some());
+        let mut frame = PointerFrame::default();
+        frame.push(PointerEvent {
+            buttons: 32,
+            button: Some(5),
+            on_canvas: true,
+            ..PointerEvent::new(Source::Eraser, 3, Phase::Down, egui::pos2(9.0, 9.0), 0.0)
+        });
+        h.app.pointers.begin_frame(frame, &[]);
+        h.frames(4);
+        assert!(h.widget("Eraser (end or button)").is_some(), "the eraser appears once reported");
+        assert!(h.widget("Buttons appear when the pen reports them, including while hovering. Browsers cannot list unpressed buttons through pointer events. Some eraser buttons report only while touching.").is_some());
+    }
+
+    #[test]
+    fn pen_card_says_the_desktop_reads_no_pens_until_one_is_heard() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", json!({"language": "en"}));
+        open_at(&mut h.app, PAGE_PEN);
+        h.frames(4);
+        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_some());
+        assert!(h.widget("Touch the view with a pen to see what it can do.").is_none());
+        let mut frame = crate::input_sources::PointerFrame::default();
+        frame.push(crate::input_sources::PointerEvent {
+            buttons: 1,
+            button: Some(0),
+            on_canvas: true,
+            ..crate::input_sources::PointerEvent::new(
+                crate::input_sources::Source::Pen,
+                1,
+                crate::input_sources::Phase::Down,
+                egui::pos2(9.0, 9.0),
+                0.0,
+            )
+        });
+        h.app.pointers.begin_frame(frame, &[]);
+        h.frames(4);
+        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_none());
+        assert!(h.widget("In use").is_some());
+    }
+
     #[test]
     fn preferences_structure_order_groups_and_unique_field_homes() {
         crate::i18n::install();
@@ -7983,6 +8273,7 @@ mod tests {
                 "Tools",
                 "Navigation",
                 "3D mouse",
+                "Pen & Touch",
                 "Shortcuts",
                 "Assistant",
                 "Plugins",
@@ -16357,5 +16648,71 @@ mod appearance_kit_tests {
         assert_eq!((p.ui_font.as_str(), p.color_vision), ("Test Sans", ColorVision::Deutan));
         assert!(p.logo_accent, "SolidCraft's own Appearance setting loads");
         assert_eq!(p.default_units, "in", "a preference of another page loads");
+    }
+}
+
+/// The job pickers tell commands with the same label apart by their place in the ribbon (#25978).
+#[cfg(test)]
+mod job_picker_label_tests {
+    use super::*;
+
+    fn label<'a>(entries: &'a [(String, String)], value: &str) -> Option<&'a str> {
+        entries.iter().find(|(v, _)| v == value).map(|(_, label)| label.as_str())
+    }
+
+    /// The sketch and the solid Fillet (and Rectangular Pattern) show where they sit in the ribbon,
+    /// as Search commands does; a command whose label is its own keeps it.
+    #[test]
+    fn the_button_job_picker_tells_commands_with_the_same_label_apart() {
+        let app = SolveApp::new(Default::default(), Default::default());
+        let (_, entries) = button_job_entries(&app, false);
+        assert_eq!(label(&entries, "cmd:sketch.fillet"), Some("Fillet (SKETCH › MODIFY)"));
+        assert_eq!(label(&entries, "cmd:solid.fillet"), Some("Fillet (MODEL › MODIFY)"));
+        assert_ne!(label(&entries, "cmd:sketch.pattern.rectangular"), label(&entries, "cmd:solid.pattern.rectangular"));
+        assert_eq!(label(&entries, "cmd:solid.extrude"), Some("Extrude"), "a label no other row shows stays as it is");
+        assert_eq!(label(&entries, "view:front"), Some("Front"));
+    }
+
+    /// A command with no place in the ribbon is told apart by its id; rows that are not commands
+    /// keep their label even when another row shares it.
+    #[test]
+    fn a_command_without_a_ribbon_place_is_told_apart_by_its_id() {
+        let app = SolveApp::new(Default::default(), Default::default());
+        let entries = distinct_job_labels(
+            &app,
+            vec![("cmd:no.such.command".into(), "Twice".into()), ("view:twice".into(), "Twice".into()), ("cmd:solid.extrude".into(), "Once".into())],
+        );
+        assert_eq!(label(&entries, "cmd:no.such.command"), Some("Twice (no.such.command)"));
+        assert_eq!(label(&entries, "view:twice"), Some("Twice"));
+        assert_eq!(label(&entries, "cmd:solid.extrude"), Some("Once"));
+    }
+
+    /// A picked command shows the told-apart label on the closed control too; a value the list
+    /// leaves out shows its own label.
+    #[test]
+    fn the_picked_job_keeps_its_told_apart_label() {
+        let app = SolveApp::new(Default::default(), Default::default());
+        let (_, entries) = button_job_entries(&app, false);
+        let picked = crate::space_mouse::ButtonJob::Command("sketch.fillet".into());
+        let shown = picked_label(&entries, &button_job_value(Some(&picked)), || button_job_label(&app, false, Some(&picked)));
+        assert_eq!(shown, "Fillet (SKETCH › MODIFY)");
+        assert_eq!(picked_label(&entries, "cmd:not.listed", || "own".into()), "own");
+    }
+
+    /// The Buttons section draws a key's closed picker with the told-apart label of its job.
+    #[test]
+    fn the_buttons_section_shows_the_picked_command_told_apart() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", serde_json::json!({"language": "en"}));
+        let device = "smed 256f:c633";
+        h.app.space_mouse.device = Some(device.into());
+        // Key 1 of the SpaceMouse Enterprise is button 13.
+        let jobs = std::collections::BTreeMap::from([(13, crate::space_mouse::ButtonJob::Command("sketch.fillet".into()))]);
+        h.app.preferences.space_mouse_buttons.insert(device.into(), jobs);
+        h.call("ui.resize", serde_json::json!({"width": 1600, "height": 4000}));
+        open_at(&mut h.app, PAGE_MOUSE3D);
+        h.frames(10);
+        assert!(h.widget("Fillet (SKETCH › MODIFY)").is_some(), "key 1's picker shows which Fillet it runs");
     }
 }

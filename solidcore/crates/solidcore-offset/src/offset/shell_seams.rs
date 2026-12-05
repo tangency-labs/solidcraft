@@ -1,5 +1,5 @@
 //! Not upstream (solidcore#3353, acid-8 stage 5): turn the seams of a shell's cones,
-//! cylinders and ring-torus bands clear of features before the offset, and turn them
+//! cylinders, spheres and ring-torus bands clear of features before the offset, and turn them
 //! back on the faces the shell keeps.
 //!
 //! The offset keeps each face's topology: an offset face has the loops of its face, a seam
@@ -18,7 +18,8 @@
 //! middle of the widest angle its inner loops leave free, as far from every hole as the
 //! seam can be. After the shell, every face still on a turned surface (an input face the shell
 //! kept: a closed shell's outside, an open shell's walls' outsides) is turned back, so the
-//! result's outside is parameterised as the input was; the offset faces keep the turned seam.
+//! result's outside is parameterised as the input was, unless that turn fails; the offset faces
+//! keep the turned seam.
 //!
 //! The angles a loop covers are enclosed exactly, without sampling: a rational B-spline lies
 //! in the convex hull of its control points (positive weights), and a hull that lies in a
@@ -30,7 +31,24 @@
 //! axis, whose seam edges' loops are made of seams, closed edges and rims a feature breaks
 //! (a band between two rims, as an extruded circle makes, with a notch cut into a rim: no
 //! hole already crosses the seam), with one inner loop or more, or a feature on a rim, whose
-//! angles are enclosed, that leave a gap. The rim's pieces are the loop's edges on one
+//! angles are enclosed, that leave a gap. One hole whose rim the boolean put through a vertex
+//! of the seam (a radial hole whose wall passes within the tolerance of the seam line) is not
+//! an inner loop but part of the seam's loop, touching it at that vertex: where its rim is two
+//! edges or more that close up among themselves and meet the seam at that vertex only, it is a
+//! hole like an inner loop ([`touching_holes`]). Left by the turn of the holes, the shell built
+//! a body that fails the check (pointers), and the turn of rims' features, made only where the
+//! first shell is refused, was never tried (tangency-labs/solidcore#3475).
+//!
+//! A turn is kept only where the turned face passes the trimming check of its loops
+//! (`check_face`); otherwise it failed, and the face keeps the seam it had. Turned back after
+//! that shell, the seam runs within the tolerance of the hole's rim along a short stretch
+//! instead of through one vertex: the seam's completion splits the rim at both ends of the
+//! stretch (1.5e-3 apart on a Ø4 hole 1e-5 off the seam line), the piece between, lying on the
+//! seam, is given its trim on the hole's side, and its loop jumps a full turn in UV
+//! (`LoopJumpsInUv`), which `turn_seam` does not see. The face keeps the turned seam, its cause
+//! in the shell's [`SeamReport`].
+//!
+//! The rim's pieces are the loop's edges on one
 //! parallel of the surface (a circle about its axis); a feature on a rim is every other edge
 //! of the loop and its vertices, a seam's end on the feature included. Where the notch's rim
 //! grows in the offset (a Ø20 cylinder with a Ø2.4 notch on its top rim, shelled 1 in: the
@@ -51,6 +69,10 @@
 //! land at the opposite end of the offset rim and trim its entire arc away. The same angular
 //! clearance applies to a toroidal band whose seam edges all run along meridians. Turning the surface
 //! about its axis moves that seam and leaves every parallel and the tube's parameter alone.
+//! A cut sphere uses the same angular enclosure about its polar axis: its rim is a
+//! parallel and its meridian is a chart seam, so a notch must not consume the small
+//! arc between the rim and that seam (#25577). A meridian endpoint at a pole has no
+//! azimuth; its other endpoint on the rim supplies the seam angle.
 //! Every other face is not one the module turns, and [`Leave`] says why: that is not a
 //! failure, and the face is passed by.
 //!
@@ -95,7 +117,7 @@ use crate::topology::brep::seam_turn::{
 };
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face2;
-use crate::topology::trimming_tools::iso_curve_seam;
+use crate::topology::trimming_tools::{check_face, iso_curve_seam};
 use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 /// A full turn, in radians.
@@ -114,7 +136,7 @@ pub(crate) struct TurnedSeam {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Leave {
     /// The face has no support that this clearance can turn about its axis: a closed
-    /// cone or cylinder, or (for rim features) a ring torus closed in that direction.
+    /// cone or cylinder, a sphere, or (for rim features) a ring torus closed in that direction.
     NotAClosedCone,
     /// No upward face use or seam, a missing rim vertex, a seam end on the axis, or a
     /// toroidal seam that is not a meridian.
@@ -349,19 +371,27 @@ pub(crate) fn seams_back(
 }
 
 /// Face `f` of `b` given the surface `to` ([`turn_seam`]) on a copy of `b`, which replaces
-/// `b` where the turn builds: `None` then; otherwise the turn's error, and `b` as it was.
+/// `b` where the turn builds and the turned face passes the trimming check of its loops
+/// (`check_face` at the face's tolerance): `None` then; otherwise the turn's or the check's
+/// error, and `b` as it was. The check catches a turn that leaves a loop jumping a period in
+/// UV (module docs: a seam put back through a hole that touches it), which `turn_seam`
+/// returns as built.
 ///
 /// # Errors
 ///
-/// Those of copying `b`; a cancellation, or an unported step, of the turn.
-fn turn_on_copy(
+/// Those of copying `b`; a cancellation, or an unported step, of the turn or the check.
+pub(crate) fn turn_on_copy(
     k: &mut Kernel,
     b: &mut Brep,
     f: FaceId,
     to: Surface,
 ) -> Result<Option<SolidError>> {
     let mut trial = b.clone_standing_for_self_keeping_definitions()?;
-    match turn_seam(k, &mut trial, f, to) {
+    let turned = turn_seam(k, &mut trial, f, to).and_then(|()| {
+        let tol = trial.face(f)?.tolerance;
+        check_face(k, &mut trial, f, tol, None, false)
+    });
+    match turned {
         Ok(()) => {
             *b = trial;
             Ok(None)
@@ -389,7 +419,8 @@ pub fn placement(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement> {
 
 /// [`placement`] with the clearance `clearance`, and whether a rim's feature (not an inner
 /// loop) gave the turn a window: with [`Clearance::Holes`] a seam's loop with an edge that
-/// is neither a seam nor closed leaves the face ([`Leave::NotABand`]).
+/// is neither a seam nor closed leaves the face ([`Leave::NotABand`]), unless those edges are
+/// a hole touching the seam ([`touching_holes`]).
 ///
 /// # Errors
 ///
@@ -406,6 +437,7 @@ fn placement_with(
     };
     let (rev, allow_open_rev) = match surface.kind() {
         SurfaceKind::Cone(c) if !matches!(clearance, Clearance::TorusRims(_)) => (c.rev(), false),
+        SurfaceKind::Sphere(s) if clearance == Clearance::Features => (&s.base, false),
         SurfaceKind::SurfOfRevolution(r) if clearance == Clearance::Features => {
             (r.as_ref(), r.anal_uv_domain.u_interval().length() > 180.0)
         }
@@ -498,6 +530,7 @@ fn placement_with(
                 };
                 ends.extend([s, z]);
             }
+            let mut hole: Vec<(EdgeId, VertexId, VertexId)> = Vec::new();
             for &e in &edges {
                 if seams.contains(&e) {
                     continue;
@@ -510,7 +543,8 @@ fn placement_with(
                     continue;
                 }
                 if clearance == Clearance::Holes {
-                    return leave(Leave::NotABand);
+                    hole.push((e, s, z));
+                    continue;
                 }
                 match on_a_parallel(k, b, &position, e)? {
                     Some(true) => continue,
@@ -532,11 +566,24 @@ fn placement_with(
                     Err(why) => return leave(why),
                 }
             }
+            if !hole.is_empty() {
+                match touching_holes(k, b, &position, &hole, &ends)? {
+                    Ok(w) => windows.push(w),
+                    Err(why) => return leave(why),
+                }
+            }
         }
-        let Some(from) = edge::start_end_vertices(b, seam)?.0 else {
-            return leave(Leave::NotABand);
-        };
-        let Some(now) = angle_about(&position, b.vertex(from)?.point) else {
+        // A spherical meridian may start at a pole, whose azimuth is undefined.
+        // Use either off-axis end; both lie on the same meridian.
+        let (from, to) = edge::start_end_vertices(b, seam)?;
+        let mut now = None;
+        for v in [from, to].into_iter().flatten() {
+            if let Some(angle) = angle_about(&position, b.vertex(v)?.point) {
+                now = Some(angle);
+                break;
+            }
+        }
+        let Some(now) = now else {
             return leave(Leave::NotABand);
         };
         now
@@ -651,6 +698,56 @@ fn covered(
         return Ok(Err(Leave::LoopSpansHalfTurn));
     }
     Ok(Ok(w))
+}
+
+/// The angles [`Clearance::Holes`] keeps the seam clear of for the edges of a seam's loop
+/// that are neither seams nor closed (`edges`, each with its two ends; `seam_ends`: the ends
+/// of the loop's seam edges, one entry per seam edge's end): a hole the loop touches at one
+/// vertex, where a boolean put the hole's rim through a vertex of the seam (a radial hole
+/// whose wall passes within the tolerance of the seam line). Such edges close up among
+/// themselves (each of their ends ends an even number of them), none runs along a parallel,
+/// and they meet the seam at one vertex only, which ends two seam edges (the seam runs on
+/// through it): they are the hole's rim, an inner loop joined to the loop at that vertex,
+/// enclosed as one ([`covered`]). Anything else is left as before ([`Leave::NotABand`]): a
+/// rim a feature breaks (a notch's edges run from one piece of the rim to another), a hole
+/// the seam crosses, and holes touching the seam at two vertices.
+///
+/// # Errors
+///
+/// Those of the edges' queries and trimmed B-splines.
+fn touching_holes(
+    k: &Kernel,
+    b: &Brep,
+    position: &Axis2Placement,
+    edges: &[(EdgeId, VertexId, VertexId)],
+    seam_ends: &[VertexId],
+) -> Result<std::result::Result<(f64, f64), Leave>> {
+    let mut ends: Vec<VertexId> = edges.iter().flat_map(|&(_, s, z)| [s, z]).collect();
+    ends.sort_unstable();
+    if ends.chunk_by(|a, z| a == z).any(|run| run.len() % 2 != 0) {
+        return Ok(Err(Leave::NotABand));
+    }
+    ends.dedup();
+    let on_seam: Vec<VertexId> = ends
+        .iter()
+        .copied()
+        .filter(|v| seam_ends.contains(v))
+        .collect();
+    let [touch] = on_seam.as_slice() else {
+        return Ok(Err(Leave::NotABand));
+    };
+    if seam_ends.iter().filter(|&v| v == touch).count() < 2 {
+        return Ok(Err(Leave::NotABand));
+    }
+    for &(e, ..) in edges {
+        match on_a_parallel(k, b, position, e)? {
+            Some(false) => {}
+            Some(true) => return Ok(Err(Leave::NotABand)),
+            None => return Ok(Err(Leave::LoopNotEnclosed)),
+        }
+    }
+    let rim: Vec<EdgeId> = edges.iter().map(|&(e, ..)| e).collect();
+    covered(k, b, position, &rim)
 }
 
 /// Whether edge `e` of a surface of revolution placed by `position` lies on one of
