@@ -837,6 +837,13 @@ impl Run {
             if !source.contains(switch) { return Err("missing finite slab shader switch".into()); }
             std::borrow::Cow::Owned(source.replace(switch, "const FINITE_THROUGH_SLAB: bool = true;"))
         } else {source};
+        let witness_at=super::CAMERA_DELTA_WITNESS_OFFSET;
+        let delta_witness=camera.get(witness_at..witness_at+4).is_some_and(|word| word!=[0;4]);
+        let source=if delta_witness {
+            let switch="const DELTA_MESH_WITNESS: bool = false;";
+            if !source.contains(switch){return Err("missing native delta mesh switch".into());}
+            std::borrow::Cow::Owned(source.replace(switch,"const DELTA_MESH_WITNESS: bool = true;"))
+        }else{source};
         let source = if aging {
             let switch = "const AGING_ENABLED: bool = false;";
             if !source.contains(switch) { return Err("missing aging support switch".into()); }

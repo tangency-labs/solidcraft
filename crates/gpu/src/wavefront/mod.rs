@@ -17,7 +17,7 @@ mod core;
 mod film;
 mod hdr_environment;
 #[doc(hidden)]
-pub use film::{CurvedContactPair, tiled_final_host_with_curved_contact, tiled_final_host_with_dispatch_audit, tiled_final_host_with_rectangular_glass};
+pub use film::{CurvedContactPair, tiled_final_host_with_curved_contact, tiled_final_host_with_dispatch_audit, tiled_final_host_with_rectangular_glass, tiled_delta_mesh_witness_host};
 #[doc(hidden)]
 pub use tile_capture::{CompletedTileCapture, TileCaptureAudit};
 pub use film::{FilmPlan, render_linear_scanlines, render_tiled_linear_scanlines, tiled_final_host, tiled_final_host_with_fixed_origin, tiled_final_host_with_device_geometry_budget, tiled_final_host_with_layered_metallic};
@@ -1001,6 +1001,8 @@ struct OpticalVolume {
     // Keep the saved shadow intent, but do not switch on the legacy
     // unbent visibility approximation for the area-light path estimator.
     physical_area_shadow: bool,
+    delta_witness_receiver: Option<u32>,
+    delta_witness_aim: Option<V3>,
     finite_slab: bool,
     authored_large: bool,
     extended_placement: bool,
@@ -1011,6 +1013,8 @@ const NORMAL_OPTICAL_VOLUME_CAP: usize = 4;
 const LEGACY_OPTICAL_ARRAY_CAP: usize = 32;
 const OPTICAL_VOLUME_CAP: usize = 50;
 const CAMERA_OPTICAL_FEATURES_OFFSET: usize = 132;
+// The receiver word is populated exclusively by the opt-in delta witness.
+const CAMERA_DELTA_WITNESS_OFFSET: usize = tile_capture::FILM_WINDOW_OFFSET + 16 + 40 * 16 + 12;
 const OPTICAL_FINITE_SLAB_BIT: u32 = 1 << 2;
 // Each slot gets six IDs in the analytic-hit range, below the emitter and miss IDs.
 const _: () = assert!(OPTICAL_VOLUME_CAP <= 64 && 0xffff_fe00_u32 + 6 * OPTICAL_VOLUME_CAP as u32 <= 0xffff_fff0_u32);
@@ -1147,6 +1151,8 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         mesh,
         straight_shadow: dielectric.shadow_transmission() && !finite_slab,
         physical_area_shadow: false,
+        delta_witness_receiver: None,
+        delta_witness_aim: None,
         finite_slab,
         authored_large,
         extended_placement,
@@ -1662,6 +1668,9 @@ fn camera_window_at(request: &ImageRequest, o: JobOptions, studio: &Studio, sun:
             [planes[2],planes[3]]=material.gpu_planes();
             planes[4]=[support as f32,0.0,0.0,2.0];
         }
+        if let Some([x,y,z])=g.and_then(|g|g.delta_witness_aim) {
+            planes[0]=[x,y,z,1.0];
+        }
         for [x, y, z, offset] in planes {
             vec4(&mut b, [x, y, z], offset);
         }
@@ -1672,7 +1681,8 @@ fn camera_window_at(request: &ImageRequest, o: JobOptions, studio: &Studio, sun:
     for value in aging.into_iter().flatten() { b.extend_from_slice(&value.to_le_bytes()); }
     let curved_slot = glass.iter().position(|g| g.curved_opaque_occurrence.is_some())
         .map_or(0, |i| i as u32 + 1);
-    for value in [shadow_slots[1],u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)),curved_slot,0] { b.extend_from_slice(&value.to_le_bytes()); }
+    let receiver = glass.iter().find_map(|g| g.delta_witness_receiver).unwrap_or(0);
+    for value in [shadow_slots[1],u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)),curved_slot,receiver] { b.extend_from_slice(&value.to_le_bytes()); }
     Ok(b)
 }
 

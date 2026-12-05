@@ -549,6 +549,8 @@ fn probe(
         mesh: true,
         straight_shadow: false,
         physical_area_shadow: false,
+        delta_witness_receiver: None,
+        delta_witness_aim: None,
         finite_slab: false,
         authored_large: false,
         extended_placement: true,

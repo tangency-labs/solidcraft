@@ -96,19 +96,67 @@ enum TiledOptics {
     #[default]
     Existing,
     RectangularPaths { contact: Option<CurvedContactPair> },
+    DeltaMeshWitness { receiver: String, contact: Option<CurvedContactPair>, scout: Option<Vec3> },
 }
 impl TiledOptics {
     fn contact(&self) -> Option<&CurvedContactPair> {
         match self {
             Self::Existing => None,
-            Self::RectangularPaths { contact } => contact.as_ref(),
+            Self::RectangularPaths { contact } | Self::DeltaMeshWitness { contact, .. } => contact.as_ref(),
         }
     }
 
-    fn prepare_lighting(&self, glass: &mut [OpticalVolume], studio: &Studio, sun_rgb: V3) -> Result<()> {
+    fn prepare_lighting(&self, scene: &ProductScene, glass: &mut [OpticalVolume], studio: &Studio, sun_rgb: V3, origin: Vec3) -> Result<()> {
         match self {
             Self::Existing => Ok(()),
             Self::RectangularPaths { .. } => select_rectangular_transport(glass, studio, sun_rgb),
+            Self::DeltaMeshWitness { receiver, scout, .. } => {
+                let [shell] = glass else { return Err(invalid("Penumbra delta witness requires one glass mesh")); };
+                if !shell.mesh || !shell.straight_shadow || shell.alpha!=0.0 ||
+                    shell.indices[0]!=shell.indices[2] || shell.finite_slab ||
+                    studio.environment!=[0.;3] || sun_rgb!=[0.;3] || studio.lights.is_empty() ||
+                    studio.lights.iter().any(|l| !matches!(l, Light::Punctual { position, .. }
+                        if position[2] > shell.hi[2]+0.01))
+                {
+                    return Err(invalid("Penumbra delta witness requires polished nondispersive glass and only point/spot lights above it"));
+                }
+                let mut selected=scene.meshes.iter().enumerate().filter(|(_,body)| &body.name==receiver);
+                let (i, body)=selected.next().ok_or_else(|| scene_error("Penumbra delta witness receiver is missing"))?;
+                let bounds=body.mesh.bounds();
+                if selected.next().is_some() || !body.faces.is_empty() || body.transmission.is_some()
+                    || body.surface.is_some() || body.mesh.triangles.len()!=2
+                    || bounds.min.z!=bounds.max.z || bounded(bounds.max-origin)?[2]>=shell.lo[2]-0.01 {
+                    return Err(scene_error("Penumbra delta witness requires one named plain matte planar receiver below the glass"));
+                }
+                let receiver_z=bounded(bounds.max-origin)?[2];
+                if studio.lights.iter().any(|light| matches!(light, Light::Punctual { position, minimum_sq, .. }
+                    if (position[2]-receiver_z).powi(2) <= *minimum_sq)) {
+                    return Err(scene_error("Penumbra delta witness receiver lies within the light minimum-distance bound"));
+                }
+                // Synthetic receiver faces must really be planar and point up;
+                // do not infer winding from the choice of camera.
+                for row in &body.mesh.triangles {
+                    let vertex=|k:u32| body.mesh.positions.get(k as usize).copied()
+                        .ok_or_else(|| scene_error("invalid delta receiver vertex"));
+                    let (a,b,c)=(vertex(row[0])?,vertex(row[1])?,vertex(row[2])?);
+                    if (b-a).cross(c-a).z<=0.0 {
+                        return Err(scene_error("Penumbra delta witness receiver must face +Z"));
+                    }
+                }
+                if let Some(scout) = scout {
+                    if studio.lights.len()!=1 {
+                        return Err(invalid("Penumbra delta receiver scout is per light"));
+                    }
+                    let local=bounded(*scout-origin)?;
+                    if (0..3).any(|axis| local[axis]<shell.lo[axis]-0.001 || local[axis]>shell.hi[axis]+0.001) {
+                        return Err(scene_error("Penumbra delta scout is outside the optical envelope"));
+                    }
+                    shell.delta_witness_aim=Some(local);
+                }
+                shell.physical_area_shadow=true; // no legacy straight-shadow approximation
+                shell.delta_witness_receiver=Some(u32::try_from(i+1).map_err(|_| scene_error("invalid delta receiver identity"))?);
+                Ok(())
+            }
         }
     }
 }
@@ -367,7 +415,7 @@ fn prepare_trace_inputs(
         &executor.gpu,
     )?;
     let mut glass = optical_volumes_at(scene, tile_request, options, executor.workload, origin)?;
-    optics.prepare_lighting(&mut glass, &studio, rgb)?;
+    optics.prepare_lighting(scene, &mut glass, &studio, rgb, origin)?;
     let curved_contact = optics.contact();
     let geometry = lower_scene_profile_finish(
         scene,
@@ -555,6 +603,14 @@ pub fn tiled_final_host_with_rectangular_glass() -> Result<ImageHost> {
     configured_tiled_host(None, GeometryBudget::Fixed, false, None, TiledOptics::RectangularPaths { contact: None })
 }
 
+/// Native point/spot witness for one nominated matte receiver through a
+/// polished mesh. It measures the first verified branch found by a
+/// bounded search, not all caustic paths or the default renderer.
+#[doc(hidden)]
+pub fn tiled_delta_mesh_witness_host(receiver: String, contact: Option<CurvedContactPair>, scout: Option<Vec3>) -> Result<ImageHost> {
+    configured_tiled_host(None, GeometryBudget::Fixed, false, None, TiledOptics::DeltaMeshWitness { receiver, contact, scout })
+}
+
 fn select_rectangular_transport(glass: &mut [OpticalVolume], studio: &Studio, sun_rgb: V3) -> Result<()> {
     if !glass.iter().any(|g| g.straight_shadow) || studio.lights.is_empty() {
         return Ok(());
@@ -663,6 +719,11 @@ impl ImageExecutor for TiledExecutor {
                 || options.aging.active() || options.metal_energy_compensation)
         {
             return Err(invalid("Penumbra layered-metallic qualification is opaque-only and does not combine textures, aging or metal compensation"));
+        }
+        if matches!(self.optics,TiledOptics::DeltaMeshWitness { .. }) &&
+            (request.textures.is_some() || request.environment.is_some() || options.aging.active() ||
+             options.metal_energy_compensation || options.denoise) {
+            return Err(invalid("Penumbra delta witness does not combine textures, HDRI, aging, metal compensation or denoising"));
         }
         if let Some(contact) = self.optics.contact() {
             contact.validate_finish_scope(scene, request, options)?;

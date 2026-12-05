@@ -413,3 +413,33 @@ qualification of freely placed receiver probes with the actual retained
 toroid and its support. Runtime candidate enumeration and weighting for
 authored receivers, other contacts and the mixed original rig are still
 outstanding.
+
+## Native tiled curved delta witness
+
+A registered, opt-in Tiled Final witness now discovers candidate faces
+for point and spot light when shading a nominated matte receiver.
+It solves the two facet crossing on the GPU and checks all three
+segments against the native BVH. Ambiguous close competing surfaces
+fail rather than following leaf order; a shadow test never advances a
+ray arbitrarily through a boundary. This specialization is not
+enabled in ordinary jobs.
+
+A 264×24 native fixture gets a contribution at all 6,336 pixels for
+both subdivided planar glass and the bounded curved mesh. The planar
+image agrees with the existing analytical slab to within 1.4e-8
+mean linear RGB. In the curved fixture, an opaque screen on either
+air leg gives exactly zero contribution; an off-cone spot is also
+exactly black. Unknown opaque geometry inside the glass is refused
+at preflight; it is not interpreted as transparent.
+
+The same job path has rendered a 264×24 receiver from one of the
+saved Opus V point-light positions, using the retained toroid and
+its retained metal support. For this harder fixture, a per-light
+spatial scout from the CPU proof initializes the GPU search; no
+facet IDs are supplied to the shader. The unseeded fixture misses
+that path. On Radeon every receiver pixel gets a contribution and
+reversing the captured body order gives the identical linear
+master. This is a local receiver probe and an explicit material
+reference, not the saved camera/lighting rig or a full image.
+The witness visits a bounded seed set and reports the first verified
+through-branch, not all solutions or a general caustics estimator.

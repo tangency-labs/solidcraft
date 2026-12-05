@@ -6,6 +6,14 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## Native tiled curved point/spot witness verifies every leg
+
+The [native witness](TOROID_CRADLE_NATIVE_TRACE.md#native-tiled-curved-delta-witness)
+discovers faces, solves refraction and checks BVH visibility within
+a registered image job. It also lights a small probe through the
+retained toroid/support from a saved point position given a spatial
+seed. No full shot or complete general delta estimator is claimed.
+
 ## Automatic delta facet discovery and scoped curved-contact materials
 
 [The qualification](TOROID_CRADLE_NATIVE_TRACE.md#automatic-facet-discovery-and-scoped-material-admission)

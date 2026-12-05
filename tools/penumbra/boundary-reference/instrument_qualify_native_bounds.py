@@ -15,15 +15,15 @@ def instrument(source, lane):
     # The scoped proof relies on exactly these evaluated source families.
     # A new raw address in one of them must be reviewed, not silently left
     # outside the instrumentation. Other buffer families remain unqualified.
-    for family,count in [(r"incoming\.ids",4),(r"outgoing\.ids",5),(r"nodes",1),
-                         (r"studio\.lights",5),(r"proxy",3),(r"triangles",12)]:
+    for family,count in [(r"incoming\.ids",4),(r"outgoing\.ids",5),(r"nodes",2),
+                         (r"studio\.lights",6),(r"proxy",3),(r"triangles",13)]:
         if len(re.findall(r"\b"+family+r"\s*\[",source))!=count:
             raise ValueError("unrecognized native bounds index family")
     # The rough conductor helper adds one fixed index-zero load. Treat
     # literal slot zero separately from all data-dependent indices; a new
     # dynamic read must never be accepted by increasing an aggregate count.
     optical = re.findall(r"\bcamera\.optical\s*\[([^\]]+)\]", source)
-    expected_optical = {"0":18,"slot":35,"k":3,"curved_slot":2,
+    expected_optical = {"0":19,"slot":35,"k":3,"curved_slot":2,
                         "contact_slot":1,"exterior_contact":1,"contact":1}
     if (Counter(optical) != expected_optical or
             source.count("let material=camera.optical[0].planes[2];") != 1):
@@ -78,6 +78,12 @@ def instrument(source, lane):
         ('            let light=studio.lights[k];',
          '''            if !native_bounds_check(NATIVE_BOUNDS_LIGHT_INDEX, k<16u) {rays[i]=ray;return;}
             let light=studio.lights[k];''', 1),
+        ('        let lamp=studio.lights[k];',
+         '''        if !native_bounds_check(NATIVE_BOUNDS_LIGHT_INDEX,k<16u) {return total;}
+        let lamp=studio.lights[k];''',1),
+        ('    return triangles[index];',
+         '''    if !native_bounds_check(NATIVE_BOUNDS_BVH_LEAF,index<arrayLength(&triangles)) {let z=vec4(0.0);return Triangle(z,z,z,z,z,z,z,z,z);}
+    return triangles[index];''',1),
         ('        let e=studio.lights[i];',
          '''        if !native_bounds_check(NATIVE_BOUNDS_LIGHT_INDEX, i<n) {return LightChoice(16u,0.0);}
         let e=studio.lights[i];''', 1),
@@ -162,7 +168,7 @@ def instrument(source, lane):
     )
     for before, after, count in substitutions:
         if source.count(before)!=count:
-            raise ValueError("native shader revision differs from audited source edge")
+            raise ValueError(f"native shader revision differs from audited source edge: {before!r}")
         source=source.replace(before,after)
     return source
 

@@ -14,7 +14,7 @@ struct Camera {
     optical: array<OpticalVolume, 50>,
     film_window: vec4<u32>, // full sampled width/height, tile x/y
     aging: array<vec4<f32>,40>,
-    optical_upper: vec4<u32>, // high shadow slots, tiled-mesh tag, optional curved slot, reserved
+    optical_upper: vec4<u32>, // high shadow slots, tiled-mesh tag, curved slot, delta receiver
 
 };
 const HDR_ENABLED: bool = false;
@@ -1421,6 +1421,169 @@ const BOUND_CONTACT_CARRIERS: bool = false;
 // Keep the isolated source-connection solver out of the ordinary tile
 // pipeline. Only the certified slab host enables this specialization.
 const FINITE_THROUGH_SLAB: bool = false;
+const DELTA_MESH_WITNESS: bool = false;
+
+fn delta_mesh_face(index:u32)->Triangle {
+    // All callers prove the tagged hit is a valid mesh index first.
+    return triangles[index];
+}
+
+// Mesh-only witness traversal over the same native BVH. Do not inline the
+// general 50-volume/analytic-contact tracer into every leg of the Newton
+// witness. Invalid or competing surfaces are not treated as transparent.
+fn delta_mesh_trace(o:vec3<f32>,d:vec3<f32>,low:vec3<f32>,end:f32,excluded:u32)->Hit {
+    var nearest=Hit(end,MISS,0u);
+    var stack:array<u32,32>;stack[0]=0u;var count=1u;
+    var uncertain=false;
+    var best_owner=0.0;
+    var best_plane=0.0;
+    var source_owner=0.0;
+    var source_plane=0.0;
+    if excluded<arrayLength(&triangles) {
+        let source=delta_mesh_face(excluded);
+        source_owner=source.a.w;
+        if source.glass.w>0.0 {source_plane=source.brush.x;}
+    }
+    while count>0u {
+        count--;let ni=stack[count];
+        if ni>=arrayLength(&nodes) {return Hit(FAR,MISS,1u);}
+        let node=nodes[ni];
+        let pad=select(0.0,4.8e-7*max(1.0,nearest.distance),nearest.index!=MISS);
+        let limit=min(end,nearest.distance+pad);
+        if !box_hit(node,o,d,limit,true,true){continue;}
+        if node.count==0u {
+            if count+2u>32u || node.start>=arrayLength(&nodes)-1u {return Hit(FAR,MISS,1u);}
+            stack[count] = node.start;
+            stack[count+1u] = node.start+1u;
+            count += 2u;
+            continue;
+        }
+        let stored=arrayLength(&triangles);
+        if node.start>=stored || node.count>stored-node.start {return Hit(FAR,MISS,1u);}
+        for(var i=0u;i<node.count;i++){
+            let id=node.start+i;
+            if id==excluded {continue;}
+            let tri=delta_mesh_face(id);
+            if source_plane>0.0 && tri.a.w==source_owner && tri.brush.x==source_plane {continue;}
+            // Visit close competitors regardless of BVH leaf order. A tie
+            // on a shared coplanar glass plane can represent one surface;
+            // other unresolved simultaneous events never count as clear.
+            let margin=select(0.0,4.8e-7*max(1.0,nearest.distance),nearest.index!=MISS);
+            let stop=min(end,nearest.distance+margin);
+            let travel=shell_precise_triangle_distance(tri,o,d,low,stop);
+            if !(travel>1e-6 && travel<stop) {continue;}
+            let plane=select(0.0,tri.brush.x,tri.glass.w>0.0);
+            let close=nearest.index!=MISS && abs(travel-nearest.distance)<=margin;
+            if close && !(best_owner==tri.a.w && best_plane>0.0 && best_plane==plane) {
+                uncertain=true;
+            }
+            if travel<nearest.distance {
+                if !close {uncertain=false;}
+                nearest=Hit(travel,id,0u);
+                best_owner=tri.a.w;
+                best_plane=plane;
+            }
+        }
+    }
+    if uncertain {return Hit(nearest.distance,MISS,16u);}
+    return nearest;
+}
+
+fn delta_mesh_anchor(o:vec3<f32>,d:vec3<f32>,low:vec3<f32>, t:Triangle, travel:f32)->ShellPoint {
+    return shell_precise_refine_origin(t,o,d,travel,o+d*travel,low,true);
+}
+
+fn delta_checked_leg(o:vec3<f32>,low:vec3<f32>,end:vec3<f32>,medium:f32,
+                     consumed:u32,expected:u32)->Hit {
+    let v=(end-o)-low;
+    let dist=length(v);
+    if !(dist>1e-5 && dist<1e5){return Hit(FAR,MISS,16u);}
+    let tolerance=8e-6*max(1.0,dist);
+    let next=delta_mesh_trace(o,v/dist,low,dist+tolerance,consumed);
+    if next.error!=0u || next.index!=expected || abs(next.distance-dist)>tolerance || (medium>0.0 && delta_mesh_face(expected).a.w!=medium) {
+        return Hit(FAR,MISS,16u);
+    }
+    return next;
+}
+
+fn delta_mesh_visible(receiver:vec3<f32>,source_point:vec3<f32>,path:DeltaConnection,owner:f32,
+                      receiver_tri:u32,entry:u32,exit:u32)->bool {
+    if !path.valid {return false;}
+    let x=receiver+path.entry;
+    let y=receiver+path.exit;
+    let first=delta_checked_leg(receiver,vec3(0.0),x,0.0,receiver_tri,entry);
+    if first.error!=0u {return false;}
+    // Re-anchor each witnessed intersection from the live traversed ray;
+    // never step through the interface by applying an opaque offset.
+    let toward_x=normalize(x-receiver);
+    let hit_x=delta_mesh_anchor(receiver,toward_x,vec3(0.0),delta_mesh_face(entry),first.distance);
+    let second=delta_checked_leg(hit_x.hi,hit_x.lo,y,owner,entry,exit);
+    if second.error!=0u {return false;}
+    let toward_y=normalize((y-hit_x.hi)-hit_x.lo);
+    let hit_y=delta_mesh_anchor(hit_x.hi,toward_y,hit_x.lo,delta_mesh_face(exit),second.distance);
+    let last_leg=(source_point-hit_y.hi)-hit_y.lo;
+    let distance=length(last_leg);
+    if !(distance>1e-5 && distance<1e5){return false;}
+    let last=delta_mesh_trace(hit_y.hi,last_leg/distance,hit_y.lo,distance,exit);
+    return last.index==MISS && last.error==0u;
+}
+
+fn delta_mesh_scout(receiver:vec3<f32>,source_point:vec3<f32>,aim:vec3<f32>,ior:f32,owner:f32,
+                   receiver_tri:u32)->DeltaConnection {
+    let invalid=DeltaConnection(false,vec3(0.0),vec3(0.0),vec3(0.0),vec3(0.0),0.0,0.0,0.0);
+    let d=normalize(aim-source_point);
+    let first=delta_mesh_trace(source_point,d,vec3(0.0),FAR,MISS);
+    if first.error!=0u || first.index>=arrayLength(&triangles) {return invalid;}
+    let src_face=delta_mesh_face(first.index);
+    if src_face.a.w!=owner || src_face.glass.w<1.0 {return invalid;}
+    let normal=normalize(cross(src_face.b.xyz-src_face.a.xyz,src_face.c.xyz-src_face.a.xyz));
+    if dot(d,normal)>=-1e-6 {return invalid;}
+    let b=smooth_interface(d,normal,1.0,ior,1.0);
+    if !b.transmitted {return invalid;}
+    let anchor=delta_mesh_anchor(source_point,d,vec3(0.0),src_face,first.distance);
+    let second=delta_mesh_trace(anchor.hi,b.direction,anchor.lo,FAR,first.index);
+    if second.error!=0u || second.index>=arrayLength(&triangles) || second.index==first.index {return invalid;}
+    let rec_face=delta_mesh_face(second.index);
+    if rec_face.a.w!=owner || rec_face.glass.w<1.0 {return invalid;}
+    let path=delta_connection(
+        delta_frame(rec_face.a.xyz-receiver,rec_face.b.xyz-receiver,rec_face.c.xyz-receiver),
+        delta_frame(src_face.a.xyz-receiver,src_face.b.xyz-receiver,src_face.c.xyz-receiver),
+        source_point-receiver,ior);
+    if !delta_mesh_visible(receiver,source_point,path,owner,receiver_tri,second.index,first.index) {return invalid;}
+    return path;
+}
+
+// One verified through-branch per source, not a sum over all curved
+// solutions. No contribution is assigned to an unverified scout ray.
+fn delta_mesh_witness_irradiance(p:vec3<f32>,receiver_tri:u32) -> vec3<f32>{
+    let glass=camera.optical[0];
+    let center=(glass.lo.xyz+glass.hi.xyz)*0.5;
+    let span=glass.hi.xy-glass.lo.xy;
+    var total=vec3(0.0);
+    let lamps=u32(camera.back.w);
+    if lamps>16u {return total;}
+    for(var k=0u;k<lamps;k++){
+        let lamp=studio.lights[k];
+        let source_point=lamp.position.xyz;
+        let seeded=glass.planes[0].w==1.0;
+        let reserved=1u+u32(seeded);
+        for(var i=0u;i<9u+reserved;i++){
+            let sample_index=max(i,reserved)-reserved;
+            let coordinate=vec2(f32(sample_index%3u),f32(sample_index/3u))-vec2(1.0);
+            var aim=select(center+vec3(coordinate*span*0.22,0.0),p,i==0u);
+            if seeded && i==1u {aim=glass.planes[0].xyz;}
+
+            let path=delta_mesh_scout(p,source_point,aim,glass.attenuation_ior.w,glass.lo.w,receiver_tri);
+            if !path.valid {continue;}
+            let cone=select(1.0,smoothstep(lamp.v.y,lamp.v.z,dot(lamp.u.xyz,-path.w)),lamp.v.w>0.0);
+            let radiance=lamp.rgb.xyz*(lamp.v.x*cone*path.geometry*max(0.0,path.u.z)*path.transmission);
+            total+=radiance*homogeneous_attenuation(glass.attenuation_ior.xyz,path.chord);
+            break;
+        }
+    }
+    return total;
+}
+
 
 @compute @workgroup_size(64)
 fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -1653,6 +1816,11 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             let q=atomicAdd(&outgoing.size,1u);
             if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
         }
+        rays[i]=ray;return;
+    }
+    if DELTA_MESH_WITNESS && t.a.w==f32(camera.optical_upper.w) {
+        let direct=delta_mesh_witness_irradiance(ray.hit.xyz,ray.state.y);
+        ray.value=vec4(ray.value.xyz+ray.weight.xyz*t.color.xyz*(direct/PI),ray.value.w);
         rays[i]=ray;return;
     }
     if FINITE_THROUGH_SLAB && (camera.optical_meta.y&4u)!=0u {
