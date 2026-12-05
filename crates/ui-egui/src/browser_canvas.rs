@@ -590,6 +590,13 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             app.tree.canvas_panel = Some(m);
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The synchronous trace allocates its own image buffers. Drop the shared preview
+            // cache first so the two sets do not coexist. The panel retains its picks.
+            let mut cache = m.trace_preview.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *cache = TracePreview::default();
+        }
         match app.run("canvas.to_sketch", params) {
             Ok(_) => app.tree.canvas_panel = None,
             Err(e) => {

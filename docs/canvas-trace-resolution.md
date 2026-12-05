@@ -40,7 +40,7 @@ The larger native trace uses the existing scratch-session computation API. The
 worker returns `ComputedCommands`; it does not mutate the live design. Acceptance
 checks the current design revision and applies the command as one undo transaction.
 Another design edit makes an older result inapplicable. File-operation guards are
-retained. A disconnected worker or failed launch is reported in the card.
+retained. A disconnected worker or failed launch is reported in a transient status notification.
 
 The card disables region editing while its final calculation is pending. Closing
 the card drops the result receiver. The calculation may finish after cancellation,
