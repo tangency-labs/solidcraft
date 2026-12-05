@@ -955,3 +955,31 @@ This is not admission for other opaque contacts or for a job. The next
 stage still must preserve a certified carried origin and uncertainty bound
 through ordinary full-scene traversal and integrate exit Fresnel,
 absorption and queue ownership in the renderer's real shade stage.
+
+### Second real interface: exit shading and two-leg absorption
+
+The same device dispatch now shades the next matched outward glass face
+using Penumbra's smooth dielectric interface. It applies the second Beer
+segment before either a refraction that clears the medium or an internal
+reflection that retains it. The independent FP64 test derives the face's
+outward normal from the authorized retained triangle, replays dielectric
+Fresnel and Snell in the opposite normal convention, and compares final
+RGB transport to both traversed lengths. Critical-angle/branch ambiguity
+is refused by the diagnostic rather than containing an arbitrary branch.
+
+Each backend checked 798 nonzero samples: 64 transmissions, 728 total
+internal reflections and six sampled Fresnel reflections below the
+critical angle. Deliberate zero-valued branch draws probe the latter;
+these counts are not physical rates. The maximum direction discrepancy
+was 5.461e-7 on RX 9070 XT and 4.837e-7 on llvmpipe; maximum two-leg
+linear RGB discrepancy was 2.615e-7 and 2.830e-7 respectively. The two
+zero-weight samples still emit neither continuation nor shade output;
+reordered packing preserves the full receipt. Both backends pass the
+synthetic control and retain the prior twelve output files per backend
+byte-for-byte.
+
+The scope is the exact retained S2 two-body test with the previously
+explicit measured brass *reference*. It does not activate this path in
+the desktop or perform subsequent scene-wide transport or finite-light
+caustics. Preserve the still pending precision/ownership and production
+admission gates.

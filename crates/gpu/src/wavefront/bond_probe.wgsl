@@ -1,6 +1,6 @@
 // Diagnostic geometry dispatch; not enabled for image paths.
 struct BondProbeRay { origin:vec4<f32>, direction:vec4<f32> };
-struct BondProbeResult { point:vec4<f32>, tag:vec4<u32>, reflected:vec4<f32>, rgb:vec4<f32>, reflected_origin:vec4<f32>, exit_tag:vec4<u32> };
+struct BondProbeResult { point:vec4<f32>, tag:vec4<u32>, reflected:vec4<f32>, rgb:vec4<f32>, reflected_origin:vec4<f32>, exit_tag:vec4<u32>, exit_direction:vec4<f32>, exit_weight:vec4<f32> };
 // xy and zw contain the successive CCW corners of the F32 footprint.
 struct BondProbeSupport { header:vec4<f32>, first:vec4<f32>, last:vec4<f32>, index_n:vec4<f32>, index_k:vec4<f32>, sigma:vec4<f32> };
 @group(0) @binding(8) var<storage,read> bond_probe_rays:array<BondProbeRay>;
@@ -90,7 +90,7 @@ fn bond_probe(@builtin(global_invocation_id) id:vec3<u32>){
     let q=bond_probe_rays[i];
     let h=trace(q.origin.xyz,q.direction.xyz,FAR,false,1.0,MISS,vec3(0.0));
     if h.index>=arrayLength(&triangles) {
-        bond_probe_hits[i]=BondProbeResult(vec4(0.0),vec4(0u,0u,h.error|1u,0u),vec4(0.0),vec4(0.0),vec4(0.0),vec4(0u));
+        bond_probe_hits[i]=BondProbeResult(vec4(0.0),vec4(0u,0u,h.error|1u,0u),vec4(0.0),vec4(0.0),vec4(0.0),vec4(0u),vec4(0.0),vec4(0.0));
         return;
     }
     let primitive=triangles[h.index];
@@ -100,6 +100,8 @@ fn bond_probe(@builtin(global_invocation_id) id:vec3<u32>){
     var rgb=vec4(0.0);
     var reflected_origin=vec4(0.0);
     var exit_tag=vec4(0u);
+    var exit_direction=vec4(0.0);
+    var exit_weight=vec4(0.0);
     if event!=0u && bond_probe_support.header.w==1.0 {
         let axis=u32(bond_probe_support.header.x);
         let outward=bond_probe_support.header.z;
@@ -127,9 +129,24 @@ fn bond_probe(@builtin(global_invocation_id) id:vec3<u32>){
                 let t=triangles[next.index];
                 exit_tag.x=u32(t.a.w);
                 exit_tag.y=u32(t.na.x);
+                if exit_tag.x==1u && next.error==0u {
+                    let outward=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
+                    if dot(outward,draw.direction)>0.0 {
+                        // Deliberately include a zero draw to cover the
+                        // below-critical Fresnel reflection branch. These
+                        // are deterministic branch tests, not rate estimates.
+                        let draw_u=select(random(&seed),0.0,i%5u==0u);
+                        let boundary=smooth_interface(draw.direction,-outward,index_k.w,1.0,draw_u);
+                        // Reflection stays in the glass. Transmission alone
+                        // clears the medium, after absorption on the full leg.
+                        exit_direction=vec4(boundary.direction,select(index_k.w,1.0,boundary.transmitted));
+                        let incident=rgb.xyz*homogeneous_attenuation(bond_probe_support.sigma.xyz,next.distance);
+                        exit_weight=vec4(incident*boundary.weight,draw_u);
+                    }
+                }
             }
         }
     }
     bond_probe_hits[i]=BondProbeResult(vec4(p,h.distance),
-        vec4(u32(primitive.a.w),u32(primitive.na.x),h.error,event),reflected,rgb,reflected_origin,exit_tag);
+        vec4(u32(primitive.a.w),u32(primitive.na.x),h.error,event),reflected,rgb,reflected_origin,exit_tag,exit_direction,exit_weight);
 }

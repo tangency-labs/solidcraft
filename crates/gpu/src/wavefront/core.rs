@@ -440,6 +440,7 @@ pub(super) struct BondDiagnosticHit {
     pub(super) bond_ordinal:Option<usize>,
     pub(super) optical:[f32;8],
     pub(super) continuation:BondContinuation,
+    pub(super) exit_shading:[f32;8],
 }
 
 pub(super) struct Device {
@@ -535,7 +536,7 @@ impl Device {
         let mut input=Vec::new();
         input.try_reserve_exact(rays.len()*32)?;
         for &(o,d) in rays {vec4(&mut input,o,0.);vec4(&mut input,d,0.);}
-        let bytes=rays.len() as u64*96;
+        let bytes=rays.len() as u64*128;
         let device=&self.device;
         let guard=device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -578,17 +579,18 @@ impl Device {
         let mapped=slice.get_mapped_range()?;
         let mut result=Vec::new();
         result.try_reserve_exact(rays.len())?;
-        for p in mapped.as_chunks::<96>().0 {
+        for p in mapped.as_chunks::<128>().0 {
             let word=|i:usize| u32::from_le_bytes(p[i*4..(i+1)*4].try_into().unwrap());
             let point=[0,1,2].map(|i| f32::from_bits(word(i)));
             let ordinal=word(5);
             let optical=std::array::from_fn(|i| f32::from_bits(word(8+i)));
             let continuation=(std::array::from_fn(|i| f32::from_bits(word(16+i))),[word(20),word(21),word(22)]);
-            if word(6)!=0 || ordinal==0 || point.into_iter().chain(optical).chain(continuation.0).any(|v|!v.is_finite()) {
+            let exit_shading=std::array::from_fn(|i| f32::from_bits(word(24+i)));
+            if word(6)!=0 || ordinal==0 || point.into_iter().chain(optical).chain(continuation.0).chain(exit_shading).any(|v|!v.is_finite()) {
                 return Err("unqualified native traversal in bonded hit receipt".into());
             }
             result.push(BondDiagnosticHit{occurrence:word(4),ordinal:(ordinal-1) as usize,point,
-                bond_ordinal:word(7).checked_sub(1).map(|i|i as usize),optical,continuation});
+                bond_ordinal:word(7).checked_sub(1).map(|i|i as usize),optical,continuation,exit_shading});
         }
         Ok(result)
     }

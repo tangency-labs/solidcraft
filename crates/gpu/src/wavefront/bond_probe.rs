@@ -36,6 +36,11 @@ pub struct BondOpticsProbe {
     pub max_segment_mm_error: f64,
     pub verified_glass_exits: usize,
     pub max_glass_exit_mm_error: f64,
+    pub escaped_rays: usize,
+    pub internally_reflected_rays: usize,
+    pub total_internal_reflections: usize,
+    pub max_exit_direction_error: f64,
+    pub max_two_leg_rgb_error: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -171,18 +176,102 @@ fn first_reflected_exit(shell: &[[Vec3; 3]], origin: Vec3, ray: Vec3) -> Result<
     Ok((ordinal, t))
 }
 
+// Independent outward-normal formulation of Snell and dielectric Fresnel.
+fn exit_reference(d: Vec3, n: Vec3, ior: f64, u: f64) -> Result<(Vec3, bool, bool, f64)> {
+    let ci = d.dot(n).clamp(0., 1.);
+    let transmitted_sin2 = ior * ior * (1. - ci * ci);
+    let reflect = (d - n * (2. * ci))
+        .normalized()
+        .ok_or_else(|| scene_error("Invalid reflected interface direction"))?;
+    if (transmitted_sin2 - 1.).abs() < 4.0e-6 {
+        return Err(scene_error(
+            "Exit draw too close to the critical-angle guard",
+        ));
+    }
+    if transmitted_sin2 > 1. {
+        return Ok((reflect, false, true, 1.));
+    }
+    let ct = (1. - transmitted_sin2).sqrt();
+    let (a, b) = (ior * ci, ior * ct);
+    let fresnel = 0.5 * (((a - ct) / (a + ct)).powi(2) + ((ci - b) / (ci + b)).powi(2));
+    if (u - fresnel).abs() < 4.0e-6 {
+        return Err(scene_error(
+            "Exit draw too close to the Fresnel decision guard",
+        ));
+    }
+    if u < fresnel {
+        return Ok((reflect, false, false, 1.));
+    }
+    let transmit = ((d - n * ci) * ior + n * ct)
+        .normalized()
+        .ok_or_else(|| scene_error("Invalid transmitted interface direction"))?;
+    Ok((transmit, true, false, ior * ior))
+}
+
+fn verify_exit_shading(
+    h: &super::core::BondDiagnosticHit,
+    reflected: Vec3,
+    triangle: [Vec3; 3],
+    distance: f64,
+    material: ReferenceOptics,
+    result: &mut BondOpticsProbe,
+) -> Result<()> {
+    let [x, y, z, medium, red, green, blue, u] = h.exit_shading;
+    if !(0.0..1.0).contains(&u) {
+        return Err(scene_error(
+            "Invalid independent random word in the next interface",
+        ));
+    }
+    let [a, b, c] = triangle;
+    let n = (b - a)
+        .cross(c - a)
+        .normalized()
+        .ok_or_else(|| scene_error("Invalid outward shell normal"))?;
+    let (d, transmitted, tir, weight) =
+        exit_reference(reflected, n, f64::from(material.ior), f64::from(u))?;
+    if medium != if transmitted { 1. } else { material.ior } {
+        return Err(scene_error(
+            "Exit branch changed dielectric ownership incorrectly",
+        ));
+    }
+    let delta = numeric([x, y, z]) - d;
+    let error = delta.dot(delta).sqrt();
+    if error > 9.0e-5 {
+        return Err(scene_error(format!(
+            "Reflected path exit disagrees with FP64 Snell direction: {error}"
+        )));
+    }
+    result.escaped_rays += usize::from(transmitted);
+    result.internally_reflected_rays += usize::from(!transmitted);
+    result.total_internal_reflections += usize::from(tir);
+    result.max_exit_direction_error = result.max_exit_direction_error.max(error);
+    for (i, rgb) in [red, green, blue].into_iter().enumerate() {
+        let expected =
+            f64::from(h.optical[4 + i]) * (-f64::from(material.sigma[i]) * distance).exp() * weight;
+        let error = (expected - f64::from(rgb)).abs();
+        if error > 3.0e-6 {
+            return Err(scene_error(
+                "Two-leg Beer weight disagrees with the independent reference",
+            ));
+        }
+        result.max_two_leg_rgb_error = result.max_two_leg_rgb_error.max(error);
+    }
+    Ok(())
+}
+
 fn verify_continuation(
     h: &super::core::BondDiagnosticHit,
     ray: (V3, V3),
     axis: usize,
     plane: f64,
     shell: &[[Vec3; 3]],
+    material: ReferenceOptics,
     result: &mut BondOpticsProbe,
 ) -> Result<()> {
     let ([x, y, z, travel], [owner, ordinal, error]) = h.continuation;
     let [rx, ry, rz, _, _, _, _, _] = h.optical;
     if [rx, ry, rz] == [0.; 3] {
-        if h.continuation != ([0.; 4], [0; 3]) {
+        if h.continuation != ([0.; 4], [0; 3]) || h.exit_shading != [0.; 8] {
             return Err(scene_error("A zero-weight event continued a ray"));
         }
         return Ok(());
@@ -203,7 +292,8 @@ fn verify_continuation(
             "Reflected origin moved away from certified support",
         ));
     }
-    let (expected, exact) = first_reflected_exit(shell, numeric(o), numeric([rx, ry, rz]))?;
+    let reflected = numeric([rx, ry, rz]);
+    let (expected, exact) = first_reflected_exit(shell, numeric(o), reflected)?;
     let delta = (exact - f64::from(travel)).abs();
     if expected != ordinal as usize - 1 || delta > 5.0e-5 {
         return Err(scene_error(format!(
@@ -213,7 +303,7 @@ fn verify_continuation(
     }
     result.verified_glass_exits += 1;
     result.max_glass_exit_mm_error = result.max_glass_exit_mm_error.max(delta);
-    Ok(())
+    verify_exit_shading(h, reflected, shell[expected], exact, material, result)
 }
 
 fn f64point(p: V3) -> [f64; 3] {
@@ -326,8 +416,11 @@ fn probe(
                 if high { 1. } else { -1. },
                 result,
             )?;
-            verify_continuation(h, ray, axis, plane, &world, result)
-        } else if h.optical != [0.; 8] || h.continuation != ([0.; 4], [0; 3]) {
+            verify_continuation(h, ray, axis, plane, &world, material, result)
+        } else if h.optical != [0.; 8]
+            || h.continuation != ([0.; 4], [0; 3])
+            || h.exit_shading != [0.; 8]
+        {
             Err(scene_error(
                 "Uncertified bond emitted a rough optical receipt",
             ))
@@ -556,7 +649,7 @@ fn probe(
     }
     let oblique_rays: Vec<_> = oblique.iter().map(|(ray, _)| *ray).collect();
     let mut verify_oblique =
-        |g: Vec<Triangle>| -> Result<Vec<([f32; 8], super::core::BondContinuation)>> {
+        |g: Vec<Triangle>| -> Result<Vec<([f32; 8], super::core::BondContinuation, [f32; 8])>> {
             let hits = gpu
                 .capture_bond_diagnostic(&params, g, &oblique_rays, support)
                 .map_err(device_error)?;
@@ -569,7 +662,10 @@ fn probe(
                     )));
                 }
             }
-            Ok(hits.iter().map(|h| (h.optical, h.continuation)).collect())
+            Ok(hits
+                .iter()
+                .map(|h| (h.optical, h.continuation, h.exit_shading))
+                .collect())
         };
     let blockers: Vec<_> = strict
         .iter()
@@ -593,6 +689,7 @@ fn probe(
         {
             if hit.optical != [0.; 8]
                 || hit.continuation != ([0.; 4], [0; 3])
+                || hit.exit_shading != [0.; 8]
                 || hit.bond_ordinal.is_some()
                 || (hit.occurrence == 3) != need_blocker
             {
@@ -650,11 +747,11 @@ fn probe(
     };
     let (first_glass, first_carrier) = reconcile(&joint)?;
     reconcile(&rev)?;
-    if !joint
-        .iter()
-        .zip(&rev)
-        .all(|(a, b)| a.optical == b.optical && a.continuation == b.continuation)
-    {
+    if !joint.iter().zip(&rev).all(|(a, b)| {
+        a.optical == b.optical
+            && a.continuation == b.continuation
+            && a.exit_shading == b.exit_shading
+    }) {
         return Err(scene_error(
             "Rough normal optical receipt depends on traversal order",
         ));
@@ -664,6 +761,11 @@ fn probe(
         if result.checked_samples != all_certified
             || result.zero_weight_samples > all_certified / 4
             || result.verified_glass_exits + result.zero_weight_samples != all_certified
+            || result.escaped_rays + result.internally_reflected_rays != result.verified_glass_exits
+            || result.escaped_rays == 0
+            || result.internally_reflected_rays == 0
+            || (all_certified >= 400
+                && result.internally_reflected_rays == result.total_internal_reflections)
         {
             return Err(scene_error(
                 "Bond optics receipt lost or suppressed certified reflection samples",
