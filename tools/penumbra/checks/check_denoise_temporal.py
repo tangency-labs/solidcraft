@@ -23,7 +23,7 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
     # Restrict to full coverage in both reference/raw frames; report this
     # explicitly rather than treating silhouettes as tested.
     sums = [0.0, 0.0]
-    static_n = edge_n = 0
+    static_n = edge_n = reference_edge_n = color_outlier_n = 0
     edge_sums = [0.0, 0.0]
     motion = []
     for y in range(0, len(current[0][0]), skip):
@@ -40,7 +40,9 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
         # A reference whose coverage is incompatible with the raw capture
         # cannot certify the derivative at that pixel.
         a, b = previous[2][1][sl], current[2][1][sl]
-        changing_edge = (np.abs(a - b) >= .25) & (
+        reference_edge = np.abs(a - b) >= .25
+        reference_edge_n += int(reference_edge.sum())
+        changing_edge = reference_edge & (
             np.abs(previous[0][1][sl] - a) <= .125
         ) & (np.abs(current[0][1][sl] - b) <= .125)
         static_n += int(still.sum())
@@ -51,12 +53,21 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
             sums[i] += float(np.sum(static_error * static_error))
             edge_sums[i] += float(np.sum(edge_error * edge_error))
         d = delta[1][active]
-        motion.append(np.einsum("...i,...i->...", d, dr[active]) / norm2[active])
+        ref_change, strength2 = dr[active], norm2[active]
+        projection = np.einsum("...i,...i->...", d, ref_change) / strength2
+        motion.append(projection)
+        # A perpendicular RGB flash can preserve signed motion perfectly.
+        residual = d - projection[:, None] * ref_change
+        color_outlier_n += int(np.count_nonzero(
+            np.einsum("...i,...i->...", residual, residual) > .35**2 * strength2
+        ))
     values = np.concatenate(motion)
     return {
         "static_pixels": static_n,
         "moving_pixels": len(values),
         "coverage_edge_pixels": edge_n,
+        "reference_coverage_edge_pixels": reference_edge_n,
+        "orthogonal_motion_outlier_pixels": color_outlier_n,
         "raw_coverage_edge_rmse": (edge_sums[0] / (3 * edge_n))**.5 if edge_n else None,
         "candidate_coverage_edge_rmse": (edge_sums[1] / (3 * edge_n))**.5 if edge_n else None,
         "raw_flicker_rmse": (sums[0] / (3 * static_n))**.5 if static_n else None,
@@ -110,11 +121,13 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
             )
             p05, p95 = m["motion_retention_p05"], m["motion_retention_p95"]
             m["motion_pass"] = (m["moving_pixels"] >= minimum and p05 >= .80 and p95 <= 1.20
+                                and m["orthogonal_motion_outlier_pixels"] * 20 <= m["moving_pixels"]
                                 if m["moving_pixels"] else None)
             m["coverage_edge_pass"] = (
                 m["coverage_edge_pixels"] >= minimum and
+                m["coverage_edge_pixels"] * 20 >= 19 * m["reference_coverage_edge_pixels"] and
                 m["candidate_coverage_edge_rmse"] <= .002 + m["raw_coverage_edge_rmse"]
-                if m["coverage_edge_pixels"] else None
+                if m["reference_coverage_edge_pixels"] else None
             )
             witnessed_motion |= m["motion_pass"] is True
             history.append(m)

@@ -35,7 +35,7 @@ class TemporalTests(unittest.TestCase):
             if profile == "flicker":
                 filtered = filtered + (.12 if i % 2 else -.12)
             alpha = self.alpha.copy()
-            if profile in ("silhouette", "ghost"):
+            if profile in ("silhouette", "ghost", "incompatible"):
                 edge = slice(5 + i*4, 9 + i*4)
                 alpha[3:9, edge] = .5
                 ref[3:9, edge] *= .5
@@ -43,12 +43,17 @@ class TemporalTests(unittest.TestCase):
                 filtered[3:9, edge] *= .5
                 if profile == "ghost":
                     filtered[3:9, edge] += .5 if i % 2 else -.05
-            output_alpha = alpha.copy() if profile == "alpha" else alpha
+            if profile == "color":
+                d = np.array([-.10, .54, 0.], dtype=np.float32)
+                filtered[10:20, x:x+8] += d
+            # Same raw and derivative alpha but no coverage match to reference.
+            input_alpha = self.alpha if profile == "incompatible" else alpha
+            output_alpha = input_alpha.copy() if profile == "alpha" else input_alpha
             if profile == "alpha":
                 output_alpha[2, 4] = .9
             row = {"index": i}
             for role, rgb, a in zip(ROLES, (raw, filtered, ref),
-                                    (alpha, output_alpha, alpha)):
+                                    (input_alpha, output_alpha, alpha)):
                 rgb[alpha == 0] = 0
                 p = self.root / f"{i}-{role}.exr"
                 exr(p, rgb, a, role)
@@ -84,6 +89,25 @@ class TemporalTests(unittest.TestCase):
         self.assertFalse(ghost["accepted"])
         self.assertTrue(all(x["motion_pass"] and not x["coverage_edge_pass"]
                             for x in ghost["transitions"]))
+
+    def test_perpendicular_color_motion_is_rejected(self):
+        r = gate(self.sequence("color"))
+        self.assertFalse(r["accepted"])
+        for x in r["transitions"]:
+            self.assertTrue(x["static_pass"])
+            self.assertAlmostEqual(x["motion_retention_p05"], 1., places=2)
+            self.assertAlmostEqual(x["motion_retention_p95"], 1., places=2)
+            self.assertGreater(x["orthogonal_motion_outlier_pixels"], 16)
+            self.assertFalse(x["motion_pass"])
+
+    def test_missing_coverage_match_is_not_absence_of_reference_edges(self):
+        r = gate(self.sequence("incompatible"))
+        self.assertFalse(r["accepted"])
+        for x in r["transitions"]:
+            self.assertTrue(x["motion_pass"])
+            self.assertGreater(x["reference_coverage_edge_pixels"], 16)
+            self.assertEqual(x["coverage_edge_pixels"], 0)
+            self.assertFalse(x["coverage_edge_pass"])
 
     def test_changed_alpha_and_content_are_refused(self):
         with self.assertRaisesRegex(ValueError, "alpha"):

@@ -1,5 +1,7 @@
 // Plan a one-shot launch. A saved shot and a transient draft are disjoint
 // request forms, and neither grants permission to mutate a saved project.
+import {isDeepStrictEqual} from 'node:util';
+
 const clone=v=>structuredClone(v);
 const cleanRecord=v=>v && Object.getPrototypeOf(v)===Object.prototype;
 const inRange=(v,lo,hi)=>Number.isInteger(v) && v>=lo && v<=hi;
@@ -24,6 +26,21 @@ export function planPenumbraPreset({saved,draft,preset,manual=null}) {
   const params=clone(draft);
   // A transient request uses live camera/bindings from the cloned draft,
   // not serialized RenderJob options embedded in that draft.
+  const embedded=params.settings.job;
+  if (embedded!=null) {
+    if (!cleanRecord(embedded) || embedded.method!=='gpu_path' ||
+        (embedded.options!==undefined && !cleanRecord(embedded.options)))
+      throw new TypeError('cannot detach an unverified saved job');
+    // Only the three explicit quality controls may change. The caller must
+    // carry every other authored option into the same runtime request. An
+    // unsupported field preserved this way then reaches real RPC preflight.
+    for(const [key,value] of Object.entries(embedded.options??{})) {
+      if(Object.hasOwn(scope,key)) continue;
+      const carried=key==='linear_exr' ? true : params[key];
+      if(!isDeepStrictEqual(carried,value))
+        throw new TypeError('detached draft changes saved option: '+key);
+    }
+  }
   delete params.settings.job;
   delete params.setup;
   return {source:'draft',params:{...params,...quality,progressive:true,

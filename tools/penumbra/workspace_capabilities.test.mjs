@@ -8,7 +8,7 @@ const final={mode:'final',operation:'image',formats:['png'],features:['pbr']};
 const available={status:'available'};
 const native=(...profiles)=>({schema_version:1,default_backend:'builtin',
   backends:[{id:'builtin',availability:available,executors:[{id:'penumbra',availability:available,profiles}]}]});
-const ready={optIn:true,hostState:'ready'};
+const ready={optIn:true,hostState:'ready',registeredHost:{backend:'builtin',executor:'penumbra',profiles:[preview,final]}};
 
 test('explicit ready-state and opt-in are independent of metadata',()=>{
   const m=native(preview,final);
@@ -33,4 +33,14 @@ test('unknown schemas, stale availability and duplicate selectors fail closed',(
   e.availability=available;
   b.executors.push({...e});
   assert.equal(routes(m,ready).reason,'executor_unavailable');
+});
+
+test('catalog Final cannot upgrade the actually registered Preview-only host',()=>{
+  const playing={...ready,registeredHost:{...ready.registeredHost,profiles:[preview]}};
+  assert.deepEqual(routes(native(preview,final),playing),{quick:true,final:false,reason:null});
+  assert.equal(routes(native(preview,final),{...ready,registeredHost:null}).reason,'host_profile_unverified');
+  for(const key of ['backend','executor']) {
+    assert.equal(routes(native(preview,final),{...ready,
+      registeredHost:{...ready.registeredHost,[key]:'legacy'}}).reason,'host_profile_unverified');
+  }
 });

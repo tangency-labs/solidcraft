@@ -37,3 +37,19 @@ test('advanced quality cannot redirect the executor, reframe or enable replaceme
   assert.equal(a.params.replace,false);
   assert.equal(a.params.experimental_executor,'penumbra');
 });
+
+test('technical overrides cannot silently discard nested saved transport and finishing intent',()=>{
+  const options={samples:27,denoise:true,clamp_indirect:2,seed:42};
+  const authored={...draft,settings:{...draft.settings,job:{method:'gpu_path',options}}};
+  assert.throws(()=>plan({draft:authored,preset}),/changes saved option: clamp_indirect/);
+  const witnessed={...authored,clamp_indirect:2,seed:42};
+  const {params}=plan({draft:witnessed,preset,manual:{samples:256}});
+  assert.equal(params.samples,256);
+  assert.equal(params.denoise,true);
+  assert.equal(params.clamp_indirect,2);
+  assert.equal(params.seed,42);
+  assert.equal(params.settings.job,undefined);
+  assert.equal(authored.settings.job.options.samples,27);
+  assert.throws(()=>plan({draft:{...witnessed,denoise:false},preset}),/changes saved option: denoise/);
+  assert.throws(()=>plan({draft:{...draft,settings:{...draft.settings,job:{method:'cpu_raytrace'}}},preset}),/unverified saved job/);
+});
