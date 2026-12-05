@@ -1,7 +1,7 @@
 """Independently replay finite-source paths over a pinned retained rotor mesh.
 
 The retained flux source is a host fixture, not distributed here. Compare a
-small first-through subset, never substitute this for the full photon map.
+small first-through or single internal reflection subset, never substitute this for the full photon map.
 The right-handed, Y-up-to-receiver fixture parameters and source SHA-256
 are supplied in a separate private configuration; no asset is embedded.
 """
@@ -153,14 +153,14 @@ def get_event(model,ray,config,carry=None):
     return model.first_event(ray,continuation=carry,end=horizon(ray, config)).event
 
 
-def oracle(model,item,config):
+def oracle(model,item,config,reflected=False):
     ior, sigma = config["ior"], config["sigma"]
     o,d,_ = item
     primary = Ray(o,d)
     f = get_event(model,primary,config)
     if f is None:
         p = primary.at(horizon(primary,config))
-        return 0,-1,-1,0.,p,float(inside(p,config)),(0,0,0),0.
+        return 0,-1,-1,0.,p,float(inside(p,config)),(0,0,0),0.,(-1,0.,0.)
     if f.kind != "glass-entry" or len(f.hits)!=1:
         raise Unresolved("unsupported incident rotor facet group")
     h1, = f.hits
@@ -174,25 +174,47 @@ def oracle(model,item,config):
     h2, = second.hits
     b = h2.triangle.primitive
     t1,t2 = float(h1.t),float(h2.t)
+    inside_dir, last, source = into, second, carrier
+    path_length, reflect_fraction = t2, 1.
+    info = (-1,0.,0.)
+    if reflected:
+        outward = unit(tuple(map(float,h2.normal)))
+        # Compute Fresnel independently and derive reflection with the
+        # vector reflection identity. TIR still has a reflected leg.
+        try:
+            _,ci,ct = snell(into,scale(outward,-1),ior)
+            reflect_fraction = reflectance(ci,ct,ior,1)
+        except ValueError:
+            reflect_fraction = 1.
+        inside_dir = unit(sub(into,scale(outward,2*dot(into,outward))))
+        source = Continuation.from_hit(carrier.ray,second,inside_dir,"reflect",model.revision)
+        last = get_event(model,source.ray,config,source)
+        if last.kind!="glass-exit" or len(last.hits)!=1:
+            raise Unresolved("unsupported reflected rotor exit")
+        h3, = last.hits
+        info = (h3.triangle.primitive,float(h3.t),reflect_fraction)
+        path_length += info[1]
+    normal = unit(scale(tuple(map(float,last.hits[0].normal)),-1))
     try:
-        forward,ci,ct = snell(into,unit(scale(tuple(map(float,h2.normal)),-1)),ior)
+        forward,ci,ct = snell(inside_dir,normal,ior)
     except ValueError:
-        return 3,a,b,t1,(0,0,0),0.,None,t2
+        return 3,a,b,t1,(0,0,0),0.,None,t2,info
     exit = reflectance(ci,ct,ior,1)
-    outside = Continuation.from_hit(carrier.ray,second,forward,"transmit",model.revision)
+    outside = Continuation.from_hit(source.ray,last,forward,"transmit",model.revision)
     end = horizon(outside.ray,config)
     if end is None:
-        return 4,a,b,t1,(0,0,0),0.,forward,t2
-    third = get_event(model,outside.ray,config,outside)
-    if third is not None:
-        return 6,a,b,t1,(0,0,0),0.,forward,t2
+        return 4,a,b,t1,(0,0,0),0.,forward,t2,info
+    later = get_event(model,outside.ray,config,outside)
+    if later is not None:
+        return 6,a,b,t1,(0,0,0),0.,forward,t2,info
     p = outside.ray.at(end)
     if not inside(p,config):
-        return 4,a,b,t1,(0,0,0),0.,forward,t2
-    return 5,a,b,t1,p,(1-entry)*(1-exit)*math.exp(-sigma*t2),forward,t2
+        return 4,a,b,t1,(0,0,0),0.,forward,t2,info
+    flux = (1-entry)*reflect_fraction*(1-exit)*math.exp(-sigma*path_length)
+    return 5,a,b,t1,p,flux,forward,t2,info
 
 
-def shader(config):
+def shader(config, reflected=False):
     prod = (WAVE/"wavefront.wgsl").read_text()
     decl = prod[prod.index("struct Triangle"):prod.index("struct Node")]
     helper = prod[prod.index("fn shell_dp_sum"):prod.index("// Single transmitted Snell path")]
@@ -201,20 +223,21 @@ def shader(config):
         ("SCREEN_Y", config["screen_y"]), ("SCREEN_X0",x0), ("SCREEN_X1",x1),
         ("SCREEN_Z0",z0), ("SCREEN_Z1",z1), ("ROTOR_IOR",config["ior"]), ("ROTOR_SIGMA",config["sigma"]),
     ))
+    constants += f"const ROTOR_REFLECT: bool = {str(reflected).lower()};\n"
     return decl+helper+(WAVE/"smooth_interface.wgsl").read_text()+constants+(
         HERE/"rotor_finite_first_through.wgsl").read_text()
 
 
-def control(geometry, launches, probe, tmp, config):
+def control(geometry, launches, probe, tmp, config, reflected=False):
     wgsl = tmp/"probe.wgsl"
-    wgsl.write_text(shader(config))
+    wgsl.write_text(shader(config, reflected))
     raw = struct.pack("<2I",120,len(launches))+geometry
     raw += b"".join(struct.pack("<8f",*o,i//128,*d,weight)
                     for i,(o,d,weight) in enumerate(launches))
     r = subprocess.run([str(probe),str(wgsl)],input=raw,stdout=subprocess.PIPE,timeout=10,check=True)
-    stop = len(launches) * 48
+    stop = len(launches) * 64
     require(len(r.stdout) == stop + BIN_SIDE**2*16, "truncated native receipt")
-    records = list(struct.iter_unpack("<12f",r.stdout[:stop]))
+    records = list(struct.iter_unpack("<16f",r.stdout[:stop]))
     bins = list(struct.iter_unpack("<4f",r.stdout[stop:]))
     return records, bins
 
@@ -229,38 +252,44 @@ def cell(p, config):
     return u+v*BIN_SIDE
 
 
-def compare_bins(cpu, native):
+def compare_bins(cpu, native, reflected=False):
     require(len(cpu)==len(native)==BIN_SIDE**2, "wrong receiver ledger length")
     errors = [0.,0.]
     for exp,row in zip(cpu,native):
         require(all(math.isfinite(x) and x >= 0 for x in row) and tuple(exp[2:])==row[2:],
                 "receiver bin count disagrees with CPU")
         for source in range(2):
+            require(exp[source] != 0. or row[source] == 0.,
+                    "nonzero native energy in an empty source bin")
             errors[source] = max(errors[source], abs(exp[source]-row[source]))
     totals = [math.fsum(row[source] for row in native) for source in range(2)]
     cpu_totals = [math.fsum(row[source] for row in cpu) for source in range(2)]
-    require(max(errors)<1e-6 and all(0<a<=1 and abs(a-b)<2e-6 for a,b in zip(totals,cpu_totals)),
+    require(max(errors)<1e-6 and all((0<=a<=1 if reflected else 0<a<=1) and abs(a-b)<2e-6 for a,b in zip(totals,cpu_totals)),
             "receiver flux disagrees with CPU")
     digest = hashlib.sha256(b"".join(struct.pack("<4f",*row) for row in native)).hexdigest()
     return {"bins_per_source":len(native),"maximum_bin_w_error":max(errors),
-            "native_first_through_w_per_w":totals,"receiver_bin_sha256":digest}
+            ("native_single_reflection_w_per_w" if reflected else "native_first_through_w_per_w"):totals,"receiver_bin_sha256":digest}
 
 
 
-def verify(mesh, probe, tmp, config, reverse=False):
+def verify(mesh, probe, tmp, config, reverse=False, reflected=False):
     geom,model,_ = pack(mesh[::-1] if reverse else mesh, config["ior"])
     launches = list(launch(config))
-    records, native = control(geom,launches,probe,tmp,config) if probe else (None,None)
+    records, native = control(geom,launches,probe,tmp,config,reflected) if probe else (None,None)
     cpu = [[0.,0.,0,0] for _ in range(BIN_SIDE**2)]
     tags,totals = Counter(),[0.,0.]
-    pos,energy,t_error = 0.,0.,0.
+    pos,energy,t_error,reflectance_error = 0.,0.,0.,0.
+    back_exits = total_internal = 0
     for i,ray in enumerate(launches):
         try:
-            expected = oracle(model,ray,config)
+            expected = oracle(model,ray,config,reflected)
         except Unresolved as exc:
             raise AssertionError(f"unresolved oracle sample {i}: {exc}") from exc
-        state,a,b,t,p,w,d,t2 = expected
+        state,a,b,t,p,w,d,t2,(third,t3,f2) = expected
         tags[state] += 1
+        if reflected and third >= 0:
+            back_exits += int(d is not None and d[1] < 0)
+            total_internal += int(f2 == 1.)
         if state==5:
             watt = w*ray[2]
             source = i//128
@@ -271,19 +300,31 @@ def verify(mesh, probe, tmp, config, reverse=False):
         if records is not None:
             code,ga,gb,gt,*rest=records[i]
             gp,gw,gd,g2=rest[:3],rest[3],rest[4:7],rest[7]
-            require(all(map(math.isfinite, records[i])) and (code,ga,gb)==(state,a,b),
+            gthird,g3,gf2,_=rest[8:]
+            require(all(map(math.isfinite, records[i])) and (code,ga,gb,gthird)==(state,a,b,third),
                     "wrong native outcome, primitive or nonfinite receipt")
-            t_error = max(t_error,abs(gt-t),abs(g2-t2))
+            t_error = max(t_error,abs(gt-t),abs(g2-t2),abs(g3-t3))
             if state in (0,5):
                 pos=max(pos,length(sub(tuple(map(float,p)),gp)))
                 energy=max(energy,abs(gw-w))
+            reflectance_error=max(reflectance_error,abs(gf2-f2))
+            require(reflectance_error<1e-4, "reflected Fresnel exceeds tolerance")
             if d is not None:
                 require(length(sub(gd,d))<1e-4, "refraction direction exceeds tolerance")
-    require(tags[5]>=20 and all(x>0 for x in totals), "insufficient transmitted evidence")
+    if reflected:
+        # The forward screen may receive no single-reflection paths. Require
+        # actual reflected interface work and compare even an all-zero grid.
+        require(sum(tags[k] for k in (3,4,5,6)) >= 20, "insufficient reflected interface evidence")
+    else:
+        require(tags[5]>=20 and all(w>0 for w in totals), "insufficient transmitted evidence")
     require(t_error<1e-3 and pos<1e-2 and energy<1e-4, "native error exceeds tolerance")
-    deposit = compare_bins(cpu, native) if native is not None else {}
-    return {**deposit,"rays":len(launches),"state_counts":dict(tags),
-            "cpu_first_through_w_per_w":totals,"maximum_travel_error_mm":t_error,
+    deposit = compare_bins(cpu, native, reflected) if native is not None else {}
+    reflected_diagnostics = ({
+        "sourceward_exit_rays":back_exits, "total_internal_reflection_rays":total_internal,
+        "maximum_reflected_fresnel_error":reflectance_error if native is not None else None,
+    } if reflected else {})
+    return {**deposit,**reflected_diagnostics,"rays":len(launches),"state_counts":dict(tags),
+            ("cpu_single_reflection_w_per_w" if reflected else "cpu_first_through_w_per_w"):totals,"maximum_travel_error_mm":t_error,
             "maximum_landing_error_mm":pos,"maximum_branch_weight_error":energy,"reverse":reverse}
 
 
@@ -293,11 +334,12 @@ if __name__=="__main__":
     arg.add_argument("scratch",type=Path)
     arg.add_argument("fixture",type=Path)
     arg.add_argument("--probe",type=Path)
+    arg.add_argument("--reflected",action="store_true",help="force one interior reflection, then try exit")
     a=arg.parse_args()
     config=fixture(a.fixture)
     mesh=mesh_from(a.flux_source,config["source_sha256"])
     require(len(mesh)==120, "unexpected rotor triangle count")
-    outcomes = [verify(mesh,a.probe,a.scratch,config,reverse) for reverse in (False,True)]
+    outcomes = [verify(mesh,a.probe,a.scratch,config,reverse,a.reflected) for reverse in (False,True)]
     require(outcomes[0].get("receiver_bin_sha256") == outcomes[1].get("receiver_bin_sha256"),
             "reordered scene changed the native receiver ledger bits")
     for result in outcomes:

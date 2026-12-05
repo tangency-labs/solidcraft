@@ -66,7 +66,7 @@ fn main() -> R<()> {
     };
     let faces = storage(&raw[8..split]);
     let input = storage(&raw[split..]);
-    let output_bytes = (48 * rays) as u64;
+    let output_bytes = (64 * rays) as u64;
     let bin_bytes = 16 * 16 * 16;
     let output = new(output_bytes, B::STORAGE | B::COPY_SRC);
     let bins = new(bin_bytes, B::STORAGE | B::COPY_SRC);

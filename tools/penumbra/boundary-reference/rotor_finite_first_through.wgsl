@@ -1,7 +1,7 @@
 // Qualification only; the runner prepends verbatim production declarations
 // and compensated shell, smooth interface and Beer routines.
 struct RotorRay { origin: vec4<f32>, direction: vec4<f32> };
-struct RotorRecord { path: vec4<f32>, landing: vec4<f32>, outgoing: vec4<f32> };
+struct RotorRecord { path: vec4<f32>, landing: vec4<f32>, outgoing: vec4<f32>, internal: vec4<f32> };
 struct RotorHit { t: f32, index: u32 };
 @group(0) @binding(0) var<storage, read> rotor_faces: array<Triangle>;
 @group(0) @binding(1) var<storage, read> rotor_rays: array<RotorRay>;
@@ -41,7 +41,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let d=input.direction.xyz;
     let receiver=horizon(o,d);
     let first=rotor_nearest(o,d,receiver,NONE);
-    var result=RotorRecord(vec4(0.0,-1.0,-1.0,0.0),vec4(0.0),vec4(0.0));
+    var result=RotorRecord(vec4(0.0,-1.0,-1.0,0.0),vec4(0.0),vec4(0.0),vec4(-1.0,0.0,0.0,0.0));
     if first.index==NONE {
         let light=at(o,d,receiver);
         result.landing=vec4(light,select(0.0,1.0,inside_screen(light)));
@@ -61,22 +61,48 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let no=normal(exit_face);
     result.path.z=f32(second.index);
     if dot(entry.direction,no)<=0.0 { rotor_results[id.x]=result;return; }
-    let exit=smooth_interface(entry.direction,-no,ROTOR_IOR,1.0,1.0);
+    var path_length=second.t;
+    var reflect_fraction=1.0;
+    var exit_face_index=second.index;
+    var inside_dir=entry.direction;
+    var exit_normal=no;
+    var outside=shell_precise_refine_origin(exit_face,inside.hi,entry.direction,second.t,
+        at(inside,entry.direction,second.t),inside.lo);
+    if ROTOR_REFLECT {
+        // Explicit forced reflection of the second interface, including TIR.
+        // Energy uses physical Fresnel; this is not a stochastic branch draw.
+        let turn=smooth_interface(entry.direction,-no,ROTOR_IOR,1.0,0.0);
+        result.internal.z=turn.reflectance;
+        result.outgoing.w=second.t;
+        if turn.transmitted { rotor_results[id.x]=result;return; }
+        reflect_fraction=turn.reflectance;
+        let third=rotor_nearest(outside,turn.direction,horizon(outside,turn.direction),second.index);
+        if third.index==NONE { rotor_results[id.x]=result;return; }
+        result.internal=vec4(f32(third.index),third.t,reflect_fraction,0.0);
+        let final_face=rotor_faces[third.index];
+        exit_normal=normal(final_face);
+        if dot(turn.direction,exit_normal)<=0.0 { rotor_results[id.x]=result;return; }
+        path_length+=third.t;
+        exit_face_index=third.index;
+        inside_dir=turn.direction;
+        outside=shell_precise_refine_origin(final_face,outside.hi,inside_dir,third.t,
+            at(outside,inside_dir,third.t),outside.lo);
+    }
+    let exit=smooth_interface(inside_dir,-exit_normal,ROTOR_IOR,1.0,1.0);
     result.outgoing=vec4(exit.direction,second.t);
     result.path.x=3.0;
     if !exit.transmitted { rotor_results[id.x]=result;return; }
-    let outside=shell_precise_refine_origin(exit_face,inside.hi,entry.direction,second.t,at(inside,entry.direction,second.t),inside.lo);
     result.path.x=4.0;
     let end=horizon(outside,exit.direction);
     if end>=1e20 { rotor_results[id.x]=result;return; }
-    let next=rotor_nearest(outside,exit.direction,end,second.index);
+    let next=rotor_nearest(outside,exit.direction,end,exit_face_index);
     if next.index!=NONE { result.path.x=6.0;rotor_results[id.x]=result;return; }
     let landing=at(outside,exit.direction,end);
     if inside_screen(landing) {
         result.path.x=5.0;
         // A photon-flux branch weight has no radiance eta^2 factor.
-        let flux=(1.0-entry.reflectance)*(1.0-exit.reflectance)*
-            homogeneous_attenuation(vec3(ROTOR_SIGMA),second.t).x;
+        let flux=(1.0-entry.reflectance)*reflect_fraction*(1.0-exit.reflectance)*
+            homogeneous_attenuation(vec3(ROTOR_SIGMA),path_length).x;
         result.landing=vec4(landing,flux);
     }
     rotor_results[id.x]=result;

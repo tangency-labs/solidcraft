@@ -1,8 +1,9 @@
 """Small controls for native rotor receiver receipt checks."""
 import math
+from fractions import Fraction as Q
 import unittest
 
-from run_rotor_finite_first_through import BIN_SIDE, cell, compare_bins
+from run_rotor_finite_first_through import BIN_SIDE, cell, compare_bins, oracle, pack
 
 
 class DepositTests(unittest.TestCase):
@@ -38,3 +39,29 @@ class DepositTests(unittest.TestCase):
         for point in [(16.,2.,0.), (0.,2.,16.), (-.001,2.,0.)]:
             with self.assertRaisesRegex(ValueError, "outside"):
                 cell(point,cfg)
+
+    def test_reflected_branch_can_qualify_an_exactly_empty_forward_screen(self):
+        zeros = [(0.,0.,0.,0.)] * BIN_SIDE**2
+        got = compare_bins(zeros,zeros,reflected=True)
+        self.assertEqual(got["native_single_reflection_w_per_w"],[0.,0.])
+        altered = list(zeros)
+        # Much smaller than the global flux tolerance is still false light.
+        altered[21] = (1e-9,0.,0.,0.)
+        with self.assertRaisesRegex(ValueError,"empty source bin"):
+            compare_bins(zeros,altered,reflected=True)
+
+    def test_analytic_slab_retains_internal_reflection_without_forward_flux(self):
+        front = ((-2,-2,-2),(2,-2,-2),(-2,-2,2))
+        rear = tuple((x,-1,z) for x,_,z in front[::-1])
+        cfg = {"screen_y":1.,"screen_box":[-3.,3.,-3.,3.],"ior":1.5,"sigma":0.125}
+        _, model, _ = pack([front,rear],cfg["ior"])
+        sample = ((-.25,-4.,-.25),(0.,1.,0.),1.)
+        straight = oracle(model,sample,cfg)
+        reflected = oracle(model,sample,cfg,reflected=True)
+        f = ((1-1.5)/(1+1.5))**2
+        self.assertEqual(straight[0],5)
+        self.assertEqual(straight[4],(Q(-1,4),1,Q(-1,4)))
+        self.assertAlmostEqual(straight[5],(1-f)**2*math.exp(-0.125),places=14)
+        self.assertEqual((reflected[0],reflected[5],reflected[6]),(4,0.,(0.,-1.,0.)))
+        self.assertEqual(reflected[-1][:2],(0,1.))  # next real boundary is the entry face.
+        self.assertAlmostEqual(reflected[-1][2],f,places=14)

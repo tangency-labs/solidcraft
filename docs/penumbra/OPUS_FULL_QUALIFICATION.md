@@ -1028,3 +1028,19 @@ This verifies a native deposit primitive on a bounded test, not a render.
 It is intentionally not the multiply scattered caustic, a native
 `Run` image input, or a full Opus scene pass. The original source asset
 and finite source/receiver fixture are not distributed here.
+
+### One real interior reflection: finite receiver exclusion
+
+The same bounded rotor probe now follows a single interior Fresnel
+reflection, including TIR, to a separately verified third interface.
+It includes Beer attenuation over both internal segments. The exact
+CPU oracle and both native Vulkan adapters agreed in both mesh
+packing orders. Of 256 rays, 20 missed the rotor, 233 reflected and
+exited toward the source, and three exited without landing on the
+forward screen. The forward first-reflection ledger was exactly zero
+on both backends. In the first-through control the 232 prior receiver
+arrivals remain unchanged.
+
+This is strong evidence against spurious forward energy in this setup,
+not a positive forward multi-reflection caustic. The present diagnostic
+does not add a generic branch sampler or enable this path in Final.
