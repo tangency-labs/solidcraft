@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.browser_follows_view": "Follow 3D selection",
+    "prefs.browser_follows_view_note": "Picking in the 3D view opens the Browser down to the selected body or component and marks the rows above it and under the pointer. Off: only Find in Browser opens them, so a large assembly's placements are not walked on every pick or edit."
+  },
+  "ar": {
+    "prefs.browser_follows_view": "متابعة التحديد ثلاثي الأبعاد",
+    "prefs.browser_follows_view_note": "يؤدي الاختيار في العرض ثلاثي الأبعاد إلى فتح المستعرض وصولًا إلى الجسم أو المكوّن المحدد وتمييز الصفوف فوقه وتحت المؤشر. عند إيقافه، يفتحها «البحث في المستعرض» فقط."
+  },
+  "de": {
+    "prefs.browser_follows_view": "3D-Auswahl folgen",
+    "prefs.browser_follows_view_note": "Eine Auswahl in der 3D-Ansicht öffnet den Browser bis zum gewählten Körper oder zur Komponente und markiert die Zeilen darüber sowie unter dem Zeiger. Aus: Nur „Im Browser suchen“ öffnet sie, sodass große Baugruppen nicht bei jeder Auswahl durchlaufen werden."
+  },
+  "fr": {
+    "prefs.browser_follows_view": "Suivre la sélection 3D",
+    "prefs.browser_follows_view_note": "Une sélection dans la vue 3D déplie le navigateur jusqu'au corps ou composant sélectionné et met en évidence les lignes au-dessus et sous le pointeur. Désactivé : seul Trouver dans le navigateur les ouvre, afin de ne pas parcourir les placements d'un grand assemblage à chaque sélection."
+  },
+  "he": {
+    "prefs.browser_follows_view": "מעקב אחר בחירה בתלת־ממד",
+    "prefs.browser_follows_view_note": "בחירה בתצוגה התלת־ממדית פותחת את עץ התכן עד לגוף או לרכיב שנבחרו ומסמנת את השורות מעליהם ומתחת למצביע. כשהאפשרות כבויה, רק «איתור בעץ התכן» פותח אותן."
+  },
+  "ja": {
+    "prefs.browser_follows_view": "3D 選択に追従",
+    "prefs.browser_follows_view_note": "3D ビューで選択するとブラウザーが選択したボディまたはコンポーネントまで展開され、その上位行とポインター下の行が強調表示されます。オフの場合は「ブラウザーで検索」のみが開きます。"
+  },
+  "vi": {
+    "prefs.browser_follows_view": "Theo vùng chọn 3D",
+    "prefs.browser_follows_view_note": "Chọn trong khung nhìn 3D sẽ mở trình duyệt tới thân hoặc thành phần được chọn và đánh dấu các hàng phía trên cũng như dưới con trỏ. Khi tắt, chỉ «Tìm trong trình duyệt» mới mở chúng."
+  },
+  "zh": {
+    "prefs.browser_follows_view": "跟随 3D 选择",
+    "prefs.browser_follows_view_note": "在 3D 视图中选取时会在浏览器中展开到所选实体或组件，并标记其上方及指针下的行。关闭后仅“在浏览器中查找”会展开这些行。"
+  }
+}

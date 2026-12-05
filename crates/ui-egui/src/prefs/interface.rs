@@ -685,6 +685,13 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         key: "browser_rows_start_closed",
                         value: |p| &mut p.browser_rows_start_closed,
                     },
+                    // Follow 3D viewport selection in the Browser independently of initial row fold state (#25420).
+                    Check {
+                        label: msg!("prefs.browser_follows_view"),
+                        help: msg!("prefs.browser_follows_view_note"),
+                        key: "browser_follows_view",
+                        value: |p| &mut p.browser_follows_view,
+                    },
                     Check {
                         label: msg!("prefs.browser_eye_left"),
                         help: msg!("prefs.browser_eye_left_note"),
