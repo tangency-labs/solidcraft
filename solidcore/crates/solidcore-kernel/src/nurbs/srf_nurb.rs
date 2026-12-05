@@ -2662,6 +2662,64 @@ mod tests {
         Surface::new(net, p, q, knots(p, n), knots(q, m)).unwrap()
     }
 
+    /// Scratch width four holds cubic basis functions; it does not request
+    /// fourth derivatives. Count the actual rational recurrence outputs.
+    #[test]
+    fn rational_basis_requested_order_counts() {
+        let s = spline(3, 3, 5, 5, true);
+        let (_, _, su, sv) = s.array_sizes();
+        for order in 0..=2 {
+            let mut du: Derivatives<4> = [[0.0; 4]; MAX_DERIVATIVE + 1];
+            let mut dv: Derivatives<4> = [[0.0; 4]; MAX_DERIVATIVE + 1];
+            let ku = univariate_derivs::<4>(
+                s.u_knots(),
+                su,
+                3,
+                0.37,
+                Side::Left,
+                order as isize,
+                &mut du,
+                "test",
+            )
+            .unwrap();
+            let kv = univariate_derivs::<4>(
+                s.v_knots(),
+                sv,
+                3,
+                0.61,
+                Side::Left,
+                order as isize,
+                &mut dv,
+                "test",
+            )
+            .unwrap();
+            let mut counts = [[0; 3]; 3];
+            s.rational_basis_derivs::<4>(
+                ku,
+                kv,
+                &du,
+                &dv,
+                true,
+                order,
+                order,
+                |k, l, _, _, _| {
+                    counts[k][l] += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            for (k, row) in counts.iter().enumerate() {
+                for (l, &count) in row.iter().enumerate() {
+                    // Four nonzero basis functions in each parameter direction.
+                    assert_eq!(count, if k + l <= order { 16 } else { 0 });
+                }
+            }
+            let count: usize = counts.iter().flatten().sum();
+            assert_eq!(count, 16 * (order + 1) * (order + 2) / 2);
+            eprintln!("requested order={order}, rational recurrence outputs={count}");
+        }
+    }
+
     #[test]
     fn first_derivs_into_matches_derivs_bit_for_bit() {
         let surfaces = [
