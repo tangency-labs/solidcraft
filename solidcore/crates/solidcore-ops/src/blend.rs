@@ -1837,7 +1837,9 @@ fn overflow_first(
         // trace alone has no section where it runs on into unblended sides) is not classified:
         // it goes as the first call, which blended it with the others, found it
         let mut unclassified = false;
-        match pass(k, b, alone, &mut stopped)? {
+        let classification =
+            b.with_rollback_untouched(|probe| pass(k, probe, alone, &mut stopped), |_| false)?;
+        match classification {
             Err(Refused::Error(Error::BlendFailed { class, .. }))
                 if stopped.overflow.is_none() && !class.is_refusal() =>
             {
