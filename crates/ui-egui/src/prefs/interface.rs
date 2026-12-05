@@ -697,6 +697,13 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         key: "browser_body_features",
                         value: |p| &mut p.browser_body_features,
                     },
+                    // A body renamed to a taken name is numbered (#25147).
+                    Check {
+                        label: msg!("prefs.browser_number_body_names"),
+                        help: msg!("prefs.browser_number_body_names_note"),
+                        key: "browser_number_body_names",
+                        value: |p| &mut p.browser_number_body_names,
+                    },
                 ],
             );
         });
