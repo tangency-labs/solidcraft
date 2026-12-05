@@ -1056,7 +1056,9 @@ fn live_display_resolve_matches_cpu_presentation_within_one_code() {
         let resolve = display_resolve::Resolve::new(&executor.context, width * height, &source).unwrap();
         let rgba = resolve.run(&task, &parameters).unwrap();
         let linear: Vec<[f32; 4]> = film
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .map(|pixel| std::array::from_fn(|i| f32::from_le_bytes(pixel[i * 4..i * 4 + 4].try_into().unwrap()) / samples as f32))
             .collect();
         let expected = cpu_display(&task, &linear);
