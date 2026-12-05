@@ -2753,6 +2753,32 @@ mod tests {
         }
     }
 
+    /// The drawing settings panel's Tangent edges row shows the drawing's choice, and Show sets it for
+    /// every view that doesn't choose, as one undo step.
+    #[test]
+    fn the_settings_panel_sets_the_drawings_tangent_edges() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing_view::TangentEdges;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 1600}));
+        h.app.run("solid.box", json!({"length": 60, "width": 35, "height": 12})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.drawing_workspace.settings_open = true;
+        h.frames(4);
+        let edges = |h: &Harness| h.app.session.drawing("test").map(|d| d.tangent_edges).ok().flatten();
+        assert_eq!(edges(&h), None, "a new drawing from a built-in hasn't chosen");
+        let steps = h.app.session.undo.len();
+        h.step(&json!({"click": {"handle": "drawing:settings:tangent:show"}})).unwrap();
+        h.frames(2);
+        assert_eq!(edges(&h), Some(TangentEdges::Show));
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        h.step(&json!({"click": {"handle": "drawing:settings:tangent:hide"}})).unwrap();
+        h.frames(2);
+        assert_eq!(edges(&h), Some(TangentEdges::Hide));
+    }
+
     /// A template asked for as .json goes beside it as .scdwg, and the status line says so.
     #[test]
     fn a_json_template_name_is_saved_as_scdwg_and_says_so() {
