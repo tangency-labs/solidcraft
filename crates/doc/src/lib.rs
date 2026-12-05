@@ -167,6 +167,7 @@ pub use sheet_surface_features::{CornerJoinKind, CornerJoinParams, SheetEdgeName
 pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
+pub mod weld_build;
 pub mod weld_edge;
 pub mod weld_fillet;
 pub mod weld_fillet_apart;

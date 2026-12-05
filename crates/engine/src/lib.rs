@@ -3668,7 +3668,7 @@ impl Session {
     }
 
     /// Only persistent render intent, part properties, appearances, the browser's groups, drawings
-    /// or cable routes changed. Never evaluate or clear a stale model here.
+    /// sketches' own colours or cable routes changed. Never evaluate or clear a stale model here.
     fn render_only_change(&self, before: &Snapshot) -> bool {
         self.active_sketch == before.active_sketch
             && self.sketching_view == before.sketching_view
@@ -3680,6 +3680,7 @@ impl Session {
                 || self.doc.differs_only_in_appearance(&before.doc)
                 || self.doc.differs_only_in_browser(&before.doc)
                 || self.doc.differs_only_in_drawings(&before.doc)
+                || self.doc.differs_only_in_sketch_colors(&before.doc)
                 || self.cable_routes_only_change(&before.doc))
     }
 
