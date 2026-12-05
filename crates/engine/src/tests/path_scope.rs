@@ -94,3 +94,36 @@ fn a_designs_font_file_stays_inside_the_agents_folders() {
     });
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// An installed font is the agent's to read by its family name, so it is by its file too: a design
+/// built by the user that names an installed font file rebuilds in that font for an agent, not in
+/// the built-in font. Skipped where no font is installed.
+#[test]
+fn an_installed_font_file_is_read_for_an_agent() {
+    let installed = solidcraft_sketch::font_dirs().into_iter().find_map(|dir| {
+        let files = if dir.is_file() { vec![dir] } else { std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect() };
+        files.into_iter().find(|p| {
+            let name = p.to_string_lossy().to_ascii_lowercase();
+            (name.ends_with(".ttf") || name.ends_with(".otf")) && solidcraft_sketch::font_data(Some(&p.to_string_lossy())).is_ok()
+        })
+    });
+    let Some(font) = installed else { return };
+    let base = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-installed-font-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    s.execute("sketch.text", &json!({"text": "A", "at": [0, 0], "font": font.to_string_lossy()})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let design = base.join("text.solidcraft");
+    std::fs::write(&design, solidcraft_io::write_design(&s.doc).unwrap()).unwrap();
+    let warnings = |s: &Session| s.model.results.iter().filter_map(|r| r.warning.clone()).collect::<Vec<_>>().join("; ");
+    scoped(Some(PathScope::new([base.clone()])), || {
+        s.execute("doc.open", &json!({"path": design.to_string_lossy()})).unwrap();
+        assert!(warnings(&s).is_empty(), "{}: {}", font.display(), warnings(&s));
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.text", &json!({"text": "B", "at": [0, 0], "font": font.to_string_lossy()})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+    });
+    let _ = std::fs::remove_dir_all(&base);
+}
