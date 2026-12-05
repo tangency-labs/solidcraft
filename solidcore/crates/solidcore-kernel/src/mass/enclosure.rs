@@ -4005,16 +4005,16 @@ impl<'a> Work<'a> {
     ) -> Result<Ivl> {
         let fg = self.faces.get(face).ok_or_else(|| defect(NO_ENTRY))?;
         if self.definition(face).is_some() {
-            let at = |l: f64, c: usize| {
-                Ivl::from(a[c]) + Ivl::from(l) * (Ivl::from(z[c]) - Ivl::from(a[c]))
-            };
-            let over = |l0: f64, l1: f64, c: usize| {
-                let (p, q) = (at(l0, c), at(l1, c));
+            // one coordinate of the segment over `[l0, l1]` of its `[0, 1]`, from `a0` to `z0`
+            let over = |l0: f64, l1: f64, a0: f64, z0: f64| {
+                let at = |l: f64| Ivl::from(a0) + Ivl::from(l) * (Ivl::from(z0) - Ivl::from(a0));
+                let (p, q) = (at(l0), at(l1));
                 Ivl::new(p.lo.min(q.lo), p.hi.max(q.hi))
             };
+            let ([au, av], [zu, zv]) = (a, z);
             return self
                 .cut_sum(0.0, 1.0, true, |l0, l1| {
-                    let (u, v) = (over(l0, l1, 0), over(l0, l1, 1));
+                    let (u, v) = (over(l0, l1, au, zu), over(l0, l1, av, zv));
                     Ok(self.partials_over_lk1(face, u, v)?.map(|[_, su, sv]| {
                         Ivl::from(mag3([su.x, su.y, su.z])) * Ivl::from(width(u))
                             + Ivl::from(mag3([sv.x, sv.y, sv.z])) * Ivl::from(width(v))
