@@ -2641,11 +2641,14 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     if app.docs.count() == 1 && active_is_blank(app) {
         return Err("no open design to close".into());
     }
-    if tab_assistant_busy(app, app.docs.active) {
-        return Err("an assistant is working on this tab; stop it before document.close".into());
-    }
     if dirty(app, app.docs.active) {
         return Err("the design has unsaved changes; save it before document.close".into());
+    }
+    // Agents act for the user and may close any tab, including one whose assistant is busy: the
+    // busy-tab question is for people clicking the tab's ×, so `document.close` answers it here.
+    if tab_assistant_busy(app, app.docs.active) {
+        let tab = tab_id_mut(app, app.docs.active);
+        app.docs.busy_close_confirmed = Some(tab);
     }
     let closed = app.session.document_id.clone();
     close(app, app.docs.active, false);
@@ -8541,6 +8544,27 @@ mod tests {
         b.docs.closing_busy = None;
         b.agent_chat.following_document = true;
         assert!(!tab_assistant_busy(&b, 0));
+    }
+
+    #[test]
+    fn document_close_closes_a_tab_whose_assistant_is_busy_while_the_tab_x_still_asks() {
+        let mut a = app();
+        a.preferences.agent_shared_session = false;
+        a.agent_chat.start_test_turn(&a.session, None);
+        open_tab(&mut a, Session::default()).unwrap();
+        switch(&mut a, 0);
+        assert!(tab_assistant_busy(&a, 0));
+
+        // Clicking the busy tab's × still asks first.
+        close(&mut a, 0, false);
+        assert_eq!(a.docs.closing_busy, Some(0));
+        assert_eq!(a.docs.count(), 2);
+        a.docs.closing_busy = None;
+
+        // `document.close` (agents) closes it without the question.
+        close_clean(&mut a, &json!({})).unwrap();
+        assert_eq!(a.docs.count(), 1);
+        assert!(a.docs.closing_busy.is_none() && a.docs.busy_close_confirmed.is_none());
     }
 
     #[test]
