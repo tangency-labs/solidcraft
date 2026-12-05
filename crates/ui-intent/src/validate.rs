@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{ActionSetPurpose, Arg, Availability, Cardinality, Node, NodeId, NodeKind, Text, ValueData, ValueNode, ValueType};
+use crate::{ActionSetPurpose, Arg, Availability, Cardinality, ModuleId, Node, NodeId, NodeKind, RowWindow, Text, ValueData, ValueNode, ValueType};
 
 /// Maximum number of node-to-node edges from the root of a snapshot.
 pub const MAX_DEPTH: usize = 64;
@@ -12,6 +12,10 @@ pub const MAX_DEPTH: usize = 64;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, Error)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ValidationError {
+    #[error("module {module} described root {node}")]
+    InvalidModuleRoot { module: ModuleId, node: NodeId },
+    #[error("{node} is outside module {module}")]
+    OutsideModule { module: ModuleId, node: NodeId },
     #[error("node {node} exceeds maximum depth {MAX_DEPTH}")]
     MaxDepthExceeded { node: NodeId },
     #[error("expected an action at {node}")]
@@ -42,29 +46,43 @@ pub enum ValidationError {
 
 /// Check snapshot identities, content and nesting, stopping each branch at the depth limit.
 pub fn validate(root: &Node) -> Result<(), Vec<ValidationError>> {
+    validate_tree(root, None)
+}
+
+pub(crate) fn validate_tree(root: &Node, module: Option<&ModuleId>) -> Result<(), Vec<ValidationError>> {
+    validate_nodes(vec![(root, 0)], module, HashSet::new(), Vec::new())
+}
+
+pub(crate) fn validate_window(collection: &NodeId, window: &RowWindow, module: &ModuleId) -> Result<(), Vec<ValidationError>> {
+    let mut seen = HashSet::from([collection]);
     let mut errors = Vec::new();
-    let mut seen = HashSet::new();
-    let mut pending = vec![(root, 0)];
+    check_rows(window, Some(module), &mut seen, &mut errors);
+    let pending = window.rows.iter().flat_map(|row| row.badges.iter().chain(&row.actions)).map(|node| (node, 1)).collect();
+    validate_nodes(pending, Some(module), seen, errors)
+}
+
+fn validate_nodes<'a>(
+    mut pending: Vec<(&'a Node, usize)>,
+    module: Option<&ModuleId>,
+    mut seen: HashSet<&'a NodeId>,
+    mut errors: Vec<ValidationError>,
+) -> Result<(), Vec<ValidationError>> {
     while let Some((node, depth)) = pending.pop() {
         let id = &node.id;
         if depth > MAX_DEPTH {
             errors.push(ValidationError::MaxDepthExceeded { node: id.clone() });
             continue;
         }
-        check_id(id, &mut seen, &mut errors);
-        let children: &[Node] = match &node.kind {
-            NodeKind::Group { children, label, .. } => {
+        check_id(id, module, &mut seen, &mut errors);
+        match &node.kind {
+            NodeKind::Group { label, .. } => {
                 check_texts(id, label, &mut errors);
-                children
             }
-            NodeKind::FocusScope { children } | NodeKind::Feed { entries: children } => children,
-            NodeKind::Modal { title, children } | NodeKind::Menu { label: title, children, .. } => {
+            NodeKind::Modal { title, .. } | NodeKind::Menu { label: title, .. } => {
                 check_texts(id, [title], &mut errors);
-                children
             }
-            NodeKind::Notice { text, actions, .. } => {
+            NodeKind::Notice { text, .. } => {
                 check_texts(id, [text], &mut errors);
-                actions
             }
             NodeKind::ActionSet { purpose, children, label, .. } => {
                 check_texts(id, label, &mut errors);
@@ -73,13 +91,11 @@ pub fn validate(root: &Node) -> Result<(), Vec<ValidationError>> {
                 {
                     errors.push(ValidationError::MissingSplitDefault { node: id.clone(), default: default.clone() });
                 }
-                children
             }
             NodeKind::Canvas { kind, fallback, .. } => {
                 if matches!(&fallback.kind, NodeKind::Canvas { kind: other, .. } if other == kind) {
                     errors.push(ValidationError::SameCanvasFallback { node: id.clone() });
                 }
-                std::slice::from_ref(fallback.as_ref())
             }
             NodeKind::Collection(collection) => {
                 let window = &collection.window;
@@ -87,30 +103,20 @@ pub fn validate(root: &Node) -> Result<(), Vec<ValidationError>> {
                     errors.push(ValidationError::RowWindowOutOfBounds { node: id.clone() });
                 }
                 check_texts(id, collection.columns.iter().map(|column| &column.label), &mut errors);
-                for row in &window.rows {
-                    check_id(&row.id, &mut seen, &mut errors);
-                    check_texts(&row.id, std::iter::once(&row.label).chain(&row.cells).chain(disabled_reason(&row.availability)), &mut errors);
-                    check_actions(&row.id, &row.actions, &mut errors);
-                    pending.extend(row.badges.iter().chain(&row.actions).rev().map(|child| (child, depth + 1)));
-                }
+                check_rows(window, module, &mut seen, &mut errors);
                 check_actions(id, &collection.selection_actions, &mut errors);
-                &collection.selection_actions
             }
             NodeKind::Value(value) => {
                 check_value(id, value, &mut errors);
-                &[]
             }
             NodeKind::Text { text, .. } => {
                 check_texts(id, [text], &mut errors);
-                &[]
             }
             NodeKind::Readout { label, value } | NodeKind::StatusItem { label, value, .. } => {
                 check_texts(id, [label, value], &mut errors);
-                &[]
             }
             NodeKind::Action(action) => {
                 check_texts(id, std::iter::once(&action.label).chain(&action.help).chain(disabled_reason(&action.availability)), &mut errors);
-                &[]
             }
             NodeKind::Progress { label, fraction } => {
                 check_texts(id, [label], &mut errors);
@@ -121,17 +127,23 @@ pub fn validate(root: &Node) -> Result<(), Vec<ValidationError>> {
                         errors.push(ValidationError::ProgressOutOfRange { node: id.clone() });
                     }
                 }
-                &[]
             }
             NodeKind::Deferred { placeholder, .. } => {
                 check_texts(id, placeholder, &mut errors);
-                &[]
             }
-            NodeKind::Separator | NodeKind::Attention { .. } => &[],
-        };
-        pending.extend(children.iter().rev().map(|child| (child, depth + 1)));
+            NodeKind::Separator | NodeKind::Attention { .. } | NodeKind::FocusScope { .. } | NodeKind::Feed { .. } => {}
+        }
+        pending.extend(node.children().rev().map(|child| (child, depth + 1)));
     }
     if errors.is_empty() { Ok(()) } else { Err(errors) }
+}
+
+fn check_rows<'a>(window: &'a RowWindow, module: Option<&ModuleId>, seen: &mut HashSet<&'a NodeId>, errors: &mut Vec<ValidationError>) {
+    for row in &window.rows {
+        check_id(&row.id, module, seen, errors);
+        check_texts(&row.id, std::iter::once(&row.label).chain(&row.cells).chain(disabled_reason(&row.availability)), errors);
+        check_actions(&row.id, &row.actions, errors);
+    }
 }
 
 fn disabled_reason(availability: &Availability) -> Option<&Text> {
@@ -164,7 +176,12 @@ fn check_actions(owner: &NodeId, actions: &[Node], errors: &mut Vec<ValidationEr
     }
 }
 
-fn check_id<'a>(id: &'a NodeId, seen: &mut HashSet<&'a NodeId>, errors: &mut Vec<ValidationError>) {
+fn check_id<'a>(id: &'a NodeId, module: Option<&ModuleId>, seen: &mut HashSet<&'a NodeId>, errors: &mut Vec<ValidationError>) {
+    if let Some(module) = module
+        && id.first_segment() != module.as_str()
+    {
+        errors.push(ValidationError::OutsideModule { module: module.clone(), node: id.clone() });
+    }
     if !seen.insert(id) {
         errors.push(ValidationError::DuplicateId { id: id.clone() });
     }

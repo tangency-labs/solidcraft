@@ -41,6 +41,10 @@ impl NodeId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub(crate) fn first_segment(&self) -> &str {
+        self.0.split_once('/').map_or(self.as_str(), |(first, _)| first)
+    }
 }
 
 impl TryFrom<String> for NodeId {

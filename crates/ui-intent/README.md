@@ -24,3 +24,12 @@ thiserror and build for native and WebAssembly hosts.
 | Numeric validation | All floating-point values, including message arguments and numeric constraints, must be finite. Progress fractions must be in `0..=1`. |
 | `MAX_DEPTH` | Validation allows up to 64 node-to-node edges below the root, including canvas fallbacks. JSON decoding also enforces serde_json's recursion limit. |
 | `node_schema`, `intent_schema`, `effect_schema` | Generate JSON Schema for each wire form. |
+| `Module<Cx>`, `ModuleId`, `Role` | A module describes content, handles intents and supplies deferred nodes and row windows. Its root ID is its single-segment module ID. Every descendant and row shares that first segment. |
+| `IntentQueue`, `IntentSink`, `HostInstance` | Post from any producer. Each queue stamps posts with their host instance and a shared sequence number. Posting after the queue closes returns an error. |
+| `HostCaps`, `ActKind` | Describe input sources, hover, precision, text entry, available acts, dimensions and screen class. |
+| `Host`, `Frame`, `Described` | Present module snapshots, post intents and apply ordered effects. Each snapshot carries the module ID, role and instance epoch. |
+| `Runtime::register`, `Runtime::visible` | Register modules by ID and select the ones presented by the main host. Registration starts hidden. A replacement keeps the visibility selection and must supply a new epoch. |
+| `Runtime::frame`, `FrameReport` | Present, drain once and dispatch in order. Adjacent live sets for the same node and epoch collapse to the last preview. A handled batch gets one settle presentation. The report carries rejected intents, invalid descriptions, undo classes and the earliest requested wake-up. |
+| `Runtime::post` | Get a sink for the main host (instance zero). Use `IntentSink::for_host` to stamp another host's posts. |
+| `Runtime::describe_all`, `Runtime::fill`, `Runtime::rows` | Read all valid module snapshots regardless of visibility, resolve a module's deferred key or request a window from the module owning a collection. |
+| `TestHost` | Queue intents for the next presentation, inspect recorded frames and effects, or find a node by ID in the latest frame. |

@@ -66,6 +66,37 @@ pub struct Node {
     pub hints: Hints,
 }
 
+impl Node {
+    /// Includes actions, badges and canvas fallbacks alongside ordinary children.
+    pub(crate) fn children(&self) -> impl DoubleEndedIterator<Item = &Node> {
+        let mut rows = &[][..];
+        let children: &[Node] = match &self.kind {
+            NodeKind::Group { children, .. }
+            | NodeKind::FocusScope { children }
+            | NodeKind::Modal { children, .. }
+            | NodeKind::ActionSet { children, .. }
+            | NodeKind::Menu { children, .. } => children,
+            NodeKind::Feed { entries } => entries,
+            NodeKind::Notice { actions, .. } => actions,
+            NodeKind::Canvas { fallback, .. } => std::slice::from_ref(fallback.as_ref()),
+            NodeKind::Collection(collection) => {
+                rows = &collection.window.rows;
+                &collection.selection_actions
+            }
+            NodeKind::Text { .. }
+            | NodeKind::Readout { .. }
+            | NodeKind::Action(_)
+            | NodeKind::Separator
+            | NodeKind::Value(_)
+            | NodeKind::StatusItem { .. }
+            | NodeKind::Progress { .. }
+            | NodeKind::Attention { .. }
+            | NodeKind::Deferred { .. } => &[],
+        };
+        children.iter().chain(rows.iter().rev().flat_map(|row| row.badges.iter().chain(&row.actions)))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum NodeKind {
