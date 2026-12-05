@@ -479,8 +479,12 @@ impl OffsetExecutive {
     /// Not upstream (#26099): each edge [`Self::squeeze_edges_closed_at_points`] made that is
     /// still an open edge of a face once the gaps are closed is squeezed into its start,
     /// noted as closed with its face and the original face across it, as the gap search
-    /// notes the edges it squeezes. One left on a face that did not close to nothing is
-    /// refused by [`Self::closed_faces`] unless the face across closed.
+    /// notes the edges it squeezes; so is every other edge lying wholly at a point where an
+    /// edge closed, its two vertices and its curve's two ends within the gap tolerance of
+    /// it (an edge between two faces that keep their surfaces, mated across a sliver of its
+    /// curve between the two trim points there, which the gap search leaves as it meets its
+    /// neighbours). One left on a face that did not close to nothing is refused by
+    /// [`Self::closed_faces`] unless the face across closed.
     ///
     /// # Errors
     ///
@@ -494,42 +498,113 @@ impl OffsetExecutive {
         notifications: &mut OffsetNotifications<'_>,
         closed_edges: &mut Vec<(FaceId, Option<(EdgeId, FaceId)>)>,
     ) -> Result<()> {
-        for f in bp1::faces(b, None)? {
-            for e in face4::edges(b, f, None, false, None)? {
-                if !made.contains(&e) {
-                    continue;
+        let points: Vec<Point3> = self
+            .closed_edgeuses
+            .iter()
+            .filter(|(u, _)| !self.mated_edgeuses.contains(u))
+            .map(|(_, &p)| p)
+            .collect();
+        if points.is_empty() {
+            return Ok(());
+        }
+        // a squeeze can leave another edge of its face lying at the point: passes until none
+        // is left (each squeezes an edge out, so at most as many as the body has edges)
+        let passes = bp1::edges(b, None)?.len();
+        for _ in 0..passes {
+            let mut squeezed = false;
+            for f in bp1::faces(b, None)? {
+                for e in face4::edges(b, f, None, false, None)? {
+                    let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?)
+                    else {
+                        continue;
+                    };
+                    if s == t {
+                        continue;
+                    }
+                    if !made.contains(&e) {
+                        let tol = 10.0 * max2(b.edge(e)?.tolerance, self.approximation_tol_3d());
+                        let Some(curve) = edge::curve(b, e)? else {
+                            continue;
+                        };
+                        let ivl = edge::interval(b, e)?;
+                        let ends = [
+                            b.vertex(s)?.point,
+                            b.vertex(t)?.point,
+                            curve.evaluate_point(kernel, ivl.min())?,
+                            curve.evaluate_point(kernel, ivl.max())?,
+                        ];
+                        let at_a_point = points
+                            .iter()
+                            .any(|p| ends.iter().all(|x| x.distance(*p) <= tol));
+                        let first = ends[0];
+                        let tiny = ends.iter().all(|x| x.distance(first) <= tol);
+                        let beside_closed = closed_edges.iter().any(|&(g, _)| g == f)
+                            || self.across_a_closed_face(original, b, e, closed_edges)?;
+                        if !(at_a_point || (tiny && beside_closed)) {
+                            continue;
+                        }
+                    }
+                    let Some(u) = edge::edgeuses(b, e, None, None)?
+                        .into_iter()
+                        .find(|&u| eu::face(b, u).ok().flatten() == Some(f))
+                    else {
+                        continue;
+                    };
+                    let point = b.vertex(edgeuse_vertex(b, u)?)?.point;
+                    let tol = 10.0 * max2(b.edge(e)?.tolerance, self.approximation_tol_3d());
+                    squeezed |= self.squeeze_closed_edge(
+                        kernel,
+                        original,
+                        b,
+                        f,
+                        u,
+                        e,
+                        true,
+                        point,
+                        tol,
+                        notifications,
+                        closed_edges,
+                    )?;
                 }
-                let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?)
-                else {
-                    continue;
-                };
-                if s == t {
-                    continue;
-                }
-                let Some(u) = edge::edgeuses(b, e, None, None)?
-                    .into_iter()
-                    .find(|&u| eu::face(b, u).ok().flatten() == Some(f))
-                else {
-                    continue;
-                };
-                let point = b.vertex(edgeuse_vertex(b, u)?)?.point;
-                let tol = 10.0 * max2(b.edge(e)?.tolerance, self.approximation_tol_3d());
-                self.squeeze_closed_edge(
-                    kernel,
-                    original,
-                    b,
-                    f,
-                    u,
-                    e,
-                    true,
-                    point,
-                    tol,
-                    notifications,
-                    closed_edges,
-                )?;
+            }
+            if !squeezed {
+                break;
             }
         }
         Ok(())
+    }
+
+    /// Not upstream (#26099): whether offset edge `e` is the offset of an original edge whose
+    /// faces include the original face of an offset face with an edge noted closed in
+    /// `closed_edges` (the edge's twin on that face may have been squeezed there).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    fn across_a_closed_face(
+        &self,
+        original: &Brep,
+        b: &Brep,
+        e: EdgeId,
+        closed_edges: &[(FaceId, Option<(EdgeId, FaceId)>)],
+    ) -> Result<bool> {
+        let closed: Vec<FaceId> = closed_edges
+            .iter()
+            .filter_map(|&(g, _)| self.original_face(original, g))
+            .collect();
+        for u in edge::edgeuses(b, e, None, None)? {
+            for orig_u in self.edgeuse_to_edgeuses.firsts(u) {
+                let Some(orig_e) = eu::edge(original, orig_u)? else {
+                    continue;
+                };
+                for of in edge::faces(original, orig_e, None)? {
+                    if closed.contains(&of) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// The passes of [`OffsetExecutive::close_loop_gaps`] over the faces of `b`: each gap
