@@ -3975,8 +3975,12 @@ pub fn dismiss_if_browser_took(app: &mut SolveApp) {
     app.set_status(tr!(app, "ui.context_menu_browser_took").to_owned(), false);
 }
 
+fn radial_active(app: &SolveApp) -> bool {
+    app.menu.radial && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app)
+}
+
 fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
-    app.menu.radial = target == Target::Viewport && app.preferences.radial_context_menu;
+    app.menu.radial = target == Target::Viewport && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app);
     app.menu.target = target;
     app.menu.opener = None;
     app.menu.shown = false;
@@ -4162,7 +4166,7 @@ pub fn describe(app: &SolveApp) -> Value {
     let Some(at) = app.viewport.context_menu else {
         return json!({ "open": false, "pending": app.menu.pending.is_some() });
     };
-    let mut radial = if app.menu.radial { radial_items(app) } else { Vec::new() };
+    let mut radial = if radial_active(app) { radial_items(app) } else { Vec::new() };
     show_current_keys(app, &mut radial);
     let mut rows = items(app, &app.menu.target);
     show_current_keys(app, &mut rows);
@@ -4210,7 +4214,7 @@ pub fn entries(app: &SolveApp, target: &Target) -> Vec<Item> {
 pub fn pick(app: &mut SolveApp, key: &str) -> Result<Value, String> {
     let Some(at) = app.viewport.context_menu else { return Err("no menu is open".into()) };
     let target = app.menu.target.clone();
-    let mut all = if app.menu.radial { radial_items(app) } else { Vec::new() };
+    let mut all = if radial_active(app) { radial_items(app) } else { Vec::new() };
     all.extend(entries(app, &target));
     let item =
         all.into_iter().find(|i| !i.is_sep() && !i.is_heading() && (i.id == key || i.label == key)).ok_or_else(|| format!("no menu item `{key}`"))?;
@@ -4278,6 +4282,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 /// Draw the open menu in `ctx`'s window and act on its picks and on clicks outside it.
 fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(at) = app.viewport.context_menu else { return };
+    if !app.preferences.radial_context_menu || crate::mouse_gesture::active(app) {
+        app.menu.radial = false;
+    }
     let target = app.menu.target.clone();
     let mut list = items(app, &target);
     show_current_keys(app, &mut list);
@@ -5379,6 +5386,61 @@ mod tests {
             output.textures_delta.clear();
         }
         assert!(app.viewport.context_menu.is_none());
+    }
+
+    /// #25764: pressing a SpaceMouse Compact side button mapped to Fit/Home with radial menus
+    /// disabled must only run the mapped view action and never open a radial or context menu, even
+    /// if an emulated Secondary click arrives alongside it.
+    #[test]
+    fn spacemouse_side_button_with_radial_disabled_runs_action_without_opening_menu() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.look_at_anim = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.settle();
+        assert!(!h.app.preferences.radial_context_menu, "radial context menu stays off by default");
+
+        let device = "hid 256f:c635";
+        h.app.space_mouse.device = Some(device.into());
+        h.app.preferences.space_mouse_buttons.insert(
+            device.into(),
+            [(1, crate::space_mouse::ButtonJob::View("fit".into())), (2, crate::space_mouse::ButtonJob::View("home".into()))].into(),
+        );
+        let point = h.at(&json!({"world":[0,0,0]})).unwrap();
+        let pos = pos2(point[0] as f32, point[1] as f32);
+
+        for (mask, label) in [(0b01, "Button 1 Fit"), (0b10, "Button 2 Home")] {
+            h.app.cam.distance = 500.0;
+            let before = h.app.cam;
+            let now = h.ctx.input(|i| i.time) + 1.0;
+            let mut raw = egui::RawInput {
+                focused: true,
+                time: Some(now),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, modifiers: egui::Modifiers::NONE },
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: false, modifiers: egui::Modifiers::NONE },
+                ],
+                ..Default::default()
+            };
+            let seen = crate::space_mouse::Buttons {
+                device: Some(device.into()),
+                down: crate::space_mouse::ButtonSet::from_mask(mask),
+                taps: crate::space_mouse::ButtonSet::from_mask(mask),
+                ..Default::default()
+            };
+            crate::space_mouse::buttons_hook(&mut h.app, &h.ctx, seen, &mut raw);
+            h.frame_with(raw.events);
+            assert_ne!(h.app.cam, before, "{label} changed the camera");
+            assert!(h.app.viewport.context_menu.is_none(), "{label} must not open a context menu");
+            assert!(!h.app.menu.radial, "{label} must keep radial menu off");
+        }
+
+        // Even if `radial` was somehow latched while the preference is off, `open_target` / `describe` keep it off.
+        h.app.menu.radial = true;
+        open_for(&mut h.app, pos, Target::Viewport);
+        assert!(!h.app.menu.radial);
+        assert!(describe(&h.app)["radial"].as_array().unwrap().is_empty());
     }
 
     #[test]
