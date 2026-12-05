@@ -31,15 +31,74 @@ use crate::eval::SurfaceEval;
 use crate::math::det;
 use crate::math::Vec3;
 
+/// Polylines one after another: each point is joined to the next one of its run. A segment is
+/// named by the place of its first point. A boundary sampled densely is held once as points,
+/// not as pairs of points, nor once more per index over it.
+#[derive(Clone, Debug)]
+struct Runs<P> {
+    points: Vec<P>,
+    /// One past the last point of each run, ascending.
+    ends: Vec<usize>,
+}
+
+impl<P: Copy> Runs<P> {
+    fn new() -> Self {
+        Runs {
+            points: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+
+    /// Ends the run begun after the previous one (an empty run is none).
+    fn close_run(&mut self) {
+        if self.ends.last().copied().unwrap_or(0) < self.points.len() {
+            self.ends.push(self.points.len());
+        }
+    }
+
+    /// The segments in order, each with the place of its first point.
+    fn segments(&self) -> impl Iterator<Item = (usize, P, P)> + '_ {
+        let mut start = 0usize;
+        self.ends.iter().flat_map(move |&end| {
+            let run = self.points.get(start..end).unwrap_or_default();
+            let first = start;
+            start = end;
+            run.windows(2).enumerate().filter_map(move |(k, w)| {
+                Some((first + k, *w.first()?, *w.get(1)?))
+            })
+        })
+    }
+
+    /// The segment whose first point is at `j`.
+    fn segment(&self, j: usize) -> Option<(P, P)> {
+        Some((*self.points.get(j)?, *self.points.get(j.checked_add(1)?)?))
+    }
+
+    /// How many segments there are.
+    fn count(&self) -> usize {
+        self.points.len().saturating_sub(self.ends.len())
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.points.capacity() * std::mem::size_of::<P>()
+            + self.ends.capacity() * std::mem::size_of::<usize>()
+    }
+
+    fn shrink(&mut self) {
+        self.points.shrink_to_fit();
+        self.ends.shrink_to_fit();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Trim {
-    /// Unwrapped chart segments of all loops.
-    segs: Vec<([f64; 2], [f64; 2])>,
+    /// Unwrapped chart polylines of all loops, each closed at the lifted copy of its start.
+    uv: Runs<[f64; 2]>,
     period: [Option<f64>; 2],
     /// A point inside the face; `None` when the face covers its whole chart.
     inside: Option<[f64; 2]>,
-    /// 3D boundary chords, for distance-to-boundary margins.
-    pub chords: Vec<(Vec3, Vec3)>,
+    /// 3D boundary polylines, one per use of an edge, for distance-to-boundary margins.
+    space: Runs<Vec3>,
     /// Largest distance between an exact boundary curve and its chords.
     pub chord_error: f64,
     pub lo: Vec3,
@@ -48,7 +107,7 @@ pub(crate) struct Trim {
     pub unsupported: Option<&'static str>,
     /// Index for the two-leg parity path q -> (r.u, q.v) -> r.
     index: Option<Index>,
-    /// `chords` on a grid, for boundaries with many of them.
+    /// The 3D chords on a grid, for boundaries with many of them.
     grid: Option<ChordGrid>,
 }
 
@@ -60,18 +119,21 @@ struct ChordGrid {
     lo: Vec3,
     cell: f64,
     n: [usize; 3],
-    /// (cell, chord) pairs sorted by cell.
+    /// (cell, chord) pairs sorted by cell, a chord named by its first point.
     entries: Vec<(u32, u32)>,
 }
 
 impl ChordGrid {
-    fn new(chords: &[(Vec3, Vec3)], lo: Vec3, hi: Vec3) -> Option<ChordGrid> {
+    fn new(chords: &Runs<Vec3>, lo: Vec3, hi: Vec3) -> Option<ChordGrid> {
         // A few chords are checked faster one by one than through a grid.
-        if chords.len() < 64 || u32::try_from(chords.len()).is_err() {
+        if chords.count() < 64 || u32::try_from(chords.points.len()).is_err() {
             return None;
         }
         let ext = hi - lo;
-        let longest = chords.iter().map(|(a, b)| a.dist(*b)).fold(0., f64::max);
+        let longest = chords
+            .segments()
+            .map(|(_, a, b)| a.dist(b))
+            .fold(0., f64::max);
         let cell = longest
             .max(ext.len() / 256.)
             .max(ext.x.max(ext.y).max(ext.z) / 512.);
@@ -86,8 +148,11 @@ impl ChordGrid {
             n,
             entries: Vec::new(),
         };
-        for (i, (a, b)) in (0u32..).zip(chords) {
-            let (c0, c1) = (grid.cell_of(a.min(*b)), grid.cell_of(a.max(*b)));
+        for (j, a, b) in chords.segments() {
+            let Ok(i) = u32::try_from(j) else {
+                continue;
+            };
+            let (c0, c1) = (grid.cell_of(a.min(b)), grid.cell_of(a.max(b)));
             for x in c0[0]..=c1[0] {
                 for y in c0[1]..=c1[1] {
                     for z in c0[2]..=c1[2] {
@@ -97,6 +162,7 @@ impl ChordGrid {
             }
         }
         grid.entries.sort_unstable();
+        grid.entries.shrink_to_fit();
         Some(grid)
     }
 
@@ -118,7 +184,7 @@ impl ChordGrid {
 
     /// Whether a chord touching a cell of the box `p` +- `tol` is within `tol` of `p`; `None`
     /// when that box covers too many cells to be worth it.
-    fn near(&self, chords: &[(Vec3, Vec3)], p: Vec3, tol: f64) -> Option<bool> {
+    fn near(&self, chords: &Runs<Vec3>, p: Vec3, tol: f64) -> Option<bool> {
         // A little wider than `tol`, so rounding in the distance cannot pick a chord whose
         // nearest point lies in a cell left out.
         let w = tol * (1. + 1e-6);
@@ -144,14 +210,14 @@ impl ChordGrid {
                         .iter()
                         .take_while(|e| e.0 == k)
                         .any(|(_, i)| {
-                            chords.get(*i as usize).is_some_and(|(a, b)| {
+                            chords.segment(*i as usize).is_some_and(|(a, b)| {
                                 p.x >= a.x.min(b.x) - w
                                     && p.x <= a.x.max(b.x) + w
                                     && p.y >= a.y.min(b.y) - w
                                     && p.y <= a.y.max(b.y) + w
                                     && p.z >= a.z.min(b.z) - w
                                     && p.z <= a.z.max(b.z) + w
-                                    && p.dist_to_segment(*a, *b) <= tol
+                                    && p.dist_to_segment(a, b) <= tol
                             })
                         });
                     if close {
@@ -165,63 +231,97 @@ impl ChordGrid {
 }
 
 /// The sorted crossings of the vertical line u = r.u, and v-buckets of the non-horizontal
-/// segments shifted across periods near the inside point.
+/// segments shifted across periods near the inside point. A shifted segment is named by its
+/// segment and its shift ([`code`]), not copied: its ends are shifted again where it is read,
+/// by the same sums, so it is the same segment to the bit.
 #[derive(Clone, Debug)]
 struct Index {
-    non_horizontal: Vec<([f64; 2], [f64; 2])>,
+    /// The shifts `[du, dv]` across periods, u's outer.
+    shifts: Vec<[f64; 2]>,
     vcross: Vec<f64>,
-    buckets: Vec<Vec<u32>>,
+    /// Where each bucket's entries start in `entries`, and where the last one ends.
+    starts: Vec<usize>,
+    /// The buckets one after another, each in the order the segments were shifted.
+    entries: Vec<u64>,
     v0: f64,
     v1: f64,
     dv: f64,
+}
+
+/// Bits of an index entry that hold the shift: at most 17 shifts a direction, 289 in all.
+const SHIFT_BITS: u32 = 16;
+
+/// An index entry: the segment whose first point is at `j`, under shift `s`.
+fn code(j: usize, s: usize) -> Option<u64> {
+    let s = u64::try_from(s).ok().filter(|s| *s < 1 << SHIFT_BITS)?;
+    u64::try_from(j)
+        .ok()
+        .and_then(|j| j.checked_mul(1 << SHIFT_BITS))
+        .map(|j| j | s)
+}
+
+/// The segment and the shift of an index entry.
+fn decode(e: u64) -> Option<(usize, usize)> {
+    Some((
+        usize::try_from(e >> SHIFT_BITS).ok()?,
+        usize::try_from(e & ((1 << SHIFT_BITS) - 1)).ok()?,
+    ))
 }
 
 fn spans(x: f64, a: f64, b: f64) -> bool {
     (a <= x && x < b) || (b <= x && x < a)
 }
 
-fn index(segs: &[([f64; 2], [f64; 2])], period: [Option<f64>; 2], r: [f64; 2]) -> Index {
+/// `None` only past [`code`]'s range, more segments than memory can hold.
+fn index(segs: &Runs<[f64; 2]>, period: [Option<f64>; 2], r: [f64; 2]) -> Option<Index> {
     let shifts = |k: usize| -> Vec<f64> {
         let Some(p) = super::vec::at(period, k) else {
             return vec![0.];
         };
-        let (lo, hi) = segs.iter().fold((f64::MAX, f64::MIN), |(lo, hi), (a, b)| {
-            (
-                lo.min(super::vec::at(*a, k)).min(super::vec::at(*b, k)),
-                hi.max(super::vec::at(*a, k)).max(super::vec::at(*b, k)),
-            )
-        });
+        let (lo, hi) = segs
+            .segments()
+            .fold((f64::MAX, f64::MIN), |(lo, hi), (_, a, b)| {
+                (
+                    lo.min(super::vec::at(a, k)).min(super::vec::at(b, k)),
+                    hi.max(super::vec::at(a, k)).max(super::vec::at(b, k)),
+                )
+            });
         let k0 = ((super::vec::at(r, k) - p - hi) / p).floor() as i64;
         let k1 = ((super::vec::at(r, k) + p - lo) / p).ceil() as i64;
         (k0.max(-8)..=k1.min(8)).map(|i| i as f64 * p).collect()
     };
-    let mut vcross = Vec::new();
-    let mut non_horizontal = Vec::new();
-    let (mut v0, mut v1, mut span_sum) = (f64::MAX, f64::MIN, 0.0f64);
     let v_shifts = shifts(1);
-    for dx in shifts(0) {
-        for &dy in &v_shifts {
-            for (a, b) in segs {
-                let a = [a[0] + dx, a[1] + dy];
-                let b = [b[0] + dx, b[1] + dy];
-                if spans(r[0], a[0], b[0]) {
-                    vcross.push(a[1] + (b[1] - a[1]) * (r[0] - a[0]) / (b[0] - a[0]));
-                }
-                // Horizontal rims still cross the vertical leg. Keep only their crossings,
-                // since they cannot cross the horizontal leg or appear in a v-bucket.
-                if a[1] != b[1] {
-                    v0 = v0.min(a[1]).min(b[1]);
-                    v1 = v1.max(a[1]).max(b[1]);
-                    span_sum += (b[1] - a[1]).abs();
-                    non_horizontal.push((a, b));
-                }
-            }
+    let shifts: Vec<[f64; 2]> = shifts(0)
+        .into_iter()
+        .flat_map(|dx| v_shifts.iter().map(move |dy| [dx, *dy]))
+        .collect();
+    // Every segment under every shift, in the order the buckets list them.
+    let shifted = || {
+        shifts.iter().enumerate().flat_map(|(s, [dx, dy])| {
+            segs.segments().map(move |(j, a, b)| {
+                (j, s, [a[0] + dx, a[1] + dy], [b[0] + dx, b[1] + dy])
+            })
+        })
+    };
+    let mut vcross = Vec::new();
+    let (mut v0, mut v1, mut span_sum, mut non_horiz) = (f64::MAX, f64::MIN, 0.0f64, 0usize);
+    for (_, _, a, b) in shifted() {
+        if spans(r[0], a[0], b[0]) {
+            vcross.push(a[1] + (b[1] - a[1]) * (r[0] - a[0]) / (b[0] - a[0]));
+        }
+        // Horizontal rims still cross the vertical leg. Keep only their crossings,
+        // since they cannot cross the horizontal leg or appear in a v-bucket.
+        if a[1] != b[1] {
+            v0 = v0.min(a[1]).min(b[1]);
+            v1 = v1.max(a[1]).max(b[1]);
+            span_sum += (b[1] - a[1]).abs();
+            non_horiz += 1;
         }
     }
     vcross.sort_by(f64::total_cmp);
-    let non_horiz = non_horizontal.len();
-    let (buckets, v0, v1, dv) = if non_horiz == 0 || !(v0 < v1) {
-        (Vec::new(), 0., 0., 1.)
+    vcross.shrink_to_fit();
+    let (starts, entries, v0, v1, dv) = if non_horiz == 0 || !(v0 < v1) {
+        (Vec::new(), Vec::new(), 0., 0., 1.)
     } else {
         // Choose bucket width near the mean vertical segment span so total bucket entries stay
         // O(non_horiz) while keeping per-bucket scans small on dense circular boundaries.
@@ -234,24 +334,54 @@ fn index(segs: &[([f64; 2], [f64; 2])], period: [Option<f64>; 2], r: [f64; 2]) -
         let min_n = ((non_horiz as f64).sqrt().ceil() as usize).max(1);
         let n = by_span.max(min_n).min(non_horiz).clamp(1, 4096);
         let dv = ((v1 - v0) / n as f64).max(1e-300);
-        let mut buckets = vec![Vec::new(); n];
-        for (i, (a, b)) in non_horizontal.iter().enumerate() {
-            let k0 = (((a[1].min(b[1]) - v0) / dv).floor().max(0.) as usize).min(n - 1);
-            let k1 = (((a[1].max(b[1]) - v0) / dv).floor().max(0.) as usize).min(n - 1);
-            for bucket in buckets.iter_mut().take(k1 + 1).skip(k0) {
-                bucket.push(i as u32);
+        // The buckets a non-horizontal segment lies in, first and last.
+        let range = |a: [f64; 2], b: [f64; 2]| {
+            (a[1] != b[1]).then(|| {
+                let k0 = (((a[1].min(b[1]) - v0) / dv).floor().max(0.) as usize).min(n - 1);
+                let k1 = (((a[1].max(b[1]) - v0) / dv).floor().max(0.) as usize).min(n - 1);
+                (k0, k1)
+            })
+        };
+        // Counted first, then filled: each bucket takes exactly its own room. `starts[k + 1]`
+        // first counts bucket k's entries, then sums them into where bucket k ends.
+        let mut starts = vec![0usize; n + 1];
+        for (_, _, a, b) in shifted() {
+            if let Some((k0, k1)) = range(a, b) {
+                for c in starts.iter_mut().take(k1 + 2).skip(k0 + 1) {
+                    *c = c.saturating_add(1);
+                }
             }
         }
-        (buckets, v0, v1, dv)
+        let mut total = 0usize;
+        for c in starts.iter_mut() {
+            total = total.saturating_add(*c);
+            *c = total;
+        }
+        let mut next = starts.clone();
+        let mut entries = vec![0u64; total];
+        for (j, s, a, b) in shifted() {
+            let Some((k0, k1)) = range(a, b) else {
+                continue;
+            };
+            let e = code(j, s)?;
+            for at in next.iter_mut().take(k1 + 1).skip(k0) {
+                if let Some(slot) = entries.get_mut(*at) {
+                    *slot = e;
+                }
+                *at = at.saturating_add(1);
+            }
+        }
+        (starts, entries, v0, v1, dv)
     };
-    Index {
-        non_horizontal,
+    Some(Index {
+        shifts,
         vcross,
-        buckets,
+        starts,
+        entries,
         v0,
         v1,
         dv,
-    }
+    })
 }
 
 /// Every use of an edge in a face's loops.
@@ -290,9 +420,10 @@ fn lift(x: f64, near: f64, p: Option<f64>) -> f64 {
 
 pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -> Trim {
     let period = surface.periods();
-    let mut segs = Vec::new();
+    let mut segs = Runs::new();
+    // Per chart point: whether it was sampled on a seam (the segment it ends inherits it).
     let mut seam = Vec::new();
-    let mut chords = Vec::new();
+    let mut chords = Runs::new();
     let mut chord_error = 0f64;
     let (mut lo, mut hi) = (
         Vec3::new(f64::MAX, f64::MAX, f64::MAX),
@@ -341,10 +472,10 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
                 lo = lo.min(p);
                 hi = hi.max(p);
                 if let Some((tp, q)) = prev3 {
-                    chords.push((q, p));
                     let m = c.at(0.5 * (t + tp));
                     chord_error = chord_error.max(m.dist_to_segment(q, p));
                 }
+                chords.points.push(p);
                 prev3 = Some((t, p));
                 let Some(mut uv) = surface.inverse(p, hint) else {
                     unsupported = Some("boundary point off its surface");
@@ -356,6 +487,7 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
                 hint = Some(uv);
                 pts.push((uv, is_seam));
             }
+            chords.close_run();
         }
         let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied()) else {
             continue;
@@ -372,14 +504,17 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
         }
         pts.push((close, last.1));
         for w in pts.windows(2) {
-            let (Some((a, _)), Some((b, s))) = (w.first(), w.get(1)) else {
+            let (Some((a, _)), Some((b, _))) = (w.first(), w.get(1)) else {
                 continue;
             };
             area_u -= 0.5 * (a[1] + b[1]) * (b[0] - a[0]);
             area_v += 0.5 * (a[0] + b[0]) * (b[1] - a[1]);
-            segs.push((*a, *b));
-            seam.push(*s);
         }
+        for (uv, s) in pts {
+            segs.points.push(uv);
+            seam.push(s);
+        }
+        segs.close_run();
     }
     let area = match wraps {
         [true, true] => {
@@ -389,7 +524,7 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
         [false, true] => area_v,
         _ => area_u,
     };
-    let net = segs.iter().fold([0f64; 2], |n, (a, b)| {
+    let net = segs.segments().fold([0f64; 2], |n, (_, a, b)| {
         [n[0] + b[0] - a[0], n[1] + b[1] - a[1]]
     });
     let open = (0..2)
@@ -402,14 +537,17 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
     // chart area is negative, which would erroneously flip sigma into the void.
     let sigma = loops_left(face, surface);
     let dom = surface.domain();
-    // Inside point: beside the longest non-seam segment, on the face's side.
+    // Inside point: beside the longest non-seam segment, on the face's side. A segment is on a
+    // seam when the point it ends at was sampled on one.
     let mut inside = None;
-    let real: Vec<usize> = (0..segs.len())
-        .filter(|i| !seam.get(*i).copied().unwrap_or(true))
+    let real: Vec<usize> = segs
+        .segments()
+        .map(|(j, _, _)| j)
+        .filter(|j| !seam.get(j + 1).copied().unwrap_or(true))
         .collect();
     if !real.is_empty() && (open || area != 0.) {
         let len = |i: usize| {
-            segs.get(i).map_or(0., |(a, b)| {
+            segs.segment(i).map_or(0., |(a, b)| {
                 (det::powi(b[0] - a[0], 2) + det::powi(b[1] - a[1], 2)).sqrt()
             })
         };
@@ -417,13 +555,13 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
             .iter()
             .copied()
             .max_by(|a, b| len(*a).total_cmp(&len(*b)));
-        if let Some((a, b)) = best.and_then(|i| segs.get(i)) {
+        if let Some((a, b)) = best.and_then(|i| segs.segment(i)) {
             let m = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
             let l = (det::powi(b[0] - a[0], 2) + det::powi(b[1] - a[1], 2)).sqrt();
             let n = [-(b[1] - a[1]) / l * sigma, (b[0] - a[0]) / l * sigma];
             // Stay well inside: a quarter of the distance to any other boundary piece.
             let mut room = l;
-            for (j, (c, e)) in segs.iter().enumerate() {
+            for (j, c, e) in segs.segments() {
                 if Some(j) == best {
                     continue;
                 }
@@ -461,13 +599,22 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
             unsupported = unsupported.or(Some("no room for an inside reference point"));
         }
     }
-    let index = inside.map(|r| index(&segs, period, r));
+    drop(seam);
+    let index = match inside.map(|r| index(&segs, period, r)) {
+        Some(None) => {
+            unsupported = unsupported.or(Some("boundary too long to index"));
+            None
+        }
+        made => made.flatten(),
+    };
+    segs.shrink();
+    chords.shrink();
     let grid = ChordGrid::new(&chords, lo, hi);
     Trim {
-        segs,
+        uv: segs,
         period,
         inside,
-        chords,
+        space: chords,
         chord_error,
         lo,
         hi,
@@ -505,21 +652,21 @@ impl Trim {
     pub(crate) fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
         let index = self.index.as_ref().map_or(0, |ix| {
-            ix.non_horizontal.capacity() * size_of::<([f64; 2], [f64; 2])>()
+            ix.shifts.capacity() * size_of::<[f64; 2]>()
                 + ix.vcross.capacity() * size_of::<f64>()
-                + ix.buckets
-                    .iter()
-                    .map(|b| b.capacity() * size_of::<u32>() + size_of::<Vec<u32>>())
-                    .sum::<usize>()
+                + ix.starts.capacity() * size_of::<usize>()
+                + ix.entries.capacity() * size_of::<u64>()
         });
         let grid = self
             .grid
             .as_ref()
             .map_or(0, |g| g.entries.capacity() * size_of::<(u32, u32)>());
-        self.segs.capacity() * size_of::<([f64; 2], [f64; 2])>()
-            + self.chords.capacity() * size_of::<(Vec3, Vec3)>()
-            + index
-            + grid
+        self.uv.heap_bytes() + self.space.heap_bytes() + index + grid
+    }
+
+    /// The 3D boundary chords, in the order they were sampled.
+    pub(crate) fn chords(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.space.segments().map(|(_, a, b)| (a, b))
     }
 
     /// Whether chart point `uv` lies inside the face; `None` when the trim is unsupported.
@@ -538,14 +685,22 @@ impl Trim {
         let mut crossings = 0usize;
         // Horizontal leg at v = q.v between q.u and r.u. Outside [v0, v1) no non-horizontal
         // segment can span q.v.
-        if !ix.buckets.is_empty() && q[1] >= ix.v0 && q[1] < ix.v1 {
+        let buckets = ix.starts.len().saturating_sub(1);
+        if buckets > 0 && q[1] >= ix.v0 && q[1] < ix.v1 {
             let (ulo, uhi) = (q[0].min(r[0]), q[0].max(r[0]));
-            let k = (((q[1] - ix.v0) / ix.dv).floor().max(0.) as usize)
-                .min(ix.buckets.len().saturating_sub(1));
-            for i in ix.buckets.get(k).map(Vec::as_slice).unwrap_or(&[]) {
-                let Some((a, b)) = ix.non_horizontal.get(*i as usize) else {
+            let k = (((q[1] - ix.v0) / ix.dv).floor().max(0.) as usize).min(buckets - 1);
+            let bucket = match (ix.starts.get(k), ix.starts.get(k + 1)) {
+                (Some(from), Some(to)) => ix.entries.get(*from..*to).unwrap_or_default(),
+                _ => &[],
+            };
+            for e in bucket {
+                let Some((j, s)) = decode(*e) else {
                     continue;
                 };
+                let (Some((a, b)), Some([dx, dy])) = (self.uv.segment(j), ix.shifts.get(s)) else {
+                    continue;
+                };
+                let (a, b) = ([a[0] + dx, a[1] + dy], [b[0] + dx, b[1] + dy]);
                 if spans(q[1], a[1], b[1]) {
                     let u = a[0] + (b[0] - a[0]) * (q[1] - a[1]) / (b[1] - a[1]);
                     if u > ulo && u <= uhi {
@@ -564,8 +719,8 @@ impl Trim {
 
     /// The chart box of the unwrapped boundary.
     pub fn uv_bounds(&self) -> Option<([f64; 2], [f64; 2])> {
-        let mut it = self.segs.iter().flat_map(|(a, b)| [a, b]);
-        let first = *it.next()?;
+        let mut it = self.uv.segments().flat_map(|(_, a, b)| [a, b]);
+        let first = it.next()?;
         Some(it.fold((first, first), |(lo, hi), p| {
             (
                 [lo[0].min(p[0]), lo[1].min(p[1])],
@@ -584,28 +739,69 @@ impl Trim {
         match self
             .grid
             .as_ref()
-            .and_then(|g| g.near(&self.chords, p, tol))
+            .and_then(|g| g.near(&self.space, p, tol))
         {
             Some(close) => close,
-            None => self
-                .chords
-                .iter()
-                .any(|(a, b)| p.dist_to_segment(*a, *b) <= tol),
+            None => self.chords().any(|(a, b)| p.dist_to_segment(a, b) <= tol),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::index;
+    use super::{index, Runs};
+
+    /// Each segment as a run of its own.
+    fn runs(segs: &[([f64; 2], [f64; 2])]) -> Runs<[f64; 2]> {
+        let mut runs = Runs::new();
+        for (a, b) in segs {
+            runs.points.extend([*a, *b]);
+            runs.close_run();
+        }
+        runs
+    }
 
     #[test]
     fn horizontal_periodic_rims_keep_crossings_without_segment_copies() {
         let turn = std::f64::consts::TAU;
         let rims = [([0., 0.], [turn, 0.]), ([turn, 1.], [0., 1.])];
-        let index = index(&rims, [Some(turn), None], [1., 0.5]);
-        assert!(index.non_horizontal.is_empty());
-        assert!(index.buckets.is_empty());
+        let index = index(&runs(&rims), [Some(turn), None], [1., 0.5]).unwrap();
+        assert!(index.entries.is_empty());
+        assert!(index.starts.is_empty());
         assert_eq!(index.vcross, [0., 1.]);
+    }
+
+    /// A segment shifted across periods is named, not copied: each bucket lists the segment and
+    /// its shift once, and only the non-horizontal ones. Two vertical seams one period apart,
+    /// two horizontal rims, the inside point between: u is shifted by -2, -1, 0, 1 and 2 periods
+    /// (`index`'s range for a boundary from 0 to one period, inside point at u = 1), so the ten
+    /// shifted seams are the non-horizontal segments. Their mean span is the whole height, so
+    /// the bucket count is its floor, the square root of ten rounded up: four buckets, each
+    /// spanned by all ten, and no rim in any.
+    #[test]
+    fn shifted_segments_are_listed_by_name_once_per_bucket() {
+        let turn = std::f64::consts::TAU;
+        let segs = [
+            ([0., 0.], [turn, 0.]),
+            ([turn, 0.], [turn, 1.]),
+            ([turn, 1.], [0., 1.]),
+            ([0., 1.], [0., 0.]),
+        ];
+        let index = index(&runs(&segs), [Some(turn), None], [1., 0.5]).unwrap();
+        assert_eq!(index.shifts.len(), 5);
+        assert_eq!(index.starts, [0, 10, 20, 30, 40]);
+        // The seams are the runs' segments at points 2 and 6.
+        let expected: Vec<(usize, usize)> = [2, 6]
+            .into_iter()
+            .flat_map(|j| (0..5).map(move |s| (j, s)))
+            .collect();
+        for bucket in index.entries.chunks(10) {
+            let mut named: Vec<(usize, usize)> = bucket
+                .iter()
+                .map(|e| super::decode(*e).unwrap())
+                .collect();
+            named.sort_unstable();
+            assert_eq!(named, expected);
+        }
     }
 }
