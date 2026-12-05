@@ -112,7 +112,7 @@ use crate::nurbs::b_spline_surface::{IsoCurveOptions, SurfParamType};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOZ;
 use crate::surface::surface::p2::{
-    CreateUvTrimCurvePathType, DropCurveFail, DropCurveFailArgs, UNSURE,
+    CreateUvTrimCurvePathType, DropCurveFail, DropCurveFailArgs, DropOutcome, UNSURE,
 };
 use crate::surface::surface::p4::is_point_on_normal as is_point_on_normal_p4;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -1398,7 +1398,7 @@ impl Surface {
         if let Some(r) = record {
             let path = r.fail.create_path_type;
             r.fail.set(&DropCurveFailArgs {
-                fail_status: SM_SUCCESS,
+                outcome: DropOutcome::Dropped,
                 from_call: 2,
                 create_path_type: path,
                 has_context: true,

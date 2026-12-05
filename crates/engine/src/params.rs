@@ -66,6 +66,23 @@ pub fn vec3(v: &Value) -> Option<Vec3> {
     }
 }
 
+/// A place that may be left out (or null), read as [`vec2`]. Anything else that is not two
+/// numbers is refused rather than read as zero.
+pub fn opt_vec2(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec2>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => vec2(v).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y] of numbers"))),
+    }
+}
+
+/// [`opt_vec2`] in space.
+pub fn opt_vec3(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec3>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => vec3(v).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y, z] of numbers"))),
+    }
+}
+
 pub fn req_vec2(cmd: &str, p: &Value, k: &str) -> Result<Vec2> {
     p.get(k).and_then(vec2).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y]")))
 }

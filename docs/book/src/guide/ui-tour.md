@@ -137,6 +137,14 @@ view.
   With this preset, right-drag orbits, middle-drag or Ctrl+right-drag (Cmd also works on macOS)
   pans, and the wheel zooms. **Free orbit** remains a separate preference.
 
+  **CATIA (Middle pan, two-button orbit)** navigation holds the middle button for everything: on
+  its own it pans; with the left or right button held too it turns the view; letting that button
+  go while the middle one stays down zooms (drag up to zoom in), and pressing it again turns the
+  view again. The drag changes between turning and zooming without being let go of. A middle
+  click brings the point under the pointer to the middle of the view, and orbits turn about that
+  point until Home, Fit or a standard view. A middle double-click fits. While the middle button is
+  held, a left or right click is part of the gesture: it selects nothing and opens no menu.
+
   **Mouse gestures** (Preferences › Navigation, off by default) work with **SolidWorks (Middle orbit, Shift zoom)**
   only (the wheel orbits, Ctrl + wheel pans) and take over the right button, which then no longer
   orbits: hold it and move the pointer 4 pt to open a ring of tools (280 pt inside, 350 pt outside), even
