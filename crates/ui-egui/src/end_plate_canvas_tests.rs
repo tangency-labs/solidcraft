@@ -1470,7 +1470,7 @@ fn end_plate_face_plate_and_mating_surface_untick_each_other() {
     tick(&mut h, "Face Plate");
     let k = editing(&h);
     assert!(k.face && !k.mating, "the segment shows the Face Plate");
-    assert!(k.params["face_plate"].is_object() && k.params.get("mating").is_none(), "{}", k.params);
+    assert!(k.params["face_plate"].is_object() && !crate::dialogs_end_plate::mating_on(&k.params), "{}", k.params);
     tick(&mut h, "Mating Surface");
     let k = editing(&h);
     assert!(k.mating && !k.face && k.params.get("face_plate").is_none(), "{}", k.params);
@@ -1535,7 +1535,9 @@ fn end_plate_mating_faces_line_counts_conflicts() {
     ]);
     h.app.preview.report = Some(report);
     h.frames(2);
-    assert!(h.widget("3 kinds · 4 ends · 2 in conflict").is_some(), "the Mating Faces line");
+    // Kinds in conflict: the line is a warning.
+    let line = "Mating Faces: 3 kinds · 4 ends · 2 in conflict";
+    assert!(h.widget(line).is_some(), "the Mating Faces line");
     assert!(h.widget("EP-1.1, EP-1.3 · UC 203×203×46 flange").is_some(), "Showing the first kind");
     assert!(h.widget("11 mm (from the member)").is_some(), "its wall");
     if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
@@ -1544,10 +1546,45 @@ fn end_plate_mating_faces_line_counts_conflicts() {
     h.frames(2);
     assert!(h.widget("EP-1.2 · SHS 250×250×10 face").is_some(), "Showing the tube");
     assert!(h.widget("2 walls × 10 mm (from the member)").is_some(), "both its walls");
+    // A kind the reply no longer has (after a split): the first is shown.
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.mating_kind = 5;
+    }
+    h.frames(2);
+    assert!(h.widget("EP-1.1, EP-1.3 · UC 203×203×46 flange").is_some(), "back to the first kind");
     // None of it on the End Plate side.
     if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
         k.mating = false;
     }
     h.frames(2);
-    assert!(h.widget("3 kinds · 4 ends · 2 in conflict").is_none());
+    assert!(h.widget(line).is_none());
+}
+
+/// An edited type saved with a Mating Surface opens with it ticked; Face Plate ticked and unticked
+/// again leaves neither, and OK takes the type's Mating Surface off (left out, a redefine would
+/// keep it).
+#[test]
+fn end_plate_edited_mating_surface_stays_off_after_face_plate_on_and_off() {
+    let mut h = editor();
+    tick(&mut h, "Mating Surface");
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames_after_preview(5);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let mating = |h: &crate::scenario::Harness| match &h.app.session.doc.features.last().unwrap().kind {
+        solidcraft_engine::doc::FeatureKind::FrameEndPlate { mating, face, .. } => (mating.is_some(), face.is_some()),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(mating(&h), (true, false), "saved with its Mating Surface");
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(id);
+    h.frames_after_preview(5);
+    assert!(crate::dialogs_end_plate::mating_on(&editing(&h).params), "it opens ticked");
+    tick(&mut h, "Face Plate");
+    tick(&mut h, "Face Plate");
+    let k = editing(&h);
+    assert!(!crate::dialogs_end_plate::mating_on(&k.params) && k.params.get("face_plate").is_none(), "{}", k.params);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames_after_preview(5);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert_eq!(mating(&h), (false, false), "neither after OK");
 }

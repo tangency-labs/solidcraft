@@ -175,8 +175,8 @@ pub fn set_face_plate(params: &mut Value, on: bool) {
     }
     fp.insert("slot".into(), m.get("slot").cloned().unwrap_or_else(|| json!("0 mm")));
     m.insert("face_plate".into(), Value::Object(fp));
-    // A face plate takes the Mating Surface off.
-    m.remove("mating");
+    // A face plate takes the Mating Surface off: null, as left out a redefine would keep it.
+    m.insert("mating".into(), Value::Null);
 }
 
 /// Whether the Mating Surface is ticked.
@@ -470,25 +470,23 @@ fn edit_hole(host: &mut impl ToolBody, params: &mut Value, face: bool, mating: b
     if !mating {
         return edit(host, params, face, label, key);
     }
-    let mut text = text(params.get("mating").and_then(|m| m.get(key)));
-    let before = text.clone();
-    let enter = host.show([Field::expr(&format!("end_plate_{key}"), label, &mut text, "")]);
-    if text != before {
-        set_mating_field(params, key, json!(text));
+    let mut typed = text(params.get("mating").and_then(|m| m.get(key)));
+    let before = typed.clone();
+    let enter = host.show([Field::expr(&format!("end_plate_{key}"), label, &mut typed, "")]);
+    if typed != before {
+        set_mating_field(params, key, json!(typed));
     }
     enter
 }
 
 /// The inspect reply's Mating Faces line: its kinds of mating face, their ends and the kinds with
-/// conflicts. None before the reply has them.
-fn mating_faces(app: &SolveApp, inspect: &Value) -> Option<String> {
+/// conflicts, and whether any kind has one. None before the reply has them.
+fn mating_faces(app: &SolveApp, inspect: &Value) -> Option<(String, bool)> {
     let kinds = inspect.get("mating")?.as_array()?;
     let ends: usize = kinds.iter().map(|k| k["ends"].as_array().map_or(0, Vec::len)).sum();
     let conflicts = kinds.iter().filter(|k| k["conflicts"].as_u64().is_some_and(|c| c > 0)).count();
-    Some(
-        tr!(app, "ui.end_plate.mating_faces", kinds = &kinds.len().to_string(), ends = &ends.to_string(), conflicts = &conflicts.to_string())
-            .to_string(),
-    )
+    let line = tr!(app, "ui.end_plate.mating_faces", kinds = &kinds.len().to_string(), ends = &ends.to_string(), conflicts = &conflicts.to_string());
+    Some((line.to_string(), conflicts > 0))
 }
 
 /// The kind of mating face shown, as (Showing, Thickness): its ends and label, and its wall (both
@@ -525,6 +523,10 @@ pub(crate) fn rows(
             })
             .collect();
         fill_plate(&mut k.params, report, &mut k.generated);
+        // A kind no longer in the reply (a split, an end taken out): back to the first.
+        if report.get("mating").and_then(Value::as_array).is_none_or(|m| k.mating_kind >= m.len()) {
+            k.mating_kind = 0;
+        }
         k.inspect = Some(report.clone());
     }
     ends_buttons(app, host, k, inputs, undo);
@@ -581,8 +583,14 @@ pub(crate) fn rows(
     let (face, mating) = (k.face, k.mating);
     if mating {
         // The member's face, as the preview found it: read, not edited.
-        if let Some(line) = k.inspect.as_ref().and_then(|i| mating_faces(app, i)) {
-            host.show([Field::value("end_plate_mating_faces", tr!(app, "ui.end_plate.mating_faces_strip"), &line)]);
+        if let Some((line, conflicts)) = k.inspect.as_ref().and_then(|i| mating_faces(app, i)) {
+            let label = tr!(app, "ui.end_plate.mating_faces_strip");
+            if conflicts {
+                // In the warning colour: a row's value can't take one.
+                host.show([Field::warning("end_plate_mating_faces", &format!("{label}: {line}"))]);
+            } else {
+                host.show([Field::value("end_plate_mating_faces", label, &line)]);
+            }
         }
         if let Some((showing, thickness)) = k.inspect.as_ref().and_then(|i| mating_shown(app, i, k.mating_kind)) {
             host.show([Field::value("end_plate_showing", tr!(app, "ui.end_plate.showing"), &showing)]);
