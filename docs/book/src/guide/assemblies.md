@@ -268,7 +268,8 @@ Mesh bodies (STL, 3MF and OBJ imports) are not checked by either command: each i
 open body (a surface body or an open shell) that touches or lies inside the other body is listed
 the same way, with the reason `open body: not checked`, since an open body encloses no volume.
 
-**Gear**, **Rack and Pinion** and **Screw** (on the **ASSEMBLE** panel) are motion links whose
+**Gear** and **Rack and Pinion** (in **ASSEMBLE** › **POWER TRANSMISSION**) and **Screw** (in
+**ASSEMBLE** › **JOINTS**) are motion links whose
 ratio comes from the parts rather than a typed number:
 
 - **Gear** (`joint.gear {a, b, ra, rb}`) couples two joints that turn. Joint 2 turns ra/rb as far
