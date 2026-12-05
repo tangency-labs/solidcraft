@@ -394,10 +394,12 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   rounding error before the line. Where it stalls within the parameter zero of such a line and
   heads for it, its last point is put on the line, and the trace goes on from the same point
   evaluated from the other side, at the same curve parameter (`corner_at_stall`, `p3.rs`): one
-  curve with a corner instead of two curves. Steps that cross a line are not touched. The lines
-  are those `KnotLines::of_trace` gives: a B-spline surface's own and an extrusion's profile's;
-  other surfaces (a surface of revolution's profile) have none yet, and their traces still stop
-  there.
+  curve with a corner instead of two curves. The first step after the corner gets the "already
+  found" tests of a trace's first step: where the other side was traced first, up to the corner,
+  the trace ends at the corner instead of tracing it again. Steps that cross a line are not
+  touched. The lines are those `KnotLines::of_trace` gives: a B-spline surface's own and an
+  extrusion's profile's; other surfaces (a surface of revolution's profile) have none yet, and
+  their traces still stop there.
 
   ![The extrusion's domain near a profile knot line. Before: curve 1 steps toward the line with shrinking steps and stops just before it; curve 2, from another start point, ends just past it. After: the last point of the trace is moved onto the line, the same point is evaluated from the other side, and the trace continues as one curve with a corner.](ssi/knot-corner.svg)
 

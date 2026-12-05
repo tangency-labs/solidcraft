@@ -1941,6 +1941,9 @@ impl<'s> SurfaceIntersector<'s> {
     /// curve and UV tangents, re-parameterises so the old end is `0` (same range),
     /// and reverses the curve point order. An empty curve is the caller's
     /// [`IntersectFailure::NoCurveToReverse`] (`SM_ERR_NULL_POINTER`).
+    ///
+    /// Not upstream (#18488): the mark [`TsectPnt::corner`] moves to the other point of its
+    /// corner, which comes second in the reversed order.
     pub fn reverse_curve_direction(&mut self) -> Result<()> {
         if self.curve_points.is_empty() {
             return Err(SolidError::intersect(
@@ -1949,6 +1952,10 @@ impl<'s> SurfaceIntersector<'s> {
             ));
         }
         let pnts = core::mem::take(&mut self.curve_points);
+        let corners = pnts
+            .iter()
+            .map(|&id| self.point(id).map(|p| p.corner))
+            .collect::<Result<Vec<_>>>()?;
 
         let mut curr_param = 0.0;
         for i in (1..=pnts.len()).rev() {
@@ -1965,6 +1972,8 @@ impl<'s> SurfaceIntersector<'s> {
             p.curve_pv[1] = -p.curve_pv[1];
             p.uv_curve_pv[0][1] = -p.uv_curve_pv[0][1];
             p.uv_curve_pv[1][1] = -p.uv_curve_pv[1][1];
+            // the corner's second point is now the one that came before it
+            p.corner = corners.get(i).copied().unwrap_or(false);
 
             // change parameters so that old end is parameter = 0
             let delta_param = before.map_or(0.0, |b| p.curve_parameter - b);
@@ -3295,6 +3304,48 @@ mod tests {
             si.point(ids[0]).unwrap().crv_deriv(),
             Vec3::new(-1.0, 0.0, 0.0)
         );
+    }
+
+    /// #18488: a corner's mark stays on the point that starts the span after it, which is
+    /// the other point of the pair once the curve runs the other way (a trace back).
+    #[test]
+    fn reverse_moves_the_corner_mark() {
+        let k = &Kernel::default();
+        let s1 = plane([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut si = SurfaceIntersector::new(k, &s1, &d, &s1, &d, false).unwrap();
+        let ids: Vec<TsectId> = [0.0, 2.0, 2.0, 4.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut p = TsectPnt::new();
+                p.curve_parameter = t;
+                p.corner = i == 2;
+                si.alloc_point(p)
+            })
+            .collect();
+        for &id in &ids {
+            si.add_point_to_curve(id).unwrap();
+        }
+        let marks = |si: &SurfaceIntersector<'_>| -> Vec<bool> {
+            si.curve_points()
+                .iter()
+                .map(|&id| si.point(id).unwrap().corner)
+                .collect()
+        };
+        let params = |si: &SurfaceIntersector<'_>| -> Vec<f64> {
+            si.curve_points()
+                .iter()
+                .map(|&id| si.point(id).unwrap().curve_parameter)
+                .collect()
+        };
+        si.reverse_curve_direction().unwrap();
+        assert_eq!(si.curve_points(), &[ids[3], ids[2], ids[1], ids[0]]);
+        assert_eq!(marks(&si), [false, false, true, false]);
+        assert_eq!(params(&si), [0.0, 2.0, 2.0, 4.0]);
+        si.reverse_curve_direction().unwrap();
+        assert_eq!(si.curve_points(), ids.as_slice());
+        assert_eq!(marks(&si), [false, false, true, false]);
     }
 
     #[test]
