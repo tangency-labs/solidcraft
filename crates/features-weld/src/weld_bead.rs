@@ -649,7 +649,8 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 ///
 /// Beads whose edges meet at a vertex are joined there (#17916): at an inside corner as they
 /// are, below 90 degrees each cut at the other's wall first; round an outside corner by the
-/// first bead's end section turned to the second's (a wrap-around); where two edges run on
+/// first bead's end section turned to the second's (a wrap-around; a sharp mitre with
+/// [`bead_body_with`]); where two edges run on
 /// smoothly (a tangent line and arc) as they are, with no piece. Beads that meet no other
 /// are built together in one body, as without corners. See `generic-blend.md` §2.5, Corners.
 ///
@@ -694,6 +695,43 @@ pub fn bead_body(
     pairs: &[Option<[FaceId; 2]>],
     spans: &[BeadSpan],
     ends: [BeadEnd; 2],
+) -> Result<Brep> {
+    bead_body_with(k, target, edges, sizes, sagitta, pairs, spans, ends, OutsideCorner::default())
+}
+
+/// How two beads round an outside corner meet (Q03, decided 17 Nov): wrapped round it by
+/// default, or mitred to a sharp point as the user's choice. Three or more beads at an outside
+/// corner (an L of sheets welded on both sides) always meet the outside pair in a sharp point
+/// (Q04, Q70), whichever is asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OutsideCorner {
+    /// The first bead's end section turned about the floor's normal to the second's.
+    #[default]
+    Wrap,
+    /// Each bead carried past the vertex and cut on the plane halfway between the two: the
+    /// beads meet in a sharp edge. Straight joints between two planes only, as T26's mitre.
+    Mitre,
+}
+
+/// [`bead_body`] with two beads round an outside corner meeting as `corner` asks
+/// ([`OutsideCorner`]); a mitre is refused where [`bead_body`] refuses the wrap-around, and on
+/// a joint that is not straight between two planes.
+///
+/// # Errors
+///
+/// Those of [`bead_body`].
+#[allow(clippy::too_many_arguments)]
+pub fn bead_body_with(
+    k: &mut Kernel,
+    target: &mut Brep,
+    edges: &[EdgeId],
+    sizes: &[ChamferSize],
+    sagitta: f64,
+    pairs: &[Option<[FaceId; 2]>],
+    spans: &[BeadSpan],
+    ends: [BeadEnd; 2],
+    corner: OutsideCorner,
 ) -> Result<Brep> {
     if edges.is_empty() || sizes.len() != edges.len() {
         return Err(SolidError::invalid_input(OP, "a weld bead takes edges and one size per edge"));
@@ -761,7 +799,7 @@ pub fn bead_body(
     }
     let mut parts = [target];
     if !corners.is_empty() {
-        return corner_beads(k, &mut parts, &joints, sizes, sagitta, spans, ends, &corners);
+        return corner_beads(k, &mut parts, &joints, sizes, sagitta, spans, ends, &corners, corner);
     }
     beads_together(k, &mut parts, &joints, sizes, sagitta, spans, ends, &[], &[])
 }
@@ -909,6 +947,26 @@ pub fn beads_among(
     spans: &[BeadSpan],
     ends: [BeadEnd; 2],
 ) -> Result<Brep> {
+    beads_among_with(k, parts, joints, sizes, sagitta, spans, ends, OutsideCorner::default())
+}
+
+/// [`beads_among`] with two beads round an outside corner meeting as `corner` asks
+/// ([`OutsideCorner`], as [`bead_body_with`]'s).
+///
+/// # Errors
+///
+/// Those of [`beads_among`].
+#[allow(clippy::too_many_arguments)]
+pub fn beads_among_with(
+    k: &mut Kernel,
+    parts: &mut [&mut Brep],
+    joints: &[BeadJoint],
+    sizes: &[ChamferSize],
+    sagitta: f64,
+    spans: &[BeadSpan],
+    ends: [BeadEnd; 2],
+    corner: OutsideCorner,
+) -> Result<Brep> {
     use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
     if joints.is_empty() || sizes.len() != joints.len() {
         return Err(SolidError::invalid_input(OP, "beads take joints and one size per joint"));
@@ -996,7 +1054,7 @@ pub fn beads_among(
     if corners.is_empty() {
         return beads_together(k, parts, joints, sizes, sagitta, spans, ends, &[], &[]);
     }
-    corner_beads(k, parts, joints, sizes, sagitta, spans, ends, &corners)
+    corner_beads(k, parts, joints, sizes, sagitta, spans, ends, &corners, corner)
 }
 
 /// [`setback_below_resolution`]'s refusal for a joint that is no edge: a leg below the
@@ -1534,9 +1592,10 @@ fn turned_gap(a: &Profile, b: &Profile) -> Option<f64> {
 /// ([`beads_together`]), and each bead at a corner alone, an inside corner's beads joined as
 /// they are (below 90° each cut at the other's wall first, its toes in the cut excused), an
 /// outside corner closed by the first bead's end section turned about the floor's normal to
-/// the second's (a wrap-around), and two edges running on smoothly joined as they are. With
-/// more beads at the corner (an L of sheets welded on both sides, T26) an outside pair is
-/// mitred to a sharp point instead (each bead carried past the vertex and cut to its cell),
+/// the second's (a wrap-around), and two edges running on smoothly joined as they are. Asked
+/// for (`outside`, [`OutsideCorner::Mitre`]), or with more beads at the corner (an L of sheets
+/// welded on both sides, T26), an outside pair is mitred to a sharp point instead (each bead
+/// carried past the vertex and cut to its cell),
 /// and two beads on the two sides of one wall (back to back, or one against the back of the
 /// other's wall) are joined as they are. What a corner needs:
 /// - every corner: square ends there, no spans, each edge with one end at the vertex, and the
@@ -1568,6 +1627,7 @@ fn corner_beads(
     spans: &[BeadSpan],
     ends: [BeadEnd; 2],
     corners: &[Corner],
+    outside: OutsideCorner,
 ) -> Result<Brep> {
     use solidcore::blend::foot_blend::{WELD_FIT_TOLERANCE, normal_at};
     let mut cuts: Vec<Vec<WallCut>> = vec![Vec::new(); joints.len()];
@@ -1760,12 +1820,13 @@ fn corner_beads(
                 if !turned_gap(&turned, &receiving).is_some_and(|g| g <= WELD_FIT_TOLERANCE) {
                     return Err(refuse());
                 }
-                if corner.len() == 2 {
+                if corner.len() == 2 && outside == OutsideCorner::Wrap {
                     wraps.push((a, ax, angle));
                     continue;
                 }
-                // More beads at the corner (an L of sheets welded on both sides, Q285 C): the
-                // outside pair is mitred to a sharp point (Q04), each bead carried past the
+                // Mitred on request (Q03), or with more beads at the corner (an L of sheets
+                // welded on both sides, Q285 C): the outside pair is mitred to a sharp point
+                // (Q04), each bead carried past the
                 // vertex on its own foot blend and kept to its cell, `(p - v).a_i >= (p - v).a_j`
                 // (`a` the beads' directions away from the vertex): a block behind the plane
                 // between the two cells is cut from each. Straight joints between planes only.

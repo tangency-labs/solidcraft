@@ -8,7 +8,7 @@
 //! A joint is an edge of one body, sized by its two legs, on a solid or a sheet; one sagitta
 //! gives every bead of a call its profile (one call, one weld).
 
-use crate::weld_bead::{BeadEnd, bead_body};
+use crate::weld_bead::{BeadEnd, OutsideCorner, bead_body_with};
 use solidcore::error::{FitMeasure, TargetEdge};
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::{Brep, Kernel, SolidError};
@@ -65,6 +65,15 @@ pub enum Joint {
 /// not in an inside corner between its two faces and another face standing in their corner;
 /// the kernel's other errors.
 pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Body>> {
+    beads_with(bodies, joints, sagitta, OutsideCorner::default())
+}
+
+/// [`beads`] with two beads round an outside corner meeting as `corner` asks: wrapped round it
+/// (the default) or mitred to a sharp point ([`OutsideCorner`]).
+///
+/// # Errors
+/// Those of [`beads`].
+pub fn beads_with(bodies: &[&Body], joints: &[Joint], sagitta: f64, corner: OutsideCorner) -> Result<Vec<Body>> {
     let leg_ok = |l: f64| l.is_finite() && l > 0.0 && l <= MAX_SIZE;
     let distinct = bodies.iter().enumerate().all(|(i, a)| !bodies.iter().skip(i + 1).any(|b| std::ptr::eq(*a, *b)));
     if joints.is_empty() || !sagitta.is_finite() || !distinct {
@@ -84,7 +93,7 @@ pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Bod
         if on.is_empty() {
             continue;
         }
-        match measure_body("beads", body, |k, b| on_body(k, b, &on, sagitta))? {
+        match measure_body("beads", body, |k, b| on_body(k, b, &on, sagitta, corner))? {
             Ok(bead) => made.push(bead),
             Err(e) => {
                 let Error::TooLarge { size, kind: FitKind::Sagitta, .. } = e else {
@@ -103,7 +112,7 @@ pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Bod
 }
 
 /// The beads along `on` (each joint with its place in the call), all on `b`, in one body.
-fn on_body(k: &mut Kernel, b: &mut Brep, on: &[(usize, Joint)], sagitta: f64) -> solidcore::Result<Result<Body>> {
+fn on_body(k: &mut Kernel, b: &mut Brep, on: &[(usize, Joint)], sagitta: f64, corner: OutsideCorner) -> solidcore::Result<Result<Body>> {
     let (mut edges, mut sizes, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
     for &(_, Joint::Edge { edge, legs, faces, .. }) in on {
         let Some(&e) = b.edge_list().get(edge) else {
@@ -120,7 +129,7 @@ fn on_body(k: &mut Kernel, b: &mut Brep, on: &[(usize, Joint)], sagitta: f64) ->
         });
     }
     let square = [BeadEnd::Square; 2];
-    let bead = match bead_body(k, b, &edges, &sizes, sagitta, &pairs, &[], square) {
+    let bead = match bead_body_with(k, b, &edges, &sizes, sagitta, &pairs, &[], square, corner) {
         Ok(bead) => bead,
         Err(e) => return refused(k, b, e).map(Err),
     };

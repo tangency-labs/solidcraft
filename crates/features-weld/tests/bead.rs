@@ -296,6 +296,32 @@ fn beads_meeting_at_a_vertex_are_one_body_and_the_part_left() {
     assert_eq!(part.to_smb(false).unwrap(), before, "the part changed");
 }
 
+/// Two flat beads round the outside corner at a block's foot on a plate (T31, Q03): wrapped
+/// round it by default, mitred to a sharp point when asked; each the beads along the block's
+/// 20 mm sides and, at the corner, the section turned a quarter (Pappus) or carried past it
+/// to the plane halfway between the sides (`L^3 / 6` per bead). The part is left as it was.
+#[test]
+fn beads_round_an_outside_corner_wrap_by_default_and_mitre_when_asked() {
+    use solidcraft_features_weld::ops::bead::beads_with;
+    use solidcraft_features_weld::weld_bead::OutsideCorner;
+    let plate = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]).unwrap();
+    let block = make_box([40.0, 40.0, 10.0], [20.0, 20.0, 20.0]).unwrap();
+    let part = union_all(vec![plate, block]).unwrap();
+    let before = part.to_smb(false).unwrap();
+    let joints = [joint(0, edge_at(&part, [50.0, 40.0, 10.0]), [LEG, LEG]), joint(0, edge_at(&part, [40.0, 50.0, 10.0]), [LEG, LEG])];
+    let along = 2.0 * LEG * LEG / 2.0 * 20.0;
+    let wrapped = along + LEG * LEG / 2.0 * (LEG / 3.0) * std::f64::consts::FRAC_PI_2;
+    let mitred = along + LEG * LEG * LEG / 3.0;
+    for (got, want) in [(beads(&[&part], &joints, 0.0), wrapped), (beads_with(&[&part], &joints, 0.0, OutsideCorner::Mitre), mitred)] {
+        let got = got.unwrap();
+        assert_eq!(got.len(), 1);
+        got[0].check_solid().unwrap();
+        let v = got[0].volume(1e-12).unwrap();
+        assert!(close(v, want), "{v} {want}");
+    }
+    assert_eq!(part.to_smb(false).unwrap(), before, "the part changed");
+}
+
 #[test]
 fn bad_arguments_are_refused() {
     let t = tee(0.0);

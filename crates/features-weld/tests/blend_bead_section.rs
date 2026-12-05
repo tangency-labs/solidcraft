@@ -3342,6 +3342,39 @@ mod corners {
         }
     }
 
+    /// T31 (Q03): two beads round an outside corner mitred to a sharp point when asked, at 60,
+    /// 90 and 120 degrees, flat, convex and concave: sound, the part unchanged, each section
+    /// face keeping its definition. Flat, each bead is carried past the vertex and kept where
+    /// its run past it is at most `s cot(theta / 2)` (`s` the distance from its wall, the plane
+    /// halfway between the walls' lines): `cot(theta / 2) L^3 / 6` over its section, so
+    /// `2 FLAT WALL + cot(theta / 2) L^3 / 3` in all.
+    #[test]
+    fn beads_round_an_outside_corner_mitre_when_asked() {
+        use solidcraft_features_weld::weld_bead::{OutsideCorner, bead_body_with};
+        for theta in [60.0_f64, 90.0, 120.0] {
+            for h in [0.0, 1.0, -0.5] {
+                let mut k = kernel();
+                let mut part = outside(&mut k, theta);
+                let edges = joints(&k, &part, theta, false);
+                let before = smb(&k, &part);
+                let sizes = vec![ChamferSize::Distances([L; 2]); edges.len()];
+                let mut body = bead_body_with(&mut k, &mut part, &edges, &sizes, h, &[], &[], SQUARE, OutsideCorner::Mitre)
+                    .unwrap_or_else(|e| panic!("{theta} h {h}: {e:?}"));
+                assert!(smb(&k, &part) == before, "{theta} h {h}: the part changed");
+                let c = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+                assert_eq!(c.failures().count(), 0, "{theta} h {h}: {c:?}");
+                assert_eq!(foot_faces(&body).len(), edges.len(), "{theta} h {h}: section faces with their definition");
+                let got = volume_to(&k, &mut body, 1e-8);
+                if h == 0.0 {
+                    let want = 2.0 * FLAT * WALL + det::powi(L, 3) / (3.0 * det::tan((theta / 2.0).to_radians()));
+                    assert!((got - want).abs() < 1e-6 * want, "{theta} {got} {want}");
+                } else {
+                    assert!(got > 0.0, "{theta} h {h}");
+                }
+            }
+        }
+    }
+
     /// The section faces of corner bodies rebuild from their records, the part dropped
     /// first: in a 60 degree inside corner, where each bead is cut at the other's wall, and
     /// round a square outside corner, where a wrap-around joins the beads; convex, concave
@@ -4668,6 +4701,123 @@ mod among {
             } else {
                 println!("L of sheets, h {h}: volume {v}");
                 assert!(v > 0.0, "h {h}");
+            }
+        }
+    }
+
+    /// A square post on a plate as two parts: the plate and the post of [`parts`].
+    fn post_on_plate(k: &mut Kernel) -> Vec<Brep> {
+        vec![block(k, [-40.0, -40.0, -6.0], [110.0, 80.0, 6.0]), block(k, [-15.0, -15.0, 0.0], [30.0, 30.0, 50.0])]
+    }
+
+    /// `p` moved by `m` (rows: the images of x, y and z, then the move).
+    fn moved(p: [f64; 3], m: &[[f64; 4]; 4]) -> [f64; 3] {
+        let at = |i: usize| m[0][i] * p[0] + m[1][i] * p[1] + m[2][i] * p[2] + m[3][i];
+        [at(0), at(1), at(2)]
+    }
+
+    /// The two joints along the post's faces `y = -15` and `x = -15` on the plate, both ending
+    /// at the post's corner `(-15, -15, 0)`: an outside corner of two beads on two parts. Every
+    /// point picked and every joint's end moved by `m`, where the parts are.
+    fn post_joints(k: &Kernel, parts: &[Brep], m: &[[f64; 4]; 4]) -> Vec<BeadJoint> {
+        let at = |p| moved(p, m);
+        let top = face_at(k, parts.get(PLATE).unwrap(), at([0.0, -40.0, 0.0]), at([0.0, 40.0, 0.0]));
+        let post = parts.get(POST).unwrap();
+        let front = face_at(k, post, at([0.0, -15.0, 0.0]), at([0.0, -15.0, 50.0]));
+        let side = face_at(k, post, at([-15.0, 0.0, 0.0]), at([-15.0, 0.0, 50.0]));
+        let corner = at([-15.0, -15.0, 0.0]);
+        vec![
+            BeadJoint::Faces { bodies: [POST, PLATE], faces: [front, top], joint: line(at([15.0, -15.0, 0.0]), corner) },
+            BeadJoint::Faces { bodies: [POST, PLATE], faces: [side, top], joint: line(at([-15.0, 15.0, 0.0]), corner) },
+        ]
+    }
+
+    /// No move.
+    const STILL: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0; 4]];
+
+    /// T31 (Q03): two beads round the outside corner of a post on a plate, two parts: wrapped
+    /// round it by default, mitred to a sharp point when asked; flat, convex and concave, sound,
+    /// both parts unchanged, each section face keeping its definition through the joins. Flat,
+    /// the volume is the closed form: the beads along the post's 30 mm faces and the wrap (the
+    /// section turned a quarter, Pappus) or the mitre (`L^3 / 6` past the corner per bead).
+    #[test]
+    fn two_beads_round_a_post_on_a_plate_wrap_by_default_and_mitre_when_asked() {
+        use solidcraft_features_weld::weld_bead::{OutsideCorner, beads_among_with};
+        assert_eq!(OutsideCorner::default(), OutsideCorner::Wrap);
+        for h in [0.0, 1.0, -0.5] {
+            for corner in [None, Some(OutsideCorner::Mitre)] {
+                let mut k = kernel();
+                let mut parts = post_on_plate(&mut k);
+                let before: Vec<Vec<u8>> = parts.iter().map(|p| smb(&k, p)).collect();
+                let joints = post_joints(&k, &parts, &STILL);
+                let sizes = vec![ChamferSize::Distances([L; 2]); joints.len()];
+                let mut refs: Vec<&mut Brep> = parts.iter_mut().collect();
+                let built = match corner {
+                    None => beads_among(&mut k, &mut refs, &joints, &sizes, h, &[], SQUARE),
+                    Some(c) => beads_among_with(&mut k, &mut refs, &joints, &sizes, h, &[], SQUARE, c),
+                };
+                let mut body = built.unwrap_or_else(|e| panic!("{corner:?} h {h}: {e:?}"));
+                let after: Vec<Vec<u8>> = parts.iter().map(|p| smb(&k, p)).collect();
+                assert!(before == after, "{corner:?} h {h}: a part changed");
+                assert_sound(&mut k, &mut body, &format!("the post on the plate, {corner:?}, h {h}"));
+                assert_eq!(records(&k, &body).len(), 2, "{corner:?} h {h}: section faces with their definition");
+                let v = volume(&k, &mut body);
+                if h == 0.0 {
+                    let flat = L * L / 2.0;
+                    let at_corner = if corner.is_some() { L * L * L / 3.0 } else { flat * (L / 3.0) * FRAC_PI_2 };
+                    let want = 2.0 * flat * 30.0 + at_corner;
+                    println!("post on a plate, {corner:?}, flat beads: volume {v}, closed form {want}");
+                    assert!((v - want).abs() <= 10.0 * ACCURACY * want, "{corner:?} {v} {want}");
+                } else {
+                    assert!(v > 0.0, "{corner:?} h {h}");
+                }
+            }
+        }
+    }
+
+    /// T216 (welds follow moving parts) for the mitre: the post and the plate turned about
+    /// `(1, 2, 2) / 3` and moved, the mitred weld built on them where they now are has the
+    /// volume it had and both section faces with their definitions, each re-checking against
+    /// it; the weld built before, turned and moved the same way, keeps both definitions, each
+    /// re-checking too.
+    #[test]
+    fn a_mitred_corner_follows_its_parts_turned_and_moved() {
+        use solidcore::topology::brep::mirror::transform_matrix;
+        use solidcraft_features_weld::weld_bead::{OutsideCorner, beads_among_with};
+        let (s, c) = det::sin_cos(0.7_f64);
+        let (x, y, z, v) = (1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 1.0 - c);
+        let turn = [
+            [c + v * x * x, v * x * y + s * z, v * x * z - s * y, 0.0],
+            [v * x * y - s * z, c + v * y * y, v * y * z + s * x, 0.0],
+            [v * x * z + s * y, v * y * z - s * x, c + v * z * z, 0.0],
+            [5.0, -3.0, 7.0, 1.0],
+        ];
+        for h in [0.0, 1.0] {
+            let mut k = kernel();
+            let weld = |k: &mut Kernel, parts: &mut [Brep], m: &[[f64; 4]; 4]| {
+                let joints = post_joints(k, parts, m);
+                let sizes = vec![ChamferSize::Distances([L; 2]); joints.len()];
+                let mut refs: Vec<&mut Brep> = parts.iter_mut().collect();
+                beads_among_with(k, &mut refs, &joints, &sizes, h, &[], SQUARE, OutsideCorner::Mitre).unwrap_or_else(|e| panic!("h {h}: {e:?}"))
+            };
+            let mut parts = post_on_plate(&mut k);
+            let mut here = weld(&mut k, &mut parts, &STILL);
+            let want = volume(&k, &mut here);
+            for p in &mut parts {
+                transform_matrix(&mut k, p, &turn, true).unwrap();
+            }
+            let mut there = weld(&mut k, &mut parts, &turn);
+            assert_sound(&mut k, &mut there, &format!("the mitre on the moved parts, h {h}"));
+            let got = volume(&k, &mut there);
+            assert!((got - want).abs() <= 10.0 * ACCURACY * want, "h {h}: {got} {want}");
+            transform_matrix(&mut k, &mut here, &turn, true).unwrap();
+            for body in [&here, &there] {
+                let found = foot_faces(body);
+                assert_eq!(found.len(), 2, "h {h}: section faces with their definition");
+                for (_, face) in found {
+                    let def = face.procedural_blend().unwrap();
+                    assert!(def.recertify(&k).is_ok(), "h {h}: a face is no longer its definition's");
+                }
             }
         }
     }
