@@ -140,6 +140,7 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::crv_fit::p1::ParamMethod;
+use crate::query::brep::LazyBrep;
 use crate::surface::surface::p2::{CreateUvTrimCurvePathType, DropCurveFail, DropCurveFailArgs};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
@@ -4222,6 +4223,20 @@ pub fn evaluate_binormal_uv(
     use_3d_only: bool,
     options: &BinormalOptions,
 ) -> Result<BinormalUv> {
+    evaluate_binormal_in(k, &mut b.into(), eu, parameter, use_3d_only, *options)
+}
+
+/// The same evaluation with edits deferred until a trim or face cache needs to be built.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn evaluate_binormal_in(
+    k: &Kernel,
+    brep: &mut LazyBrep<'_>,
+    eu: EdgeuseId,
+    parameter: f64,
+    use_3d_only: bool,
+    options: BinormalOptions,
+) -> Result<BinormalUv> {
+    let b = brep.get();
     let mut parameter = parameter;
     let mut use_3d_only = use_3d_only;
 
@@ -4363,9 +4378,10 @@ pub fn evaluate_binormal_uv(
         // (EvaluateBinormal), which would seem to invite infinite recursion. However,
         // that method calls this one only with bUse3DOnly set to TRUE, so this will
         // never happen. (status ignored upstream, passed on by the fork)
-        let fetch = get_or_create_uv_trim_curve(k, b, eu, false, false, true)?;
+        let fetch = get_or_create_uv_trim_curve(k, brep.get_mut()?, eu, false, false, true)?;
         fetch.status?;
     }
+    let b = brep.get();
     let uv_trim: Option<Curve> = uv_trim_curve(b, eu)?.0.cloned();
 
     // the face's surface; its owner is cleared (a copy, `solve_surface`) only around
@@ -4447,7 +4463,7 @@ pub fn evaluate_binormal_uv(
 
         // get and lock the surface cache (of the face's surface: its owner is cleared
         // only below)
-        face_surface_cache(k, b, f)?;
+        face_surface_cache(k, brep.get_mut()?, f)?;
 
         // Turn off point testing so GlobalPointSolve() will keep all point solutions
         // without classifying the solution point against the trim boundaries
@@ -4494,11 +4510,11 @@ pub fn evaluate_binormal_uv(
                 return Err(SolidError::topology(OP, TopologyFailure::NoFootOnSurface));
             }
             // get sUVTrimCurve
-            let trim = match uv_trim_curve(b, eu)?.0.cloned() {
+            let trim = match uv_trim_curve(brep.get(), eu)?.0.cloned() {
                 Some(c) => c,
                 None => {
                     // (See Hack warning, above.) SER, then NER
-                    create_uv_trim_curve(k, b, eu, false, None)?.curve
+                    create_uv_trim_curve(k, brep.get_mut()?, eu, false, None)?.curve
                 }
             };
 
