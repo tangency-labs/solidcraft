@@ -149,6 +149,33 @@ pub(super) fn clearance_if_close(
         .then_some(clearance)
 }
 
+// A proved shared support and an interpenetrating pair are both refused
+// by this executor, but require different fixes. Examine only the first
+// rejected glass/opaque pair and preserve the ordinary fast path.
+fn describe_rejected_pair(
+    error: JobError,
+    shell: &[Triangle],
+    opaque: &[Triangle],
+    cancel: &CancelToken,
+) -> JobError {
+    if error.code != ErrorCode::InvalidScene || opaque.len() != 12 {
+        return error;
+    }
+    match super::bonded_support::certify_bonded_support(shell, opaque, cancel) {
+        Ok(bond) => scene_error(format!(
+            concat!(
+                "Penumbra certified a shared support face ({} glass primitives), ",
+                "but native single-interface material transport is not enabled; ",
+                "do not separate the pieces to work around the certified bond",
+            ),
+            bond.bonded_glass_primitive_count()
+        )),
+        Err(refusal) if refusal.code != ErrorCode::InvalidScene => refusal,
+        // A failed certificate is not proof of overlap or of disjointness.
+        Err(_) => error,
+    }
+}
+
 pub(super) fn validate(
     packed: &[PackedTriangle],
     glass: &[OpticalVolume],
@@ -197,7 +224,12 @@ pub(super) fn validate(
                     cancel,
                 )
             };
-            checked.map_err(|mut error| {
+            checked.map_err(|error| {
+                let mut error = if other.is_none() {
+                    describe_rejected_pair(error, &bodies[shell.body], body, cancel)
+                } else {
+                    error
+                };
                 // Both are the captured zero-based body order used by render.scene.
                 // Keep cancellation/resource semantics, and do not weaken the test.
                 if error.code == ErrorCode::InvalidScene {
@@ -221,6 +253,63 @@ mod tests {
             .map(|p| p.map(|x| x * scale + offset));
         [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]].map(|f| f.map(|i| vertices[i]))
     }
+    #[test]
+    fn exact_face_changes_refusal_but_a_float32_crossing_does_not() {
+        let cap = [[0., 0.], [4., 0.], [4., 4.], [0., 4.]];
+        let prism = |points: [[f64; 2]; 4], lo, hi| {
+            let at = |i: usize| {
+                let [x, y] = points[i % 4];
+                [x, y, if i < 4 { lo } else { hi }]
+            };
+            [
+                [0, 3, 1],
+                [1, 3, 2],
+                [4, 5, 7],
+                [5, 6, 7],
+                [0, 1, 4],
+                [1, 5, 4],
+                [1, 2, 5],
+                [2, 6, 5],
+                [2, 3, 6],
+                [3, 7, 6],
+                [3, 0, 7],
+                [0, 4, 7],
+            ]
+            .map(|t| t.map(at))
+        };
+        let shell: Vec<_> = prism(cap, 2., 4.)
+            .into_iter()
+            .flat_map(|[a, b, c]| {
+                let mid = |a: [f64; 3], b: [f64; 3]| std::array::from_fn(|i| (a[i] + b[i]) * 0.5);
+                let (m, n, r) = (mid(a, b), mid(b, c), mid(c, a));
+                [[a, m, r], [m, b, n], [r, n, c], [m, n, r]]
+            })
+            .collect();
+        let support = [[1., 1.], [3., 1.], [3., 3.], [1., 3.]];
+        let c = CancelToken::default();
+        for (z, witnesses) in [
+            (4., true),
+            (f64::from(f32::from_bits(4_f32.to_bits() - 1)), false),
+            (f64::from(f32::from_bits(4_f32.to_bits() + 1)), false),
+        ] {
+            let block = prism(support, z, 6.);
+            let unchanged = scene_error("original refusal");
+            let actual = describe_rejected_pair(unchanged.clone(), &shell, &block, &c);
+            assert_eq!(actual.code, ErrorCode::InvalidScene);
+            if witnesses {
+                assert!(actual.message.contains("certified a shared support face"));
+            } else {
+                assert_eq!(actual, unchanged);
+            }
+        }
+        let block = prism(support, 4., 6.);
+        c.cancel();
+        assert_eq!(
+            describe_rejected_pair(scene_error("original refusal"), &shell, &block, &c).code,
+            ErrorCode::Cancelled
+        );
+    }
+
     #[test]
     fn disjoint_overlapping_bounds_and_nested_are_distinct() {
         let a = tetra(0.0, 1.0);

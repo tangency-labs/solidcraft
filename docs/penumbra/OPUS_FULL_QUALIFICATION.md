@@ -846,3 +846,27 @@ phase plate and upper carrier shared interface (zero-based indices
 authored S2 bond rather than using the same clearance treatment for it;
 the actual optical contact response remains a transport milestone. The
 original archive and the earlier M2 candidate were unchanged.
+
+### Native admission distinguishes the S2 bond from a crossing
+
+On a rejected glass/opaque pair only, retained separation now checks
+whether the same packed geometry proves a unique, outward, opposite-sided
+support plane and a common patch of positive area. A successful geometry
+certificate returns an explicit **shared support face** refusal. A failed
+certificate leaves the original contact/clearance refusal unchanged.
+Neither result admits the pair into ordinary shading. Resource errors
+and cancellation retain their codes.
+
+Radeon and forced Vulkan software identify the same 100 glass
+primitives of S2 in the un-gapped private derivative. They still report
+the toroid/cradle pair as touching or overlapping on the older
+intersecting comparator. The synthetic CPU regression keeps paired
+planes, a one-represented-ULP gap and a one-ULP penetration distinct.
+The task did not substitute a material or write the original.
+
+The saved carrier is labeled satin brass, metallic 1.0, roughness 0.32;
+its authoring RGB and conventional dielectric UI value do not specify
+measured complex optical constants. The phase plate uses IOR 1.51 with
+per-millimeter attenuation. The remaining milestone is to combine the
+proved interface and a separately specified rough in-medium conductor
+in the real bounce path. Until then, no full optical frame is qualified.
