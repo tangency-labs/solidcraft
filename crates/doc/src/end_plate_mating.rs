@@ -202,6 +202,10 @@ fn asked(p: &PlateNums, holes: &[HoleAt], hole: f64, slot: f64) -> Asked {
     let mut points = Vec::new();
     let mut ranges = Vec::with_capacity(holes.len());
     let mut capsules = Vec::with_capacity(holes.len());
+    // What the slots' sides may ask, each side of each hole alike, within the kernel's cap after
+    // the holes' centres and rims and the grid: long slots with many holes are sampled sparser.
+    let fixed = holes.len() * (1 + RIM) + (GRID + 1) * (GRID + 1);
+    let per_side = MAX_POINTS.saturating_sub(fixed) / (2 * holes.len()).max(1);
     for h in holes {
         let start = points.len();
         let (a, b) = slot_ends(h, slot);
@@ -214,10 +218,10 @@ fn asked(p: &PlateNums, holes: &[HoleAt], hole: f64, slot: f64) -> Asked {
             points.push([end.x + rim * c, end.y + rim * s]);
         }
         if slot > 0.0 {
-            // Along the slot's straight sides, at most SIDE_STEP apart (the rim has their ends); a
-            // slot too long for the kernel's cap is refused there.
+            // Along the slot's straight sides, at most SIDE_STEP apart (the rim has their ends), or
+            // as many as the cap leaves.
             let side = if h.vertical { [rim, 0.0] } else { [0.0, rim] };
-            let n = (slot / SIDE_STEP).ceil().clamp(2.0, MAX_POINTS as f64) as usize;
+            let n = ((slot / SIDE_STEP).ceil().min(MAX_POINTS as f64) as usize).max(2).min(per_side + 1);
             for i in 1..n {
                 let t = i as f64 / n as f64;
                 let on = [a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t];
@@ -352,8 +356,12 @@ struct Read {
     /// The plate's outward normal, and each hole's slot ends, in the feature's frame.
     axis: Vec3,
     slots: Vec<(Vec3, Vec3)>,
-    /// Per hole, whether an earlier end's hole through the same body lies on its axis: one bolt
-    /// through both, cut once ([`through_earlier`]).
+    /// The end's origin moved onto its mating face, and how deep each hole's tool cuts from that
+    /// face ([`hole_depth`]).
+    face_at: Vec3,
+    depths: Vec<f64>,
+    /// Per hole, whether an earlier end's hole through the same body lies on its axis and its cut
+    /// reaches this end's face: one bolt through both, cut once ([`through_earlier`]).
     through: Vec<bool>,
 }
 
@@ -542,8 +550,7 @@ fn report(
         let mut tools: Vec<Tool> = Vec::new();
         for &i in &cut {
             let (Some(range), Some(h)) = (ask.holes.get(i), at.get(i)) else { continue };
-            let out = r.scan.exits.get(range.clone()).unwrap_or_default().iter().copied().fold(0.0, f64::max);
-            let (depth, exit) = if out > r.tol { (out, true) } else { (r.scan.thickness, false) };
+            let (depth, exit) = hole_depth(&r.scan, range, r.tol);
             if depth <= r.tol {
                 continue;
             }
@@ -588,9 +595,20 @@ fn report(
     Ok((MatingReport { kinds, lines, sources }, Some(cuts)))
 }
 
+/// How deep the tool of the hole whose points are `range` cuts, mm from the face, and whether it
+/// leaves the member there: as deep as any of its points leaves it (a tube: the far wall's
+/// outside); a hole that leaves it nowhere (over structure behind, on a radius) only through the
+/// wall.
+fn hole_depth(scan: &WallScan, range: &std::ops::Range<usize>, tol: f64) -> (f64, bool) {
+    let out = scan.exits.get(range.clone()).unwrap_or_default().iter().copied().fold(0.0, f64::max);
+    if out > tol { (out, true) } else { (scan.thickness, false) }
+}
+
 /// Whether hole `h` of `later` lies on the axis of a hole of `earlier`, both through one body
-/// (not an Endplate Connector's plate): its slot ends on that hole's, each within the zone
-/// tolerance of the line through it along `earlier`'s plate normal.
+/// (not an Endplate Connector's plate), and that hole's cut reaches `later`'s face: its slot ends
+/// on that hole's, each within the zone tolerance of the line through it along `earlier`'s plate
+/// normal, and `later`'s face no deeper from `earlier`'s than that hole cuts (the two flanges of
+/// an I-section are each cut on their own).
 fn through_earlier(earlier: &Read, later: &Read, h: usize) -> bool {
     let tol = 2.0 * earlier.tol.max(later.tol);
     let n = earlier.axis;
@@ -598,11 +616,16 @@ fn through_earlier(earlier: &Read, later: &Read, h: usize) -> bool {
         let d = p - q;
         (d - n * along(Vec3::ZERO, n, d)).len() <= tol
     };
+    let deep = along(earlier.face_at, n, later.face_at);
     let Some(&(a, b)) = later.slots.get(h) else { return false };
     earlier.face.body == later.face.body
         && !earlier.face.plate_body
         && along(Vec3::ZERO, n, later.axis).abs() > FACING
-        && earlier.slots.iter().any(|&(p, q)| (on_axis(a, p) && on_axis(b, q)) || (on_axis(a, q) && on_axis(b, p)))
+        && earlier
+            .slots
+            .iter()
+            .zip(&earlier.depths)
+            .any(|(&(p, q), &depth)| deep > -tol && deep <= depth + tol && ((on_axis(a, p) && on_axis(b, q)) || (on_axis(a, q) && on_axis(b, p))))
 }
 
 /// Cuts each kind's holes into the mating bodies of its ends, in `st`: each of its tools built
@@ -783,7 +806,9 @@ fn read_end(
     // Plate coordinates have the hand applied: the hand's x and its mirrored holes cancel.
     let at = |v: Vec2| fr.plane.origin + fr.plane.x * v.x + fr.plane.y * v.y;
     let slots = ask.capsules.iter().map(|&(a, b, _)| (at(a), at(b))).collect();
-    Outcome::Read(Box::new(Read { number: 0, label, face, outline, scan, tol, source, axis: n, slots, through: Vec::new() }))
+    let depths = ask.holes.iter().map(|range| hole_depth(&scan, range, tol).0).collect();
+    let face_at = outer.origin + n * face.gap;
+    Outcome::Read(Box::new(Read { number: 0, label, face, outline, scan, tol, source, axis: n, slots, face_at, depths, through: Vec::new() }))
 }
 
 /// The kind's label: the mating body's library profile and the face's role (`I-Beam 200x200x8

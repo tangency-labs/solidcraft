@@ -192,9 +192,9 @@ fn a_plate_too_tall_for_a_channel_web_runs_onto_the_root_radius() {
 
 #[test]
 fn a_long_slots_side_over_the_web_is_on_structure_behind() {
-    // A slot 70 long along the plate's x from -50 to 20: its middle (-15) and its round ends
-    // (from -59 to -41 and from 11 to 29) all clear the web and its radii (12 either side of the
-    // middle), but its straight sides cross them.
+    // A slot 70 long along the plate's x, its centreline from -50 to 20: its middle (-15) and the
+    // outer halves of its round ends, where the rim is sampled (x -59 to -50 and 20 to 29), all
+    // clear the web and its radii (12 either side of the middle), but its straight sides cross them.
     let (mut doc, st) = beam_onto_column(500.0, turned());
     let end = end_at(&doc, &st, "B", Vec3::X, 500.0, 1);
     let mut kind = connector(&doc, &st, vec![end], rect(-80.0, 80.0, -60.0, 60.0, 10.0), vec![hole(-15.0, 30.0)], None, Direction::Inward);
@@ -459,24 +459,61 @@ fn beams_on_both_sides_of_a_web_share_bolts() {
 
 #[test]
 fn one_connectors_ends_on_both_sides_of_a_web_cut_its_holes_once() {
-    // As above, but one connector on both beams: the second end's holes are the first's.
+    // As above, but one connector on both beams: the second end's holes are the first's. The
+    // pattern has a hole off the middle (15, 0), so an end read with the wrong hand would miss it.
     let mut doc = Document::new("mating");
     add_member(&mut doc, [[600.0, -300.0], [600.0, 300.0]], column(), "C", json!({}));
     add_member(&mut doc, [[0.0, 0.0], [596.0, 0.0]], tube(), "B1", turned());
     add_member(&mut doc, [[1200.0, 0.0], [604.0, 0.0]], tube(), "B2", turned());
     let st = evaluated(&doc);
     let before = volume_of(&st, "C");
-    let holes = vec![hole(40.0, 25.0), hole(-40.0, 25.0), hole(40.0, -25.0), hole(-40.0, -25.0)];
+    let holes = vec![hole(40.0, 25.0), hole(-40.0, 25.0), hole(40.0, -25.0), hole(-40.0, -25.0), hole(15.0, 0.0)];
     let ends = vec![end_at(&doc, &st, "B1", Vec3::X, 596.0, 1), end_at(&doc, &st, "B2", Vec3::X, 604.0, 2)];
     let fid = add_type(&mut doc, &st, "EP-1", ends, rect(-60.0, 60.0, -40.0, 40.0, 10.0), holes, mating(), Direction::Inward);
     let (kinds, lines) = kinds_of(&doc, fid);
     assert!(lines.is_empty(), "{lines:?}");
     let state = |end: u32| kinds.iter().find(|k| k.ends.contains(&end)).map(|k| k.holes.iter().map(|h| h.state).collect::<Vec<_>>());
-    assert_eq!(state(1), Some(vec![HoleState::Clear; 4]), "{kinds:?}");
-    assert_eq!(state(2), Some(vec![HoleState::Shared; 4]), "{kinds:?}");
+    assert_eq!(state(1), Some(vec![HoleState::Clear; 5]), "{kinds:?}");
+    assert_eq!(state(2), Some(vec![HoleState::Shared; 5]), "{kinds:?}");
     let lost = before - volume_of(&state_of(&doc, fid), "C");
-    let want = 4.0 * std::f64::consts::PI * 9.0 * 9.0 * 8.0;
+    let want = 5.0 * std::f64::consts::PI * 9.0 * 9.0 * 8.0;
     assert!(near(lost, want), "{lost} vs {want}");
+}
+
+#[test]
+fn one_connectors_ends_on_both_flanges_of_a_column_cut_both() {
+    // Beams onto both flanges of the turned column (faces at x 500 and 700), one connector, the
+    // same holes on one axis: each flange is cut through its own 12, neither hole shared.
+    let (mut doc, _) = beam_onto_column(500.0, turned());
+    add_member(&mut doc, [[1200.0, 0.0], [700.0, 0.0]], tube(), "B2", turned());
+    let st = evaluated(&doc);
+    let before = volume_of(&st, "C");
+    let ends = vec![end_at(&doc, &st, "B", Vec3::X, 500.0, 1), end_at(&doc, &st, "B2", Vec3::X, 700.0, 2)];
+    let fid = add_type(&mut doc, &st, "EP-1", ends, rect(-80.0, 80.0, -60.0, 60.0, 10.0), four_holes(), mating_of("22", "0", "0"), Direction::Inward);
+    let (kinds, lines) = kinds_of(&doc, fid);
+    assert!(lines.is_empty(), "{lines:?}");
+    assert!(kinds.iter().all(|k| k.holes.iter().all(|h| h.state == HoleState::Clear)), "{kinds:?}");
+    let lost = before - volume_of(&state_of(&doc, fid), "C");
+    let want = 2.0 * 4.0 * std::f64::consts::PI * 11.0 * 11.0 * 12.0;
+    assert!(near(lost, want), "{lost} vs {want}");
+}
+
+#[test]
+fn many_long_slots_are_sampled_within_the_scans_cap() {
+    // 32 holes with 300 slots: sides 5 apart would ask 32 × 2 × 59 points, past the kernel's
+    // 4096; the sides take fewer instead and the face is still checked.
+    let (mut doc, st) = beam_onto_column(500.0, turned());
+    let end = end_at(&doc, &st, "B", Vec3::X, 500.0, 1);
+    let holes = (0..32).map(|i| hole(-70.0 + 20.0 * f64::from(i % 8), -45.0 + 30.0 * f64::from(i / 8))).collect();
+    let mut plate = rect(-80.0, 80.0, -60.0, 60.0, 10.0);
+    plate.hole = Some(e("4"));
+    let mut kind = connector(&doc, &st, vec![end], plate, holes, None, Direction::Inward);
+    let FeatureKind::FrameEndPlate { mating: m, .. } = &mut kind else { panic!() };
+    *m = Some(Mating { hole: Some(e("4")), slot: e("300"), ..mating() });
+    let fid = doc.add_feature(kind, None).unwrap();
+    let (kinds, lines) = kinds_of(&doc, fid);
+    assert_eq!(kinds.len(), 1, "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("couldn't check the mating face")), "{lines:?}");
 }
 
 /// An L of 40 tubes named `L`, mitred at (600, 0), and its two mitred ends (numbers 1 and 2).
