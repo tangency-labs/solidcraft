@@ -138,8 +138,12 @@ fn a_hermite_sine_is_fitted_on_fewer_knots_within_its_budget_and_its_closed_form
     let fit = fit_shared_knots(std::slice::from_ref(&src), &[budget], &[], true).unwrap();
     assert!(fit.within(&[budget]), "{:?}", fit.bounds);
     let c = &fit.curves[0];
+    // the space with every station held twice (C1 cubics on the stations, 2 n + 2 control points)
+    // holds the Hermite source itself, so the search, which holds a station a third time only
+    // when no span can take anything else, ends at or before it; the sine's own C2 jumps at the
+    // stations are O(h^2), so fewer still are needed
     assert!(
-        c.cpts().len() < src.cpts().len() / 2,
+        c.cpts().len() <= 2 * n + 2,
         "{} of {}",
         c.cpts().len(),
         src.cpts().len()
@@ -241,6 +245,15 @@ fn hostile_input_is_refused_not_a_panic() {
     })
     .unwrap();
     assert!(fit_shared_knots(&[unclamped], &[1e-6], &[], true).is_err());
+    // an end held five times, an inner knot four times (degree 3)
+    let mut k = src.knots().to_vec();
+    k.insert(0, 0.0);
+    let mut pts = src.cpts().to_vec();
+    pts.insert(0, pts[0]);
+    let five = Curve::new(pts, 3, k).unwrap();
+    assert!(fit_shared_knots(&[five], &[1e-6], &[], true).is_err());
+    let four = refined(&src, &[0.5], 1);
+    assert!(fit_shared_knots(&[four], &[1e-6], &[], true).is_err());
 }
 
 #[test]

@@ -25,8 +25,11 @@
 //! parameters at even steps strictly inside each of the source's spans: every span of the fit
 //! holds at least `p + 1` distinct parameters, so the normal equations are regular), the end
 //! points (and the end derivatives) held. A rational curve is fitted in its homogeneous
-//! coordinates, which is linear, and its weights come from the fit. One banded matrix serves
-//! every curve and every coordinate ([`RealMatrix::lu_decompose`]).
+//! coordinates, which is linear, and its weights come from the fit. One banded normal matrix
+//! serves every curve and every coordinate: the one [`approx_end_directions`] solves with
+//! ([`free_normal_matrix`]), over the control points the ends do not hold.
+//!
+//! [`approx_end_directions`]: super::end_directions::approx_end_directions
 //!
 //! **The certificate.** Each curve is certified span by span against its source
 //! ([`certified_distance_by_span`], or [`certified_rational_distance_by_span`] for a rational
@@ -36,7 +39,8 @@
 //!
 //! **The search.** While a span of the fit has a curve past its budget there, the source knot
 //! nearest that span's middle is added (one per span a round); a span of the fit with no source
-//! knot inside raises the multiplicity of its inner ends by one instead: up to `p - 1` (a joint
+//! knot inside raises the multiplicity of one of its inner ends by one instead, the end where the
+//! sources' highest derivative (of order at most 2) jumps most for their budgets: up to `p - 1` (a joint
 //! with one continuous derivative, what a cubic Hermite source has at its stations), and up to
 //! the source's own (at most `p`) only in a round where nothing else is left to add.
 //! Each round adds at least one knot, so the search ends within the source's knot count; with
@@ -51,14 +55,16 @@
 //!
 //! Deviations: none (no upstream counterpart).
 
+use crate::error::nurbs::NurbsFailure;
 use crate::error::query::QueryFailure;
 use crate::error::{Result, SolidError};
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_deviation::{
     certified_distance_by_span, certified_rational_distance_by_span, SpanDistance,
 };
+use crate::nurbs::crv_fit::end_directions::free_normal_matrix;
 use crate::nurbs::knots::{KnotVector, Side, MAX_DEGREE};
-use crate::nurbs::math::{CPoint, MatrixType, RealMatrix, NOW, NOZ};
+use crate::nurbs::math::{CPoint, NOW, NOZ};
 
 const OP: &str = "nurbs::crv_fit::shared::fit_shared_knots";
 
@@ -149,9 +155,10 @@ impl Kind {
 /// `InvalidInput` for no curves, budgets not one per curve or not finite and positive, curves
 /// of different degrees or knots, knots not clamped or not in order, a number not finite, a
 /// curve mixing 2D and 3D points or rational and non-rational ones, a weight that is not
-/// positive, or a held knot that is not one of the source's inner knots or is held more times
-/// than the source holds it; those of the fit's solve ([`RealMatrix::lu_decompose`]) and the
-/// certificates.
+/// positive, an end knot held more than `p + 1` times or an inner knot more than `p`, or a held
+/// knot that is not one of the source's inner knots or is held more times than the source holds
+/// it; those of the basis evaluations and the certificates. A fit the samples do not fix (a pivot
+/// at rounding) is not made: the sources come back as they are.
 pub fn fit_shared_knots(
     members: &[Curve],
     budgets: &[f64],
@@ -210,13 +217,23 @@ pub fn fit_shared_knots(
             _ => inner.push((u, 1)),
         }
     }
+    // an end held more than `p + 1` times, or an inner knot more than `p` (a curve in pieces), is
+    // not a clamped curve of one piece
+    let ends = knots.iter().filter(|u| **u == lo || **u == hi).count();
+    if ends != 2 * (p + 1) || inner.iter().any(|(_, m)| *m > p) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "an end knot held more than the degree plus one times, or an inner knot more than \
+             the degree",
+        ));
+    }
     let mut mult = vec![0_usize; inner.len()];
     for h in held {
         let at = inner.iter().position(|(u, _)| *u == h.at);
         match (at, at.and_then(|i| inner.get(i))) {
             (Some(i), Some(&(_, most))) if (1..=most).contains(&h.multiplicity) => {
                 if let Some(m) = mult.get_mut(i) {
-                    *m = (*m).max(h.multiplicity.min(p));
+                    *m = (*m).max(h.multiplicity);
                 }
             }
             _ => {
@@ -229,6 +246,7 @@ pub fn fit_shared_knots(
         }
     }
     let source = Source::new(members, &kinds, knots, p)?;
+    let rough = roughness(members, &kinds, &inner, budgets, p)?;
     let fixed = 1 + usize::from(end_derivatives);
     let mut fits = 0_usize;
     loop {
@@ -242,7 +260,11 @@ pub fn fit_shared_knots(
         if fit_knots.len() >= knots.len() {
             return Ok(as_is(members, fits));
         }
-        let curves = source.fit(&fit_knots, end_derivatives)?;
+        // a fit the data do not fix (a pivot at rounding: source spans too short for their
+        // samples to stay apart) is not made
+        let Some(curves) = source.fit(&fit_knots, end_derivatives)? else {
+            return Ok(as_is(members, fits));
+        };
         fits += 1;
         // the fit's breaks, and for each the spans of a curve past its budget
         let breaks = breaks_of(&fit_knots);
@@ -252,8 +274,11 @@ pub fn fit_shared_knots(
             members.iter().zip(&curves).zip(kinds.iter().zip(budgets))
         {
             let Some(spans) = certify(src, fit, kd)? else {
-                // a rational fit with a weight not positive: every span it reaches is past
-                mark_bad_weights(fit, &breaks, &mut over);
+                // a rational fit with a weight not positive (every span it reaches is past), or
+                // one so near zero that the bound overflows (every span is)
+                if !mark_bad_weights(fit, &breaks, &mut over) {
+                    over.fill(true);
+                }
                 bounds.push(f64::INFINITY);
                 continue;
             };
@@ -278,34 +303,54 @@ pub fn fit_shared_knots(
             });
         }
         let mut grew = false;
-        // a span with no source knot inside raises its inner ends' multiplicity, first only up to
-        // `p - 1` (a joint with one derivative: what a cubic Hermite source is at its stations),
-        // and to the source's (at most `p`) only when nothing else is left to add
+        // each run of spans past their budgets with no source knot left inside raises the
+        // multiplicity of one knot by one: the run's least smooth inner break (`rough`), first
+        // only up to `p - 1` (a joint with one derivative: what a cubic Hermite source is at its
+        // stations), and to the source's (at most `p`) only when nothing else is left to add
+        let mut runs: Vec<(f64, f64)> = Vec::new();
+        for (j, _) in over.iter().enumerate().filter(|(_, o)| **o) {
+            let (Some(&a), Some(&b)) = (breaks.get(j), breaks.get(j + 1)) else {
+                continue;
+            };
+            if add_middle(&inner, &mut mult, a, b) {
+                grew = true;
+                continue;
+            }
+            match runs.last_mut() {
+                Some((_, end)) if *end == a => *end = b,
+                _ => runs.push((a, b)),
+            }
+        }
         for top in [p.saturating_sub(1).max(1), p] {
-            for (j, _) in over.iter().enumerate().filter(|(_, o)| **o) {
-                let (Some(&a), Some(&b)) = (breaks.get(j), breaks.get(j + 1)) else {
-                    continue;
-                };
-                if add_middle(&inner, &mut mult, a, b) {
-                    grew = true;
-                    continue;
-                }
-                for end in [a, b] {
-                    if let Some(i) = inner.iter().position(|(u, _)| *u == end) {
-                        if let (Some(m), Some(&(_, most))) = (mult.get_mut(i), inner.get(i)) {
-                            if *m < most.min(top) {
-                                *m += 1;
-                                grew = true;
-                            }
-                        }
+            let mut raised = false;
+            for &(a, b) in &runs {
+                let mut pick: Option<(usize, f64)> = None;
+                for (i, ((u, most), (m, r))) in
+                    inner.iter().zip(mult.iter().zip(&rough)).enumerate()
+                {
+                    if *u >= a
+                        && *u <= b
+                        && *m < (*most).min(top)
+                        && pick.is_none_or(|(_, q)| *r > q)
+                    {
+                        pick = Some((i, *r));
                     }
                 }
+                if let Some(m) = pick.and_then(|(i, _)| mult.get_mut(i)) {
+                    *m += 1;
+                    raised = true;
+                }
             }
-            if grew {
+            if raised || grew {
+                grew |= raised;
                 break;
             }
         }
         if !grew {
+            // a fit with a weight not positive is no curve to hand back
+            if bounds.iter().any(|b| b.is_infinite()) {
+                return Ok(as_is(members, fits));
+            }
             return Ok(SharedFit {
                 knots: fit_knots,
                 curves,
@@ -314,6 +359,46 @@ pub fn fit_shared_knots(
             });
         }
     }
+}
+
+/// For each distinct inner knot of the sources, how far from smooth they are there: the largest,
+/// over the curves, of the jump in their highest derivative of order at most 2 across the knot,
+/// over the curve's budget. Where a span of the fit has no source knot left, the end that is
+/// least smooth is the one held once more.
+fn roughness(
+    members: &[Curve],
+    kinds: &[Kind],
+    inner: &[(f64, usize)],
+    budgets: &[f64],
+    p: usize,
+) -> Result<Vec<f64>> {
+    let der = p.min(2);
+    let mut rough = vec![0.0_f64; inner.len()];
+    for ((c, kd), budget) in members.iter().zip(kinds).zip(budgets) {
+        let lifted;
+        let c = if *kd == Kind::Plane {
+            let pw = c
+                .cpts()
+                .iter()
+                .map(|q| CPoint::new(q.x, q.y, 0.0, NOW))
+                .collect();
+            lifted = Curve::new(pw, c.degree(), c.knots().to_vec())?;
+            &lifted
+        } else {
+            c
+        };
+        for ((u, _), r) in inner.iter().zip(rough.iter_mut()) {
+            let left = c.derivs(*u, Side::Left, der)?;
+            let right = c.derivs(*u, Side::Right, der)?;
+            if let (Some(l), Some(q)) = (left.get(der), right.get(der)) {
+                let jump = (*q - *l).length() / budget;
+                if jump.is_finite() {
+                    *r = r.max(jump);
+                }
+            }
+        }
+    }
+    Ok(rough)
 }
 
 /// The sources as they are, bound 0: a fit would not have fewer control points.
@@ -409,14 +494,16 @@ fn breaks_of(knots: &[f64]) -> Vec<f64> {
 }
 
 /// The spans of `fit` over which a weight that is not positive (or not finite) is not zero,
-/// marked past their budget.
-fn mark_bad_weights(fit: &Curve, breaks: &[f64], over: &mut [bool]) {
+/// marked past their budget; whether there was such a weight.
+fn mark_bad_weights(fit: &Curve, breaks: &[f64], over: &mut [bool]) -> bool {
+    let mut any = false;
     let p = fit.degree();
     let knots = fit.knots();
     for (i, q) in fit.cpts().iter().enumerate() {
         if q.w.is_finite() && q.w > 0.0 {
             continue;
         }
+        any = true;
         // control point i is not zero over knots[i] to knots[i + p + 1]
         let (Some(&a), Some(&b)) = (knots.get(i), knots.get(i + p + 1)) else {
             continue;
@@ -429,10 +516,11 @@ fn mark_bad_weights(fit: &Curve, breaks: &[f64], over: &mut [bool]) {
             }
         }
     }
+    any
 }
 
 /// `fit`'s spans certified against `src`, or `None` for a rational fit with a weight that is
-/// not positive.
+/// not positive or so near zero that its bound overflows.
 fn certify(src: &Curve, fit: &Curve, kd: Kind) -> Result<Option<Vec<SpanDistance>>> {
     match kd {
         Kind::Space => Ok(Some(certified_distance_by_span(src, fit)?)),
@@ -451,7 +539,12 @@ fn certify(src: &Curve, fit: &Curve, kd: Kind) -> Result<Option<Vec<SpanDistance
             if !fit.cpts().iter().all(|q| q.w.is_finite() && q.w > 0.0) {
                 return Ok(None);
             }
-            Ok(Some(certified_rational_distance_by_span(src, fit)?))
+            match certified_rational_distance_by_span(src, fit) {
+                Ok(spans) => Ok(Some(spans)),
+                // a weight so near zero that the bound leaves the floating range
+                Err(e) if e.query_failure() == Some(&QueryFailure::BoundOverflows) => Ok(None),
+                Err(e) => Err(e),
+            }
         }
     }
 }
@@ -535,8 +628,9 @@ impl Source {
         })
     }
 
-    /// Every curve fitted by least squares on `knots`, the ends (and end derivatives) held.
-    fn fit(&self, knots: &[f64], end_derivatives: bool) -> Result<Vec<Curve>> {
+    /// Every curve fitted by least squares on `knots`, the ends (and end derivatives) held;
+    /// `None` when the samples do not fix the fit ([`free_normal_matrix`]).
+    fn fit(&self, knots: &[f64], end_derivatives: bool) -> Result<Option<Vec<Curve>>> {
         let p = self.p;
         let count = knots.len() - p - 1;
         let last = count - 1;
@@ -563,53 +657,39 @@ impl Source {
         let free = (last + 1).saturating_sub(2 * fixed);
         let kv = KnotVector::from_slice(knots)?;
         let mut solved: Vec<Vec<[f64; 4]>> = vec![vec![[0.0; 4]; free]; self.ends.len()];
-        if free > 0 {
-            let mut m = RealMatrix::new(free - 1, free - 1, MatrixType::Banded, 2 * p + 1)?;
+        // the normal matrix over the free points: one build for the fits that hold their ends
+        let m = match free_normal_matrix(&self.params, &kv, last, p, fixed..fixed + free) {
+            Ok(m) => m,
+            Err(e) if e.nurbs_failure() == Some(&NurbsFailure::Input) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if let Some(m) = m {
             let mut rhs: Vec<Vec<[f64; 4]>> = vec![vec![[0.0; 4]; free]; self.ends.len()];
             for (s, &t) in self.params.iter().enumerate() {
                 let basis = kv.basis_eval(p, t, Side::Left)?;
                 let start = basis.span.checked_sub(p).ok_or_else(defect_span)?;
-                // the sample less the held points' share, per curve
-                let mut rest: Vec<[f64; 4]> = Vec::new();
-                for (vals, h) in self.values.iter().zip(&held) {
+                for ((vals, h), out) in self.values.iter().zip(&held).zip(rhs.iter_mut()) {
+                    // the sample less the held points' share
                     let mut r = vals.get(s).copied().ok_or_else(defect_span)?;
                     for (j, nj) in basis.values.iter().enumerate() {
-                        let idx = start + j;
                         for (hi, hv) in h {
-                            if *hi == idx {
+                            if *hi == start + j {
                                 for (ri, xi) in r.iter_mut().zip(hv) {
                                     *ri -= nj * xi;
                                 }
                             }
                         }
                     }
-                    rest.push(r);
-                }
-                for (j, nj) in basis.values.iter().enumerate() {
-                    let Some(a) = (start + j).checked_sub(fixed).filter(|a| *a < free) else {
-                        continue;
-                    };
-                    for (k, nk) in basis.values.iter().enumerate() {
-                        let Some(b) = (start + k).checked_sub(fixed).filter(|b| *b < free) else {
-                            continue;
-                        };
-                        if b + p < a || a + p < b {
-                            continue;
-                        }
-                        let col = b + p - a;
-                        let v = m.get(a, col)? + nj * nk;
-                        m.set(a, col, v)?;
-                    }
-                    for (r, out) in rest.iter().zip(rhs.iter_mut()) {
-                        if let Some(o) = out.get_mut(a) {
-                            for (oi, ri) in o.iter_mut().zip(r) {
+                    for (j, nj) in basis.values.iter().enumerate() {
+                        let a = (start + j).checked_sub(fixed).filter(|a| *a < free);
+                        if let Some(o) = a.and_then(|a| out.get_mut(a)) {
+                            for (oi, ri) in o.iter_mut().zip(&r) {
                                 *oi += nj * ri;
                             }
                         }
                     }
                 }
             }
-            m.lu_decompose()?;
             for ((out, r), kd) in solved.iter_mut().zip(&rhs).zip(&self.kinds) {
                 for d in 0..kd.dims() {
                     let col: Vec<f64> =
@@ -639,7 +719,7 @@ impl Source {
             let pw = pts.into_iter().map(|c| kd.point(c)).collect();
             curves.push(Curve::new(pw, p, knots.to_vec())?);
         }
-        Ok(curves)
+        Ok(Some(curves))
     }
 }
 
