@@ -182,6 +182,10 @@ pub enum Target {
         sketch: u64,
         group: String,
     },
+    /// A note's callout in the viewport (#1631): Hide Note and Delete Note (#26198).
+    Note {
+        id: u64,
+    },
 }
 
 /// A command entry: label, icon, shortcut and enablement come from the registry.
@@ -744,6 +748,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::PointCloud { id } => crate::browser::point_cloud_items(app, *id),
         Target::SketchLink { sketch, link } => sketch_link_items(app, *sketch, link),
         Target::SketchGroup { sketch, group } => sketch_group_row_items(app, *sketch, group),
+        Target::Note { id } => note_items(app, *id),
         Target::Origin => crate::browser::origin_items(app),
         Target::NamedViews => vec![act("ui.newView", "New Named View", "perspective")],
         Target::ViewGizmo => view_gizmo_items(app),
@@ -2188,6 +2193,17 @@ fn sketch_group_row_items(app: &SolveApp, sketch: u64, group: &str) -> Vec<Item>
     v.push(Item::sep());
     v.push(cmd(app, "sketch.delete", "Delete Group").with(json!({"entities": b.curves})).on(editing));
     v
+}
+
+/// The menu of a note's callout (#26198): hide the note (it stays in the design) or delete it.
+/// Both run the note commands, so Undo brings the note back.
+fn note_items(app: &SolveApp, id: u64) -> Vec<Item> {
+    if !app.session.doc.notes.iter().any(|n| n.id == id) {
+        return Vec::new();
+    }
+    let mut hide = cmd(app, "note.update", "Hide Note").with(json!({"note": id, "hidden": true}));
+    hide.icon = "eye".into();
+    vec![hide, cmd(app, "note.delete", "Delete Note").with(json!({"note": id}))]
 }
 
 /// Group Properties, Edit Group Contents (Close Group while it is open), Select Group, Show or Hide its
@@ -4127,6 +4143,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         }
         Target::SketchLink { sketch, link } => doc.sketch(*sketch).is_ok_and(|sk| sk.link(link).is_some()),
         Target::SketchGroup { sketch, group } => doc.sketch(*sketch).is_ok_and(|sk| sk.groups.iter().any(|b| &b.id == group)),
+        Target::Note { id } => doc.notes.iter().any(|n| n.id == *id),
         // Construction geometry, as the browser's Construction folder lists it.
         Target::Plane { id } => doc.feature(*id).is_some_and(|f| f.kind.is_construction()),
         Target::Feature { id } => feature(*id),

@@ -3395,6 +3395,74 @@ fn a_long_note_wraps_inside_its_box() {
     assert!(note.text_rect.expand(0.5).contains_rect(drawn), "painted text {drawn:?} inside box {:?}", note.text_rect);
 }
 
+/// #26198: a note's callout lies over the model, and the pointer over it is the note's: it is lit,
+/// the face under it is not, a click there leaves the selection alone, and a right-click opens the
+/// note's own menu. Hide Note and Delete Note run the note commands, so Undo brings the note back.
+#[test]
+fn a_notes_callout_takes_the_pointer_and_its_menu_hides_or_deletes_it() {
+    use crate::context_menu::{Target, items, run_item};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 100, "width": 100, "height": 100, "corner": [-50, -50, -50]})).unwrap();
+    h.app.run("note.add", json!({"anchor": [0.0, 0.0, 0.0], "text": "Check clearance here."})).unwrap();
+    let id = h.app.session.doc.notes[0].id;
+    // Looking down on the block, framed: its top face fills the view round the note.
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+    let proj = display_proj(&h.app);
+    let mut drawn = Vec::new();
+    draw(&h.ctx, |ui| drawn = note_callouts(&h.app, ui.painter(), &proj));
+    assert_eq!(drawn.len(), 1);
+    assert_eq!(drawn[0].id, id, "the drawn callout names its note");
+    let at = drawn[0].text_rect.center();
+    assert!(!pick(&h.app, &proj, at).is_empty(), "the block lies under the callout at {at:?}");
+
+    // Hovering the callout lights the note, not the face behind it.
+    h.step(&json!({"move": [at.x, at.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.viewport.hover_note, Some(id));
+    assert!(h.app.viewport.hover.is_none(), "the face under the note is not lit: {:?}", h.app.viewport.hover);
+
+    // A click on the callout does not pick the face under it, nor clear the selection.
+    let body = h.app.session.model.state().bodies[0].name.clone();
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": body}]})).unwrap();
+    let before = h.app.session.selection.clone();
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, before, "a click on a note leaves the selection as it was");
+
+    // A right-click opens the note's menu: Hide Note and Delete Note.
+    h.step(&json!({"click": [at.x, at.y], "button": "right"})).unwrap();
+    h.frames(2);
+    assert!(h.app.viewport.context_menu.is_some(), "the menu is open");
+    assert_eq!(h.app.menu.target, Target::Note { id });
+    let rows = items(&h.app, &Target::Note { id });
+    let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, ["Hide Note", "Delete Note"]);
+    assert!(rows.iter().all(|r| r.enabled));
+
+    // Hide Note keeps the note in the design, undrawn; Undo shows it again.
+    run_item(&mut h.app, &rows[0], at);
+    assert!(h.app.session.doc.notes[0].hidden, "Hide Note hides the note");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(!h.app.session.doc.notes[0].hidden, "Undo shows the note again");
+
+    // Delete Note removes it; Undo brings it back.
+    run_item(&mut h.app, &rows[1], at);
+    assert!(h.app.session.doc.notes.is_empty(), "Delete Note removes the note");
+    assert!(crate::context_menu::check_target(&h.app, &Target::Note { id }).is_err(), "a deleted note has no menu");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.notes.iter().map(|n| n.id).collect::<Vec<_>>(), [id], "Undo brings the note back");
+
+    // With the note hidden, the same point is the face's again.
+    h.app.run("note.update", json!({"note": id, "hidden": true})).unwrap();
+    h.step(&json!({"move": [at.x + 1.0, at.y]})).unwrap();
+    h.step(&json!({"move": [at.x, at.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.viewport.hover_note, None);
+    assert!(h.app.viewport.hover.is_some(), "the model lies under the callout");
+}
+
 /// #8120: while isolating, with no Isolate slot on the navigation bar, a status pill names the
 /// Isolation and how much it hid; its close exits the isolation, and Escape never does.
 #[test]
