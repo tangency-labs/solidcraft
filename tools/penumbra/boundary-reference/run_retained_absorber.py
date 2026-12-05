@@ -87,7 +87,7 @@ def rays(path):
             yield sources[int(p[0])],p[5:8]
 
 
-def prove(layout, records, *, exit_geometry=None):
+def prove(layout, records, *, exit_geometry=None, with_incident=False):
     proved=[]
     for incoming,direction in records:
         try:
@@ -106,7 +106,7 @@ def prove(layout, records, *, exit_geometry=None):
                 predicted=tuple(float(x) for x in np.asarray(predicted,dtype=np.float32))
                 carry=Ray.from_words(q.intersection.endpoint.hi,q.intersection.endpoint.lo,predicted)
                 certify_reflected_exit(layout,q,carry)
-            proved.append((q,direction))
+            proved.append((q,direction,incoming) if with_incident else (q,direction))
         except Unresolved:
             continue
         if len(proved)==2:

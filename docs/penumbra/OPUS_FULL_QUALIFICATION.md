@@ -1139,3 +1139,16 @@ both pack orders and both adapters: one exits and one remains inside.
 Stale second replies do not change either live ray or the film.
 This controlled support test does not enable full curved optical scene
 admission, or qualify production material/secondary caustic transport.
+
+
+### Native first refraction in the test-camera rays
+
+The isolated exterior runner no longer seeds the first refracted direction.
+The two selected rays begin in air, and the actual native intersect and
+shade stages enter the curved glass and choose transmission at the fixed
+control seeds. The host checks the native result against exact first
+mesh identity and independent Snell math before creating any support
+reply. It then verifies support ownership and its controlled conductor
+response, followed by the subsequent owner exit or internal reflection.
+Both hardware and software agree. This still uses a two-ray test camera,
+not a whole image crop or an admission policy for the original material.

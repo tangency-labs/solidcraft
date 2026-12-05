@@ -43,7 +43,8 @@ fn main() -> Result<()> {
     let mut output = output.lock();
     let run_mode = std::env::args().nth(1);
     let retained_absorber = run_mode.as_deref() == Some("--retained-absorb-shade");
-    let return_leg = run_mode.as_deref() == Some("--retained-support-return");
+    let camera_leg = run_mode.as_deref() == Some("--retained-camera-return");
+    let return_leg = camera_leg || run_mode.as_deref() == Some("--retained-support-return");
     let retained = return_leg || retained_absorber || run_mode.as_deref() == Some("--retained-glass-shade");
     let glass = retained || run_mode.as_deref() == Some("--glass");
     let mut camera_bytes = [0; 8016];
@@ -270,31 +271,59 @@ fn main() -> Result<()> {
     if retained {
         let count = word(&ctl, 4) as usize;
         let size = (176 * count) as u64;
-        if return_leg {
+        let (support_bind, next_bind, support_out, next_out) = if camera_leg {
+            // Trace the two declared exterior camera rays before accepting
+            // any support reply. Native dielectric shade supplies refraction.
             dispatch(&even, &[&intersect]);
+            output.write_all(&readback(&device,&queue,&paths,size)?)?;
+            let initial_pending = readback(&device,&queue,&deferred,80)?;
+            if word(&initial_pending,8)!=0 ||
+                (0..count).any(|i| word(&initial_pending,16+32*i)!=0) {
+                return Err("unproved event in exterior camera probe".into());
+            }
+            dispatch(&even, &[&shade]);
+            output.write_all(&readback(&device,&queue,&paths,size)?)?;
+            let entered = readback(&device,&queue,&q1,4)?;
+            output.write_all(&entered)?;
+            if word(&entered,0)!=count as u32 { return Ok(()); }
+            queue.write_buffer(&deferred,0,&(word(&ctl,0)+1).to_le_bytes());
+            queue.write_buffer(&q0,0,&[0;4]);
+            (&odd,&even,&q0,&q1)
+        } else {
+            (&even,&odd,&q1,&q0)
+        };
+        if return_leg {
+            dispatch(support_bind, &[&intersect]);
             let parked = readback(&device,&queue,&deferred,80)?;
             output.write_all(&parked)?;
             output.write_all(&readback(&device,&queue,&paths,size)?)?;
+            output.flush()?;
             if (0..count).any(|i| word(&parked,16+32*i) != 1) { return Ok(()); }
+            if camera_leg {
+                let mut answers = [0;256];
+                input.read_exact(&mut answers)?;
+                queue.write_buffer(&deferred,80,&answers);
+            }
         }
-        dispatch(&even, &[&resume]);
+        dispatch(support_bind, &[&resume]);
         let result = readback(&device, &queue, &deferred, 80)?;
         output.write_all(&result)?;
         output.write_all(&readback(&device, &queue, &paths, size)?)?;
         if (0..count).any(|i| word(&result, 16 + 32 * i) != 2) {
             return Ok(());
         }
-        dispatch(&even, &[&shade]);
+        dispatch(support_bind, &[&shade]);
         output.write_all(&readback(&device, &queue, &paths, size)?)?;
         output.write_all(&readback(&device, &queue, &deferred, 368)?[336..])?;
         if return_leg {
-            let queued = readback(&device,&queue,&q1,4)?;
+            let next_epoch = word(&ctl,0)+if camera_leg {2} else {1};
+            let queued = readback(&device,&queue,support_out,4)?;
             output.write_all(&queued)?;
             if word(&queued,0) != count as u32 { return Ok(()); }
-            queue.write_buffer(&deferred,0,&(word(&ctl,0)+1).to_le_bytes());
+            queue.write_buffer(&deferred,0,&next_epoch.to_le_bytes());
             queue.write_buffer(&deferred,16,&[0;320]);
-            queue.write_buffer(&q0,0,&[0;4]);
-            dispatch(&odd,&[&intersect]);
+            queue.write_buffer(next_out,0,&[0;4]);
+            dispatch(next_bind,&[&intersect]);
             let parked = readback(&device,&queue,&deferred,80)?;
             output.write_all(&parked)?;
             output.write_all(&readback(&device,&queue,&paths,size)?)?;
@@ -303,7 +332,7 @@ fn main() -> Result<()> {
             let mut answers = [0;256];
             input.read_exact(&mut answers)?;
             queue.write_buffer(&deferred,80,&answers);
-            dispatch(&odd,&[&resume]);
+            dispatch(next_bind,&[&resume]);
             let claimed = readback(&device,&queue,&deferred,80)?;
             output.write_all(&claimed)?;
             output.write_all(&readback(&device,&queue,&paths,size)?)?;
@@ -311,10 +340,10 @@ fn main() -> Result<()> {
                 output.write_all(&readback(&device,&queue,&film,32)?)?;
                 return Ok(());
             }
-            dispatch(&odd,&[&shade]);
+            dispatch(next_bind,&[&shade]);
             output.write_all(&readback(&device,&queue,&paths,size)?)?;
             output.write_all(&readback(&device,&queue,&deferred,400)?[336..])?;
-            output.write_all(&readback(&device,&queue,&q0,4)?)?;
+            output.write_all(&readback(&device,&queue,next_out,4)?)?;
             dispatch(&even,&[&sum]);
             output.write_all(&readback(&device,&queue,&film,32)?)?;
             return Ok(());
