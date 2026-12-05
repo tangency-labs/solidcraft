@@ -1621,6 +1621,58 @@ fn three_rounds_meet_at_a_corner_filled_set_back_or_open() {
     assert!(made.holes[0].edges.len() >= 3);
 }
 
+/// The rig's `fillets/cov-fillet-g2-corner-beside-a-cylinder` (tangency-labs/solidcore#3397):
+/// a half disc R10 extruded 10, the three edges at its corner (10, 0, 10) (the top's arc, its
+/// straight edge and the upright seam where the flat side meets the cylinder) rounded 2 as
+/// curvature blends, the corner set back 3 and left open. A face of the open corner meets the
+/// cylinder with curvature contact along its edge there, so it stays within the cylinder's
+/// tolerance well past that edge; it lies inside the body, not on its boundary. The blend
+/// builds: the sheet and the corner's hole, as for a block's corner.
+#[test]
+fn an_open_g2_corner_beside_a_cylinder_is_not_taken_for_lying_on_the_boundary() {
+    all_fixes();
+    let profile = [
+        Curve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start: 0.0,
+            end: PI,
+        },
+        Curve::Line {
+            start: [-10.0, 0.0, 0.0],
+            end: [10.0, 0.0, 0.0],
+        },
+    ];
+    let b = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let r = 10.0 / 2.0_f64.sqrt();
+    let edges = [
+        edge_at(&b, [r, r, 10.0]),
+        edge_at(&b, [0.0, 0.0, 10.0]),
+        edge_at(&b, [10.0, 0.0, 5.0]),
+    ];
+    let back = [SetBack {
+        vertex: vertex_at(&b, [10.0, 0.0, 10.0]),
+        distance: 3.0,
+    }];
+    let made = blend(&b, Blend::Curvature, &edges, &[2.0], &back, Corners::Open).unwrap();
+    assert_eq!(made.holes.len(), 1);
+    let [faces, edges_n, _] = b.counts().unwrap();
+    for h in &made.holes[0].edges {
+        assert!(h.edge < edges_n && h.face < faces);
+    }
+    assert!(made.holes[0].edges.len() >= 3);
+}
+
 /// The record order of `b`, and the record index of each edge of the loop through `corners`
 /// (x, y) at height `z`, in the loop's order.
 fn loop_edges(b: &Body, corners: [[f64; 2]; 4], z: f64) -> (Order, Vec<usize>) {
