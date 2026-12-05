@@ -1072,3 +1072,17 @@ This restores the reproducible baseline after a mismatched library
 prevented the prior harness from running. It does not repair the contact,
 qualify a 981-body scene, bypass the original Opus IV M2 issue or claim
 that any of the nine full-resolution regions passed.
+
+
+### Crossing classification of the actual Opus V stop
+
+The matched engine reopened the unchanged 701-body diagnostic file and
+extracted just the two placed occurrences identified by the eight failures.
+The exact surface classifier found 68 transverse face pairs in the
+Float64 and separately centered Float32 representations on the same pair,
+with no coplanar face area, coplanar boundary or unresolved boundary case.
+This distinguishes a true crossing from a false positive introduced by
+quantization, without publishing any source geometry or claiming to have
+executed curved-glass native transport. The isolated compute gate handles
+the opaque-before-glass and glass-before-opaque decisions, not the actual
+live trace/shade integration. Admission and the original assets are unchanged.

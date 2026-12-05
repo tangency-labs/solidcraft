@@ -458,6 +458,21 @@ pub trait ImageExecutor: Send + Sync {
     fn validate_prepared(&self, _scene: &crate::ProductScene, _request: &ImageRequest, _options: JobOptions, cancel: &CancelToken) -> Result<()> {
         cancel.check()
     }
+    /// Optional opaque executor preparation carried privately by ImageHost.
+    /// The existing work reservation must cover this state and all execution
+    /// allocations that overlap its lifetime. Do not retain it outside the job.
+    #[doc(hidden)]
+    fn prepare_executor_input(&self, scene: &crate::ProductScene, request: &ImageRequest, options: JobOptions, cancel: &CancelToken) -> Result<Option<Box<dyn std::any::Any + Send>>> {
+        self.validate_prepared(scene, request, options, cancel)?;
+        Ok(None)
+    }
+    #[doc(hidden)]
+    fn begin_prepared(&self, scene: crate::ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken, prepared: Option<Box<dyn std::any::Any + Send>>) -> Result<Box<dyn ImageWork>> {
+        if prepared.is_some() {
+            return Err(JobError::new(ErrorCode::Internal, "unexpected registered executor preparation"));
+        }
+        self.begin(scene, request, options, cancel)
+    }
     fn begin(&self, scene: crate::ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>>;
 }
 

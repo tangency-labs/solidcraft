@@ -46,3 +46,15 @@ canonical staging paths. Reusing an earlier frame's job or destination is
 refused even if the bytes and dimensions are correct. Equal hashes for
 correctly submitted static frames are allowed. The adapter does not write or
 encode the sequence, and these checks do not qualify a GPU run.
+
+Earlier in the sequence flow, `assembleNativeFinalBatch` pairs each typed
+inline Final request with the independently staged CAD capture. A shot is
+bound to the animation's document, capture generation and render revision.
+Only the camera and authored position/RGB channels of declared, frozen
+finite-light slots can change; non-animated lights, emitter shapes, HDRI and
+material/optical intent remain untouched. Reused animated scene handles and
+cross-frame or stale-rig receipts refuse the batch. The caller must dispatch
+each request against its returned staged scene handle and verify the actual
+scene generation; using the live editor's session would not provide that
+guarantee. This is a staged-request contract, not execution or a rendering
+benchmark.

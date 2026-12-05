@@ -887,6 +887,7 @@ impl CaptureLease<'_> {
 /// Captured, completely validated input under the existing host budget. This
 /// has no job identity, document or camera mutation, and cannot be cloned.
 pub struct PreparedSubmission {
+    executor_input: Option<Box<dyn std::any::Any + Send>>,
     scene: ProductScene,
     public_request: ImageRequest,
     work_request: Option<ImageRequest>,
@@ -986,6 +987,7 @@ impl PreparedSubmission {
 }
 
 struct Work {
+    executor_input: Option<Box<dyn std::any::Any + Send>>,
     #[cfg(feature = "raytrace-cpu")]
     proof: Vec<crate::raytrace::image::CertifiedOptics>,
     #[cfg(feature = "raytrace-cpu")]
@@ -1409,7 +1411,7 @@ impl Running {
                 super::regrade::RegradeTask::new(source, presentation, work.handle.0.cancel.clone()).and_then(TaskSlot::new).map(WorkTask::Regrade)
             } else if let Some(executor) = work.executor {
                 let request = work.request.ok_or_else(|| JobError::new(ErrorCode::Internal, "missing registered executor request"))?;
-                executor.begin(work.scene, request, options, work.handle.0.cancel.clone()).map(WorkTask::Registered)
+                executor.begin_prepared(work.scene, request, options, work.handle.0.cancel.clone(), work.executor_input).map(WorkTask::Registered)
             } else {
                 // CPU textures are work-owned just like registered resources. The
                 // public/status request has already had those Arcs removed.
@@ -2445,6 +2447,7 @@ impl ImageHost {
         // Move all captured ownership under fields that drop before the leases
         // before any remaining fallible certificate/options allocation.
         let mut prepared = PreparedSubmission {
+            executor_input: None,
             scene,
             public_request,
             work_request,
@@ -2484,7 +2487,8 @@ impl ImageHost {
             }
         }
         if let Some(executor) = &self.0.executor {
-            executor.validate_prepared(&prepared.scene, prepared.request(), options, &prepared.cancel)?;
+            let input = executor.prepare_executor_input(&prepared.scene, prepared.request(), options, &prepared.cancel)?;
+            prepared.executor_input = input;
         }
         prepared.cancel.check()?;
         prepared.options = if options.is_structural_default() { None } else { Some(RetainedOptions::new(options)?) };
@@ -2539,6 +2543,7 @@ impl ImageHost {
         }
         let prepared = slot.take().ok_or_else(|| JobError::new(ErrorCode::Internal, "prepared render vanished before enqueue"))?;
         let PreparedSubmission {
+            executor_input,
             scene,
             public_request,
             work_request,
@@ -2585,6 +2590,7 @@ impl ImageHost {
             done: Condvar::new(),
         }));
         queue.push_back(Work {
+            executor_input,
             regrade: None,
             #[cfg(feature = "raytrace-cpu")]
             proof,
@@ -2726,6 +2732,7 @@ impl ImageHost {
         }));
         handle.settle_request_metadata()?;
         queue.push_back(Work {
+            executor_input: None,
             #[cfg(feature = "raytrace-cpu")]
             proof: Vec::new(),
             #[cfg(feature = "raytrace-cpu")]

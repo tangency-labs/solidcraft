@@ -33,13 +33,18 @@ def unique_fields(pairs):
     return result
 
 
-def read_manifest(path):
+def read_manifest(path, expected_sha256=None):
     if not path.is_file():
         raise ValueError("expected a regular sequence manifest")
     with path.open("rb") as f:
         data = f.read(MAX_MANIFEST_BYTES + 1)
     if len(data) > MAX_MANIFEST_BYTES:
         raise ValueError("sequence manifest exceeds metadata bound")
+    if expected_sha256 is not None and (
+        not isinstance(expected_sha256, str) or not SHA256.fullmatch(expected_sha256) or
+        hashlib.sha256(data).hexdigest() != expected_sha256
+    ):
+        raise ValueError("manifest does not match trusted provenance SHA-256")
     value = json.loads(data, object_pairs_hook=unique_fields)
     if type(value) is not dict:
         raise ValueError("sequence manifest must be an object")
@@ -157,6 +162,46 @@ def clip_sources(base, frames):
     return sources
 
 
+def capture_provenance(frames, sources, required):
+    # A trusted producer must hash the evaluated frame state and settings
+    # (excluding seed and SPP), and record the actual effective RNG seed.
+    # This gate cross-checks those declarations; EXR pixels do not prove them.
+    if not any("capture" in f for f in frames):
+        if required:
+            raise ValueError("capture provenance required for every frame")
+        return False
+
+    seeds = {"raw": set(), "reference": set()}
+    claims_by_sha256 = {}
+    for frame, (_, hashes) in zip(frames, sources):
+        capture = frame.get("capture")
+        if type(capture) is not dict or set(capture) != {"raw", "reference", "derivative_raw_sha256"}:
+            raise ValueError("capture provenance required for every frame")
+        if capture["derivative_raw_sha256"] != hashes[0]:
+            raise ValueError("derivative source does not match its frame raw SHA-256")
+        states = []
+        for role, sha256 in (("raw", hashes[0]), ("reference", hashes[2])):
+            claim = capture[role]
+            if type(claim) is not dict or set(claim) != {"state_sha256", "rng_seed", "spp"}:
+                raise ValueError(f"malformed {role} capture provenance")
+            state, seed, spp = claim["state_sha256"], claim["rng_seed"], claim["spp"]
+            if (not isinstance(state, str) or not SHA256.fullmatch(state) or
+                    type(seed) is not int or not 0 <= seed < 2**64 or
+                    type(spp) is not int or not 1 <= spp < 2**32):
+                raise ValueError(f"malformed {role} capture provenance")
+            if claims_by_sha256.setdefault(sha256, claim) != claim:
+                raise ValueError("same capture SHA-256 has conflicting provenance")
+            states.append(state)
+            seeds[role].add(seed)
+        if states[0] != states[1]:
+            raise ValueError("raw/reference evaluated frame state does not match")
+        if capture["reference"]["spp"] <= capture["raw"]["spp"]:
+            raise ValueError("reference must declare more samples than raw")
+    if seeds["raw"] & seeds["reference"]:
+        raise ValueError("raw and reference RNG seeds overlap across the clip")
+    return True
+
+
 def read_pinned_frame(path, sha256):
     # Verify exactly the immutable snapshot that both EXR decoders see.
     # Limit compressed input separately from the decoded pixel bound.
@@ -176,16 +221,17 @@ def read_pinned_frame(path, sha256):
     return read(path, verified_exr=data)
 
 
-def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
+def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16, *, provenance_sha256=None):
     if not (0 <= static_floor < motion_floor < 1 and type(minimum) is int and minimum > 0):
         raise ValueError("invalid temporal thresholds")
     base = manifest.parent
-    manifest_data = read_manifest(manifest)
+    manifest_data = read_manifest(manifest, provenance_sha256)
     frames = manifest_data.get("frames")
     if not (isinstance(frames, list) and 3 <= len(frames) <= MAX_FRAMES):
         raise ValueError("expected 3 to 240 ordered frames")
     cuts = camera_cuts(manifest_data.get("camera_cuts", []), len(frames))
     sources = clip_sources(base, frames)
+    provenance = capture_provenance(frames, sources, required=provenance_sha256 is not None)
     history = []
     previous = None
     witnessed_motion = False
@@ -236,14 +282,22 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
                 m["motion_pass"] is not False and m["subtle_motion_pass"] is not False and
                 m["coverage_edge_pass"] is not False
                 for m in history),
-            "motion_observed": witnessed_motion, "declared_camera_cuts": sorted(cuts), "transitions": history}
+            "motion_observed": witnessed_motion, "declared_camera_cuts": sorted(cuts),
+            "capture_provenance": (
+                "pinned_producer_declarations" if provenance_sha256 is not None else
+                "unpinned_producer_declarations" if provenance else "absent"
+            ),
+            "transitions": history}
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("manifest", type=Path)
+    p.add_argument("--provenance-sha256",
+                   help="SHA-256 of trusted producer manifest; requires capture declarations")
+    args = p.parse_args()
     try:
-        result = gate(p.parse_args().manifest)
+        result = gate(args.manifest, provenance_sha256=args.provenance_sha256)
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, RecursionError) as e:
         print(json.dumps({"input_error": str(e), "accepted": False}))
         return 2

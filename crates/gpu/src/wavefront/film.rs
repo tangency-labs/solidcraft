@@ -134,6 +134,7 @@ fn render_scanlines(
         request.camera.target,
         GeometryBudget::Fixed,
         false,
+        None,
     )?;
     let [fw, fh] = plan.sampled_size();
     let [width, height] = plan.output;
@@ -183,9 +184,9 @@ fn render_scanlines(
     cancel.check()
 }
 
-// The matching, immutable CPU inputs for one tiled trace. Admission and
-// execution share validation; this value is NOT retained across host stages.
-// Retaining it would need an owned budget lease in PreparedSubmission.
+// Immutable CPU inputs; ImageHost may move these under its existing work
+// reservation into the registered execution stage. Raw-only callers prepare
+// and consume them in the same scope as before.
 struct FilmTraceInputs {
     studio: Studio,
     sun: V3,
@@ -285,6 +286,7 @@ fn prepare_run(
     origin: Vec3,
     geometry_budget: GeometryBudget,
     layered_metallic: bool,
+    prepared: Option<FilmTraceInputs>,
 ) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
     let [tw, th] = plan.sampled_tile_size();
     let FilmTraceInputs {
@@ -296,7 +298,9 @@ fn prepare_run(
         lights,
         camera,
         environment,
-    } = prepare_trace_inputs(
+    } = match prepared {
+        Some(inputs) => inputs,
+        None => prepare_trace_inputs(
         executor,
         scene,
         request,
@@ -308,7 +312,8 @@ fn prepare_run(
         origin,
         geometry_budget,
         layered_metallic,
-    )?;
+        )?,
+    };
     let textures = request
         .textures
         .as_deref()
@@ -502,11 +507,20 @@ impl ImageExecutor for TiledExecutor {
         options: JobOptions,
         cancel: &CancelToken,
     ) -> Result<()> {
+        self.prepare_executor_input(scene, request, options, cancel).map(drop)
+    }
+    fn prepare_executor_input(
+        &self,
+        scene: &ProductScene,
+        request: &ImageRequest,
+        options: JobOptions,
+        cancel: &CancelToken,
+    ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
         let (plan, tile, options) = Self::layout(request, options)?;
         self.admit(scene, request, options)?;
         // Exercise the same CPU preparation with the reserved work lease.
         // GPU texture resources and pipeline setup remain execution-only.
-        prepare_trace_inputs(
+        let inputs = prepare_trace_inputs(
             &self.base,
             scene,
             request,
@@ -519,7 +533,8 @@ impl ImageExecutor for TiledExecutor {
             self.geometry_budget,
             self.layered_metallic,
         )?;
-        cancel.check()
+        cancel.check()?;
+        Ok(Some(Box::new(inputs)))
     }
     fn begin(
         &self,
@@ -528,6 +543,20 @@ impl ImageExecutor for TiledExecutor {
         options: JobOptions,
         cancel: CancelToken,
     ) -> Result<Box<dyn ImageWork>> {
+        self.begin_prepared(scene, request, options, cancel, None)
+    }
+    fn begin_prepared(
+        &self,
+        scene: ProductScene,
+        request: ImageRequest,
+        options: JobOptions,
+        cancel: CancelToken,
+        prepared: Option<Box<dyn std::any::Any + Send>>,
+    ) -> Result<Box<dyn ImageWork>> {
+        cancel.check()?;
+        let prepared = prepared.map(|v| v.downcast::<FilmTraceInputs>()
+            .map(|v| *v)
+            .map_err(|_| invalid("Penumbra received incompatible prepared input"))).transpose()?;
         let (plan, tile, local_options) = Self::layout(&request, options)?;
         self.admit(&scene, &request, options)?;
         let origin = self.trace_origin(&request);
@@ -543,6 +572,7 @@ impl ImageExecutor for TiledExecutor {
             origin,
             self.geometry_budget,
             self.layered_metallic,
+            prepared,
         )?;
         drop(scene);
         let display = Presentation {

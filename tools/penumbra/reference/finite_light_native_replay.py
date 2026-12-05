@@ -30,13 +30,39 @@ def extract(source, start, end):
     return tail.split(end, 1)[0]
 
 
-def shader():
+# Only one geometry expression changes between these trials. All retain
+# the same PCG, packed inputs, ticket math, and area/min² branch.
+DOT_TRIALS = {
+    "intrinsic": "dot(displacement,displacement)+0.25*area",
+    # Split operators are not a guarantee about driver contraction.
+    "ordered": "(displacement.x*displacement.x+displacement.y*displacement.y)"
+               "+displacement.z*displacement.z+0.25*area",
+    "fma": "(fma(displacement.x,displacement.x,displacement.y*displacement.y)"
+           "+displacement.z*displacement.z)+0.25*area",
+}
+
+
+def shader(dot_trial="intrinsic", receipt_field="proxy"):
     src = (ROOT / "crates/gpu/src/wavefront/wavefront.wgsl").read_text()
     light = "struct Light {" + extract(src, "struct Light {", "struct Studio")
     rng = "fn random(" + extract(src, "fn random(", "}") + "}"
     hashing = "fn hash32(" + extract(src, "fn hash32(", "}") + "}"
     choose = extract(src, "fn choose_studio_light(", "fn random(")
     weights = extract(choose, "var dominant_weight=0.0;", "if !(total>0.0)")
+    intrinsic = DOT_TRIALS["intrinsic"]
+    if weights.count(intrinsic) != 1:
+        raise ValueError("production proxy dot expression changed")
+    weights = weights.replace(intrinsic, DOT_TRIALS[dot_trial])
+    field = {
+        "proxy": "w",
+        "denominator": "select(max(e.u.w,geometry),geometry,area>0.0)",
+        "numerator": "select(peak*e.v.x,peak*area,area>0.0)",
+    }[receipt_field]
+    # Keep weights used by actual selection unchanged and record a second
+    # value only in the tail of each receipt for separate diagnostics.
+    if weights.count("proxy[i]=w;") != 1:
+        raise ValueError("production proxy assignment changed")
+    weights = weights.replace("proxy[i]=w;", f"proxy[i]=w; stage_value[i]={field};")
     kernel = r"""
 struct ReplayStudio { lights: array<Light, 16> }
 struct Query { hit_and_transport: vec4<u32>, rig_and_count: vec4<u32> }
@@ -44,13 +70,15 @@ struct Receipt { words: array<u32, 24> }
 @group(0) @binding(0) var<storage, read> studios: array<ReplayStudio>;
 @group(0) @binding(1) var<storage, read> queries: array<Query>;
 @group(0) @binding(2) var<storage, read_write> receipts: array<Receipt>;
-fn production_proxies(studio: ReplayStudio, hit: vec3<f32>, n: u32) -> array<f32, 16> {
+struct ProxyReplay { proxy: array<f32,16>, stage_value: array<f32,16> }
+fn production_proxies(studio: ReplayStudio, hit: vec3<f32>, n: u32) -> ProxyReplay {
     var proxy: array<f32,16>;
+    var stage_value: array<f32,16>;
     var total=0.0;
     var dominant=0u;
     var dominant_weight=0.0;
     /* WEIGHTS */
-    return proxy;
+    return ProxyReplay(proxy, stage_value);
 }
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -63,7 +91,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let start = direct_rng;
     let draw = random(&direct_rng);
     let ticket = u32(draw * 16777216.0);
-    let table = light_ticket_table(proxy, n, true);
+    let table = light_ticket_table(proxy.proxy, n, true);
     let sample = sample_light_ticket(table, ticket);
     let next_u = u32(random(&direct_rng) * 16777216.0);
     let next_v = u32(random(&direct_rng) * 16777216.0);
@@ -76,7 +104,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     out.words[5] = next_v;
     out.words[6] = table.count;
     out.words[7] = bitcast<u32>(sample.inverse_pmf);
-    for (var i = 0u; i < n; i++) { out.words[8u+i] = bitcast<u32>(proxy[i]); }
+    for (var i = 0u; i < n; i++) { out.words[8u+i] = bitcast<u32>(proxy.stage_value[i]); }
     receipts[id.x] = out;
 }
 """
@@ -170,6 +198,47 @@ def check(queries, path, *, require_stress_parity=False):
     return exact_arithmetic and proxy_parity
 
 
+
+def diagnostic_reference(rigs, q, field, trial):
+    def f32(value):
+        try:
+            return struct.unpack("<f", struct.pack("<f", value))[0]
+        except OverflowError:
+            return float("inf") if value > 0 else -float("inf")
+
+    hit = struct.unpack("<3f", struct.pack("<3I", *q[:3]))
+    for i in range(q[5]):
+        light = struct.unpack_from("<16f", rigs[q[4]][2], 64 * i)
+        area, peak = light[3], max(light[4:7])
+        if field == "numerator":
+            value = f32(peak * (area if area else light[12]))
+        else:
+            x, y, z = (f32(a - b) for a, b in zip(light, hit))
+            xy = (f32(x*x + f32(y*y)) if trial == "fma" else f32(f32(x*x) + f32(y*y)))
+            d2 = f32(f32(xy + f32(z*z)) + f32(0.25 * area))
+            value = max(f32(1e-12), d2, 0.0 if area else light[11])
+        yield struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def diagnose(rigs, queries, path, field, trial):
+    raw = path.read_bytes()
+    if len(raw) != len(queries) * RECEIPT.size:
+        raise ValueError("bad diagnostic receipt size")
+    stats = {tier: dict(words=0, mismatch=0, max_ulp_delta=0, rng_mismatch=0)
+             for tier in ("ordinary", "stress")}
+    for (tier, q, ref, _), got in zip(queries, RECEIPT.iter_unpack(raw)):
+        rec = stats[tier]
+        rec["rng_mismatch"] += (*got[:2], *got[4:6]) != (*ref[:2], *ref[4:6])
+        ref_values = tuple(diagnostic_reference(rigs, q, field, trial))
+        for actual, expected in zip(got[8:8 + q[5]], ref_values):
+            rec["words"] += 1
+            rec["mismatch"] += actual != expected
+            rec["max_ulp_delta"] = max(rec["max_ulp_delta"], abs(actual - expected))
+    for tier, result in stats.items():
+        print(f"{field}/{trial}/{tier}: " + " ".join(f"{k}={v}" for k, v in result.items()))
+    return not any(s["mismatch"] or s["rng_mismatch"] for s in stats.values())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["prepare", "check"])
@@ -177,12 +246,17 @@ def main():
     parser.add_argument("target", type=Path)
     parser.add_argument("--require-stress-parity", action="store_true",
                         help="fail also on any GPU/CPU stress proxy or pick drift")
+    parser.add_argument("--proxy-dot", choices=DOT_TRIALS, default="intrinsic")
+    parser.add_argument("--receipt-field", choices=["proxy", "denominator", "numerator"], default="proxy",
+                        help="replace tail proxy bits with stage diagnostic bits; use the same setting to check")
     args = parser.parse_args()
     rigs, queries = vectors(args.vectors)
     if args.command == "check":
+        if args.receipt_field != "proxy":
+            return 0 if diagnose(rigs, queries, args.target, args.receipt_field, args.proxy_dot) else 1
         return 0 if check(queries, args.target, require_stress_parity=args.require_stress_parity) else 1
     args.target.mkdir(parents=True, exist_ok=True)
-    (args.target / "replay.wgsl").write_text(shader())
+    (args.target / "replay.wgsl").write_text(shader(args.proxy_dot, args.receipt_field))
     (args.target / "studios.bin").write_bytes(b"".join(raw for _, _, raw in rigs))
     (args.target / "queries.bin").write_bytes(b"".join(struct.pack("<8I", *q) for _, q, _, _ in queries))
     groups = (len(queries) + 63) // 64

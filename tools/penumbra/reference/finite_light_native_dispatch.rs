@@ -4,15 +4,24 @@ use wgpu::{BufferUsages as B, util::DeviceExt};
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 fn main() -> R<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() != 3 {
-        return Err("expected fixture-dir output device-mode".into());
+    if args.len() != 3 && args.len() != 4 {
+        return Err("expected fixture-dir output device-mode [transverse]".into());
     }
     let path = Path::new(&args[0]);
-    let software = args[2] == "software";
+    let software = match args[2].to_str() {
+        Some("software") => true,
+        Some("radeon") => false,
+        _ => return Err("unrecognized adapter mode".into()),
+    };
+    let (a_len, b_len, output_len, groups) = match args.get(3).and_then(|mode| mode.to_str()) {
+        None => (4096, 16000, 48000, 8),
+        Some("transverse") => (26 * 64, 26 * 48, 26 * 16, 1),
+        Some(_) => return Err("unrecognized fixture mode".into()),
+    };
     let studios = fs::read(path.join("studios.bin"))?;
     let queries = fs::read(path.join("queries.bin"))?;
     let shader = fs::read_to_string(path.join("replay.wgsl"))?;
-    if studios.len() != 4096 || queries.len() != 16000 || shader.len() > 65536 {
+    if studios.len() != a_len || queries.len() != b_len || shader.len() > 65536 {
         return Err("fixture shape changed".into());
     }
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -55,7 +64,7 @@ fn main() -> R<()> {
     let storage = |usage| {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: 48000,
+            size: output_len,
             usage,
             mapped_at_creation: false,
         })
@@ -63,7 +72,11 @@ fn main() -> R<()> {
     let (a, b, c, read) = (
         up(&studios),
         up(&queries),
-        storage(B::STORAGE | B::COPY_SRC),
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: &vec![0xff; output_len as usize],
+            usage: B::STORAGE | B::COPY_SRC,
+        }),
         storage(B::MAP_READ | B::COPY_DST),
     );
     let entries = [&a, &b, &c]
@@ -87,9 +100,9 @@ fn main() -> R<()> {
         let mut pass = enc.begin_compute_pass(&Default::default());
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(8, 1, 1);
+        pass.dispatch_workgroups(groups, 1, 1);
     }
-    enc.copy_buffer_to_buffer(&c, 0, &read, 0, 48000);
+    enc.copy_buffer_to_buffer(&c, 0, &read, 0, output_len);
     let sub = queue.submit([enc.finish()]);
     let slice = read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();

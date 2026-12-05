@@ -6,6 +6,26 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## 17:35 UTC review: authored crossing and tiled work ownership
+
+| Priority | Checked and improved in this round | Still open |
+| --- | --- | --- |
+| 1. Authored optical contact | **Confirmed on actual Opus V pair:** extract the two reported occurrences via the rebuilt engine from the unchanged 701-body M2 diagnostic scene. Exact predicates report 68 transverse face pairs in Float64 and the separately recentered Float32 representation, with no coplanar area or boundary ambiguity. | Treat it as a true crossing in curved sampled transport, never as a shared plane or a rounding-only failure. The extracted Float32 inputs are not a dump of a production dispatch. |
+| 2. Memory and prepared geometry | **Integrated on experimental Tiled Final:** move validated trace inputs under the existing host reservation rather than repacking. Hardware and software ran combined shader+capsule source; wrong-host submission, pre-submit cancellation, successful neighbor and queued cancellation retired all work and charge. Eight 4K reservations held 2,136,193,888 bytes total; the next refused, none of those 4K preparations was rendered. | Dense measured process/device peaks, cancellation during preparation, repeated edits, and persistent BLAS/sharded geometry. Ledger bytes are not measured RSS. |
+| 3. Finite-light sampling | **Cause narrowed on Radeon:** compare the exact extracted production numerator and denominator for all rows; both matched the CPU, and explicit ordered and FMA variants made no difference to the final proxy drift. The difference first appears at division, including the extreme stress behavior. | Qualify a deterministic guarded quotient/subnormal policy and real rendering cost/quality. Do not activate the experimental chooser. |
+| 4. Layered PBR and aging | **Native admission verified:** production texture decoding yields linear 0/128÷255/1 metallic values with an 80 mm repeat. The two metal weathering layers keep their authored order. On both adapters native independent controls admit and unsupported mapped + layered/aging combinations still refuse. No render was submitted. | Qualify combined mapped/weathered layered surfaces, then reconsider the guards; these independent admissions do not make those combinations renderable. |
+| 5. HDRI and film parity | **Combined-build parity:** the integrated material change and candidate tiled capsule together match all eight prior fixed-origin control outputs exactly as EXR and PNG, across both adapters and two views per mode. Last round's native HDRI differential remains scoped. | Glossy/rough layered HDRI importance sampling and real editable working scene/backdrop parity. |
+| 6. Denoising and reference capture | **Optional provenance gate:** trusted manifest pin, same evaluated-state claim for raw and reference, higher reference sample count, disjoint effective seeds and exact derivative parent hash. Tests reject tampering and inconsistent claims. | Have the native producer emit these facts for a real captured Opus clip, then independently verify quality. An externally pinned declaration is not derivable truth from image pixels. |
+| 7. Animation frame assembly | **Headless contract:** bind the sampled camera, lighting and exact stage token to the same clip, frame and scene revision; preserve unbound lights, materials, aging and HDR, reject stale or repeated geometry captures. Two native camera/light samples round-tripped through the headless adapter and validated as actual Rust RenderSetup values with a static CAD fixture. | Real combined native Workspace authoring and submit, absolute timeline and short authored clip before the full sequence. |
+| 8. Desktop UX | **Build investigation:** isolated full desktop test resolved offline dependencies and began compiling; the typed request still has the earlier isolated engine/doc evidence, not an installed app test. | Finish and exercise the real app cold-open, UI and migration. No native desktop proposal applied. |
+| 9. Native transverse gate | **Hardware/software proof:** isolated WGSL checks the retained previous owner/side, active medium, event identity and conservative time order. All 26 fixture results per adapter matched CPU exactly, with intentionally poisoned output slots cleared on every refusal. | Wire real verified path/medium receipt and state queues into normal trace/shade; this GPU fixture is not the curved authored Opus transport. |
+| 10. Review graph and release | **Draft only:** integrated the tested Tiled work-ownership change in the umbrella, with the original proposal preserved as provenance. No split branch/default changes. | Composed upstream CI, native full-scene and migration acceptance, then staged review. No queued merge or release. |
+
+**446 focused tests passed; two skipped:** 73 Node, 236 boundary Python,
+45 Opus Python, 73 quality Python, and 19 standalone Rust. The native
+paired files, reserved/cancelled ownership checks, 52 WGSL gate cases and
+Radeon stage comparisons are separate from that total.
+
 ## 17:21 UTC review: native rendering differentials
 
 | Priority | Checked and improved in this round | Still open |

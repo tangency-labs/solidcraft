@@ -84,6 +84,50 @@ class TemporalTests(unittest.TestCase):
         manifest.write_text(json.dumps(sequence))
         return manifest
 
+    def sequence_with_capture(self):
+        manifest = self.sequence("preserved")
+        envelope = json.loads(manifest.read_text())
+        for i, frame in enumerate(envelope["frames"]):
+            frame["capture"] = {
+                "raw": {"state_sha256": format(i, "064x"), "rng_seed": i, "spp": 64},
+                "reference": {"state_sha256": format(i, "064x"), "rng_seed": i + 10, "spp": 512},
+                "derivative_raw_sha256": frame["raw"]["sha256"],
+            }
+        manifest.write_text(json.dumps(envelope))
+        return manifest, envelope
+
+    def test_provenance_pin_required_for_trusted_producer_declarations(self):
+        bare = self.sequence("preserved")
+        self.assertEqual(gate(bare)["capture_provenance"], "absent")
+        with self.assertRaisesRegex(ValueError, "capture provenance required"):
+            gate(bare, provenance_sha256=digest(bare))
+        m, _ = self.sequence_with_capture()
+        self.assertEqual(gate(m)["capture_provenance"], "unpinned_producer_declarations")
+        pin = digest(m)
+        report = gate(m, provenance_sha256=pin)
+        self.assertTrue(report["accepted"])
+        self.assertEqual(report["capture_provenance"], "pinned_producer_declarations")
+        m.write_text(m.read_text() + "\n")
+        with self.assertRaisesRegex(ValueError, "trusted provenance SHA-256"):
+            gate(m, provenance_sha256=pin)
+
+    def test_pin_cannot_make_misaligned_capture_claims_valid(self):
+        cases = (
+            ("reference", "state_sha256", "9" * 64, "evaluated frame state"),
+            ("reference", "rng_seed", 0, "RNG seeds overlap"),  # same seed from another frame
+            ("reference", "spp", 64, "more samples"),
+            ("raw", "rng_seed", False, "malformed raw"),
+            (None, "derivative_raw_sha256", "3" * 64, "derivative source"),
+        )
+        for role, key, value, error in cases:
+            with self.subTest(key=key):
+                m, envelope = self.sequence_with_capture()
+                capture = envelope["frames"][-1]["capture"]
+                (capture if role is None else capture[role])[key] = value
+                m.write_text(json.dumps(envelope))
+                with self.assertRaisesRegex(ValueError, error):
+                    gate(m, provenance_sha256=digest(m))
+
     def test_motion_preserved_while_flicker_falls(self):
         r = gate(self.sequence("preserved"))
         self.assertTrue(r["accepted"])
