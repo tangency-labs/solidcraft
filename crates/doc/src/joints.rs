@@ -1535,6 +1535,7 @@ impl Assembly {
             && self.rigid_groups.is_empty()
             && self.item_numbers.is_empty()
             && self.poses.is_empty()
+            && self.routes.is_empty()
     }
 }
 

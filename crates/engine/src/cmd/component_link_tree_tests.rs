@@ -83,6 +83,85 @@ fn mm(boxes: &[[i64; 6]]) -> Vec<[i64; 6]> {
     out
 }
 
+/// The same wrapper file and occurrence IDs can read different bodies from a dependency it
+/// left out. A coordinate saved on the old linked part must not appear healthy after that read.
+#[test]
+fn a_route_anchor_refuses_replacement_through_an_unchanged_link_file() {
+    let dir = scratch("route-transitive");
+    let leaf = dir.join("Leaf.sc");
+    let wrapper = dir.join("Wrapper.sc");
+    let make_leaf = |x: i32, width: i32| {
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"corner": [x, 0, 0], "length": width, "width": 4, "height": 6}));
+        run(&mut source, "file.save", json!({"path": leaf}));
+    };
+    make_leaf(0, 20);
+    let mut source = Session::default();
+    run(&mut source, "component.insert_design", json!({"path": leaf, "name": "Leaf"}));
+    run(&mut source, "file.save", json!({"path": wrapper, "linked_bodies": false}));
+
+    let mut host = Session::default();
+    let linked = run(&mut host, "component.insert_design", json!({"path": wrapper, "name": "Wrapper", "structure": true}));
+    let link = linked["component"].as_u64().unwrap();
+    run(
+        &mut host,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "Leaf:1", "point": [20, 2, 3]}, {"occurrence": [], "point": [30, 2, 3]}
+        ]}),
+    );
+    let before = host.doc.assembly.routes[0].anchors[0].clone();
+    let digest = host.doc.links[&link].file_sha256.clone();
+    assert_eq!(boxes(&host), mm(&[[0, 0, 0, 20, 4, 6]]));
+    run(&mut host, "component.relink", json!({"component": link, "path": wrapper}));
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at", "a no-op read does not break the route");
+
+    make_leaf(50, 30);
+    let reread = run(&mut host, "component.relink", json!({"component": link, "path": wrapper}));
+    assert_eq!(reread["geometry_changed"], true, "{reread}");
+    assert_eq!(boxes(&host), mm(&[[50, 0, 0, 80, 4, 6]]));
+    assert_eq!(host.doc.links[&link].file_sha256, digest);
+    assert_eq!(host.occurrence_placement(&before.occurrence).unwrap().component, before.component);
+    let after = run(&mut host, "route.list", json!({}));
+    assert_eq!(after["routes"][0]["anchors"][0]["reason"], "source", "{after}");
+    run(&mut host, "edit.undo", json!({}));
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at");
+}
+
+/// Switching the selected source configuration is a rebind, even if the two rows happen
+/// to produce identical bodies. Ordinary reopening must leave that binding intact.
+#[test]
+fn a_route_anchor_pins_the_selected_link_configuration() {
+    let dir = scratch("route-configuration");
+    let part = dir.join("Part.sc");
+    let assembly = dir.join("Assembly.sc");
+    let mut source = Session::default();
+    run(&mut source, "parameters.add", json!({"name": "L", "expression": "20 mm"}));
+    run(&mut source, "solid.box", json!({"length": "L", "width": 4, "height": 6}));
+    run(&mut source, "config.configure", json!({"params": ["L"]}));
+    run(&mut source, "config.row", json!({"name": "Alternative", "values": {"L": "20 mm"}}));
+    run(&mut source, "file.save", json!({"path": part}));
+
+    let mut host = Session::default();
+    let linked = run(&mut host, "component.insert_design", json!({"path": part, "configuration": "Default"}));
+    let component = linked["component"].as_u64().unwrap();
+    let occurrence = linked["occurrence"].as_u64().unwrap();
+    run(
+        &mut host,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": [occurrence], "point": [20, 2, 3]}, {"occurrence": [], "point": [30, 2, 3]}
+        ]}),
+    );
+    run(&mut host, "file.save", json!({"path": assembly}));
+    let mut host = open(&assembly);
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at");
+    let changed = run(&mut host, "component.relink", json!({"component": component, "path": part, "configuration": "Alternative"}));
+    assert_eq!(changed["geometry_changed"], false, "the rows have identical bodies: {changed}");
+    let listed = run(&mut host, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["anchors"][0]["reason"], "source", "{listed}");
+}
+
 /// A bill of materials as (part number, count), in its order.
 fn counts(bom: &Value) -> Vec<(String, u64)> {
     bom["rows"].as_array().unwrap().iter().map(|r| (r["part_number"].as_str().unwrap().to_string(), r["count"].as_u64().unwrap())).collect()

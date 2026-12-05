@@ -3891,6 +3891,169 @@ fn a_saved_route_checks_as_its_anchors_do() {
     assert!(e.contains("give `anchors`"), "{e}");
 }
 
+/// Saved OD is metadata for a clearance call, not an implicit request for clearance.
+#[test]
+fn saved_route_od_only_supplies_clearance_against_requested_parts() {
+    let mut s = arm();
+    let anchors = json!([{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}]);
+    let made = run(&mut s, "route.create", json!({"anchors": anchors, "od": 6}));
+    let mut check = json!({"route": made["route"], "joint": "Turn", "from": 0, "to": 90, "samples": 2});
+    let length_only = run(&mut s, "route.check", check.clone());
+    assert!(length_only.get("clearance").is_none(), "{length_only}");
+    let err = |s: &mut Session, params: &Value| {
+        let e = s.execute("route.check", params).unwrap_err().to_string();
+        assert!(e.contains("give `od` and `against` together"), "{e}");
+    };
+    let mut explicit = check.clone();
+    explicit["od"] = json!(6);
+    err(&mut s, &explicit);
+    explicit.as_object_mut().unwrap().remove("route");
+    explicit["anchors"] = anchors;
+    err(&mut s, &explicit);
+    check["against"] = json!(["A"]);
+    assert!(run(&mut s, "route.check", check.clone())["clearance"].is_object());
+    run(&mut s, "route.edit", json!({"route": made["route"], "name": "Dress pack"}));
+    assert!(run(&mut s, "route.check", check.clone())["clearance"].is_object());
+    s.param_check = crate::schema::ParamCheck::Strict;
+    run(&mut s, "route.edit", json!({"route": made["route"], "od": null}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert!(listed["routes"][0]["od"].is_null(), "{listed}");
+    err(&mut s, &check);
+    check["od"] = json!(6);
+    assert!(run(&mut s, "route.check", check)["clearance"].is_object());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "route.list", json!({}))["routes"][0]["od"].as_f64(), Some(6.0));
+}
+
+/// A route must name the actual copy of a nested part. A list entry has the exact path and
+/// bend inputs needed to write its anchors back without losing that identity.
+#[test]
+fn saved_route_requires_exact_nested_paths_and_lists_round_trip_inputs() {
+    let mut s = arm();
+    run(&mut s, "component.create", json!({"name": "Frame"}));
+    run(&mut s, "component.create", json!({"name": "Guide", "parent": "Frame"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let frame = occ(&s, "Frame");
+    let guide = occ(&s, "Guide");
+    let copies = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Frame"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 50}));
+    let second = copies["occurrences"][0].as_u64().unwrap();
+    let mut anchors = json!([
+        {"occurrence": "root", "point": [40, 0, 0]},
+        {"occurrence": "Guide:1", "point": [50, 0, 0], "radius": 3, "round": true},
+        {"occurrence": [second, guide], "point": [50, 10, 0]}
+    ]);
+    for shorthand in [json!("Guide:1"), json!(guide)] {
+        anchors[1]["occurrence"] = shorthand;
+        let e = s.execute("route.create", &json!({"anchors": anchors})).unwrap_err().to_string();
+        assert!(e.contains("multiple placements") && e.contains("full occurrence path"), "{e}");
+    }
+    // The ad-hoc name still follows the first placement, as it did before saved routes.
+    let mut check = json!({"anchors": anchors, "joint": "Turn", "from": 0, "to": 90, "samples": 2});
+    check["anchors"][1]["occurrence"] = json!("Guide:1");
+    let legacy = run(&mut s, "route.check", check.clone());
+    check["anchors"][1]["occurrence"] = json!([frame, guide]);
+    assert_eq!(legacy, run(&mut s, "route.check", check));
+    anchors[1]["occurrence"] = json!([second, guide]);
+    let made = run(&mut s, "route.create", json!({"anchors": anchors}));
+    let listed = run(&mut s, "route.list", json!({}));
+    let rows = listed["routes"][0]["anchors"].as_array().unwrap();
+    assert_eq!(rows[0]["path"], json!([]));
+    assert_eq!(rows[1]["path"], json!([second, guide]));
+    assert_eq!(rows[1]["occurrence"], "Guide:1");
+    assert_eq!(rows[1]["radius"].as_f64(), Some(3.0));
+    assert_eq!(rows[1]["round"], true);
+    let mut round_trip: Vec<_> =
+        rows.iter().map(|row| json!({"occurrence": row["path"], "point": row["at"], "radius": row["radius"], "round": row["round"]})).collect();
+    s.param_check = crate::schema::ParamCheck::Strict;
+    let before = s.doc.assembly.routes[0].clone();
+    run(&mut s, "route.edit", json!({"route": made["route"], "anchors": round_trip}));
+    assert_eq!(s.doc.assembly.routes[0], before);
+    round_trip[1]["occurrence"] = json!(guide);
+    let e = s.execute("route.edit", &json!({"route": made["route"], "anchors": round_trip})).unwrap_err().to_string();
+    assert!(e.contains("full occurrence path"), "{e}");
+    assert_eq!(s.doc.assembly.routes[0], before);
+}
+
+/// The world point is on the shown part, so capturing a pending move does not add its offset
+/// to an anchor a second time.
+#[test]
+fn saved_route_anchor_authors_on_a_shown_move_before_capture() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Guide", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Guide:1", "translate": [50, 0, 0], "capture": false}));
+    run(&mut s, "route.create", json!({"anchors": [{"occurrence": "Guide:1", "point": [52, 1, 2]}, {"occurrence": "root", "point": [60, 1, 2]}]}));
+    assert_eq!(s.doc.assembly.routes[0].anchors[0].point, Vec3::new(2.0, 1.0, 2.0));
+    let before = run(&mut s, "route.list", json!({}));
+    assert_eq!(before["routes"][0]["anchors"][0]["at"], json!([52.0, 1.0, 2.0]));
+    run(&mut s, "component.capture_position", json!({}));
+    assert_eq!(before, run(&mut s, "route.list", json!({})));
+}
+
+/// A keyed study can suppress a placement that was readable in the base model. Saved checks
+/// must revalidate anchors on each keyed pose rather than report a partial route.
+#[test]
+fn saved_route_rejects_an_anchor_lost_in_a_keyed_study() {
+    let mut s = arm();
+    run(&mut s, "component.create", json!({"name": "Guide"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pattern =
+        run(&mut s, "solid.pattern.rectangular", json!({"name": "Guides", "components": ["Guide"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 50}));
+    let copy = pattern["occurrences"][0].as_u64().unwrap();
+    run(&mut s, "config.configure", json!({"features": ["Guides"]}));
+    run(&mut s, "config.row", json!({"name": "On", "values": {"suppress:Guides": false}}));
+    run(&mut s, "config.row", json!({"name": "Off", "values": {"suppress:Guides": true}}));
+    run(&mut s, "config.activate", json!({"row": "On"}));
+    run(&mut s, "motion.study", json!({"name": "Fold", "steps": 2, "configs": [{"step": 0, "config": "On"}, {"step": 2, "config": "Off"}]}));
+    run(&mut s, "route.create", json!({"anchors": [{"occurrence": [copy], "point": [50, 0, 0]}, {"occurrence": "root", "point": [60, 0, 0]}]}));
+    let before = s.doc.clone();
+    let e = s.execute("route.check", &json!({"route": "Route1", "study": "Fold", "samples": 3})).unwrap_err().to_string();
+    assert!(e.contains("route `Route1` anchor 0 is broken") && e.contains("occurrence path"), "{e}");
+    assert!(std::sync::Arc::ptr_eq(&before, &s.doc));
+}
+
+/// Corrupt stored counts or bends are not valid polylines, even when a call supplies a radius.
+#[test]
+fn saved_route_rejects_malformed_bends_before_drawing_or_checking_them() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "root", "point": [0, 0, 0]},
+            {"occurrence": "root", "point": [10, 0, 0], "round": true, "radius": 5},
+            {"occurrence": "root", "point": [10, 10, 0]}
+        ]}),
+    );
+    let original = s.doc.assembly.routes[0].anchors.clone();
+    let check = json!({"route": "Route1", "radius": 2, "joint": "Turn", "from": 0, "to": 90, "samples": 2});
+    let checked = run(&mut s, "route.check", check.clone());
+    assert_eq!(checked["turns"][0]["radius_mm"].as_f64(), Some(5.0), "{checked}");
+    for (index, r, round, reason) in [
+        (1, None, true, "no bend radius"),
+        (1, Some(f64::NAN), true, "must be above 0"),
+        (1, Some(-1.0), false, "must be above 0"),
+        (0, Some(5.0), true, "end of the route"),
+    ] {
+        let a = &mut s.doc_mut().assembly.routes[0].anchors;
+        a.clone_from(&original);
+        a[index].round = round;
+        a[index].radius = r;
+        let e = s.execute("route.check", &check).unwrap_err().to_string();
+        assert!(e.contains(reason), "{e}");
+        assert!(s.shown_routes().is_empty());
+    }
+    for count in [1, 65] {
+        s.doc_mut().assembly.routes[0].anchors = vec![original[0].clone(); count];
+        let e = s.execute("route.check", &check).unwrap_err().to_string();
+        assert!(e.contains("2…64 anchors"), "{e}");
+        assert!(s.shown_routes().is_empty());
+    }
+}
+
 /// A route whose part is deleted keeps every anchor and names the broken one: `route.list`
 /// reports it broken with its reason, and `route.check` refuses to walk a truncated route.
 /// Undoing the deletion repairs the route.

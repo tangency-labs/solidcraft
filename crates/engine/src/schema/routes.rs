@@ -1,32 +1,21 @@
 //! The I/O schemas of the saved-route commands: `route.create`, `route.list`, `route.edit`
 //! and `route.delete` (part of #3719). Their anchors are `route.check`'s form.
 
-use schemars::{JsonSchema, json_schema};
-use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::motion::require;
-use super::route_check::RouteAnchorParam;
-
-/// `route`: an id or a name, with the handler's message for anything else, `null` included.
-fn route_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    match Value::deserialize(d)? {
-        v @ (Value::Number(_) | Value::String(_)) => Ok(Some(v)),
-        _ => Err(D::Error::custom("`route` must be an id or a name")),
-    }
-}
-
-fn route_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    json_schema!({"description": "The route, by id (a number) or name.", "type": ["number", "string"]})
-}
+use super::route_check::{RouteAnchorParam, route_key, route_schema};
+use super::types::present;
 
 /// Make a saved cable route from anchors in `route.check`'s form. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RouteCreateParams {
     /// The route's anchors, in order along it: 2 to 64, as `route.check` takes them. Each is
-    /// resolved to the part it sits on and kept as that part sees it.
+    /// resolved to the part as shown and kept in that part's local coordinates. A shorthand
+    /// occurrence with multiple placements requires its full occurrence path.
     pub anchors: Vec<RouteAnchorParam>,
     /// The route's name. Default: "Route" and the first number no route's name has.
     #[serde(default)]
@@ -52,9 +41,10 @@ pub struct RouteEditParams {
     /// The route's new name; blank text keeps the name.
     #[serde(default)]
     pub name: Option<String>,
-    /// The route's new outside diameter, in mm (above 0). Default: keep it.
-    #[serde(default)]
-    pub od: Option<f64>,
+    /// The route's new outside diameter, in mm (above 0). `null` clears it; omit to keep it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<f64>")]
+    pub od: Option<Option<f64>>,
 }
 
 /// Delete a saved route. One undo step.
@@ -116,8 +106,15 @@ pub enum RouteAnchorShown {
         anchor: usize,
         /// The occurrence the anchor sits on, by name ("root" for the root).
         occurrence: String,
-        /// The anchor's world point, in mm, where the design places its part.
+        /// The exact occurrence path from the root (empty for the root itself). Pass this as
+        /// `occurrence` when creating or editing a route from these anchors.
+        path: Vec<u64>,
+        /// The anchor's world point, in mm, at the shown placement. Pass this as `point`.
         at: [f64; 3],
+        /// The anchor's own bend radius in mm, or `null` if none was given.
+        radius: Option<f64>,
+        /// Whether the cable may round past this corner instead of passing through it.
+        round: bool,
     },
     /// The anchor is broken: its part was deleted, suppressed, reparented or replaced, or the
     /// linked source under it was re-read. The route keeps it until it is re-attached.
@@ -135,6 +132,8 @@ pub enum RouteAnchorBroken {
     /// The occurrence path no longer resolves: an instance on it is gone, suppressed, or no
     /// longer under the one before it.
     Path,
+    /// The anchor does not have a finite world point.
+    Point,
     /// The path now places a different component than the anchor was made on: the part was
     /// replaced.
     Component,

@@ -1185,7 +1185,9 @@ fn build_scene(
     cosmetic_threads: bool,
     tracked_out: Option<&mut Option<Vec<TrackedOccurrence>>>,
 ) -> Result<Scene> {
-    let track_motions = tracked_out.is_some();
+    // A route can join independently moving occurrences and change shape between frames.
+    // Do not freeze the line in the first scene of an animation that only updates motion slots.
+    let track_motions = tracked_out.is_some() && s.doc.assembly.routes.is_empty();
     let st = s.world_state()?;
     let section: Vec<SectionPlane> =
         section.iter().filter(|c| c.origin.is_finite() && c.normal.is_finite() && c.normal.len() > 1e-9).take(MAX_SECTION_PLANES).copied().collect();
@@ -1440,6 +1442,9 @@ fn build_scene(
                 });
             }
         }
+    }
+    for (_, points) in s.shown_routes() {
+        sc.lines.push(SceneLine { points, color: p.sketch_centerline, alpha: 1.0, width: 1.6, on_top: true, motion_slot: 0 });
     }
     if let Some(out) = tracked_out {
         *out = tracked_ok.then_some(tracked);
@@ -1999,6 +2004,19 @@ mod tests {
         let sc = scene(&s, &cam).unwrap();
         assert!(sc.meshes.iter().any(|m| m.color == Rgb(220, 60, 40)));
         assert!(sc.meshes.iter().any(|m| m.face_colors.iter().any(|(_, c, _)| *c == Rgb(40, 170, 80))));
+    }
+
+    #[test]
+    fn a_saved_route_does_not_freeze_in_a_reused_animation_scene() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let cam = home_camera(&s).unwrap();
+        let capture = |s: &Session| scene_with_motion_slots(s, &cam, &[], &Palette::DEFAULT, Guides::default()).unwrap();
+        assert!(capture(&s).1.is_some(), "the same assembly without a route can reuse its scene");
+        s.execute("route.create", &json!({"anchors": [{"occurrence": [], "point": [0, 0, 24]}, {"occurrence": [], "point": [10, 0, 24]}]})).unwrap();
+        let (scene, tracked) = capture(&s);
+        assert!(tracked.is_none(), "a route may change shape, so it cannot be frozen in the animation's first scene");
+        assert!(scene.lines.iter().any(|line| line.on_top && line.points == [Vec3::new(0.0, 0.0, 24.0), Vec3::new(10.0, 0.0, 24.0)]));
     }
 
     /// A headless picture draws each body's own display mesh, the allocation the model holds:

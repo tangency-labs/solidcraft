@@ -177,37 +177,47 @@ pub fn rounded(poses: &[Vec<Vec3>], corners: &[(usize, f64)]) -> Option<Vec<Roun
     if anchors < 2 || poses.iter().any(|pose| pose.len() != anchors) {
         return None;
     }
+    valid_corners(anchors, corners)?;
+    Some(poses.iter().enumerate().map(|(sample, pose)| RoundedSample { sample, outcome: rounded_pose(pose, corners, 0).0 }).collect())
+}
+
+fn valid_corners(anchors: usize, corners: &[(usize, f64)]) -> Option<()> {
+    let last = anchors.checked_sub(1)?;
+    if last == 0 {
+        return None;
+    }
     let mut seen = std::collections::BTreeSet::new();
     for &(corner, r) in corners {
-        // `anchors` is at least 2, so `anchors - 1` cannot underflow; `corner` is not added
-        // to anything, so no size can overflow past this check.
-        if corner == 0 || corner >= anchors - 1 || !seen.insert(corner) || !r.is_finite() || r <= 0.0 {
+        if corner == 0 || corner >= last || !seen.insert(corner) || !r.is_finite() || r <= 0.0 {
             return None;
         }
     }
-    Some(poses.iter().enumerate().map(|(sample, pose)| RoundedSample { sample, outcome: rounded_pose(pose, corners, 0).0 }).collect())
+    Some(())
 }
 
 /// One corner's tangent arc, where the route may round past it.
 struct ArcAt {
-    /// The arc's centre.
-    centre: Vec3,
-    /// The unit axis it turns about, right hand from the incoming leg to the outgoing one.
-    axis: Vec3,
-    /// Where the arc leaves the incoming span: the setback back along the incoming leg.
+    /// The tangent points of the incoming and outgoing spans.
     from: Vec3,
+    to: Vec3,
+    /// Incoming unit tangent and inward unit normal.
+    along: Vec3,
+    inward: Vec3,
+    radius: f64,
     /// How far it turns, radians.
     sweep: f64,
 }
 
 impl ArcAt {
-    /// The arc's point at `sweep · k / steps`: its start at `k` 0 and its end at `k`
-    /// `steps`, by Rodrigues' rotation of the start about the axis.
     fn point(&self, k: usize, steps: usize) -> Vec3 {
+        if k == steps {
+            return self.to;
+        }
         let angle = self.sweep * k as f64 / steps as f64;
-        let (sin, cos) = angle.sin_cos();
-        let arm = self.from - self.centre;
-        arm * cos + self.axis.cross(arm) * sin + self.axis * (self.axis.dot(arm) * (1.0 - cos)) + self.centre
+        // Offset from the tangent point; avoid subtracting a large world-space centre or
+        // losing the normal offset in 1 − cos(angle) for a shallow turn.
+        let half_sine = (angle * 0.5).sin();
+        self.from + self.along * (self.radius * angle.sin()) + self.inward * (self.radius * 2.0 * half_sine * half_sine)
     }
 }
 
@@ -227,7 +237,7 @@ fn rounded_pose(pose: &[Vec3], corners: &[(usize, f64)], steps: usize) -> (Round
     let mut from_end = vec![(0.0, 0.0, 0.0); legs.len()];
     // Each corner's arc, by its anchor, in the order the route runs: what the centreline is
     // drawn from. A turn of no angle takes nothing and adds no arc, so it draws none.
-    let mut built: Vec<(usize, ArcAt)> = Vec::with_capacity(corners.len());
+    let mut built: Vec<Option<ArcAt>> = if steps == 0 { Vec::new() } else { (0..pose.len()).map(|_| None).collect() };
     let mut arcs = 0.0;
     for &(corner, r) in corners {
         let ((a, la), (b, lb)) = (legs[corner - 1], legs[corner]);
@@ -242,7 +252,8 @@ fn rounded_pose(pose: &[Vec3], corners: &[(usize, f64)], steps: usize) -> (Round
         // directions read stably on both sides of a right angle. A reversal whose sine is
         // only the numbers' noise cannot be told from a fold-back, and is not guessed.
         let (u, v) = (a / la, b / lb);
-        let (sin, cos) = (u.cross(v).len(), u.dot(v));
+        let cross = u.cross(v);
+        let (sin, cos) = (cross.len(), u.dot(v));
         if sin == 0.0 && cos < 0.0 {
             return (RoundedOutcome::Unrounded { corner, reason: Unrounded::FoldBack }, None);
         }
@@ -260,12 +271,17 @@ fn rounded_pose(pose: &[Vec3], corners: &[(usize, f64)], steps: usize) -> (Round
         let error = if cos >= 0.0 { 64.0 * f64::EPSILON * r } else { 32.0 * f64::EPSILON * r * (1.0 / sin + (1.0 - cos) / (sin * sin)) };
         let turn = sin.atan2(cos);
         arcs += r * turn;
-        if sin > 0.0 {
-            let axis = u.cross(v) / sin;
-            built.push((
-                corner,
-                ArcAt { centre: pose[corner] - u * setback + axis.cross(u) * r, axis, from: pose[corner] - u * setback, sweep: turn },
-            ));
+        if sin > 0.0
+            && let Some(arc) = built.get_mut(corner)
+        {
+            *arc = Some(ArcAt {
+                from: pose[corner] - u * setback,
+                to: pose[corner] + v * setback,
+                along: u,
+                inward: (cross / sin).cross(u),
+                radius: r,
+                sweep: turn,
+            });
         }
         from_end[corner - 1] = (setback, r, error);
         from_start[corner] = (setback, r, error);
@@ -309,33 +325,28 @@ fn rounded_pose(pose: &[Vec3], corners: &[(usize, f64)], steps: usize) -> (Round
     }
     // The centreline the view draws: each anchor the route passes through, each rounded
     // corner its arc from where it leaves the incoming span, in the order the route runs.
-    let mut arc_by_corner = std::collections::BTreeMap::new();
-    for (corner, arc) in built {
-        arc_by_corner.insert(corner, arc);
-    }
-    let mut line = vec![pose[0]];
-    for (i, point) in pose.iter().enumerate().skip(1).take(pose.len().saturating_sub(2)) {
-        if let Some(arc) = arc_by_corner.get(&i) {
+    let mut line = Vec::new();
+    for (&point, arc) in pose.iter().zip(built) {
+        if let Some(arc) = arc {
             line.push(arc.from);
-            for k in 1..=steps {
-                line.push(arc.point(k, steps));
-            }
+            line.extend((1..=steps).map(|k| arc.point(k, steps)));
         } else {
-            line.push(*point);
+            line.push(point);
         }
-    }
-    if let Some(last) = pose.last() {
-        line.push(*last);
     }
     (outcome, Some(line))
 }
 
 /// One pose's rounded centreline, as the ordered polyline the view draws: each anchor the
 /// route passes through and each rounded corner's arc, every bend tessellated to `steps`
-/// segments. `None` where the arcs do not construct or do not fit at the pose — the caller
-/// draws the anchors' own polyline then — and for a pose that cannot be read at all.
+/// segments (`steps` from 1 through 256). Returns `None` for invalid input or when the arcs
+/// do not construct or fit at the pose; the view can then draw the anchors' own polyline.
 pub fn centreline(pose: &[Vec3], corners: &[(usize, f64)], steps: usize) -> Option<Vec<Vec3>> {
-    rounded_pose(pose, corners, steps).1
+    if !(1..=256).contains(&steps) || pose.iter().any(|p| !p.is_finite()) {
+        return None;
+    }
+    valid_corners(pose.len(), corners)?;
+    rounded_pose(pose, corners, steps).1.filter(|line| line.iter().all(|p| p.is_finite()))
 }
 /// The depth of a circular arc with chord `d` and arc length `length`. With a vanishing chord
 /// the arc tends to a circle, and its depth tends to the diameter.
@@ -701,6 +712,18 @@ mod tests {
         let straight = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)];
         let line = centreline(&straight, &[(1, 5.0)], 16).unwrap();
         assert_eq!(line, straight.to_vec());
+    }
+
+    #[test]
+    fn the_centreline_refuses_unvalidated_inputs() {
+        let pose = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0)];
+        assert!(centreline(&[], &[], 16).is_none());
+        for corner in [0, 2, usize::MAX] {
+            assert!(centreline(&pose, &[(corner, 0.5)], 16).is_none());
+        }
+        assert!(centreline(&pose, &[(1, 0.5), (1, 0.25)], 16).is_none());
+        assert!(centreline(&pose, &[(1, f64::NAN)], 16).is_none());
+        assert!(centreline(&pose, &[(1, 0.5)], usize::MAX).is_none());
     }
 
     /// The shapes the caller must have refused: no poses, one anchor, a pose of another

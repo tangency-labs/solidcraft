@@ -3,7 +3,7 @@
 //! checks them along a motion; this crate holds only what a design saves.
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::Document;
 
@@ -40,15 +40,31 @@ pub struct RouteAnchor {
     pub sources: Vec<RouteSource>,
 }
 
-/// One linked source an anchor was made against: the link's component and the fingerprint of
-/// what it read. Equal content hashes equal, whatever file it came from.
+/// One linked source an anchor was made against. This guards a component frame, not a
+/// particular face on one of its bodies.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteSource {
     /// The component the link belongs to (the linked subassembly, not the parts inside it).
     pub link: u64,
-    /// The source fingerprint the link last read (`DesignLink::file_sha256`), `None` for a
-    /// link whose source carried none.
+    /// The source fingerprint the link last read (`DesignLink::file_sha256`).
     pub fingerprint: Option<String>,
+    /// A configured link can change what it reads without changing the source file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration_identity: Option<u64>,
+    /// A native file saved without its own linked bodies may read a changed dependency even
+    /// when its authored file did not change. Pin the exact imported payload as well. The
+    /// native import's digest is cached, and the payload does not move with the host's joints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub records_sha256: Option<String>,
+}
+
+impl RouteSource {
+    /// The identity can be checked without relying on an unknown source or payload.
+    pub fn is_known(&self) -> bool {
+        self.fingerprint.as_ref().is_some_and(|f| !f.is_empty()) && self.records_sha256.is_some()
+    }
 }
 
 /// A saved cable route: an ordered list of anchors on parts, with the bends the cable may
@@ -87,8 +103,18 @@ impl Document {
             if out.iter().any(|source| source.link == link) {
                 continue;
             }
-            let fingerprint = self.links.get(&link).and_then(|l| l.file_sha256.clone());
-            out.push(RouteSource { link, fingerprint });
+            let Some(source) = self.links.get(&link) else { continue };
+            let records_sha256 = self.feature(source.feature).and_then(|feature| match &feature.kind {
+                crate::FeatureKind::Import { records: Some(records), .. } => records.digest().ok().map(|digest| digest.sha256.clone()),
+                _ => None,
+            });
+            out.push(RouteSource {
+                link,
+                fingerprint: source.file_sha256.clone(),
+                configuration: source.configuration,
+                configuration_identity: source.configuration_identity,
+                records_sha256,
+            });
         }
         out
     }

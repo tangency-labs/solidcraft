@@ -6134,6 +6134,26 @@ mod tests {
     }
 
     #[test]
+    fn a_route_is_saved_without_joints_or_other_assembly_records() {
+        use solidcraft_doc::routes::{CableRoute, RouteAnchor};
+        use solidcraft_kernel::api::record::Vec3;
+
+        let mut doc = Document::new("Static cable");
+        let id = doc.allocate_id().unwrap();
+        let anchor = |point| RouteAnchor { occurrence: vec![], component: 0, point, radius: None, round: false, sources: vec![] };
+        doc.assembly.routes.push(CableRoute {
+            id,
+            name: "Cable".into(),
+            anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
+            od: Some(3.0),
+        });
+        for bytes in [crate::write_design(&doc).unwrap(), write_design_container(&doc).unwrap()] {
+            let reopened = crate::read_design(&bytes).unwrap();
+            assert_eq!(reopened.assembly.routes, doc.assembly.routes);
+        }
+    }
+
+    #[test]
     fn saved_sections_round_trip_and_an_old_design_has_none() {
         use solidcraft_kernel::api::record::Vec3;
         let mut doc = Document::new("Sections");
