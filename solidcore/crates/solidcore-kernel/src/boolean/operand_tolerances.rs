@@ -24,6 +24,7 @@ use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::combine_coincident_vertices;
+use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::brep::validation::{check_brep, update_tolerances_after_boolean, CheckLevel};
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
 use crate::topology::{edge, vertex, Brep, EdgeId};
@@ -36,9 +37,19 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
     let mut smallest = f64::INFINITY;
     // A longer separation already fits the operands' feature resolution.
     let window = zone / FEATURE_MARGIN;
+    let index = SpatialIndex::new(
+        other
+            .by_x
+            .iter()
+            .map(|(p, _)| Some(Extent3d::from_point(*p))),
+    );
     for id in body.vertices().ids() {
         let v = body.vertex(id)?;
-        for &(q, q_zone) in other.in_window(v.point.x, window) {
+        k.check_cancelled("boolean::operand_tolerances::distinct_corner_feet")?;
+        for candidate in index.near_point(v.point, window) {
+            let Some(&(q, q_zone)) = other.by_x.get(candidate) else {
+                continue;
+            };
             let apart = v.point.distance(q);
             let error = gamma(8) * (v.point.length() + q.length());
             // These are two different native corners even at the intersection search width.
@@ -51,15 +62,20 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
                 else {
                     continue;
                 };
-                let normal = plane.position().z_axis();
-                let delta = q - v.point;
-                if !matches!(
-                    delta
-                        .dot(normal)
-                        .abs()
-                        .partial_cmp(&(error * normal.length())),
-                    Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
-                ) {
+                let position = plane.position();
+                let normal = position.z_axis();
+                let len = normal.length();
+                if !(len.is_finite() && len > 0.0) {
+                    continue;
+                }
+                // A stored vertex can sit off its own face within its tolerance.
+                // Both corners must lie on the actual plane to coordinate rounding.
+                if ![v.point, q].into_iter().all(|p| {
+                    let delta = p - position.origin();
+                    let round =
+                        gamma(12) * (p.length() + position.origin().length() + delta.length());
+                    delta.dot(normal).abs() <= round * len
+                }) {
                     continue;
                 }
                 let mut feet: Vec<(Point3, f64, f64, f64)> = Vec::new();
@@ -299,10 +315,7 @@ impl Balls {
     /// The balls whose point's x lies within twice the widest tolerance of `x`: every ball
     /// that can hold a point at `x`, the window's own rounding far inside the doubling.
     fn near(&self, x: f64) -> &[(Point3, f64)] {
-        self.in_window(x, 2.0 * self.widest)
-    }
-
-    fn in_window(&self, x: f64, reach: f64) -> &[(Point3, f64)] {
+        let reach = 2.0 * self.widest;
         let lo = self.by_x.partition_point(|b| b.0.x < x - reach);
         let hi = self.by_x.partition_point(|b| b.0.x <= x + reach);
         self.by_x.get(lo..hi).unwrap_or_default()
