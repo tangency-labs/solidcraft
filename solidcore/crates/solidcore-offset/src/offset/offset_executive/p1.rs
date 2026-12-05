@@ -614,6 +614,34 @@ impl OffsetExecutive {
         Ok(())
     }
 
+    /// Not upstream (solidcraft#18252): whether offset face `face` of a local operation came
+    /// only from original faces that keep their surfaces: each given a copy of its own by
+    /// [`Self::set_local_surfaces`] and none among its moved faces. Such a face lies where
+    /// its source did: it is offset by nothing. `false` for any other operation, and for a
+    /// face with no source.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::NotFound`] for a dangling face use of `original`.
+    pub(super) fn offset_face_keeps_surface(&self, original: &Brep, face: FaceId) -> Result<bool> {
+        if self.operation != OffsetOperation::LocalOperation {
+            return Ok(false);
+        }
+        let sources = self.faceuse_to_faces.firsts(face);
+        if sources.is_empty() {
+            return Ok(false);
+        }
+        for &fu in sources.iter() {
+            let Some(source) = original.faceuse(fu)?.face else {
+                return Ok(false);
+            };
+            if !self.local_faces.contains(&source) || self.moved_faces.contains(&source) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Not upstream: whether the offsets of original edge use `edgeuse` keep their face's
     /// own curves ([`Self::keep_unmoved_edges`]).
     pub(super) fn keeps_edgeuse(&self, edgeuse: EdgeuseId) -> bool {
