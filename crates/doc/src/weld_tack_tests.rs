@@ -5,8 +5,9 @@
 //! parts unchanged; picked points moved onto the joint or refused; free-form and broken paths
 //! refused; tacks on a joint found between two parts (as on its drawn path, and following the
 //! parts turned, moved and read back; a joint naming a third part refused); tacks bridging a gap
-//! with a notice (found or drawn, a butt's gap evenly, following the parts moved), a gap wider than
-//! the tack and a part reaching into the other refused; and the tack's weld symbol.
+//! with a notice (found or drawn, a butt's gap evenly, following the parts moved), the gap the
+//! parts' distance wherever the path is drawn, a gap wider than the tack and a path inside a part
+//! refused, a stem sunk into its plate tacked in the corner it shows; and the tack's weld symbol.
 
 use std::f64::consts::PI;
 
@@ -371,4 +372,29 @@ fn tacks_across_a_gap_follow_the_parts_turned_and_read_back() {
             assert!((p.x - q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6 && (p.z - q.z).abs() < 1e-6, "{a:?} against {b:?}");
         }
     }
+}
+
+#[test]
+fn the_gap_is_the_parts_distance_wherever_the_path_is_drawn() {
+    // the stem 7 above the plate (a 20 long tack's radius is 8.89), the path drawn off the corner:
+    // 6 out from the stem, halfway up the gap; from there the faces lie 3.5 and 6.9 away
+    let (plate, stem) = lifted(7.0);
+    let faces = [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))];
+    let placement = TackPlacement::Count { count: 1, length: L };
+    let off = tack_weld(&TackJoint { path: vec![line([-100.0, -10.0, 3.5], [100.0, -10.0, 3.5])], faces }, &placement).unwrap();
+    assert!(matches!(off.notices[..], [TackNotice::Gap { tack: 0, gap }] if (gap - 7.0).abs() < 1e-6), "{:?}", off.notices);
+    let at_corner = tack_weld(&TackJoint { path: vec![line([-100.0, -4.0, 0.0], [100.0, -4.0, 0.0])], faces }, &placement).unwrap();
+    near(vol(&off.bodies[0]), vol(&at_corner.bodies[0]), "the tack drawn off the corner");
+}
+
+#[test]
+fn a_stem_sunk_into_its_plate_takes_the_tack_in_the_corner_it_shows() {
+    let (plate, stem) = lifted(-1.0);
+    let joint = TackJoint {
+        path: vec![line([-100.0, -4.0, 0.0], [100.0, -4.0, 0.0])],
+        faces: [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))],
+    };
+    let tacks = tack_weld(&joint, &TackPlacement::Count { count: 1, length: L }).unwrap();
+    assert!(tacks.notices.is_empty(), "{:?}", tacks.notices);
+    near(vol(&tacks.bodies[0]), quarter(L), "the tack in the corner the parts show");
 }
