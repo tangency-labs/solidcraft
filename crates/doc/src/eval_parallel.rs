@@ -196,8 +196,10 @@ pub(super) fn prefetch_imports(
         if primed.iter().any(|p| p.results.contains_key(&f.id)) || rolled_results.get(&f.id).is_some_and(|(c, _, _)| *c == ctx) {
             continue;
         }
+        // An import's change is held for its feature outside the other changes
+        // ([`EvalCache::imports`]); the main loop finds it there, so look where it looks.
         let reads_key = import_reads_key(doc, vals, f, shared_ctx, import_digests);
-        if cache_guard.as_ref().is_some_and(|m| m.changes.map.contains_key(&reads_key)) {
+        if cache_guard.as_ref().is_some_and(|m| m.peek_change(reads_key).is_some()) {
             continue;
         }
         let (bucket_key, payload) = match records {
@@ -510,7 +512,8 @@ fn eval_component_chain(
         // without recomputing or perturbing `EvalCache::hits` so later cold steps in the same
         // component can still run in parallel.
         let cached_change = if read.import {
-            cache.lock().ok().and_then(|m| m.changes.map.get(reads_key).map(|s| s.value.clone()))
+            // An import's change is held for its feature ([`EvalCache::imports`]).
+            cache.lock().ok().and_then(|m| m.peek_change(*reads_key).cloned())
         } else {
             key.relative.and_then(|k| cache.lock().ok().and_then(|m| m.changes.map.get(&k).map(|s| s.value.clone())))
         };
