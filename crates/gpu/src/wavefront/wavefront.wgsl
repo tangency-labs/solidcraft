@@ -1553,6 +1553,48 @@ fn delta_mesh_scout(receiver:vec3<f32>,source_point:vec3<f32>,aim:vec3<f32>,ior:
     return path;
 }
 
+// Aim at a bounded low-discrepancy sample of the shell's projected box
+// from the light, not a fixed XY plane (which can miss whole sidewalls).
+// This only proposes facets; each accepted path still needs the exact same
+// Snell solve and three visibility checks as the original witness.
+struct DeltaScoutFootprint {
+    low: vec2<f32>,
+    high: vec2<f32>,
+    axes: vec2<u32>,
+    center: vec3<f32>,
+    valid: bool,
+};
+
+fn delta_scout_footprint(lo:vec3<f32>,hi:vec3<f32>,light:vec3<f32>)->DeltaScoutFootprint {
+    let center=(lo+hi)*0.5;
+    let offset=light-center;
+    let outside=max(abs(offset)-(hi-lo)*0.5,vec3(0.0));
+    var normal=0u;
+    if outside.y>outside.x { normal=1u; }
+    if outside.z>outside[normal] { normal=2u; }
+    let axes=vec2((normal+1u)%3u,(normal+2u)%3u);
+    var result=DeltaScoutFootprint(vec2(FAR),vec2(-FAR),axes,center,outside[normal]>1e-5);
+    if !result.valid {return result;}
+    for(var i=0u;i<8u;i++){
+        let corner=select(lo,hi,(vec3(i)&vec3(1u,2u,4u))!=vec3(0u));
+        let ratio=-offset[normal]/(corner[normal]-light[normal]);
+        let projected=light+(corner-light)*ratio;
+        let uv=vec2(projected[axes.x],projected[axes.y]);
+        result.low=min(result.low,uv);
+        result.high=max(result.high,uv);
+    }
+    return result;
+}
+
+fn delta_scout_projected(footprint:DeltaScoutFootprint,i:u32)->vec3<f32> {
+    let u=fract(vec2(0.5)+f32(i)*vec2(0.754877666,0.569840296));
+    let xy=mix(footprint.low,footprint.high,u);
+    var aim=footprint.center;
+    aim[footprint.axes.x]=xy.x;
+    aim[footprint.axes.y]=xy.y;
+    return aim;
+}
+
 // One verified through-branch per source, not a sum over all curved
 // solutions. No contribution is assigned to an unverified scout ray.
 fn delta_mesh_witness_irradiance(p:vec3<f32>,receiver_tri:u32) -> vec3<f32>{
@@ -1567,11 +1609,17 @@ fn delta_mesh_witness_irradiance(p:vec3<f32>,receiver_tri:u32) -> vec3<f32>{
         let source_point=lamp.position.xyz;
         let seeded=glass.planes[0].w==1.0;
         let reserved=1u+u32(seeded);
-        for(var i=0u;i<9u+reserved;i++){
+        let fast_count=9u+reserved;
+        let footprint=delta_scout_footprint(glass.lo.xyz,glass.hi.xyz,source_point);
+        // Keep this a bounded diagnostic. Broad per-pixel enumeration
+        // belongs in a staged pass, not in this hot shade dispatch.
+        let budget=fast_count+select(0u,512u,footprint.valid);
+        for(var i=0u;i<budget;i++){
             let sample_index=max(i,reserved)-reserved;
             let coordinate=vec2(f32(sample_index%3u),f32(sample_index/3u))-vec2(1.0);
             var aim=select(center+vec3(coordinate*span*0.22,0.0),p,i==0u);
             if seeded && i==1u {aim=glass.planes[0].xyz;}
+            if i>=fast_count {aim=delta_scout_projected(footprint,i-fast_count);}
 
             let path=delta_mesh_scout(p,source_point,aim,glass.attenuation_ior.w,glass.lo.w,receiver_tri);
             if !path.valid {continue;}

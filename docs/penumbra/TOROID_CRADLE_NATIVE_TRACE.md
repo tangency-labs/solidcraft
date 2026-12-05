@@ -443,3 +443,32 @@ master. This is a local receiver probe and an explicit material
 reference, not the saved camera/lighting rig or a full image.
 The witness visits a bounded seed set and reports the first verified
 through-branch, not all solutions or a general caustics estimator.
+
+### Bounded automatic scouting
+
+The opt-in witness now falls back to 512 deterministic samples of the
+glass AABB projected onto a plane facing the source. It chooses the
+projection axis by the light's largest separation from the bounds; a
+grazing or interior projection is skipped. These rays only nominate
+facets. They cannot contribute without the unchanged two-interface solve
+and the three BVH visibility checks. The original short search runs
+first, and the normal Tiled Final shader does not use this fallback.
+
+For five retained 264×24 receiver probes using the original point-light
+positions and the exact toroid/support geometry, removing the spatial
+hint gives one complete positive frame at this budget (formerly zero
+out of five). All 6,336 pixels are positive and reversing the packed
+body order gives the same linear EXR; the four other probes return
+no verified branch. The receiver probes are deliberately placed
+diagnostic surfaces, not the saved Opus V shot.
+
+A separate broad forward/reverse trial (up to 8,192 scouts per endpoint)
+found four of the five probes and exactly reproduced the previous
+seeded EXR on one. On the fifth, the Radeon driver timed out a graphics
+ring and lost its context; smaller film tiles did not resolve it.
+Those shader budgets and experimental tile changes are not shipped.
+Search completeness remains a separate problem from path verification:
+a practical next step is a pre-shade candidate stage with bounded
+submissions, reusable facet-pair candidates, and per-receiver exact
+verification. A missed candidate must not be interpreted as physical
+occlusion or a production estimate of zero caustic energy.
