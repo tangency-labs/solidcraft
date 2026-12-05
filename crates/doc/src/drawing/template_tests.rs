@@ -277,9 +277,9 @@ fn a_template_drops_gdt_and_symbols_with_their_views() {
     use crate::drawing::dimension::ModelEdge;
     use crate::drawing::gdt::{Controls, DatumFeature, FeatureFrame};
     use crate::drawing::symbol::{Piece, PlacedSymbol, Symbol};
-    use solidcore_record::{Seg2, Vec2};
     use solidcraft_geom::gdt::{Characteristic, DatumReference, Zone, ZoneShape};
     use solidcraft_geom::paper::line::LineKind;
+    use solidcraft_kernel::api::record::{Seg2, Vec2};
 
     let mut d = plate();
     let (view, sheet) = (d.views[0].id, d.sheets[0].id);
