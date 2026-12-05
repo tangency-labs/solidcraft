@@ -1526,6 +1526,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 && v.intersector()
                     .span_on_found_curve(k, tsp, next, curves_3d)?
             {
+                drop_unturned_corner(v.intersector_mut());
                 note_lone_start_on_found_curve(v.intersector_mut());
                 break;
             }
@@ -1583,8 +1584,8 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                             && v.intersector()
                                 .span_on_found_curve(k, tsp, next, curves_3d)?
                         {
-                            note_lone_start_on_found_curve(v.intersector_mut());
                             drop_unturned_corner(v.intersector_mut());
+                            note_lone_start_on_found_curve(v.intersector_mut());
                             return Ok(());
                         }
                         // an end condition: done tracing
@@ -1709,15 +1710,16 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 
 /// Not upstream (#18488): a trace that stopped right after turning a corner
 /// (`turn_corner_at_stall`), with no point beyond it, does not turn it: the corner's
-/// second point is dropped and the curve ends at the first, on the line. That is the
-/// trace whose next step runs onto a curve already found (the corner's other side was
-/// traced first, up to the corner), or that stops there for any other reason.
+/// second point (both, for two lines turned at one point) is dropped and the curve ends at
+/// the first, on the line, as a trace that stalls there on main. That is the trace whose
+/// next step runs onto a curve already traced (another trace from the corner's other side
+/// stalled at the same line and ended there), or that stops there for any other reason.
 fn drop_unturned_corner(si: &mut SurfaceIntersector<'_>) {
-    let corner = si
+    while si
         .curve_points
         .last()
-        .is_some_and(|&last| si.point(last).is_ok_and(|p| p.corner));
-    if corner {
+        .is_some_and(|&last| si.point(last).is_ok_and(|p| p.corner))
+    {
         si.curve_points.pop();
     }
 }

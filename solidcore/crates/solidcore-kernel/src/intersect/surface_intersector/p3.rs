@@ -1512,7 +1512,10 @@ impl SurfaceIntersector<'_> {
         }
 
         // the span ending at `at` is tested again with `at` on the lines, and `at` takes
-        // that span's deviation
+        // that span's deviation; `at` stays the second point of a corner it was already
+        // (a second line turned at the same point)
+        let mut on = on;
+        on.corner = last.corner;
         *self.point_mut(at)? = on;
         let before = match self.curve_points.as_slice() {
             [.., before, last_id] if *last_id == at => Some(*before),
