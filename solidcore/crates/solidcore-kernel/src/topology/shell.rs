@@ -3027,6 +3027,94 @@ mod tests {
         ray_brep_solve_counted(k, b, &ray_line(ray), 1e-6).unwrap()
     }
 
+    /// A review question on #26759: a face whose net is fitted to a procedural
+    /// definition (a swept wall, `bound` above the cull's reach) has a cache box around
+    /// its net, not around the definition. The local curve/face solve evaluates such a
+    /// surface on its net too (`Surface::certified_net`; the certified line solve refuses
+    /// a fitted net and keeps the guesses on it), so every answer lies on the net, inside
+    /// the box: rays passing within `bound` of the net but beyond the reach, and rays
+    /// crossing it, give the same solutions with the segment cull as without it.
+    #[test]
+    fn a_fitted_procedural_face_keeps_every_answer_of_the_box_cull() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::primitive::api_primitives::create_box;
+        use crate::surface::procedural_sweep::{ProceduralSweep, ScrewMotion};
+        use crate::surface::surface::Surface;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        // the bottom face, z = 0, given a bilinear net with a swept definition kept on it
+        let bottom = crate::topology::brep::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let fb =
+                    crate::query::face::p1::calculate_bounding_box(&k, &mut b, f, false).unwrap();
+                fb.max().z.abs() < 1e-3
+            })
+            .unwrap();
+        let mut swept = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::new(0.0, 10.0, 0.0),
+                Vec3::new(10.0, 10.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 1.0),
+        )
+        .unwrap();
+        let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 1.5, None).unwrap();
+        let sweep =
+            ProceduralSweep::create(&line, motion, &[0.0, 0.5, 1.0], &[0.25, 0.25]).unwrap();
+        let bound = sweep.bound();
+        assert!(bound > 1e-4, "{bound}");
+        swept.set_sweep_definition(sweep);
+        assert!(swept.net_is_fitted());
+        b.face_mut(bottom).unwrap().surface = Some(swept);
+
+        let unit = |v: Vec3| v / v.length();
+        let rays = [
+            // past the face's corner (10, 10, 0), half the bound out where it crosses z = 0:
+            // its box holds the face's box, the segment stays beyond the cull's reach
+            (
+                Point3::new(4.0, 16.0 + bound, -1.0),
+                unit(Vec3::new(12.0 + bound, -12.0 - bound, 2.0)),
+                2.0 * (12.0 + bound) * 1.5,
+            ),
+            // the same past the corner (0, 0, 0), under the face
+            (
+                Point3::new(-6.0 - bound, 6.0, -1.0),
+                unit(Vec3::new(12.0 + bound, -12.0 - bound, 2.0)),
+                2.0 * (12.0 + bound) * 1.5,
+            ),
+            // through the face, oblique
+            (
+                Point3::new(3.0, 4.0, -5.0),
+                unit(Vec3::new(0.2, 0.1, 1.0)),
+                30.0,
+            ),
+            // through the face, straight up
+            (Point3::new(5.0, 5.0, -5.0), Vec3::new(0.0, 0.0, 1.0), 30.0),
+        ];
+        let mut counts = Vec::new();
+        for ray in rays {
+            let (solutions, culled) = solve_ray(&k, &mut b, ray);
+            let (before, boxes_only) = without_segment_cull(|| solve_ray(&k, &mut b, ray));
+            assert_eq!(solutions.as_slice(), before.as_slice(), "{ray:?}");
+            counts.push((culled, boxes_only));
+        }
+        // the rays past the corners reach the cull: the box cull solves the 10 faces, edges
+        // and vertices round each corner, the fitted face among them, and the segment cull
+        // none; the rays through the face solve it either way
+        assert_eq!(counts, [(0, 10), (0, 10), (1, 1), (1, 1)]);
+    }
+
     /// The root cause of #26758, counted. An oblique ray's one box spans nearly the
     /// whole body, so the box cull alone keeps nearly every vertex, edge and face for an
     /// exact solve; the segment cull keeps only those near the ray. The solutions are

@@ -149,8 +149,9 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
 struct QuerySegment {
     ends: [Point3; 2],
     /// The query curve's zone tolerance (its edge's, face's or the default zone the
-    /// curve/face solve classifies with) plus the kernel's default zone tolerance (what
-    /// a curve/vertex solve's zone may add).
+    /// curve/face solve classifies with), plus the kernel's default zone tolerance (what
+    /// a curve/vertex solve's zone may add), plus twice the rounding enclosure of the
+    /// computed ends ([`crate::curve::line::Line::segment_over`]).
     slack: f64,
 }
 
@@ -177,9 +178,9 @@ impl<O: SolutionObject> TopologySolver<'_, '_, O> {
             return None;
         }
         let curve = local.curve?;
-        if !matches!(curve.curve.kind(), crate::curve::curve::CurveKind::Line(_)) {
+        let crate::curve::curve::CurveKind::Line(line) = curve.curve.kind() else {
             return None;
-        }
+        };
         // a curve/vertex solve of an edge's curve runs over the edge's interval
         // (`solve_curve_vertex`): the segment spans both
         let (mut from, mut to) = (local.interval.min(), local.interval.max());
@@ -188,8 +189,13 @@ impl<O: SolutionObject> TopologySolver<'_, '_, O> {
             from = from.min(edge_interval.min());
             to = to.max(edge_interval.max());
         }
-        let start = curve.curve.evaluate_point(k, from).ok()?;
-        let end = curve.curve.evaluate_point(k, to).ok()?;
+        // the computed ends, each with an enclosure of its rounding: the exact line over
+        // the interval is within the larger of them of the computed segment, and the
+        // solver's own evaluation of a point between the ends is within it of the exact
+        // line, so an answer may stand twice that farther from the computed segment
+        let [(start, start_error), (end, end_error)] =
+            line.segment_over(&Extent1d::from_min_max(from, to))?;
+        let rounding = 2.0 * start_error.max(end_error);
         // the tolerance `solve_curve_face` classifies the answer's face point with
         let query_tol = if let Some(edge) = local.curve_edge {
             self.objects.edge_tolerance(edge).ok()?
@@ -202,7 +208,7 @@ impl<O: SolutionObject> TopologySolver<'_, '_, O> {
             crate::geom::tol::zone_tol_3d(k, crate::geom::tol::SmallTopoType::NormalSize);
         Some(QuerySegment {
             ends: [start, end],
-            slack: sum_of_tolerances(&[query_tol, default_zone])?,
+            slack: sum_of_tolerances(&[query_tol, default_zone, rounding])?,
         })
     }
 
@@ -1563,6 +1569,40 @@ pub(crate) mod tests {
 
     fn unit_box() -> Extent3d {
         Extent3d::from_points(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 1.0, 1.0))
+    }
+
+    /// A review case on #26759: a line through the origin whose base point is far
+    /// away. Its computed ends round by more than the cull's reach, so the segment between
+    /// them misses the origin's box by more than the reach, although the exact line passes
+    /// through the origin: the cull would drop a vertex there that the box cull keeps.
+    /// The ends' rounding enclosure from `Line::segment_over`, which `query_segment` adds
+    /// twice to the slack, brings the origin back within reach.
+    #[test]
+    fn a_far_line_s_rounded_ends_are_padded_by_their_enclosure() {
+        use crate::curve::line::Line;
+        use crate::math::Vec3;
+        let line = Line::infinite(
+            Point3::new(-6e11, -8e11, 0.0),
+            Vec3::new(6e11, 8e11, 0.0),
+            3,
+            false,
+        );
+        let h = 1.0 / 67_108_864.0; // 2^-26
+        let [(a, a_error), (b, b_error)] = line
+            .segment_over(&Extent1d::from_min_max(1.0 - h, 1.0 + h))
+            .unwrap();
+        let origin = Extent3d::from_point(Point3::ZERO);
+        // the solve tolerance and two default zones, about the reach of this query
+        let reach = 2.1e-5;
+        assert!(
+            !segment_meets_box([a, b], &origin, reach),
+            "the rounded ends alone reach the origin, so this case shows nothing"
+        );
+        let rounding = 2.0 * a_error.max(b_error);
+        assert!(
+            segment_meets_box([a, b], &origin, reach + rounding),
+            "{rounding}"
+        );
     }
 
     /// A tolerance the cull cannot trust (NaN or infinite) gives no reach, so the object
