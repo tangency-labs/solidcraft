@@ -888,7 +888,9 @@ fn network_pipe_sweeps_have_quad_caps_and_closed_frames_on_nonplanar_paths() {
             .sum();
         assert!(volume > 0.1);
         let open_end = swept_path(&open, 0.8, density, false, [false, true]).unwrap();
-        assert_eq!(open_end.boundary_loops().unwrap()[0].len(), 8 * density);
+        let loops = open_end.boundary_loops().unwrap();
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].len(), 8 * density);
     }
     let mut loop_points: Vec<_> = (0..32)
         .map(|i| {
