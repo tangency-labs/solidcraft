@@ -138,37 +138,6 @@ impl Tile {
             .map(|h| h.map(Interval::pair))
             .collect())
     }
-
-    #[cfg(test)]
-    fn occluded<O>(&self, remaining: &mut usize, occluded: &mut O) -> Result<bool>
-    where
-        O: FnMut(&[HPoint], &mut usize) -> Result<bool>,
-    {
-        let Some(bounds) = &self.enclosed else {
-            return occluded(&self.controls, remaining);
-        };
-        // Positive rational weights place the complete tensor in the convex
-        // hull of its Cartesian controls. Eight corners span their outward AABB.
-        spend(remaining, 8 * bounds.len() + 8)?;
-        let mut world = None;
-        for &[x, y, z, w] in bounds {
-            let cartesian = [x, y, z].map(|v| v.div(w));
-            if cartesian.iter().any(|v| !v.is_finite()) {
-                return Ok(false);
-            }
-            world = Some(world.map_or(cartesian, |b| zip(b, cartesian, Interval::hull)));
-        }
-        let [x, y, z] = world.ok_or("empty native Form occlusion box")?;
-        let corners: [HPoint; 8] = std::array::from_fn(|i| {
-            HPoint::new(
-                if i & 1 == 0 { x.lo } else { x.hi },
-                if i & 2 == 0 { y.lo } else { y.hi },
-                if i & 4 == 0 { z.lo } else { z.hi },
-                1.,
-            )
-        });
-        occluded(&corners, remaining)
-    }
 }
 #[derive(Clone)]
 struct JoinBand {
@@ -247,9 +216,9 @@ impl PreparedFace {
     ) -> Result<bool>
     where
         V: FnMut(Vec3, &mut usize) -> Result<bool>,
-        O: FnMut(&[HPoint], &mut usize) -> Result<bool>,
+        O: FnMut(&[[[f64; 2]; 4]], &mut usize) -> Result<bool>,
     {
-        Self::group_has_visible_for_test(
+        Self::group_has_visible(
             std::slice::from_ref(self),
             proj,
             region,
@@ -258,24 +227,15 @@ impl PreparedFace {
             occluded_hull,
         )
     }
-    #[cfg(test)]
-    fn group_has_visible_for_test<V, O>(
-        faces: &[Self],
-        proj: &Proj,
-        region: &impl RegionBoundary,
-        remaining: &mut usize,
-        visible: &mut V,
-        occluded_hull: &mut O,
-    ) -> Result<bool>
-    where
-        V: FnMut(Vec3, &mut usize) -> Result<bool>,
-        O: FnMut(&[HPoint], &mut usize) -> Result<bool>,
-    {
-        Self::group_has_visible_with(faces, proj, region, remaining, visible, &mut |tile, w| {
-            tile.occluded(w, occluded_hull)
-        })
-    }
-    /// Search for a visible material point using the original homogeneous control enclosures.
+    /// Iterative deepening gives every native piece and root the same depth
+    /// before descending farther. Roots remain borrowed. A pass retains only
+    /// one depth-first branch and its siblings, at most `2 * (MAX_DEPTH + 1)`
+    /// tiles. Each stores at most `(MAX_DEGREE + 1)^2` nominal coefficients and
+    /// an equally sized interval net when rounding requires one. Thus a wide
+    /// unresolved silhouette cannot evict a later exact visible witness.
+    /// A bounded, query-local proof cache avoids reclassifying known subtrees.
+    /// Eviction causes recomputation only; it never discards an unresolved path.
+    /// Every pass, cache access and reconstruction debits the shared budget.
     pub fn group_has_visible<V, O>(
         faces: &[Self],
         proj: &Proj,
@@ -287,31 +247,6 @@ impl PreparedFace {
     where
         V: FnMut(Vec3, &mut usize) -> Result<bool>,
         O: FnMut(&[[[f64; 2]; 4]], &mut usize) -> Result<bool>,
-    {
-        Self::group_has_visible_with(faces, proj, region, remaining, visible, &mut |tile, w| {
-            occluded_hull(&tile.occlusion_controls(w)?, w)
-        })
-    }
-    /// Iterative deepening gives every native piece and root the same depth
-    /// before descending farther. Roots remain borrowed. A pass retains only
-    /// one depth-first branch and its siblings, at most `2 * (MAX_DEPTH + 1)`
-    /// tiles. Each stores at most `(MAX_DEGREE + 1)^2` nominal coefficients and
-    /// an equally sized interval net when rounding requires one. Thus a wide
-    /// unresolved silhouette cannot evict a later exact visible witness.
-    /// A bounded, query-local proof cache avoids reclassifying known subtrees.
-    /// Eviction causes recomputation only; it never discards an unresolved path.
-    /// Every pass, cache access and reconstruction debits the shared budget.
-    fn group_has_visible_with<V, O>(
-        faces: &[Self],
-        proj: &Proj,
-        region: &impl RegionBoundary,
-        remaining: &mut usize,
-        visible: &mut V,
-        occluded_hull: &mut O,
-    ) -> Result<bool>
-    where
-        V: FnMut(Vec3, &mut usize) -> Result<bool>,
-        O: FnMut(&Tile, &mut usize) -> Result<bool>,
     {
         screen::validate(region, remaining)?;
         if faces.is_empty() {
@@ -389,7 +324,7 @@ impl PreparedFace {
     ) -> Result<FaceVisibilityPass>
     where
         V: FnMut(Vec3, &mut usize) -> Result<bool>,
-        O: FnMut(&Tile, &mut usize) -> Result<bool>,
+        O: FnMut(&[[[f64; 2]; 4]], &mut usize) -> Result<bool>,
     {
         let node = match search.get(visit)? {
             Some(FaceVisibilityProof::Hidden) => return Ok(FaceVisibilityPass::Hidden),
@@ -482,7 +417,7 @@ impl PreparedFace {
     ) -> Result<FaceVisibilityNode>
     where
         V: FnMut(Vec3, &mut usize) -> Result<bool>,
-        O: FnMut(&Tile, &mut usize) -> Result<bool>,
+        O: FnMut(&[[[f64; 2]; 4]], &mut usize) -> Result<bool>,
     {
         let [p, q] = tile.degree;
         if p == 0
@@ -556,7 +491,9 @@ impl PreparedFace {
                 return Ok(FaceVisibilityNode::Visible);
             }
         }
-        if (!material && self.empty_tile(tile, remaining)?) || occluded_hull(tile, remaining)? {
+        if (!material && self.empty_tile(tile, remaining)?)
+            || occluded_hull(&tile.occlusion_controls(remaining)?, remaining)?
+        {
             return Ok(FaceVisibilityNode::Hidden);
         }
         if visit.limit == 0

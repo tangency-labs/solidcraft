@@ -78,6 +78,28 @@ fn material_witness_keeps_tensor_evaluation_roundoff_before_projection() {
     assert!(x.lo <= 0.5 && x.hi > 0.5);
 }
 
+// These callbacks classify an occlusion hull in its XY plane. Use all of
+// each original control enclosure just as the real display callback does.
+fn hull_uv_bounds(controls: &[[[f64; 2]; 4]]) -> [f64; 4] {
+    controls.iter().fold(
+        [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ],
+        |mut bounds, control| {
+            let [x, y, _, w] = control.map(|[lo, hi]| Interval { lo, hi });
+            for (i, v) in [x, y].into_iter().enumerate() {
+                let r = v.div(w);
+                bounds[i] = bounds[i].min(r.lo);
+                bounds[i + 2] = bounds[i + 2].max(r.hi);
+            }
+            bounds
+        },
+    )
+}
+
 #[test]
 fn child_hull_and_occlusion_enclose_the_exact_half_blend() {
     let mut tile = square_with_hole().tiles.remove(0);
@@ -92,12 +114,8 @@ fn child_hull_and_occlusion_enclose_the_exact_half_blend() {
     let [_, child] = split_tile(&tile, 0, &mut 1_000_000).unwrap();
     let control = child.bounded_controls().next().unwrap();
     assert!(control[0].lo <= 0.5 && control[0].hi > 0.5);
-    child
-        .occluded(&mut 1_000_000, &mut |hull, _| {
-            assert!(hull.iter().any(|point| point.x > 0.5));
-            Ok(true)
-        })
-        .unwrap();
+    let hull = child.occlusion_controls(&mut 1_000_000).unwrap();
+    assert!(hull.iter().any(|point| point[0][1] > 0.5));
 }
 
 #[test]
@@ -134,7 +152,7 @@ fn face_visibility_searches_interior_beyond_the_initial_hidden_witnesses() {
             spend(budget, 1)?;
             Ok(point.x > 4.9 && point.x < 5.1 && point.y > 9.9 && point.y < 10.1)
         };
-        let mut uncertified = |_: &[HPoint], budget: &mut usize| {
+        let mut uncertified = |_: &[[[f64; 2]; 4]], budget: &mut usize| {
             spend(budget, 1)?;
             Ok(false)
         };
@@ -159,7 +177,7 @@ fn root_corner_visibility_uses_exact_trimmed_material_before_depth_passes() {
     };
     let mut visible = |point: Vec3, _: &mut usize| Ok(near_corner(point));
     let mut hull_calls = 0;
-    let mut uncertified = |_: &[HPoint], _: &mut usize| {
+    let mut uncertified = |_: &[[[f64; 2]; 4]], _: &mut usize| {
         hull_calls += 1;
         Ok(false)
     };
@@ -214,7 +232,7 @@ fn root_corner_visibility_uses_exact_trimmed_material_before_depth_passes() {
 fn face_visibility_holes_and_certificates_are_distinct_from_hidden_samples() {
     let face = square_with_hole();
     let mut visible = |_: Vec3, _: &mut usize| Ok(true);
-    let mut uncertified = |_: &[HPoint], _: &mut usize| Ok(false);
+    let mut uncertified = |_: &[[[f64; 2]; 4]], _: &mut usize| Ok(false);
     assert_eq!(
         face.has_visible(
             &projection(),
@@ -236,7 +254,7 @@ fn face_visibility_holes_and_certificates_are_distinct_from_hidden_samples() {
             &mut uncertified
         )
         .is_err());
-    let mut certified = |_: &[HPoint], _: &mut usize| Ok(true);
+    let mut certified = |_: &[[[f64; 2]; 4]], _: &mut usize| Ok(true);
     assert_eq!(
         face.has_visible(
             &projection(),
@@ -270,7 +288,7 @@ fn face_visibility_lasso_exclusion_does_not_query_outside_material() {
     let mut never = |_: Vec3, _: &mut usize| -> Result<bool> {
         panic!("lasso-excluded face must not query visibility")
     };
-    let mut uncertified = |_: &[HPoint], _: &mut usize| Ok(false);
+    let mut uncertified = |_: &[[[f64; 2]; 4]], _: &mut usize| Ok(false);
     assert_eq!(
         face.has_visible(
             &projection(),
@@ -311,7 +329,7 @@ fn face_visibility_finds_folded_interior_without_a_visible_trim_in_the_region() 
         trims: wire(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]),
     };
     let mut visible = |point: Vec3, _: &mut usize| Ok(point.x > 9.0);
-    let mut uncertified = |_: &[HPoint], _: &mut usize| Ok(false);
+    let mut uncertified = |_: &[[[f64; 2]; 4]], _: &mut usize| Ok(false);
     assert_eq!(
         face.has_visible(
             &projection(),
@@ -330,7 +348,7 @@ fn face_visibility_propagates_callback_and_shared_budget_errors() {
     face.trims = wire(&[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]);
     let area = region(true, [9.0, 9.0], [11.0, 11.0]);
     let mut visible = |_: Vec3, _: &mut usize| Ok(true);
-    let mut uncertified = |_: &[HPoint], _: &mut usize| Ok(false);
+    let mut uncertified = |_: &[[[f64; 2]; 4]], _: &mut usize| Ok(false);
     assert_eq!(
         face.has_visible(&projection(), &area, &mut 1, &mut visible, &mut uncertified),
         Err(QueryError::Budget)
@@ -355,7 +373,7 @@ fn face_visibility_propagates_callback_and_shared_budget_errors() {
 
     let mut occlusion_calls = 0;
     let mut hidden = |_: Vec3, _: &mut usize| Ok(false);
-    let mut failed_hull = |_: &[HPoint], _: &mut usize| {
+    let mut failed_hull = |_: &[[[f64; 2]; 4]], _: &mut usize| {
         occlusion_calls += 1;
         Err(QueryError::Callback("occlusion probe".into()))
     };
@@ -857,7 +875,7 @@ fn grouped_face_visibility_finds_right_subtrees_later_tiles_and_later_native_pie
     face.trims.truncate(4);
     let area = region(false, [-1.0, -1.0], [51.0, 21.0]);
     let mut visible = |point: Vec3, _: &mut usize| Ok(point.x == 15.0);
-    let mut unknown = |_: &[HPoint], _: &mut usize| Ok(false);
+    let mut unknown = |_: &[[[f64; 2]; 4]], _: &mut usize| Ok(false);
     assert_eq!(
         face.has_visible(
             &projection(),
@@ -888,7 +906,7 @@ fn grouped_face_visibility_finds_right_subtrees_later_tiles_and_later_native_pie
     }
     let mut later_visible = |point: Vec3, _: &mut usize| Ok(point.x == 40.0);
     assert_eq!(
-        PreparedFace::group_has_visible_for_test(
+        PreparedFace::group_has_visible(
             &[face, later],
             &projection(),
             &area,
@@ -900,9 +918,9 @@ fn grouped_face_visibility_finds_right_subtrees_later_tiles_and_later_native_pie
     );
     let face = square_with_hole();
     let mut hidden = |_: Vec3, _: &mut usize| Ok(false);
-    let mut certified = |_: &[HPoint], _: &mut usize| Ok(true);
+    let mut certified = |_: &[[[f64; 2]; 4]], _: &mut usize| Ok(true);
     assert_eq!(
-        PreparedFace::group_has_visible_for_test(
+        PreparedFace::group_has_visible(
             std::slice::from_ref(&face),
             &projection(),
             &area,
@@ -912,7 +930,7 @@ fn grouped_face_visibility_finds_right_subtrees_later_tiles_and_later_native_pie
         ),
         Ok(false)
     );
-    assert!(PreparedFace::group_has_visible_for_test(
+    assert!(PreparedFace::group_has_visible(
         std::slice::from_ref(&face),
         &projection(),
         &area,
@@ -921,7 +939,7 @@ fn grouped_face_visibility_finds_right_subtrees_later_tiles_and_later_native_pie
         &mut unknown
     )
     .is_err());
-    assert!(PreparedFace::group_has_visible_for_test(
+    assert!(PreparedFace::group_has_visible(
         &[],
         &projection(),
         &area,
@@ -961,7 +979,7 @@ fn face_visibility_deepens_without_dropping_wide_tensor_frontiers() {
     // breadth-first frontier discards its parent's two 1089-control nets.
     let area = region(false, [-1.0, -1.0], [21.0, 21.0]);
     let mut witness = |point: Vec3, _: &mut usize| Ok(point.x == 15.0 && point.y == 15.0);
-    let mut unknown = |_: &[HPoint], _: &mut usize| Ok(false);
+    let mut unknown = |_: &[[[f64; 2]; 4]], _: &mut usize| Ok(false);
     assert_eq!(
         face.has_visible(
             &projection(),
@@ -974,8 +992,8 @@ fn face_visibility_deepens_without_dropping_wide_tensor_frontiers() {
     );
 
     let mut hidden = |_: Vec3, _: &mut usize| Ok(false);
-    let mut small_hull = |controls: &[HPoint], _: &mut usize| {
-        let bbox = projected_bounds(controls)?;
+    let mut small_hull = |controls: &[[[f64; 2]; 4]], _: &mut usize| {
+        let bbox = hull_uv_bounds(controls);
         Ok(bbox[2] - bbox[0] <= 10.0 && bbox[3] - bbox[1] <= 10.0)
     };
     assert_eq!(
@@ -1013,14 +1031,14 @@ fn face_visibility_keeps_failed_branches_uncertain_while_searching_later_depths(
             Ok(point.x == 15.0 && point.y == 15.0)
         }
     };
-    let mut unknown = |_: &[HPoint], _: &mut usize| Ok(false);
+    let mut unknown = |_: &[[[f64; 2]; 4]], _: &mut usize| Ok(false);
     assert_eq!(
         face.has_visible(&projection(), &area, &mut 100_000, &mut later, &mut unknown),
         Ok(true)
     );
     let mut failed =
         |_: Vec3, _: &mut usize| Err(QueryError::Callback("native witness is unresolved".into()));
-    let mut certified = |_: &[HPoint], _: &mut usize| Ok(true);
+    let mut certified = |_: &[[[f64; 2]; 4]], _: &mut usize| Ok(true);
     assert!(face
         .has_visible(
             &projection(),
@@ -1039,11 +1057,11 @@ fn face_visibility_reuses_exact_hidden_subtrees_and_split_proofs_across_depth_pa
     let area = region(false, [-1.0, -1.0], [21.0, 21.0]);
     let mut visible = |point: Vec3, _: &mut usize| Ok(point.x == 12.5 && point.y == 17.5);
     let (mut root_calls, mut left_calls) = (0, 0);
-    let mut certificate = |controls: &[HPoint], work: &mut usize| {
+    let mut certificate = |controls: &[[[f64; 2]; 4]], work: &mut usize| {
         // An expensive real occlusion query must not be repeated merely
         // because another branch needs one more subdivision level.
         spend(work, 1_000)?;
-        let bbox = projected_bounds(controls)?;
+        let bbox = hull_uv_bounds(controls);
         root_calls += usize::from(bbox == [0.0, 0.0, 20.0, 20.0]);
         left_calls += usize::from(bbox == [0.0, 0.0, 10.0, 20.0]);
         Ok(bbox[2] <= 10.0 || bbox[3] <= 10.0)
