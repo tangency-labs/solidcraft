@@ -2185,12 +2185,24 @@ impl EvalCache {
 /// and the run computed it all again, on the window thread. A result made from a partial one
 /// ([`EvalKey::reads`]) is kept whole too.
 #[derive(Debug, Default)]
-pub struct KeptResults(std::sync::Mutex<std::collections::HashMap<u64, CachedEval<Arc<ModelState>>>>);
+pub struct KeptResults(std::sync::Mutex<Kept>);
+
+/// The results [`KeptResults`] holds, and the bytes they add up to.
+#[derive(Debug, Default)]
+struct Kept {
+    map: std::collections::HashMap<u64, (CachedEval<Arc<ModelState>>, usize)>,
+    bytes: usize,
+}
 
 impl KeptResults {
     /// Results kept.
     pub fn len(&self) -> usize {
-        self.0.lock().map_or(0, |m| m.len())
+        self.0.lock().map_or(0, |m| m.map.len())
+    }
+
+    /// The bytes the results kept hold (each charged what it added to the model before it).
+    pub fn bytes(&self) -> usize {
+        self.0.lock().map_or(0, |m| m.bytes)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2198,14 +2210,26 @@ impl KeptResults {
     }
 
     fn get(&self, key: u64) -> Option<CachedEval<Arc<ModelState>>> {
-        self.0.lock().ok().and_then(|m| m.get(&key).cloned())
+        self.0.lock().ok().and_then(|m| m.map.get(&key).map(|(e, _)| e.clone()))
     }
 
-    fn put(&self, key: u64, e: &CachedEval<Arc<ModelState>>) {
-        if let Ok(mut m) = self.0.lock()
-            && (m.len() < CACHE_ENTRIES || m.contains_key(&key))
-        {
-            m.insert(key, e.clone());
+    /// Keep `e`, which adds `bytes` to the model before it, while there is room: past
+    /// [`CACHE_ENTRIES`] results or [`kept_bytes`] bytes nothing more is kept (the run then
+    /// finds the rest in the cache, or computes it), so one long evaluation ahead of a large
+    /// design cannot hold every state it went through.
+    fn put(&self, key: u64, e: &CachedEval<Arc<ModelState>>, bytes: usize) {
+        if let Ok(mut m) = self.0.lock() {
+            if let Some((old, old_bytes)) = m.map.get_mut(&key) {
+                *old = e.clone();
+                let was = std::mem::replace(old_bytes, bytes);
+                m.bytes = m.bytes.saturating_sub(was).saturating_add(bytes);
+                return;
+            }
+            // The first result is always kept, as the cache always keeps one.
+            if m.map.len() < CACHE_ENTRIES && (m.map.is_empty() || m.bytes.saturating_add(bytes) <= kept_bytes()) {
+                m.map.insert(key, (e.clone(), bytes));
+                m.bytes = m.bytes.saturating_add(bytes);
+            }
         }
     }
 }
@@ -2254,6 +2278,9 @@ const CACHE_BYTES: usize = 64 << 20;
 /// the 256 MiB it was, so each edit rebuilt what the one before had just built.
 const CHANGE_BYTES: usize = 2 << 30;
 
+/// Bytes of results [`KeptResults`] holds for the run after an evaluation ahead.
+const KEPT_BYTES: usize = 2 << 30;
+
 /// A byte budget given in MiB by environment variable `var` (a positive whole number), else
 /// `default`: for trying a larger or smaller cache on a large design without a new build.
 fn budget_from_env(var: &str, default: usize) -> usize {
@@ -2263,6 +2290,12 @@ fn budget_from_env(var: &str, default: usize) -> usize {
 /// [`CHANGE_BYTES`], or `SOLIDCRAFT_CHANGE_CACHE_MB`.
 fn change_bytes() -> usize {
     budget_from_env("SOLIDCRAFT_CHANGE_CACHE_MB", CHANGE_BYTES)
+}
+
+/// [`KEPT_BYTES`], or `SOLIDCRAFT_KEPT_RESULTS_MB`.
+fn kept_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| budget_from_env("SOLIDCRAFT_KEPT_RESULTS_MB", KEPT_BYTES))
 }
 
 /// Values by key, kept by what losing them would cost (GreedyDual-Size): past
@@ -2454,7 +2487,7 @@ impl CacheEntry {
     /// Stores the entry in `cache`, and its whole result in `kept`.
     fn put(self, cache: &std::sync::Mutex<EvalCache>, kept: &KeptSlot) {
         if let Some(k) = &kept.0 {
-            k.put(self.key, &self.whole);
+            k.put(self.key, &self.whole, self.bytes);
         }
         let whole = self.whole.with(detach_state_for_cache(&self.whole.state));
         if let Ok(mut m) = cache.lock() {
@@ -2835,7 +2868,8 @@ pub struct Model {
     /// ([`Model::set_background_checks`]).
     background_checks: bool,
     /// A live preview's evaluation ([`Model::set_preview`]): a feature that fails with "Certify
-    /// geometry" off is not run again certified, and that refusal is not cached.
+    /// geometry" off is not run again certified, and that refusal is not cached unless the
+    /// certified run would not change it (`proofs_cannot_change`).
     preview: bool,
     /// The checks the last `evaluate` left running ([`Model::settle_feature_checks`]).
     feature_checks: Option<Arc<overlap::Pending>>,
@@ -4906,6 +4940,7 @@ impl Feature {
         let scoped_faces = matches!(
             self.kind,
             FeatureKind::Thread { .. }
+                | FeatureKind::Fillet { body: Some(_), .. }
                 | FeatureKind::Shell { body: Some(_), .. }
                 | FeatureKind::Draft { body: Some(_), .. }
                 | FeatureKind::OffsetFace { body: Some(_), .. }
@@ -5190,7 +5225,21 @@ impl Feature {
                 read.sketches.dedup();
                 Some(read)
             }
-            FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => {
+            FeatureKind::Fillet { edges, faces, body, .. } => {
+                // A blend whose stored names reference a suppressed upstream feature depends on
+                // whether that feature is suppressed versus deleted, not only on the live bodies.
+                if blend_suppressed_makers_digest(doc, self).is_some() {
+                    return None;
+                }
+                match body {
+                    Some(n) if !faces.is_empty() => bodies(body_with_scoped_faces(n)?),
+                    Some(n) => bodies(named(std::slice::from_ref(&n.0))?),
+                    // A face-picked fillet without a named body scans every body in `st`.
+                    None if !faces.is_empty() => None,
+                    None => bodies(blend_candidates(st, &crate::plain(edges))?),
+                }
+            }
+            FeatureKind::Chamfer { edges, body, .. } => {
                 // A blend whose stored names reference a suppressed upstream feature depends on
                 // whether that feature is suppressed versus deleted, not only on the live bodies.
                 if blend_suppressed_makers_digest(doc, self).is_some() {
@@ -7255,6 +7304,38 @@ fn now() -> web_time::Instant {
     web_time::Instant::now()
 }
 
+/// Whether a feature whose run with "Certify geometry" off failed with `error` fails the same way,
+/// word for word, when run again certified, so the evaluation reports the fast run's failure
+/// instead of running the feature a second time, which doubled the time of every such refusal
+/// (the fillet audit of 2026-12-04). Decided by the error's type, never its words. The rule is
+/// one of measurement, not a proof: the proofs decide how the work's approximations are bounded,
+/// and a refusal of these types can follow work they reach (a fit noted after a step that
+/// failed, a corner refused after its surfaces were built), but these types came back the same
+/// every time they were measured:
+/// - the input a feature reads before it builds anything (a name that is unknown, a reference
+///   to reselect, a projection whose source is gone);
+/// - the kernel's refusal of the input ([`kernel::KernelError::Invalid`]: a smooth edge, a
+///   setback shorter than its corner needs, a corner of a kind no blend builds) and a size too
+///   large for the faces around it ([`kernel::KernelError::TooLarge`]);
+/// - a blend whose corner's edges the kernel could not compute
+///   ([`kernel::ErrorCode::corner_edges_not_computed`], told by the failed call's code): no
+///   certified run built one, and where its words differed it had spent its time proving a
+///   round only to refuse it for want of work (a report's inner rim: 959 s of the 967 s), so
+///   the fast run's cause, the corner, is the more useful refusal.
+///
+/// Every other failure keeps its certified run: a step that failed (a check of the result, a
+/// blend whose session failed, a trim that leaked) may be one the proofs refine away. The kinds
+/// that skip it gave the same failure every time, run fast and then certified, across the kernel
+/// rig's recipes, the designs from reports and the fillet audit's ticket designs, where a shell
+/// refused by the check of its result came back with other numbers.
+fn proofs_cannot_change(error: &DocError) -> bool {
+    use kernel::KernelError as K;
+    matches!(
+        error,
+        DocError::Kernel(K::Invalid(_) | K::TooLarge(_)) | DocError::Unknown(_) | DocError::Reselect { .. } | DocError::LostProjections { .. }
+    )
+}
+
 /// A feature may recover from a kernel call before failing for a different reason. Only
 /// associate a code when the returned kernel error matches the recorded failure.
 fn feature_failure_code(error: &DocError) -> Option<kernel::ErrorCode> {
@@ -7285,7 +7366,9 @@ impl Model {
     /// shows the fast run's refusal, worded in full, instead of being run again certified, which
     /// took as long again on every pick and radius a dialog tried. The refusal is held out of the
     /// cache the model shares with its copies, so the feature's OK still runs it again certified
-    /// and reports that run. A result that builds is the same either way, and is cached as before.
+    /// and reports that run, unless the certified run cannot change it (`proofs_cannot_change`):
+    /// that refusal is the feature's result, cached as any other. A result that builds is the
+    /// same either way, and is cached as before.
     pub fn set_preview(&mut self, on: bool) {
         self.preview = on;
     }
@@ -8397,6 +8480,7 @@ impl Model {
                                 ms: r.ms,
                                 state: r.state.clone(),
                             },
+                            r.state.added_bytes(&state),
                         );
                     }
                     restored += 1;
@@ -8424,7 +8508,7 @@ impl Model {
                         .filter(|c| c.error.is_some() || legacy_current(eval_doc, f, &state, &c.state))
                 {
                     if let Some(k) = kept {
-                        k.put(key.whole, &c);
+                        k.put(key.whole, &c, c.state.added_bytes(&state));
                     }
                     restored += 1;
                     let before_cache = stepper.is_some().then(|| state.clone());
@@ -8595,6 +8679,8 @@ impl Model {
                             // A fast run's refusal is dropped for the certified run: it need not be
                             // worded beyond its cause (kernel::rigor::CertifiedRetry).
                             let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some());
+                            // The run failed in a way its certified run gives again word for word.
+                            let mut settled = false;
                             let r = kernel::with_rigor(at, || {
                                 kernel::guard(&f.name, || {
                                     let _val_guard = EvalValidationGuard::new(validation);
@@ -8627,6 +8713,8 @@ impl Model {
                                         crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
                                         e => {
                                             kernel_error_code = feature_failure_code(&e);
+                                            settled = proofs_cannot_change(&e)
+                                                || kernel_error_code.as_ref().is_some_and(kernel::ErrorCode::corner_edges_not_computed);
                                             if let crate::DocError::LostProjections { links, .. } = &e {
                                                 lost_projections = Some(Arc::new(links.clone()));
                                             }
@@ -8644,9 +8732,15 @@ impl Model {
                                     }
                                 })
                             });
+                            // A refusal the fast run worded by its rigor (a shell's thinner-wall
+                            // hint) is not the certified run's, whatever its kind.
+                            let settled = settled && !retried.worded_by_rigor();
                             drop(retried);
-                            let again =
-                                r.is_err() && at == kernel::rigor::Rigor::Fast && !kernel::watch::cancelled() && !crate::progress::cancelled();
+                            let again = r.is_err()
+                                && !settled
+                                && at == kernel::rigor::Rigor::Fast
+                                && !kernel::watch::cancelled()
+                                && !crate::progress::cancelled();
                             match retry.as_ref().filter(|_| again) {
                                 Some(notes) => {
                                     next = start_from(&state, &reserved, &self.frame_bodies);
@@ -8658,7 +8752,12 @@ impl Model {
                                     kernel::failure::clear();
                                     at = kernel::rigor::Rigor::Certified;
                                 }
-                                None => break r,
+                                None => {
+                                    // A preview's refusal that the certified run would give again
+                                    // is the feature's result: cached as any other.
+                                    unretried &= !settled;
+                                    break r;
+                                }
                             }
                         }
                     }
