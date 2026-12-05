@@ -27457,7 +27457,6 @@ fn eval_feature_kind(
             if image.data.is_empty() {
                 return Err(DocError::Invalid("the image relief has no image".into()));
             }
-            let grey = solidcraft_feature_image_relief::Grey::decode(image.data.as_bytes()).map_err(|e| DocError::Invalid(e.to_string()))?;
             let mapping = match mapping {
                 crate::ReliefMapping::Wrap => solidcraft_feature_image_relief::Mapping::Wrap,
                 crate::ReliefMapping::Project => solidcraft_feature_image_relief::Mapping::Project,
@@ -27474,7 +27473,23 @@ fn eval_feature_kind(
                 resolution,
                 max_triangles: solidcraft_feature_image_relief::DEFAULT_MAX_TRIANGLES,
             };
-            let result = solidcraft_feature_image_relief::relief_body(&source.body, &grey, &relief).map_err(|e| DocError::Invalid(e.to_string()))?;
+            let key = format!(
+                "{index}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}",
+                [face.0.x, face.0.y, face.0.z].map(f64::to_bits),
+                mapping,
+                width.to_bits(),
+                angle.to_bits(),
+                height.to_bits(),
+                resolution.to_bits(),
+                engrave,
+                invert,
+                image.data.len(),
+                image.hash
+            );
+            let result = kept_relief(&source.body, &key, || {
+                let grey = solidcraft_feature_image_relief::Grey::decode(image.data.as_bytes()).map_err(|e| DocError::Invalid(e.to_string()))?;
+                solidcraft_feature_image_relief::relief_body(&source.body, &grey, &relief).map_err(|e| DocError::Invalid(e.to_string()))
+            })?;
             let source_offset = doc.model_body_offset(source).copied();
             let name = copy_body_name(st, f, 0, &format!("{body} Relief"));
             // As Reduce Mesh: a stored placement for the new body takes precedence; otherwise the
@@ -30729,4 +30744,28 @@ mod blend_failing_edge_diagnostic_tests {
         let annotated = annotate_failing_pick(msg, &plate, &picks).unwrap();
         assert!(annotated.contains("[pick #2/3 at (40.000, 10.000, 10.000)]"), "{annotated}");
     }
+}
+
+/// The relief made last: the body it was raised from, all else it was made from ([`kept_relief`]'s
+/// key) and the body it gave. An edit through the History builds a feature twice with the same
+/// numbers (once to try them, once for real, under another feature id, so the evaluation cache
+/// does not find the first): the second time the very same body takes the very same relief, and
+/// it is not made again.
+static KEPT_RELIEF: std::sync::Mutex<Option<(kernel::Body, String, kernel::Body)>> = std::sync::Mutex::new(None);
+
+/// The relief `make` gives on `body` for `key`, or the one kept from the last time it was asked
+/// with the very same body and key.
+fn kept_relief(body: &kernel::Body, key: &str, make: impl FnOnce() -> Result<kernel::Body>) -> Result<kernel::Body> {
+    let kept = KEPT_RELIEF
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .filter(|(input, k, _)| k == key && input.same_shape(body))
+        .map(|(_, _, output)| output.clone());
+    if let Some(found) = kept {
+        return Ok(found);
+    }
+    let made = make()?;
+    *KEPT_RELIEF.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((body.clone(), key.to_string(), made.clone()));
+    Ok(made)
 }

@@ -49,6 +49,23 @@ pub(crate) struct FaceMap<'a> {
     ey: [f64; 2],
     /// How far a point may be from the surface and still be on it (mm).
     pub(crate) accept: f64,
+    /// On a plane, the map as an affine one, worked out once ([`Affine`]).
+    affine: Option<Affine>,
+}
+
+/// A plane's map into the image, which is affine (a chart that keeps lengths, or a projection
+/// along a fixed direction): a point on the plane, its unit normal, two unit directions along
+/// it, and the image points of the point and of a millimetre along each direction from it. The
+/// mesher asks the size at a point millions of times; through the surface, each asks the kernel
+/// for the nearest point of the plane.
+struct Affine {
+    origin: Vec3,
+    normal: Vec3,
+    e1: Vec3,
+    e2: Vec3,
+    xy: [f64; 2],
+    d1: [f64; 2],
+    d2: [f64; 2],
 }
 
 fn dot(a: Vec3, b: Vec3) -> f64 {
@@ -145,7 +162,27 @@ impl<'a> FaceMap<'a> {
         };
         let s = if mirror { -1.0 } else { 1.0 };
         let (c, sn) = (angle.cos(), angle.sin());
-        Ok(FaceMap { body, face, eval, flat, uv0, periods, origin, ex: [s * c, sn], ey: [-s * sn, c], accept })
+        let mut map = FaceMap { body, face, eval, flat, uv0, periods, origin, ex: [s * c, sn], ey: [-s * sn, c], accept, affine: None };
+        if let Some(FaceSurface::Plane { normal: n, point }) = kind {
+            let n = n.vec();
+            let e1 = unit(cross(n, if n.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) }));
+            if let Some(e1) = e1 {
+                let e2 = cross(n, e1);
+                let at = |q: Vec3| map.image_xy_on_surface(q, accept);
+                let o = point + e1 * dot(p0 - point, e1) + e2 * dot(p0 - point, e2);
+                if let (Some(xy), Some(x1), Some(x2)) = (at(o), at(o + e1), at(o + e2)) {
+                    map.affine =
+                        Some(Affine { origin: o, normal: n, e1, e2, xy, d1: [x1[0] - xy[0], x1[1] - xy[1]], d2: [x2[0] - xy[0], x2[1] - xy[1]] });
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    /// Whether the map takes the plane's shortcut ([`Affine`]).
+    #[cfg(test)]
+    pub(crate) fn is_affine(&self) -> bool {
+        self.affine.is_some()
     }
 
     pub(crate) fn body(&self) -> &'a Body {
@@ -166,6 +203,22 @@ impl<'a> FaceMap<'a> {
     /// [`FaceMap::image_xy`] for a point within `reach` of the face's surface: the mesher asks
     /// for sizes at the middles of chords too, which lie inside a curved face by their sag.
     pub(crate) fn image_xy_within(&self, p: Vec3, reach: f64) -> Option<[f64; 2]> {
+        let reach = reach.max(self.accept);
+        if let Some(a) = &self.affine {
+            let d = p - a.origin;
+            if !(dot(d, a.normal).abs() <= reach) {
+                return None;
+            }
+            let (s, t) = (dot(d, a.e1), dot(d, a.e2));
+            let xy = [a.xy[0] + s * a.d1[0] + t * a.d2[0], a.xy[1] + s * a.d1[1] + t * a.d2[1]];
+            return (xy[0].is_finite() && xy[1].is_finite()).then_some(xy);
+        }
+        self.image_xy_on_surface(p, reach)
+    }
+
+    /// [`FaceMap::image_xy_within`] through the surface itself (its nearest point to `p`), as on
+    /// any face; on a plane, what [`Affine`] gives in a few products.
+    pub(crate) fn image_xy_on_surface(&self, p: Vec3, reach: f64) -> Option<[f64; 2]> {
         let reach = reach.max(self.accept);
         let uv = probe::surface_project(&self.eval, [p.x, p.y, p.z], reach)?;
         // The projection finds the nearest point of the surface however far off `p` is (the

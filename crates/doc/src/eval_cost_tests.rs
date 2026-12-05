@@ -12241,3 +12241,24 @@ fn sketch_on_face_and_edge_projection_do_not_scan_prior_states_or_move_unrelated
         assert!((p.x - 10.0).abs() < 1e-6 || (p.x - 50.0).abs() < 1e-6, "projected edge must use Base's placed x in {{10, 50}}, got {p:?}");
     }
 }
+
+/// An edit through the History builds an Image Relief twice with the same numbers (to try them,
+/// then for real under the feature's own id): the second time the relief kept from the first is
+/// taken. Other numbers, or another body, make it again.
+#[test]
+fn an_image_relief_edited_through_the_history_is_raised_once() {
+    let block = kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let other = kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let made = Cell::new(0);
+    let make = || {
+        made.set(made.get() + 1);
+        Ok(block.clone())
+    };
+    let raise = |body: &kernel::Body, key: &str| super::kept_relief(body, key, make).unwrap();
+    raise(&block, "relief: test 1");
+    raise(&block, "relief: test 1");
+    assert_eq!(made.get(), 1, "the same body and numbers again take the kept relief");
+    raise(&block, "relief: test 2");
+    raise(&other, "relief: test 2");
+    assert_eq!(made.get(), 3, "other numbers, or an equal-looking body made apart, raise it again");
+}

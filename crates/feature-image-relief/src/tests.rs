@@ -405,3 +405,45 @@ fn the_other_faces_are_meshed_as_an_export_meshes_them() {
         (below(&m.positions, &m.triangles), below(&export.positions, &export.triangles), below(&fine.positions, &fine.triangles));
     assert!(ours * 20 <= theirs * 21 && 2 * ours < finest, "{ours} below the top, against {theirs} exported and {finest} at the relief's tolerance");
 }
+
+/// On a plane the image point comes from an affine map worked out once: the same, to rounding,
+/// as through the surface, for the image wrapped and projected, turned, off the plane by less
+/// than the reach (none farther), and on a plane slanted to every axis.
+#[test]
+fn a_plane_maps_into_the_image_as_through_its_surface() {
+    // A turn by 0.7 rad about (1, 2, 3) / |(1, 2, 3)| (Rodrigues).
+    let (c, s) = (0.7f64.cos(), 0.7f64.sin());
+    let k = 14f64.sqrt();
+    let (x, y, z) = (1.0 / k, 2.0 / k, 3.0 / k);
+    let r = [
+        [c + x * x * (1.0 - c), x * y * (1.0 - c) - z * s, x * z * (1.0 - c) + y * s],
+        [y * x * (1.0 - c) + z * s, c + y * y * (1.0 - c), y * z * (1.0 - c) - x * s],
+        [z * x * (1.0 - c) - y * s, z * y * (1.0 - c) + x * s, c + z * z * (1.0 - c)],
+    ];
+    let turn = |p: Vec3| {
+        v(r[0][0] * p.x + r[0][1] * p.y + r[0][2] * p.z, r[1][0] * p.x + r[1][1] * p.y + r[1][2] * p.z, r[2][0] * p.x + r[2][1] * p.y + r[2][2] * p.z)
+    };
+    // Column-major, as `transform_matrix` takes it.
+    let m = [[r[0][0], r[1][0], r[2][0], 0.0], [r[0][1], r[1][1], r[2][1], 0.0], [r[0][2], r[1][2], r[2][2], 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let block = box_solid(v(0.0, 0.0, 0.0), v(40.0, 30.0, 10.0)).unwrap();
+    let tilted = solidcraft_kernel::transform_matrix(&block, m).unwrap();
+    let same = |p: Vec3| p;
+    for (body, move_by) in [(&block, &same as &dyn Fn(Vec3) -> Vec3), (&tilted, &turn)] {
+        let centre = move_by(v(20.0, 15.0, 10.0));
+        let (e1, e2, normal) = (move_by(v(1.0, 0.0, 0.0)), move_by(v(0.0, 1.0, 0.0)), move_by(v(0.0, 0.0, 1.0)));
+        let face = face_at(body, centre);
+        for mapping in [Mapping::Wrap, Mapping::Project] {
+            let map = map::FaceMap::new(body, face, centre, 0.4, mapping).unwrap();
+            assert!(map.is_affine());
+            for (k, (a, b, off)) in [(3.0, -2.0, 0.0), (-5.0, 4.0, 0.2), (1.0, 1.0, -0.4), (0.0, 0.0, 0.9), (2.0, 2.0, 2.0)].into_iter().enumerate() {
+                let p = centre + e1 * a + e2 * b + normal * off;
+                let (fast, slow) = (map.image_xy_within(p, 1.0), map.image_xy_on_surface(p, 1.0));
+                match (fast, slow) {
+                    (Some(f), Some(s)) => assert!((f[0] - s[0]).hypot(f[1] - s[1]) < 1e-9, "{k}: {f:?} against {s:?}"),
+                    (f, s) => assert_eq!(f.is_some(), s.is_some(), "{k}"),
+                }
+                assert_eq!(fast.is_some(), off.abs() <= 1.0, "{k}");
+            }
+        }
+    }
+}
