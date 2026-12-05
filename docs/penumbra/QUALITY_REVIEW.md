@@ -396,3 +396,35 @@ transmission and 10 reflection branches (diagnostic RNG) agree with the
 Beer and scalar transport reference within 2.16e-7 per channel. This
 finishes the isolated shade contract, not production GPU traversal or the
 whole Opus scene.
+
+### Full-scene Radeon overview: art and renderer diagnosis
+
+A fresh RX 9070 XT render finished in 67 seconds at native 1280 × 720,
+16 spp, with all 701 bodies and 799,032 packed scene triangles in frame
+as scene content. PNG and linear EXR were produced without denoise. The
+PNG exactly reproduced the prior run at the same seed and setup. This
+was the separate finite-light compatibility shot on the copied M2
+candidate: it preserves the full inventory, but disables the 30 original
+glass shadow-transmission flags and uses a restricted test contact model.
+It is not the final authored 8K or evidence for curved caustics.
+
+1. Reframe the wide shot: the identical flat backdrop occupies 37.3% of
+   the pixels and the checkerboard visibly terminates behind the set.
+   Keep the graphite/slate floor, reduce its tonal contrast and extend
+   it into a neutral studio sweep. Center the two loops and lenses
+   without cutting off the peripheral pieces.
+2. Keep the warm accents and green car, but give the glass and outer
+   rail a broad neutral contour source. It should reveal the glass
+   edges, dark metals and the far track without lifting the whole frame.
+   The 16-spp image has spare display headroom, but concentrated
+   specular glints and granular shadows compete with the silhouettes.
+3. Keep the full wide shot as an inventory check and add a low
+   track-height follow shot through the lens slalom. The current view
+   clearly shows the two loops; the small car and the far-side passes
+   disappear behind the machinery. A shot beside the route can reveal
+   the geometry without moving the track up over the optics.
+4. Lock framing and light before spending on samples. Validate an
+   independent higher-sample crop of the road markings, smoked toroid
+   contact and lens contours before enabling denoise. Keep thin edges,
+   glints and moving coverage in the review, and do not infer missing
+   authored optical transport from this compatibility image.
