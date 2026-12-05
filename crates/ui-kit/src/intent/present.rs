@@ -1,8 +1,11 @@
 use super::intent::*;
-use super::text::{availability, label, reason, resolve, tone};
+pub use super::roles::status_line;
+pub use super::text::resolve;
+use super::text::{availability, label, reason, tone};
 use super::{PresentationState, Presenter, widget_id};
 use crate::BackingTooltipExt as _;
 use egui::{Ui, UiBuilder, accesskit::Role as AccessRole};
+pub use solidcraft_ui_intent as ui_intent;
 
 /// Draw a snapshot in the caller's surface. All input leaves through the host's ordered sink.
 pub fn present(ui: &mut Ui, described: &Described, state: &mut PresentationState, sink: &IntentSink) {

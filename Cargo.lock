@@ -6960,6 +6960,7 @@ dependencies = [
  "solidcraft-panel-layout",
  "solidcraft-space-mouse",
  "solidcraft-theme",
+ "solidcraft-ui-intent",
  "solidcraft-ui-kit",
  "solidcraft-ui-registry",
  "solidcraft-ui-text",

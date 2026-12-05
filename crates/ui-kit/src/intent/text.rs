@@ -1,6 +1,6 @@
 use super::intent::{Arg, Availability, Node, NodeKind, Severity, Text};
 
-pub(super) fn resolve(text: &Text) -> String {
+pub fn resolve(text: &Text) -> String {
     match text {
         Text::User(value) => value.clone(),
         Text::Msg { id, args } => {
