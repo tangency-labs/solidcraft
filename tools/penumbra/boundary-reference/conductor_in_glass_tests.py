@@ -1,5 +1,8 @@
 """Run directly: python3 conductor_in_glass_tests.py."""
 import math
+import os
+import struct
+import subprocess
 import random
 import unittest
 
@@ -76,6 +79,50 @@ class ConductorTests(unittest.TestCase):
                 interface(*args)
         with self.assertRaises(ValueError):
             segment(interface(1.5,.8,2,.7), .02, -1)
+
+    @unittest.skipUnless(os.getenv("PEN_TEST_CONDUCTOR_PROBE"), "optional WGPU qualification")
+    def test_wgsl_retained_float32_inputs_against_cpu(self):
+        rep = struct.Struct("<8f")
+        rng = random.Random(420216)
+        valid = [(1.5, .42, 4.1, c, .02, l, 0, 0)
+                 for c in (0, 1, .2, 1e-8) for l in (0, 1e-8, .03, 30, 1e5)]
+        for _ in range(4096):
+            valid.append((rng.uniform(1, 8), 10 ** rng.uniform(-4.99, 2.99),
+                          10 ** rng.uniform(-4.99, 2.99),
+                          rng.choice((rng.random(), 10 ** rng.uniform(-10, -1), 0, 1)),
+                          10 ** rng.uniform(-6, 3), 10 ** rng.uniform(-6, 3), 0, 0))
+        template = (1.5, .42, 4.1, .7, .02, 10.1, 0, 0)
+        invalid = []
+        for field in range(6):
+            for bad in (-1, float("nan"), float("inf"), -float("inf")):
+                row = list(template)
+                row[field] = bad
+                invalid.append(row)
+        for field, bad in ((0,.99),(1,0),(2,0),(3,1.001),(4,1e7),(5,1e7)):
+            row = list(template)
+            row[field] = bad
+            invalid.append(row)
+        resident = b"".join(rep.pack(*row) for row in valid+invalid)
+        proc = subprocess.run([os.environ["PEN_TEST_CONDUCTOR_PROBE"]], input=resident, capture_output=True, timeout=15)
+        self.assertEqual(proc.returncode,0,proc.stderr.decode())
+        actual = list(rep.iter_unpack(proc.stdout))
+        self.assertEqual(len(actual),len(valid+invalid))
+        maximum = 0.0
+        closure = 0.0
+        for row, got in zip(rep.iter_unpack(resident),actual[:len(valid)]):
+            ni,n,k,c,sigma,d,*_ = row
+            p = interface(ni,n,k,c)
+            s = segment(p,sigma,d)
+            expected = (p.s.reflected,p.s.absorbed_in_metal,p.p.reflected,p.p.absorbed_in_metal,
+                        s.reflected_in_same_medium,s.absorbed_in_metal,s.absorbed_in_dielectric,1)
+            self.assertEqual(got[-1],1,(row,got))
+            maximum = max(maximum,*(abs(x-y) for x,y in zip(expected,got)))
+            closure = max(closure,abs(sum(got[4:7])-1))
+        self.assertLess(maximum,1e-5)
+        self.assertLess(closure,1e-5)
+        self.assertEqual(actual[len(valid):],[(0,)*8]*len(invalid))
+        print(f"WGSL: {len(valid)} valid, {len(invalid)} refused, max power error {maximum:.9g}, max closure error {closure:.9g}")
+        print(proc.stderr.decode().strip())
 
 if __name__ == "__main__":
     unittest.main()

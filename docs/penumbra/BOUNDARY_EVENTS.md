@@ -746,3 +746,26 @@ bonded lookup witness only after an exact matching prior and certified
 opposing facets. Native misses inside glass, unrelated equal-depth
 candidates, stale or widened receipts and wrong ownership refuse. The
 focused oracle is not a whole-inventory production BVH.
+
+### Rewind to the first missed opaque entry
+
+The three remaining failures now have full native bounce tapes from
+their original 8K sample positions, not just captures after the path
+was already invalid. All three rays were outside their opaque carrier
+at the first bad decision. In two cases the ordinary f32 test skipped
+a strictly positive front hit near a triangulation edge and instead
+selected a farther back face. The third skipped a distinct front hit
+at approximately 0.00000204 mm in the retained coordinates, below
+the private fixture's fixed 0.00001 mm ray cutoff. This is a retained
+geometric distance, not a measured physical gap. The next old bounce
+in all three started inside opaque material while its state still
+described air.
+
+The exact `closed_carrier_path.py` reference now validates a continuous
+outward opaque path, reports the earliest bad bounce and preserves
+the last exact recoverable incoming ray. A refusal does not correct a
+ray in place or flip the sign of a carrier normal. The numerical
+distinction between correctly ordered neighboring triangles and
+ownership of a true zero event remains essential. For background on
+the shared-edge issue, see Woop, Benthin and Wald's
+[Watertight Ray/Triangle Intersection](https://jcgt.org/published/0002/01/05/).

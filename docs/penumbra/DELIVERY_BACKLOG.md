@@ -2,7 +2,7 @@
 
 **Status snapshot: 5 December 2026.** This is the ordered implementation and acceptance checklist, not a feature announcement. Penumbra is experimental. “Verified” names the scope of the evidence, not the state of the complete product. The CAD viewport stays separate.
 
-Approvals are collected separately in the [exact boundary references](BOUNDARY_EVENTS.md), [region and raw-master gate](../../tools/penumbra/boundary-reference/qualify_opus_regions.md), [Opus IV/V inventory gates](opus_release_gates.md), and [HDRI acceptance](../../tools/penumbra/checks/material_hdr_acceptance.md).
+Approvals are collected separately in the [exact boundary references](BOUNDARY_EVENTS.md), [region and raw-master gate](../../tools/penumbra/boundary-reference/qualify_opus_regions.md), [native receipt producer contract](../../tools/penumbra/boundary-reference/qualify_opus_receipt.md), [Opus IV/V inventory gates](opus_release_gates.md) and [original mesh provenance](opus_mesh_provenance.md), and [HDRI acceptance](../../tools/penumbra/checks/material_hdr_acceptance.md).
 
 ## 0. What is already verified, and what it does not prove
 
