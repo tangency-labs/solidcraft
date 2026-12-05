@@ -208,3 +208,146 @@ fn hostile_tolerance_stack_params_never_panic() {
         assert!(s.execute("inspect.tolerance_stack", &bad).is_err(), "accepted hostile params: {bad}");
     }
 }
+
+/// A reusable chain tied to a drawing dimension, rather than its displayed number.
+fn drawing_stack() -> (Session, Value) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "80 mm"}));
+    run(&mut s, "solid.box", json!({"length": "span", "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "drawing.create", json!({}));
+    let drawing = solidcraft_doc::ids::encode(s.drawing("test").unwrap().id);
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]}));
+    let dimension = run(&mut s, "drawing.dimension.add", json!({"view": view["view"], "kind": {"length": {"edge": [40, 0, 30]}}}));
+    assert_eq!(dimension["value"], 80.0);
+    run(&mut s, "drawing.close", json!({}));
+    let request = json!({
+        "contributors": [
+            {"name": "Housing span", "drawing_dimension": {"drawing": drawing, "dimension": dimension["dimension"]}, "tolerance": 0.1},
+            {"name": "Insert", "nominal": 79, "tolerance": 0.2, "sign": -1}
+        ],
+        "trials": 16
+    });
+    (s, request)
+}
+
+#[test]
+fn a_drawing_dimension_stack_follows_the_model_without_replacing_its_link() {
+    let (mut s, request) = drawing_stack();
+    let before = run(&mut s, "inspect.tolerance_stack", request.clone());
+    assert!((before["nominal"].as_f64().unwrap() - 1.0).abs() < 1e-12);
+    run(&mut s, "parameters.change", json!({"name": "span", "expression": "82 mm"}));
+    let after = run(&mut s, "inspect.tolerance_stack", request.clone());
+    assert!((after["nominal"].as_f64().unwrap() - 3.0).abs() < 1e-12);
+    assert!((after["worst_case"]["min"].as_f64().unwrap() - 2.7).abs() < 1e-12);
+    assert!((after["worst_case"]["max"].as_f64().unwrap() - 3.3).abs() < 1e-12);
+    assert_eq!(after["contributors"][0]["drawing_dimension"], request["contributors"][0]["drawing_dimension"]);
+    let schema = crate::schema::output_schema_for::<crate::schema::tolerance_stack::ToleranceStackReply>();
+    assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), &after));
+}
+
+#[test]
+fn a_lost_drawing_stack_link_names_the_contributor_and_never_uses_last_good() {
+    let (mut s, request) = drawing_stack();
+    run(&mut s, "inspect.tolerance_stack", request.clone());
+    let feature = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.delete", json!({"feature": feature}));
+    let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
+    assert!(error.contains("contributors[0]") && error.contains("Housing span"), "{error}");
+    assert!(error.contains(request["contributors"][0]["drawing_dimension"]["dimension"].as_str().unwrap()), "{error}");
+    assert!(error.contains("lost") && error.contains("drawing.dimension.repair"), "{error}");
+}
+
+#[test]
+fn linked_parameters_follow_edits_and_report_the_deleted_link() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "clearance", "expression": "0.123456789012345 mm"}));
+    let request = json!({"contributors": [{"name": "Fit", "parameter": "clearance"}], "trials": 1});
+    let before = run(&mut s, "inspect.tolerance_stack", request.clone());
+    assert!((before["nominal"].as_f64().unwrap() - 0.123456789012345).abs() < 1e-16);
+    run(&mut s, "parameters.change", json!({"name": "clearance", "expression": "0.5 mm"}));
+    assert_eq!(run(&mut s, "inspect.tolerance_stack", request.clone())["nominal"], 0.5);
+    run(&mut s, "parameters.delete", json!({"name": "clearance"}));
+    let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
+    assert!(error.contains("contributors[0]") && error.contains("Fit") && error.contains("clearance"), "{error}");
+}
+
+#[test]
+fn a_parameter_with_angle_units_is_not_a_length_in_a_stack() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "tilt", "expression": "30 deg"}));
+    let request = json!({"contributors": [{"name": "Wrong unit", "parameter": "tilt"}], "trials": 1});
+    let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
+    assert!(error.contains("tilt") && error.contains("length"), "{error}");
+}
+
+#[test]
+fn a_drawing_stack_requires_one_source_and_valid_dimension_ids() {
+    let (mut s, request) = drawing_stack();
+    let source = request["contributors"][0]["drawing_dimension"].clone();
+    for contributor in [
+        json!({"nominal": 1, "drawing_dimension": source}),
+        json!({"parameter": "span", "drawing_dimension": source}),
+        json!({"drawing_dimension": {"drawing": "invalid", "dimension": source["dimension"]}}),
+        json!({"drawing_dimension": {"drawing": source["drawing"], "dimension": "invalid"}}),
+        json!({"drawing_dimension": {"drawing": source["drawing"], "dimension": source["dimension"], "member": 9999}}),
+    ] {
+        assert!(s.execute("inspect.tolerance_stack", &json!({"contributors": [contributor], "trials": 1})).is_err());
+    }
+}
+
+#[test]
+fn overridden_drawing_text_does_not_replace_the_geometric_nominal() {
+    let (mut s, request) = drawing_stack();
+    let source = &request["contributors"][0]["drawing_dimension"];
+    run(&mut s, "drawing.open", json!({"drawing": source["drawing"]}));
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": source["dimension"], "set": {"override_text": "999.99"}}));
+    run(&mut s, "drawing.close", json!({}));
+    let reply = run(&mut s, "inspect.tolerance_stack", request);
+    assert_eq!(reply["contributors"][0]["nominal"], 80.0);
+    assert_eq!(reply["nominal"], 1.0);
+}
+
+#[test]
+fn a_drawing_chain_requires_and_reads_the_selected_member() {
+    let (mut s, request) = drawing_stack();
+    let source = &request["contributors"][0]["drawing_dimension"];
+    let drawing = solidcraft_doc::ids::decode(source["drawing"].as_str().unwrap()).unwrap();
+    let dimension = solidcraft_doc::ids::decode(source["dimension"].as_str().unwrap()).unwrap();
+    let view = s.doc.drawing(drawing).unwrap().dimension(dimension).unwrap().view;
+    run(&mut s, "drawing.open", json!({"drawing": source["drawing"]}));
+    let chain = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": solidcraft_doc::ids::encode(view), "kind": {"chain": {"points": [[0, 0, 0], [80, 0, 0], [80, 0, 30]]}}}),
+    );
+    let angle = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": solidcraft_doc::ids::encode(view), "kind": {"angle": {"a": [40, 0, 30], "b": [0, 0, 15]}}}),
+    );
+    run(&mut s, "drawing.close", json!({}));
+    let mut linked = json!({"contributors": [{"drawing_dimension": {"drawing": source["drawing"], "dimension": chain["dimension"]}}], "trials": 1});
+    let error = s.execute("inspect.tolerance_stack", &linked).unwrap_err().to_string();
+    assert!(error.contains("member"), "{error}");
+    linked["contributors"][0]["drawing_dimension"]["member"] = json!(0);
+    let reply = run(&mut s, "inspect.tolerance_stack", linked.clone());
+    // Along the first-to-last diagonal (80, 30), the 80 mm horizontal member projects to 80² / sqrt(80² + 30²).
+    let expected = 6400.0 / 7300.0_f64.sqrt();
+    assert!((reply["nominal"].as_f64().unwrap() - expected).abs() < 1e-10);
+    linked["contributors"][0]["drawing_dimension"] = json!({"drawing": source["drawing"], "dimension": angle["dimension"]});
+    let error = s.execute("inspect.tolerance_stack", &linked).unwrap_err().to_string();
+    assert!(error.contains("angular") && error.contains("length"), "{error}");
+}
+
+#[test]
+fn a_linked_drawing_source_cannot_measure_the_hosts_similarly_named_body() {
+    let (mut s, request) = drawing_stack();
+    let source = &request["contributors"][0]["drawing_dimension"];
+    let id = solidcraft_doc::ids::decode(source["drawing"].as_str().unwrap()).unwrap();
+    let mut drawing = (**s.doc.drawing(id).unwrap()).clone();
+    drawing.sources[0].path = Some("another-design.sc".into());
+    drawing.validate().unwrap();
+    s.doc_mut().put_drawing(std::sync::Arc::new(drawing));
+    let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
+    assert!(error.contains("Housing span") && error.contains("linked design"), "{error}");
+}
