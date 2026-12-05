@@ -105,6 +105,10 @@
 //!   `SM_ERR_NULL_POINTER` (the fork's tangency-labs/smlib@0dbe681). Upstream's
 //!   blocks negate the direction and reverse the points in different orders; the two
 //!   steps touch disjoint state, so the shared method gives all three the same result.
+//! - **Fix (#26569).** With extension clipping on, `DoPointIntersection`'s extension
+//!   back from the start is clipped the extension distance past the start. Upstream
+//!   keeps the forward pass's last through parameter, which the reversed curve has
+//!   behind the start, so that extension ended after one step.
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks (graphics, dumps), the
 //!   `SM_ASSERT`s and the point-count warnings (`MSG`).
 
@@ -2141,6 +2145,14 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 Some(id) => v.intersector().point(id)?.curve_parameter,
                 None => 0.0,
             };
+            // Not upstream (#26569): a clipped extension back from the start runs the
+            // extension distance past the start, as the one past the end runs it past the
+            // last through point. Upstream keeps the forward pass's last through parameter,
+            // which the reversed curve (its old end at 0) has behind the start: the
+            // extension then stopped after its first step past the start.
+            if v.intersector().doing_extension_clipping {
+                v.intersector_mut().last_through_parameter = start_param;
+            }
             if v.intersector().extension_stops_on_closure {
                 let ends = (
                     v.intersector().curve_points.first().copied(),
