@@ -791,3 +791,33 @@ energy closure residual 2.30e-7. The probe calculates transmitted heat
 from the actual interface admittance and does not continue a ray into
 that material. It still requires real optical data and validated
 production coupling to finite-light and rough-surface transport.
+
+### First whole-tile diagnostic and sealed scene binding
+
+A new private Radeon run lifts the fixed-ray focus for three previously
+failing 8K regions. Each ran all 64 samples over the full tile. One had
+valid native raw-film readback and no optical diagnostic; two retained
+new first failures, one optical ownership and one medium transition.
+The experiment uses the finite-light compatibility geometry, stops
+without export, and does not issue the approved region receipt. It is
+evidence that the carrier recovery can extend beyond a hand-picked ray,
+not a cleared nine-region or full-frame gate.
+
+The repaired scene bundle is also independently bound to the exact
+original sorted geometry and to the captured camera bytes; only the
+tile origin/dimensions are normalized. `verify_bonded_bvh.rs` checks
+the actual staged native buffer structure: every geometry slot is
+covered exactly once, every leaf and parent encloses its children,
+and every packed mate belongs to one reciprocal record. The original
+and reversed staged layouts both traversed 524,287 nodes, including
+262,144 leaves, with 436 reciprocal entries. Three synthetic tests
+also exercise stale bindings and missing primitives. These checks do
+not assert optical energy or supply a shading model.
+
+The new exact boundary dispatch reference refuses false misses,
+expired capture/sample authority and unowned ties. It retries only
+when required, without epsilon offsets or manufacturing a zero hit.
+The optical references cover two separate building blocks, finite
+rectangular light through a planar absorbing slab and GGX rough
+dielectric-to-conductor reflection, including energy agreement under
+independent integration. Neither currently qualifies curved caustics.

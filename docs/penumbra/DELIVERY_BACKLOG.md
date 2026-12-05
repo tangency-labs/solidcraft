@@ -4,6 +4,8 @@
 
 Approvals are collected separately in the [exact boundary references](BOUNDARY_EVENTS.md), [region and raw-master gate](../../tools/penumbra/boundary-reference/qualify_opus_regions.md), [native receipt producer contract](../../tools/penumbra/boundary-reference/qualify_opus_receipt.md), [Opus IV/V inventory gates](opus_release_gates.md) and [original mesh provenance](opus_mesh_provenance.md), and [HDRI acceptance](../../tools/penumbra/checks/material_hdr_acceptance.md).
 
+The [live-preview contract](../../tools/penumbra/workspace_live_contract.md) and [sealed frame staging](../../tools/penumbra/boundary-reference/qualify_opus_stream.md) have focused tests; they are not yet desktop or full-frame qualification.
+
 ## 0. What is already verified, and what it does not prove
 
 | Evidence | Proven scope | Not yet proven |
