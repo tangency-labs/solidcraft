@@ -3723,6 +3723,17 @@ mod viewport_tests {
 
 #[cfg(test)]
 mod msaa_tests {
+    #[test]
+    fn window_and_safe_mode_use_the_shared_shader_compiler() {
+        let expected = format!("{:?}", solidcraft_viewport_gpu::dx12_compiler());
+        for cpu in [false, true] {
+            let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = super::wgpu_options(cpu, None).wgpu_setup else {
+                panic!("eframe creates its device")
+            };
+            assert_eq!(format!("{:?}", setup.instance_descriptor.backend_options.dx12.shader_compiler), expected);
+        }
+    }
+
     /// The window's setup is eframe's own: wgpu's adapter choice, instance flags and present
     /// mode, and wgpu's backends except on Windows, where Automatic is D3D12 alone. The user's
     /// choice of API names the backends. The device request is egui-wgpu's with
