@@ -133,9 +133,10 @@ pub enum RoundedOutcome {
     /// A corner cannot be rounded: the route folds straight back there, or the anchor sits
     /// on its neighbour.
     Unrounded { corner: usize, reason: Unrounded },
-    /// A span's straight is within the numbers' tolerance of what the arcs need: the span
-    /// (the anchors `span` and `span` + 1) and that tolerance, in mm. The arcs may just fit,
-    /// or be short by less than it.
+    /// A span's straight is within the numbers' settled tolerance of what the arcs need: the
+    /// span (the anchors `span` and `span` + 1) and that tolerance, in mm — the lengths'
+    /// rounding, plus the setbacks' own error where a turn near a fold-back magnifies it.
+    /// The arcs may just fit, or be short by less than it.
     UnresolvedSpan { span: usize, within_mm: f64 },
     /// A corner's turn is too close to a fold-back, or its anchors too close at their size
     /// to tell a short span from none, for the numbers to read.
@@ -195,10 +196,11 @@ fn rounded_pose(pose: &[Vec3], corners: &[(usize, f64)]) -> RoundedOutcome {
     // points are placed to a point of at most that size, whose last bits its length lives in.
     let size = pose.iter().map(|p| p.x.abs().max(p.y.abs()).max(p.z.abs())).fold(0.0, f64::max);
     let unreadable = 1024.0 * f64::EPSILON * size;
-    // What each span loses at each end, and the radius of the corner taking it (a hard end
-    // loses nothing): the tolerance of the span's check grows with both.
-    let mut from_start = vec![(0.0, 0.0); legs.len()];
-    let mut from_end = vec![(0.0, 0.0); legs.len()];
+    // What each span loses at each end, the radius of the corner taking it (a hard end
+    // loses nothing), and how far that setback's own rounding can be off: the tolerance of
+    // the span's check grows with all three.
+    let mut from_start = vec![(0.0, 0.0, 0.0); legs.len()];
+    let mut from_end = vec![(0.0, 0.0, 0.0); legs.len()];
     let mut arcs = 0.0;
     for &(corner, r) in corners {
         let ((a, la), (b, lb)) = (legs[corner - 1], legs[corner]);
@@ -223,9 +225,15 @@ fn rounded_pose(pose: &[Vec3], corners: &[(usize, f64)]) -> RoundedOutcome {
         // The half-angle tangent r · tan(θ/2), in the form that keeps its precision on each
         // side of a right angle; a turn of no angle takes nothing and adds no arc.
         let setback = if cos >= 0.0 { r * sin / (1.0 + cos) } else { r * (1.0 - cos) / sin };
+        // How far the setback's own rounding can be off: 32 epsilons through the placement,
+        // the normalisation and the cross product. Below a right angle the form divides by
+        // nothing small; above one it divides by the sine, and a turn near a fold-back
+        // magnifies the error past any span's tolerance — the span check below then cannot
+        // settle the span, and says so instead of fitting it.
+        let error = if cos >= 0.0 { 64.0 * f64::EPSILON * r } else { 32.0 * f64::EPSILON * r * (1.0 / sin + (1.0 - cos) / (sin * sin)) };
         arcs += r * sin.atan2(cos);
-        from_end[corner - 1] = (setback, r);
-        from_start[corner] = (setback, r);
+        from_end[corner - 1] = (setback, r, error);
+        from_start[corner] = (setback, r, error);
     }
     // What straight each span has left, and whether that is more than the numbers settle.
     let mut length = arcs;
@@ -233,13 +241,14 @@ fn rounded_pose(pose: &[Vec3], corners: &[(usize, f64)]) -> RoundedOutcome {
     let mut unresolved = None;
     for span in 0..legs.len() {
         let (_, len) = legs[span];
-        let (start, rs) = from_start[span];
-        let (end, re) = from_end[span];
+        let (start, rs, es) = from_start[span];
+        let (end, re, ee) = from_end[span];
         let reserve = len - start - end;
-        // 1e-12 of the lengths compared: three orders above the rounding error the span and
-        // the setbacks carry at this size. A reserve inside it, on either side of zero, is
-        // unresolved: the arithmetic cannot settle whether the arcs fit.
-        let tolerance = 1e-12 * (len + start + end + rs + re);
+        // The tolerance: 1e-12 of the lengths compared (three orders above the rounding
+        // error the span and its radii carry) plus the setbacks' own error. A reserve
+        // inside it, on either side of zero, is unresolved: the arithmetic cannot settle
+        // whether the arcs fit.
+        let tolerance = 1e-12 * (len + start + end + rs + re) + es + ee;
         length += reserve.max(0.0);
         if reserve > tolerance {
             continue;
@@ -509,6 +518,27 @@ mod tests {
             rounded(&poses, &[(1, 1.3722356584366935e-16)]).unwrap()[0].outcome,
             RoundedOutcome::UnresolvedCorner { reason: Unresolved::Reversal, .. }
         ));
+    }
+
+    /// A turn so close to a fold-back that its sine is only partly numbers: the setback
+    /// divides by that sine, so its own rounding error grows past the span's tolerance, and
+    /// the span reads unresolved instead of fitting. The exact setback here is 0.014 mm
+    /// longer than the span; the computed one falls 162 mm short of it.
+    #[test]
+    fn a_near_reversal_magnifying_rounding_reads_unresolved() {
+        let n = 1000013.0;
+        let poses = vec![vec![Vec3::new(-n, 1.0 - n, 0.0), Vec3::ZERO, Vec3::new(-n - 1.0, -n, 0.0)]];
+        let l = (n * n + (n - 1.0) * (n - 1.0)).sqrt();
+        let r = l * (1.0 + 1e-8) / ((4.0 * n * n * n * n + 1.0).sqrt() + 2.0 * n * n);
+        match &rounded(&poses, &[(1, r)]).unwrap()[0].outcome {
+            RoundedOutcome::UnresolvedSpan { span, within_mm } => {
+                // Either of the corner's spans: both carry its magnified error, and the
+                // reply names the one the numbers settle least.
+                assert!(*span == 0 || *span == 1);
+                assert!(*within_mm > 100.0);
+            }
+            other => panic!("the setback's error is past the span's tolerance: {other:?}"),
+        }
     }
 
     /// A span the next float below what two R4 right angles share — short by less than the

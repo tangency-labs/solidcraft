@@ -182,7 +182,8 @@ pub enum RouteRoundedSample {
         /// The span: the anchors `span` and `span` + 1.
         span: usize,
         /// How close the span's straight is to what the arcs need, at most: the tolerance
-        /// the numbers settle the span at, in mm.
+        /// the numbers settle the span at — the lengths' rounding, plus the arcs' own
+        /// error where a turn near a fold-back magnifies it — in mm.
         within_mm: f64,
     },
     /// The numbers cannot settle a corner's turn.
