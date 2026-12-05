@@ -143,6 +143,10 @@ const OP_CONCAT: &str = "surface::volume::p1::concat_evals";
 const OP_WITH_MAPS: &str = "surface::volume::p1::Volume::with_maps";
 const OP_ADD_NEXT_MAP: &str = "surface::volume::p1::Volume::add_next_map";
 const OP_PV: &str = "surface::volume::p1::FindPvIntersect::evaluate";
+const OP_POINT_IN_PARAM_DOMAIN_SIMPLE: &str =
+    "surface::volume::p1::Volume::is_point_in_param_domain_simple";
+const OP_LINE_IN_PARAM_DOMAIN_SIMPLE: &str =
+    "surface::volume::p1::Volume::is_line_in_param_domain_simple";
 
 pub use crate::geom::assert_array::labels::{
     BEND_VOLUME_TYPE, B_SPLINE_VOLUME_TYPE, TRANSFORM_TYPE, TWIST_VOLUME_TYPE, UNBEND_VOLUME_TYPE,
@@ -170,6 +174,18 @@ fn at(a: &[Vec3], i: usize, operation: &'static str) -> Result<Vec3> {
     a.get(i)
         .copied()
         .ok_or_else(|| SolidError::invalid_input(operation, "evaluation array too short"))
+}
+
+/// Refuse a point with a non-finite coordinate (§7.7: "NaN refuses"). A
+/// comparison with NaN fails, so a non-finite point would otherwise test
+/// as inside every box. Only non-finite coordinates are refused: the
+/// kernel's UNDEF sentinel is a finite double that internal paths use as
+/// a "no value" marker, and it must keep flowing through domain checks.
+fn check_finite_point(point: Point3, operation: &'static str) -> Result<()> {
+    if !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite() {
+        return Err(SolidError::invalid_input(operation, "non-finite point"));
+    }
+    Ok(())
 }
 
 /// The position of a simple map's evaluation (`EvaluatePointSimple` of a
@@ -1366,7 +1382,9 @@ impl Volume {
     /// # Errors
     ///
     /// [`SolidError::Unported`] for the unported kinds.
+    /// [`SolidError::InvalidInput`] for a non-finite parameter point.
     pub fn is_point_in_param_domain_simple(&self, param_point: Point3) -> Result<bool> {
+        check_finite_point(param_point, OP_POINT_IN_PARAM_DOMAIN_SIMPLE)?;
         match &self.kind {
             VolumeKind::Twist(t) => Ok(t.is_point_in_param_domain_simple()),
             VolumeKind::Unbend(u) => Ok(u.is_point_in_param_domain_simple()),
@@ -1391,7 +1409,10 @@ impl Volume {
     /// # Errors
     ///
     /// [`SolidError::Unported`] for the unported kinds.
+    /// [`SolidError::InvalidInput`] for a non-finite line endpoint.
     pub fn is_line_in_param_domain_simple(&self, start: Point3, end: Point3) -> Result<bool> {
+        check_finite_point(start, OP_LINE_IN_PARAM_DOMAIN_SIMPLE)?;
+        check_finite_point(end, OP_LINE_IN_PARAM_DOMAIN_SIMPLE)?;
         match &self.kind {
             VolumeKind::Twist(t) => Ok(t.is_line_in_param_domain_simple()),
             VolumeKind::Unbend(u) => Ok(u.is_line_in_param_domain_simple(start, end)),
