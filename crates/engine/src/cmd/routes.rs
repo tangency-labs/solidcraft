@@ -270,17 +270,19 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             anchors.iter().map(|anchor| make_anchor(s, anchor, cmd)).collect::<Result<Vec<_>>>()
         })
         .transpose()?;
-    let route = s.doc_mut().cable_routes.get_mut(index).ok_or_else(|| bad(cmd, "the route was deleted while it was read"))?;
-    if let Some(anchors) = anchors {
-        route.anchors = anchors;
+    let route = &s.doc.cable_routes[index];
+    let updated = CableRoute {
+        id: route.id,
+        name: params.name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| route.name.clone()),
+        anchors: anchors.unwrap_or_else(|| route.anchors.clone()),
+        od: od.unwrap_or(route.od),
+    };
+    let reply = RouteEdited { route: updated.id, name: updated.name.clone(), param_warnings: Vec::new() };
+    // An identical edit must leave the document shared, or it adds an empty undo step.
+    if updated != *route {
+        s.doc_mut().cable_routes[index] = updated;
     }
-    if let Some(name) = params.name.filter(|name| !name.trim().is_empty()) {
-        route.name = name;
-    }
-    if let Some(od) = od {
-        route.od = od;
-    }
-    super::typed_reply(cmd, RouteEdited { route: route.id, name: route.name.clone(), param_warnings: Vec::new() })
+    super::typed_reply(cmd, reply)
 }
 
 pub(super) fn delete(s: &mut Session, p: &Value) -> Result<Value> {

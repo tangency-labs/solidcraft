@@ -3667,8 +3667,8 @@ impl Session {
         }
     }
 
-    /// Only persistent render intent, part properties, appearances, the browser's groups or drawings
-    /// changed. Never evaluate or clear a stale model here.
+    /// Only persistent render intent, part properties, appearances, the browser's groups, drawings
+    /// or cable routes changed. Never evaluate or clear a stale model here.
     fn render_only_change(&self, before: &Snapshot) -> bool {
         self.active_sketch == before.active_sketch
             && self.sketching_view == before.sketching_view
@@ -3679,7 +3679,20 @@ impl Session {
                 || self.doc.differs_only_in_part_properties(&before.doc)
                 || self.doc.differs_only_in_appearance(&before.doc)
                 || self.doc.differs_only_in_browser(&before.doc)
-                || self.doc.differs_only_in_drawings(&before.doc))
+                || self.doc.differs_only_in_drawings(&before.doc)
+                || self.cable_routes_only_change(&before.doc))
+    }
+
+    fn cable_routes_only_change(&self, previous: &Document) -> bool {
+        if self.doc.cable_routes == previous.cable_routes {
+            return false;
+        }
+        // Routes read placements but don't change them. The only other field a route edit
+        // may change is the shared ID counter when a route is created (or creation is undone).
+        let mut normalized = previous.clone();
+        normalized.cable_routes.clone_from(&self.doc.cable_routes);
+        normalized.next_id = self.doc.next_id;
+        normalized == *self.doc
     }
 
     /// Only what is hidden or shown changed (`browser.visibility`): the document and the model

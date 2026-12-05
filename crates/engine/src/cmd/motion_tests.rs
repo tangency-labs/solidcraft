@@ -3847,6 +3847,13 @@ fn saved_routes_create_list_edit_delete_and_round_trip() {
     assert_eq!(edited["name"], "Dress pack 2", "{edited}");
     let listed = run(&mut s, "route.list", json!({}));
     assert_eq!(listed["routes"][0]["anchors"].as_array().map(Vec::len), Some(2), "{listed}");
+    // Repeating the edit does not consume the undo step for the actual change.
+    let undo = s.undo.len();
+    run(&mut s, "route.edit", json!({"route": id, "name": "Dress pack 2", "od": 6}));
+    assert_eq!(s.undo.len(), undo);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "route.list", json!({})), json!({"routes": [route]}));
+    run(&mut s, "edit.redo", json!({}));
     // One undo step each way.
     let undo = s.undo.len();
     run(&mut s, "route.delete", json!({"route": "Dress pack 2"}));
