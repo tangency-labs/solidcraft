@@ -798,7 +798,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     // holes cut; their check lines join the warnings.
     st.mating.remove(&f.id);
     if mating.is_some() && !placed.is_empty() {
-        let report = crate::end_plate_mating::mate(doc, vals, f, st, &placed);
+        let report = crate::end_plate_mating::mate(doc, vals, f, st, &placed)?;
         skipped.extend(report.lines.iter().cloned());
         st.mating.insert(f.id, std::sync::Arc::new(report));
     }

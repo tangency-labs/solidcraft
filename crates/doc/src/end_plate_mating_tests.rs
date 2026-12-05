@@ -98,6 +98,7 @@ fn a_beam_onto_a_column_flange_finds_the_flange_and_its_web_behind() {
     let c = scanned.holes[1].clearance.unwrap();
     assert!((29.0..29.2).contains(&c), "{c}");
     assert_eq!(lines, vec!["EP-1.1: hole 1 sits on structure behind".to_string()]);
+    assert_eq!(k.checks, lines, "the kind's own lines");
 }
 
 #[test]
@@ -187,6 +188,21 @@ fn a_plate_too_tall_for_a_channel_web_runs_onto_the_root_radius() {
     assert!(kinds[0].label.contains("web"), "{}", kinds[0].label);
     assert_eq!(kinds[0].holes[0].state, HoleState::Clear);
     assert_eq!(lines, vec!["EP-1.1: the plate runs onto the root radius, so it can't sit flat".to_string()]);
+}
+
+#[test]
+fn a_long_slots_side_over_the_web_is_on_structure_behind() {
+    // A slot 70 long along the plate's x from -50 to 20: its middle (-15) and its round ends
+    // (from -59 to -41 and from 11 to 29) all clear the web and its radii (12 either side of the
+    // middle), but its straight sides cross them.
+    let (mut doc, st) = beam_onto_column(500.0, turned());
+    let end = end_at(&doc, &st, "B", Vec3::X, 500.0, 1);
+    let mut kind = connector(&doc, &st, vec![end], rect(-80.0, 80.0, -60.0, 60.0, 10.0), vec![hole(-15.0, 30.0)], None, Direction::Inward);
+    let FeatureKind::FrameEndPlate { mating: m, .. } = &mut kind else { panic!() };
+    *m = Some(Mating { slot: e("70"), ..mating() });
+    let fid = doc.add_feature(kind, None).unwrap();
+    let (kinds, lines) = kinds_of(&doc, fid);
+    assert_eq!(kinds[0].holes[0].state, HoleState::Behind, "{lines:?}");
 }
 
 #[test]
@@ -439,6 +455,28 @@ fn beams_on_both_sides_of_a_web_share_bolts() {
     let want = 4.0 * std::f64::consts::PI * 9.0 * 9.0 * 8.0;
     assert!(near(before - after_first, want), "{} vs {want}", before - after_first);
     assert!((after - after_first).abs() < 1e-6, "{after} vs {after_first}");
+}
+
+#[test]
+fn one_connectors_ends_on_both_sides_of_a_web_cut_its_holes_once() {
+    // As above, but one connector on both beams: the second end's holes are the first's.
+    let mut doc = Document::new("mating");
+    add_member(&mut doc, [[600.0, -300.0], [600.0, 300.0]], column(), "C", json!({}));
+    add_member(&mut doc, [[0.0, 0.0], [596.0, 0.0]], tube(), "B1", turned());
+    add_member(&mut doc, [[1200.0, 0.0], [604.0, 0.0]], tube(), "B2", turned());
+    let st = evaluated(&doc);
+    let before = volume_of(&st, "C");
+    let holes = vec![hole(40.0, 25.0), hole(-40.0, 25.0), hole(40.0, -25.0), hole(-40.0, -25.0)];
+    let ends = vec![end_at(&doc, &st, "B1", Vec3::X, 596.0, 1), end_at(&doc, &st, "B2", Vec3::X, 604.0, 2)];
+    let fid = add_type(&mut doc, &st, "EP-1", ends, rect(-60.0, 60.0, -40.0, 40.0, 10.0), holes, mating(), Direction::Inward);
+    let (kinds, lines) = kinds_of(&doc, fid);
+    assert!(lines.is_empty(), "{lines:?}");
+    let state = |end: u32| kinds.iter().find(|k| k.ends.contains(&end)).map(|k| k.holes.iter().map(|h| h.state).collect::<Vec<_>>());
+    assert_eq!(state(1), Some(vec![HoleState::Clear; 4]), "{kinds:?}");
+    assert_eq!(state(2), Some(vec![HoleState::Shared; 4]), "{kinds:?}");
+    let lost = before - volume_of(&state_of(&doc, fid), "C");
+    let want = 4.0 * std::f64::consts::PI * 9.0 * 9.0 * 8.0;
+    assert!(near(lost, want), "{lost} vs {want}");
 }
 
 /// An L of 40 tubes named `L`, mitred at (600, 0), and its two mitred ends (numbers 1 and 2).

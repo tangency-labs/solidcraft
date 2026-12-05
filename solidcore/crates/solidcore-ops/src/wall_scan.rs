@@ -275,6 +275,7 @@ fn backs(p: &mut Probe<'_>, f: &mut Frame) -> Option<Vec<Back>> {
     let mut out: Vec<Back> = Vec::new();
     let mut on_plane = p.planar(f.face).then_some(false);
     // ponytail: a back face narrower than a grid cell can be missed; a finer grid if one is
+    // ever missed in practice.
     for i in 0..BACK_GRID {
         for j in 0..BACK_GRID {
             let s = fraction(2 * i + 1, 2 * BACK_GRID);
