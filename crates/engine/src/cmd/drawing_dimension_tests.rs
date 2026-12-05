@@ -3909,3 +3909,24 @@ fn dimensions_follow_greek_mu_drawing_units_across_templates_undo_and_reopen() {
     assert_eq!(run(&mut opened, "drawing.inspect", json!({}))["units"], json!({"fixed": {"unit": "\u{3bc}m"}}));
     assert_texts(&mut opened, "25400.00", "L = 25400.00", "Ø6000.00", "2× Ø6000.00 THRU");
 }
+
+#[test]
+fn iso_dimensions_use_a_decimal_comma() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 22.5, "width": 20, "height": 10, "body_name": "Box"}));
+    run(
+        &mut s,
+        "drawing.create",
+        json!({
+            "units": "mm",
+            "projection": "first",
+            "first_sheet_paper": {"size": {"standard": "a3"}, "orientation": "landscape"}
+        }),
+    );
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 100]}));
+    let dimension = run(&mut s, ADD, json!({"view": view["view"], "kind": {"overall": {"body": "Box"}}}));
+    reads(&dimension, 22.5, "22,50");
+    let scene = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["object"] == dimension["dimension"]).unwrap();
+    assert!(group["items"].as_array().unwrap().iter().any(|item| item["text"] == "22,50"), "{group}");
+}
