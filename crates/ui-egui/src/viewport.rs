@@ -10858,6 +10858,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(p) = hover.filter(|_| inside && !finger_double_tap) {
         let pen_select =
             app.preferences.pencil_mode && resp.clicked_by(egui::PointerButton::Primary) && crate::pencil::is_pen_release(app.pen_release, p);
+        let keep_pen_selection = resp.clicked_by(egui::PointerButton::Primary)
+            && crate::select_other::pen_double_keeps_selection(
+                app,
+                pen_select && resp.double_clicked(),
+                ui.input(|i| i.time),
+                ui.ctx().options(|o| o.input_options.max_double_click_delay),
+            );
         if app.tool.is_some() && !freehand {
             crate::tools::on_hover(app, &proj, p, mods.shift);
         }
@@ -11047,7 +11054,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 app.viewport.edit_dimensions = None;
                             }
                             let sel = picked.as_ref().map(|(_, sel)| sel.clone());
-                            select(app, sel.clone(), add, allow_toggle);
+                            // The first tap on the selection kept it for the menu; its second tap
+                            // must not toggle it off before the double-tap adds the whole body.
+                            if !keep_pen_selection || sel.is_none() {
+                                select(app, sel.clone(), add, allow_toggle);
+                            }
                             if let Some((hit, _)) = picked {
                                 crate::brush_3d::remember_pick(app, &hit);
                             }
@@ -11057,8 +11068,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             }
         }
-        // A pen double-tap takes the whole body or sketch under it. Its two taps toggled the
-        // item there and back, so the selection before them gains the whole.
+        // A pen double-tap adds the whole body or sketch to the starting selection. If its first
+        // tap opened the menu instead of toggling the item, the second tap keeps that item too.
         if pen_select
             && resp.double_clicked()
             && hover_glyph.is_none()
@@ -14458,6 +14469,31 @@ mod tests {
         assert!(h.app.pending_feature_edit.is_none());
         assert!(h.app.dialog.is_none());
         assert!(h.app.cam.target.x > target.x + 20.0, "the double-tap framed the cylinder: {:?} from {:?}", h.app.cam.target, target);
+    }
+
+    #[test]
+    fn pencil_mode_tap_menu_review_double_tap_keeps_the_starting_selection() {
+        for selected_target in [true, false] {
+            let mut h = pencil_box();
+            let a = screen(&mut h, [5.0, 5.0, 10.0]);
+            let b = screen(&mut h, [10.0, 5.0, 5.0]);
+            pen_tap(&mut h, a);
+            h.frames(30);
+            if selected_target {
+                pen_tap(&mut h, b);
+                h.frames(30);
+            }
+            let before = h.app.session.selection.clone();
+            assert_eq!(before.len(), if selected_target { 2 } else { 1 });
+            assert!(before.iter().all(|sel| matches!(sel, solidcraft_engine::Sel::Face { .. })));
+            pen_tap(&mut h, b);
+            pen_tap(&mut h, b);
+            h.frames(30);
+            let mut expected = before;
+            expected.push(solidcraft_engine::Sel::Body { name: "Body1".into() });
+            assert_eq!(h.app.session.selection, expected, "target selected before the gesture: {selected_target}");
+            assert!(h.app.viewport.context_menu.is_none());
+        }
     }
 
     /// A 10 mm box in view, with Pencil mode on.

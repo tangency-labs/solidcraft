@@ -781,7 +781,15 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             v.retain(|item| {
                 matches!(
                     item.id.as_str(),
-                    "ui.selectOther" | "ui.delete" | "ui.hide" | "ui.show" | "browser.visibility" | "ui.isolate" | "ui.isolateOccurrence"
+                    "ui.selectOther"
+                        | "ui.delete"
+                        | "ui.hide"
+                        | "ui.show"
+                        | "ui.hideSketch"
+                        | "ui.showSketch"
+                        | "browser.visibility"
+                        | "ui.isolate"
+                        | "ui.isolateOccurrence"
                 )
             });
             v

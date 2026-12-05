@@ -258,8 +258,10 @@ pub struct State {
     held: bool,
     cycle: Option<Cycle>,
     /// A tap on the selection whose menu waits out the double-tap window: where, when, and the
-    /// selection then ([`tap_menu_due`]).
-    tap: Option<(Pos2, f64, Vec<Sel>)>,
+    /// selection and camera then ([`tap_menu_due`]).
+    tap: Option<(Pos2, f64, Vec<Sel>, solidcraft_viewport::Camera)>,
+    /// The first selected pen tap kept its selection for the menu. Its double-tap must keep it too.
+    selected_pen_tap: Option<f64>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -754,6 +756,7 @@ fn open_with(app: &mut SolveApp, proj: &Proj, at: Pos2, held: Held) -> bool {
 pub fn close(app: &mut SolveApp) {
     app.viewport.select_other.popup = None;
     app.viewport.select_other.tap = None;
+    app.viewport.select_other.selected_pen_tap = None;
 }
 
 pub fn is_open(app: &SolveApp) -> bool {
@@ -1091,6 +1094,13 @@ fn cycle_rows(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(Cycle, Vec<Row>)
     (rows.len() >= 2).then_some((c, rows))
 }
 
+/// A selected pen tap kept its selection for the menu: keep it for the second tap too, before
+/// the double-tap adds the whole body or sketch. Every primary click consumes the record.
+pub(crate) fn pen_double_keeps_selection(app: &mut SolveApp, double: bool, now: f64, delay: f64) -> bool {
+    let previous = app.viewport.select_other.selected_pen_tap.take();
+    double && previous.is_some_and(|when| now >= when && now - when <= delay)
+}
+
 /// A plain tap at `at` and time `now` by a pen or a finger (`pen`: Pencil mode already knows it for
 /// a pen) on `under`, which is already selected: the tap menu opens there once the double-tap
 /// window has passed ([`tap_menu_due`]); returns true. A mouse click is left to cycling and
@@ -1124,19 +1134,22 @@ pub fn tap_menu(app: &mut SolveApp, proj: &Proj, at: Pos2, under: Option<&Sel>, 
     if !TAP_MENU_BEFORE_CYCLING && cycle_rows(app, proj, at).is_some() {
         return false;
     }
-    app.viewport.select_other.tap = Some((at, now, app.session.selection.clone()));
+    app.viewport.select_other.tap = Some((at, now, app.session.selection.clone(), app.cam));
+    if pen {
+        app.viewport.select_other.selected_pen_tap = Some(now);
+    }
     true
 }
 
 /// Every frame, before the view's clicks: open the waiting tap menu once the double-click and
 /// Pencil-mode finger double-tap windows have passed. A press since the tap (a double-tap's second tap, or anything else) or a
-/// changed selection drops it, so a double-tap still does its own thing.
+/// changed selection or camera drops it, so a double-tap still does its own thing.
 pub fn tap_menu_due(app: &mut SolveApp, ctx: &egui::Context) {
-    let Some((at, when, selection)) = app.viewport.select_other.tap.as_ref() else { return };
+    let Some((at, when, selection, camera)) = app.viewport.select_other.tap.as_ref() else { return };
     let pressed = ctx.input(|i| {
         i.pointer.any_pressed() || i.events.iter().any(|event| matches!(event, egui::Event::Touch { phase: egui::TouchPhase::Start, .. }))
     });
-    if pressed || *selection != app.session.selection {
+    if pressed || *selection != app.session.selection || *camera != app.cam {
         app.viewport.select_other.tap = None;
         return;
     }

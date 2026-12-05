@@ -1885,3 +1885,41 @@ fn a_tap_uses_the_release_source_when_another_pointer_hovers() {
         }
     }
 }
+
+#[test]
+fn tap_menu_review_finished_sketch_has_its_visibility_action() {
+    let (mut h, at) = two_lines();
+    let sketch = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let selected = vec![Sel::ExternalSketchCurve { sketch, id: "l1".into() }];
+    let pos = egui::pos2(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
+    for action in ["ui.hideSketch", "ui.showSketch"] {
+        h.app.session.selection = selected.clone();
+        crate::context_menu::open_tap(&mut h.app, pos);
+        let menu = h.call("ui.menu", json!({}))["result"].clone();
+        assert!(menu["items"].as_array().unwrap().iter().any(|item| item["id"] == action), "{action}: {menu}");
+        let picked = h.call("ui.menuPick", json!({"item": action}));
+        assert_eq!(picked["ok"], true, "{picked}");
+    }
+}
+
+#[test]
+fn tap_menu_review_camera_view_command_cancels_the_waiting_menu() {
+    let (mut h, at) = two_lines();
+    h.app.preferences.look_at_anim = false;
+    h.step(&json!({"click": at})).unwrap();
+    h.frames(2);
+    let selected = h.app.session.selection.clone();
+    assert!(!selected.is_empty());
+    let pos = egui::pos2(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let now = h.ctx.input(|i| i.time);
+    assert!(super::tap_menu(&mut h.app, &proj, pos, selected.first(), true, now));
+    let camera = h.app.cam;
+    let result = h.call("ui.view", json!({"view":"top"}));
+    assert_eq!(result["ok"], true, "{result}");
+    h.frames(1);
+    assert_ne!(h.app.cam, camera, "the command moved the camera");
+    h.frames(30);
+    assert!(h.app.viewport.context_menu.is_none(), "the camera command cancels a menu anchored in the old view");
+}
