@@ -103,7 +103,7 @@ fn labels_and_values_sit_by_the_cell_text_rule() {
         assert_eq!(lines.join(" "), cell["text"], "{}", cell["name"]);
         values += lines.len();
     }
-    assert_eq!(drawn.len(), 18 + values, "{:?}", drawn.iter().map(|r| &r.text).collect::<Vec<_>>());
+    assert_eq!(drawn.len(), 19 + values, "{:?}", drawn.iter().map(|r| &r.text).collect::<Vec<_>>());
     let d = s.drawing("test").unwrap().clone();
     let scene = build(&s, &d, sheet).unwrap().scene;
     let group = scene.groups.last().unwrap();
@@ -611,4 +611,39 @@ fn the_least_size_is_2_5_mm_or_the_cells_own() {
     for (cap, least) in [(5.0, 2.5), (3.5, 2.5), (2.5, 2.5), (1.8, 1.8), (10.0, 4.0)] {
         assert!((least_cap(cap) - least).abs() < 1e-12, "{cap}: {}", least_cap(cap));
     }
+}
+
+/// The built-in title block declares the drawing's primary linear dimension units (ASME Y14.5-2018
+/// §1.6 / ISO 129-1) in its `units` cell, following both fixed drawing units and the model's units,
+/// with its label and value fitting inside the cell without warnings.
+#[test]
+fn the_built_in_title_block_declares_the_drawings_primary_units() {
+    let (mut s, sheet) = drawing();
+    // Default model units (mm) with drawing.units = follow_model.
+    let unit_cell = cells(&mut s).into_iter().find(|c| c["name"] == "units").expect("built-in block has a `units` cell");
+    assert_eq!(unit_cell["text"], json!("mm"));
+    assert_eq!(notes(&mut s, "units"), Value::Null);
+    let drawn = runs(&s, sheet);
+    let label = find(&drawn, "Dimensions in");
+    let value = find(&drawn, "mm");
+    let cell_layout = placed(&s, "units");
+    let label_end = label.glyphs.last().map_or(label.origin.x, |g| label.origin.x + g.x + g.advance);
+    assert!(label_end <= cell_layout.value_box.max.x + 1e-6, "label ends at {label_end}, past {}", cell_layout.value_box.max.x);
+    let value_end = value.glyphs.last().map_or(value.origin.x, |g| value.origin.x + g.x + g.advance);
+    assert!(value_end <= cell_layout.value_box.max.x + 1e-6, "value ends at {value_end}, past {}", cell_layout.value_box.max.x);
+
+    // Changing drawing units to inches updates both inspect and the sheet scene.
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    assert_eq!(cells(&mut s).into_iter().find(|c| c["name"] == "units").unwrap()["text"], json!("in"));
+    assert_eq!(notes(&mut s, "units"), Value::Null);
+    find(&runs(&s, sheet), "in");
+
+    // Following the model reflects the design's units when the design is in inches.
+    run(&mut s, "drawing.set", json!({"units": "follow_model"}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "drawing.open", json!({"drawing": "Untitled"}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    assert_eq!(cells(&mut s).into_iter().find(|c| c["name"] == "units").unwrap()["text"], json!("in"));
+    find(&runs(&s, sheet), "in");
 }
