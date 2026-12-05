@@ -168,14 +168,13 @@ fn split_piece_suffix(text: &str) -> Option<(&str, &str)> {
             return None;
         }
         (base, number)
-    } else if let Some(base) = text.strip_suffix('）') {
+    } else {
+        let base = text.strip_suffix('）')?;
         let (base, number) = base.rsplit_once('（')?;
         if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
         (base, number)
-    } else {
-        return None;
     };
     (!base.is_empty()).then_some((base, suffix))
 }
