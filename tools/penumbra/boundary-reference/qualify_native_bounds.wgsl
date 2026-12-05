@@ -17,6 +17,15 @@ const NATIVE_BOUNDS_BVH_CHILD:u32 = 32u;
 const NATIVE_BOUNDS_ACCUMULATE:u32 = 64u;
 const NATIVE_BOUNDS_FILM_GUIDE:u32 = 128u;
 
+const NATIVE_BOUNDS_LIGHT_COUNT:u32 = 256u;
+const NATIVE_BOUNDS_LIGHT_INDEX:u32 = 512u;
+
+fn native_bounds_studio_count(value:f32) -> bool {
+    // Reject NaN, infinity, negative, fractional or excess values before
+    // conversion and before this value controls the dynamic light loops.
+    return value>=0.0 && value<=16.0 && floor(value)==value;
+}
+
 fn native_bounds_span(start:u32, count:u32, length:u32) -> bool {
     if start>length {return false;}
     return count<=length-start;

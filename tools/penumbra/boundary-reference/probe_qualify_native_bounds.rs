@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let probe = concat!(
         include_str!("qualify_native_bounds.wgsl"),
         r#"
-@compute @workgroup_size(8)
+@compute @workgroup_size(16)
 fn probe(@builtin(global_invocation_id) id:vec3<u32>){
     let x=id.x;
     if x==0u {_ = native_bounds_check(NATIVE_BOUNDS_PRIMARY,native_bounds_pixels(256u,96u,24576u));}
@@ -34,6 +34,15 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>){
     if x==5u {_ = native_bounds_check(NATIVE_BOUNDS_BVH_CHILD,native_bounds_span(56u,2u,57u));}
     if x==6u {_ = native_bounds_check(NATIVE_BOUNDS_ACCUMULATE,native_bounds_pixels(0xffffffffu,2u,0xffffffffu));}
     if x==7u {_ = native_bounds_check(NATIVE_BOUNDS_FILM_GUIDE,native_bounds_span(364u,12u,376u));}
+    if x==8u {
+        let cases=array<f32,8>(0.0,16.0,-1.0,17.0,15.5,bitcast<f32>(0x7f800000u),bitcast<f32>(0x7fc00000u),1.0);
+        let expected=array<bool,8>(true,true,false,false,false,false,false,true);
+        var closed=true;
+        for(var i=0u;i<8u;i++) {closed=closed && native_bounds_studio_count(cases[i])==expected[i];}
+        // A mismatch in count checks must set the count fault bit.
+        _ = native_bounds_check(NATIVE_BOUNDS_LIGHT_COUNT,closed);
+    }
+    if x==9u {_ = native_bounds_check(NATIVE_BOUNDS_LIGHT_INDEX,16u<16u);}
 }
 "#
     );
@@ -112,9 +121,9 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>){
         .chunks_exact(4)
         .map(|p| u32::from_le_bytes(p.try_into().unwrap()))
         .collect::<Vec<_>>();
-    assert_eq!(ledger, [419, 255, 124, 0]);
+    assert_eq!(ledger, [419, 1023, 636, 0]);
     println!(
-        "Actual live-source WGSL validated. Software Vulkan: 8 guarded domains seen, 5 injected faults sticky."
+        "Actual live-source WGSL validated. Software Vulkan: 10 guarded domains seen, 6 injected faults sticky, 8 light-count cases agreed."
     );
     Ok(())
 }

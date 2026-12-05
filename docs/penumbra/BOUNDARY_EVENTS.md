@@ -915,3 +915,24 @@ its displaced reflected origin was inside. The final ownership refusal
 was therefore correct; changing its acceptance rule would hide the defect.
 Conservative unbiased transport and independently guarded shadow origins
 must be qualified before trying another complete Opus V 8K frame.
+
+### Native unbiased-anchor replay
+
+Eight authentic next-event inputs were selected by their archived sample,
+prior slot, medium and exact retained incoming coordinates and direction.
+For each, an independent exact CPU reconstruction found the earlier point
+on the source triangle, verified its single consumed zero-distance face
+against the whole retained scene, and found the first positive event from
+that point. The two-word encoding of the anchor differs from the exact
+point by at most 3.98e-13 mm per coordinate in this set.
+
+A read-only query on RX 9070 XT supplied those anchors to the existing
+native traversal and selected all eight exact expected triangles: four
+opaque front faces after the glass and four lawful glass entry faces
+after the opaque reflection. Positive distances matched within one F32
+ULP, with no error flags in the side queries. The unchanged regular ray
+paths, ownership audit and four original failures were byte-identical to
+the archived control. An origin-high-only control selected the same eight
+triangles on these witnesses. This proves root-cause direction on these
+inputs, not that the live renderer can construct or transport these
+anchors for every ray, or that any production 8K region is qualified.

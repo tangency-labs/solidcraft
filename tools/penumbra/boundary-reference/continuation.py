@@ -86,7 +86,36 @@ class Continuation:
     words: OriginWords | None
 
     @classmethod
+    def from_first_hit(cls, incident, reported, out_direction, branch, revision,
+                       inventory, *, prior=None, certified_bonds=frozenset()):
+        """Check the reported event is first over a complete, trusted inventory.
+
+        The caller owns inventory completeness and revision authority. A partial
+        BVH enumeration cannot obtain the same assurance by merely omitting
+        earlier geometry. A previous continuation is required when the
+        incident ray starts on an already consumed boundary.
+        """
+        triangles = tuple(inventory)
+        if not triangles:
+            raise Unresolved('missing complete incident inventory')
+        if prior is not None:
+            if incident != prior.ray:
+                raise Unresolved('incident ray does not match the previous continuation')
+            first = prior.first_event(triangles, revision, certified_bonds)
+        else:
+            if len({t.primitive for t in triangles}) != len(triangles):
+                raise Unresolved('duplicate primitive in incident enumeration')
+            first = classify(incident, [intersection(incident, t) for t in triangles],
+                             certified_bonds=certified_bonds)
+            if first is not None and not first.hits[0].t:
+                raise Unresolved('incident origin needs previous boundary ownership')
+        if first is None or reported != first:
+            raise Unresolved('reported point is not the first incident event')
+        return cls.from_hit(incident, first, out_direction, branch, revision)
+
+    @classmethod
     def from_hit(cls,incident,event,out_direction,branch,revision):
+        """Validate a supplied event locally; this does not prove it was first."""
         if not event.hits: raise Unresolved('cannot continue an empty boundary event')
         if branch not in ('reflect','transmit'): raise ValueError('unknown scatter branch')
         if branch=='transmit' and event.kind not in ('glass-entry','glass-exit'):

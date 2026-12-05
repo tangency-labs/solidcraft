@@ -168,7 +168,10 @@ def plan_samples(camera, lights, role_bounds, source_floor, shots=SHOTS):
             distance = max(20.,1.14*r/math.sin(camera["fov"]*.5))
         else:
             look = tuple(camera["target"])
-            distance = camera["distance"]
+            # Wide cuts rotate around the full scene. The still saved camera
+            # has less headroom than the animated orbit needs for static bounds.
+            # Keep the shot framing audit as the gate on this editorial dolly.
+            distance = 1.12*camera["distance"]
         for i in range(n):
             x = i / (n - 1)
             ease = smooth(x)

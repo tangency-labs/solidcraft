@@ -20,11 +20,16 @@ class Instrument(unittest.TestCase):
         self.assertIn("native_bounds_span(node.start,node.count,arrayLength(&triangles))",text)
         self.assertEqual(text.count("if id.x>=native_incoming_count"),3)
         self.assertEqual(text.count("native_bounds_pixels(camera.dims.x,camera.dims.y,arrayLength(&rays))"),3)
+        for idx in ("i","dominant","k","index","pick.index"):
+            self.assertRegex(text,rf"NATIVE_BOUNDS_LIGHT_INDEX[^\n]*\n\s*let [^\n]*studio\.lights\[{idx}\]")
+        self.assertEqual(text.count("native_bounds_studio_count(camera.back.w)"),3)
         self.assertNotIn("fn no_global_bounds_errors",text)
 
     def test_drift_or_occupied_binding_refuses(self):
         for changed in [
             self.source+"\nfn bad_raw_index(){ let q=incoming.ids[0u]; }\n",
+            self.source.replace("lights: array<Light,16>", "lights: array<Light,15>"),
+            self.source+"\nfn bad_light_index(){ let q=studio.lights[0u]; }\n",
             self.source+"\nfn bad_node_index(){ let q=nodes[0u]; }\n",
             self.source+"\n@group(0) @binding(12) var<uniform> other:vec4<u32>;\n",
             self.source.replace("let i=incoming.ids[id.x];","let i=incoming.ids[id.x+1u];",1),

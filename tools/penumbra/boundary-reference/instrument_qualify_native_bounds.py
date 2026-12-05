@@ -1,8 +1,9 @@
 """Instrument a private plain native-shader source copy; no write to renderer.
 
-Tests only uncovered-identity scheduling of fixed bindings in the base
-shader. Texture, analytic light or glass-slot bounds remain outside this
-slice and prevent promotion to a general out_of_bounds=0 receipt.
+Guards enumerated edges, including the 16-entry finite studio light table.
+Optical volumes/planes, HDR/texture/aging LUTs, shade/shadow triangle
+references, queue append/auxiliary lanes and shader variants outside the
+assembled source remain unqualified. Never emits a global zero receipt.
 """
 import argparse
 from pathlib import Path
@@ -13,9 +14,14 @@ def instrument(source, lane):
     # The scoped proof relies on exactly these evaluated source families.
     # A new raw address in one of them must be reviewed, not silently left
     # outside the instrumentation. Other buffer families remain unqualified.
-    for family,count in [(r"incoming\.ids",4),(r"outgoing\.ids",4),(r"nodes",1)]:
+    for family,count in [(r"incoming\.ids",4),(r"outgoing\.ids",4),(r"nodes",1),
+                         (r"studio\.lights",5),(r"proxy",3)]:
         if len(re.findall(r"\b"+family+r"\s*\[",source))!=count:
-            raise ValueError("unrecognized new queue or node index family")
+            raise ValueError("unrecognized native bounds index family")
+    if not re.search(r"\blights\s*:\s*array<Light,\s*16>", source) or not re.search(
+        r"\bproxy\s*:\s*array<f32,\s*16>", source
+    ):
+        raise ValueError("finite studio light table capacity changed")
     if re.search(r"@binding\s*\(\s*12\s*\)",source):
         raise ValueError("private native bounds binding occupied")
     substitutions = (
@@ -34,6 +40,34 @@ def instrument(source, lane):
          '''let i=incoming.ids[id.x];
     if !native_bounds_check(NATIVE_BOUNDS_RAY, native_bounds_pixels(camera.dims.x,camera.dims.y,arrayLength(&rays))) {return;}
     if !native_bounds_check(NATIVE_BOUNDS_RAY, i<camera.dims.x*camera.dims.y) {return;}''', 3),
+        ('    let uniform=LightChoice(',
+         '''    if !native_bounds_check(NATIVE_BOUNDS_LIGHT_COUNT, n>0u && n<=16u) {return LightChoice(16u,0.0);}
+    let uniform=LightChoice(''', 1),
+        ('    if ray.d.w>0.0 && ray.medium.w==0.0 {\n        for (var k=0u;k<u32(camera.back.w);k++) {',
+         '''    if ray.d.w>0.0 && ray.medium.w==0.0 {
+        if !native_bounds_check(NATIVE_BOUNDS_LIGHT_COUNT, native_bounds_studio_count(camera.back.w)) {rays[i]=ray;return;}
+        for (var k=0u;k<u32(camera.back.w);k++) {''', 1),
+        ('    let n=u32(camera.back.w);',
+         '''    if !native_bounds_check(NATIVE_BOUNDS_LIGHT_COUNT, native_bounds_studio_count(camera.back.w) && camera.back.w>=1.0) {return vec3(0.0);}
+    let n=u32(camera.back.w);''', 1),
+        ('    let count=u32(camera.back.w);',
+         '''    if !native_bounds_check(NATIVE_BOUNDS_LIGHT_COUNT, native_bounds_studio_count(camera.back.w)) {rays[i]=ray;return;}
+    let count=u32(camera.back.w);''', 1),
+        ('        let light=studio.lights[pick.index];',
+         '''        if !native_bounds_check(NATIVE_BOUNDS_LIGHT_INDEX, pick.index<count) {rays[i]=ray;return;}
+        let light=studio.lights[pick.index];''', 1),
+        ('    let light=studio.lights[index];',
+         '''    if !native_bounds_check(NATIVE_BOUNDS_LIGHT_INDEX, index<n) {return vec3(0.0);}
+    let light=studio.lights[index];''', 1),
+        ('            let light=studio.lights[k];',
+         '''            if !native_bounds_check(NATIVE_BOUNDS_LIGHT_INDEX, k<16u) {rays[i]=ray;return;}
+            let light=studio.lights[k];''', 1),
+        ('        let e=studio.lights[i];',
+         '''        if !native_bounds_check(NATIVE_BOUNDS_LIGHT_INDEX, i<n) {return LightChoice(16u,0.0);}
+        let e=studio.lights[i];''', 1),
+        ('        let p=studio.lights[dominant];',
+         '''        if !native_bounds_check(NATIVE_BOUNDS_LIGHT_INDEX, dominant<n) {return LightChoice(16u,0.0);}
+        let p=studio.lights[dominant];''', 1),
         ('        count--; let node=nodes[stack[count]];',
          '''        count--;
         let node_slot=stack[count];

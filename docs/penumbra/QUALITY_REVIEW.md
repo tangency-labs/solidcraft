@@ -94,3 +94,44 @@ The reviewed tools passed 110 boundary Python tests, 17 Workspace tests,
 11 Rust receipt/material-admission tests. Separate software Vulkan
 fixtures cross-checked the native-source guard and finite-segment oracle.
 No whole-repository build or end-to-end desktop verification is implied.
+
+### Follow-up review: selection, composition and app integration
+
+- **Continuation:** the reference can now verify the incident event is the
+  global first over the trusted complete candidate inventory. A valid local
+  intersection with a later face does not authorize consuming it. At a proven
+  source seam, only that exact zero-travel group is consumed; a distinct
+  positive face is preserved even if it belongs to the same body. This
+  test does not certify production BVH inventory completeness.
+- **Optical composition:** a two-contact reference resolves each bonded
+  conductor separately and charges each glass segment once. On parallel
+  oblique contacts, independently averaging s/p at every bounce changes
+  reflected power: 0.33967 versus 0.34978 when the components are preserved
+  for the supplied case. The scalar mode must be labeled as an approximation;
+  general nonparallel contacts need polarization basis transport if that
+  accuracy is desired. Neither path is a claim of full spectral integration.
+- **Native receipts:** finite studio-light counts and dynamic table reads
+  are now included in the partial source instrumentation. Ten scopes were
+  observed and six injected faults latched on software Vulkan. Analytic glass,
+  transport/aux and texture-related accesses plus native job receipt coupling
+  remain unqualified. A partial zero does not admit a region.
+- **Workspace:** the desktop already runs automatic CPU/GPU live generations
+  and waits for `JobHandle::work_released()`. Reuse that ownership machinery
+  for explicit Penumbra Quick rather than adding a second scheduler. A
+  terminal job status is not a GPU lease release. The new headless capability
+  gate checks the mode of the actual ready executor; the regular and tiled
+  Final hosts must not be co-registered naively under one executor identity.
+- **Opus V framing:** the opening and closing editorial cameras are pulled
+  back 12%. The read-only native-body and per-pose vehicle envelope test
+  grew from 1,199/1,440 fitting planned frames to 1,440/1,440, including both
+  sides of all five cuts. This validates conservative framing, not visibility
+  behind another part, rotor animated extent, beauty or a completed film.
+- **Still pending:** a production unbiased origin and candidate fallback,
+  a native whole-frame 8K EXR, validated denoising on real animated clips,
+  and app integration/migration. The default engine remains unchanged.
+
+The follow-up passed 119 boundary Python tests, three two-contact tests,
+nine storyboard/framing tests, and 21 Workspace tests. The eight read-only
+Radeon anchor queries in the [boundary record](BOUNDARY_EVENTS.md) confirmed
+the expected first positive face. This does not close the unbiased origin,
+media handling or full-region product gates.
