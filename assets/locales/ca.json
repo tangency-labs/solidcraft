@@ -2952,7 +2952,7 @@
   "forms.soft.radius": "Radi d'influència",
   "forms.soft.sharp": "Viu",
   "forms.soft.smooth": "Suau",
-  "forms.soft.trim_wall": "La selecció tova no està disponible per Forms amb parets retallades derivades. Desactiveu-la per editar el Form.",
+  "forms.soft.trim_wall": "La selecció tova arriba a la vora de la paret retallada. Seleccioneu punts més lluny de la vora, reduïu el radi o desactiveu la selecció tova.",
   "forms.translation_snap.enabled": "Encaixa les translacions",
   "forms.translation_snap.help": "Mou en múltiples de l'increment des de on va començar l'arrossegament, al llarg de l'eix o pla actiu. S'aplica abans de la selecció tova i a l'extrusió amb Shift. Ctrl/Cmd ignora l'ajust; Alt també l'ignora quan està habilitat a la preferència del manipulador existent. Rotació, escala i transformacions numèriques mantenen els seus propis paràmetres.",
   "forms.translation_snap.increment": "Increment d'encaix",
