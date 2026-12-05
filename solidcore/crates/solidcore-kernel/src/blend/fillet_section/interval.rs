@@ -192,6 +192,24 @@ impl From<f64> for Ivl {
     }
 }
 
+/// Tangent on an interval inside [-1.5,1.5]. Monotonic endpoint evaluation uses
+/// the same Taylor primitive as sine/cosine and proves the denominator positive.
+/// An unproved finite tangent returns the whole line.
+pub(crate) fn tan_certified(x: Ivl) -> Ivl {
+    let endpoint = |x: f64| {
+        let (s, c) = sin_cos_local(Ivl::from(x));
+        if c.lo <= 0.0 {
+            Ivl::whole()
+        } else {
+            s / c
+        }
+    };
+    if x.lo > x.hi {
+        return Ivl::whole();
+    }
+    Ivl::new(endpoint(x.lo).lo, endpoint(x.hi).hi)
+}
+
 impl Ivl {
     /// `sm_Ivl(double a, double b)`.
     #[must_use]
