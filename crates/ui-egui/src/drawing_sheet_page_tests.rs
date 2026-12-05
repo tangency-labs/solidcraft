@@ -1866,6 +1866,21 @@ fn a_note_previews_exactly_as_it_is_placed() {
     assert_eq!(drawn_items(shown), drawn_items(&drawn_group(&mut h, id)), "the preview is what was placed");
 }
 
+/// A note on an edge of a view previews as it will be placed (#4896): its leader, its arrowhead on the
+/// plate's bottom front edge's middle and its text, item for item the group the window's sheet draws
+/// once it is, its place from the view's centre.
+#[test]
+fn an_edge_note_previews_exactly_as_it_is_placed() {
+    let (mut h, front) = plate_sheet();
+    let params = json!({"anchor": {"edge": {"view": front, "edge": [50, 0, 0]}}, "at": [40, 30], "content": "DEBURR", "align": "centre"});
+    let preview = solidcraft_engine::drawing_scene::note_preview_scene(&h.app.session, &params).unwrap();
+    let [shown] = &preview.groups[..] else { panic!("one group: {:?}", preview.groups.len()) };
+    assert!(shown.items.iter().any(|item| matches!(item, Item::Fill { .. })), "it has its arrowhead: {}", drawn_items(shown));
+    let added = h.app.run("drawing.note.add", params).unwrap();
+    let id = solidcraft_engine::doc::ids::decode(added["note"].as_str().unwrap()).unwrap();
+    assert_eq!(drawn_items(shown), drawn_items(&drawn_group(&mut h, id)), "the preview is what was placed");
+}
+
 /// Frames until no view or dimension is waiting to be drawn.
 fn settle(h: &mut Harness) {
     for _ in 0..5_000 {
