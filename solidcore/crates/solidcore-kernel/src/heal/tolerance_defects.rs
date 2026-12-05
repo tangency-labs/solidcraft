@@ -591,6 +591,42 @@ fn planar_trim(c: &Curve, map: &(Point3, Vec3, Vec3, Point2)) -> Result<Option<C
     Ok(Some(Curve::from(BSplineCurve::from_nurb(trim, 2, false))))
 }
 
+/// Expands a planar face's `uv_domain` and its plane's analytical domain when a rebuilt UV
+/// trim's control points lie slightly outside the face's current domain (without altering the
+/// plane's origin, axes, or UV scale).
+fn grow_plane_domain_for_trim(b: &mut Brep, f: FaceId, trim: &Curve) -> Result<()> {
+    let Some(s) = b_spline_of(trim) else {
+        return Ok(());
+    };
+    let nurb = s.nurb_ref()?;
+    let mut trim_box = Extent2d::new();
+    for q in nurb.cpts() {
+        let w = if q.w == NOW { 1.0 } else { q.w };
+        if !positive(w) {
+            return Ok(());
+        }
+        trim_box.add_point(Point2::new(q.x / w, q.y / w));
+    }
+    if trim_box.is_init() || trim_box.has_negative_area() {
+        return Ok(());
+    }
+    let cur = b.face(f)?.uv_domain;
+    if trim_box.is_contained_by(&cur, 0.0) {
+        return Ok(());
+    }
+    let grown = cur.union(&trim_box);
+    face2::set_uv_domain(b, f, &grown)?;
+    if let Some(surface) = b.face_mut(f)?.surface.as_mut() {
+        if let SurfaceKind::Plane(plane) = surface.kind_mut() {
+            let basis = plane.natural_uv_domain();
+            if !grown.is_contained_by(&basis, 0.0) {
+                plane.update_analytical_domain(&grown.union(&basis));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Makes the trims of edge `e`'s uses again from its curve, after its old ones are deleted:
 /// on a plane exactly ([`planar_trim`]), attached with its certified gap to the plane; on any
 /// other surface by SMLib's trim maker. A use on no face (a wire's) has no trim.
@@ -620,6 +656,7 @@ fn remake_trims(k: &Kernel, b: &mut Brep, e: EdgeId, gaps: &[(FaceId, f64)]) -> 
                     .find(|(g, _)| *g == f)
                     .map(|(_, d)| *d)
                     .ok_or_else(|| invalid("a trim on a face whose gap was not certified"))?;
+                grow_plane_domain_for_trim(b, f, &trim)?;
                 eu1::set_uv_trim_curve(
                     b,
                     eu,
