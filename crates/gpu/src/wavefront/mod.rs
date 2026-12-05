@@ -1620,7 +1620,7 @@ impl Executor {
         if o.aging.active() && !self.supports_aging() {
             return Err(invalid("Penumbra aging is not yet qualified with brushed overrides or fixture caustics"));
         }
-        o.aging.validate_scene(scene)?;
+        o.aging.validate_penumbra_scene(scene)?;
         for brush in &self.brush { brush.validate(scene,request,o)?; }
         if self.gpu.benchmark_panels.is_some() &&
             (scene.has_transmission() || request.textures.is_some() || o.lens.is_some()) {
