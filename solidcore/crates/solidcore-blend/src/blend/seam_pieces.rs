@@ -57,7 +57,19 @@
 //! (a corner of the chain; at an end of the chain the round ends on, or rolls over, the faces
 //! past it, solidcraft#17345), a side edge not of the chain, proved no longer than the blend
 //! reaches there, that ends on a seam split of the face the blend rolls on, is joined as above
-//! ([`splits_beside`]).
+//! ([`splits_beside`]). At an end of the chain the same is done only where the split runs up to
+//! the chain: a cylinder cut by a slanted flat whose seam ruling passes 3.04 from the flat's
+//! lower corner is split there from its bottom rim up to the flat's edge, 6.86 along the edge.
+//! The wedge between the edge, the rim and the split is 3.04 wide at the rim, and a round of
+//! the edge whose contact line on the cylinder passes the split's foot (from radius 4.903) has
+//! no edge of the wedge to end on (solidcraft#26811).
+//!
+//! **A piece that is not picked.** Where a picked edge ends at a seam split's vertex and its
+//! curve runs on into a piece that is not picked ([`across_seam_split`]), the split is joined
+//! whatever the pieces' length: the two are one edge that the seam alone splits, no blend ends
+//! in the middle of a smooth edge, and the session runs a picked edge on across a seam's own
+//! vertex in the same way (`runs_on_across_seams`, #2864). The picked edge is then the whole
+//! edge (solidcraft#26811).
 //!
 //! The Roll-over's second pass does the same for its cylinders
 //! ([`crate::blend::blend_corner::rollover::chain_off_seams`], #19505). The seam is not put back
@@ -432,7 +444,17 @@ fn pieces(
                     };
                     r.source
                 }
-                None => continue,
+                // a seam split's next piece that is not picked: the picked edge's curve runs
+                // on into it, split there by the seam alone, and no blend ends in the middle
+                // of a smooth edge. Joined, the picked edge is the whole edge
+                None => {
+                    if let Some(split) = split {
+                        if !out.splits.iter().any(|s| s.edge == split.edge) {
+                            out.splits.push(split);
+                        }
+                    }
+                    continue;
+                }
             };
             let Some(reach) =
                 reach_of(j).filter(|r| reach_of(i).is_some_and(|q| q.to_bits() == r.to_bits()))
@@ -643,13 +665,18 @@ fn on_cones_or_spheres(b: &Brep, x: EdgeId) -> Result<bool> {
     Ok(cones || spheres)
 }
 
-/// Not upstream (solidcraft#20980): the seam splits beside chain edge `e` at its end `at`, where
-/// the chain runs on through `at` into another of its edges (a corner of the chain): for each
-/// other edge S at `at` not of the chain `edges`, proved no longer than `reach`, each seam split
-/// X ([`split_of`]) at S's other end whose faces include a face of both `e` and S, the face the
-/// blend rolls on, which X narrows to a strip as wide as S. Joined, the strip is the face again
-/// and S runs on to the next edge, so the corner's rails end on it. (At an end of the chain the
-/// round ends on, or rolls over, the faces past it, solidcraft#17345: none is taken there.)
+/// Not upstream (solidcraft#20980): the seam splits beside chain edge `e` at its end `at`: for
+/// each other edge S at `at` not of the chain `edges`, proved no longer than `reach`, each seam
+/// split X ([`split_of`]) at S's other end whose faces include a face of both `e` and S, the
+/// face the blend rolls on, which X narrows to a strip as wide as S. Joined, the strip is the
+/// face again and S runs on to the next edge, so the blend's rails end on it.
+/// - Where the chain runs on through `at` into another of its edges (a corner of the chain):
+///   every such split.
+/// - At an end of the chain: only a split that runs from S's far end up to the chain
+///   (solidcraft#26811). The chain, S and X then close the face off as a wedge with its tip
+///   on the chain, and a rail that passes S's far end has no edge of the wedge to end on. Any
+///   other split there is left: the round ends on, or rolls over, the faces past it
+///   (solidcraft#17345).
 ///
 /// # Errors
 /// Those of the topology walks, the length enclosure and of reading a split.
@@ -663,9 +690,7 @@ fn splits_beside(
 ) -> Result<Vec<SeamSplit>> {
     let mut found = Vec::new();
     let through = vertex::edges(b, at, None)?;
-    if !through.iter().any(|&x| x != e && edges.contains(&x)) {
-        return Ok(found);
-    }
+    let corner = through.iter().any(|&x| x != e && edges.contains(&x));
     let on_e = edge::faces(b, e, None)?;
     for side in through {
         if edges.contains(&side) || edge::is_closed(b, side)? {
@@ -687,7 +712,18 @@ fn splits_beside(
             if !narrows {
                 continue;
             }
-            if let Some(split) = split_of(k, b, x)? {
+            let Some(split) = split_of(k, b, x)? else {
+                continue;
+            };
+            // at an end of the chain, only a split that runs up to the chain
+            let mut to_chain = corner;
+            for &v in &split.ends {
+                if to_chain {
+                    break;
+                }
+                to_chain = v != far && vertex::edges(b, v, None)?.iter().any(|y| edges.contains(y));
+            }
+            if to_chain {
                 beside.push(split);
             }
         }
