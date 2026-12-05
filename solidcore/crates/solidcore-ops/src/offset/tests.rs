@@ -91,6 +91,84 @@ fn a_cut_sphere_notched_beside_its_seam_names_how_the_seam_meets_its_boundary() 
     }
 }
 
+/// #22792's split sphere: a ball r 1200 cut to `-240 <= z <= 720`, with a notch r 115 from
+/// `z = -240` up through the top, its axis 960 from the ball's (at (953.12, 114.73)), so the
+/// notch crosses the sphere's seam (`y = 0`) and has its own seam on its outer side.
+/// `notch` gives the notch's base and height.
+#[allow(clippy::disallowed_methods)] // the notch's placement, not ops geometry
+fn split_sphere(notch: (f64, f64)) -> Body {
+    let (base, height) = notch;
+    let ball = make_sphere([0.0; 3], 1200.0).unwrap();
+    let top = make_box([-1300.0, -1300.0, 720.0], [2600.0, 2600.0, 600.0]).unwrap();
+    let below = make_box([-1300.0, -1300.0, -1300.0], [2600.0, 2600.0, 1060.0]).unwrap();
+    let cut = crate::boolean::boolean(ball, top, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let cut = crate::boolean::boolean(cut, below, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let notch = make_cylinder(
+        [953.120_200_226_940_8, 114.725_254_060_978_67, base],
+        115.0,
+        height,
+    )
+    .unwrap();
+    crate::boolean::boolean(cut, notch, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// #22792: the split sphere shelled 120 inward, closed. In the cavity both seams lie in the
+/// notch's slot (the offset notch, r 235, cuts the offset sphere band at every height), so the
+/// offsets of the sphere and the notch lose their seams, and the edge they share breaks into
+/// two branches, each from a top corner's image down to a root on the cavity's floor:
+/// (890.99, -111.91, 600) to (1069.584, -89.385, -120) and (838.99, 320.15, 600) to
+/// (1017.823, 340.643, -120), both roots on the floor's rim (r 1073.31) and the notch's floor
+/// circle (r 235). It was refused (the offset "loses its surface's seam, which meets the
+/// face's boundary at 1 end on 1 rim").
+///
+/// Hand values, by the area of each height's section (a disc less its lens with the notch's
+/// disc, integrated over `z`): the body 3899274073.70668, the cavity (r 1080, `-120 <= z <=
+/// 600`, the notch r 235) 2327296568.12595, so the shell 1571977505.58073713. Counts: the body's
+/// four faces and the cavity's four; ten edges outside (two top arcs, the notch's top arc, the
+/// two floor circles, the three sphere-notch edges, the two seams) and seven in the cavity (no
+/// seams; the sphere-notch edge as two branches, the floor circles as one arc each); seven
+/// vertices outside and five in the cavity.
+#[test]
+fn a_split_sphere_notched_across_its_seam_shells_closed() {
+    all_fixes();
+    let b = split_sphere((-240.0, 960.0));
+    assert!(rel(volume(&b), 3_899_274_073.706_684) < 1e-9);
+    let o = order(&b);
+    shell(&b, &o, &[], -120.0).unwrap();
+    assert!(
+        rel(volume(&b), 1_571_977_505.580_737_1) < 1e-9,
+        "{}",
+        volume(&b)
+    );
+    assert!(b.is_manifold_solid().unwrap());
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    assert_eq!(b.solid_count().unwrap(), 1);
+    assert_eq!(b.counts().unwrap(), [8, 17, 12]);
+}
+
+/// The same with the notch blind, from `z = 0`: the notch's seam ends on its own floor, so the
+/// branches through the two seams do not end on one floor's rims and the construction does
+/// not apply. Still refused by name, the body unchanged.
+#[test]
+fn a_split_sphere_with_a_blind_notch_across_its_seam_stays_refused_by_name() {
+    all_fixes();
+    let b = split_sphere((0.0, 720.0));
+    let before = volume(&b);
+    let o = order(&b);
+    let e = shell(&b, &o, &[], -120.0).unwrap_err().to_string();
+    assert!(
+        e.contains("loses its surface's seam") && e.contains("at 1 end on 1 rim:"),
+        "{e}"
+    );
+    assert!(rel(volume(&b), before) < 1e-12);
+}
+
 /// The block's top, `z = 10`, by its record index.
 fn top(b: &Body, order: &Order) -> usize {
     face(b, order, |bx| {

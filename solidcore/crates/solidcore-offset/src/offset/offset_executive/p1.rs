@@ -302,6 +302,12 @@ pub struct OffsetExecutive {
     /// uses whose edge `EdgeuseOffset` could not mate (`MateEdges` failed); the merge
     /// intersects their faces' offsets as upstream does, not taking them as mated.
     pub(super) unmated_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (#22792): a seam end of the edge being mated waits for the boundaries
+    /// at its far corner (`PeriodicEnd::Pending`), noted during one `MateEdges`.
+    pub(super) periodic_pending: bool,
+    /// Not upstream (#22792): the original edge-use pairs left unmated only because a seam
+    /// end waited ([`OffsetExecutive::periodic_pending`]), mated again after every other edge.
+    pub(super) pending_periodic_mates: Vec<(EdgeuseId, EdgeuseId)>,
     /// Source uses whose paired edge curves were successfully installed.
     pub(super) mated_edgeuses: BTreeSet<EdgeuseId>,
     /// Not upstream: the source uses whose mated offset reached no neighbour's offset at
@@ -399,6 +405,8 @@ impl OffsetExecutive {
             periodic_boundary_ends: Vec::new(),
             wall_extensions: Vec::new(),
             unmated_edgeuses: BTreeSet::new(),
+            periodic_pending: false,
+            pending_periodic_mates: Vec::new(),
             mated_edgeuses: BTreeSet::new(),
             unreached_edgeuses: BTreeSet::new(),
             eliminated_lenses: BTreeSet::new(),

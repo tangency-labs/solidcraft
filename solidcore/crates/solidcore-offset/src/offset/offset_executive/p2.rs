@@ -1744,7 +1744,14 @@ impl OffsetExecutive {
                         super::p1::ignored_unless_defect(Err::<(), _>(e))?;
                     }
                 }
-                Ok(())
+                self.mate_pending_periodic_edges(
+                    kernel,
+                    original,
+                    mark_type,
+                    &marked,
+                    notifications,
+                    OP_SOLID,
+                )
             })??;
 
             // cpp:745–753: ruled side walls for lamina edges (SE).
@@ -2110,6 +2117,15 @@ impl OffsetExecutive {
                     notifications,
                 )?;
             }
+
+            self.mate_pending_periodic_edges(
+                kernel,
+                original,
+                mark_type,
+                &marked,
+                notifications,
+                OP_EXTENDED,
+            )?;
 
             for tube in opening_tubes {
                 kernel.check_cancelled(OP_EXTENDED)?;
@@ -3295,6 +3311,60 @@ impl OffsetExecutive {
         let face = self.make_cap_face(kernel, surface, Vec::new(), Vec::new(), &[], &mut state)?;
         self.relate_edge_face(tube.edge, face);
         self.push_closing_face(face);
+        Ok(())
+    }
+
+    /// Not upstream (#22792): mate again, once every other edge is mated, each edge left
+    /// unmated only because a seam end of it waited for the boundaries at its far corner
+    /// (`PeriodicEnd::Pending`). Its branch is then the one those boundaries own; an edge
+    /// that still cannot be mated stays unmated, as before.
+    fn mate_pending_periodic_edges(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &mut Brep,
+        mark_type: MarkType,
+        marked: &BTreeSet<EdgeuseId>,
+        notifications: &mut OffsetNotifications<'_>,
+        operation: &'static str,
+    ) -> Result<()> {
+        for (edgeuse, other) in std::mem::take(&mut self.pending_periodic_mates) {
+            kernel.check_cancelled(operation)?;
+            if !self.unmated_edgeuses.contains(&edgeuse) {
+                continue;
+            }
+            let (Some(offset), Some(offset_other)) =
+                (self.offset_edgeuse(edgeuse), self.offset_edgeuse(other))
+            else {
+                continue;
+            };
+            let mut stores = NotificationStores {
+                records: &mut *notifications.records,
+                attributes: &mut *notifications.attributes,
+                key_of: notifications.original_key_of,
+            };
+            match self.mate_edges_across_with_marked(
+                kernel,
+                original,
+                edgeuse,
+                other,
+                offset,
+                offset_other,
+                mark_type,
+                marked,
+                &mut stores,
+                notifications.result_key_of,
+            ) {
+                Ok(()) => {
+                    let edge = input_edgeuse_edge(original, edgeuse, operation)?;
+                    for u in crate::topology::edge::edgeuses(original, edge, None, None)? {
+                        self.unmated_edgeuses.remove(&u);
+                    }
+                }
+                Err(e) => {
+                    super::p1::ignored_unless_defect(Err::<(), _>(e))?;
+                }
+            }
+        }
         Ok(())
     }
 
