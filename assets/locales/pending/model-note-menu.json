@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.hide_note": "Hide Note"
+  },
+  "ar": {
+    "ui.hide_note": "إخفاء الملاحظة"
+  },
+  "de": {
+    "ui.hide_note": "Hinweis ausblenden"
+  },
+  "he": {
+    "ui.hide_note": "הסתרת הערה"
+  },
+  "ja": {
+    "ui.hide_note": "メモを非表示"
+  },
+  "ko": {
+    "ui.hide_note": "메모 숨기기"
+  },
+  "vi": {
+    "ui.hide_note": "Ẩn ghi chú"
+  },
+  "zh": {
+    "ui.hide_note": "隐藏备注"
+  }
+}

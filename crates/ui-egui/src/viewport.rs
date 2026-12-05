@@ -481,6 +481,9 @@ pub struct ViewportState {
     /// Joint whose glyph is under the cursor in the view: its glyph is drawn in the hover colour,
     /// and a click there picks the joint before the geometry under it.
     pub(crate) hover_glyph: Option<u64>,
+    /// Note (#1631) whose callout is under the cursor: drawn lit, and a click there is the
+    /// note's, not the geometry's under it (#26198).
+    pub(crate) hover_note: Option<u64>,
     /// The point the orbit under way turns around (Preferences: orbit around the cursor, or the
     /// view's centre (`navigation::view_middle`)), chosen when it begins.
     pub orbit_pivot: Option<Vec3>,
@@ -10148,7 +10151,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let glyphs = if over_view.is_some() && picks_joint_glyphs(app) { crate::dialogs_assembly::joint_glyph_plan(app, &proj) } else { Vec::new() };
     let hover_glyph = over_view.and_then(|p| crate::dialogs_assembly::joint_glyph_at(&glyphs, p));
     app.viewport.hover_glyph = hover_glyph;
-    let cand = if hover_glyph.is_some() { None } else { cand };
+    // A note's callout is drawn over the model: under the pointer, it takes the hover (#26198).
+    let hover_note = if hover_glyph.is_none() { over_view.and_then(|p| note_at(app, ui.painter(), &proj, p)) } else { None };
+    app.viewport.hover_note = hover_note;
+    let cand = if hover_glyph.is_some() || hover_note.is_some() { None } else { cand };
     // The view moved under a still pointer: the highlight under it stays on the face it
     // was on instead of going off (#2130). It is picked again when the gesture ends.
     if brush_pointer || picking_pivot || !(hover_frozen && inside) {
@@ -10628,6 +10634,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 && let Some(id) = crate::dialogs_assembly::joint_glyph_at(&glyphs, p)
             {
                 pick_joint_glyph(app, id, add, allow_toggle);
+            } else if note_at(app, &painter, &proj, p).is_some() {
+                // A note's callout takes the click: the geometry under it is not picked (#26198).
+                // Its right-click menu hides or deletes it.
             } else {
                 let annotation = sketch_constraint_at(app, p, cand.as_ref().map(|c| &c.0));
                 let group_glyph = sketch_group_glyph_at(app, p, cand.as_ref().map(|c| &c.0));
@@ -10823,6 +10832,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else if app.dialog.is_none() {
                 if crate::sketch_tools::detach_simulated_at(app, p) {
                     // Right-clicking a simulated break-off glyph detaches the curve endpoint immediately.
+                } else if let Some(id) = note_at(app, &painter, &proj, p) {
+                    // A note's callout is drawn over everything else: its own menu (#26198).
+                    crate::context_menu::open_for(app, p, crate::context_menu::Target::Note { id });
                 } else if picks_joint_glyphs(app)
                     && let plan = crate::dialogs_assembly::joint_glyph_plan(app, &proj)
                     && let Some(id) = crate::dialogs_assembly::joint_glyph_at(&plan, p)
@@ -12932,6 +12944,7 @@ pub fn follow_pointer_without_frame(app: &mut SolveApp, ctx: &egui::Context, pos
     // A glyph under the pointer is never part of this path: it needs the frame its tooltip
     // and its hover light are drawn in.
     app.viewport.hover_glyph = None;
+    app.viewport.hover_note = None;
     app.viewport.mouse = Some(pos);
     true
 }
@@ -13316,6 +13329,8 @@ impl Conflict {
 /// A note as it is drawn this frame: the anchor on screen and the text box beside it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DrawnNote {
+    /// The note's id, which `note.update` and `note.delete` take.
+    pub id: u64,
     /// The projected anchor point (screen space).
     pub anchor: Pos2,
     /// The text box (screen space), offset up-right from the anchor.
@@ -13345,9 +13360,18 @@ pub(crate) fn note_callouts(app: &SolveApp, painter: &egui::Painter, proj: &Proj
             let anchor = proj.to_screen(n.anchor)?;
             let galley = painter.layout(n.text.clone(), FontId::proportional(t.font_small), t.text, NOTE_WRAP_WIDTH);
             let text_rect = Rect::from_min_size(anchor + vec2(14.0, -14.0) - vec2(0.0, galley.size().y + 8.0), galley.size() + vec2(12.0, 8.0));
-            Some(DrawnNote { anchor, text_rect, text: n.text.clone(), galley })
+            Some(DrawnNote { id: n.id, anchor, text_rect, text: n.text.clone(), galley })
         })
         .collect()
+}
+
+/// The note whose callout is under the screen point `p`: the one drawn last, on top, when
+/// callouts overlap. Only with no tool or dialog running, which own the clicks (#26198).
+pub(crate) fn note_at(app: &SolveApp, painter: &egui::Painter, proj: &Proj, p: Pos2) -> Option<u64> {
+    if app.session.doc.notes.is_empty() || app.tool.is_some() || app.dialog.is_some() || crate::shell::covered(app, p) {
+        return None;
+    }
+    note_callouts(app, painter, proj).into_iter().rev().find(|n| n.text_rect.contains(p)).map(|n| n.id)
 }
 
 fn draw_notes(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
@@ -13357,11 +13381,13 @@ fn draw_notes(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let t = Tokens::get();
     for note in note_callouts(app, painter, proj) {
         // A leader from the anchor to the text box, the dot, then the callout itself:
-        // a rounded panel with the text, always parallel to the screen.
+        // a rounded panel with the text, always parallel to the screen. The note under the
+        // pointer is lit, as a click or a right-click there is its own (#26198).
+        let lit = app.viewport.hover_note == Some(note.id);
         painter.line_segment([note.anchor, note.text_rect.left_bottom() + vec2(6.0, -4.0)], Stroke::new(1.0, t.accent));
         painter.circle_filled(note.anchor, 3.0, t.accent);
-        painter.rect_filled(note.text_rect, 4.0, t.panel);
-        painter.rect_stroke(note.text_rect, 4.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+        painter.rect_filled(note.text_rect, 4.0, if lit { t.hover } else { t.panel });
+        painter.rect_stroke(note.text_rect, 4.0, Stroke::new(if lit { 2.0 } else { 1.0 }, t.accent), egui::StrokeKind::Inside);
         // The wrapped layout the box was sized from, not a fresh single-line one: a long note
         // wraps inside its box instead of running out of it.
         painter.galley(note.text_rect.min + vec2(6.0, 4.0), note.galley.clone(), t.text);
