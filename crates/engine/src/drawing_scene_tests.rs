@@ -4621,6 +4621,69 @@ fn notes_are_drawn_on_the_sheet_and_on_their_views() {
     assert_eq!((&hit["hit"]["object"], &hit["hit"]["kind"]), (&json!(ids::encode(general)), &json!("note")), "{hit}");
 }
 
+/// A long note is drawn, on the sheet and on a view (B22): fifty lines of a hole table, 1,078
+/// characters (past a sketch text's 1,000), each line a run in the note's group, the note drawn with
+/// nothing said against it, in `build` and in `drawing.scene`'s reply alike. Before, its text was
+/// refused and the note listed as drawn with an empty group.
+#[test]
+fn a_long_note_is_drawn_every_line() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let lines: Vec<String> = (0..50).map(|i| format!("H{} X{} Y{} DIA 1 THRU", i + 1, 2 + 2 * (i % 20), 2 + 2 * (i / 20))).collect();
+    let text = lines.join("\n");
+    assert_eq!(text.chars().count(), 1078);
+    let on_sheet = sheet_note(&mut s, sheet, [20.0, 260.0], json!(text));
+    let on_view = view_note(&mut s, front, Some([50.0, 0.0, 0.0]), [60.0, -40.0], json!(text));
+    let built = built(&s, sheet);
+    for note in [on_sheet, on_view] {
+        assert_eq!(text_and_tips(group_of(&built.scene, note)).0, lines, "note {note}");
+        let state = built.notes.iter().find(|n| n.note == note).unwrap();
+        assert!(state.drawn && state.why.is_none(), "{state:?}");
+    }
+    let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}));
+    let notes = reply["notes"].as_array().unwrap();
+    assert!(notes.len() == 2 && notes.iter().all(|n| n["drawn"] == json!(true) && n.get("why").is_none_or(Value::is_null)), "{notes:?}");
+}
+
+#[test]
+fn long_single_line_notes_are_drawn_in_full() {
+    for (byte_count, text) in [
+        (4001, format!("{}B", "A".repeat(4000))),
+        (4096, format!("{}B", "A".repeat(4095))),
+        (4001, format!("A{}", "Ø".repeat(2000))),
+        (4096, format!("A{}B", "Ø".repeat(2047))),
+    ] {
+        assert_eq!(text.len(), byte_count);
+        let (mut s, sheet, [front, _]) = front_and_top();
+        let on_sheet = sheet_note(&mut s, sheet, [20.0, 260.0], json!(text));
+        let on_view = view_note(&mut s, front, Some([50.0, 0.0, 0.0]), [60.0, -40.0], json!(text));
+        let built = built(&s, sheet);
+        let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}));
+        let notes = reply["notes"].as_array().unwrap();
+        for (note, leader_count) in [(on_sheet, 0), (on_view, 1)] {
+            let label = (byte_count, text.is_ascii(), note);
+            let state = built.notes.iter().find(|n| n.note == note).unwrap();
+            assert!(state.drawn && state.why.is_none(), "{label:?}: {state:?}");
+            let reported = notes.iter().find(|n| n["note"] == json!(ids::encode(note))).unwrap();
+            assert!(reported["drawn"] == json!(true) && reported.get("why").is_none_or(Value::is_null), "{label:?}: {reported}");
+            let (runs, tips) = text_and_tips(group_of(&built.scene, note));
+            assert_eq!(runs.concat(), text, "{label:?}");
+            assert_eq!(tips.len(), leader_count, "{label:?}");
+        }
+    }
+}
+
+/// Only a group with nothing in it that says why is left blank: one that draws something, or draws
+/// nothing for no fault (a field with no value), is drawn as before.
+#[test]
+fn only_an_empty_group_that_says_why_is_left_blank() {
+    let empty = Group { object: 1, kind: ObjectKind::Note, items: Vec::new() };
+    let line = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.25, pattern: None };
+    let drawing = Group { items: vec![line], ..empty.clone() };
+    assert!(left_blank(&empty, Some("a text on paper is at most 4096 characters")));
+    assert!(!left_blank(&empty, None));
+    assert!(!left_blank(&drawing, Some("its leader ends too near its text to draw")));
+}
+
 /// Moving a view moves its notes, their same lines moved to its new centre, and projects nothing; the sheet's note stays.
 /// A second sheet changes the count both notes read, though neither note nor the view changed.
 #[test]
