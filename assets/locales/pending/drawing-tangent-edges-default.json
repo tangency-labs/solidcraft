@@ -2,5 +2,33 @@
   "en": {
     "ui.drawing_panel.views_section": "Views",
     "ui.drawing_settings.tangent_edges_help": "Whether views draw the lines where faces meet smoothly, such as sheet metal bends and the corners of rounded tube. A view can choose its own. Saved in a template, it applies to every drawing made from it."
+  },
+  "ar": {
+    "ui.drawing_panel.views_section": "المساقط",
+    "ui.drawing_settings.tangent_edges_help": "هل ترسم المساقط الخطوط التي تلتقي عندها الأوجه بسلاسة، مثل ثنيات الصفائح المعدنية وزوايا الأنابيب المستديرة الحواف. يمكن لكل مسقط أن يختار لنفسه. وعند حفظه في قالب، ينطبق على كل رسم يُنشأ منه."
+  },
+  "de": {
+    "ui.drawing_panel.views_section": "Ansichten",
+    "ui.drawing_settings.tangent_edges_help": "Ob Ansichten die Linien zeichnen, an denen Flächen glatt ineinander übergehen, etwa Blechbiegungen und die Ecken von Rohren mit gerundeten Kanten. Eine Ansicht kann selbst wählen. In einer Vorlage gespeichert, gilt es für jede daraus erstellte Zeichnung."
+  },
+  "he": {
+    "ui.drawing_panel.views_section": "מבטים",
+    "ui.drawing_settings.tangent_edges_help": "האם המבטים משרטטים את הקווים שבהם פאות נפגשות בצורה חלקה, כמו כיפופי פח ופינות של צינורות מעוגלים. כל מבט יכול לבחור בעצמו. כשנשמר בתבנית, חל על כל שרטוט שנוצר ממנה."
+  },
+  "ja": {
+    "ui.drawing_panel.views_section": "ビュー",
+    "ui.drawing_settings.tangent_edges_help": "板金の曲げ部や角が丸いチューブの角など、面がなめらかにつながる線をビューに描くかどうか。ビューごとに個別に選べます。テンプレートに保存すると、そのテンプレートから作るすべての図面に適用されます。"
+  },
+  "ko": {
+    "ui.drawing_panel.views_section": "뷰",
+    "ui.drawing_settings.tangent_edges_help": "판금 굽힘부나 모서리가 둥근 튜브의 모서리처럼 면이 매끄럽게 이어지는 선을 뷰에 그릴지 여부입니다. 각 뷰에서 따로 선택할 수 있습니다. 템플릿에 저장하면 그 템플릿으로 만든 모든 도면에 적용됩니다."
+  },
+  "vi": {
+    "ui.drawing_panel.views_section": "Hình chiếu",
+    "ui.drawing_settings.tangent_edges_help": "Hình chiếu có vẽ các đường nơi các mặt nối trơn với nhau hay không, chẳng hạn chỗ uốn của tấm kim loại và góc của ống bo tròn. Mỗi hình chiếu có thể tự chọn. Khi lưu trong mẫu, thiết lập áp dụng cho mọi bản vẽ tạo từ mẫu đó."
+  },
+  "zh": {
+    "ui.drawing_panel.views_section": "视图",
+    "ui.drawing_settings.tangent_edges_help": "视图是否绘制面与面平滑相接处的线，例如钣金折弯和圆角管材的拐角。每个视图可以自行选择。保存在模板中时，适用于由该模板创建的所有图纸。"
   }
 }
