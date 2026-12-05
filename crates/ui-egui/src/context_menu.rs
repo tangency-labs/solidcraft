@@ -1610,7 +1610,7 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         act("ui.sketchDims", if dims { "Hide Dimension" } else { "Show Dimension" }, "dimension").with(json!({ "sketch": id })),
         act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": id })).on(!editing),
         act(if visible { "ui.hideSketch" } else { "ui.showSketch" }, "Show/Hide", "eye").key("V").with(json!({ "sketch": id })),
-        sketch_color_item(app, id),
+        sketch_color_item(app, id, |item| rule.one(item)),
         Item::sep(),
         zoom_item(vec![Sel::Feature { id }], true),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(find),
@@ -1637,9 +1637,11 @@ fn used_by_item(app: &SolveApp, sketch: u64) -> Item {
 /// Sketch Color ▸ (#18115): the components' identification palette, with the sketch's own
 /// colour marked, then Clear Color, which is off while the sketch has none. The colour shows
 /// once the sketch is not being edited.
-fn sketch_color_item(app: &SolveApp, id: u64) -> Item {
+/// `one` is the menu's one-sketch rule: each choice colours only the sketch right-clicked, so
+/// with several selected the submenu and its choices are off.
+fn sketch_color_item(app: &SolveApp, id: u64, one: impl Fn(Item) -> Item) -> Item {
     let own = app.session.doc.sketch_color(id);
-    let mut menu = cmd(app, "sketch.set_color", "Sketch Color");
+    let mut menu = one(cmd(app, "sketch.set_color", "Sketch Color"));
     menu.children = solidcraft_engine::doc::component_color::PALETTE
         .iter()
         .map(|&color| {
@@ -1653,6 +1655,9 @@ fn sketch_color_item(app: &SolveApp, id: u64) -> Item {
         .collect();
     menu.children.push(Item::sep());
     menu.children.push(cmd(app, "sketch.set_color", "Clear Color").with(json!({ "sketch": id })).on(own.is_some()));
+    if !menu.enabled {
+        menu.children.iter_mut().for_each(|item| item.enabled = false);
+    }
     menu
 }
 
