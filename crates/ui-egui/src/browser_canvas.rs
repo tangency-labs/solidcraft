@@ -1890,11 +1890,11 @@ mod tests {
         finish_selection(&mut h);
         assert_eq!(points(&h).len(), 2);
         // Trace picking has historically followed the image plane even when the canvas is hidden.
-        h.app.session.doc.canvases[0].visible = false;
+        h.app.session.doc_mut().canvases[0].visible = false;
         assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), false, false));
         assert_eq!(points(&h).len(), 1);
-        h.app.session.doc.canvases[0].visible = true;
-        h.app.session.doc.canvases[0].opacity = 0.0;
+        h.app.session.doc_mut().canvases[0].visible = true;
+        h.app.session.doc_mut().canvases[0].opacity = 0.0;
         assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), true, false));
         assert_eq!(points(&h).len(), 2);
         h.app.tree.canvas_panel.as_mut().unwrap().points.resize(super::MAX_TRACE_POINTS, [0.0, 0.0]);
