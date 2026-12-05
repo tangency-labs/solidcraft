@@ -2952,7 +2952,7 @@
   "forms.soft.radius": "影響半径",
   "forms.soft.sharp": "鋭い",
   "forms.soft.smooth": "滑らか",
-  "forms.soft.trim_wall": "派生した切断壁を含むフォームではソフト選択を使用できません。フォームを編集するにはオフにしてください。",
+  "forms.soft.trim_wall": "ソフト選択の範囲がトリム壁の縁に達しています。縁から離れた点を選択するか、半径を小さくするか、ソフト選択をオフにしてください。",
   "forms.translation_snap.enabled": "移動をスナップ",
   "forms.translation_snap.help": "ドラッグ開始位置から、現在の軸または平面に沿って増分の倍数で移動します。ソフト選択の前に適用され、Shiftによる押し出しにも適用されます。Ctrl/Cmdで解除し、既存のマニピュレータ設定が有効ならAltでも解除します。回転、拡大縮小、数値変形には各設定が適用されます。",
   "forms.translation_snap.increment": "移動の増分",

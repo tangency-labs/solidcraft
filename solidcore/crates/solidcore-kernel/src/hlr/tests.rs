@@ -5178,25 +5178,6 @@ fn a_prepared_bodys_heap_grows_with_its_trims() {
     assert!(sixteen >= rims * size_of::<(Vec3, Vec3)>(), "{sixteen}");
 }
 
-/// A perforated plate's prepared body holds each boundary chord about once (SolidCraft B27: a
-/// plate of 1 mm holes at a 2 mm pitch took about 2.6 MB of memory a hole to draw). Each hole's
-/// two rims are sampled at 16 breaks of `trim_samples` chords, and each rim bounds two faces:
-/// the plate's top or bottom, and the hole's wall. A chord is one point in space (24 bytes) and
-/// one in the chart (16), with about one entry in the chord grid and one in the parity index (8
-/// each): about 56 bytes. Holding it as a pair of points in space (48) and in the chart (32),
-/// and once more per period shift in the index (32), took about 170. The bound sits between.
-#[test]
-fn a_perforated_plates_prepared_body_holds_each_boundary_chord_about_once() {
-    let def = prepare(&holed_plate(5, 2., 0.5, 1.), &Options::default()).unwrap();
-    let chords: usize = def.faces.iter().map(|f| f.trim.chords().count()).sum();
-    // 25 holes, each with two rims on two faces and the wall's seam twice, and the block.
-    let samples = Options::default().trim_samples;
-    let per_hole = 2 * 2 * 16 * samples + 2 * samples;
-    assert!(chords >= 25 * per_hole, "{chords}");
-    let bytes = def.heap_bytes();
-    assert!(bytes < 96 * chords, "{bytes} bytes for {chords} chords");
-}
-
 /// A prepared body's heap estimate counts what its curves and surfaces own, not only its trims
 /// (SolidCraft #26295's review): a spline edge's control points and Bézier pieces, and a spline
 /// patch's net and sample grid, on top of the trims and the entries.
@@ -5227,12 +5208,69 @@ fn a_prepared_bodys_heap_counts_its_curves_and_surfaces() {
     assert!(def.heap_bytes() >= face.trim.heap_bytes() + surface);
 }
 
+/// A perforated plate's prepared body holds each boundary chord about once (SolidCraft B27: a
+/// plate of 1 mm holes at a 2 mm pitch took about 2.4 MB of memory a hole to draw). Each hole's
+/// two rims are sampled at 16 breaks of `trim_samples` chords, and each rim bounds two faces:
+/// the plate's top or bottom, and the hole's wall. A chord is one point in space (24 bytes) and
+/// one in the chart (16), with about one entry in the chord grid and one in the parity index (8
+/// each): about 56 bytes. Holding it as a pair of points in space (48) and in the chart (32),
+/// and once more per period shift in the index (32), took about 170. The bound sits between.
+#[test]
+fn a_perforated_plates_prepared_body_holds_each_boundary_chord_about_once() {
+    let def = prepare(&holed_plate(5, 2., 0.5, 1.), &Options::default()).unwrap();
+    let chords: usize = def
+        .faces
+        .iter()
+        .map(|f| f.trim.boundary_chords().count())
+        .sum();
+    // 25 holes, each with two rims on two faces.
+    let per_hole = 2 * 2 * 16 * Options::default().trim_samples;
+    assert!(chords >= 25 * per_hole, "{chords}");
+    let bytes = def.heap_bytes();
+    assert!(bytes < 96 * chords, "{bytes} bytes for {chords} chords");
+}
+
+/// A straight edge is one segment in the chart and one chord in space, not `trim_samples` of each,
+/// and so is a cylinder's rim on its side, straight in the side's chart; the points along it a
+/// silhouette search starts from are still every sample's, on the boundary. Circles on a plate
+/// keep their chords.
+#[test]
+fn a_straight_edge_is_one_segment_and_one_chord() {
+    let n = Options::default().trim_samples;
+    let def = prepare(&cuboid([0., 0., 0.], [10., 6., 3.]), &Options::default()).unwrap();
+    for face in &def.faces {
+        let trim = &face.trim;
+        // Each edge's two ends, and a joint of no length where one edge ends and the next starts.
+        assert_eq!(
+            (trim.segment_count(), trim.boundary_chords().count()),
+            (8, 4)
+        );
+        let starts = trim.chord_starts();
+        assert_eq!(starts.len(), 4 * n);
+        assert!(starts.iter().all(|p| trim.near(*p, 1e-9)));
+    }
+    assert!(def.heap_bytes() < 64 << 10, "{}", def.heap_bytes());
+    let tube = prepare(&cylinder(5., 20.), &Options::default()).unwrap();
+    let side = tube
+        .faces
+        .iter()
+        .find(|f| !matches!(f.surface, S3::Plane { .. }))
+        .unwrap();
+    assert!(
+        side.trim.segment_count() < 16,
+        "{}",
+        side.trim.segment_count()
+    );
+    let plate = prepare(&holed_plate(4, 10., 3., 2.), &Options::default()).unwrap();
+    assert!(plate.faces[1].trim.boundary_chords().count() > 16 * n);
+}
+
 #[test]
 fn the_chord_grid_finds_what_a_scan_of_every_chord_finds() {
     // The plate's top face: 16 circles and a square, thousands of chords.
     let def = prepare(&holed_plate(4, 10., 3., 2.), &Options::default()).unwrap();
     let trim = &def.faces[1].trim;
-    assert!(trim.chords().count() > 1000);
+    assert!(trim.boundary_chords().count() > 1000);
     let (lo, hi) = (trim.lo, trim.hi);
     let mut checked = [0usize; 2];
     for i in 0..=60 {
@@ -5243,7 +5281,9 @@ fn the_chord_grid_finds_what_a_scan_of_every_chord_finds() {
                 lo.z + 1e-9 * (i % 3) as f64,
             );
             for tol in [1e-12, 1e-6, 0.01, 0.3, 2., 50.] {
-                let scan = trim.chords().any(|(a, b)| p.dist_to_segment(a, b) <= tol);
+                let scan = trim
+                    .boundary_chords()
+                    .any(|(a, b)| p.dist_to_segment(a, b) <= tol);
                 assert_eq!(trim.near(p, tol), scan, "point {p:?}, tol {tol}");
                 checked[usize::from(scan)] += 1;
             }

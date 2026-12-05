@@ -96,8 +96,12 @@ pub(crate) struct Trim {
     period: [Option<f64>; 2],
     /// A point inside the face; `None` when the face covers its whole chart.
     inside: Option<[f64; 2]>,
-    /// 3D boundary polylines, one per use of an edge, for distance-to-boundary margins.
+    /// 3D boundary polylines of the curved edges, one per use of an edge, for
+    /// distance-to-boundary margins.
     space: Runs<Vec3>,
+    /// The straight edges, each one chord where its samples would all lie on it, with how it
+    /// was sampled ([`Straight`]).
+    straight: Vec<Straight>,
     /// Largest distance between an exact boundary curve and its chords.
     pub chord_error: f64,
     pub lo: Vec3,
@@ -106,8 +110,120 @@ pub(crate) struct Trim {
     pub unsupported: Option<&'static str>,
     /// Index for the two-leg parity path q -> (r.u, q.v) -> r.
     index: Option<Index>,
-    /// The 3D chords on a grid, for boundaries with many of them.
+    /// The curved edges' chords on a grid, for boundaries with many of them.
     grid: Option<ChordGrid>,
+}
+
+/// A straight edge of the boundary, kept as its one chord: `samples` points evenly from `t0` to
+/// `t1` on the segment `a`..`b` (reversed when not `forward`) are the points a curved edge would
+/// keep as chords, and [`Trim::chord_starts`] gives them, to the bit, where they are wanted.
+#[derive(Clone, Debug)]
+struct Straight {
+    /// How many of the curved edges' chords come before it in the boundary.
+    at: usize,
+    a: Vec3,
+    b: Vec3,
+    t0: f64,
+    t1: f64,
+    per_break: usize,
+    forward: bool,
+    /// Its chord: its first and last samples, worked out once.
+    ends: (Vec3, Vec3),
+}
+
+impl Straight {
+    /// The straight edge `a`..`b`, sampled from `t0` to `t1` (in reverse unless `forward`),
+    /// `at` chords of curved edges before it.
+    fn new(
+        at: usize,
+        a: Vec3,
+        b: Vec3,
+        [t0, t1]: [f64; 2],
+        per_break: usize,
+        forward: bool,
+    ) -> Straight {
+        let mut s = Straight {
+            at,
+            a,
+            b,
+            t0,
+            t1,
+            per_break,
+            forward,
+            ends: (a, b),
+        };
+        let ts = s.params();
+        let (first, last) = (
+            ts.first().copied().unwrap_or(t0),
+            ts.last().copied().unwrap_or(t1),
+        );
+        s.ends = (s.at(first), s.at(last));
+        s
+    }
+
+    /// The parameters it was sampled at, in the boundary's order, as [`build`] samples a piece.
+    fn params(&self) -> Vec<f64> {
+        let mut ts: Vec<f64> = (0..self.per_break)
+            .map(|i| self.t0 + (self.t1 - self.t0) * i as f64 / self.per_break as f64)
+            .collect();
+        ts.push(self.t1);
+        if !self.forward {
+            ts.reverse();
+        }
+        ts
+    }
+
+    /// The point at `t`, as [`C3::at`] gives a line's.
+    fn at(&self, t: f64) -> Vec3 {
+        self.a + (self.b - self.a) * t
+    }
+
+    /// Its chord: its first and last samples.
+    fn chord(&self) -> (Vec3, Vec3) {
+        self.ends
+    }
+}
+
+/// `pts[from..]` with the points dropped that lie on the chart line between the points kept either
+/// side of them, within rounding: a run straight in the chart (a line on a plane or along a
+/// cylinder, a parallel of a surface of revolution) becomes one segment, and the polygon stays
+/// the same. A run whose points pass every three-point test but stray from its one segment, as a
+/// very flat curve could, keeps all its points.
+fn straighten(pts: &mut Vec<([f64; 2], bool)>, from: usize) {
+    let keep = from.min(pts.len());
+    let tail = pts.get(keep..).unwrap_or_default().to_vec();
+    pts.truncate(keep);
+    let tol =
+        |a: [f64; 2], b: [f64; 2]| 1e-12 * (1. + a[0].abs() + a[1].abs() + b[0].abs() + b[1].abs());
+    // Whether `m` lies on the segment `a`..`b`, within rounding.
+    let on = |a: [f64; 2], m: [f64; 2], b: [f64; 2]| point_segment(m, a, b) <= tol(a, b);
+    let mut i = 0;
+    let mut kept = Vec::new();
+    while let Some(start) = tail.get(i).copied() {
+        kept.push(start);
+        let mut j = i + 1;
+        while let (Some(m), Some(next)) = (tail.get(j), tail.get(j + 1)) {
+            if !on(tail.get(j - 1).map_or(start.0, |p| p.0), m.0, next.0) {
+                break;
+            }
+            j += 1;
+        }
+        let Some(end) = tail.get(j).copied() else {
+            break;
+        };
+        let straight = tail
+            .get(i + 1..j)
+            .unwrap_or_default()
+            .iter()
+            .all(|m| on(start.0, m.0, end.0));
+        if straight {
+            i = j;
+        } else {
+            kept.extend(tail.get(i + 1..j).unwrap_or_default().iter().copied());
+            i = j;
+        }
+    }
+    pts.extend(kept);
 }
 
 /// Boundary chords bucketed on a uniform grid over the boundary's box, so a point is checked
@@ -422,6 +538,7 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
     // Per chart point: whether it was sampled on a seam (the segment it ends inherits it).
     let mut seam = Vec::new();
     let mut chords = Runs::new();
+    let mut straight = Vec::new();
     let mut chord_error = 0f64;
     let (mut lo, mut hi) = (
         Vec3::new(f64::MAX, f64::MAX, f64::MAX),
@@ -464,16 +581,35 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
             if !u.forward {
                 ts.reverse();
             }
+            // A straight edge is its one chord ([`Straight`]); a curved one keeps every chord.
+            let pieces = b.windows(2).count();
+            let is_straight = match c {
+                C3::Line { a: from, b: to } if pieces == 1 => {
+                    straight.push(Straight::new(
+                        chords.count(),
+                        *from,
+                        *to,
+                        c.domain(),
+                        per_break,
+                        u.forward,
+                    ));
+                    true
+                }
+                _ => false,
+            };
+            let from = pts.len();
             let mut prev3: Option<(f64, Vec3)> = None;
             for t in ts {
                 let p = c.at(t);
                 lo = lo.min(p);
                 hi = hi.max(p);
-                if let Some((tp, q)) = prev3 {
+                if let (Some((tp, q)), false) = (prev3, is_straight) {
                     let m = c.at(0.5 * (t + tp));
                     chord_error = chord_error.max(m.dist_to_segment(q, p));
                 }
-                chords.points.push(p);
+                if !is_straight {
+                    chords.points.push(p);
+                }
                 prev3 = Some((t, p));
                 let Some(mut uv) = surface.inverse(p, hint) else {
                     unsupported = Some("boundary point off its surface");
@@ -486,6 +622,7 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
                 pts.push((uv, is_seam));
             }
             chords.close_run();
+            straighten(&mut pts, from);
         }
         let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied()) else {
             continue;
@@ -613,6 +750,7 @@ pub(crate) fn build(face: &Face, edges: &[C3], surface: &S3, per_break: usize) -
         period,
         inside,
         space: chords,
+        straight,
         chord_error,
         lo,
         hi,
@@ -659,12 +797,47 @@ impl Trim {
             .grid
             .as_ref()
             .map_or(0, |g| g.entries.capacity() * size_of::<(u32, u32)>());
-        self.uv.heap_bytes() + self.space.heap_bytes() + index + grid
+        self.uv.heap_bytes()
+            + self.space.heap_bytes()
+            + self.straight.capacity() * size_of::<Straight>()
+            + index
+            + grid
     }
 
-    /// The 3D boundary chords, in the order they were sampled.
-    pub(crate) fn chords(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
-        self.space.segments().map(|(_, a, b)| (a, b))
+    /// How many segments the boundary is in the chart.
+    #[cfg(test)]
+    pub(crate) fn segment_count(&self) -> usize {
+        self.uv.count()
+    }
+
+    /// The boundary in space: each curved edge's chords, then each straight edge as its one chord.
+    pub fn boundary_chords(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.space
+            .segments()
+            .map(|(_, a, b)| (a, b))
+            .chain(self.straight.iter().map(Straight::chord))
+    }
+
+    /// The start of every chord of the boundary in its order, a straight edge's as if it were
+    /// sampled as a curved one is ([`Straight`]): the points a search for where a curve meets the
+    /// boundary starts from.
+    pub fn chord_starts(&self) -> Vec<Vec3> {
+        let mut out = Vec::new();
+        let mut straight = self.straight.iter().peekable();
+        let mut add_straight = |i: usize, out: &mut Vec<Vec3>| {
+            while let Some(s) = straight.next_if(|s| s.at == i) {
+                let ts = s.params();
+                out.extend(ts.iter().take(ts.len().saturating_sub(1)).map(|t| s.at(*t)));
+            }
+        };
+        let mut i = 0;
+        for (_, q, _) in self.space.segments() {
+            add_straight(i, &mut out);
+            out.push(q);
+            i += 1;
+        }
+        add_straight(i, &mut out);
+        out
     }
 
     /// Whether chart point `uv` lies inside the face; `None` when the trim is unsupported.
@@ -734,16 +907,49 @@ impl Trim {
         if !(out.len() <= tol) {
             return false;
         }
-        match self.grid.as_ref().and_then(|g| g.near(&self.space, p, tol)) {
+        let curved = match self.grid.as_ref().and_then(|g| g.near(&self.space, p, tol)) {
             Some(close) => close,
-            None => self.chords().any(|(a, b)| p.dist_to_segment(a, b) <= tol),
-        }
+            None => self
+                .space
+                .segments()
+                .any(|(_, a, b)| p.dist_to_segment(a, b) <= tol),
+        };
+        curved
+            || self.straight.iter().any(|s| {
+                let (a, b) = s.chord();
+                p.dist_to_segment(a, b) <= tol
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{index, Runs};
+    use super::{index, straighten, Runs};
+
+    /// A run straight in the chart is its two ends; a curved one, and one whose points each lie on
+    /// the line through their neighbours but not on the run's one segment, keep every point.
+    #[test]
+    fn a_run_straight_in_the_chart_is_one_segment() {
+        let run = |f: &dyn Fn(f64) -> [f64; 2]| -> Vec<([f64; 2], bool)> {
+            (0..=256).map(|i| (f(i as f64 / 256.), false)).collect()
+        };
+        let mut pts = vec![([9., 9.], true)];
+        pts.extend(run(&|t| [1. + 3. * t, 2. - 5. * t]));
+        straighten(&mut pts, 1);
+        assert_eq!(
+            pts,
+            [([9., 9.], true), ([1., 2.], false), ([4., -3.], false)]
+        );
+        let arc = run(&|t| [crate::math::det::cos(t), crate::math::det::sin(t)]);
+        let mut pts = arc.clone();
+        straighten(&mut pts, 0);
+        assert_eq!(pts, arc);
+        // Each turn is under rounding, but they add up across the run.
+        let flat = run(&|t| [t, 1e-9 * t * t]);
+        let mut pts = flat.clone();
+        straighten(&mut pts, 0);
+        assert_eq!(pts, flat);
+    }
 
     /// Each segment as a run of its own.
     fn runs(segs: &[([f64; 2], [f64; 2])]) -> Runs<[f64; 2]> {
