@@ -33,6 +33,7 @@ pub(super) struct Maps {
     normals: wgpu::TextureView,
     raw: wgpu::TextureView,
     smooth: wgpu::TextureView,
+    _textures: [crate::GpuTex; 5],
 }
 
 /// A virtual receiver in the camera's up-axis frame. Geometry is built independently of the
@@ -118,26 +119,26 @@ pub(super) struct Resources {
 }
 
 fn maps(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: [u32; 2]) -> Maps {
-    let view = |label, format, usage| {
-        device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-            .create_view(&Default::default())
+    let make = |label, format, usage| {
+        let tex = crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        }));
+        let view = tex.create_view(&Default::default());
+        (tex, view)
     };
     let drawn_and_read = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-    let depth = view("sc_ao_depth", wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::RENDER_ATTACHMENT);
-    let values = view("sc_ao_values", wgpu::TextureFormat::R32Uint, drawn_and_read);
-    let normals = view("sc_ao_normals", NORMAL_FORMAT, drawn_and_read);
-    let raw = view("sc_ao_raw", TERM_FORMAT, drawn_and_read);
-    let smooth = view("sc_ao_smooth", TERM_FORMAT, drawn_and_read);
+    let (depth_t, depth) = make("sc_ao_depth", wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    let (values_t, values) = make("sc_ao_values", wgpu::TextureFormat::R32Uint, drawn_and_read);
+    let (normals_t, normals) = make("sc_ao_normals", NORMAL_FORMAT, drawn_and_read);
+    let (raw_t, raw) = make("sc_ao_raw", TERM_FORMAT, drawn_and_read);
+    let (smooth_t, smooth) = make("sc_ao_smooth", TERM_FORMAT, drawn_and_read);
     let group = |label, term| {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
@@ -149,7 +150,16 @@ fn maps(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: [u32; 2]) -
             ],
         })
     };
-    Maps { bind: group("sc_ao_lit", &smooth), blur_bind: group("sc_ao_blur", &raw), depth, values, normals, raw, smooth }
+    Maps {
+        bind: group("sc_ao_lit", &smooth),
+        blur_bind: group("sc_ao_blur", &raw),
+        depth,
+        values,
+        normals,
+        raw,
+        smooth,
+        _textures: [depth_t, values_t, normals_t, raw_t, smooth_t],
+    }
 }
 
 /// A term map as a pass's target, cleared to no occlusion.

@@ -86,7 +86,7 @@ impl Again {
 }
 
 struct Readback {
-    buffer: wgpu::Buffer,
+    buffer: crate::GpuBuf,
     state: Arc<AtomicU8>,
     labels: Vec<&'static str>,
 }
@@ -94,7 +94,7 @@ struct Readback {
 /// Timestamps for the view's passes ([`PassTimer::writes`]), read back without waiting.
 pub(crate) struct PassTimer {
     set: wgpu::QuerySet,
-    resolve: wgpu::Buffer,
+    resolve: crate::GpuBuf,
     ring: Vec<Readback>,
     /// This frame's timed passes, in the order their timestamps were asked for; empty while
     /// nothing is timed.
@@ -116,20 +116,20 @@ impl PassTimer {
         let count = 2 * MAX_PASSES as u32;
         let bytes = u64::from(count) * STAMP;
         let set = device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("sc_pass_times"), ty: wgpu::QueryType::Timestamp, count });
-        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+        let resolve = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sc_pass_times_resolve"),
             size: bytes,
             usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
-        });
+        }));
         let ring = (0..RING)
             .map(|_| Readback {
-                buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                buffer: crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("sc_pass_times_read"),
                     size: bytes,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
-                }),
+                })),
                 state: Arc::new(AtomicU8::new(FREE)),
                 labels: Vec::new(),
             })

@@ -158,13 +158,14 @@ pub(super) struct GpuCull {
     bind: wgpu::BindGroup,
     /// The scene, arguments, placements and picks buffers, to bind again with another depth
     /// pyramid.
-    buffers: [wgpu::Buffer; 4],
+    buffers: [crate::GpuBuf; 4],
     /// Bound in place of a depth pyramid while there is none.
+    _placeholder_tex: crate::GpuTex,
     placeholder: wgpu::TextureView,
     /// The pyramid bound ([`super::hiz::Hiz::generation`]; 0: the placeholder).
     bound_hiz: u64,
-    view: wgpu::Buffer,
-    args: wgpu::Buffer,
+    view: crate::GpuBuf,
+    args: crate::GpuBuf,
     /// The arguments as each frame starts: every count the GPU makes at 0. The see-through
     /// entries' counts and starts are filled in on the CPU.
     args_reset: Vec<u8>,
@@ -181,7 +182,7 @@ pub(super) struct GpuCull {
     culled_for: Option<([[f32; 4]; 4], [f32; 2], bool, Option<u32>)>,
     /// The device's workgroups per dispatch dimension.
     max_groups: u32,
-    readback: wgpu::Buffer,
+    readback: crate::GpuBuf,
     state: Arc<AtomicU8>,
     /// The last cull's statistics are not copied yet: the readback was busy.
     copy_pending: bool,
@@ -302,42 +303,41 @@ impl GpuCull {
             &args_reset,
             storage | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
         )?;
-        let out = device.create_buffer(&wgpu::BufferDescriptor {
+        let out = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sc_cull_placements"),
             size: half * 2,
             usage: storage | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
-        });
-        let picks = device.create_buffer(&wgpu::BufferDescriptor {
+        }));
+        let picks = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sc_cull_picks"),
             size: n as u64 * 16,
             usage: storage,
             mapped_at_creation: false,
-        });
-        let view = device.create_buffer(&wgpu::BufferDescriptor {
+        }));
+        let view = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sc_cull_view"),
             size: VIEW_SIZE as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        }));
+        let readback = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sc_cull_readback"),
             size: args_reset.len() as u64,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let placeholder = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("sc_cull_no_hiz"),
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        }));
+        let placeholder_tex = crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sc_cull_no_hiz"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }));
+        let placeholder = placeholder_tex.create_view(&Default::default());
         let buffers = [scene_buffer.clone(), args_buffer.clone(), out.clone(), picks.clone()];
         let bind = Self::bind_with(device, &kernel, &view, &buffers, &placeholder);
         if let Some(reason) = crate::caught(scopes) {
@@ -363,6 +363,7 @@ impl GpuCull {
             edge_segments: edge_entries.iter().map(|e| e.3).collect(),
             words,
             buffers,
+            _placeholder_tex: placeholder_tex,
             placeholder,
             bound_hiz: 0,
             culled_for: None,
@@ -374,7 +375,7 @@ impl GpuCull {
     }
 
     /// The bind group over `view`, the buffers `b` and the depth pyramid `hiz`.
-    fn bind_with(device: &wgpu::Device, kernel: &Kernel, view: &wgpu::Buffer, b: &[wgpu::Buffer; 4], hiz: &wgpu::TextureView) -> wgpu::BindGroup {
+    fn bind_with(device: &wgpu::Device, kernel: &Kernel, view: &wgpu::Buffer, b: &[crate::GpuBuf; 4], hiz: &wgpu::TextureView) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sc_cull"),
             layout: &kernel.layout,
@@ -534,7 +535,7 @@ impl GpuCull {
     }
 
     /// The buffer the triangles are drawn from (the one this cull fills).
-    fn out_buffer(&self, indirect: &indirect::Indirect) -> Option<wgpu::Buffer> {
+    fn out_buffer(&self, indirect: &indirect::Indirect) -> Option<crate::GpuBuf> {
         indirect.instances()
     }
 
