@@ -36,16 +36,37 @@ fn render_saved_broken_view_on_sheet() {
     let mut textures = HashMap::new();
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/broken-view-review");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut capture = |h: &mut Harness, name: &str, size: egui::Vec2| {
-        h.app.run("drawing.scene", json!({"sheet":"Sheet 1"})).unwrap();
-        for _ in 0..8 {
-            raster::paint_at(h, &mut textures, vec![], size);
+    let id = solidcraft_engine::doc::ids::decode(view.as_str().unwrap()).unwrap();
+    let sheet = h.app.session.drawing("test").unwrap().view(id).unwrap().sheet;
+    let dim = solidcraft_engine::doc::ids::decode(dimension["dimension"].as_str().unwrap()).unwrap();
+    let mut capture = |h: &mut Harness, name: &str, size: egui::Vec2, tool_open: bool| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let start = std::time::Instant::now();
+        loop {
+            let output = raster::paint_at(h, &mut textures, vec![], size);
+            let page = solidcraft_ui_egui::drawing_sheet_page::inspect(&h.app);
+            let rail_ready = page["views"].as_array().is_some_and(|states| {
+                states.iter().any(|state| state["view"] == *view && state["status"] == "drawn" && state["out_of_date"] == false)
+            });
+            let sheet_visible = solidcraft_ui_egui::scenario::rect_of("sheet:paper").is_some_and(|paper| screen.intersect(paper).is_positive());
+            let angle = solidcraft_ui_egui::scenario::rect_of("drawing:break:angle");
+            let tool_ready = if tool_open { angle.is_some_and(|rect| screen.contains_rect(rect)) } else { angle.is_none() };
+            assert!(page["error"].is_null(), "{name}: {page}");
+            if rail_ready && page["working"] == false && sheet_visible && tool_ready {
+                let scene = solidcraft_engine::drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+                if !scene.stale_dimensions.contains(&dim) && scene.dimensions.iter().any(|d| d.dimension == dim && d.drawn) {
+                    let image = raster::raster(h, &textures, output);
+                    assert_eq!(image.dimensions(), (size.x as u32, size.y as u32));
+                    image.save(dir.join(name)).unwrap();
+                    break;
+                }
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(120), "{name}: angle={angle:?}, page={page}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        let output = raster::paint_at(h, &mut textures, vec![], size);
-        raster::raster(h, &textures, output).save(dir.join(name)).unwrap();
     };
     let full = egui::vec2(1280.0, 720.0);
-    capture(&mut h, "sheet-before.png", full);
+    capture(&mut h, "sheet-before.png", full, false);
     h.app
         .run(
             "drawing.view.break",
@@ -53,11 +74,10 @@ fn render_saved_broken_view_on_sheet() {
         "breaks":[{"start":62,"end":112,"gap_mm":6}]}),
         )
         .unwrap();
-    let id = solidcraft_engine::doc::ids::decode(view.as_str().unwrap()).unwrap();
     h.app.session.selection = vec![solidcraft_engine::Sel::Drawing { drawing: h.app.session.open_drawing.unwrap(), object: id }];
     h.app.start("drawing.view.break");
-    capture(&mut h, "sheet-break-tool.png", full);
-    capture(&mut h, "sheet-break-tool-small.png", egui::vec2(960.0, 640.0));
+    capture(&mut h, "sheet-break-tool.png", full, true);
+    capture(&mut h, "sheet-break-tool-small.png", egui::vec2(960.0, 640.0), true);
 
     let design = dir.join("broken-rail.sc");
     let drawing = solidcraft_engine::doc::ids::encode(h.app.session.open_drawing.unwrap());
