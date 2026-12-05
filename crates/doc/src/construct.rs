@@ -1389,7 +1389,9 @@ fn chain_order(b: &ModelBody, i: usize) -> Result<Option<(Vec<(usize, bool)>, bo
     order.push((i, false));
     order.extend(ahead);
     if order.len() != members.len() {
-        return Err(bad("the tangent chain branches at a vertex, so it has no one way round: turn Tangent chain off or pick an edge of a chain that doesn't branch"));
+        return Err(bad(
+            "the tangent chain branches at a vertex, so it has no one way round: turn Tangent chain off or pick an edge of a chain that doesn't branch",
+        ));
     }
     Ok(Some((order, closed)))
 }
@@ -1403,8 +1405,7 @@ fn path_at(path: &PathRun, t: f64) -> Result<(Vec3, Vec3)> {
         PathRun::Edges { b, pieces } => (b, pieces),
     };
     let read = |piece: &ChainEdge, local: f64| -> Result<(Vec3, Vec3)> {
-        let (p, tangent) =
-            kernel::datum::point_along_edge(&b.body, piece.edge, if piece.reversed { 1.0 - local } else { local }).map_err(refused)?;
+        let (p, tangent) = kernel::datum::point_along_edge(&b.body, piece.edge, if piece.reversed { 1.0 - local } else { local }).map_err(refused)?;
         Ok((p, if piece.reversed { tangent * -1.0 } else { tangent }))
     };
     let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else { return Err(bad("pick an edge or sketch curve as the path")) };
