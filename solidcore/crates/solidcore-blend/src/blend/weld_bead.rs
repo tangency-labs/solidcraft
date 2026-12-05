@@ -88,6 +88,7 @@ use crate::surface::procedural_blend::exact::ExactRound;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::sweep::api_brep::create_linear_sweep;
+use crate::sweep::blended_revolve::blended_revolve;
 use crate::topology::edge;
 use crate::topology::{Brep, EdgeId, FaceId, VertexId};
 
@@ -793,8 +794,9 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// bead is high, a rounded end's one bead reach). Nothing is cut.
 ///
 /// Beads whose edges meet at a vertex are joined there (#17916): at an inside corner as they
-/// are, below 90 degrees each cut at the other's wall first; round an outside corner by the
-/// first bead's end section turned to the second's (a wrap-around; a sharp mitre with
+/// are, below 90 degrees each cut at the other's wall first; round an outside corner by a
+/// wrap-around whose section changes from the first bead's end section to the second's (any
+/// legs and faces, walls leaning out over the beads with a [`BeadNotice`]; a sharp mitre with
 /// [`bead_body_with`]); where two edges run on
 /// smoothly (a tangent line and arc) as they are, with no piece. Beads that meet no other
 /// are built together in one body, as without corners. See `generic-blend.md` §2.5, Corners.
@@ -813,9 +815,11 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// fillet builds on `target`, with square ends as with shaped ones;
 /// [`crate::error::blend::BlendFailure::WeldNotBuilt`]
 /// naming the vertex where `edges` meet in a corner not built yet: spans or a shaped end
-/// there, an edge with both ends there, a third bead or different legs round an outside
-/// corner, an outside corner whose floor (the face both beads lie on) is not a plane or whose
-/// walls are not square to it within the weld's fit tolerance, an inside corner below 90
+/// there, an edge with both ends there, a third bead round an outside corner, an outside
+/// corner whose floor (the face both beads lie on) is not a plane or one of whose walls leans
+/// out over its bead and is not a plane or leans away from it past the weld's fit tolerance,
+/// an outside pair to mitre at a corner of more beads whose legs differ or whose walls are not
+/// square to the floor within that tolerance, an inside corner below 90
 /// degrees whose walls are not both planes, beads not on one floor, and a bead so short that
 /// it lies wholly behind the other's wall; the same naming the edge for a concave bead on a
 /// face where the arc's bound is not proved ([`WeldGap::ConcaveNotProved`]: any face but a
@@ -861,7 +865,8 @@ pub fn bead_body(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OutsideCorner {
-    /// The first bead's end section turned about the floor's normal to the second's.
+    /// A wrap-around about the floor's normal whose section changes from the first bead's end
+    /// section to the second's.
     #[default]
     Wrap,
     /// Each bead carried past the vertex and cut on the plane halfway between the two: the
@@ -870,8 +875,8 @@ pub enum OutsideCorner {
 }
 
 /// [`bead_body`] with two beads round an outside corner meeting as `corner` asks
-/// ([`OutsideCorner`]); a mitre is refused where [`bead_body`] refuses the wrap-around, and on
-/// a joint that is not straight between two planes.
+/// ([`OutsideCorner`]); a mitre is refused where an outside pair at a corner of more beads is
+/// (legs that differ, walls not square to the floor, a joint not straight between two planes).
 ///
 /// # Errors
 ///
@@ -888,6 +893,42 @@ pub fn bead_body_with(
     ends: [BeadEnd; 2],
     corner: OutsideCorner,
 ) -> Result<Brep> {
+    Ok(bead_body_with_notices(k, target, edges, sizes, sagitta, pairs, spans, ends, corner)?.0)
+}
+
+/// What a bead built tells the user (Q135: a weld that builds in a shape of its own says so).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BeadNotice {
+    /// Round the outside corner at `at` a wall stands `lean` degrees off square to the floor
+    /// where its bead meets it (the larger of the two; positive leaning out over its bead,
+    /// negative away from it), past the weld's fit tolerance at the toe, and the wrap-around
+    /// follows the walls (Q287): over a wall leaning out it is cut where it would run into the
+    /// part.
+    WrapOnLeaningWalls {
+        /// The corner's point.
+        at: Point3,
+        /// The wall's lean off square to the floor, in degrees.
+        lean: f64,
+    },
+}
+
+/// [`bead_body_with`] and what it tells the user ([`BeadNotice`]).
+///
+/// # Errors
+///
+/// Those of [`bead_body`].
+#[allow(clippy::too_many_arguments)]
+pub fn bead_body_with_notices(
+    k: &mut Kernel,
+    target: &mut Brep,
+    edges: &[EdgeId],
+    sizes: &[ChamferSize],
+    sagitta: f64,
+    pairs: &[Option<[FaceId; 2]>],
+    spans: &[BeadSpan],
+    ends: [BeadEnd; 2],
+    corner: OutsideCorner,
+) -> Result<(Brep, Vec<BeadNotice>)> {
     if edges.is_empty() || sizes.len() != edges.len() {
         return Err(SolidError::invalid_input(
             OP,
@@ -924,7 +965,10 @@ pub fn bead_body_with(
     // are the planar bead's, exact ([`beads_apart`], no net, no ε); every other bead is the
     // foot blend's
     if seen.is_empty() && spans.is_empty() && ends == [BeadEnd::Square; 2] {
-        return planar_and_foot(k, target, edges, sizes, sagitta, pairs);
+        return Ok((
+            planar_and_foot(k, target, edges, sizes, sagitta, pairs)?,
+            Vec::new(),
+        ));
     }
     let joints: Vec<BeadJoint> = edges
         .iter()
@@ -967,22 +1011,36 @@ pub fn bead_body_with(
         });
     }
     let mut parts = [target];
+    let mut notices = Vec::new();
     if !corners.is_empty() {
-        return corner_beads(
-            k, &mut parts, &joints, sizes, sagitta, spans, ends, &corners, corner,
-        );
+        let body = corner_beads(
+            k,
+            &mut parts,
+            &joints,
+            sizes,
+            sagitta,
+            spans,
+            ends,
+            &corners,
+            corner,
+            &mut notices,
+        )?;
+        return Ok((body, notices));
     }
-    beads_together(
-        k,
-        &mut parts,
-        &joints,
-        sizes,
-        sagitta,
-        spans,
-        ends,
-        &[],
-        &[],
-    )
+    Ok((
+        beads_together(
+            k,
+            &mut parts,
+            &joints,
+            sizes,
+            sagitta,
+            spans,
+            ends,
+            &[],
+            &[],
+        )?,
+        notices,
+    ))
 }
 
 /// Where one bead of [`beads_among`] lies.
@@ -1182,6 +1240,25 @@ pub fn beads_among_with(
     ends: [BeadEnd; 2],
     corner: OutsideCorner,
 ) -> Result<Brep> {
+    Ok(beads_among_with_notices(k, parts, joints, sizes, sagitta, spans, ends, corner)?.0)
+}
+
+/// [`beads_among_with`] and what it tells the user ([`BeadNotice`]).
+///
+/// # Errors
+///
+/// Those of [`beads_among`].
+#[allow(clippy::too_many_arguments)]
+pub fn beads_among_with_notices(
+    k: &mut Kernel,
+    parts: &mut [&mut Brep],
+    joints: &[BeadJoint],
+    sizes: &[ChamferSize],
+    sagitta: f64,
+    spans: &[BeadSpan],
+    ends: [BeadEnd; 2],
+    corner: OutsideCorner,
+) -> Result<(Brep, Vec<BeadNotice>)> {
     use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
     if joints.is_empty() || sizes.len() != joints.len() {
         return Err(SolidError::invalid_input(
@@ -1285,12 +1362,26 @@ pub fn beads_among_with(
         }
         corners.push(c);
     }
+    let mut notices = Vec::new();
     if corners.is_empty() {
-        return beads_together(k, parts, joints, sizes, sagitta, spans, ends, &[], &[]);
+        return Ok((
+            beads_together(k, parts, joints, sizes, sagitta, spans, ends, &[], &[])?,
+            notices,
+        ));
     }
-    corner_beads(
-        k, parts, joints, sizes, sagitta, spans, ends, &corners, corner,
-    )
+    let body = corner_beads(
+        k,
+        parts,
+        joints,
+        sizes,
+        sagitta,
+        spans,
+        ends,
+        &corners,
+        corner,
+        &mut notices,
+    )?;
+    Ok((body, notices))
 }
 
 /// [`setback_below_resolution`]'s refusal for a joint that is no edge: a leg below the
@@ -2012,6 +2103,19 @@ impl CornerEnd {
             .get(i)
             .is_some_and(|s| matches!(s.surface.kind(), SurfaceKind::Plane(_)))
     }
+
+    /// Whether support `i` is flat within `tolerance`, whatever its surface's kind (a wall
+    /// swept along a line out of square is a plane built as a spline).
+    ///
+    /// # Errors
+    ///
+    /// Those of the surface's planarity test.
+    fn flat(&self, k: &Kernel, i: usize, tolerance: f64) -> Result<bool> {
+        match self.blend.sides().get(i) {
+            Some(s) => Ok(s.surface.is_planar(k, tolerance)?.is_planar),
+            None => Ok(false),
+        }
+    }
 }
 
 /// Whether bead `b` at a corner lies against the back of bead `a`'s wall (support `wa`, a
@@ -2148,21 +2252,22 @@ fn turned_gap(a: &Profile, b: &Profile) -> Option<f64> {
 /// joints' ends): the beads that meet no other in one body
 /// ([`beads_together`]), and each bead at a corner alone, an inside corner's beads joined as
 /// they are (below 90° each cut at the other's wall first, its toes in the cut excused), an
-/// outside corner closed by the first bead's end section turned about the floor's normal to
-/// the second's (a wrap-around), and two edges running on smoothly joined as they are. Asked
-/// for (`outside`, [`OutsideCorner::Mitre`]), or with more beads at the corner (an L of sheets
-/// welded on both sides, T26), an outside pair is mitred to a sharp point instead (each bead
-/// carried past the vertex and cut to its cell),
+/// outside corner closed by a wrap-around about the floor's normal whose section changes from
+/// the first bead's end section to the second's ([`wrap_piece`], Q06), and two edges running
+/// on smoothly joined as they are. Asked for (`outside`, [`OutsideCorner::Mitre`]), or with
+/// more beads at the corner (an L of sheets welded on both sides, T26), an outside pair is
+/// mitred to a sharp point instead (each bead carried past the vertex and cut to its cell),
 /// and two beads on the two sides of one wall (back to back, or one against the back of the
 /// other's wall) are joined as they are. What a corner needs:
 /// - every corner: square ends there, no spans, each edge with one end at the vertex, and the
 ///   beads on one face (the floor), each with its other face (its wall);
-/// - an outside corner: two beads of the same legs on each face, the floor a plane (its
-///   normal the turning axis), each wall's foot over the root along that normal (a wall
-///   square to the floor where the bead meets it; the two feet's offsets together within the
-///   weld's fit tolerance), and the first bead's end profile turned onto the second's within
-///   that tolerance, the gap bounded over the whole profile ([`turned_gap`]); mitred, each
-///   joint straight between two planes as well;
+/// - an outside corner: the floor a plane (its normal the turning axis); wrapped, any legs
+///   and face profiles, and a wall leaning out over its bead a plane (the part's corner is
+///   cut from the wrap); mitred, two beads of the same legs on each face, each wall's foot
+///   over the root along that normal (a wall square to the floor where the bead meets it;
+///   the two feet's offsets together within the weld's fit tolerance), the first bead's end
+///   profile turned onto the second's within that tolerance, the gap bounded over the whole
+///   profile ([`turned_gap`]), and each joint straight between two planes;
 /// - an inside corner below 90°: both walls planes (each bead is cut in the other's plane),
 ///   each square to the floor in the same way (the cut's block is sized for a square wall),
 ///   and each bead longer than its part behind the other's wall.
@@ -2185,6 +2290,7 @@ fn corner_beads(
     ends: [BeadEnd; 2],
     corners: &[Corner],
     outside: OutsideCorner,
+    notices: &mut Vec<BeadNotice>,
 ) -> Result<Brep> {
     use crate::blend::foot_blend::{normal_at, WELD_FIT_TOLERANCE};
     let mut cuts: Vec<Vec<WallCut>> = vec![Vec::new(); joints.len()];
@@ -2369,11 +2475,8 @@ fn corner_beads(
                     }
                 }
             } else {
-                // an outside corner: two beads of the same legs, a planar floor
+                // an outside corner: a planar floor
                 if !ea.planar(ja) || !eb.planar(jb) {
-                    return Err(refuse());
-                }
-                if legs_a.get(ja) != legs_b.get(jb) || legs_a.get(wa) != legs_b.get(wb) {
                     return Err(refuse());
                 }
                 // the floor's normal, exact for a plane, is the turning axis; turning `ua` to
@@ -2390,6 +2493,25 @@ fn corner_beads(
                 } else {
                     -axis
                 };
+                let angle = det::acos(ua.dot(ub).clamp(-1.0, 1.0));
+                // Two beads: wrapped round, the section changing from the first's to the
+                // second's (Q06), whatever their legs and faces and however the walls lean,
+                // unless a mitre is asked (Q03)
+                if corner.len() == 2 && outside == OutsideCorner::Wrap {
+                    wraps.push(Wrap {
+                        a,
+                        b,
+                        floors: [ja, jb],
+                        axis: ax,
+                        angle,
+                    });
+                    continue;
+                }
+                // Mitred on request, or more beads (an L of sheets welded on both sides): the
+                // outside pair is mitred, two beads of the same legs
+                if legs_a.get(ja) != legs_b.get(jb) || legs_a.get(wa) != legs_b.get(wb) {
+                    return Err(refuse());
+                }
                 // each wall's foot over the root along the floor's normal, the two feet's
                 // offsets from it together within the weld's fit tolerance: the wall's rung
                 // sweeps a cone about the axis, which stays within that of the walls' corner
@@ -2405,7 +2527,6 @@ fn corner_beads(
                 // tolerance, as every other rung of a bead: the gap is bounded over the whole
                 // profile (`turned_gap`), not read from the feet's offsets alone (a foot off
                 // the axis also stands lower)
-                let angle = det::acos(ua.dot(ub).clamp(-1.0, 1.0));
                 let profile = |e: &CornerEnd, legs: [f64; 2], floor: usize| -> Result<Profile> {
                     let (mut points, mut weights) = e
                         .blend
@@ -2426,10 +2547,6 @@ fn corner_beads(
                 let receiving = profile(eb, *legs_b, jb)?;
                 if !turned_gap(&turned, &receiving).is_some_and(|g| g <= WELD_FIT_TOLERANCE) {
                     return Err(refuse());
-                }
-                if corner.len() == 2 && outside == OutsideCorner::Wrap {
-                    wraps.push((a, ax, angle));
-                    continue;
                 }
                 // Mitred on request (Q03), or with more beads at the corner (an L of sheets
                 // welded on both sides, Q285 C): the outside pair is mitred to a sharp point
@@ -2467,25 +2584,20 @@ fn corner_beads(
                 }
             }
         }
-        // the outside corners' pieces: the first bead's end section turned to the second's
-        for (a, ax, angle) in wraps {
-            let Some((ea, legs, _)) = corner.get(a) else {
+        // the outside corners' pieces: the first bead's end section blended into the second's
+        for w in wraps {
+            let (Some((ea, legs_a, _)), Some((eb, legs_b, _))) = (corner.get(w.a), corner.get(w.b))
+            else {
                 return Err(defect("an outside corner's wrap named an end the corner does not hold, though the wraps are built from its ends"));
             };
-            let section = ea.blend.end_section(k, ea.t, *legs, sagitta)?;
-            let s = &ea.station;
-            let [f0, f1] = s.feet;
-            let r0 = Curve::from(create_line_segment(s.root, f0)?);
-            let r1 = Curve::from(create_line_segment(f1, s.root)?);
-            let arc = Curve::from(section);
-            pieces.push(crate::sweep::api_brep::create_rotational_sweep(
-                k,
-                &[Some(&r0), Some(&arc), Some(&r1)],
-                s.root,
-                ax,
-                angle.to_degrees(),
-                true,
-            )?);
+            let [ja, jb] = w.floors;
+            let ends = [(ea, *legs_a, ja), (eb, *legs_b, jb)];
+            let (piece, lean) = wrap_piece(k, ends, sagitta, w.axis, w.angle, WELD_FIT_TOLERANCE)?
+                .ok_or_else(refuse)?;
+            if let Some(lean) = lean {
+                notices.push(BeadNotice::WrapOnLeaningWalls { at: c.at, lean });
+            }
+            pieces.push(piece);
         }
     }
     // the beads that meet no other in one body, as without corners
@@ -2549,6 +2661,174 @@ fn corner_beads(
         body = crate::boolean::api_brep::boolean_union(k, body, piece)?;
     }
     Ok(body)
+}
+
+/// An outside corner's wrap-around ([`wrap_piece`]): its two ends (indices into the corner's
+/// ends, the wrap turning from the first to the second), each end's floor support, the unit
+/// turning axis (the floor's normal) and the turn in radians.
+struct Wrap {
+    a: usize,
+    b: usize,
+    floors: [usize; 2],
+    axis: Vec3,
+    angle: f64,
+}
+
+/// A bead's end as an outside corner's wrap-around takes it ([`wrap_end`]): its profile (the
+/// rung from the root to the floor's foot, the end section to the wall, and back to the root),
+/// how far its wall's foot stands out over the bead from the floor's normal through the root
+/// (negative: back from it), the wall's lean off square to the floor in degrees (signed alike),
+/// the wall's unit normal toward the bead, and whether the wall is a plane.
+struct WrapEnd {
+    curves: Vec<Curve>,
+    off: f64,
+    lean: f64,
+    wall_normal: Vec3,
+    wall_planar: bool,
+}
+
+/// The profile of bead end `e` (legs `legs`, floor support `floor`) that a wrap-around turns:
+/// in the plane of its end section, from the root along the floor to the floor's foot, along
+/// the end section (at `sagitta`) to the wall's foot, and back to the root. A wall whose foot
+/// stands out over the bead past `tolerance` is read for flatness within it.
+///
+/// # Errors
+///
+/// Those of the end section, the curves, the directions and the wall's planarity test.
+fn wrap_end(
+    k: &Kernel,
+    e: &CornerEnd,
+    legs: [f64; 2],
+    floor: usize,
+    sagitta: f64,
+    tolerance: f64,
+) -> Result<WrapEnd> {
+    let wall = 1 - floor;
+    let s = &e.station;
+    let (Some(&foot), Some(&top)) = (s.feet.get(floor), s.feet.get(wall)) else {
+        return Err(defect("a corner's bead end had no foot on one of its two supports, though every station is built with both"));
+    };
+    let u = e.toward(floor)?;
+    let rise = top - s.root;
+    let off = rise.dot(u);
+    let lean = det::atan2(off, (rise - u * off).length()).to_degrees();
+    // the end section from the floor's foot to the wall's
+    let mut arc = Curve::from(e.blend.end_section(k, e.t, legs, sagitta)?);
+    if floor != 0 {
+        let whole = arc.natural_interval();
+        arc.reverse_parameterization(k, &whole)?;
+    }
+    let mut wall_normal = e.away.cross(e.toward(wall)?).unitize()?;
+    if wall_normal.dot(u) < 0.0 {
+        wall_normal = -wall_normal;
+    }
+    let curves = vec![
+        Curve::from(create_line_segment(s.root, foot)?),
+        arc,
+        Curve::from(create_line_segment(top, s.root)?),
+    ];
+    Ok(WrapEnd {
+        curves,
+        off,
+        lean,
+        wall_normal,
+        wall_planar: e.planar(wall) || (off > tolerance && e.flat(k, wall, tolerance)?),
+    })
+}
+
+/// The piece that closes an outside corner between two bead ends (each with its legs and its
+/// floor support), the first turned `angle` about the unit `axis` (the floor's normal) through
+/// its root to the second (Q06): a blended revolve whose section changes from the first end's
+/// profile to the second's ([`wrap_end`], [`blended_revolve`]), any legs and face profiles. A
+/// wall whose foot stands out over its bead past `tolerance` (a wall leaning out) turns into
+/// the part near the walls' corner: the part's corner, the block behind both walls' planes, is
+/// cut from the piece (Q287), so such a wall must be a plane. A wall leaning away from its bead
+/// past `tolerance` would put the profile behind the axis; its bead is refused before (its end
+/// toe lies past the wall's face at the corner), and the corner too. With the piece, the larger
+/// lean in degrees where a wall's foot stands off the normal past `tolerance` (what the user is
+/// told); `None` for a corner not built.
+///
+/// # Errors
+///
+/// Those of the ends, the revolve and the boolean.
+fn wrap_piece(
+    k: &mut Kernel,
+    ends: [(&CornerEnd, [f64; 2], usize); 2],
+    sagitta: f64,
+    axis: Vec3,
+    angle: f64,
+    tolerance: f64,
+) -> Result<Option<(Brep, Option<f64>)>> {
+    let [(ea, legs_a, ja), (eb, legs_b, jb)] = ends;
+    let (from, to) = (
+        wrap_end(k, ea, legs_a, ja, sagitta, tolerance)?,
+        wrap_end(k, eb, legs_b, jb, sagitta, tolerance)?,
+    );
+    let over = from.off > tolerance || to.off > tolerance;
+    if (over && !(from.wall_planar && to.wall_planar))
+        || from.off < -tolerance
+        || to.off < -tolerance
+    {
+        return Ok(None);
+    }
+    let mut piece = blended_revolve(
+        k,
+        &from.curves,
+        &to.curves,
+        ea.station.root,
+        axis,
+        angle,
+        tolerance,
+    )?;
+    if over {
+        let lead = legs_a[0].max(legs_a[1]).max(legs_b[0]).max(legs_b[1]) + sagitta.abs();
+        let wedge = corner_wedge(
+            k,
+            ea.station.root,
+            from.wall_normal,
+            to.wall_normal,
+            4.0 * lead,
+        )?;
+        piece = boolean_difference(k, piece, wedge)?;
+    }
+    let leaning = from.off.abs() > tolerance || to.off.abs() > tolerance;
+    let lean = if from.lean.abs() >= to.lean.abs() {
+        from.lean
+    } else {
+        to.lean
+    };
+    Ok(Some((piece, leaning.then_some(lean))))
+}
+
+/// The block of a part's outside corner at `at` between two planar walls of unit normals `na`
+/// and `nb` (out of the part): every point behind both walls' planes within `reach` of their
+/// line, swept along that line `reach` either way.
+///
+/// # Errors
+///
+/// Those of the directions (walls parallel) and the sweep.
+fn corner_wedge(k: &mut Kernel, at: Point3, na: Vec3, nb: Vec3, reach: f64) -> Result<Brep> {
+    let e = na.cross(nb).unitize()?;
+    // each wall's direction square to the corner's line, into the part along it
+    let mut ta = e.cross(na);
+    if ta.dot(nb) > 0.0 {
+        ta = -ta;
+    }
+    let mut tb = e.cross(nb);
+    if tb.dot(na) > 0.0 {
+        tb = -tb;
+    }
+    let o = at - e * reach;
+    let corners = [o, o + ta * reach, o + (ta + tb) * reach, o + tb * reach];
+    let mut sides = Vec::with_capacity(4);
+    for (i, &p) in corners.iter().enumerate() {
+        let q = corners.get((i + 1) % 4).copied().ok_or_else(|| {
+            defect("a corner block's outline lost a corner while its sides were walked")
+        })?;
+        sides.push(Curve::from(create_line_segment(p, q)?));
+    }
+    let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+    create_linear_sweep(k, &refs, e, 2.0 * reach, true)
 }
 
 /// The block of `cut` ([`WallCut`]).
