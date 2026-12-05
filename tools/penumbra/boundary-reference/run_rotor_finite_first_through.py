@@ -24,6 +24,7 @@ from optical_finite_curved import add, dot, length, scale, snell, sub, unit
 
 HERE = Path(__file__).resolve().parent
 WAVE = HERE.parents[2] / "crates/gpu/src/wavefront"
+BIN_SIDE = 16
 
 
 def require(condition, message):
@@ -208,17 +209,49 @@ def control(geometry, launches, probe, tmp, config):
     wgsl = tmp/"probe.wgsl"
     wgsl.write_text(shader(config))
     raw = struct.pack("<2I",120,len(launches))+geometry
-    raw += b"".join(struct.pack("<8f",*o,0,*d,0) for o,d,_ in launches)
+    raw += b"".join(struct.pack("<8f",*o,i//128,*d,weight)
+                    for i,(o,d,weight) in enumerate(launches))
     r = subprocess.run([str(probe),str(wgsl)],input=raw,stdout=subprocess.PIPE,timeout=10,check=True)
-    records = list(struct.iter_unpack("<12f",r.stdout))
-    require(len(records)==len(launches), "truncated native receipt")
-    return records
+    stop = len(launches) * 48
+    require(len(r.stdout) == stop + BIN_SIDE**2*16, "truncated native receipt")
+    records = list(struct.iter_unpack("<12f",r.stdout[:stop]))
+    bins = list(struct.iter_unpack("<4f",r.stdout[stop:]))
+    return records, bins
+
+
+def cell(p, config):
+    x0,x1,z0,z1 = config["screen_box"]
+    if not inside(p, config):
+        raise ValueError("deposit outside the half-open receiver")
+    u = math.floor((float(p[0])-x0)*BIN_SIDE/(x1-x0))
+    v = math.floor((float(p[2])-z0)*BIN_SIDE/(z1-z0))
+    require(0 <= u < BIN_SIDE and 0 <= v < BIN_SIDE, "deposit outside the bin grid")
+    return u+v*BIN_SIDE
+
+
+def compare_bins(cpu, native):
+    require(len(cpu)==len(native)==BIN_SIDE**2, "wrong receiver ledger length")
+    errors = [0.,0.]
+    for exp,row in zip(cpu,native):
+        require(all(math.isfinite(x) and x >= 0 for x in row) and tuple(exp[2:])==row[2:],
+                "receiver bin count disagrees with CPU")
+        for source in range(2):
+            errors[source] = max(errors[source], abs(exp[source]-row[source]))
+    totals = [math.fsum(row[source] for row in native) for source in range(2)]
+    cpu_totals = [math.fsum(row[source] for row in cpu) for source in range(2)]
+    require(max(errors)<1e-6 and all(0<a<=1 and abs(a-b)<2e-6 for a,b in zip(totals,cpu_totals)),
+            "receiver flux disagrees with CPU")
+    digest = hashlib.sha256(b"".join(struct.pack("<4f",*row) for row in native)).hexdigest()
+    return {"bins_per_source":len(native),"maximum_bin_w_error":max(errors),
+            "native_first_through_w_per_w":totals,"receiver_bin_sha256":digest}
+
 
 
 def verify(mesh, probe, tmp, config, reverse=False):
     geom,model,_ = pack(mesh[::-1] if reverse else mesh, config["ior"])
     launches = list(launch(config))
-    records = control(geom,launches,probe,tmp,config) if probe else None
+    records, native = control(geom,launches,probe,tmp,config) if probe else (None,None)
+    cpu = [[0.,0.,0,0] for _ in range(BIN_SIDE**2)]
     tags,totals = Counter(),[0.,0.]
     pos,energy,t_error = 0.,0.,0.
     for i,ray in enumerate(launches):
@@ -229,7 +262,12 @@ def verify(mesh, probe, tmp, config, reverse=False):
         state,a,b,t,p,w,d,t2 = expected
         tags[state] += 1
         if state==5:
-            totals[i//128] += w*ray[2]
+            watt = w*ray[2]
+            source = i//128
+            totals[source] += watt
+            bin = cpu[cell(p, config)]
+            bin[source] += watt
+            bin[source+2] += 1
         if records is not None:
             code,ga,gb,gt,*rest=records[i]
             gp,gw,gd,g2=rest[:3],rest[3],rest[4:7],rest[7]
@@ -243,7 +281,8 @@ def verify(mesh, probe, tmp, config, reverse=False):
                 require(length(sub(gd,d))<1e-4, "refraction direction exceeds tolerance")
     require(tags[5]>=20 and all(x>0 for x in totals), "insufficient transmitted evidence")
     require(t_error<1e-3 and pos<1e-2 and energy<1e-4, "native error exceeds tolerance")
-    return {"rays":len(launches),"state_counts":dict(tags),
+    deposit = compare_bins(cpu, native) if native is not None else {}
+    return {**deposit,"rays":len(launches),"state_counts":dict(tags),
             "cpu_first_through_w_per_w":totals,"maximum_travel_error_mm":t_error,
             "maximum_landing_error_mm":pos,"maximum_branch_weight_error":energy,"reverse":reverse}
 
@@ -258,5 +297,8 @@ if __name__=="__main__":
     config=fixture(a.fixture)
     mesh=mesh_from(a.flux_source,config["source_sha256"])
     require(len(mesh)==120, "unexpected rotor triangle count")
-    for reverse in (False,True):
-        print(json.dumps(verify(mesh,a.probe,a.scratch,config,reverse),sort_keys=True),flush=True)
+    outcomes = [verify(mesh,a.probe,a.scratch,config,reverse) for reverse in (False,True)]
+    require(outcomes[0].get("receiver_bin_sha256") == outcomes[1].get("receiver_bin_sha256"),
+            "reordered scene changed the native receiver ledger bits")
+    for result in outcomes:
+        print(json.dumps(result,sort_keys=True),flush=True)

@@ -81,3 +81,29 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     rotor_results[id.x]=result;
 }
+
+// The bounded witness grid is produced on the device, with one lane per
+// receiver bin, two separate emitters, and deterministic ray-index order.
+// This is an isolated qualification, not an unbounded production splat.
+const BIN_SIDE: u32 = 16u;
+@group(0) @binding(3) var<storage, read_write> rotor_bins: array<vec4<f32>>;
+@compute @workgroup_size(64)
+fn deposits(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= BIN_SIDE*BIN_SIDE { return; }
+    var bin = vec4<f32>(0.0);
+    for (var k=0u; k<arrayLength(&rotor_rays); k++) {
+        let rec=rotor_results[k];
+        if rec.path.x!=5.0 || !inside_screen(rec.landing.xyz) { continue; }
+        let iu=u32((rec.landing.x-SCREEN_X0)/(SCREEN_X1-SCREEN_X0)*f32(BIN_SIDE));
+        let iv=u32((rec.landing.z-SCREEN_Z0)/(SCREEN_Z1-SCREEN_Z0)*f32(BIN_SIDE));
+        if iu>=BIN_SIDE || iv>=BIN_SIDE || iu+iv*BIN_SIDE!=id.x { continue; }
+        let ray=rotor_rays[k];
+        let watts=ray.direction.w*rec.landing.w;
+        if ray.origin.w==0.0 {
+            bin.x+=watts; bin.z+=1.0;
+        } else if ray.origin.w==1.0 {
+            bin.y+=watts; bin.w+=1.0;
+        }
+    }
+    rotor_bins[id.x]=bin;
+}

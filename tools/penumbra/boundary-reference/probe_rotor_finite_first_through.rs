@@ -7,7 +7,9 @@ type R<T> = Result<T, Box<dyn std::error::Error>>;
 fn main() -> R<()> {
     let source = std::fs::read_to_string(std::env::args_os().nth(1).ok_or("missing shader")?)?;
     let mut raw = Vec::new();
-    std::io::stdin().read_to_end(&mut raw)?;
+    std::io::stdin()
+        .take(8 + 120 * 144 + 512 * 32 + 1)
+        .read_to_end(&mut raw)?;
     assert!(raw.len() >= 8);
     let faces = u32::from_le_bytes(raw[0..4].try_into()?) as usize;
     let rays = u32::from_le_bytes(raw[4..8].try_into()?) as usize;
@@ -35,14 +37,18 @@ fn main() -> R<()> {
         label: None,
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
-    let pipe = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: None,
-        layout: None,
-        module: &shader,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
+    let pipeline = |entry| {
+        d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &shader,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    };
+    let pipe = pipeline("main");
+    let deposit = pipeline("deposits");
     let storage = |contents| {
         d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
@@ -50,18 +56,21 @@ fn main() -> R<()> {
             usage: B::STORAGE,
         })
     };
-    let new = |usage| {
+    let new = |size, usage| {
         d.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: (48 * rays) as u64,
+            size,
             usage,
             mapped_at_creation: false,
         })
     };
     let faces = storage(&raw[8..split]);
     let input = storage(&raw[split..]);
-    let output = new(B::STORAGE | B::COPY_SRC);
-    let capture = new(B::COPY_DST | B::MAP_READ);
+    let output_bytes = (48 * rays) as u64;
+    let bin_bytes = 16 * 16 * 16;
+    let output = new(output_bytes, B::STORAGE | B::COPY_SRC);
+    let bins = new(bin_bytes, B::STORAGE | B::COPY_SRC);
+    let capture = new(output_bytes + bin_bytes, B::COPY_DST | B::MAP_READ);
     let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &pipe.get_bind_group_layout(0),
@@ -74,6 +83,16 @@ fn main() -> R<()> {
             })
             .collect::<Vec<_>>(),
     });
+    let bins_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &deposit.get_bind_group_layout(0),
+        entries: &[(1, &input), (2, &output), (3, &bins)].map(|(binding, b)| {
+            wgpu::BindGroupEntry {
+                binding,
+                resource: b.as_entire_binding(),
+            }
+        }),
+    });
     let mut e = d.create_command_encoder(&Default::default());
     {
         let mut p = e.begin_compute_pass(&Default::default());
@@ -81,7 +100,14 @@ fn main() -> R<()> {
         p.set_bind_group(0, &bind, &[]);
         p.dispatch_workgroups((rays as u32).div_ceil(64), 1, 1);
     }
-    e.copy_buffer_to_buffer(&output, 0, &capture, 0, (48 * rays) as u64);
+    {
+        let mut p = e.begin_compute_pass(&Default::default());
+        p.set_pipeline(&deposit);
+        p.set_bind_group(0, &bins_bind, &[]);
+        p.dispatch_workgroups(4, 1, 1);
+    }
+    e.copy_buffer_to_buffer(&output, 0, &capture, 0, output_bytes);
+    e.copy_buffer_to_buffer(&bins, 0, &capture, output_bytes, bin_bytes);
     let submission = q.submit([e.finish()]);
     let slice = capture.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();

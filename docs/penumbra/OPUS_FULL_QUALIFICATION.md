@@ -1006,3 +1006,25 @@ transport, and this result does not qualify the original full render.
 An isolated shader mutation relabeling the second-leg blocker as glass
 failed the specific occurrence check on both backends. The mutation is
 not part of the renderer.
+
+### Native finite-rotor first-through receiver deposits
+
+The isolated compensated rotor probe now accumulates device-path receiver
+deposits in a separate compute pass. Each cell gathers ray receipts in a
+fixed index order without floating-point atomics, retaining independent
+counts and wattage for the two finite emitters. A 16 × 16 receiver grid
+covers a half-open rectangle; rejected, direct, TIR, or outside branches
+do not contribute to this refracted first-through ledger.
+
+On RX 9070 XT and forced llvmpipe the deposit counts in all cells for both
+emitters match the exact CPU-path reference. Maximum absolute per-cell
+flux differences were 3.0e-10 W and 5.5e-10 W at one watt per emitter, and
+the aggregate refracted first-through fractions were about 0.2069522 and
+0.1980544 W/W. Reversing the packed face order leaves the complete ledger
+byte-identical per backend. Three CPU controls check half-open edges,
+wrong-bin or swapped-source counts, and invalid or incomplete flux.
+
+This verifies a native deposit primitive on a bounded test, not a render.
+It is intentionally not the multiply scattered caustic, a native
+`Run` image input, or a full Opus scene pass. The original source asset
+and finite source/receiver fixture are not distributed here.
