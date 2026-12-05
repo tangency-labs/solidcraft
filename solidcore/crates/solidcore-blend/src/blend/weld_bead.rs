@@ -927,7 +927,17 @@ pub fn bead_body(
             k, &mut parts, &joints, sizes, sagitta, spans, ends, &corners,
         );
     }
-    beads_together(k, &mut parts, &joints, sizes, sagitta, spans, ends, &[])
+    beads_together(
+        k,
+        &mut parts,
+        &joints,
+        sizes,
+        sagitta,
+        spans,
+        ends,
+        &[],
+        &[],
+    )
 }
 
 /// Where one bead of [`beads_among`] lies.
@@ -1202,7 +1212,7 @@ pub fn beads_among(
         corners.push(c);
     }
     if corners.is_empty() {
-        return beads_together(k, parts, joints, sizes, sagitta, spans, ends, &[]);
+        return beads_together(k, parts, joints, sizes, sagitta, spans, ends, &[], &[]);
     }
     corner_beads(k, parts, joints, sizes, sagitta, spans, ends, &corners)
 }
@@ -1328,6 +1338,7 @@ fn planar_and_foot(
             &[],
             square,
             &[],
+            &[],
         )?);
     }
     let mut body: Option<Brep> = None;
@@ -1345,7 +1356,11 @@ fn planar_and_foot(
 /// The beads along `joints` in one body, none of them meeting at a corner ([`bead_body`],
 /// [`beads_among`]);
 /// `behind` per edge the blocks a neighbour's wall cuts from it afterwards ([`WallCut`]):
-/// a toe inside one of them may leave its face, as the cut removes it.
+/// a toe inside one of them may leave its face, as the cut removes it. `past` per joint the
+/// lengths its bead is carried past its start and its end
+/// ([`crate::blend::foot_blend::FootBlend::carried_past`]), to be cut at a mitre
+/// afterwards: built past the joint, checked on it (toes and gates are the joint's own, as a
+/// wrap-around's piece is not checked either).
 ///
 /// # Errors
 ///
@@ -1360,6 +1375,7 @@ fn beads_together(
     spans: &[BeadSpan],
     ends: [BeadEnd; 2],
     behind: &[Vec<WallCut>],
+    past: &[[f64; 2]],
 ) -> Result<Brep> {
     use crate::blend::foot_blend::{close_bead_body, BeadWeld, WELD_FIT_TOLERANCE};
     let spans = if spans.is_empty() {
@@ -1431,6 +1447,15 @@ fn beads_together(
                 blend.toe_normals_clear(k, part_mut(parts, *body)?, legs, &params)?;
             }
         }
+        let (blend, params) = match past.get(i) {
+            Some(&by) if by.iter().any(|&b| b > 0.0) => {
+                // the farthest a foot stands from the root: a leg, and the arc's rise past it
+                let carried = blend.carried_past(k, by, legs[0].max(legs[1]) + sagitta.abs())?;
+                let params = span_parameters(k, &carried, &spans)?;
+                (carried, params)
+            }
+            _ => (blend, params),
+        };
         built.push((legs, blend, params));
         resolutions.push(resolution);
     }
@@ -1913,6 +1938,32 @@ impl CornerEnd {
     }
 }
 
+/// Whether bead `b` at a corner lies against the back of bead `a`'s wall (support `wa`, a
+/// plane; `ja` its floor): one of `b`'s feet runs along `a` away from the vertex, so along
+/// `a`'s wall, and `b` leaves the vertex on the wall's far side from `a`'s floor, no foot in
+/// front of it. The wall parts the two: a sheet welded on both sides, a bead on each side
+/// (T26). Read at the vertex, to the angle zero.
+///
+/// # Errors
+///
+/// Those of the feet's directions, and the defect of a wall's foot along its bead.
+fn against_back_of(a: &CornerEnd, ja: usize, wa: usize, b: &CornerEnd) -> Result<bool> {
+    if !a.planar(wa) {
+        return Ok(false);
+    }
+    let (floor, wall) = (a.toward(ja)?, a.toward(wa)?);
+    // the wall's normal, toward `a`'s floor (its front)
+    let mut n = a.away.cross(wall).unitize()?;
+    if n.dot(floor) < 0.0 {
+        n = -n;
+    }
+    let feet = [b.toward(0)?, b.toward(1)?];
+    let along = feet
+        .iter()
+        .any(|f| f.cross(a.away).length() <= EFF_ZERO_RAD && f.dot(a.away) > 0.0);
+    Ok(along && b.away.dot(n) < -EFF_ZERO_RAD && feet.iter().all(|f| f.dot(n) <= EFF_ZERO_RAD))
+}
+
 /// A failure of the bead corners that is the kernel's fault: `why` names the step and why
 /// (the docs' failure-codes §6).
 fn defect(why: &'static str) -> SolidError {
@@ -2023,15 +2074,19 @@ fn turned_gap(a: &Profile, b: &Profile) -> Option<f64> {
 /// they are (below 90° each cut at the other's wall first, its toes in the cut excused), an
 /// outside corner closed by the first bead's end section turned about the floor's normal to
 /// the second's (a wrap-around), and two edges running on smoothly, or two beads that share
-/// no face (they cross there: each runs through whole), joined as they are. What a corner
-/// needs:
+/// no face (they cross there: each runs through whole), joined as they are. With more beads
+/// at the corner (an L of sheets welded on both sides, T26) an outside pair is mitred to a
+/// sharp point instead (each bead carried past the vertex and cut to its cell), and two beads
+/// on the two sides of one wall (back to back, or one against the back of the other's wall)
+/// are joined as they are. What a corner needs:
 /// - every corner: square ends there, no spans, each edge with one end at the vertex, and two
 ///   beads that share a face share one (the floor), each with its other face (its wall);
 /// - an outside corner: two beads of the same legs on each face, the floor a plane (its
 ///   normal the turning axis), each wall's foot over the root along that normal (a wall
 ///   square to the floor where the bead meets it; the two feet's offsets together within the
 ///   weld's fit tolerance), and the first bead's end profile turned onto the second's within
-///   that tolerance, the gap bounded over the whole profile ([`turned_gap`]);
+///   that tolerance, the gap bounded over the whole profile ([`turned_gap`]); mitred, each
+///   joint straight between two planes as well;
 /// - an inside corner below 90°: both walls planes (each bead is cut in the other's plane),
 ///   each square to the floor in the same way (the cut's block is sized for a square wall),
 ///   and each bead longer than its part behind the other's wall.
@@ -2056,6 +2111,8 @@ fn corner_beads(
 ) -> Result<Brep> {
     use crate::blend::foot_blend::{normal_at, WELD_FIT_TOLERANCE};
     let mut cuts: Vec<Vec<WallCut>> = vec![Vec::new(); joints.len()];
+    // per joint, how far its bead is carried past its start and its end (a mitre)
+    let mut carried: Vec<[f64; 2]> = vec![[0.0; 2]; joints.len()];
     let mut pieces: Vec<Brep> = Vec::new();
     for c in corners {
         let refuse = || not_built_at(c.site);
@@ -2147,15 +2204,11 @@ fn corner_beads(
                 return Err(defect("a pair of a corner's beads named an end the corner does not hold, though the pairs are built from its ends"));
             };
             // Two edges running on smoothly (a tangent line and arc, or two collinear pieces)
-            // already share one square end: joined as they are, with no piece. Edges leaving
-            // the vertex the same way overlap, and are refused. Taken first: collinear pieces
-            // share both their faces, which the corner below refuses.
+            // already share one square end: joined as they are, with no piece. Taken first:
+            // collinear pieces share both their faces, which the corner below refuses.
             let sine = ea.away.cross(eb.away).length();
-            if sine <= EFF_ZERO_RAD {
-                if ea.away.dot(eb.away) < 0.0 {
-                    continue;
-                }
-                return Err(refuse());
+            if sine <= EFF_ZERO_RAD && ea.away.dot(eb.away) < 0.0 {
+                continue;
             }
             // the face both beads lie on (the floor), and each bead's other face (its wall)
             let faces_a = ea.faces();
@@ -2166,8 +2219,9 @@ fn corner_beads(
                 .collect();
             // beads that share no face cross at the vertex (lapped bars: one bead above the
             // joint, one below): each runs through whole and they are joined as they are, the
-            // overlap once (T27, decided 17 Nov)
-            if common.is_empty() {
+            // overlap once (T27, decided 17 Nov); two leaving the vertex the same way lie on
+            // each other and are refused below
+            if common.is_empty() && sine > EFF_ZERO_RAD {
                 continue;
             }
             let [face] = common[..] else {
@@ -2179,6 +2233,23 @@ fn corner_beads(
             let (wa, wb) = (1 - ja, 1 - jb);
             let (ua, ub) = (ea.toward(ja)?, eb.toward(jb)?);
             let (wa_dir, wb_dir) = (ea.toward(wa)?, eb.toward(wb)?);
+            // Two beads leaving the vertex the same way: back to back on the two sides of one
+            // wall (a sheet welded on both sides), their walls' feet along each other and their
+            // floors' feet on either side of them, joined as they are; any other pair overlaps,
+            // and is refused.
+            if sine <= EFF_ZERO_RAD {
+                let one_wall =
+                    wa_dir.cross(wb_dir).length() <= EFF_ZERO_RAD && wa_dir.dot(wb_dir) > 0.0;
+                if one_wall && wa_dir.cross(ua).dot(wa_dir.cross(ub)) < 0.0 {
+                    continue;
+                }
+                return Err(refuse());
+            }
+            // A bead against the back of the other's wall (a sheet welded on both sides): the
+            // wall parts them, joined as they are (T26)
+            if against_back_of(ea, ja, wa, eb)? || against_back_of(eb, jb, wb, ea)? {
+                continue;
+            }
             // Inside or outside, and below 90 degrees, by signs: on the floor `eb.away` leaves
             // the vertex at `sine` off `ea.away`'s line, so `eb.away . ua` is that sine, to the
             // feet's accuracy, past the angle zero (the smooth case is taken out above); at 90
@@ -2229,7 +2300,7 @@ fn corner_beads(
                 }
             } else {
                 // an outside corner: two beads of the same legs, a planar floor
-                if corner.len() != 2 || !ea.planar(ja) || !eb.planar(jb) {
+                if !ea.planar(ja) || !eb.planar(jb) {
                     return Err(refuse());
                 }
                 if legs_a.get(ja) != legs_b.get(jb) || legs_a.get(wa) != legs_b.get(wb) {
@@ -2286,7 +2357,43 @@ fn corner_beads(
                 if !turned_gap(&turned, &receiving).is_some_and(|g| g <= WELD_FIT_TOLERANCE) {
                     return Err(refuse());
                 }
-                wraps.push((a, ax, angle));
+                if corner.len() == 2 {
+                    wraps.push((a, ax, angle));
+                    continue;
+                }
+                // More beads at the corner (an L of sheets welded on both sides, Q285 C): the
+                // outside pair is mitred to a sharp point (Q04), each bead carried past the
+                // vertex on its own foot blend and kept to its cell, `(p - v).a_i >= (p - v).a_j`
+                // (`a` the beads' directions away from the vertex): a block behind the plane
+                // between the two cells is cut from each. Straight joints between planes only.
+                if !(ea.blend.straight_between_planes()? && eb.blend.straight_between_planes()?) {
+                    return Err(refuse());
+                }
+                let cos = ea.away.dot(eb.away);
+                let ats = (c.ends.get(a).map(|e| e.1), c.ends.get(b).map(|e| e.1));
+                let (Some(at_a), Some(at_b)) = ats else {
+                    return Err(defect("a pair of a corner's beads had no end in the corner's list, though the pairs are built from it"));
+                };
+                for (me, at_start, mine, other, legs) in
+                    [(ia, at_a, ea, eb, legs_a), (ib, at_b, eb, ea, legs_b)]
+                {
+                    // a point of the section `lead` at most from the root, carried `s` past the
+                    // vertex, is in the cell where `s (1 - cos) <= q . a_j`, and `q . a_j` is at
+                    // most `lead sqrt(1 - cos^2)` (`q` square to `a_i`): carried twice that far,
+                    // and the block reaches every point carried, `carry + lead` from the vertex
+                    let lead = legs[0].max(legs[1]) + sagitta.abs();
+                    let carry = 2.0 * lead * ((1.0 + cos) / (1.0 - cos)).sqrt();
+                    let n = (other.away - mine.away).unitize()?;
+                    if let Some(c) = cuts.get_mut(me) {
+                        c.push(WallCut::new(vertex, n, 2.0 * (carry + lead))?);
+                    }
+                    if let Some(end) = carried
+                        .get_mut(me)
+                        .and_then(|by| by.get_mut(usize::from(!at_start)))
+                    {
+                        *end = end.max(carry);
+                    }
+                }
             }
         }
         // the outside corners' pieces: the first bead's end section turned to the second's
@@ -2334,6 +2441,7 @@ fn corner_beads(
             &[],
             ends,
             &[],
+            &[],
         )?)
     };
     // each bead at a corner alone, cut at the walls it runs into, then all joined
@@ -2342,6 +2450,7 @@ fn corner_beads(
             continue;
         }
         let mine = cuts.get(i).cloned().unwrap_or_default();
+        let by = carried.get(i).copied().unwrap_or_default();
         let mut bead = beads_together(
             k,
             parts,
@@ -2351,6 +2460,7 @@ fn corner_beads(
             &[],
             ends,
             core::slice::from_ref(&mine),
+            core::slice::from_ref(&by),
         )?;
         for cut in &mine {
             let block = wall_block(k, cut)?;

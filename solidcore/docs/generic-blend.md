@@ -479,7 +479,7 @@ are the whole edge's; the cut is the face's trim). Spans or a shaped end at the 
 with both ends there, a third bead or different legs round an outside corner, a floor that is not
 a plane there, a wall off square to the floor (round an outside corner, or in an inside one
 below 90 degrees), walls that are not planes below 90 degrees, two beads that share both faces
-without running on and a bead wholly behind the other's wall are refused, naming the vertex.
+without running on, two that share no face and leave the vertex the same way, and a bead wholly behind the other's wall are refused, naming the vertex.
 
 **Refusals.** Every refusal is typed, with a size that builds where one is proved:
 

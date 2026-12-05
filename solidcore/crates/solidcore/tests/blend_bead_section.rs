@@ -55,6 +55,7 @@ use solidcore::topology::brep::p1 as bp1;
 use solidcore::topology::brep::p10::TopologyEnv;
 use solidcore::topology::brep::p2::ArenaNotifyState;
 use solidcore::topology::brep::p7::copy_faces;
+use solidcore::topology::brep::sheet::turn_over_sheet;
 use solidcore::topology::brep_data_write::FromBrepEnv;
 use solidcore::topology::edge;
 use solidcore::topology::topology::NotifyRecords;
@@ -5583,7 +5584,7 @@ fn a_bead_on_an_l_of_sheets_builds_in_its_corner_with_either_face_first() {
             ],
         );
         if turned {
-            solidcore::topology::brep::sheet::turn_over_sheet(&k, &mut b).unwrap();
+            turn_over_sheet(&k, &mut b).unwrap();
         }
         let joint = pick(&k, &b, [0.0, 0.0, LENGTH / 2.0]);
         let faces = edge::faces(&b, joint, None).unwrap();
@@ -6258,6 +6259,111 @@ mod among {
             (moved_box.max(), want_box.max()),
         ] {
             assert!(a.distance(b) <= 1e-6, "{a:?} against {b:?}");
+        }
+    }
+
+    /// The L of sheets (`y = 0` for `x` in [-25, 0], `x = 0` for `y` in [0, 25], 30 high) standing
+    /// on the plate, and the same sheet turned over: a part per side, so a joint names the side
+    /// its bead lies on by the part its sheet face is of.
+    fn l_of_sheets(k: &mut Kernel) -> Vec<Brep> {
+        let curves = [
+            Curve::from(
+                create_line_segment(Point3::new(-25.0, 0.0, 0.0), Point3::new(0.0, 0.0, 0.0))
+                    .unwrap(),
+            ),
+            Curve::from(
+                create_line_segment(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 25.0, 0.0))
+                    .unwrap(),
+            ),
+        ];
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let sheet = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), 30.0, false).unwrap();
+        let mut turned =
+            create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), 30.0, false).unwrap();
+        turn_over_sheet(k, &mut turned).unwrap();
+        vec![
+            block(k, [-40.0, -40.0, -6.0], [80.0, 80.0, 6.0]),
+            sheet,
+            turned,
+        ]
+    }
+
+    /// The four joints of the L welded on both sides, each ending at the L's corner `(0, 0, 0)`:
+    /// on each sheet face, one on each side (part 1 and part 2, the sheet and its turned copy).
+    fn l_joints(k: &Kernel, parts: &[Brep]) -> Vec<BeadJoint> {
+        let top = face_at(
+            k,
+            parts.get(PLATE).unwrap(),
+            [0.0, -40.0, 0.0],
+            [0.0, 40.0, 0.0],
+        );
+        let mut out = Vec::new();
+        for side in [1, 2] {
+            let sheet = parts.get(side).unwrap();
+            let a = face_at(k, sheet, [-12.0, 0.0, 0.0], [-12.0, 0.0, 30.0]);
+            let b = face_at(k, sheet, [0.0, 12.0, 0.0], [0.0, 12.0, 30.0]);
+            out.push(BeadJoint::Faces {
+                bodies: [side, PLATE],
+                faces: [a, top],
+                joint: line([-25.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            });
+            out.push(BeadJoint::Faces {
+                bodies: [side, PLATE],
+                faces: [b, top],
+                joint: line([0.0, 25.0, 0.0], [0.0, 0.0, 0.0]),
+            });
+        }
+        out
+    }
+
+    /// T26 (Q285 C): an L of sheets on a plate welded on both sides, four beads at the L's
+    /// corner. The inside pair is joined as it is (90 degrees); the outside pair is mitred to a
+    /// sharp point, each bead carried past the corner and cut on the plane between the two;
+    /// beads on the two sides of one sheet touch along it. Sound, every part's file unchanged,
+    /// each bead's section face keeping its definition and rebuilding from its record. Flat, the volume is the closed form
+    /// `4 W L^2 / 2`: the inside pair's overlap at the corner (`L^3 / 3`) is what the mitre adds
+    /// (each bead's part past the corner, `integral of s dA = L^3 / 6` over its section, `s`
+    /// the distance from the sheet).
+    #[test]
+    fn an_l_of_sheets_welded_on_both_sides_mitres_outside_and_joins_inside() {
+        use solidcore::surface::procedural_blend::convert::foot_blend_rebuild;
+        use solidcore::surface::procedural_blend::record::FootBlendRecord;
+        for h in [0.0, 1.0, -0.5] {
+            let mut k = kernel();
+            let mut parts = l_of_sheets(&mut k);
+            let before: Vec<Vec<u8>> = parts.iter().map(|p| smb(&k, p)).collect();
+            let joints = l_joints(&k, &parts);
+            let sizes = vec![ChamferSize::Distances([L; 2]); joints.len()];
+            let mut refs: Vec<&mut Brep> = parts.iter_mut().collect();
+            let mut body = beads_among(&mut k, &mut refs, &joints, &sizes, h, &[], SQUARE)
+                .unwrap_or_else(|e| panic!("h {h}: {e:?}"));
+            let after: Vec<Vec<u8>> = parts.iter().map(|p| smb(&k, p)).collect();
+            assert!(before == after, "h {h}: a part changed");
+            assert_sound(
+                &mut k,
+                &mut body,
+                &format!("the L welded on both sides, h {h}"),
+            );
+            let recs = records(&k, &body);
+            assert_eq!(recs.len(), 4, "h {h}: section faces with their definition");
+            // T32: each record (a mitred bead's is its carried edge; the mitre is a trim) reads
+            // back and rebuilds with the legs and the sagitta asked
+            for json in &recs {
+                let rec: FootBlendRecord = serde_json::from_str(json).unwrap();
+                let rebuilt = foot_blend_rebuild(&k, &rec).unwrap();
+                let def = rebuilt.procedural_blend().unwrap().foot_blend().unwrap();
+                assert_eq!(def.legs(), [L; 2], "h {h}");
+                assert_eq!(def.sagitta(), h, "h {h}");
+            }
+            let v = volume(&k, &mut body);
+            if h == 0.0 {
+                let want = 4.0 * 25.0 * L * L / 2.0;
+                println!("L of sheets, flat beads: volume {v}, closed form {want}");
+                assert!((v - want).abs() <= 10.0 * ACCURACY * want, "{v} {want}");
+            } else {
+                println!("L of sheets, h {h}: volume {v}");
+                assert!(v > 0.0, "h {h}");
+            }
         }
     }
 
