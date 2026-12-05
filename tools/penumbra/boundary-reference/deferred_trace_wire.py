@@ -55,3 +55,32 @@ def ingest(queue,raw,lease):
         raise TypeError("expected deferred host queue")
     r=decode(raw,lease)
     return queue.submit(r.address,r.ray,end=r.end,expected_lease=lease)
+
+
+BATCH_HEADER=struct.Struct("<4I")
+MAX_BATCH_SLOTS=65535
+
+
+def ingest_gpu_batch(queue,raw,lease,*,expected_count):
+    """Accept only the complete, zero-padded buffer from the owning submission.
+
+    expected_count must come from the submission ledger, not the readback.
+    Any producer overflow, malformed record or out-of-scope ray rejects the
+    whole batch. This function does not authenticate a raw GPU fence.
+    """
+    if not isinstance(queue,DeferredQueue):
+        raise TypeError("expected deferred host queue")
+    if type(raw) is not bytes or len(raw)<BATCH_HEADER.size:
+        raise Unresolved("invalid deferred batch readback")
+    slots,rem=divmod(len(raw)-BATCH_HEADER.size,PACKET.size)
+    if rem or not 1<=slots<=MAX_BATCH_SLOTS or type(expected_count) is not int or not 0<=expected_count<=slots:
+        raise Unresolved("invalid deferred batch layout or expected count")
+    count,refused,overflow,reserved=BATCH_HEADER.unpack_from(raw)
+    if refused or overflow or reserved or count!=expected_count:
+        raise Unresolved("incomplete or faulted deferred GPU batch")
+    take=BATCH_HEADER.size+count*PACKET.size
+    if any(memoryview(raw)[take:]):
+        raise Unresolved("nonzero unused slots in deferred readback")
+    decoded=[decode(raw[p:p+PACKET.size],lease)
+             for p in range(BATCH_HEADER.size,take,PACKET.size)]
+    return queue.submit_batch(((r.address,r.ray,r.end,None) for r in decoded),expected_lease=lease)

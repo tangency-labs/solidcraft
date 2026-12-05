@@ -4,7 +4,7 @@ import unittest
 
 from boundary import Unresolved
 from deferred_trace_queue import DeferredQueue, resolve
-from deferred_trace_wire import MAGIC, PACKET, decode, ingest
+from deferred_trace_wire import BATCH_HEADER, MAGIC, PACKET, decode, ingest, ingest_gpu_batch
 from test_deferred_trace_queue import lease
 
 
@@ -50,6 +50,25 @@ class DeferredWireTests(unittest.TestCase):
                 decode(packet(self.lease,**kw),self.lease)
         with self.assertRaisesRegex(Unresolved,"size"):
             decode(packet(self.lease)[:-1],self.lease)
+
+    def test_faulted_or_dirty_batch_admits_no_prefix(self):
+        q=DeferredQueue(self.lease,2)
+        one=packet(self.lease)
+        for raw in (BATCH_HEADER.pack(1,0,1,0)+one,
+                    BATCH_HEADER.pack(1,0,0,0)+one+one):
+            with self.assertRaises(Unresolved):
+                ingest_gpu_batch(q,raw,self.lease,expected_count=1)
+            self.assertIsNone(q.claim())
+        with self.assertRaisesRegex(Unresolved,"incomplete"):
+            ingest_gpu_batch(q,BATCH_HEADER.pack(1,0,0,0)+one+bytes(168),self.lease,expected_count=2)
+        self.assertIsNone(q.claim())
+
+    def test_duplicate_gpu_record_rejects_whole_batch(self):
+        q=DeferredQueue(self.lease,2)
+        one=packet(self.lease)
+        with self.assertRaisesRegex(Unresolved,"duplicate"):
+            ingest_gpu_batch(q,BATCH_HEADER.pack(2,0,0,0)+one+one,self.lease,expected_count=2)
+        self.assertIsNone(q.claim())
 
     def test_queue_checks_active_lease_in_addition_to_wire_stamp(self):
         q=DeferredQueue(self.lease,2)

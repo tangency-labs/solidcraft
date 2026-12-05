@@ -1,7 +1,7 @@
 """Instrument a private plain native-shader source copy; no write to renderer.
 
 Guards enumerated edges, including the 16-entry finite studio light table.
-HDR/texture/aging LUTs, host indirect and auxiliary
+GGX/texture/aging LUTs, host indirect and auxiliary
 lanes, optional guide/probe shaders and shader variants outside the
 assembled source remain unqualified. Never emits a global zero receipt.
 """
@@ -152,21 +152,58 @@ def instrument(source, lane):
     return source
 
 
+def instrument_hdr(source):
+    if len(re.findall(r"\bhdr_map\.entries\s*\[", source)) != 3:
+        raise ValueError("unrecognized HDR table access")
+    check = """    if !native_bounds_check(NATIVE_BOUNDS_HDR_GRID,native_bounds_hdr_grid(dims.x,dims.y,hdr_map.header.z,arrayLength(&hdr_map.entries))) {return REJECT;}"""
+    edges = (
+        ('    let x=min(u32(phi',
+         check.replace("REJECT","vec3<f32>(0.0)") + "\n    let x=min(u32(phi"),
+        ('    return hdr_map.entries[y*dims.x+x]',
+         """    let index=y*dims.x+x;
+    if !native_bounds_check(NATIVE_BOUNDS_HDR_ENTRY,index<hdr_map.header.z) {return vec3<f32>(0.0);}
+    return hdr_map.entries[index]"""),
+        ('    let count=hdr_map.header.z;',
+         check.replace("REJECT","HdrDraw(vec3<f32>(0.0),vec3<f32>(0.0),0.0)") + "\n    let count=hdr_map.header.z;"),
+        ('    let proposal=hdr_map.entries[first];',
+         """    if !native_bounds_check(NATIVE_BOUNDS_HDR_ENTRY,first<count) {return HdrDraw(vec3<f32>(0.0),vec3<f32>(0.0),0.0);}
+    let proposal=hdr_map.entries[first];
+    if !native_bounds_check(NATIVE_BOUNDS_HDR_ENTRY,native_bounds_hdr_pair(first,proposal.alternate,count)) {
+        return HdrDraw(vec3<f32>(0.0),vec3<f32>(0.0),0.0);
+    }"""),
+    )
+    for before, after in edges:
+        if source.count(before)!=1:
+            raise ValueError("HDR source revision differs from audited edge")
+        source=source.replace(before,after)
+    if source.count("HDR_BINDING")!=1:
+        raise ValueError("HDR binding marker drift")
+    return source.replace("HDR_BINDING","8")
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("shader_root",type=Path)
     parser.add_argument("output",type=Path)
+    parser.add_argument("--hdr",action="store_true",help="instrument real HDR-only shader at binding 8")
     a=parser.parse_args()
     lane=Path(__file__).with_name("qualify_native_bounds.wgsl").read_text()
     source=instrument((a.shader_root/"wavefront.wgsl").read_text(),lane)
     includes=("closed_carrier_forward.wgsl","smooth_interface.wgsl",
-              "rough_interface.wgsl","hdr_stub.wgsl")
+              "rough_interface.wgsl")
+    hdr=(a.shader_root/"hdr_stub.wgsl").read_text()
+    if a.hdr:
+        marker="const HDR_ENABLED: bool = false;"
+        if source.count(marker)!=1:
+            raise ValueError("HDR feature marker drift")
+        source=source.replace(marker,"const HDR_ENABLED: bool = true;")
+        hdr=instrument_hdr((a.shader_root/"hdr_environment.wgsl").read_text())
     legacy=(a.shader_root.parent/"path"/"aging.wgsl").read_text()
     shared, marker, _ = legacy.partition("fn aged_surface(")
     if not marker:
         raise ValueError("unavailable native shared aging declarations")
     with a.output.open("x") as out:
-        out.write(source+"\n"+"\n".join((a.shader_root/k).read_text() for k in includes))
+        out.write(source+"\n"+"\n".join((a.shader_root/k).read_text() for k in includes)+"\n"+hdr)
         out.write("\n"+shared+"\n"+(a.shader_root/"aging_wavefront.wgsl").read_text())
 
 

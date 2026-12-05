@@ -33,6 +33,15 @@ fn native_bounds_optical_slot(slot:u32, slot_count:u32) -> bool {
 fn native_bounds_optical_face(face:u32, prism:bool) -> bool {
     return face<select(6u,5u,prism);
 }
+const NATIVE_BOUNDS_HDR_GRID:u32 = 32768u;
+const NATIVE_BOUNDS_HDR_ENTRY:u32 = 65536u;
+fn native_bounds_hdr_grid(w:u32,h:u32,declared:u32,storage_count:u32)->bool {
+    if !native_bounds_pixels(w,h,storage_count) {return false;}
+    return declared==w*h;
+}
+fn native_bounds_hdr_pair(first:u32,alternate:u32,count:u32)->bool {
+    return first<count && alternate<count;
+}
 fn native_bounds_append_eligible(index:u32, capacity:u32) -> bool {
     return index<capacity;
 }

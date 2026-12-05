@@ -99,3 +99,16 @@ The ground window audit (2,402 samples) records at most 0.0584 mm
 displacement along the local chassis up axis and no lateral displacement.
 This is a chassis proxy, not a reconstruction of actual wheel/road patches.
 No geometry or motion change is authorized by this numerical check alone.
+
+### Swept envelope for the new rotor station
+
+Run `opus_rotor_framing.py` with the same three files to test the *new*
+mechanical station's moving pieces at every planned rotor frame. Its full
+phase envelope comes from the source ring, impeller, shaft and fastener
+dimensions; the captured stationary pedestal anchors the center and
+the saved moving bodies must also fit inside that envelope. The read-only
+native perimeter run checked all 600 frames across the three rotor-bearing
+shots. The minimum projected margin is 39.61% of the NDC half-frame,
+or 54.90% in the rotor detail. This is intentionally conservative about
+phase and includes explosion travel between samples. It does not prove
+per-pixel visibility, occlusion, or animation of the old Opus rotor.

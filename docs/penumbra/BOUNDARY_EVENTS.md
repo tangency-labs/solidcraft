@@ -1183,3 +1183,32 @@ wire bytes in this test were assembled from captured F32 lanes on the host;
 the production WGSL producer and continuation resubmission are not wired.
 The 155 boundary tests include cancellation, in-flight worker release,
 duplicate delivery, out-of-budget retry and expiry.
+
+### GPU producer and guarded result return
+
+An isolated WGSL producer now emits the same 168-byte exterior ray record
+directly into a capacity-bounded buffer. The host checks a complete batch
+and atomically admits all or none under the immutable tile lease. A partial
+or stale batch, a malformed record, and a duplicate address cannot leave
+a prefix ready to shade. Software Vulkan and RX 9070 XT both exercised
+normal records, 16 requests against a five-slot capacity, malformed values,
+and changed/duplicate job ownership.
+
+The isolated GPU return gate compares the full pending key before
+claiming a ready slot: job/tile scope, scene and camera digests, sampled
+address, request nonce and retry attempt. A valid exact hit may claim the
+waiting cell once; mismatched, duplicate, non-hit and malformed responses
+do not modify the pending ray. Positive and negative cases passed on Radeon
+and software Vulkan. Production still has to attach these stages to a
+single trusted wavefront submission, implement medium/source authority
+for non-exterior rays, and continue the real intersection/shading
+scheduler. Marking a microprobe slot ready is not native image shading or
+a qualified Opus tile.
+
+A separate end-to-end **microprobe** used the actual retained Opus V
+geometry: 54 captured deferred rays and 32 newly perturbed directions.
+Radeon wrote all 86 exterior wire records. The CPU resolved them against
+the certified BVH and returned decisions in reverse order. Radeon marked
+exactly the 55 valid hits ready in their original slots and left all 31
+refused rays unarmed. This is a true shader/host/shader handoff, but it
+stops before regular wavefront shading, film accumulation and export.

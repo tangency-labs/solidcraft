@@ -303,3 +303,41 @@ cannot publish into a later camera/tile, and budget exhaustion is a retry
 rather than a miss. Native GPU emission, authenticated same-submission
 readbacks and resuming wavefront shading remain open. No project, release,
 film or default renderer change follows from this host-side pass.
+
+### GPU deferred handoff and independent qualification update
+
+- **Verified for the isolated pipeline:** bounded GPU wire emission, exact
+  host fallback, atomic batch ingestion, and protected GPU ready-slot
+  return. Faulted/duplicate/stale cases cannot arm a slot. The live
+  production wavefront and full 8K gate remain open.
+- **Continuations:** the CPU bridge rejects a queue ticket if its source
+  digest, stored interval, exact context or endpoint changes. Adjacent
+  positive faces and unresolved coincident owners are not consumed as old
+  zero events.
+- **Native guard scope:** HDR-enabled WGSL lookup and alias table addresses
+  now have private check coverage in Naga and software Vulkan. The real HDR
+  table probe exercised 17 guard domains; HDR/texture combinations plus
+  native correlated receipts and a full Opus scene remain pending.
+- **Optical color:** the synthetic C/d/F aperture fixture catches swapping
+  detector colors even when total energy is unchanged, and verifies
+  tile-invariant band ownership. This supplements but does not replace
+  actual rotor caustics or full-spectrum rendering.
+- **Workspace:** a stored-shot preset gate preserves the author's clean
+  saved settings and keeps advanced quality changes in a detached transient
+  request. It cannot reset framing, replace another job, or silently strip
+  denoise. Native UI/save/reopen qualification is separate.
+- **Opus:** the new mechanical rotor's conservative swept bounds fit 600
+  planned frames, including the exploded range. The smallest checked margin
+  is 39.61% of the NDC half-frame. This isn't original-rotor coverage or
+  pixel visibility.
+- **Aging:** the read-only compatibility oracle verifies that stable
+  occurrence/feature identities survive ordinal reorder or rename and
+  refuses removed, duplicated or replaced targets. These are simulated
+  inventory round trips, not native cold-reopen evidence.
+
+This review passed 162 boundary tests, 32 Workspace tests, five categorical
+color tests, two rotor swept-framing tests and five aging binding tests.
+On the real retained Opus geometry the Radeon/CPU/Radeon microprobe
+validated 86 deferred requests: 55 exact hits returned to their original
+GPU slots, and 31 refusals did not become ready. Actual wavefront
+resumption and all-region native qualification remain pending.

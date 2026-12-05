@@ -2,7 +2,7 @@
 from pathlib import Path
 import unittest
 
-from instrument_qualify_native_bounds import instrument
+from instrument_qualify_native_bounds import instrument, instrument_hdr
 
 HERE=Path(__file__).parent
 NATIVE=HERE.parents[2]/"crates"/"gpu"/"src"/"wavefront"/"wavefront.wgsl"
@@ -32,6 +32,17 @@ class Instrument(unittest.TestCase):
         self.assertEqual(text.count("native_bounds_check(NATIVE_BOUNDS_OPTICAL_SLOT,"),7)
         self.assertEqual(text.count("native_bounds_check(NATIVE_BOUNDS_OPTICAL_FACE,"),2)
         self.assertNotIn("fn no_global_bounds_errors",text)
+
+    def test_real_hdr_shape_and_address_order(self):
+        src=NATIVE.with_name("hdr_environment.wgsl").read_text()
+        text=instrument_hdr(src)
+        self.assertIn("@binding(8)",text)
+        self.assertEqual(text.count("NATIVE_BOUNDS_HDR_GRID"),2)
+        self.assertLess(text.index("proposal.alternate,count"),text.index("entries[i]"))
+        with self.assertRaises(ValueError):
+            instrument_hdr(src+"\nfn new_index(){let cell=hdr_map.entries[0u];}\n")
+        with self.assertRaises(ValueError):
+            instrument_hdr(src.replace("entries[first]","entries[first+1u]"))
 
     def test_drift_or_occupied_binding_refuses(self):
         for changed in [

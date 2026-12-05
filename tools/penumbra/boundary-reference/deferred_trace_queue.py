@@ -7,6 +7,7 @@ Results can never enter a different tile, sample, bounce, or scene capture.
 from dataclasses import dataclass
 from fractions import Fraction as Q
 import hashlib
+from itertools import islice
 from threading import Lock
 
 from boundary import Ray, Unresolved
@@ -126,34 +127,46 @@ class DeferredQueue:
         self._retired=set()
 
     def submit(self,address,ray,*,end=None,source=None,expected_lease=None):
-        if not isinstance(address,Address) or not isinstance(ray,Ray):
-            raise TypeError("expected a sampled address and exact ray")
-        cut=None if end is None else Q(end)
-        if cut is not None and cut<=0:
-            raise ValueError("finite endpoint must be positive")
+        request,=self.submit_batch(((address,ray,end,source),),expected_lease=expected_lease)
+        return request
+
+    def submit_batch(self,items,*,expected_lease=None):
+        """Validate all rays before admitting any, under the active lease lock."""
+        specs=tuple(islice(iter(items),self._capacity+1))
+        if len(specs)>self._capacity:
+            raise CandidateBudgetExceeded("deferred batch exceeds capacity; no requests accepted")
         with self._lock:
             lease=self._lease
             if lease is None:
                 raise Unresolved("deferred queue is canceled")
             if expected_lease is not None and lease is not expected_lease:
                 raise Unresolved("decoded ray belongs to a stale scene lease")
-            x,y,w,h=lease.window
-            if not (x<=address.x<x+w and y<=address.y<y+h and
-                    address.sample<lease.samples and address.bounce<lease.depth):
-                raise Unresolved("ray is outside the active tile/sample/bounce scope")
-            if source is not None and (not isinstance(source,Continuation) or source.ray!=ray or
-                                      source.revision!=lease.bvh.revision):
-                raise Unresolved("stale or different transported source")
-            if address in self._ready or address in self._active or address in self._completed:
-                raise Unresolved("duplicate deferred sampled ray")
             pending=len(self._ready)+len(self._active)
-            if pending+len(self._completed)>=self._history_limit:
+            addresses=set()
+            staged=[]
+            x,y,w,h=lease.window
+            for address,ray,end,source in specs:
+                if not isinstance(address,Address) or not isinstance(ray,Ray):
+                    raise TypeError("expected a sampled address and exact ray")
+                cut=None if end is None else Q(end)
+                if cut is not None and cut<=0:
+                    raise ValueError("finite endpoint must be positive")
+                if not (x<=address.x<x+w and y<=address.y<y+h and
+                        address.sample<lease.samples and address.bounce<lease.depth):
+                    raise Unresolved("ray is outside the active tile/sample/bounce scope")
+                if source is not None and (not isinstance(source,Continuation) or source.ray!=ray or
+                                          source.revision!=lease.bvh.revision):
+                    raise Unresolved("stale or different transported source")
+                if address in addresses or address in self._ready or address in self._active or address in self._completed:
+                    raise Unresolved("duplicate deferred sampled ray")
+                addresses.add(address)
+                staged.append(Request(lease,address,ray,cut,source))
+            if pending+len(self._completed)+len(staged)>self._history_limit:
                 raise CandidateBudgetExceeded("completed-address ledger full; rotate before accepting new work")
-            if pending+len(self._retired)>=self._capacity:
+            if pending+len(self._retired)+len(staged)>self._capacity:
                 raise CandidateBudgetExceeded("deferred queue full; no request accepted")
-            request=Request(lease,address,ray,cut,source)
-            self._ready[address]=(request,0)
-            return request
+            self._ready.update((r.address,(r,0)) for r in staged)
+            return tuple(staged)
 
     def claim(self):
         with self._lock:
