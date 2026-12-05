@@ -103,7 +103,7 @@ pub use corner_tail::{
 pub use fold::{Bent, Fold, fold};
 pub use holes::{Circle, note_beside, same_circle};
 pub use layout::{crossings, curve_through, develop};
-pub use meet::{overlap_across, shared_edge_ways, zone_middle, zones_cross};
+pub use meet::{overlap_across, rip_gap_limit, shared_edge_ways, zone_middle, zones_cross};
 pub use perforation::{HoleBend, HoleRefusal, cut_holes, flat_hole_masses, hole_masses};
 pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
 pub use solidcraft_math::{Rigid2, Rigid3};

@@ -1376,8 +1376,9 @@ fn measure(s: &Session, cmd: &str, body: &str, face: Option<Vec3>, skip: &[Vec3]
 /// The rule `name` made from body `body` for Recognize (#6748), added to the design's rules: the
 /// body's own thickness, and the inside radius most of its modelled bends have (of two as many,
 /// the smaller; the active rule's where none is modelled), each read to 1e-9 mm as the body's
-/// thickness is. Its K-factor, reliefs and gaps are the active rule's: a folded body shows none of
-/// them. A name taken already is refused.
+/// thickness is, and the gap its flanges stand apart at a corner where that is less than the active
+/// rule's (a wider gap would cut them back). Its K-factor and reliefs are the active rule's: a
+/// folded body shows none of them. A name taken already is refused.
 fn rule_from_body(s: &mut Session, cmd: &str, name: &str, body: &str, face: Option<FacePick>, skip: &[FacePick]) -> Result<String> {
     if s.doc.sheet.rules.iter().any(|r| r.name == name) || name == SheetRule::steel().name {
         return Err(bad(cmd, format!("there is a sheet metal rule `{name}` already: pass it as `rule`, or name the new one otherwise")));
@@ -1395,6 +1396,13 @@ fn rule_from_body(s: &mut Session, cmd: &str, name: &str, body: &str, face: Opti
     rule.thickness = format!("{} mm", m.thickness);
     if let Some(r) = common {
         rule.bend_radius = format!("{r} mm");
+    }
+    // The gap the body's flanges stand apart at a corner, where that is less than the active
+    // rule's: a gap wider cuts them back (#24293).
+    let (vals, _) = s.doc.param_values();
+    let own_gap = s.model.state().body(body).and_then(|mb| s.doc.recognized_gap(&vals, &rule, mb, face.map(|f| f.0), &skip));
+    if let Some(g) = own_gap {
+        rule.gap = format!("{} mm", (g * 1e9).round() / 1e9);
     }
     let doc = s.doc_mut();
     if doc.sheet.rules.len() >= 1000 {
