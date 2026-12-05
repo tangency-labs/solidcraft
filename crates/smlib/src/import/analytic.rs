@@ -123,11 +123,14 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
     // The circle from the arc's widest span, not from the face's range: three points on a
     // face a small part of a turn round (6 mm of a 3000 mm radius) put the centre off the
     // circle's plane and the radius off by 1e-8 mm, which SMLib does not take back as a cylinder.
-    let (center, radius, normal) = circle(&arc, widest_span(arc_knots, first.len())?, arc_range)?;
+    let single = widest_span(arc_knots, first.len())?;
+    let fit = circle(&arc, single, arc_range);
     let z = d.normalized()?;
-    if normal.cross(z).len() > 1e-9 {
-        return None;
-    }
+    let aligned = |(_, _, normal): &(Vec3, f64, Vec3)| normal.cross(z).len() <= 1e-9;
+    let (center, radius, _) = solidcore_ops::curve_fit::refine_circle(arc_knots, first, single, arc_range, fit.map(|(c, r, n)| (arr(c), r, arr(n))))
+        .map(|(c, r, n)| (Vec3::new(c[0], c[1], c[2]), r, Vec3::new(n[0], n[1], n[2])))
+        .filter(aligned)
+        .or_else(|| fit.filter(aligned))?;
     let x = (arc.point(arc_range[0])? - center).normalized()?;
     let y = z.cross(x);
     // The arc's angles from x, unwrapped along its range one knot span at a time: a span of a
@@ -649,4 +652,28 @@ fn turn_over(brep: &mut b::Brep, face: usize) -> R<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wider_fit_off_the_extrusion_axis_preserves_the_aligned_fit() {
+        let a = 0.0005_f64;
+        let tilt = 1.5e-9_f64;
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        // The trim lies on a short, tilted circle, split once by a simple knot. Its
+        // continuation is a quarter circle in the plane normal to the extrusion.
+        let on = |t: f64, w| [100.0 * t.sin() * tilt.cos(), 100.0 * t.cos(), 100.0 * t.sin() * tilt.sin(), w];
+        let mid = |a: [f64; 4], b: [f64; 4]| std::array::from_fn(|i| 0.5 * (a[i] + b[i]));
+        let p0 = on(a, 1.0);
+        let p1 = on(a / 2.0, (a / 2.0).cos());
+        let p2 = [0.0, 100.0, 0.0, 1.0];
+        let knots = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.75, 1.75, 1.75];
+        let row = [p0, mid(p0, p1), mid(p1, p2), p2, [-100.0 * h, 100.0 * h, 0.0, h], [-100.0, 0.0, 0.0, 1.0]];
+        let net: Vec<_> = row.into_iter().map(|p @ [x, y, z, w]| vec![p, [x, y, z + w, w]]).collect();
+        let (surface, _) = extruded_circle(&knots, &[0.0, 0.0, 1.0, 1.0], &net, [[0.0, 1.0]; 2], 1e-7).unwrap();
+        assert!(matches!(surface, b::Surface::Cylinder { radius, .. } if (radius - 100.0).abs() < 1e-10));
+    }
 }

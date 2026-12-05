@@ -60,6 +60,48 @@ fn root(parent: &mut [usize], mut i: usize) -> usize {
 }
 
 impl Assembly<'_> {
+    /// How far before the start of face `fi`'s box `e` its turned frame's seam goes: half the
+    /// turn its sweep leaves, so the seam lies in its gap. Where the face starts at none of its
+    /// vertices, its box starts where an edge goes furthest back round the axis between its ends,
+    /// and a seam there touches that edge: the pcurve fitted along it, its control points past
+    /// the seam, put the face's loop a turn beyond its form. On a whole closed turn (four
+    /// quarters), a seam through its start vertex can stay within a coarse tolerance of the edge
+    /// leaving it (SmFace test 31). `None` where it starts at a vertex on fewer quarters, or
+    /// leaves no room.
+    fn seam_room(&self, fi: usize, e: [[f64; 2]; 2]) -> Option<f64> {
+        let face = self.faces.get(fi)?;
+        let room = TAU - (e[0][1] - e[0][0]);
+        // A whole turn (to a rounding) has its seam on an edge of its own.
+        if !(room > 1e-9 * TAU) {
+            return None;
+        }
+        if quarters_turned(&face.surface, e, e[0][0], self.tol) == Some(4) {
+            return Some(0.5 * room);
+        }
+        let eval = crate::kernel::SurfaceEval::new(&face.surface).ok()?;
+        let mut vertices = Vec::new();
+        for l in &face.loops {
+            match l {
+                Bound::Edges(es) => {
+                    for (ei, _) in es {
+                        vertices.extend(self.edges.get(*ei as usize)?.vertices);
+                    }
+                }
+                Bound::Vertex(v) => vertices.push(*v),
+            }
+        }
+        // A vertex is where its edges end to within its tolerance, on either side of it.
+        let at_start = vertices.iter().any(|v| {
+            self.vertices.get(*v as usize).is_some_and(|x| {
+                let p = Vec3::from(x.point);
+                eval.project(p, None, f64::INFINITY)
+                    .and_then(|[_, v]| eval.point([e[0][0], v]))
+                    .is_some_and(|q| q.dist(p) <= 2.0 * x.tolerance.max(self.tol))
+            })
+        });
+        (!at_start).then_some(0.5 * room)
+    }
+
     /// Measure every round face's box on its label, and turn the frames of the faces whose
     /// forms would run past one turn, with the faces their circle edges join them to, so that
     /// each starts on a quarter line; a torus face whose tube would, its tube start too. Returns
@@ -245,7 +287,17 @@ impl Assembly<'_> {
                 |all: bool| members.iter().filter(move |(fi, _, _)| all || spilling(fi)).filter_map(|(_, sign, e)| e.map(|e| sign * e[0][0]));
             let ends = members.iter().filter_map(|(_, sign, e)| e.map(|e| sign * e[0][1]));
             let turns: Vec<(usize, f64)> = match starts(false).chain(starts(true)).chain(ends).find(|phi| fits(*phi)) {
-                Some(phi) => members.iter().map(|(fi, sign, _)| (*fi, sign * phi)).collect(),
+                Some(phi) => {
+                    let phi = members
+                        .iter()
+                        .filter(|(_, sign, e)| e.is_some_and(|e| sign * e[0][0] == phi))
+                        .find_map(|(fi, sign, e)| {
+                            let back = phi - sign * self.seam_room(*fi, (*e)?)?;
+                            fits(back).then_some(back)
+                        })
+                        .unwrap_or(phi);
+                    members.iter().map(|(fi, sign, _)| (*fi, sign * phi)).collect()
+                }
                 // No one turn fits them all: two whole turns whose seams are not a whole number
                 // of quarters apart (a ball's two halves, each with its seam from a different
                 // vertex to its pole). Each spilling face is turned on its own to start on a
@@ -259,7 +311,8 @@ impl Assembly<'_> {
                     .filter_map(|(fi, _, e)| {
                         let (f, e) = (self.faces.get(*fi)?, (*e)?);
                         let fits_alone = |angle: &f64| quarters_turned(&f.surface, e, *angle, self.tol).is_some_and(|q| q <= 4);
-                        [e[0][0], e[0][1]].into_iter().find(fits_alone).map(|angle| (*fi, angle))
+                        let back = self.seam_room(*fi, e).map(|room| e[0][0] - room);
+                        back.into_iter().chain([e[0][0], e[0][1]]).find(fits_alone).map(|angle| (*fi, angle))
                     })
                     .collect(),
             };

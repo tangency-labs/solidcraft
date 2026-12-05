@@ -1,0 +1,26 @@
+{
+  "en": {
+    "sketch.dimension_added_driven_text": "A text is placed by its start point, not by dimensions, so this one was added as a driven (reference) dimension. To move the text, use Edit Text: its position also takes parameters"
+  },
+  "de": {
+    "sketch.dimension_added_driven_text": "Ein Text wird über seinen Startpunkt platziert, nicht über Maße, daher wurde dieses Maß als abhängiges Maß (Referenzmaß) hinzugefügt. Zum Verschieben des Texts „Text bearbeiten“ verwenden: Seine Position nimmt auch Parameter an"
+  },
+  "pt-BR": {
+    "sketch.dimension_added_driven_text": "Um texto é posicionado pelo seu ponto inicial, não por cotas, então esta foi adicionada como cota dirigida (de referência). Para mover o texto, use Editar texto: a posição também aceita parâmetros"
+  },
+  "ar": {
+    "sketch.dimension_added_driven_text": "يُوضع النص بنقطة بدايته وليس بالأبعاد، لذا أُضيف هذا البُعد بُعدًا مُشتقًا (مرجعيًا). لتحريك النص استخدم تعديل النص: يقبل موضعه المعاملات أيضًا"
+  },
+  "he": {
+    "sketch.dimension_added_driven_text": "טקסט ממוקם לפי נקודת ההתחלה שלו ולא לפי מידות, ולכן מידה זו נוספה כמידה מונעת (מידת ייחוס). כדי להזיז את הטקסט, השתמשו בעריכת טקסט: המיקום שלו מקבל גם פרמטרים"
+  },
+  "ja": {
+    "sketch.dimension_added_driven_text": "テキストは寸法ではなく開始点で配置されるため、この寸法は従動寸法（参照寸法）として追加しました。テキストを移動するには「テキストを編集」を使用してください。位置にはパラメータも使えます"
+  },
+  "vi": {
+    "sketch.dimension_added_driven_text": "Văn bản được đặt theo điểm bắt đầu, không theo kích thước, nên kích thước này được thêm vào dưới dạng kích thước tham chiếu. Để di chuyển văn bản, hãy dùng Chỉnh sửa văn bản: vị trí của nó cũng nhận tham số"
+  },
+  "zh": {
+    "sketch.dimension_added_driven_text": "文字由其起点定位，而不是由尺寸定位，因此该尺寸已添加为被驱动（参考）尺寸。要移动文字，请使用“编辑文字”：其位置也可以使用参数"
+  }
+}

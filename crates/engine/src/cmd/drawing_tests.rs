@@ -578,6 +578,42 @@ fn an_unknown_key_is_refused_and_changes_nothing() {
     assert_eq!(s.undo.len(), steps + 1, "one undo step");
 }
 
+/// A drawing writes its lengths as decimals unless told to use fractional inches. `drawing.set`
+/// switches it, with the fraction kept when only the format is named again, and refuses what it
+/// can't round to, with nothing changed. The format is in what `drawing.inspect` reads.
+#[test]
+fn a_drawing_chooses_decimal_or_fractional_inches() {
+    use solidcraft_doc::drawing::length_format::LengthFormat;
+    let mut s = design();
+    run(&mut s, "drawing.create", json!({"name": "Plate", "template": "iso-a4-part", "units": "in"}));
+    assert_eq!(open_one(&s).length_format, LengthFormat::Decimal);
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["length_format"], json!("decimal"));
+    let fraction = |s: &Session| open_one(s).length_format;
+    run(&mut s, "drawing.set", json!({"length_format": "fractional_inch"}));
+    assert_eq!(fraction(&s), LengthFormat::FractionalInch { denominator: 16 }, "16 unless told");
+    run(&mut s, "drawing.set", json!({"fraction_denominator": 64}));
+    assert_eq!(fraction(&s), LengthFormat::FractionalInch { denominator: 64 }, "the fraction alone changes a fractional drawing");
+    run(&mut s, "drawing.set", json!({"length_format": "fractional_inch"}));
+    assert_eq!(fraction(&s), LengthFormat::FractionalInch { denominator: 64 }, "named again, it keeps its fraction");
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["length_format"], json!({"fractional_inch": {"denominator": 64}}));
+    let (steps, before) = (s.undo.len(), open_one(&s));
+    for (p, why) in [
+        (json!({"fraction_denominator": 12}), "1/2, 1/4"),
+        (json!({"fraction_denominator": 128}), "1/2, 1/4"),
+        (json!({"length_format": "fractional_inch", "fraction_denominator": 0}), "1/2, 1/4"),
+        (json!({"length_format": "decimal", "fraction_denominator": 8}), "goes with"),
+        (json!({"length_format": "thirds"}), "decimal or fractional_inch"),
+    ] {
+        let e = refused(&mut s, "drawing.set", p.clone());
+        assert!(e.contains(why), "{p}: {e}");
+        assert!(Arc::ptr_eq(&open_one(&s), &before) && s.undo.len() == steps, "{p}: nothing changed");
+    }
+    run(&mut s, "drawing.set", json!({"length_format": "decimal"}));
+    assert_eq!(fraction(&s), LengthFormat::Decimal);
+    let e = refused(&mut s, "drawing.set", json!({"fraction_denominator": 8}));
+    assert!(e.contains("needs length_format fractional_inch"), "{e}");
+}
+
 /// The model's commands run with a drawing open or not, and the drawing's only while one is:
 /// running a command and listing it say so. A model step taken with the drawing open is the
 /// model's (undo in the drawing leaves it), and the drawing stays open.
@@ -707,6 +743,43 @@ fn a_drawings_line_group_is_set_as_one_undo_step_and_saved() {
         assert!(refused(&mut s, "drawing.set", json!({"line_group": bad})).ends_with(LINE_GROUP_REFUSED), "{bad}");
     }
     assert_eq!(run(&mut design(), "drawing.create", json!({"line_group": "1.4"}))["line_group"], "1.4");
+}
+
+/// A drawing chooses whether its views draw tangent edges: hide when nothing chooses, so an older
+/// drawing draws as before. `drawing.set` changes it as one undo step and every view that doesn't
+/// choose follows it; a view's own choice wins. A template keeps it, so every drawing made from the
+/// template gets it, and the design saves it.
+#[test]
+fn a_drawings_tangent_edges_reach_its_views_and_its_templates() {
+    let folder = Folder::new("drawing-tangent-edges");
+    let (mut s, [front, top, _]) = crate::cmd::drawing_view::tests::three_views();
+    let edges = |s: &mut Session, view: u64| run(s, "drawing.view.inspect", json!({"view": ids::encode(view)}))["settings"]["tangent_edges"].clone();
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["tangent_edges"], "hide");
+    assert_eq!((&edges(&mut s, front)["value"], &edges(&mut s, front)["from"]), (&json!("hide"), &json!("default")));
+
+    let steps = s.undo.len();
+    assert_eq!(run(&mut s, "drawing.set", json!({"tangent_edges": "show"}))["tangent_edges"], "show");
+    assert_eq!(s.undo.len(), steps + 1);
+    assert_eq!((&edges(&mut s, front)["value"], &edges(&mut s, front)["from"]), (&json!("show"), &json!("drawing")));
+    // A view that chooses keeps its choice.
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(top), "set": {"tangent_edges": "hide"}}));
+    assert_eq!((&edges(&mut s, top)["value"], &edges(&mut s, top)["from"]), (&json!("hide"), &json!("this")));
+
+    let path = folder.path("shop-a3.scdwg");
+    run(&mut s, "drawing.template.save", json!({"path": path}));
+    run(&mut s, "file.save", json!({"path": folder.path("block.solidcraft")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("block.solidcraft")}));
+    assert_eq!(opened.doc.drawings[0].tangent_edges, Some(solidcraft_doc::drawing_view::TangentEdges::Show));
+    let mut fresh = design();
+    assert_eq!(run(&mut fresh, "drawing.create", json!({"template": path}))["tangent_edges"], "show", "the template's choice");
+    assert_eq!(run(&mut design(), "drawing.create", json!({"tangent_edges": "show"}))["tangent_edges"], "show");
+    assert_eq!(run(&mut design(), "drawing.create", json!({}))["tangent_edges"], "hide", "the built-ins hide them");
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["tangent_edges"], "hide");
+    assert!(refused(&mut s, "drawing.set", json!({"tangent_edges": "thin"})).contains("thin"));
 }
 
 const LINE_GROUP_REFUSED: &str = "`line_group` must be one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2";
@@ -2189,6 +2262,7 @@ fn sheet_fill_profiles_refuse_equation_metadata_without_disabling_sketch_inspect
         curve: record.sketch.curves[0].id.clone(),
         x: None,
         y: "x".into(),
+        z: None,
         start: "0".into(),
         end: "1".into(),
         variable_unit: solidcraft_sketch::VariableUnit::Number,

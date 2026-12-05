@@ -19,7 +19,7 @@ use crate::geom::certified::next_up;
 use crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::Vec3;
-use crate::heal::gap::Gap;
+use crate::heal::gap::{Gap, VertexEdgeGap, VertexFaceGap};
 use crate::heal::stitch::bounds;
 use crate::kernel::Kernel;
 use crate::math::{Point3, UNDEF_DOUBLE};
@@ -31,7 +31,7 @@ use crate::topology::brep::validation::{
     edge_tube_reaches_trimmed, vertex_ball_reaches, GROWTH_PAST_RATIO,
 };
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::{edge, vertex, vertexuse, Brep, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, vertex, vertexuse, Brep, EdgeId, FaceId, VertexId, VertexuseId};
 
 const OP: &str = "heal::bad_gaps";
 
@@ -629,6 +629,99 @@ fn try_heal_edge(
     }
 }
 
+/// The gap parameters the vertex check uses, shared by widening a tolerance to
+/// cover a defect and tightening an over-wide tolerance to proved bounds.
+struct VertexGaps {
+    missing_curve: bool,
+    edges: Vec<(VertexuseId, VertexEdgeGap)>,
+    faces: Vec<(VertexuseId, VertexFaceGap)>,
+}
+
+impl VertexGaps {
+    fn read(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<Self> {
+        let mut gaps = Self {
+            missing_curve: false,
+            edges: Vec::new(),
+            faces: Vec::new(),
+        };
+        for vu in vertex::vertexuses(b, v)? {
+            if let Some(g) = vertexuse::vertex_edge_gap(k, b, vu, true)? {
+                gaps.edges.push((vu, g));
+            } else if vertexuse::is_edge_vertexuse(b, vu)? {
+                gaps.missing_curve = true;
+            }
+            if let Some(g) = vertexuse::vertex_face_gap(k, b, vu, true)? {
+                gaps.faces.push((vu, g));
+            }
+        }
+        Ok(gaps)
+    }
+
+    fn exceeds(&self, distance: f64) -> bool {
+        self.edges
+            .iter()
+            .map(|(_, g)| g.gap_3d)
+            .chain(self.faces.iter().map(|(_, g)| g.gap_3d))
+            .any(|g| !g.is_finite() || g > distance)
+    }
+
+    fn bound(
+        self,
+        k: &Kernel,
+        b: &Brep,
+        v: VertexId,
+    ) -> Result<std::result::Result<f64, GapRefusal>> {
+        let v_pt = b.vertex(v)?.point;
+        let mut certified_max = 0.0_f64;
+
+        for (vu, g) in self.edges {
+            if g.edge_t == UNDEF_DOUBLE || !g.edge_t.is_finite() {
+                return Ok(Err(GapRefusal::MissingGeometry));
+            }
+            let Some(eu) = vertexuse::edgeuse(b, vu)? else {
+                return Ok(Err(GapRefusal::MissingGeometry));
+            };
+            let Some(e) = eu1::edge(b, eu)? else {
+                return Ok(Err(GapRefusal::MissingGeometry));
+            };
+            let Some(curve) = b.edge(e)?.curve.as_ref() else {
+                return Ok(Err(GapRefusal::MissingGeometry));
+            };
+            let bound = match bounds::point_at_curve(v_pt, curve, g.edge_t) {
+                Ok(d) => d,
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                Err(_) => {
+                    return Ok(Err(GapRefusal::UncertifiedCurve));
+                }
+            };
+            if !bound.is_finite() {
+                return Ok(Err(GapRefusal::UncertifiedCurve));
+            }
+            certified_max = certified_max.max(bound);
+        }
+
+        for (vu, g) in self.faces {
+            if g.face_uv == Point2::UNDEF || !g.face_uv.x.is_finite() || !g.face_uv.y.is_finite() {
+                return Ok(Err(GapRefusal::MissingGeometry));
+            }
+            let Some(eu) = vertexuse::edgeuse(b, vu)? else {
+                return Ok(Err(GapRefusal::MissingGeometry));
+            };
+            let Some(f) = eu1::face(b, eu)? else {
+                return Ok(Err(GapRefusal::MissingGeometry));
+            };
+            let Some(bound) = point_face_gap_bound(k, b, f, v_pt, g.face_uv)? else {
+                return Ok(Err(GapRefusal::UncertifiedSurface));
+            };
+            if !bound.is_finite() {
+                return Ok(Err(GapRefusal::UncertifiedSurface));
+            }
+            certified_max = certified_max.max(bound);
+        }
+        Ok(Ok(certified_max))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_heal_vertex(
     k: &Kernel,
@@ -646,87 +739,17 @@ fn try_heal_vertex(
         max_inc_e_tol = max_inc_e_tol.max(b.edge(e)?.tolerance);
     }
 
-    let vus = vertex::vertexuses(b, v)?;
-    let mut edge_gaps = Vec::new();
-    let mut face_gaps = Vec::new();
-    let mut needs_cover = cur_tol < max_inc_e_tol;
-
-    for vu in vus {
-        if let Some(g) = vertexuse::vertex_edge_gap(k, b, vu, true)? {
-            if !g.gap_3d.is_finite() || g.gap_3d > cur_tol / 2.0 {
-                needs_cover = true;
-            }
-            edge_gaps.push((vu, g));
-        }
-        if let Some(g) = vertexuse::vertex_face_gap(k, b, vu, true)? {
-            if !g.gap_3d.is_finite() || g.gap_3d > cur_tol / 2.0 {
-                needs_cover = true;
-            }
-            face_gaps.push((vu, g));
-        }
-    }
-    if !needs_cover {
+    let gaps = VertexGaps::read(k, b, v)?;
+    if !(cur_tol < max_inc_e_tol || gaps.exceeds(cur_tol / 2.0)) {
         return Ok(());
     }
-
-    let v_pt = b.vertex(v)?.point;
-    let mut certified_max = 0.0_f64;
-
-    for (vu, g) in edge_gaps {
-        if g.edge_t == UNDEF_DOUBLE || !g.edge_t.is_finite() {
-            refused_vertices.push((v, GapRefusal::MissingGeometry));
+    let certified_max = match gaps.bound(k, b, v)? {
+        Ok(bound) => bound,
+        Err(why) => {
+            refused_vertices.push((v, why));
             return Ok(());
         }
-        let Some(eu) = vertexuse::edgeuse(b, vu)? else {
-            refused_vertices.push((v, GapRefusal::MissingGeometry));
-            return Ok(());
-        };
-        let Some(e) = eu1::edge(b, eu)? else {
-            refused_vertices.push((v, GapRefusal::MissingGeometry));
-            return Ok(());
-        };
-        let Some(curve) = b.edge(e)?.curve.as_ref() else {
-            refused_vertices.push((v, GapRefusal::MissingGeometry));
-            return Ok(());
-        };
-        let bound = match bounds::point_at_curve(v_pt, curve, g.edge_t) {
-            Ok(d) => d,
-            Err(err) if err.is_unported_or_cancelled() => return Err(err),
-            Err(_) => {
-                refused_vertices.push((v, GapRefusal::UncertifiedCurve));
-                return Ok(());
-            }
-        };
-        if !bound.is_finite() {
-            refused_vertices.push((v, GapRefusal::UncertifiedCurve));
-            return Ok(());
-        }
-        certified_max = certified_max.max(bound);
-    }
-
-    for (vu, g) in face_gaps {
-        if g.face_uv == Point2::UNDEF || !g.face_uv.x.is_finite() || !g.face_uv.y.is_finite() {
-            refused_vertices.push((v, GapRefusal::MissingGeometry));
-            return Ok(());
-        }
-        let Some(eu) = vertexuse::edgeuse(b, vu)? else {
-            refused_vertices.push((v, GapRefusal::MissingGeometry));
-            return Ok(());
-        };
-        let Some(f) = eu1::face(b, eu)? else {
-            refused_vertices.push((v, GapRefusal::MissingGeometry));
-            return Ok(());
-        };
-        let Some(bound) = point_face_gap_bound(k, b, f, v_pt, g.face_uv)? else {
-            refused_vertices.push((v, GapRefusal::UncertifiedSurface));
-            return Ok(());
-        };
-        if !bound.is_finite() {
-            refused_vertices.push((v, GapRefusal::UncertifiedSurface));
-            return Ok(());
-        }
-        certified_max = certified_max.max(bound);
-    }
+    };
 
     if certified_max > max_gap {
         refused_vertices.push((
@@ -785,6 +808,127 @@ fn try_heal_vertex(
             Err(err)
         }
     }
+}
+
+/// A smaller vertex tolerance must still cover the trim ends on all incident
+/// edges, including edges whose own tolerance was already inside the limit.
+fn trim_ends_within(k: &Kernel, b: &Brep, v: VertexId, width: f64) -> Result<bool> {
+    let point = b.vertex(v)?.point;
+    for e in vertex::edges(b, v, None)? {
+        let (start, end) = edge::start_end_vertices(b, e)?;
+        let reach = (Ivl::from(width) + Ivl::from(b.edge(e)?.tolerance)).lo;
+        for &eu in &b.edge(e)?.edgeuses {
+            if !eu1::is_loop_edgeuse(b, eu)? {
+                continue;
+            }
+            let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 else {
+                return Ok(false);
+            };
+            // Each shared trim is proved on the face of the use which stores it.
+            if b.edgeuse(eu)?.uv_trim_curve.is_none() {
+                continue;
+            }
+            let Some(f) = eu1::face(b, eu)? else {
+                return Ok(false);
+            };
+            let Some(surface) = b.face(f)?.surface.as_ref() else {
+                return Ok(false);
+            };
+            let active = b.edge(e)?.interval;
+            let domain = trim.natural_interval();
+            for (here, t, active_t) in [
+                (start, domain.min(), active.min()),
+                (end, domain.max(), active.max()),
+            ] {
+                if here != Some(v) {
+                    continue;
+                }
+                // A pcurve runs on the edge's interval but its spline may extend past it.
+                for t in std::iter::once(t).chain((active_t != t).then_some(active_t)) {
+                    match crate::surface::surface::exact_pieces::point_at_trim(
+                        k, point, surface, trim, t,
+                    ) {
+                        Ok(d) if d.is_finite() && d <= reach => {}
+                        Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                        _ => return Ok(false),
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Remove the importer's margins only from widths the check refuses. The edge's
+/// tube covers both the distance to each surface and the distance to every trim;
+/// at each end, the vertex bounds the two incident curve ends' separation by
+/// twice its largest gap. All curves, trims, surfaces and points stay in place.
+pub(super) fn tighten_wide_tolerances(k: &Kernel, b: &mut Brep) -> Result<(usize, usize)> {
+    let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
+    let mut ends = BTreeMap::new();
+    let mut tightened_edges = 0;
+    for e in b.edge_list().to_vec() {
+        let width = b.edge(e)?.tolerance;
+        if !width.is_finite() || width < limit {
+            continue;
+        }
+        k.check_cancelled(OP)?;
+        let Some(gap) = super::heal_data::p2::certified_edge_face_gap(k, b, e, limit / 100.0)?
+        else {
+            continue;
+        };
+        // A mated pair can store its common trim on either use.
+        let mut all_trimmed = true;
+        for &eu in &b.edge(e)?.edgeuses {
+            if eu1::is_loop_edgeuse(b, eu)? && eu1::uv_trim_curve(b, eu)?.0.is_none() {
+                all_trimmed = false;
+            }
+        }
+        if !all_trimmed {
+            continue;
+        }
+        let Some(trim_gap) = crate::query::api_queries::edge_trim_gap_bound(k, b, e, limit)? else {
+            continue;
+        };
+        let mut needed = b.tolerance().max(gap).max(trim_gap);
+        for f in edge::faces(b, e, None)? {
+            needed = needed.max(b.face(f)?.tolerance);
+        }
+        let vertices = edge::vertices(b, e, None)?;
+        let mut proved = Vec::new();
+        for &v in vertices.iter().flatten() {
+            let gaps = VertexGaps::read(k, b, v)?;
+            if gaps.missing_curve {
+                continue;
+            }
+            if let Ok(bound) = gaps.bound(k, b, v)? {
+                // Both curve ends at this vertex lie within bound of its point.
+                needed = needed.max((Ivl::from(2.0) * Ivl::from(bound)).hi);
+                proved.push((v, bound));
+            }
+        }
+        if !vertices.is_empty() && proved.len() == vertices.len() && needed < limit {
+            edge::set_tolerance(b, e, needed, false, false)?;
+            ends.extend(proved);
+            tightened_edges += 1;
+        }
+    }
+    let mut tightened_vertices = 0;
+    for (v, gap) in ends {
+        let width = b.vertex(v)?.tolerance;
+        if !width.is_finite() || width < limit {
+            continue;
+        }
+        let mut needed = b.tolerance().max((Ivl::from(2.0) * Ivl::from(gap)).hi);
+        for e in vertex::edges(b, v, None)? {
+            needed = needed.max(b.edge(e)?.tolerance);
+        }
+        if needed < limit && trim_ends_within(k, b, v, needed)? {
+            vertex::set_tolerance(b, v, needed, false, false)?;
+            tightened_vertices += 1;
+        }
+    }
+    Ok((tightened_edges, tightened_vertices))
 }
 
 /// Repairs `SmBrep::Test #0–#4 Bad Gap` defects on `b` up to `max_gap` by:

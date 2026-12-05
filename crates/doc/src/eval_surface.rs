@@ -240,6 +240,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 if refined_form && !b.body.is_surface() {
                     return Err(DocError::Invalid("Thicken requires an open refined Form surface".into()));
                 }
+                if !b.body.is_mesh() && !b.is_surface() {
+                    return Err(DocError::Invalid(format!(
+                        "`{n}` is a solid, not a surface body: use Shell for a hollow solid, or Unstitch it into surfaces first"
+                    )));
+                }
                 let source = b.traced();
                 let planar = saved_for(form_planar_walls, index);
                 let halves = saved_for(form_half_walls, index);
@@ -1340,7 +1345,7 @@ fn loop_patch(ss: &SolvedSketch, curves: &[String]) -> Result<kernel::Body> {
 /// A network curve resolved in the feature's frame, owning what it is built from.
 enum NetSource {
     Sketch(solidcore_record::Plane, Vec<Seg2>),
-    Points(Vec<Vec3>),
+    Path(kernel::PointPath),
     Edges(kernel::Body, Vec<Vec3>),
     Point(Vec3),
 }
@@ -1386,7 +1391,7 @@ fn network_sources(
             // 3D sketch curves are followed through their points; planar ones exactly.
             let mapped = path_in_frame(doc, raw, f.component)?;
             match path_points(&curves_in(mapped.as_ref(), &c.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))? {
-                Some(path) => NetSource::Points(path.points()),
+                Some(path) => NetSource::Path(path),
                 None => {
                     let ss = sketch_in_feature_frame(doc, raw, f.component)?;
                     let mut chains = curve_chains(&ss, &c.curves)?.into_iter();
@@ -1414,7 +1419,7 @@ fn network_curves(sources: &[Resolved]) -> Vec<kernel::BoundaryCurve<'_>> {
             label: label.clone(),
             source: match src {
                 NetSource::Sketch(plane, segs) => kernel::CurveSource::Sketch { plane: *plane, segs: segs.clone() },
-                NetSource::Points(pts) => kernel::CurveSource::Points(pts.clone()),
+                NetSource::Path(path) => kernel::CurveSource::Path(path),
                 NetSource::Edges(body, at) => kernel::CurveSource::Edges { body, at: at.clone() },
                 NetSource::Point(p) => kernel::CurveSource::Point(*p),
             },

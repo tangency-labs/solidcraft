@@ -2105,8 +2105,9 @@ pub fn loft_paired_points(
 /// [`match_loft_sections`] for sections whose pieces of one drawn curve are one curve for the
 /// loft (the kernel's `sweep::loft_sections::match_loft_section_runs`): `joins[s][i]` says that
 /// segment `i` of section `s` comes from the drawn curve of the segment before it (segment 0 from
-/// that of the last). A vertex inside such a run without a corner pairs with nothing and only
-/// cuts the other sections; a section that is one smooth run starts at its point nearest the
+/// that of the last). A vertex inside such a run without a corner pairs with no feature: it
+/// pairs with such a vertex of the other section between the same features, or cuts it where it
+/// has fewer; a section that is one smooth run starts at its point nearest the
 /// start of the section before it. Every section comes back started at a feature, with the
 /// matched `joins` saying which segments go on the run of the one before. No `joins`: as
 /// [`match_loft_sections`].
