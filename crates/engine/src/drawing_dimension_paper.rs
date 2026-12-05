@@ -62,7 +62,9 @@ pub struct ViewShape<'a> {
     pub boundary: Option<Aabb2>,
     /// Its lines, as the view draws them: the solid ones are its visible outline.
     pub lines: Option<&'a Group>,
-    /// The boxes of the other views on its sheet, on paper from this view's centre (not turned).
+    /// The boxes of the other views on its sheet, and round its paper, on paper from this view's centre
+    /// (not turned): what a set moved off its place keeps off, so it never lands over another view or
+    /// off the paper.
     pub neighbours: &'a [Aabb2],
 }
 
@@ -550,10 +552,11 @@ fn baseline(
 /// ([`spread_along`]); the leader of one that moved runs straight to [`JOG_MM`] short of the line, then
 /// on a slant to its number.
 ///
-/// A set drawn so over another view of its sheet (`outline`'s neighbours) goes where it keeps off them
-/// all: the same distance out on the other side, else nearer its own outline, a [`SET_STEP_MM`] at a
-/// time down to [`NEAREST_SET_MM`], on its side and then on the other. Where none does, it stays where
-/// it was, and Check Drawing lists it over the view it overlaps.
+/// A set drawn so over another view of its sheet or off its paper (`outline`'s neighbours) goes where it
+/// keeps off them all: the same distance out on the other side, else nearer its own outline, a
+/// [`SET_STEP_MM`] at a time down to [`NEAREST_SET_MM`], on its side and then on the other. Where none
+/// does, it stays where it was, and Check Drawing lists it over the view it overlaps or off the paper:
+/// a move never takes it off the paper.
 fn ordinate(
     points: &[Vec2],
     direction: LinearDirection,
