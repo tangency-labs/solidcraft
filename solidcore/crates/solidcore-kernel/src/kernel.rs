@@ -183,6 +183,13 @@ pub struct Caches {
     /// their domains. A [`Cell`] so that test can set it through the `&Kernel` it takes.
     /// Crate-private: not a kernel option.
     pub(crate) refit_raising_trims: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#26422): whether a UV trim built now on an edge
+    /// looser than `topology::edgeuse::p3`'s `LOOSE_EDGE` that would raise the edge is fitted
+    /// again, tighter, as in a cover test ([`Self::refit_raising_trims`]). Set while a boolean
+    /// runs ([`Kernel::with_loose_trim_refit`]), which refits the trims of the edges it splits:
+    /// each refit of a loose edge's trim at the edge's own tolerance raised it again. Elsewhere
+    /// a trim is fitted once, as before. A [`Cell`] as [`Self::refit_raising_trims`].
+    pub(crate) refit_loose_trims: Cell<bool>,
     /// Not upstream (#23441): whether two faces on one cone, torus or surface of revolution
     /// with a planar generator cover each other past their own sweeps
     /// (`surface::surface::p3::sweep_turn_window`): a face of the same surface beyond the
@@ -212,6 +219,7 @@ impl Default for Caches {
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
+            refit_loose_trims: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
         }
@@ -226,6 +234,7 @@ impl Caches {
             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
             hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
+            refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             ..Self::default()
@@ -1897,6 +1906,8 @@ impl Kernel {
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 trim_move_bounds: Arc::clone(&k.caches.trim_move_bounds),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
+                // (a boolean's workers build trims as the boolean does)
+                refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
                 ..Caches::default()
             },
             context: context.metadata_copy(),
@@ -2032,6 +2043,17 @@ impl Kernel {
         self.caches.prove_lazy_trim_raise = false;
         let out = f(self);
         self.caches.prove_lazy_trim_raise = proved;
+        out
+    }
+
+    /// Runs `f` as a boolean runs, with a UV trim built on an edge looser than
+    /// `topology::edgeuse::p3`'s `LOOSE_EDGE` that would raise the edge fitted again, tighter
+    /// ([`Caches::refit_loose_trims`]), then restores the previous mode, whether `f` returns a
+    /// value or an error (tangency-labs/solidcraft#26422).
+    pub fn with_loose_trim_refit<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.refit_loose_trims.replace(true);
+        let out = f(self);
+        self.caches.refit_loose_trims.set(held);
         out
     }
 

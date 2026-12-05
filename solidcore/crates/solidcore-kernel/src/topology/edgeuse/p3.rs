@@ -196,8 +196,9 @@ const REFIT_SHARE: f64 = 1e-3;
 const REFIT_GAIN: f64 = 0.99;
 
 /// Not upstream: the edge tolerance above which a trim that would raise its edge is fitted
-/// again outside a cover test ([`refit_raising_trim`]), ten times the zone tolerance
-/// ([`crate::geom::tol::ZONE_TOL_3D`]): an imported part's loose edges, not the kernel's own.
+/// again in a boolean, outside a cover test ([`refit_raising_trim`]), ten times the zone
+/// tolerance ([`crate::geom::tol::ZONE_TOL_3D`]): an imported part's loose edges, not the
+/// kernel's own.
 const LOOSE_EDGE: f64 = 1e-4;
 
 /// What `SmSurface::DropCurve` produced.
@@ -2210,7 +2211,9 @@ pub fn get_or_create_uv_trim_curve(
 /// instead of 5.0e-5.
 ///
 /// It runs while a boolean's cleanup tests two faces for a cover that grows no tolerance
-/// (`Caches::refit_raising_trims`), and on an edge whose tolerance is above [`LOOSE_EDGE`].
+/// (`Caches::refit_raising_trims`), and while a boolean runs on an edge whose tolerance is
+/// above [`LOOSE_EDGE`] (`Caches::refit_loose_trims`; tangency-labs/solidcraft#26422): a
+/// trim built outside a boolean (a read, a transform, an offset) is fitted once, as before.
 /// Fitted at the edge's own tolerance, a trim lies up to that tolerance from the edge, and
 /// `SetUVTrimCurve` raises the edge to twice its distance: each further trim of a loose edge,
 /// fitted at the raised tolerance, raised it again. In a union over a 5.6e-3 wide rounding of
@@ -2224,7 +2227,8 @@ pub fn get_or_create_uv_trim_curve(
 /// it fits once. The refit leaves the edge and its vertices at the tolerances they had (a drop
 /// at a larger tolerance raises them); the caller raises them for the trim kept. A refit that
 /// trims the edge (its drop does not take the edge's start, as on a 0.08 loose edge starting
-/// past its patch's side) is refused and the edge's interval put back.
+/// past its patch's side) is refused, and the edge's interval and its other trims, which the
+/// drop trims with it, put back.
 ///
 /// # Errors
 ///
@@ -2243,7 +2247,8 @@ fn refit_raising_trim(
     let Some(e) = edge(b, eu)? else {
         return Ok(created);
     };
-    if !k.caches.refit_raising_trims.get() && b.edge(e)?.tolerance <= LOOSE_EDGE {
+    let loose = k.caches.refit_loose_trims.get() && b.edge(e)?.tolerance > LOOSE_EDGE;
+    if !k.caches.refit_raising_trims.get() && !loose {
         return Ok(created);
     }
     if b.edge(e)?.tolerance >= 2.0 * created.max_dist_to_surf {
@@ -2257,6 +2262,16 @@ fn refit_raising_trim(
     }
     let edge_tol = b.edge(e)?.tolerance;
     let interval = crate::topology::edge::interval(b, e)?;
+    // the other uses' trims as they are: a drop that shortens the edge trims them too
+    // (`trim_other_uv_curves`), and they are put back with the edge's interval
+    let mut others = Vec::new();
+    for x in crate::topology::edge::edgeuses(b, e, None, None)? {
+        if x != eu {
+            if let Some(c) = b.edgeuse(x)?.uv_trim_curve.as_ref() {
+                others.push((x, c.clone()));
+            }
+        }
+    }
     let tight = ignored(create_uv_trim_curve_fitted(
         k,
         b,
@@ -2269,10 +2284,14 @@ fn refit_raising_trim(
     for (v, t) in held {
         crate::topology::vertex::set_tolerance(b, v, t, false, false)?;
     }
-    // (a drop that does not take the edge's start trims the edge to the pieces it takes:
-    // `created` is for the whole edge, so the refit's trim is refused and the edge kept whole)
+    // (a drop that does not take the edge's start trims the edge, and the edge's other trims,
+    // to the pieces it takes: `created` is for the whole edge, so the refit's trim is refused
+    // and the edge and its other trims kept whole)
     if crate::topology::edge::interval(b, e)? != interval {
         crate::topology::edge::set_interval(b, e, &interval)?;
+        for (x, c) in others {
+            b.edgeuse_mut(x)?.uv_trim_curve = Some(c);
+        }
         return Ok(created);
     }
     let Some(tight) = tight else {

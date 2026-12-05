@@ -399,7 +399,8 @@ pub fn certified_hausdorff(a: &Curve, ia: [f64; 2], b: &Curve, ib: [f64; 2]) -> 
 ///
 /// Those of [`certified_hausdorff`] for `b`: `InvalidInput` for a rational, 2D or unclamped
 /// curve, numbers not finite, an interval reversed, of no length or not inside `b`'s
-/// domain; `BoundOverflows` for a bound past the largest number.
+/// domain, and for a curve broken at an interior knot (of multiplicity above its degree);
+/// `BoundOverflows` for a bound past the largest number.
 pub fn certified_segment_hausdorff(
     seg: [Vec3; 2],
     seg_err: f64,
@@ -407,6 +408,7 @@ pub fn certified_segment_hausdorff(
     ib: [f64; 2],
 ) -> Result<f64> {
     check(b, OP_SEGMENT)?;
+    unbroken(b, OP_SEGMENT)?;
     let [lo, hi] = ib;
     let inside = lo.is_finite()
         && hi.is_finite()
@@ -503,14 +505,17 @@ pub fn certified_segment_hausdorff(
 /// # Errors
 ///
 /// `InvalidInput` for a rational, 2D or unclamped curve, numbers not finite, or an interval
-/// reversed, of no length or not inside its curve's domain, and for curves whose first cuts
-/// project out of order (a projection later is only not used: its pair is kept whole);
+/// reversed, of no length or not inside its curve's domain, for a curve broken at an interior
+/// knot (of multiplicity above its degree), and for curves whose first cuts project out of
+/// order (a projection later is only not used: its pair is kept whole);
 /// `BoundOverflows` for a bound past the largest number; those of the evaluation.
 pub fn certified_chain_hausdorff(a: &Curve, ia: [f64; 2], b: &Curve, ib: [f64; 2]) -> Result<f64> {
     const FIRST: u32 = 8;
     let op = OP_CHAIN;
     check(a, op)?;
     check(b, op)?;
+    unbroken(a, op)?;
+    unbroken(b, op)?;
     let inside = |c: &Curve, [lo, hi]: [f64; 2]| {
         lo.is_finite()
             && hi.is_finite()
@@ -663,6 +668,10 @@ pub fn unweighted(c: &Curve) -> Result<(Curve, f64)> {
             "a weight not positive or not finite",
         ));
     }
+    // (the 2D marker is a z value: divided by a weight it would no longer be recognised)
+    if c.cpts().iter().any(|p| p.z == NOZ) {
+        return Err(SolidError::invalid_input(op, "a 2D curve"));
+    }
     let points = c
         .cpts()
         .iter()
@@ -804,6 +813,28 @@ fn check(c: &Curve, op: &'static str) -> Result<()> {
     let last = knots.len().checked_sub(p + 1);
     if p == 0 || !flat(knots.get(..=p)) || !flat(last.and_then(|s| knots.get(s..))) {
         return Err(SolidError::invalid_input(op, "knots not clamped"));
+    }
+    Ok(())
+}
+
+/// Refuses a curve broken at an interior knot: one of multiplicity above the degree, where the
+/// pieces either side need not meet (`KnotVector::validate`'s rule). The segment and chain
+/// bounds compare only the outer ends of the pieces in an interval, so they take the curve to
+/// be connected through it: a gap between two pieces would go uncounted.
+fn unbroken(c: &Curve, op: &'static str) -> Result<()> {
+    let p = c.degree();
+    let knots = c.knots();
+    let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
+        return Ok(());
+    };
+    let broken = knots
+        .chunk_by(|x, y| x == y)
+        .any(|run| run.first().is_some_and(|&k| first < k && k < last) && run.len() > p);
+    if broken {
+        return Err(SolidError::invalid_input(
+            op,
+            "an interior knot of multiplicity above the degree (a curve in pieces that need not meet)",
+        ));
     }
     Ok(())
 }
@@ -1190,6 +1221,37 @@ mod tests {
             certified_distance(&c, &rational),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+
+    /// A line in two pieces that do not meet, x 0 to 4 and 6 to 10, joined at a knot of
+    /// multiplicity above the degree: its outer ends are the segment's and every control point
+    /// lies on it, but the segment's middle (5, 0, 0) is 1 from the curve. Both bounds that
+    /// compare only the outer ends of the pieces refuse it; a 2D rational curve is refused
+    /// before its weights are divided out, which would hide the 2D marker.
+    #[test]
+    fn a_curve_in_pieces_that_do_not_meet_or_a_2d_rational_one_is_refused() {
+        let pw = [0.0, 4.0, 6.0, 10.0]
+            .iter()
+            .map(|&x| CPoint::from_point(Vec3::new(x, 0.0, 0.0)))
+            .collect();
+        let broken = Curve::new(pw, 1, vec![0.0, 0.0, 0.5, 0.5, 1.0, 1.0]).unwrap();
+        let seg = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)];
+        let e = certified_segment_hausdorff(seg, 0.0, &broken, [0.0, 1.0]).unwrap_err();
+        assert!(matches!(e, SolidError::InvalidInput { .. }), "{e}");
+        let line = spline(&[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], 1);
+        let e = certified_chain_hausdorff(&line, [0.0, 1.0], &broken, [0.0, 1.0]).unwrap_err();
+        assert!(matches!(e, SolidError::InvalidInput { .. }), "{e}");
+        // the same line in one piece is within rounding of the segment
+        let whole = spline(&[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [10.0, 0.0, 0.0]], 1);
+        let d = certified_segment_hausdorff(seg, 0.0, &whole, [0.0, 1.0]).unwrap();
+        assert!(d < 1e-12, "{d}");
+        let flat = WAVE
+            .iter()
+            .map(|&[x, y, _]| CPoint::new(2.0 * x, 2.0 * y, NOZ, 2.0))
+            .collect();
+        let flat = Curve::new(flat, 3, clamped_uniform(6, 3).unwrap()).unwrap();
+        let e = unweighted(&flat).unwrap_err();
+        assert!(matches!(e, SolidError::InvalidInput { .. }), "{e}");
     }
 
     /// `WAVE` with the weights `w`, each point `(w x, w y, w z, w)`.
