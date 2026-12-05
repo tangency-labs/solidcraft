@@ -1182,6 +1182,45 @@ fn dimension_tool_dimensions_where_a_countersink_meets_its_bore() {
     assert!((number(&read["value"]) - 15.0).abs() < 1e-6, "{read}");
 }
 
+/// #26625, from #25975: the end of a variable fillet, seen face on. An 80×40×30 box whose top front
+/// edge is filleted 5 at the left end, 5 halfway and 3 at the right end, in a 1:1 right view centred
+/// at (140, 180), puts model (y, z) on paper at (120 + y, 165 + z). The R3 end is drawn as short
+/// lines that keep to its ball's circle, centre (3, 27), only within 0.00064, so the stroke is no
+/// circle on paper and the pointer shades it as a curve. The engine measures its radius all the
+/// same, so a click picks it as round, about that centre, and places R3.00.
+#[test]
+fn dimension_tool_dimensions_the_end_of_a_variable_fillet() {
+    use crate::drawing_workspace::dimension::{Shape, hovered_shape, picked_shapes};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let fillet =
+        json!({"edges": [[40, 0, 30]], "type": "variable", "radius": 5, "mid": [[0.5, 5]], "radius2": 3, "start": [0, 0, 30], "body": "Box"});
+    h.app.run("solid.fillet", fillet).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "right", "scale": "1:1", "position_mm": [140, 180]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    // The middle of the R3 end: (3 - 3 / sqrt 2, 27 + 3 / sqrt 2) in the model.
+    let (x, y) = (120.0_f32 + 3.0 - 2.12132, 165.0_f32 + 27.0 + 2.12132);
+    let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+    h.step(&json!({"move": [paper.left() + paper.width() * x / 420.0, paper.bottom() - paper.height() * y / 297.0]})).unwrap();
+    h.frames(2);
+    assert_eq!(hovered_shape(&h.app), Some(Shape::Other), "no circle on paper");
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, x, y);
+    let picked = picked_shapes(&h.app);
+    assert!(matches!(picked[..], [Shape::Round(c)] if c.dist(Vec2::new(123.0, 192.0)) < 0.01), "{picked:?}");
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before.len(), "the engine was asked, nothing added");
+    click_paper(&mut h, 105.0, 210.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
+    assert_eq!(read["text"], "R3.00", "{read}");
+}
+
 /// #21034: in an isometric view the same curve is no circle on paper, and the engine measures
 /// neither a length nor a size for it. The tool says so and picks nothing, rather than sending a
 /// dimension the engine refuses. The curve is found there as the stroke drawn for the edge the
