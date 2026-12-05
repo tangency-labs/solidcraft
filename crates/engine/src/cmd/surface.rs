@@ -2639,11 +2639,7 @@ mod tests {
             run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 40}));
             run(s, "sketch.finish", json!({}));
             run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Hex"}));
-            run(
-                s,
-                "sketch.line",
-                json!({"points": [[50, 0], [45, r0], [35, r0], [30, 0], [35, -r0], [45, -r0]], "closed": true}),
-            );
+            run(s, "sketch.line", json!({"points": [[50, 0], [45, r0], [35, r0], [30, 0], [35, -r0], [45, -r0]], "closed": true}));
             run(s, "sketch.finish", json!({}));
             run(s, "surface.sweep", json!({"sketch": "Hex", "curves": ["l1", "l2", "l3", "l4", "l5", "l6"], "path_sketch": "Path", "path": ["c1"]}));
         };

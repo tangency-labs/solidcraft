@@ -98,11 +98,7 @@ pub fn orient_closed_sheet_outward(k: &mut Kernel, b: &Brep) -> Result<Option<(B
 
 /// Replaces any implicit offset surfaces on `brep` with certified B-spline nets, preserving
 /// `brep`'s own attributes.
-fn replace_implicit_offsets_simple(
-    k: &mut Kernel,
-    brep: &mut Brep,
-    tolerance: f64,
-) -> Result<()> {
+fn replace_implicit_offsets_simple(k: &mut Kernel, brep: &mut Brep, tolerance: f64) -> Result<()> {
     let saved_key = brep.key();
     brep.set_key(attributes::result_key(EntityRef::Brep(BrepId::from_index(0))).key);
     let mut records = attributes::simple_records(brep);
@@ -186,11 +182,9 @@ pub fn thicken_closed_symmetric(k: &mut Kernel, work: &Brep, half: f64) -> Resul
     let mut work_in = work.clone_standing_for_self_keeping_definitions()?;
     let mut inner = offset_brep_simple(k, &mut work_in, inner_opts)?;
     if bp1::num_faces(&inner) == 0 {
-        return Err(Failure::new(
-            OP,
-            OffsetFailure::ShellLeavesNoCavity { distance: -half },
-        )
-        .into_error());
+        return Err(
+            Failure::new(OP, OffsetFailure::ShellLeavesNoCavity { distance: -half }).into_error(),
+        );
     }
     if !brep_is_manifold_solid(&inner)? {
         return Err(Failure::new(

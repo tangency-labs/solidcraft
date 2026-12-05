@@ -3850,12 +3850,7 @@ mod tests {
         };
 
         // 1. Sphere sheet (R = 10, revolved semicircle full turn): +2, -2, symmetric 2 (±1).
-        let semi = vec![Seg2::Arc {
-            center: Vec2::new(0.0, 0.0),
-            radius: 10.0,
-            start: -std::f64::consts::FRAC_PI_2,
-            sweep: PI,
-        }];
+        let semi = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: PI }];
         let sphere_sheet = revolve_sheet(&Plane::XZ, &[semi], Vec2::ZERO, Vec2::new(0.0, 1.0), 0.0, 2.0 * PI).unwrap();
         assert_eq!(sphere_sheet.open_edge_count().unwrap(), 0);
         let sphere_v = |r: f64| (4.0 / 3.0) * PI * r * r * r;
@@ -3912,22 +3907,11 @@ mod tests {
         //    swept round a circle of radius 40 on XY.
         //    Exact inradius r0 = 5 * sqrt(3). By Pappus, V(r) = 2*pi*40 * 2*sqrt(3)*r^2 = 160*sqrt(3)*pi*r^2.
         let r0 = 5.0 * 3.0_f64.sqrt();
-        let hex_pts = [
-            Vec2::new(50.0, 0.0),
-            Vec2::new(45.0, r0),
-            Vec2::new(35.0, r0),
-            Vec2::new(30.0, 0.0),
-            Vec2::new(35.0, -r0),
-            Vec2::new(45.0, -r0),
-        ];
+        let hex_pts =
+            [Vec2::new(50.0, 0.0), Vec2::new(45.0, r0), Vec2::new(35.0, r0), Vec2::new(30.0, 0.0), Vec2::new(35.0, -r0), Vec2::new(45.0, -r0)];
         let hex_segs: Vec<Seg2> = (0..6).map(|i| Seg2::Line { a: hex_pts[i], b: hex_pts[(i + 1) % 6] }).collect();
         let hex_plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
-        let path = [crate::PathSeg::Arc {
-            a: Vec3::new(40.0, 0.0, 0.0),
-            center: Vec3::ZERO,
-            axis: Vec3::Z,
-            angle: 2.0 * PI,
-        }];
+        let path = [crate::PathSeg::Arc { a: Vec3::new(40.0, 0.0, 0.0), center: Vec3::ZERO, axis: Vec3::Z, angle: 2.0 * PI }];
         let hex_torus = sweep_sheet(&hex_plane, &[hex_segs.clone()], &path).unwrap();
         assert_eq!(hex_torus.face_count(), 6);
         assert_eq!(hex_torus.open_edge_count().unwrap(), 0);

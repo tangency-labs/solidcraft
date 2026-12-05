@@ -9856,15 +9856,38 @@ fn closed_sheet_thickens_into_two_shell_hollow_solid() {
     all_fixes();
 
     let check_hollow = |b: &Body, want_v: f64, want_a: f64, label: &str| {
-        assert!(b.is_manifold_solid().unwrap(), "{label}: not manifold solid");
+        assert!(
+            b.is_manifold_solid().unwrap(),
+            "{label}: not manifold solid"
+        );
         let (rec, _) = b.to_record().unwrap();
-        assert_eq!(rec.shells.len(), 2, "{label}: expected 2 shells, got {}", rec.shells.len());
-        assert_eq!(rec.regions.len(), 3, "{label}: expected infinite + solid + void");
-        assert!(!rec.regions[1].void && rec.regions[2].void, "{label}: {:?}", rec.regions);
-        assert!(rel(volume(b), want_v) < 1e-9, "{label}: V {} vs {want_v}", volume(b));
+        assert_eq!(
+            rec.shells.len(),
+            2,
+            "{label}: expected 2 shells, got {}",
+            rec.shells.len()
+        );
+        assert_eq!(
+            rec.regions.len(),
+            3,
+            "{label}: expected infinite + solid + void"
+        );
+        assert!(
+            !rec.regions[1].void && rec.regions[2].void,
+            "{label}: {:?}",
+            rec.regions
+        );
+        assert!(
+            rel(volume(b), want_v) < 1e-9,
+            "{label}: V {} vs {want_v}",
+            volume(b)
+        );
         let area = b.area(1e-10).unwrap();
         assert!(rel(area, want_a) < 1e-9, "{label}: A {area} vs {want_a}");
-        assert!(b.check(crate::CheckLevel::All).unwrap().is_valid(), "{label}: check failed");
+        assert!(
+            b.check(crate::CheckLevel::All).unwrap().is_valid(),
+            "{label}: check failed"
+        );
     };
 
     // Sphere R = 10: outward +2, inward -2, symmetric 2 (±1).
@@ -9877,7 +9900,12 @@ fn closed_sheet_thickens_into_two_shell_hollow_solid() {
     ] {
         let s = make_sphere([0.0; 3], 10.0).unwrap();
         thicken_closed(&s, t, sym).unwrap();
-        check_hollow(&s, sphere_v(ro) - sphere_v(ri), sphere_a(ro) + sphere_a(ri), label);
+        check_hollow(
+            &s,
+            sphere_v(ro) - sphere_v(ri),
+            sphere_a(ro) + sphere_a(ri),
+            label,
+        );
         assert_eq!(s.counts().unwrap()[0], 2, "{label}");
     }
 
@@ -9905,7 +9933,12 @@ fn closed_sheet_thickens_into_two_shell_hollow_solid() {
     ] {
         let tor = crate::make_torus([0.0; 3], 20.0, 4.0).unwrap();
         thicken_closed(&tor, t, sym).unwrap();
-        check_hollow(&tor, torus_v(ro) - torus_v(ri), torus_a(ro) + torus_a(ri), label);
+        check_hollow(
+            &tor,
+            torus_v(ro) - torus_v(ri),
+            torus_a(ro) + torus_a(ri),
+            label,
+        );
         assert_eq!(tor.counts().unwrap()[0], 2, "{label}");
     }
 
@@ -9934,15 +9967,25 @@ fn closed_sheet_thickens_into_two_shell_hollow_solid() {
     // Thickness too large for curvature / room is refused clearly.
     for (t, sym) in [(-10.0, false), (-12.0, false), (20.0, true), (24.0, true)] {
         let s = make_sphere([0.0; 3], 10.0).unwrap();
-        assert!(thicken_closed(&s, t, sym).is_err(), "sphere R=10 t={t} sym={sym} must be refused");
+        assert!(
+            thicken_closed(&s, t, sym).is_err(),
+            "sphere R=10 t={t} sym={sym} must be refused"
+        );
     }
     for (t, sym) in [(-10.0, false), (-12.0, false), (22.0, true)] {
         let c = make_box([0.0; 3], [20.0; 3]).unwrap();
-        assert_eq!(thicken_closed(&c, t, sym), Err(Error::NoRoom), "cube 20 t={t} sym={sym}");
+        assert_eq!(
+            thicken_closed(&c, t, sym),
+            Err(Error::NoRoom),
+            "cube 20 t={t} sym={sym}"
+        );
     }
     for (t, sym) in [(-4.0, false), (-5.0, false), (10.0, true)] {
         let tor = crate::make_torus([0.0; 3], 20.0, 4.0).unwrap();
-        assert!(thicken_closed(&tor, t, sym).is_err(), "torus r=4 t={t} sym={sym} must be refused");
+        assert!(
+            thicken_closed(&tor, t, sym).is_err(),
+            "torus r=4 t={t} sym={sym} must be refused"
+        );
     }
 
     // Open sheet and already-hollow two-shell solid are refused as Argument by thicken_closed.

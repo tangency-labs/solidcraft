@@ -394,9 +394,8 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
         return Err(KernelError::Invalid("thickness must be non-zero".into()));
     }
     let closed = !b.is_surface();
-    let (r, h) = run("thicken", b, Some(thickness.abs()), |s| {
-        if closed { s.thicken_closed(thickness, symmetric) } else { s.thicken(thickness, symmetric) }
-    })?;
+    let (r, h) =
+        run("thicken", b, Some(thickness.abs()), |s| if closed { s.thicken_closed(thickness, symmetric) } else { s.thicken(thickness, symmetric) })?;
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
     let h = h.map(with_edge_walls).and_then(|h| with_offsets(&r, b, h, step));
