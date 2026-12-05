@@ -14644,6 +14644,60 @@ mod tests {
     }
 
     #[test]
+    fn a_pen_sketch_stroke_stops_when_its_view_is_hidden_or_closed() {
+        use crate::input_sources::Phase;
+        for begun in [false, true] {
+            for close in [false, true] {
+                let mut h = pencil_box();
+                h.call("ui.set", json!({"showOrigin":false}));
+                crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide);
+                h.settle();
+                let owner = h.app.docs.views.active().id;
+                let other = h.app.docs.views.views().iter().find(|view| view.id != owner).unwrap().id;
+                let from = screen(&mut h, [3.0, 4.0, 10.0]);
+                let to = screen(&mut h, [7.0, 4.0, 10.0]);
+                idle_pen_frame(&mut h, Phase::Down, from);
+                if begun {
+                    idle_pen_frame(&mut h, Phase::Move, to);
+                    assert!(h.app.session.active_sketch.is_some());
+                }
+                crate::documents::focus_view(&mut h.app, other);
+                assert!(if close { crate::documents::view_close(&mut h.app, owner) } else { crate::documents::view_unshow(&mut h.app, owner) });
+                idle_pen_frame(&mut h, Phase::Up, to);
+                if h.app.session.active_sketch.is_some() {
+                    h.app.run("sketch.cancel", json!({})).unwrap();
+                }
+                assert!(crate::documents::focus_view(&mut h.app, other));
+                crate::documents::with_view_look(&mut h.app, other, |app| {
+                    app.cam.set_view(solidcraft_viewport::StandardView::Front);
+                    app.cam.target = Vec3::new(5.0, 5.0, 5.0);
+                    app.cam.distance = 40.0;
+                });
+                h.frames(3);
+                // Closing the first sketch keeps its face profile; draw on another bare face.
+                let from = screen(&mut h, [3.0, 0.0, 3.0]);
+                let to = screen(&mut h, [7.0, 0.0, 3.0]);
+                let projection_before = projection(&h.app, h.app.viewport.rect.unwrap());
+                let hit = pick(&h.app, &projection_before, from);
+                assert!(matches!(hit.first(), Some(Hit::Face { .. })), "the next stroke starts on a bare face: {hit:?}");
+                assert!(h.app.tool.is_none(), "the next stroke starts with no tool open");
+                idle_pen_frame(&mut h, Phase::Down, from);
+                idle_pen_frame(&mut h, Phase::Move, to);
+                idle_pen_frame(&mut h, Phase::Up, to);
+                let sid =
+                    h.app.session.active_sketch.unwrap_or_else(|| panic!("the next view accepts its own pen stroke: begun {begun}, close {close}"));
+                assert_eq!(h.app.session.sketching_view, Some(other), "the next stroke belongs to the other view");
+                let state = h.app.session.world_state().unwrap();
+                assert_eq!(
+                    state.sketch(sid).unwrap().sketch.curves.iter().filter(|curve| curve.link.is_none()).count(),
+                    1,
+                    "the next view keeps its own first segment"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_queued_pen_sketch_stroke_waits_for_its_held_pointer_events() {
         use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
         for queued_release in [true, false] {

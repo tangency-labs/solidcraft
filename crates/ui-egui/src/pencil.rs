@@ -541,6 +541,18 @@ pub(crate) struct SketchStroke {
 /// Track the plane at pen-down, never a plane crossed later. Return its press once it draws.
 pub(crate) fn sketch_stroke(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, enabled: bool) -> Option<Pos2> {
     use crate::input_sources::{Phase, Source};
+    let owner_gone = app.viewport.pen_sketch_stroke.as_ref().is_some_and(|stroke| {
+        if app.docs.views.get(stroke.view).is_some() {
+            app.docs.views.active().id != stroke.view
+                && !(app.docs.views.is_tiled() && app.docs.views.tiles().is_some_and(|tiles| tiles.contains(stroke.view)))
+        } else {
+            !crate::view_windows::layout_views(app).iter().any(|(_, view)| view.id == stroke.view)
+        }
+    });
+    if owner_gone {
+        cancel_sketch_stroke(app);
+        return None;
+    }
     let view = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
     if app.viewport.pen_sketch_stroke.as_ref().is_some_and(|stroke| stroke.view != view) {
         return None;
