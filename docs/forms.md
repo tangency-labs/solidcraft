@@ -121,9 +121,16 @@ endpoints must be exclusive to the same quad and its opposite edge must
 retain one uncut neighbor. Subsequent edits must preserve the exact planar
 trim. The original endpoint handles and ordinal face aliases are retired.
 
-In the Form editor, Thicken offers Normal or Sharp construction and Reverse
-for base cages. To thicken the fitted CAD surface, Finish the open Form and use **Surface
-Thicken** on the fitted sheet. A negative thickness reverses the offset. The
+In the Form editor, **Thicken** duplicates an open base cage and joins the two
+skins at their rims. **Thickness** sets how far each copied control point moves
+along its cage normal. With **Sharp rims** off, existing rim creases keep their
+sharpness on both skins. Subdivision rounds uncreased rim edges, so the
+finished wall can be thinner than the cage offset. Turn **Sharp rims** on to
+give every rim edge full sharpness on both skins. Use **Reverse** to move the
+copy to the other side.
+
+To offset the fitted CAD surface by a specified distance, finish the open Form
+and apply **Surface Thicken** to the fitted sheet. A negative thickness reverses the offset. The
 result is a separate timeline feature and the Form stays editable. Symmetric
 thickness grows half the distance on each side. For a coplanar Form with
 spline boundaries, SolidCraft joins two exact skins with walls swept from
