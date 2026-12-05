@@ -8159,8 +8159,6 @@
   "ui.fillet_error_too_large_fit": "Der Radius ist zu groß für die Flächen neben diesen Kanten. Der größte passende Wert ist {size}.",
   "ui.fillet_fit": "Flächengrenzen",
   "ui.fillet_fit_exact": "Exakter Radius",
-  "ui.fillet_fit_keep_edge": "Oberkante behalten",
-  "ui.fillet_fit_keep_edge_tip": "Oberkante behalten: Eine konkave Kante, deren Wand niedriger als der Radius ist, wird mit einer nur zum Boden tangentialen Rundung verrundet, die an der Oberkante der Wand endet. Die Deckfläche und ihre Kante bleiben unverändert. Andere Kanten werden wie üblich verrundet.",
   "ui.fillet_fit_needs_constant": "Radiusanpassung braucht einen konstanten Radius.",
   "ui.fillet_fit_reduce": "Größter Radius",
   "ui.fillet_fit_taper": "Verjüngter Radius",

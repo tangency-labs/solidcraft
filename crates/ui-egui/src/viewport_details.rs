@@ -53,6 +53,7 @@ pub(crate) fn primary(effect: &StatusItem) -> &'static str {
         StatusSetting::Zebra { .. } => "stripes",
         StatusSetting::Accessibility { .. } => "direction",
         StatusSetting::Curvature { .. } => "radius",
+        StatusSetting::Thickness { .. } => "min",
         StatusSetting::Section { .. } => "offset",
         StatusSetting::Continuity { .. } => "record",
         StatusSetting::Isolate { .. } => "show",
@@ -78,6 +79,16 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
         StatusSetting::Curvature { radius_mm } => {
             details.caption = Some(tr(msg!("ui.details_curvature_caption")));
             details.settings.push(field("radius", "ui.details_radius", length(app, radius_mm)));
+        }
+        StatusSetting::Thickness { min_mm, max_mm } => {
+            details.caption = Some(tr(msg!("ui.details_thickness_caption")));
+            // Without a thickest wall, the field shows where the colours end (twice the thinnest);
+            // typing one sets it, and the check takes it away again.
+            details.settings = vec![
+                field("min", "ui.details_thinnest", length(app, min_mm)),
+                field("limit", "ui.details_thickest_limit", DetailValue::Check(max_mm.is_some())),
+                field("max", "ui.details_thickest", length(app, solidcraft_engine::thickness_far(min_mm, max_mm))),
+            ];
         }
         // The plane on show, as the Section Analysis dialog sets it: its origin plane, distance,
         // X and Y Angle, side and hatch lines.
@@ -222,6 +233,21 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
         StatusSetting::Zebra { stripes } => Some(json!({"stripes":if id=="stripes"{scalar(value)?}else{stripes}})),
         StatusSetting::Accessibility { direction } => Some(json!({"direction":if id=="direction"{axis_value(value)?}else{direction}})),
         StatusSetting::Curvature { radius_mm } => Some(json!({"radius":if id=="radius"{scalar(value)?}else{radius_mm}})),
+        // Lengths in mm, said so: a bare number would be read in the design's unit.
+        StatusSetting::Thickness { min_mm, max_mm } => {
+            let min = if id == "min" { scalar(value)? } else { min_mm };
+            let max = match id {
+                "max" => Some(scalar(value)?),
+                // On: the end the colours have now becomes the thickest wall; off: none.
+                "limit" => check(value)?.then(|| solidcraft_engine::thickness_far(min_mm, max_mm)),
+                _ => max_mm,
+            };
+            let mut params = json!({ "min": format!("{min} mm") });
+            if let Some(max) = max {
+                params["max"] = json!(format!("{max} mm"));
+            }
+            Some(params)
+        }
         // An angle turns the plane about its origin plane's axes, at the same distance.
         StatusSetting::Section { origin_mm, normal, hatch } if id == "angle_x" || id == "angle_y" => {
             let (_, offset, n) = crate::viewport_status::section_coordinates(origin_mm, normal)?;

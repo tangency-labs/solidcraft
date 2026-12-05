@@ -8197,8 +8197,6 @@
   "ui.fillet_error_too_large_fit": "Le rayon est trop grand pour les faces adjacentes à ces arêtes. Le plus grand qui convient est {size}.",
   "ui.fillet_fit": "Limites des faces",
   "ui.fillet_fit_exact": "Rayon exact",
-  "ui.fillet_fit_keep_edge": "Garder l’arête supérieure",
-  "ui.fillet_fit_keep_edge_tip": "Garder l’arête supérieure : une arête concave dont la paroi est plus basse que le rayon est arrondie par un congé tangent au fond seulement, qui s’arrête sur l’arête supérieure de la paroi, de sorte que la face supérieure et son arête restent intactes. Les autres arêtes sont arrondies normalement.",
   "ui.fillet_fit_needs_constant": "L’ajustement du rayon nécessite un rayon constant.",
   "ui.fillet_fit_reduce": "Rayon maximal",
   "ui.fillet_fit_taper": "Rayon réduit localement",

@@ -3,6 +3,8 @@
 //! With the preference on:
 //! - a pen tap adds an item to the selection or takes it out, and a pen tap on empty space
 //!   clears the selection (`viewport::show`, `pen_select`);
+//! - with the Line tool's chain open, a pen tap where nothing snaps ends the chain and keeps
+//!   what is drawn ([`tap_ends_chain`]); a tap on a point still draws to it;
 //! - a pen double-tap selects the whole body, or the whole sketch, of the item under it
 //!   ([`whole`]);
 //! - a finger that goes down in the open view never clicks there: the press the browser makes
@@ -133,10 +135,14 @@ pub(crate) struct Fingers {
 pub(crate) fn pen_hold_menu(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput) {
     let release = |e: &Event| matches!(e, Event::PointerButton { button: PointerButton::Primary, pressed: false, .. });
     if app.pointers.hold_menu {
+        // A new press owns its release, even when both arrive in this frame.
+        if raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })) {
+            app.pointers.hold_menu = false;
+            return;
+        }
         let before = raw.events.len();
         raw.events.retain(|e| !release(e));
-        // Done once the lift is dropped, or a new press comes first (a lift lost with the focus).
-        app.pointers.hold_menu = raw.events.len() == before && !raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. }));
+        app.pointers.hold_menu = raw.events.len() == before;
         return;
     }
     let pen_off_view = app.pointers.contacts().iter().any(|c| c.source == crate::input_sources::Source::Pen && !in_view(app, ctx, c.start));
@@ -433,6 +439,17 @@ fn drop_pen_touches(raw: &mut RawInput, pen_touches: &[usize]) {
         }
     }
     raw.events = kept;
+}
+
+/// A pen tap at `p`, while the Line tool's chain has drawn a segment, ends the chain when nothing
+/// snaps under the pen: no sketch point, crossing, midpoint or model vertex. The grid and
+/// horizontal or vertical alignment don't count, so a tap off the drawing ends it, and a tap on a
+/// point still draws to it, so an outline can close.
+pub(crate) fn tap_ends_chain(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    app.preferences.pencil_mode
+        && is_pen_release(app.pen_release, p)
+        && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && !t.pts.is_empty() && t.chain.drawn())
+        && crate::viewport::sketch_point_at(app, proj, p).is_some_and(|(_, snapped)| snapped.is_none())
 }
 
 /// A finger double-tap at `p`: on a planar face of a body, select the face and start a sketch on

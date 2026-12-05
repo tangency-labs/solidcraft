@@ -78,6 +78,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 
 use super::coverage::{edge_makers, face_maker};
+use super::length_format::{LengthFormat, fractional_inches};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
@@ -114,10 +115,27 @@ fn length_as_asked(mm: f64, units: &str, decimals: u8) -> String {
     format!("{:.*}", usize::from(decimals), mm * unit_scale(units).0)
 }
 
+/// [`length_as_asked`], or fractional inches when `format` asks for them and `units` is the inch.
+/// In any other unit, and for what a fraction cannot show, it is the decimal, as it always was.
+fn length_in_format(mm: f64, units: &str, decimals: u8, format: LengthFormat) -> String {
+    if let LengthFormat::FractionalInch { denominator } = format
+        && unit_scale(units).0 == unit_scale("in").0
+        && let Some(text) = fractional_inches(mm * unit_scale("in").0, denominator)
+    {
+        return text;
+    }
+    length_as_asked(mm, units, decimals)
+}
+
 /// What a reading says: `value`, in model millimetres or radians for an angle, in `units` with
 /// `decimals`. The one rule for a dimension's text and a view's measurements.
 pub fn reading_label(kind: LabelKind, value: f64, units: &str, decimals: u8) -> String {
-    let length = || length_as_asked(value, units, decimals);
+    reading_label_in(kind, value, units, decimals, LengthFormat::Decimal)
+}
+
+/// [`reading_label`] with the drawing's [`LengthFormat`]. An angle is always a decimal.
+pub fn reading_label_in(kind: LabelKind, value: f64, units: &str, decimals: u8, format: LengthFormat) -> String {
+    let length = || length_in_format(value, units, decimals, format);
     match kind {
         LabelKind::Length => length(),
         LabelKind::Angle => format!("{:.*}°", usize::from(decimals), value.to_degrees()),
@@ -1072,7 +1090,7 @@ impl Document {
             .map(|id| {
                 let d = drawing.dimension(*id).ok_or_else(|| DocError::Unknown(format!("dimension {}", ids::encode(*id))))?;
                 let basis = drawing.resolve_view(d.view)?.basis;
-                Ok(lookup.resolve(d, &basis, units))
+                Ok(lookup.resolve(d, &basis, units, drawing.length_format))
             })
             .collect()
     }
@@ -1285,7 +1303,7 @@ impl<'a> Lookup<'a> {
         Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new() }
     }
 
-    fn resolve(&mut self, d: &Dimension, basis: &Plane, units: &str) -> Resolved {
+    fn resolve(&mut self, d: &Dimension, basis: &Plane, units: &str, format: LengthFormat) -> Resolved {
         let (status, found) = match self.measure(d, basis) {
             // A text that shows the measured number follows the model, as a plain dimension does:
             // only one that hides the number is typed over it.
@@ -1296,8 +1314,8 @@ impl<'a> Lookup<'a> {
         };
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
-        let length = |m: Measured| length_as_asked(m.value, units, d.decimals);
-        let number = measured.zip(label).map(|(m, kind)| reading_label(kind, m.value, units, d.decimals));
+        let length = |m: Measured| length_in_format(m.value, units, d.decimals, format);
+        let number = measured.zip(label).map(|(m, kind)| reading_label_in(kind, m.value, units, d.decimals, format));
         let (members, points, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.exact));
         Resolved {
             status,

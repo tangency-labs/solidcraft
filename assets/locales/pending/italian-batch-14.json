@@ -2970,8 +2970,6 @@
     "ui.fillet_color_edges_tip": "Disegna con un colore proprio gli spigoli che un clic prenderebbe: lo spigolo sotto il puntatore, o gli spigoli della faccia sotto di esso. Ricordato per il prossimo Raccordo o Smusso.",
     "ui.fillet_error_no_radius": "Nessun raggio si costruisce su questi spigoli, nemmeno uno molto piccolo: questa forma non può ancora essere arrotondata. Prova con meno spigoli, o con altri.",
     "ui.fillet_error_too_large_fit": "Il raggio è troppo grande per le facce accanto a questi spigoli. Il più grande che ci sta è {size}.",
-    "ui.fillet_fit_keep_edge": "Mantieni lo spigolo superiore",
-    "ui.fillet_fit_keep_edge_tip": "Mantieni lo spigolo superiore: uno spigolo concavo la cui parete è più bassa del raggio viene arrotondato con un raccordo tangente solo al fondo, che termina sullo spigolo superiore della parete, così la faccia superiore e il suo spigolo restano come sono. Gli altri spigoli vengono arrotondati come al solito.",
     "ui.fillet_turn_auto": "Auto",
     "ui.fillet_use_fit_size": "Usa {size}",
     "ui.fillet_use_fit_size_tip": "Imposta il raggio alla dimensione più grande che si adatta a questi spigoli.",

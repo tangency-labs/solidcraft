@@ -2793,6 +2793,23 @@ fn a_pen_hold_menu_outlives_the_lift_and_the_next_tap_clicks() {
     assert!(h.app.viewport.context_menu.is_none());
 }
 
+/// A fresh click after a held pen's menu must keep its own release, including a coalesced click.
+#[test]
+fn a_pen_hold_menu_keeps_a_new_press_and_its_release_together() {
+    let mut h = Harness::new();
+    h.app.pointers.hold_menu = true;
+    let button = |pressed| egui::Event::PointerButton {
+        pos: egui::pos2(20.0, 20.0),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let mut raw = egui::RawInput { events: vec![button(true), button(false)], ..Default::default() };
+    crate::pencil::pen_hold_menu(&mut h.app, &h.ctx, &mut raw);
+    assert!(matches!(raw.events.as_slice(), [egui::Event::PointerButton { pressed: true, .. }, egui::Event::PointerButton { pressed: false, .. }]));
+    assert!(!h.app.pointers.hold_menu);
+}
+
 /// Collapse All and Expand All are rows of the Browser panel's ⋯ menu too (#26235).
 #[test]
 fn the_browser_menu_folds_and_opens_the_whole_tree() {

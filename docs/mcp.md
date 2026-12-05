@@ -1187,3 +1187,23 @@ The tests in `crates/mcp/src/tests.rs` run sessions like this (box â†’ fillet â†
 batch rollback, hostile arguments) and check the results only through MCP.
 
 For a compact sheet-metal flat pattern, call `execute {command: "sheet.flat_pattern", params: {summary: true}}`. The result keeps the size, bends and `cutout_shapes`, returns `outline_shapes` (circles, lines and arcs (free-form outlines fitted within 0.001 mm)), and omits the duplicate outline and cut-out point lists. Pockets keep their depth and shape data. The default reply is unchanged.
+
+## Trace canvas regions with independent tolerances
+
+`canvas.to_sketch` accepts `regions` when selected regions need different colour
+tolerances. Each entry supplies a canvas-plane point in millimetres and a tolerance
+from 0 to 100. Supply one to 64 entries. The command creates one sketch from their
+union. For example:
+
+```json
+{"canvas": "Logo", "regions": [{"at": [10, 5], "tolerance": 12}, {"at": [25, 5], "tolerance": 30}]}
+```
+
+Do not combine `regions` with `at` or the top-level `tolerance`. Existing single-point
+and point-list `at` calls keep their global tolerance and existing behaviour. The
+working resolution remains 512 pixels on the longest side. Programmatic calls do
+not open the Trace Region card.
+
+The interactive Trace Region card keeps its shared slider: edits apply to all
+selected regions, and additional picks inherit the current tolerance. Independent
+tolerances in this version are supplied programmatically through `regions`.

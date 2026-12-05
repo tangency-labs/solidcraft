@@ -1260,7 +1260,11 @@ fn build_scene(
             shown,
             closed: body.is_closed(),
             hatch: Default::default(),
-            values: None,
+            // A Thickness analysis's values, measured at this mesh's positions.
+            values: matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
+                .then(|| s.thickness_map(body))
+                .filter(|m| m.skipped.is_none() && Arc::ptr_eq(&m.mesh, &mesh))
+                .map(|m| m.values.clone()),
             motion_slot,
         });
         let at = sc.meshes.len() - 1;
@@ -2017,6 +2021,16 @@ mod tests {
         s.analysis = Some(crate::SurfaceAnalysis::Curvature { radius: 5.0 });
         let a = scene(&s, &cam).unwrap().analysis.unwrap();
         assert_eq!((a.mode, a.colors), (solidcraft_viewport::AnalysisMode::Curvature { radius: 5.0 }, Palette::DEFAULT.analysis));
+        assert!(scene(&s, &cam).unwrap().meshes.iter().all(|m| m.values.is_none()));
+        // A Thickness analysis gives each body the thicknesses measured at its mesh's positions,
+        // negated, which the picture colours by.
+        s.execute("inspect.thickness", &json!({"min": 25})).unwrap();
+        let sc = scene(&s, &cam).unwrap();
+        assert_eq!(sc.analysis.unwrap().mode, solidcraft_viewport::AnalysisMode::Values { low: -50.0, high: -25.0 });
+        let m = &sc.meshes[0];
+        let values = m.values.as_ref().expect("thickness values");
+        assert_eq!(values.len(), m.mesh.positions.len());
+        assert!(values.iter().all(|v| [-20.0, -30.0, -40.0].iter().any(|t| (v - t).abs() < 1e-4)), "{values:?}");
     }
 
     /// The CPU rasterizer (the last tier of headless pictures, `SOLIDCRAFT_GPU=cpu` or no adapter

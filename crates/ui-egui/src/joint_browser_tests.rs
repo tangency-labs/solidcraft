@@ -231,6 +231,19 @@ fn drivable_joints_exclude_rigid_suppressed_self_and_zero_dof_pairs() {
     // 4: self-joint; 5: suppressed dial driving movable joint 3; 6: pair missing -> world dof max(0, 2) = 2 > 0.
     assert_eq!(got, [3, 5, 6]);
 
+    // Both sides on one occurrence, on two parts inside it (a flexible subassembly, #26333): the
+    // parts are what moves. 7: the inner arm moves; 8: both inner parts are held.
+    let (base, arm, held) = (u64::MAX - 1, u64::MAX - 2, u64::MAX - 3);
+    let inside = |id: u64, a: u64, b: u64| {
+        let mut j = joint(id, JointKind::Revolute, part, part, 0, false);
+        (j.a.inside, j.b.inside) = (vec![a], vec![b]);
+        j
+    };
+    let dof = BTreeMap::from([(part, 0), (base, 0), (arm, 1), (held, 0)]);
+    let got: Vec<u64> =
+        crate::joint_symbols::drivable_joints(&[inside(7, base, arm), inside(8, base, held)], &[], &dof, &BTreeMap::new()).into_iter().collect();
+    assert_eq!(got, [7]);
+
     // When target 3 is also locked (pair_dof == 0), suppressed dial 5 is no longer drivable.
     let all_locked = BTreeMap::from([(pair, 0), (other_pair, 0)]);
     let got_locked: Vec<u64> = crate::joint_symbols::drivable_joints(&joints[..5], &[link(5, 3)], &dof, &all_locked).into_iter().collect();

@@ -682,8 +682,6 @@
     "ui.delete_face_heal": "Zacelit",
     "ui.extend_to_face": "Prodloužit k ploše",
     "ui.extrude_extend_to_face_tip": "Prodlouží povrch cílové plochy za její hrany, takže profil širší než plocha nebo nad otvorem v ní skončí na tomto povrchu, místo aby byl odmítnut.",
-    "ui.fillet_fit_keep_edge": "Ponechat horní hranu",
-    "ui.fillet_fit_keep_edge_tip": "Ponechat horní hranu: vydutá hrana, jejíž stěna je nižší než poloměr, se zaoblí zaoblením tečným jen k podlaze, které končí na horní hraně stěny, takže horní plocha i její hrana zůstanou beze změny. Ostatní hrany se zaoblí jako obvykle.",
     "ui.label.FORMS": "TVARY",
     "ui.palette_constraint_glyphs_selected_only": "Zobrazovat značky vazeb jen u vybrané geometrie",
     "ui.plugin_workspace.description": "Pracovní prostor poskytnutý zapnutým modulem plug-in.",

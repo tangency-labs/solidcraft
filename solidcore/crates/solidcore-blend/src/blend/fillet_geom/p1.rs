@@ -663,6 +663,11 @@ pub struct FilletVertex {
     /// `m_bTangentEnd` (the fork's tangency-labs/smlib@856b54e, WR-600): a rail's tangent
     /// end, where it crosses a tangent seam into the end face.
     pub tangent_end: bool,
+    /// Not upstream (#23834): the edge use N the rail's search took past its side edge's far
+    /// end, where the end face runs on tangentially into a face H
+    /// (`side_edgeuse_across_end_face_run_on`); `None` where it took no such step. The End
+    /// sends a rail end on N to the global merge.
+    pub end_face_run_on: Option<EdgeuseId>,
 }
 
 impl FilletVertex {
@@ -678,6 +683,7 @@ impl FilletVertex {
             status: FilStatus::Unprocessed,
             corner,
             tangent_end: false,
+            end_face_run_on: None,
         }
     }
 
@@ -690,6 +696,19 @@ impl FilletVertex {
     /// `SetTangentEnd` (the fork's tangency-labs/smlib@856b54e).
     pub fn set_tangent_end(&mut self, tangent_end: bool) {
         self.tangent_end = tangent_end;
+    }
+
+    /// Not upstream (#23834): the edge use the rail's search took across an end face's
+    /// run-on ([`FilletVertex::end_face_run_on`]).
+    #[must_use]
+    pub const fn end_face_run_on(&self) -> Option<EdgeuseId> {
+        self.end_face_run_on
+    }
+
+    /// Not upstream (#23834): records the edge use the rail's search took across an end
+    /// face's run-on, or `None`.
+    pub fn set_end_face_run_on(&mut self, eu: Option<EdgeuseId>) {
+        self.end_face_run_on = eu;
     }
 
     /// `CopyPointClass`.

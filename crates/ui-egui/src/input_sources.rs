@@ -267,8 +267,10 @@ pub struct Pointers {
     frame: PointerFrame,
     /// A pen hold opened a row's menu: the tip's lift is dropped (`pencil::pen_hold_menu`).
     pub(crate) hold_menu: bool,
-    /// What the pens used since the app started have shown they can do.
+    /// Features reported by pens or their selected digitizer since the app started.
     pen_caps: PenCaps,
+    /// Capabilities confirmed by pointer input, kept separate from a shared digitizer descriptor.
+    observed_pen_caps: PenCaps,
     /// The latest pen or eraser event, as the platform reported it, for Preferences' readout.
     pen_reading: Option<PenReading>,
 }
@@ -284,11 +286,19 @@ pub struct PenReading {
     pub sample: Sample,
 }
 
-/// What a pen has shown it can do, by name of the feature, never the device: each is set the
-/// first time a pen reports it, so Preferences offers only what the pen in use has.
+impl PenReading {
+    /// A tip bit is contact; barrel and eraser bits alone also occur while hovering.
+    /// Positive pressure covers platforms that omit the tip bit during an eraser press.
+    pub fn touching(&self) -> bool {
+        self.buttons & 1 != 0 || (self.buttons != 0 && self.sample.pressure.is_some_and(|p| p > 0.0))
+    }
+}
+
+/// Features reported by pen input or an explicitly selected digitizer descriptor, named by
+/// feature rather than device. A descriptor can cover several compatible pens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PenCaps {
-    /// A pen has been used at all.
+    /// A pen reported input or its digitizer was explicitly detected.
     pub pen: bool,
     /// The eraser end, or the button that turns the tip into one.
     pub eraser: bool,
@@ -310,7 +320,11 @@ impl PenCaps {
         self.eraser |= e.source == Source::Eraser || e.buttons & 32 != 0;
         self.barrel |= e.buttons & 2 != 0;
         self.side |= e.buttons & 4 != 0;
-        self.hover |= e.phase == Phase::Move && e.buttons == 0;
+        // A barrel press can be a Down or Move with zero pressure, without tip contact.
+        // Pressure can be absent, so retain button-free moves as evidence of hover too.
+        self.hover |= matches!(e.phase, Phase::Down | Phase::Move)
+            && e.buttons & 1 == 0
+            && (e.sample.pressure == Some(0.0) || (e.phase == Phase::Move && e.buttons == 0));
     }
 }
 
@@ -359,9 +373,22 @@ impl Pointers {
         (now, tip.filter(|id| self.pen_contact.is_some_and(|(c, _)| c == *id)))
     }
 
-    /// What the pens used since the app started have shown they can do.
+    /// Features reported by pens or their selected digitizer since the app started.
     pub fn pen_caps(&self) -> PenCaps {
         self.pen_caps
+    }
+
+    /// Capabilities confirmed by pointer input, for automatic input jobs.
+    pub fn observed_pen_caps(&self) -> PenCaps {
+        self.observed_pen_caps
+    }
+
+    /// Add descriptor capabilities without inventing a pointer event or a hover reading.
+    pub fn note_pen_descriptor(&mut self, caps: crate::pen_detection::Capabilities) {
+        self.pen_caps.pen = true;
+        self.pen_caps.barrel |= caps.barrel;
+        self.pen_caps.side |= caps.secondary_barrel;
+        self.pen_caps.eraser |= caps.eraser || caps.invert;
     }
 
     /// The latest pen or eraser event, as the platform reported it.
@@ -386,6 +413,7 @@ impl Pointers {
         let mut pen_seen = false;
         for e in &frame.events {
             self.pen_caps.note(e);
+            self.observed_pen_caps.note(e);
             if e.is_pen() {
                 self.pen_reading = Some(PenReading { source: e.source, phase: e.phase, buttons: e.buttons, sample: e.sample });
             }
@@ -989,6 +1017,47 @@ mod tests {
         eraser.source = Source::Eraser;
         p.begin_frame(frame(vec![eraser, pen(3, Phase::Move, P, 4, true)]), &[]);
         assert_eq!(p.pen_caps(), PenCaps { pen: true, eraser: true, barrel: true, side: true, hover: true });
+    }
+
+    #[test]
+    fn hovering_buttons_register_before_any_tip_contact() {
+        // Pointer-over is also sent before contact on pens without hover support.
+        let mut entered = pen(3, Phase::Enter, P, 0, true);
+        entered.sample.pressure = Some(0.0);
+        let mut p = Pointers::default();
+        p.begin_frame(frame(vec![entered]), &[]);
+        assert!(!p.pen_caps().hover, "entry alone is not evidence of hover");
+        for phase in [Phase::Down, Phase::Move] {
+            for (source, buttons) in [(Source::Pen, 2), (Source::Pen, 4), (Source::Eraser, 32)] {
+                let mut p = Pointers::default();
+                let mut e = pen(3, phase, P, buttons, true);
+                e.source = source;
+                e.button = (phase == Phase::Down).then_some(if buttons == 2 { 2 } else { 1 });
+                e.sample.pressure = Some(0.0);
+                p.begin_frame(frame(vec![e]), &[]);
+                let caps = p.pen_caps();
+                assert!(caps.pen && caps.hover);
+                assert_eq!((caps.barrel, caps.side, caps.eraser), (buttons == 2, buttons == 4, buttons == 32));
+                let reading = p.pen_reading().unwrap();
+                assert_eq!((reading.phase, reading.buttons, reading.sample.pressure), (phase, buttons, Some(0.0)));
+                assert!(!reading.touching());
+                p.begin_frame(frame(vec![pen(3, Phase::Up, P, 0, true)]), &[]);
+                assert_eq!(p.pen_caps(), caps, "release keeps the discovered buttons");
+            }
+        }
+    }
+
+    #[test]
+    fn button_pressure_distinguishes_hover_from_contact() {
+        for buttons in [2, 4, 32] {
+            let mut reading = PenReading { source: Source::Pen, phase: Phase::Move, buttons, sample: Sample { pos: P, ..Default::default() } };
+            reading.sample.pressure = Some(0.0);
+            assert!(!reading.touching());
+            reading.sample.pressure = Some(0.7);
+            assert!(reading.touching());
+            reading.sample.pressure = None;
+            assert!(!reading.touching());
+        }
     }
 
     /// The readout keeps the latest pen event as reported, and counts the fingers down.

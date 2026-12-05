@@ -2541,6 +2541,21 @@ pub(crate) fn cover_moved_trims(
     before: &TrimsBeforeMove,
     m: [[f64; 4]; 4],
 ) -> Result<()> {
+    cover_moved_trims_in(k, b, before, m, false)
+}
+
+/// [`cover_moved_trims`]; with `direct_past_tol` (#22596: a temporary move's round trip,
+/// [`prove_temporary_move`]), a trim whose data before and after differ by the tolerance or
+/// more (`room`, an edge the operation in between changed) is proved directly on the data
+/// after, as where they differ in structure, instead of bisecting the data before down to a
+/// cutoff at or below zero.
+fn cover_moved_trims_in(
+    k: &Kernel,
+    b: &mut Brep,
+    before: &TrimsBeforeMove,
+    m: [[f64; 4]; 4],
+    direct_past_tol: bool,
+) -> Result<()> {
     let Some(norm) = crate::query::curve_surface_gap::affine_linear_norm_upper(m) else {
         return Ok(());
     };
@@ -2548,7 +2563,7 @@ pub(crate) fn cover_moved_trims(
     for edge in &before.edges {
         // (the check is not upstream: an edge it cannot read or raise keeps what the move left
         // it, as before it; only unported and cancelled work is passed on)
-        if let Err(err) = cover_moved_edge(k, b, edge, m, norm, limit) {
+        if let Err(err) = cover_moved_edge(k, b, edge, m, norm, limit, direct_past_tol) {
             if err.is_unported_or_cancelled() {
                 return Err(err);
             }
@@ -2556,6 +2571,252 @@ pub(crate) fn cover_moved_trims(
     }
     Ok(())
 }
+
+/// Not upstream (#22596): what a temporary move of a B-rep keeps between the move away and the
+/// move back ([`crate::topology::brep::p5::transform_temporarily`]): the geometry the move back
+/// sets back where the operation in between left it as the move away left it, and the trims the
+/// move back proves against.
+///
+/// A boolean whose operands lie far from the origin moves both to the origin and back
+/// (`boolean::merge::p1::temporary_brep_transform`). Each rigid move proves every trim of the
+/// moved body covered again ([`cover_moved_trims`]), so the trims of every earlier cut were
+/// bisected on both moves of every later boolean, and the round trip rounded the body's
+/// geometry a little each time: far from the origin, each cut cost more than the one before.
+/// Empty until the move away, which fills it; the move back takes it.
+#[derive(Default)]
+pub struct TemporaryMove {
+    away: Option<MovedAway>,
+    /// The geometry before the move away and its content after it
+    /// ([`crate::topology::brep::p5`]'s `KeptGeometry`).
+    pub(crate) geometry: Option<crate::topology::brep::p5::KeptGeometry>,
+}
+
+/// [`TemporaryMove`] after the move away: the trims as they were before it of the edges the
+/// move away left unproved (for the move back's proof, [`TrimsBeforeMove`]; `None` where the
+/// B-rep proves no trims), and the content of each of those edges before and after it
+/// ([`edge_move_content`]).
+struct MovedAway {
+    before: Option<TrimsBeforeMove>,
+    contents: std::collections::BTreeMap<EdgeId, [ContentId; 2]>,
+}
+
+/// Not upstream (#22596): the content of edge `e` that its trim proof ([`cover_moved_edge`])
+/// reads, bit for bit ([`crate::geom::content`]): the edge's tolerance, interval and curve, and
+/// each use's UV trim and its face's surface, in the edge's use order. Two edges with equal
+/// contents lie at the same distances from their trims' images. `None` where a part has no
+/// digest, the edge no curve, or a face's surface keeps a definition (it moves with its net, so
+/// the move back does not set it back: [`crate::surface::surface::Surface::restore_kind`]).
+fn edge_move_content(b: &Brep, e: EdgeId) -> Result<Option<ContentId>> {
+    let rec = b.edge(e)?;
+    let Some(curve) = rec.curve.as_ref() else {
+        return Ok(None);
+    };
+    let mut d = Digest::new();
+    d.tag(0x7E_AD_5A_1F);
+    d.f64(rec.tolerance);
+    if rec.interval.content(&mut d).is_none() || curve.content(&mut d).is_none() {
+        return Ok(None);
+    }
+    d.usize(rec.edgeuses.len());
+    for &eu in &rec.edgeuses {
+        let surface = match faceuse(b, eu)? {
+            Some(fu) => match faceuse_face(b, fu)? {
+                Some(f) => b.face(f)?.surface.as_ref(),
+                None => None,
+            },
+            None => None,
+        };
+        if surface.is_some_and(Surface::keeps_definition) {
+            return Ok(None);
+        }
+        if b.edgeuse(eu)?.uv_trim_curve.content(&mut d).is_none()
+            || surface.content(&mut d).is_none()
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(d.finish()))
+}
+
+/// [`edge_move_content`] of each of `edges` that has one.
+fn edge_move_contents(
+    b: &Brep,
+    edges: &[EdgeId],
+) -> Result<std::collections::BTreeMap<EdgeId, ContentId>> {
+    let mut out = std::collections::BTreeMap::new();
+    for &e in edges {
+        if let Some(c) = edge_move_content(b, e)? {
+            out.insert(e, c);
+        }
+    }
+    Ok(out)
+}
+
+/// What [`prove_temporary_move`] needs from before a temporary move: the trims to prove
+/// against and, on the move away, the edges' contents before it.
+pub(crate) struct BeforeTemporaryMove {
+    trims: Option<TrimsBeforeMove>,
+    contents: Option<std::collections::BTreeMap<EdgeId, ContentId>>,
+    /// On the move back: what the move away kept, and the edges the operation in between left
+    /// as the move away left them.
+    back: Option<(MovedAway, std::collections::BTreeSet<EdgeId>)>,
+}
+
+/// Not upstream (#22596): [`trims_before_move`] for a temporary move of `b` (`kept`, see
+/// [`TemporaryMove`]). On the move away, every edge's trims and the content of each edge that
+/// has one. On the move back, only the trims of the edges the operation in between changed (or
+/// that the move away could not keep): an edge whose content is the one the move away left it
+/// (the operation did not touch it) is set back, or proved against its trims from before the
+/// move away instead ([`prove_temporary_move`]).
+///
+/// # Errors
+///
+/// As [`trims_before_move`].
+pub(crate) fn before_temporary_move(
+    k: &Kernel,
+    b: &Brep,
+    kept: &mut TemporaryMove,
+) -> Result<BeforeTemporaryMove> {
+    let edges = crate::topology::brep::p5::brep_edges(b)?;
+    let Some(away) = kept.away.take() else {
+        let trims = trims_before_move(k, b, &edges)?;
+        let contents = match trims {
+            Some(_) => Some(edge_move_contents(b, &edges)?),
+            None => None,
+        };
+        return Ok(BeforeTemporaryMove {
+            trims,
+            contents,
+            back: None,
+        });
+    };
+    let now = edge_move_contents(b, &edges)?;
+    let (untouched, changed): (Vec<EdgeId>, Vec<EdgeId>) =
+        edges
+            .iter()
+            .copied()
+            .partition(|e| match (now.get(e), away.contents.get(e)) {
+                (Some(now), Some([_, after_away])) => now == after_away,
+                _ => false,
+            });
+    Ok(BeforeTemporaryMove {
+        trims: trims_before_move(k, b, &changed)?,
+        contents: None,
+        back: Some((away, untouched.into_iter().collect())),
+    })
+}
+
+/// Not upstream (#22596): [`cover_moved_trims`] for a temporary move of `b` by `m`, with what
+/// [`before_temporary_move`] kept before it.
+///
+/// The move away proves, as any move, the trims of each edge it cannot keep: an edge without a
+/// content ([`edge_move_content`]: a curve or surface without a digest, such as a blend's, or a
+/// surface that keeps a definition). The move back cannot set such an edge back, and proves it
+/// again as any move. The move away keeps the trims and contents of every other edge for the
+/// move back, which proves:
+///
+/// - each edge the operation in between changed, first against its trims before the move away
+///   with the identity for the map: the bound is measured from the data before the move away
+///   and after the move back ([`moved_pair_data`]'s `room`, which holds for any map the data
+///   after lies within that room of, and where the data differ in structure, or by more than the
+///   tolerance, the distance after is proved directly on the data after), so it covers both
+///   moves and the operation's change; then against its trims before the move back, as any move
+///   proves it (that proof leaves an edge the first raised alone);
+/// - each edge it did not change whose content is again the one it had before the move away
+///   (the move back set it back bit for bit): nothing, since its distances to its trims'
+///   images are the ones before the move away;
+/// - each other edge it did not change (the round trip still rounded its data, which setting
+///   back makes the exception) against its trims before the move away, with the identity.
+///
+/// While the operands lie away, the trims of the edges kept are not proved: the operation works
+/// on the tolerances those edges had before the move away, as it does on operands near the
+/// origin, which do not move.
+///
+/// A trim kept from before the move away whose edge use the edge no longer has (the operation
+/// rebuilt the edge's uses) is not proved against: the proof reads the trim by its use. An edge
+/// the operation did not change keeps its uses, so this drops trims of changed edges only
+/// (checked in debug builds); those are proved against their trims before the move back.
+///
+/// [`moved_pair_data`]: crate::query::curve_surface_gap::moved_pair_data
+///
+/// # Errors
+///
+/// As [`cover_moved_trims`].
+pub(crate) fn prove_temporary_move(
+    k: &Kernel,
+    b: &mut Brep,
+    before: BeforeTemporaryMove,
+    m: [[f64; 4]; 4],
+    kept: &mut TemporaryMove,
+) -> Result<()> {
+    let BeforeTemporaryMove {
+        trims,
+        contents,
+        back,
+    } = before;
+    let Some((away, untouched)) = back else {
+        let (Some(trims), Some(before_away)) = (trims, contents) else {
+            return Ok(());
+        };
+        let edges: Vec<EdgeId> = before_away.keys().copied().collect();
+        let after = edge_move_contents(b, &edges)?;
+        let contents: std::collections::BTreeMap<EdgeId, [ContentId; 2]> = before_away
+            .into_iter()
+            .filter_map(|(e, c0)| after.get(&e).map(|&c1| (e, [c0, c1])))
+            .collect();
+        let (keep, prove): (Vec<EdgeBeforeMove>, Vec<EdgeBeforeMove>) = trims
+            .edges
+            .into_iter()
+            .partition(|edge| contents.contains_key(&edge.e));
+        cover_moved_trims(k, b, &TrimsBeforeMove { edges: prove }, m)?;
+        kept.away = Some(MovedAway {
+            before: Some(TrimsBeforeMove { edges: keep }),
+            contents,
+        });
+        return Ok(());
+    };
+    // (the edges kept from before the move away that the round trip did not bring back bit for
+    // bit: those the operation changed, and any it did not that setting back missed)
+    let mut round_trip = away.before.unwrap_or(TrimsBeforeMove { edges: Vec::new() });
+    let mut proved = Vec::new();
+    for mut edge in std::mem::take(&mut round_trip.edges) {
+        let Some([before_away, _]) = away.contents.get(&edge.e) else {
+            continue;
+        };
+        let Ok(rec) = b.edge(edge.e) else {
+            continue;
+        };
+        let is_untouched = untouched.contains(&edge.e);
+        if is_untouched && edge_move_content(b, edge.e)? == Some(*before_away) {
+            continue;
+        }
+        let uses = rec.edgeuses.clone();
+        let had = edge.trims.len();
+        edge.trims.retain(|t| uses.contains(&t.eu));
+        debug_assert!(
+            !is_untouched || edge.trims.len() == had,
+            "an edge the operation did not change lost an edge use"
+        );
+        if !edge.trims.is_empty() {
+            proved.push(edge);
+        }
+    }
+    round_trip.edges = proved;
+    cover_moved_trims_in(k, b, &round_trip, ROUND_TRIP, true)?;
+    if let Some(trims) = &trims {
+        cover_moved_trims(k, b, trims, m)?;
+    }
+    Ok(())
+}
+
+/// The map [`prove_temporary_move`] proves a temporary move's round trip as: the identity, the
+/// data after the move back measured from the data before the move away.
+const ROUND_TRIP: [[f64; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
 
 /// Not upstream (#22467): the most pieces [`cover_moved_edge`]'s pre-move bound bisects a trim
 /// into while its evaluated endpoints stay within its cutoff (`covered`, or the step
@@ -2614,7 +2875,7 @@ fn is_identity_linear(m: [[f64; 4]; 4]) -> bool {
 }
 
 /// [`cover_moved_trims`] for one edge: `m` is the move's matrix, `norm` its `‖A‖` and `limit`
-/// the B-rep check's edge tolerance limit.
+/// the B-rep check's edge tolerance limit; `direct_past_tol` as [`cover_moved_trims_in`].
 fn cover_moved_edge(
     k: &Kernel,
     b: &mut Brep,
@@ -2622,6 +2883,7 @@ fn cover_moved_edge(
     m: [[f64; 4]; 4],
     norm: f64,
     limit: f64,
+    direct_past_tol: bool,
 ) -> Result<()> {
     use crate::blend::fillet_section::interval::Ivl;
     use crate::query::curve_surface_gap::{
@@ -2649,6 +2911,7 @@ fn cover_moved_edge(
         let Some(trim) = b.edgeuse(t.eu)?.uv_trim_curve.as_ref() else {
             continue;
         };
+        k.work_counters.add_moved_trim_proved();
         let trim = trim.clone_for_evaluation()?;
         let Some((_, surface)) = trim_pair_surface(b, t.eu)? else {
             continue;
@@ -2663,7 +2926,8 @@ fn cover_moved_edge(
             )?
         } else {
             None
-        };
+        }
+        .filter(|p| !(direct_past_tol && p.room() >= tol));
         if let Some(moved) = moved {
             let room = moved.room();
             // (a pure translation with zero rounding room cannot enlarge any covered distance)

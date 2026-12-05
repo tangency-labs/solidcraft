@@ -62,11 +62,11 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         .show(ctx, true, |ui| {
             if m.trace {
                 ui_kit::text(ui, &hint_text(&m), ui_kit::Text::Note("trace_hint"));
+                sync_trace_regions(&mut m);
+                store_shared_tolerance(&mut m);
+                trace_rows(ui, &mut m);
                 ui_kit::row(ui, tr!("browser.trace_tolerance"), |ui| ui_kit::slider(ui, &mut m.tolerance, 0.0..=100.0, Default::default()));
-                if !m.tolerance.is_finite() {
-                    m.tolerance = 20.0;
-                }
-                m.tolerance = m.tolerance.clamp(0.0, 100.0);
+                store_shared_tolerance(&mut m);
             } else if picks {
                 ui_kit::text(ui, solidcraft_ui_text::tr_by_id(hint(&m)), ui_kit::Text::Note("calibrate_hint"));
                 for (label, p) in [("Point A", &mut m.a), ("Point B", &mut m.b)] {
@@ -178,7 +178,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             app.tree.canvas_panel = Some(m);
             return;
         }
-        match app.run("canvas.to_sketch", json!({ "canvas": c.id, "at": m.points, "tolerance": m.tolerance })) {
+        match app.run("canvas.to_sketch", trace_params(&mut m, c.id)) {
             Ok(_) => app.tree.canvas_panel = None,
             Err(e) => {
                 app.set_status(e, true);
@@ -199,6 +199,85 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     app.tree.canvas_panel = if closed || action == ui_kit::Action::Cancel { None } else { Some(m) };
+}
+
+/// Reconcile transient options with picked points, including older callers that populate points directly.
+fn sync_trace_regions(panel: &mut crate::browser::CanvasPanel) {
+    panel.trace_tolerances.resize(panel.points.len(), finite_tolerance(panel.tolerance));
+    panel.trace_active =
+        if panel.points.is_empty() { None } else { Some(panel.trace_active.unwrap_or(panel.points.len() - 1).min(panel.points.len() - 1)) };
+}
+
+fn finite_tolerance(value: f64) -> f64 {
+    if value.is_finite() { value.clamp(0.0, 100.0) } else { 20.0 }
+}
+
+fn store_shared_tolerance(panel: &mut crate::browser::CanvasPanel) {
+    panel.tolerance = finite_tolerance(panel.tolerance);
+    panel.trace_tolerances.fill(panel.tolerance);
+}
+
+fn activate_region(panel: &mut crate::browser::CanvasPanel, index: usize) {
+    store_shared_tolerance(panel);
+    if index < panel.points.len() {
+        panel.trace_active = Some(index);
+    }
+}
+
+fn remove_region(panel: &mut crate::browser::CanvasPanel, index: usize) {
+    sync_trace_regions(panel);
+    store_shared_tolerance(panel);
+    if index >= panel.points.len() {
+        return;
+    }
+    panel.points.remove(index);
+    panel.trace_tolerances.remove(index);
+    panel.picked_both = !panel.points.is_empty();
+    if panel.points.is_empty() {
+        panel.trace_active = None;
+    } else {
+        let active = panel.trace_active.unwrap_or(0);
+        let next = if active > index { active - 1 } else { active.min(panel.points.len() - 1) };
+        panel.trace_active = Some(next);
+    }
+}
+
+fn trace_params(panel: &mut crate::browser::CanvasPanel, canvas: u64) -> Value {
+    sync_trace_regions(panel);
+    store_shared_tolerance(panel);
+    let regions: Vec<_> =
+        panel.points.iter().zip(&panel.trace_tolerances).map(|(at, tolerance)| json!({ "at": at, "tolerance": tolerance })).collect();
+    json!({ "canvas": canvas, "regions": regions })
+}
+
+fn trace_rows(ui: &mut egui::Ui, panel: &mut crate::browser::CanvasPanel) {
+    if panel.points.is_empty() {
+        return;
+    }
+    ui_kit::text(ui, tr!("browser.trace_tolerance_rows_hint"), ui_kit::Text::Note("trace_tolerance_rows_hint"));
+    // Keep a long selection inside the card; later preview work adds its own status area.
+    let room = (ui.ctx().content_rect().height() * 0.3).max(ui_kit::row_height());
+    let mut remove = None;
+    egui::ScrollArea::vertical().id_salt("trace_tolerance_rows").max_height(room).show(ui, |ui| {
+        for i in 0..panel.points.len() {
+            ui.push_id(i, |ui| {
+                ui.horizontal(|ui| {
+                    let label = tr!("browser.trace_region", number = &(i + 1).to_string());
+                    let style = if panel.trace_active == Some(i) { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
+                    if ui_kit::button(ui, &label, style).clicked() {
+                        activate_region(panel, i);
+                    }
+                    ui_kit::text(ui, &format!("{:.2} %", panel.trace_tolerances.get(i).copied().unwrap_or(20.0)), ui_kit::Text::Inline);
+                    if ui_kit::button(ui, tr!("browser.trace_remove"), ui_kit::Button::Small).clicked() {
+                        remove = Some(i);
+                    }
+                });
+            });
+        }
+    });
+    if let Some(index) = remove {
+        remove_region(panel, index);
+    }
 }
 
 /// The most regions one trace takes: the most points `canvas.to_sketch` accepts in `at`.
@@ -278,10 +357,17 @@ pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool) ->
             app.set_status(tr!("browser.trace_limit", max = &MAX_TRACE_POINTS.to_string()), true);
             return true;
         }
+        sync_trace_regions(&mut panel);
+        store_shared_tolerance(&mut panel);
         if !add || !panel.picked_both {
             panel.points.clear();
+            panel.trace_tolerances.clear();
         }
+        let tolerance = panel.tolerance;
         panel.points.push(point);
+        panel.trace_tolerances.push(tolerance);
+        panel.tolerance = tolerance;
+        panel.trace_active = Some(panel.points.len() - 1);
         panel.a = point;
         panel.picked_both = true;
     } else if panel.next == 0 {
@@ -326,15 +412,22 @@ pub(crate) fn paint_marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) 
         }
     }
     if panel.trace {
-        // A ring on every region picked, the last one the accent.
+        // A ring on every region picked, the row being edited in the accent.
         for (i, point) in panel.points.iter().enumerate() {
             let Some(screen) = proj.to_screen(plane.to_world(Vec2::new(point[0], point[1]))) else {
                 continue;
             };
-            let last = i + 1 == panel.points.len();
+            let last = panel.trace_active.map_or(i + 1 == panel.points.len(), |active| active == i);
             let stroke = Stroke::new(if last { 2.0 } else { 1.5 }, if last { t.accent } else { t.sel_edge });
             painter.circle_stroke(screen, 7.0, stroke);
             painter.circle_filled(screen, 2.5, if last { t.accent } else { t.sel_vertex });
+            painter.text(
+                screen + vec2(10.0, -10.0),
+                egui::Align2::LEFT_BOTTOM,
+                (i + 1).to_string(),
+                egui::FontId::proportional(t.font_body),
+                if last { t.accent } else { t.text },
+            );
         }
         return;
     }
@@ -445,6 +538,113 @@ mod tests {
         assert!(super::hint_text(&panel).contains("2"), "{}", super::hint_text(&panel));
         assert!(super::hint_text_for_platform(&panel, true).contains("Cmd+click"));
         assert!(super::hint_text_for_platform(&panel, false).contains("Ctrl+click"));
+    }
+
+    #[test]
+    fn trace_region_shared_tolerance_survives_row_selection_and_removal() {
+        let h = crate::scenario::Harness::new();
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        panel.points = vec![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
+        panel.picked_both = true;
+        super::sync_trace_regions(&mut panel);
+        panel.tolerance = 35.0;
+        super::store_shared_tolerance(&mut panel);
+        assert_eq!(panel.trace_tolerances, vec![35.0; 3]);
+        super::activate_region(&mut panel, 0);
+        assert_eq!(panel.tolerance, 35.0);
+        panel.tolerance = 7.0;
+        super::activate_region(&mut panel, 1);
+        assert_eq!(panel.tolerance, 7.0);
+        assert_eq!(panel.trace_tolerances, vec![7.0; 3]);
+        super::remove_region(&mut panel, 0);
+        assert_eq!(panel.points, vec![[3.0, 4.0], [5.0, 6.0]]);
+        assert_eq!(panel.trace_active, Some(0));
+        assert_eq!(panel.trace_tolerances, vec![7.0; 2]);
+        super::remove_region(&mut panel, 0);
+        assert_eq!(panel.tolerance, 7.0);
+        super::remove_region(&mut panel, 0);
+        assert!(panel.points.is_empty() && panel.trace_tolerances.is_empty());
+        assert!(!panel.picked_both);
+        assert_eq!(panel.trace_active, None);
+        assert_eq!(panel.tolerance, 7.0);
+    }
+
+    #[test]
+    fn trace_region_command_carries_the_shared_tolerance_for_every_region() {
+        let h = crate::scenario::Harness::new();
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
+        panel.trace_tolerances = vec![8.0, 25.0];
+        panel.trace_active = Some(1);
+        panel.tolerance = 40.0;
+        let params = super::trace_params(&mut panel, 7);
+        assert_eq!(
+            params,
+            json!({"canvas":7,"regions":[
+                {"at":[1.0,2.0],"tolerance":40.0}, {"at":[3.0,4.0],"tolerance":40.0}
+            ]})
+        );
+        assert!(params.get("at").is_none() && params.get("tolerance").is_none() && params.get("resolution").is_none());
+    }
+
+    #[test]
+    fn trace_region_shared_tolerance_clamps_and_ignores_invalid_rows() {
+        let h = crate::scenario::Harness::new();
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
+        super::sync_trace_regions(&mut panel);
+        panel.tolerance = f64::NAN;
+        super::store_shared_tolerance(&mut panel);
+        assert_eq!(panel.tolerance, 20.0);
+        super::activate_region(&mut panel, 0);
+        panel.tolerance = -2.0;
+        super::activate_region(&mut panel, 1);
+        assert_eq!(panel.trace_tolerances, vec![0.0; 2]);
+        panel.tolerance = 101.0;
+        super::store_shared_tolerance(&mut panel);
+        assert_eq!(panel.tolerance, 100.0);
+        assert_eq!(panel.trace_tolerances, vec![100.0; 2]);
+        super::activate_region(&mut panel, usize::MAX);
+        super::remove_region(&mut panel, usize::MAX);
+        assert_eq!(panel.trace_active, Some(1));
+        assert_eq!(panel.points.len(), 2);
+    }
+
+    #[test]
+    fn trace_region_additions_inherit_the_shared_tolerance_and_plain_click_starts_over() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        let id = canvas(&mut h);
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::trace(&h.app, id));
+        h.frames(6);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let c = h.app.session.doc.canvases[0].clone();
+        let (vals, _) = h.app.session.doc.param_values();
+        let plane = h.app.session.doc.canvas_plane(&vals, &c, &h.app.session.model.state()).unwrap();
+        let first = proj.to_screen(plane.to_world(super::Vec2::new(c.center.x - 20.0, c.center.y))).unwrap();
+        assert!(super::click(&mut h.app, &proj, first, false));
+        h.app.tree.canvas_panel.as_mut().unwrap().tolerance = 4.0;
+        for (i, [x, y]) in [[20.0, 0.0], [0.0, 10.0], [0.0, -10.0], [-10.0, 10.0]].into_iter().enumerate() {
+            let screen = proj.to_screen(plane.to_world(super::Vec2::new(c.center.x + x, c.center.y + y))).unwrap();
+            assert!(super::click(&mut h.app, &proj, screen, true));
+            let panel = h.app.tree.canvas_panel.as_ref().unwrap();
+            assert_eq!(panel.points.len(), i + 2);
+            assert_eq!(panel.tolerance, 4.0);
+            assert_eq!(panel.trace_tolerances, vec![4.0; i + 2]);
+            assert_eq!(panel.trace_active, Some(i + 1));
+        }
+        h.app.tree.canvas_panel.as_mut().unwrap().tolerance = 12.0;
+        h.frames(2);
+        let panel = h.app.tree.canvas_panel.as_ref().unwrap();
+        assert_eq!(panel.trace_tolerances, vec![12.0; 5]);
+        assert!(h.widget("Tolerance").is_some());
+        assert!(h.widget("Tolerance — Region 5").is_none());
+        assert!(super::click(&mut h.app, &proj, first, false));
+        let panel = h.app.tree.canvas_panel.as_ref().unwrap();
+        assert_eq!(panel.points.len(), 1);
+        assert_eq!(panel.trace_tolerances, vec![12.0]);
+        assert_eq!(panel.trace_active, Some(0));
     }
 
     /// Trace Region: a click picks one region, Ctrl+click adds another, a plain click starts over (#20798).
