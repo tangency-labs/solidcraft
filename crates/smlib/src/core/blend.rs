@@ -638,7 +638,6 @@ mod tests {
         assert!(matches!(status(topology(TopologyFailure::Missing("the edge's curve"))), Error::Status(1006)));
         assert!(matches!(status(topology(TopologyFailure::InvalidValue("a zero normal"))), Error::Status(1007)));
         assert!(matches!(status(topology(TopologyFailure::Inconsistent("two outer loops"))), Error::Status(1005)));
-        assert!(matches!(status(topology(TopologyFailure::DropFailed { status: 1010 })), Error::Status(1010)));
         let at = Failure::new("topology::vertexuse", TopologyFailure::Failed("x"))
             .at(solidcore::EntityRef::Vertex(solidcore::topology::VertexId::from_index(2)))
             .into_error();

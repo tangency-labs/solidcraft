@@ -1241,6 +1241,8 @@ pub struct SolveApp {
     click_dist_before_pen: Option<f32>,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
     pub(crate) synthetic_press: bool,
+    /// The synthetic buttons held, one bit per `egui::PointerButton`.
+    synthetic_buttons: u8,
     control_rx: Option<Receiver<ControlRequest>>,
     /// The app's control channel turned on and off from the settings ([`control_switch`]).
     pub control_switch: control_switch::ControlSwitch,
@@ -1582,6 +1584,7 @@ impl SolveApp {
             pen_seen: false,
             held_pen_release: None,
             synthetic_press: false,
+            synthetic_buttons: 0,
             control_rx: None,
             control_switch: Default::default(),
             agent_chat: Default::default(),
@@ -4956,6 +4959,8 @@ impl SolveApp {
         }
         self.cam_anim = None;
         self.viewport.orbit_free = None;
+        // Fit frames the model afresh, as `animate_to` does: a CATIA middle click's centre goes.
+        navigation::set_centred_pivot(self, None);
         let bounds = viewport::view_bounds(self);
         // Framed as the Home button frames: with the navigators' Fit on, that is their shared
         // zoom and centre, so a design opens the way Home shows it (#10091).
@@ -4969,6 +4974,7 @@ impl SolveApp {
     pub fn fit_bounds(&mut self, bounds: solidcraft_engine::geom::Aabb3) {
         self.cancel_view_animation();
         self.viewport.orbit_free = None;
+        navigation::set_centred_pivot(self, None);
         self.pending_fit = Some((self.cam, bounds, false, false));
         self.fit_waits = 0;
         self.cam = self.fitted_bounds(self.cam, &bounds);
@@ -5131,6 +5137,8 @@ impl SolveApp {
     pub fn animate_to(&mut self, to: Camera) {
         self.pending_fit = None;
         self.viewport.orbit_free = None;
+        // A view change (Home, Fit, a standard view) lets go of a CATIA middle click's centre.
+        navigation::set_centred_pivot(self, None);
         if !to.is_valid() {
             return;
         }
@@ -5644,9 +5652,16 @@ impl SolveApp {
                     self.synthetic_primary_press = *button == egui::PointerButton::Primary && *pressed;
                     raw.events.push(egui::Event::PointerMoved(*pos));
                     raw.events.push(egui::Event::ModifiersChanged(*modifiers));
-                    // A drag keeps its press's modifiers until the release.
-                    self.synthetic_mods = if *pressed { *modifiers } else { egui::Modifiers::NONE };
-                    self.synthetic_press = *pressed;
+                    // A drag keeps its press's modifiers until its last button is let go: a chord's
+                    // second button (`ui.drag` `chord_tap`) coming up first keeps them.
+                    let bit = 1u8 << (*button as u8);
+                    self.synthetic_buttons = if *pressed { self.synthetic_buttons | bit } else { self.synthetic_buttons & !bit };
+                    if *pressed {
+                        self.synthetic_mods = *modifiers;
+                    } else if self.synthetic_buttons == 0 {
+                        self.synthetic_mods = egui::Modifiers::NONE;
+                    }
+                    self.synthetic_press = self.synthetic_buttons != 0;
                 }
                 egui::Event::Key { modifiers, .. } => raw.events.push(egui::Event::ModifiersChanged(*modifiers)),
                 egui::Event::PointerMoved(_) => raw.events.push(egui::Event::ModifiersChanged(self.synthetic_mods)),

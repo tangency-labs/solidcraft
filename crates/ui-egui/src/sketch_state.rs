@@ -70,6 +70,16 @@ impl SketchState {
     }
 }
 
+/// The colour sketch `id`'s icon is drawn in, with `state` its solve state when shown: the
+/// sketch's own colour (#18115) while it is not being edited, as its finished curves take it in
+/// the view, unless its constraints conflict; otherwise its state's ([`SketchState::ink`]). The
+/// own colour is read from the design and is drawn whether or not `sketch_state_icons` is on.
+pub(crate) fn icon_ink(app: &SolveApp, id: u64, state: Option<SketchState>, t: &Tokens) -> Option<Color32> {
+    let editing = app.session.active_sketch == Some(id);
+    let own = app.session.doc.sketch_color(id).filter(|_| !editing && state != Some(SketchState::Conflict));
+    own.map(|[r, g, b]| Color32::from_rgb(r, g, b)).or_else(|| state.and_then(|state| state.ink(t)))
+}
+
 /// Every solved sketch's state, by its feature id: one pass over the model's solved sketches.
 #[derive(Default)]
 pub(crate) struct SketchStates(HashMap<u64, SketchState>);
