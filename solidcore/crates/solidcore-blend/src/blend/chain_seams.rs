@@ -29,11 +29,13 @@
 //! whose side lies beside the surface's seam ends the notch's round on that surface across the
 //! seam, where the round's end curve on it (the fillet surface's intersection with it) has no
 //! one piece through both its ends ("failure to calculate intersection of fillet surface with
-//! side face"). The seam meets no edge of the chain there; the edge of the surface that meets
-//! the chain is the notch wall's, at the round's end. So a sphere or a true cone is taken where
-//! its seam meets no chain edge or vertex, though its other edges may, and turned about its
-//! axis into the widest gap the chain's arcs leave (the notch's). The blend's caller makes that
-//! turn only after that failure, and keeps the pass only where its result is as sound as its
+//! side face"), or, for a larger round, the fillet edge that curve bounds matches no edge of the
+//! stitched fillet B-rep. The seam meets no edge of the chain there; the edge of the surface
+//! that meets the chain is the notch wall's, at the round's end. So a sphere or a true cone is
+//! taken where its seam meets no chain edge or vertex, though its other edges may, and turned
+//! about its axis into the widest gap the chain's arcs leave (the notch's). The blend's caller
+//! makes that turn only after one of those failures, and keeps the pass only where its result
+//! is as sound as its
 //! input: a closed chain round a hole through a sphere, turned so, builds an invalid blend (the
 //! cone's case above), and keeps its refusal. Its seam is not put back after the blend
 //! ([`seams_back`] puts back cylinders): back at the old ruling it would cross the round's end

@@ -1216,7 +1216,7 @@ struct Made {
 /// named by none, as any entity the body does not hold. `stopped` keeps what the pass whose
 /// result is given noted (the first pass's notes are dropped with it): the chain's edges and vertices, whose identities the turn keeps. Only
 /// cylinders are turned so: see `chain_seams`. A sphere or a true cone is turned only where a
-/// round ends on it across its seam, after the first pass fails so ([`side_face_across_seam`],
+/// round ends on it across its seam, after the first pass fails so ([`round_end_across_seam`],
 /// #25576), and that pass is kept only where its result is as sound as the body it was given
 /// ([`pass_turning_seams_sound`]); else the first pass's refusal is given.
 fn pass(
@@ -1254,9 +1254,10 @@ fn pass(
         return pass_on(k, b, p, stopped, &[], None);
     }
     // the failures a turn answers: a rail across a cylinder's seam (with cylinders to turn), or
-    // (#25576) a round's end on a sphere or a cone across its seam (with those to turn)
+    // (#25576) a round's end on a sphere or a cone across its seam, its end curve or its fillet
+    // edge failing (with those to turn)
     let answered = |e: &Error| {
-        (!turns.is_empty() && seam_crossing(e)) || (!ends.is_empty() && side_face_across_seam(e))
+        (!turns.is_empty() && seam_crossing(e)) || (!ends.is_empty() && round_end_across_seam(e))
     };
     let (given, note) = (stopped.clone(), crate::session::note());
     let first = b.with_rollback(
@@ -1326,12 +1327,16 @@ fn pass_turning_seams_sound(
 }
 
 /// (solidcraft#25576) Whether `e` is how a pass fails when a round's end on a sphere or a cone
-/// crosses its seam: its end curve there, the fillet surface's intersection with it, has no
-/// one piece through both its ends ("failure to calculate intersection of fillet surface with
-/// side face", status 1001).
-fn side_face_across_seam(e: &Error) -> bool {
+/// crosses its seam (status 1001): its end curve there, the fillet surface's intersection with
+/// it, has no one piece through both its ends ("failure to calculate intersection of fillet
+/// surface with side face"); or, with a larger round, that curve is made but the fillet edge
+/// it bounds matches no edge of the stitched fillet B-rep ("the fillet edge matches none of the
+/// ... edges of the fillet B-rep"). Either is answered only by the round-end turn, whose pass is
+/// kept only where its result is sound ([`pass_turning_seams_sound`]).
+fn round_end_across_seam(e: &Error) -> bool {
     matches!(e, Error::BlendFailed { status: 1001, phrase, .. }
-        if phrase.contains("intersection of fillet surface with side face"))
+        if phrase.contains("intersection of fillet surface with side face")
+            || phrase.contains("the fillet edge matches none of"))
 }
 
 fn pass_turning_seams(

@@ -14577,8 +14577,33 @@ fn a_cut_sphere_s_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_else
 /// and (1 - pi/4) r^2 along the notch's edge on the top (0.12 * 2 acos(0.06)): 0.0067093, the
 /// corners where they meet not counted; the built round takes off 0.0065991.
 #[test]
-#[allow(clippy::disallowed_methods)] // the test's turn of the picks, not ops geometry
 fn a_cones_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_elsewhere() {
+    cone_notched_beside_its_seam_rounds_as_turned_elsewhere(0.1, 0.006_709_3);
+}
+
+/// Stress-corpus S7545: the part of
+/// [`a_cones_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_elsewhere`] with R0.14. Beside the seam the round failed later than R0.1's did: the round's end on the
+/// cone was made, but its fillet edge matched none of the stitched fillet B-rep's edges
+/// ("the fillet edge matches none of the 10 edges of the fillet B-rep"); 20 and 45 degrees
+/// further on it built. Turned by t it is the first part turned by t: all three build valid, to
+/// each other's volume.
+///
+/// Hand-worked as R0.1's: 21.949486612313 before the round; the round's section
+/// r^2 (cot(t/2) - (pi - t)/2) is 0.0018862321 at r = 0.14, times the rim's arc left by the
+/// notch (2 pi - 2 asin(0.06)), 0.0116251, and (1 - pi/4) r^2 along the notch's edge on the top
+/// (0.12 * 2 acos(0.06)), 0.0015251: 0.0131502, the corners where they meet not counted; the
+/// built round takes off 0.0129386.
+#[test]
+fn a_cones_rim_rounded_larger_past_a_notch_beside_its_seam_builds_as_turned_elsewhere() {
+    cone_notched_beside_its_seam_rounds_as_turned_elsewhere(0.14, 0.013_150_2);
+}
+
+/// The part of [`a_cones_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_elsewhere`]
+/// at no turn and turned 20 and 45 degrees about z, its rim and the notch's edge on the top
+/// rounded `radius`: each builds valid and manifold, taking off within 5% of `estimate` (the
+/// hand-worked removal, its corners not counted), and all three to each other's volume.
+#[allow(clippy::disallowed_methods)] // the test's turn of the picks, not ops geometry
+fn cone_notched_beside_its_seam_rounds_as_turned_elsewhere(radius: f64, estimate: f64) {
     all_fixes();
     let notch = |axis: [f64; 2]| {
         let circle = Curve::Arc {
@@ -14632,23 +14657,23 @@ fn a_cones_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_elsewhere()
         let edges = tangent_chain(&part, None, &picks, &[], PI / 90.0)
             .unwrap()
             .members;
-        blend(&part, Blend::Round, &edges, &[0.1], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("turned {turn}: {e:?}"));
+        blend(&part, Blend::Round, &edges, &[radius], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("R{radius} turned {turn}: {e:?}"));
         assert!(
             part.check(CheckLevel::All).unwrap().is_valid(),
-            "turned {turn}"
+            "R{radius} turned {turn}"
         );
-        assert!(part.is_manifold_solid().unwrap(), "turned {turn}");
+        assert!(part.is_manifold_solid().unwrap(), "R{radius} turned {turn}");
         let v = volume(&part);
         let taken = before - v;
         assert!(
-            taken > 0.95 * 0.006_709_3 && taken < 1.05 * 0.006_709_3,
-            "turned {turn}: the round takes off {taken}"
+            taken > 0.95 * estimate && taken < 1.05 * estimate,
+            "R{radius} turned {turn}: the round takes off {taken}"
         );
         volumes.push(v);
     }
     for v in &volumes {
-        assert!(rel(*v, volumes[0]) < 1e-9, "{volumes:?}");
+        assert!(rel(*v, volumes[0]) < 1e-9, "R{radius}: {volumes:?}");
     }
 }
 
