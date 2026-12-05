@@ -676,10 +676,16 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              \"still running:\"), without waiting for it. One still waiting its turn will not run; a design change or \
              export computing off the app's window thread is stopped (Preferences > AI): the design stays as it was, \
              though a stopped export may still write its file. One already applying on the window thread can't be \
-             cancelled: the error says so, and it will still finish. Only \
-             this server's own request can be cancelled. Headless calls always run to their end, so there is nothing to \
-             cancel.",
-            object(json!({}), &[]),
+             cancelled: the error says so, and it will still finish. With `connection` (and `id`) from `running`, \
+             cancels that request of another client of the same app instead (one a lost session left running). \
+             Headless calls always run to their end, so there is nothing to cancel.",
+            object(
+                json!({
+                    "connection": {"type": "integer", "description": "Another client's connection, from `running`"},
+                    "id": {"type": "integer", "description": "That connection's request id, from `running`"}
+                }),
+                &[],
+            ),
             Effect::Edits,
         ),
         tool("undo", "Undo", "Undo the last change to the design.", object(json!({}), &[]), Effect::Edits),
@@ -1491,7 +1497,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         },
         "skill_reference" => crate::skill_reference::read(a),
         "running" => b.call("control.running", json!({})),
-        "cancel" => b.call("control.cancel", json!({})),
+        "cancel" => b.call("control.cancel", pick(a, &["connection", "id"])),
         "documents" => {
             if !b.has_ui() {
                 return Err("documents: needs the desktop app (headless has no design tabs)".into());
