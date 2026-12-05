@@ -5197,7 +5197,7 @@ mod corners {
     /// Whether `p` lies inside a rod of radius `ROD` about the vertical through `(x, 0)`,
     /// deeper than `1e-6`.
     fn in_rod(p: Point3, x: f64) -> bool {
-        (p.x - x).hypot(p.y) < ROD - 1e-6 && p.z > 1e-6
+        det::hypot(p.x - x, p.y) < ROD - 1e-6 && p.z > 1e-6
     }
 
     /// Whether `p` lies inside the rod on the origin or the gusset, deeper than `1e-6`.
