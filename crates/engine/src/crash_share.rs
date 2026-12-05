@@ -12,6 +12,8 @@ use serde_json::{Map, Value};
 pub struct Shared {
     pub message: String,
     pub location: String,
+    pub thread: String,
+    pub environment: String,
     pub backtrace: Vec<String>,
     pub command: Value,
     /// Empty when nothing was replaced. Otherwise `Replaced before sharing: 1 path, 2 names`.
@@ -22,14 +24,22 @@ pub struct Shared {
 pub fn for_draft(report: &Value) -> Shared {
     let mut share = Share::new();
     let command = report.get("command").map(|command| share.command(command)).unwrap_or(Value::Null);
-    let message = share.prose(report.get("message").and_then(Value::as_str).unwrap_or("?"));
-    let location = share.prose(report.get("location").and_then(Value::as_str).unwrap_or(""));
+    // Only the unclean-exit recorder builds its own summary. A panic payload can contain
+    // arbitrary user text, including names absent from every command in the report.
+    let message = if report.get("kind").and_then(Value::as_str) == Some("unclean_exit") {
+        share.prose(report.get("message").and_then(Value::as_str).unwrap_or(""))
+    } else {
+        String::new()
+    };
+    let location = share.prose(report.get("location").and_then(Value::as_str).unwrap_or("?"));
+    let thread = share.prose(report.get("thread").and_then(Value::as_str).unwrap_or("?"));
+    let environment = share.prose(report.pointer("/system/environment").and_then(Value::as_str).unwrap_or("?"));
     let backtrace = report
         .get("backtrace")
         .and_then(Value::as_array)
         .map(|frames| frames.iter().filter_map(Value::as_str).take(25).map(|frame| share.prose(frame)).collect())
         .unwrap_or_default();
-    Shared { message, location, backtrace, command, replaced: share.summary() }
+    Shared { message, location, thread, environment, backtrace, command, replaced: share.summary() }
 }
 
 struct Share {
@@ -195,10 +205,12 @@ impl Share {
     fn command(&mut self, command: &Value) -> Value {
         let Some(object) = command.as_object() else { return Value::Null };
         let id = object.get("command").and_then(Value::as_str).unwrap_or("");
+        let Some(spec) = crate::find_command(id) else { return Value::Null };
+        let id = spec.id;
         if object.get("params_omitted").and_then(Value::as_bool) == Some(true) || object.get("params").is_none() {
             return json_command(id);
         }
-        let schema = crate::find_command(id).and_then(|spec| spec.contract).map(|contract| contract.input_schema().as_value().clone());
+        let schema = spec.contract.map(|contract| contract.input_schema().as_value().clone());
         let params = object.get("params").map(|params| self.value(params, schema.as_ref(), schema.as_ref())).unwrap_or(Value::Null);
         serde_json::json!({"command": id, "params": params})
     }
@@ -225,7 +237,8 @@ impl Share {
         let mut out = Map::new();
         for (key, value) in object.iter().take(256) {
             let child = properties.and_then(|properties| properties.get(key));
-            out.insert(key.clone(), self.value(value, child, root.or(schema)));
+            let label = if child.is_some() { key.clone() } else { self.placeholder(Kind::Name, key, "") };
+            out.insert(label, self.value(value, child, root.or(schema)));
         }
         out
     }
@@ -257,19 +270,10 @@ impl Share {
     }
 
     fn expression(&mut self, text: &str) -> Option<String> {
-        if text.len() > 256 || !text.chars().any(|c| matches!(c, '+' | '-' | '*' | '/')) || !crate::doc::expr::point_members(text).is_empty() {
+        if text.len() > 256 || !text.chars().any(|c| matches!(c, '+' | '-' | '*' | '/')) {
             return None;
         }
-        let refs = crate::doc::expr::references(text);
-        if refs.is_empty() {
-            return None;
-        }
-        let mut out = text.to_string();
-        for name in refs {
-            let placeholder = self.placeholder(Kind::Param, &name, "");
-            out = crate::doc::expr::rename_reference(&out, &name, &placeholder);
-        }
-        Some(out)
+        crate::doc::expr::share_formula(text, |name| self.placeholder(Kind::Param, name, ""))
     }
 }
 
@@ -467,6 +471,7 @@ mod tests {
     #[test]
     fn a_shared_draft_keeps_numbers_and_drops_names_and_paths() {
         let report = json!({
+            "kind": "unclean_exit",
             "message": format!("could not read /home/ada/parts/{CANARY}.sc"),
             "location": "C:\\Users\\ada\\src\\crash.rs:12",
             "backtrace": ["solidcraft_engine::crash (C:\\Users\\ada\\.cargo\\registry\\src\\index\\solidcraft-engine-0.40.0\\src\\crash.rs:12)"],
@@ -476,10 +481,10 @@ mod tests {
                     "distance": 20,
                     "name": CANARY,
                     "note": format!("made by {CANARY}"),
-                    "profile": "Body3",
+                    "targets": ["Body3"],
                     "plane": "XY",
-                    "expression": "width + 2 mm",
-                    "file": "C:\\Users\\ada\\bracket.sc"
+                    "expression": format!("width + {CANARY}Two + 2 mm"),
+                    (format!("{CANARY}Key")): "C:\\Users\\ada\\bracket.sc"
                 }
             }
         });
@@ -488,10 +493,11 @@ mod tests {
         assert!(!shown.contains(CANARY), "{shown}");
         assert!(!shown.contains("ada"), "{shown}");
         assert_eq!(shared.command["params"]["distance"].as_i64(), Some(20), "{}", shared.command);
-        assert_eq!(shared.command["params"]["profile"].as_str(), Some("Body3"));
-        assert_eq!(shared.command["params"]["plane"].as_str(), Some("XY"));
-        assert_eq!(shared.command["params"]["expression"].as_str(), Some("<param #1> + 2 mm"));
-        assert!(shared.command["params"]["file"].as_str().unwrap_or("").starts_with("<path #"), "{}", shared.command);
+        for expected in ["Body3", "XY", "<param #1> + <param #2> + 2 mm", "<path #"] {
+            assert!(shown.contains(expected), "{expected} missing: {shown}");
+        }
+        let unknown_call = for_draft(&json!({"command":{"command":"solid.extrude","params":{"distance":format!("{CANARY}(2) + 5")}}}));
+        assert!(!unknown_call.command.to_string().contains(CANARY));
         assert!(shared.replaced.contains("path") && shared.replaced.contains("name"), "{}", shared.replaced);
         assert!(shared.backtrace[0].contains("solidcraft-engine-0.40.0/src/crash.rs:12"), "{}", shared.backtrace[0]);
     }
