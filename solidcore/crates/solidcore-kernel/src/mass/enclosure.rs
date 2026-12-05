@@ -87,7 +87,7 @@ use crate::blend::fillet_section::certificate::{
     curve_derivs_over, nurbs_partials_within_span_centred, partials_hull, NurbsCurve,
 };
 use crate::blend::fillet_section::definition_box::{
-    definition_enclosable, definition_partials_naive, definition_partials_over_box,
+    definition_box_crosses_leader, definition_enclosable, definition_partials_over_box,
     definition_partials_smooth_over_box, gn_def_face_of, GnDefFace,
 };
 use crate::blend::fillet_section::interval::Ivl;
@@ -4450,6 +4450,18 @@ impl<'a> Work<'a> {
             })
     }
 
+    /// Whether the box `u x v` of face `face_idx`'s definition crosses a knot of its leader
+    /// ([`definition_box_crosses_leader`]).
+    fn definition_crosses_leader(&self, face_idx: usize, u: Ivl, v: Ivl) -> Result<bool> {
+        let Some(def) = self.definition(face_idx) else {
+            return Ok(false);
+        };
+        let d = def
+            .try_borrow()
+            .map_err(|_| defect("a definition read while it is read"))?;
+        Ok(definition_box_crosses_leader(&d, u.lo, u.hi, v.lo, v.hi))
+    }
+
     /// Face `face_idx`'s definition, where it is read by one ([`Work::defs`]).
     fn definition(&self, face_idx: usize) -> Option<&core::cell::RefCell<GnDefFace<'a>>> {
         self.defs.get(face_idx)?.as_ref()
@@ -4490,26 +4502,15 @@ impl<'a> Work<'a> {
         let mut d = def
             .try_borrow_mut()
             .map_err(|_| defect("a definition read while it is read"))?;
-        let fatal = |e: &SolidError| e.is_defect() || matches!(e, SolidError::Cancelled { .. });
         let (cn, (ua, ub, va, vb)) = (&fg.cn, (u.lo, u.hi, v.lo, v.hi));
         let got = if smooth {
             definition_partials_smooth_over_box(self.k, &mut d, cn, ku, kv, ua, ub, va, vb, lk)
         } else {
-            // the centred form needs its middle's feet proved too; where they are not, the
-            // direct enclosure alone
-            definition_partials_over_box(self.k, &mut d, cn, ku, kv, ua, ub, va, vb, lk)
-                .or_else(|e| {
-                    if fatal(&e) {
-                        Err(e)
-                    } else {
-                        definition_partials_naive(self.k, &mut d, cn, ku, kv, ua, ub, va, vb, lk)
-                    }
-                })
-                .map(Some)
+            definition_partials_over_box(self.k, &mut d, cn, ku, kv, ua, ub, va, vb, lk).map(Some)
         };
         match got {
             Ok(p) => Ok(p),
-            Err(e) if fatal(&e) => Err(e),
+            Err(e) if e.is_defect() || matches!(e, SolidError::Cancelled { .. }) => Err(e),
             Err(_) => Ok(None),
         }
     }
@@ -5152,12 +5153,15 @@ impl<'a> Work<'a> {
             self.piece_partials_pair(face_idx, (ku, kv), u_c, v_c, ord + 1, Some((u_m, v_m, ord)))?
         else {
             if self.definition(face_idx).is_some() {
-                // a definition not smooth over the cell's box (a leader's knot or a knot
-                // line of a face its feet cross): its range, which holds across them
+                // a definition not smooth or not proved over the cell's box (a leader's
+                // knot, a knot line of a face its feet cross): its range, which holds
+                // across them; across a leader's knot (at one u) a cut along t, which
+                // leaves it to one half
                 self.counts.ranged += 1;
                 let pr_opt = self.partials_over_lk1(face_idx, u_c, v_c)?;
                 let (enc, split) = ranged_from_lk1(self, u_c, v_c, u_slope, b0_c, dv_10_c, pr_opt)?;
-                return Ok((enc, split, false));
+                let leader = self.definition_crosses_leader(face_idx, u_c, v_c)?;
+                return Ok((enc, split || leader, false));
             }
             self.counts.taylor += 1;
             return Ok((Ivl::whole(), true, false));

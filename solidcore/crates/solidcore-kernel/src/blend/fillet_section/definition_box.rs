@@ -20,6 +20,7 @@
 //! | [`definition_partials_naive`]         | `sm_DefinitionPartialsNaive`                     |
 //! | [`definition_partials_over_box`]      | `sm_DefinitionPartialsOverBox`                   |
 //! | [`definition_partials_smooth_over_box`] | (not the fork's)                               |
+//! | [`definition_box_crosses_leader`]     | (not the fork's)                                 |
 //!
 //! Deviations:
 //! - **Ownership.** `sm_GnDefFace` points at the definition and its supports; here they
@@ -779,9 +780,25 @@ pub fn definition_partials_smooth_over_box(
     Ok((!crossed).then_some(p))
 }
 
+/// Whether the box `[ua, ub] x [va, vb]` of the definition's `(u, v)` crosses a knot of its
+/// leader (not the fork's; #13644), where [`definition_partials_smooth_over_box`] is `None`.
+/// False for a box past the leader's knots or not finite, which is refused, not cut.
+#[must_use]
+pub fn definition_box_crosses_leader(
+    d: &GnDefFace<'_>,
+    ua: f64,
+    ub: f64,
+    va: f64,
+    vb: f64,
+) -> bool {
+    box_st(d, ua, ub, va, vb)
+        .and_then(|(s, _)| leader_parts(d, s))
+        .is_ok_and(|parts| parts.len() > 1)
+}
+
 /// [`definition_partials_over_box`] on one part `s x t` (`s` on the leader's piece
 /// `leader`), and whether its feet cross a knot line of a face (the direct enclosure
-/// alone, then).
+/// alone, then; so too where the middle's feet are not proved).
 #[allow(clippy::too_many_arguments)]
 fn centred_on(
     k: &Kernel,
@@ -798,7 +815,12 @@ fn centred_on(
         return Ok((wide, true));
     }
     let (sm, tm) = (s.mid(), t.mid());
-    let (mid, _) = partials_on(k, d, net, kk, Ivl::from(sm), leader, Ivl::from(tm), lk, lk)?;
+    let mid = match partials_on(k, d, net, kk, Ivl::from(sm), leader, Ivl::from(tm), lk, lk) {
+        Ok((mid, _)) => mid,
+        Err(e) if e.is_defect() || matches!(e, SolidError::Cancelled { .. }) => return Err(e),
+        // the middle's feet not proved: the direct enclosure alone, which holds as well
+        Err(_) => return Ok((wide, false)),
+    };
     // the part's half widths in (u, v): s = A + B p
     let dp = (s - Ivl::from(sm)) / Ivl::from(d.b[0]);
     let dq = (t - Ivl::from(tm)) / Ivl::from(d.b[1]);
