@@ -1447,6 +1447,17 @@ fn tick(h: &mut crate::scenario::Harness, label: &str) {
     click(h, egui::accesskit::Role::CheckBox, label);
 }
 
+/// The End Plate | `other` switch shows its two segments side by side, never a dropdown.
+fn side_by_side(h: &crate::scenario::Harness, other: &str) {
+    use egui::accesskit::Role;
+    let tree = h.output.accesskit_update.as_ref().unwrap();
+    let has = |role: Role, label: &str| tree.nodes.iter().any(|(_, n)| n.role() == role && n.label() == Some(label));
+    for label in ["End Plate", other] {
+        assert!(has(Role::Button, label), "{label} is a segment");
+        assert!(!has(Role::ComboBox, label), "{label} is not a dropdown");
+    }
+}
+
 /// What OK sends.
 fn sent(h: &crate::scenario::Harness) -> Value {
     let d = h.app.dialog.as_ref().unwrap();
@@ -1463,6 +1474,7 @@ fn end_plate_face_plate_and_mating_surface_untick_each_other() {
     tick(&mut h, "Mating Surface");
     let k = editing(&h);
     assert!(k.mating && !k.face, "the segment shows the Mating Surface");
+    side_by_side(&h, "Mating Surface");
     // Its holes start as the end plate's: M16's clearance, its slot, no chamfers.
     assert_eq!(k.params["mating"], json!({"hole": "18 mm", "slot": "0 mm", "hole_top": "0 mm", "hole_bottom": "0 mm"}));
     assert!(k.params.get("face_plate").is_none());
@@ -1470,6 +1482,7 @@ fn end_plate_face_plate_and_mating_surface_untick_each_other() {
     tick(&mut h, "Face Plate");
     let k = editing(&h);
     assert!(k.face && !k.mating, "the segment shows the Face Plate");
+    side_by_side(&h, "Face Plate");
     assert!(k.params["face_plate"].is_object() && !crate::dialogs_end_plate::mating_on(&k.params), "{}", k.params);
     tick(&mut h, "Mating Surface");
     let k = editing(&h);
@@ -1508,10 +1521,7 @@ fn end_plate_mating_segment_shows_mating_fields() {
     assert_eq!(k.params["mating"]["hole"], "22 mm", "{}", k.params);
     assert!(k.params["plate"].get("hole").is_none(), "the end plate keeps its bolt's clearance: {}", k.params);
     // The segment's End Plate side: the plate's fields, the Mating Surface still ticked.
-    // "End Plate | Mating Surface" is wider than its column: the segment is a dropdown there.
-    click(&mut h, egui::accesskit::Role::ComboBox, "Mating Surface");
-    h.step(&json!({"widget": "End Plate"})).unwrap();
-    h.frames(3);
+    click(&mut h, egui::accesskit::Role::Button, "End Plate");
     let k = editing(&h);
     assert!(!k.mating && crate::dialogs_end_plate::mating_on(&k.params));
     assert!(h.widget("Bolts").is_some() && h.widget("Hole Ø").is_none());
