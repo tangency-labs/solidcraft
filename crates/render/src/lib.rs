@@ -11,6 +11,7 @@ mod curve_display;
 pub mod film;
 mod gif;
 pub mod glass_model;
+pub mod cad_wear;
 pub mod job;
 pub mod lighting;
 pub mod mapping;
