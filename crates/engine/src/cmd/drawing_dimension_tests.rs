@@ -4,9 +4,11 @@ use solidcore_record::{Vec2, Vec3};
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
+use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::NamedView;
 
 use super::*;
+use crate::drawing_dimension_paper::GAP_MM;
 use crate::drawing_dimension_paper::tests::measured;
 use crate::drawing_scene::tests::{in_the_model, milestone_plate_script, reopened};
 use crate::schema::tests::conforms;
@@ -1007,6 +1009,227 @@ fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
     assert_eq!(read(&run(&mut s, ADD, ordinate(&corner, json!([h10])))), ["10.00"]);
     // Its line runs towards that target, whichever side of the origin it is on.
     assert_eq!(read(&run(&mut s, ADD, ordinate(&far, json!([h10])))), ["50.00"]);
+}
+
+/// Each leader of ordinate set `added` on `sheet`, from its point out: its start, how far that is from
+/// the nearest solid line of a view (exactly), how much of the leader lies within 0.05 mm of one
+/// (sampled every 0.01 mm), and its far end. With the box round the views' solid lines.
+fn leaders_by_the_outline(sheet: &crate::drawing_scene::SheetScene, added: &Value) -> (Vec<(Vec2, f64, f64, Vec2)>, Aabb2) {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let views = sheet.scene.groups.iter().filter(|g| g.kind == ObjectKind::View).flat_map(|g| &g.items);
+    let outline: Vec<_> = views
+        .filter_map(|item| match item {
+            Item::Stroke { path, pattern: None, .. } => Some(path.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let near = |q: Vec2| outline.iter().map(|seg| seg.distance_to(q)).fold(f64::INFINITY, f64::min);
+    let leaders = drawn_parts(sheet, added).0.into_iter().map(|line| {
+        let mut on = 0.0;
+        for piece in line.windows(2) {
+            let (a, b) = (piece[0], piece[1]);
+            let n = ((a.dist(b) / 0.01).ceil() as usize).max(1);
+            on += (0..n).filter(|k| near(a + (b - a) * ((*k as f64 + 0.5) / n as f64)) <= 0.05).count() as f64 * a.dist(b) / n as f64;
+        }
+        (line[0], near(line[0]), on, line[line.len() - 1])
+    });
+    let outline_box = outline.iter().fold(Aabb2::EMPTY, |b, seg| b.union(&seg.bounds()));
+    (leaders.collect(), outline_box)
+}
+
+/// The leader of an ordinate set whose point is a round edge's extreme in the view leaves along the
+/// circle's tangent, so a gap laid along it clears the circle by only sqrt(r^2 + g^2) - r. A disc of
+/// radius 20 and thickness 10 (axis Z, its rim's vertex turned to (20, 0, 10)) seen from the top at
+/// 1:1: a set from that vertex to the rim's centre, on its default side. Each leader starts at least the
+/// 1 mm gap clear of the circle (ASME Y14.5 extension lines), the vertex's where the circle is 1 mm
+/// away along the tangent, sqrt(21^2 - 20^2) = sqrt(41) mm along, not 1 mm (0.025 mm clear). No leader
+/// is drawn along the circle: the centre's crosses it. The set's line is 10 past the disc, not 10 past
+/// its points, inside the disc.
+#[test]
+fn an_ordinate_leader_from_a_round_edges_extreme_starts_a_gap_clear_of_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "base": [0, 0, 0], "axis": "Z", "body_name": "Box"}));
+    // The rim's vertex wherever the cylinder starts its circle, turned to +X.
+    let seam = {
+        let state = s.model.state();
+        let body = &state.bodies[0].body;
+        (0..body.vertex_count()).filter_map(|v| body.vertex_point(v)).find(|p| (p.z - 10.0).abs() < 1e-9).unwrap()
+    };
+    let turn = -seam.y.atan2(seam.x).to_degrees();
+    run(&mut s, "solid.move", json!({"bodies": ["Box"], "axis": [0, 0, 1], "angle": turn, "origin": [0, 0, 0]}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let rim = json!({"centre": {"body": "Box", "index": round_index(&s, [0.0, 0.0, 10.0], 20.0)}});
+    let set = add(&mut s, view, json!({"ordinate": {"origin": [20, 0, 10], "targets": [rim], "direction": "horizontal"}}));
+    let offset = set["record"]["offset_mm"].as_f64().unwrap();
+    assert_eq!((set["status"].as_str(), offset.abs()), (Some("ok"), 10.0), "{set}");
+    let side = offset.signum();
+    let (leaders, outline) = leaders_by_the_outline(&sheet_now(&s), &set);
+    assert_eq!(leaders.len(), 2, "{leaders:?}");
+    assert!((outline.size().y - 40.0).abs() < 1e-6, "the circle: {outline:?}");
+    let line = if side > 0.0 { outline.max.y + 10.0 } else { outline.min.y - 10.0 };
+    for (start, clear, on, end) in &leaders {
+        assert!(*clear >= GAP_MM - 1e-6, "a leader from {start:?} starts {clear} mm from the circle");
+        assert!(*on <= 0.15, "a leader from {start:?} runs {on} mm along the circle");
+        assert!((end.y - line).abs() < 1e-6, "its line is 10 past the disc, at {line}: {end:?}");
+    }
+    let (centre_y, vertex_x) = (outline.center().y, outline.max.x);
+    let vertex = leaders.iter().find(|(start, ..)| (start.x - vertex_x).abs() < 1e-6).unwrap();
+    assert!((vertex.0.y - (centre_y + side * 41f64.sqrt())).abs() < 1e-3, "the vertex's leader starts sqrt(41) along: {vertex:?}");
+}
+
+/// The leader of an ordinate set whose points are corners on the side away from its line leaves along
+/// the part's side edge. The 60 x 40 x 20 block from the front at 1:1, a set from its corner (0, 0, z)
+/// to (60, 0, z), 10 above or below: whichever side its corners are on, each leader starts 1 mm past
+/// the block's outline on the set's side and ends 10 past it, never on the block's 20 mm side edge,
+/// so its numbers stand outside the view. Corners on the set's side keep the leader they had: a gap
+/// off the corner. Inspect's layout is where the sheet draws it, read before the sheet is drawn.
+#[test]
+fn an_ordinate_leader_from_a_corner_never_runs_along_its_edge() {
+    for (z, offset) in [(0.0, 10.0), (20.0, 10.0), (0.0, -10.0), (20.0, -10.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Box"}));
+        let (mut s, view) = drawn_from_the_front(s);
+        let kind = json!({"ordinate": {"origin": [0.0, 0.0, z], "targets": [[60.0, 0.0, z]], "direction": "horizontal"}});
+        let set = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": kind, "offset_mm": offset}));
+        let read = run(&mut s, INSPECT, json!({"dimension": set["dimension"]}));
+        let sheet = sheet_now(&s);
+        let (leaders, outline) = leaders_by_the_outline(&sheet, &set);
+        let strokes = drawn_parts(&sheet, &set).0;
+        for line in layout_lines(&read, "extension_lines") {
+            assert!(strokes.iter().any(|drawn| same_points(drawn, &line, 1e-9)), "z {z}, {offset}: {line:?} isn't drawn: {strokes:?}");
+        }
+        // The block's outline, 20 high, and its side the set is on.
+        assert!((outline.size().y - 20.0).abs() < 1e-6, "{outline:?}");
+        let (edge, side) = if offset > 0.0 { (outline.max.y, 1.0) } else { (outline.min.y, -1.0) };
+        assert_eq!(leaders.len(), 2, "z {z}, {offset}: {leaders:?}");
+        for (start, clear, on, end) in &leaders {
+            let what = format!("z {z}, offset {offset}: the leader {start:?} to {end:?}, {clear} mm clear, {on} mm on the outline");
+            assert!((start.y - (edge + side * GAP_MM)).abs() < 1e-6 && (end.y - (edge + side * 10.0)).abs() < 1e-6, "{what}");
+            assert!(*clear >= GAP_MM - 1e-6 && *on == 0.0, "{what}");
+        }
+    }
+}
+
+/// An ordinate set with an offset shorter than its leaders need keeps them: its line stands no nearer
+/// the outline than a gap where they start, a jog's room and a gap of leader (4 mm). The block from the
+/// front, a set along its top corners at 1, 0.5, 0 and -0.5 mm: two leaders each time, from 1 mm past
+/// the outline on the set's side (above for 0) out to 4 mm past it, none dropped or running back.
+#[test]
+fn an_ordinate_set_with_a_short_offset_keeps_its_leaders() {
+    for offset in [1.0, 0.5, 0.0, -0.5] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Box"}));
+        let (mut s, view) = drawn_from_the_front(s);
+        let kind = json!({"ordinate": {"origin": [0.0, 0.0, 20.0], "targets": [[60.0, 0.0, 20.0]], "direction": "horizontal"}});
+        let set = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": kind, "offset_mm": offset}));
+        let sheet = sheet_now(&s);
+        let block = view_boundary(&sheet, view);
+        let (edge, side) = if offset < 0.0 { (block.min.y, -1.0) } else { (block.max.y, 1.0) };
+        let (leaders, _) = leaders_by_the_outline(&sheet, &set);
+        assert_eq!(leaders.len(), 2, "offset {offset}: {leaders:?}");
+        for (start, clear, _, end) in &leaders {
+            let what = format!("offset {offset}: the leader {start:?} to {end:?}, {clear} mm clear");
+            assert!((start.y - (edge + side * GAP_MM)).abs() < 1e-6 && (end.y - (edge + side * 4.0)).abs() < 1e-6, "{what}");
+        }
+    }
+}
+
+/// The 60 x 40 x 20 block on a drawing, open, from the front at 1:1 centred at (200, 150), and a view
+/// of it from each of `others` at 1:1 centred on its point: the session, the front view's id and the
+/// others', in order.
+fn the_block_beside(others: &[(NamedView, [f64; 2])]) -> (Session, u64, Vec<u64>) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Box"}));
+    let (mut s, front) = drawn_from_the_front(s);
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let (sheet, source) = (d.sheets[0].id, d.sources[0].id);
+    let mut ids = Vec::new();
+    for (named, at) in others {
+        let id = d.allocate_id(&mut ids::IdSource::seeded(4896)).unwrap();
+        let settings = ViewOverrides { scale: Some("1:1".parse().unwrap()), ..ViewOverrides::default() };
+        d.add_views([Arc::new(View {
+            id,
+            sheet,
+            kind: ViewKind::Base { source, view: ViewDirection::Named(*named) },
+            place: ViewPlace::At(*at),
+            settings,
+            reference_shown_percent: 0.0,
+            centre_marks: None,
+            label: None,
+            rotation: 0.0,
+        })]);
+        ids.push(id);
+    }
+    d.validate().unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
+    (s, front, ids)
+}
+
+/// The box view `id` stands in on `sheet`: its boundary.
+fn view_boundary(sheet: &crate::drawing_scene::SheetScene, id: u64) -> Aabb2 {
+    let placed = sheet.objects.iter().find(|o| o.kind == solidcraft_geom::paper::ObjectKind::View && o.object == id);
+    placed.and_then(|o| o.boundary_mm).unwrap_or_else(|| panic!("view {id} isn't on the sheet"))
+}
+
+/// The box round all `added` draws on `sheet`: its leaders and its numbers' glyphs.
+fn drawn_box(sheet: &crate::drawing_scene::SheetScene, added: &Value) -> Aabb2 {
+    let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    let group = sheet.scene.groups.iter().find(|g| g.object == id).unwrap_or_else(|| panic!("{added} isn't drawn"));
+    crate::drawing_scene::group_bounds(group, &sheet.scene.fonts)
+}
+
+/// An ordinate set moved out past its view's outline keeps off the next view. The block from the front,
+/// and from the top 15 mm above it, as standard views stand about 20 mm apart: a set along the block's
+/// top corners, 10 above, would put its 60.00 over the top view. It goes 10 below instead, where
+/// nothing stands, its leaders still starting a gap clear of the block; nothing of it is over the top
+/// view, and Check Drawing lists nothing overlapping.
+#[test]
+fn an_ordinate_set_keeps_off_the_view_beside_its_own() {
+    let (mut s, front, others) = the_block_beside(&[(NamedView::Top, [200.0, 195.0])]);
+    let kind = json!({"ordinate": {"origin": [0.0, 0.0, 20.0], "targets": [[60.0, 0.0, 20.0]], "direction": "horizontal"}});
+    let set = run(&mut s, ADD, json!({"view": ids::encode(front), "kind": kind, "offset_mm": 10.0}));
+    let sheet = sheet_now(&s);
+    let (block, top) = (view_boundary(&sheet, front), view_boundary(&sheet, others[0]));
+    assert!((top.min.y - block.max.y - 15.0).abs() < 1e-6 && (block.size().y - 20.0).abs() < 1e-6, "{block:?} {top:?}");
+    // 10 above, the set's 60.00 would stand from 171 to past 175, inside the top view.
+    let drawn = drawn_box(&sheet, &set);
+    assert!(drawn.intersection(&top).is_empty(), "the set {drawn:?} is over the top view {top:?}");
+    let (leaders, _) = leaders_by_the_outline(&sheet, &set);
+    assert_eq!(leaders.len(), 2, "{leaders:?}");
+    for (start, clear, on, end) in &leaders {
+        let what = format!("the leader {start:?} to {end:?}, {clear} mm clear, {on} mm on the outline");
+        assert!((start.y - (block.min.y - GAP_MM)).abs() < 1e-6 && (end.y - (block.min.y - 10.0)).abs() < 1e-6, "{what}");
+        assert!(*clear >= GAP_MM - 1e-6 && *on == 0.0, "{what}");
+    }
+    let check = run(&mut s, "drawing.check", json!({}));
+    let findings = check["findings"].as_array().cloned().unwrap_or_default();
+    assert!(findings.iter().all(|f| f["kind"] != "overlapping_views"), "{check}");
+}
+
+/// Where no place keeps a set off the views round its own, it stays where it was and Check Drawing lists
+/// it over the view it overlaps. The block from the front, with views 8 mm above it (from the top) and
+/// below it (from the bottom): 10 out on either side its line runs inside one, and even at 7 out (the
+/// nearest it comes) its numbers reach into it. The set stays 10 above, and is listed over the top view.
+#[test]
+fn an_ordinate_set_with_no_place_clear_of_the_views_round_it_is_listed_over_one() {
+    let (mut s, front, others) = the_block_beside(&[(NamedView::Top, [200.0, 188.0]), (NamedView::Bottom, [200.0, 112.0])]);
+    let kind = json!({"ordinate": {"origin": [0.0, 0.0, 20.0], "targets": [[60.0, 0.0, 20.0]], "direction": "horizontal"}});
+    let set = run(&mut s, ADD, json!({"view": ids::encode(front), "kind": kind, "offset_mm": 10.0}));
+    let sheet = sheet_now(&s);
+    let (block, top, bottom) = (view_boundary(&sheet, front), view_boundary(&sheet, others[0]), view_boundary(&sheet, others[1]));
+    assert!((top.min.y - block.max.y - 8.0).abs() < 1e-6 && (block.min.y - bottom.max.y - 8.0).abs() < 1e-6, "{top:?} {block:?} {bottom:?}");
+    let (leaders, _) = leaders_by_the_outline(&sheet, &set);
+    assert_eq!(leaders.len(), 2, "{leaders:?}");
+    for (start, _, _, end) in &leaders {
+        assert!((start.y - (block.max.y + GAP_MM)).abs() < 1e-6 && (end.y - (block.max.y + 10.0)).abs() < 1e-6, "{start:?} to {end:?}");
+    }
+    let check = run(&mut s, "drawing.check", json!({}));
+    let findings = check["findings"].as_array().cloned().unwrap_or_default();
+    let over: Vec<_> = findings.iter().filter(|f| f["kind"] == "overlapping_views").collect();
+    let listed = json!({"kind": "overlapping_views", "sheet": ids::encode(s.drawing("test").unwrap().sheets[0].id),
+        "object": {"kind": "dimension", "id": set["dimension"]}, "why": format!("it is drawn over views: {}", ids::encode(others[0]))});
+    assert_eq!(over, [&listed], "{check}");
 }
 
 /// A model edit that moves a target before its origin, or into line with it, leaves the set in the

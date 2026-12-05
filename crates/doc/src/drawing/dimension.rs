@@ -12,7 +12,9 @@
 //! - **Angle**: between two straight edges, the smaller angle between their lines, or on its other
 //!   side π minus it, whichever way the kernel runs the edges.
 //! - **Radial** (W20a): a circle's or an arc's radius, or its diameter, on a view that sees it face
-//!   on, read exactly from the body.
+//!   on, read exactly from the body. An edge held as a spline that keeps to the circle its ends and
+//!   end directions give, such as a variable fillet's end (#26625), reads that circle's: the
+//!   fillet's radius there.
 //! - **Chain** (W20c): from each of its points to the next along one line, as the view shows them,
 //!   the members adding up to the overall from the first point to the last.
 //! - **Baseline** (W41, #13052): from one origin to each of its targets along one line, as the view
@@ -78,6 +80,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 
 use super::coverage::{edge_makers, face_maker};
+use super::length_format::{LengthFormat, fractional_inches};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
@@ -114,10 +117,27 @@ fn length_as_asked(mm: f64, units: &str, decimals: u8) -> String {
     format!("{:.*}", usize::from(decimals), mm * unit_scale(units).0)
 }
 
+/// [`length_as_asked`], or fractional inches when `format` asks for them and `units` is the inch.
+/// In any other unit, and for what a fraction cannot show, it is the decimal, as it always was.
+fn length_in_format(mm: f64, units: &str, decimals: u8, format: LengthFormat) -> String {
+    if let LengthFormat::FractionalInch { denominator } = format
+        && unit_scale(units).0 == unit_scale("in").0
+        && let Some(text) = fractional_inches(mm * unit_scale("in").0, denominator)
+    {
+        return text;
+    }
+    length_as_asked(mm, units, decimals)
+}
+
 /// What a reading says: `value`, in model millimetres or radians for an angle, in `units` with
 /// `decimals`. The one rule for a dimension's text and a view's measurements.
 pub fn reading_label(kind: LabelKind, value: f64, units: &str, decimals: u8) -> String {
-    let length = || length_as_asked(value, units, decimals);
+    reading_label_in(kind, value, units, decimals, LengthFormat::Decimal)
+}
+
+/// [`reading_label`] with the drawing's [`LengthFormat`]. An angle is always a decimal.
+pub fn reading_label_in(kind: LabelKind, value: f64, units: &str, decimals: u8, format: LengthFormat) -> String {
+    let length = || length_in_format(value, units, decimals, format);
     match kind {
         LabelKind::Length => length(),
         LabelKind::Angle => format!("{:.*}°", usize::from(decimals), value.to_degrees()),
@@ -1072,7 +1092,7 @@ impl Document {
             .map(|id| {
                 let d = drawing.dimension(*id).ok_or_else(|| DocError::Unknown(format!("dimension {}", ids::encode(*id))))?;
                 let basis = drawing.resolve_view(d.view)?.basis;
-                Ok(lookup.resolve(d, &basis, units))
+                Ok(lookup.resolve(d, &basis, units, drawing.length_format))
             })
             .collect()
     }
@@ -1285,7 +1305,7 @@ impl<'a> Lookup<'a> {
         Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new() }
     }
 
-    fn resolve(&mut self, d: &Dimension, basis: &Plane, units: &str) -> Resolved {
+    fn resolve(&mut self, d: &Dimension, basis: &Plane, units: &str, format: LengthFormat) -> Resolved {
         let (status, found) = match self.measure(d, basis) {
             // A text that shows the measured number follows the model, as a plain dimension does:
             // only one that hides the number is typed over it.
@@ -1296,8 +1316,8 @@ impl<'a> Lookup<'a> {
         };
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
-        let length = |m: Measured| length_as_asked(m.value, units, d.decimals);
-        let number = measured.zip(label).map(|(m, kind)| reading_label(kind, m.value, units, d.decimals));
+        let length = |m: Measured| length_in_format(m.value, units, d.decimals, format);
+        let number = measured.zip(label).map(|(m, kind)| reading_label_in(kind, m.value, units, d.decimals, format));
         let (members, points, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.exact));
         Resolved {
             status,
@@ -1486,7 +1506,9 @@ impl<'a> Lookup<'a> {
 
     /// The circle or arc that `piece` of `found` is, as the view through `basis` sees it face on:
     /// its radius, and its centre and its start, middle and end in the design's frame. Read exactly
-    /// from the body, in the view's plane through the edge, so the points are the edge's.
+    /// from the body, in the view's plane through the edge, so the points are the edge's: the arc
+    /// the kernel reads the edge as, else the circle of a cylinder it bounds, else the circle its
+    /// ends and end directions give, when the kernel certifies that the edge keeps to it.
     fn arc(&self, edge: &ModelEdge, found: &Edges, piece: &(usize, Vec<Vec3>), basis: &Plane) -> std::result::Result<(f64, [Vec3; 4]), Status> {
         let face_on = || Status::Unmeasurable(format!("edge `{}` isn't a circle in this view (it isn't parallel to it)", edge.name));
         let (index, line) = piece;
@@ -1509,7 +1531,17 @@ impl<'a> Lookup<'a> {
         // still the circle of a cylinder it bounds when the view looks along that cylinder's axis:
         // the kernel's certified circular reading of it.
         let segs = segments(pieces).or_else(|| body.body.cylinder_edge_projection(&local, *index).and_then(segments));
-        let (radius, points) = segs.as_deref().and_then(one_arc).ok_or_else(not_round)?;
+        // The end of a variable fillet (#26625) bounds no cylinder, and where the fillet's radius
+        // changes it is no circle: the fillet is the envelope of its balls, and its end bulges off
+        // the ball it ends on by about 0.086 r r'^2. But it ends on that ball, square to the
+        // fillet's two faces, so the circle its exact ends and end directions give is the ball's,
+        // and its radius the fillet's there, never a circle fitted through the edge's points. The
+        // kernel reads that circle and certifies the whole edge keeps to it, within the tolerance
+        // an edge's centre is found round with (`edge_circle`). It is tried whenever no arc was
+        // read, so also for a spline the kernel gives as one free-form segment.
+        let read = |segs: Option<Vec<Seg2>>| segs.as_deref().and_then(one_arc);
+        let (radius, points) =
+            read(segs).or_else(|| read(body.body.end_tangent_circle_projection(&local, *index).and_then(segments))).ok_or_else(not_round)?;
         Ok((radius, points.map(|p| apply_point(&found.frame, local.to_world(p)))))
     }
 

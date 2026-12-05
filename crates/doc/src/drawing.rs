@@ -85,6 +85,7 @@ pub mod hardware_callout;
 pub mod hatch;
 pub mod hole_callout;
 pub mod image;
+pub mod length_format;
 pub mod line_maths;
 pub mod measure;
 mod newer;
@@ -111,6 +112,7 @@ use centre_line::CentreLine;
 use centre_mark::CentreMark;
 use dimension::Dimension;
 use image::{ImageFile, SheetImage};
+use length_format::LengthFormat;
 use note::{Anchor, Note};
 use symbol::{PlacedSymbol, Symbol};
 use table::SheetTable;
@@ -170,6 +172,10 @@ pub struct Drawing {
     pub properties: Arc<Metadata>,
     #[serde(default)]
     pub units: Units,
+    /// How a dimension writes its length: a decimal, or fractional inches where the unit is the
+    /// inch. Saved only when it isn't the decimal.
+    #[serde(default, skip_serializing_if = "LengthFormat::is_default")]
+    pub length_format: LengthFormat,
     /// First or third angle: what every projected view shows, and the title block's symbol.
     #[serde(default)]
     pub projection: Projection,
@@ -260,6 +266,7 @@ const RECORD_FIELDS: &[&str] = &[
     "sources",
     "properties",
     "units",
+    "length_format",
     "projection",
     "updates",
     "language",
@@ -509,6 +516,7 @@ impl Drawing {
             sources: Vec::new(),
             properties: Arc::default(),
             units: Units::default(),
+            length_format: LengthFormat::default(),
             projection: Projection::default(),
             updates: Updates::default(),
             language: language.into(),
@@ -952,6 +960,7 @@ impl Drawing {
         if let Units::Fixed { unit } = &self.units {
             require(is_length_unit(unit), || "the drawing's unit is not a length unit (such as `mm` or `in`)".into())?;
         }
+        require(self.length_format.validate().is_ok(), || "the drawing's length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into())?;
         for record in &self.sketches {
             require(self.sketch_sheet(record).is_some(), || "drawing sketch owner is not one of this drawing's sheets or views".into())?;
         }
@@ -1251,6 +1260,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     units: Units,
     #[serde(default)]
+    length_format: LengthFormat,
+    #[serde(default)]
     projection: Projection,
     #[serde(default)]
     updates: Updates,
@@ -1316,6 +1327,7 @@ impl DrawingWire<'_> {
             sources: self.sources,
             properties: self.properties,
             units: self.units,
+            length_format: self.length_format,
             projection: self.projection,
             updates: self.updates,
             language: self.language,

@@ -3000,6 +3000,42 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
     },
+    /// Jog a sheet along a line on its base face: it bends by `angle`, runs straight for a short
+    /// wall and bends back, so the far side lies `offset` from where it was (a sketch line,
+    /// followed when the sketch changes, else the points `a`, `b`).
+    SheetJog {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sketch: Option<SketchId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        curve: Option<String>,
+        a: Position,
+        b: Position,
+        #[walk(length = "Offset")]
+        offset: Expr,
+        /// outside | inside | faces: what the offset is measured between.
+        measure: String,
+        #[walk(angle = "Angle")]
+        angle: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Bend radius")]
+        radius: Option<Expr>,
+        /// start | middle | end: where the line sits in the jog.
+        position: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flip: bool,
+        /// The point the side that stays was picked by, kept as it was given: the jog made with
+        /// it stores that side in `stays`, so the point no longer decides; a point off the sheet
+        /// is still said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixed: Option<Position>,
+        /// The side of the line that stays put (see [`FoldSide`]), decided once when the jog is
+        /// made, as a fold's is: by `fixed`, else the side with more of the sheet joined to it.
+        /// Every rebuild keeps it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stays: Option<FoldSide>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<BodyName>,
+    },
     /// Tab: the closed profiles of a sketch on a flat face of a sheet (either side, or in a plane
     /// level with one) join that panel through the sheet's thickness, part of its outline
     /// (`SurfaceSheet::add_tab`).
@@ -5169,6 +5205,7 @@ impl FeatureKind {
                 | FeatureKind::SheetPerforate { .. }
                 | FeatureKind::SheetFold { .. }
                 | FeatureKind::SheetPath { .. }
+                | FeatureKind::SheetJog { .. }
                 | FeatureKind::SheetTab { .. }
                 | FeatureKind::SheetBead { .. }
                 | FeatureKind::SheetUnfold { .. }
@@ -5258,6 +5295,7 @@ impl FeatureKind {
             FeatureKind::SheetPerforate { .. } => "PerforateFeature",
             FeatureKind::SheetFold { .. } => "FoldFeature",
             FeatureKind::SheetPath { .. } => "PathFlangeFeature",
+            FeatureKind::SheetJog { .. } => "JogFeature",
             FeatureKind::SheetTab { .. } => "TabFeature",
             FeatureKind::SheetBead { .. } => "BeadFeature",
             FeatureKind::SheetUnfold { refold: false, .. } => "UnfoldFeature",
@@ -5367,6 +5405,7 @@ impl FeatureKind {
             FeatureKind::SheetPerforate { .. } => "sheet_perforate",
             FeatureKind::SheetFold { .. } => "sheet_fold",
             FeatureKind::SheetPath { .. } => "sheet_path",
+            FeatureKind::SheetJog { .. } => "sheet_jog",
             FeatureKind::SheetTab { .. } => "sheet_tab",
             FeatureKind::SheetBead { .. } => "sheet_bead",
             FeatureKind::SheetUnfold { .. } => "sheet_unfold",
@@ -5477,6 +5516,7 @@ impl FeatureKind {
             "PerforateFeature" => "sheet_perforate",
             "FoldFeature" => "sheet_fold",
             "PathFlangeFeature" => "sheet_path",
+            "JogFeature" => "sheet_jog",
             "TabFeature" => "sheet_tab",
             "BeadFeature" => "sheet_bead",
             "UnfoldFeature" | "RefoldFeature" => "sheet_unfold",
@@ -5598,6 +5638,7 @@ impl FeatureKind {
             FeatureKind::SheetPerforate { .. } => DefaultFeatureKind::Perforate,
             FeatureKind::SheetFold { .. } => DefaultFeatureKind::Fold,
             FeatureKind::SheetPath { .. } => DefaultFeatureKind::PathFlange,
+            FeatureKind::SheetJog { .. } => DefaultFeatureKind::Jog,
             FeatureKind::SheetTab { .. } => DefaultFeatureKind::Tab,
             FeatureKind::SheetBead { .. } => DefaultFeatureKind::Bead,
             FeatureKind::SheetUnfold { refold: false, .. } => DefaultFeatureKind::Unfold,
@@ -5750,6 +5791,7 @@ define_default_feature_kinds!(
     Perforate => ("Perforate", "feature_name.Perforate", Some("cmd.sheet_perforate")),
     Fold => ("Fold", "feature_name.Fold", Some("cmd.sheet_fold")),
     PathFlange => ("PathFlange", "feature_name.PathFlange", Some("cmd.sheet_path_flange")),
+    Jog => ("Jog", "feature_name.Jog", None),
     Tab => ("Tab", "feature_name.Tab", Some("cmd.sheet_tab")),
     Bead => ("Bead", "feature_name.Bead", Some("cmd.sheet_bead")),
     Unfold => ("Unfold", "feature_name.Unfold", Some("cmd.sheet_unfold")),
@@ -6107,6 +6149,64 @@ pub struct StandardPart {
     pub thread: Option<String>,
 }
 
+/// An involute spur gear inserted as a component: what to rebuild its teeth from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpurGear {
+    /// Module (mm).
+    pub module: f64,
+    /// Number of teeth.
+    pub teeth: u32,
+    /// Pressure angle (degrees).
+    pub pressure_angle: f64,
+    /// Thickness along +Z (mm).
+    pub face_width: f64,
+    /// Profile shift coefficient.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub profile_shift: f64,
+    /// Backlash (mm).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub backlash: f64,
+    /// Points along each flank.
+    pub flank_points: u32,
+    /// Clearance coefficient (0.25 unless saved otherwise).
+    #[serde(default = "default_gear_clearance", skip_serializing_if = "is_default_gear_clearance")]
+    pub clearance: f64,
+    /// The backlash thickens the teeth instead of thinning them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backlash_thicker: bool,
+    /// An internal gear: a ring with its teeth pointing inward.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internal: bool,
+    /// Ring thickness outside the tooth roots of an internal gear (mm).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub rim_thickness: f64,
+    /// Diameter of the axle hole through an external gear (mm); 0 for none.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub bore_diameter: f64,
+    /// How far the axle hole's centre is from the gear's along +X (mm).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub bore_offset: f64,
+    /// Helix angle on the pitch circle (degrees); 0 for straight teeth, positive for right-hand.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub helix_angle: f64,
+    /// Two mirrored helical halves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub double_helical: bool,
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// The clearance every gear saved before it could be set was built with.
+fn default_gear_clearance() -> f64 {
+    0.25
+}
+
+fn is_default_gear_clearance(v: &f64) -> bool {
+    *v == 0.25
+}
+
 /// A component whose contents come from a design or STEP source file: where that file
 /// is, and the Import feature in the component that holds its bodies (Update Links replaces
 /// them; Break Link keeps them and forgets the file).
@@ -6281,6 +6381,11 @@ pub struct LinkedBodyProperties {
     /// inheritance; Some(empty) records that the source has no authored face overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub faces: Option<Vec<crate::appearance::FaceLook>>,
+    /// Last inherited browser body-group path from the source design (top-down group names).
+    /// Empty when the source body was ungrouped or the link was saved before body-group
+    /// inheritance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_path: Vec<String>,
 }
 
 impl LinkedBodyProperties {
@@ -6370,6 +6475,9 @@ pub struct Document {
     /// Components that are standard parts (by component id): what to rebuild them from.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub parts: std::collections::BTreeMap<u64, StandardPart>,
+    /// Components that are spur gears (by component id): what to rebuild their teeth from.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub gears: std::collections::BTreeMap<u64, SpurGear>,
     /// Components linked to another design file (by component id).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub links: std::collections::BTreeMap<u64, DesignLink>,
@@ -6833,6 +6941,7 @@ impl Document {
             plastic: Default::default(),
             configs: Default::default(),
             parts: Default::default(),
+            gears: Default::default(),
             links: Default::default(),
             linked_bodies_left_out: false,
             body_components: Default::default(),

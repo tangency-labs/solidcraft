@@ -589,7 +589,7 @@ impl Surface {
 
     /// Whether the storage holds exactly the indices in use (what
     /// [`Surface::compress`] leaves).
-    fn is_compact(&self) -> bool {
+    pub(crate) fn is_compact(&self) -> bool {
         self.net.len() == self.n.saturating_add(1)
             && self
                 .net
