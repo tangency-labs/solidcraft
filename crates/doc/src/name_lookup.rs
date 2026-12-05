@@ -2565,15 +2565,16 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
     // A changed body may keep the same face name while the face absorbs a smaller piece.
     // Projecting that larger face could silently grow a downstream feature's material.
     let producer = stem.strip_prefix('F')?.split_once(':')?.0.parse::<u64>().ok()?;
-    let live_construction = body.names.origin.as_ref().is_some_and(|origin| {
-        producer == origin.feature.id
-            && matches!(
-                &origin.feature.kind,
-                FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
-            )
-            && origin.before.body(&body.name).is_none()
-    });
-    if producer != body.feature || !(live_construction || body.names.cached_construction == Some(producer)) {
+    let live_construction = body.names.cached_construction == Some(producer)
+        || body.names.origin.as_ref().is_some_and(|origin| {
+            producer == origin.feature.id
+                && matches!(
+                    &origin.feature.kind,
+                    FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
+                )
+                && origin.before.body(&body.name).is_none()
+        });
+    if producer != body.feature || !live_construction {
         return None;
     }
     on_face(body, face, pick)

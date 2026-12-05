@@ -12366,3 +12366,321 @@ fn sketch_on_face_and_edge_projection_do_not_scan_prior_states_or_move_unrelated
         assert!((p.x - 10.0).abs() < 1e-6 || (p.x - 50.0).abs() < 1e-6, "projected edge must use Base's placed x in {{10, 50}}, got {p:?}");
     }
 }
+
+/// Multi-body cuts, joins, cavity/join-apart notices, duplicate-name first-match lookups, and the
+/// `Rigor::Fast` certified-retry path produce identical `ModelState`, warnings, and errors without
+/// quadratic `ModelState::body` scans.
+#[test]
+fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans() {
+    let mut doc = Document::new("cut join notices and parity");
+    for k in 0..12 {
+        block(&mut doc, &format!("Block{k}"), Vec3::new(20.0 * k as f64, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    }
+    let through_cut = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(4.0, 4.0, -1.0)),
+                length: "2".into(),
+                width: "2".into(),
+                height: "12".into(),
+                operation: Operation::Cut,
+                centred: false,
+                turn: None,
+            },
+            Some("ThroughCut"),
+        )
+        .unwrap();
+    let cavity_cut = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(24.0, 4.0, 4.0)),
+                length: "2".into(),
+                width: "2".into(),
+                height: "2".into(),
+                operation: Operation::Cut,
+                centred: false,
+                turn: None,
+            },
+            Some("CavityCut"),
+        )
+        .unwrap();
+    let touch_join = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(40.0, 0.0, 8.0)),
+                length: "4".into(),
+                width: "4".into(),
+                height: "4".into(),
+                operation: Operation::Join,
+                centred: false,
+                turn: None,
+            },
+            Some("TouchJoin"),
+        )
+        .unwrap();
+    let apart_join = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(0.0, 50.0, 0.0)),
+                length: "2".into(),
+                width: "2".into(),
+                height: "2".into(),
+                operation: Operation::Join,
+                centred: false,
+                turn: None,
+            },
+            Some("ApartJoin"),
+        )
+        .unwrap();
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let cold = cold_model(&doc);
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold));
+    let notes = |m: &Model| m.results.iter().map(|r| (r.id, r.error.clone(), r.warning.clone())).collect::<Vec<_>>();
+    assert_eq!(notes(&model), notes(&cold));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    assert!(model.result(through_cut).unwrap().warning.is_none());
+    let cavity_warning = model.result(cavity_cut).unwrap().warning.as_deref().unwrap_or_default();
+    assert!(cavity_warning.contains("closed cavity inside `Block1`"), "{cavity_warning}");
+    assert!(model.result(touch_join).unwrap().warning.is_none());
+    let apart_warning = model.result(apart_join).unwrap().warning.as_deref().unwrap_or_default();
+    assert!(apart_warning.contains("doesn't touch `Block0`") && apart_warning.contains("2 separate pieces"), "{apart_warning}");
+
+    // Duplicate-name states keep first-match semantics (`ModelState::body`) with zero linear scans.
+    let state = model.state();
+    let solid_plain = state.body("Block3").unwrap().body.clone();
+    let solid_cavity = state.body("Block1").unwrap().body.clone();
+    let solid_two_lumps = state.body("Block0").unwrap().body.clone();
+    let cut_feature = doc.feature(cavity_cut).unwrap();
+    let mut before = ModelState::default();
+    before.bodies.push(ModelBody::new("Dup".into(), solid_plain.clone(), 1));
+
+    let mut after_first_plain = ModelState::default();
+    after_first_plain.bodies.push(ModelBody::new("Dup".into(), solid_plain.clone(), 1));
+    after_first_plain.bodies.push(ModelBody::new("Dup".into(), solid_two_lumps.clone(), 2));
+    let mut after_first_plain_cavity = ModelState::default();
+    after_first_plain_cavity.bodies.push(ModelBody::new("Dup".into(), solid_plain.clone(), 1));
+    after_first_plain_cavity.bodies.push(ModelBody::new("Dup".into(), solid_cavity.clone(), 2));
+
+    let mut after_first_two = ModelState::default();
+    after_first_two.bodies.push(ModelBody::new("Dup".into(), solid_two_lumps, 1));
+    after_first_two.bodies.push(ModelBody::new("Dup".into(), solid_plain.clone(), 2));
+    let mut after_first_cavity = ModelState::default();
+    after_first_cavity.bodies.push(ModelBody::new("Dup".into(), solid_cavity, 1));
+    after_first_cavity.bodies.push(ModelBody::new("Dup".into(), solid_plain, 2));
+
+    let mut warn_plain = None;
+    let mut warn_cavity = None;
+    let work = counted(|| {
+        assert!(join_pieces_added(&before, &after_first_plain).is_empty());
+        assert_eq!(join_pieces_added(&before, &after_first_two), vec![("Dup".to_string(), 2)]);
+        super::note_cut_cavity(&before, &after_first_plain_cavity, cut_feature, &mut warn_plain);
+        super::note_cut_cavity(&before, &after_first_cavity, cut_feature, &mut warn_cavity);
+    });
+    assert_eq!(work.body_searches, 0, "indexed notice helpers must not linearly scan bodies: {work:?}");
+    assert!(warn_plain.is_none(), "first match has no cavity: {warn_plain:?}");
+    assert!(warn_cavity.as_deref().is_some_and(|w| w.contains("closed cavity inside `Dup`")), "{warn_cavity:?}");
+
+    // Appending cuts and joins must not scale `body_searches` with the existing body count.
+    let tail_searches = |blocks: usize| {
+        let mut d = Document::new("cut join scaling");
+        for k in 0..blocks {
+            d.add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(20.0 * k as f64, 0.0, 0.0)),
+                    length: "10".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let mut m = Model::new();
+        m.evaluate(&d);
+        d.add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(4.0, 4.0, -1.0)),
+                length: "2".into(),
+                width: "2".into(),
+                height: "12".into(),
+                operation: Operation::Cut,
+                centred: false,
+                turn: None,
+            },
+            Some("Cut"),
+        )
+        .unwrap();
+        d.add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(20.0, 0.0, 8.0)),
+                length: "4".into(),
+                width: "4".into(),
+                height: "4".into(),
+                operation: Operation::Join,
+                centred: false,
+                turn: None,
+            },
+            Some("Join"),
+        )
+        .unwrap();
+        let work = counted(|| m.evaluate(&d));
+        assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results.iter().find(|r| r.error.is_some()));
+        work.body_searches
+    };
+    let (few, many) = (tail_searches(6), tail_searches(24));
+    assert_eq!(few, many, "cut/join body_searches must stay O(1) in body count: few={few}, many={many}");
+
+    // Certified-retry path (`certify_geometry = false`) matches `certify_geometry = true` on both
+    // successful bodies and refused features.
+    kernel::rigor::following_designs(|| {
+        let build = |certify: bool| {
+            let mut d = Document::new("retry parity");
+            d.certify_geometry = certify;
+            block(&mut d, "Part", Vec3::new(-30.0, -20.0, 0.0), [60.0, 40.0, 25.0]);
+            d.add_feature(
+                FeatureKind::Sphere { center: point_expr(Vec3::new(0.0, 0.0, 12.5)), radius: "35.75".into(), operation: Operation::Intersect },
+                Some("Trim"),
+            )
+            .unwrap();
+            let top = [Vec3::new(30.0, -10.0, 25.0), Vec3::new(-30.0, 10.0, 25.0), Vec3::new(-15.0, -20.0, 25.0), Vec3::new(15.0, 20.0, 25.0)];
+            d.add_feature(
+                FeatureKind::Fillet {
+                    faces: Vec::new(),
+                    edges: top.into_iter().map(Position).collect(),
+                    radius: "5".into(),
+                    body: None,
+                    style: Default::default(),
+                    fit: Default::default(),
+                    corner: Default::default(),
+                    setbacks: Vec::new(),
+                    turn: Default::default(),
+                    tangent_chain: true,
+                    edge_radii: Vec::new(),
+                },
+                Some("TooLargeFillet"),
+            )
+            .unwrap();
+            let mut m = Model::new();
+            m.evaluate(&d);
+            m
+        };
+        let fast = build(false);
+        let certified = build(true);
+        assert_eq!(full_eval_snapshot(&fast), full_eval_snapshot(&certified));
+        assert_eq!(notes(&fast), notes(&certified));
+        assert!(fast.results.last().unwrap().error.is_some());
+    });
+}
+
+/// Stress benchmark for A+B measurement of multi-body cut/join evaluation and notice-helper
+/// scaling: builds a 240-body timeline + 40 cuts + 40 joins, plus a 400-body direct helper
+/// micro-benchmark, printing exact wall-clock ms and `body_searches` / `kept_before_scanned`.
+#[test]
+#[ignore]
+fn bench_multibody_cut_join_eval_scaling() {
+    const BLOCKS: usize = 240;
+    const CUTS: usize = 40;
+    const JOINS: usize = 40;
+
+    let mut base_doc = Document::new("multibody cut join bench");
+    for k in 0..BLOCKS {
+        block(&mut base_doc, &format!("B{k}"), Vec3::new(20.0 * k as f64, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    }
+    let mut full_doc = base_doc.clone();
+    let mut first_cut_id = None;
+    for k in 0..CUTS {
+        let id = full_doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(20.0 * k as f64 + 4.0, 4.0, -1.0)),
+                    length: "2".into(),
+                    width: "2".into(),
+                    height: "12".into(),
+                    operation: Operation::Cut,
+                    centred: false,
+                    turn: None,
+                },
+                Some(&format!("Cut{k}")),
+            )
+            .unwrap();
+        if first_cut_id.is_none() {
+            first_cut_id = Some(id);
+        }
+    }
+    for k in 0..JOINS {
+        let target_k = CUTS + k;
+        full_doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(20.0 * target_k as f64, 0.0, 8.0)),
+                    length: "4".into(),
+                    width: "4".into(),
+                    height: "4".into(),
+                    operation: Operation::Join,
+                    centred: false,
+                    turn: None,
+                },
+                Some(&format!("Join{k}")),
+            )
+            .unwrap();
+    }
+
+    // 1. Incremental tail: pre-evaluate the 240 base blocks, then evaluate the 40 cuts + 40 joins.
+    let mut inc = Model::new();
+    inc.evaluate(&base_doc);
+    let t_inc = std::time::Instant::now();
+    let inc_counts = counted(|| inc.evaluate(&full_doc));
+    let inc_ms = t_inc.elapsed().as_secs_f64() * 1000.0;
+    assert!(inc.results.iter().all(|r| r.error.is_none()), "{:?}", inc.results.iter().find(|r| r.error.is_some()));
+
+    // 2. Cold full evaluation (240 blocks + 40 cuts + 40 joins).
+    let mut cold = Model::new();
+    cold.no_cache = true;
+    let t_cold = std::time::Instant::now();
+    let cold_counts = counted(|| cold.evaluate(&full_doc));
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    assert!(cold.results.iter().all(|r| r.error.is_none()), "{:?}", cold.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(inc.state().bodies.len(), BLOCKS);
+    assert_eq!(cold.state().bodies.len(), BLOCKS);
+
+    // 3. Direct notice-helper micro-benchmark on 400-body states (200 iterations each).
+    let solid = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let mut before = ModelState::default();
+    let mut after = ModelState::default();
+    for k in 0..400 {
+        let name = format!("Body{k}");
+        before.bodies.push(ModelBody::new(name.clone(), solid.clone(), k as u64 + 1));
+        after.bodies.push(ModelBody::new(name, solid.clone(), k as u64 + 1));
+    }
+    let cut_feature = full_doc.feature(first_cut_id.unwrap()).unwrap();
+    let t_helpers = std::time::Instant::now();
+    let helper_counts = counted(|| {
+        for _ in 0..200 {
+            let mut warn = None;
+            super::note_cut_cavity(&before, &after, cut_feature, &mut warn);
+            assert!(warn.is_none());
+            assert!(join_pieces_added(&before, &after).is_empty());
+        }
+    });
+    let helpers_ms = t_helpers.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "bench_multibody_cut_join_eval_scaling ({BLOCKS} blocks + {CUTS} cuts + {JOINS} joins): \
+         inc={inc_ms:.2} ms (body_searches={}, kept_before_scanned={}, cut={}, join_unions={}, contact_tests={}), \
+         cold={cold_ms:.2} ms (body_searches={}, kept_before_scanned={}), \
+         helpers_400x200={helpers_ms:.2} ms (body_searches={})",
+        inc_counts.body_searches,
+        inc_counts.kept_before_scanned,
+        inc_counts.cut,
+        inc_counts.join_unions,
+        inc_counts.contact_tests,
+        cold_counts.body_searches,
+        cold_counts.kept_before_scanned,
+        helper_counts.body_searches,
+    );
+}
