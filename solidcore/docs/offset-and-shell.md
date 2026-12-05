@@ -82,7 +82,7 @@ negates it (`OffsetGeometryCreation::faceuse_offset_with_backend`, `offset/offse
 | extrusion, B-spline, curve-bounded, STEP | an `OffsetSurface`: S + d n of a copy of the surface, evaluated on demand (`base_create_offset_surface`); the extrusion's own override is not ported (commented out upstream) | exact as a definition; its net is §3.2's | `surface/surface/p1.rs`, `surface/offset_surface.rs` |
 | round of the ball's circle, one radius | the round of radius r + τd on the supports offset by σᵢd, the same spine, leader and seeds; its net built on the stations and certified; r + τd ≤ 0: collapsed | certified | `surface/procedural_blend/offset.rs` |
 | round of an exact class whose kind offsets as itself (line, circle, point: a cylinder, torus or sphere) | its kind's exact offset (a cylinder of r to a cylinder of r ± d) carrying the definition of the new radius, re-certified by identity | exact | same |
-| round of a rational exact class (a conic, a conic pair or a nodal quartic spine) | its kind's offset is the offset surface of its B-spline net, kept as it is; the net is S (bound 0), so it is S + d n; no definition kept, since that offset has no NURBS form to re-certify one on | exact as a definition; its net is §3.2's | `surface/procedural_blend/offset.rs` |
+| round of a rational exact class (a conic, a conic pair or a nodal quartic spine) | the canal surface of radius r + τd about the same centre line [15]: each point of the net moved along its radius, `c + ((r + τd) / r)(S − c)`, a rational net over the round's own spans (its degree along the spine raised by the spine's), carrying the definition of the new radius on the offset supports, re-certified by identity; r + τd ≤ 0: collapsed. A net not paired with its centre line span by span (no centre line kept, or a net cut across the line's joints), and an offset at which one of the round's supports collapses (no supports to define the new round on), keep the kind's offset, the offset surface of the net (S + d n, the net being S), with no definition; its net is §3.2's | exact | `surface/procedural_blend/offset.rs`; `surface/implicit.rs`, `canal_of_radius` |
 | chamfer between planes | the plane offset as a plane; no definition kept | exact | `surface/surface/p1.rs` |
 | Gⁿ round (order ≥ 2), radius law, round on a B-spline support | the offset surface of the face, as an extrusion's | see §3.2 | `surface/procedural_blend/offset.rs` |
 | corner face, drafted face | the offset of the face's own surface kind; a drafted face's surface is its plane or cone, so the offset is exact; a corner keeps no definition | as its kind | `surface/surface/p1.rs` |
@@ -146,7 +146,11 @@ than 1e-9 beside it, and a later cut across the seam puts its vertex on the edge
 edge of a face given its net (its UV trim curve an iso line) gets the net's iso curve along the
 seam, exactly, where that curve runs between the edge's own vertices within its tolerance
 (`seams_onto_iso_curves`, `p1.rs`). The seam lifted from the implicit offset lay up to 8.5e-7 off
-the net's seam line on a thickened closed loft.
+the net's seam line on a thickened closed loft. Where such a seam ends at a closed planar rim
+(the shelled box with a lofted tunnel), the rim's vertex lies that far beside the net's seam too,
+so it moves onto the seam first, when certified bounds keep it within τ_v / 2 of its old point,
+of the rim curve's ends and of the cap plane, and the new seam within the edge's tolerance of the
+old one (`closed_rims_on_seam`, #17608).
 
 ## 4. Folds, collapses and the largest wall
 
@@ -747,7 +751,7 @@ local operation.
 | S1: certified offset, regularity, collapse | `offset/construction/sheets.rs` tests (`parabola_folds_past_its_apex_radius`, `rational_cylinder_folds_inside_its_radius`, `a_round_offset_by_its_radius_is_proved_to_collapse`) |
 | S1 in the shell | `tests/issue_2350_shell_offset_construction.rs` (`parabola_thickens_to_its_certified_offset`, `parabola_fold_is_refused_naming_its_apex_radius`, `analytic_shells_keep_their_closed_forms`) |
 | the collapse and fold refusals | `tests/offset_shell_extrusion_extend.rs` (`inset_by_the_rounds_radius_is_refused_naming_why`, `inset_past_face_2s_radius_is_refused_naming_its_largest_wall`); `tests/offset_fillet2_rounded_outset.rs`; `tests/hang_51_extrusion_old_offset.rs` |
-| rounds offset by their definition | `tests/wr669_exact_round_classes.rs` (`a_box_round_offsets_to_the_round_of_r_plus_d_on_the_offset_faces`, `the_offset_of_a_circle_round_is_its_round_of_r_plus_minus_d`); `tests/wr698_gn_round_is_its_definition.rs` (`the_offset_of_a_round_is_the_offset_of_its_definition`) |
+| rounds offset by their definition | `tests/wr669_exact_round_classes.rs` (`a_box_round_offsets_to_the_round_of_r_plus_d_on_the_offset_faces`, `the_offset_of_a_circle_round_is_its_round_of_r_plus_minus_d`); `tests/wr669_exact_conic_rounds.rs` (`the_offset_of_a_conic_round_is_the_round_of_the_moved_radius`, `the_offset_of_a_conic_pair_round_is_the_round_of_the_moved_radius`); `tests/wr698_gn_round_is_its_definition.rs` (`the_offset_of_a_round_is_the_offset_of_its_definition`) |
 | the reach | `offset/offset_executive/reach.rs` tests (`signed_reach_is_the_foot_of_the_offsets_meeting`, `an_unmoved_face_is_met_where_it_stands`) |
 | the room test | `offset/wall_room.rs` tests (`an_open_block_has_room_up_to_its_half_width`, `a_witness_that_does_not_certify_is_passed_over`) |
 | drafts | `offset/draft.rs` tests (`a_side_turns_about_its_line_on_the_neutral_plane`, `a_draft_goes_through_its_record_and_certifies_again`) |
@@ -826,3 +830,7 @@ local operation.
     in parallel and its edge events; G. Barequet, D. Eppstein, M. T. Goodrich, A. Vaxman.
     Straight skeletons of three-dimensional polyhedra. *Proc. ESA 2008*, LNCS 5193, 148–160: the
     same for faces of a polyhedron moving as planes.
+15. M. Peternell, H. Pottmann. Computing rational parametrizations of canal surfaces. *Journal of
+    Symbolic Computation* 23(2–3) (1997) 255–266. doi:10.1006/jsco.1996.0087: the offsets of a
+    canal surface are the canal surfaces of its spine with the radius moved by the distance, and
+    a rational spine with a rational radius gives a rational canal surface.

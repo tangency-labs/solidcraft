@@ -11,8 +11,8 @@ macro_rules! pen_preferences {
             /// A pen's right-click in the view opens the pen wheel (on) or the menu a mouse gets (off).
             pen_wheel: bool = true, PAGE_PEN;
             /// Web app Pencil mode: pen taps toggle items and a pen double-tap takes the whole body or
-            /// sketch; finger touches in the view only navigate, and a finger double-tap on a flat face
-            /// starts a sketch on it. Off (the default): pens and fingers act as the mouse does.
+            /// sketch; short finger taps select on lift, finger drags navigate, and a finger double-tap
+            /// on a flat face starts a sketch on it. Off (the default): pens and fingers act as the mouse does.
             pencil_mode: bool = false, PAGE_PEN;
             /// Touchscreen drags orbit/pan; off preserves the mouse mapping's selection behavior.
             touchscreen_navigation: bool = false, PAGE_PEN => check_tr("nav.touchscreen.label");

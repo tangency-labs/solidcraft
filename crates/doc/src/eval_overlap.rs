@@ -549,7 +549,7 @@ mod tests {
             ms: 0.0,
             state: Arc::new(ModelState::default()),
         };
-        CacheEntry { key, whole, bytes: 1, change: None }
+        CacheEntry { key, feature: 0, whole, bytes: 1, change: None }
     }
 
     fn checks() -> Checks {
