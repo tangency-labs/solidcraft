@@ -252,3 +252,44 @@ wire implementation. This is a staged transport proof on authentic
 retained geometry with an explicit optical material reference, not
 general interpenetrating-mesh admission, a test of the full Opus
 lighting, or a full image.
+
+## Registered tiled curved contact
+
+The opt-in registered `tiled_final_host_with_curved_contact` projects a
+single explicit contact declaration onto two unique names in the
+frozen scene. The nominated glass still passes the ordinary closed-mesh
+audit. The support must be an outward 12-triangle homogeneous opaque
+box, have the exact declared bulk GGX finish, and cross a glass facet
+strictly transversely without sharing a support plane. Only this
+certified pair gets an exception to the separation check; every other
+pair is unchanged. The production tiled kernels use the same
+rough-conductor closure as the separately checked wavefront replay.
+They retain the current glass owner after a reflection at the support,
+and apply the extinction of that segment once. Close glass/metal
+candidates are compared with compensated parameters and unresolved
+simultaneous events fail rather than follow BVH order.
+
+A 768×480/24-SPP captured-pair run exposed an independent issue:
+sample ordinal 1 at full-raster pixel (573,243) exited the toroid, then
+reached the support through a real air gap of about 0.000077 mm of ray
+travel. The ordinary opaque EPS offset moved the reflected ray back
+through the glass. The correction transports both outside and inside
+support rays from their split, compensated contact point rather than
+offsetting across the gap. A direct, unmodified-kernel replay now
+passes all 24 ordinals at this pixel. The same 768×480/24-SPP render
+completes on Radeon with byte-identical linear EXR when the two bodies
+are reversed. Changing the explicit complex index changes the EXR,
+so this is not an environment-only render.
+
+Run `cargo run -p solidcraft-gpu --example penumbra_tiled_curved_contact
+-- OUT_DIR [RETAINED_GLASS RETAINED_SUPPORT]`. The public no-input
+fixture uses an octahedral subdivision and a crossing box; the private
+retained fixture uses the actual toroid and cradle vertices, an
+isolated camera, an environment light and a declared titanium optical
+reference. Do not equate that reference with a measured alloy from
+the saved project. The default host rejects the overlap and the
+qualification host rejects ambiguous identity and unsupported
+transparent shadows instead of disabling those flags. Arbitrary
+curved contacts, texture/aging integration in this lane, and
+physical visibility with the authored finite lights remain outside
+this qualification. The full Opus V shot has not been rendered.

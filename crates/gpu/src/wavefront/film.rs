@@ -3,6 +3,76 @@ use super::*;
 use super::tile_capture::TileCaptureAudit;
 use solidcraft_render::job::ExecutionIdentity;
 
+/// Explicit qualification for a polished closed glass mesh and one opaque
+/// box. Unique frozen names resolve the current capture's occurrence IDs.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct CurvedContactPair {
+    pub glass_name: String,
+    pub support_name: String,
+    pub conductor: RoughBondConductor,
+}
+
+impl CurvedContactPair {
+    fn certify(
+        &self, scene: &ProductScene, geometry: &[Triangle], glass: &mut [OpticalVolume],
+        origin: Vec3, cancel: &CancelToken,
+    ) -> Result<(usize, usize)> {
+        let find = |name: &str| {
+            let mut candidates = scene.meshes.iter().enumerate().filter(|(_, b)| b.name == name);
+            let found = candidates.next().ok_or_else(|| scene_error("Penumbra curved contact target is missing"))?;
+            if candidates.next().is_some() {
+                return Err(scene_error("Penumbra curved contact target name is ambiguous"));
+            }
+            Ok(found)
+        };
+        let (owner, _) = find(&self.glass_name)?;
+        let (support, body) = find(&self.support_name)?;
+        if owner == support || body.transmission.is_some() || !body.faces.is_empty() {
+            return Err(scene_error("Penumbra curved contact needs a distinct support with one homogeneous bulk finish"));
+        }
+        let finish = body.surface.ok_or_else(|| scene_error("Penumbra curved contact support needs an authored bulk finish"))?;
+        self.conductor.accepts_bulk_finish(finish)?;
+        if glass.iter().any(|g| g.straight_shadow || g.finite_slab) {
+            return Err(scene_error("Penumbra curved contact does not accept a slab or straight-shadow glass approximation"));
+        }
+        let shell = glass.iter_mut().find(|g| g.body == owner && g.mesh)
+            .ok_or_else(|| scene_error("Penumbra curved contact requires a certified closed glass mesh"))?;
+        let occurrence = u32::try_from(support + 1).map_err(|_| scene_error("invalid curved-contact occurrence"))?;
+        let vertices: Vec<_> = geometry.iter().filter(|t|t.occurrence==occurrence).take(13).map(|t|t.vertices).collect();
+        let bounds = body.mesh.bounds();
+        let lo = bounded(bounds.min - origin)?;
+        let hi = bounded(bounds.max - origin)?;
+        certify_glass_box(&vertices, shell.eye, lo, hi, closed_mesh::TILED_PLACEMENT_EXTENT_MM)?;
+        // A facet with vertices strictly inside and outside proves a true
+        // transverse intersection, not merely a coincident boundary. Reject
+        // any facet in exact coplanar overlap with a support plane.
+        let mut crossing = false;
+        for t in geometry.iter().filter(|t| t.occurrence as usize == owner + 1) {
+            cancel.check()?;
+            if (0..3).any(|axis| {
+                [lo[axis], hi[axis]].into_iter().any(|plane|
+                    t.vertices.iter().all(|p| p[axis] == plane)
+                    && (0..3).filter(|k| *k != axis).all(|k|
+                        t.vertices.iter().any(|p| p[k] >= lo[k]) &&
+                        t.vertices.iter().any(|p| p[k] <= hi[k])))
+            }) {
+                return Err(scene_error("Penumbra curved contact refuses a shared support plane"));
+            }
+            let inside = |p: V3| (0..3).all(|k| p[k] > lo[k] + 0.001 && p[k] < hi[k] - 0.001);
+            let outside = |p: V3| (0..3).any(|k| p[k] < lo[k] - 0.001 || p[k] > hi[k] + 0.001);
+            crossing |= t.vertices.into_iter().any(inside) && t.vertices.into_iter().any(outside);
+        }
+        if !crossing {
+            return Err(scene_error("Penumbra curved contact needs a distinct transverse box crossing"));
+        }
+        shell.curved_opaque_occurrence = Some(occurrence);
+        shell.rough_bond_material = Some(self.conductor);
+        Ok((owner, support))
+    }
+}
+
+
 const DEFAULT_TILE: [u32; 2] = [256, 128];
 
 /// A bounded output raster and an integer supersampling grid. Tile sizes are in
@@ -236,6 +306,7 @@ fn prepare_trace_inputs(
     origin: Vec3,
     geometry_budget: GeometryBudget,
     layered_metallic: bool,
+    curved_contact: Option<&CurvedContactPair>,
 ) -> Result<FilmTraceInputs> {
     let limits = executor.admit_at_with_geometry(scene, tile_request, options, origin, geometry_budget)?;
     if raw_only {
@@ -267,7 +338,10 @@ fn prepare_trace_inputs(
         layered_metallic,
     )?;
     if executor.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
-        retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
+        let certified = curved_contact.map(|contact| contact.certify(scene, &geometry, &mut glass, origin, cancel)).transpose()?;
+        retained_separation::validate(&geometry, &glass, scene.meshes.len(), certified, cancel)?;
+    } else if curved_contact.is_some() {
+        return Err(scene_error("Penumbra curved contact requires a closed glass mesh"));
     }
     let lights = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
     let [fw, fh] = plan.sampled_size();
@@ -315,7 +389,7 @@ fn prepare_run(
 ) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
     let inputs = prepare_trace_inputs(
         executor, scene, request, tile_request, options, plan, raw_only, cancel,
-        origin, geometry_budget, layered_metallic,
+        origin, geometry_budget, layered_metallic, None,
     )?;
     run_from_inputs(executor, scene.meshes.len(), request, options, plan, cancel, origin, inputs, None)
 }
@@ -416,16 +490,24 @@ pub fn tiled_final_host_with_layered_metallic() -> Result<ImageHost> {
 #[doc(hidden)]
 pub fn tiled_final_host_with_dispatch_audit() -> Result<(ImageHost, TileCaptureAudit)> {
     let audit = TileCaptureAudit::default();
-    let host = configured_tiled_host(None, GeometryBudget::Fixed, false, Some(audit.clone()))?;
+    let host = configured_tiled_host(None, GeometryBudget::Fixed, false, Some(audit.clone()), None)?;
     Ok((host, audit))
 }
 
 fn tiled_final_host_from(origin: Option<Vec3>, geometry_budget: GeometryBudget, layered_metallic: bool) -> Result<ImageHost> {
-    configured_tiled_host(origin, geometry_budget, layered_metallic, None)
+    configured_tiled_host(origin, geometry_budget, layered_metallic, None, None)
+}
+
+/// Opt-in registered producer for the narrow curved mesh / certified box
+/// contact. All non-nominated optical pairs and authored lighting are still
+/// checked by the ordinary tiled gates.
+#[doc(hidden)]
+pub fn tiled_final_host_with_curved_contact(contact: CurvedContactPair) -> Result<ImageHost> {
+    configured_tiled_host(None, GeometryBudget::Fixed, false, None, Some(contact))
 }
 
 fn configured_tiled_host(origin: Option<Vec3>, geometry_budget: GeometryBudget, layered_metallic: bool,
-    capture_audit: Option<TileCaptureAudit>) -> Result<ImageHost> {
+    capture_audit: Option<TileCaptureAudit>, curved_contact: Option<CurvedContactPair>) -> Result<ImageHost> {
     let gpu = Arc::new(Device::open_tiled_final().map_err(device_error)?);
     let base = Executor {
         gpu,
@@ -434,7 +516,7 @@ fn configured_tiled_host(origin: Option<Vec3>, geometry_budget: GeometryBudget, 
         brush: Vec::new(),
         layout: None,
     };
-    ImageHost::with_executor(Arc::new(TiledExecutor { base, origin, geometry_budget, layered_metallic, capture_audit }))
+    ImageHost::with_executor(Arc::new(TiledExecutor { base, origin, geometry_budget, layered_metallic, capture_audit, curved_contact }))
 }
 struct TiledExecutor {
     base: Executor,
@@ -442,6 +524,7 @@ struct TiledExecutor {
     geometry_budget: GeometryBudget,
     layered_metallic: bool,
     capture_audit: Option<TileCaptureAudit>,
+    curved_contact: Option<CurvedContactPair>,
 }
 impl TiledExecutor {
     fn trace_origin(&self, request: &ImageRequest) -> Vec3 {
@@ -511,6 +594,10 @@ impl ImageExecutor for TiledExecutor {
         {
             return Err(invalid("Penumbra layered-metallic qualification is opaque-only and does not combine textures, aging or metal compensation"));
         }
+        if self.curved_contact.is_some() && (request.textures.is_some() || options.aging.active()
+            || options.metal_energy_compensation) {
+            return Err(invalid("Penumbra curved contact qualification requires an unmapped homogeneous bulk finish"));
+        }
         let mut a = self
             .base
             .admit_at_with_geometry(scene, &tile, options, self.trace_origin(request), self.geometry_budget)?;
@@ -568,6 +655,7 @@ impl ImageExecutor for TiledExecutor {
             self.trace_origin(request),
             self.geometry_budget,
             self.layered_metallic,
+            self.curved_contact.as_ref(),
         )?;
         cancel.check()?;
         Ok(Some(Box::new(inputs)))
@@ -624,7 +712,7 @@ impl TiledExecutor {
             Some(inputs) => inputs,
             None => prepare_trace_inputs(
                 &self.base, &scene, &request, &tile, local_options, plan, false, &cancel,
-                origin, self.geometry_budget, self.layered_metallic,
+                origin, self.geometry_budget, self.layered_metallic, self.curved_contact.as_ref(),
             )?,
         };
         let mesh_count = scene.meshes.len();

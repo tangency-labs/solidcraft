@@ -17,7 +17,7 @@ mod core;
 mod film;
 mod hdr_environment;
 #[doc(hidden)]
-pub use film::tiled_final_host_with_dispatch_audit;
+pub use film::{CurvedContactPair, tiled_final_host_with_curved_contact, tiled_final_host_with_dispatch_audit};
 #[doc(hidden)]
 pub use tile_capture::{CompletedTileCapture, TileCaptureAudit};
 pub use film::{FilmPlan, render_linear_scanlines, render_tiled_linear_scanlines, tiled_final_host, tiled_final_host_with_fixed_origin, tiled_final_host_with_device_geometry_budget, tiled_final_host_with_layered_metallic};
@@ -995,6 +995,7 @@ struct OpticalVolume {
     ideal_contact_mode: u8,
     rough_bond_material: Option<RoughBondConductor>,
     crossing_opaque_occurrence: Option<u32>,
+    curved_opaque_occurrence: Option<u32>,
     mesh: bool,
     straight_shadow: bool,
     finite_slab: bool,
@@ -1137,6 +1138,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         ideal_contact_mode: 0,
         rough_bond_material: None,
         crossing_opaque_occurrence: None,
+        curved_opaque_occurrence: None,
         mesh,
         straight_shadow: dielectric.shadow_transmission() && !finite_slab,
         finite_slab,
@@ -1648,6 +1650,12 @@ fn camera_window_at(request: &ImageRequest, o: JobOptions, studio: &Studio, sun:
                 }
             }
         }
+        if let Some(g) = g
+            && let Some(support) = g.curved_opaque_occurrence {
+            let material = g.rough_bond_material.ok_or_else(|| scene_error("Penumbra curved contact has no explicit optical material"))?;
+            [planes[2],planes[3]]=material.gpu_planes();
+            planes[4]=[support as f32,0.0,0.0,2.0];
+        }
         for [x, y, z, offset] in planes {
             vec4(&mut b, [x, y, z], offset);
         }
@@ -1656,7 +1664,9 @@ fn camera_window_at(request: &ImageRequest, o: JobOptions, studio: &Studio, sun:
     for value in film { b.extend_from_slice(&value.to_le_bytes()); }
     let aging = if o.aging.active() { o.aging.gpu_layers([origin.x,origin.y,origin.z])? } else { [[0.0;20]; solidcraft_render::job::aging::MAX_AGING_LAYERS] };
     for value in aging.into_iter().flatten() { b.extend_from_slice(&value.to_le_bytes()); }
-    for value in [shadow_slots[1],u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)),0,0] { b.extend_from_slice(&value.to_le_bytes()); }
+    let curved_slot = glass.iter().position(|g| g.curved_opaque_occurrence.is_some())
+        .map_or(0, |i| i as u32 + 1);
+    for value in [shadow_slots[1],u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)),curved_slot,0] { b.extend_from_slice(&value.to_le_bytes()); }
     Ok(b)
 }
 
@@ -2019,7 +2029,7 @@ impl ImageExecutor for Executor {
             certify_ideal_contact(scene, &mut geometry, &mut glass, request.camera.target, self.workload)?;
         }
         if self.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
-            retained_separation::validate(&geometry, &glass, scene.meshes.len(), cancel)?;
+            retained_separation::validate(&geometry, &glass, scene.meshes.len(), None, cancel)?;
         }
         if self.workload == Workload::FiniteSlabTransmission {
             certify_finite_slab_fixture(scene, request, &glass, &studio)?;
@@ -2040,7 +2050,7 @@ impl ImageExecutor for Executor {
             certify_ideal_contact(&scene, &mut geometry, &mut glass, request.camera.target, self.workload)?;
         }
         if self.workload.exact_mesh_separation() && glass.iter().any(|g| g.mesh) {
-            retained_separation::validate(&geometry, &glass, scene.meshes.len(), &cancel)?;
+            retained_separation::validate(&geometry, &glass, scene.meshes.len(), None, &cancel)?;
         }
         for brush in &self.brush { brush.lower(&mut geometry,request.camera.target)?; }
         if self.workload == Workload::FiniteSlabTransmission {

@@ -27,10 +27,12 @@ class Instrument(unittest.TestCase):
         self.assertEqual(text.count("native_bounds_check(NATIVE_BOUNDS_SHADOW_TRI,"),2)
         self.assertIn("cross_index==100u || h.index>=GLASS_SIDE_BASE",text)
         self.assertRegex(text,r"NATIVE_BOUNDS_SHADOW_TRI[^\n]*\n\s*let t=triangles\[h.index\]")
-        self.assertEqual(text.count("let q=native_bounds_reserve_outgoing();"),4)
+        self.assertEqual(text.count("let q=native_bounds_reserve_outgoing();"),5)
         self.assertNotIn("atomicAdd(&outgoing.size",text)
-        self.assertEqual(text.count("native_bounds_check(NATIVE_BOUNDS_OPTICAL_SLOT,"),7)
+        self.assertEqual(text.count("native_bounds_check(NATIVE_BOUNDS_OPTICAL_SLOT,"),8)
         self.assertEqual(text.count("native_bounds_check(NATIVE_BOUNDS_OPTICAL_FACE,"),2)
+        self.assertRegex(text,r"NATIVE_BOUNDS_BVH_LEAF,result.index[^\n]*\n\s*let best=precise_curved_parameter")
+        self.assertRegex(text,r"let slot = encoded - 1u;\n\s*if !native_bounds_check\(NATIVE_BOUNDS_OPTICAL_SLOT")
         self.assertNotIn("fn no_global_bounds_errors",text)
 
     def test_real_hdr_shape_and_address_order(self):

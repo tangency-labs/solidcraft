@@ -1,0 +1,274 @@
+//! Registered tiled optical contact qualification. Optional bounded retained
+//! mesh packets provide exact represented world coordinates; no CAD rewrite.
+use serde_json::json;
+use solidcraft_geom::{Mesh, MeshGeom, Vec3Geom};
+use solidcraft_gpu::wavefront::{self, CurvedContactPair, RoughBondConductor};
+use solidcraft_kernel_api::Vec3;
+use solidcraft_render::{
+    ProductMesh, ProductScene,
+    job::{CancelToken, ImageRequest, JobId, JobOptions, Phase},
+    transmission::Transmission,
+};
+use solidcraft_viewport::surface::OpaqueSurface;
+use std::{error::Error, fs, path::Path, sync::Arc, time::Duration};
+type R<T> = Result<T, Box<dyn Error>>;
+
+fn read_triangles(path: &Path) -> R<Vec<[Vec3; 3]>> {
+    if !(44..=8 + 8192 * 36).contains(&fs::metadata(path)?.len()) {
+        return Err("unbounded retained mesh".into());
+    }
+    let bytes = fs::read(path)?;
+    if !bytes.starts_with(b"PENCERT1") || !(bytes.len() - 8).is_multiple_of(36) {
+        return Err("wrong retained mesh format".into());
+    }
+    bytes[8..]
+        .chunks_exact(36)
+        .map(|row| {
+            let v = |offset| {
+                let at = |i| f32::from_le_bytes(row[i..i + 4].try_into().unwrap()) as f64;
+                Vec3::new(at(offset), at(offset + 4), at(offset + 8))
+            };
+            let face = [v(0), v(12), v(24)];
+            if face
+                .into_iter()
+                .any(|p| ![p.x, p.y, p.z].into_iter().all(f64::is_finite))
+            {
+                return Err("nonfinite retained geometry".into());
+            }
+            Ok(face)
+        })
+        .collect()
+}
+fn rounded_shell() -> Vec<[Vec3; 3]> {
+    let mut triangles = Vec::new();
+    let project = |x: Vec3| x.normalized().unwrap() * 21.;
+    for s in [-1., 1.] {
+        for t in [-1., 1.] {
+            for u in [-1., 1.] {
+                let [a, b, c] = [Vec3::X * s, Vec3::Y * t, Vec3::Z * u];
+                let mid = |p, q| project(p + q);
+                let [a, b, c, ab, bc, ca] = [
+                    project(a),
+                    project(b),
+                    project(c),
+                    mid(a, b),
+                    mid(b, c),
+                    mid(c, a),
+                ];
+                for mut row in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ca, ab, bc]] {
+                    if (row[1] - row[0]).cross(row[2] - row[0]).dot(row[0]) < 0. {
+                        row.swap(1, 2);
+                    }
+                    triangles.push(row);
+                }
+            }
+        }
+    }
+    triangles
+}
+fn box_faces() -> Vec<[Vec3; 3]> {
+    let v = [
+        [-11., -8., 12.],
+        [9., -8., 12.],
+        [9., 12., 12.],
+        [-11., 12., 12.],
+        [-11., -8., 27.],
+        [9., -8., 27.],
+        [9., 12., 27.],
+        [-11., 12., 27.],
+    ]
+    .map(|[x, y, z]| Vec3::new(x, y, z));
+    [
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 0, 4],
+        [3, 4, 7],
+    ]
+    .map(|row| row.map(|i| v[i]))
+    .to_vec()
+}
+fn body(name: &str, faces: Vec<[Vec3; 3]>, finish: OpaqueSurface, glass: bool) -> R<ProductMesh> {
+    let mut mesh = Mesh::default();
+    for row in faces {
+        let n = (row[1] - row[0])
+            .cross(row[2] - row[0])
+            .normalized()
+            .ok_or("invalid mesh face")?;
+        let i = mesh.positions.len() as u32;
+        mesh.positions.extend(row);
+        mesh.normals.extend([n; 3]);
+        mesh.triangles.push([i, i + 1, i + 2]);
+        mesh.tri_face.push(0);
+    }
+    Ok(ProductMesh {
+        name: name.into(),
+        mesh: Arc::new(mesh),
+        color: [143, 153, 159],
+        opacity: 1.,
+        surface: Some(finish),
+        transmission: if glass {
+            Some(Transmission::new(Vec3::new(0.012, 0.009, 0.006), None)?)
+        } else {
+            None
+        },
+        faces: Vec::new(),
+    })
+}
+fn main() -> R<()> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if !matches!(args.len(), 1 | 3) {
+        return Err(
+            "usage: penumbra_tiled_curved_contact OUT_DIR [GLASS_PACKET SUPPORT_PACKET]".into(),
+        );
+    }
+    let out = Path::new(&args[0]);
+    fs::create_dir(out)?;
+    let bulk = OpaqueSurface::new(Vec3::new(0.52, 0.53, 0.55), 1., 0.53, 1.5)?;
+    let g = body(
+        "Qualified glass",
+        if args.len() == 3 {
+            read_triangles(Path::new(&args[1]))?
+        } else {
+            rounded_shell()
+        },
+        OpaqueSurface::new(Vec3::ZERO, 0., 0.5, 1.54)?,
+        true,
+    )?;
+    let m = body(
+        "Qualified support",
+        if args.len() == 3 {
+            read_triangles(Path::new(&args[2]))?
+        } else {
+            box_faces()
+        },
+        bulk,
+        false,
+    )?;
+    let model = RoughBondConductor::from_bulk_finish(
+        bulk,
+        [2.7541554, 2.6111236, 2.3442123],
+        [3.8322072, 3.6022472, 3.1544778],
+    )?;
+    let probe_model =
+        RoughBondConductor::from_bulk_finish(bulk, [0.72, 1.3, 1.82], [0.8, 1.1, 1.5])?;
+    let pair = CurvedContactPair {
+        glass_name: g.name.clone(),
+        support_name: m.name.clone(),
+        conductor: model,
+    };
+    let bounds = g.mesh.bounds().union(&m.mesh.bounds());
+    let center = (bounds.min + bounds.max) * 0.5;
+    let span = bounds.max - bounds.min;
+    let radius = span.dot(span).sqrt() * 0.5;
+    let mut r: ImageRequest = serde_json::from_value(json!({
+        "width":273,"height":167,"background":[23,28,38],"transparent_background":false,
+        "camera":{"target":[center.x,center.y,center.z],"yaw":-0.63275,"pitch":0.82142,"distance":3.*radius,"fov":0.48}
+    }))?;
+    let samples = std::env::var("PEN_CONTACT_FIXTURE_SAMPLES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(4);
+    let opt: JobOptions = serde_json::from_value(json!({
+         "samples":samples,"seed":1371,"max_depth":12,"linear_exr":true,
+         "lighting":{"environment":[0.8,0.85,0.96]}
+    }))?;
+    let scene = |reversed| ProductScene {
+        bounds,
+        meshes: if reversed {
+            vec![m.clone(), g.clone()]
+        } else {
+            vec![g.clone(), m.clone()]
+        },
+    };
+    let normal = wavefront::tiled_final_host()?;
+    let problem = normal
+        .prepare_submission(scene(false), r.clone(), opt, None, CancelToken::default())
+        .err()
+        .ok_or("ordinary gate did not reject any overlap")?;
+    assert!(
+        problem.message.contains("touching or overlapping"),
+        "{problem}"
+    );
+    let test = wavefront::tiled_final_host_with_curved_contact(pair.clone())?;
+    let bad = ProductScene {
+        bounds,
+        meshes: vec![g.clone(), m.clone(), m.clone()],
+    };
+    let problem = test
+        .prepare_submission(bad, r.clone(), opt, None, CancelToken::default())
+        .err()
+        .ok_or("ambiguous conductor admitted")?;
+    assert!(problem.message.contains("ambiguous"), "{problem}");
+    let mut shadow_scene = scene(false);
+    let transmission = shadow_scene.meshes[0]
+        .transmission
+        .ok_or("fixture lost its glass")?;
+    shadow_scene.meshes[0].transmission = Some(transmission.with_shadow_transmission(true));
+    let problem = test
+        .prepare_submission(shadow_scene, r.clone(), opt, None, CancelToken::default())
+        .err()
+        .ok_or("unsupported transparent shadows were silently altered")?;
+    assert!(problem.message.contains("straight-shadow"), "{problem}");
+    let different = wavefront::tiled_final_host_with_curved_contact(CurvedContactPair {
+        conductor: probe_model,
+        ..pair
+    })?;
+    let render = |h: &solidcraft_render::job::ImageHost,
+                  serial,
+                  name: &str,
+                  s,
+                  r: &ImageRequest|
+     -> R<Vec<u8>> {
+        let ready = h.prepare_submission(s, r.clone(), opt, None, CancelToken::default())?;
+        let job = h.submit_prepared(
+            JobId {
+                session: 15298,
+                serial,
+                generation: 1,
+            },
+            1,
+            ready,
+        )?;
+        let status = job.wait_timeout(Duration::from_secs(90))?;
+        if status.progress.phase != Phase::Completed {
+            return Err(format!("{name}: {:?}", status.error).into());
+        }
+        let frame = job.frame()?.ok_or("missing native frame")?;
+        let exr = frame.linear_exr().ok_or("missing native EXR")?;
+        fs::write(out.join(format!("{name}.png")), frame.png())?;
+        fs::write(out.join(format!("{name}.exr")), exr)?;
+        Ok(exr.to_vec())
+    };
+    if let Ok(width) = std::env::var("PEN_CONTACT_FIXTURE_WIDTH") {
+        r.width = width.parse()?;
+    }
+    if let Ok(height) = std::env::var("PEN_CONTACT_FIXTURE_HEIGHT") {
+        r.height = height.parse()?;
+    }
+    let exact = render(&test, 1, "contact", scene(false), &r)?;
+    let reverse = render(&test, 2, "reversed", scene(true), &r)?;
+    let control = render(&different, 3, "index-control", scene(false), &r)?;
+    assert_eq!(
+        exact, reverse,
+        "body order changed the curved contact result"
+    );
+    assert_ne!(
+        exact, control,
+        "the camera saw no curved conductor interaction"
+    );
+    println!(
+        "TILED_CURVED_CONTACT_PASS {}x{} at {samples} spp, {} B of EXR",
+        r.width,
+        r.height,
+        exact.len()
+    );
+    Ok(())
+}

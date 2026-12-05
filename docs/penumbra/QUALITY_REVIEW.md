@@ -6,6 +6,15 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## Registered tiled host renders the retained toroid/cradle contact
+
+The [opt-in native path](TOROID_CRADLE_NATIVE_TRACE.md#registered-tiled-curved-contact)
+renders a certified closed curved mesh and an explicit intersecting bulk
+conductor box. The 768×480/24-SPP actual-geometry Radeon test exposed
+and then passed a grazing air gap that the general opaque origin offset
+skipped. No full shot, saved material migration, or transparent-light
+parity is claimed.
+
 ## Repeated optical ownership on the retained toroid/cradle pair
 
 The [native exact-chain diagnostic](TOROID_CRADLE_NATIVE_TRACE.md#repeated-glassmetal-transport)

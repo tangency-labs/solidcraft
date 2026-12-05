@@ -14,7 +14,7 @@ struct Camera {
     optical: array<OpticalVolume, 50>,
     film_window: vec4<u32>, // full sampled width/height, tile x/y
     aging: array<vec4<f32>,40>,
-    optical_upper: vec4<u32>, // high straight-shadow slots; remaining reserved
+    optical_upper: vec4<u32>, // high shadow slots, tiled-mesh tag, optional curved slot, reserved
 
 };
 const HDR_ENABLED: bool = false;
@@ -413,6 +413,17 @@ fn shell_triangle_hit(t:Triangle,o:vec3<f32>,d:vec3<f32>,end:f32,near_shell:bool
     }
     return end;
 }
+// Only the registered, host-certified curved pair may enable this lane.
+fn curved_contact_slot() -> u32 {
+    let encoded = camera.optical_upper.z;
+    if encoded == 0u || encoded > 50u || encoded > camera.optical_meta.x {return 50u;}
+    let slot = encoded - 1u;
+    if camera.optical[slot].hi.w < 0.0 && camera.optical[slot].planes[4].w == 2.0 {
+        return slot;
+    }
+    return 50u;
+}
+
 fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, origin_low:vec3<f32>) -> Hit {
     return trace_filtered(o,d,end,any,medium,excluded,origin_low,0.0);
 }
@@ -432,6 +443,14 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
         if any && result.index!=MISS {return result;}
     }
     let mesh_scene=camera.optical_meta.z>0u;
+    let curved_slot=curved_contact_slot();
+    var curved_glass=0.0;
+    var curved_support=0.0;
+    if curved_slot<50u && only==0.0 {
+        curved_glass=camera.optical[curved_slot].lo.w;
+        curved_support=camera.optical[curved_slot].planes[4].x;
+    }
+
     var previous_plane=0.0;
     var previous_shell=0.0;
     if mesh_scene && excluded<arrayLength(&triangles) {
@@ -441,13 +460,16 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
             previous_shell=prev.a.w;
         }
     }
-    let near_shell=previous_shell>0.0;
+    let from_curved_support=curved_support>0.0 && excluded<arrayLength(&triangles) &&
+        triangles[excluded].a.w==curved_support;
+    let near_shell=previous_shell>0.0 || from_curved_support;
     var best_shell=0.0;
     var best_orientation=false;
     var stack: array<u32,32>; var count=1u;stack[0]=0u;
     while count>0u {
         count--; let node=nodes[stack[count]];
-        let pad=select(0.0,4.8e-7*max(1.0,result.distance),best_shell>0.0);
+        let contact_pad=select(0.0,3.8e-6*max(1.0,result.distance),curved_support>0.0 && result.index<arrayLength(&triangles));
+        let pad=max(contact_pad,select(0.0,4.8e-7*max(1.0,result.distance),best_shell>0.0));
         if !box_hit(node,o,d,min(end,result.distance+pad),near_shell,mesh_scene) {continue;}
         if node.count>0u {
             for(var i=0u;i<node.count;i++) {
@@ -458,6 +480,13 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
                 var dist=result.distance;
                 var take=false;
                 var orientation=false;
+                var compares_contact=false;
+                if curved_support>0.0 && result.index<arrayLength(&triangles) {
+                    let best_occurrence=triangles[result.index].a.w;
+                    compares_contact=(best_occurrence==curved_glass && t.a.w==curved_support)
+                        || (best_occurrence==curved_support && t.a.w==curved_glass);
+                }
+                let contact_bound=min(end,result.distance+select(0.0,contact_pad,compares_contact));
                 if shell {
                     if t.brush.x<=0.0 || index==excluded || (medium>0.0 && medium!=t.a.w) {continue;}
                     // Plane IDs are local to a shell. At an exit in air the
@@ -470,11 +499,16 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
                     // BVH visitation order. This never repairs a lone wrong
                     // crossing or overrides an opaque hit.
                     let tie=4.8e-7*max(1.0,result.distance);
-                    let limit=min(end,result.distance+select(0.0,tie,same_best));
-                    dist=shell_triangle_hit(t,o,d,limit,same_previous,medium>0.0,origin_low);
-                    if dist>=limit {continue;}
+                    let limit=max(contact_bound,min(end,result.distance+select(0.0,tie,same_best)));
                     let side=dot(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz),d);
                     orientation=select((side<0.0),(side>0.0),medium>0.0);
+                    if t.a.w==curved_glass {
+                        dist=shell_precise_triangle_distance(t,o,d,origin_low,limit);
+                        if dist<=EPS && !((same_previous || from_curved_support) && orientation && dist>0.0) {continue;}
+                    } else {
+                        dist=shell_triangle_hit(t,o,d,limit,same_previous,medium>0.0,origin_low);
+                    }
+                    if dist>=limit {continue;}
                     let ambiguous=same_best && abs(dist-result.distance)<=tie && orientation!=best_orientation;
                     take=select(dist<result.distance,orientation,ambiguous);
                 } else {
@@ -485,8 +519,27 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
                     // Exclude only the previous triangle, never its body
                     // or adjacent surfaces; primary visibility passes MISS.
                     if index==excluded || (t.color.w<0.0 && (medium>0.0 || camera.optical[0].planes[4].w>0.0)) {continue;}
-                    dist=triangle_hit(t,o,d,result.distance);
+                    if curved_support>0.0 && t.a.w==curved_support {
+                        if medium>0.0 && medium!=curved_glass {continue;}
+                        let orientation=dot(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz),d);
+                        if orientation>=0.0 {continue;}
+                        dist=shell_precise_triangle_distance(t,o,d,origin_low,contact_bound);
+                        if dist>=contact_bound || dist<=0.0 {continue;}
+                    } else {
+                        dist=triangle_hit(t,o,d,result.distance);
+                    }
                     take=dist<result.distance;
+                }
+                if compares_contact && dist<contact_bound && abs(dist-result.distance)<=contact_pad {
+                    let first=precise_curved_parameter(t,o,d,origin_low);
+                    let best=precise_curved_parameter(triangles[result.index],o,d,origin_low);
+                    let diff=shell_precise_dp_sub(first,best);
+                    let separation=diff.x+diff.y;
+                    let residual=1e-10*max(1.0,max(abs(first.x),abs(best.x)));
+                    if !(first.x>0.0 && best.x>0.0 && abs(separation)>residual) {
+                        return Hit(result.distance,MISS,16u);
+                    }
+                    take=separation<0.0;
                 }
                 if take {
                     result=Hit(dist,index,0u);
@@ -1028,7 +1081,38 @@ fn shell_precise_triangle_distance(t:Triangle,o:vec3<f32>,d:vec3<f32>,origin_low
     let result=shell_precise_dp_dot(f,q).x/det.x;
     return select(end,result,result>=0.0 && result<end);
 }
+// Recompare the represented facet planes only after both candidates pass
+// their primitive tests. Carry the division remainder for close ordering;
+// unresolved simultaneous events remain errors, never body-order ties.
+fn precise_curved_parameter(t:Triangle,o:vec3<f32>,d:vec3<f32>,low:vec3<f32>)->vec2<f32>{
+    var ab:array<vec2<f32>,3>;
+    var ac:array<vec2<f32>,3>;
+    var offset:array<vec2<f32>,3>;
+    var ray:array<vec2<f32>,3>;
+    for(var k=0u;k<3u;k++){
+        ab[k]=shell_precise_dp_sum(t.b[k],-t.a[k]);
+        ac[k]=shell_precise_dp_sum(t.c[k],-t.a[k]);
+        offset[k]=shell_precise_dp_sub(vec2(t.a[k],0.0),vec2(o[k],low[k]));
+        ray[k]=vec2(d[k],0.0);
+    }
+    let n=shell_precise_dp_cross(ab,ac);
+    let num=shell_precise_dp_dot(offset,n);
+    let den=shell_precise_dp_dot(ray,n);
+    if den.x==0.0 {return vec2(0.0);}
+    let hi=num.x/den.x;
+    let rem=shell_precise_dp_sub(num,shell_precise_dp_mul(den,vec2(hi,0.0)));
+    return shell_precise_dp_sum(hi,(rem.x+rem.y)/den.x);
+}
 struct ShellPoint { hi:vec3<f32>,lo:vec3<f32> }
+fn curved_point(o:vec3<f32>,low:vec3<f32>,d:vec3<f32>,travel:vec2<f32>)->ShellPoint {
+    var point=ShellPoint(vec3(0.0),vec3(0.0));
+    for (var k=0u;k<3u;k++){
+        let cell=shell_precise_dp_add(vec2(o[k],low[k]),shell_precise_dp_mul(vec2(d[k],0.0),travel));
+        point.hi[k]=cell.x;point.lo[k]=cell.y;
+    }
+    return point;
+}
+
 fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,snapped:vec3<f32>,origin_low:vec3<f32>,entering:bool)->ShellPoint{
     let a=t.a.xyz;
     let b=t.b.xyz;
@@ -1322,7 +1406,18 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             var delta=ray.hit.xyz-p0;
             delta[k]=0.0;
             delta[k]=-dot(delta,n0)/n0[k];
-            var origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta,low,entering);
+            let contact_slot=curved_contact_slot();
+            let contact_shell=contact_slot<50u && camera.optical[contact_slot].lo.w==occurrence;
+            var origin=ShellPoint(vec3(0.0),vec3(0.0));
+            if contact_shell {
+                let travel=precise_curved_parameter(triangles[ray.state.y],ray.o.xyz,incident,low);
+                if !(travel.x>=0.0 && abs(travel.x-ray.hit.w)<=3.8e-6*max(1.0,ray.hit.w)) {
+                    ray.state.w|=16u;rays[i]=ray;return;
+                }
+                origin=curved_point(ray.o.xyz,low,incident,travel);
+            } else {
+                origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta,low,entering);
+            }
             // PENUMBRA_DEFERRED_GLASS_ANCHOR
             ray.o=vec4(origin.hi,ray.o.w);
             ray.transport_low=vec4(origin.lo,0.0);
@@ -1338,8 +1433,40 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         rays[i]=ray;return;
     }
-    if ray.medium.w>0.0 {ray.state.w|=16u;rays[i]=ray;return;}
+    // PENUMBRA_DEFERRED_OPAQUE
     let t=triangles[ray.state.y];
+    if ray.medium.w>0.0 {
+        let slot=curved_contact_slot();
+        if slot>=50u || camera.optical[slot].lo.w!=ray.medium.w ||
+            camera.optical[slot].planes[4].x!=t.a.w {
+            ray.state.w|=16u;rays[i]=ray;return;
+        }
+        let model=camera.optical[slot].planes[2];
+        let normal=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
+        if dot(normal,ray.d.xyz)>=0.0 || t.b.w!=model.w || any(t.glass!=vec4(0.0)) {
+            ray.state.w|=16u;rays[i]=ray;return;
+        }
+        var rng=ray.state.x;
+        let uv=vec2(random(&rng),random(&rng));
+        let incident=ray.d.xyz;
+        let eta=camera.optical[slot].attenuation_ior.w;
+        let draw=rough_conductor_draw(normal,-incident,eta,model.w,model.xyz,camera.optical[slot].planes[3].xyz,uv);
+        ray.state.x=rng;
+        ray.weight=vec4(ray.weight.xyz*homogeneous_attenuation(ray.medium.xyz,ray.hit.w*length(incident))*draw.weight,ray.weight.w);
+        if any(draw.weight>vec3(0.0)) {
+            let travel=precise_curved_parameter(t,ray.o.xyz,incident,low);
+            if !(travel.x>0.0 && abs(travel.x-ray.hit.w)<=3.8e-6*max(1.0,ray.hit.w)) {
+                ray.state.w|=16u;rays[i]=ray;return;
+            }
+            let point=curved_point(ray.o.xyz,low,incident,travel);
+            ray.o=vec4(point.hi,ray.o.w);
+            ray.transport_low=vec4(point.lo,0.0);
+            ray.d=vec4(draw.direction,1.0);
+            let q=atomicAdd(&outgoing.size,1u);
+            if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
+        }
+        rays[i]=ray;return;
+    }
     if (camera.optical_meta.y&4u)!=0u {
         // This fixture only evaluates the first transmitted direct path.
         // No opaque bounce or multiply-reflected slab path is counted.
@@ -1442,7 +1569,20 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     // and both sampling paths use the same local axes.
     if ggx>0.0 {ggx_frame=make_ggx_frame(n,ggx,t.brush,ray.hit.xyz);}
     if ggx==0.0 {ray.weight=vec4(incoming_weight*albedo,1);}
-    let to_scene=ray.hit.xyz+ng*(4.0*EPS);
+    var to_scene=ray.hit.xyz+ng*(4.0*EPS);
+    let exterior_contact=curved_contact_slot();
+    if exterior_contact<50u && t.a.w==camera.optical[exterior_contact].planes[4].x {
+        // A genuine glass-to-air gap can be smaller than the general
+        // opaque offset. Keep this certified support on its own plane;
+        // advancing by an epsilon could teleport a ray inside the glass.
+        let travel=precise_curved_parameter(t,ray.o.xyz,ray.d.xyz,low);
+        if !(travel.x>0.0 && abs(travel.x-ray.hit.w)<=3.8e-6*max(1.0,ray.hit.w)) {
+            ray.state.w|=16u;rays[i]=ray;return;
+        }
+        let point=curved_point(ray.o.xyz,low,ray.d.xyz,travel);
+        to_scene=point.hi;
+        ray.transport_low=vec4(point.lo,0.0);
+    }
     ray.o=vec4(to_scene,ray.o.w);
     ray.shadow_origin=vec4(to_scene,0.0);
     let count=u32(camera.back.w);
@@ -1696,7 +1836,13 @@ fn shadow(@builtin(global_invocation_id) id: vec3<u32>) {
         ray.state.w|=visibility.error;
         ray.value=vec4(ray.value.xyz+ray.shadow.xyz*visibility.transmission,ray.value.w);
     } else {
-        let h=trace(ray.shadow_origin.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,true,0.0,ray.state.y,vec3(0.0));ray.state.w|=h.error;
+        var low=vec3(0.0);
+        let contact=curved_contact_slot();
+        if contact<50u && ray.state.y<arrayLength(&triangles) &&
+            triangles[ray.state.y].a.w==camera.optical[contact].planes[4].x {
+            low=ray.transport_low.xyz;
+        }
+        let h=trace(ray.shadow_origin.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,true,0.0,ray.state.y,low);ray.state.w|=h.error;
         if h.index==MISS && h.error==0u {ray.value=vec4(ray.value.xyz+ray.shadow.xyz,ray.value.w);}
     }
     rays[i]=ray;

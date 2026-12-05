@@ -545,6 +545,7 @@ fn probe(
         ideal_contact_mode: 0,
         rough_bond_material: None,
         crossing_opaque_occurrence: None,
+        curved_opaque_occurrence: None,
         mesh: true,
         straight_shadow: false,
         finite_slab: false,

@@ -55,7 +55,8 @@ fn main() -> Result<()> {
     let grid_owned = grid_return || run_mode.as_deref() == Some("--camera-owned");
     let grid_hop = grid_owned || run_mode.as_deref() == Some("--camera-hop");
     let grid_bounce = grid_hop || run_mode.as_deref() == Some("--camera-bounce");
-    let grid = grid_bounce || run_mode.as_deref() == Some("--camera-grid");
+    let grid_curved = run_mode.as_deref() == Some("--camera-curved-direct");
+    let grid = grid_curved || grid_bounce || run_mode.as_deref() == Some("--camera-grid");
     let glass = grid || retained || run_mode.as_deref() == Some("--glass");
     let mut camera_bytes = [0; 8016];
     input.read_exact(&mut camera_bytes)?;
@@ -149,7 +150,7 @@ fn main() -> Result<()> {
         (base.to_owned(), include_str!("deferred_wavefront_fixture.wgsl").to_owned())
     } else if glass {
         let classify = "// PENUMBRA_DEFERRED_CLASSIFY";
-        let opaque_guard = "if ray.medium.w>0.0 {ray.state.w|=16u;rays[i]=ray;return;}";
+        let opaque_guard = "// PENUMBRA_DEFERRED_OPAQUE";
         assert_eq!(base.matches(opaque_guard).count(),1);
         assert_eq!(base.matches(classify).count(), 1);
         let interval = include_str!("enclosed_triangle.wgsl")
@@ -328,6 +329,22 @@ fn main() -> Result<()> {
         }
         queue.submit([encoder.finish()]);
     };
+    if grid_curved {
+        // Read-only trajectory receipt for the unmodified production kernels.
+        // No proof buffers or diagnostic shade overrides are used.
+        let size = (176 * pixels) as u64;
+        dispatch(&even, &[&primary]);
+        output.write_all(&readback(&device,&queue,&paths,size)?)?;
+        for bounce in 0..12 {
+            let (bind, next) = if bounce%2==0 {(&even,&q1)} else {(&odd,&q0)};
+            queue.write_buffer(next,0,&[0;4]);
+            dispatch(bind,&[&intersect]);
+            output.write_all(&readback(&device,&queue,&paths,size)?)?;
+            dispatch(bind,&[&shade]);
+            output.write_all(&readback(&device,&queue,&paths,size)?)?;
+        }
+        return Ok(());
+    }
     if grid {
         // Genuine production primary and exterior intersect over the complete
         // supplied BVH. No packed host-ray injection, optical resume or film.

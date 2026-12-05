@@ -183,6 +183,7 @@ pub(super) fn validate(
     packed: &[PackedTriangle],
     glass: &[OpticalVolume],
     count: usize,
+    certified_curved_pair: Option<(usize, usize)>,
     cancel: &CancelToken,
 ) -> Result<()> {
     let mut bodies = vec![Vec::<Triangle>::new(); count];
@@ -203,7 +204,7 @@ pub(super) fn validate(
     for shell in glass.iter().filter(|s| s.mesh) {
         for (i, body) in bodies.iter().enumerate() {
             cancel.check()?;
-            if i == shell.body || body.is_empty() {
+            if i == shell.body || body.is_empty() || certified_curved_pair == Some((shell.body, i)) {
                 continue;
             }
             let other = glass.iter().find(|g| g.body == i);

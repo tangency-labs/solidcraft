@@ -6,6 +6,7 @@ lanes, optional guide/probe shaders and shader variants outside the
 assembled source remain unqualified. Never emits a global zero receipt.
 """
 import argparse
+from collections import Counter
 from pathlib import Path
 import re
 
@@ -14,18 +15,20 @@ def instrument(source, lane):
     # The scoped proof relies on exactly these evaluated source families.
     # A new raw address in one of them must be reviewed, not silently left
     # outside the instrumentation. Other buffer families remain unqualified.
-    for family,count in [(r"incoming\.ids",4),(r"outgoing\.ids",4),(r"nodes",1),
-                         (r"studio\.lights",5),(r"proxy",3),(r"triangles",7)]:
+    for family,count in [(r"incoming\.ids",4),(r"outgoing\.ids",5),(r"nodes",1),
+                         (r"studio\.lights",5),(r"proxy",3),(r"triangles",12)]:
         if len(re.findall(r"\b"+family+r"\s*\[",source))!=count:
             raise ValueError("unrecognized native bounds index family")
     # The rough conductor helper adds one fixed index-zero load. Treat
     # literal slot zero separately from all data-dependent indices; a new
     # dynamic read must never be accepted by increasing an aggregate count.
     optical = re.findall(r"\bcamera\.optical\s*\[([^\]]+)\]", source)
-    if (len(optical) != 49 or optical.count("0") != 18 or
+    expected_optical = {"0":18,"slot":35,"k":3,"curved_slot":2,
+                        "contact_slot":1,"exterior_contact":1,"contact":1}
+    if (Counter(optical) != expected_optical or
             source.count("let material=camera.optical[0].planes[2];") != 1):
         raise ValueError("unrecognized native bounds optical index family")
-    if len(re.findall(r"\boutgoing\.size\b", source)) != 4:
+    if len(re.findall(r"\boutgoing\.size\b", source)) != 5:
         raise ValueError("unrecognized outgoing queue counter use")
     for shape in (r"\boptical\s*:\s*array<OpticalVolume,\s*50>",
                   r"\bplanes\s*:\s*array<vec4<f32>,\s*5>"):
@@ -87,10 +90,16 @@ def instrument(source, lane):
         ('            let p0=triangles[ray.state.y].a.xyz;',
          '''            if !native_bounds_check(NATIVE_BOUNDS_SHADE_TRI, native_bounds_mesh_id(ray.state.y,arrayLength(&triangles),GLASS_SIDE_BASE)) {rays[i]=ray;return;}
             let p0=triangles[ray.state.y].a.xyz;''', 1),
-        ('    if ray.medium.w>0.0 {ray.state.w|=16u;rays[i]=ray;return;}\n    let t=triangles[ray.state.y];',
-         '''    if ray.medium.w>0.0 {ray.state.w|=16u;rays[i]=ray;return;}
+        ('    // PENUMBRA_DEFERRED_OPAQUE\n    let t=triangles[ray.state.y];',
+         '''    // PENUMBRA_DEFERRED_OPAQUE
     if !native_bounds_check(NATIVE_BOUNDS_SHADE_TRI, native_bounds_mesh_id(ray.state.y,arrayLength(&triangles),GLASS_SIDE_BASE)) {rays[i]=ray;return;}
     let t=triangles[ray.state.y];''', 1),
+        ('                    let best=precise_curved_parameter(triangles[result.index],',
+         '''                    if !native_bounds_check(NATIVE_BOUNDS_BVH_LEAF,result.index<arrayLength(&triangles)) {return Hit(FAR,MISS,1u);}
+                    let best=precise_curved_parameter(triangles[result.index],''', 1),
+        ('    let slot = encoded - 1u;',
+         '''    let slot = encoded - 1u;
+    if !native_bounds_check(NATIVE_BOUNDS_OPTICAL_SLOT,native_bounds_optical_slot(slot,camera.optical_meta.x)) {return 50u;}''', 1),
         ('        if cross_index==100u || h.index>=arrayLength(&triangles) {return blocked;}',
          '''        // Tagged analytic hits are unsupported by straight mesh visibility.
         // They are not attempted triangle addresses and are not an OOB fault.
@@ -101,9 +110,9 @@ def instrument(source, lane):
     if !native_bounds_check(NATIVE_BOUNDS_SHADOW_TRI, native_bounds_mesh_id(ray.state.y,arrayLength(&triangles),GLASS_SIDE_BASE)) {return;}
     // Only opaque shade schedules a shadow ray.''', 1),
         ('let q=atomicAdd(&outgoing.size,1u);',
-         'let q=native_bounds_reserve_outgoing();', 4),
+         'let q=native_bounds_reserve_outgoing();', 5),
         ('if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}',
-         'if q!=NATIVE_BOUNDS_QUEUE_REFUSED {outgoing.ids[q]=i;} else {ray.state.w|=2u;}', 4),
+         'if q!=NATIVE_BOUNDS_QUEUE_REFUSED {outgoing.ids[q]=i;} else {ray.state.w|=2u;}', 5),
         ('    for (var slot=0u; slot<camera.optical_meta.x; slot++) {',
          '''    if !native_bounds_check(NATIVE_BOUNDS_OPTICAL_SLOT,camera.optical_meta.x<=50u) {return Hit(end,MISS,1u);}
     for (var slot=0u; slot<camera.optical_meta.x; slot++) {''', 1),
