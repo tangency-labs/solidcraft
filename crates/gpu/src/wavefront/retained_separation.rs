@@ -66,24 +66,43 @@ fn proven_gap(a: [Vec3; 3], b: [Vec3; 3], clearance: f64) -> bool {
         || be.iter().any(|e| separated(bn.cross(*e)))
 }
 
-fn outside(shell: &[Triangle], subject: &[Triangle], cancel: &CancelToken) -> Result<()> {
-    let result = component_membership(shell, subject, cancel)?;
-    if result.outside == 0 || result.inside != 0 || result.unresolved != 0 {
-        return Err(scene_error(
-            "Penumbra optical separation cannot certify exterior-only components",
-        ));
-    }
-    Ok(())
+/// Geometric evidence only. None of the rejected relations authorizes a
+/// material closure, or permits bypassing the retained separation guard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PairEvidence {
+    Separated,
+    SurfaceConflict,
+    ClearanceUnproved,
+    InteriorComponent,
+    ContainmentUnproved,
 }
 
-pub(super) fn certify_pair(
+fn membership_evidence(
+    shell: &[Triangle],
+    subject: &[Triangle],
+    cancel: &CancelToken,
+) -> Result<PairEvidence> {
+    let membership = component_membership(shell, subject, cancel)?;
+    Ok(if membership.unresolved != 0 {
+        PairEvidence::ContainmentUnproved
+    } else if membership.inside != 0 {
+        PairEvidence::InteriorComponent
+    } else if membership.outside == 0 {
+        PairEvidence::ContainmentUnproved
+    } else {
+        PairEvidence::Separated
+    })
+}
+
+fn classify_pair(
     a: &[Triangle],
     b: &[Triangle],
     both_shells: bool,
     clearance: f64,
     steps: &mut usize,
     cancel: &CancelToken,
-) -> Result<()> {
+) -> Result<PairEvidence> {
+    cancel.check()?;
     let load = |i: usize| b.get(i).map(|t| t.map(v));
     let mut index = ContactIndex::new(b.len())?;
     while !index.step(load, cancel)? {}
@@ -116,23 +135,45 @@ pub(super) fn certify_pair(
                 let target =
                     load(i).ok_or_else(|| scene_error("invalid retained contact index"))?;
                 if forbidden_contact(source, target, false) {
-                    return Err(scene_error(
-                        "Penumbra rejects touching or overlapping surfaces",
-                    ));
+                    return Ok(PairEvidence::SurfaceConflict);
                 }
                 if !proven_gap(source, target, clearance) {
-                    return Err(scene_error(
-                        "Penumbra cannot certify sufficient optical clearance",
-                    ));
+                    return Ok(PairEvidence::ClearanceUnproved);
                 }
             }
         }
     }
-    outside(a, b, cancel)?;
-    if both_shells {
-        outside(b, a, cancel)?;
+    let evidence = membership_evidence(a, b, cancel)?;
+    if both_shells && evidence == PairEvidence::Separated {
+        membership_evidence(b, a, cancel)
+    } else {
+        Ok(evidence)
     }
-    Ok(())
+}
+
+pub(super) fn certify_pair(
+    a: &[Triangle],
+    b: &[Triangle],
+    both_shells: bool,
+    clearance: f64,
+    steps: &mut usize,
+    cancel: &CancelToken,
+) -> Result<()> {
+    match classify_pair(a, b, both_shells, clearance, steps, cancel)? {
+        PairEvidence::Separated => Ok(()),
+        PairEvidence::SurfaceConflict => Err(scene_error(
+            "Penumbra rejects touching or overlapping surfaces",
+        )),
+        PairEvidence::ClearanceUnproved => Err(scene_error(
+            "Penumbra cannot certify sufficient optical clearance",
+        )),
+        PairEvidence::InteriorComponent => Err(scene_error(
+            "Penumbra optical separation cannot certify exterior-only components (interior component)",
+        )),
+        PairEvidence::ContainmentUnproved => Err(scene_error(
+            "Penumbra optical separation cannot certify exterior-only components (membership unresolved)",
+        )),
+    }
 }
 
 pub(super) fn clearance_if_close(
@@ -204,7 +245,8 @@ pub(super) fn validate(
     for shell in glass.iter().filter(|s| s.mesh) {
         for (i, body) in bodies.iter().enumerate() {
             cancel.check()?;
-            if i == shell.body || body.is_empty() || certified_curved_pair == Some((shell.body, i)) {
+            if i == shell.body || body.is_empty() || certified_curved_pair == Some((shell.body, i))
+            {
                 continue;
             }
             let other = glass.iter().find(|g| g.body == i);
@@ -302,7 +344,11 @@ mod tests {
             assert_eq!(actual.code, ErrorCode::InvalidScene);
             if witnesses {
                 assert!(actual.message.starts_with("original refusal;"));
-                assert!(actual.message.contains("shared support in packed traversal geometry"));
+                assert!(
+                    actual
+                        .message
+                        .contains("shared support in packed traversal geometry")
+                );
                 assert!(actual.message.contains("authored contact is not certified"));
             } else {
                 assert_eq!(actual, unchanged);
@@ -365,6 +411,59 @@ mod tests {
         )
         .unwrap();
     }
+    #[test]
+    fn geometric_classification_does_not_conflate_intersection_clearance_and_membership() {
+        let a = tetra(0.0, 1.0);
+        let c = CancelToken::default();
+        for (offset, scale, expected) in [
+            (3.0, 0.1, PairEvidence::Separated),
+            (1.0, 0.01, PairEvidence::InteriorComponent),
+            (2.4, 0.1, PairEvidence::SurfaceConflict),
+            (8.0 / 3.0 + 0.0001, 0.1, PairEvidence::ClearanceUnproved),
+        ] {
+            let b = tetra(offset, scale);
+            let actual = classify_pair(
+                &a,
+                &b,
+                true,
+                MIN_CLEARANCE,
+                &mut MAX_QUERY_STEPS.clone(),
+                &c,
+            );
+            assert_eq!(actual.unwrap(), expected);
+            let reversed = classify_pair(
+                &b,
+                &a,
+                true,
+                MIN_CLEARANCE,
+                &mut MAX_QUERY_STEPS.clone(),
+                &c,
+            );
+            assert_eq!(reversed.unwrap(), expected);
+        }
+        let b = tetra(3.0, 0.1);
+        assert_eq!(
+            classify_pair(&a, &b, true, MIN_CLEARANCE, &mut 0, &c)
+                .unwrap_err()
+                .code,
+            ErrorCode::LimitExceeded
+        );
+        c.cancel();
+        assert_eq!(
+            classify_pair(
+                &a,
+                &b,
+                true,
+                MIN_CLEARANCE,
+                &mut MAX_QUERY_STEPS.clone(),
+                &c
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::Cancelled
+        );
+    }
+
     #[test]
     fn contact_near_contact_and_query_budget_fail_closed() {
         let a = tetra(0.0, 1.0);

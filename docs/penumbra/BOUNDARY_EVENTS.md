@@ -1381,3 +1381,88 @@ A distinct control exhausted only the node budget. RX 9070 XT and forced
 llvmpipe both isolated the corresponding flag and left every film byte
 untouched. No capacity problem may fall back on the nominal glass exit.
 This still does not activate the experimental dispatcher in production.
+
+## A general contact pipeline
+
+The first production refactor distinguishes five kinds of geometric
+evidence in retained separation: certified exterior-only separation,
+exact surface conflict, insufficiently proven clearance, a certified
+interior component, and unresolved membership. The same guard still
+admits only exterior-only separation (or the previously separately
+certified, explicitly scoped witness). Cancellation and budget exhaustion
+remain errors, not a kind of geometry. A separate packed shared-support
+witness remains only evidence, never authority to infer a bond in the
+saved model or opt into a contact shader.
+
+The target pipeline has three owners:
+
+1. **Geometry evidence.** Enumerate candidate occurrence pairs from a
+   bounded broad phase. Prove an open gap, opposed shared patch,
+   transverse crossing, nesting, or unresolved event. Use stable CAD
+   and packed facet provenance, check both sides after packing, and
+   distinguish exact contacts from surfaces whose positive gap simply
+   rounds away. An overlapping bounding box is only a candidate.
+2. **Interface ownership.** Freeze the proven patch or event with a
+   geometry/placement identity, side and occurrence identifiers,
+   reciprocal primitive mapping where appropriate, and scope. Trace a
+   bonded interface once, preserve the current medium at an opaque
+   support reflection, and use entry/exit for a separated closed shell.
+   Multiple dielectric volumes require declared topology/ownership;
+   arbitrary penetration is not an implicit material-priority rule.
+   Ambiguous edges, coincident unrelated faces, stale captures and
+   out-of-budget proofs must refuse rather than perturb geometry.
+3. **Transport law.** Independently resolve bulk IOR and extinction,
+   conductor optical constants, coatings or roughness as supported by
+   that interface. A geometric certificate cannot manufacture a BRDF
+   or turn on unsupported transport. Once the law is qualified, use
+   the same event for camera visibility, indirect transport and
+   finite-light visibility rather than three pair-specific branches.
+
+The next qualifying test should put the real toroid/support crossing
+and the real bonded support in **one frozen scene** with a separated
+gap control. Check nearest event, front/back and zero-travel
+consumption, invariance to body/BVH packing order and alternate
+placements, and preserve the original finite lights and finishes.
+Only then lift the corresponding refusals in normal Tiled Final.
+
+### Exact-first policy and quiet fallback
+
+| Relation | Preferred treatment |
+| --- | --- |
+| Positive gap, including near-coincident finite gaps | Keep the air segment; reconstruct with compensated coordinates or use exact predicates in a bounded retry. |
+| Opposed and authored bonded faces | One reciprocal interface event, no artificial air gap and no double Fresnel. Check the patch and its boundary separately. |
+| Transverse dielectric/opaque crossing | Prove nearest valid opaque event inside the dielectric, keep the incident medium on reflection, and use that interface's qualified conductor/opaque closure. |
+| Intentional nested dielectric volumes | Prove surface ownership and ordered entry/exit. Use the actual medium pair at the transition. |
+| Point or edge touch | Never infer a common face. Resolve a unique event from the previous ray/side, or leave it unresolved. |
+| Multi-body junctions, conflicting dielectric overlaps, ambiguous placement | Retry with stronger predicates; require authoritative topology or an explicit material ownership rule if more than one physically meaningful interpretation remains. |
+
+Prefer automatic equivalent retries first: more stable coordinate
+frames, a bounded adaptive/exact predicate fallback, and fresh
+interface evidence. Equivalent substitutions do not need a toast,
+dialog, or output warning. Never use a wider global epsilon, fill a
+tiny gap or mask a bad value as a supposed exact solution.
+
+If those routes are exhausted, a future compatibility profile may
+select a bounded **local** approximation while retaining original
+bodies, lights and materials elsewhere in the image. A first candidate
+is ordinary local visibility with no refracted caustic term for the
+unresolved event, *only* when its surface ownership and basic
+visibility are independently known. It does not repair ambiguous
+ownership. If even that cannot be established, the compatibility
+job must fail rather than assume an arbitrary material or erase a body.
+No automatic approximation is implemented by this refactor.
+
+Do not interrupt the user just because compatible work took a different
+route. Record approximation class, affected contacts/regions and count
+in the render report and export provenance for later inspection. A
+strict fidelity job continues to refuse any unresolved event that
+would need approximation. A compatibility image can be useful and
+exportable, but it does not qualify as the exact Opus master.
+
+Verification of this refactor: 20 focused Rust shell, membership and
+separation tests passed, including pair reversal, true intersection,
+insufficient clearance, nested geometry, cancellation and query
+exhaustion. The retained toroid/support native Radeon witness still
+lights all 6,336 probe pixels and reproduces the previous linear EXR
+byte-for-byte in both body orders. This is not a new whole-scene
+admission result.
