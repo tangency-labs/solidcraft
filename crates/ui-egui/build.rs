@@ -1,7 +1,7 @@
-//! Build information for Help › About: the git commit and the build date (UTC). Both fall back to
-//! "unknown" when git is missing (a source tarball). Also one test per UI scenario file
-//! (`tests/scenarios/*.json`), so adding a scenario needs no Rust edit, and the built-in keyboard
-//! profiles (`keyboard-profiles/*.json`).
+//! Build information for Help › About: the git commit and the build date (UTC). The commit falls
+//! back to "unknown" when git is missing (a source tarball), and is `ci` in the `ci` profile. Also
+//! one test per UI scenario file (`tests/scenarios/*.json`), so adding a scenario needs no Rust
+//! edit, and the built-in keyboard profiles (`keyboard-profiles/*.json`).
 // A build script reports to cargo on stderr; nothing else reads it (see print_stderr in Cargo.toml).
 #![allow(clippy::print_stderr)]
 
@@ -28,19 +28,28 @@ fn civil(days: i64) -> (i64, i64, i64) {
 
 mod package_inputs;
 
+/// Whether `out` (a build script's `OUT_DIR`, `<target>/[<triple>/]<profile>/build/<crate>-<hash>/out`)
+/// is in the `ci` profile's directory: the tests and lints of `cargo xtask ci` and GitHub CI, never
+/// shipped. Such a build stamps `ci` for the commit and does not rerun on a new commit, so a commit,
+/// checkout or reset no longer rebuilds this crate and everything above it (#25666).
+fn ci_profile(out: &std::path::Path) -> bool {
+    out.ancestors().nth(3).and_then(std::path::Path::file_name).is_some_and(|name| name == "ci")
+}
+
 fn main() {
     if let Err(error) = package_inputs::prepare() {
         println!("cargo::warning=package inputs: {error}");
         std::process::exit(1);
     }
-    let commit = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into());
-    let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some();
+    let ci = std::env::var_os("OUT_DIR").is_some_and(|out| ci_profile(std::path::Path::new(&out)));
+    let commit = if ci { "ci".into() } else { git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into()) };
+    let dirty = !ci && git(&["status", "--porcelain", "--untracked-files=no"]).is_some();
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (y, m, d) = civil(secs.div_euclid(86_400));
     println!("cargo:rustc-env=SOLIDCRAFT_COMMIT={commit}{}", if dirty { "+" } else { "" });
     println!("cargo:rustc-env=SOLIDCRAFT_BUILD_DATE={y:04}-{m:02}-{d:02}");
-    // A new commit in this checkout (or worktree) restamps the build.
-    if let Some(dir) = git(&["rev-parse", "--git-dir"]) {
+    // A new commit in this checkout (or worktree) restamps the build, except in the `ci` profile.
+    if let Some(dir) = (!ci).then(|| git(&["rev-parse", "--git-dir"])).flatten() {
         println!("cargo:rerun-if-changed={dir}/logs/HEAD");
     }
     println!("cargo:rerun-if-changed=build.rs");
