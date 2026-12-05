@@ -1,0 +1,10 @@
+{
+  "en": {
+    "ui.construct_auto.asked": "Chosen in Type. Picks fill its rows; Type changes it.",
+    "ui.construct_auto.automatic": "Automatic"
+  },
+  "ar": {
+    "ui.construct_auto.asked": "مختار في النوع. الاختيارات تملأ صفوفه، والنوع يغيّره.",
+    "ui.construct_auto.automatic": "تلقائي"
+  }
+}
