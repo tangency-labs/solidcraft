@@ -423,6 +423,57 @@ pub(crate) fn intersection_between(
     Ok(Ok((record, held.interval)))
 }
 
+/// Prove a closed conic from a loop's other edge lies on both analytic supports.
+/// The complete turn must satisfy both implicit equations. A nondegenerate closed conic
+/// cannot cross a cone's apex, so its centre identifies which nappe the curve is on.
+pub(crate) fn closed_conic_on_surfaces(curve: &Curve, turn: [f64; 2], surfaces: [&Surface; 2], ends: [Vec3; 2], reach: f64) -> Result<bool, Error> {
+    use solidcore::curve::curve::CurveKind;
+    use solidcore::curve::from_parameters::from_parameters;
+    use solidcore::surface::face_surface::face_surface;
+    use solidcore::surface::implicit::{AnalyticSupport, Implicit, curve_lies_on};
+
+    let (Curve::Circle { frame, .. } | Curve::Ellipse { frame, .. }) = curve else {
+        return Ok(false);
+    };
+    let centre = c::vec3(frame.origin.into());
+    let kernel = solidcore::kernel::Kernel::default();
+    let geometry = c::curve(curve).map_err(|e| e.to_string())?;
+    let made = from_parameters(&kernel, &geometry, turn).map_err(|e| e.to_string())?;
+    let CurveKind::Ellipse(ellipse) = made.curve.kind() else {
+        return Ok(false);
+    };
+    let [p, q] = ends.map(c::vec3);
+    for surface in surfaces {
+        let record = c::surface(surface).map_err(|e| e.to_string())?;
+        let eval = k::SurfaceEval::new(&record).map_err(|e| e.to_string())?;
+        let (Some(uv_p), Some(mut uv_q)) = (eval.project(p, None, reach), eval.project(q, None, reach)) else {
+            return Ok(false);
+        };
+        for (i, period) in eval.domain().period.into_iter().enumerate() {
+            if let (Some(t), Some(a), Some(b)) = (period.filter(|t| *t > 0.0), uv_p.get(i).copied(), uv_q.get_mut(i)) {
+                *b -= t * ((*b - a) / t).round();
+            }
+        }
+        let Some(domain) = trace_box(surface, &eval, uv_p, uv_q, p.distance(q)) else {
+            return Ok(false);
+        };
+        let face = face_surface(&kernel, &record, None, domain, &[]).map_err(|e| e.to_string())?;
+        let Some(support) = AnalyticSupport::of(&face.surface) else {
+            return Ok(false);
+        };
+        let implicit = support.implicit();
+        if let Implicit::Cone { origin, axis, radius, tan_angle } = implicit
+            && !(radius + tan_angle * (centre - origin).dot(axis) > 0.0)
+        {
+            return Ok(false);
+        }
+        if !curve_lies_on(ellipse.base(), &implicit).map_err(|e| e.to_string())? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The box of a surface's parameters a trace from `uv_p` to `uv_q` (points `chord` apart, on one
 /// period) is made over: a spline's knot box; else the two points' box widened on each side by
 /// twice the chord in parameter (the chord over the surface's speed along that parameter at
