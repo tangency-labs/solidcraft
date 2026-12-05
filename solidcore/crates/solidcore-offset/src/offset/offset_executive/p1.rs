@@ -631,7 +631,7 @@ impl OffsetExecutive {
         if sources.is_empty() {
             return Ok(false);
         }
-        for &fu in sources.iter() {
+        for &fu in &sources {
             let Some(source) = original.faceuse(fu)?.face else {
                 return Ok(false);
             };
