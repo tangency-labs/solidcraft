@@ -3192,13 +3192,20 @@ fn a_relative_font_path_is_read_from_the_design_folder_not_the_working_folder() 
         _ => None,
     });
     assert!(source.is_some_and(|f| std::path::Path::new(&f).is_absolute() && f.ends_with("Bold.ttf")));
-    // A font file that is not there keeps the built-in font and its warning. The same design in a folder
-    // without `fonts/Bold.ttf` (a font file read once stays in memory, so the file is not removed in place).
+    // Reopen the same design in a folder without the font. Its saved geometry was generated
+    // in BIZ UDPGothic and still has the area of that face.
     let bare = dir.join("bare");
     let copied = std::fs::create_dir_all(&bare).and_then(|()| std::fs::copy(&design, bare.join("text.json")));
     assert!(copied.is_ok());
     let mut again = Session::default();
     run(&mut again, "doc.open", json!({"path": bare.join("text.json").to_string_lossy()}));
+    near(&again, id, 17.6385);
+    assert!(again.model.results.iter().filter_map(|r| r.warning.as_deref()).any(|warning| warning.contains("kept saved outlines")));
+
+    // Explicitly selecting the built-in font is an edit and regenerates its different outline.
+    let link = again.doc.sketch(id).unwrap().links[0].id.clone();
+    run(&mut again, "sketch.edit", json!({"sketch": id}));
+    run(&mut again, "sketch.edit_text", json!({"link": link, "font": ""}));
     near(&again, id, 13.5557);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -6834,6 +6841,27 @@ fn trim_cuts_a_circle_or_arc_with_an_offset_and_keeps_the_gap_driving() {
             run(&mut s, "parameters.change", json!({"name": parameter, "expression": "3 mm"}));
             assert!((radius(&s, &copy) - radius(&s, &src) - 3.0).abs() < 1e-7, "{source}: the parameter still drives the gap");
         }
+    }
+}
+
+/// #26522: a trim that takes a whole source of an offset mixing lines with arcs, or a whole
+/// curve of a copy that has an offset of its own, failed with "offset source vanished".
+#[test]
+fn trim_removes_a_whole_curve_that_feeds_a_line_and_arc_offset() {
+    for (curve, at) in [("l2", [0.0, 0.0]), ("a1", [20.0, 0.0]), ("l5", [-2.0, 0.0])] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[10, 10], [0, 10], [0, -10], [10, -10]], "ids": ["l1", "l2", "l3"]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [10, 0], "start": [10, -10], "end": [10, 10]}));
+        let first = ids(&run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 2, "side": [30, 0]}))["curves"]);
+        run(&mut s, "sketch.offset", json!({"curves": [first[0]], "distance": 2, "side": [30, 0]}));
+        assert!(sketch(&s).curve_index(curve).is_some(), "{curve}: {first:?}");
+        let before = s.doc.to_json();
+        let r = run(&mut s, "sketch.trim", json!({"curve": curve, "at": at}));
+        assert_eq!(r["result"]["deleted"], json!(curve), "{r}");
+        assert!(sketch(&s).curve_index(curve).is_none(), "{curve}");
+        sketch(&s).validate_offset_topologies().unwrap();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{curve}: one undo restores it");
     }
 }
 

@@ -5208,12 +5208,94 @@ fn a_prepared_bodys_heap_counts_its_curves_and_surfaces() {
     assert!(def.heap_bytes() >= face.trim.heap_bytes() + surface);
 }
 
+/// A straight edge is one segment in the chart and one chord in space, not `trim_samples` of each,
+/// and so is a cylinder's rim on its side, straight in the side's chart; the points along it a
+/// silhouette search starts from are still every sample's, on the boundary. Circles on a plate
+/// keep their chords.
+#[test]
+fn a_straight_edge_is_one_segment_and_one_chord() {
+    let n = Options::default().trim_samples;
+    let def = prepare(&cuboid([0., 0., 0.], [10., 6., 3.]), &Options::default()).unwrap();
+    for face in &def.faces {
+        let trim = &face.trim;
+        // Each edge's two ends, and a joint of no length where one edge ends and the next starts.
+        assert_eq!(
+            (trim.segment_count(), trim.boundary_chords().count()),
+            (8, 4)
+        );
+        let starts = trim.chord_starts();
+        assert_eq!(starts.len(), 4 * n);
+        assert!(starts.iter().all(|p| trim.near(*p, 1e-9)));
+    }
+    assert!(def.heap_bytes() < 64 << 10, "{}", def.heap_bytes());
+    let tube = prepare(&cylinder(5., 20.), &Options::default()).unwrap();
+    let side = tube
+        .faces
+        .iter()
+        .find(|f| !matches!(f.surface, S3::Plane { .. }))
+        .unwrap();
+    assert!(
+        side.trim.segment_count() < 16,
+        "{}",
+        side.trim.segment_count()
+    );
+    let plate = prepare(&holed_plate(4, 10., 3., 2.), &Options::default()).unwrap();
+    // The plate's circles are kept as themselves, not as thousands of chords.
+    let top = &plate.faces[1].trim;
+    assert!(
+        top.boundary_chords().count() < 100,
+        "{}",
+        top.boundary_chords().count()
+    );
+}
+
+/// A circular edge is measured on the circle: the distance from a point to a tube's boundary (its
+/// two rims and its seam) is the least of the rims' own and the seam's, not a chord's.
+#[test]
+fn a_circular_edge_is_measured_on_the_circle() {
+    let (r, h) = (5., 20.);
+    let def = prepare(&cylinder(r, h), &Options::default()).unwrap();
+    let side = &def.faces[0].trim;
+    // A prepared body is centred on its box: the tube's axis runs through the box's middle.
+    let c = (side.lo + side.hi) * 0.5;
+    let (z0, z1) = (side.lo.z, side.hi.z);
+    assert!(((z1 - z0) - h).abs() < 1e-9);
+    let rim = |p: Vec3, z: f64| {
+        let radial = ((p.x - c.x) * (p.x - c.x) + (p.y - c.y) * (p.y - c.y)).sqrt();
+        ((radial - r) * (radial - r) + (p.z - z) * (p.z - z)).sqrt()
+    };
+    let seam =
+        |p: Vec3| p.dist_to_segment(Vec3::new(c.x + r, c.y, z0), Vec3::new(c.x + r, c.y, z1));
+    for offset in [
+        Vec3::new(0., 0., 0.),
+        Vec3::new(0., 0., -7.),
+        Vec3::new(-2., 1., -10.),
+        Vec3::new(-5.000001, 0., -10.),
+        Vec3::new(-3., 4.5, -12.),
+        Vec3::new(0.3, -9., 11.),
+    ] {
+        let p = c + offset;
+        let want = rim(p, z0).min(rim(p, z1)).min(seam(p));
+        let d = side.distance(p);
+        assert!(
+            (d - want).abs() <= 1e-12 * (1. + want),
+            "{p:?}: {d} against {want}"
+        );
+    }
+    assert!(
+        side.boundary_chords().count() < 8,
+        "{}",
+        side.boundary_chords().count()
+    );
+}
+
 #[test]
 fn the_chord_grid_finds_what_a_scan_of_every_chord_finds() {
     // The plate's top face: 16 circles and a square, thousands of chords.
     let def = prepare(&holed_plate(4, 10., 3., 2.), &Options::default()).unwrap();
     let trim = &def.faces[1].trim;
-    assert!(trim.chords.len() > 1000);
+    // Its circles are kept as themselves, in pieces on the grid.
+    assert!(trim.boundary_chords().count() < 100);
     let (lo, hi) = (trim.lo, trim.hi);
     let mut checked = [0usize; 2];
     for i in 0..=60 {
@@ -5224,10 +5306,7 @@ fn the_chord_grid_finds_what_a_scan_of_every_chord_finds() {
                 lo.z + 1e-9 * (i % 3) as f64,
             );
             for tol in [1e-12, 1e-6, 0.01, 0.3, 2., 50.] {
-                let scan = trim
-                    .chords
-                    .iter()
-                    .any(|(a, b)| p.dist_to_segment(*a, *b) <= tol);
+                let scan = trim.distance(p) <= tol;
                 assert_eq!(trim.near(p, tol), scan, "point {p:?}, tol {tol}");
                 checked[usize::from(scan)] += 1;
             }

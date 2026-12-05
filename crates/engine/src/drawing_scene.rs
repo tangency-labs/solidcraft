@@ -82,6 +82,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_doc::bom::{Tree, Unlisted};
 use solidcraft_doc::drawing::balloon::{Balloon, RowRead, balloon_rows};
+use solidcraft_doc::drawing::cutting_line::CuttingLine;
 use solidcraft_doc::drawing::dimension::{self, Dimension};
 use solidcraft_doc::drawing::note::{Anchor, Note};
 use solidcraft_doc::drawing::view::{FlatOf, ResolvedView, View, ViewKind, ViewPlace};
@@ -234,6 +235,13 @@ pub struct DimensionState {
     pub drawn: bool,
     /// Why not, when its status doesn't say.
     pub why: Option<String>,
+}
+
+/// Whether `group` has nothing to draw because what it would draw is refused (`why`): a note whose
+/// text can't be set. It is left out of the scene and isn't drawn, so its state never reads drawn
+/// with nothing on paper.
+fn left_blank(group: &Group, why: Option<&str>) -> bool {
+    group.items.is_empty() && why.is_some()
 }
 
 /// One note of a sheet scene: on a view (or what it shows), or on the sheet itself.
@@ -1071,17 +1079,18 @@ impl Annotation {
 }
 
 /// What a drawing's dimensions read and are set in: its units (the design's, when it follows them),
-/// its language and its font. A dimension drawn in other ones is read again.
+/// how it writes a length, its language and its font. A dimension drawn in other ones is read again.
 #[derive(Clone, Debug, PartialEq)]
 struct Lettering {
     units: String,
+    length_format: solidcraft_doc::drawing::length_format::LengthFormat,
     language: String,
     font: String,
 }
 
 impl Lettering {
     fn of(s: &Session, d: &Drawing) -> Lettering {
-        Lettering { units: s.doc.drawing_units(d).to_string(), language: d.language.clone(), font: d.font.clone() }
+        Lettering { units: s.doc.drawing_units(d).to_string(), length_format: d.length_format, language: d.language.clone(), font: d.font.clone() }
     }
 }
 
@@ -1749,6 +1758,8 @@ struct SetLabel {
     why: Option<String>,
     /// A detail view's mark on its parent: its boundary and its letter.
     mark: Option<DetailMark>,
+    /// A section view's cutting line on its parent: its points, its arrows and its letter.
+    cut: Option<SectionCut>,
 }
 
 /// What a detail view draws on its parent: the outline of its region, thin, and its letter beside
@@ -1765,11 +1776,26 @@ struct DetailMark {
     half: Vec2,
 }
 
+/// What a section view draws on its parent: its cutting line through the parent's plane, an arrow
+/// at each end pointing the arrows' way, and its letter past each arrow (ISO 128-30).
+#[derive(Clone, Debug, PartialEq)]
+struct SectionCut {
+    parent: u64,
+    line: CuttingLine,
+    line_group: LineGroup,
+    letter: Group,
+    fonts: Vec<Font>,
+    half: Vec2,
+}
+
 /// Where a detail's letter sits, from its outline's centre: up and to the right, as a reader looks
 /// for it.
 const MARK_DIRECTION: f64 = std::f64::consts::FRAC_PI_4;
 /// The gap between a detail's outline and its letter, in paper millimetres.
 const MARK_GAP_MM: f64 = 2.0;
+/// The gap between a section's cutting line's arrows and their letters, past the arrows' tips, in
+/// paper millimetres.
+const CUT_GAP_MM: f64 = 2.0;
 
 /// The labels `views` of `d` draw, in their order ([`Drawing::label_text`]), set in `lettering`; and
 /// whether a text waits for a font to fall back to, which only the window's sheet leaves to the
@@ -1787,7 +1813,18 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
         pending |= paper.pending;
         let mark = detail_mark(d, view, &fonts);
         pending |= mark.as_ref().is_some_and(|(_, waits)| *waits);
-        SetLabel { view, group: paper.group, fonts: paper.fonts, half, offset, why: paper.why, mark: mark.map(|(mark, _)| mark) }
+        let cut = section_cut(d, view, &fonts);
+        pending |= cut.as_ref().is_some_and(|(_, waits)| *waits);
+        SetLabel {
+            view,
+            group: paper.group,
+            fonts: paper.fonts,
+            half,
+            offset,
+            why: paper.why,
+            mark: mark.map(|(mark, _)| mark),
+            cut: cut.map(|(cut, _)| cut),
+        }
     };
     let labels = texts.into_iter().map(&mut set).collect();
     (labels, pending)
@@ -1811,6 +1848,19 @@ fn detail_mark(d: &Drawing, view: u64, fonts: &PaperFonts) -> Option<(DetailMark
         half,
     };
     Some((mark, paper.pending))
+}
+
+/// Section view `view`'s cutting line on its parent, its letter set in `fonts`, and whether that text
+/// waits for a font: none for any other view, or one whose letter isn't shown.
+fn section_cut(d: &Drawing, view: u64, fonts: &PaperFonts) -> Option<(SectionCut, bool)> {
+    let record = d.view(view)?;
+    let ViewKind::Section { parent, line } = &record.kind else { return None };
+    let label = record.label.as_ref().filter(|label| label.shown && label.show_letter)?;
+    let resolved = d.resolve_view(view).ok()?;
+    let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, fonts);
+    let cut =
+        SectionCut { parent: *parent, line: line.clone(), line_group: resolved.line_group.value, letter: paper.group, fonts: paper.fonts, half };
+    Some((cut, paper.pending))
 }
 
 /// Where a label `half` in size sits from its view's centre: at its `offset`, else centred over the
@@ -1840,7 +1890,7 @@ fn label_place(offset: Option<Vec2>, half: Vec2, boundary: Option<Aabb2>, beside
 /// view's own annotations, drawn here through the view's frame, each on its session in `sessions`, as
 /// the sheet draws them.
 pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, id: u64, placed: &crate::drawing_view::OnSheet) -> Option<Aabb2> {
-    let lettering = Lettering { units: String::new(), language: d.language.clone(), font: d.font.clone() };
+    let lettering = Lettering { units: String::new(), length_format: d.length_format, language: d.language.clone(), font: d.font.clone() };
     let (labels, _) = view_labels(d, d.view(id).into_iter(), &lettering, false);
     let label = labels.into_iter().find(|label| !label.group.items.is_empty())?;
     let centre = d.view_centre(id).ok()?;
@@ -1947,6 +1997,8 @@ impl Assembly {
             let mut drawn = false;
             match (self.placed.get(&one.view).map(|(_, centre)| *centre), &one.group) {
                 (None, _) => why = Some(NOT_DRAWN.into()),
+                // Nothing of it can be drawn, and it says why: it isn't in the scene.
+                (Some(_), Some(group)) if left_blank(group, why.as_deref()) => {}
                 (Some(centre), Some(group)) => match self.add(group, &one.fonts, centre, DrawnFor::View) {
                     Ok(bounds_mm) => {
                         drawn = true;
@@ -1987,20 +2039,21 @@ impl Assembly {
         for one in texts {
             let mut why = one.why.clone();
             let kind = one.group.kind;
-            let drawn = match self.add(&one.group, &one.fonts, Vec2::ZERO, DrawnFor::Sheet) {
-                Ok(bounds_mm) => {
-                    self.objects.extend(SheetObject::on_paper(one.object, kind, bounds_mm, None).map(banded(DrawnFor::Sheet)));
-                    true
-                }
-                Err(LeftOut::TooManyRecords) => {
-                    why = Some(format!("with its text the sheet is more than a paper scene's {MAX_RECORDS} records"));
-                    false
-                }
-                Err(LeftOut::Invalid(e)) => {
-                    why = Some(e);
-                    false
-                }
-            };
+            let drawn = !left_blank(&one.group, why.as_deref())
+                && match self.add(&one.group, &one.fonts, Vec2::ZERO, DrawnFor::Sheet) {
+                    Ok(bounds_mm) => {
+                        self.objects.extend(SheetObject::on_paper(one.object, kind, bounds_mm, None).map(banded(DrawnFor::Sheet)));
+                        true
+                    }
+                    Err(LeftOut::TooManyRecords) => {
+                        why = Some(format!("with its text the sheet is more than a paper scene's {MAX_RECORDS} records"));
+                        false
+                    }
+                    Err(LeftOut::Invalid(e)) => {
+                        why = Some(e);
+                        false
+                    }
+                };
             match kind {
                 ObjectKind::RevisionTag => self.tags.push(TagState { tag: one.object, drawn, why }),
                 _ => self.notes.push(NoteState { note: one.object, view: None, status: dimension::Status::Ok, drawn, why }),
@@ -2061,10 +2114,13 @@ impl Assembly {
                 state.label = Some(drawn);
             }
         }
-        // Every view is placed by now: each detail's mark on its parent.
+        // Every view is placed by now: each detail's mark and each section's cutting line on its parent.
         for label in labels {
             if let Some(mark) = &label.mark {
                 self.add_mark(label.view, mark);
+            }
+            if let Some(cut) = &label.cut {
+                self.add_cut_mark(label.view, cut);
             }
         }
     }
@@ -2102,6 +2158,51 @@ impl Assembly {
         items.extend(moved(&mark.letter, anchor + Vec2::new(out.x * mark.half.x, out.y * mark.half.y)).items);
         let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
         let _ = self.add(&group, &mark.fonts, centre, DrawnFor::View);
+    }
+
+    /// Adds section view `view`'s `cut` on its parent, where the parent is drawn: the cutting line
+    /// through its points, an arrow at each end pointing the arrows' way (the side the section keeps
+    /// and sees), and its letter past each arrow. Nothing is drawn while the parent isn't on the
+    /// sheet.
+    fn add_cut_mark(&mut self, view: u64, cut: &SectionCut) {
+        let Some((frame, centre)) = self.placed.get(&cut.parent).copied() else { return };
+        let map = frame.paper_map();
+        let points: Vec<Vec2> = cut.line.points().iter().map(|p| map.apply(*p)).collect();
+        let (Some(first), Some(last)) = (points.first(), points.last()) else { return };
+        let width_mm = LineKind::Thin.width_mm(cut.line_group);
+        let path: Vec<Seg2> = points.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
+        let mut items = vec![Item::Stroke { path, closed: false, width_mm, pattern: None }];
+        // The arrows' way on paper: the line's own arrows' way, carried through the parent's map,
+        // a unit vector by hand (the paper's own arithmetic, no kernel geometry). Nothing to point
+        // when the map folds the way onto a point.
+        let (_, arrows) = cut.line.first_way();
+        let Some(first_model) = cut.line.points().first() else { return };
+        let delta = map.apply(*first_model + arrows) - *first;
+        let size = (delta.x * delta.x + delta.y * delta.y).sqrt();
+        if !(size > 0.0) {
+            return;
+        }
+        let way = Vec2::new(delta.x / size, delta.y / size);
+        // An arrow at each end, its base on the line's end and its tip the arrows' way: both point
+        // the same way, to the side the section keeps and sees.
+        let arrow = |at: Vec2| {
+            crate::drawing_dimension_paper::ARROW
+                .place(at + way * crate::drawing_dimension_paper::ARROW_LEN_MM, at, width_mm)
+                .map(|(items, _)| items)
+                .unwrap_or_default()
+        };
+        items.extend(arrow(*first));
+        items.extend(arrow(*last));
+        // The letter past each arrow's tip, its middle a half its size further on, so its
+        // nearest corner meets the gap: the cutting line's arrows carry the section's letter at
+        // both ends, as its own label reads the letter twice about a dash.
+        let gap = crate::drawing_dimension_paper::ARROW_LEN_MM + CUT_GAP_MM;
+        for end in [*first, *last] {
+            let anchor = end + way * gap;
+            items.extend(moved(&cut.letter, anchor + Vec2::new(way.x * cut.half.x, way.y * cut.half.y)).items);
+        }
+        let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
+        let _ = self.add(&group, &cut.fonts, centre, DrawnFor::View);
     }
 
     /// Adds the sheet's `tables`, each already where it stands on the sheet, in their own paint band

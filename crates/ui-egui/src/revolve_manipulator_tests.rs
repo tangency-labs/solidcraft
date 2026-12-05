@@ -205,6 +205,18 @@ fn curved_to_object_has_surface_feedback_without_an_angular_handle_or_input() {
 }
 
 #[test]
+fn to_object_pick_row_shows_right_below_the_type_row() {
+    let mut h = fixture(Harness::new(), json!({}));
+    open(&mut h);
+    h.step(&json!({"click":{"handle":"dialog:Type"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Type:To Object"}})).unwrap();
+    h.frames(4);
+    let rect = |name: &str| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("{name} not drawn"));
+    let (axis, ty, to) = (rect("dialog:field:Axis"), rect("dialog:segments:Type"), rect("dialog:field:To Object"));
+    assert!(axis.bottom() <= ty.top() && ty.bottom() <= to.top(), "Axis {axis:?}, Type {ty:?}, To Object {to:?}");
+}
+
+#[test]
 fn free_drag_and_invalid_expression_stay_editable_before_commit() {
     let mut h = fixture(Harness::new(), json!({}));
     open(&mut h);
