@@ -139,7 +139,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sheet.recognize" => &[("face", Pick), ("skip", Picks), ("bends", Picks), ("body", Body)],
         "sheet.measure_body" => &[("face", Pick), ("body", Body)],
         "sheet.flange" | "sheet.hem" => &[("edges", Picks), ("body", Body)],
-        "sheet.fold" => &[("points", Picks), ("fixed", Pick), ("body", Body)],
+        "sheet.fold" | "sheet.jog" => &[("points", Picks), ("fixed", Pick), ("body", Body)],
         "sheet.path_flange" => &[("edge", Pick), ("body", Body)],
         "sheet.perforate" | "sheet.tab" | "sheet.bead" => &[("body", Body)],
         "solid.cell_grid" => &[("anchor", Make), ("targets", Body), ("participants", Body)],
@@ -159,8 +159,10 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "appearance.assign" => &[("faces", Picks), ("bodies", Body), ("body", Body)],
         "solid.move" => &[("bodies", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
         // A combine's tools keep the names of further placements (`Drill (Hinge:2)`): each cuts
-        // where its own occurrence puts it, not at the component's first placement (#20040).
-        "solid.combine" => &[("target", Body)],
+        // where its own occurrence puts it, not at the component's first placement (#20040). So
+        // does its target: the combine itself makes that placement independent, which needs to
+        // know which placement it is, and takes the model's name for it otherwise.
+        "solid.combine" => &[],
         "solid.remove" | "solid.bounding_solid" | "material.assign" => &[("bodies", Body)],
         _ => &[],
     }
