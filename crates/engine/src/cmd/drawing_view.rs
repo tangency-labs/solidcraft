@@ -2418,8 +2418,10 @@ fn others_on_sheet(sessions: &mut ViewSessions, staged: &Drawing, id: u64, cmd: 
 /// lies where `room` says, off its title block: how far from its default place. Each of `ways` in
 /// turn is a start, as far from the default place, and a unit direction: from the start the view is
 /// moved along the direction until it is [`DEFAULT_GAP_MM`] past every view in its way, and taken
-/// once it is clear and inside the room. A way that leaves the room first is given up, as further
-/// along it only goes further out. None when no way is clear. Layout arithmetic only.
+/// once it is clear and inside the room. Once moved, a view less than the gap behind it is in its way
+/// too, so one it jumped over (between two it passed) is passed by the gap as well. Outside the room
+/// with nothing in its way, it is moved on into the room where the direction leads there, and the way
+/// is given up where it leads further out. None when no way is clear. Layout arithmetic only.
 fn clear_of(ours: Aabb2, others: &[Aabb2], room: &Room, ways: &[(Vec2, Vec2)]) -> Option<Vec2> {
     let shares = |a: &Aabb2, b: &Aabb2| {
         let shared = a.intersection(b).size();
@@ -2427,21 +2429,55 @@ fn clear_of(ours: Aabb2, others: &[Aabb2], room: &Room, ways: &[(Vec2, Vec2)]) -
     };
     for &(start, toward) in ways {
         let mut by = start;
-        // Moved one way only, it passes each view (and the title block) once: one step for each, and
-        // one to be taken.
-        for _ in 0..others.len() + 2 {
+        // Moved one way only, it passes each view (and the title block) once: one step for each, one
+        // into the room, and one to be taken.
+        for _ in 0..others.len() + 3 {
             let at = shifted(ours, by);
-            let past = others.iter().chain(room.block.iter()).filter(|other| shares(&at, other)).map(|other| past_by_gap(toward, &at, other));
+            // At its default place edge contact is allowed; once moved, it keeps the gap behind it too.
+            let reach = if by == start { at } else { behind(at, toward, DEFAULT_GAP_MM) };
+            let past = others.iter().chain(room.block.iter()).filter(|other| shares(&reach, other)).map(|other| past_by_gap(toward, &at, other));
             let step = past.fold(None, |far: Option<f64>, d| Some(far.map_or(d, |far| far.max(d))));
             match step {
                 None if room.holds(&at) => return Some(by),
-                None => break,
+                None => match into_space(toward, &at, &room.space) {
+                    Some(step) => by += toward * step,
+                    None => break,
+                },
                 Some(step) if step.is_finite() && step > 0.0 => by += toward * step,
                 Some(_) => break,
             }
         }
     }
     None
+}
+
+/// `at` grown by `gap` on the side it came from, moving along `toward`.
+fn behind(at: Aabb2, toward: Vec2, gap: f64) -> Aabb2 {
+    let grow = |q: f64, lo: f64, hi: f64| match q {
+        q if q > EPS => (lo - gap, hi),
+        q if q < -EPS => (lo, hi + gap),
+        _ => (lo, hi),
+    };
+    let (x0, x1) = grow(toward.x, at.min.x, at.max.x);
+    let (y0, y1) = grow(toward.y, at.min.y, at.max.y);
+    Aabb2 { min: Vec2::new(x0, y0), max: Vec2::new(x1, y1) }
+}
+
+/// How far `at`, partly or wholly outside `space`, moves along `toward` to lie inside it on both
+/// axes; None when the direction doesn't lead there (it leads further out, or runs along an axis
+/// it is outside on).
+fn into_space(toward: Vec2, at: &Aabb2, space: &Aabb2) -> Option<f64> {
+    let enters = |q: f64, lo: f64, hi: f64, space_lo: f64, space_hi: f64| -> Option<f64> {
+        let (under, over) = (lo < space_lo - EPS, hi > space_hi + EPS);
+        match (under, over) {
+            (false, false) => Some(0.0),
+            (true, false) if q > EPS => Some((space_lo - lo) / q),
+            (false, true) if q < -EPS => Some((space_hi - hi) / q),
+            _ => None,
+        }
+    };
+    let step = enters(toward.x, at.min.x, at.max.x, space.min.x, space.max.x)?.max(enters(toward.y, at.min.y, at.max.y, space.min.y, space.max.y)?);
+    (step.is_finite() && step > 0.0).then_some(step)
 }
 
 /// How far `at` moves along `toward` until it is [`DEFAULT_GAP_MM`] past `other` on one axis, the

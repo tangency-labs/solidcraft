@@ -5747,6 +5747,16 @@ fn a_taken_default_place_moves_past_the_views_in_its_way_or_stays() {
     assert_eq!(xy(clear_of(ours, &two, &room, &[down, right])), Some((60.0, 0.0)), "the next way");
     let blocked = Room { space: room.space, block: Some(b(150.0, 0.0, 400.0, 300.0)) };
     assert_eq!(xy(clear_of(ours, &two, &blocked, &[down, right])), None, "the title block is in the way too");
+    // Past the view on its place it is at y 20..80, 20 mm below it; a view at y 85..95 lies between
+    // the two, 5 mm above it and jumped over, so it goes on 20 mm below that one too: y 5..65.
+    let between = [ours, b(100.0, 85.0, 140.0, 95.0)];
+    assert_eq!(xy(clear_of(ours, &between, &room, &[down])), Some((0.0, -95.0)), "20 mm past a view it jumped over");
+    // 10 mm off the room's left side with nothing in its way: moved right into the room, or, going
+    // left, given up as further out.
+    let off = b(-10.0, 100.0, 30.0, 160.0);
+    let (left, right_from_here) = ((Vec2::ZERO, Vec2::new(-1.0, 0.0)), (Vec2::ZERO, Vec2::new(1.0, 0.0)));
+    assert_eq!(xy(clear_of(off, &[], &room, &[right_from_here])), Some((10.0, 0.0)), "on into the room");
+    assert_eq!(xy(clear_of(off, &[], &room, &[left])), None, "further out");
 }
 
 /// What the drawing would refuse is refused before anything is saved, naming the command: a line
