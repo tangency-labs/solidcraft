@@ -164,6 +164,49 @@ fn dragging_out_along_the_arrow_grows_fillet_and_chamfer_on_both_kinds_of_edge()
     }
 }
 
+/// Whether `p` is outside the 40 x 30 x 20 box at the origin.
+fn outside_box(p: Vec3) -> bool {
+    p.x < 0.0 || p.x > 40.0 || p.y < 0.0 || p.y > 30.0 || p.z < 0.0 || p.z > 20.0
+}
+
+/// A fillet's or chamfer's default size draws shorter than an arrow's shortest length. The arrow
+/// then ends on the size's point, the edge plus the size along the arrow, where a press takes it,
+/// as an extrude's head sits on its end face; its stub stands behind that point, out of the part.
+/// It used to start on the edge, so the stub ran into the part and the head stood a stub's length
+/// past the size it sets.
+#[test]
+fn a_short_fillet_or_chamfer_arrow_ends_on_its_size_with_the_stub_out_of_the_part() {
+    for id in ["solid.fillet", "solid.chamfer"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.call("ui.view", json!({"view": "iso"}));
+        h.call("ui.view", json!({"view": "fit"}));
+        h.app.session.selection = vec![edge(&h, Vec3::new(20.0, 0.0, 20.0))];
+        h.step(&json!({"start": id})).unwrap();
+        h.frames(4);
+        let (at, dir) = anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let dir = dir.expect("the arrow");
+        let size = value(&h);
+        let on_size = at + dir * size;
+        let [x, y] = h.at(&json!({"world": [on_size.x, on_size.y, on_size.z]})).unwrap();
+        let [bx, by] = h.at(&json!({"world": [at.x, at.y, at.z]})).unwrap();
+        let head = crate::scenario::handle_at("arrow").expect("the drawn arrow");
+        let (x, y, bx, by) = (x as f32, y as f32, bx as f32, by as f32);
+        assert!(head.distance(egui::pos2(bx, by)) < 39.0, "{id}: the default size must draw shorter than the stub here");
+        assert!(head.distance(egui::pos2(x, y)) < 1.0, "{id}: the head {head:?} is on the size's point ({x}, {y})");
+        // The head is on the size's point, on the part's face or round; the stub behind it is
+        // out of the part, the way an extrude's arrow stands out of its face.
+        let (tail, head) = crate::canvas::arrow_ends(at, dir, size, 10.0, true);
+        assert!(close(head, on_size), "{id}: {head:?} vs {on_size:?}");
+        assert!(outside_box(tail), "{id}: the stub's tail {tail:?} is out of the part");
+        assert!((head.dist(tail) - 10.0).abs() < 1e-9, "{id}: the stub keeps its length");
+        // Other arrows, and sizes longer than the stub, still run from the edge.
+        assert!(close(crate::canvas::arrow_ends(at, dir, size, 10.0, false).0, at), "{id}");
+        assert!(close(crate::canvas::arrow_ends(at, dir, 12.0, 10.0, true).0, at), "{id}");
+    }
+}
+
 /// Chamfer Type "Two Distances" (#2711): Distance 1 runs along the face that faces up most (the
 /// other one with Flip) and Distance 2 along the remaining face, so the window shows an arrow
 /// for each, from the edge into its face.
