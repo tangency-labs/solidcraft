@@ -28,13 +28,8 @@
       }
     },
     "recorded": {
-      "number": "design",
-      "reads": {
-        "number": 1.905,
-        "text": 1.905,
-        "unit": 1.905
-      },
-      "text": "design"
+      "skip": "a run with units failed: 1.905",
+      "unit": 1.905
     },
     "setup": [
       {

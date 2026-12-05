@@ -512,8 +512,15 @@
       "stat": "max"
     },
     "recorded": {
-      "skip": "the reading doesn't change with the value (50.8)",
-      "unit": 50.8
+      "number": "taken",
+      "reads": {
+        "number": 50.55,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.scale): invalid parameters for `solid.scale`: `origin` must be a point [x, y, z] of numbers (each below 1e9 in size)"
     },
     "setup": [
       {

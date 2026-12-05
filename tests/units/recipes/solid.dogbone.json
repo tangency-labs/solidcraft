@@ -344,7 +344,7 @@
       }
     },
     "recorded": {
-      "skip": "the reading isn't linear in the length (3v in reads as 7.9068285661818605 mm)",
+      "skip": "the reading isn't linear in the length (3v in reads as 7.906828566181799 mm)",
       "unit": 1386.363889
     },
     "setup": [

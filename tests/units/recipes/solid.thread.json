@@ -79,7 +79,7 @@
       "stat": "size"
     },
     "recorded": {
-      "skip": "the reading doesn't change with the value (60.00000000000002)",
+      "skip": "the reading doesn't change with the value (60.000000000000014)",
       "unit": 60.0
     },
     "setup": [

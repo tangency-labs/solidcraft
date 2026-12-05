@@ -29,8 +29,15 @@
       "stat": "min"
     },
     "recorded": {
-      "skip": "the reading doesn't change with the value (0)",
-      "unit": 0.0
+      "number": "taken",
+      "reads": {
+        "number": 0.25,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.insert_dxf): invalid parameters for `sketch.insert_dxf`: `at` must be a point [x, y] of numbers (each below 1e9 in size)"
     },
     "setup": [
       {
