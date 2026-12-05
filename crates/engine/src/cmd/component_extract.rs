@@ -1489,6 +1489,97 @@ mod tests {
     }
 
     #[test]
+    fn extract_keeps_inserted_step_placements_and_joint() {
+        use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+
+        let dir = folder("inserted-step");
+        let at = |x, y, z| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, z, 1.0]];
+        let turned = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [60.0, 10.0, 5.0, 1.0]];
+        let plate = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 5.0)).unwrap();
+        let beam = box_solid(Vec3::ZERO, Vec3::new(20.0, 4.0, 4.0)).unwrap();
+        let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 10.0)).unwrap();
+        let part = |name: &str, body| ExportProduct {
+            name: name.into(),
+            bodies: vec![ExportBody { name: name.into(), body, color: None }],
+            children: Vec::new(),
+        };
+        let products = [
+            ExportProduct {
+                name: "Rig".into(),
+                bodies: Vec::new(),
+                children: vec![
+                    (1, at(0.0, 0.0, 0.0), "Base-1".into()),
+                    (2, at(10.0, 10.0, 5.0), "Arm-1".into()),
+                    (2, turned, "Arm-2".into()),
+                    (4, at(90.0, 50.0, 5.0), "Pin-3".into()),
+                ],
+            },
+            part("Base", &plate),
+            ExportProduct {
+                name: "Arm".into(),
+                bodies: Vec::new(),
+                children: vec![(3, at(0.0, 0.0, 0.0), "Beam-1".into()), (4, at(18.0, 1.0, 4.0), "Pin-1".into())],
+            },
+            part("Beam", &beam),
+            part("Pin", &pin),
+        ];
+        let step = dir.join("rig.step");
+        std::fs::write(&step, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+
+        let mut s = Session::default();
+        let rig = run(&mut s, "file.insert_step", json!({"path": step, "link": false}))["component"].as_u64().unwrap();
+        assert!(s.doc.rigid_group_of(rig).is_some());
+        run(&mut s, "component.activate", json!({"component": 0}));
+        for x in [200, 400] {
+            run(&mut s, "occurrence.copy", json!({"component": rig, "translate": [x, 0, 0]}));
+        }
+        let stand = run(&mut s, "component.create", json!({"name": "Stand", "grounded": true}));
+        let stand_occ = stand["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-10, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let rig_occ = s.doc.occurrence_of(rig).unwrap().id;
+        run(
+            &mut s,
+            "joint.create",
+            json!({"name": "Hold", "type": "rigid", "a": {"occurrence": stand_occ, "point": [0, 0, 0]}, "b": {"occurrence": rig_occ, "point": [0, 0, 0]}, "quiet": true}),
+        );
+        let placements = |s: &Session| s.doc.occurrences.iter().filter(|o| o.component == rig).cloned().collect::<Vec<_>>();
+        let before_placements = placements(&s);
+        assert_eq!(before_placements.len(), 3);
+        let before_joints = s.doc.assembly.joints.clone();
+        assert_eq!(before_joints.len(), 1);
+        let before_shapes = shapes(&s);
+        assert_eq!(before_shapes.len(), 3 * 6 + 1);
+
+        let file = dir.join("extracted.sc");
+        let out = run(&mut s, "component.extract", json!({"component": rig, "path": file}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        assert!(s.doc.components.iter().any(|c| c.id == rig));
+        assert!(s.doc.links.contains_key(&rig));
+        assert_eq!(placements(&s), before_placements);
+        assert_eq!(s.doc.assembly.joints, before_joints);
+        assert_eq!(shapes(&s), before_shapes);
+        assert!(s.doc.rigid_group_of(rig).is_none());
+
+        let mut extracted = Session::default();
+        run(&mut extracted, "doc.open", json!({"path": file}));
+        assert!(extracted.model.results.iter().all(|r| r.error.is_none()));
+        // Box volumes in mm³ and centres in hundredths of a millimetre, after the STEP placements.
+        assert_eq!(
+            shapes(&extracted),
+            [
+                [40, 2900, 1200, 1400],
+                [40, 5800, 2900, 1400],
+                [40, 9100, 5100, 1000],
+                [320, 2000, 1200, 700],
+                [320, 5800, 2000, 700],
+                [30_000, 5000, 3000, 250],
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn extracting_a_body_pattern_rebases_active_and_dormant_skip_identities_with_their_sources() {
         let mut s = Session::default();
         let holder = run(&mut s, "component.create", json!({"name":"Holder"}));
