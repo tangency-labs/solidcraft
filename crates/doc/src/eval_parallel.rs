@@ -226,6 +226,8 @@ pub(super) fn prefetch_imports(
     if jobs.is_empty() || (jobs.len() == 1 && total_features <= 1) {
         return PreparedImports::default();
     }
+    #[cfg(test)]
+    cost_tests::count(|c| c.imports_prefetched += jobs.len());
     let outer = cores.min(MAX_WORKERS).min(jobs.len());
     let inner = (cores / outer.max(1)).clamp(1, 8);
     let decoded = kernel::map_on_threads(&jobs, outer, |job| -> Option<PreparedImport> {
@@ -407,7 +409,7 @@ pub(super) fn prefetch_components(
     // Workers start with no file scope: they run in the caller's, so the reads a chain makes
     // (a sketch text's font file) stay inside it.
     let carried = crate::worker_scope::capture();
-    let results = kernel::map_on_threads(&chains, outer, |chain| {
+    let run_chain = |chain: &ComponentChain<'_>| {
         crate::worker_scope::within(&carried, || {
             crate::progress::watch_nested(progress.clone(), || {
                 eval_component_chain(
@@ -430,7 +432,23 @@ pub(super) fn prefetch_components(
                 )
             })
         })
-    });
+    };
+    #[cfg(not(test))]
+    let results = kernel::map_on_threads(&chains, outer, run_chain);
+    // The imports a chain read on its worker, counted on this thread.
+    #[cfg(test)]
+    let results: Vec<_> = kernel::map_on_threads(&chains, outer, |chain| {
+        let (entries, work) = cost_tests::measure(|| run_chain(chain));
+        (entries, work.imports_read)
+    })
+    .into_iter()
+    .map(|r| {
+        r.map(|(entries, read)| {
+            cost_tests::count(|c| c.imports_prefetched += read);
+            entries
+        })
+    })
+    .collect();
     let mut by_key = HashMap::new();
     for entries in results.into_iter().flatten().flatten() {
         for (k, v) in entries {
@@ -581,6 +599,9 @@ fn eval_component_chain(
             break;
         };
         if read.import {
+            // No change carries an import step's work to the main loop: count it with the chain.
+            #[cfg(test)]
+            cost_tests::add(counts);
             // Stage 1 already decoded the import payload; advance local state so subsequent
             // parametric features in this component can pre-evaluate, and let the main loop apply
             // the import itself in microseconds.
