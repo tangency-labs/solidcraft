@@ -76,7 +76,11 @@ render, and desktop acceptance are different levels of evidence.
   light chooser is unchanged pending cost and image comparisons.
 - The CPU CAD wear field uses authored face IDs, exact welded corners and
   millimetre-scale edge/recess distance. It is not a GPU material layer
-  until integrated and tested against a native CAD capture.
+  until integrated and tested against a native CAD capture. A separate
+  CPU PBR reference mixes dielectric and conductor under one shared coat,
+  with the full sampling PDF. Independent hemisphere integration and
+  65,536 draws per view agree; this does not remove the native authored
+  metallic/flake refusal or qualify its shader ABI.
 - Temporal grading uses declared hard cuts without ignoring file, color,
   or coverage checks, and requires at least two continuous transitions
   per shot. There is still no qualified temporal Opus master.
