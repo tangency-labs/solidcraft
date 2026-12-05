@@ -12,8 +12,11 @@ use std::path::{Path, PathBuf};
 /// to 64 MiB) beside its manifest. A command plugin's component stays within 16 MiB (checked
 /// once the manifest says which it is).
 pub const MAX_ZIP_BYTES: usize = 80 << 20;
-pub const LIMITS: safe_zip::Limits =
-    safe_zip::Limits { max_entries: 256, max_entry_bytes: craft_plugin::MAX_IMPORTER_COMPONENT_BYTES as u64, max_total_bytes: MAX_ZIP_BYTES as u64 };
+pub const LIMITS: safe_zip::Limits = safe_zip::Limits {
+    max_entries: super::MAX_FILES,
+    max_entry_bytes: craft_plugin::MAX_IMPORTER_COMPONENT_BYTES as u64,
+    max_total_bytes: MAX_ZIP_BYTES as u64,
+};
 
 /// Whether this build installs plugins from an address (`plugin.install` with `url`): false in the
 /// Mac App Store build (the `mas` feature, issue #26091), where App Review guideline 2.5.2 bars
