@@ -8,6 +8,7 @@
 pub mod analytic_revolution;
 pub mod api_brep;
 pub mod api_surfaces;
+pub mod blended_revolve;
 pub mod cornered;
 pub mod directed;
 pub mod extrude;
