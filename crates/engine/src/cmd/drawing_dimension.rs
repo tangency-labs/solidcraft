@@ -20,12 +20,13 @@ use solidcraft_doc::drawing::{ByNumber, Drawing, kept_by_number};
 use solidcraft_doc::ids;
 use solidcraft_geom::prelude::*;
 
+use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::Scene;
 use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
 use super::drawing_view::{check_drawn, drawn_warning};
-use crate::drawing_dimension_paper::{Drag, LineRole, NotDragged, dragged, paper_group};
+use crate::drawing_dimension_paper::{Drag, LineRole, NotDragged, dragged, paper_group, set_offset_past};
 use crate::drawing_scene::{NO_PLACE, moved};
 use crate::params::bad;
 use crate::schema::drawing_dimension::{
@@ -79,7 +80,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              would overlap moved apart; a target before the origin can't be measured}; an edge is a point on it [x, y, z] in the design's frame, {point} or {body, index}, and a \
              corner a point, {point}, {edges: [2 to 16 edges]} or {centre: an edge that is a circle or an arc}, and a face a point on \
              it, {point} or {body, index}, each with path?: the \
-             occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper (default 10; \n             a linear, length, chain or set one's on the side away from what it measures, a chain or set on its other side when only that keeps it inside the sheet's drawing space); \n             text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: \n             [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag \n             (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); override_text?: its text, in which \n             {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a \n             chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what \n             drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
+             occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper (default 10; \n             a linear, length, chain or set one's on the side away from what it measures, a chain or set on its view's other side, 10 past the view's outline, when only that keeps it inside the sheet's drawing space); \n             text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: \n             [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag \n             (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); override_text?: its text, in which \n             {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a \n             chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what \n             drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
              view can't measure, or on a part it doesn't draw, is refused. This is the way to dimension a view, never a free line or text note; drawing.dimension.from_model brings the model's own dimensions in. One undo step; no model is evaluated.",
         ),
     CommandSpec::new(EDIT, "Edit Drawing Dimension", crate::checked!("drawing.dimension.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
@@ -272,8 +273,8 @@ impl Refused {
 /// `new` as `drawing.dimension.add` places it on `record`, with how it reads, and nothing added:
 /// refused when its view doesn't draw what it measures or can't measure it; a new id; a radial one
 /// a diameter when it is a whole circle, if left to the default; a linear, length or chain one,
-/// with no offset given, on the side away from what it measures, a chain or set on its other side
-/// when only that keeps it inside the sheet's drawing space ([`in_drawing_space`]). It is read on
+/// with no offset given, on the side away from what it measures, a chain or set on its view's other
+/// side when only that keeps it inside the sheet's drawing space ([`past_the_view`]). It is read on
 /// `record` itself, which is left as it was, on the session its view draws from, so on a view that
 /// draws its parts apart it measures them where the view draws them (#13048). One rule for every
 /// command that adds a dimension.
@@ -324,15 +325,14 @@ pub(crate) fn placed(
         && let Some(r) = read.first()
     {
         dimension.offset_mm = DEFAULT_OFFSET_MM * side_by_default(s, record, new.view, *direction, &r.points);
-        // A set stands past the outermost point on its side, so its other side clears what it
-        // measures too: take it when only it keeps the set inside the sheet's drawing space.
+        // A set that would leave the sheet's drawing space goes to its view's other side, past the
+        // view's outline, when the drawing space holds it there.
         if matches!(dimension.kind, DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. })
             && in_drawing_space(on_paper, record, &dimension, r, cmd) == Some(false)
+            && let Some(other) = past_the_view(on_paper, record, &dimension, r, cmd)
+            && in_drawing_space(on_paper, record, &other, r, cmd) == Some(true)
         {
-            let other = Dimension { offset_mm: -dimension.offset_mm, ..dimension.clone() };
-            if in_drawing_space(on_paper, record, &other, r, cmd) == Some(true) {
-                dimension = other;
-            }
+            dimension = other;
         }
     }
     Ok(Ok((dimension, read.into_iter().next())))
@@ -577,6 +577,17 @@ fn in_drawing_space(s: &Session, d: &Drawing, dimension: &Dimension, r: &Resolve
     let sheet = crate::drawing_view::sheet(d, d.view(dimension.view)?.sheet, cmd).ok()?;
     let room = crate::drawing_view::Room::on(sheet, cmd).ok()?;
     Some(room.holds(&bounds))
+}
+
+/// `dimension` of `d` (a chain or a set), read as `r`, on its view's other side: its line
+/// [`DEFAULT_OFFSET_MM`] past the view's outline there, so it clears the whole view, not only what it
+/// measures ([`set_offset_past`]). None when its view has no place on its sheet.
+fn past_the_view(s: &Session, d: &Drawing, dimension: &Dimension, r: &Resolved, cmd: &str) -> Option<Dimension> {
+    let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, cmd).ok()?;
+    let boundary = crate::drawing_view::on_sheet(s, d, dimension.view, cmd).ok()?.boundary;
+    let outline = Aabb2 { min: boundary.min - on.centre, max: boundary.max - on.centre };
+    let offset = set_offset_past(dimension, r, &on.frame, on.rotation, outline, -dimension.offset_mm, DEFAULT_OFFSET_MM)?;
+    Some(Dimension { offset_mm: offset, ..dimension.clone() })
 }
 
 /// A new radial dimension's default from its arc as read (its centre, start and middle): a diameter
