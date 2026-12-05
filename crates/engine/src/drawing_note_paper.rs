@@ -33,6 +33,12 @@ use crate::drawing_dimension_paper::{ARROW, GAP_MM, Layout, LineRole, OnPaper, T
 pub fn note_group(note: &Note, text: &str, tips: &[Vec2], line_mm: f64, lettering: &PaperFonts) -> OnPaper {
     let cap_mm = note.cap_mm.unwrap_or(TEXT_MM);
     let text = Text::set(Some(text), cap_mm, lettering, &style(note));
+    // A note is its text: one whose text can't be set draws nothing, leaders included, and says why,
+    // so the scene leaves it out rather than drawing an empty note.
+    if text.why.is_some() {
+        let group = Group { object: note.id, kind: ObjectKind::Note, items: Vec::new() };
+        return OnPaper { group, fonts: Vec::new(), why: text.why, pending: false, layout: Layout::default() };
+    }
     // The text's box stands from its place by the alignment, level with it; its leaders, its landings
     // and its group are laid out from the box.
     let centre = box_centre(note, text.half);
