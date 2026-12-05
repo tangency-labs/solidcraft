@@ -754,6 +754,8 @@ enum FileAction {
     Back,
     Section(Section),
     New(&'static str),
+    /// A new design that is a part or an assembly (#22732), in the preferred units.
+    NewKind(solidcraft_engine::doc::file_kind::FileKind),
     Open,
     Import,
     Save,
@@ -956,6 +958,7 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
 }
 
 fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
+    use solidcraft_engine::doc::file_kind::FileKind;
     let banner = app.recoverable.first().filter(|_| !app.home.recovery_banner_hidden).map(|entry| {
         let filename = entry
             .path
@@ -986,6 +989,9 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
         ("home:new_inches", "new", tr!(app, "home.new_inches"), tr!(app, "home.new_inches_hint").into(), false, FileAction::New("in")),
         ("home:open_tile", "open", tr!(app, "home.open"), open_hint.into(), false, FileAction::Open),
         ("home:import", "import", tr!(app, "home.import"), tr!(app, "home.import_hint").into(), false, FileAction::Import),
+        // After Open and Import, so the row people know stays where it was (#22732).
+        ("home:new_part", "box", tr!(app, "home.new_part"), tr!(app, "home.new_part_hint").into(), false, FileAction::NewKind(FileKind::Part)),
+        ("home:new_assembly", "component", tr!(app, "home.new_assembly"), tr!(app, "home.new_assembly_hint").into(), false, FileAction::NewKind(FileKind::Assembly)),
     ]
     .into_iter()
     .map(|(id, icon, title, hint, primary, chosen)| start_page::Tile {
@@ -1222,6 +1228,12 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
             crate::documents::new_design(app);
             if units != "preferred" && !app.home.open && crate::documents::active_is_blank(app) {
                 crate::prefs::apply_new_design_units(app, units);
+            }
+        }
+        FileAction::NewKind(kind) => {
+            crate::documents::new_design(app);
+            if !app.home.open && crate::documents::active_is_blank(app) {
+                crate::prefs::apply_new_design_kind(app, Some(kind));
             }
         }
         FileAction::Open => app.pick_open(|app, path| {
@@ -1986,6 +1998,28 @@ mod tests {
         }
     }
 
+    /// #22732: New part and New assembly make a clean design of that kind in a new tab; New after
+    /// them is a hybrid design again, even where it keeps the blank tab.
+    #[test]
+    fn file_view_new_part_and_assembly_tiles_choose_the_kind() {
+        use solidcraft_engine::doc::file_kind::FileKind;
+        for (id, kind) in [("home:new_part", FileKind::Part), ("home:new_assembly", FileKind::Assembly)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("solid.box", serde_json::json!({"length":10,"width":12,"height":14})).unwrap();
+            h.app.home.show(0);
+            click_file(&mut h, id);
+            assert!(!h.app.home.open);
+            assert_eq!(h.app.docs.count(), 2);
+            assert_eq!(h.app.session.doc.kind, Some(kind), "{id}");
+            assert!(!h.app.session.is_dirty(), "{id}: a new empty design is initially clean");
+            assert!(h.app.session.undo.is_empty(), "{id}: the kind is how it starts, not an edit");
+            h.app.home.show(0);
+            click_file(&mut h, "home:new_mm");
+            assert_eq!(h.app.docs.count(), 2, "{id}: the blank tab is kept");
+            assert_eq!(h.app.session.doc.kind, None, "{id}: New is a hybrid design");
+        }
+    }
+
     #[test]
     fn file_view_open_and_import_cancel_preserve_the_current_design_and_history() {
         for id in ["home:open_tile", "home:import"] {
@@ -2201,6 +2235,14 @@ mod tests {
         for id in ["home:new_mm", "home:new_inches", "home:open_tile", "home:import"] {
             let rect = crate::scenario::rect_of(id).unwrap();
             assert!((rect.top() - first.top()).abs() < 0.5, "{id}: action tiles must share a row");
+            assert!(page.contains_rect(rect), "{id}: card is off screen");
+        }
+        // New part and New assembly (#22732) share the next row, from its start.
+        let part = crate::scenario::rect_of("home:new_part").unwrap();
+        assert!(part.top() > first.bottom() && (part.left() - first.left()).abs() < 0.5, "{part:?}: under New design");
+        for id in ["home:new_part", "home:new_assembly"] {
+            let rect = crate::scenario::rect_of(id).unwrap();
+            assert!((rect.top() - part.top()).abs() < 0.5, "{id}: the kind tiles must share a row");
             assert!(page.contains_rect(rect), "{id}: card is off screen");
         }
         let first = crate::scenario::rect_of("home:sample:0").unwrap();

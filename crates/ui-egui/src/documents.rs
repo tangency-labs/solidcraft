@@ -2565,6 +2565,8 @@ pub fn new_design(app: &mut SolveApp) {
     app.home.open = false;
     if active_is_blank(app) {
         crate::prefs::apply_new_design(app);
+        // A blank part or assembly kept for New is a hybrid design again, as a new one is (#22732).
+        crate::prefs::apply_new_design_kind(app, None);
         return;
     }
     if let Err(e) = open_tab(app, Session::default()) {

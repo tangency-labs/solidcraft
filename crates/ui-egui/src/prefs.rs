@@ -2436,6 +2436,22 @@ pub(crate) fn apply_new_design_units(app: &mut SolveApp, units: &str) {
     }
 }
 
+/// Make an empty design a part, an assembly or (`None`) a hybrid design (#22732), as File › New
+/// chose, without an undo step and without making a saved design unsaved: like its units, a new
+/// design's kind is how it starts, not an edit.
+pub(crate) fn apply_new_design_kind(app: &mut SolveApp, kind: Option<solidcraft_engine::doc::file_kind::FileKind>) {
+    if app.session.doc.features.is_empty() && app.session.doc.kind != kind {
+        let saved = !app.session.is_dirty();
+        let id = kind.map_or("hybrid", |kind| kind.id());
+        if app.session.execute("document.kind", &json!({ "kind": id })).is_ok() {
+            app.session.undo.pop();
+            if saved {
+                app.session.mark_saved();
+            }
+        }
+    }
+}
+
 /// The autosave interval follows `app.autosave_minutes` (0: off).
 pub fn set_autosave(app: &mut SolveApp) {
     let m = app.autosave_minutes;

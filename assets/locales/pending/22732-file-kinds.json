@@ -1,29 +1,110 @@
 {
   "en": {
-    "cmd.document.kind": "Design Kind"
+    "cmd.document.kind": "Design Kind",
+    "home.new_assembly": "New assembly",
+    "home.new_assembly_hint": "Parts and joints, no bodies of its own",
+    "home.new_part": "New part",
+    "home.new_part_hint": "Bodies, no components",
+    "ui.design_properties.kind": "Kind",
+    "ui.design_properties.kind_assembly": "Assembly",
+    "ui.design_properties.kind_hybrid": "Hybrid design",
+    "ui.design_properties.kind_part": "Part",
+    "ui.design_properties.kind_tip": "A part holds no components. An assembly makes no bodies of its own, only holds parts and their joints. A hybrid design holds anything."
   },
   "ar": {
-    "cmd.document.kind": "نوع التصميم"
+    "cmd.document.kind": "نوع التصميم",
+    "home.new_assembly": "تجميع جديد",
+    "home.new_assembly_hint": "أجزاء ووصلات، دون أجسام خاصة به",
+    "home.new_part": "جزء جديد",
+    "home.new_part_hint": "أجسام، دون مكونات",
+    "ui.design_properties.kind": "النوع",
+    "ui.design_properties.kind_assembly": "تجميع",
+    "ui.design_properties.kind_hybrid": "تصميم مختلط",
+    "ui.design_properties.kind_part": "جزء",
+    "ui.design_properties.kind_tip": "الجزء لا يحتوي على مكونات. التجميع لا يصنع أجسامًا خاصة به، بل يحتوي على الأجزاء ووصلاتها فقط. التصميم المختلط يحتوي على أي شيء."
   },
   "de": {
-    "cmd.document.kind": "Konstruktionsart"
+    "cmd.document.kind": "Konstruktionsart",
+    "home.new_assembly": "Neue Baugruppe",
+    "home.new_assembly_hint": "Teile und Gelenke, keine eigenen Körper",
+    "home.new_part": "Neues Teil",
+    "home.new_part_hint": "Körper, keine Komponenten",
+    "ui.design_properties.kind": "Art",
+    "ui.design_properties.kind_assembly": "Baugruppe",
+    "ui.design_properties.kind_hybrid": "Gemischte Konstruktion",
+    "ui.design_properties.kind_part": "Teil",
+    "ui.design_properties.kind_tip": "Ein Teil enthält keine Komponenten. Eine Baugruppe erzeugt keine eigenen Körper, sie enthält nur Teile und ihre Gelenke. Eine gemischte Konstruktion enthält alles."
   },
   "he": {
-    "cmd.document.kind": "סוג התכנון"
+    "cmd.document.kind": "סוג התכנון",
+    "home.new_assembly": "הרכבה חדשה",
+    "home.new_assembly_hint": "חלקים ומפרקים, ללא גופים משלה",
+    "home.new_part": "חלק חדש",
+    "home.new_part_hint": "גופים, ללא רכיבים",
+    "ui.design_properties.kind": "סוג",
+    "ui.design_properties.kind_assembly": "הרכבה",
+    "ui.design_properties.kind_hybrid": "תכנון משולב",
+    "ui.design_properties.kind_part": "חלק",
+    "ui.design_properties.kind_tip": "חלק אינו מכיל רכיבים. הרכבה אינה יוצרת גופים משלה, רק מכילה חלקים ואת המפרקים שלהם. תכנון משולב מכיל הכול."
   },
   "ja": {
-    "cmd.document.kind": "設計の種類"
+    "cmd.document.kind": "設計の種類",
+    "home.new_assembly": "新しいアセンブリ",
+    "home.new_assembly_hint": "部品とジョイント、自身のボディなし",
+    "home.new_part": "新しい部品",
+    "home.new_part_hint": "ボディ、コンポーネントなし",
+    "ui.design_properties.kind": "種類",
+    "ui.design_properties.kind_assembly": "アセンブリ",
+    "ui.design_properties.kind_hybrid": "混在設計",
+    "ui.design_properties.kind_part": "部品",
+    "ui.design_properties.kind_tip": "部品はコンポーネントを持ちません。アセンブリは自身のボディを作らず、部品とそのジョイントだけを持ちます。混在設計は何でも持てます。"
   },
   "ko": {
-    "cmd.document.kind": "디자인 종류"
+    "cmd.document.kind": "디자인 종류",
+    "home.new_assembly": "새 어셈블리",
+    "home.new_assembly_hint": "부품과 조인트, 자체 바디 없음",
+    "home.new_part": "새 부품",
+    "home.new_part_hint": "바디, 구성 요소 없음",
+    "ui.design_properties.kind": "종류",
+    "ui.design_properties.kind_assembly": "어셈블리",
+    "ui.design_properties.kind_hybrid": "혼합 디자인",
+    "ui.design_properties.kind_part": "부품",
+    "ui.design_properties.kind_tip": "부품은 구성 요소를 갖지 않습니다. 어셈블리는 자체 바디를 만들지 않고 부품과 그 조인트만 갖습니다. 혼합 디자인은 무엇이든 가질 수 있습니다."
   },
   "nl": {
-    "cmd.document.kind": "Ontwerpsoort"
+    "cmd.document.kind": "Ontwerpsoort",
+    "home.new_assembly": "Nieuwe samenstelling",
+    "home.new_assembly_hint": "Onderdelen en verbindingen, geen eigen lichamen",
+    "home.new_part": "Nieuw onderdeel",
+    "home.new_part_hint": "Lichamen, geen componenten",
+    "ui.design_properties.kind": "Soort",
+    "ui.design_properties.kind_assembly": "Samenstelling",
+    "ui.design_properties.kind_hybrid": "Gemengd ontwerp",
+    "ui.design_properties.kind_part": "Onderdeel",
+    "ui.design_properties.kind_tip": "Een onderdeel bevat geen componenten. Een samenstelling maakt geen eigen lichamen, ze bevat alleen onderdelen en hun verbindingen. Een gemengd ontwerp bevat alles."
   },
   "vi": {
-    "cmd.document.kind": "Loại thiết kế"
+    "cmd.document.kind": "Loại thiết kế",
+    "home.new_assembly": "Cụm lắp ráp mới",
+    "home.new_assembly_hint": "Chi tiết và khớp nối, không có khối riêng",
+    "home.new_part": "Chi tiết mới",
+    "home.new_part_hint": "Khối, không có thành phần",
+    "ui.design_properties.kind": "Loại",
+    "ui.design_properties.kind_assembly": "Cụm lắp ráp",
+    "ui.design_properties.kind_hybrid": "Thiết kế hỗn hợp",
+    "ui.design_properties.kind_part": "Chi tiết",
+    "ui.design_properties.kind_tip": "Chi tiết không chứa thành phần. Cụm lắp ráp không tự tạo khối, chỉ chứa các chi tiết và khớp nối của chúng. Thiết kế hỗn hợp chứa mọi thứ."
   },
   "zh": {
-    "cmd.document.kind": "设计类型"
+    "cmd.document.kind": "设计类型",
+    "home.new_assembly": "新建装配体",
+    "home.new_assembly_hint": "零件和关节，自身不含实体",
+    "home.new_part": "新建零件",
+    "home.new_part_hint": "实体，不含组件",
+    "ui.design_properties.kind": "类型",
+    "ui.design_properties.kind_assembly": "装配体",
+    "ui.design_properties.kind_hybrid": "混合设计",
+    "ui.design_properties.kind_part": "零件",
+    "ui.design_properties.kind_tip": "零件不包含组件。装配体不生成自身的实体，只包含零件及其关节。混合设计可以包含任何内容。"
   }
 }
