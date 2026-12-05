@@ -234,6 +234,19 @@ pub(crate) fn cmd(app: &SolveApp, id: &str, label: &str) -> Item {
     }
 }
 
+/// Apply the engine's check for the argument represented by this row.
+pub(crate) fn checked_choice(app: &SolveApp, mut item: Item, current: &Value) -> Item {
+    item.checked =
+        item.params.as_ref().and_then(|params| solidcraft_engine::cmd::state::command_choice_checked(&app.session, &item.id, params, current));
+    item
+}
+
+fn choice(app: &SolveApp, id: &str, label: &str, params: Value, current: &Value) -> Item {
+    let mut item = checked_choice(app, cmd(app, id, label).with(params), current);
+    item.shortcut.clear();
+    item
+}
+
 /// A view action (`ui.*`).
 pub(crate) fn act(id: &str, label: &str, icon: &str) -> Item {
     Item::action(id, label, icon)
@@ -817,8 +830,11 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::Units => crate::prefs::UNITS
             .iter()
             .map(|u| {
-                let item = cmd(app, "document.units", u).with(json!({ "units": u }));
-                if app.session.doc.units == *u { item.key("current") } else { item }
+                let mut item = checked_choice(app, cmd(app, "document.units", u).with(json!({ "units": u })), &Value::Null);
+                if item.checked == Some(true) {
+                    item.shortcut.clear();
+                }
+                item
             })
             .collect(),
         Target::Navigation => crate::prefs::NAV_PRESETS
@@ -850,8 +866,8 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             .iter()
             .enumerate()
             .map(|(index, (style, label))| {
-                let current = usize::from(app.ui.visual_style) == index;
-                let mut item = cmd(app, "view.visual_style", label).with(json!({"style": style})).key(if current { "current" } else { "" });
+                let current = crate::navigation_slots::VISUAL_STYLES.get(usize::from(app.ui.visual_style)).map(|(id, _)| id);
+                let mut item = choice(app, "view.visual_style", label, json!({"style": style}), &json!(current));
                 item.icon = crate::navigation_slots::visual_style_icon(u8::try_from(index).unwrap_or_default()).into();
                 item
             })
@@ -859,7 +875,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::SelectionMode => crate::navigation_slots::selection_mode_icons()
             .map(|(mode, icon)| {
                 let label = app.tr_by_id(crate::selection_mode::label_id(mode));
-                let mut item = cmd(app, "select.mode", label).with(json!({"mode": mode})).key(if app.ui.pick_mode == mode { "current" } else { "" });
+                let mut item = choice(app, "select.mode", label, json!({"mode": mode}), &json!(app.ui.pick_mode));
                 item.icon = icon.into();
                 item
             })
@@ -874,13 +890,11 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             [("orbit", "Orbit"), ("pan", "Pan"), ("zoom", "Zoom")]
                 .into_iter()
                 .map(|(tool, label)| {
-                    let current = latched == tool;
+                    let mut item = choice(app, "view.tool", label, json!({"tool": tool}), &json!(latched));
                     // Picking the latched tool again releases it, as its navigation-bar button does.
-                    let mut item = cmd(app, "view.tool", label).with(json!({"tool": if current { "none" } else { tool }})).key(if current {
-                        "current"
-                    } else {
-                        ""
-                    });
+                    if item.checked == Some(true) {
+                        item.params = Some(json!({"tool": "none"}));
+                    }
                     item.icon = tool.into();
                     item
                 })
@@ -890,9 +904,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             let mode = app.pick_mode();
             [("face", "Faces"), ("body", "Bodies"), ("component", "Components")]
                 .into_iter()
-                .map(|(choice, label)| {
-                    cmd(app, "select.filter", label).with(json!({"mode": choice})).key(if mode == choice { "current" } else { "" })
-                })
+                .map(|(filter, label)| choice(app, "select.filter", label, json!({"mode": filter}), &json!(mode)))
                 .collect()
         }
     };
@@ -4752,7 +4764,7 @@ mod tests {
         assert_eq!(h.app.viewport.context_menu, Some(button.left_bottom()));
         assert_eq!(h.app.menu.target, Target::Units);
         assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
-        assert_eq!(items(&h.app, &Target::Units).iter().find(|item| item.label == "cm").unwrap().shortcut, "current");
+        assert_eq!(items(&h.app, &Target::Units).iter().find(|item| item.label == "cm").unwrap().checked, Some(true));
         h.step(&json!({"click":{"handle":"button:document.units"}})).unwrap();
         assert!(h.app.viewport.context_menu.is_none());
     }
@@ -4771,7 +4783,7 @@ mod tests {
         let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_owned()).collect();
         assert_eq!(labels, ["Shaded with edges", "Shaded", "Wireframe", "Shaded with hidden edges"]);
         let rows = items(&h.app, &Target::VisualStyle);
-        assert_eq!(rows.iter().filter(|i| i.shortcut == "current").map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Shaded with edges"]);
+        assert_eq!(rows.iter().filter(|i| i.checked == Some(true)).map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Shaded with edges"]);
         h.call("ui.menuPick", json!({"item":"Wireframe"}));
         assert_eq!(h.app.ui.visual_style, 2);
         assert!(h.app.viewport.context_menu.is_none());
@@ -4784,7 +4796,7 @@ mod tests {
         assert!(!error(&h), "{:?}", h.app.status);
         assert_eq!(h.app.menu.target, Target::VisualStyle);
         assert!(h.app.viewport.context_menu.is_some());
-        assert_eq!(items(&h.app, &Target::VisualStyle).iter().find(|i| i.label == "Wireframe").unwrap().shortcut, "current");
+        assert_eq!(items(&h.app, &Target::VisualStyle).iter().find(|i| i.label == "Wireframe").unwrap().checked, Some(true));
         // The drop-down closes on a pick, so the toggle is checked with the opener's rect directly.
         let button = egui::Rect::from_min_size(egui::pos2(40.0, 60.0), egui::vec2(28.0, 28.0));
         h.app.start_at("view.visual_style", Some(button));
@@ -4887,11 +4899,11 @@ mod tests {
         let menu = describe(&h.app);
         let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_owned()).collect();
         assert_eq!(labels, ["Orbit", "Pan", "Zoom"]);
-        assert!(items(&h.app, &Target::ViewTool).iter().all(|i| i.shortcut != "current"));
+        assert!(items(&h.app, &Target::ViewTool).iter().all(|i| i.checked != Some(true)));
         h.call("ui.menuPick", json!({"item":"Pan"}));
         assert_eq!(h.app.viewport.nav, Some(crate::viewport::NavMode::Pan));
         h.call("ui.start", json!({"command":"view.tool"}));
-        assert_eq!(items(&h.app, &Target::ViewTool).iter().find(|i| i.label == "Pan").unwrap().shortcut, "current");
+        assert_eq!(items(&h.app, &Target::ViewTool).iter().find(|i| i.label == "Pan").unwrap().checked, Some(true));
         h.call("ui.menuPick", json!({"item":"Pan"}));
         assert_eq!(h.app.viewport.nav, None, "picking the latched tool releases it, as its navigation-bar button does");
         assert!(!error(&h));
@@ -4913,7 +4925,7 @@ mod tests {
         let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_owned()).collect();
         assert_eq!(labels, ["Faces", "Bodies", "Components"]);
         let current = |h: &crate::scenario::Harness| {
-            items(&h.app, &Target::SelectionFilter).into_iter().filter(|i| i.shortcut == "current").map(|i| i.label).collect::<Vec<_>>()
+            items(&h.app, &Target::SelectionFilter).into_iter().filter(|i| i.checked == Some(true)).map(|i| i.label).collect::<Vec<_>>()
         };
         assert_eq!(current(&h), ["Faces"]);
         h.call("ui.menuPick", json!({"item":"Bodies"}));
@@ -4948,7 +4960,7 @@ mod tests {
         let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_owned()).collect();
         assert_eq!(labels, ["Faces & edges", "Bodies", "Features", "Parts", "Components", "Sketch geometry"]);
         let current = |h: &crate::scenario::Harness| {
-            items(&h.app, &Target::SelectionMode).iter().filter(|i| i.shortcut == "current").map(|i| i.label.clone()).collect::<Vec<_>>()
+            items(&h.app, &Target::SelectionMode).iter().filter(|i| i.checked == Some(true)).map(|i| i.label.clone()).collect::<Vec<_>>()
         };
         assert_eq!(current(&h), ["Faces & edges"]);
         h.call("ui.menuPick", json!({"item":"Parts"}));
@@ -6148,7 +6160,7 @@ mod workspace_menu_tests {
         }
         let layouts = &list[0].children;
         assert!(!layouts.is_empty() && layouts.iter().all(|i| i.id == "layout.apply" && i.enabled), "{layouts:?}");
-        assert_eq!(layouts.iter().filter(|i| i.shortcut == "current").count(), 1, "the layout in use is ticked");
+        assert_eq!(layouts.iter().filter(|i| i.checked == Some(true)).count(), 1, "the layout in use is ticked");
         assert!(!list.iter().any(|i| i.id == "layout.reset" && i.enabled), "already the default arrangement");
         close(&mut h.app);
         h.step(&json!({"click":{"handle":"ribbon:workspace"}})).unwrap();
@@ -6174,7 +6186,7 @@ mod workspace_menu_tests {
         let list = items(&h.app, &Target::WorkspaceOptions);
         assert!(list[0].children.iter().any(|i| i.label == "Bench setup"), "the saved layout is offered");
         // Saved unchanged, it sits as the default does: the first that matches is ticked, as in Preferences.
-        assert_eq!(list[0].children.iter().filter(|i| i.shortcut == "current").count(), 1);
+        assert_eq!(list[0].children.iter().filter(|i| i.checked == Some(true)).count(), 1);
         // Applying a layout from the menu reports it as Preferences does.
         let other = list[0].children.iter().find(|i| i.label != "Bench setup").unwrap().clone();
         run_item(&mut h.app, &other, Pos2::ZERO);
