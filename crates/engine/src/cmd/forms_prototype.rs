@@ -6971,4 +6971,76 @@ mod tests {
         assert_eq!(s.revision, rev);
         assert!(s.undo.is_empty());
     }
+
+    #[test]
+    fn finished_box_shells_into_a_closed_wall() {
+        // #24961: the patches of a finished Form met at each star point with different normals,
+        // and Shell refused the gap that left in the offset, even on the unedited Box.
+        // (Tests certify whatever the design says: the seams' offsets are proved apart.)
+        let mut s = Session::default();
+        finished_box_shelled_at_08(&mut s);
+        assert_eq!(unchecked_faces(&s), 0, "every proof");
+    }
+
+    #[test]
+    fn finished_box_shells_into_a_closed_wall_with_certify_geometry_off() {
+        // #24961 as a new design runs it: "Certify geometry" off, so the seams' two offsets are
+        // told apart by dropping points of the one onto the other, between the stations where
+        // they agree, and not by the proof. The three points read before (a quarter, a half
+        // and three quarters) take them for one curve: the shell then fails as built with the
+        // setting off and is built again certified, so it comes out all the same, by the proof
+        // and after the failed attempt. Built off, the wall's faces are left unchecked; built
+        // again certified, none is.
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            assert!(!s.doc.certify_geometry, "a new design: off");
+            finished_box_shelled_at_08(&mut s);
+            assert!(unchecked_faces(&s) > 0, "built with the setting off, not again certified");
+        });
+    }
+
+    fn unchecked_faces(s: &Session) -> usize {
+        s.model.state().bodies.iter().map(|b| b.body.unchecked_faces().len()).sum()
+    }
+
+    fn finished_box_shelled_at_08(s: &mut Session) {
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1]})).unwrap();
+        s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+        let body = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0].clone();
+        let outer = body(s);
+        assert_eq!((outer["faces"].as_u64(), outer["edges"].as_u64(), outer["vertices"].as_u64()), (Some(6), Some(12), Some(8)));
+        // Finish fits each patch on its own, as it did before #24961 (and as fast); once a Shell
+        // follows, the Form is fitted again with one tangent plane at each star point.
+        let (form, definition) = s
+            .doc
+            .features
+            .iter()
+            .find_map(|f| match &f.kind {
+                crate::doc::FeatureKind::Form { definition, .. } => Some((f.id, definition.as_ref().clone())),
+                _ => None,
+            })
+            .unwrap();
+        let made = |s: &Session| s.model.result(form).unwrap().state.bodies.iter().find(|b| b.feature == form).unwrap().body.clone();
+        let independent = crate::doc::forms::convert(&definition, 0.02).unwrap().0;
+        let shared = crate::doc::forms::convert_with(&definition, 0.02, crate::doc::forms::StarFit::SharedTangentPlane).unwrap().0;
+        assert!(independent.record() != shared.record());
+        assert!(made(s).record() == independent.record(), "Finish: the independent fit");
+        s.execute("solid.shell", &json!({"faces":[],"thickness":0.8,"body":"Body1"})).unwrap();
+        assert!(made(s).record() == shared.record(), "followed by a Shell: the shared tangent planes");
+        let shelled = body(s);
+        assert_eq!(shelled["closed"], true);
+        // The outer patches and their six offsets, with a closed inner wall of the same 12 seams.
+        assert_eq!((shelled["faces"].as_u64(), shelled["edges"].as_u64(), shelled["vertices"].as_u64()), (Some(12), Some(24), Some(16)));
+        // In the kernel too: each inner seam is one edge, not split into pieces where the two
+        // faces' offsets part (240 edges and 232 vertices while each face's offset kept its own
+        // edge along the seam, up to 1.5e-3 mm from the other's).
+        assert_eq!(shelled["kernel"], json!({"faces": 12, "edges": 24, "vertices": 16, "shells": 2}));
+        // The fitted Box is convex, so a wall of d between it and its inward offset holds a volume
+        // between d times the inner and d times the outer area (Steiner: V = A d - M d² + 4π d³/3).
+        let d = 0.8;
+        let area = outer["area_mm2"].as_f64().unwrap();
+        let inner = shelled["area_mm2"].as_f64().unwrap() - area;
+        let volume = shelled["volume_mm3"].as_f64().unwrap();
+        assert!(inner < area && inner * d < volume && volume < area * d, "inner {inner} outer {area} volume {volume}");
+    }
 }
