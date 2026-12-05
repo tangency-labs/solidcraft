@@ -3034,7 +3034,7 @@ pub fn tube_regularity(
 /// # Errors
 ///
 /// A cancellation or an unported routine while reading it; those of reading the edge.
-fn edge_nurbs(b: &Brep, e: EdgeId) -> Result<Option<NurbsCurve>> {
+pub(crate) fn edge_nurbs(b: &Brep, e: EdgeId) -> Result<Option<NurbsCurve>> {
     use crate::curve::curve::CurveKind;
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(None);
