@@ -33,6 +33,7 @@
 //! | [`threads::ThreadFailure`]  | none: why numbers give no screw thread (`crate::threads`) |
 //! | [`curve::CurveFailure`]     | none: why a curve query refuses, and the curve routines' failures |
 //! | [`datum::DatumFailure`]     | none: why a datum construction (a plane, line or point) refuses |
+//! | [`develop::DevelopFailure`] | none: why a development (a surface laid flat, or folded back) refuses |
 //! | [`query::QueryFailure`]     | none: the query routines' failures               |
 //! | [`topology::TopologyFailure`] | none: the topology routines' failures          |
 //! | [`surface::SurfaceFailure`] | none: the surface routines' failures             |
@@ -99,6 +100,7 @@ pub mod boolean;
 pub mod curve;
 pub mod datum;
 pub mod defeature;
+pub mod develop;
 pub mod dome;
 pub mod fill;
 pub mod frame_member;
@@ -235,6 +237,23 @@ pub enum SolidError {
         operation: &'static str,
         /// Human-readable description of what was wrong.
         reason: &'static str,
+    },
+
+    /// A source triangle mesh has invalid edge uses after welding and orientation.
+    #[error(
+        "mesh must be closed and consistently oriented, with two triangles per edge; found {open} open edges, {nonmanifold} non-manifold edges and {inconsistent} inconsistently oriented edges; first invalid edge joins {start:?} and {end:?}"
+    )]
+    MeshTopology {
+        /// Edges used by just one triangle.
+        open: usize,
+        /// Edges used by more than two triangles.
+        nonmanifold: usize,
+        /// Edges used twice in the same direction after orientation.
+        inconsistent: usize,
+        /// First invalid edge's start in source coordinates.
+        start: [f64; 3],
+        /// First invalid edge's end in source coordinates.
+        end: [f64; 3],
     },
 
     /// A typed id did not refer to a live entity of the B-rep it was used with.
@@ -1037,6 +1056,8 @@ pub enum Reason {
     Curve(curve::CurveFailure),
     /// A datum construction refused ([`datum::DatumFailure`]).
     Datum(datum::DatumFailure),
+    /// A development refused ([`develop::DevelopFailure`]).
+    Develop(develop::DevelopFailure),
     /// A query failed.
     Query(query::QueryFailure),
     /// A topology routine failed.
@@ -1047,7 +1068,7 @@ pub enum Reason {
     Blend(blend::BlendFailure),
     /// A channel fill cannot be built as asked (`prism::fill`; not upstream, #18500).
     Fill(fill::FillFailure),
-    /// A tooth outline, fit or shaft-spline plan refused (`solidcraft_features_shaft_spline`).
+    /// A tooth outline, fit or shaft-spline plan refused (`solidcraft_feature_shaft_spline`).
     Teeth(teeth::TeethFailure),
     /// A screw thread, its size, class or tap drill refused (`crate::threads`).
     Threads(threads::ThreadFailure),
@@ -1096,6 +1117,7 @@ impl Reason {
             | Self::Geom(_)
             | Self::Curve(_)
             | Self::Datum(_)
+            | Self::Develop(_)
             | Self::Query(_)
             | Self::Topology(_)
             | Self::Surface(_)
@@ -1128,6 +1150,7 @@ impl Reason {
             Self::Geom(g) => g.comparison_status(),
             Self::Curve(c) => c.comparison_status(),
             Self::Datum(d) => d.comparison_status(),
+            Self::Develop(d) => d.comparison_status(),
             Self::Query(q) => q.comparison_status(),
             Self::Topology(t) => t.comparison_status(),
             Self::Surface(s) => s.comparison_status(),
@@ -1160,6 +1183,7 @@ impl Reason {
             Self::Geom(g) => g.kind(),
             Self::Curve(c) => c.kind(),
             Self::Datum(d) => d.kind(),
+            Self::Develop(d) => d.kind(),
             Self::Query(q) => q.kind(),
             Self::Topology(t) => t.kind(),
             Self::Surface(s) => s.kind(),
@@ -1195,6 +1219,7 @@ impl core::fmt::Display for Reason {
             Self::Geom(g) => g.fmt(f),
             Self::Curve(c) => c.fmt(f),
             Self::Datum(d) => d.fmt(f),
+            Self::Develop(d) => d.fmt(f),
             Self::Query(q) => q.fmt(f),
             Self::Topology(t) => t.fmt(f),
             Self::Surface(s) => s.fmt(f),
@@ -1237,6 +1262,12 @@ impl From<fill::FillFailure> for Reason {
 impl From<datum::DatumFailure> for Reason {
     fn from(d: datum::DatumFailure) -> Self {
         Self::Datum(d)
+    }
+}
+
+impl From<develop::DevelopFailure> for Reason {
+    fn from(d: develop::DevelopFailure) -> Self {
+        Self::Develop(d)
     }
 }
 
@@ -1807,6 +1838,7 @@ impl SolidError {
             | Self::RoundRefused { code, .. } => Some(*code),
             Self::Failed(f) => Some(f.status),
             Self::InvalidInput { .. }
+            | Self::MeshTopology { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1841,6 +1873,7 @@ impl SolidError {
             | Self::RoundRefused { .. }
             | Self::Failed(_) => true,
             Self::InvalidInput { .. }
+            | Self::MeshTopology { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1973,9 +2006,9 @@ impl SolidError {
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::InvalidInput { .. } | Self::DefinitionNotCertified { .. } => {
-                ErrorKind::InvalidInput
-            }
+            Self::InvalidInput { .. }
+            | Self::MeshTopology { .. }
+            | Self::DefinitionNotCertified { .. } => ErrorKind::InvalidInput,
             Self::NotFound { .. } => ErrorKind::NotFound,
             Self::Degenerate { .. } => ErrorKind::Degenerate,
             Self::NotConverged { .. } => ErrorKind::NotConverged,
@@ -2200,6 +2233,7 @@ impl SolidError {
             | Self::Cancelled { operation }
             | Self::OutOfFuel { operation, .. } => operation,
             Self::Failed(f) => f.operation,
+            Self::MeshTopology { .. } => "reconstruct mesh",
             Self::Unported { upstream, .. } => upstream,
         }
     }
@@ -2218,6 +2252,7 @@ impl SolidError {
             Self::BlendRefused { refusal, .. } => Some(refusal.entity()),
             Self::Failed(f) => f.entity,
             Self::InvalidInput { .. }
+            | Self::MeshTopology { .. }
             | Self::NotConverged { .. }
             | Self::Unsupported { .. }
             | Self::PortInvariant { .. }
@@ -3730,6 +3765,7 @@ mod tests {
             face,
             distance: -11.0,
             largest: 10.0,
+            at: None,
         };
         assert_eq!(folds.comparison_status(), SM_ERR);
         assert_eq!(folds.kind(), ErrorKind::OffsetFolds);

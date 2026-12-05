@@ -10,8 +10,8 @@ use crate::ui_kit::{Container, Surface};
 use egui::{Color32, Pos2, Stroke, vec2};
 use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::PatternDistance;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
+use solidcraft_engine::doc::{ObjectEnd, PatternDistance};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
 
@@ -119,7 +119,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
                 (true, true) => [taper.as_str(), taper2.as_str()],
             };
             let from = from_slope_height(app, d, &plane, at, *all, tapers, two_sided)
-                .or_else(|| reference_height(app, d, "From Object", &plane, at))
+                .or_else(|| reference_height(app, d, ObjectEnd::From, &plane, at))
                 .unwrap_or(0.0);
             let offset = if start.trim().is_empty() { 0.0 } else { crate::length_input::eval(&app.session.doc, start, ValueKind::Length).ok()? };
             (at + n * (from + offset), Some(n))
@@ -201,6 +201,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
 /// is square to the first unless one is picked.
 fn pattern_dir2(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     match &d.kind {
+        Kind::PatternRect { .. } if d.pattern_reference_input(1).is_some() => None,
         Kind::PatternRect { .. } => match d.inputs.get(2).and_then(|i| i.items.first()) {
             Some(x) => crate::dialogs::axis_of(app, x).map(|a| a.1),
             None => d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2])),
@@ -284,11 +285,15 @@ fn from_slope_height(
     solidcraft_engine::doc::from_slope_height(&crate::open_meshing::session_world(&app.session), plane, centre, p, to_point, ends)
 }
 
-fn reference_height(app: &SolveApp, d: &Dialog, label: &str, plane: &solidcore_record::Plane, centre: Vec3) -> Option<f64> {
+fn reference_height(app: &SolveApp, d: &Dialog, end: ObjectEnd, plane: &solidcore_record::Plane, centre: Vec3) -> Option<f64> {
+    let label = match end {
+        ObjectEnd::From => "From Object",
+        ObjectEnd::To => "To Object",
+    };
     let point = crate::dialogs::object_point(&d.inputs, label)?;
     let p = point.as_array()?;
     let p = Vec3::new(p.first()?.as_f64()?, p.get(1)?.as_f64()?, p.get(2)?.as_f64()?);
-    Some(solidcraft_engine::doc::object_height(&crate::open_meshing::session_world(&app.session), plane, centre, p))
+    Some(end.height(&crate::open_meshing::session_world(&app.session), plane, centre, p))
 }
 
 /// The two faces at an edge, near `p`: for each, the normal and centroid of its triangle nearest
@@ -367,10 +372,15 @@ fn stored_plane(d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
 
 /// The pick the dialog's arrow sits on: the first, or for a fillet or chamfer reopened from a
 /// click on one of its faces (Press Pull), its edge nearest the click, at the point on it nearest
-/// the click (#4986).
+/// the click (#4986). Plane at Angle with Plane empty, where a sketch line (#17274) or a body
+/// edge (#20233) alone places the plane: the axis, so the angle box stands beside it.
 fn anchor_item(app: &SolveApp, d: &Dialog) -> Option<Sel> {
     let items = &d.inputs.first()?.items;
-    let first = items.first()?.clone();
+    let first = match items.first() {
+        Some(first) => first.clone(),
+        None if matches!(d.kind, Kind::AnglePlane { .. }) => d.inputs.get(1)?.items.first()?.clone(),
+        None => return None,
+    };
     let (Some(hint), Kind::Fillet { .. }) = (d.anchor_hint, &d.kind) else { return Some(first) };
     let st = crate::open_meshing::session_world(&app.session);
     let nearest = items
@@ -894,7 +904,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     let t = Tokens::get();
     let to_span = dir.and_then(|n| {
         let plane = solidcore_record::Plane::from_normal(base, n)?;
-        reference_height(app, d, "To Object", &plane, base)
+        reference_height(app, d, ObjectEnd::To, &plane, base)
     });
     let all_on = matches!(d.kind, Kind::Extrude { all: true, .. });
     let all_span = if all_on {
@@ -1150,7 +1160,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 secondary_boxes.push(SecondaryCanvasBox {
                     field: SecondaryCanvasField::PatternSpacing2,
                     ids: (egui::Id::unique("sc_canvas_area_spacing2"), egui::Id::unique("sc_canvas_value_spacing2")),
-                    label: "Spacing 2",
+                    label: "ui.pattern_pitch_2",
                     at: (ts.map_or(bs + vec2(30.0, 82.0), |ts| ts + vec2(14.0, -30.0)), egui::Align2::LEFT_TOP),
                     select_all: *spacing2 != before,
                 });
@@ -1405,7 +1415,6 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         Some(n) if ui.ctx().is_being_dragged(arrow_id) => crate::extrude_face_snap::stops(app, d, base, n * sign),
         _ => Vec::new(),
     };
-    let section = matches!(d.kind, Kind::Section { .. });
     // With To Object picked the box holds To Offset, which is used, whatever All says: the
     // engine takes To Object first.
     let names_all = all_on && !d.inputs.iter().any(|input| input.label == "To Object");
@@ -1424,6 +1433,9 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // What the arrow last wrote into this window's value: a drag let go past the largest size
     // that fits, before a preview could name it, ends there once one does (#18722).
     let left_by_drag = arrow_id.with(("left by drag", d.opened));
+    // Read before `primary` borrows the dialog. Extrude, and Section which already did this, put
+    // the box past the arrow. Other tools keep the old step up and to the right (#25902).
+    let along_arrow = matches!(d.kind, Kind::Extrude { .. } | Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) | Kind::Section { .. });
     let Some((label, kind, value)) = d.primary() else {
         draw_secondary_boxes(ui, d, secondary_boxes, BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) });
         return;
@@ -1445,8 +1457,10 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // Where the box hangs from: the arrow's tip, or the base when there is no arrow.
     let mut anchor = bs;
     let mut reverse = false;
-    // A section's box goes past the arrow's tip, clear of where a press takes the arrow: the
-    // arrow is what a section is mostly moved with.
+    // Extrude, and Section which already did this, put the box past the arrow's tip, along the
+    // arrow. A fixed step up and to the right of the tip lands on the arrow or the taper handle
+    // when the arrow does not point up, and clearing that overlap flung the box across the view
+    // to the command window (#25902). Other tools keep that step: their box was not reported wrong.
     let mut past_tip = None;
     if let (Some(n), Some(l)) = (dir, len.filter(|_| kind == ValueKind::Length)) {
         let n = n * sign;
@@ -1490,11 +1504,12 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             if clear == 0.0 {
                 painter.circle(bs, 3.5, t.manipulator, Stroke::new(1.0, Color32::WHITE));
             }
-            box_at = ts + vec2(14.0, -12.0);
             anchor = ts;
             handles.push(arrow_grab(bs, ts));
-            if section {
+            if along_arrow {
                 past_tip = Some((bs, ts));
+            } else {
+                box_at = ts + vec2(14.0, -12.0);
             }
         }
     }
@@ -1513,6 +1528,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     if on_second && let Some(t2) = tip2 {
         box_at = t2 + vec2(14.0, -12.0);
         anchor = t2;
+        past_tip = None;
     }
     let note = crate::drag_extrude::step_note(app);
     // Also without an arrow (the value does not evaluate yet): the box still keeps off the handles.
@@ -1669,9 +1685,10 @@ pub(crate) fn boxes_shown(ctx: &egui::Context) -> bool {
 
 /// Whether the command's value box takes the keyboard this frame: as the window opens, and after
 /// a pick. Without boxes in the view, it is left for the command window's value field (#9479).
-/// Only the window that shows the command has value boxes (see [`ToolWindow`]).
+/// Only the window that shows the command has value boxes (see [`ToolWindow`]). A required pick
+/// still missing keeps the keyboard from every value box (#25925).
 fn take_focus(ctx: &egui::Context, d: &mut Dialog) -> bool {
-    boxes_shown(ctx) && TOOL_WINDOW.get() && std::mem::take(&mut d.focus)
+    boxes_shown(ctx) && TOOL_WINDOW.get() && !d.awaits_required_pick() && std::mem::take(&mut d.focus)
 }
 
 thread_local! {
@@ -1679,14 +1696,16 @@ thread_local! {
     static TOOL_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
-/// While it lives, value boxes are drawn only if the window being drawn shows the open command.
-/// The keyboard is in that window. Views of the design in other windows draw the manipulator
-/// alone: their box would share its field's text state, and its keyboard, with the real one.
+/// While it lives, value boxes are drawn only if the window being drawn shows the open command,
+/// and there only in its focused view. The keyboard is in that view. Views of the design in other
+/// windows, and the unfocused views tiled beside it (cards), draw the manipulator alone: their box
+/// would share its field's text state, and its keyboard, with the real one, so each key would go
+/// in once per view (#25029).
 struct ToolWindow;
 
 impl ToolWindow {
     fn enter(app: &SolveApp) -> ToolWindow {
-        TOOL_WINDOW.set(crate::view_windows::shows_tool(app));
+        TOOL_WINDOW.set(crate::view_windows::shows_tool(app) && !app.viewport.card);
         ToolWindow
     }
 }
@@ -1892,11 +1911,13 @@ const DIALOG_GAP: f32 = 4.0;
 
 /// Where a value box goes so it does not cover the command window nor the manipulator's
 /// handles: whole, beside what it would cover (leaving a gap of `DIALOG_GAP`), and inside the
-/// drawing area (`view`), like a box kept in view (#6608). The sides of the command window
-/// are tried first, then the sides of the handles, and the first side that leaves the box
-/// clear of both wins. A box that misses them keeps its place (inside the drawing area). If
-/// no side clears them, gaps requiring both axes are tried before the handle-priority fallback:
-/// a box over a handle takes the press the user meant for the handle.
+/// drawing area (`view`), like a box kept in view (#6608). Of the one-axis slides that leave
+/// the box clear of every obstacle, the shortest one wins, so a box that only overlaps a
+/// nearby handle stays next to that handle. Sliding it to the command window's far side
+/// first flung it across the view (#25902). A box that misses them keeps its place (inside
+/// the drawing area). If no one-axis slide clears them, gaps requiring both axes are tried
+/// before the handle-priority fallback: a box over a handle takes the press the user meant
+/// for the handle.
 fn clear_of_dialog(rect: egui::Rect, place: BoxPlace<'_>) -> egui::Rect {
     // A box beyond the drawing area comes back inside it before anything else (#18722).
     let rect = keep_in_view(rect, place.view);
@@ -1911,10 +1932,16 @@ fn clear_of_dialog(rect: egui::Rect, place: BoxPlace<'_>) -> egui::Rect {
     if obstacles.iter().all(|o| !rect.intersects(*o)) {
         return rect;
     }
-    // The sides the box could go to: each moves it whole, just past the obstacle's edge. The
-    // left one comes first: it slides the box back over the part that overlaps it, instead of
-    // jumping it over the whole obstacle.
-    let mut free = None;
+    // Each slide moves the box whole, just past one edge of one obstacle. The shortest slide
+    // that clears everything wins. A longer slide that also clears (the command window's far
+    // side) must not beat a short one off a handle the box actually covers.
+    let shift = |moved: egui::Rect| {
+        let dx = f64::from(moved.left()) - f64::from(rect.left());
+        let dy = f64::from(moved.top()) - f64::from(rect.top());
+        dx * dx + dy * dy
+    };
+    let mut best: Option<(f64, egui::Rect)> = None;
+    let mut free: Option<(f64, egui::Rect)> = None;
     for o in &obstacles {
         let sides = [
             egui::vec2(o.left() - DIALOG_GAP - rect.right(), 0.0),
@@ -1924,22 +1951,26 @@ fn clear_of_dialog(rect: egui::Rect, place: BoxPlace<'_>) -> egui::Rect {
         ];
         for d in sides {
             let moved = keep_in_view(rect.translate(d), place.view);
-            // This side leaves the box clear of everything: the next one may clear it too.
+            let distance = shift(moved);
             if obstacles.iter().all(|o| !moved.intersects(*o)) {
-                return moved;
-            }
+                if best.as_ref().is_none_or(|(old, _)| distance < *old) {
+                    best = Some((distance, moved));
+                }
             // A box that still covers the command window but leaves the handles free is
             // better than one over a handle: the handle takes the press (#6608).
-            if free.is_none()
-                && (place.handles.is_some() || !place.handle_obstacles.is_empty())
+            } else if (place.handles.is_some() || !place.handle_obstacles.is_empty())
                 && place.handles.is_none_or(|h| !moved.intersects(h))
                 && place.handle_obstacles.iter().all(|h| !moved.intersects(*h))
+                && free.as_ref().is_none_or(|(old, _)| distance < *old)
             {
-                free = Some(moved);
+                free = Some((distance, moved));
             }
         }
     }
-    clear_in_two_axes(rect, &obstacles, place.view).or(free).unwrap_or(rect)
+    if let Some((_, moved)) = best {
+        return moved;
+    }
+    clear_in_two_axes(rect, &obstacles, place.view).or_else(|| free.map(|(_, moved)| moved)).unwrap_or(rect)
 }
 
 /// A field may need to move both ways: above a window and beside another arrow. Keep the
@@ -2100,6 +2131,19 @@ fn past_arrow(from: Pos2, ts: Pos2, size: egui::Vec2) -> egui::Rect {
         rect = rect.translate(u * 4.0);
     }
     rect
+}
+
+/// Take a press that lands on a newly registered handle before egui has its rectangle.
+/// A finger or a pen without hover first supplies its position with the press itself.
+fn take_press(ui: &egui::Ui, r: egui::Response, hit: bool) -> egui::Response {
+    let fresh = ui.input(|i| i.pointer.primary_pressed() && i.pointer.primary_down());
+    let origin_visible =
+        ui.input(|i| i.pointer.press_origin()).is_some_and(|p| ui.clip_rect().contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()));
+    if !hit || !origin_visible || !r.enabled() || r.dragged() || !fresh || ui.ctx().dragged_id().is_some() || !ui.rect_contains_pointer(r.rect) {
+        return r;
+    }
+    ui.ctx().set_dragged_id(r.id);
+    ui.ctx().read_response(r.id).unwrap_or(r)
 }
 
 /// The distance from `p` to the segment from `a` to `b` on screen.
@@ -2303,7 +2347,8 @@ struct ArrowLine {
 /// Whether the window is a Fillet or Chamfer of one size, which its main arrow drags (a variable
 /// or spline fillet has several radii).
 fn one_size_blend(d: &Dialog) -> bool {
-    matches!(d.kind, Kind::Fillet { .. }) && !matches!(d.extra.get("type").and_then(serde_json::Value::as_str), Some("variable" | "spline"))
+    matches!(d.kind, Kind::Fillet { .. })
+        && !matches!(d.extra.get("type").and_then(serde_json::Value::as_str), Some("variable" | "spline" | "two_distance"))
 }
 
 /// The most the main arrow of a Fillet or Chamfer window may be dragged to: the largest size
@@ -2377,13 +2422,19 @@ fn drag_arrow_to(
     } else {
         on_stem.map_or(at_tip, |p| egui::Rect::from_center_size(p, vec2(2.0 * ARROW_STEM_REACH, 2.0 * ARROW_STEM_REACH)))
     };
-    let r = ui.interact(area, id, egui::Sense::DRAG);
+    let press_on_stem = ui
+        .input(|i| i.pointer.press_origin())
+        .is_some_and(|p| !crate::place_gizmo::drawn_at(p) && !at_tip.contains(p) && to_segment(p, start(ts), ts) <= ARROW_STEM_REACH);
+    let r = take_press(ui, ui.interact(area, id, egui::Sense::DRAG), on_stem.is_some() && press_on_stem);
     let double = r.contains_pointer() && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
     // How far along the arrow the press was short of its end: the drag keeps that gap.
     let grab = id.with("stem grab");
+    let moved = id.with("stem moved");
     if r.drag_started() {
-        let gap = on_stem.zip(r.interact_pointer_pos()).and_then(|(_, p)| along(proj, p, base, n)).map(|v| v - l);
+        let press = ui.input(|i| i.pointer.press_origin()).or(r.interact_pointer_pos());
+        let gap = press.filter(|p| !at_tip.contains(*p)).and_then(|p| along(proj, p, base, n)).map(|v| v - l);
         ui.data_mut(|d| {
+            d.insert_temp(moved, false);
             if let Some(g) = gap.filter(|g| g.is_finite()) {
                 d.insert_temp(grab, g);
             } else {
@@ -2393,8 +2444,10 @@ fn drag_arrow_to(
     }
     if r.dragged()
         && let Some(p) = r.interact_pointer_pos()
+        && (ui.input(|i| i.pointer.press_origin() != Some(p)) || ui.data(|d| d.get_temp::<bool>(moved)).unwrap_or(false))
         && let Some(v) = along(proj, p, base, n)
     {
+        ui.data_mut(|d| d.insert_temp(moved, true));
         crate::tool_modifiers::set_manipulator_dragging(true);
         let v = v - ui.data(|d| d.get_temp::<f64>(grab)).unwrap_or(0.0);
         let free = crate::tool_modifiers::manipulator_free();
@@ -3348,18 +3401,28 @@ struct AngleTurn {
 /// plane or a construction plane by name, the axis a picked axis, a sketch line or an edge.
 /// A face as the base is captured by the engine in the authoring frame, so the square the
 /// preview draws is not one the handle can stand on: the angle box types the angle instead.
+/// With Plane empty, a sketch line alone places the plane (#17274): it turns from the plane
+/// through the line square to the line's sketch ([`one_line_turn`]).
 fn angle_plane_turn(app: &SolveApp, d: &Dialog) -> Option<AngleTurn> {
     let Kind::AnglePlane { angle, direction_only, through_axis } = &d.kind else { return None };
-    // "Through the axis" moves the plane onto the axis first, so the square the preview draws
-    // is not the base's: the angle box types the angle, as for a face base.
-    if *through_axis && !*direction_only {
-        return None;
-    }
-    let base = d.inputs.first().and_then(|i| i.items.first()).and_then(|sel| match sel {
-        Sel::Plane { name } => crate::dialogs::plane_by_name(&app.session, name),
-        _ => None,
-    })?;
-    let (axis_origin, axis_dir) = crate::dialogs::angle_axis(app, d)?;
+    let (base, (axis_origin, axis_dir)) = if crate::dialogs::one_line_angle_plane(&app.session, d) {
+        // Use axis direction only needs a plane to project the axis onto: the command refuses it.
+        if *direction_only {
+            return None;
+        }
+        one_line_turn(app, d)?
+    } else {
+        // "Through the axis" moves the plane onto the axis first, so the square the preview draws
+        // is not the base's: the angle box types the angle, as for a face base.
+        if *through_axis && !*direction_only {
+            return None;
+        }
+        let base = d.inputs.first().and_then(|i| i.items.first()).and_then(|sel| match sel {
+            Sel::Plane { name } => crate::dialogs::plane_by_name(&app.session, name),
+            _ => None,
+        })?;
+        (base, crate::dialogs::angle_axis(app, d)?)
+    };
     // "Use axis direction only": the plane turns about a line in the base plane, through the
     // pivot (the base's own origin when none is picked), as the engine reads it.
     let (pivot, dir) = if *direction_only {
@@ -3387,6 +3450,23 @@ fn angle_plane_turn(app: &SolveApp, d: &Dialog) -> Option<AngleTurn> {
     let centre = pivot + dir * (p - pivot).dot(dir);
     let e1 = (p - centre) / radius;
     Some(AngleTurn { centre, e1, e2: dir.cross(e1), axis: dir, radius, angle: rad })
+}
+
+/// Plane at Angle from one sketch line (#17274): the plane it turns from and the axis it turns
+/// about, read as the saved plane reads them (`PlaneRef::from_one_line`): at 0 degrees the plane
+/// goes through the line square to the line's sketch, and it turns about the line, pointing as
+/// a model edge does.
+fn one_line_turn(app: &SolveApp, d: &Dialog) -> Option<(solidcraft_kernel::api::Plane, (Vec3, Vec3))> {
+    use solidcraft_engine::doc::construct::{GeoRef, model_axis_in, sketch_line_plane};
+    let pick = d.inputs.get(1)?.items.first()?;
+    let Sel::SketchCurve { id, sketch } = pick else { return None };
+    let sketch = sketch.or_else(|| crate::dialogs::picks_sketch(app, std::slice::from_ref(pick), None))?;
+    let st = crate::open_meshing::session_world(&app.session);
+    let line = GeoRef::SketchCurve { sketch, curve: id.clone() };
+    let axis = model_axis_in(Some(&app.session.doc), &st, &line, 0).ok()?;
+    let square = solidcraft_engine::doc::PlaneRef::Perpendicular { plane: Box::new(sketch_line_plane(&st, &line).ok()?), line: Box::new(line) };
+    let base = app.session.doc.resolve_plane_in(&Default::default(), &square, 0, 0, Some(&st)).ok()?;
+    Some((base, axis))
 }
 
 /// The point the Plane at Angle dialog takes as the pivot, in world coordinates.
@@ -3708,6 +3788,54 @@ pub(crate) fn arrow_wide(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_handle_takes_only_an_unclaimed_press_on_its_own_layer() {
+        for (pressed, hit, claimed, clipped, disabled, takes) in [
+            (true, true, false, false, false, true),
+            (false, true, false, false, false, false),
+            (true, false, false, false, false, false),
+            (true, true, true, false, false, false),
+            (true, true, false, true, false, false),
+            (true, true, false, false, true, false),
+        ] {
+            let ctx = egui::Context::default();
+            let rect = egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+            let p = egui::pos2(400.0, 300.0);
+            let id = egui::Id::unique("test arrow");
+            let other = egui::Id::unique("other drag");
+            ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |_| {}).textures_delta.clear();
+            let mut events = vec![egui::Event::PointerMoved(p)];
+            if pressed {
+                events.push(egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
+                if claimed {
+                    ctx.set_dragged_id(other);
+                }
+                if disabled {
+                    ui.disable();
+                }
+                if clipped {
+                    ui.set_clip_rect(egui::Rect::from_min_max(Pos2::ZERO, egui::pos2(100.0, 100.0)));
+                }
+                let response = ui.interact(egui::Rect::from_center_size(p, vec2(12.0, 12.0)), id, egui::Sense::DRAG);
+                let response = take_press(ui, response, hit);
+                assert_eq!(response.drag_started(), takes, "pressed={pressed}, hit={hit}, claimed={claimed}, clipped={clipped}, disabled={disabled}");
+                assert_eq!(ctx.is_being_dragged(id), takes);
+                if claimed {
+                    assert!(ctx.is_being_dragged(other), "the existing drag keeps ownership");
+                }
+            })
+            .textures_delta
+            .clear();
+        }
+    }
 
     /// "1" and "2" never cover each other or the distance (#11833): ends on one spot (two faces
     /// measured at their shared corner, a distance of 0), a few pixels apart, and a line long
@@ -4088,6 +4216,114 @@ mod tests {
         assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")));
         assert_eq!(dropped(&h.ctx), None, "not dragged");
         assert!((main_box(&h).min - first.min).length() < 0.5);
+    }
+
+    /// #25029: with a second view open (Ctrl+T), a value typed in a command's box goes in once,
+    /// with the views in sub-tabs or side by side. Every tile draws the manipulator, but only the
+    /// focused one has the box: a second box would share the field's id and take each key again.
+    #[test]
+    fn a_value_box_types_once_with_a_second_view_open() {
+        use solidcraft_engine::doc::naming;
+        // The top face's middle, and the edge along the top's front.
+        let (top, front) = (Vec3::new(20.0, 15.0, 20.0), Vec3::new(20.0, 0.0, 20.0));
+        let cases = [("solid.offset_face", "-5"), ("solid.fillet", "3"), ("solid.extrude", "-5")];
+        let mut doubled = Vec::new();
+        for ((cmd, typed), tiled) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", serde_json::json!({"length": 40, "width": 30, "height": 20})).unwrap();
+            h.app.run("tab.view.open", serde_json::json!({"kind": "model"})).unwrap();
+            if tiled {
+                crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide);
+            }
+            h.settle();
+            let case = format!("{cmd}, {}", if tiled { "side by side" } else { "in sub-tabs" });
+            assert_eq!(h.app.viewport.cards.len(), usize::from(tiled), "{case}: the other view is a card beside the focused one when tiled");
+            let state = h.app.session.model.state();
+            let body = state.body("Body1").unwrap();
+            h.app.session.selection = if cmd == "solid.fillet" {
+                let m = body.mesh();
+                let index = m.edges.iter().position(|e| e.windows(2).any(|w| front.dist_to_segment(w[0], w[1]) < 1e-9)).unwrap();
+                vec![Sel::Edge { body: "Body1".into(), index, point: front }]
+            } else {
+                let name = naming::face_name_at_body(body, top).unwrap();
+                let (index, _) = naming::face_on_body(body, &name, top).unwrap();
+                vec![Sel::Face { body: "Body1".into(), index, point: top }]
+            };
+            h.step(&serde_json::json!({"start": cmd})).unwrap();
+            h.frames(6);
+            if h.ctx.memory(|m| m.focused()) != Some(egui::Id::unique("sc_canvas_value")) {
+                doubled.push(format!("{case}: the box does not take the keyboard"));
+                continue;
+            }
+            h.step(&serde_json::json!({"text": typed})).unwrap();
+            h.frames(2);
+            let d = h.app.dialog.as_mut().expect("the command window");
+            let value = d.primary().map(|(_, _, v)| v.clone());
+            if value.as_deref() != Some(typed) {
+                doubled.push(format!("{case}: typed {typed:?}, got {value:?}"));
+            }
+        }
+        assert!(doubled.is_empty(), "each key goes in once: {doubled:#?}");
+    }
+
+    /// #25902: a distance box that overlaps a small handle stays next to that handle. It must
+    /// not slide across the view to sit against the command window, which is what happened
+    /// when the window's far side was tried before the short slide off the handle.
+    #[test]
+    fn a_value_box_overlapping_a_small_handle_stays_next_to_it() {
+        let view = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1600.0, 1000.0));
+        let dialog = egui::Rect::from_min_max(egui::pos2(1280.0, 80.0), egui::pos2(1560.0, 820.0));
+        let from = egui::pos2(420.0, 520.0);
+        let tip = egui::pos2(640.0, 400.0);
+        let size = vec2(180.0, 28.0);
+        let field = egui::Rect::from_min_size(tip + vec2(14.0, -12.0), size);
+        // The taper handle, 40 px to the screen-right of the tip, inside the old box.
+        let taper = egui::Rect::from_center_size(tip + vec2(36.0, 0.0), vec2(16.0, 16.0));
+        let grab = arrow_grab(from, tip);
+        assert!(field.intersects(taper), "the case overlaps the handle: {field:?} {taper:?}");
+        assert!(!field.intersects(dialog));
+        let handles = [grab, taper];
+        let kept = clear_of_dialog(field, BoxPlace { dialog: Some(dialog), view: Some(view), handle_obstacles: &handles, ..Default::default() });
+        assert!(view.contains_rect(kept), "{kept:?}");
+        assert!(!kept.intersects(dialog), "the box {kept:?} sits on the command window {dialog:?}");
+        assert!(!kept.intersects(taper), "the box {kept:?} still covers the handle {taper:?}");
+        assert!(!kept.intersects(grab), "the box {kept:?} still covers the arrow {grab:?}");
+        assert!(kept.center().distance(tip) < 220.0, "the box {kept:?} left the arrow tip {tip:?}");
+        assert_eq!(kept.size(), size);
+    }
+
+    /// #25902: on the top, front and right planes, in an angled view and in perspective, the
+    /// extrude distance box stays by the arrow tip rather than against the command window.
+    #[test]
+    fn the_extrude_distance_box_stays_by_the_arrow_on_every_origin_plane() {
+        for plane in ["XY", "XZ", "YZ"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("sketch.create", serde_json::json!({"plane": plane, "name": "Disc"})).unwrap();
+            h.app.run("sketch.circle.center", serde_json::json!({"center": [0, 0], "radius": 15})).unwrap();
+            h.app.run("sketch.finish", serde_json::json!({})).unwrap();
+            h.app.run("solid.extrude", serde_json::json!({"sketch": "Disc", "distance": "40 mm", "operation": "new", "name": "Depth"})).unwrap();
+            h.frames(4);
+            h.step(&serde_json::json!({"call": "ui.editFeature", "params": {"feature": "Depth"}})).unwrap();
+            for (fov, back) in [(0.0, Vec3::new(1.0, -1.0, 1.0)), (0.6, Vec3::new(1.0, -0.25, 0.35)), (0.0, Vec3::new(-0.3, -1.0, 0.45))] {
+                let mut cam = h.app.cam.looking_from(back);
+                cam.target = Vec3::ZERO;
+                cam.distance = 180.0;
+                cam.fov = fov;
+                h.app.cam = cam;
+                h.frames(4);
+                let tip = crate::scenario::handle_at("arrow").unwrap_or_else(|| panic!("{plane} from {back:?}: no arrow"));
+                let field = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).unwrap_or_else(|| panic!("{plane}: no distance box"));
+                let base = h.at(&serde_json::json!({"world": [0, 0, 0]})).map(|p| egui::pos2(p[0] as f32, p[1] as f32)).unwrap();
+                let grab = arrow_grab(base, tip);
+                assert!(!field.intersects(grab.expand(4.0)), "{plane} fov {fov} from {back:?}: the box {field:?} covers the arrow {grab:?}");
+                assert!(field.center().distance(tip) < 260.0, "{plane} fov {fov} from {back:?}: the box {field:?} is far from the tip {tip:?}");
+                if let Some(window) = h.app.viewport.dialog_rect {
+                    assert!(!field.intersects(window), "{plane}: the box {field:?} covers the command window {window:?}");
+                }
+            }
+        }
     }
 
     /// A box placed past an arrow keeps clear of where a press takes the arrow, whichever way the

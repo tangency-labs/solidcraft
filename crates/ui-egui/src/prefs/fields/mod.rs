@@ -23,6 +23,8 @@ mod navigation;
 #[macro_use]
 mod mouse3d;
 #[macro_use]
+mod pen;
+#[macro_use]
 mod shortcuts;
 #[macro_use]
 mod assistant;
@@ -34,7 +36,7 @@ mod unpaged;
 /// The whole table: the given legacy block, then every page's fields, into `preference_settings!`.
 macro_rules! all_preferences {
     ($($legacy:tt)*) => {
-        general_preferences! { appearance_preferences, layout_preferences, graphics_preferences, design_preferences, security_preferences, sketch_preferences, tools_preferences, navigation_preferences, mouse3d_preferences, shortcuts_preferences, assistant_preferences, plugins_preferences, unpaged_preferences, preference_settings ; $($legacy)* }
+        general_preferences! { appearance_preferences, layout_preferences, graphics_preferences, design_preferences, security_preferences, sketch_preferences, tools_preferences, navigation_preferences, mouse3d_preferences, pen_preferences, shortcuts_preferences, assistant_preferences, plugins_preferences, unpaged_preferences, preference_settings ; $($legacy)* }
     };
 }
 
@@ -71,6 +73,7 @@ mod tests {
             ("tools.rs", include_str!("tools.rs")),
             ("navigation.rs", include_str!("navigation.rs")),
             ("mouse3d.rs", include_str!("mouse3d.rs")),
+            ("pen.rs", include_str!("pen.rs")),
             ("shortcuts.rs", include_str!("shortcuts.rs")),
             ("assistant.rs", include_str!("assistant.rs")),
             ("plugins.rs", include_str!("plugins.rs")),

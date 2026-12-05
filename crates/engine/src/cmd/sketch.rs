@@ -1982,6 +1982,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             visibility: entry.visibility.clone(),
             part: None,
             section,
+            evaluated: None,
         });
         if s.undo.len() > crate::MAX_UNDO {
             s.undo.remove(0);
@@ -3720,6 +3721,10 @@ fn c_vertical(s: &mut Session, p: &Value) -> Result<Value> {
 /// A line made horizontal or vertical, or two points made level or plumb: `horizontal` says
 /// which, or, when it is `None`, the way they run now (the nearer of the two).
 fn align_axis(s: &mut Session, p: &Value, cmd: &'static str, horizontal: Option<bool>) -> Result<Value> {
+    if p.get("points").and_then(Value::as_array).is_some_and(|pts| pts.len() != 2) {
+        return Err(bad(cmd, "`points` needs exactly two point references"));
+    }
+    let p = &super::sketch_project::project_operand_array(s, p, cmd, "points", true)?;
     constrain_reply(s, p, cmd, |sk| {
         if let Some(pts) = p.get("points").and_then(Value::as_array) {
             if pts.len() != 2 {
@@ -4253,6 +4258,20 @@ fn equal_kinds(sk: &Sketch, (a, b): (usize, usize), cmd: &str) -> Result<(usize,
 /// can, so a dimensioned curve keeps its size and the others take it, whatever the order.
 fn equal_curves(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.equal";
+    if let Some(Value::Array(items)) = p.get("curves") {
+        if items.len() > crate::params::MAX_STRING_LIST {
+            return Err(bad(cmd, format!("`curves` may list at most {}", crate::params::MAX_STRING_LIST)));
+        }
+        for (i, item) in items.iter().enumerate() {
+            if !item.is_string() && !super::sketch_project::model_ref(item) {
+                return Err(bad(cmd, format!("`curves` must list names; the entry {} is {item}", i + 1)));
+            }
+        }
+        if !(2..=200).contains(&items.len()) {
+            return Err(bad(cmd, "`curves` must list 2 to 200 lines, circles/arcs or ellipses"));
+        }
+    }
+    let p = &super::sketch_project::project_operand_array(s, p, cmd, "curves", false)?;
     let ids = string_list(cmd, p, "curves")?;
     if !(2..=200).contains(&ids.len()) {
         return Err(bad(cmd, "`curves` must list 2 to 200 lines, circles/arcs or ellipses"));

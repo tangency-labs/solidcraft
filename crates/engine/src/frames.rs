@@ -139,7 +139,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sheet.recognize" => &[("face", Pick), ("skip", Picks), ("bends", Picks), ("body", Body)],
         "sheet.measure_body" => &[("face", Pick), ("body", Body)],
         "sheet.flange" | "sheet.hem" => &[("edges", Picks), ("body", Body)],
-        "sheet.fold" => &[("points", Picks), ("fixed", Pick), ("body", Body)],
+        "sheet.fold" | "sheet.jog" => &[("points", Picks), ("fixed", Pick), ("body", Body)],
         "sheet.path_flange" => &[("edge", Pick), ("body", Body)],
         "sheet.perforate" | "sheet.tab" | "sheet.bead" => &[("body", Body)],
         "solid.cell_grid" => &[("anchor", Make), ("targets", Body), ("participants", Body)],
@@ -159,8 +159,10 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "appearance.assign" => &[("faces", Picks), ("bodies", Body), ("body", Body)],
         "solid.move" => &[("bodies", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
         // A combine's tools keep the names of further placements (`Drill (Hinge:2)`): each cuts
-        // where its own occurrence puts it, not at the component's first placement (#20040).
-        "solid.combine" => &[("target", Body)],
+        // where its own occurrence puts it, not at the component's first placement (#20040). So
+        // does its target: the combine itself makes that placement independent, which needs to
+        // know which placement it is, and takes the model's name for it otherwise.
+        "solid.combine" => &[],
         "solid.remove" | "solid.bounding_solid" | "material.assign" => &[("bodies", Body)],
         _ => &[],
     }
@@ -1588,6 +1590,16 @@ fn map_local_with_input(
     let mut m = Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false };
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
     let mut out: Map<String, Value> = obj.clone();
+    // A literal start in free space belongs to the active component. With a named body, leave
+    // the old pick in that body's frame when the position is actually on a placed face.
+    let free_hole_position = id == "solid.hole"
+        && (obj.get("from_position").and_then(Value::as_bool) == Some(true)
+            || (obj.get("direction").is_some_and(|v| !v.is_null())
+                && (obj.get("depth").is_some_and(|v| !v.is_null()) || obj.contains_key("to"))
+                && obj.get("position").is_some_and(|position| {
+                    position.as_array().is_some_and(|coordinates| coordinates.iter().any(Value::is_string))
+                        || (body.is_some() && crate::params::vec3(position).is_some_and(|p| frame_at(s, world, &m.f, p, None, None).is_none()))
+                })));
     if id == "solid.vertex_chamfer"
         && obj.get("body").is_none_or(Value::is_null)
         && let Some(verts) = obj.get("vertices").and_then(Value::as_array)
@@ -1655,6 +1667,13 @@ fn map_local_with_input(
                 continue;
             }
             let new = match kind {
+                Pick if free_hole_position && *k == "position" => {
+                    let local = m.make(v);
+                    if let Some(p) = crate::params::vec3(v) {
+                        remember(local.as_ref().and_then(vec3).unwrap_or(p), p, Vec::new());
+                    }
+                    local
+                }
                 Pick => m.pick(v, body.as_deref()),
                 Picks => m.picks(v, body.as_deref()),
                 ToolPicks => m.picks(v, obj.get("tool").and_then(|t| t.get("body")).and_then(Value::as_str)),

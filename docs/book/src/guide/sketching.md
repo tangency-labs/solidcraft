@@ -136,7 +136,9 @@ construction point is drawn as an open square and a Hole from the whole sketch l
 A Hole already made keeps its sites. Preferences › Sketch › *X switches selected points to construction* (on by default) controls this: off, points are left out and X with only points selected switches the drawing mode, as it always has. Modify tools include trim (T), extend, break,
 fillet, chamfer, offset (O), mirror, patterns, move/copy and scale. With trim on, click a
 piece to remove it, or press and drag a path across several pieces: the ones it crosses light up
-and all go when you let go, in one undo step (`sketch.trim.path`). Fillet also rounds a corner
+and all go when you let go, in one undo step (`sketch.trim.path`). Removing a whole curve
+that an offset of lines and arcs was made from releases that offset: the copy stays where it is, and
+keeps a distance dimension only to the source curves that remain. Fillet also rounds a corner
 where a conic or a non-periodic control-point spline meets a line, an arc, a conic or another
 such spline: the curve is cut back exactly to the
 tangent point and keeps its id. A spline keeps its degree and its knots past the cut. Such a
@@ -414,6 +416,11 @@ Extend finds intersections with exact ellipses, rational conics and spline spans
 original line or circular support and extends only beyond the selected endpoint; conflicting
 constraints or an ambiguous overlap leave the sketch unchanged.
 A line end that is only held on a curve (coincident to it) lets go of it, so the line itself is lengthened. An end that is fixed, or coincident with a point that no curve uses, also lets the line run on: the point stays where it was. If the end cannot be moved there (a dimension holds the line's length, say), it stays on the curve and a second line is added from it.
+An end that is the same point as another curve, or coincident with another curve's end,
+moves to the boundary when that point can move with it. When the point has to stay, the
+line takes a new end and the old point stays. When a dimension or another constraint on
+that line stops it from lengthening, Extend names that constraint and leaves the sketch
+unchanged.
 To extend two lines or arcs until they meet, hold Shift and click the first curve, then Shift-click the second: both grow to where they cross and are joined there, in one undo step.
 
 Closed convex chains of tangent lines and circular arcs support inward offsets that consume
@@ -505,6 +512,7 @@ point it lined up with, in the shape's undo step, unless the sketch already sets
 preference off, drawing lines up only with the previous point, one axis at a time.
 
 Enable **3D Sketch** in the Sketch Palette to draw lines, arcs, splines and points off the plane.
+An [equation curve](equation-curves.md) takes a third rule, **z(t)**, there too.
 
 A 3D sketch has two kinds of spline. **3D Spline** passes through every point you click.
 **3D Control Point Spline** starts on the first point you click and ends on the last; the points
@@ -635,11 +643,13 @@ To type values in a small window instead, set **Preferences › Sketch › Dimen
 **In a window**. The Dimension tool then places the text first: click what you want to
 measure, then where the text goes, and the window opens there (double-clicking a dimension
 opens it too). Its field takes the same numbers, units, expressions and parameter names as the
-box, and the sketch shows the value as you type. The arrows beside the field, Up and Down, and
-the mouse wheel over the field step a number by **Window steps** (1 mm and 1° unless you change
-them; Shift steps ten times as far, Alt a tenth), keeping the unit it is written in. The check
-(or Enter) applies the value as one undo step and the tool stays on for the next dimension; the
-cross (or Esc) drops this dimension only, and Esc with no window open puts the tool down.
+box, and the sketch shows the value as you type. Its field opens with the value selected, so the
+first key you type replaces it; click in the field to put the caret where you want it. The arrows
+beside the field, Up and Down, and the mouse wheel over the field step a number by **Window
+steps** (1 mm and 1° unless you change them; Shift steps ten times as far, Alt a tenth), keeping
+the unit it is written in. The check (or Enter) applies the value as one undo step and the tool
+stays on for the next dimension; the cross (or Esc) drops this dimension only, and Esc with no
+window open puts the tool down.
 
 To have shapes dimensioned as you draw them, turn on **Dimension new shapes** in Preferences ›
 Sketch (it is off by default). Each line, rectangle, circle, arc, slot, polygon or ellipse you draw
