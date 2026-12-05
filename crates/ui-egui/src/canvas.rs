@@ -35,6 +35,22 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         return Some((centre - n * n.dot(centre - cut.origin), Some(-n)));
     }
     let Some(first) = &item else { return stored_plane(d) };
+    // Move/Copy's triad sits on a picked 3D sketch curve too, at the middle of its box: such a
+    // curve is a wire, not one of the sketch's own curves (#26629).
+    if let (Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }), Sel::SketchCurve { id, sketch }) = (&d.kind, first)
+        && let Some(w) = st
+            .sketches
+            .iter()
+            .filter(|ss| sketch.is_none_or(|k| ss.feature == k))
+            .find_map(|ss| ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)))
+        && !w.pts.is_empty()
+    {
+        let mut bounds = solidcraft_engine::geom::Aabb3::EMPTY;
+        for &p in &w.pts {
+            bounds.add(p);
+        }
+        return Some((bounds.center(), None));
+    }
     let (at, normal) = match first {
         Sel::Profile { sketch, index } => {
             let ss = st.sketch(*sketch)?;
@@ -1081,7 +1097,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             look2,
             distance2,
         );
-        dragged2 = *distance2 != before || ui.ctx().is_being_dragged(egui::Id::unique("sc_manipulator2"));
+        dragged2 = *distance2 != before || crate::motion::primary_dragging(ui.ctx(), egui::Id::unique("sc_manipulator2"));
     }
     if let Some(tip) = tip2 {
         handles.push(arrow_grab(bs, tip));
@@ -1227,7 +1243,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             let id = egui::Id::unique("sc_slice_thickness");
             let area = egui::Rect::from_two_pos(a, b).expand(8.0);
             let on_handle = ui.input(|i| i.pointer.hover_pos()).is_some_and(crate::place_gizmo::drawn_at);
-            let r = ui.interact(if on_handle { egui::Rect::NOTHING } else { area }, id, egui::Sense::DRAG);
+            let r = crate::motion::handle(ui, if on_handle { egui::Rect::NOTHING } else { area }, id, egui::Sense::DRAG);
             if r.dragged()
                 && let Some(p) = r.interact_pointer_pos()
                 && let Some(v) = along(proj, p - side, centre, n)
@@ -1418,7 +1434,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // While an extrude's arrow is dragged, the flat faces it can stop at (#2398).
     let arrow_id = egui::Id::unique("sc_manipulator");
     let stops = match dir {
-        Some(n) if ui.ctx().is_being_dragged(arrow_id) => crate::extrude_face_snap::stops(app, d, base, n * sign),
+        Some(n) if crate::motion::primary_dragging(ui.ctx(), arrow_id) => crate::extrude_face_snap::stops(app, d, base, n * sign),
         _ => Vec::new(),
     };
     // With To Object picked the box holds To Offset, which is used, whatever All says: the
@@ -1525,7 +1541,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         settle_dragged_blend(ui.ctx(), &app.session.doc, left_by_drag, arrow_id, blend_cap, value);
     }
     // Drag ownership also matters within a snap interval, where the text stays identical.
-    let dragged1 = two_distances && ui.ctx().is_being_dragged(arrow_id);
+    let dragged1 = two_distances && crate::motion::primary_dragging(ui.ctx(), arrow_id);
     // A primary drag may have replaced a previously active Distance 2. Select the primary
     // text now, rather than focusing the old secondary text until the following frame.
     if two_distances && (dragged1 || *value != before) {
@@ -1794,8 +1810,7 @@ fn box_grip(ui: &mut egui::Ui, area: egui::Id) {
     let shown = ctx.memory(|m| m.area_rect(area));
     // Registered before the label and field, so the field keeps its own presses. Inset: the box
     // is placed edge to edge with a handle's reach (#6608), and that edge is the handle's.
-    let grip = ui
-        .interact(shown.map_or(egui::Rect::NOTHING, |r| r.shrink(2.0)), area.with("grip"), egui::Sense::drag())
+    let grip = crate::motion::handle(ui, shown.map_or(egui::Rect::NOTHING, |r| r.shrink(2.0)), area.with("grip"), egui::Sense::drag())
         .on_hover_cursor(egui::CursorIcon::Grab);
     // By where the pointer is, not by each frame's motion: the box moves a frame after it.
     let pointer = grip.interact_pointer_pos();
@@ -2402,7 +2417,7 @@ fn settle_dragged_blend(
     cap: Option<f64>,
     value: &mut String,
 ) {
-    if ctx.is_being_dragged(arrow) {
+    if crate::motion::primary_dragging(ctx, arrow) {
         ctx.data_mut(|d| d.insert_temp(left, value.clone()));
         return;
     }
@@ -2461,7 +2476,8 @@ fn drag_arrow_to(
     let press_on_stem = ui
         .input(|i| i.pointer.press_origin())
         .is_some_and(|p| !crate::place_gizmo::drawn_at(p) && !at_tip.contains(p) && to_segment(p, start(tail, ts), ts) <= ARROW_STEM_REACH);
-    let r = take_press(ui, ui.interact(area, id, egui::Sense::DRAG), on_stem.is_some() && press_on_stem);
+    // Taken presses are the primary button's; what egui reads back for them is filtered again.
+    let r = crate::motion::primary_only(take_press(ui, crate::motion::handle(ui, area, id, egui::Sense::DRAG), on_stem.is_some() && press_on_stem));
     let double = r.contains_pointer() && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
     // How far along the arrow the press was short of its end: the drag keeps that gap.
     let grab = id.with("stem grab");
@@ -2687,7 +2703,8 @@ fn radius_spline_handles(
         for (k, (u, ts)) in g.iter().zip(&tips).enumerate() {
             let Some(ts) = *ts else { continue };
             crate::scenario::publish_handle(&if i == 0 { format!("fillet_r{k}") } else { format!("fillet_e{i}_r{k}") }, ts);
-            let r = ui.interact(
+            let r = crate::motion::handle(
+                ui,
                 egui::Rect::from_center_size(ts, vec2(16.0, 16.0)),
                 egui::Id::unique(("sc_fillet_r", i, k)),
                 egui::Sense::click_and_drag(),
@@ -2842,7 +2859,7 @@ impl MeasureLabels {
 /// Label `i`, drawn at `rect`, follows a drag of the pointer; a double-click puts it back.
 fn drag_label(ui: &mut egui::Ui, labels: &mut MeasureLabels, i: usize, rect: egui::Rect) {
     labels.set_drawn(i, rect);
-    let r = ui.interact(rect, egui::Id::unique(("sc_measure_label", i)), egui::Sense::click_and_drag());
+    let r = crate::motion::handle(ui, rect, egui::Id::unique(("sc_measure_label", i)), egui::Sense::click_and_drag());
     if r.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     } else if r.hovered() {
@@ -3198,7 +3215,7 @@ fn taper_handle(
     let l = span.len();
     let end = foot + span + e * (l * angle.tan().clamp(-10.0, 10.0));
     let (Some(fs), Some(es)) = (proj.to_screen(foot), proj.to_screen(end)) else { return };
-    let r = ui.interact(egui::Rect::from_center_size(es, vec2(16.0, 16.0)), egui::Id::unique("sc_taper"), egui::Sense::DRAG);
+    let r = crate::motion::handle(ui, egui::Rect::from_center_size(es, vec2(16.0, 16.0)), egui::Id::unique("sc_taper"), egui::Sense::DRAG);
     handles.push(r.rect);
     crate::scenario::publish_handle("taper", es);
     let hot = r.hovered() || r.dragged();
@@ -3645,7 +3662,8 @@ fn rotation_handle(
 ) -> Option<Pos2> {
     let end = proj.to_screen(centre + (e1 * boundary.cos() + e2 * boundary.sin()) * radius)?;
     crate::scenario::publish_handle(name, end);
-    let response = ui.interact(egui::Rect::from_center_size(end, vec2(20.0, 20.0)), egui::Id::unique(("sc_rotator", name)), egui::Sense::DRAG);
+    let response =
+        crate::motion::handle(ui, egui::Rect::from_center_size(end, vec2(20.0, 20.0)), egui::Id::unique(("sc_rotator", name)), egui::Sense::DRAG);
     let hot = response.hovered() || response.dragged();
     let color = if hot { Tokens::get().accent } else { Tokens::get().manipulator };
     painter.circle(end, if hot { 7.0 } else { 5.5 }, color, Stroke::new(1.5, Color32::WHITE));
