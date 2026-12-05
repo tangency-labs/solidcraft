@@ -569,7 +569,7 @@ impl<'a, O: SolutionObject> LocalSolver<'a, O> {
         // for a real vertex that cast is invalid. Validate the selected object class
         // instead of reinterpreting memory or silently correcting the operand.
         let curve_object = vertex;
-        if curve_object.kind() != crate::geom::solution_array::ObjectKind::Curve {
+        if curve_object.kind() != ObjectKind::Curve {
             return Err(SolidError::invalid_input(
                 OP_EV,
                 "upstream selects a vertex as a curve",
