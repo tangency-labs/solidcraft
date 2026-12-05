@@ -928,7 +928,7 @@ pub(super) fn alone_scene(paper: &crate::drawing_dimension_paper::OnPaper, centr
 /// made. What a Dimension tool previews while the dimension follows the pointer.
 pub fn preview_scene(s: &Session, params: &Value) -> Result<Scene> {
     let request: AddParams = crate::schema::read(ADD, params)?;
-    let mut copy = s.scratch();
+    let mut copy = s.scratch_for_preview();
     let reply = added(&mut copy, request)?;
     let id = reply["dimension"].as_str().and_then(ids::decode).ok_or_else(|| bad(ADD, "the dimension wasn't added"))?;
     let d = copy.drawing(ADD)?.clone();

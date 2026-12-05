@@ -421,6 +421,40 @@ fn beads_meeting_at_a_vertex_are_one_body_and_the_part_left() {
     assert_eq!(part.to_smb(false).unwrap(), before, "the part changed");
 }
 
+/// Two flat beads round the outside corner at a block's foot on a plate (T31, Q03): wrapped
+/// round it by default, mitred to a sharp point when asked; each the beads along the block's
+/// 20 mm sides and, at the corner, the section turned a quarter (Pappus) or carried past it
+/// to the plane halfway between the sides (`L^3 / 6` per bead). The part is left as it was.
+#[test]
+fn beads_round_an_outside_corner_wrap_by_default_and_mitre_when_asked() {
+    use solidcore_ops::bead::{beads_with, OutsideCorner};
+    let plate = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]).unwrap();
+    let block = make_box([40.0, 40.0, 10.0], [20.0, 20.0, 20.0]).unwrap();
+    let part = union_all(vec![plate, block]).unwrap();
+    let before = part.to_smb(false).unwrap();
+    let joints = [
+        joint(0, edge_at(&part, [50.0, 40.0, 10.0]), [LEG, LEG]),
+        joint(0, edge_at(&part, [40.0, 50.0, 10.0]), [LEG, LEG]),
+    ];
+    let along = 2.0 * LEG * LEG / 2.0 * 20.0;
+    let wrapped = along + LEG * LEG / 2.0 * (LEG / 3.0) * std::f64::consts::FRAC_PI_2;
+    let mitred = along + LEG * LEG * LEG / 3.0;
+    for (got, want) in [
+        (beads(&[&part], &joints, 0.0), wrapped),
+        (
+            beads_with(&[&part], &joints, 0.0, OutsideCorner::Mitre),
+            mitred,
+        ),
+    ] {
+        let got = got.unwrap();
+        assert_eq!(got.len(), 1);
+        got[0].check_solid().unwrap();
+        let v = got[0].volume(1e-12).unwrap();
+        assert!(close(v, want), "{v} {want}");
+    }
+    assert_eq!(part.to_smb(false).unwrap(), before, "the part changed");
+}
+
 #[test]
 fn bad_arguments_are_refused() {
     let t = tee(0.0);
@@ -817,6 +851,108 @@ fn a_weld_between_two_parts_turned_and_read_back_is_the_weld_in_place() {
         [End::Square; 2],
     );
     assert!(matches!(past, Err(Error::Argument)), "{past:?}");
+}
+
+/// Q286 with the parts moved (T216): two webs, separate parts, stand on a base and meet in a
+/// square inside corner at the origin, the first's side along x and the second's along y. One weld
+/// lays a bead along each web's foot, from the corner over the spans 0..0.5 and 0.6..1 of its 40,
+/// so both spans reach the corner: it is joined square, as without spans, and the tapered and
+/// rounded ends go on the free ends only. Square, the body is the two triangles along their 36 less
+/// the corner's overlap `L^3 / 3`; shaped, it is less than that and the same in place and with all
+/// three parts turned by 37 degrees about (1, 2, 3) and moved, each read back from its record. No
+/// part changes.
+#[test]
+fn spans_reaching_a_corner_between_parts_turned_and_moved_are_the_weld_in_place() {
+    let none = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let about_123 = [
+        [0.8130186879010576, 0.5112918471750422, -0.2785341274170473],
+        [-0.45375913575998295, 0.856168221462352, 0.24714089761175967],
+        [0.36483319453963614, -0.07454276336658207, 0.928084110731176],
+    ];
+    let square = LEG * LEG / 2.0 * 2.0 * 36.0 - LEG * LEG * LEG / 3.0;
+    let spans = [[0.0, 0.5], [0.6, 1.0]];
+    for end in [End::Square, End::Taper, End::Round] {
+        let mut in_place = None;
+        for (name, a, shift) in [
+            ("in place", none, [0.0; 3]),
+            ("(1, 2, 3)", about_123, [10.0, -20.0, 5.0]),
+        ] {
+            let moved = |b: Body| {
+                let row = |i: usize| [a[i][0], a[i][1], a[i][2], 0.0];
+                b.transform(&[row(0), row(1), row(2), [shift[0], shift[1], shift[2], 1.0]])
+                    .unwrap();
+                let (record, _) = b.to_record().unwrap();
+                Body::from_record(&record, false).unwrap().0
+            };
+            let at = |p: [f64; 3]| -> [f64; 3] {
+                std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j])
+            };
+            let first = moved(make_box([-10.0, -10.0, 0.0], [50.0, 10.0, 30.0]).unwrap());
+            let second = moved(make_box([-10.0, 0.0, 0.0], [10.0, 40.0, 30.0]).unwrap());
+            let base = moved(make_box([-20.0, -20.0, -10.0], [80.0, 80.0, 10.0]).unwrap());
+            let before = [
+                first.to_smb(false).unwrap(),
+                second.to_smb(false).unwrap(),
+                base.to_smb(false).unwrap(),
+            ];
+            let (side_x, first_order) = record_face_at(&first, at([20.0, 0.0, 15.0]));
+            let (side_y, second_order) = record_face_at(&second, at([0.0, 20.0, 15.0]));
+            let (top, base_order) = record_face_at(&base, at([30.0, 30.0, 0.0]));
+            let parts = [
+                (&first, &first_order),
+                (&second, &second_order),
+                (&base, &base_order),
+            ];
+            let foot = |part: usize, side: usize, to: [f64; 3]| {
+                Placed::Between(Between {
+                    parts: [part, 2],
+                    faces: [side, top],
+                    line: [at([0.0; 3]), at(to)],
+                    size: Size::Legs([LEG, LEG]),
+                })
+            };
+            let bead = weld_among(
+                &parts,
+                &[
+                    foot(0, side_x, [40.0, 0.0, 0.0]),
+                    foot(1, side_y, [0.0, 40.0, 0.0]),
+                ],
+                0.0,
+                &spans,
+                [end; 2],
+            )
+            .unwrap_or_else(|e| panic!("{end:?} {name}: {e:?}"));
+            bead.check_solid().unwrap();
+            let v = bead.volume(1e-12).unwrap();
+            println!("{end:?} {name}: volume {v}");
+            if end == End::Square {
+                assert!((v - square).abs() <= 1e-5, "{end:?} {name}: {v} {square}");
+            } else {
+                assert!(v < square, "{end:?} {name}: {v} {square}");
+            }
+            match in_place {
+                None => in_place = Some(v),
+                Some(w) => assert!((v - w).abs() <= 1e-5, "{end:?} {name}: {v} {w}"),
+            }
+            // the corner is the beads' (square there), and it went with the parts
+            let near = [at([1.0, 1.0, 1.0]), at([10.0, 10.0, 10.0])];
+            let got = bead.classify_points(&near).unwrap();
+            assert_eq!(
+                got.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+                [PointClass::Inside, PointClass::Outside],
+                "{end:?} {name}"
+            );
+            assert_eq!(
+                [
+                    first.to_smb(false).unwrap(),
+                    second.to_smb(false).unwrap(),
+                    base.to_smb(false).unwrap()
+                ],
+                before,
+                "{end:?} {name}: a part changed"
+            );
+        }
+    }
 }
 
 /// A joint between two parts found from the parts ([`Meet`], T289): a rod of radius 15 standing on
