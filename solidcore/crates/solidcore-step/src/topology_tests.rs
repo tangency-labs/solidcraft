@@ -3220,6 +3220,104 @@ fn a_void_of_no_volume_is_left_out() {
     assert!(s.notes.iter().any(|n| n.starts_with("1 voids of no volume left out")), "{:?}", s.notes);
 }
 
+fn tetrahedron_with_doubled_voids(triangles: &[([usize; 3], V)]) -> Solid {
+    let mut w = W::default();
+    let points = [
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [0.0, 10.0, 10.0],
+        [0.0, 0.0, 20.0],
+        [1.0, 1.0, 0.0],
+        [4.0, 1.0, 0.0],
+        [1.0, 5.0, 0.0],
+        [1.0, 1.0, 11.0],
+        [2.0, 1.0, 11.0],
+        [1.0, 2.0, 11.0],
+        [4.0, 6.0, 10.0],
+        [6.0, 4.0, 10.0],
+        [5.0, 6.0, 0.0],
+        [8.0, 6.0, 14.0],
+    ];
+    let ids = points.map(|p| w.pt(p));
+    let triangle = |w: &mut W, [a, b, c]: [usize; 3], normal: V| {
+        let loop_id = w.add(format!("POLY_LOOP('',({}))", list(&[ids[a], ids[b], ids[c]])));
+        let bound = w.add(format!("FACE_OUTER_BOUND('',#{loop_id},.T.)"));
+        let plane = w.plane(points[a], normal, sub3(points[b], points[a]));
+        w.add(format!("FACE_SURFACE('',(#{bound}),#{plane},.T.)"))
+    };
+    let outer = [
+        triangle(&mut w, [0, 2, 1], [0.0, 0.0, -1.0]),
+        triangle(&mut w, [0, 1, 3], [0.0, -1.0, 0.0]),
+        triangle(&mut w, [0, 3, 2], [-1.0, 0.0, 0.0]),
+        triangle(&mut w, [1, 2, 3], [1.0, 1.0, 1.0]),
+    ];
+    let voids: Vec<_> = triangles
+        .iter()
+        .map(|&([a, b, c], normal)| {
+            let faces = [triangle(&mut w, [a, b, c], normal), triangle(&mut w, [a, c, b], normal.map(|n| -n))];
+            let shell = closed_shell(&mut w, &faces);
+            w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)"))
+        })
+        .collect();
+    let outer = closed_shell(&mut w, &outer);
+    let file = w.add(format!("BREP_WITH_VOIDS('',#{outer},({}))", list(&voids)));
+    one_solid(&w.file(&[file]))
+}
+
+fn assert_recovered_facet_area(part: &Solid, added_area: f64) {
+    let measured: f64 = part
+        .brep
+        .faces
+        .iter()
+        .map(|face| {
+            let [Loop::Edges { edges }] = face.loops.as_slice() else { panic!("expected one face loop") };
+            let [first, second, third] = edges.as_slice() else { panic!("expected a triangle") };
+            let [a, b, c] = [first, second, third].map(|edge_use| {
+                let edge = &part.brep.edges[edge_use.edge as usize];
+                part.brep.vertices[edge.vertices[usize::from(!edge_use.forward)] as usize].point
+            });
+            0.5 * len3(crate::geom::cross(sub3(b, a), sub3(c, a)))
+        })
+        .sum();
+    // Three right triangles with 10 mm legs and an equilateral triangle with 10√2 mm sides.
+    let expected = 150.0 + 50.0 * 3.0_f64.sqrt() + added_area;
+    assert!((measured - expected).abs() < 1e-10, "area {measured}, expected {expected}");
+}
+
+/// A triangulated STEP can label faces below its outer shell as a doubled void. They cannot
+/// bound a cavity. The four faces of the upper tetrahedron and the lower triangle are visible.
+#[test]
+fn an_exterior_doubled_void_keeps_its_facets_as_surfaces() {
+    let part = tetrahedron_with_doubled_voids(&[([4, 5, 6], [0.0, 0.0, 1.0])]);
+    let min_z = part.brep.vertices.iter().map(|v| v.point[2]).fold(f64::INFINITY, f64::min);
+    assert_eq!(min_z, 0.0, "the exterior triangle is at z=0");
+    assert!(part.sheet, "the facets are open surfaces");
+    assert_eq!(counts(&part.brep), [1, 5, 5, 15, 15]);
+    assert_recovered_facet_area(&part, 6.0);
+}
+
+/// A separate flat shell entirely inside the tetrahedron should still be dropped.
+#[test]
+fn an_exterior_doubled_void_does_not_recover_an_unrelated_interior_void() {
+    let part = tetrahedron_with_doubled_voids(&[([4, 5, 6], [0.0, 0.0, 1.0]), ([7, 8, 9], [0.0, 0.0, 1.0])]);
+    assert!(part.sheet);
+    assert_eq!(counts(&part.brep), [1, 5, 5, 15, 15], "only the exterior shell adds a face");
+    assert!(part.brep.vertices.iter().any(|v| v.point[2] == 0.0), "the exterior triangle is visible");
+    assert!(part.brep.vertices.iter().all(|v| v.point[2] != 11.0), "the interior triangle stays omitted");
+    assert_recovered_facet_area(&part, 6.0);
+}
+
+/// The triangle within the outer bounds continues the exterior sheet along their shared edge.
+#[test]
+fn an_exterior_doubled_void_keeps_an_edge_connected_shell_within_the_outer_bounds() {
+    let part = tetrahedron_with_doubled_voids(&[([10, 11, 13], [-8.0, -8.0, 8.0]), ([7, 8, 9], [0.0, 0.0, 1.0]), ([10, 11, 12], [20.0, 20.0, 2.0])]);
+    assert!(part.sheet);
+    assert_eq!(counts(&part.brep), [1, 6, 6, 18, 18]);
+    assert!(part.brep.vertices.iter().any(|v| v.point == [8.0, 6.0, 14.0]), "the connected triangle is visible");
+    assert!(part.brep.vertices.iter().all(|v| v.point[2] != 11.0), "the interior triangle stays omitted");
+    assert_recovered_facet_area(&part, 201.0_f64.sqrt() + 4.0 * 3.0_f64.sqrt());
+}
+
 #[test]
 fn a_solid_with_a_void() {
     let mut w = W::default();
@@ -8078,4 +8176,207 @@ fn a_shell_with_a_net_past_4096_controls_is_oriented_within_a_work_budget() {
     let small = one_solid(&spline_lid_block(1_000));
     assert!(!crate::kernel::sign_cells_estimate(&small.brep, 0).0);
     assert_eq!(crate::kernel::shell_volume_positive(&small.brep, 0), Ok(true));
+}
+
+/// A 40 × 30 × 10 mm block with a pocket `depth` deep over x 10..30, y 10..20, its corners
+/// rounded at `round` (0 for sharp), written as some writers write a step they find too shallow
+/// to matter: the pocket's side walls left out, its floor (the plane z = 10 − depth) bounded by
+/// the edges of the top's hole themselves, which lie in z = 10.
+fn pocket_without_walls(depth: f64, round: f64) -> p21::Exchange {
+    let mut w = W::default();
+    let (x0, x1, y0, y1, h) = (10.0, 30.0, 10.0, 20.0, 10.0);
+    // The rim, counter-clockwise about +z: four lines, and between them the corners' quarter arcs.
+    let corners = [
+        ([x1 - round, y0 + round], -FRAC_PI_2),
+        ([x1 - round, y1 - round], 0.0),
+        ([x0 + round, y1 - round], FRAC_PI_2),
+        ([x0 + round, y0 + round], PI),
+    ];
+    let at = |c: [f64; 2], a: f64| [c[0] + round * det::cos(a), c[1] + round * det::sin(a), h];
+    let mut points = Vec::new();
+    for (c, a) in corners {
+        points.push(at(c, a));
+        if round > 0.0 {
+            points.push(at(c, a + FRAC_PI_2));
+        }
+    }
+    let vs: Vec<(u64, V)> = points.iter().map(|&p| (w.vertex(p), p)).collect();
+    let n = vs.len();
+    let mut rim = Vec::new();
+    for k in 0..n {
+        let (a, b) = (vs[k], vs[(k + 1) % n]);
+        let e = if round > 0.0 && k % 2 == 0 {
+            let (c, _) = corners[k / 2];
+            let circle = w.circle([c[0], c[1], h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], round);
+            w.add(format!("EDGE_CURVE('',#{},#{},#{circle},.T.)", a.0, b.0))
+        } else {
+            w.line_edge(a, b, true, 1.0)
+        };
+        rim.push(e);
+    }
+    let mut faces = box_faces(&mut w, [0.0; 3], [40.0, 30.0, h], BoxStyle::default(), &mut |w, sign| {
+        if sign < 0.0 {
+            return Vec::new();
+        }
+        let oes: Vec<u64> = rim.iter().rev().map(|&e| w.oe(e, false)).collect();
+        vec![w.bound(&oes, false, true)]
+    });
+    let oes: Vec<u64> = rim.iter().map(|&e| w.oe(e, true)).collect();
+    let bound = w.bound(&oes, true, true);
+    let floor = w.plane([x0, y0, h - depth], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    faces.push(w.face(&[bound], floor, true));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('pocket',#{shell})"));
+    w.file_with_uncertainty(&[solid], 1e-5)
+}
+
+/// A rod of radius 10 about z from z = 0 to 30 with a flat `depth` deep cut in it from z = 10 to
+/// 20 (the plane x = depth − 10), its two end walls (each a circular segment in z = 10 and
+/// z = 20) left out: the flat is bounded by the rod's lines along it and by the rod's own arcs
+/// at its ends, which lie up to `depth` off it.
+fn flat_without_end_walls(depth: f64) -> p21::Exchange {
+    let mut w = W::default();
+    let (r, l) = (10.0, 30.0);
+    let (x, c) = (r - depth, (r * r - (r - depth) * (r - depth)).sqrt());
+    let circle = |w: &mut W, z: f64| w.circle([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+    // The rims, each one closed edge from (r, 0) round counter-clockwise about +z.
+    let rims: Vec<u64> = [0.0, l]
+        .into_iter()
+        .map(|z| {
+            let v = w.vertex([r, 0.0, z]);
+            let k = circle(&mut w, z);
+            w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
+        })
+        .collect();
+    // The window, about the angle π: A (y c, z 10), B (c, 20), C (−c, 20), D (−c, 10).
+    let corner = |y: f64, z: f64| [-x, y, z];
+    let [a, b, cc, d] = [corner(c, 10.0), corner(c, 20.0), corner(-c, 20.0), corner(-c, 10.0)].map(|p| (w.vertex(p), p));
+    let ab = w.line_edge(a, b, true, 1.0);
+    let cd = w.line_edge(cc, d, true, 1.0);
+    let k20 = circle(&mut w, 20.0);
+    let bc = w.add(format!("EDGE_CURVE('',#{},#{},#{k20},.T.)", b.0, cc.0));
+    let k10 = circle(&mut w, 10.0);
+    let ad = w.add(format!("EDGE_CURVE('',#{},#{},#{k10},.T.)", a.0, d.0));
+    let mut faces = Vec::new();
+    for (k, z) in [0.0, l].into_iter().enumerate() {
+        let plane = w.plane([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let oe = w.oe(rims[k], k == 1);
+        let bound = w.bound(&[oe], true, true);
+        faces.push(w.face(&[bound], plane, k == 1));
+    }
+    let rod = {
+        let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(r)))
+    };
+    let (bottom, top) = (w.oe(rims[0], true), w.oe(rims[1], false));
+    let window = [w.oe(ab, true), w.oe(bc, true), w.oe(cd, true), w.oe(ad, false)];
+    let bounds = [w.bound(&[bottom], true, true), w.bound(&[top], false, true), w.bound(&window, false, true)];
+    faces.push(w.face(&bounds, rod, true));
+    let flat = w.plane([-x, 0.0, 15.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+    let around = [w.oe(ab, false), w.oe(ad, true), w.oe(cd, false), w.oe(bc, false)];
+    let bound = w.bound(&around, true, true);
+    faces.push(w.face(&[bound], flat, true));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('flat',#{shell})"));
+    w.file_with_uncertainty(&[solid], 1e-5)
+}
+
+/// A shallow step whose walls the file leaves out, its floor bounded by the edges of the face
+/// above it 0.5 mm or more off the floor, past any tolerance (3 × 0.5 > 1 mm): the floor was left
+/// out and the solid came in open. The walls are built again along the floor's normal, so the
+/// solid is closed with exact geometry and passes the check; its volume is the formula's, by the
+/// divergence theorem V = ∮ z n_z dA (the walls are vertical: they add nothing whether written or
+/// not): 40 · 30 · 10 − depth · A, A the pocket's area, 20 · 10 − (4 − π) round² with its
+/// corners rounded. The 0.1 mm pocket, covered by its edges' tolerances, is read as before (no
+/// walls, its floor's edges given 0.15 mm tolerances, which SMLib's check still names).
+#[test]
+fn a_pocket_whose_side_walls_the_file_leaves_out_gets_them_back() {
+    for (depth, round, walls) in [(0.5, 0.0, 4), (2.0, 0.0, 4), (0.5, 2.0, 8), (1.0, 3.0, 8), (0.1, 0.0, 0)] {
+        let case = format!("depth {depth}, corners {round}");
+        let s = one_solid(&pocket_without_walls(depth, round));
+        assert!(!s.sheet, "{case}: {:?}", s.notes);
+        let rim = if round > 0.0 { 8 } else { 4 };
+        assert_eq!(s.brep.faces.len(), 7 + walls, "{case}: {:?}", s.notes);
+        let built = s.notes.iter().any(|n| n.starts_with(&format!("{walls} walls of steps")));
+        assert_eq!(built, walls > 0, "{case}: {:?}", s.notes);
+        let (volume, check) = volume_and_check(&s);
+        let expected = 40.0 * 30.0 * 10.0 - depth * (200.0 - (4.0 - PI) * round * round);
+        assert!((volume - expected).abs() <= 1e-6 * expected, "{case}: {volume} for {expected}");
+        if walls > 0 {
+            assert!(check.is_valid(), "{case}: {check}");
+            // Every edge lies on both its faces: the walls take no raised tolerance.
+            assert!(s.brep.edges.iter().all(|e| e.tolerance < 1e-3), "{case}: {:?}", s.notes);
+            assert_eq!(s.brep.edges.len(), 12 + 3 * rim, "{case}");
+        }
+    }
+}
+
+/// A flat cut 0.5 mm deep in a rod of radius 10, its two end walls (circular segments) left out
+/// so the flat is bounded by the rod's arcs, which lie up to 0.5 mm off it: the flat was left out
+/// and the rod came in open. Each end wall is built again in the arc's own plane, between the arc
+/// and its chord on the flat. Volume: the rod, π r² 30, less the flat's 10 mm of circular segment
+/// of height d, r² acos((r − d) / r) − (r − d) √(2 r d − d²).
+#[test]
+fn a_flat_on_a_rod_whose_end_walls_the_file_leaves_out_gets_them_back() {
+    for depth in [0.5, 1.5] {
+        let s = one_solid(&flat_without_end_walls(depth));
+        assert!(!s.sheet, "{depth}: {:?}", s.notes);
+        assert_eq!(s.brep.faces.len(), 6, "{depth}: {:?}", s.notes);
+        assert!(s.notes.iter().any(|n| n.starts_with("2 walls of steps")), "{depth}: {:?}", s.notes);
+        let (volume, check) = volume_and_check(&s);
+        let r: f64 = 10.0;
+        let segment = r * r * det::acos((r - depth) / r) - (r - depth) * (2.0 * r * depth - depth * depth).sqrt();
+        let expected = PI * r * r * 30.0 - 10.0 * segment;
+        assert!((volume - expected).abs() <= 1e-6 * expected, "{depth}: {volume} for {expected}");
+        assert!(check.is_valid(), "{depth}: {check}");
+    }
+}
+
+/// A step deeper than the walls built again (5 mm at most) is no wall left out: its floor
+/// keeps the refusal, and the solid comes in open as before.
+#[test]
+fn a_floor_further_off_than_a_shallow_step_keeps_its_refusal() {
+    let r = read_solids(&pocket_without_walls(6.0, 0.0));
+    let refused = r.failures.iter().any(|f| f.message.contains("off the face's surface")) || r.solids.iter().any(|s| s.sheet);
+    assert!(refused, "{:?} {:?}", r.failures, r.solids.iter().map(|s| &s.notes).collect::<Vec<_>>());
+}
+
+/// The block of [`pocket_without_walls`] with a round pocket of radius 5 about (20, 15), `depth`
+/// deep, its wall left out: the floor's one edge is the top's closed circle.
+fn round_pocket_without_wall(depth: f64) -> p21::Exchange {
+    let mut w = W::default();
+    let h = 10.0;
+    let v = w.vertex([25.0, 15.0, h]);
+    let circle = w.circle([20.0, 15.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 5.0);
+    let rim = w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"));
+    let mut faces = box_faces(&mut w, [0.0; 3], [40.0, 30.0, h], BoxStyle::default(), &mut |w, sign| {
+        if sign < 0.0 {
+            return Vec::new();
+        }
+        let oe = w.oe(rim, false);
+        vec![w.bound(&[oe], false, true)]
+    });
+    let oe = w.oe(rim, true);
+    let bound = w.bound(&[oe], true, true);
+    let floor = w.plane([20.0, 15.0, h - depth], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    faces.push(w.face(&[bound], floor, true));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('round pocket',#{shell})"));
+    w.file_with_uncertainty(&[solid], 1e-5)
+}
+
+/// A round pocket whose wall the file leaves out gets it back as a band of the cylinder about
+/// the floor's normal through its rim: one closed solid of 8 faces, 40 · 30 · 10 − depth · 25 π.
+#[test]
+fn a_round_pocket_whose_wall_the_file_leaves_out_gets_it_back() {
+    for depth in [0.5, 3.0] {
+        let s = one_solid(&round_pocket_without_wall(depth));
+        assert!(!s.sheet, "{depth}: {:?}", s.notes);
+        assert_eq!(s.brep.faces.len(), 8, "{depth}: {:?}", s.notes);
+        assert!(s.notes.iter().any(|n| n.starts_with("1 walls of steps")), "{depth}: {:?}", s.notes);
+        let (volume, check) = volume_and_check(&s);
+        let expected = 12000.0 - depth * 25.0 * PI;
+        assert!((volume - expected).abs() <= 1e-6 * expected, "{depth}: {volume} for {expected}");
+        assert!(check.is_valid(), "{depth}: {check}");
+    }
 }
