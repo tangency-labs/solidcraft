@@ -716,14 +716,15 @@ fn a_side_view_copied_alone_is_a_base_view_looking_the_way_it_did() {
         visual_style: Some(VisualStyle::VisibleHidden),
         reference_style: Some(VisualStyle::Visible),
         reference_hides_model: Some(false),
-        tangent_edges: Some(Default::default()),
         ..ViewOverrides::default()
     };
     assert_eq!(made.settings, own);
     // A group its chain gave it is its own; one its sheet or drawing gave it, its new sheet gives.
-    edit_view(&mut s, front, json!({"line_group": "0.7"}));
+    // Tangent edges the same: its chain's choice is its own, else the drawing's choice reaches it.
+    edit_view(&mut s, front, json!({"line_group": "0.7", "tangent_edges": "show"}));
     let chained = copy(&mut s, right);
     assert_eq!(saved(&s, chained).settings.line_group, Some(LineGroup::Mm0_7));
+    assert_eq!(saved(&s, chained).settings.tangent_edges, Some(TangentEdges::Show));
     let of_top = copy(&mut s, top);
     let d = s.drawing("test").unwrap().clone();
     let ViewKind::Base { view: ViewDirection::Looking(_), .. } = saved(&s, of_top).kind else { panic!("the right view's top view is no named view") };
@@ -733,6 +734,23 @@ fn a_side_view_copied_alone_is_a_base_view_looking_the_way_it_did() {
     }
     edit_view(&mut s, front, json!({"visual_style": "visible", "scale": "1:10"}));
     assert_eq!(saved(&s, of_right).settings, own, "the copy follows nothing");
+}
+
+/// A side view copied alone doesn't pin the drawing's tangent edges choice: the copy follows the
+/// drawing after, as the views it came from do.
+#[test]
+fn a_side_view_copied_alone_follows_the_drawings_tangent_edges() {
+    let (mut s, [_, right, _]) = three_views();
+    let edges = |s: &mut Session, view: u64| {
+        let setting = run(s, "drawing.view.inspect", json!({"view": ids::encode(view)}))["settings"]["tangent_edges"].clone();
+        (setting["value"].clone(), setting["from"].clone())
+    };
+    run(&mut s, "drawing.set", json!({"tangent_edges": "show"}));
+    let copy = listed(&to_sheet(&mut s, COPY, json!({"view": ids::encode(right), "sheet": "Sheet 1"})))[0];
+    assert_eq!(saved(&s, copy).settings.tangent_edges, None, "not pinned");
+    assert_eq!(edges(&mut s, copy), (json!("show"), json!("drawing")));
+    run(&mut s, "drawing.set", json!({"tangent_edges": "hide"}));
+    assert_eq!(edges(&mut s, copy), (json!("hide"), json!("drawing")));
 }
 
 /// `cmd` makes a view as `p` says, in one undo step: its reply, which matches its schema, and the
