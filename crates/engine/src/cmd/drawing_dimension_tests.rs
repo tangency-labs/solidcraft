@@ -3928,6 +3928,7 @@ fn iso_dimensions_use_a_decimal_comma() {
     let dimension = run(&mut s, ADD, json!({"view": view["view"], "kind": {"overall": {"body": "Box"}}}));
     reads(&dimension, 22.5, "22,50");
     let scene = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
-    let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["object"] == dimension["dimension"]).unwrap();
+    let id = ids::decode(dimension["dimension"].as_str().unwrap()).unwrap();
+    let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["object"] == id).unwrap();
     assert!(group["items"].as_array().unwrap().iter().any(|item| item["text"] == "22,50"), "{group}");
 }
