@@ -2287,6 +2287,72 @@ fn a_side_that_cannot_be_decided_reads_unknown_not_on() {
 }
 
 #[test]
+fn a_facet_snapped_into_a_line_adds_nothing() {
+    // CodeRabbit's case: the facet (1e-90, 0, 0), (4e-90, 1, 0), (2e-90, 2, 0) is a line once
+    // its x is snapped to 0. A point on that line, in the facet's plane, is on no area of it: it
+    // reads 0 there, not Unknown, so a probe there is still read.
+    let points: Vec<V3> = [[1e-90, 0.0, 0.0], [4e-90, 1.0, 0.0], [2e-90, 2.0, 0.0]]
+        .into_iter()
+        .map(snap)
+        .collect();
+    assert!(matches!(
+        winding(&points, &[[0, 1, 2]], [0.0, 0.5, 0.0], &mut 0, NEVER),
+        Ok(Reading::Number(w)) if w == 0.0
+    ));
+}
+
+#[test]
+fn a_shell_given_inward_in_the_notch_of_a_concave_one_is_turned_out() {
+    // CodeRabbit's case: an L-shaped prism (10 × 10 × 10 mm, a 6 × 6 mm notch) looking out, and
+    // a unit tetrahedron in the notch, within the prism's bounds but outside its material,
+    // given looking in. Its probes read 0 against the prism: it lies inside no shell, so it is
+    // turned out, whatever way it was given.
+    let outline = [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 4.0],
+        [4.0, 4.0],
+        [4.0, 10.0],
+        [0.0, 10.0],
+    ];
+    let mut points: Vec<V3> = outline.iter().map(|p| [p[0], p[1], 0.0]).collect();
+    points.extend(outline.iter().map(|p| [p[0], p[1], 10.0]));
+    let mut prism = Vec::new();
+    for i in 1..5u32 {
+        prism.push([0, i + 1, i]);
+        prism.push([6, 6 + i, 6 + i + 1]);
+    }
+    for i in 0..6u32 {
+        let j = (i + 1) % 6;
+        prism.push([i, j, 6 + j]);
+        prism.push([i, 6 + j, 6 + i]);
+    }
+    assert!(volume(&points, &prism) > 0.0);
+    let base = points.len() as u32;
+    points.extend([
+        [6.0, 6.0, 4.0],
+        [7.0, 6.0, 4.0],
+        [6.0, 7.0, 4.0],
+        [6.0, 6.0, 5.0],
+    ]);
+    let out: Vec<Tri> = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]
+        .map(|t: Tri| t.map(|c| c + base))
+        .to_vec();
+    let mut given = prism.clone();
+    given.extend(out.iter().map(|t| [t[0], t[2], t[1]]));
+    let mut expected = prism.clone();
+    expected.extend(&out);
+    let mut tris = given.clone();
+    by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+    assert!(
+        tris == expected,
+        "the tetrahedron in the notch was left looking in"
+    );
+    let r = repaired(&points, &given);
+    assert_solid(&r, 640.0 + 1.0 / 6.0, 1e-9);
+}
+
+#[test]
 fn parts_in_a_torus_opening_are_read_without_a_full_scan() {
     // CodeRabbit's case: a torus of 120,000 facets (major radius 500 mm, minor 50 mm) looking
     // out, 6,000 unit tetrahedra in a 100 × 60 grid at 2 mm pitch in its opening, and one in

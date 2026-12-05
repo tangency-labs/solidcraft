@@ -3155,7 +3155,8 @@ fn winding(
             };
             if side == 0 {
                 // In its plane exactly: on the facet (its edges too) or beside it, decided
-                // exactly in the plane it is seen flattest in; beside it, it adds nothing.
+                // exactly in the plane it is seen flattest in; beside it, or where the facet
+                // has no area (it then sees no solid angle), it adds nothing.
                 match in_facet(points, *t, at) {
                     Some(true) => return Ok(Reading::On),
                     Some(false) => continue,
@@ -3367,8 +3368,9 @@ fn ray_reading(
 
 /// Whether `at`, in the plane of facet `t` (as [`side_of_plane`] has found), lies on it, its
 /// edges and corners included: seen along the axis the facet's normal is nearest, the turns
-/// from each edge to `at` ([`orient_xy`]) are none against the facet's own. `None` where a turn
-/// cannot be decided or the facet has no area seen so (it has none).
+/// from each edge to `at` ([`orient_xy`]) are none against the facet's own. A facet with no area
+/// (its corners in a line, as snapping a coordinate to 0 may leave one) holds no point: its
+/// neighbours along its line hold those. `None` where a turn cannot be decided.
 fn in_facet(points: &[V3], t: Tri, at: V3) -> Option<bool> {
     let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize).copied()) else {
         return None;
@@ -3384,7 +3386,7 @@ fn in_facet(points: &[V3], t: Tri, at: V3) -> Option<bool> {
     let (a, b, c, p) = (flat(a), flat(b), flat(c), flat(at));
     let turn = orient_xy(a, b, c)?;
     if turn == 0 {
-        return None;
+        return Some(false);
     }
     for (x, y) in [(a, b), (b, c), (c, a)] {
         if orient_xy(x, y, p)? == -turn {
@@ -3432,6 +3434,8 @@ fn orient_xy(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<i32> {
 /// each row, and one with `at` twice is 0), each term an exact expansion of the corners as
 /// given. `None` where an expansion cannot be made exactly (a product past the range of exact
 /// arithmetic, as with a coordinate too small): an unknown side, never taken for the plane.
+/// In [`by_nesting`], whose readings take every coordinate as 0 or at least
+/// [`LEAST_COORDINATE`], it is never `None`.
 fn side_of_plane(points: &[V3], t: Tri, at: V3) -> Option<i32> {
     use crate::geom::expansion;
     use crate::math::Vec3;
