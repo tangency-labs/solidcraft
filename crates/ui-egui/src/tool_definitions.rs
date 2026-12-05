@@ -7,7 +7,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
     let editing = d.editing.is_some();
     Some(match &mut d.kind {
-        Kind::ImageRelief { image, choose, width, height, angle, project, engrave, invert, resolution } => {
+        Kind::ImageRelief { image, choose, width, height, angle, project, tile, engrave, invert, resolution } => {
             let image: &String = image;
             // The file's name; an edit that picks none keeps the image saved in the feature.
             let file = match image.rsplit(['/', '\\']).next().filter(|name| !name.trim().is_empty()) {
@@ -22,6 +22,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
                 Field::expr("angle", "ui.angle", angle, "").with_quantity(Quantity::Angle),
                 Field::binary("mapping", "ui.image_relief.mapping", project, ["ui.image_relief.wrap", "ui.image_relief.project"]),
+                Field::toggle("tile", "ui.image_relief.tile", tile),
                 Field::section(
                     "feature_options",
                     "Options",

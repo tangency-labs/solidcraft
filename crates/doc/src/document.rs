@@ -3997,6 +3997,9 @@ pub enum FeatureKind {
         engrave: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         invert: bool,
+        /// The image repeated over the whole face.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tile: bool,
     },
     /// Mesh bodies imported from a 3MF or STL file, embedded in the design.
     MeshImport {

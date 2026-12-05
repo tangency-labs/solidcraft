@@ -5410,16 +5410,30 @@ fn image_relief_dialog_chooses_its_image_and_an_edit_keeps_it() {
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Face { body: "Block".into(), index, point }];
     let refused = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
     assert!(refused.contains("PNG"), "{refused}");
+    h.frames(3);
+    assert!(!h.app.preview.effective_replaced().iter().any(|b| b == "Block"), "no relief shown yet: the body shows");
     h.step(&json!({"click":{"handle":"dialog:action:image_choose"}})).unwrap();
     h.frames(3);
     assert_eq!(*asked.borrow(), vec![vec!["png".to_string()]], "the picker asks for a PNG");
     let [(command, params)]: [(String, Value); 1] = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().try_into().unwrap();
     assert_eq!(command, "mesh.image_relief");
     assert_eq!((&params["path"], &params["mapping"], &params["width"]), (&json!(path), &json!("wrap"), &json!("30 mm")));
+    // The body is hidden from the first preview that shows the relief (an engraved one is
+    // inside it), and on OK; before that (no image yet, nothing to preview) it shows.
+    for _ in 0..20 {
+        h.app.preview.wait_for_worker();
+        h.frames(2);
+        if h.app.preview.active {
+            break;
+        }
+    }
+    assert!(h.app.preview.effective_replaced().iter().any(|b| b == "Block"), "the preview hides the body");
+    assert_eq!(params["hide_body"], json!(true));
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
     h.frames(10);
     assert!(h.app.dialog.is_none());
     assert!(h.app.session.model.state().body("Block Relief").is_some_and(|b| b.body.is_mesh()));
+    assert!(h.app.session.visibility.hidden_bodies.iter().any(|b| b == "Block"), "OK hides the body");
     let relief =
         |h: &Harness| match h.app.session.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::ImageRelief { .. })).map(|f| (f.id, &f.kind)) {
             Some((id, FeatureKind::ImageRelief { image, height, .. })) => (id, image.hash.clone(), height.to_string()),
@@ -5438,6 +5452,23 @@ fn image_relief_dialog_chooses_its_image_and_an_edit_keeps_it() {
     h.frames(10);
     assert!(h.app.dialog.is_none());
     assert_eq!(relief(&h), (id, hash, "2 mm".to_string()), "the edit keeps its image");
+    // Cancel shows the body again: the relief made before hid it, and the edit leaves it so.
+    h.app.run("browser.visibility", json!({"items":["Block"],"visible":true})).unwrap();
+    h.app.edit_feature(id);
+    h.frames(4);
+    for _ in 0..20 {
+        h.app.preview.wait_for_worker();
+        h.frames(2);
+        if h.app.preview.active {
+            break;
+        }
+    }
+    assert!(h.app.preview.effective_replaced().iter().any(|b| b == "Block"), "the edit's preview hides the body");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none());
+    assert!(!h.app.preview.effective_replaced().iter().any(|b| b == "Block"), "Cancel shows the body");
+    assert!(!h.app.session.visibility.hidden_bodies.iter().any(|b| b == "Block"));
 }
 
 #[test]

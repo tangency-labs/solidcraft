@@ -83,6 +83,10 @@ pub struct Relief {
     pub invert: bool,
     /// How the image lies on the face.
     pub mapping: Mapping,
+    /// The image repeated over the whole face, side by side from the one at the centre. On a
+    /// face that closes round (a whole cylinder) with the image square to the turn, the tiles
+    /// are scaled a little so a whole number of them goes round.
+    pub tile: bool,
     /// The longest triangle side asked where the image has a slope (mm).
     pub resolution: f64,
     /// The most triangles the result may have.
@@ -128,13 +132,20 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
     }
     let map = FaceMap::new(body, r.face, r.anchor, r.angle, r.mapping)?;
     let (w, h) = (image.width() as f64, image.height() as f64);
-    let (iw, ih) = (r.width, r.width * h / w);
+    let (mut iw, mut ih) = (r.width, r.width * h / w);
+    if r.tile {
+        let fit = fit_round(map.turn(), iw, ih);
+        (iw, ih) = (iw * fit, ih * fit);
+    }
     // Image millimetres to pixels (x right, y down from the top-left corner).
     let to_pixels = |xy: [f64; 2]| [(xy[0] / iw + 0.5) * w, (0.5 - xy[1] / ih) * h];
-    // The image as the triangles can follow it, its pixels `side` of the image's on a side.
-    let (smooth, side) = image.smoothed(r.resolution * w / iw);
-    let (image, side) = (smooth.as_ref(), side as f64);
-    let pixel_mm = iw / w * side;
+    // The image as the triangles can follow it, its pixels `sx` × `sy` of the image's. Tiled,
+    // every tile looks up the one image: its smoothing, slopes and steepness are worked out once
+    // for all of them.
+    let (smooth, [sx, sy]) = image.smoothed(r.resolution * w / iw, r.tile);
+    let image = smooth.as_ref();
+    let (mm_x, mm_y) = (iw / w * sx, ih / h * sy);
+    let pixel_mm = mm_x.min(mm_y);
     let detail = image.detail_distance();
     // How steep the relief rises at each pixel (height over width): a wall steeper than its
     // run takes triangles finer by as much (at most `FINER` times), so it is cut into enough
@@ -143,7 +154,7 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
         .flat_map(|j| (0..image.width()).map(move |i| (i as f64 + 0.5, j as f64 + 0.5)))
         .map(|(x, y)| {
             let (gx, gy) = ((image.at(x + 1.0, y) - image.at(x - 1.0, y)) / 2.0, (image.at(x, y + 1.0) - image.at(x, y - 1.0)) / 2.0);
-            r.height * (gx * gx + gy * gy).sqrt() / pixel_mm
+            r.height * ((gx / mm_x).powi(2) + (gy / mm_y).powi(2)).sqrt()
         })
         .collect();
     let size_at = |p: Vec3| -> f64 {
@@ -154,8 +165,8 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
             return f64::NAN;
         };
         let [px, py] = to_pixels(xy);
-        let (px, py) = (px / side, py / side);
         let (sw, sh) = (image.width() as f64, image.height() as f64);
+        let (px, py) = if r.tile { ((px / sx).rem_euclid(sw), (py / sy).rem_euclid(sh)) } else { (px / sx, py / sy) };
         // Past the image's edge: the distance to the edge, plus the nearest slope's from there.
         let cx = px.clamp(0.0, sw - 1e-9);
         let cy = py.clamp(0.0, sh - 1e-9);
@@ -220,13 +231,13 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
         // stays.
         let Some(xy) = map.image_xy(*p) else { continue };
         let [px, py] = to_pixels(xy);
-        let inside = (0.0..=w).contains(&px) && (0.0..=h).contains(&py);
+        let inside = r.tile || (0.0..=w).contains(&px) && (0.0..=h).contains(&py);
         let level = if !inside {
             0.0
         } else if r.invert {
-            1.0 - image.at(px / side, py / side)
+            1.0 - image.at(px / sx, py / sy)
         } else {
-            image.at(px / side, py / side)
+            image.at(px / sx, py / sy)
         };
         if level > 0.0 {
             *p += normal * (sign * r.height * level / len);
@@ -248,6 +259,53 @@ pub(crate) fn relief_with(body: &Body, image: &Grey, r: &Relief, align: bool, fi
         }
     }
     Ok(ReliefMesh { positions, triangles, moved })
+}
+
+/// Where an image relief's image lies at its centre, for handles that move and turn it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageFrame {
+    /// The image's centre, on the face.
+    pub centre: Vec3,
+    /// The face's outward normal there.
+    pub normal: Vec3,
+    /// The way the image's x (its width, left to right) runs on the face there: a unit
+    /// direction square to the normal.
+    pub x: Vec3,
+}
+
+/// The [`ImageFrame`] of the image laid on `face` of `body` with its centre at `anchor`, turned by
+/// `angle` (radians) and laid on by `mapping`, as [`relief`] lays it.
+///
+/// # Errors
+/// [`ReliefError::Input`] for a face or centre not on the body, or a centre where the image has no
+/// direction (a pole); [`ReliefError::Kernel`] for a face that does not evaluate.
+pub fn image_frame(body: &Body, face: usize, anchor: Vec3, angle: f64, mapping: Mapping) -> Result<ImageFrame, ReliefError> {
+    if body.is_mesh() {
+        return Err(ReliefError::Input("a mesh body has no faces to lay an image on".into()));
+    }
+    let map = FaceMap::new(body, face, anchor, angle, mapping)?;
+    let (centre, normal, x) = map.frame().ok_or_else(|| ReliefError::Input("the image has no direction at its centre; move it".into()))?;
+    Ok(ImageFrame { centre, normal, x })
+}
+
+/// The scale that makes a whole number of `iw` × `ih` tiles go once round a face, given the
+/// image step of one turn round it (`turn`, from [`FaceMap::turn`]): 1 when the face does not
+/// close round, or the turn runs aslant the image (no whole number of tiles meets itself there).
+fn fit_round(turn: Option<[f64; 2]>, iw: f64, ih: f64) -> f64 {
+    let Some([tx, ty]) = turn else { return 1.0 };
+    let len = tx.hypot(ty);
+    // Square to the image within a millionth of a radian.
+    let tile = if ty.abs() <= 1e-6 * len {
+        iw
+    } else if tx.abs() <= 1e-6 * len {
+        ih
+    } else {
+        return 1.0;
+    };
+    if !(positive(len) && positive(tile)) {
+        return 1.0;
+    }
+    len / ((len / tile).round().max(1.0) * tile)
 }
 
 /// [`relief`] made into a mesh body (coincident points merged, a closed mesh wound outward).

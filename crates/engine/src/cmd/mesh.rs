@@ -43,7 +43,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&IMAGE_RELIEF_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .from_selection(super::model_selection::body_faces)
-        .params("face: [x,y,z] on a face of a solid (the image's centre), or a face name from model.faces; path: a PNG file (kept in the design; at most 4096 × 4096 pixels), or image_from: an Image Relief feature whose image to take; width?: length expr (default 30 mm; the image's height follows its shape); angle?: angle expr (default 0, counter-clockwise seen from outside); height?: length expr (default 1 mm: how far white stands from black); resolution?: length expr (default 0.4 mm: the longest triangle side where the image has a slope); mapping?: wrap (default: along the face, keeping lengths) or project (along the normal at the centre, on the side facing it); engrave?: bool (sink instead of raise); invert?: bool (dark is high); body? (the face's body when the point alone does not say); name?. Adds a copy of the body as a mesh body, \"<body> Relief\", in the body's component, and keeps the body; refused when the relief would fold into itself (naming the height that fits) or need more than 400,000 triangles"),
+        .params("face: [x,y,z] on a face of a solid (the image's centre), or a face name from model.faces; path: a PNG file (kept in the design; at most 4096 × 4096 pixels), or image_from: an Image Relief feature whose image to take; width?: length expr (default 30 mm; the image's height follows its shape); angle?: angle expr (default 0, counter-clockwise seen from outside); height?: length expr (default 1 mm: how far white stands from black); resolution?: length expr (default 0.4 mm: the longest triangle side where the image has a slope); mapping?: wrap (default: along the face, keeping lengths) or project (along the normal at the centre, on the side facing it); engrave?: bool (sink instead of raise); invert?: bool (dark is high); tile?: bool (the image repeated over the whole face; on a whole cylinder with the image square to it, scaled a little so a whole number goes round); hide_body?: bool (hide the body once the relief is made, so an engraved relief shows); body? (the face's body when the point alone does not say); name?. Adds a copy of the body as a mesh body, \"<body> Relief\", in the body's component, and keeps the body; refused when the relief would fold into itself (naming the height that fits) or need more than 400,000 triangles"),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
@@ -575,8 +575,9 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
         Some("project") => ReliefMapping::Project,
         Some(m) => return Err(bad(cmd, format!("unknown mapping `{m}` (wrap or project)"))),
     };
+    let hide_body = bool_(p, "hide_body").unwrap_or(false);
     let kind = FeatureKind::ImageRelief {
-        body: body.into(),
+        body: body.clone().into(),
         face: FacePick(face),
         image,
         width,
@@ -586,12 +587,19 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
         mapping,
         engrave: bool_(p, "engrave").unwrap_or(false),
         invert: bool_(p, "invert").unwrap_or(false),
+        tile: bool_(p, "tile").unwrap_or(false),
     };
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
     let result = add_feature(s, p, kind);
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
+    // The relief stands where the body is, and an engraved one inside it: hidden, the body no
+    // longer covers it.
+    if hide_body && result.is_ok() && !s.visibility.hidden_bodies.contains(&body) {
+        s.visibility.hidden_bodies.push(body);
+        s.refresh_display();
+    }
     result.map(|out| picked.warn(out))
 }
 

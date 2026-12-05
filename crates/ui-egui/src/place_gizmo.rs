@@ -32,6 +32,7 @@ pub(crate) mod frame_anchor;
 mod hole;
 mod look;
 mod primitive;
+mod relief;
 mod rest;
 mod snap_fit;
 
@@ -235,6 +236,7 @@ static TOOLS: &[&Spec] = &[
     &emboss::SPEC,
     &hole::SPEC,
     &primitive::SPEC,
+    &relief::SPEC,
     &rest::SPEC,
     &snap_fit::SPEC,
 ];

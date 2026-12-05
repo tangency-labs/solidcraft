@@ -213,6 +213,14 @@ pub struct MeshImageReliefParams {
     /// Dark is high instead of light. Default: false.
     #[serde(default)]
     pub invert: Option<bool>,
+    /// The image repeated over the whole face; on a whole cylinder with the image square to it,
+    /// scaled a little so a whole number of tiles goes round. Default: false.
+    #[serde(default)]
+    pub tile: Option<bool>,
+    /// Hide the body once the relief is made: the relief stands where it is, and an engraved one
+    /// inside it. Default: false.
+    #[serde(default)]
+    pub hide_body: Option<bool>,
     /// The body the face is on. Default: found from the face.
     #[serde(default)]
     pub body: Option<String>,

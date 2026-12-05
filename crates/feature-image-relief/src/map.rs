@@ -51,6 +51,11 @@ pub(crate) struct FaceMap<'a> {
     pub(crate) accept: f64,
     /// On a plane, the map as an affine one, worked out once ([`Affine`]).
     affine: Option<Affine>,
+    /// The flat is the kernel's chart of a cylinder, which lays a turn round it straight.
+    cylinder_chart: bool,
+    /// The image's centre on the face, and the face's outward normal there.
+    centre: Vec3,
+    normal: Vec3,
 }
 
 /// A plane's map into the image, which is affine (a chart that keeps lengths, or a projection
@@ -162,7 +167,23 @@ impl<'a> FaceMap<'a> {
         };
         let s = if mirror { -1.0 } else { 1.0 };
         let (c, sn) = (angle.cos(), angle.sin());
-        let mut map = FaceMap { body, face, eval, flat, uv0, periods, origin, ex: [s * c, sn], ey: [-s * sn, c], accept, affine: None };
+        let mut map = FaceMap {
+            body,
+            face,
+            eval,
+            flat,
+            uv0,
+            periods,
+            origin,
+            ex: [s * c, sn],
+            ey: [-s * sn, c],
+            accept,
+            affine: None,
+            cylinder_chart: false,
+            centre: p0,
+            normal,
+        };
+        map.cylinder_chart = matches!(map.flat, Flat::Chart) && matches!(kind, Some(FaceSurface::Cylinder { .. }));
         if let Some(FaceSurface::Plane { normal: n, point }) = kind {
             let n = n.vec();
             let e1 = unit(cross(n, if n.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) }));
@@ -179,10 +200,63 @@ impl<'a> FaceMap<'a> {
         Ok(map)
     }
 
+    /// The image's centre on the face, the face's outward normal there, and the way the image's x
+    /// runs on the face there (a unit direction square to the normal): the direction along the
+    /// face in which the image point moves straight along x, worked out from how it moves along
+    /// two directions a step `h` long. `None` where the map gives the centre no image point or
+    /// the image does not move with the face there.
+    pub(crate) fn frame(&self) -> Option<(Vec3, Vec3, Vec3)> {
+        let (c, n) = (self.centre, self.normal);
+        let t1 = unit(cross(n, if n.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) }))?;
+        let t2 = cross(n, t1);
+        // A step small beside the face, and far above rounding; the sag of a curved face over it
+        // is within the step itself, which is how far off the face a point may be asked.
+        let h = (self.body.size() * 1e-4).max(1e-4);
+        let at = |p: Vec3| self.image_xy_within(p, h);
+        let (o, a, b) = (at(c)?, at(c + t1 * h)?, at(c + t2 * h)?);
+        let (j1, j2) = ([(a[0] - o[0]) / h, (a[1] - o[1]) / h], [(b[0] - o[0]) / h, (b[1] - o[1]) / h]);
+        let det = j1[0] * j2[1] - j2[0] * j1[1];
+        if !(det.abs() > 1e-12) {
+            return None;
+        }
+        // The step (s, t) along (t1, t2) whose image step is along x alone: j1 s + j2 t = (1, 0).
+        let (s, t) = (j2[1] / det, -j1[1] / det);
+        Some((c, n, unit(t1 * s + t2 * t)?))
+    }
+
     /// Whether the map takes the plane's shortcut ([`Affine`]).
     #[cfg(test)]
     pub(crate) fn is_affine(&self) -> bool {
         self.affine.is_some()
+    }
+
+    /// The image step (mm) of one turn round the face along its first closed parameter, when the
+    /// face goes all the way round at the centre (a whole cylinder, sphere or torus) and the flat
+    /// lays the turn straight: the kernel's chart of a cylinder, or scaled parameters. `None`
+    /// otherwise (a plane, a cone's chart, a projection, a face cut short of a turn).
+    pub(crate) fn turn(&self) -> Option<[f64; 2]> {
+        let period = self.periods[0]?;
+        let step = match &self.flat {
+            Flat::Chart if self.cylinder_chart => {
+                let f = self.body.record().faces.get(self.face)?;
+                let at = |u: f64| developables::chart_point(&f.surface, 0.0, [u, self.uv0[1]]).ok();
+                let (a, b) = (at(self.uv0[0])?, at(self.uv0[0] + period)?);
+                [b[0] - a[0], b[1] - a[1]]
+            }
+            Flat::Scaled { su, .. } => [period * su, 0.0],
+            _ => return None,
+        };
+        // All the way round: points every eighth of a turn from the centre lie on the face.
+        let points: Vec<[f64; 3]> =
+            (1..8).filter_map(|k| probe::surface_derivs(&self.eval, self.uv0[0] + period * f64::from(k) / 8.0, self.uv0[1]).map(|d| d.0)).collect();
+        let tolerance = self.accept.max(self.body.size() * 1e-6);
+        let round = points.len() == 7
+            && probe::probe(self.body, "image relief: a face all the way round", |pr| {
+                points.iter().all(|&p| pr.lies_on_face(self.face, p, tolerance))
+            })
+            .ok()?;
+        let xy = [step[0] * self.ex[0] + step[1] * self.ex[1], step[0] * self.ey[0] + step[1] * self.ey[1]];
+        (round && xy[0].is_finite() && xy[1].is_finite()).then_some(xy)
     }
 
     pub(crate) fn body(&self) -> &'a Body {

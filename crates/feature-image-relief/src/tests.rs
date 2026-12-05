@@ -42,6 +42,7 @@ fn top_relief() -> Relief {
         engrave: false,
         invert: false,
         mapping: Mapping::Wrap,
+        tile: false,
         resolution: 0.5,
         max_triangles: DEFAULT_MAX_TRIANGLES,
     }
@@ -129,6 +130,7 @@ fn a_wrapped_image_keeps_its_width_round_a_cylinder_and_a_projected_one_does_not
         engrave: false,
         invert: false,
         mapping: Mapping::Wrap,
+        tile: false,
         resolution: 0.25,
         max_triangles: DEFAULT_MAX_TRIANGLES,
     };
@@ -172,6 +174,7 @@ fn a_relief_taller_than_a_bore_is_refused_with_the_height_that_fits() {
         engrave: false,
         invert: false,
         mapping: Mapping::Wrap,
+        tile: false,
         resolution: 0.5,
         max_triangles: DEFAULT_MAX_TRIANGLES,
     };
@@ -248,16 +251,16 @@ fn detail_distance_measures_from_the_slopes() {
 fn smoothing_turns_a_step_sharper_than_a_triangle_into_a_slope() {
     let values: Vec<f32> = (0..40 * 40).map(|i| if i % 40 < 20 { 1.0 } else { 0.0 }).collect();
     let g = Grey::new(40, 40, values).unwrap();
-    let (s, side) = g.smoothed(8.0);
-    assert_eq!((s.width(), s.height(), side), (10, 10, 4));
+    let (s, side) = g.smoothed(8.0, false);
+    assert_eq!((s.width(), s.height(), side), (10, 10, [4.0, 4.0]));
     let row: Vec<f64> = (0..10).map(|x| s.at(x as f64 + 0.5, 5.5)).collect();
     assert!((row[2] - 1.0).abs() < 1e-6, "{row:?}");
     assert!(row.windows(2).skip(2).all(|p| p[0] >= p[1] - 1e-9), "falls from left to right: {row:?}");
     let between = row.iter().filter(|&&v| v > 0.05 && v < 0.95).count();
     assert!(between >= 4, "a slope over two pixels or more each way: {row:?}");
-    let (kept, side) = g.smoothed(0.8);
-    assert!(matches!(kept, std::borrow::Cow::Borrowed(_)) && side == 1);
-    assert_eq!(g.smoothed(f64::NAN).1, 1);
+    let (kept, side) = g.smoothed(0.8, false);
+    assert!(matches!(kept, std::borrow::Cow::Borrowed(_)) && side == [1.0, 1.0]);
+    assert_eq!(g.smoothed(f64::NAN, false).1, [1.0, 1.0]);
 }
 
 /// A sphere has no flat that keeps lengths: Wrap lays its parameters out scaled at the centre,
@@ -278,6 +281,7 @@ fn a_wrapped_image_on_a_sphere_stands_round_its_centre() {
         engrave: false,
         invert: false,
         mapping: Mapping::Wrap,
+        tile: false,
         resolution: 0.5,
         max_triangles: DEFAULT_MAX_TRIANGLES,
     };
@@ -454,4 +458,106 @@ fn a_plane_maps_into_the_image_as_through_its_surface() {
             }
         }
     }
+}
+
+/// A stripe of light two pixels wide at the left of an image 20 wide. Alone, the pixel at the
+/// right edge is 17 pixels from the stripe's slope (dark past the edge, so the stripe's left
+/// side is a slope too, at pixel 0 — but that is 19 away going left). Tiled, the image starts
+/// again past the right edge: that pixel's neighbour is the next tile's stripe, so it is on a
+/// slope itself. The tiled image reads the same a tile along, smoothed or not.
+#[test]
+fn a_tiled_image_runs_on_round_its_edges() {
+    let values: Vec<f32> = (0..20 * 10).map(|i| if i % 20 < 2 { 1.0 } else { 0.0 }).collect();
+    let g = Grey::new(20, 10, values).unwrap();
+    let alone = g.detail_distance().unwrap();
+    assert!(alone[5 * 20 + 19] >= 16.0, "{}", alone[5 * 20 + 19]);
+    let (tiled, scale) = g.smoothed(0.5, true);
+    assert!(tiled.is_tiled() && scale == [1.0, 1.0]);
+    assert_eq!(tiled.detail_distance().unwrap()[5 * 20 + 19], 0.0);
+    for x in [0.3, 1.0, 7.7, 19.9] {
+        assert!((tiled.at(x, 4.2) - tiled.at(x + 20.0, 4.2 - 10.0)).abs() < 1e-12, "{x}");
+    }
+    // Smoothed for triangles 6 pixels long: squares of 3, a whole number each way (20 / 3 rounds
+    // to 7, so each is 20 / 7 pixels across and 10 / 3 down), and still a tile along.
+    let (smooth, scale) = g.smoothed(6.0, true);
+    assert_eq!((smooth.width(), smooth.height()), (7, 3));
+    assert!((scale[0] - 20.0 / 7.0).abs() < 1e-12 && (scale[1] - 10.0 / 3.0).abs() < 1e-12, "{scale:?}");
+    assert!((smooth.at(0.2, 1.0) - smooth.at(7.2, 1.0)).abs() < 1e-12);
+    // The stripe's light, smoothed round the edge, reaches both sides of it.
+    assert!(smooth.at(0.5, 1.5) > 0.05 && smooth.at(6.5, 1.5) > 0.05, "{} {}", smooth.at(0.5, 1.5), smooth.at(6.5, 1.5));
+}
+
+/// A light disc 2 mm across in an image 5 mm wide, tiled on the 20 × 20 top of a box from its
+/// centre: the discs sit every 5 mm, at 0, 5, 10, 15 and 20 mm each way, so the top holds 3 × 3
+/// whole discs, 12 halves on its sides and 4 quarters at its corners: 16 discs' worth, where the
+/// image alone raises one. Each disc is meshed alike, so 16 times the points rise, give or take
+/// what the border takes from the cut discs (their points on it stay): between 8 and 24 times.
+#[test]
+fn a_tiled_image_repeats_over_the_whole_face() {
+    let body = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    let values: Vec<f32> = (0..50 * 50).map(|i| if ((i % 50) as f64 - 24.5).hypot((i / 50) as f64 - 24.5) < 10.0 { 1.0 } else { 0.0 }).collect();
+    let image = Grey::new(50, 50, values).unwrap();
+    let r = Relief { face: face_at(&body, v(10.0, 10.0, 10.0)), width: 5.0, resolution: 0.25, ..top_relief() };
+    let one = relief(&body, &image, &r).unwrap();
+    let started = std::time::Instant::now();
+    let tiled = relief(&body, &image, &Relief { tile: true, ..r }).unwrap();
+    println!("{} triangles in {:?}; one image {}", tiled.triangles.len(), started.elapsed(), one.triangles.len());
+    assert!(closed(&tiled));
+    let ratio = tiled.moved as f64 / one.moved as f64;
+    assert!((8.0..=24.0).contains(&ratio), "{} / {} = {ratio}", tiled.moved, one.moved);
+    // A disc rises at each tile's centre and nowhere between them.
+    let risen = |x: f64, y: f64| tiled.positions.iter().any(|p| p.z > 10.5 && (p.x - x).hypot(p.y - y) < 0.5);
+    assert!(risen(5.0, 15.0) && risen(15.0, 5.0) && !risen(7.5, 7.5));
+}
+
+/// A whole cylinder of radius 10 goes round in 20π mm; a tile 15 mm wide wrapped along it
+/// (angle 0) would leave a seam, so 4 tiles go round (20π / 15 = 4.19 rounds to 4), each 5π mm.
+/// Turned a quarter, the image's height runs round instead. Half the cylinder (a face cut short
+/// of a turn) has no turn to fit, and neither has a plane.
+#[test]
+fn tiles_round_a_whole_cylinder_fit_a_whole_number_of_times() {
+    let body = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
+    let anchor = v(-10.0, 0.0, 10.0);
+    let face = face_at(&body, anchor);
+    let turn = map::FaceMap::new(&body, face, anchor, 0.0, Mapping::Wrap).unwrap().turn().unwrap();
+    let round = std::f64::consts::TAU * 10.0;
+    assert!((turn[0].hypot(turn[1]) - round).abs() < 1e-9 && turn[1].abs() < 1e-9, "{turn:?}");
+    let fit = fit_round(Some(turn), 15.0, 7.5);
+    assert!((15.0 * fit - round / 4.0).abs() < 1e-9, "{fit}");
+    let quarter = map::FaceMap::new(&body, face, anchor, std::f64::consts::FRAC_PI_2, Mapping::Wrap).unwrap().turn().unwrap();
+    assert!((fit_round(Some(quarter), 15.0, 7.5) * 7.5 - round / 8.0).abs() < 1e-9);
+    assert_eq!(fit_round(Some([3.0, 4.0]), 15.0, 7.5), 1.0, "aslant: no fit");
+    assert!(map::FaceMap::new(&body, face, anchor, 0.0, Mapping::Project).unwrap().turn().is_none());
+
+    let half = boolean(&body, &box_solid(v(0.0, -20.0, -1.0), v(20.0, 20.0, 21.0)).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let face = face_at(&half, anchor);
+    assert!(map::FaceMap::new(&half, face, anchor, 0.0, Mapping::Wrap).unwrap().turn().is_none());
+    let block = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    let top = v(10.0, 10.0, 10.0);
+    assert!(map::FaceMap::new(&block, face_at(&block, top), top, 0.0, Mapping::Wrap).unwrap().turn().is_none());
+}
+
+/// The frame handles turn the image by: a quarter turn of the angle turns the image's x a quarter
+/// turn counter-clockwise seen from outside (x becomes normal × x), on the top of a box and round
+/// a cylinder alike, wrapped or projected. The normal points out of the solid, and x lies along
+/// the face.
+#[test]
+fn the_image_frame_turns_with_the_angle_seen_from_outside() {
+    let block = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    let wall = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
+    for (body, at, out) in [(&block, v(10.0, 10.0, 10.0), v(0.0, 0.0, 1.0)), (&wall, v(-10.0, 0.0, 10.0), v(-1.0, 0.0, 0.0))] {
+        let face = face_at(body, at);
+        for mapping in [Mapping::Wrap, Mapping::Project] {
+            let f0 = image_frame(body, face, at, 0.0, mapping).unwrap();
+            let f90 = image_frame(body, face, at, std::f64::consts::FRAC_PI_2, mapping).unwrap();
+            assert!(len3(f0.normal - out) < 1e-9 && len3(f0.centre - at) < 1e-9, "{f0:?}");
+            assert!(map_dot(f0.x, f0.normal).abs() < 1e-6 && (len3(f0.x) - 1.0).abs() < 1e-9, "{f0:?}");
+            let turned = map_cross(f0.normal, f0.x);
+            assert!(len3(f90.x - turned) < 1e-6, "{mapping:?}: {:?} then {:?}", f0.x, f90.x);
+        }
+    }
+}
+
+fn len3(a: Vec3) -> f64 {
+    map_dot(a, a).sqrt()
 }

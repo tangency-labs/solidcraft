@@ -13,6 +13,7 @@
     "ui.image_relief.project": "Project",
     "ui.image_relief.resolution": "Resolution",
     "ui.image_relief.saved_image": "The image saved in the feature",
+    "ui.image_relief.tile": "Tile",
     "ui.image_relief.wrap": "Wrap"
   },
   "en-GB": {
@@ -33,6 +34,7 @@
     "ui.image_relief.project": "إسقاط",
     "ui.image_relief.resolution": "الدقة",
     "ui.image_relief.saved_image": "الصورة المحفوظة في الميزة",
+    "ui.image_relief.tile": "تكرار",
     "ui.image_relief.wrap": "التفاف"
   },
   "de": {
@@ -49,6 +51,7 @@
     "ui.image_relief.project": "Projizieren",
     "ui.image_relief.resolution": "Auflösung",
     "ui.image_relief.saved_image": "Das im Feature gespeicherte Bild",
+    "ui.image_relief.tile": "Kacheln",
     "ui.image_relief.wrap": "Aufwickeln"
   },
   "fr": {
@@ -65,6 +68,7 @@
     "ui.image_relief.project": "Projeter",
     "ui.image_relief.resolution": "Résolution",
     "ui.image_relief.saved_image": "L'image enregistrée dans la fonction",
+    "ui.image_relief.tile": "Répéter en mosaïque",
     "ui.image_relief.wrap": "Envelopper"
   },
   "he": {
@@ -81,6 +85,7 @@
     "ui.image_relief.project": "הטלה",
     "ui.image_relief.resolution": "רזולוציה",
     "ui.image_relief.saved_image": "התמונה השמורה בפיצ'ר",
+    "ui.image_relief.tile": "ריצוף",
     "ui.image_relief.wrap": "כריכה"
   },
   "ja": {
@@ -97,6 +102,7 @@
     "ui.image_relief.project": "投影",
     "ui.image_relief.resolution": "解像度",
     "ui.image_relief.saved_image": "フィーチャーに保存された画像",
+    "ui.image_relief.tile": "タイル状に並べる",
     "ui.image_relief.wrap": "巻き付け"
   },
   "ko": {
@@ -113,6 +119,7 @@
     "ui.image_relief.project": "투영",
     "ui.image_relief.resolution": "해상도",
     "ui.image_relief.saved_image": "피처에 저장된 이미지",
+    "ui.image_relief.tile": "타일로 반복",
     "ui.image_relief.wrap": "감싸기"
   },
   "vi": {
@@ -129,6 +136,7 @@
     "ui.image_relief.project": "Chiếu",
     "ui.image_relief.resolution": "Độ phân giải",
     "ui.image_relief.saved_image": "Ảnh đã lưu trong tính năng",
+    "ui.image_relief.tile": "Lát lặp lại",
     "ui.image_relief.wrap": "Quấn"
   },
   "zh": {
@@ -145,6 +153,7 @@
     "ui.image_relief.project": "投影",
     "ui.image_relief.resolution": "分辨率",
     "ui.image_relief.saved_image": "特征中保存的图像",
+    "ui.image_relief.tile": "平铺",
     "ui.image_relief.wrap": "缠绕"
   }
 }

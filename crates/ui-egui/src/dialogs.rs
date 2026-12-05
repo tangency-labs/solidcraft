@@ -219,18 +219,19 @@ crate::dialog_descriptor::dialog_descriptors! {
         // A grayscale image raised from a face of a solid as a mesh body (#26741). The image is a
         // file picked in the dialog; an edit that picks none keeps the one saved in the feature.
         ImageRelief("mesh.image_relief", "IMAGE RELIEF", [("Face", FACES, false)],
-            FeatureKind::ImageRelief { width, angle, height, resolution, mapping, engrave, invert, .. }) {
+            FeatureKind::ImageRelief { width, angle, height, resolution, mapping, engrave, invert, tile, .. }) {
             image: String = String::new() => String::new(),
             choose: bool = false => false,
             width: String = "30 mm".into() => shown_expr(width, ValueKind::Length),
             height: String = "1 mm".into() => shown_expr(height, ValueKind::Length),
             angle: String = "0 deg".into() => shown_expr(angle, ValueKind::Angle),
             project: bool = false => !mapping.is_wrap(),
+            tile: bool = false => *tile,
             engrave: bool = false => *engrave,
             invert: bool = false => *invert,
             resolution: String = "0.4 mm".into() => shown_expr(resolution, ValueKind::Length),
         } => json!({"width": width, "height": height, "angle": angle, "resolution": resolution,
-            "mapping": if *project { "project" } else { "wrap" }, "engrave": engrave, "invert": invert});
+            "mapping": if *project { "project" } else { "wrap" }, "tile": tile, "engrave": engrave, "invert": invert});
         Draft("solid.draft", "DRAFT", [("Faces", FACES, true), ("Neutral plane", PLANES | PLANAR_FACES, false)],
             FeatureKind::Draft { angle, .. }) {
             angle: String = "5 deg".into() => shown_expr(angle, ValueKind::Angle),
@@ -9391,7 +9392,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             need(0, "the face")?;
             let [Sel::Face { body, .. }] = sels(d, 0) else { return Err("pick one face of a solid".into()) };
             let Some(point) = face_points(0).into_iter().next() else { return Err("pick one face of a solid".into()) };
+            // A new relief hides its body on OK, as the preview did: an engraved one is inside it.
             let mut p = json!({"body": body, "face": point});
+            if d.editing.is_none() {
+                p["hide_body"] = json!(true);
+            }
             if !image.trim().is_empty() {
                 p["path"] = json!(image);
             } else if d.editing.is_none() {

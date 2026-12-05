@@ -1,7 +1,7 @@
 //! A design saves `image_relief` features (Image Relief, #26741): the body, the face pick, the
 //! image's record (`format`, `pixels`, and `hash`, FNV-1a 64 of its bytes in hex), the width,
 //! angle, height and resolution expressions, and `mapping` (`project`; omitted for `wrap`),
-//! `engrave` and `invert` (omitted when off). A design container keeps the image's bytes in a part
+//! `engrave`, `invert` and `tile` (omitted when off). A design container keeps the image's bytes in a part
 //! of their own, named by the feature's `image_blob`, as a canvas's are. An older design has no
 //! such feature and opens unchanged. The last release opens a design with one with a warning
 //! about the newer format, keeps the feature it cannot read as it was saved, and builds the rest.

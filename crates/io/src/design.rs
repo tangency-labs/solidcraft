@@ -5407,6 +5407,7 @@ mod tests {
             mapping: Default::default(),
             engrave: false,
             invert: false,
+            tile: false,
         };
         let _ = doc.add_feature(kind, None);
         assert_eq!(doc.features.len(), 1);

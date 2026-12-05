@@ -1297,10 +1297,19 @@ fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
     let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
     let looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
     let kept = kept_template(cmds);
+    let relief_source = relief_source(cmds);
     let mut b = guard(&|| {
         let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
         if let Some(name) = &kept {
             ghost_kept(&mut b, &p.before, &p.after, name, colors);
+        }
+        // An image relief stands where its body is, an engraved one inside it: the body is
+        // hidden while the relief is shown, from the first preview that shows it.
+        if let Some(name) = &relief_source
+            && p.after.body(name).is_some()
+            && !b.replaced.contains(name)
+        {
+            b.replaced.push(name.clone());
         }
         b
     })?;
@@ -1710,6 +1719,18 @@ fn kept_template(cmds: &[(String, Value)]) -> Option<String> {
         if p.get("keep_body").and_then(Value::as_bool) != Some(true) {
             return None;
         }
+        p.get("body").and_then(Value::as_str).map(str::to_string)
+    })
+}
+
+/// The body an image relief the commands make or redefine is raised from.
+fn relief_source(cmds: &[(String, Value)]) -> Option<String> {
+    cmds.iter().find_map(|(command, p)| {
+        let p = match command.as_str() {
+            "mesh.image_relief" => p,
+            "timeline.redefine" if p.get("command").and_then(Value::as_str) == Some("mesh.image_relief") => p.get("params")?,
+            _ => return None,
+        };
         p.get("body").and_then(Value::as_str).map(str::to_string)
     })
 }

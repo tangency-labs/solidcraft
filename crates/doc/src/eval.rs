@@ -27442,7 +27442,7 @@ fn eval_feature_kind(
             st.bodies.push(ModelBody::new(name, result, f.id));
             Ok(())
         }
-        FeatureKind::ImageRelief { body, face, image, width, angle, height, resolution, mapping, engrave, invert } => {
+        FeatureKind::ImageRelief { body, face, image, width, angle, height, resolution, mapping, engrave, invert, tile } => {
             let (width, angle) = (val(vals, width, Kind::Length)?, val(vals, angle, Kind::Angle)?);
             let (height, resolution) = (val(vals, height, Kind::Length)?, val(vals, resolution, Kind::Length)?);
             let source = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -27470,11 +27470,12 @@ fn eval_feature_kind(
                 engrave: *engrave,
                 invert: *invert,
                 mapping,
+                tile: *tile,
                 resolution,
                 max_triangles: solidcraft_feature_image_relief::DEFAULT_MAX_TRIANGLES,
             };
             let key = format!(
-                "{index}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}",
+                "{index}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
                 [face.0.x, face.0.y, face.0.z].map(f64::to_bits),
                 mapping,
                 width.to_bits(),
@@ -27483,6 +27484,7 @@ fn eval_feature_kind(
                 resolution.to_bits(),
                 engrave,
                 invert,
+                tile,
                 image.data.len(),
                 image.hash
             );
