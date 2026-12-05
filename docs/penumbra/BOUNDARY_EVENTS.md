@@ -245,3 +245,34 @@ misoriented and mixed faces. This is classification, not a Boolean repair
 of a design and not an implementation in the app. A permitted opaque-vs-glass
 material partition needs separately verified geometry and preserved boundary
 provenance; a permissive contact probe does not establish one.
+
+### Reference conforming partition with explicit opaque priority
+
+`box_partition.py` constructs an exact common cell arrangement for two
+certified, axis-aligned material solids. With explicit revision-bound
+opaque priority, the opaque volume is unchanged and the glass is the
+set difference. Outer planes remain traceable to their source; a new
+cut surface is labeled as an interface and carries the same face key
+on both material sides. The opposing triangulations have the same
+diagonal. Surfaces between cells of the same material are not emitted.
+Both material shells must validate as closed and oriented. The
+reference refuses zero-area nonmanifold contacts, stale authority, and
+any partition that would remove an authored occurrence entirely.
+It does not promise persistent CAD face names at newly cut boundaries.
+
+The 40-test exact suite includes 270 deterministic box arrangements
+and independent signed triangle-volume checks, a hollow region, separate
+fragments, and a valid glass-to-opaque boundary event that is rejected
+without contact authority. The separate `box_partition_engine.rs` fixture
+exercises SolidCraft's native analytic CAD tool, not the renderer:
+`solid.combine` cut with tool retained changes 8 mm³ of glass to 7 mm³,
+leaves the 2 mm³ opaque tool unchanged, and removes exactly one
+interference without leaving any unchecked pair. Both analytic faces
+contain the same point with opposing outward normals. The former
+overlap point classifies as outside glass and inside metal. The Rust
+fixture uses the workspace's `solidcraft-engine` and `serde_json`.
+
+The tests do not reauthor the Opus models or claim native Penumbra
+contact support for arbitrary cuts. Imported faceted shells, conforming
+tessellation of coincident trimmed surfaces, stable material/face
+provenance and revision invalidation still require qualification.

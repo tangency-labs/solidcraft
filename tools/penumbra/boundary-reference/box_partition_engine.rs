@@ -1,0 +1,47 @@
+use serde_json::{json,Value};
+use solidcraft_engine::Session;
+fn run(s:&mut Session,method:&str,p:Value)->Value {
+    s.execute(method,&p).unwrap_or_else(|e|panic!("{method}: {e}"))
+}
+fn measure(s:&mut Session,name:&str)->f64 {
+    let v=run(s,"inspect.measure",json!({"bodies":[name]}));
+    v["bodies"].as_array().and_then(|a|a.first()).and_then(|b|b["volume_mm3"].as_f64())
+        .unwrap_or_else(||panic!("no measured volume: {v}"))
+}
+fn point_class(s:&mut Session,name:&str,p:[f64;3])->Value {
+    run(s,"inspect.classify_points",json!({"body":name,"points":[p]}))
+}
+fn main(){
+    let mut scene=Session::default();
+    run(&mut scene,"solid.box",json!({"length":2,"width":2,"height":2,"base":[0.,0.,0.],"body_name":"GlassFixture"}));
+    run(&mut scene,"solid.box",json!({"length":2,"width":1,"height":1,"body_name":"OpaqueFixture"}));
+    run(&mut scene,"solid.move",json!({"bodies":["OpaqueFixture"],"translate":[1.,0.5,0.5]}));
+    let before=measure(&mut scene,"GlassFixture");
+    let tool_before=measure(&mut scene,"OpaqueFixture");
+    let overlap_before=run(&mut scene,"inspect.interference",json!({"bodies":["GlassFixture","OpaqueFixture"],"budget_s":5}));
+    run(&mut scene,"solid.combine",json!({"target":"GlassFixture","tools":["OpaqueFixture"],"operation":"cut","keep_tools":true}));
+    let overlap_after=run(&mut scene,"inspect.interference",json!({"bodies":["GlassFixture","OpaqueFixture"],"budget_s":5}));
+    assert_eq!(overlap_before["count"],1,"{overlap_before}");
+    assert_eq!(overlap_after["count"],0,"{overlap_after}");
+    assert_eq!(overlap_after["pairs_not_checked"],0,"{overlap_after}");
+    let glass=measure(&mut scene,"GlassFixture");
+    let metal=measure(&mut scene,"OpaqueFixture");
+    assert!((before-8.).abs()<1e-8 && (tool_before-2.).abs()<1e-8);
+    assert!((glass-7.).abs()<1e-8 && (metal-2.).abs()<1e-8);
+    let common=[1.,2./3.,4./5.];
+    let conflict=[1.5,0.7,0.8];
+    let cg=point_class(&mut scene,"GlassFixture",common);
+    let cm=point_class(&mut scene,"OpaqueFixture",common);
+    let pg=point_class(&mut scene,"GlassFixture",conflict);
+    let pm=point_class(&mut scene,"OpaqueFixture",conflict);
+    assert_eq!(cg["results"][0]["class"],"on");
+    assert_eq!(cm["results"][0]["class"],"on");
+    assert_eq!(pg["results"][0]["class"],"outside");
+    assert_eq!(pm["results"][0]["class"],"inside");
+    let gn=&cg["results"][0]["normal"];
+    let mn=&cm["results"][0]["normal"];
+    let dot:f64=(0..3).map(|i|gn[i].as_f64().unwrap()*mn[i].as_f64().unwrap()).sum();
+    assert!((dot+1.).abs()<1e-10,"cut and carrier normals must oppose");
+    println!("{}",json!({"glass_before":before,"glass_after":glass,"opaque_after":metal,"shared_analytic_point_glass":cg,
+        "shared_analytic_point_opaque":cm,"previous_overlap_now_glass":pg,"previous_overlap_now_opaque":pm}));
+}
