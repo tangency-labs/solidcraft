@@ -119,6 +119,27 @@ specific run. The workflow builds Linux (both architectures, including Flatpak),
 Windows, FreeBSD, and web packages. Once every required job succeeds it creates a draft
 `SolidCraft v<version>` with the artifacts, `SHA256SUMS.txt`, install notes, and generated changes.
 
+The Flatpak is not required. A failed Flatpak job (a Flathub outage, an aarch64 failure) leaves
+that bundle out of the draft: the run shows the Flatpak job red and a "Flatpak left out" warning,
+and every other package is staged as usual. To add the Flatpak while the release is still a draft,
+re-run the run's failed jobs:
+
+```sh
+gh run rerun <run-id> --repo tangency-labs/solidcraft --failed
+```
+
+That rebuilds the Flatpak and runs the release job again, which replaces the draft's asset set
+(with new checksums) and does not upload the snaps a second time. The release can also be published
+without it: the Flatpak repository then keeps its previous build for that architecture until a
+later release carries one, and the in-app updater, the other packages and the site are unaffected.
+
+The generated changes list is grouped by area: GitHub reads `.github/release.yml`, whose categories
+name the repository's own labels — the `area:*` labels, of which triage gives the ones it knows
+from changed paths, and the labels triage never gives (`accessibility`, `documentation`, `ci`, and
+the `dependencies`, `rust` and `python` labels a dependency update carries) — ending with an "Other
+changes" category that takes every pull request carrying none of the labels the categories name.
+When triage adds an area label, add it to that file or its changes land under "Other changes".
+
 A second push with the same untagged version can rebuild and replace that draft's complete
 asset set. Existing release notes are preserved on rebuild; refresh their changes section if
 new commits were added. An existing tag or published release is never overwritten. Use a new
@@ -162,17 +183,19 @@ When the task authorizes shipping a release, agents should complete these steps 
 requiring the owner to click through the GitHub UI. A request only to prepare a release or
 change release infrastructure does not itself request publication of the application.
 
-1. Confirm that the workflow run succeeded for the intended SHA and that the matching release
+1. Confirm that the workflow run succeeded for the intended SHA (or failed only in a Flatpak
+   job, with the release job green) and that the matching release
    is still a draft targeting that SHA. Avoid publishing while another release build is active.
 2. Download all assets to a fresh directory. Run `sha256sum --check SHA256SUMS.txt` and check
-   that every expected platform/architecture is present. Smoke-test the built CLI's `--version`
+   that every expected platform/architecture is present (a missing Flatpak does not block
+   publication; see above). Smoke-test the built CLI's `--version`
    and an example model on an available platform. Inspect the package-check job output for
    other platforms; report any platform you could not exercise yourself.
 3. Review the generated notes. Add a concise description of features, fixes, breaking changes,
    and known limitations. Keep the installation instructions. The macOS app is Developer ID
    signed and notarized only when the build summary says so, and the Windows files are signed only
    when it says which SignPath policy signed them (`test-signing` is a self-signed test certificate
-   that Windows does not trust); other packages are unsigned. Do not claim otherwise. Resolve failed checks or missing artifacts before publication.
+   that Windows does not trust); other packages are unsigned. Do not claim otherwise. Resolve failed checks or missing artifacts (a Flatpak excepted) before publication.
 4. Publish the verified draft using `gh` or the equivalent GitHub release API. For example:
 
    ```sh
@@ -239,6 +262,9 @@ request; that later run includes the release, but if it fails nothing deploys. T
 therefore also runs hourly: when `flatpak/index.html` names an older release than the latest stable
 one and no Pages run is queued, it requests one for the latest tag, once per commit on `main`. If
 that run fails too, the hourly check fails until a Pages run succeeds.
+
+A release without a Flatpak bundle for an architecture still deploys: Pages warns, keeps that
+architecture's previous build in the repository and imports the bundles the release has.
 
 ## Snap package and Snap Store
 

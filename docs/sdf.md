@@ -7,7 +7,8 @@ the files they name. Put the folder in a folder on `GZ_SIM_RESOURCE_PATH` (or a 
 **Insert → Decal**, PNG, JPEG or SVG) are written as textured visuals, so an ArUco marker, a label or a logo shows in the simulation where SolidCraft
 shows it.
 
-- **Desktop:** **File → Export SDF Model…**, then a name and a place for the model's folder
+- **Desktop:** **File → Export SDF Model…**, then the model's name and where to put it: the
+  dialog offers the name with no ending, and that name is the folder made
 - **Commands:** `file.export_sdf {"path": "models/Panel"}`, or `file.export {"path":
   "models/Panel.sdf"}` (or `"format": "sdf"`)
 - **MCP:** the `export` tool with a `.sdf` path or `format: "sdf"`
@@ -15,18 +16,20 @@ shows it.
 
 ## The folder
 
-`path` names the model's folder; a `.sdf` ending (the save picker adds one) is dropped, so
-`models/Panel.sdf` writes the folder `models/Panel`. The folder is made if it is missing. A
-file of the model already in it is replaced; any other file is left alone. A regular file where
-the folder goes is refused.
+`path` names the model's folder; a `.sdf` ending is dropped, so `models/Panel.sdf` writes the
+folder `models/Panel`, as `models/Panel` does. The folder and its subfolders are made if they
+are missing. A file of the model already in them is replaced; any other file is left alone. A
+regular file where the folder, `meshes` or `textures` goes is refused.
 
 ```
 Panel/
   model.config        the model's name, version and SDF file
   model.sdf           one static model, one link
-  Body1.stl           each body, binary STL in metres
-  Aruco13.png         each decal's image, as it is in the design (an SVG is already a PNG)
-  Aruco13.dae         each decal's quad, a COLLADA mesh with texture coordinates
+  meshes/
+    Body1.stl         each body, binary STL in metres
+    Aruco13.obj       each decal's quad, an OBJ mesh with texture coordinates
+  textures/           only when the model shows an image
+    Aruco13.png       each decal's image, as it is in the design (an SVG is already a PNG)
 ```
 
 File names are the body and decal names with every character but `A-Z a-z 0-9 _ -` replaced by
@@ -34,6 +37,10 @@ File names are the body and decal names with every character but `A-Z a-z 0-9 _ 
 agent may use (`allow_paths`), and the whole model is made before anything is written. The
 meshes and images go first, `model.config` and then `model.sdf` last; if a write fails part way,
 the error names the files already written and the one that failed.
+
+A model exported before the `meshes/` and `textures/` folders kept its files beside
+`model.sdf`; exporting it again into the same folder leaves those old files there. Delete them,
+or export into a new folder.
 
 ## `model.sdf`
 
@@ -49,9 +56,9 @@ the error names the files already written and the one that failed.
 - **`static`** (default true): scenery Gazebo never moves, as a landmark or a panel is.
   `static: false` gives the link the closed bodies' mass, centre of mass and inertia, from
   each body's material density; with none, a token mass of 1 mg and a warning.
-- **File names** are relative to `model.sdf`, which Gazebo Sim resolves against the file's
-  folder. `model_uris: true` writes `model://<folder>/<file>` instead, for tools that resolve
-  only model paths.
+- **File names** are relative to `model.sdf` (`meshes/Body1.stl`, `textures/Aruco13.png`),
+  which Gazebo Sim resolves against the file's folder. `model_uris: true` writes
+  `model://<folder>/meshes/<file>` instead, for tools that resolve only model paths.
 - **`name`** (default: the folder's name) is the model's name in both files.
 - **`bodies`** (default: every body) and **`quality`** (`standard`, `fine`, `finest`: how
   closely the meshes follow curved faces) are as for the other mesh exports.
@@ -62,7 +69,7 @@ Each shown image, canvas or decal, becomes one more `<visual>` of the link:
 
 ```xml
 <visual name="Aruco13_visual">
-  <geometry><mesh><uri>Aruco13.dae</uri></mesh></geometry>
+  <geometry><mesh><uri>meshes/Aruco13.obj</uri></mesh></geometry>
   <material>
     <ambient>1 1 1 1</ambient>
     <diffuse>1 1 1 1</diffuse>
@@ -70,7 +77,7 @@ Each shown image, canvas or decal, becomes one more `<visual>` of the link:
     <emissive>0 0 0 1</emissive>
     <pbr>
       <metal>
-        <albedo_map>Aruco13.png</albedo_map>
+        <albedo_map>textures/Aruco13.png</albedo_map>
         <metalness>0</metalness>
         <roughness>1</roughness>
       </metal>
@@ -86,9 +93,10 @@ Each shown image, canvas or decal, becomes one more `<visual>` of the link:
   keeps its turn and handedness, and with them its id.
 - It is written on both sides, 0.2 mm off the face each way, so the face never hides it and one
   side faces out whichever way the face points.
-- The albedo map is the image, as Gazebo Sim's PBR material takes it; the COLLADA file names
-  the image as its own texture too, for readers without PBR materials. Gazebo Sim cuts out the
-  image's clear pixels; the COLLADA material is opaque.
+- The quad is an OBJ mesh: a plain format Gazebo reads, with texture coordinates, which an STL
+  has none of. It names no material: the albedo map is the image, as Gazebo Sim's PBR material
+  takes it, so a reader without PBR materials shows the quad white. Gazebo Sim cuts out the
+  image's clear pixels.
 - Every shown image is written, whether it was placed with **Insert → Canvas** or **Insert →
   Decal**: hide an image you traced from (`canvas.edit {visible: false}`, or Show/Hide on it)
   to keep it out. One whose image is damaged, or neither PNG nor JPEG, is left out with a
