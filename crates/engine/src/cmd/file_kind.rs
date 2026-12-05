@@ -201,18 +201,25 @@ pub fn kind_tags() -> KindTags {
 /// Set the tag each kind's file names get (the app's settings). Refused, naming the problem, when
 /// a tag can't be in a file name or two kinds have the same tag in the same place.
 pub fn set_kind_tags(tags: KindTags) -> std::result::Result<(), String> {
-    for kind in FileKind::ALL {
-        if let Some(problem) = tags.get(kind).problem() {
-            return Err(format!("{}: {problem}", kind.id()));
-        }
-    }
-    let (part, assembly) = (&tags.part, &tags.assembly);
-    if part.position == assembly.position && part.text.eq_ignore_ascii_case(&assembly.text) {
-        return Err("part and assembly can't have the same tag".into());
+    if let Some(problem) = kind_tags_problem(&tags) {
+        return Err(problem);
     }
     let mut kept = KIND_TAGS.write().map_err(|_| "the tags could not be set".to_string())?;
     *kept = Some(tags);
     Ok(())
+}
+
+/// Why [`set_kind_tags`] would refuse these tags, naming the kind: a tag that can't be in a file
+/// name, or the same tag in the same place for both kinds. None when they can be used.
+pub fn kind_tags_problem(tags: &KindTags) -> Option<String> {
+    for kind in FileKind::ALL {
+        if let Some(problem) = tags.get(kind).problem() {
+            return Some(format!("{}: {problem}", kind.id()));
+        }
+    }
+    let (part, assembly) = (&tags.part, &tags.assembly);
+    (part.position == assembly.position && part.text.eq_ignore_ascii_case(&assembly.text))
+        .then(|| "part and assembly can't have the same tag".to_string())
 }
 
 /// The file name, without folder or extension, the design's kind gives it.

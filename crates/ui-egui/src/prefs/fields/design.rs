@@ -13,6 +13,9 @@ macro_rules! design_preferences {
             /// when not set, or set to one this version doesn't have for an assembly), or a template
             /// file's path (#22120).
             assembly_drawing_template: String = template::default_for(true).into(), PAGE_DESIGN;
+            /// The tag an assembly's file name gets, and whether before or after the name (#22732):
+            /// `_asm` after it by default (`bracket_asm.sc`).
+            assembly_tag: solidcraft_engine::doc::file_kind::NameTag = solidcraft_engine::doc::file_kind::FileKind::Assembly.default_tag(), PAGE_DESIGN;
             /// Hovering an Origin plane, axis or point row in the Browser shows that item in the view,
             /// for the design's Origin and each part's, also while it is hidden (#15658): a hidden item
             /// shows only during the hover, its eye and saved visibility unchanged. Off: a hover lights
@@ -51,6 +54,9 @@ macro_rules! design_preferences {
             /// The folder export dialogs (File › Export, Save As Mesh, drawings and other saved files)
             /// open in, until another folder is chosen in one (#5522). Empty: the folder last used.
             exports_folder: String = String::new(), PAGE_DESIGN;
+            /// Which designs File › New makes (#22732): hybrid designs only, as before (the default), or
+            /// parts and assemblies too, with New part and New assembly beside New design.
+            file_kinds: FileKinds = FileKinds::default(), PAGE_DESIGN;
             /// Fit tolerance for new interactive Forms; saved features retain their tolerance.
             forms_cad_tolerance: f64 = 0.05, PAGE_DESIGN, accept(0.000001..=1.0);
             /// Focus the Form editor on sculpting controls and the active insertion tool.
@@ -117,6 +123,9 @@ macro_rules! design_preferences {
             /// The template new drawings of a part start from: a part's built-in, by name (ISO A3 when not set,
             /// or set to one this version doesn't have for a part), or a template file's path (#22120).
             part_drawing_template: String = template::default_for(false).into(), PAGE_DESIGN;
+            /// The tag a part's file name gets, and whether before or after the name (#22732): `_prt`
+            /// after it by default (`bracket_prt.sc`).
+            part_tag: solidcraft_engine::doc::file_kind::NameTag = solidcraft_engine::doc::file_kind::FileKind::Part.default_tag(), PAGE_DESIGN;
             /// Components pasted from another design (tab) go to the origin of the component they are
             /// pasted into, the first one's origin on it and the others kept where they are from it,
             /// each one's contents where they are from its own origin; a whole design copied and pasted

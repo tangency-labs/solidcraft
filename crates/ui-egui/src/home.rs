@@ -959,6 +959,7 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
 
 fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
     use solidcraft_engine::doc::file_kind::FileKind;
+    let kinds_on = app.preferences.file_kinds == crate::prefs::FileKinds::PartsAndAssemblies;
     let banner = app.recoverable.first().filter(|_| !app.home.recovery_banner_hidden).map(|entry| {
         let filename = entry
             .path
@@ -989,11 +990,13 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
         ("home:new_inches", "new", tr!(app, "home.new_inches"), tr!(app, "home.new_inches_hint").into(), false, FileAction::New("in")),
         ("home:open_tile", "open", tr!(app, "home.open"), open_hint.into(), false, FileAction::Open),
         ("home:import", "import", tr!(app, "home.import"), tr!(app, "home.import_hint").into(), false, FileAction::Import),
-        // After Open and Import, so the row people know stays where it was (#22732).
+        // After Open and Import, so the tiles people know stay where they were, and only when
+        // Preferences › Design › File kinds asks for parts and assemblies (#22732).
         ("home:new_part", "box", tr!(app, "home.new_part"), tr!(app, "home.new_part_hint").into(), false, FileAction::NewKind(FileKind::Part)),
         ("home:new_assembly", "component", tr!(app, "home.new_assembly"), tr!(app, "home.new_assembly_hint").into(), false, FileAction::NewKind(FileKind::Assembly)),
     ]
     .into_iter()
+    .filter(|(.., chosen)| kinds_on || !matches!(chosen, FileAction::NewKind(_)))
     .map(|(id, icon, title, hint, primary, chosen)| start_page::Tile {
         id: id.into(),
         icon: start_page::Icon::Kit(icon),
@@ -1998,6 +2001,19 @@ mod tests {
         }
     }
 
+    /// #22732: File kinds' Hybrid only, the default, keeps New as it was: New design, in inches,
+    /// Open and Import. Parts and assemblies adds New part and New assembly after them.
+    #[test]
+    fn file_view_offers_parts_and_assemblies_only_when_preferences_ask() {
+        let tiles = |app: &crate::SolveApp| start_body(app).actions.tiles.iter().map(|t| t.id.to_string()).collect::<Vec<_>>();
+        let h = crate::scenario::Harness::new();
+        assert_eq!(h.app.preferences.file_kinds, crate::prefs::FileKinds::Hybrid, "hybrid only by default");
+        assert_eq!(tiles(&h.app), ["home:new_mm", "home:new_inches", "home:open_tile", "home:import"]);
+        let mut h = h;
+        h.app.preferences.file_kinds = crate::prefs::FileKinds::PartsAndAssemblies;
+        assert_eq!(tiles(&h.app), ["home:new_mm", "home:new_inches", "home:open_tile", "home:import", "home:new_part", "home:new_assembly"]);
+    }
+
     /// #22732: New part and New assembly make a clean design of that kind in a new tab; New after
     /// them is a hybrid design again, even where it keeps the blank tab.
     #[test]
@@ -2005,6 +2021,7 @@ mod tests {
         use solidcraft_engine::doc::file_kind::FileKind;
         for (id, kind) in [("home:new_part", FileKind::Part), ("home:new_assembly", FileKind::Assembly)] {
             let mut h = crate::scenario::Harness::new();
+            h.app.preferences.file_kinds = crate::prefs::FileKinds::PartsAndAssemblies;
             h.app.run("solid.box", serde_json::json!({"length":10,"width":12,"height":14})).unwrap();
             h.app.home.show(0);
             click_file(&mut h, id);
@@ -2227,6 +2244,7 @@ mod tests {
     #[test]
     fn file_view_desktop_cards_align_in_rows_and_remain_visible() {
         let mut h = crate::scenario::Harness::new();
+        h.app.preferences.file_kinds = crate::prefs::FileKinds::PartsAndAssemblies;
         h.call("ui.resize", serde_json::json!({"width":1400,"height":900}));
         h.app.home.show(0);
         h.frames(5);
