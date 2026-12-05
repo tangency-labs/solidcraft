@@ -13089,6 +13089,8 @@ pub(crate) fn blend_edges_on(
     let mut suppressed_count = 0usize;
     let mut unnamed_lost = 0usize;
     let mut lost = Vec::new();
+    // The edges lost names were moved to (see `replaced_blend_edge`).
+    let mut replaced: Vec<usize> = Vec::new();
     for &i in idx {
         let p = pick(i);
         let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) else {
@@ -13146,6 +13148,13 @@ pub(crate) fn blend_edges_on(
                         }
                         continue;
                     }
+                }
+                // Both faces are still there but no longer meet: the edge that took its place.
+                if let Some(hit) = replaced_blend_edge(mb, f, edges, idx, i, &replaced) {
+                    replaced.push(hit.edge);
+                    out.push((i, hit.point));
+                    notes.push(format!("edge `{stored}` no longer exists; using the edge that took its place on one of its faces"));
+                    continue;
                 }
                 if collect_lost {
                     lost.push(i);
@@ -13209,6 +13218,57 @@ pub fn lost_blend_picks(doc: &Document, st: &ModelState, f: &Feature) -> Result<
     lost.sort_unstable();
     lost.dedup();
     Ok(lost)
+}
+
+/// The edge that took the place of blend `f`'s edge `i` (of those in `idx`, picked at `edges`)
+/// on body `mb` when its stored name finds nothing although both its faces are still there (see
+/// [`crate::naming::successor_edge`]): never an edge another of the blend's names still finds,
+/// nor one in `replaced`, which earlier lost names took.
+fn replaced_blend_edge(
+    mb: &ModelBody,
+    f: &Feature,
+    edges: &[crate::Position],
+    idx: &[usize],
+    i: usize,
+    replaced: &[usize],
+) -> Option<crate::naming::EdgeHit> {
+    let pick = |j: usize| edges.get(j).map(|p| p.0);
+    let p = pick(i)?;
+    let name = trusted_edge_name(f, i, p)?;
+    let dir = f.edge_refs.get(i)?.dir;
+    let mut taken: Vec<usize> = idx
+        .iter()
+        .filter(|j| **j != i)
+        .filter_map(|j| {
+            let q = pick(*j)?;
+            crate::name_lookup::locate_projected_edge(mb, trusted_edge_name(f, *j, q)?, q).ok().map(|h| h.edge)
+        })
+        .collect();
+    taken.extend_from_slice(replaced);
+    crate::naming::successor_edge(mb, name, p, dir, &taken)
+}
+
+/// Where blend `f` finds its edge `i` on body `mb` by the edge's stored name, as evaluating it
+/// does: the named edge, or, when the name finds nothing although both its faces are still
+/// there, the edge that took its place. An edit dialog shows that edge rather than whatever the
+/// stale pick now lies on (a corner where three edges meet, or another edge). `None`: not by name.
+pub fn blend_edge_by_name(mb: &ModelBody, f: &Feature, edges: &[crate::Position], i: usize) -> Option<crate::naming::EdgeHit> {
+    let p = edges.get(i)?.0;
+    let name = trusted_edge_name(f, i, p)?;
+    if let Ok(hit) = crate::name_lookup::locate_projected_edge(mb, name, p) {
+        return Some(hit);
+    }
+    // Lost names before this one take their replacements first, as evaluating the blend does.
+    let all: Vec<usize> = (0..edges.len()).collect();
+    let mut replaced = Vec::new();
+    for j in 0..i {
+        let Some(q) = edges.get(j).map(|q| q.0) else { continue };
+        let lost = trusted_edge_name(f, j, q).is_some_and(|n| crate::name_lookup::locate_projected_edge(mb, n, q).is_err());
+        if lost && let Some(hit) = replaced_blend_edge(mb, f, edges, &all, j, &replaced) {
+            replaced.push(hit.edge);
+        }
+    }
+    replaced_blend_edge(mb, f, edges, &all, i, &replaced)
 }
 
 /// Whether an earlier step places this body's definition or one of its source bodies whole.

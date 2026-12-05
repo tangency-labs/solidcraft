@@ -1131,6 +1131,74 @@ fn renamed_edge(b: &ModelBody, m: &Mesh, faces: &Names, wanted: &str, near: Vec3
     (bounds_face && !replaced).then_some(edge)
 }
 
+/// The edge that took the place of a stored edge name's edge once that edge is gone although
+/// both its faces are still there: an upstream edit moved a cut so that one of them no longer
+/// meets the other (a window in a wall moved up off the floor it used to open onto: its corner
+/// there now lies between two of its own sides). A blend of that corner means the corner, not
+/// whatever the old pick `near` now lies on (often a vertex where three edges meet, or a long
+/// edge nearby). The edge taken is a straight crease between two flat faces, one of them a face
+/// the name gives exactly ([`exactly`]), running along `dir` (the picked edge's direction), not
+/// one of `taken` (the edges the blend's other references found), and nearest `near`, within a
+/// quarter of the body's size. `None` for a curved edge (`dir` zero), a name saved before format
+/// 14, a mesh body, a name one of whose faces no longer exists (that is [`renamed_edge`]'s), or two
+/// faces that still meet somewhere (a split edge's pieces). Never a seam where a round meets a wall tangent (#775). The caller says the name moved.
+pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &[usize]) -> Option<EdgeHit> {
+    let dir = dir.normalized()?;
+    if legacy_name(name).is_some() || b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    let m = b.mesh();
+    let faces = naming::names(b);
+    let count = faces.faces.len();
+    let wanted = strip_edge_number(name);
+    let answers = |f: usize, x: &str| crate::history_names::matches(&faces, f, x).is_some_and(exactly);
+    // The ways the name splits into two face names that are both still on the body (a face name
+    // may hold `|` itself).
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for (i, _) in wanted.match_indices('|') {
+        let (Some(x), Some(y)) = (wanted.get(..i), wanted.get(i + 1..)) else { continue };
+        if (0..count).any(|f| answers(f, x)) && (0..count).any(|f| answers(f, y)) {
+            pairs.push((x, y));
+        }
+    }
+    // The two faces still meet: the edge was split, or is numbered among others between them, and
+    // which of those the blend meant is not this guess's to make (#13332).
+    let between = |fa: u32, fb: u32, (x, y): (&str, &str)| {
+        (answers(fa as usize, x) && answers(fb as usize, y)) || (answers(fa as usize, y) && answers(fb as usize, x))
+    };
+    let still_meet = m.edge_faces.iter().any(|fs| matches!(fs.as_slice(), [fa, fb] if pairs.iter().any(|&p| between(*fa, *fb, p))));
+    if pairs.is_empty() || still_meet {
+        return None;
+    }
+    let named = |f: u32| pairs.iter().any(|&(x, y)| answers(f as usize, x) || answers(f as usize, y));
+    let plane = |f: u32| match solidcraft_kernel::face_surface(&b.body, f as usize) {
+        Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) => Some(Vec3::from(normal)),
+        _ => None,
+    };
+    let crease = |fa: u32, fb: u32| plane(fa).zip(plane(fb)).is_some_and(|(na, nb)| na.cross(nb).len() > 1e-3);
+    let reach = (b.body.size() * 0.25).max(1e-3);
+    let mut best: Option<(f64, usize)> = None;
+    for (i, fs) in m.edge_faces.iter().enumerate() {
+        let [fa, fb] = fs.as_slice() else { continue };
+        if taken.contains(&i) || !(named(*fa) || named(*fb)) || !crease(*fa, *fb) {
+            continue;
+        }
+        let Some(e) = m.edges.get(i) else { continue };
+        let (Some(a), Some(z)) = (e.first().copied(), e.last().copied()) else { continue };
+        let Some(d) = (z - a).normalized() else { continue };
+        let straight = e.iter().all(|p| p.dist_to_segment(a, z) <= 1e-6 * (1.0 + a.dist(z)));
+        if !straight || d.cross(dir).len() > 1e-3 {
+            continue;
+        }
+        let dist = e.windows(2).map(|w| near.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
+        if dist <= reach && best.is_none_or(|(bd, _)| dist < bd) {
+            best = Some((dist, i));
+        }
+    }
+    let (_, i) = best?;
+    edge_mid(&m, i).map(|point| EdgeHit { edge: i, point, verified: false, on_point: false })
+}
+
 /// The edge a stored edge name `wanted` (without its number) meant when one of its faces is named
 /// with the faces around it (`F44:top#[F43:side:l7]`) and those are now others: the face is still
 /// there under its stem, but its qualifier changed, dropped off (became bare stem, numbered tie,

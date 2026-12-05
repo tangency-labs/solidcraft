@@ -11286,9 +11286,44 @@ fn named_refill_in(s: &Session, body: Option<&str>, name: &str, point: Vec3, edg
         let hit = naming::locate_face(&st, name, point)?;
         (st.bodies.get(hit.body)?, hit.face, hit.point)
     };
+    world_sel(s, &st, source, index, point, edge)
+}
+
+/// Edge `i` of blend `f` (picked at `edges`, on `body` when it names one) as evaluating the blend
+/// finds it by the edge's stored name: the named edge, or the edge that took its place when an
+/// upstream edit moved a cut off one of its faces. The stale pick would select a corner where
+/// three edges meet, or another edge, and the dialog could not be confirmed.
+fn blend_edge_refill(
+    s: &Session,
+    f: &solidcraft_engine::doc::Feature,
+    body: Option<&str>,
+    edges: &[solidcraft_engine::doc::Position],
+    i: usize,
+) -> Option<Sel> {
+    let st = s.model.state();
+    let point = edges.get(i)?.0;
+    let (b, hit) = st
+        .bodies
+        .iter()
+        .filter(|b| body.is_none_or(|name| b.name == name))
+        .filter_map(|b| solidcraft_engine::doc::blend_edge_by_name(b, f, edges, i).map(|hit| (b, hit)))
+        .min_by(|(_, a), (_, b)| a.point.dist(point).total_cmp(&b.point.dist(point)))?;
+    world_sel(s, &st, b, hit.edge, hit.point, true)
+}
+
+/// The selection of face or edge `index` of model body `source` (in state `st`) at `point`, in
+/// the world's frame.
+fn world_sel(
+    s: &Session,
+    st: &solidcraft_engine::doc::ModelState,
+    source: &solidcraft_engine::doc::ModelBody,
+    index: usize,
+    point: Vec3,
+    edge: bool,
+) -> Option<Sel> {
     let (body, point) = s
         .doc
-        .body_frames_with_source(&st)
+        .body_frames_with_source(st)
         .into_iter()
         .find(|(_, definition, _, _, _)| definition == source.definition_name())
         .map(|(world, _, _, _, frame)| (world, solidcraft_engine::doc::apply_point(&frame, point)))
@@ -11910,8 +11945,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             d
         }
         FeatureKind::Fillet { edges, radius, body, .. } | FeatureKind::Chamfer { edges, distance: radius, body, .. } => {
-            let edge_pick =
-                |i: usize, p: Vec3| f.edge_names.get(i).and_then(|name| named_refill(s, body.as_deref(), name, p, true)).or_else(|| edge_sel(s, p));
+            let edge_pick = |i: usize, p: Vec3| {
+                blend_edge_refill(s, &f, body.as_deref(), edges, i)
+                    .or_else(|| f.edge_names.get(i).and_then(|name| named_refill(s, body.as_deref(), name, p, true)))
+                    .or_else(|| edge_sel(s, p))
+            };
             let chamfer = matches!(f.kind, FeatureKind::Chamfer { .. });
             let mut d = start(if chamfer { "solid.chamfer" } else { "solid.fillet" })?;
             d.kind = fillet_kind(&shown_expr(radius, ValueKind::Length), chamfer);

@@ -244,6 +244,7 @@ pub use eval::SolvedSketch;
 pub use eval::THREAD_OFFSET_NEGATIVE;
 pub use eval::THREAD_OFFSET_WITH_TIP;
 pub use eval::ThreadInfo;
+pub use eval::blend_edge_by_name;
 pub use eval::blend_target;
 pub use eval::cell_grid::MAX_CUT_CELLS;
 pub use eval::cell_grid::SLOW_CUT_CELLS;
