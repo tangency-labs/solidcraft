@@ -2057,6 +2057,10 @@ pub struct DxfOptions {
     /// none: no notes, the default, so a file for a shop has the sheet and its holes only. Only
     /// with layers by role, as the note has a layer of its own.
     pub hardware_notes: Option<f64>,
+    /// The drawing moved so that the lower-left corner of the box round the flat's outline is at
+    /// (0, 0), where nesting software expects a part (#25851). False, the default: the flat's own
+    /// coordinates.
+    pub corner_at_origin: bool,
 }
 
 /// The layer of a role: its AutoCAD colour index (1 red, 2 yellow, 3 green, 4 cyan, 5 blue,
@@ -2378,6 +2382,13 @@ impl FlatDrawing {
                 push(&mut file, layer, DxfShape::Line(*a, *b))?;
             }
         }
+        // Moved when asked, so that the lower-left corner of the box round the outline is at
+        // (0, 0). The box is in millimetres and the file in its own units. Without the option the
+        // file is written as it was made, so the default file stays the same byte for byte.
+        let file = match o.corner_at_origin.then(|| solidcraft_doc::frame::profile_bounds(regions)).flatten() {
+            Some((lo, _)) => file.translated_scaled(lo * -k, 1.0)?,
+            None => file,
+        };
         // The drawing is made on the standard layers either way; a profile restyles it as it is
         // written.
         Ok(match profile {
@@ -2421,6 +2432,16 @@ pub(crate) fn dxf_layers(t: &str) -> Option<bool> {
     match t.to_ascii_lowercase().as_str() {
         "roles" => Some(false),
         "single" => Some(true),
+        _ => None,
+    }
+}
+
+/// A DXF export's `origin`: false for the flat's own coordinates (`flat`), true for the lower-left
+/// corner of the flat at (0, 0) (`corner`), in any case.
+pub(crate) fn dxf_origin(t: &str) -> Option<bool> {
+    match t.to_ascii_lowercase().as_str() {
+        "flat" => Some(false),
+        "corner" => Some(true),
         _ => None,
     }
 }
@@ -2474,7 +2495,11 @@ fn dxf_options(p: &Value, cmd: &str) -> Result<DxfOptions> {
         Some(Value::Bool(true)) => (!one_layer).then_some(height),
         Some(_) => return Err(bad(cmd, "`hardware_notes` must be true or false")),
     };
-    Ok(DxfOptions { units, curves, text, bend_notes, no_bend_lines, no_markings, one_layer, hardware_notes })
+    let corner_at_origin = match p.get("origin").filter(|v| !v.is_null()) {
+        None => false,
+        Some(v) => v.as_str().and_then(dxf_origin).ok_or_else(|| bad(cmd, "`origin` must be flat or corner"))?,
+    };
+    Ok(DxfOptions { units, curves, text, bend_notes, no_bend_lines, no_markings, one_layer, hardware_notes, corner_at_origin })
 }
 
 /// A `sheet.export_dxf` call's `profile`: a profile file's path, or the profile itself as an

@@ -1554,6 +1554,11 @@ pub struct ExportDxfParams {
     /// single: every entity on layer 0, with no hardware notes. Default: roles.
     #[serde(default)]
     pub layers: Option<DxfLayersParam>,
+    /// flat: the flat pattern's own coordinates. corner: the drawing moved so that the lower-left
+    /// corner of the box round the flat's outline is at (0, 0), as nesting software expects; with
+    /// `per_body`, each body's file has its own flat there. Default: flat.
+    #[serde(default)]
+    pub origin: Option<DxfOriginParam>,
     /// A DXF profile: which layer, colour and linetype each role is written with, and the roles
     /// left out. A profile file's path, or the profile itself as an object
     /// (`docs/formats/dxf-profiles.md`). Default: the standard layers. Not with `layers: single`.
@@ -1643,6 +1648,26 @@ impl JsonSchema for DxfLayersParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({"description": "roles or single, in any case.", "type": "string", "pattern": "^([Rr][Oo][Ll][Ee][Ss]|[Ss][Ii][Nn][Gg][Ll][Ee])$"})
+    }
+}
+
+/// A DXF export's `origin`: flat or corner, in any case (read by `sheet::dxf_origin`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DxfOriginParam(pub(crate) bool);
+
+impl<'de> Deserialize<'de> for DxfOriginParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        v.as_str().and_then(crate::cmd::dxf_origin).map(DxfOriginParam).ok_or_else(|| D::Error::custom("must be flat or corner"))
+    }
+}
+
+impl JsonSchema for DxfOriginParam {
+    fn schema_name() -> Cow<'static, str> {
+        "DxfOrigin".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "flat or corner, in any case.", "type": "string", "pattern": "^([Ff][Ll][Aa][Tt]|[Cc][Oo][Rr][Nn][Ee][Rr])$"})
     }
 }
 

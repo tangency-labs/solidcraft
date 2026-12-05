@@ -4,11 +4,11 @@ use solidcraft_derive::json;
 
 use super::CornerJoinParams;
 use super::{
-    BendTableFormatParam, BendTableParams, BendTableResult, ConvertParams, DxfCurvesParam, DxfLayersParam, DxfNoteHeight, DxfTextParam,
-    DxfUnitsParam, ExportDxfParams, ExportDxfResult, FixedPoint, FlangeEdges, FlangeParams, FlangePosition, FlangeTypeParam, FlatPatternParams,
-    FlatPatternResult, FoldParams, FoldPoints, FoldPosition, FoldStays, HardwareParams, HardwareResult, HeightFromParam, HemParams, JogMeasure,
-    JogParams, JogPosition, MaterialSide, MeasureBodyParams, PathFlangeParams, PerforateParams, PerforationPattern, RecognizeParams,
-    ReliefShapeParam, SheetEdgePoint, SheetPoints, TabParams, ThenSteps, UnfoldParams,
+    BendTableFormatParam, BendTableParams, BendTableResult, ConvertParams, DxfCurvesParam, DxfLayersParam, DxfNoteHeight, DxfOriginParam,
+    DxfTextParam, DxfUnitsParam, ExportDxfParams, ExportDxfResult, FixedPoint, FlangeEdges, FlangeParams, FlangePosition, FlangeTypeParam,
+    FlatPatternParams, FlatPatternResult, FoldParams, FoldPoints, FoldPosition, FoldStays, HardwareParams, HardwareResult, HeightFromParam,
+    HemParams, JogMeasure, JogParams, JogPosition, MaterialSide, MeasureBodyParams, PathFlangeParams, PerforateParams, PerforationPattern,
+    RecognizeParams, ReliefShapeParam, SheetEdgePoint, SheetPoints, TabParams, ThenSteps, UnfoldParams,
 };
 use crate::Session;
 use crate::schema::features::FeatureResult;
@@ -112,6 +112,7 @@ fn schemas_and_the_key_check_agree() {
             "layers",
             "markings",
             "note_height",
+            "origin",
             "path",
             "per_body",
             "profile",
@@ -540,6 +541,9 @@ fn the_value_types_match_the_readers() {
     words(&["roles", "ROLES", "single", "Single"], &[json!("one"), json!("0"), json!(""), json!(5), json!(null)], &|v| {
         parse::<DxfLayersParam>(v).is_some()
     });
+    words(&["flat", "FLAT", "corner", "Corner"], &[json!("middle"), json!("corner "), json!(""), json!(true), json!(null)], &|v| {
+        parse::<DxfOriginParam>(v).is_some()
+    });
     words(&["mm", "MM", "inches", "INCHES"], &[json!("feet"), json!("cm"), json!("mm "), json!(""), json!(4), json!(null)], &|v| {
         parse::<DxfUnitsParam>(v).is_some()
     });
@@ -551,6 +555,9 @@ fn the_value_types_match_the_readers() {
     }
     for w in ["roles", "ROLES", "single", "Single"] {
         assert_eq!(parse::<DxfLayersParam>(json!(w)).map(|l| l.0), crate::cmd::dxf_layers(w), "{w}");
+    }
+    for w in ["flat", "FLAT", "corner", "Corner", "middle", "0,0"] {
+        assert_eq!(parse::<DxfOriginParam>(json!(w)).map(|o| o.0), crate::cmd::dxf_origin(w), "{w}");
     }
     for w in ["mm", "MM", "inches", "INCHES"] {
         assert_eq!(parse::<DxfUnitsParam>(json!(w)).map(|u| u.0), crate::cmd::dxf_units(w), "{w}");

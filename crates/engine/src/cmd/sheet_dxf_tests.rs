@@ -808,6 +808,9 @@ fn bad_export_options_are_refused_not_ignored() {
         json!({"note_height": "tall"}),
         json!({"per_body": "yes"}),
         json!({"per_body": true, "body": "Body1"}),
+        json!({"origin": "middle"}),
+        json!({"origin": 0}),
+        json!({"origin": true}),
     ] {
         assert!(s.execute("sheet.export_dxf", &p).is_err(), "{p}");
     }
@@ -2058,4 +2061,107 @@ fn a_sheet_with_press_in_hardware_exports_only_the_sheet_and_its_holes() {
     let (with_step, plain_step) = (step(&mut with, "with"), step(&mut without, "plain"));
     assert!(!with_step.is_empty());
     assert_eq!(with_step, plain_step);
+}
+
+/// The lowest x and the lowest y of everything on layer OUTLINE: a line's ends, a circle's box,
+/// and an arc's ends and the quarter turns it passes.
+fn outline_corner(dxf: &str) -> Vec2 {
+    let mut points = Vec::new();
+    for e in entities(dxf).iter().filter(|e| layer_of(e) == "OUTLINE") {
+        match &e.1 {
+            DxfShape::Line(a, b) => points.extend([*a, *b]),
+            DxfShape::Circle { c, r } => points.push(*c - Vec2::new(*r, *r)),
+            DxfShape::Arc { c, r, a0, a1 } => {
+                let a1 = if a1 < a0 { a1 + 360.0 } else { *a1 };
+                let quarters = (0..9).map(|k| f64::from(k) * 90.0).filter(|q| *q > *a0 && *q < a1);
+                for deg in [*a0, a1].into_iter().chain(quarters) {
+                    points.push(*c + Vec2::from_angle(deg.to_radians()) * *r);
+                }
+            }
+            other => panic!("unexpected outline shape {other:?}"),
+        }
+    }
+    assert!(!points.is_empty(), "no outline");
+    points.iter().fold(Vec2::new(f64::INFINITY, f64::INFINITY), |m, p| Vec2::new(m.x.min(p.x), m.y.min(p.y)))
+}
+
+/// `origin: corner` moves the whole flat, notes and markings included, so that the lower-left
+/// corner of its outline's box is at (0, 0), as nesting software expects (#25851). Without it, or
+/// with `origin: flat`, the file is the one written before, byte for byte.
+#[test]
+fn the_flat_patterns_lower_left_corner_can_be_put_at_0_0() {
+    let mut s = tray_with(&marks());
+    let plain = export(&mut s, json!({"bend_notes": true}));
+    assert_eq!(export(&mut s, json!({"bend_notes": true, "origin": "flat"})), plain);
+    assert_eq!(export(&mut s, json!({"bend_notes": true, "origin": null})), plain);
+    // The tray's walls unfold to below and left of its base, whose edges are at x = 0 and y = 0:
+    // the base's flat stops 3 mm (thickness and inner radius) inside its edge, a 20 mm wall's
+    // straight part is 17 mm, and its bend, a quarter turn on the 2 mm neutral radius (1 mm inner
+    // radius and half the 2 mm thickness), is π mm long: 3 - 17 - π.
+    let lo = outline_corner(&plain);
+    let unfolded = -(14.0 + PI);
+    assert!((lo - Vec2::new(unfolded, unfolded)).len() < 1e-6, "{lo:?}");
+    let corner = export(&mut s, json!({"bend_notes": true, "origin": "CORNER"}));
+    let at = outline_corner(&corner);
+    assert!(at.x.abs() < 1e-9 && at.y.abs() < 1e-9, "{at:?}");
+    // The same entities in the same order on the same layers, each moved by the same step, -lo.
+    let (was, now) = (entities(&plain), entities(&corner));
+    assert_eq!(was.len(), now.len());
+    assert!(count(&now, "TEXT") > 0, "the bend notes and letters move too");
+    for (w, n) in was.iter().zip(&now) {
+        assert_eq!((&w.0, &w.2), (&n.0, &n.2), "the files must hold the same entities in the same order");
+        let step = first_point(n) - first_point(w);
+        assert!((step + lo).len() < 1e-9, "{}: moved by {step:?}, not {:?}", w.0, -lo);
+    }
+    // In inches the corner is at (0, 0) too: the move is made in the file's own units.
+    let inches = export(&mut s, json!({"bend_notes": true, "origin": "corner", "units": "inches"}));
+    let at = outline_corner(&inches);
+    assert!(at.x.abs() < 1e-7 && at.y.abs() < 1e-7, "{at:?}");
+    assert_eq!(header_var(&inches, "$INSUNITS"), "1");
+}
+
+/// The box is the outline's own, not its curves' full circles or their centres: a round blank of
+/// 40 mm drawn at (50, 50) has its centre at (20, 20).
+#[test]
+fn a_round_flat_is_put_by_the_corner_of_its_box() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Disc"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [50, 50], "diameter": 40}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Disc"}));
+    let centre = |dxf: &str| -> Vec2 {
+        let circles: Vec<Vec2> = entities(dxf)
+            .iter()
+            .filter(|e| layer_of(e) == "OUTLINE")
+            .filter_map(|e| match e.1 {
+                DxfShape::Circle { c, r } if (r - 20.0).abs() < 1e-9 => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(circles.len(), 1, "{dxf}");
+        circles[0]
+    };
+    let plain = centre(&export(&mut s, json!({})));
+    assert!((plain - Vec2::new(50.0, 50.0)).len() < 1e-9, "{plain:?}");
+    let corner = centre(&export(&mut s, json!({"origin": "corner"})));
+    assert!((corner - Vec2::new(20.0, 20.0)).len() < 1e-9, "{corner:?}");
+}
+
+/// With `per_body`, each body's file has its own flat at (0, 0), wherever the body stands.
+#[test]
+fn each_bodys_file_has_its_own_flat_at_0_0() {
+    let mut s = lid_and_wall();
+    let r = run(&mut s, "sheet.export_dxf", json!({"per_body": true, "origin": "corner"}));
+    let files = r["files"].as_array().cloned().unwrap_or_default();
+    assert_eq!(files.len(), 2);
+    for f in &files {
+        let at = outline_corner(f["dxf"].as_str().unwrap_or_default());
+        assert!(at.x.abs() < 1e-9 && at.y.abs() < 1e-9, "{}: {at:?}", f["body"]);
+        // And it is the file `body` asks for.
+        let single = export(&mut s, json!({"body": f["body"], "origin": "corner"}));
+        assert_eq!(f["dxf"].as_str(), Some(single.as_str()), "{}", f["body"]);
+    }
+    // Without the option the wall's file keeps its place, 200 mm along.
+    let wall = export(&mut s, json!({"body": "Side Wall"}));
+    assert!(outline_corner(&wall).x > 150.0);
 }

@@ -321,6 +321,7 @@ pub(crate) use sheet::bend_table_format;
 pub(crate) use sheet::dxf_curves;
 pub(crate) use sheet::dxf_layers;
 pub(crate) use sheet::dxf_note_height;
+pub(crate) use sheet::dxf_origin;
 pub(crate) use sheet::dxf_text;
 pub(crate) use sheet::dxf_units;
 pub(crate) use sheet::flange_edge;

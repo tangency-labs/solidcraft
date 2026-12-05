@@ -633,6 +633,11 @@ For a program that cuts every line it is given, `"bend_lines": false` leaves the
 (`BEND_UP` and `BEND_DOWN` are then empty), and `"layers": "single"` writes every entity on layer
 `0` instead of a layer for each role.
 
+The file uses the flat pattern's own coordinates, so a flat whose walls unfold to the left of
+its base starts below and left of 0,0. Nesting software expects a part with the lower-left
+corner of its outline at 0,0: `"origin": "corner"` moves the whole drawing there, notes
+included. With `"per_body": true`, each body's file has its own flat at 0,0.
+
 A cutter's software often expects its own layer names and colours. A **DXF profile** is a small
 file a shop writes once for its machine: for each role (the outline, the cut-outs, cut text,
 etched text, bends up, bends down, bend notes, pockets, perforation, roll lines) it gives the
