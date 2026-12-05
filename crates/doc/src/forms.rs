@@ -1585,6 +1585,7 @@ mod tests {
         doc.add_feature(
             crate::FeatureKind::Move {
                 bodies: vec!["Support".into()],
+                body_features: vec![],
                 translate: ["7".into(), "-4".into(), "9".into()],
                 rotate_axis: Some(Vec3::X.into()),
                 rotate_about: None,
@@ -1762,6 +1763,7 @@ mod tests {
         doc.add_feature(
             crate::FeatureKind::Move {
                 bodies: vec!["Support".into()],
+                body_features: vec![],
                 translate: ["7".into(), "-4".into(), "9".into()],
                 rotate_axis: Some(Vec3::X.into()),
                 rotate_about: None,
