@@ -800,8 +800,12 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// [`bead_body_with`]); where two edges run on smoothly (a tangent line and arc) as they are,
 /// with no piece; where two beads share no face (they cross there, as lapped bars' beads above
 /// and below the joint) each runs through whole and they are joined as they are, with no
-/// piece. Beads that meet no other are built together in one body, as without corners. See
-/// `generic-blend.md` §2.5, Corners.
+/// piece. Beads that meet no other are built together in one body, as without corners. With
+/// spans, a corner joins only the beads whose span reaches the vertex (the first span starting
+/// there, or the last ending there); the ends there are square whatever `ends` says, and the
+/// shaped ends go on the chain's free ends (Q286). Beads whose ends meet with fewer than two
+/// spans reaching the vertex have no corner: each end is free, its own shape, and the beads
+/// are united as they are. See `generic-blend.md` §2.5, Corners.
 ///
 /// A weld never changes the part it lies on: `target` is left as it was, its file included,
 /// whether the bead is built or refused (it is mutable for the classification of the toes on
@@ -816,8 +820,8 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// [`BlendFailure::SizeBelowResolution`] naming the edge for a leg below the smallest size a
 /// fillet builds on `target`, with square ends as with shaped ones;
 /// [`crate::error::blend::BlendFailure::WeldNotBuilt`]
-/// naming the vertex where `edges` meet in a corner not built yet: spans or a shaped end
-/// there, an edge with both ends there, a third bead round an outside corner, an outside
+/// naming the vertex where `edges` meet in a corner not built yet: an edge with both ends
+/// there, a third bead round an outside corner, an outside
 /// corner whose floor (the face both beads lie on) is not a plane or one of whose walls leans
 /// out over its bead and is not a plane or leans away from it past the weld's fit tolerance,
 /// an outside pair to mitre at a corner of more beads whose legs differ or whose walls are not
@@ -985,9 +989,6 @@ pub fn bead_body_with_notices(
     let mut corners = Vec::new();
     for (&v, at) in &seen {
         let site = Site::vertex(TargetVertex::of_target(v));
-        if !spans.is_empty() {
-            return Err(not_built_at(site));
-        }
         // each bead's end at this topological vertex, from the edge's own vertices: two edges
         // can share both vertices (a D-shaped loop), where distances between bead ends cannot
         // tell the corners apart
@@ -1039,6 +1040,7 @@ pub fn bead_body_with_notices(
             sagitta,
             spans,
             ends,
+            &[],
             &[],
             &[],
         )?,
@@ -1359,8 +1361,8 @@ pub fn beads_among_with_notices(
         if meeting.len() < 2 {
             continue;
         }
-        // spans, and a closed joint whose ends both meet others there, as at a vertex
-        if !spans.is_empty() || meeting.len() != c.ends.len() {
+        // a closed joint whose ends both meet others there, as at a vertex
+        if meeting.len() != c.ends.len() {
             return Err(not_built_at(c.site));
         }
         corners.push(c);
@@ -1368,7 +1370,7 @@ pub fn beads_among_with_notices(
     let mut notices = Vec::new();
     if corners.is_empty() {
         return Ok((
-            beads_together(k, parts, joints, sizes, sagitta, spans, ends, &[], &[])?,
+            beads_together(k, parts, joints, sizes, sagitta, spans, ends, &[], &[], &[])?,
             notices,
         ));
     }
@@ -1509,6 +1511,7 @@ fn planar_and_foot(
             square,
             &[],
             &[],
+            &[],
         )?);
     }
     let mut body: Option<Brep> = None;
@@ -1530,7 +1533,11 @@ fn planar_and_foot(
 /// lengths its bead is carried past its start and its end
 /// ([`crate::blend::foot_blend::FootBlend::carried_past`]), to be cut at a mitre
 /// afterwards: built past the joint, checked on it (toes and gates are the joint's own, as a
-/// wrap-around's piece is not checked either).
+/// wrap-around's piece is not checked either); the spans keep their places on the joint, a
+/// span reaching a carried end running on to it. `square` per joint whether its start, its
+/// end, is a corner (none: neither): a span reaching it ends square there whatever `ends`
+/// says (#17916, the corner joined square;
+/// [`crate::blend::foot_blend::FootBlend::span_shapes`]).
 ///
 /// # Errors
 ///
@@ -1546,6 +1553,7 @@ fn beads_together(
     ends: [BeadEnd; 2],
     behind: &[Vec<WallCut>],
     past: &[[f64; 2]],
+    square: &[[bool; 2]],
 ) -> Result<Brep> {
     use crate::blend::foot_blend::{close_bead_body, BeadWeld, WELD_FIT_TOLERANCE};
     let spans = if spans.is_empty() {
@@ -1570,7 +1578,9 @@ fn beads_together(
                 "a weld bead's size is its two legs",
             ));
         };
-        let blend = joint.blend(k, parts)?;
+        let blend = joint
+            .blend(k, parts)?
+            .with_square_ends(square.get(i).copied().unwrap_or_default());
         let resolution = joint.resolution(parts)?;
         match joint {
             BeadJoint::Edge { edge: e, .. } => {
@@ -1621,7 +1631,27 @@ fn beads_together(
             Some(&by) if by.iter().any(|&b| b > 0.0) => {
                 // the farthest a foot stands from the root: a leg, and the arc's rise past it
                 let carried = blend.carried_past(k, by, legs[0].max(legs[1]) + sagitta.abs())?;
-                let params = span_parameters(k, &carried, &spans)?;
+                // each span where it was on the joint, by its share of the carried length; a
+                // span reaching an end runs on to the carried end (a corner's end, Q286)
+                let [before, after] = by;
+                let length = Curve::from(blend.leader().clone()).length(
+                    k,
+                    blend.interval(),
+                    LENGTH_ACCURACY,
+                )?;
+                let whole = length + before + after;
+                let share = |s: f64| {
+                    if s <= 0.0 || s >= 1.0 {
+                        s
+                    } else {
+                        (before + s * length) / whole
+                    }
+                };
+                let on = spans
+                    .iter()
+                    .map(|s| BeadSpan::new(share(s.from), share(s.to)))
+                    .collect::<Result<Vec<_>>>()?;
+                let params = span_parameters(k, &carried, &on)?;
                 (carried, params)
             }
             _ => (blend, params),
@@ -1633,15 +1663,12 @@ fn beads_together(
         let legs = *legs;
         let mut made = Vec::new();
         // on a closed joint a span that starts at the joint's start and one that ends at its
-        // end meet at the seam: one piece, with no caps and no shaped ends there
+        // end meet at the seam: one piece, with no caps and no shaped ends there; at a corner
+        // a span's end is square, capped
         let across = blend.meets_across_seam(params);
         for (j, &p) in params.iter().enumerate() {
             let caps = [!(across && j == 0), !(across && j + 1 == params.len())];
-            let [start, end] = ends;
-            let shapes = [
-                if caps[0] { start } else { BeadEnd::Square },
-                if caps[1] { end } else { BeadEnd::Square },
-            ];
+            let shapes = blend.span_shapes(params, j, ends);
             match blend.add_span_capped(k, &mut body, legs, sagitta, tol, p, shapes, caps) {
                 Ok(faces) => made.extend(faces),
                 // a refusal's size over all of the joint's spans, not the failed one's alone,
@@ -2262,9 +2289,13 @@ fn turned_gap(a: &Profile, b: &Profile) -> Option<f64> {
 /// the corner (an L of sheets welded on both sides, T26), an outside pair is mitred to a sharp
 /// point instead (each bead carried past the vertex and cut to its cell), and two beads on the
 /// two sides of one wall (back to back, or one against the back of the other's wall) are
-/// joined as they are. What a corner needs:
-/// - every corner: square ends there, no spans, each edge with one end at the vertex, and two
-///   beads that share a face share one (the floor), each with its other face (its wall);
+/// joined as they are. With `spans`, a corner joins only the ends whose span reaches it (the
+/// first span starting there, the last ending there), each square there whatever `ends` says,
+/// the corner's lengths those spans' (Q286: the shaped ends go on the chain's free ends); with
+/// fewer than two such beads there is no corner, each end there is free, its own shape, and
+/// the beads are united as they are. What a corner needs:
+/// - every corner: each edge with one end at the vertex, and two beads that share a face
+///   share one (the floor), each with its other face (its wall);
 /// - an outside corner: the floor a plane (its normal the turning axis); wrapped, any legs
 ///   and face profiles, and a wall leaning out over its bead a plane (the part's corner is
 ///   cut from the wrap); mitred, two beads of the same legs on each face, each wall's foot
@@ -2298,18 +2329,45 @@ fn corner_beads(
 ) -> Result<Brep> {
     use crate::blend::foot_blend::{normal_at, WELD_FIT_TOLERANCE};
     let mut cuts: Vec<Vec<WallCut>> = vec![Vec::new(); joints.len()];
+    // per joint, whether its start, its end, is joined at a corner: square there (Q286)
+    let mut square: Vec<[bool; 2]> = vec![[false; 2]; joints.len()];
     // per joint, how far its bead is carried past its start and its end (a mitre)
     let mut carried: Vec<[f64; 2]> = vec![[0.0; 2]; joints.len()];
     let mut pieces: Vec<Brep> = Vec::new();
+    // the spans every joint takes, in order (none: the whole joint); a joint's end is in a
+    // corner only where its first span starts, or its last ends, there
+    let along = if spans.is_empty() {
+        vec![BeadSpan::WHOLE]
+    } else {
+        BeadSpan::along(&spans.iter().map(|s| (s.from, s.to)).collect::<Vec<_>>())?
+    };
+    let reaching = |at_start: bool| -> Option<BeadSpan> {
+        if at_start {
+            along.first().copied().filter(|s| s.from <= 0.0)
+        } else {
+            along.last().copied().filter(|s| s.to >= 1.0)
+        }
+    };
     for c in corners {
         let refuse = || not_built_at(c.site);
         let mut wraps = Vec::new();
-        if !spans.is_empty() {
-            return Err(refuse());
+        // the ends whose span reaches the corner; fewer than two beads there: no corner, each
+        // end is a free end, its own shape, and the beads are joined as they are below
+        let joined: Vec<(usize, bool)> = c
+            .ends
+            .iter()
+            .copied()
+            .filter(|&(_, at_start)| reaching(at_start).is_some())
+            .collect();
+        let mut meeting: Vec<usize> = joined.iter().map(|e| e.0).collect();
+        meeting.sort_unstable();
+        meeting.dedup();
+        if meeting.len() < 2 {
+            continue;
         }
         let vertex = c.at;
         let mut corner = Vec::new();
-        for &(i, at_start) in &c.ends {
+        for &(i, at_start) in &joined {
             let (Some(joint), Some(size)) = (joints.get(i), sizes.get(i)) else {
                 return Err(defect("a corner listed a joint index with no joint or no size, though its indices come from the joints given"));
             };
@@ -2320,12 +2378,18 @@ fn corner_beads(
                 ));
             };
             let blend = joint.blend(k, parts)?;
-            // a square end only: ends[0] at the start of the span, ends[1] at its end
-            if !matches!(if at_start { ends[0] } else { ends[1] }, BeadEnd::Square) {
-                return Err(refuse());
+            // the corner is joined square, whatever shape the weld asks for its ends (Q286)
+            if let Some([start, end]) = square.get_mut(i) {
+                *if at_start { start } else { end } = true;
             }
-            let length =
-                Curve::from(blend.leader().clone()).length(k, blend.interval(), LENGTH_ACCURACY)?;
+            // the bead's length at the corner: its span there
+            let share = reaching(at_start).map_or(1.0, |s| s.share());
+            let length = share
+                * Curve::from(blend.leader().clone()).length(
+                    k,
+                    blend.interval(),
+                    LENGTH_ACCURACY,
+                )?;
             let t = if at_start {
                 blend.interval().min()
             } else {
@@ -2446,7 +2510,7 @@ fn corner_beads(
             if inside_ab != inside_ba {
                 return Err(refuse());
             }
-            let (ia, ib) = (c.ends.get(a).map(|e| e.0), c.ends.get(b).map(|e| e.0));
+            let (ia, ib) = (joined.get(a).map(|e| e.0), joined.get(b).map(|e| e.0));
             let (Some(ia), Some(ib)) = (ia, ib) else {
                 return Err(defect("a pair of a corner's beads had no index in the corner's list, though the pairs are built from it"));
             };
@@ -2569,7 +2633,7 @@ fn corner_beads(
                     return Err(refuse());
                 }
                 let cos = ea.away.dot(eb.away);
-                let ats = (c.ends.get(a).map(|e| e.1), c.ends.get(b).map(|e| e.1));
+                let ats = (joined.get(a).map(|e| e.1), joined.get(b).map(|e| e.1));
                 let (Some(at_a), Some(at_b)) = ats else {
                     return Err(defect("a pair of a corner's beads had no end in the corner's list, though the pairs are built from it"));
                 };
@@ -2632,29 +2696,34 @@ fn corner_beads(
             &free_joints,
             &free_sizes,
             sagitta,
-            &[],
+            spans,
             ends,
+            &[],
             &[],
             &[],
         )?)
     };
-    // each bead at a corner alone, cut at the walls it runs into, then all joined
+    // each bead whose end meets another's alone, cut at the walls it runs into, square where
+    // it is joined at a corner, then all joined (beads whose ends meet with no corner, a span
+    // short of it, can still overlap there)
     for (i, (joint, size)) in joints.iter().zip(sizes).enumerate() {
         if !at_corner.contains(&i) {
             continue;
         }
         let mine = cuts.get(i).cloned().unwrap_or_default();
         let by = carried.get(i).copied().unwrap_or_default();
+        let squared = square.get(i).copied().unwrap_or_default();
         let mut bead = beads_together(
             k,
             parts,
             core::slice::from_ref(joint),
             core::slice::from_ref(size),
             sagitta,
-            &[],
+            spans,
             ends,
             core::slice::from_ref(&mine),
             core::slice::from_ref(&by),
+            core::slice::from_ref(&squared),
         )?;
         for cut in &mine {
             let block = wall_block(k, cut)?;
