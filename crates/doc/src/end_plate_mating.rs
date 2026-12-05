@@ -361,6 +361,24 @@ pub(crate) fn mate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     report
 }
 
+/// What Endplate Connector `f` finds of its mating faces, evaluated again on `before` (the state
+/// before it): for a model read back from a saved cache, which keeps no report until the feature
+/// evaluates again. None without a Mating Surface, or when the feature fails.
+pub fn report_afresh(doc: &Document, f: &Feature, before: &ModelState) -> Option<MatingReport> {
+    let mut st = before.clone();
+    crate::end_plate::evaluate(doc, &doc.evaluation_values(), f, &mut st, &mut None).ok()?;
+    st.mating.remove(&f.id).map(std::sync::Arc::unwrap_or_clone)
+}
+
+impl MatingKind {
+    /// How many conflicts the kind has: its holes that aren't clear or shared, and what its plate
+    /// runs onto.
+    pub fn conflicts(&self) -> usize {
+        let holes = self.holes.iter().filter(|h| !matches!(h.state, HoleState::Clear | HoleState::Shared)).count();
+        holes + plate_conflicts(self).len()
+    }
+}
+
 /// The holes [`mate`] cuts: the mating holes' numbers, per kind the holes it cuts and how deep,
 /// and per end what it cuts.
 struct Cuts {
