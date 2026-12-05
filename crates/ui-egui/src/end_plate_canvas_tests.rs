@@ -1046,3 +1046,74 @@ fn end_plate_apply_on_a_stale_inspect_keeps_the_picked_end() {
     assert_eq!(h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap(), picked, "the top stays picked");
     assert_eq!(counted, Some(false), "the picked top is not counted");
 }
+
+/// What lights under `at` (world) once the pointer is there, and whether it is drawn through.
+fn hover_at(h: &mut crate::scenario::Harness, at: [f64; 3]) -> (Option<crate::viewport::Hit>, bool) {
+    h.step(&json!({"move": {"world": at}})).unwrap();
+    h.frames(3);
+    (h.app.viewport.hover.clone(), h.app.viewport.hover_profile_behind)
+}
+
+/// Whether `hit` is a face of `body` (the index too, when given).
+fn on_face(hit: &Option<crate::viewport::Hit>, body: &str, index: Option<usize>) -> bool {
+    matches!(hit, Some(crate::viewport::Hit::Face { body: b, index: i, .. }) if b == body && index.is_none_or(|x| x == *i))
+}
+
+/// A beam butted against a column has its end face behind the column: while the Endplate
+/// Connector picks ends it lights and is picked through the column, and through a box in front;
+/// without the dialog the same pointer is on the column.
+#[test]
+fn end_plate_picks_a_member_end_through_the_bodies_in_front() {
+    let mut h = crate::scenario::Harness::new();
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    for (name, points) in [("Col", json!([[0, 0, 0], [0, 0, 300]])), ("Beam", json!([[20, 0, 150], [300, 0, 150]]))] {
+        let path = format!("{name} path");
+        for (c, p) in [
+            ("sketch.create", json!({"plane": "XY", "name": path})),
+            ("sketch.options", json!({"sketch_3d": true})),
+            ("sketch.line3d", json!({"points": points})),
+            ("sketch.finish", json!({})),
+            ("frame.member", json!({"sketch": path, "body_name": name, "profile": tube})),
+        ] {
+            let r = h.call("engine.execute", json!({"command": c, "params": p}));
+            assert_eq!(r["ok"], true, "{c}: {r}");
+        }
+    }
+    // The beam's end at x = 20 lies on the column's side; the view looks at it from -x, through
+    // the column.
+    let end = [20.0, 0.0, 131.5];
+    let design = solidcraft_engine::doc::appearance::faces_within(
+        h.app.session.model.state().body("Beam").unwrap(),
+        solidcraft_kernel::api::Vec3::new(end[0], end[1], end[2]),
+        1e-6,
+    )[0];
+    h.app.cam.target = solidcraft_kernel::api::Vec3::new(end[0], end[1], end[2]);
+    h.app.cam.distance = 800.0;
+    h.app.cam.yaw = std::f64::consts::FRAC_PI_2 + 0.2;
+    h.app.cam.pitch = 0.2;
+    h.frames(2);
+    let (hit, _) = hover_at(&mut h, end);
+    assert!(on_face(&hit, "Col", None), "without the dialog the column is in front: {hit:?}");
+    // A box in front of both.
+    let r = h.call("engine.execute", json!({"command": "solid.box", "params": {"length": 20, "width": 20, "height": 20, "center": [-60, 16, 148], "operation": "new", "body_name": "Cover"}}));
+    assert_eq!(r["ok"], true, "{r}");
+    h.frames(2);
+    let (hit, _) = hover_at(&mut h, end);
+    assert!(on_face(&hit, "Cover", None), "the box is in front: {hit:?}");
+    // The editor, the column's top picked first.
+    let r =
+        h.call("engine.execute", json!({"command": "select.set", "params": {"items": [{"type": "face", "body": "Col", "point": [18.5, 0, 300]}]}}));
+    assert_eq!(r["ok"], true, "{r}");
+    h.call("ui.start", json!({"command": "frame.end_plate"}));
+    h.frames_after_preview(30);
+    assert!(h.app.dialog.is_some(), "{:?}", h.app.status);
+    let (hit, through) = hover_at(&mut h, end);
+    assert!(on_face(&hit, "Beam", Some(design)), "the beam's end, through the box and the column: {hit:?}");
+    assert!(through, "drawn through what hides it");
+    // A click takes it, as a click on an end in plain view does.
+    h.step(&json!({"click": {"world": end}})).unwrap();
+    h.frames_after_preview(30);
+    let items = h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap();
+    assert_eq!(items.len(), 2, "{items:?} {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(matches!(&items[1], Sel::Face { body, index, .. } if body == "Beam" && *index == design), "{items:?}");
+}

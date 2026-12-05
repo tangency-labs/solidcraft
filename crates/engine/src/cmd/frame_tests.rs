@@ -11266,6 +11266,21 @@ fn end_plate_inspect_lists_the_free_ends_that_fit() {
     assert_eq!(r["left_out"], json!([]), "{r}");
 }
 
+/// The faces an end can be (what `fitting` tries, and the view picks through the frame while the
+/// Endplate Connector picks ends): a member's faces across its line, not those along it.
+#[test]
+fn member_end_faces_are_the_faces_across_each_members_line() {
+    let s = capped_post(tube());
+    let st = s.model.state();
+    let post = st.bodies.iter().position(|b| b.name == "Post").unwrap();
+    let index = |at: [f64; 3], n: [f64; 3]| face_pick(&s, "Post", at, n)["index"].as_u64().unwrap() as usize;
+    let mut want = vec![(post, index([18.5, 0.0, 300.0], [0.0, 0.0, 1.0])), (post, index([18.5, 0.0, 0.0], [0.0, 0.0, -1.0]))];
+    want.sort();
+    let mut got: Vec<(usize, usize)> = crate::cmd::member_end_faces(&s.doc, &st).map(|e| (e.body, e.index)).collect();
+    got.sort();
+    assert_eq!(got, want, "the post's top and bottom, not its sides");
+}
+
 #[test]
 fn an_end_another_type_has_is_refused() {
     let mut s = capped_post(tube());
