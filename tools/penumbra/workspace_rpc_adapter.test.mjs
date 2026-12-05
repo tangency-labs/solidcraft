@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {WorkspaceRpc} from './workspace_rpc_adapter.mjs';
+import {WorkspaceRpc,startStagedFinal} from './workspace_rpc_adapter.mjs';
 const raw=JSON.parse(readFileSync(new URL('./workspace_rpc_snapshot.json',import.meta.url)));
 const snap=structuredClone(raw);
 // The real Preview capture retained a master for the benchmark. The Quick
@@ -163,4 +163,119 @@ test('export snapshots the status receipt before a reused RPC buffer can change 
     return receipt(final,p);
   });
   await assert.rejects(w.exportFinal({job:final.job,mode:'final',generation:1},'x.exr'),/could not be verified/);
+});
+
+function stagedFixture() {
+  const base=structuredClone(raw.status);
+  const scene={document:'doc',baseGeneration:10,sceneGeneration:15,index:3,handle:'pose-3'};
+  const camera={target:[21,5,4],yaw:.4,pitch:.2,roll:0,up:'z',distance:100,fov:0};
+  const lighting={area_lights:[{center:[40,30,20],u:[1,0,0],v:[0,1,0],radiance:[3,2,1]}]};
+  const hdr={resource:'a'.repeat(64),rotation_rad:.43,intensity:2};
+  const opts={samples:48,max_depth:4,seed:12,linear_exr:true,denoise:false,lighting};
+  const frame={index:3,scene,params:{experimental_executor:'penumbra',replace:false,settings:{
+    mode:'final',format:'png',width:640,height:460,camera,
+    job:{method:'gpu_path',transparent_background:false,options:{...opts,hdr}},
+  }}};
+  const final={...base,scene_generation:15,options:opts,environment:{
+    source_sha256:hdr.resource,rotation_rad:hdr.rotation_rad,intensity:hdr.intensity,
+  },textures:null,request:{camera,width:640,height:460,transparent_background:false}};
+  final.resolved.profile.mode='final';
+  final.frame.scene_generation=15;
+  const {job,frame:display,progress,linear_master,...check}=structuredClone(final);
+  check.stage_panels=2; // deliberately absent from runtime replies
+  check.transparency='opaque_only';
+  const calls=[];
+  const bind=({scene,index})=>({scene,index,owner:job.session,captureHandle:'worker-3',execute(name,p){
+    calls.push([name,p]);
+    if(name==='render.preflight') return check;
+    if(name==='render.export') return receipt(final,p);
+    return final;
+  }});
+  return {frame,final,check,calls,bind};
+}
+
+test('animation Final uses intact typed requests and exports only through the same scratch owner',async()=>{
+  const {frame,calls,bind,final}=stagedFixture();
+  const r=await startStagedFinal(frame,bind);
+  assert.equal(r.stale,false);
+  assert.equal(r.captureHandle,'worker-3');
+  assert.equal(r.sceneGeneration,15);
+  assert.deepEqual(calls.map(([cmd,args])=>[cmd,args]),[
+    ['render.preflight',frame.params],['render.start',frame.params]]);
+  await r.exportFinal('opus-3.exr');
+  assert.deepEqual(calls.slice(2),[
+    ['render.status',{job:final.job}],['render.export',{job:final.job,format:'exr',path:'opus-3.exr',overwrite:false}]
+  ]);
+});
+
+test('equal scene generation on a different scratch lease and drifted finite rig both fail before start',async()=>{
+  const {frame,calls,bind,check}=stagedFixture();
+  await assert.rejects(startStagedFinal(frame,args=>{
+    const lease=bind(args);
+    return {...lease,scene:{...lease.scene,handle:'another-pose-same-generation'}};
+  }),/exact scratch capture/);
+  assert.deepEqual(calls,[]);
+  check.options.lighting.area_lights[0].center[0]++;
+  await assert.rejects(startStagedFinal(frame,bind),/preflight did not preserve/);
+  assert.deepEqual(calls.map(([n])=>n),['render.preflight']);
+});
+
+test('accepted stale typed jobs can cancel only within the independently bound owner',async()=>{
+  for (const ownerDrift of [false,true]) {
+    const {frame,calls,bind,final}=stagedFixture();
+    if (ownerDrift) final.job.session++;
+    else final.options={...final.options,seed:13};
+    const r=await startStagedFinal(frame,bind);
+    assert(r.stale);
+    assert.equal(r.exportFinal,null);
+    if (ownerDrift) assert.equal(r.cancel,null);
+    else {
+      await r.cancel();
+      assert.equal(calls.at(-1)[0],'render.cancel');
+    }
+  }
+});
+
+test('typed frame snapshot cannot be replaced by a later status',async()=>{
+  const {frame,calls,bind,final}=stagedFixture();
+  const r=await startStagedFinal(frame,bind);
+  final.request={...final.request,camera:{...final.request.camera,yaw:3}};
+  await assert.rejects(r.exportFinal('out.exr'),/staged Final changed/);
+  assert.deepEqual(calls.map(([n])=>n),['render.preflight','render.start','render.status']);
+});
+
+test('typed staged start freezes even the resource metadata in a reused preflight buffer',async()=>{
+  const {frame,check,bind,final}=stagedFixture();
+  const outcome=await startStagedFinal(frame,args=>{
+    const lease=bind(args);
+    const buffer=structuredClone(check);
+    return {...lease,execute(name,p) {
+      if (name==='render.preflight') return buffer;
+      if (name==='render.start') {
+        Object.assign(buffer,final,{textures:{unexpected_changed_resource:true}});
+        return buffer;
+      }
+      return lease.execute(name,p);
+    }};
+  });
+  assert.equal(outcome.stale,true);
+  assert.equal(outcome.exportFinal,null);
+});
+
+test('native absent and null environment fields are equivalent for a frame with no HDR',async()=>{
+  const {frame,check,bind,final}=stagedFixture();
+  delete frame.params.settings.job.options.hdr;
+  check.environment=null;
+  delete final.environment;
+  assert.equal((await startStagedFinal(frame,bind)).stale,false);
+});
+
+test('staged Penumbra refuses GPU-path-only options without binding a scratch owner',async()=>{
+  for (const extra of [{denoise:true},{clamp_indirect:4}]) {
+    const {frame}=stagedFixture();
+    Object.assign(frame.params.settings.job.options,extra);
+    await assert.rejects(startStagedFinal(frame,()=>{
+      assert.fail('unsupported intent cannot bind or start a scratch job');
+    }),/GPU-path-only/);
+  }
 });

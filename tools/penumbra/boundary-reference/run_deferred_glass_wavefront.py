@@ -2,7 +2,7 @@
 from fractions import Fraction
 import math
 import struct
-import subprocess
+from probe_process import probe_process
 import sys
 
 from boundary import Ray
@@ -104,7 +104,7 @@ def run(executable, depth, *, expect_pause, reverse=False, corrupt=None, capacit
     count = 0
     payload = (camera + struct.pack("<2I",len(geometry)//144,len(tree)//32)
                + geometry + tree + struct.pack("<2I",capacity,inventory_limit))
-    with subprocess.Popen([executable,"--glass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+    with probe_process([executable,"--glass"]) as p:
         p.stdin.write(payload)
         p.stdin.flush()
         for bounce in range(3):

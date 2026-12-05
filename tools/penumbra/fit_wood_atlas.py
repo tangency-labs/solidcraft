@@ -3,22 +3,42 @@ import argparse
 import hashlib
 from io import BytesIO
 import json
+import os
+import stat
 from pathlib import Path
 import numpy as np
 from PIL import Image
 
 ROLES=("base_color_srgb","normal_opengl","roughness_linear")
+MAX_REQUEST_BYTES = 1 << 20
+MAX_TEXTURE_BYTES = 128 << 20
+
+
+def snapshot(path, max_bytes, label):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"{label}: requires a regular file")
+        if before.st_size > max_bytes:
+            raise ValueError(f"{label}: source byte budget exceeded")
+        data = source.read(before.st_size + 1)
+        after = os.fstat(source.fileno())
+        if (len(data), after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+                before.st_size, before.st_size, before.st_mtime_ns, before.st_ctime_ns):
+            raise ValueError(f"{label}: source changed while reading")
+        return data
+
 
 def fit(request_path, output, size):
     if not 64<=size<=1024:raise ValueError("use a 64..1024 texel target")
-    p=json.loads(request_path.read_bytes())
+    p=json.loads(snapshot(request_path, MAX_REQUEST_BYTES, "wood import"))
     if set(p["maps"])!=set(ROLES):raise ValueError("require the explicit wood color, normal and roughness roles")
     prepared=[]
     for role in ROLES:
         original=p["maps"][role]; path=Path(original["path"])
         try:
-            encoded = path.read_bytes()
-        except (FileNotFoundError, IsADirectoryError) as exc:
+            encoded = snapshot(path, MAX_TEXTURE_BYTES, role)
+        except FileNotFoundError as exc:
             raise ValueError(f"{role}: source bytes differ from the import") from exc
         if hashlib.sha256(encoded).hexdigest() != original["expected_sha256"]:
             raise ValueError(f"{role}: source bytes differ from the import")

@@ -5,7 +5,7 @@ type R<T> = Result<T, Box<dyn std::error::Error>>;
 fn main() -> R<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() != 3 && args.len() != 4 {
-        return Err("expected fixture-dir output device-mode [transverse]".into());
+        return Err("expected fixture-dir output device-mode [boundaries|transverse]".into());
     }
     let path = Path::new(&args[0]);
     let software = match args[2].to_str() {
@@ -15,6 +15,14 @@ fn main() -> R<()> {
     };
     let (a_len, b_len, output_len, groups) = match args.get(3).and_then(|mode| mode.to_str()) {
         None => (4096, 16000, 48000, 8),
+        Some("boundaries") => {
+            let bytes = fs::metadata(path.join("queries.bin"))?.len();
+            if !bytes.is_multiple_of(32) || !(32..=32 * 4096).contains(&bytes) {
+                return Err("unbounded finite-light boundary fixture".into());
+            }
+            let n = bytes / 32;
+            (4096, bytes as usize, 96 * n, n.div_ceil(64) as u32)
+        }
         Some("transverse") => {
             let bytes = fs::metadata(path.join("studios.bin"))?.len();
             if !bytes.is_multiple_of(64) || !(64..=64 * 1024).contains(&bytes) {

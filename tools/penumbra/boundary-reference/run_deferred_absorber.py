@@ -1,7 +1,7 @@
 """Synthetic fixture: native intersect pauses, proved interior black hit reaches shade."""
 import math
 import struct
-import subprocess
+from probe_process import probe_process
 import sys
 
 from certified_bvh import CertifiedBvh
@@ -19,7 +19,7 @@ def run(executable, *, reverse=False, damage=None):
     (absorber,) = [t for t in range(len(geo)//144)
                    if struct.unpack_from("<3f",geo,t*144+48) == (0.,0.,0.)]
     payload = camera + struct.pack("<2I", len(geo)//144, len(tree)//32) + geo + tree + struct.pack("<2I",2,0)
-    with subprocess.Popen([executable,"--glass"],stdin=subprocess.PIPE,stdout=subprocess.PIPE) as p:
+    with probe_process([executable,"--glass"]) as p:
         p.stdin.write(payload)
         p.stdin.flush()
 

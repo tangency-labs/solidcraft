@@ -834,3 +834,28 @@ The most valuable next refactor is not raising thresholds: separate exact
 event authorization from the surface response and require both before
 mutating a live ray. This fixes a repeated failure class without replacing
 glass, flattening materials or suppressing a geometry error.
+
+## December 5, 18:55 UTC: ten-priority integration check
+
+"Verified" describes the recorded fixture or interface, not production
+availability. Opus IV is immutable; neither the full Opus V still nor the
+one-minute 4K scene animation is ready to publish.
+
+| Priority | Verified or improved in this change | Outstanding acceptance |
+| --- | --- | --- |
+| 1. Optical owner / toroid contact | Added deterministic, bounded CPU camera packets in full-image sample coordinates. Full-film and sub-window seeds agree; archived fields require an independent digest. No native image is reconstructed. | Carry the exact native pixel/sample/owner through a mixed bounded queue. Exercise the saved camera and real support BSDF; current live shader fixture still handles only two selected rays. |
+| 2. Optical transport and scene admission | Four interactive native qualification wrappers now enforce a hard deadline; a short read, stalled device, or failed host check cannot leave a probe running. Original exterior/seeded support return, absorber, stale, overflow and thin-glass controls replayed on Radeon and software Vulkan. | Authored glass/metal response and full-scene finite-light transmission/caustics. The ordinary overlap refusal is unchanged. |
+| 3. Finite-emitter sampling | Added 1,100 exact first/last interval probes alongside the original 500. Both Vulkan adapters agreed on RNG, selected source and exact probability mass across all 1,600; 108 extreme proxy values differed by at most one ULP on each adapter. | A/B convergence and time per accepted image on full scenes before any onboarding or default change. The replay is not the shipping sampler. |
+| 4. Dense admission and 8K film | A checked budget witness separates raw streaming from the PNG/EXR-in-memory path. At a modeled 1.2M triangles, 8K/2× nominal host usage is 2.220 GB with in-memory outputs versus 1.295 GB with raw callbacks. | The actual raw callback uses the fixed 1.25M triangle budget. Unify opt-in admission and measure live VRAM, host RSS, writes and cancellation. The witness is not a render. |
+| 5. Denoising and output | Added bounded full decode of a share JPEG with geometry, orientation, RGB ICC, end marker and optional independent hash pins. The separate 4K CAD delivery JPEG matched its exact receipt; this was not Opus V. | Independent high-sample raw/filtered comparisons, moving highlights, silhouettes and temporal controls. Do not enable OIDN based only on delivery checks. |
+| 6. PBR and scanned wood | Bounded wood-atlas input reads and checked the licensed oak-side atlas witness; a wrong identity, FIFO or oversize asset refuses rather than hanging. | Matched end grain, second species, textured layered paint and active aging in the native desktop. Keep real scale and authored provenance. |
+| 7. HDRI and aging | Verify the raw EXR through bounded decode even on final identity recheck; hash the new preview from the descriptor used to write it. HDRI panorama composition still preserves opaque covered pixels. | Repeat a native desktop HDRI and aging cold reopen with independent backdrop control and a glossy, aged reference. |
+| 8. Workspace and migration | Confirmed the behavior change for clean saved experimental shots, and documented it. Staged Final is isolated from the editor, with typed camera, light and quality matching; incompatible denoise or clamp is refused. | Desktop host registration and interactive Quick/Final and old-project migration with fallback. SolidCraft's renderer default and legacy support stay unchanged. |
+| 9. Animation and Opus V | JS contract now routes a frame through its exact scratch capture and rejects stale or foreign-owner export. Existing native joint/explode evidence remains distinct. | Wire the scratch binding in desktop and qualify a short authored sequence through camera, lights and native moving objects before the final minute. |
+| 10. Review graph and release | Requested a full CodeRabbit review on all 12 split drafts. It acknowledged the requests but skipped the umbrella (631 files, limit 300); its quota warning is not a completed review. The branch/merge order is unchanged. | Review results against exact commits, move the umbrella's qualified changes into the appropriate small review lanes and require merge-candidate CI. |
+
+Verification: 80 Node tests; 265 boundary tests (one skipped), 46 Opus contract
+tests (one skipped), 78 quality checks, seven JPEG tests, 17 finite-light Rust
+tests, four checked-budget Rust tests and nine standalone HDRI checks. Native
+contact and sampling replays ran on RX 9070 XT and llvmpipe. These results do
+not establish full-scene rendering, optical image parity or release readiness.

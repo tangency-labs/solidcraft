@@ -13,7 +13,7 @@ designs. The wavefront scheduler is still an implementation detail.
 
 Use the request with `render.preflight` or `render.start`. The named saved job owns the camera, frame size, samples, seed, depth, lighting, export options, textures, and coats. The equivalent inline typed GPU setup is supported as well. A second runtime value such as `samples` is refused; edit and save the shot to change it. Raster and CPU raytrace jobs cannot opt into this selection. Without the selector a saved GPU path job still uses the legacy GPU path executor. If the experimental host is missing or refuses a feature, the request fails explicitly rather than quietly using a different engine.
 
-The opt-in Render Workspace control forwards a clean saved GPU shot when not in manual mode. Dirty and manual views retain the existing transient route. No desktop application was replaced or renderer default changed.
+The opt-in Render Workspace's Render and Preflight controls now use the saved samples, max depth, and seed for a clean persisted GPU-path shot when Manual is unchecked. Previously that case used the transient draft's seed, 144 samples, and depth 8. Dirty and manual views retain the transient route. SolidCraft's default renderer is unchanged.
 
 ## Reproduce the native transport check
 

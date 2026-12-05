@@ -1,6 +1,7 @@
 """Independent material-atlas role checks: linear color, scalar roughness, normal math."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import sys
@@ -11,6 +12,7 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import fit_wood_atlas as atlas
 from fit_wood_atlas import ROLES, fit
 
 
@@ -70,19 +72,32 @@ class AtlasContract(unittest.TestCase):
 
     def test_hashed_source_snapshot_is_exactly_what_is_decoded(self):
         roughness = Path(self.plan["maps"]["roughness_linear"]["path"])
-        read_bytes = Path.read_bytes
+        snapshot = atlas.snapshot
 
-        def replace_after_read(path):
-            original = read_bytes(path)
+        def replace_after_read(path, max_bytes, label):
+            original = snapshot(path, max_bytes, label)
             if path == roughness:
                 # Swap in a different valid file between hash and decode.
                 Image.new("L", (128,128), 5).save(path)
             return original
 
-        with patch.object(Path, "read_bytes", replace_after_read):
+        with patch.object(atlas, "snapshot", replace_after_read):
             fit(self.source, self.out, 64)
         with Image.open(self.out/"roughness_linear.png") as im:
             np.testing.assert_array_equal(np.asarray(im), np.full((64,64),128))
+
+    def test_nonregular_asset_and_oversize_plan_refused_without_output(self):
+        path = Path(self.plan["maps"]["roughness_linear"]["path"])
+        path.unlink()
+        os.mkfifo(path)
+        with self.assertRaisesRegex(ValueError, "requires a regular file"):
+            fit(self.source, self.out, 64)
+        self.assertFalse(self.out.exists())
+        with self.source.open("r+b") as f:
+            f.truncate(atlas.MAX_REQUEST_BYTES + 1)
+        with self.assertRaisesRegex(ValueError, "source byte budget exceeded"):
+            fit(self.source, self.out, 64)
+        self.assertFalse(self.out.exists())
 
     def test_tampered_asset_refused_without_output(self):
         path=Path(self.plan["maps"]["roughness_linear"]["path"])

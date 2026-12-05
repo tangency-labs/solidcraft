@@ -125,15 +125,35 @@ def bounded_film(path):
         image = np.stack(list(source.rows()))
         if np.any(image[image[...,3] == 0, :3] != 0):
             raise ValueError("RGB leaks into uncovered EXR pixels")
-        source.f.seek(0)
-        digest = hashlib.file_digest(source.f, "sha256").hexdigest()
+        digest = digest_exact(source.f, source.info.st_size)
         source.assert_unchanged()
     return image, digest
 
 
-def sha(path):
-    with path.open("rb") as f:
-        return hashlib.file_digest(f,"sha256").hexdigest()
+def digest_exact(file, length):
+    """Hash a bounded, already-open file from its beginning."""
+    file.seek(0)
+    digest = hashlib.sha256()
+    remaining = length
+    while remaining:
+        block = file.read(min(remaining, 1 << 20))
+        if not block:
+            raise ValueError("file changed while hashing")
+        digest.update(block)
+        remaining -= len(block)
+    if file.read(1):
+        raise ValueError("file grew while hashing")
+    return digest.hexdigest()
+
+
+def film_sha(path):
+    # Re-open through the bounded nonblocking decoder, not a generic hash:
+    # between composition and publication, the name can have been replaced.
+    with Master(path, max_pixels=MAX_PIXELS, max_side=8192) as source:
+        source.require_linear_srgb()
+        digest = digest_exact(source.f, source.info.st_size)
+        source.assert_unchanged()
+        return digest
 
 
 class Test(unittest.TestCase):
@@ -175,7 +195,7 @@ class Test(unittest.TestCase):
             p = fixture(Path(d)/"p.exr", color=True)
             film, digest = bounded_film(p)
             self.assertEqual(film.shape, (2,2,4))
-            self.assertEqual(digest, sha(p))
+            self.assertEqual(digest, film_sha(p))
             with p.open("ab") as f:
                 f.write(b"x")
             with self.assertRaisesRegex(ValueError, "incorrect EXR file length"):
@@ -197,6 +217,24 @@ class Test(unittest.TestCase):
             os.mkfifo(fifo)
             with self.assertRaisesRegex(ValueError, "regular file"):
                 read_hdr(fifo)
+
+    def test_film_recheck_refuses_nonregular_or_extended_replacement(self):
+        from test_hires import fixture
+        with tempfile.TemporaryDirectory() as d:
+            p = fixture(Path(d)/"input.exr", color=True)
+            _, original = bounded_film(p)
+            fixture(p, color=True, blue=[0.,.125])
+            self.assertNotEqual(film_sha(p), original)
+            p.unlink()
+            os.mkfifo(p)
+            with self.assertRaisesRegex(ValueError, "EXR must be a regular file"):
+                film_sha(p)
+
+    def test_digest_refuses_truncation_or_growth(self):
+        with self.assertRaisesRegex(ValueError, "changed while hashing"):
+            digest_exact(io.BytesIO(b"short"),10)
+        with self.assertRaisesRegex(ValueError, "grew while hashing"):
+            digest_exact(io.BytesIO(b"extra"),2)
 
     def test_rejects_bad_exposure_or_coverage(self):
         with self.assertRaisesRegex(ValueError,"independent backplate gain"):
@@ -224,11 +262,13 @@ def main():
     opaque=f[:,:,3]==1
     if not np.array_equal(linear[opaque],f[opaque,:3]):
         raise ValueError("opaque foreground changed")
-    if before != sha(a.film):
+    if before != film_sha(a.film):
         raise ValueError("input EXR changed")
-    with a.output.open("xb") as file:
+    with a.output.open("x+b") as file:
         Image.fromarray(srgb(linear)).save(file,format="PNG")
-    print(json.dumps({"input_exr_sha256":before,"output_png_sha256":sha(a.output),
+        size = file.tell()
+        digest = digest_exact(file, size)
+    print(json.dumps({"input_exr_sha256":before,"output_png_sha256":digest,
                       "opaque_pixels_unchanged":int(opaque.sum()),"raw_exr_untouched":True}))
     return 0
 

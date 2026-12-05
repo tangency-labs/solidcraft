@@ -6,7 +6,7 @@ is used with declared test constants and a seeded prior glass bounce.
 import math
 from pathlib import Path
 import struct
-import subprocess
+from probe_process import probe_process
 import sys
 
 import numpy as np
@@ -26,7 +26,7 @@ def run(exe, geometry, tree, layout, supports, *, corrupt=False, outside=None):
         request=exterior_request(geometry,tree,outside)
         initial=None
         mode="--retained-camera-return"
-    with subprocess.Popen([exe,mode],stdin=subprocess.PIPE,stdout=subprocess.PIPE) as p:
+    with probe_process([exe,mode]) as p:
         p.stdin.write(request)
         p.stdin.flush()
         if outside is not None:

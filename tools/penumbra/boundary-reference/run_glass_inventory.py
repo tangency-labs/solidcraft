@@ -1,7 +1,7 @@
 """Full small native inventory: compare automatic deferrals against exact geometry."""
 from fractions import Fraction
 import struct
-import subprocess
+from probe_process import probe_process
 import sys
 
 from boundary import Unresolved, intersection
@@ -26,7 +26,7 @@ def inspect(executable, z, *, reverse=False, limit=16, extras=0, overflow=0, obl
     blocker, = [face for face in inventory if face.material == "opaque" and face.vertices[0][0] < 0]
     if extras and not spine:
         assert len(tree)//32 > (limit & ~TREE)  # a successful proof requires pruning
-    with subprocess.Popen([executable,"--glass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+    with probe_process([executable,"--glass"]) as p:
         p.stdin.write(payload)
         p.stdin.flush()
         primary = read_exact(p.stdout,80)

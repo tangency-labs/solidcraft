@@ -1,6 +1,7 @@
 // Headless adapter over Session.execute(command, params). Presentation owns
 // preview bytes; these command replies carry metadata but not the image itself.
 import {nativeId, sameJob} from './workspace_live_contract.mjs';
+import {isDeepStrictEqual} from 'node:util';
 
 const requiredJob=job=>{
   if (!nativeId(job)) throw new TypeError('exact native job ID required');
@@ -78,4 +79,77 @@ export class WorkspaceRpc {
       throw new Error('Final EXR write could not be verified; check the destination before retrying');
     return written;
   }
+}
+
+const positive=n=>Number.isSafeInteger(n) && n>0;
+const uint=n=>Number.isSafeInteger(n) && n>=0;
+const record=o=>o && Object.getPrototypeOf(o)===Object.prototype;
+const stages=['request','options','environment','textures'];
+const warns=r=>r?.param_warnings!==undefined && (!Array.isArray(r.param_warnings) || r.param_warnings.length>0);
+
+function matchesTypedFinal(reply,settings) {
+  const request=reply?.request, got=reply?.options, want=settings.job.options;
+  if (!record(request) || !record(got) || warns(reply) ||
+      reply.resolved?.width!==settings.width || reply.resolved?.height!==settings.height ||
+      reply.resolved?.format!=='png' || request.width!==settings.width || request.height!==settings.height ||
+      !isDeepStrictEqual(request.camera,settings.camera) ||
+      request.transparent_background!==(settings.job.transparent_background??false) ||
+      got.linear_exr!==true) return false;
+  for (const k of ['samples','max_depth','seed','denoise','supersampling']) {
+    if (want[k]!==undefined && (k==='supersampling' ? got[k]??1 : got[k])!==want[k]) return false;
+  }
+  if (want.lighting) {
+    for (const k of ['punctual_lights','area_lights']) {
+      if (!isDeepStrictEqual(got.lighting?.[k]??[],want.lighting[k]??[])) return false;
+    }
+  }
+  if (want.hdr && (reply.environment?.source_sha256!==want.hdr.resource ||
+      reply.environment?.rotation_rad!==want.hdr.rotation_rad ||
+      reply.environment?.intensity!==want.hdr.intensity)) return false;
+  return true;
+}
+
+// The native host alone can resolve an immutable staged scene into a fresh
+// scratch render owner. Never dispatch this request on the active editor.
+export async function startStagedFinal(frame, bindScratch) {
+  const {scene,index,params}=structuredClone(frame??{});
+  if (!uint(index) || !record(scene) || typeof scene.handle!=='string' || !scene.handle ||
+      !uint(scene.sceneGeneration) || (scene.index!==undefined && scene.index!==index) ||
+      typeof bindScratch!=='function' || !record(params) || Object.keys(params).length!==3 ||
+      params.experimental_executor!=='penumbra' || params.replace!==false ||
+      !record(params.settings) || params.settings.mode!=='final' || params.settings.format!=='png' ||
+      !positive(params.settings.width) || !positive(params.settings.height) ||
+      params.settings.job?.method!=='gpu_path' || params.settings.job.options?.linear_exr!==true)
+    throw new TypeError('staged Final requires an exact typed request and frame capture');
+  const intent=params.settings.job.options;
+  if (intent.denoise===true || intent.clamp_indirect!=null)
+    throw new Error('staged Penumbra Final cannot preserve native GPU-path-only denoise or clamp_indirect');
+  const bound=await bindScratch({index,scene:structuredClone(scene)});
+  if (!bound || bound.index!==index || !isDeepStrictEqual(bound.scene,scene) ||
+      !positive(bound.owner) || typeof bound.captureHandle!=='string' || !bound.captureHandle ||
+      typeof bound.execute!=='function')
+    throw new Error('Final frame did not bind to its exact scratch capture');
+  const {owner,captureHandle}=bound;
+  const invoke=bound.execute.bind(bound), generation=scene.sceneGeneration;
+  const rpc=new WorkspaceRpc(invoke), mode='final';
+  const check=structuredClone(await invoke('render.preflight',structuredClone(params)));
+  rpc.verify(check,mode,generation);
+  if (!matchesTypedFinal(check,params.settings)) throw new Error('staged Final preflight did not preserve the typed frame');
+  const start=structuredClone(await invoke('render.start',structuredClone(params)));
+  const job=requiredJob(start?.job);
+  const own=job.session===owner;
+  const sameCapture=reply=>rpc.matches(reply,mode,generation) && matchesTypedFinal(reply,params.settings) &&
+    stages.every(k=>isDeepStrictEqual(check[k]??null,reply[k]??null));
+  const stale=!own || !sameCapture(start);
+  // Expose an accepted stale job, but do not allow this adapter to control an
+  // ID it cannot prove belongs to its exact scratch session.
+  return Object.freeze({start,stale,index,captureHandle,sceneGeneration:generation,
+    cancel:own ? ()=>rpc.cancel(job) : null,
+    exportFinal:stale ? null : path=>new WorkspaceRpc(async(command,input)=>{
+      const reply=await invoke(command,input);
+      if (command==='render.status' && !sameCapture(reply))
+        throw new Error('staged Final changed before export');
+      return reply;
+    }).exportFinal({job,mode,generation},path),
+  });
 }
