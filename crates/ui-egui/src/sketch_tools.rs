@@ -2234,6 +2234,14 @@ pub(crate) fn place_point(app: &mut SolveApp, tool: &mut Tool, p: (Vec2, Option<
         app.set_status(hint(tool.cmd).unwrap_or_default(), true);
         return;
     }
+    // A spline's neighbouring points must differ: a second click on the same spot (an accidental
+    // double click) is dropped, where it used to lose the whole spline on finishing (#26644).
+    if matches!(tool.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
+        && !crate::sketch3d::drawing(app)
+        && tool.pts.last().is_some_and(|last| last.0.dist(p.0) < 1e-9)
+    {
+        return;
+    }
     tool.pts.push(p);
     if n > 0 && tool.pts.len() >= n {
         if run_points(app, tool) {

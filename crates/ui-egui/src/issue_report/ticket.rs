@@ -585,9 +585,9 @@ pub fn new_ticket(app: &mut SolveApp, draft: &Draft, ctx: Option<&egui::Context>
     // ticked only when the person ticked it on their last report: their choice, kept for the next.
     let mut ticks = payload::Ticks { design: app.preferences.report_include_design, ..Default::default() };
     if let Some(ask) = &draft.agent {
-        // What the agent asked for, but the design and crash report stay the person's to tick:
-        // an agent's report may go without the dialog, so never on an earlier report's tick.
-        ticks = payload::Ticks { design: false, crash: false, ..ask.ticks };
+        // What the agent asked for, but the crash report stays the person's to tick, and the model
+        // box starts as the person left it, whatever the agent asked.
+        ticks = payload::Ticks { design: ticks.design, crash: false, ..ask.ticks };
         form.kind = ask.kind;
         form.app.clone_from(&ask.app);
         if !draft.title.is_empty() {
