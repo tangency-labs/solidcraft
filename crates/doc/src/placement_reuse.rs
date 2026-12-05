@@ -918,6 +918,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         | FeatureKind::TabSlot { .. }
         | FeatureKind::ShaftSpline { .. }
         | FeatureKind::SheetCornerJoin { .. }
+        | FeatureKind::SheetJog { .. }
         | FeatureKind::SheetConvert { .. }
         | FeatureKind::SheetSurfaceConvert { .. }
         | FeatureKind::SheetRecognize { .. }

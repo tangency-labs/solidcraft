@@ -7857,14 +7857,11 @@ impl Model {
         let previous_context = self.context;
         let mut rolled_results = std::mem::take(&mut self.rolled_results);
         // Bodies already held by the session before this evaluation keep their kernel forms
-        // untouched while a scratch copy evaluates (#19629).
-        let kept_before: std::collections::HashSet<usize> = self
-            .results
-            .iter()
-            .map(|r| &r.state)
-            .chain(rolled_results.values().map(|(_, _, r)| &r.state))
-            .flat_map(|s| s.bodies.iter().map(|b| b.body.solid_id()))
-            .collect();
+        // untouched while a scratch copy evaluates (#19629). Built lazily only when a feature
+        // actually supersedes a body in this pass, avoiding an O(features × bodies) scan on
+        // every incremental edit (#24011).
+        let rolled_states: Vec<Arc<ModelState>> = rolled_results.values().map(|(_, _, r)| r.state.clone()).collect();
+        let mut kept_before: Option<std::collections::HashSet<usize>> = None;
         self.context = base_ctx;
         let prev_import_digests = std::mem::take(&mut self.import_digests);
         self.import_digests = ImportDigests::of(doc, &prev_import_digests, heal);
@@ -8578,26 +8575,40 @@ impl Model {
                         if let Some(s) = stepper.as_mut() {
                             s.advance(&mut resolved_joints, vals, f, &before, &state);
                         }
-                        // Release kernel forms of bodies newly built in this pass once a later
-                        // feature supersedes them so long timelines do not keep every intermediate
+                        // Release kernel forms of bodies superseded by this feature (and not already
+                        // kept by an earlier pass) so long timelines do not keep every intermediate
                         // SMLib/ops form live simultaneously.
-                        // The solids the model holds now, gathered once (on the first body not
-                        // held before this evaluation), not searched for every earlier body.
-                        let mut held_now: Option<std::collections::HashSet<usize>> = None;
-                        for prev in &before.bodies {
-                            let mut cur = Some(&prev.body);
-                            while let Some(body) = cur {
-                                let id = body.solid_id();
-                                if !kept_before.contains(&id)
-                                    && !held_now.get_or_insert_with(|| state.bodies.iter().map(|b| b.body.solid_id()).collect()).contains(&id)
-                                {
-                                    body.release_kernel_form();
-                                    // A check still running may make this form again: see `let_go`.
-                                    if checks.running() {
-                                        let_go.push((id, body.kernel_forms()));
+                        // Nothing to release when this feature kept every earlier body in place.
+                        let unchanged_prefix = state.bodies.len() >= before.bodies.len()
+                            && before.bodies.iter().zip(&state.bodies).all(|(a, b)| a.body.solid_id() == b.body.solid_id());
+                        if !unchanged_prefix {
+                            // The solids the model holds now, gathered once, not searched for every earlier body.
+                            let held_now: std::collections::HashSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
+                            for prev in &before.bodies {
+                                let mut cur = Some(&prev.body);
+                                while let Some(body) = cur {
+                                    let id = body.solid_id();
+                                    if !held_now.contains(&id) {
+                                        let kept = kept_before.get_or_insert_with(|| {
+                                            #[cfg(test)]
+                                            cost_tests::count(|c| c.kept_before_scanned += self.results.len());
+                                            self.results
+                                                .iter()
+                                                .map(|r| &r.state)
+                                                .chain(rolled_states.iter())
+                                                .flat_map(|s| s.bodies.iter().map(|b| b.body.solid_id()))
+                                                .collect()
+                                        });
+                                        if !kept.contains(&id) {
+                                            body.release_kernel_form();
+                                            // A check still running may make this form again: see `let_go`.
+                                            if checks.running() {
+                                                let_go.push((id, body.kernel_forms()));
+                                            }
+                                        }
                                     }
+                                    cur = body.rounds().map(|(earlier, _, _)| earlier);
                                 }
-                                cur = body.rounds().map(|(earlier, _, _)| earlier);
                             }
                         }
                         // A window opening the design can show what is built so far.
@@ -25190,6 +25201,7 @@ fn eval_feature_kind(
         | FeatureKind::SheetPerforate { .. }
         | FeatureKind::SheetFold { .. }
         | FeatureKind::SheetPath { .. }
+        | FeatureKind::SheetJog { .. }
         | FeatureKind::SheetTab { .. }
         | FeatureKind::SheetBead { .. }
         | FeatureKind::SheetUnfold { .. }
@@ -27238,19 +27250,24 @@ fn eval_sketch(
     lost_names: crate::project::LostNames,
 ) -> Result<()> {
     let anchor = crate::face_anchor::plane_face_anchor(plane);
-    let anchor_only = |anchor: &crate::FaceAnchor| {
-        !plane_outer_reads_geometry(plane)
-            && !sketch.wire_constraints.iter().any(|c| c.kind.model_plane().is_some())
-            && sketch.links.iter().all(|l| {
-                link_reads_own_frames(l)
-                    || (l.auto_face
-                        && l.placement.is_none()
-                        && l.sketch_placements.is_empty()
-                        && matches!(&l.source, solidcraft_sketch::LinkSource::Face { body, .. } if *body == anchor.target.body))
-            })
+    let link_named: Vec<&str> = sketch.links.iter().filter(|l| !l.frozen).flat_map(|l| l.source.bodies()).collect();
+    let link_bodies_known = |l: &solidcraft_sketch::Link| {
+        link_reads_own_frames(l)
+            || match &l.source {
+                solidcraft_sketch::LinkSource::Edge { body, .. }
+                | solidcraft_sketch::LinkSource::Face { body, .. }
+                | solidcraft_sketch::LinkSource::Body { body }
+                | solidcraft_sketch::LinkSource::Vertex { body, .. } => !body.is_empty(),
+                solidcraft_sketch::LinkSource::Origin => true,
+                _ => false,
+            }
     };
+    let anchor_bodies_only = !plane_outer_reads_geometry(plane)
+        && !sketch.wire_constraints.iter().any(|c| c.kind.model_plane().is_some())
+        && sketch.links.iter().all(link_bodies_known)
+        && link_named.iter().all(|name| !name.is_empty() && st.body(name).is_some());
     let fst = match anchor {
-        Some(anchor) if anchor_only(anchor) => crate::anchor_frame::state_for_face_anchor_only(doc, st, anchor, f.component)?,
+        Some(anchor) if anchor_bodies_only => crate::anchor_frame::state_for_face_anchor_bodies(doc, st, anchor, f.component, &link_named)?,
         Some(anchor) => crate::state_in_face_anchor_frame(doc, st, anchor, f.component)?,
         // A sketch that reads no geometry (a fixed plane, no projections) needs no other
         // component's bodies moved into its frame: placing every body of a large
@@ -27264,7 +27281,7 @@ fn eval_sketch(
         }
         None => state_in_frame(doc, st, f.component)?,
     };
-    // A further placement a link reads is placed in its frame too (#9957).
+    // A further placement a link (or 3D wire constraint) reads is placed in its frame too (#9957).
     let named = sketch.linked_bodies();
     let fst = match anchor.map(|anchor| anchor.author_frame(doc, f.component)) {
         _ if named.is_empty() => fst,
@@ -28065,6 +28082,19 @@ pub fn state_in_frame_pinned_to<'a>(
     state_in_frame_pinned(doc, st, comp, doc.component_transform(comp), pins)
 }
 
+/// Relative transform placing `body` into `comp`'s frame `frame` (with precomputed inverse `inv`
+/// and optional pinned placements `pins`), including any body offset. Shared by
+/// [`state_in_frame_pinned`] and [`crate::anchor_frame::state_for_face_anchor_bodies`].
+pub(crate) fn body_frame_in(doc: &Document, comp: u64, frame: &Mat, inv: &Mat, pins: &[crate::PickedPlacement], body: &ModelBody) -> Mat {
+    let c = doc.model_body_component(body);
+    let pinned = if c == comp { None } else { pins.iter().find(|p| p.component == c) };
+    let m = match pinned {
+        Some(p) => p.placement,
+        None => crate::mat_mul(inv, &if c == comp { *frame } else { doc.component_transform(c) }),
+    };
+    doc.model_body_offset(body).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
+}
+
 fn state_in_frame_pinned<'a>(
     doc: &Document,
     st: &'a ModelState,
@@ -28078,26 +28108,15 @@ fn state_in_frame_pinned<'a>(
     }
     let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
     let comp_of_feature = |id: u64| doc.feature(id).map(|f| f.component).unwrap_or(0);
-    let rel = |c: u64, body: Option<&str>| {
+    let rel = |c: u64| {
         let pinned = if c == comp { None } else { pins.iter().find(|p| p.component == c) };
-        let m = match pinned {
+        match pinned {
             Some(p) => p.placement,
             None => crate::mat_mul(&inv, &if c == comp { frame } else { doc.component_transform(c) }),
-        };
-        match body.and_then(|b| doc.body_offsets.get(b)) {
-            Some(o) => crate::mat_mul(&m, o),
-            None => m,
         }
     };
-    let body_m: Vec<Mat> = st
-        .bodies
-        .iter()
-        .map(|b| {
-            let m = rel(doc.model_body_component(b), None);
-            doc.model_body_offset(b).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
-        })
-        .collect();
-    let sketch_m: Vec<Mat> = st.sketches.iter().map(|s| rel(comp_of_feature(s.feature), None)).collect();
+    let body_m: Vec<Mat> = st.bodies.iter().map(|b| body_frame_in(doc, comp, &frame, &inv, pins, b)).collect();
+    let sketch_m: Vec<Mat> = st.sketches.iter().map(|s| rel(comp_of_feature(s.feature))).collect();
     let world_wires_need_mapping = !crate::is_identity(&inv)
         && st.sketches.iter().any(|sketch| sketch.sketch.wires.iter().any(|wire| wire.space == solidcraft_sketch::WireSpace::World));
     if body_m.iter().chain(&sketch_m).all(crate::is_identity) && !world_wires_need_mapping {
