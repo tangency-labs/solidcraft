@@ -108,6 +108,55 @@ use crate::topology::brep::p9::CurveIdentity;
 use crate::topology::brep::validation::lost_manifold;
 use crate::topology::proto_topology::p1::CopyBrepMap;
 
+/// Not upstream (#26520): the UV trim curves the face `f` holds on the edge uses `keep`
+/// accepts (an edge use of the face's upward face use, or the mate whose slot holds its
+/// trim), each with the edge use whose slot holds it.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the face's edge uses.
+fn face_trims(
+    b: &Brep,
+    f: FaceId,
+    keep: impl Fn(EdgeuseId) -> bool,
+) -> Result<Vec<(EdgeuseId, crate::curve::curve::Curve)>> {
+    let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
+        return Ok(Vec::new());
+    };
+    let mut out: Vec<(EdgeuseId, crate::curve::curve::Curve)> = Vec::new();
+    for eu in crate::topology::edgeuse::p1::faceuse_edgeuses(b, fu, false, None)? {
+        if let (Some(curve), Some(slot)) = crate::topology::edgeuse::p1::uv_trim_curve(b, eu)? {
+            if !(keep(eu) || keep(slot)) {
+                continue;
+            }
+            if !out.iter().any(|(held, _)| *held == slot) {
+                out.push((slot, curve.clone()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Not upstream (#26520): attaches each of `trims` ([`face_trims`]) to its edge use again,
+/// raising no tolerance: each was attached, and its edge raised for it, before.
+///
+/// # Errors
+///
+/// Those of [`crate::topology::edgeuse::p1::set_uv_trim_curve`].
+fn put_trims_back(b: &mut Brep, trims: &[(EdgeuseId, crate::curve::curve::Curve)]) -> Result<()> {
+    for (eu, curve) in trims {
+        crate::topology::edgeuse::p1::set_uv_trim_curve(
+            b,
+            *eu,
+            crate::topology::edgeuse::p1::UvTrimCurveArg::New(Box::new(curve.clone())),
+            0.0,
+            true,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
 use crate::offset::offset_geometry_creation::make_edges_on_analytics_exact;
@@ -3353,6 +3402,22 @@ impl OffsetExecutive {
                     OFFSET_FACE_NO_SURFACE,
                 )?;
                 let original_domain = surface.natural_uv_domain_with_nurb(kernel)?;
+                // Not upstream (#26520): a plane's extension is a B-spline on the plane's own
+                // parameters, bit for bit over its box (`Surface::extended_sides_keeping_parameters`),
+                // so the UV trims of its unmoved edges (`keeps_edgeuse`: where both faces
+                // stay and the ends stay put) stay as they were on it. They are kept across
+                // the swap and put back, rather than dropped and fitted again on the
+                // B-spline, where a circle's fit lies within its tolerance but not within
+                // half of it, and its proved distance (`trim_raise_distance`) bisects to its
+                // limit. The trims of a moved face's edges are fitted again, as upstream.
+                let kept_trims = if matches!(
+                    surface.kind(),
+                    crate::surface::surface::SurfaceKind::Plane(_)
+                ) {
+                    face_trims(&temporary, id, |eu| self.keeps_offset_edgeuse(eu))?
+                } else {
+                    Vec::new()
+                };
                 // Face-owned surfaces use the caller's result-arena identities.
                 let margin = self.offset_extension_margin(id);
                 let extension = self
@@ -3382,6 +3447,7 @@ impl OffsetExecutive {
                             )
                         },
                     )??;
+                put_trims_back(&mut temporary, &kept_trims)?;
                 let trim_domain =
                     crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves(
                         kernel,
@@ -3421,7 +3487,7 @@ impl OffsetExecutive {
                             },
                         )?;
                         drop(restored);
-                        Ok(())
+                        put_trims_back(&mut temporary, &kept_trims)
                     },
                 )?;
             }
@@ -3429,6 +3495,13 @@ impl OffsetExecutive {
         })();
         self.set_offset_brep(temporary);
         status
+    }
+
+    /// Not upstream (#26520): whether offset edge use `edgeuse` comes only from original edge
+    /// uses whose offsets keep their face's own curves ([`OffsetExecutive::keeps_edgeuse`]).
+    fn keeps_offset_edgeuse(&self, edgeuse: EdgeuseId) -> bool {
+        let originals = self.edgeuse_to_edgeuses.firsts(edgeuse);
+        !originals.is_empty() && originals.iter().all(|&u| self.keeps_edgeuse(u))
     }
 
     fn choose_extended_domain_for_face(

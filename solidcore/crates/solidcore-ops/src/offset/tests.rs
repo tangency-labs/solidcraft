@@ -5651,6 +5651,42 @@ mod drafts {
         assert_eq!(b.counts().unwrap()[0], 6);
     }
 
+    /// #26520: an 80 x 50 x 8 block, with and without a boss r 9, 5 high, joined on its top,
+    /// away from the walls; the front (y = 0) drafted 5 degrees about the bottom, leaning in:
+    /// a wedge of a h^2 tan(5 degrees) / 2 comes off and the boss stays. The top is extended
+    /// for the draft, a B-spline on the plane's own parameters, and keeps its UV trims: the
+    /// boss's rim was fitted again on it, a circle's fit within its tolerance but not within
+    /// half of it, and the trim's proved distance bisected to its limit (0.5 s, against 20 ms
+    /// without the boss). The boss now adds no fitted trim's bisection to the draft.
+    #[test]
+    fn a_boss_on_the_top_adds_no_trim_bisection_to_a_walls_draft() {
+        all_fixes();
+        let drafted = |boss: bool| {
+            let mut b = make_box([0.0; 3], [80.0, 50.0, 8.0]).unwrap();
+            if boss {
+                let post = make_cylinder([40.0, 25.0, 8.0], 9.0, 5.0).unwrap();
+                b = crate::boolean::boolean(b, post, crate::BooleanOp::Union)
+                    .unwrap()
+                    .unwrap();
+            }
+            let o = order(&b);
+            let front = side(&b, &o, 1, 0.0);
+            let ((), bisected) = crate::session::counted(
+                solidcore::kernel::WorkCounters::fitted_trim_bisections,
+                || draft(&b, &o, &[front], [0.0; 3], Z, Z, five()).unwrap(),
+            );
+            (b, bisected)
+        };
+        let (plain, alone) = drafted(false);
+        let (b, beside) = drafted(true);
+        assert_eq!(beside, alone);
+        let wedge = 80.0 * 64.0 * TAN_FIVE / 2.0;
+        let v = 80.0 * 50.0 * 8.0 - wedge;
+        assert!(rel(volume(&plain), v) < 1e-9, "{} {v}", volume(&plain));
+        let v = v + PI * 81.0 * 5.0;
+        assert!(rel(volume(&b), v) < 1e-9, "{} {v}", volume(&b));
+    }
+
     /// The front (y = 0) alone: a wedge of a h^2 tan(5 degrees) / 2 comes off; a negative angle
     /// puts it on; hinged at the top, leaning in going up, the face leans out below the hinge
     /// and the wedge goes on.
