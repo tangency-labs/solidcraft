@@ -1462,9 +1462,9 @@ fn piece_at(pieces: &[ChainEdge], t: f64) -> Result<(&ChainEdge, f64)> {
 
 /// The plane that lies along the path `run` at `p`, `t` of the way along it, where it runs
 /// along `tangent` (#26900): it holds the tangent and stands square to the plane the path turns
-/// in, facing out of the path's turn ([`kernel::datum::plane_along_path`]). On a body's edge it
-/// lies against the face beside the edge that stands square to it, the wall, and faces out of
-/// the material as that face does: on a hole's rim too.
+/// in, facing out of the path's turn ([`kernel::datum::plane_along_path`]). On a body's edge, a
+/// face beside the edge within 60° of the plane's normal (the wall, on an upright rim) decides
+/// the side instead: the plane faces out of the material as that face does, on a hole's rim too.
 fn lying_along(run: &PathRun, t: f64, p: Vec3, tangent: Vec3) -> Result<Plane> {
     let walls: Vec<Vec3> = match run {
         PathRun::Edges { b, pieces } => piece_at(pieces, t)
@@ -1474,7 +1474,21 @@ fn lying_along(run: &PathRun, t: f64, p: Vec3, tangent: Vec3) -> Result<Plane> {
             .unwrap_or_default(),
         PathRun::Curves(_) => Vec::new(),
     };
-    kernel::datum::plane_along_path(p, tangent, &walls, |s| path_at(run, s).ok().map(|(_, d)| d)).map_err(|e| worded(Asked::LieAlong, e))
+    // A position the path refuses has no direction to read and is left out; any other failure
+    // (a cancel, the kernel's own error) is the plane's.
+    let mut failed = None;
+    let plane = kernel::datum::plane_along_path(p, tangent, &walls, |s| match path_at(run, s) {
+        Ok((_, d)) => Some(d),
+        Err(DocError::Invalid(_)) => None,
+        Err(e) => {
+            failed.get_or_insert(e);
+            None
+        }
+    });
+    match failed {
+        Some(e) => Err(e),
+        None => plane.map_err(|e| worded(Asked::LieAlong, e)),
+    }
 }
 
 /// What a tangent plane touches: a surface of one of the analytic kinds, or a face of any other

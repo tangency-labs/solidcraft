@@ -266,10 +266,11 @@ pub struct PlaneAlongPathParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain: Option<bool>,
     /// Which way the plane stands: `across` the path, square to it (the default), or `along`
-    /// it, holding the path's tangent and square to the path's own plane. On a body's edge it
-    /// lies against the wall beside the edge, facing out of the material (on a hole's rim too);
-    /// along a sketch curve it faces out of the way the path turns. A straight path has no plane
-    /// of its own, so `along` needs a curved path or a chain of edges.
+    /// it, holding the path's tangent (its x axis) and square to the path's own plane, facing out
+    /// of the way the path turns. On a body's edge beside an upright wall (a face within 60° of
+    /// the plane's normal) it touches the wall and faces out of the material as the wall does, on
+    /// a hole's rim too. A straight path has no plane of its own, so `along` needs a curved path
+    /// or a chain of edges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation: Option<PathPlaneOrientation>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -282,8 +283,8 @@ pub struct PlaneAlongPathParams {
 pub enum PathPlaneOrientation {
     /// Square to the path.
     Across,
-    /// Holding the path's tangent, square to the path's own plane: against the wall on a
-    /// body's edge, facing out of the material.
+    /// Holding the path's tangent, square to the path's own plane: against an upright wall
+    /// beside a body's edge, facing out of the material.
     Along,
 }
 

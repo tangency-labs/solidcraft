@@ -836,7 +836,7 @@ fn plane_along_a_path_can_lie_along_it_and_touch_the_wall() {
 }
 
 #[test]
-fn plane_along_a_chain_lies_against_the_back_wall_halfway_round() {
+fn plane_along_a_chain_lies_against_the_back_wall_at_the_back_edges_middle() {
     // The rounded box's rim as a chain, from an end of the front edge: the front edge (30), a
     // quarter circle (2.5π), a side (20), another quarter circle and half the back edge (15) on,
     // (65 + 5π) of its 100 + 10π, is the back edge's middle. A plane lying along the rim there
@@ -890,6 +890,16 @@ fn plane_along_a_hollow_round_faces_out_of_the_material_alone_or_in_its_chain() 
     let p = plane(&s, "Round");
     let into_notch = Vec3::new(-1.0, 1.0, 0.0);
     assert!(near(p.origin, middle) && parallel(p.normal(), into_notch) && p.normal().dot(into_notch) > 0.0, "{p:?}");
+    // In its chain, the notch's floor (16 long), the round (2π) and the notch's right wall (21),
+    // halfway (18.5 + π) is on the round from either end: the plane there faces its centre.
+    run(
+        &mut s,
+        "construct.plane.along_path",
+        json!({"path": {"edge": [middle.x, middle.y, 20]}, "t": 0.5, "chain": true, "orientation": "along", "name": "Chained"}),
+    );
+    let p = plane(&s, "Chained");
+    let centre = Vec3::new(36.0, 19.0, 20.0);
+    assert!(p.normal().z.abs() < 1e-6 && ((centre - p.origin).dot(p.normal()) - 4.0).abs() < 1e-3, "{p:?}");
 }
 
 #[test]
