@@ -132,6 +132,55 @@ pub(crate) struct Fingers {
     pub(crate) promote_now: Vec<(egui::TouchDeviceId, egui::TouchId, Pos2)>,
 }
 
+/// A pen tip held still off the open view opens the pressed row's menu, as a finger's hold does.
+/// egui's long touch only counts a hold with touch events, and a pen reaches egui as a mouse. Once
+/// the hold outlasts a click, the tip's press ends there and a right-click takes its place, so
+/// the row opens its usual menu; the tip's lift is then dropped. In the view a hold is Select Other.
+pub(crate) fn pen_hold_menu(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput) {
+    let release = |e: &Event| matches!(e, Event::PointerButton { button: PointerButton::Primary, pressed: false, .. });
+    if app.pointers.hold_menu {
+        // A new press owns its release, even when both arrive in this frame.
+        if raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })) {
+            app.pointers.hold_menu = false;
+            return;
+        }
+        let before = raw.events.len();
+        raw.events.retain(|e| !release(e));
+        app.pointers.hold_menu = raw.events.len() == before;
+        return;
+    }
+    let pen_off_view = app.pointers.contacts().iter().any(|c| c.source == crate::input_sources::Source::Pen && !in_view(app, ctx, c.start));
+    if !pen_off_view || raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })) {
+        return;
+    }
+    let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+    // The press as egui saw it last frame: still down, still a click, and when and where it began.
+    // Touches mean the platform hands egui the pen as a touch, and egui's own long touch has it.
+    let (still, since, origin) = ctx.input(|i| {
+        let p = &i.pointer;
+        (p.primary_down() && p.could_any_button_be_click() && !i.any_touches(), p.press_start_time(), p.press_origin())
+    });
+    let (limit, slop) = ctx.options(|o| (o.input_options.max_click_duration, o.input_options.max_click_dist));
+    let (Some(since), Some(at)) = (since, origin) else { return };
+    let moved = raw.events.iter().any(|e| match e {
+        Event::PointerMoved(p) => {
+            solidcraft_kernel::points::point_distance([f64::from(p.x), f64::from(p.y), 0.0], [f64::from(at.x), f64::from(at.y), 0.0])
+                .map_or(true, |distance| distance.value > f64::from(slop))
+        }
+        _ => false,
+    });
+    if !still || moved {
+        return;
+    }
+    if now - since <= limit {
+        ctx.request_repaint_after(std::time::Duration::try_from_secs_f64(limit - (now - since) + 0.01).unwrap_or_default());
+        return;
+    }
+    let button = |button, pressed| Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE };
+    raw.events.extend([button(PointerButton::Primary, false), button(PointerButton::Secondary, true), button(PointerButton::Secondary, false)]);
+    app.pointers.hold_menu = true;
+}
+
 /// Whether `p` is on the open view: inside it, not under a panel or a window over it, and not on
 /// the view's axes.
 fn in_view(app: &SolveApp, ctx: &egui::Context, p: Pos2) -> bool {
