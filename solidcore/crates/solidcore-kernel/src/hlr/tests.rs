@@ -7423,3 +7423,124 @@ fn trim_contains_skips_horizontal_segments_without_changing_parity() {
         assert_eq!(cyl.trim.contains([u, uv_hi[1] + v_span]), Some(false));
     }
 }
+
+/// Two hemispheres meet at the equator, an edge between two faces of one sphere: a split. It is
+/// left out by default, as a seam is, and drawn as a sharp edge when [`Options::split_edges`] asks;
+/// seen from above at a slant, its near half is seen and its far half is hidden behind the sphere.
+/// A cylinder's seam, used twice by its side, is a seam whatever the options, and never drawn.
+#[test]
+fn an_edge_between_two_faces_of_one_sphere_is_drawn_only_when_asked() {
+    let view = View::new(Vec3::new(1., 2., -3.), Vec3::new(0., 0., 1.)).unwrap();
+    let off = Options {
+        threads: 1,
+        ..Options::default()
+    };
+    let on = Options {
+        split_edges: true,
+        ..off
+    };
+    let draw = |def: &Prepared, opts: &Options| {
+        hidden_lines(
+            std::slice::from_ref(def),
+            &[identity(0, [0.; 3])],
+            &view,
+            opts,
+            &never,
+        )
+        .unwrap()
+    };
+    let ball = prepare(&sphere(10.), &off).unwrap();
+    assert_eq!((ball.report.split_edges, ball.report.seam_edges), (1, 0));
+    let d = draw(&ball, &off);
+    assert!(
+        d.lines
+            .iter()
+            .all(|l| matches!(l.source, Source::Silhouette { .. })),
+        "only the outline by default: {:?}",
+        d.lines
+    );
+    let d = draw(&ball, &on);
+    let equator = edge_line(&d, 0, 0);
+    assert_eq!(
+        equator.source,
+        Source::Edge {
+            edge: 0,
+            tangent: false
+        }
+    );
+    let seen = |v: Visibility| equator.pieces.iter().any(|p| p.visibility == v);
+    assert!(
+        seen(Visibility::Visible) && seen(Visibility::Hidden),
+        "{:?}",
+        equator.pieces
+    );
+    let can = prepare(&cylinder(10., 30.), &on).unwrap();
+    assert_eq!((can.report.split_edges, can.report.seam_edges), (0, 1));
+    let d = draw(&can, &on);
+    assert!(
+        !d.lines
+            .iter()
+            .any(|l| matches!(l.source, Source::Edge { edge: 2, .. })),
+        "the seam is drawn: {:?}",
+        d.lines
+    );
+}
+
+/// A cylinder of radius 15 seen from above each of its four corners: each side line ends on the
+/// bottom rim where the rim, seen from there, turns from the near side round to the far side, so
+/// the rim's visible part ends there and its hidden part starts there (to 1e-7). The rim only
+/// touches the side line on screen, and its parameter starts 0.05 rad before the meeting, so the
+/// meeting lies in the first tenth of the rim's stretch: without a split there, the change was
+/// put at the rim's start, 0.75 mm along it.
+#[test]
+fn a_cylinders_bottom_rim_turns_hidden_where_each_side_line_ends() {
+    let (r, h) = (15., 50.);
+    let tau = std::f64::consts::TAU;
+    let opts = Options {
+        threads: 1,
+        ..Options::default()
+    };
+    for (x, y) in [(-1., 1.), (1., 1.), (1., -1.), (-1., -1.)] {
+        let view = View::new(Vec3::new(x, y, -1.), Vec3::new(0., 0., 1.)).unwrap();
+        // The side lines stand where the side's normal is square to the direction of sight.
+        let first = det::atan2(-x, y).rem_euclid(tau);
+        let def = prepare(&cylinder_phased(r, h, first - 0.05), &opts).unwrap();
+        let d = hidden_lines(
+            std::slice::from_ref(&def),
+            &[identity(0, [0.; 3])],
+            &view,
+            &opts,
+            &never,
+        )
+        .unwrap();
+        let rim = edge_line(&d, 0, 0);
+        let ends = |v: Visibility| -> Vec<Vec2> {
+            rim.pieces
+                .iter()
+                .filter(|p| p.visibility == v)
+                .flat_map(|p| {
+                    let start = p.geometry.first().map(|g| g.point_at(0.));
+                    let end = p.geometry.last().map(|g| g.point_at(1.));
+                    start.into_iter().chain(end)
+                })
+                .collect()
+        };
+        let (seen, hidden) = (ends(Visibility::Visible), ends(Visibility::Hidden));
+        for angle in [first, first + 0.5 * tau] {
+            let [sx, sy] = view.screen(Vec3::new(r * det::cos(angle), r * det::sin(angle), 0.));
+            let side = Vec2::new(sx, sy);
+            let gap = |at: &[Vec2]| {
+                at.iter()
+                    .map(|q| q.dist(side))
+                    .fold(f64::INFINITY, f64::min)
+            };
+            assert!(
+                gap(&seen) < 1e-7 && gap(&hidden) < 1e-7,
+                "({x}, {y}) side at {angle}: visible ends {:.3e} away, hidden {:.3e}: {:?}",
+                gap(&seen),
+                gap(&hidden),
+                rim.pieces
+            );
+        }
+    }
+}

@@ -1434,8 +1434,7 @@ fn a_cylinder_in_iso_has_bounded_rims_and_exact_sides() {
 /// tangent point in one view or another: each side ends where a visible piece of its bottom rim ends
 /// (to 1e-6), and both its ends lie on a rim (within `chord_mm`). With hidden lines, the bottom rim's
 /// hidden half starts at a side's end too. Every view is checked before the test fails, so its
-/// message lists each side that misses. Listed in tests/KNOWN_FAILING_TESTS until `hlr` splits a rim
-/// where a side line touches it (#2455).
+/// message lists each side that misses. `hlr` splits a rim where a side line ends on it (#2455).
 #[test]
 fn a_cylinders_sides_meet_its_rims_from_every_corner() {
     let mut s = Session::default();
@@ -1579,31 +1578,28 @@ fn a_mirrored_body_is_drawn_exact() {
     );
 }
 
-/// A cylinder split round its middle keeps its exact lines and draws only the split from the mesh,
-/// as the viewport does: `hlr` draws no edge between two faces of one surface yet (#2455). From the
-/// front at 1:1 its outline (two 30 mm sides and two 20 mm rims seen edge on) is analytic, and the
-/// split is one sampled line 20 mm across, within the mesh's chords. Asked to certify, the view says
-/// which edges came from the mesh.
+/// A cylinder split round its middle is drawn exact, its split too: `hlr` draws an edge between two
+/// faces of one surface when the view asks for it (#2455). From the front at 1:1 its outline (two
+/// 30 mm sides and two 20 mm rims seen edge on) and the split, 20 mm across like the rims, are all
+/// `hlr`'s lines, none sampled from the mesh, so the view certifies the chord's 0.01 mm.
 #[test]
-fn a_split_round_face_draws_only_its_split_from_the_mesh() {
+fn a_split_round_face_draws_its_split_exact() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 30, "body_name": "Cylinder"}));
     run(&mut s, "solid.split_face", json!({"body": "Cylinder", "faces": [[-10, 0, 15]], "plane": {"origin": [0, 0, 15], "normal": [0, 0, 1]}}));
     let v = snap(&mut s, json!({"view": "front", "scale": "1:1"}));
-    assert_eq!(v["status"]["provenance"], "hidden_lines_and_mesh_projection", "{v}");
-    // `hlr`'s pieces are analytic or bounded; only the mesh's are sampled.
-    let sampled = |l: &&Value| l["pieces"].as_array().unwrap().iter().any(|p| p["accuracy"]["kind"] == "sampled");
-    let (split, exact): (Vec<&Value>, Vec<&Value>) = v["lines"].as_array().unwrap().iter().partition(sampled);
-    let [split] = split.as_slice() else { panic!("one line from the mesh: {v}") };
-    assert_eq!(split["source"]["kind"], "edge", "{split}");
-    let across = drawn_length(&json!({"lines": [split]}), "visible");
-    assert!((across - 20.0).abs() < 0.05, "{across}: {split}");
-    // The rest stays `hlr`'s: both side silhouettes and both rims.
-    let kinds: Vec<&str> = exact.iter().filter_map(|l| l["source"]["kind"].as_str()).collect();
+    assert_eq!((&v["status"]["provenance"], &v["status"]["lines"]), (&json!("hidden_lines"), &json!("exact")), "{v}");
+    let lines = v["lines"].as_array().unwrap();
+    let kinds: Vec<&str> = lines.iter().filter_map(|l| l["source"]["kind"].as_str()).collect();
     assert_eq!(kinds.iter().filter(|k| **k == "silhouette").count(), 2, "{v}");
-    assert_eq!(kinds.iter().filter(|k| **k == "edge").count(), 2, "{v}");
-    let e = refused(&mut s, json!({"view": "front", "scale": "1:1", "max_error_mm": 0.01}));
-    assert!(e.contains("edges drawn from the mesh: 1 for split faces"), "{e}");
+    // Both rims and the split, each a circle seen edge on: 20 mm of visible line.
+    let edges: Vec<&Value> = lines.iter().filter(|l| l["source"]["kind"] == "edge").collect();
+    assert_eq!(edges.len(), 3, "{v}");
+    for edge in edges {
+        let across = drawn_length(&json!({"lines": [edge]}), "visible");
+        assert!((across - 20.0).abs() < 1e-6, "{across}: {edge}");
+    }
+    snap(&mut s, json!({"view": "front", "scale": "1:1", "max_error_mm": 0.01}));
 }
 
 /// A 20 x 20 x 40 tower behind the block, 40 to 60 mm across: in the front view at 1:1 its sides

@@ -22,9 +22,10 @@ hidden_lines(&[Prepared], &[Placement], &View, &Options, &cancel) -> Result<Draw
 ```
 
 - `prepare` checks the body (`Brep::validate`), recognises each face's surface, builds
-  its trim and classifies each edge as sharp, tangent or seam. `Prepared::report` says
-  what it found: surfaces and curves by kind, tangent and seam edges, faces whose trim is
-  unsupported, freeform faces and the largest boundary chord error.
+  its trim and classifies each edge as sharp, tangent, seam or split (between two faces of
+  one quadric or torus). `Prepared::report` says what it found: surfaces and curves by kind,
+  tangent, seam and split edges, faces whose trim is unsupported, freeform faces and the
+  largest boundary chord error.
 - A `Placement` puts a prepared body in the scene: `world = rotation * local +
   translation`, the rotation given by its columns. Several placements may share one
   prepared body. A placement that is not a proper rotation (a mirror, a scale) is refused
@@ -76,16 +77,22 @@ only when it lies on it at enough points of every knot span to make the check ex
 degree, with its largest distance there, scaled by how far apart its weights are, within
 the tolerance: weights near zero cannot hide a swerve, and widely spread weights mean chords.
 A recognised patch is trimmed and intersected in its own analytic chart. Faces that lie on one surface (a sphere
-stored as two hemispheres, a cylinder split in two) share their silhouettes: the edges
-between them are seams and are not drawn, and a silhouette running along such a seam is
-one curve. A face joins such a set only when the first face's surface passes through its
+stored as two hemispheres, a cylinder split in two) share their silhouettes, and a
+silhouette running along an edge between them is one curve. Such an edge is a split: it is
+not drawn unless `Options::split_edges` asks (a drawing shows a face split on purpose, but
+perhaps not the boundary between two patches of one surface), and then it is drawn as a
+sharp edge. A face joins such a set only when the first face's surface passes through its
 own points to rounding (1e-13 of its size); recognition alone groups surfaces more loosely,
 and such faces keep silhouettes of their own.
 
 ## Visibility
 
 Projected curves are split where they cross or touch, found on a screen grid and
-refined on the exact curves. The grid's cells are sized from the number of chords in the whole
+refined on the exact curves. An edge is also split where a silhouette of a face it bounds
+ends on it: there the face turns away from the viewer, so the edge's visibility can change,
+yet on screen the edge only touches the silhouette (every curve on a surface runs along its
+silhouette where it meets it), which the grid finds only by chance. The split is the edge's
+point nearest the silhouette's end on screen. The grid's cells are sized from the number of chords in the whole
 scene, while a curve is cut into chords by its sag, so a small curved feature puts hundreds of
 chords, each far shorter than a cell, in one cell. A cell holding more than 32 chords finds its
 pairs through a finer grid of its own, about a chord across: of the chords that lie wholly in
@@ -219,6 +226,8 @@ Other limits:
 
 - `Options::tangent_edges` (default on) draws edges between tangent faces, flagged
   `tangent: true`; drafting policy for them is W17.
+- `Options::split_edges` (default off) draws edges between two faces of one quadric or
+  torus, flagged `tangent: false`. Faces split on one plane are tangent edges, as before.
 - Tolerances are relative to the faces and the scene. They are meant for faces up to
   about 10 m across and features down to about 1e-3 mm. A spline patch only a sliver wide
   next to its radii (a few millionths of them) cannot be told from its neighbours' surfaces

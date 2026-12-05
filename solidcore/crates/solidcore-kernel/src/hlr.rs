@@ -153,10 +153,14 @@ impl Placement {
 pub enum EdgeKind {
     /// Between two faces that meet at an angle.
     Sharp,
-    /// Between two faces that meet tangentially (or lie on one surface).
+    /// Between two faces that meet tangentially (or lie on one plane).
     Tangent,
-    /// Used twice by one face, or between two faces of one analytic surface (a patch boundary).
+    /// Used twice by one face.
     Seam,
+    /// Between two distinct faces of one quadric or torus: a face split on its surface, or the
+    /// boundary between two patches of one surface. Drawn only when [`Options::split_edges`]
+    /// says so, as a sharp edge.
+    Split,
 }
 
 struct EdgeData {
@@ -292,6 +296,8 @@ pub struct PrepareReport {
     pub tangent_edges: usize,
     /// Seam edges.
     pub seam_edges: usize,
+    /// Edges between two faces of one quadric or torus ([`EdgeKind::Split`]).
+    pub split_edges: usize,
     /// Faces whose trim could not be classified, with the reason.
     pub unsupported_trims: Vec<(usize, String)>,
     /// Largest distance between a boundary curve and the chords used for trimming (mm).
@@ -541,7 +547,7 @@ fn prepare_until(
                 _ => false,
             };
             if same_surface {
-                EdgeKind::Seam
+                EdgeKind::Split
             } else if normals_parallel {
                 EdgeKind::Tangent
             } else {
@@ -553,6 +559,7 @@ fn prepare_until(
         match kind {
             EdgeKind::Tangent => report.tangent_edges += 1,
             EdgeKind::Seam => report.seam_edges += 1,
+            EdgeKind::Split => report.split_edges += 1,
             EdgeKind::Sharp => {}
         }
         edges.push(EdgeData {
@@ -747,6 +754,11 @@ fn shifted(b: &Brep, d: Vec3) -> Brep {
 pub struct Options {
     /// Draw edges between tangent faces (seams are never drawn).
     pub tangent_edges: bool,
+    /// Draw edges between two distinct faces of one quadric or torus ([`EdgeKind::Split`]), as
+    /// sharp edges. A face split on its surface is such an edge, and a drawing shows it; so is
+    /// the boundary between two patches of one surface, which it may not, so the caller says.
+    /// Off by default: such an edge is then left out, as a seam is.
+    pub split_edges: bool,
     /// Also handle freeform faces: contoured silhouettes and seeded ray tests, slow and
     /// ill-conditioned where a face is seen nearly edge-on (W05a finding 6). Off by default.
     pub freeform: bool,
@@ -767,6 +779,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             tangent_edges: true,
+            split_edges: false,
             freeform: false,
             trim_samples: 256,
             max_tracks: MAX_ITEMS,
@@ -1221,8 +1234,11 @@ pub fn hidden_lines_on(
     let clock = Clock::start();
     // 1. Tracks: drawable edges and trimmed silhouettes of every placement. Whether the edges
     // alone exceed the budget is known before any silhouette is traced.
-    let drawable = |e: &EdgeData| {
-        !(e.kind == EdgeKind::Seam || (e.kind == EdgeKind::Tangent && !opts.tangent_edges))
+    let drawable = |e: &EdgeData| match e.kind {
+        EdgeKind::Sharp => true,
+        EdgeKind::Tangent => opts.tangent_edges,
+        EdgeKind::Split => opts.split_edges,
+        EdgeKind::Seam => false,
     };
     let edge_counts: Vec<usize> = defs
         .iter()
@@ -1398,6 +1414,8 @@ pub fn hidden_lines_on(
     stats.phase_ms[0] = clock.lap();
     // 3. Crossings between projected curves (and each curve with itself).
     (stats.crossings, stats.crossing_tests) = crossings(&mut tracks, &ctx)?;
+    // Where a silhouette ends on an edge of its own faces, which it only touches on screen.
+    silhouette_ends(&mut tracks, &ctx)?;
     // Faces left out (freeform or with an unsupported trim) draw no silhouettes to cut at, so
     // the curves are cut where they cross each such face's screen box instead, and below a
     // piece inside a box and behind its nearest point is uncertain: it may be hidden.
@@ -3374,6 +3392,148 @@ fn crossings_past(
         }
     }
     Ok((count, tests))
+}
+
+/// Splits each edge where a silhouette of a face it bounds ends on it. Seen at a point of a
+/// surface's silhouette, every curve on the surface through that point runs along the
+/// silhouette on screen (the surface's tangent plane there holds the direction of sight), so a
+/// boundary edge only touches its face's silhouette: [`crossings`] finds the meeting only when a
+/// chord end happens to fall on it. Yet that is where the face turns away from the viewer, and so
+/// where the edge's visibility can change: a cylinder's rim where each side line ends on it.
+/// Without the split, classifying the stretch round it by its interior samples
+/// ([`classify_range`]) moves the change to the stretch's end, a seam say. The meeting is the
+/// silhouette's end, which its faces' trims put on the boundary to within their chords; the edge
+/// is split at its point nearest it on screen. A split where nothing changes joins its two
+/// pieces again ([`classify_track`]).
+fn silhouette_ends(tracks: &mut [Track], ctx: &Ctx) -> Result<(), HlrError> {
+    // The edge tracks bounding each face of each placement.
+    let mut bounding: std::collections::BTreeMap<(usize, usize), Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (ti, t) in tracks.iter().enumerate() {
+        if matches!(t.source, Source::Edge { .. }) {
+            for f in &t.own {
+                bounding.entry((t.placement, *f)).or_default().push(ti);
+            }
+        }
+    }
+    if bounding.is_empty() {
+        return Ok(());
+    }
+    let tol = 1e-9 * ctx.scale;
+    let tracks_ro: &[Track] = tracks;
+    let silhouettes: Vec<usize> = tracks_ro
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| matches!(t.source, Source::Silhouette { .. }))
+        .map(|(ti, _)| ti)
+        .collect();
+    let found = ctx.map(&silhouettes, 16, |&si| {
+        let mut out: Vec<(usize, f64)> = Vec::new();
+        let Some(s) = tracks_ro.get(si) else {
+            return Ok(out);
+        };
+        let Some((p, def)) = ctx
+            .scene
+            .get(s.placement)
+            .and_then(|p| ctx.defs.get(p.body).map(|d| (p, d)))
+        else {
+            return Ok(out);
+        };
+        // The trims' chords the silhouette was cut at: its ends lie that close to the boundary.
+        let chord = s
+            .own
+            .iter()
+            .filter_map(|f| def.faces.get(*f))
+            .map(|f| f.trim.chord_error)
+            .fold(0., f64::max);
+        let mut edges: Vec<usize> = s
+            .own
+            .iter()
+            .filter_map(|f| bounding.get(&(s.placement, *f)))
+            .flatten()
+            .copied()
+            .collect();
+        edges.sort_unstable();
+        edges.dedup();
+        for end in s.range {
+            let q = ctx.view.screen(p.apply(s.c3().at(end)));
+            for &ei in &edges {
+                let Some(e) = tracks_ro.get(ei) else {
+                    continue;
+                };
+                // Twice the chords (the end's and the edge's own trim), and the margins the
+                // rays from either curve allow its own faces.
+                let reach = 2. * chord + s.own_eps.max(e.own_eps) + tol;
+                // The edge's chord nearest the end, among those within reach of it.
+                let mut best: Option<(f64, usize)> = None;
+                for (i, w) in e.samples.windows(2).enumerate() {
+                    let (Some(a), Some(b)) = (w.first(), w.get(1)) else {
+                        continue;
+                    };
+                    let g = reach + e.sags.get(i).copied().unwrap_or(0.);
+                    if q[0] + g < a.1[0].min(b.1[0])
+                        || q[0] - g > a.1[0].max(b.1[0])
+                        || q[1] + g < a.1[1].min(b.1[1])
+                        || q[1] - g > a.1[1].max(b.1[1])
+                    {
+                        continue;
+                    }
+                    let d = point_segment(q, a.1, b.1);
+                    if d <= g && best.is_none_or(|(nearest, _)| d < nearest) {
+                        best = Some((d, i));
+                    }
+                }
+                let Some((_, i)) = best else {
+                    continue;
+                };
+                // The edge's own point nearest the end, on that chord or a neighbour.
+                let lo = e
+                    .samples
+                    .get(i.saturating_sub(1))
+                    .map_or(e.range[0], |x| x.0);
+                let hi = e.samples.get(i + 2).map_or(e.range[1], |x| x.0);
+                out.push((ei, nearest_on_screen(e, ctx, q, [lo, hi])));
+            }
+        }
+        Ok(out)
+    })?;
+    for (ei, x) in found.into_iter().flatten() {
+        if let Some(t) = tracks.get_mut(ei) {
+            t.splits.push(x);
+        }
+    }
+    Ok(())
+}
+
+/// The parameter in `range` of track `t`'s point nearest `q` on screen, found by golden-section
+/// search. Over the few chords of a curve halved to its sag target that `range` spans, the
+/// distance falls to one least value and rises again.
+fn nearest_on_screen(t: &Track, ctx: &Ctx, q: [f64; 2], range: [f64; 2]) -> f64 {
+    let Some(p) = ctx.scene.get(t.placement) else {
+        return range[0];
+    };
+    let far = |x: f64| {
+        let s = ctx.view.screen(p.apply(t.c3().at(x)));
+        let (dx, dy) = (s[0] - q[0], s[1] - q[1]);
+        dx * dx + dy * dy
+    };
+    // 1 / φ: each step keeps this much of the bracket.
+    const KEEP: f64 = 0.618_033_988_749_895;
+    let [mut a, mut b] = range;
+    let (mut c, mut d) = (b - KEEP * (b - a), a + KEEP * (b - a));
+    let (mut fc, mut fd) = (far(c), far(d));
+    for _ in 0..80 {
+        if fc <= fd {
+            (b, d, fd) = (d, c, fc);
+            c = b - KEEP * (b - a);
+            fc = far(c);
+        } else {
+            (a, c, fc) = (c, d, fd);
+            d = a + KEEP * (b - a);
+            fd = far(d);
+        }
+    }
+    vec::clamp_to(0.5 * (a + b), t.range[0], t.range[1])
 }
 
 fn sample_param(tracks: &[Track], t: usize, i: usize, f: f64) -> f64 {

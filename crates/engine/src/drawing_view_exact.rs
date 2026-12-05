@@ -5,9 +5,10 @@
 //! where each is seen.
 //!
 //! A body is drawn exact unless one of [`Fallback`]'s reasons holds; the caller draws the rest from
-//! the mesh projection, which tests them against every shown body, as before. An edge of a body
-//! drawn exact that `hlr` doesn't draw (a split between two faces of one surface) comes from the
-//! mesh projection alone ([`Exact::split`]). Reference parts follow
+//! the mesh projection, which tests them against every shown body, as before. `hlr` draws a split
+//! between two faces of one surface too, when the view draws it ([`options`]); an edge of a body
+//! drawn exact that `hlr` still doesn't draw comes from the mesh projection alone
+//! ([`Exact::split`]). Reference parts follow
 //! the mesh projection's rule: their lines are tested against everything, and the model's see
 //! through them unless the view says they hide it. So their lines come from a second `hlr` call
 //! with them in the scene.
@@ -69,7 +70,7 @@ pub(super) struct Exact {
     /// Per shown body, in the shown set's order: its lines, or why they come from the mesh.
     pub drawn: Vec<std::result::Result<Vec<ViewLine>, Fallback>>,
     /// The edges of bodies drawn exact that the view draws and `hlr` doesn't, by shown body and edge:
-    /// splits between two faces of one surface (#2455). The caller draws them from the mesh.
+    /// curved edges trimmed along a jog, say. The caller draws them from the mesh.
     pub split: Vec<(usize, usize)>,
     /// Pieces drawn by another piece, left out.
     pub covered: usize,
@@ -254,10 +255,11 @@ impl PreparedBodies {
     }
 }
 
-/// What a view asks of `hlr`: every edge it can draw (the view's rule picks which are kept), no
-/// freeform faces (their bodies fall back), on the meshes' own worker cap, within `hlr`'s budgets.
+/// What a view asks of `hlr`: every edge it can draw, a split between two faces of one surface
+/// included (the view's rule picks which are kept, and [`prepare`] leaves the rest out of the body),
+/// no freeform faces (their bodies fall back), on the meshes' own worker cap, within `hlr`'s budgets.
 pub(super) fn options() -> hlr::Options {
-    hlr::Options { tangent_edges: true, freeform: false, threads: mesh_lines::WORKERS, ..hlr::Options::default() }
+    hlr::Options { tangent_edges: true, split_edges: true, freeform: false, threads: mesh_lines::WORKERS, ..hlr::Options::default() }
 }
 
 /// The exact lines of the bodies `placed` holds, one per shown body of `shown` and in its order, in
@@ -456,7 +458,7 @@ impl Calls<'_> {
             }
         };
         // A drawable edge without an HLR line goes to the mesh. This includes seams and curved
-        // edges trimmed along a jog.
+        // edges trimmed along a jog; a split between two faces of one surface has its line.
         let mut has_line: Vec<Vec<bool>> = shown_at.iter().map(|i| self.group(*i).map_or(Vec::new(), |g| vec![false; g.drawn.len()])).collect();
         for line in &found.lines {
             if let (Source::Edge { edge, .. }, Some(seen)) = (line.source, has_line.get_mut(line.placement))
@@ -604,10 +606,12 @@ fn refuse(exact: &mut Exact, which: impl Fn(usize) -> bool) {
 
 /// Per placement group, its first body as `prepared` holds it, prepared for `hlr` with `opts` when no
 /// earlier view that `hides` tangent edges alike has, or why it can't be drawn exact; with the
-/// `edges` this view draws of it. When it `hides` them, the tangent edges it leaves out are left out
-/// of the prepared body too, so none covers a line it lies on (a round's silhouette seen along the
-/// flat face the round meets, #24560). Each body is known by its index among the shown set's
-/// state's bodies. The bodies still to prepare are prepared side by side, on the meshes' own worker
+/// `edges` this view draws of it. The edges it leaves out (the tangent edges when it `hides` them, a
+/// boundary between two patches of one surface) are left out of the prepared body too, so none
+/// covers a line it lies on (a round's silhouette seen along the flat face the round meets, #24560).
+/// Which edges a view draws follows from the body and whether it `hides` tangent edges, so a body
+/// prepared for one view serves the next that hides them alike. Each body is known by its index
+/// among the shown set's state's bodies. The bodies still to prepare are prepared side by side, on the meshes' own worker
 /// cap, because each takes milliseconds and a frame of a thousand tubes has a thousand of them
 /// (#20484); `done` is called as each finishes. `None` when cancelled, keeping only the bodies
 /// prepared whole.
@@ -653,15 +657,14 @@ fn prepare(
     // Whether the body of first `i` is still to prepare: no earlier view prepared it.
     let unknown = |i: usize| index_of(i).is_none_or(|index| !prepared.bodies.contains_key(&index));
     // The records of the classified bodies still to prepare, in order (`None` for a mesh body), with
-    // the section's edges and the tangent edges left out.
+    // the section's edges and the edges the view leaves out left out.
     let wanted: Vec<(Option<&Brep>, Option<&SectionEdges>, Vec<usize>)> = firsts
         .iter()
         .zip(&classified)
         .filter_map(|((i, item), edges)| {
-            let (drawn, tangent) = edges.as_ref().filter(|_| unknown(*i))?;
+            let (drawn, _) = edges.as_ref().filter(|_| unknown(*i))?;
             let omit = shown.bodies.get(*i).and_then(|b| shown.section_edges.get(&b.index));
-            let left_out =
-                if hides { tangent.iter().zip(drawn).enumerate().filter(|(_, (t, d))| **t && !**d).map(|(e, _)| e).collect() } else { Vec::new() };
+            let left_out = drawn.iter().enumerate().filter(|(_, d)| !**d).map(|(e, _)| e).collect();
             Some(((!item.body.body.is_mesh()).then(|| item.body.body.record()), omit, left_out))
         })
         .collect();
