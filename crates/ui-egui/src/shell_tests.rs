@@ -2104,7 +2104,10 @@ fn status_bar_mouse_mapping_opens_the_mappings_and_picks_one_as_the_preferences_
     assert_eq!(h.app.viewport.context_menu, Some(button.right_top()));
     let menu = crate::context_menu::items(&h.app, &Target::Navigation);
     let labels: Vec<_> = menu.iter().map(|item| item.label.as_str()).collect();
-    assert_eq!(labels, crate::prefs::NAV_PRESETS.iter().map(|preset| preset.translated_label()).collect::<Vec<_>>());
+    // The mappings, then the user's own Custom one, as on the Preferences page.
+    let mut expected = crate::prefs::NAV_PRESETS.iter().map(|preset| preset.translated_label()).collect::<Vec<_>>();
+    expected.push("Custom");
+    assert_eq!(labels, expected);
     assert!(labels.contains(&"Onshape (Right-drag orbit)"));
     assert_eq!(
         menu.iter().filter(|item| item.shortcut == "current").map(|item| item.label.as_str()).collect::<Vec<_>>(),

@@ -85,7 +85,7 @@ fn key_parts(keys: nb::Keys) -> Vec<String> {
         parts.push("Alt/Option".to_owned());
     }
     if let Some(key) = keys.key {
-        parts.push(key.name().to_owned());
+        parts.push(solidcraft_ui_text::tr_label(key.name()).to_owned());
     }
     parts
 }
@@ -95,14 +95,20 @@ fn key_parts(keys: nb::Keys) -> Vec<String> {
 pub(crate) fn binding_label(b: &Binding) -> String {
     let what = match b.trigger {
         Trigger::Buttons(set, gesture) => {
-            let buttons: Vec<String> = set.buttons().map(button_name).collect();
-            let (rest, last) = match buttons.split_last() {
-                Some((last, rest)) => (rest.to_vec(), last.clone()),
-                None => (Vec::new(), String::new()),
+            let all: Vec<NavButton> = set.buttons().collect();
+            let (rest, last) = match all.split_last() {
+                Some((last, rest)) => (rest.iter().copied().map(button_name).collect::<Vec<_>>(), Some(*last)),
+                None => (Vec::new(), None),
             };
-            let done = match gesture {
-                Gesture::Drag => tr!("nav.binding.drag", button = &last),
-                Gesture::Click => tr!("nav.binding.click", button = &last),
+            // The main buttons' drags and clicks keep the names every language already has.
+            let done = match (gesture, last) {
+                (Gesture::Drag, Some(NavButton::Left)) => tr!("prefs.button_left").to_owned(),
+                (Gesture::Drag, Some(NavButton::Middle)) => tr!("prefs.button_middle").to_owned(),
+                (Gesture::Drag, Some(NavButton::Right)) => tr!("prefs.button_right").to_owned(),
+                (Gesture::Click, Some(NavButton::Left)) => tr!("prefs.left_click").to_owned(),
+                (Gesture::Click, Some(NavButton::Right)) => tr!("prefs.right_click").to_owned(),
+                (Gesture::Drag, other) => tr!("nav.binding.drag", button = &other.map(button_name).unwrap_or_default()),
+                (Gesture::Click, other) => tr!("nav.binding.click", button = &other.map(button_name).unwrap_or_default()),
             };
             // Several buttons dragged together are a keycap each, as keys are: "Middle+Right drag".
             let mut parts = rest;
