@@ -457,9 +457,9 @@ fn a_radial_dimension_reads_a_hole_and_an_edit_makes_it_a_diameter() {
 }
 
 /// A radial dimension on the circle where a countersink meets its bore reads the bore's diameter
-/// from above (#22308), as the bore's rim on the bottom face does: the kernel holds that edge only
-/// as a spline, split in two, and each of the two pieces, picked by its index, reads as the bore's
-/// circle. The issue's point on it reads its diameter by default.
+/// from above (#22308), as the bore's rim on the bottom face does: the kernel holds that edge as a
+/// spline, one closed edge since its bore starts on the cone's seam (#14424), and picked by its
+/// index it reads as the bore's circle. The issue's point on it reads its diameter by default.
 #[test]
 fn a_radial_dimension_reads_where_a_countersink_meets_its_bore() {
     let mut s = Session::default();
@@ -468,20 +468,20 @@ fn a_radial_dimension_reads_where_a_countersink_meets_its_bore() {
     run(&mut s, "solid.hole", hole);
     let (mut s, view) = drawn_from(s, NamedView::Top);
     // The countersink's 90° cone meets the 2.25 mm bore 2.25 mm below the 4.5 mm rim.
-    // Its two pieces, by their name: the edge between the bore's side and the countersink's.
+    // The one piece, by its name: the edge between the bore's side and the countersink's.
     let pieces: Vec<usize> = {
         let state = s.model.state();
         let names = solidcraft_doc::naming::edge_names(state.body("Box").unwrap());
         names.iter().enumerate().filter(|(_, name)| name.starts_with("F2:bore:side:0|F2:csink:side:0")).map(|(i, _)| i).collect()
     };
-    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    assert_eq!(pieces.len(), 1, "{pieces:?}");
     let mut named = BTreeSet::new();
     for index in pieces {
         let across = add(&mut s, view, json!({"radial": {"edge": {"body": "Box", "index": index}, "diameter": true}}));
         reads(&across, 4.5, "Ø4.50");
         named.insert(across["record"]["kind"]["radial"]["edge"]["name"].as_str().unwrap().to_string());
     }
-    assert_eq!(named.len(), 2, "{named:?}");
+    assert_eq!(named.len(), 1, "{named:?}");
     for at in [[17.25, 20.0, 7.75], [17.25, 20.0, 0.0]] {
         let across = add(&mut s, view, json!({"radial": {"edge": at}}));
         reads(&across, 4.5, "Ø4.50");
@@ -1205,6 +1205,57 @@ fn an_ordinate_set_keeps_off_the_view_beside_its_own() {
     let check = run(&mut s, "drawing.check", json!({}));
     let findings = check["findings"].as_array().cloned().unwrap_or_default();
     assert!(findings.iter().all(|f| f["kind"] != "overlapping_views"), "{check}");
+}
+
+/// An ordinate set is laid out among the views of its own sheet, so a view on another sheet leaves it
+/// as it is: the drawing's standing, which reads every sheet's views at once, still has it current.
+#[test]
+fn an_ordinate_set_kept_off_its_sheets_views_stays_current_beside_another_sheet() {
+    let (mut s, front, _) = the_block_beside(&[(NamedView::Top, [200.0, 195.0])]);
+    let kind = json!({"ordinate": {"origin": [0.0, 0.0, 20.0], "targets": [[60.0, 0.0, 20.0]], "direction": "horizontal"}});
+    let set = run(&mut s, ADD, json!({"view": ids::encode(front), "kind": kind, "offset_mm": 10.0}));
+    let set = ids::decode(set["dimension"].as_str().unwrap()).unwrap();
+    let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let stale = |s: &mut Session| {
+        let d = s.drawing("test").unwrap().clone();
+        crate::drawing_scene::standing(s, &d).annotations
+    };
+    run(&mut s, "drawing.scene", json!({"sheet": first}));
+    assert!(!stale(&mut s).contains(&set), "the set is out of date on its own sheet");
+    let other = run(&mut s, "drawing.sheet.add", json!({"name": "Other"}))["sheet"].clone();
+    run(&mut s, "drawing.view.base", json!({"sheet": other, "view": "right", "scale": "1:1", "position_mm": [200, 150]}));
+    run(&mut s, "drawing.scene", json!({"sheet": other}));
+    run(&mut s, "drawing.scene", json!({"sheet": first}));
+    assert!(!stale(&mut s).contains(&set), "a view on another sheet put the set out of date");
+}
+
+/// A set moved to keep off another view never leaves the paper: where no place on it is clear, it stays
+/// where it was and Check Drawing lists the view it is over. The block from the front 15 mm above the
+/// paper's bottom edge, with its top view 15 mm above it: 10 below, the set's numbers would run off the
+/// paper, and nearer above they still reach into the top view, so it stays 10 above.
+#[test]
+fn an_ordinate_set_kept_off_another_view_never_leaves_the_paper() {
+    let (mut s, front, others) = the_block_beside(&[(NamedView::Top, [200.0, 70.0])]);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"place": {"at": [200.0, 25.0]}}}));
+    let kind = json!({"ordinate": {"origin": [0.0, 0.0, 20.0], "targets": [[60.0, 0.0, 20.0]], "direction": "horizontal"}});
+    let set = run(&mut s, ADD, json!({"view": ids::encode(front), "kind": kind, "offset_mm": 10.0}));
+    let sheet = sheet_now(&s);
+    let (block, top) = (view_boundary(&sheet, front), view_boundary(&sheet, others[0]));
+    assert!((block.min.y - 15.0).abs() < 1e-6 && (top.min.y - block.max.y - 15.0).abs() < 1e-6, "{block:?} {top:?}");
+    let size = s.drawing("test").unwrap().sheets[0].sheet.size_mm().unwrap();
+    let paper = Aabb2 { min: Vec2::ZERO, max: size };
+    let drawn = drawn_box(&sheet, &set);
+    assert!(paper.contains(drawn.min) && paper.contains(drawn.max), "the set {drawn:?} leaves the paper {paper:?}");
+    let (leaders, _) = leaders_by_the_outline(&sheet, &set);
+    assert_eq!(leaders.len(), 2, "{leaders:?}");
+    for (start, _, _, end) in &leaders {
+        assert!((start.y - (block.max.y + GAP_MM)).abs() < 1e-6 && (end.y - (block.max.y + 10.0)).abs() < 1e-6, "{start:?} to {end:?}");
+    }
+    let check = run(&mut s, "drawing.check", json!({}));
+    let findings = check["findings"].as_array().cloned().unwrap_or_default();
+    assert!(findings.iter().all(|f| f["kind"] != "outside_sheet"), "{check}");
+    let over: Vec<_> = findings.iter().filter(|f| f["kind"] == "overlapping_views").map(|f| f["object"]["id"].clone()).collect();
+    assert_eq!(over, [set["dimension"].clone()], "{check}");
 }
 
 /// Where no place keeps a set off the views round its own, it stays where it was and Check Drawing lists
