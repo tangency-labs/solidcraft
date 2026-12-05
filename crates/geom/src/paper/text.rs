@@ -35,7 +35,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use serde::ser::{SerializeSeq, SerializeStruct};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{Budget, Invalid, MAX_COORDINATE_MM, Result, Scene, pieces, require};
 use crate::EPS;
@@ -144,8 +144,7 @@ pub struct FontGlyph {
 }
 
 /// One run of text in one font and one direction, laid out: writers place it as it is.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
     /// Its font's id ([`Font::id`]).
     pub font: [u8; 32],
@@ -196,6 +195,28 @@ impl Serialize for TextRun {
         run.serialize_field("clusters", &Clusters(self))?;
         run.serialize_field("rtl", &self.rtl)?;
         run.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for TextRun {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(remote = "TextRun", rename = "TextRun", deny_unknown_fields)]
+        struct WireRun {
+            font: [u8; 32],
+            scale: f64,
+            origin: Vec2,
+            angle: f64,
+            slant: f64,
+            glyphs: Vec<PlacedGlyph>,
+            text: String,
+            clusters: Vec<Cluster>,
+            rtl: bool,
+        }
+
+        let mut run = WireRun::deserialize(deserializer)?;
+        run.compact_clusters();
+        Ok(run)
     }
 }
 
