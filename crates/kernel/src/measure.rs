@@ -217,7 +217,9 @@ pub fn levels_along(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2
     if len.is_finite() && len > 0.0 && !b.is_mesh() {
         let n = n / len;
         let axes = [n.x, n.y, n.z];
-        if let Some(axis) = axes.iter().position(|c| (c.abs() - 1.0).abs() <= 1e-12) {
+        // Only a normal along an axis: the others' components nil to 1e-12, so none of the box's far corners is missed.
+        let axis = axes.iter().position(|c| (c.abs() - 1.0).abs() <= 1e-12);
+        if let Some(axis) = axis.filter(|&k| axes.iter().enumerate().all(|(j, c)| j == k || c.abs() <= 1e-12)) {
             let sign = axes.get(axis).copied().unwrap_or(1.0).signum();
             let bb = b.exact_bounds()?;
             let pick = |v: solidcore_record::Vec3| [v.x, v.y, v.z].get(axis).copied().unwrap_or(f64::NAN);
@@ -236,6 +238,15 @@ pub fn levels_along(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2
     let (o, x, y) = (plane.origin, plane.x, plane.y);
     ops.levels_along([o.x, o.y, o.z], [x.x, x.y, x.z], [y.x, y.y, y.z])
         .map_err(|e| crate::KernelError::Invalid(format!("the body's reach along the plane's normal can't be measured: {e}")))
+}
+
+/// [`levels_along`] the plane through `at` square to `dir`: how far `b` reaches along `dir`, measured
+/// from `at`. Refused when `dir` is not a direction.
+pub fn levels_along_direction(b: &Body, at: Vec3, dir: Vec3) -> Result<[f64; 2]> {
+    use solidcraft_geom::PlaneGeom;
+    let plane = solidcore_record::Plane::from_normal(at, dir)
+        .ok_or_else(|| crate::KernelError::Invalid("the reach along a direction needs a direction that is not zero".into()))?;
+    levels_along(b, &plane)
 }
 
 /// How far `b`'s exact box reaches along `plane`'s normal from it, `[low, high]`: never less than the body's own

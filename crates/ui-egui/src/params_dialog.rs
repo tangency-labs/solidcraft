@@ -62,6 +62,9 @@ pub struct ParamsDialog {
     /// Expressions applied and still computing off the window thread, by parameter name: their
     /// rows show them until the change is in.
     pub(crate) applying: std::collections::BTreeMap<String, String>,
+    /// OK was pressed while a deferred `parameters.change` is still computing: keep the dialog
+    /// open until it finishes so any refusal stays visible here, and close once it succeeds.
+    pub(crate) close_after_apply: bool,
     /// Comments being edited, by parameter name.
     pub comments: std::collections::BTreeMap<String, String>,
     /// A parameter being renamed: (old name, new name).
@@ -101,6 +104,9 @@ pub struct ParamsDialog {
     pub checks: u32,
     /// Each section band starts open and remembers its state while the dialog is open.
     bands: std::collections::HashMap<String, bool>,
+    /// Closed from outside the window (its ribbon button clicked again): the next frame closes it
+    /// as its close button does.
+    closing: bool,
 }
 
 impl ParamsDialog {
@@ -152,6 +158,9 @@ struct Row {
     text: Option<String>,
     /// Read-only evaluated parameter (e.g. driven sketch dimension, #14426).
     read_only: bool,
+    /// A driven dimension placed without a name (#25214): its sketch feature's id and its
+    /// constraint id. It has no parameter yet, so `name` holds a key no parameter can have.
+    unnamed: Option<(u64, String)>,
 }
 
 impl Row {
@@ -195,6 +204,7 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
     for f in &doc.features {
         component_of.insert(f.name.as_str(), shown_component(&doc.components, f.component));
     }
+    let unnamed = unnamed_driven_rows(&app.session.doc, &component_of);
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     list["parameters"]
         .as_array()
@@ -224,12 +234,57 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
                 favorite: r.get("favorite").and_then(Value::as_bool).unwrap_or(false),
                 text: r.get("text").and_then(Value::as_str).map(str::to_string),
                 read_only: r.get("read_only").and_then(Value::as_bool).unwrap_or(false),
+                unnamed: None,
                 source,
                 group,
                 name,
             }
         })
+        .chain(unnamed)
         .collect()
+}
+
+/// The key of the row for driven dimension `constraint` of sketch feature `feature`, which has
+/// no parameter name (#25214). A parameter name cannot hold a colon, so no parameter shares it.
+pub(super) fn unnamed_key(feature: u64, constraint: &str) -> String {
+    format!("unnamed:{feature}:{constraint}")
+}
+
+/// Whether `key` is an `unnamed_key`.
+pub(super) fn is_unnamed_key(key: &str) -> bool {
+    key.starts_with("unnamed:")
+}
+
+/// One read-only row for each driven dimension that has no name yet, so it can be found in the
+/// window and given one (#25214). Their measure and group read as a named one's do.
+fn unnamed_driven_rows(doc: &solidcraft_engine::doc::Document, component_of: &std::collections::HashMap<&str, u64>) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for f in &doc.features {
+        let solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
+        for c in sketch.constraints.iter().filter(|c| c.driven && c.driven_param.is_none() && c.kind.is_dimension()) {
+            let Some(measured) = c.kind.value().filter(|v| v.is_finite()) else { continue };
+            let (unit, expression) = if c.kind.is_angle() {
+                ("deg".to_owned(), format!("{} deg", (measured.to_degrees() * 1e6).round() / 1e6))
+            } else {
+                doc.design_length(measured)
+            };
+            let value = expression.split_whitespace().next().and_then(|n| n.parse::<f64>().ok());
+            rows.push(Row {
+                name: unnamed_key(f.id, &c.id),
+                expression,
+                unit,
+                value,
+                source: "driven".into(),
+                group: f.name.clone(),
+                component: component_of.get(f.name.as_str()).copied().unwrap_or(0),
+                measures: redesign::measure(sketch, &c.kind),
+                read_only: true,
+                unnamed: Some((f.id, c.id.clone())),
+                ..Row::default()
+            });
+        }
+    }
+    rows
 }
 
 /// The component to list a feature under: its own when it is in the design tree, else the top
@@ -385,6 +440,20 @@ pub fn open(app: &mut SolveApp) {
     app.params = Some(dialog);
 }
 
+/// Whether the window is open and not about to close.
+pub(crate) fn is_open(app: &SolveApp) -> bool {
+    app.params.as_ref().is_some_and(|d| !d.closing)
+}
+
+/// Close the window as its close button does, from outside it (its ribbon button or key pressed
+/// again): held edits go, what was applied live stays. The window closes as it draws next, where
+/// the grids it leaves are forgotten.
+pub(crate) fn close(app: &mut SolveApp) {
+    if let Some(d) = app.params.as_mut() {
+        d.closing = true;
+    }
+}
+
 /// Cancel before drawing the editors: egui has already blurred the focused TextEdit on Esc,
 /// and drawing it would apply its pending value through `lost_focus`.
 pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool {
@@ -522,13 +591,20 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     SIZE.apply(ctx, resize, panel.width, panel.last_body_height(ctx), viewport);
     redesign::confirm_demote(app, ctx, &mut d, &all);
-    // Held edits (#9279) are set by Apply and OK; Cancel, the close button and Escape drop them.
-    // Cancel and Escape also put back what was applied live (#15377); the close button keeps it,
-    // as closing the window the usual way never loses an edit.
+    // Held edits (#9279) and any active uncommitted cell edit (#25551) are committed by OK (and
+    // held edits by Apply); Cancel, the close button and Escape drop them. Cancel and Escape also
+    // put back what was applied live (#15377); the close button keeps it, as closing the window
+    // the usual way never loses an edit. Its ribbon button clicked again (`close`) closes it as
+    // the close button does.
     let (closed, action) = outcome;
-    let applied = live || !matches!(action, ui_kit::Action::Ok | ui_kit::Action::Apply) || apply_held(app, &mut d, &all);
+    let deferred_settled = d.close_after_apply && d.applying.is_empty() && app.computing_since().is_none() && app.deferred_queue.is_empty();
+    if deferred_settled {
+        d.close_after_apply = false;
+    }
+    let commit_action = if action == ui_kit::Action::None && deferred_settled && d.error.is_none() { ui_kit::Action::Ok } else { action };
+    let applied = commit_pending(app, &mut d, &all, live_choice, commit_action);
     let cancelled = action == ui_kit::Action::Cancel && revert_applied(app, &mut d);
-    let close = closed || cancelled || (action == ui_kit::Action::Ok && applied);
+    let close = closed || d.closing || cancelled || (commit_action == ui_kit::Action::Ok && applied);
     // Each cell owns fresh Enter from raw events. The panel itself must not submit on
     // Enter in the filter or with unrelated focus (the legacy editor left those alone), but
     // the filter, rename and comment fields still see Enter first to give up focus.
@@ -731,6 +807,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         }
         match col {
             STAR => Cow::Borrowed(if r.favorite { "★" } else { "" }),
+            NAME if r.unnamed.is_some() => Cow::Borrowed(""),
             NAME => Cow::Borrowed(&r.name),
             UNIT => Cow::Borrowed(unit_label(&r.unit)),
             EXPRESSION => Cow::Borrowed(self.expression(r)),
@@ -761,6 +838,9 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         let col = self.column(col);
         let Some(r) = self.row(row) else { return Err(String::new()) };
         match col {
+            // A blank name leaves a driven dimension unnamed (#25214).
+            NAME if r.unnamed.is_some() && text.trim().is_empty() => Err(String::new()),
+            COMMENT if r.unnamed.is_some() => Err(String::new()),
             NAME if !redesign::named(r) => redesign::validate_name(self.app, &r.name, text, true),
             NAME if text.trim().is_empty() => Err(tr!("parameters.grid_name_required").to_owned()),
             UNIT => unit_from(text).map(|_| ()),
@@ -803,7 +883,8 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             ),
             NAME => {
                 // Keep long identifiers readable (#8533) without stacking the cell's own tooltip.
-                let response = ui_kit::name_cell_with_hint(ui, &r.name, false, solidcraft_ui_text::tr_label("Double-click to rename"));
+                let shown = if r.unnamed.is_some() { tr!("parameters.redesign.unnamed_driven") } else { r.name.as_str() };
+                let response = ui_kit::name_cell_with_hint(ui, shown, false, solidcraft_ui_text::tr_label("Double-click to rename"));
                 crate::scenario::publish_handle(&format!("param:name:{}", r.name), response.rect.center());
                 Some(response)
             }
@@ -816,7 +897,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 } else {
                     &shown
                 };
-                Some(ui_kit::text(ui, number, ui_kit::Text::Value(&format!("value:{}", r.name), error)).backing_on_hover_text(&shown))
+                Some(ui_kit::value_cell_with_tooltip(ui, number, &format!("value:{}", r.name), error, &shown))
             }
             COMMENT => {
                 let request = egui::Id::unique(("sc_parameter_comment_expand", self.d.opening, self.salt, &r.name));
@@ -825,7 +906,8 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 if response.clicked() && !ui.input(|input| input.modifiers.shift) {
                     ui.data_mut(|data| data.insert_temp(request, true));
                 }
-                Some(response)
+                // The cell clips a long comment: the tooltip has all of it, wrapped (#25750).
+                Some(if text.is_empty() { response } else { response.backing_on_hover_text(text) })
             }
             redesign::MEASURES => Some(ui_kit::text(ui, &r.measures, ui_kit::Text::MonoCell)),
             redesign::USED => Some(redesign::used_by(self.app, ui, self.d, r)),
@@ -1143,7 +1225,12 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
                     NAME => {
                         let new = text.trim();
                         if !new.is_empty() && new != r.name {
-                            renames.push(("parameters.rename", json!({"name": r.name, "new_name": new})));
+                            if let Some((feature, constraint)) = &r.unnamed {
+                                // No parameter exists yet: name the driven dimension itself (#25214).
+                                renames.push(("parameters.name_driven", json!({"sketch": feature, "constraint": constraint, "name": new})));
+                            } else {
+                                renames.push(("parameters.rename", json!({"name": r.name, "new_name": new})));
+                            }
                             if d.redesign.naming.as_ref().is_some_and(|(name, star, _)| name == &r.name && *star) {
                                 renames.push(("parameters.favorite", json!({"name":new,"favorite":true})));
                             }
@@ -1220,18 +1307,36 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
     }
 }
 
-/// Run a `parameters.change` as the timeline's commands run (#6777): a rebuild that takes a while
-/// computes off the window thread, which goes on drawing meanwhile, and its rows show the
-/// expressions being applied until the change is in.
-fn change(app: &mut SolveApp, d: &mut ParamsDialog, params: Value) -> Result<(), String> {
-    let applying: Vec<(String, String)> = match (params.get("name").and_then(Value::as_str), params.get("expression").and_then(Value::as_str)) {
+fn change_entries(params: &Value) -> Vec<(String, String)> {
+    match (params.get("name").and_then(Value::as_str), params.get("expression").and_then(Value::as_str)) {
         (Some(name), Some(expression)) => vec![(name.to_owned(), expression.to_owned())],
         _ => params
             .get("changes")
             .and_then(Value::as_object)
             .map(|changes| changes.iter().filter_map(|(name, e)| Some((name.clone(), e.as_str()?.to_owned()))).collect())
             .unwrap_or_default(),
-    };
+    }
+}
+
+/// Record the outcome of an off-thread `parameters.change` in the open dialog so a refusal keeps
+/// the dialog open with its error and restores the rejected drafts instead of closing silently.
+pub(crate) fn deferred_change_finished(app: &mut SolveApp, params: &Value, error: Option<&str>) {
+    let Some(d) = app.params.as_mut() else { return };
+    if let Some(error) = error {
+        d.error = Some(error.to_owned());
+        d.close_after_apply = false;
+        for (name, expr) in change_entries(params) {
+            d.editing.entry(name.clone()).or_insert(expr);
+            d.applying.remove(&name);
+        }
+    }
+}
+
+/// Run a `parameters.change` as the timeline's commands run (#6777): a rebuild that takes a while
+/// computes off the window thread, which goes on drawing meanwhile, and its rows show the
+/// expressions being applied until the change is in.
+fn change(app: &mut SolveApp, d: &mut ParamsDialog, params: Value) -> Result<(), String> {
+    let applying = change_entries(&params);
     app.run_heavy("parameters.change", params)?;
     if app.computing_since().is_some() || !app.deferred_queue.is_empty() {
         d.applying.extend(applying);
@@ -1311,6 +1416,12 @@ fn held_status(count: usize) -> Option<String> {
 /// and one undo takes them all back. A single edit goes as `name, expression`, which can also
 /// rename (`new = …`). False, with the error shown and the edits kept, when it is refused.
 fn apply_held(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row]) -> bool {
+    apply_pending_expressions(app, d, rows, false)
+}
+
+/// Apply pending expression edits from `d.editing`, optionally recording them in `d.applied` when
+/// committed in live mode so a subsequent Cancel still puts them back.
+fn apply_pending_expressions(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], record_live: bool) -> bool {
     let changes = held(d, rows);
     let params = match changes.iter().next() {
         None => return true,
@@ -1321,8 +1432,93 @@ fn apply_held(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row]) -> bool {
     if d.error.is_some() {
         return false;
     }
+    let listed = if record_live { self::rows(app) } else { Vec::new() };
     for name in changes.keys() {
         d.editing.remove(name);
+        if record_live
+            && let Some(r) = rows.iter().find(|r| r.name == *name)
+            && let Some(now) = listed.iter().find(|l| l.name == *name)
+        {
+            d.applied.entry(name.clone()).or_insert_with(|| (r.expression.clone(), String::new())).1 = now.expression.clone();
+        }
+    }
+    true
+}
+
+/// Commit any uncommitted edits when OK or Apply is pressed (#25551).
+///
+/// Pressing OK while an Expression, Comment, Name, or Add-row editor still has focus (for example
+/// via accessibility invoke, a single-frame click, or after a live refusal on the same frame) must
+/// apply the active edit before closing, or keep the dialog open with its error when refused.
+fn commit_pending(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], live: bool, action: ui_kit::Action) -> bool {
+    if !matches!(action, ui_kit::Action::Ok | ui_kit::Action::Apply) {
+        return true;
+    }
+    if !apply_pending_expressions(app, d, rows, live) {
+        return false;
+    }
+    if action != ui_kit::Action::Ok {
+        return true;
+    }
+    if !d.applying.is_empty() {
+        d.close_after_apply = true;
+        return false;
+    }
+    let comments: Vec<(String, String)> =
+        rows.iter().filter_map(|r| d.comments.get(&r.name).filter(|c| **c != r.comment).map(|c| (r.name.clone(), c.clone()))).collect();
+    for (name, comment) in comments {
+        if let Err(error) = app.run("parameters.comment", json!({"name": name, "comment": comment})) {
+            d.error = Some(error);
+            return false;
+        }
+        d.comments.remove(&name);
+    }
+    if let Some((old, new)) = d.renaming.clone() {
+        let trimmed = new.trim();
+        let promoting = d.redesign.naming.as_ref().is_some_and(|(name, _, _)| name == &old);
+        if trimmed != old || promoting {
+            if let Err(error) = redesign::validate_name(app, &old, trimmed, promoting) {
+                d.error = Some(error);
+                return false;
+            }
+            if trimmed != old {
+                let mut steps = vec![("parameters.rename", json!({"name": old, "new_name": trimmed}))];
+                if d.redesign.naming.as_ref().is_some_and(|(name, star, _)| name == &old && *star) {
+                    steps.push(("parameters.favorite", json!({"name": trimmed, "favorite": true})));
+                }
+                if let Err(error) = run_as_one(app, &steps) {
+                    d.error = Some(error);
+                    return false;
+                }
+                redesign::renamed(app, d, &old, trimmed);
+            }
+        }
+        d.renaming = None;
+    }
+    if d.adding && (!d.new_name.trim().is_empty() || !d.new_expr.trim().is_empty() || !d.new_comment.trim().is_empty()) {
+        if d.new_name.trim().is_empty() || d.new_expr.trim().is_empty() {
+            refuse_add(app, d, tr!("parameters.grid_new_needs").to_owned());
+            return false;
+        }
+        let unit = UNITS.get(d.new_unit).copied().unwrap_or("mm");
+        if let Err(error) = new_check(app, d, unit) {
+            refuse_add(app, d, error);
+            return false;
+        }
+        let params = json!({"name": d.new_name.trim(), "expression": d.new_expr, "unit": unit, "comment": d.new_comment});
+        match app.run("parameters.add", params) {
+            Ok(_) => {
+                d.new_name.clear();
+                d.new_comment.clear();
+                d.new_expr.clear();
+                d.error = None;
+                d.new_refused = None;
+            }
+            Err(error) => {
+                refuse_add(app, d, error);
+                return false;
+            }
+        }
     }
     true
 }
@@ -1465,7 +1661,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
                         submit = !completed && enter_for(ui, focused_id.is_some());
                         left |= !completed && response.lost_focus();
                     } else {
-                        ui_kit::text(ui, &value, ui_kit::Text::Value("new_value", invalid)).backing_on_hover_text(&value);
+                        ui_kit::text(ui, &value, ui_kit::Text::Value("new_value", invalid));
                     }
                 }
                 COMMENT => {
@@ -1716,6 +1912,10 @@ impl ui_kit::Expressions for DocExpressions {
 
     fn complete(&self, ui: &mut egui::Ui, response: &egui::Response, text: &mut String) -> bool {
         complete(ui, response, text)
+    }
+
+    fn wheel_steps(&self, ui: &egui::Ui, id: egui::Id, hovered: bool) -> i64 {
+        crate::value_step::drag_notches(ui, id, hovered)
     }
 
     fn unit_scale(&self, units: &str) -> (f64, &'static str) {
@@ -2222,6 +2422,76 @@ mod tests {
         }
     }
 
+    /// #25751: hovering a parameter value cell (with or without a unit, and in the new-parameter
+    /// row) must show one tooltip box containing the formatted value, never stacked duplicate boxes.
+    #[test]
+    fn parameter_values_show_one_tooltip_without_duplicating_the_value() {
+        fn text_in(shape: &egui::Shape, within: egui::Rect, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) if within.contains(text.pos) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        text_in(shape, within, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (name, expression, unit, expected) in [("with_unit", "140 mm", Some("mm"), "140.0000 mm"), ("unitless", "5", Some(""), "5.0000")] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            let mut params = json!({"name": name, "expression": expression});
+            if let Some(u) = unit {
+                params["unit"] = json!(u);
+            }
+            h.app.run("parameters.add", params).unwrap();
+            h.step(&json!({"start":"parameters.change"})).unwrap();
+            h.frames(6);
+            let at = crate::scenario::handle_at(&format!("dialog:report:value:{name}")).unwrap();
+            h.step(&json!({"move":[at.x,at.y]})).unwrap();
+            h.frames(90);
+            let tooltips: Vec<_> = h.ctx.memory(|m| {
+                m.areas()
+                    .visible_layer_ids()
+                    .into_iter()
+                    .filter(|layer| layer.order == egui::Order::Tooltip)
+                    .filter_map(|layer| m.area_rect(layer.id))
+                    .collect()
+            });
+            assert_eq!(tooltips.len(), 1, "value cell must not stack tooltips for {name}");
+            let mut texts = Vec::new();
+            for shape in &h.shapes {
+                text_in(&shape.shape, tooltips[0], &mut texts);
+            }
+            assert_eq!(texts.last().map(String::as_str), Some(expected), "tooltip for {name}: {texts:?}");
+            assert_ne!(texts.iter().rev().nth(1).map(String::as_str), Some(expected), "tooltip text must not repeat for {name}: {texts:?}");
+        }
+
+        // New-parameter preview value cell also shows a single tooltip box.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.step(&json!({"start":"parameters.change"})).unwrap();
+        h.frames(6);
+        let d = h.app.params.as_mut().unwrap();
+        d.adding = true;
+        d.new_name = "fresh".into();
+        d.new_expr = "25".into();
+        h.frames(6);
+        let at = crate::scenario::handle_at("dialog:report:new_value").unwrap();
+        h.step(&json!({"move":[at.x,at.y]})).unwrap();
+        h.frames(90);
+        let tooltips: Vec<_> = h.ctx.memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|layer| layer.order == egui::Order::Tooltip)
+                .filter_map(|layer| m.area_rect(layer.id))
+                .collect()
+        });
+        assert_eq!(tooltips.len(), 1, "new-parameter value cell must not stack tooltips");
+    }
+
     fn escape_dialog() -> crate::scenario::Harness {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
@@ -2519,6 +2789,29 @@ mod tests {
         assert_eq!(expression(&h, "w"), "40 mm", "the close button only closes, keeping live edits");
     }
 
+    /// Parameters' ribbon button clicked again closes the window as its close button does: a
+    /// held edit goes, what was applied live stays (nothing is put back as by Cancel).
+    #[test]
+    fn its_ribbon_button_clicked_again_closes_parameters_as_the_close_button_does() {
+        let mut h = held_dialog();
+        assert!(crate::toolbar::shows_pressed(&h.app, "parameters.change"), "lit while open");
+        hold(&mut h, "w", "30 mm");
+        h.step(&json!({"click":{"handle":"button:parameters.change"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.params.is_none(), "the second click closes the window");
+        assert!(!crate::toolbar::shows_pressed(&h.app, "parameters.change"));
+        assert_eq!(expression(&h, "w"), "10 mm", "the held edit is dropped");
+
+        let mut h = live_dialog();
+        let undo = h.app.session.undo.len();
+        hold(&mut h, "w", "40 mm");
+        h.step(&json!({"click":{"handle":"button:parameters.change"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.params.is_none());
+        assert_eq!(expression(&h, "w"), "40 mm", "the live edit stays");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "nothing is put back");
+    }
+
     #[test]
     fn cancel_leaves_a_parameter_changed_elsewhere() {
         let mut h = live_dialog();
@@ -2618,6 +2911,144 @@ mod tests {
         assert!(d.error.is_some());
         assert_eq!(d.editing.len(), 2, "the held edits are kept to correct");
         assert_eq!(expression(&h, "w"), "10 mm", "all or nothing");
+    }
+
+    /// Invoke the dialog's OK button through AccessKit while keeping keyboard focus inside the
+    /// active cell editor (matching #25551).
+    fn invoke_ok_a11y(h: &mut crate::scenario::Harness) {
+        let tree = h.output.accesskit_update.as_ref().expect("accessibility tree");
+        let ok_id = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("OK"))
+            .map(|(id, _)| *id)
+            .expect("OK button in accessibility tree");
+        h.app.synthetic.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: ok_id,
+            data: None,
+        }));
+        h.frame();
+    }
+
+    /// #25551: pressing OK in live mode while an Expression, Comment, or Name editor still has
+    /// focus commits the typed value before closing, or keeps the dialog open with its error when
+    /// the typed value is invalid.
+    #[test]
+    fn ok_commits_uncommitted_focused_edits_or_stays_open_with_error() {
+        // 1. Valid uncommitted Expression edit committed when OK is invoked without blurring.
+        let mut h = live_dialog();
+        escape_type(&mut h, "param:w", "30 mm");
+        assert_eq!(expression(&h, "w"), "10 mm", "still uncommitted while focused");
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_none(), "valid uncommitted edit commits and closes");
+        assert_eq!(expression(&h, "w"), "30 mm", "typed value was applied, not discarded");
+
+        // 2. Invalid uncommitted Expression edit keeps the dialog open with its error (both a11y
+        // invoke and mouse click), and correcting it then pressing OK commits and closes.
+        reopen(&mut h);
+        escape_type(&mut h, "param:w", "nonexistent * 2");
+        invoke_ok_a11y(&mut h);
+        let d = h.app.params.as_ref().expect("invalid focused edit must keep dialog open");
+        assert!(d.error.is_some(), "error banner shown for invalid focused edit");
+        assert_eq!(expression(&h, "w"), "30 mm", "document unchanged on refusal");
+
+        // Mouse click on OK while the invalid edit is active also keeps the dialog open.
+        h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+        let d = h.app.params.as_ref().expect("mouse OK on invalid edit must keep dialog open");
+        assert!(d.error.is_some());
+        assert_eq!(expression(&h, "w"), "30 mm");
+
+        // Correcting the Expression and invoking OK commits it and closes.
+        escape_type(&mut h, "param:w", "35 mm");
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_none(), "corrected edit commits and closes");
+        assert_eq!(expression(&h, "w"), "35 mm");
+
+        // 3. Uncommitted Comment edit committed when OK is invoked without blurring.
+        reopen(&mut h);
+        h.run(&json!([
+            {"click":{"handle":"param:comment:w"}}, {"key":"A","cmd":true}, {"text":"main width"}
+        ]))
+        .unwrap();
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_none());
+        assert_eq!(h.app.session.doc.param("w").unwrap().comment, "main width");
+
+        // 4. Uncommitted Name edit committed on OK, or refused on empty / duplicate name.
+        reopen(&mut h);
+        h.frames(30);
+        h.run(&json!([
+            {"click":{"handle":"param:name:w"},"double":true}, {"key":"A","cmd":true}, {"key":"Backspace"}
+        ]))
+        .unwrap();
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.as_ref().is_some_and(|d| d.error.is_some()), "empty rename keeps dialog open with error");
+        assert!(h.app.session.doc.param("w").is_some(), "original parameter kept when rename is empty");
+        h.run(&json!([
+            {"key":"A","cmd":true}, {"text":"h"}
+        ]))
+        .unwrap();
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.as_ref().is_some_and(|d| d.error.is_some()), "duplicate rename keeps dialog open with error");
+        h.run(&json!([
+            {"key":"A","cmd":true}, {"text":"width_ok"}
+        ]))
+        .unwrap();
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_none(), "valid rename commits and closes");
+        assert!(h.app.session.doc.param("width_ok").is_some() && h.app.session.doc.param("w").is_none());
+
+        // Nonempty unchanged Name edit is a valid no-op on OK.
+        reopen(&mut h);
+        h.frames(30);
+        h.run(&json!([{"click":{"handle":"param:name:width_ok"},"double":true}])).unwrap();
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_none(), "unchanged rename closes cleanly");
+        assert!(h.app.session.doc.param("width_ok").is_some());
+
+        // 5. Deferred off-thread expression edits on OK wait until settled: a refusal keeps the
+        // dialog open with its error and restores the draft, while a valid edit closes on finish.
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        reopen(&mut h);
+        let (release, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        escape_type(&mut h, "param:width_ok", "missing_var * 2");
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_some(), "dialog stays open while deferred change is computing");
+        assert!(h.app.computing_since().is_some(), "deferred change is in flight");
+        drop(release);
+        for _ in 0..80 {
+            h.frame();
+            if h.app.computing_since().is_none() && h.app.deferred_queue.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.frame();
+        let d = h.app.params.as_ref().expect("deferred refusal must keep dialog open");
+        assert!(d.error.is_some(), "deferred refusal surfaces in dialog banner");
+        assert_eq!(d.editing.get("width_ok").map(String::as_str), Some("missing_var * 2"), "refused draft kept for editing");
+        assert_eq!(expression(&h, "width_ok"), "35 mm", "document unchanged on deferred refusal");
+
+        // Correcting to a valid deferred edit closes once the off-thread rebuild completes.
+        let (release, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        escape_type(&mut h, "param:width_ok", "42 mm");
+        invoke_ok_a11y(&mut h);
+        assert!(h.app.params.is_some(), "dialog waits for valid deferred change to finish");
+        drop(release);
+        for _ in 0..80 {
+            h.frame();
+            if h.app.computing_since().is_none() && h.app.deferred_queue.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.frame();
+        assert!(h.app.params.is_none(), "dialog closes once valid deferred change completes");
+        assert_eq!(expression(&h, "width_ok"), "42 mm");
     }
 
     #[test]
@@ -3618,6 +4049,27 @@ mod tests {
         assert!(d.listed.as_ref().unwrap().1.iter().any(|r| r.name == "p1" && r.comment == "hello"));
     }
 
+    /// #25750: a comment cell clips a long comment; resting the pointer on it shows all of it.
+    #[test]
+    fn resting_on_a_comment_cell_shows_the_whole_comment() {
+        let long = "bore for the left bearing, ream after printing and check against the shaft END";
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1200}));
+        h.app.run("parameters.add", json!({"name":"w","expression":"1 mm"})).unwrap();
+        h.app.run("parameters.comment", json!({"name":"w","comment":long})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(6);
+        let cell = crate::scenario::handle_at("param:comment:w").unwrap();
+        let shown = |h: &crate::scenario::Harness| {
+            h.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == long && !t.galley.elided)).count()
+        };
+        assert_eq!(shown(&h), 0, "the cell itself clips it");
+        h.frame_with(vec![egui::Event::PointerMoved(cell - egui::vec2(20.0, 0.0))]);
+        h.frames(120);
+        assert_eq!(shown(&h), 1, "the tooltip has it whole");
+    }
+
     /// #8551 review: a long name only in User cannot shift its Expression column relative to Favorites.
     #[test]
     fn parameter_bands_share_the_same_columns_and_have_distinct_row_keys() {
@@ -3936,6 +4388,62 @@ mod tests {
         h.frames(2);
         let short = crate::scenario::rect_of("param:width").unwrap();
         assert!(short.width() <= cell.width() + 0.5, "a formula that fits stays in its cell: {short:?} vs {cell:?}");
+    }
+
+    /// #25214: a driven dimension placed without a name is listed in the Dimensions view, and
+    /// naming it there gives it a read-only parameter in one undo step. A blank, invalid or
+    /// taken name leaves it unnamed, and listing it changes nothing in the design.
+    #[test]
+    fn unnamed_driven_dimension_is_listed_and_can_be_named() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 40]})).unwrap();
+        h.app.run("sketch.constraint.coincident", json!({"a": "p1", "b": "origin"})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l1"], "value": 30})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l2"], "value": 40})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(4);
+
+        let all = rows(&mut h.app);
+        let row = all.iter().find(|r| r.unnamed.is_some()).expect("the unnamed driven dimension is listed").clone();
+        assert!(is_unnamed_key(&row.name) && row.read_only && !redesign::named(&row), "{row:?}");
+        assert_eq!(row.group, "Sketch1");
+        assert_eq!(row.unit, "mm");
+        assert!((row.value.unwrap() - 50.0).abs() < 1e-6, "the 30 by 40 rectangle's diagonal: {:?}", row.value);
+        assert!(row.measures.contains("Distance"), "{}", row.measures);
+        assert_eq!(all.iter().filter(|r| r.unnamed.is_some()).count(), 1, "the driving dimensions are not listed as unnamed");
+
+        for refused in ["", "  ", "1bad", "d99"] {
+            assert!(redesign::validate_name(&h.app, &row.name, refused, true).is_err(), "{refused:?}");
+        }
+        let before = h.app.session.doc.to_json();
+        let undo = h.app.session.undo.len();
+        let mut d = h.app.params.take().unwrap();
+        d.redesign.start_name(&row, false);
+        apply_grid(
+            &mut h.app,
+            &h.ctx,
+            &mut d,
+            &[&row],
+            &row.group,
+            ui_kit::GridOutput {
+                edits: vec![ui_kit::Edit::Set { row: ui_kit::RowRef::Existing(row.name.clone()), col: NAME, text: "diag".into() }],
+                ..Default::default()
+            },
+        );
+        assert!(d.error.is_none(), "{:?}", d.error);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        assert!(h.app.session.doc.is_driven_param("diag"));
+        let named = rows(&mut h.app);
+        assert!(named.iter().all(|r| r.unnamed.is_none()), "nothing is left unnamed");
+        let diag = named.iter().find(|r| r.name == "diag").expect("the name is listed");
+        assert!(diag.read_only && diag.source == "driven" && redesign::named(diag));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), before);
+        assert!(rows(&mut h.app).iter().any(|r| r.unnamed.is_some()), "undo leaves it unnamed and listed again");
     }
 
     /// #14426 + #21892: a named driven sketch dimension appears in Named (and moves to Dimensions

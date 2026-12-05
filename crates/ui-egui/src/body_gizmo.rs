@@ -535,6 +535,46 @@ mod tests {
         assert!(crate::scenario::handle_at("navigator:control:fit").is_none(), "Fit is not offered");
     }
 
+    /// The custom navigator's Home goes to the design's own Home view, as the axis view's house
+    /// does: right-click Home, "Set Current View as Home", orbit away, and Home returns to that
+    /// view instead of the iso view, until Reset Home View (#25913, #19972).
+    #[test]
+    fn the_custom_navigator_s_home_returns_to_the_view_set_as_home() {
+        let mut h = boxed();
+        custom(&mut h);
+        let home_button = || crate::scenario::handle_at("navigator:control:home").expect("Home is there");
+        let to_home = |h: &mut crate::scenario::Harness| {
+            let p = home_button();
+            h.call("ui.click", json!({"x": p.x, "y": p.y}));
+            h.frames(4);
+            h.app.cam
+        };
+        let framed = to_home(&mut h);
+        let set_as_home = |h: &mut crate::scenario::Harness, item: &str| {
+            crate::context_menu::close(&mut h.app);
+            let p = home_button();
+            h.call("ui.click", json!({"x": p.x, "y": p.y, "button": "right"}));
+            assert_eq!(h.call("ui.menuPick", json!({"item": item}))["ok"], true, "{item} is in the menu of the Home button");
+        };
+        // Any view of the person's choosing, kept with the design from the button's own menu.
+        h.app.cam.yaw = 1.1;
+        h.app.cam.pitch = -0.4;
+        h.app.cam.distance = 333.0;
+        let chosen = h.app.cam;
+        set_as_home(&mut h, "Set Current View as Home");
+        assert!(h.app.session.doc.home_view.is_some(), "kept with the design");
+        h.app.cam.yaw = -2.0;
+        let back = to_home(&mut h);
+        assert_eq!(
+            (back.yaw, back.pitch, back.distance),
+            (chosen.yaw, chosen.pitch, chosen.distance),
+            "Home goes to the view that was set, not the iso view"
+        );
+        set_as_home(&mut h, "Reset Home View");
+        let again = to_home(&mut h);
+        assert_eq!((again.yaw, again.pitch, again.distance), (framed.yaw, framed.pitch, framed.distance), "the iso view framing the model again");
+    }
+
     #[test]
     fn modeled_texture_paints_the_body_in_its_own_colour_and_themed_in_the_theme_colours() {
         let mut h = boxed();

@@ -1,5 +1,5 @@
 //! `shaft_spline.insert`: a spline on a picked shaft, in a picked bore, or both, or with nothing picked a new
-//! splined shaft, its hub, or both, from the kernel's exact tooth outlines (`solidcore::teeth`), with a
+//! splined shaft, its hub, or both, from the kernel's exact tooth outlines (`solidcraft_feature_shaft_spline`), with a
 //! master spline when asked for.
 //!
 //! The command adds ONE feature, `FeatureKind::ShaftSpline` (#17693): it stores the picked faces and every number

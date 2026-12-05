@@ -1,7 +1,9 @@
 //! The router's bodies from profiles ([`solidcraft_kernel_api::profiles::Profiles`]), as
 //! `solidcraft_kernel::profiles`: a profile of curves in space revolved or extruded, a sheet of
-//! planar faces, a ball, and the pieces a record curve gives a profile.
+//! planar faces, a ball, the pieces a record curve gives a profile, and a planar segment's Bézier
+//! spans.
 
+use solidcore_record::Seg2;
 use solidcore_record::brep::Curve;
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::affine::Matrix;
@@ -90,4 +92,12 @@ pub fn ball(center: [f64; 3], radius: f64, place: Option<&Matrix>) -> Result<Bod
 /// takes (an intersection curve).
 pub fn curve_pieces(curve: &Curve, interval: [f64; 2]) -> Result<Vec<ProfileCurve>, ProfileRefused> {
     kernel().curve_pieces(curve, interval)
+}
+
+/// A planar segment's homogeneous Bézier spans `(x w, y w, w)`, in the direction it runs: a
+/// line one span of degree 1, an arc rational quadratics of at most a quarter turn each, the
+/// others their own control points. `None` for a segment the kernel's profile does not read
+/// (an arc past two turns, a Bézier of no degree).
+pub fn seg_spans(seg: &Seg2) -> Option<Vec<Vec<[f64; 3]>>> {
+    kernel().seg_spans(seg)
 }

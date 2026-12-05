@@ -8,7 +8,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -123,13 +123,16 @@ pub struct Request {
     /// being written any error is final, as the app may have run it. Otherwise a request that
     /// finds its connection lost is sent once more on a fresh one (the app may have restarted).
     pub once: bool,
+    /// Pure read-only inspection query that may execute even while an earlier request on this
+    /// connection is still pending in the app.
+    pub read_only: bool,
 }
 
 impl Request {
     /// `method` with `params`, named "`method`" in messages, taken to change the document, sent
     /// again once on a fresh connection when its connection was lost.
     pub fn new(method: &str, params: Value) -> Self {
-        Request { method: method.to_string(), params, what: format!("`{method}`"), effect: Effect::Changes, once: false }
+        Request { method: method.to_string(), params, what: format!("`{method}`"), effect: Effect::Changes, once: false, read_only: false }
     }
 }
 
@@ -176,6 +179,9 @@ enum Waited {
     Cancelled,
 }
 
+/// Per-connection owner identifier counter for authorizing out-of-band side-channel cancellation.
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+
 /// A connection to the app listening at an address. It connects when a call needs it, so a
 /// client started before the app reaches it once it runs.
 pub struct Connection {
@@ -188,6 +194,8 @@ pub struct Connection {
     /// Counts the connections made, so a caller can tell a fresh one from the one it asked.
     serial: u64,
     next_id: u64,
+    /// Stable per-client owner key sent with requests so a side-channel can cancel its own request.
+    owner: String,
     /// The token given, when one was. Otherwise each request looks the token up again, since
     /// every launch of the app makes a new one.
     explicit_token: Option<String>,
@@ -211,6 +219,7 @@ impl Connection {
     /// token found the usual way ([`App::client_token`]); not connected yet.
     pub fn new(app: App, addr: &str, token: Option<&str>) -> Self {
         let port = addr.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).unwrap_or(0);
+        let owner = format!("{}-{}", std::process::id(), NEXT_OWNER.fetch_add(1, Ordering::Relaxed));
         Self {
             app,
             document: "design",
@@ -219,6 +228,7 @@ impl Connection {
             conn: None,
             serial: 0,
             next_id: 1,
+            owner,
             explicit_token: token.map(str::to_string),
             outstanding: None,
             settled: None,
@@ -228,6 +238,11 @@ impl Connection {
             progress_interval: SINK_PROGRESS_EVERY,
             cancel_flag: None,
         }
+    }
+
+    /// Stable owner identifier for this [`Connection`].
+    pub fn owner(&self) -> &str {
+        &self.owner
     }
 
     /// What the app calls its document in messages ("design", the default).
@@ -374,7 +389,7 @@ impl Connection {
     pub fn request_line(&mut self, method: &str, params: Value) -> String {
         let id = self.next_id;
         self.next_id += 1;
-        let mut msg = json!({"id": id, "method": method, "params": params});
+        let mut msg = json!({"id": id, "method": method, "params": params, "owner": self.owner});
         if let Some(t) = self.app.client_token(self.port, self.explicit_token.as_deref()) {
             msg["token"] = json!(t.token);
         }
@@ -663,8 +678,8 @@ impl Connection {
     /// # Errors
     /// As [`Connection::exchange`].
     pub fn exchange_with_timeout(&mut self, request: Request, retry_busy: bool, read_timeout: Option<Duration>) -> Result<Value, CallError> {
-        let Request { method, params, what, effect, once } = request;
-        if method != "control.running" {
+        let Request { method, params, what, effect, once, read_only } = request;
+        if method != "control.running" && !read_only {
             self.settle_earlier()?;
         }
         let again = retry_busy.then(|| params.clone());
@@ -692,6 +707,11 @@ impl Connection {
         let v = Self::parse(&reply)?;
         // Timed out in the app, still running: wait for its result on this connection.
         if v.get("running").and_then(Value::as_bool) == Some(true) {
+            if read_only && self.outstanding.is_some() {
+                return Err(CallError::StillRunning(format!(
+                    "{STILL_RUNNING} {what} is still running in the app; the earlier request remains pending"
+                )));
+            }
             self.outstanding = Some(Outstanding { what: what.clone(), effect: Some(effect), since: sent });
             let msg = format!(
                 "{what} is still running in the app after {} s; waiting up to {} s more for it",
@@ -722,7 +742,7 @@ impl Connection {
         {
             self.outstanding = Some(Outstanding { what: "an earlier request".into(), effect: None, since: Instant::now() });
             self.settle_earlier()?;
-            return self.exchange_with_timeout(Request { method, params, what, effect, once }, false, read_timeout);
+            return self.exchange_with_timeout(Request { method, params, what, effect, once, read_only }, false, read_timeout);
         }
         Ok(v)
     }

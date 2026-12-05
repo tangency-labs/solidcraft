@@ -30,6 +30,10 @@ name = "boolean"
 path = "tests/boolean.rs"
 
 [[test]]
+name = "develop"
+path = "tests/develop.rs"
+
+[[test]]
 name = "fixes"
 path = "tests/fixes.rs"
 

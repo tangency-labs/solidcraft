@@ -520,6 +520,76 @@ mod tests {
     }
 
     #[test]
+    fn wheel_scrolling_stops_at_both_vertical_edges_without_bouncing() {
+        let mut state = state::Timeline2DState::default();
+        for (max, start, delta, expected) in [(200.0, 10.0, 40.0, 0.0), (200.0, 190.0, -40.0, 200.0), (0.0, 0.0, 40.0, 0.0)] {
+            state.scroll_y = start;
+            state.overscroll_y = 5.0;
+            for _ in 0..4 {
+                state.scroll_wheel_y(delta, max, true);
+                assert_eq!(state.scroll_y, expected);
+                assert_eq!(state.overscroll_y, 0.0);
+            }
+        }
+        state.scroll_y = 0.0;
+        state.scroll_wheel_y(-40.0, 200.0, true);
+        assert_eq!(state.scroll_y, 40.0, "wheel can move away from the edge");
+        state.scroll_wheel_y(80.0, 200.0, false);
+        assert_eq!(state.scroll_y, 0.0);
+        assert_eq!(state.overscroll_y, -14.0, "continuous trackpad overscroll remains available");
+        state.scroll_wheel_y(40.0, 200.0, true);
+        assert_eq!(state.overscroll_y, 0.0, "wheel clears leftover elastic displacement");
+    }
+
+    #[test]
+    fn only_identified_continuous_point_gestures_keep_elastic_edges() {
+        use egui::{MouseWheelSource as Source, MouseWheelUnit as Unit};
+
+        for source in [Source::Wheel, Source::Unknown, Source::Trackpad, Source::Momentum] {
+            for unit in [Unit::Line, Unit::Page, Unit::Point] {
+                let discrete = state::discrete_wheel(unit, source);
+                let elastic = unit == Unit::Point && matches!(source, Source::Trackpad | Source::Momentum);
+                assert_eq!(discrete, !elastic);
+                for max in [0.0, 200.0] {
+                    for (start, delta) in [(0.0, 40.0), (max, -40.0)] {
+                        let mut timeline = state::Timeline2DState { scroll_y: start, ..Default::default() };
+                        timeline.scroll_wheel_y(delta, max, discrete);
+                        assert_eq!(timeline.scroll_y, start);
+                        assert_eq!(timeline.overscroll_y, if elastic { -delta * 0.35 } else { 0.0 });
+                    }
+                }
+                let mut timeline = state::Timeline2DState::default();
+                timeline.scroll_wheel_y(-40.0, 200.0, discrete);
+                assert_eq!(timeline.scroll_y, 40.0, "pixel-sized movement is unchanged");
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_mouse_wheel_does_not_move_a_timeline_that_fits() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.timeline_2d = true;
+        h.app.run("solid.box", json!({"name":"First","length":5,"width":5,"height":5})).unwrap();
+        h.frames(3);
+        let uid = Some(h.app.session.uid);
+        let chip = crate::scenario::handle_at("timeline_2d:First").unwrap();
+        let modifiers = egui::Modifiers::NONE;
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(chip)], modifiers);
+        for (source, unit, delta) in [
+            (egui::MouseWheelSource::Wheel, egui::MouseWheelUnit::Line, 1.0),
+            (egui::MouseWheelSource::Unknown, egui::MouseWheelUnit::Point, -40.0),
+            (egui::MouseWheelSource::Unknown, egui::MouseWheelUnit::Point, 40.0),
+        ] {
+            let wheel = egui::Event::MouseWheel { source, unit, delta: egui::vec2(0.0, delta), modifiers, phase: egui::TouchPhase::Move };
+            h.frame_with_modifiers(vec![wheel], modifiers);
+            let state = state::Timeline2DState::load_scoped(&h.ctx, uid);
+            assert_eq!(state.scroll_y, 0.0);
+            assert_eq!(state.overscroll_y, 0.0);
+        }
+    }
+
+    #[test]
     fn component_tracks_keep_changed_and_removed_bodies_after_a_reorder() {
         use std::sync::Arc;
         let mut h = Harness::new();

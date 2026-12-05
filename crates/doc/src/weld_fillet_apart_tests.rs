@@ -115,6 +115,17 @@ fn the_standard_s_limit_holds_past_the_user_s_own_silent_band() {
 }
 
 #[test]
+fn legs_shorter_than_a_gap_within_the_silent_band_never_reach_the_rising_face_and_are_refused() {
+    // the user's silent band (5) covers a 4 mm gap under AWS's 5 mm limit: 1 mm legs stay 1 mm and
+    // end 3 mm below where the rising face starts
+    let mut settings = aws();
+    settings.tolerances.insert(Deviation::Gap.key().into(), 5.0);
+    let p = parts(4.0, 40.0);
+    let got = fillet_weld_between([&p[0], &p[1]], &joint(&p, DEFAULT_REACH_MM), 1.0, &flat(), &settings, Level::C);
+    assert!(matches!(got, Err(FilletRefusal::LegPastFace { part: 1, .. })), "{:?}", got.map(|w| w.legs));
+}
+
+#[test]
 fn an_overlap_builds_on_the_outer_faces_with_a_notice() {
     let p = parts(-0.3, 40.0);
     let w = weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()).unwrap();

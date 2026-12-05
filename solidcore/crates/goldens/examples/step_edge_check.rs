@@ -11,10 +11,9 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 fn main() {
     for file in std::env::args().skip(1) {
-        let Some(model) = std::fs::read(&file)
-            .ok()
-            .and_then(|b| step_export::import(&b, &step_export::Limits::default()).ok())
-        else {
+        let Some(model) = std::fs::read(&file).ok().and_then(|b| {
+            solidcore_step_export::import(&b, &solidcore_step_export::Limits::default()).ok()
+        }) else {
             println!("{file}: unreadable");
             continue;
         };
