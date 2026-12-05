@@ -6,27 +6,55 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
-## Current ten-lane integration review (2026-12-05, afternoon CET)
+## Current ten-lane integration review (2026-12-05, 14:17 UTC round)
 
-Read this update before the historical snapshots below. The current story
-derivative has **981 bodies, 1,204,191 triangles and 3,612,573 positions**,
-not the 701-body optical qualification fixture. The 511-body original
-inventory is preserved. Work is divided by product risk, not by the size of
-a feature or the number of images it has generated.
+Opus V's extended story scene has **981 bodies and 1,204,191
+triangles**. It is not the 701-body optical qualification fixture.
+The 511-body original Opus IV archive is unchanged. An inventory,
+a focused native diagnostic, a compatibility image, a full Final
+render, and desktop acceptance are different levels of evidence.
 
-| # | Lane | Current state and evidence | Next acceptance |
+| # | Lane | Completed evidence and current status | Next acceptance |
 |---|---|---|---|
-| 1 | Continuation and medium ownership | **In progress.** The bounded native test walks the complete certified 205-facet BVH on Radeon and software, retains a rival before the nominal exit, and aborts on an incomplete walk. New CPU reference binds exact incident camera/actor/submission state. | Make the normal bounce dispatch wait before shade, carry split anchors and exact source ownership, and replay the recorded first failures without capture injection. |
-| 2 | Shared boundaries, real contacts and finite illumination | **In progress.** A finite-source CPU test distinguishes a blocker one retained float32 ULP before the source from a hit exactly at it or beyond it, and refuses wrong geometry/spot IDs. This is not integrated curved transport; finite lights and HDRI cannot substitute for refractive caustics. | Verify real contacts and rough/dispersive glass under native lighting, with physical metal data and no double-counted caustic power. |
-| 3 | Region and receipt integrity | **Improved, nonproduction.** The independently pinned region review now reads a bounded manifest and rejects untrusted or incompatible dimensions. | Prove complete native bounds-and-path receipts on all nine original failing 8K regions, plus independent controls. |
-| 4 | Tiled Final and allocation limits | **Partly verified.** Synthetic 8K and 2x supersampling were rendered. The current Opus geometry projects about 1,462, 2,135 and 2,161 MiB for optical EXR at 4K, 8K and 8K 2x, respectively, before textures and HDR. This is a conservative model, not measured allocations. An individual 165 MiB triangle binding can also fail a 128 MiB device limit independently of the 2,048 MiB ledger. | Retain a single prepared scene and budgeted leases, split per-device geometry bindings, then prove streaming, cancel/resume, EXR and one complete raw native frame. |
-| 5 | Sampling and convergence | **Mixed.** Owen Sobol is camera-only; transport remains PCG. The archived 48-run adaptive test favored uniform112 at equal scene comparisons: 0.753 s vs 1.028 s, lower RGB and partial-edge alpha error. | Compare independent seeds at matched wall time and actual visible error before promoting MIS/adaptive changes. |
-| 6 | Denoising and color | **Improved gate, not qualified effect.** Colored halos orthogonal to an edge now fail even if blur and global RMSE pass. Five pinned native Opus OIDN holdouts still fail and were not regenerated. Current still checker pixel cap is below native 8K. | Implement bounded 8K linear decode and require independent raw references, alpha, high-frequency detail and changing-coverage temporal checks. |
-| 7 | CAD materials | **Partly verified.** Native starter PBR fixtures reopen bitwise; calibrated print relief and directional procedural wood were checked. Photo oak planar evidence does not establish a species-matched end grain or automatic CAD appearance editing. | Validate actual desktop-library save/reopen, stable face bindings and a documented editable OpenPBR subset; no Substance parity claim. |
-| 8 | HDRI and ordered aging | **Improved controls.** Four archived native aging cases pass the expanded exact 16-variant verifier. The HDRI controls distinguish lighting from backdrop and preserve the raw master. | Integrate visible display-only HDRI panorama in desktop with cold reopen, then exercise actual aging/HDRI/optical interactions. |
-| 9 | Render Workspace and migration | **In progress.** The headless gate refuses incomplete or contradictory migration receipts and compares actual coats, denoising and clamp intent. The desktop opt-in is still the regular host; Live does not explicitly select Penumbra and tiled Final is not registered there. | Test independent scene and quality presets, automatic Quick and true Final, explicit fallbacks and saved-project rollback before changing defaults. |
-| 10 | Opus V acceptance, reproducibility and review stack | **Composition verified; full fidelity pending.** Six authentic Radeon story stills and 29 rendered chase frames (640 × 360, 24 fps, no interpolation) use 30 opaque stand-ins and omit aging. The story input guard checks exact design/timeline, geometry-checked camera poses and named light intent. No full optical master, 60-second 4K film, production default change or legacy removal. | Preserve source archive, produce native full optical stills and temporal evidence, then qualify the release stack against the actual upstream merge result. |
+| 1 | Continuation and medium ownership | **In progress.** Native fixed origin corrected the moving-camera geometry rejection without dropping triangles. S2's measured-reference branch retained medium through the real second interface and refused a nearer opaque witness. The normal integrator still lacks general event ownership. | Carry split anchors and exact source IDs through ordinary trace/shade; preserve genuine positive neighbors and qualify candidate fallback. Port fixed origin onto the review stack only after independent build parity. |
+| 2 | Shared contacts and finite illumination | **New native diagnostic.** Two rectangular panels launched 256 trajectories through the retained rotor fixture. On Radeon and forced llvmpipe the compensated production intersection/anchor, smooth interface and Beer functions matched the exact CPU oracle's classifications and face identities in both mesh orders. | Add internal Fresnel branches and a native receiver deposit, verify energy including other occluders and emitters; then connect it to live transport without double-counting. This is not a full caustic map. |
+| 3 | Region and receipt integrity | **Refactored.** The private region gate enforces exact integer dimensions and counters, limits tile reads, and rejects wrong-sized/typed master headers before decode. Native guard instrumentation accepts the audited new constant rough-conductor fetch but rejects a dynamic replacement. | Produce authenticated same-submission native path/bounds receipts for all nine rejected 8K regions and independent control regions. No full frame qualified. |
+| 4 | Tiled Final and allocation limits | **Partly verified.** Synthetic 8K, true 2x and scanline EXR have native results; dense optics still face the 2,048 MiB ledger and per-buffer binding limits independently. | Qualify retained prepared-scene leases, split per-device geometry bindings, measured peak memory and cancel/resume; only then validate an actual raw Opus 8K master. |
+| 5 | Sampling and convergence | **Rechecked, no default change.** Across three archived Radeon poses and two seeds, uniform112 beat the tested adaptive mode in warm time, RGB error and partial-edge coverage in all six paired cases. | Compare improved adaptive/MIS at matched wall time in additional scene classes, including rescanning thin/dispersive edges. Keep this adaptive mode experimental. |
+| 6 | Denoising and color | **Refactored gate; effect unqualified.** The still and temporal checkers share strict EXR color/aspect declarations now. The temporal gate rejects duplicate, malformed and oversized manifests before frame decoding. Five existing OIDN holdouts still fail. | Compare independent high-sample references, distribution of edge retention, exact alpha, and temporal clips with real camera/light/object motion before accepting a derivative, particularly at 8K. |
+| 7 | CAD materials | **Partly verified.** Native starter PBR fixtures reopen bitwise; FDM scale and directional wood controls are verified. No photoreal wood claim without matched licensed end grain, UI save/reopen, stable face assignments and material provenance. | Qualify editable material library use in the desktop, retain only authoritative face provenance under edits, and define the supported OpenPBR subset. |
+| 8 | HDRI and ordered aging | **Narrow production-path fix.** Penumbra no longer rejects unrelated wide pure-transmission bodies for exceeding an opaque global aging mask's repetition limit. Mixed, opaque and explicit glass cases remain bounded/refused as before; legacy admission is unchanged. Lighting and presentation backdrop stay separate. | Reopen real material/aging/HDRI scenes in the desktop and qualify their optical interactions. No arbitrary glass aging or backdrop UI claim. |
+| 9 | Render Workspace and migration | **In progress.** The desktop's manual opt-in still targets the ordinary experimental host, not tiled Final. Detached preset and migration checks preserve saved intent. | Connect preview/Final with the actual advertised executor and proper work-release, then run real Studio/Workbench, stale edits, export, fallback and old-project rollback tests. No default switch. |
+| 10 | Opus V acceptance, animation and review stack | **Native camera groundwork verified.** The exact native Motion evaluator and saved Render Workspace cameras share one integer grid, easing, cuts and continuous yaw; the sample sequence has 1,440 half-open poses without editing the saved view or document. Authentic story previews remain compatibility views with opaque stand-ins and without aging. | Author all production Opus tracks with generic SolidCraft joints/workspace tooling, connect finite lights and actual preview/export, qualify full optical stills and temporal quality, then render the one-minute 4K master. Follow the [review queue map](PR_MERGE_QUEUE.md), not PR number order. |
 
+### Latest scoped evidence
+
+- The rotor probe matched all 256 outcomes per device and packing order:
+  232 first-through receiver paths, 3 TIR, 1 outside the receiver and
+  20 primary misses. Max landing error was 0.00018311 mm on RX 9070 XT,
+  0.00005747 mm on llvmpipe; branch weight error was below 1.66e-7.
+  The probe reused actual shader functions, not the normal dispatch;
+  the renderer did not generate or deposit an image. The externally
+  pinned test geometry and source/receiver coordinates are not distributed.
+- Recomputed the archived sampling comparison from separate EXRs and
+  matched warm timings. Adaptive ran 1.17–1.40x slower, with 22.0–23.8%
+  greater RGB RMSE and 6.7–13.2% greater partial-coverage alpha RMSE.
+  This is scoped to the current archived experiment, not evidence against
+  adaptive sampling in other scenes or compared with Cycles.
+- The native camera/pose example exercises a small unrelated CAD model,
+  five joint and five study poses, contact, exact seek and five named
+  exploded positions after reopen. That validates general engine
+  primitives, not production camera/light timeline authoring or the film.
+- The rebuilt native Render/GPU libraries ran 16 ordered-aging
+  variants on each backend. Independent EXR decoding found unchanged
+  coverage and passive surfaces, and 299 changed pixels when reversing
+  the two applied layers. A separate five-test Rust suite checks the
+  new pure-glass admission case and preserves legacy refusal.
+- Focused review suites: 49 Node, 197 boundary Python, 40 Opus Python
+  and 34 EXR/material/quality Python passed; one boundary and one Opus
+  case intentionally skipped. These are not whole-repository CI.
+- No new release, merge, actual merge-queue entry, 8K delivery, or final
+  video. Existing installations and the CAD viewport are untouched.
 
 ## Historical snapshots
 
