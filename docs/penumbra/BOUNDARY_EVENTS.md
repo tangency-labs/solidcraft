@@ -769,3 +769,25 @@ distinction between correctly ordered neighboring triangles and
 ownership of a true zero event remains essential. For background on
 the shared-edge issue, see Woop, Benthin and Wald's
 [Watertight Ray/Triangle Intersection](https://jcgt.org/published/0002/01/05/).
+
+On Andrómeda, three additional one-ray live controls now use the same
+native BVH and previous ray tape at the first incorrect opaque decision.
+They used a qualified focus on the observed carrier and input ray words,
+rather than forcing the expected triangle. Compensated intersection
+recovered the three correct closest front primitive IDs within one
+binary32 distance step of the independent reference, with no error
+flag. A second run let each selected hit enter the unmodified native
+opaque shading, preserving its RNG input. All three continuations
+had positive finite weight, pointed outward and kept the air medium.
+The renders intentionally refused export. This does not yet supply
+an automatic fallback for arbitrary rays or a pass on the nine tiles.
+
+### Conductor transport on both Vulkan backends
+
+An isolated WGSL conductor probe exercised 4,116 valid and 30 refused
+inputs on each of RX 9070 XT and software Vulkan. Radeon maximum power
+error against the independent CPU reference was 5.28e-6 and the maximum
+energy closure residual 2.30e-7. The probe calculates transmitted heat
+from the actual interface admittance and does not continue a ray into
+that material. It still requires real optical data and validated
+production coupling to finite-light and rough-surface transport.
