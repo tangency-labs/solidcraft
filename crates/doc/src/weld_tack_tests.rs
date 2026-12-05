@@ -280,3 +280,13 @@ fn a_found_joint_naming_a_third_part_is_refused() {
     joint.faces[1].part = 2;
     assert!(matches!(TackJoint::found([&plate, &stem], &joint), Err(TackRefusal::Invalid(_))));
 }
+
+#[test]
+fn a_found_joint_with_a_gap_is_refused_naming_it() {
+    // the stem lifted 1 off the plate: the joint is found within reach, its run off the plate
+    let plate = bx([-100.0, -30.0, -8.0], [100.0, 30.0, 0.0]);
+    let stem = bx([-100.0, -4.0, 1.0], [100.0, 4.0, 41.0]);
+    let joint = found_at([&plate, &stem], [0.0, -4.0, 1.0]);
+    let got = TackJoint::found([&plate, &stem], &joint);
+    assert!(matches!(got, Err(TackRefusal::Gap { gap }) if (gap - 1.0).abs() < 1e-9), "{:?}", got.map(|j| j.path));
+}
