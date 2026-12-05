@@ -389,6 +389,15 @@ pub(super) fn place_holding(s: &mut Session, held: &joints::Held) -> joints::Sol
     resolve_with_analysis(s, held, joints::Analysis::Placement, false)
 }
 
+/// [`place_holding`] with the joined groups nothing fixed reaches left where the design has them:
+/// a drive (or a motion behind it) moves nothing in a floating chain, though a solve places the
+/// chain's parts (#26373). The solve's answer for the chain stays in the solution.
+pub(super) fn place_grounded(s: &mut Session, held: &joints::Held) -> joints::Solution {
+    let sol = solution(s, held, joints::Analysis::Placement).grounded_placements();
+    apply_solution(s, &sol, false);
+    sol
+}
+
 /// Re-solve after an uncaptured reach or revert without shifting captured occurrence baselines.
 fn resolve_uncaptured(s: &mut Session, analysis: joints::Analysis) -> joints::Solution {
     reexpress(s);
@@ -403,15 +412,22 @@ fn solution(s: &Session, held: &joints::Held, analysis: joints::Analysis) -> joi
 }
 
 /// Solves the joints with `held` kept, with the report `analysis` asks for, and moves the design
-/// to the solution. The design and its revision change only when something moved.
-/// Applies the solve. A part it moves loses its move not captured, which would hide where the
-/// joints put it; a shown exploded view's placement of a moved part follows it (#25873).
+/// to the solution.
 fn resolve_with_analysis(s: &mut Session, held: &joints::Held, analysis: joints::Analysis, adjust_base: bool) -> joints::Solution {
     let sol = solution(s, held, analysis);
+    apply_solution(s, &sol, adjust_base);
+    sol
+}
+
+/// Moves the design to the solution's placements. The design and its revision change only when
+/// something moved.
+/// Applies the solve. A part it moves loses its move not captured, which would hide where the
+/// joints put it; a shown exploded view's placement of a moved part follows it (#25873).
+fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_base: bool) {
     // `placed`: the copies flexible occurrences of linked subassemblies have of their parts.
     if !sol.world.is_empty() || !sol.placed.is_empty() {
         let mut next = (*s.doc).clone();
-        if next.apply_joint_solution(&sol) {
+        if next.apply_joint_solution(sol) {
             let mut moved = BTreeSet::new();
             // A part an exploded view shows apart that the joints move keeps being shown apart:
             // the view's own shift, its shown placement over the design's in the parent's frame,
@@ -448,7 +464,6 @@ fn resolve_with_analysis(s: &mut Session, held: &joints::Held, analysis: joints:
             s.pending_move_records.retain(|r| !moved.contains(&r.occurrence));
         }
     }
-    sol
 }
 
 /// A quiet drive/reach does not publish DOF, so it needs only placement and constraint checks.
@@ -610,20 +625,21 @@ pub(crate) fn cannot_move(s: &Session, sol: &joints::Solution, id: u64) -> Optio
         let held = |o: u64| if o == 0 { "the root".to_string() } else { occurrence_name(s, o) };
         return Some((format!("both sides are held by grounded parts: {}, {}", held(j.a.occurrence), held(j.b.occurrence)), None));
     }
-    // The solver places what it reaches from the root and grounded occurrences. A pair joined to
-    // nothing grounded (neither side placed) is a floating chain: its parts are not placed, so
-    // driving the joint moves nothing, and the reply says which part is joined to nothing.
-    if sol.reaches(top(j.a.occurrence)) || sol.reaches(top(j.b.occurrence)) {
+    // The solver places what it reaches from the root and grounded occurrences, and holds one of
+    // each other joined group. A pair joined to nothing grounded is a floating chain however its
+    // group's joints place it (afloat, #26373): driving the joint moves nothing but its own
+    // group, and the reply says which part is joined to nothing.
+    if sol.reaches_ground(top(j.a.occurrence)) || sol.reaches_ground(top(j.b.occurrence)) {
         return None;
     }
     let name = occurrence_name(s, top(j.a.occurrence));
     Some((format!("{name} is not connected to anything grounded (ground it, or join it to a grounded part)"), Some(name)))
 }
 
-/// Joint chains joined to nothing grounded, which the solver places none of: each chain's
-/// occurrences and joints, by name.
+/// Joint chains joined to nothing grounded, which the solver places none of or holds afloat:
+/// each chain's occurrences and joints, by name.
 fn floating_chains(s: &Session, sol: &joints::Solution) -> Vec<(BTreeSet<u64>, FloatingChain)> {
-    let placed = |o: u64| sol.reaches(o);
+    let placed = |o: u64| sol.reaches_ground(o);
     let errors: BTreeSet<u64> = sol.errors.iter().map(|e| e.0).collect();
     // A rigid group's parts join the chains through them, as its joints do in the solve; only
     // the design's own joints and the parts at their ends are listed.
@@ -2389,7 +2405,10 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
     let analysis = response_analysis(p);
     let sol = match drive_sol {
         Some(sol) if analysis == joints::Analysis::Placement => sol,
-        _ => solution(s, &BTreeMap::new(), analysis),
+        // The drive leaves the joined groups nothing fixed reaches where the design has them: the
+        // solve behind the reply places them the same way, so the refresh after the command does
+        // not move them either (#26373).
+        _ => solution(s, &BTreeMap::new(), analysis).grounded_placements(),
     };
     // When the drive already placed every occurrence and joint identically to a fresh solve
     // (and no expression or coupling changed), the refresh after the command can skip re-solving.
@@ -2886,7 +2905,9 @@ pub fn drive_preview(doc: &mut Document, st: &ModelState, id: u64, index: usize,
             val = q.get(index).copied().unwrap_or(val);
             j.values = q;
         }
-        let sol = joints::solve_holding_with_analysis(&trial, st, &held, joints::Analysis::Placement);
+        // As the drive itself: a joined group nothing fixed reaches stays where the design has it
+        // (#26373).
+        let sol = joints::solve_holding_with_analysis(&trial, st, &held, joints::Analysis::Placement).grounded_placements();
         if !sol.world.is_empty() {
             trial.apply_joint_solution(&sol);
         }

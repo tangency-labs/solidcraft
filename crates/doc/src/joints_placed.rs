@@ -741,6 +741,10 @@ impl Expanded {
             if let Some(d) = sol.dof.remove(&body.id) {
                 dof.insert(body.occurrence, body.through.clone(), body.inner, d);
             }
+            // A copy placed through a hold nothing fixed reaches leaves its occurrence afloat.
+            if sol.ungrounded.remove(&body.id) {
+                sol.ungrounded.insert(body.occurrence);
+            }
         }
         if let Some(first) = self.bodies.first() {
             sol.fixed.retain(|o| *o < first.id);
