@@ -2065,6 +2065,219 @@ fn file_access_authorizes_the_complete_path_for_reads_and_writes() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn files_read_file_range_and_file_size_read_large_files_and_enforce_bounds() {
+    use files::Host;
+    let root = std::env::temp_dir().join(format!("craft-plugin-range-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    let total = MAX_JSON_BYTES + 12_345;
+    let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+    std::fs::write(root.join("large.bin"), &payload).unwrap();
+
+    let mut state = state(App::default());
+    state.folders.insert(
+        "data".into(),
+        Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
+    );
+
+    // Whole-file read refuses > 1 MiB, while file-size reports the exact length and ranged reads reconstruct it.
+    assert_eq!(state.file_size("data".into(), "large.bin".into()).unwrap(), Some(total as u64));
+    assert!(state.read_file("data".into(), "large.bin".into()).is_err());
+    assert_eq!(refused_limit(&mut state), "file read size (1048576 bytes): 1048577 bytes");
+
+    let mut assembled = Vec::with_capacity(total);
+    let mut offset = 0u64;
+    loop {
+        let chunk = state.read_file_range("data".into(), "large.bin".into(), offset, MAX_JSON_BYTES as u32).unwrap();
+        if chunk.is_empty() {
+            break;
+        }
+        offset += chunk.len() as u64;
+        assembled.extend_from_slice(&chunk);
+    }
+    assert_eq!(offset, total as u64);
+    assert_eq!(assembled, payload);
+
+    // Out-of-bounds / EOF offsets return empty bytes safely (including u64::MAX on Windows).
+    assert_eq!(state.read_file_range("data".into(), "large.bin".into(), total as u64 - 5, 100).unwrap(), &payload[total - 5..]);
+    assert_eq!(state.read_file_range("data".into(), "large.bin".into(), total as u64, 64).unwrap(), Vec::<u8>::new());
+    assert_eq!(state.read_file_range("data".into(), "large.bin".into(), total as u64 + 999, 64).unwrap(), Vec::<u8>::new());
+    assert_eq!(state.read_file_range("data".into(), "large.bin".into(), u64::MAX, 64).unwrap(), Vec::<u8>::new());
+
+    // Missing file: file_size returns Ok(None) and read_file_range returns InvalidInput without failing the run.
+    assert_eq!(state.file_size("data".into(), "missing.bin".into()).unwrap(), None);
+    let missing = state.read_file_range("data".into(), "missing.bin".into(), 0, 16).unwrap_err();
+    assert!(
+        matches!(&missing, PluginError::InvalidInput(types::FieldFailure { field, reason }) if field == "path" && reason == "no such file"),
+        "{missing:?}"
+    );
+    assert_eq!(state.failed, None);
+
+    // Directory: file_size returns Ok(None) without failing; read_file_range refuses non-regular files.
+    assert_eq!(state.file_size("data".into(), "sub".into()).unwrap(), None);
+    assert!(matches!(state.read_file_range("data".into(), "sub".into(), 0, 16), Err(PluginError::PermissionDenied(_))));
+    assert!(matches!(state.failed.take(), Some(HostError::PermissionDenied { .. })));
+
+    // Staged writes are visible to file_size and read_file_range in the same call.
+    state.write_file("data".into(), "staged.bin".into(), b"abcdef".to_vec()).unwrap();
+    assert_eq!(state.file_size("data".into(), "staged.bin".into()).unwrap(), Some(6));
+    assert_eq!(state.read_file_range("data".into(), "staged.bin".into(), 2, 3).unwrap(), b"cde");
+    assert_eq!(state.read_file_range("data".into(), "staged.bin".into(), 10, 3).unwrap(), Vec::<u8>::new());
+    state.discard_writes();
+
+    // Per-call read length bounds (0 and > 1 MiB) and traversal/ungranted refusals.
+    assert!(matches!(state.read_file_range("data".into(), "large.bin".into(), 0, 0), Err(PluginError::InvalidInput(_))));
+    assert!(matches!(state.failed.take(), Some(HostError::InvalidInput { .. })));
+    assert!(matches!(state.read_file_range("data".into(), "large.bin".into(), 0, (MAX_JSON_BYTES + 1) as u32), Err(PluginError::LimitExceeded(_))));
+    assert_eq!(refused_limit(&mut state), "file read size (1048576 bytes): 1048577 bytes");
+
+    for bad_path in ["../large.bin", ".hidden", ""] {
+        let mut st = self::state(App::default());
+        st.folders.insert(
+            "data".into(),
+            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: false },
+        );
+        assert!(matches!(st.file_size("data".into(), bad_path.into()), Err(PluginError::PermissionDenied(_))), "{bad_path}");
+        let mut st = self::state(App::default());
+        st.folders.insert(
+            "data".into(),
+            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: false },
+        );
+        assert!(matches!(st.read_file_range("data".into(), bad_path.into(), 0, 16), Err(PluginError::PermissionDenied(_))), "{bad_path}");
+    }
+    {
+        let mut write_only = self::state(App::default());
+        write_only.folders.insert(
+            "data".into(),
+            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: false, write: true },
+        );
+        assert!(matches!(write_only.file_size("data".into(), "large.bin".into()), Err(PluginError::PermissionDenied(_))));
+    }
+    {
+        let mut write_only = self::state(App::default());
+        write_only.folders.insert(
+            "data".into(),
+            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: false, write: true },
+        );
+        assert!(matches!(write_only.read_file_range("data".into(), "large.bin".into(), 0, 16), Err(PluginError::PermissionDenied(_))));
+    }
+
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn component_reads_granted_file_over_1_mib_with_file_size_and_read_file_range() {
+    let (package, version) = API.split_once('@').unwrap();
+    let template = include_str!("../fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version);
+    let (types, _) = template.split_once(&format!("  (type $ty-{package}/commands@{version}")).unwrap();
+    let source = format!(
+        r#"{types}
+  (type $files-type (instance
+    (alias outer 1 $plugin-error (type $error))
+    (export "plugin-error" (type (eq $error)))
+    (type $size-result (result (option u64) (error $error)))
+    (type $size-type (func (param "grant" string) (param "path" string) (result $size-result)))
+    (export "file-size" (func (type $size-type)))
+    (type $range-result (result (list u8) (error $error)))
+    (type $range-type (func (param "grant" string) (param "path" string) (param "offset" u64) (param "len" u32) (result $range-result)))
+    (export "read-file-range" (func (type $range-type)))
+  ))
+  (import "{package}/files@{version}" (instance $files (type $files-type)))
+  (alias export $files "file-size" (func $file-size))
+  (alias export $files "read-file-range" (func $read-file-range))
+  (core module $allocation
+    (memory (export "memory") 48)
+    (global $heap (mut i32) i32.const 4096)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $at i32)
+      global.get $heap local.tee $at local.get 3 i32.add global.set $heap local.get $at)
+  )
+  (core instance $allocation (instantiate $allocation))
+  (alias core export $allocation "memory" (core memory $memory))
+  (alias core export $allocation "realloc" (core func $realloc))
+  (core func $file-size-core (canon lower (func $file-size) (memory $memory) (realloc $realloc)))
+  (core func $read-file-range-core (canon lower (func $read-file-range) (memory $memory) (realloc $realloc)))
+  (core instance $imports (export "file_size" (func $file-size-core)) (export "read_file_range" (func $read-file-range-core)) (export "memory" (memory $memory)))
+  (core module $main
+    (import "host" "file_size" (func $file_size (param i32 i32 i32 i32 i32)))
+    (import "host" "read_file_range" (func $read_file_range (param i32 i32 i32 i32 i64 i32 i32)))
+    (import "host" "memory" (memory 1))
+    (data (i32.const 64) "project")
+    (data (i32.const 96) "big.bin")
+    (data (i32.const 160) "{{}}")
+    (func (export "execute") (param i32 i32 i32 i32) (result i32)
+      ;; file-size("project", "big.bin") -> retptr 256: Ok(Some(1048586))
+      i32.const 64 i32.const 7 i32.const 96 i32.const 7 i32.const 256 call $file_size
+      i32.const 256 i32.load8_u i32.const 0 i32.ne (if (then unreachable))
+      i32.const 264 i32.load8_u i32.const 1 i32.ne (if (then unreachable))
+      i32.const 272 i64.load i64.const 1048586 i64.ne (if (then unreachable))
+      ;; read-file-range("project", "big.bin", 0, 1048576) -> 1048576 bytes
+      i32.const 64 i32.const 7 i32.const 96 i32.const 7 i64.const 0 i32.const 1048576 i32.const 256 call $read_file_range
+      i32.const 256 i32.load8_u i32.const 0 i32.ne (if (then unreachable))
+      i32.const 264 i32.load i32.const 1048576 i32.ne (if (then unreachable))
+      ;; read-file-range("project", "big.bin", 1048576, 1048576) -> 10 bytes starting with 0x5a
+      i32.const 64 i32.const 7 i32.const 96 i32.const 7 i64.const 1048576 i32.const 1048576 i32.const 256 call $read_file_range
+      i32.const 256 i32.load8_u i32.const 0 i32.ne (if (then unreachable))
+      i32.const 264 i32.load i32.const 10 i32.ne (if (then unreachable))
+      i32.const 260 i32.load i32.load8_u i32.const 90 i32.ne (if (then unreachable))
+      ;; read-file-range("project", "big.bin", 1048586, 1048576) -> 0 bytes at EOF
+      i32.const 64 i32.const 7 i32.const 96 i32.const 7 i64.const 1048586 i32.const 1048576 i32.const 256 call $read_file_range
+      i32.const 256 i32.load8_u i32.const 0 i32.ne (if (then unreachable))
+      i32.const 264 i32.load i32.const 0 i32.ne (if (then unreachable))
+      ;; Return Ok("{{}}")
+      i32.const 0 i32.const 0 i32.store
+      i32.const 4 i32.const 160 i32.store
+      i32.const 8 i32.const 2 i32.store
+      i32.const 0)
+  )
+  (core instance $main (instantiate $main (with "host" (instance $imports))))
+  (alias core export $main "execute" (core func $execute))
+  (func $execute (param "entry" string) (param "params" $json) (result (result $json (error $plugin-error)))
+    (canon lift (core func $execute) (memory $memory) (realloc $realloc)))
+  (instance $command
+    (export "json" (type $json))
+    (export "plugin-error" (type $plugin-error))
+    (export "execute" (func $execute)))
+  (export "{package}/entry@{version}" (instance $command))
+)"#
+    );
+    let component = wat::parse_str(source).unwrap();
+    let root = std::env::temp_dir().join(format!("craft-plugin-wasm-range-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut big = vec![0x11u8; MAX_JSON_BYTES];
+    big.extend_from_slice(&[90u8; 10]);
+    std::fs::write(root.join("big.bin"), &big).unwrap();
+
+    let mut manifest = craft_plugin::parse_manifest(
+        json!({"id":"sample","name":"Sample","version":"1","capabilities":["commands@0.2"],"runtime":{
+            "module":"plugin.wasm","entries":[{"name":"make","effect":"read","input_schema":{"type":"object"}}],
+            "commands":[],"limits":{"fuel":100000,"memory_mib":4,"deadline_ms":5000},
+            "permissions":{"files":[{"name":"project","read":true}]}
+        }})
+        .to_string()
+        .as_bytes(),
+        "sample",
+    )
+    .unwrap();
+    crate::check_component(&manifest, &component).unwrap();
+
+    let mut app = App { grants: vec![FileGrant { name: "project".into(), folder: root.clone(), read: true, write: false }], ..Default::default() };
+    assert_eq!(run(&mut app, &manifest, &component, "make", &json!({})).unwrap(), json!({}));
+
+    // Ungranted read is refused even through the new WIT functions.
+    let mut ungranted = App::default();
+    assert!(matches!(run(&mut ungranted, &manifest, &component, "make", &json!({})), Err(HostError::PermissionDenied { .. })));
+
+    let file_perm = &mut manifest.runtime.as_mut().unwrap().permissions.files[0];
+    file_perm.read = false;
+    file_perm.write = true;
+    let mut app2 = App { grants: vec![FileGrant { name: "project".into(), folder: root.clone(), read: true, write: false }], ..Default::default() };
+    assert!(matches!(run(&mut app2, &manifest, &component, "make", &json!({})), Err(HostError::PermissionDenied { .. })));
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn importer_manifest(input_folder: bool) -> Manifest {
     craft_plugin::parse_manifest(
         json!({"id":"sample","name":"Sample","version":"1","capabilities":["formats@0.1"],"runtime":{

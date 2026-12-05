@@ -119,7 +119,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().read_only()
         .contract(&SKETCH_INSPECT_CONTRACT)
         .output(output_schema_for::<SketchInspected>)
-        .params("sketch?: id|name (default active)"),
+        .params("sketch?: id|name (default active); curves?, points?, constraints?, profiles?, wires?, links?: bool (default true; false leaves that section out of the reply to keep large sketches compact)"),
     CommandSpec::new("model.edges", "List Edges", crate::checked!("model.edges", model_edges))
         .icon("inspect")
         .noundo().read_only()
@@ -464,178 +464,190 @@ fn at2(p: solidcore_record::Vec2) -> [f64; 2] {
     [p.x, p.y]
 }
 
+/// Which growing sections `sketch.inspect` includes (all true by default).
+#[derive(Clone, Copy)]
+struct SketchInclude {
+    curves: bool,
+    points: bool,
+    constraints: bool,
+    profiles: bool,
+    wires: bool,
+    links: bool,
+}
+
+fn include_flag(p: &Value, key: &str) -> Result<bool> {
+    match p.get(key) {
+        None | Some(Value::Null) | Some(Value::Bool(true)) => Ok(true),
+        Some(Value::Bool(false)) => Ok(false),
+        Some(_) => Err(bad("sketch.inspect", format!("`{key}` must be true or false"))),
+    }
+}
+
 /// Sketch `id`, placed where the placed model `world` has it (its component's placement).
-fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Option<SketchInspected> {
+fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64, include: SketchInclude) -> Option<SketchInspected> {
     let state = s.model.state();
     let ss = state.sketch(id)?;
     let plane = world.sketch(id).map(|w| w.plane).unwrap_or(ss.plane);
     let sk = &ss.sketch;
-    let curves: Vec<SketchCurve> = sk
-        .curves
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let det = ss.report.curve_determined.get(i).copied().unwrap_or(false);
-            let pid = |k: usize| sk.points.get(k).map(|p| p.id.clone()).unwrap_or_default();
-            let at = |k: usize| sk.point(k).map(at2);
-            let shape = match c.kind {
-                CurveKind::Line { a, b } => CurveShape::Line { start: pid(a), end: pid(b), start_at: at(a), end_at: at(b) },
-                CurveKind::Circle { c: cc, r } => CurveShape::Circle { center: pid(cc), center_at: at(cc), radius: r },
-                CurveKind::Arc { c: cc, a, b } => CurveShape::Arc {
-                    center: pid(cc),
-                    start: pid(a),
-                    end: pid(b),
-                    center_at: at(cc),
-                    start_at: at(a),
-                    end_at: at(b),
-                    radius: sk.radius(i),
-                },
-                CurveKind::Ellipse { c: cc, m, r } => {
-                    CurveShape::Ellipse { center: pid(cc), major: pid(m), center_at: at(cc), major_at: at(m), minor_radius: r }
+    let curves: Option<Vec<SketchCurve>> = include.curves.then(|| {
+        sk.curves
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let det = ss.report.curve_determined.get(i).copied().unwrap_or(false);
+                let pid = |k: usize| sk.points.get(k).map(|p| p.id.clone()).unwrap_or_default();
+                let at = |k: usize| sk.point(k).map(at2);
+                let shape = match c.kind {
+                    CurveKind::Line { a, b } => CurveShape::Line { start: pid(a), end: pid(b), start_at: at(a), end_at: at(b) },
+                    CurveKind::Circle { c: cc, r } => CurveShape::Circle { center: pid(cc), center_at: at(cc), radius: r },
+                    CurveKind::Arc { c: cc, a, b } => CurveShape::Arc {
+                        center: pid(cc),
+                        start: pid(a),
+                        end: pid(b),
+                        center_at: at(cc),
+                        start_at: at(a),
+                        end_at: at(b),
+                        radius: sk.radius(i),
+                    },
+                    CurveKind::Ellipse { c: cc, m, r } => {
+                        CurveShape::Ellipse { center: pid(cc), major: pid(m), center_at: at(cc), major_at: at(m), minor_radius: r }
+                    }
+                    CurveKind::Spline { ref pts, control, degree, periodic, ref nurbs, ref handles } => CurveShape::Spline {
+                        points: pts.iter().map(|q| pid(*q)).collect(),
+                        points_at: pts.iter().map(|q| at(*q)).collect(),
+                        control,
+                        degree,
+                        periodic,
+                        tangent_handles: handles
+                            .iter()
+                            .map(|&point| SplineTangentHandle {
+                                point: pid(point),
+                                at: at(point),
+                                curve: sk
+                                    .curves
+                                    .iter()
+                                    .find(|candidate| {
+                                        candidate.spline_handle_of.as_deref() == Some(c.id.as_str())
+                                            && matches!(candidate.kind, CurveKind::Line { a, b } if a == point || b == point)
+                                    })
+                                    .map(|candidate| candidate.id.clone()),
+                            })
+                            .collect(),
+                        // A control spline with its own knots (a projected free-form edge) says them.
+                        knots: nurbs.as_ref().map(|n| n.knots.clone()),
+                        weights: nurbs.as_ref().filter(|n| !n.weights.is_empty()).map(|n| n.weights.clone()),
+                    },
+                    CurveKind::Conic { a, b, apex, rho } => {
+                        CurveShape::Conic { start: pid(a), end: pid(b), apex: pid(apex), start_at: at(a), end_at: at(b), apex_at: at(apex), rho }
+                    }
+                };
+                SketchCurve {
+                    id: c.id.clone(),
+                    shape,
+                    construction: c.construction,
+                    fixed: sk.curve_locked(i),
+                    fully_constrained: det,
+                    link: c.link.clone(),
                 }
-                CurveKind::Spline { ref pts, control, degree, periodic, ref nurbs, ref handles } => CurveShape::Spline {
-                    points: pts.iter().map(|q| pid(*q)).collect(),
-                    points_at: pts.iter().map(|q| at(*q)).collect(),
-                    control,
-                    degree,
-                    periodic,
-                    tangent_handles: handles
-                        .iter()
-                        .map(|&point| SplineTangentHandle {
-                            point: pid(point),
-                            at: at(point),
-                            curve: sk
-                                .curves
-                                .iter()
-                                .find(|candidate| {
-                                    candidate.spline_handle_of.as_deref() == Some(c.id.as_str())
-                                        && matches!(candidate.kind, CurveKind::Line { a, b } if a == point || b == point)
-                                })
-                                .map(|candidate| candidate.id.clone()),
-                        })
-                        .collect(),
-                    // A control spline with its own knots (a projected free-form edge) says them.
-                    knots: nurbs.as_ref().map(|n| n.knots.clone()),
-                    weights: nurbs.as_ref().filter(|n| !n.weights.is_empty()).map(|n| n.weights.clone()),
-                },
-                CurveKind::Conic { a, b, apex, rho } => {
-                    CurveShape::Conic { start: pid(a), end: pid(b), apex: pid(apex), start_at: at(a), end_at: at(b), apex_at: at(apex), rho }
-                }
-            };
-            SketchCurve {
-                id: c.id.clone(),
-                shape,
-                construction: c.construction,
-                fixed: sk.curve_locked(i),
-                fully_constrained: det,
-                link: c.link.clone(),
-            }
-        })
-        .collect();
+            })
+            .collect()
+    });
     // Fixed in the sketch, not what a group open for editing its contents holds still.
-    let locked = sk.fixed_points();
-    let points: Vec<SketchPoint> = sk
-        .points
-        .iter()
-        .enumerate()
-        .map(|(i, p)| SketchPoint {
-            id: p.id.clone(),
-            at: at2(p.pos),
-            world: plane.to_world(p.pos).into(),
-            fixed: locked.get(i).copied().unwrap_or(false),
-            link: p.link.clone(),
-            fixed_by: p.exprs.as_deref().map(|e| PointFixedBy { x: e.x.clone(), y: e.y.clone() }),
-            fully_constrained: ss.report.point_determined.get(i).copied().unwrap_or(false),
-        })
-        .collect();
-    let constraints: Vec<SketchConstraint> = sk
-        .constraints
-        .iter()
-        .map(|c| {
-            let mut kind = match serde_json::to_value(&c.kind) {
-                Ok(Value::Object(kind)) => kind,
-                _ => Default::default(),
-            };
-            // The constraint's own keys win over any of the kind's.
-            for key in ["id", "name", "param", "expression"] {
-                kind.remove(key);
-            }
-            SketchConstraint {
-                id: c.id.clone(),
-                name: c.kind.name().to_string(),
-                param: c.param.clone(),
-                expression: c.param.as_ref().map(|p| s.doc.param(p).map(|x| x.expr.clone())),
-                kind,
-            }
-        })
-        .collect();
-    let profiles: Vec<SketchProfile> = ss
-        .profiles
-        .iter()
-        .enumerate()
-        // A loop records one entry per piece it walks, and a conic or spline is walked as many
-        // short pieces: each loop names a curve once, in loop order.
-        .map(|(i, p)| SketchProfile {
-            index: i,
-            area_mm2: p.area,
-            centroid_sketch: at2(p.centroid),
-            curves: solidcraft_sketch::distinct_curves(&p.outer_curves),
-            holes: p.hole_curves.iter().map(|h| solidcraft_sketch::distinct_curves(h)).collect(),
-        })
-        .collect();
+    let points: Option<Vec<SketchPoint>> = include.points.then(|| {
+        let locked = sk.fixed_points();
+        sk.points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| SketchPoint {
+                id: p.id.clone(),
+                at: at2(p.pos),
+                world: plane.to_world(p.pos).into(),
+                fixed: locked.get(i).copied().unwrap_or(false),
+                link: p.link.clone(),
+                fixed_by: p.exprs.as_deref().map(|e| PointFixedBy { x: e.x.clone(), y: e.y.clone() }),
+                fully_constrained: ss.report.point_determined.get(i).copied().unwrap_or(false),
+            })
+            .collect()
+    });
+    let constraints: Option<Vec<SketchConstraint>> = include.constraints.then(|| {
+        sk.constraints
+            .iter()
+            .map(|c| {
+                let mut kind = match serde_json::to_value(&c.kind) {
+                    Ok(Value::Object(kind)) => kind,
+                    _ => Default::default(),
+                };
+                // The constraint's own keys win over any of the kind's.
+                for key in ["id", "name", "param", "expression"] {
+                    kind.remove(key);
+                }
+                SketchConstraint {
+                    id: c.id.clone(),
+                    name: c.kind.name().to_string(),
+                    param: c.param.clone(),
+                    expression: c.param.as_ref().map(|p| s.doc.param(p).map(|x| x.expr.clone())),
+                    kind,
+                }
+            })
+            .collect()
+    });
+    let profiles: Option<Vec<SketchProfile>> = include.profiles.then(|| {
+        ss.profiles
+            .iter()
+            .enumerate()
+            // A loop records one entry per piece it walks, and a conic or spline is walked as many
+            // short pieces: each loop names a curve once, in loop order.
+            .map(|(i, p)| SketchProfile {
+                index: i,
+                area_mm2: p.area,
+                centroid_sketch: at2(p.centroid),
+                curves: solidcraft_sketch::distinct_curves(&p.outer_curves),
+                holes: p.hole_curves.iter().map(|h| solidcraft_sketch::distinct_curves(h)).collect(),
+            })
+            .collect()
+    });
     // Planar loops the 3D sketch curves close in planes of their own (#741): the plane is given
     // as an origin and a unit normal, and the centroid is in the same frame as the sketch plane.
-    let profiles_3d: Vec<Value> = ss
-        .profiles_3d
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            json!({
-                "index": i,
-                "area_mm2": p.area,
-                "plane": { "origin": p.plane.origin, "normal": p.plane.normal() },
-                "centroid": p.centroid,
-                "curves": p.outer_curves,
-                "holes": p.hole_curves,
+    let profiles_3d: Option<Vec<Value>> = include.profiles.then(|| {
+        ss.profiles_3d
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                json!({
+                    "index": i,
+                    "area_mm2": p.area,
+                    "plane": { "origin": p.plane.origin, "normal": p.plane.normal() },
+                    "centroid": p.centroid,
+                    "curves": p.outer_curves,
+                    "holes": p.hole_curves,
+                })
             })
-        })
-        .collect();
-    let wires = sk
-        .wires
-        .iter()
-        .map(|w| SketchWire {
-            id: w.id.clone(),
-            points: w.pts.len(),
-            start: w.pts.first().map(|&p| p.into()),
-            end: w.pts.last().map(|&p| p.into()),
-            ink_diameter: w.ink_diameter,
-            ink_color: w.ink_color,
-            link: w.link.clone(),
-            arc: w.arc.map(|a| WireArcInfo {
-                center: a.center.into(),
-                radius: a.radius,
-                start: a.start.into(),
-                end: a.end.into(),
-                sweep_deg: solidcraft_sketch::arc_sweep(&a).to_degrees(),
-            }),
-            control: w.control.map(|c| WireControlInfo { degree: c.degree, points: w.fit.iter().map(|&p| p.into()).collect() }),
-        })
-        .collect();
-    Some(SketchInspected {
-        id,
-        name: ss.name.clone(),
-        plane: ss.plane.into(),
-        world_plane: plane.into(),
-        status: ss.report.status.into(),
-        dof: ss.report.shown_dof(),
-        fully_constrained: ss.report.shown_dof() == 0,
-        planar_dof: ss.report.dof,
-        failing: ss.report.failing.clone(),
-        // The 3D constraints' solve (#10608): its freedoms are in `dof`, its failures here.
-        wires_solve: serde_json::to_value(&ss.report.wires).unwrap_or_default(),
-        // As the planar constraints are listed: a dimension's parameter expression, and an angle in
-        // degrees beside the stored radians.
-        wire_constraints: Value::Array(
+            .collect()
+    });
+    let wires: Option<Vec<SketchWire>> = include.wires.then(|| {
+        sk.wires
+            .iter()
+            .map(|w| SketchWire {
+                id: w.id.clone(),
+                points: w.pts.len(),
+                start: w.pts.first().map(|&p| p.into()),
+                end: w.pts.last().map(|&p| p.into()),
+                ink_diameter: w.ink_diameter,
+                ink_color: w.ink_color,
+                link: w.link.clone(),
+                arc: w.arc.map(|a| WireArcInfo {
+                    center: a.center.into(),
+                    radius: a.radius,
+                    start: a.start.into(),
+                    end: a.end.into(),
+                    sweep_deg: solidcraft_sketch::arc_sweep(&a).to_degrees(),
+                }),
+                control: w.control.map(|c| WireControlInfo { degree: c.degree, points: w.fit.iter().map(|&p| p.into()).collect() }),
+            })
+            .collect()
+    });
+    let wire_constraints = include.constraints.then(|| {
+        Value::Array(
             sk.wire_constraints
                 .iter()
                 .map(|c| {
@@ -651,13 +663,30 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
                     v
                 })
                 .collect(),
-        ),
+        )
+    });
+    let links = include.links.then(|| serde_json::to_value(&sk.links).unwrap_or_default());
+    Some(SketchInspected {
+        id,
+        name: ss.name.clone(),
+        plane: ss.plane.into(),
+        world_plane: plane.into(),
+        status: ss.report.status.into(),
+        dof: ss.report.shown_dof(),
+        fully_constrained: ss.report.shown_dof() == 0,
+        planar_dof: ss.report.dof,
+        failing: ss.report.failing.clone(),
+        // The 3D constraints' solve (#10608): its freedoms are in `dof`, its failures here.
+        wires_solve: serde_json::to_value(&ss.report.wires).unwrap_or_default(),
+        // As the planar constraints are listed: a dimension's parameter expression, and an angle in
+        // degrees beside the stored radians.
+        wire_constraints,
         curves,
         points,
         constraints,
         profiles,
         profiles_3d,
-        links: serde_json::to_value(&sk.links).unwrap_or_default(),
+        links,
         wires,
         visible: crate::view::sketch_shown(s, id),
         param_warnings: Vec::new(),
@@ -665,8 +694,16 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
 }
 
 fn sketch_inspect(s: &mut Session, p: &Value) -> Result<Value> {
+    let include = SketchInclude {
+        curves: include_flag(p, "curves")?,
+        points: include_flag(p, "points")?,
+        constraints: include_flag(p, "constraints")?,
+        profiles: include_flag(p, "profiles")?,
+        wires: include_flag(p, "wires")?,
+        links: include_flag(p, "links")?,
+    };
     let id = super::sketch_store::target(s, p, "sketch.inspect")?;
-    let inspected = sketch_json(s, &*s.world_state()?, id)
+    let inspected = sketch_json(s, &*s.world_state()?, id, include)
         .ok_or_else(|| EngineError::Other("that sketch is not evaluated (rolled back or not a sketch)".into()))?;
     typed_reply("sketch.inspect", inspected)
 }

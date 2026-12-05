@@ -96,7 +96,7 @@ See [menu and ribbon placement](plugins.md#menu-and-ribbon-entries).
 Declaring a slot never supplies UI code. `plugin.list` and `engine.describe`
 expose the entry declarations. A read entry can call only commands marked read in the app catalog.
 
-`files.read-file` and `files.write-file` resolve paths only within matching app-approved folder
+`files.read-file`, `files.read-file-range`, `files.file-size` and `files.write-file` resolve paths only within matching app-approved folder
 grants with the requested access. The caller's file scope is checked against each complete
 path on every read and write; hidden paths require explicit authorization. Declaring a folder
 name does not itself grant access. Reading a file that does not exist returns `invalid-input`
