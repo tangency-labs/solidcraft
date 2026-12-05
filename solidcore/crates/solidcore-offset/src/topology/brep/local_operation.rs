@@ -64,6 +64,7 @@ use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::attribute::ObjectKey;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::expansion as exact;
+use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::mass::enclosure::VolumeSign;
 use crate::math::{Point3, Vec3, EFF_ZERO};
@@ -518,16 +519,7 @@ const RECESS_FACES: usize = 64;
 /// faces across the wall's cuts ([`SideBoundary::cuts`]) and the faces joined to them through
 /// edges, short of the wall and its end planes (at most [`RECESS_FACES`]). Each is proved
 /// inside the old support grown by the body's tolerance `tol` (`rho <= r(h) + tol` within
-/// the slab's heights, [`OldWall`]), by interval bounds:
-/// - over its tight box; or, where that box reaches past (a face beside the wall touches the
-///   old support along their edge, and its box can stand out past the support where the
-///   support narrows),
-/// - over its edges, where the face is a plane square to the cone's axis or a cylinder
-///   parallel to it ([`OldWall::peaks_on_boundary`]): on such a face the cone's equation
-///   `g = rho^2 - r(h)^2` peaks on the face's boundary, so the face is inside wherever its
-///   edges are. Its edges with the wall are the wall's own (the topology says so) and lie on
-///   the old support; each other edge is proved by its certified box, or by `g` peaking at
-///   its ends ([`OldWall::holds_edge`]).
+/// the slab's heights, [`OldWall`]), by interval bounds ([`OldWall::holds_face`]).
 ///
 /// The drafted wall lies inside the old one across the slab ([`coaxial_slab`]: a draft that
 /// leans out never comes here). Any face not proved, a surface of another kind, or an edge
@@ -574,26 +566,82 @@ fn recesses_inside(
     let wall_vertices = crate::query::face::p2::face_vertices(b, f, false, None)?;
     let wall = OldWall::of(old, tol);
     for &g in &recess {
-        let extent = crate::query::api_queries::face_bounding_box(k, b, g, true)?;
-        if wall.holds(&extent) {
-            continue;
-        }
-        let Some(surface) = face_ops::surface(b, g)? else {
+        if !wall.holds_face(k, b, g, &wall_edges, &wall_vertices)? {
             return Ok(false);
-        };
-        if surface.procedural_definition().is_some() || !wall.peaks_on_boundary(surface, &extent) {
-            return Ok(false);
-        }
-        for e in face4::edges(b, g, None, false, None)? {
-            if wall_edges.contains(&e) {
-                continue;
-            }
-            if !wall.holds_edge(k, b, e, &wall_vertices)? {
-                return Ok(false);
-            }
         }
     }
     Ok(true)
+}
+
+/// (not upstream, #18252) A box that holds every point of face `g` of `b`, by construction,
+/// for a face on a stored plane or cylinder (no procedural definition): `None` for any
+/// other surface (a cone, sphere or torus, a spline, a procedural surface), a face without
+/// edges, or an edge without a certified box. It is built from the certified boxes of the
+/// face's edges, never from the kernel's tight face box (that one comes from solves for the
+/// surface's extremes, not an enclosure):
+/// - a plane: a planar face lies in the convex hull of its boundary, so in the union of its
+///   edges' boxes;
+/// - a cylinder (radius `R`, unit axis `a` through `o`): the height `t = (P - o).a` is affine
+///   in the face's parameters, so its extremes over the face are on the face's edges and
+///   inside `t` over their boxes; each point is `o + t a + d` with `|d| = R` and `d.a = 0`, so
+///   its coordinate `i` is within `R sqrt(1 - a_i^2)` of the axis point's.
+///
+/// # Errors
+///
+/// Those of the topology walk and of an edge's certified box that is unported or cancelled.
+fn enclosure(k: &Kernel, b: &Brep, g: FaceId, surface: &Surface) -> Result<Option<Extent3d>> {
+    let support = AnalyticSupport::of(surface);
+    if surface.procedural_definition().is_some()
+        || !matches!(
+            support,
+            Some(AnalyticSupport::Plane { .. } | AnalyticSupport::Cylinder { .. })
+        )
+    {
+        return Ok(None);
+    }
+    let mut edges = Extent3d::new();
+    for e in face4::edges(b, g, None, false, None)? {
+        let Some(curve) = crate::topology::edge::curve(b, e)? else {
+            return Ok(None);
+        };
+        let interval = crate::topology::edge::interval(b, e)?;
+        if !interval.is_defined() || !interval.is_contained_by(&curve.natural_interval(), 0.0) {
+            return Ok(None);
+        }
+        match curve.certified_bounding_box(k, &interval) {
+            Ok(Some(extent)) if extent.is_defined() => edges = edges.union(&extent),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            _ => return Ok(None),
+        }
+    }
+    if !edges.is_defined() {
+        return Ok(None);
+    }
+    let Some(AnalyticSupport::Cylinder { placement, radius }) = support else {
+        return Ok(Some(edges));
+    };
+    let (o, a) = (point(placement.origin()), vector(placement.z_axis()));
+    let aa = dot(a, a);
+    let t = dot(sub(boxed(&edges), o), a) / aa;
+    let on_axis = add(o, scale(a, t));
+    let r = Ivl::from(radius.abs());
+    let one = Ivl::from(1.0);
+    let mut lo = [0.0; 3];
+    let mut hi = [0.0; 3];
+    for ((c, ai), (lo, hi)) in on_axis.iter().zip(a).zip(lo.iter_mut().zip(hi.iter_mut())) {
+        // `1 - a_i^2 / |a|^2` is at least 0: its rounding below 0 is dropped.
+        let q = one - ai * ai / aa;
+        let w = r * Ivl::new(q.lo.max(0.0), q.hi).sqrt();
+        let x = *c + Ivl::new(-w.hi, w.hi);
+        if !(x.is_finite() && w.is_finite()) {
+            return Ok(None);
+        }
+        (*lo, *hi) = (x.lo, x.hi);
+    }
+    Ok(Some(Extent3d::from_points(
+        Point3::new(lo[0], lo[1], lo[2]),
+        Point3::new(hi[0], hi[1], hi[2]),
+    )))
 }
 
 /// (not upstream, #18252) The old support of a drafted wall, as [`recesses_inside`] proves
@@ -623,13 +671,13 @@ impl OldWall {
     /// arithmetic; `None` where `h` is outside the slab grown by the tolerance or `r` is not
     /// above it.
     fn equation_at(&self, p: Point3) -> Option<(Ivl, Ivl)> {
-        let mut at = crate::geom::extent3d::Extent3d::new();
+        let mut at = Extent3d::new();
         at.add_point(p);
         self.equation_over(&at)
     }
 
     /// [`Self::equation_at`] over every point of `extent`.
-    fn equation_over(&self, extent: &crate::geom::extent3d::Extent3d) -> Option<(Ivl, Ivl)> {
+    fn equation_over(&self, extent: &Extent3d) -> Option<(Ivl, Ivl)> {
         if !extent.is_defined() {
             return None;
         }
@@ -662,13 +710,55 @@ impl OldWall {
     /// the slab's heights grown by it: in rounded interval arithmetic over the box, its
     /// height on the axis within the slab, the radius there above the tolerance, and
     /// `rho^2 - r^2 <= 2 r tol + tol^2` (so `rho <= r + tol`).
-    fn holds(&self, extent: &crate::geom::extent3d::Extent3d) -> bool {
+    fn holds(&self, extent: &Extent3d) -> bool {
         self.equation_over(extent)
             .is_some_and(|(g, r)| g.hi <= self.band(r))
     }
 
+    /// Whether every point of face `g` (a recess of the wall, whose edges are `wall_edges` and
+    /// vertices `wall_vertices`) is inside, on a stored plane or cylinder only
+    /// ([`enclosure`]; any other surface is not proved):
+    /// - its enclosure [holds](Self::holds); or, where that box reaches past (a face beside the
+    ///   wall touches the old support along their edge, and its box can stand out past the
+    ///   support where the support narrows),
+    /// - the cone's equation `g = rho^2 - r(h)^2` peaks on the face's boundary
+    ///   ([`Self::peaks_on_boundary`]), so the face is inside wherever its edges are. Its edges
+    ///   with the wall are the wall's own (the topology says so) and lie on the old support;
+    ///   each other edge is proved by [`Self::holds_edge`].
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology walk and of the edges' certified boxes.
+    fn holds_face(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        g: FaceId,
+        wall_edges: &[crate::topology::EdgeId],
+        wall_vertices: &[crate::topology::VertexId],
+    ) -> Result<bool> {
+        let Some(surface) = face_ops::surface(b, g)? else {
+            return Ok(false);
+        };
+        let Some(extent) = enclosure(k, b, g, surface)? else {
+            return Ok(false);
+        };
+        if self.holds(&extent) {
+            return Ok(true);
+        }
+        if !self.peaks_on_boundary(surface, &extent) {
+            return Ok(false);
+        }
+        for e in face4::edges(b, g, None, false, None)? {
+            if !wall_edges.contains(&e) && !self.holds_edge(k, b, e, wall_vertices)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Whether the cone's equation `g = rho^2 - r(h)^2`, `r(h) = r0 + s h`, peaks on the
-    /// boundary of the face of `surface` whose tight box is `extent`, proved in rounded
+    /// boundary of the face of `surface` whose [`enclosure`] is `extent`, proved in rounded
     /// interval arithmetic from the stored axes (a rounding's tilt included):
     /// - a plane, normal `n`: along a unit `u` in it `g`'s second derivative is
     ///   `2 (1 - (1 + s^2)(u.z)^2)` and `|u.z| <= |n x z|`, so `g` is convex on it, with no
@@ -677,11 +767,7 @@ impl OldWall {
     ///   `a_perp = a - (a.z) z`; of one sign over the box, `g` is monotone along every ruling
     ///   and peaks where the ruling leaves the face. An axis exactly parallel to the cone's
     ///   (their cross product zero) gives `rho` constant along it and `r` affine, monotone too.
-    fn peaks_on_boundary(
-        &self,
-        surface: &Surface,
-        extent: &crate::geom::extent3d::Extent3d,
-    ) -> bool {
+    fn peaks_on_boundary(&self, surface: &Surface, extent: &Extent3d) -> bool {
         let z = vector(self.frame.z_axis());
         let s = Ivl::from(self.slope);
         let one = Ivl::from(1.0);
@@ -839,7 +925,7 @@ fn vector(v: Vec3) -> [Ivl; 3] {
 }
 
 /// A box as three intervals.
-fn boxed(extent: &crate::geom::extent3d::Extent3d) -> [Ivl; 3] {
+fn boxed(extent: &Extent3d) -> [Ivl; 3] {
     let (lo, hi) = (extent.min(), extent.max());
     [
         Ivl::new(lo.x, hi.x),
@@ -3984,6 +4070,67 @@ mod tests {
             assert_eq!(after.to_bits(), before.to_bits());
             assert_eq!(bp1::faces(&b, None).unwrap().len(), faces);
         }
+    }
+
+    /// A recess face is proved inside the old support only from a box that holds it by
+    /// construction (`enclosure`), never from the kernel's tight face box, which comes from
+    /// solves for the surface's extremes. The frustum r 25 to 10 over 50 notched by the box
+    /// x in [-1, 1], y in [9, 11.5], z from 40: the notch's floor at z = 40 is the rectangle of
+    /// those sides, all inside the old cone there (its corners at r = sqrt(1 + 11.5^2) =
+    /// 11.54 < 13). On its plane it is proved. The same rectangle as a spline (the bilinear
+    /// Coons patch of its edges) has a tight box inside the old cone too, but a spline's face
+    /// has no enclosure here, so it is not proved.
+    #[test]
+    fn a_recess_face_on_a_spline_is_not_proved_from_its_tight_box() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives as ap;
+        use solidcore_kernel::topology::brep::sheet::face_spline_sheet;
+        let mut k = Kernel {
+            fixes: UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let frustum = ap::create_cone(&mut k, Point3::ZERO, 25.0, 10.0, 50.0).unwrap();
+        let notch = create_box(&mut k, Point3::new(-1.0, 9.0, 40.0), 2.0, 2.5, 20.0).unwrap();
+        let b = boolean_difference(&mut k, frustum, notch).unwrap();
+        let surface = |f: FaceId| face_ops::surface(&b, f).unwrap().unwrap();
+        let faces = bp1::faces(&b, None).unwrap();
+        let side = faces
+            .iter()
+            .copied()
+            .find(
+                |&f| matches!(surface(f).kind(), SurfaceKind::Cone(c) if c.semi_angle_deg() != 0.0),
+            )
+            .unwrap();
+        let floor = faces
+            .iter()
+            .copied()
+            .find(|&f| {
+                let at = crate::query::api_queries::face_bounding_box(&k, &b, f, true).unwrap();
+                matches!(surface(f).kind(), SurfaceKind::Plane(_))
+                    && (at.min().z - 40.0).abs() < 1e-9
+                    && (at.max().z - 40.0).abs() < 1e-9
+            })
+            .expect("the notch's floor");
+        let SurfaceKind::Cone(old) = surface(side).kind() else {
+            panic!("the side is a cone")
+        };
+        let wall = OldWall::of(old, b.tolerance());
+        let wall_edges = face4::edges(&b, side, None, false, None).unwrap();
+        let wall_vertices = crate::query::face::p2::face_vertices(&b, side, false, None).unwrap();
+        assert!(wall
+            .holds_face(&k, &b, floor, &wall_edges, &wall_vertices)
+            .unwrap());
+        let sheet = face_spline_sheet(&mut k, &b, floor)
+            .unwrap()
+            .expect("the floor on its plane");
+        let [spline] = bp1::faces(&sheet, None).unwrap()[..] else {
+            panic!("a one-face sheet")
+        };
+        let spline_surface = face_ops::surface(&sheet, spline).unwrap().unwrap();
+        assert!(AnalyticSupport::of(spline_surface).is_none());
+        let tight = crate::query::api_queries::face_bounding_box(&k, &sheet, spline, true).unwrap();
+        assert!(wall.holds(&tight), "its tight box lies inside: {tight:?}");
+        assert!(!wall.holds_face(&k, &sheet, spline, &[], &[]).unwrap());
     }
 
     #[test]
