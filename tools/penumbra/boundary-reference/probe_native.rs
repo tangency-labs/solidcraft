@@ -4,17 +4,19 @@ fn main()->Result<(),Box<dyn std::error::Error>> {
     let mut args=std::env::args().skip(1);
     let entry=args.next().unwrap_or_else(||"main".to_owned());
     let mode=args.next();
-    assert!(matches!(mode.as_deref(),None|Some("--exact")|Some("--slab")|Some("--anchor")|Some("--contact-slots")));
+    assert!(matches!(mode.as_deref(),None|Some("--exact")|Some("--slab")|Some("--anchor")|Some("--contact-slots")|Some("--carrier-front")));
     assert!(args.next().is_none());
     assert!(matches!(entry.as_str(),"main"|"order_pairs"|"select_packet"));
     let mut raw=Vec::new();
     std::io::stdin().read_to_end(&mut raw)?;
     let slots=mode.as_deref()==Some("--contact-slots");
+    let carrier=mode.as_deref()==Some("--carrier-front");
+    if carrier { assert_eq!(entry,"main"); }
     let slab=mode.as_deref()==Some("--slab");
     let anchor=mode.as_deref()==Some("--anchor");
     assert!(!(slab||anchor) || entry=="main" || (anchor && entry=="select_packet"));
     assert!(entry!="select_packet" || anchor);
-    let lane=if anchor {128} else if slab {112} else {96};
+    let lane=if anchor {128} else if slab {112} else if carrier {64} else {96};
     assert!(!raw.is_empty() && (slots || raw.len()%lane==0) && raw.len()<=10_000*lane);
     let stride=match entry.as_str() {"select_packet"=>8*lane,"main"=>lane,_=>2*lane};
     if !slots {assert_eq!(raw.len()%stride,0);}
@@ -40,6 +42,7 @@ fn main()->Result<(),Box<dyn std::error::Error>> {
         Some("--exact") => (include_str!("exact_probe.wgsl"),8),
         Some("--slab") => (include_str!("enclosed_slab.wgsl"),64),
         Some("--contact-slots") => (include_str!("contact_slot_probe.wgsl"),64),
+        Some("--carrier-front") => (concat!(include_str!("../../../crates/gpu/src/wavefront/closed_carrier_forward.wgsl"),"\n",include_str!("closed_carrier_front_probe.wgsl")),64),
         Some("--anchor") => (include_str!("enclosed_triangle.wgsl"),64),
         _ => (include_str!("filtered_probe.wgsl"),64),
     };

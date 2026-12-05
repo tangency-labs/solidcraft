@@ -1,0 +1,56 @@
+{
+  "pixels": 9576,
+  "clear_pixels": 8071,
+  "double_exposure_peak_error": 0.0,
+  "solid_backdrop_raw_master_equal": true,
+  "matte_response": {
+    "matte": {
+      "pixels": 648,
+      "original_rgb": [
+        0.5167742203231211,
+        0.3432463669896494,
+        0.409230707190287
+      ],
+      "rotated_rgb": [
+        0.40478522095967223,
+        0.3411524443208803,
+        0.4783673331969314
+      ],
+      "max_rotation_exchange_error": 0.004858446479947487,
+      "constant_green_error": 0.0025975556791196786,
+      "uniform_rgb_error": 0.002677777717694785
+    },
+    "left": {
+      "pixels": 333,
+      "original_rgb": [
+        0.4440244325288423,
+        0.3452885155831729,
+        0.4073020066316421
+      ],
+      "rotated_rgb": [
+        0.4024292010444779,
+        0.3425632959103083,
+        0.5523536313582469
+      ],
+      "max_rotation_exchange_error": 0.004872805587164242,
+      "constant_green_error": 0.001538515583172917,
+      "uniform_rgb_error": 0.0015695164958993701
+    },
+    "right": {
+      "pixels": 315,
+      "original_rgb": [
+        0.5936811388485015,
+        0.3410875241907816,
+        0.4112696192094258
+      ],
+      "rotated_rgb": [
+        0.40727587058430625,
+        0.3396609726406279,
+        0.40015324656925505
+      ],
+      "max_rotation_exchange_error": 0.006165614582243517,
+      "constant_green_error": 0.0040890273593721105,
+      "uniform_rgb_error": 0.0038493681521642453
+    }
+  }
+}

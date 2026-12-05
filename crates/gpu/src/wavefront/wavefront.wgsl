@@ -1082,6 +1082,11 @@ fn finite_slab_irradiance(p:vec3<f32>, rng:ptr<function,u32>)->vec3<f32> {
     return light.rgb.xyz*(f32(n)*sample_weight)*surface_pass*homogeneous_attenuation(glass.attenuation_ior.xyz,thickness/cg);
 }
 
+// Compensated continuation is separate from outward orientation. For
+// explicitly certified closed opaque carriers, an unresolved determinant
+// or a back face must not become an ordinary two-sided opaque bounce.
+const BOUND_CONTACT_CARRIERS: bool = false;
+
 @compute @workgroup_size(64)
 fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x>=atomicLoad(&incoming.size){return;}
@@ -1281,6 +1286,10 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if t.color.w>0.0 {
         ray.value=vec4(ray.value.xyz+ray.weight.xyz*t.color.xyz*t.color.w,ray.value.w);
         rays[i]=ray;return;
+    }
+    if BOUND_CONTACT_CARRIERS && t.nc.w!=0.0 &&
+       !certified_closed_carrier_front(t.a.xyz,t.b.xyz,t.c.xyz,ray.d.xyz) {
+        ray.state.w|=16u;rays[i]=ray;return;
     }
     let unflipped=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
     let back=dot(unflipped,ray.d.xyz)>0.0;

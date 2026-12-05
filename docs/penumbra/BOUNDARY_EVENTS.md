@@ -715,3 +715,34 @@ Two synthetic conductors with equal air F0 give different reflectance
 in glass, so matching an air F0 alone cannot qualify this interface.
 Roughness, multilayer coatings and the actual Opus material data remain
 separate integration gates.
+
+### Earlier opaque ownership in the three remaining tapes
+
+Replaying the complete retained inventory with the two reconstructed
+patches uncovered a common earlier defect in the three non-numerical
+failure tapes. Each saved air continuation starts on the inside of a
+closed opaque carrier, with its outgoing direction pointing farther
+into that same carrier. For the two repaired assemblies, that stale ray
+then sees the now-proven pair from the metal side, not a glass-side
+incidence. The third pair still has no applicable contact certificate.
+The repaired topology therefore does not legitimize these tapes or
+qualify their regions. Restart from before the earlier wrong-facing
+opaque bounce rather than adding an opaque-to-glass transmission.
+
+The opt-in bonded packer distinguishes exposed facets of an externally
+certified closed carrier with a negative sentinel in the reserved slot
+lane, outside its positive mate encoding. A guarded shader path can
+refuse a non-front or unresolved impact before an ordinary two-sided
+opaque bounce. The corresponding orientation probe passed 6,000
+binary32 test cases on each of Radeon and Vulkan llvmpipe with no false
+front admissions against the exact dyadic result; 208 exact but
+insufficiently separated fronts were conservatively refused. The
+ordinary shader has this guard disabled. It is not a change to open or
+two-sided materials, a runtime exact retry scheme or a tile pass.
+
+The separate `precision_replay_gate.py` reference stamps the immutable
+captured ray, associated sample and scene revision; it authorizes a
+bonded lookup witness only after an exact matching prior and certified
+opposing facets. Native misses inside glass, unrelated equal-depth
+candidates, stale or widened receipts and wrong ownership refuse. The
+focused oracle is not a whole-inventory production BVH.

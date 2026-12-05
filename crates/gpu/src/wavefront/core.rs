@@ -18,7 +18,7 @@ fn aging_program() -> Result<&'static str> {
         .map(|(shared, _)| shared).ok_or_else(|| "missing legacy aging mask boundary".into())
 }
 
-const SHADER: &str = concat!(include_str!("wavefront.wgsl"), "\n", include_str!("smooth_interface.wgsl"), "\n", include_str!("rough_interface.wgsl"), "\n", include_str!("hdr_stub.wgsl"));
+const SHADER: &str = concat!(include_str!("wavefront.wgsl"), "\n", include_str!("closed_carrier_forward.wgsl"), "\n", include_str!("smooth_interface.wgsl"), "\n", include_str!("rough_interface.wgsl"), "\n", include_str!("hdr_stub.wgsl"));
 pub(super) const LIGHT_CAP: usize = 16;
 pub(super) const TRIANGLE_BYTES: u64 = 144;
 pub(super) const PATH_BYTES: u64 = 11 * 16;
@@ -177,7 +177,17 @@ pub(super) fn pack_bonded_layout(
     if n > 16_777_216 {
         return Err("bonded triangle slots exceed exact binary32 indices".into());
     }
-    let mut geometry = pack_triangles(n, triangles)?;
+    let closed_carriers = pairs.iter().map(|p| p.metal.1.occurrence)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut geometry = pack_triangles(n, triangles.iter().copied())?;
+    for (slot, triangle) in triangles.iter().enumerate() {
+        if closed_carriers.contains(&triangle.occurrence) {
+            // Negative one marks an exposed face of a separately certified
+            // closed carrier. A positive reciprocal slot is written below.
+            let start = slot * TRIANGLE_BYTES as usize + 31 * 4;
+            geometry[start..start + 4].copy_from_slice(&(-1.0_f32).to_le_bytes());
+        }
+    }
     for [slot, mate, _, _] in &records {
         let start = *slot as usize * TRIANGLE_BYTES as usize + 31 * 4;
         geometry[start..start + 4].copy_from_slice(&(*mate as f32 + 1.0).to_le_bytes());
