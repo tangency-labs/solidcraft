@@ -53,9 +53,11 @@ class SolvedWorldIdentityTests(unittest.TestCase):
         archive_hash = "ef" * 32
         row = dict(stable_target=target, triangles=len(self.tris),
                    bounds=dict(min=self.p.min(axis=0).tolist(), max=self.p.max(axis=0).tolist()))
+        resolved = json.dumps(shot["setup"], separators=(",",":"))
         native = dict(
             scope="saved_product_scene_world_geometry_not_gpu_dispatch", scheme="Penumbra/ordered-world-facets/f64le/v1",
-            archive_sha256=archive_hash, saved_shot=dict(name="test", camera=shot["setup"]["camera"]),
+            archive_sha256=archive_hash, saved_shot=dict(name="test", camera=shot["setup"]["camera"],
+                resolved_setup_json=resolved, resolved_setup_sha256=hashlib.sha256(resolved.encode()).hexdigest()),
             stable_targets=1, triangles=len(self.tris),
             bodies=[dict(ordinal=0, stable_target=target, triangles=len(self.tris), world_f64_sha256=self.native)],
         )
@@ -66,6 +68,7 @@ class SolvedWorldIdentityTests(unittest.TestCase):
         result = audit(lambda p: p)
         self.assertEqual(result["native_world_matched"], 1)
         self.assertFalse(result["geometry_written"])
+        self.assertTrue(result["saved_setup_verified"])
         result = audit(lambda p: p * [-1.,-1.,1.])
         self.assertEqual(result["unresolved_with_matching_bounds"], 1)
         self.assertEqual(result["unresolved_optical_targets"], 1)
@@ -74,3 +77,23 @@ class SolvedWorldIdentityTests(unittest.TestCase):
             audit(lambda p: p, expected="ab" * 32)
         with self.assertRaisesRegex(ValueError, "different saved camera"):
             audit(lambda p: p, saved=dict(name="test", setup=dict(camera=dict(target=[0,0,1]))))
+
+
+    def test_same_camera_with_altered_light_is_not_the_same_shot(self):
+        import json
+        from copy import deepcopy
+        from prepare_opus_optical_audit import verify_resolved_setup
+
+        setup = dict(camera=dict(target=[0.,0.,0.]), job=dict(options=dict(lighting=dict(
+            area_lights=[dict(radiance=[3.,2.,1.])]), samples=64)), optics=[])
+        shot = dict(name="test", setup=setup)
+        serialized = json.dumps(setup, separators=(",",":"))
+        native = dict(name="test", camera=setup["camera"], resolved_setup_json=serialized,
+                      resolved_setup_sha256=hashlib.sha256(serialized.encode()).hexdigest())
+        self.assertEqual(verify_resolved_setup(native, shot), native["resolved_setup_sha256"])
+        bad = deepcopy(shot)
+        bad["setup"]["job"]["options"]["lighting"]["area_lights"][0]["radiance"][0] *= 2
+        with self.assertRaisesRegex(ValueError, "setup differs"):
+            verify_resolved_setup(native,bad)
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            verify_resolved_setup(dict(native, resolved_setup_json=serialized + " "),shot)

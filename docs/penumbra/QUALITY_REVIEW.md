@@ -1037,3 +1037,43 @@ unresolved. Its packed source no longer depends on a hidden
 orientation correction on open. The private derivative and its receipts
 were not published. This qualifies the CAD geometry source, not GPU
 scene admission or an Opus image.
+
+## December 5, 20:35 UTC: authored glass contact replay and full shot identity
+
+The corrected archive and original copy report the same first ordinary
+Radeon preflight refusal, between the actual toroid and cradle, while
+preserving all 30 saved transparent-shadow intents. This is separate
+from the corrected vehicle orientation. Do not waive this refusal
+based on an AABB, placed body name, or the successful CAD digest.
+
+The native saved-world capture now supplies the serializer's exact
+resolved shot bytes and digest. The audit checks both, and compares
+the complete resolved setup to the independent saved-shot readback
+before accepting geometry. The 701-body corrected archive passes.
+With exactly the same camera and geometry, a twofold change to the
+first rectangle's red radiance is rejected without creating geometry.
+A separate shading-channel digest covers the resolved world normals and
+triangle face IDs. It matches across the historical and corrected
+archive for 701/701 bodies, with one controlled test proving these
+inputs alter the digest independently of XYZ. This does not attest
+packed GPU shading or dispatch.
+
+A fresh extraction of the toroid and cradle from the corrected archive
+matches the earlier retained pair byte for byte. The two-event qualified
+Sobol wavefront fixture now runs that pair with the saved glass IOR
+1.54 and Beer extinction [0.012, 0.009, 0.006] per mm, rather than a
+fixed 1.52. On RX 9070 XT and llvmpipe in both packing orders, 45
+continuations per adapter/order matched the exact outcome and energy
+check: 29 exit to air, 12 reflect inside glass, and four hit the
+controlled reflector representing the cradle event. The stale epoch,
+wrong-pixel and zero-distance negatives still refuse atomically.
+
+The optical witness still uses a fitted diagnostic camera and a
+controlled mirror closure; it does not claim the saved shot was
+dispatched or the authored rough metal was shaded. The next production
+step is binding the certified event reply to the ordinary executor and
+qualifying the cradle's rough conductor response with explicit optical
+material data. Keep the saved lights, materials, and contact geometry
+together for the first native image. No full render or private asset was
+published. Boundary suite: 292 passed / one skipped, plus 15 focused
+archive/shot checks and the separate Rust shading-channel test.

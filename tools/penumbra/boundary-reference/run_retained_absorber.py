@@ -36,7 +36,10 @@ def read_mesh(path):
     return vertices
 
 
-def snapshot(glass, opaque, reverse):
+def snapshot(glass, opaque, reverse, *, ior=1.52, sigma=SIGMA):
+    if (not math.isfinite(ior) or not 1. <= ior <= 10. or len(sigma)!=3
+            or not all(math.isfinite(x) and 0.<=x<=1e6 for x in sigma)):
+        raise ValueError("invalid bounded dielectric probe optics")
     points=np.concatenate((glass,opaque))
     if not 2 <= len(points)<=8192:
         raise ValueError("combined retained facet limit")
@@ -69,7 +72,7 @@ def snapshot(glass, opaque, reverse):
         glass=owner==1
         geometry.extend(struct.pack("<36f",*a,owner,*b,0,*c,0,
                                     glass,glass,glass,0,glass,0,0,0,*([0]*12),
-                                    *(SIGMA if glass else (0,0,0)),1.52 if glass else 0))
+                                    *(sigma if glass else (0,0,0)),ior if glass else 0))
     return bytes(geometry),b"".join(nodes)
 
 
@@ -114,7 +117,7 @@ def prove(layout, records, *, exit_geometry=None, with_incident=False):
     raise Unresolved("fewer than two authenticated interior support rays")
 
 
-def reference_mirror(direction, geometry, primitive):
+def reference_mirror(direction, geometry, primitive, ior=1.52):
     row=struct.unpack_from("<36f",geometry,144*primitive)
     a,b,c=(np.array(row[i:i+3]) for i in (0,4,8))
     n=np.cross(b-a,c-a)
@@ -122,7 +125,7 @@ def reference_mirror(direction, geometry, primitive):
     cosine=float(np.clip(-np.dot(direction,n),0,1))
     output=np.asarray(direction)-2*np.dot(n,direction)*n
     result=[]
-    incident_ior=struct.unpack("<f",struct.pack("<f",1.52))[0]
+    incident_ior=struct.unpack("<f",struct.pack("<f",ior))[0]
     for real,imag in zip((.24,.42,.71),(3.2,2.4,1.8),strict=True):
         m=complex(real,imag)/incident_ior
         gamma=cmath.sqrt(m*m-(1-cosine*cosine))

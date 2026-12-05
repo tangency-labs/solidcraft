@@ -14,7 +14,7 @@ import numpy as np
 
 
 from optical_world_identity_reference import world_facets_digest
-from opus_release_gates import _read_json, need
+from opus_release_gates import _read_json, need, object_without_duplicate_keys
 
 _WORLD_CANDIDATE_MARGIN = 0.001
 _PLACEMENT_TOLERANCE = 1e-8
@@ -49,14 +49,41 @@ def provisional_packed_bounds(world_bounds, camera):
     return packed.astype(np.float64)
 
 
+def equal_resolved_json(left, right):
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(equal_resolved_json(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(equal_resolved_json(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def verify_resolved_setup(selected, authored):
+    need(isinstance(selected, dict) and selected.get("name") == authored["name"]
+         and equal_resolved_json(selected.get("camera"), authored["setup"]["camera"]),
+         "native receipt refers to a different saved camera")
+    raw = selected.get("resolved_setup_json")
+    want = selected.get("resolved_setup_sha256")
+    need(isinstance(raw, str) and 0 < len(raw) <= 1 << 20 and isinstance(want, str)
+         and hashlib.sha256(raw.encode("utf-8")).hexdigest() == want, "native resolved setup digest mismatch")
+    def invalid_number(_):
+        raise ValueError("nonfinite resolved setup value")
+    try:
+        frozen = json.loads(raw, object_pairs_hook=object_without_duplicate_keys, parse_constant=invalid_number)
+        same = equal_resolved_json(frozen, authored["setup"])
+    except (UnicodeError, RecursionError) as err:
+        raise ValueError("invalid native resolved setup") from err
+    need(same, "native resolved setup differs from audited shot")
+    return want
+
+
 def audit_world_digests(rows, authored, archive_hash, native, key, source, world_for):
     need(native.get("scope") == "saved_product_scene_world_geometry_not_gpu_dispatch"
          and native.get("scheme") == "Penumbra/ordered-world-facets/f64le/v1",
          "unexpected native world receipt scope")
     need(native.get("archive_sha256") == archive_hash, "native receipt refers to a different archive")
-    selected = native.get("saved_shot", {})
-    need(isinstance(selected, dict) and selected.get("name") == authored["name"]
-         and selected.get("camera") == authored["setup"]["camera"], "native receipt refers to a different saved camera")
+    setup_sha = verify_resolved_setup(native.get("saved_shot"), authored)
     captured = native.get("bodies")
     need(isinstance(captured, list) and len(rows) == len(captured) == native.get("stable_targets")
          and 0 < len(captured) <= 1024, "incomplete stable native inventory")
@@ -78,7 +105,8 @@ def audit_world_digests(rows, authored, archive_hash, native, key, source, world
     optical = {key(v["target"]) for v in authored["setup"]["optics"]}
     result = {"native_world_matched":0, "native_world_unresolved":0, "unresolved_placed_targets":0,
               "unresolved_optical_targets":0, "unresolved_with_matching_bounds":0,
-              "native_world_bodies":len(rows), "native_world_triangles":total, "geometry_written":False}
+              "native_world_bodies":len(rows), "native_world_triangles":total, "saved_setup_verified":True,
+              "saved_setup_sha256":setup_sha, "geometry_written":False}
     for row in rows:
         target = row.get("stable_target")
         need(isinstance(target, dict), "archive inventory has no stable target")
@@ -112,7 +140,7 @@ def mine(design, inventory, shot, out, world_pairs=False, other_candidates=False
             return hashlib.file_digest(f, "sha256").hexdigest()
     before = [digest(p) for p in inputs]
     rows = json.loads(inventory.read_text())["bodies"]
-    authored = json.loads(shot.read_text())
+    authored = _read_json(shot, before[2], 2 << 20)
     bindings = authored["setup"]["optics"]
     need(isinstance(bindings, list) and 0 < len(bindings) <= 64, "optical bindings exceed staging limits")
     key = lambda t: json.dumps(t, sort_keys=True, separators=(",", ":"))

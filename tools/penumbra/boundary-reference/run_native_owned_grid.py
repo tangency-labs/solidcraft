@@ -1,10 +1,10 @@
 """Execute a certified mixed exit/support batch for actual camera paths."""
+import argparse
 from collections import Counter
 import json
 import math
 from pathlib import Path
 import struct
-import sys
 
 import numpy as np
 
@@ -55,12 +55,12 @@ def exact_answers(samples,layout,base,paths,parked):
     return answers,expected
 
 
-def fresnel_exit(incoming,normal,state):
+def fresnel_exit(incoming,normal,state,ior=1.52):
     n=np.asarray(normal,dtype=float)
     n/=np.linalg.norm(n)
     v=np.asarray(incoming,dtype=float)
     ci=float(np.clip(np.dot(v,n),0,1))
-    ior=struct.unpack("<f",struct.pack("<f",1.52))[0]
+    ior=struct.unpack("<f",struct.pack("<f",ior))[0]
     st2=ior*ior*(1.-ci*ci)
     state=(state*747796405+2891336453)&0xffffffff
     word=(((state>>((state>>28)+4))^state)*277803737)&0xffffffff
@@ -75,7 +75,7 @@ def fresnel_exit(incoming,normal,state):
     return state,d/np.linalg.norm(d),0. if crosses else 1.,ior**2 if crosses else 1.
 
 
-def verify_second(samples,paths,geometry,expected,final,ids):
+def verify_second(samples,paths,geometry,expected,final,ids, *, ior=1.52, sigma=SIGMA):
     if sorted(ids)!=sorted(expected):
         raise ValueError("second shade double-enqueued, lost or misaddressed a continuation")
     counts=Counter()
@@ -89,13 +89,13 @@ def verify_second(samples,paths,geometry,expected,final,ids):
         ray=path_ray(before)
         state=struct.unpack_from("<I",before,144)[0]
         if mode==3:
-            d,gain=reference_mirror(ray.direction,geometry,proof.primitive)
+            d,gain=reference_mirror(ray.direction,geometry,proof.primitive,ior)
             owner=1.
             counts["controlled-support-reflection"]+=1
         else:
             t=struct.unpack_from("<36f",geometry,144*proof.primitive)
             a,b,c=(np.array(t[j:j+3]) for j in (0,4,8))
-            state,d,owner,gain=fresnel_exit(ray.direction,np.cross(b-a,c-a),state)
+            state,d,owner,gain=fresnel_exit(ray.direction,np.cross(b-a,c-a),state,ior)
             gain=(gain,)*3
             counts["exits-to-air" if owner==0. else "reflected-inside"]+=1
         if (struct.unpack_from("<4I",after,144)!=(state,proof.primitive,0,0)
@@ -105,13 +105,14 @@ def verify_second(samples,paths,geometry,expected,final,ids):
             raise ValueError("second shade changed ownership, source or exact boundary anchor")
         if max(abs(x-y) for x,y in zip(struct.unpack_from("<3f",after,16),d,strict=True))>3e-6:
             raise ValueError("second shade direction disagrees with independent optics")
-        want=[v*g*math.exp(-s*mm) for v,g,s in zip(struct.unpack_from("<3f",before,32),gain,SIGMA,strict=True)]
+        extinction=struct.unpack("<3f",struct.pack("<3f",*sigma))
+        want=[v*g*math.exp(-s*mm) for v,g,s in zip(struct.unpack_from("<3f",before,32),gain,extinction,strict=True)]
         if max(abs(x-y) for x,y in zip(struct.unpack_from("<3f",after,32),want,strict=True))>3e-6:
             raise ValueError("second shade used the wrong physical extinction or surface energy")
     return counts
 
 
-def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None):
+def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None, *, ior=1.52, sigma=SIGMA):
     samples,body=request(source,(0,0,12,10),ordinal,geometry,tree)
     n=len(samples)
     base_len=2*n*PATH_BYTES+4*(1+n)
@@ -123,7 +124,7 @@ def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None):
         shaded=read_exact(p.stdout,n*PATH_BYTES)
         count=read_exact(p.stdout,4)
         queue=read_exact(p.stdout,4*struct.unpack("<I",count)[0])
-        _,paths=verify_bounce(samples,layout,base,kinds,shaded+count+queue)
+        _,paths=verify_bounce(samples,layout,base,kinds,shaded+count+queue,ior=ior,sigma=sigma)
         parked=read_exact(p.stdout,bank)
         answers,expected=exact_answers(samples,layout,base,paths,parked)
         if corrupt is not None:
@@ -154,21 +155,28 @@ def launch(exe,source,ordinal,geometry,tree,layout,corrupt=None):
         ids=struct.unpack(f"<{count}I",read_exact(p.stdout,4*count))
         if p.communicate(timeout=10)[0] or p.returncode:
             raise ValueError("unexpected mixed ownership output")
-        return verify_second(samples,paths,geometry,expected,final,ids)
+        return verify_second(samples,paths,geometry,expected,final,ids,ior=ior,sigma=sigma)
 
 
 if __name__=="__main__":
-    exe,gmesh,omesh=map(Path,sys.argv[1:])
-    glass,opaque=read_mesh(gmesh),read_mesh(omesh)
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("executable",type=Path)
+    p.add_argument("glass",type=Path)
+    p.add_argument("support",type=Path)
+    p.add_argument("--glass-ior",type=float,default=1.52)
+    p.add_argument("--glass-extinction",type=float,nargs=3,default=SIGMA)
+    args=p.parse_args()
+    optics=dict(ior=args.glass_ior,sigma=args.glass_extinction)
+    glass,opaque=read_mesh(args.glass),read_mesh(args.support)
     for reverse in (False,True):
-        geometry,tree=snapshot(glass,opaque,reverse)
+        geometry,tree=snapshot(glass,opaque,reverse,**optics)
         geometry=exact_plane_ids(geometry)
         layout=CertifiedBvh(geometry,tree)
         source=fitted(glass,opaque,True,"sobol")
         for ordinal in (0,7):
-            counts=launch(exe,source,ordinal,geometry,tree,layout)
+            counts=launch(args.executable,source,ordinal,geometry,tree,layout,**optics)
             print(json.dumps({"reverse":reverse,"ordinal":ordinal,"counts":dict(counts)}),flush=True)
         for corrupt in ("stale","wrong-pixel","zero-travel"):
-            if launch(exe,source,0,geometry,tree,layout,corrupt=corrupt):
+            if launch(args.executable,source,0,geometry,tree,layout,corrupt=corrupt,**optics):
                 raise ValueError("corrupt witness cannot produce a qualified output")
             print(f"{corrupt} final answer rejected atomically",flush=True)

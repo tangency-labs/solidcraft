@@ -110,7 +110,7 @@ def dielectric_step(state, incoming, normal, ior):
     return state,direction,transmitted,eta*eta if transmitted else 1.
 
 
-def verify_bounce(samples, layout, base, per_pixel, tail):
+def verify_bounce(samples, layout, base, per_pixel, tail, *, ior=1.52, sigma=SIGMA):
     n = len(samples)
     end = n*PATH_BYTES
     if len(tail) < end+4:
@@ -123,8 +123,8 @@ def verify_bounce(samples, layout, base, per_pixel, tail):
         raise ValueError("duplicate or foreign native continuation ID")
     counts = Counter()
     continuations = {}
-    ior=struct.unpack("<f",struct.pack("<f",1.52))[0]
-    medium_expected=struct.unpack("<3f",struct.pack("<3f",*SIGMA))
+    ior=struct.unpack("<f",struct.pack("<f",ior))[0]
+    medium_expected=struct.unpack("<3f",struct.pack("<3f",*sigma))
     for i, sample in enumerate(samples):
         k=sample.film_index
         first,hit=base[k]

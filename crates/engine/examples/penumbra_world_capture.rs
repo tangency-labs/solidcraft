@@ -74,6 +74,34 @@ fn ordered_digest(mesh: &Mesh) -> Result<String> {
     Ok(hex(&h.finalize()))
 }
 
+// Separate from ordered XYZ: imported normal and face-index identity does
+// not attest actual materials or later GPU normal quantization.
+fn shading_channels_digest(mesh: &Mesh) -> Result<String> {
+    let mut h = Sha256::new();
+    h.update(b"Penumbra/world-facet-corner-normals-and-face-ids/f64le/v1\0");
+    h.update((mesh.triangles.len() as u64).to_le_bytes());
+    for (i, facet) in mesh.triangles.iter().enumerate() {
+        let face = mesh.tri_face.get(i);
+        h.update([u8::from(face.is_some())]);
+        if let Some(face) = face {
+            h.update(face.to_le_bytes());
+        }
+        for &vertex in facet {
+            let normal = mesh.normals.get(vertex as usize);
+            h.update([u8::from(normal.is_some())]);
+            if let Some(n) = normal {
+                for v in [n.x, n.y, n.z] {
+                    if !v.is_finite() {
+                        return Err("world facet has a non-finite shading normal".into());
+                    }
+                    h.update((if v == 0.0 { 0.0 } else { v }).to_le_bytes());
+                }
+            }
+        }
+    }
+    Ok(hex(&h.finalize()))
+}
+
 fn capture(bytes: &[u8], shot_name: &str) -> Result<Value> {
     let mut session = Session::new(io::read_design(bytes)?);
     let doc = Arc::clone(&session.doc);
@@ -113,14 +141,19 @@ fn capture(bytes: &[u8], shot_name: &str) -> Result<Value> {
             return Err("native world capture has an invalid or repeated stable target".into());
         }
         bodies.push(json!({"ordinal":i,"stable_target":target,"triangles":count,
-                           "world_f64_sha256":ordered_digest(&body.mesh)?}));
+                           "world_f64_sha256":ordered_digest(&body.mesh)?,
+                "shading_channels_sha256":shading_channels_digest(&body.mesh)?}));
     }
+    // Keep the serializer's exact bytes so an independent consumer can
+    // verify the digest without reproducing Rust's f64 JSON formatting.
+    let setup_json = serde_json::to_string(&shot["setup"])?;
+    let setup_sha256 = hex(&Sha256::digest(setup_json.as_bytes()));
     Ok(json!({
         "scope":"saved_product_scene_world_geometry_not_gpu_dispatch",
         "scheme":SCHEME,
         "archive_sha256":hex(&Sha256::digest(bytes)),
         "saved_shot":{"name":shot_name, "camera":shot["setup"]["camera"],
-            "resolved_setup_sha256":hex(&Sha256::digest(serde_json::to_vec(&shot["setup"])?))},
+            "resolved_setup_sha256":setup_sha256, "resolved_setup_json":setup_json},
         "triangles":total,"stable_targets":targets.len(),"bodies":bodies
     }))
 }
@@ -136,4 +169,30 @@ fn main() -> Result<()> {
     serde_json::to_writer(std::io::stdout().lock(), &receipt)?;
     println!();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn corner_normal_and_face_changes_are_distinct_from_xyz() {
+        let mut mesh = Mesh {
+            positions: [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]
+                .map(Into::into)
+                .to_vec(),
+            triangles: vec![[0, 1, 2]],
+            normals: vec![[0., 0., 1.].into(); 3],
+            tri_face: vec![1],
+            ..Default::default()
+        };
+        let xyz = ordered_digest(&mesh).unwrap();
+        let channels = shading_channels_digest(&mesh).unwrap();
+        mesh.normals[1] = [0., 0.6, 0.8].into();
+        assert_eq!(ordered_digest(&mesh).unwrap(), xyz);
+        assert_ne!(shading_channels_digest(&mesh).unwrap(), channels);
+        mesh.normals[1] = [0., 0., 1.].into();
+        mesh.tri_face[0] = 2;
+        assert_eq!(ordered_digest(&mesh).unwrap(), xyz);
+        assert_ne!(shading_channels_digest(&mesh).unwrap(), channels);
+    }
 }
