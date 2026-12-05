@@ -275,6 +275,8 @@ impl std::fmt::Display for Error {
             Error::Solidcore(e) => write!(f, "solidcore: {e}"),
             Error::Refused(e) => write!(f, "{e}"),
             Error::Rejected { operation, reason } => write!(f, "SMLib rejected the input: {reason} ({operation})"),
+            // (#26460) a refusal with no kernel detail is said alone, with no separator after it
+            Error::RefusedWithDiagnostic { refusal, diagnostic } if diagnostic.is_empty() => write!(f, "{refusal}"),
             Error::RefusedWithDiagnostic { refusal, diagnostic } => write!(f, "{refusal}: {diagnostic}"),
             Error::Internal(e) => write!(f, "solidcore failed internally in {e}"),
             Error::Unported(what) => write!(f, "not supported yet: {what}"),
