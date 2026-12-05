@@ -6,8 +6,9 @@
 #
 # Two allotters, disjoint ranges: block 0 is upstream's alone. In each block from 100 up,
 # upstream allots upward from x00 to x89, and a downstream kernel allots x90 to x99. A downstream
-# kernel registers each code it ships here with a one-line pull request, keeping its number, and
-# the shared `ErrorKind` then holds every kind either kernel emits.
+# kernel registers each code it ships here with a pull request that adds its row (and its kind,
+# once it is in use), keeping its number, and the shared `ErrorKind` then holds every kind either
+# kernel emits.
 #
 # Columns: the code; the kind's name (`ErrorKind::name`); its response (`ErrorKind::response`,
 # `-` while only allotted); the allotter; the SolidCraft release it first shipped in, or

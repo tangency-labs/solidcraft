@@ -372,8 +372,8 @@ mod tests {
     use super::*;
 
     /// Every kind's code and name, pinned: a code or name never changes meaning once
-    /// released. A new kind adds its row here and in the registry (`kinds.txt`); the match in
-    /// `every_kind_keeps_its_code_and_name` does not compile without it.
+    /// released. A new kind adds its row here and in the registry (`kinds.txt`):
+    /// `the_registry_lists_every_kind` reads the enum as written and fails without both.
     const PINNED: &[(ErrorKind, u16, &str)] = &[
         (ErrorKind::InvalidInput, 1, "invalid_input"),
         (ErrorKind::NotFound, 2, "not_found"),
@@ -758,5 +758,35 @@ mod tests {
             }
         }
         assert_eq!(in_use, PINNED.len(), "every kind has its row");
+        // the enum as written, so a kind left out of the pinned table (and so out of the
+        // registry) fails too
+        let body = include_str!("kind.rs")
+            .split_once("pub enum ErrorKind {")
+            .and_then(|(_, rest)| rest.split_once("\n}\n"))
+            .expect("the enum")
+            .0;
+        let written: Vec<(&str, u16)> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//"))
+            .filter_map(|l| l.strip_suffix(',')?.split_once(" = "))
+            .map(|(name, code)| (name, code.parse().expect("the code is a number")))
+            .collect();
+        let pinned: Vec<(String, u16)> = PINNED
+            .iter()
+            .map(|&(kind, code, _)| (format!("{kind:?}"), code))
+            .collect();
+        assert_eq!(
+            written.len(),
+            pinned.len(),
+            "every kind of the enum is pinned"
+        );
+        for (w, p) in written.iter().zip(&pinned) {
+            assert_eq!(
+                (w.0, w.1),
+                (p.0.as_str(), p.1),
+                "the enum and the table, in order"
+            );
+        }
     }
 }

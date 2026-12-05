@@ -3304,7 +3304,11 @@ mod tests {
             assert_eq!(stop.status(), status, "{stop:?}");
             let failure = TopologyFailure::DropFailed { stop };
             assert_eq!(failure.comparison_status(), status, "{stop:?}");
-            assert_eq!(failure.kind(), crate::error::kind_of_status(status), "{stop:?}");
+            assert_eq!(
+                failure.kind(),
+                crate::error::kind_of_status(status),
+                "{stop:?}"
+            );
         }
         for (status, stop) in [
             (SM_ERR_DEGENERATE_SURFACE, DropStop::DegenerateSurface),
