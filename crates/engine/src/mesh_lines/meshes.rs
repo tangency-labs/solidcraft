@@ -113,6 +113,92 @@ pub(crate) struct Placed<'a> {
     /// Where it is from its group's first body: identity for the first, a rigid motion for the rest.
     pub transform: Mat,
 }
+
+/// The meshes bodies were meshed to lately, kept for the next scene that meshes one of them again,
+/// unchanged and at the same tolerance: after a design change, a drawing's views mesh only the
+/// bodies it changed. An entry holds a copy of its body (its records are shared, not copied) and is
+/// found only for the very same body ([`solidcraft_kernel::Body::same`]: the same record, split lines
+/// and mesh) showing the same placement of a shared display, so the mesh it gives is the one
+/// meshing would make. Looked up by the body's display cell first, which a body the design holds
+/// unchanged keeps. At most [`KEPT_MESH_BYTES`], the oldest going first.
+#[derive(Default)]
+pub(crate) struct KeptMeshes {
+    kept: Vec<KeptMesh>,
+    bytes: usize,
+}
+
+struct KeptMesh {
+    cell: usize,
+    body: solidcraft_kernel::Body,
+    /// Where a placed copy shows its original's display ([`solidcraft_kernel::Body::display_share`]).
+    shown_at: Option<[[f64; 4]; 4]>,
+    tolerance: solidcraft_kernel::MeshTolerance,
+    mesh: Arc<Mesh>,
+    bytes: usize,
+}
+
+/// The heap the meshes [`KeptMeshes`] keeps may hold at most.
+const KEPT_MESH_BYTES: usize = 256 << 20;
+
+/// Where `body` shows a display it shares, when it is a placed copy.
+fn shown_at(body: &ModelBody) -> Option<[[f64; 4]; 4]> {
+    body.body.display_share().map(|(_, at)| at)
+}
+
+impl KeptMesh {
+    /// Whether this is the mesh of `body` at `tolerance`, `body`'s display cell at `cell`.
+    fn of(&self, cell: usize, body: &solidcraft_kernel::Body, shown: Option<[[f64; 4]; 4]>, tolerance: &solidcraft_kernel::MeshTolerance) -> bool {
+        self.cell == cell && self.tolerance == *tolerance && self.shown_at == shown && self.body.same(body)
+    }
+}
+
+/// The address of `body`'s display cell, which the design keeps for it while it stays as it is.
+fn cell_of(body: &ModelBody) -> usize {
+    Arc::as_ptr(&body.display_identity()) as *const () as usize
+}
+
+impl KeptMeshes {
+    /// The mesh kept for `body` at `tolerance`.
+    fn find(&self, body: &ModelBody, tolerance: &solidcraft_kernel::MeshTolerance) -> Option<Arc<Mesh>> {
+        let (cell, shown) = (cell_of(body), shown_at(body));
+        self.kept.iter().find(|k| k.of(cell, &body.body, shown, tolerance)).map(|k| k.mesh.clone())
+    }
+
+    /// Keeps `made`, each in place of what was kept for the same body and tolerance, within
+    /// [`KEPT_MESH_BYTES`]: the oldest go first, and a mesh larger than that is not kept.
+    fn keep(&mut self, made: Vec<KeptMesh>) {
+        for mesh in made {
+            if mesh.bytes > KEPT_MESH_BYTES {
+                continue;
+            }
+            self.kept.retain(|k| !k.of(mesh.cell, &mesh.body, mesh.shown_at, &mesh.tolerance));
+            self.kept.push(mesh);
+        }
+        self.bytes = self.kept.iter().map(|k| k.bytes).fold(0, usize::saturating_add);
+        let mut first = 0;
+        while self.bytes > KEPT_MESH_BYTES
+            && let Some(old) = self.kept.get(first)
+        {
+            self.bytes -= old.bytes;
+            first += 1;
+        }
+        self.kept.drain(..first);
+    }
+
+    /// Lets go of the meshes of bodies `state` no longer holds as they were.
+    pub(crate) fn only_of(&mut self, state: &ModelState) {
+        let cells: std::collections::BTreeSet<usize> = state.bodies.iter().map(cell_of).collect();
+        self.kept.retain(|k| cells.contains(&k.cell));
+        self.bytes = self.kept.iter().map(|k| k.bytes).fold(0, usize::saturating_add);
+    }
+
+    /// How many meshes are kept.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.kept.len()
+    }
+}
+
 struct Prepared {
     visibility: Vec<bool>,
     tangent: Vec<bool>,
@@ -236,7 +322,19 @@ pub(crate) fn prepare(
 
 /// The export meshes of already placed bodies, including a drawing view's cut geometry.
 pub(crate) fn prepare_placed(items: &[Placed<'_>], cmd: &str, tolerance: f64, ask: Ask, says: fn(Refused) -> String) -> Result<Scene> {
-    prepare_limited(items, cmd, tolerance, ask, says, MESH_BYTES, tessellate)
+    prepare_limited(items, cmd, tolerance, ask, says, MESH_BYTES, &mut KeptMeshes::default(), tessellate)
+}
+
+/// [`prepare_placed`], meshing only the bodies `kept` holds no mesh of, and keeping what it meshes there.
+pub(crate) fn prepare_placed_kept(
+    items: &[Placed<'_>],
+    cmd: &str,
+    tolerance: f64,
+    ask: Ask,
+    says: fn(Refused) -> String,
+    kept: &mut KeptMeshes,
+) -> Result<Scene> {
+    prepare_limited(items, cmd, tolerance, ask, says, MESH_BYTES, kept, tessellate)
 }
 
 fn prepare_limited(
@@ -246,9 +344,31 @@ fn prepare_limited(
     ask: Ask,
     says: fn(Refused) -> String,
     limit: usize,
-    mesh_body: impl Fn(&Placed<'_>, &solidcraft_kernel::MeshTolerance) -> solidcraft_kernel::Result<Mesh> + Sync,
+    kept: &mut KeptMeshes,
+    make: impl Fn(&Placed<'_>, &solidcraft_kernel::MeshTolerance) -> solidcraft_kernel::Result<Mesh> + Sync,
 ) -> Result<Scene> {
     let progress = Stage::new("dxf_meshes", items.len());
+    // A body kept unchanged is copied from `kept`; one meshed here is kept there afterwards.
+    let made = Mutex::new(Vec::new());
+    let found: &KeptMeshes = kept;
+    let mesh_body = |item: &Placed<'_>, tolerance: &solidcraft_kernel::MeshTolerance| -> solidcraft_kernel::Result<Mesh> {
+        if let Some(mesh) = found.find(item.body, tolerance) {
+            return Ok(Mesh::clone(&mesh));
+        }
+        let mesh = make(item, tolerance)?;
+        let entry = KeptMesh {
+            cell: cell_of(item.body),
+            body: item.body.body.clone(),
+            shown_at: shown_at(item.body),
+            tolerance: *tolerance,
+            bytes: buffer_bytes(&mesh),
+            mesh: Arc::new(mesh.clone()),
+        };
+        if let Ok(mut made) = made.lock() {
+            made.push(entry);
+        }
+        Ok(mesh)
+    };
     let mut firsts = Vec::new();
     let mut followers = Vec::new();
     let mut mesh_jobs = Vec::new();
@@ -369,6 +489,7 @@ fn prepare_limited(
         });
     }
     let bytes = budget.map_or_else(|| bytes.load(Ordering::Relaxed), |b| b.geometry);
+    kept.keep(made.into_inner().unwrap_or_default());
     Ok(Scene { meshes, placements, triangles, bytes, sources: ask.sources, reference_hides_model: true })
 }
 
@@ -533,7 +654,9 @@ mod tests {
             calls.fetch_add(1, Ordering::Relaxed);
             tessellate(item, tolerance)
         };
-        let run_at_limit = |items: &[Placed<'_>], limit| prepare_limited(items, "test", 0.02, ask, |why| why.to_string(), limit, counted);
+        let run_at_limit = |items: &[Placed<'_>], limit| {
+            prepare_limited(items, "test", 0.02, ask, |why| why.to_string(), limit, &mut KeptMeshes::default(), counted)
+        };
         let reuse = run_at_limit(&items, MESH_BYTES).unwrap();
         assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
         assert_eq!(reuse.placements.len(), 2);
@@ -594,5 +717,49 @@ mod tests {
         let [(a, true, ta), (b, true, tb)] = others.as_slice() else { panic!("{others:?}") };
         assert!(a != b && a != g0 && b != g0 && *ta == IDENTITY && *tb == IDENTITY, "{others:?}");
         assert_eq!(placed(&s, &world, |b| b.definition_name() != "Plate", "test").unwrap().len(), 2);
+    }
+
+    /// The meshes made for one scene serve the next: a body the design holds unchanged is not
+    /// meshed again, at the same chord, and gives the same scene as meshing it would; a body a
+    /// change made anew is meshed, and so is every body at another chord.
+    #[test]
+    fn a_body_kept_unchanged_is_not_meshed_again() {
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: serde_json::Value| s.execute(id, &p).unwrap();
+        run(&mut s, "parameters.change", serde_json::json!({"name": "w", "expression": "4 mm"}));
+        run(&mut s, "solid.box", serde_json::json!({"length": 10, "width": 8, "height": 5, "body_name": "Fixed", "operation": "new"}));
+        run(
+            &mut s,
+            "solid.box",
+            serde_json::json!({"length": "w", "width": 4, "height": 4, "corner": [0, 30, 0], "body_name": "Sized", "operation": "new"}),
+        );
+        let ask = Ask { tangent_edges: true, sources: true, tangent_joins: true };
+        let calls = AtomicUsize::new(0);
+        let counted = |item: &Placed<'_>, tolerance: &solidcraft_kernel::MeshTolerance| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            tessellate(item, tolerance)
+        };
+        let mut kept = KeptMeshes::default();
+        let scene = |s: &Session, chord: f64, kept: &mut KeptMeshes| {
+            let world = s.world_state().unwrap();
+            kept.only_of(&world);
+            let items = placed(s, &world, |_| true, "test").unwrap();
+            let scene = prepare_limited(&items, "test", chord, ask, |why| why.to_string(), MESH_BYTES, kept, counted).unwrap();
+            let fresh = prepare_placed(&items, "test", chord, ask, |why| why.to_string()).unwrap();
+            for (a, b) in scene.meshes.iter().zip(&fresh.meshes) {
+                assert_eq!((&a.positions, &a.triangles, &a.edges), (&b.positions, &b.triangles, &b.edges));
+            }
+            for (a, b) in scene.placements.iter().zip(&fresh.placements) {
+                assert_eq!((&a.visibility, &a.tangent, &a.joins), (&b.visibility, &b.tangent, &b.joins));
+            }
+            (calls.swap(0, Ordering::Relaxed), scene.triangles == fresh.triangles)
+        };
+        assert_eq!(scene(&s, 0.02, &mut kept), (2, true));
+        assert_eq!(kept.len(), 2);
+        assert_eq!(scene(&s, 0.02, &mut kept), (0, true));
+        run(&mut s, "parameters.change", serde_json::json!({"name": "w", "expression": "6 mm"}));
+        assert_eq!(scene(&s, 0.02, &mut kept), (1, true), "only the box the change made anew");
+        assert_eq!(kept.len(), 2, "the old box's mesh went with it");
+        assert_eq!(scene(&s, 0.05, &mut kept), (2, true));
     }
 }
