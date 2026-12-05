@@ -2163,6 +2163,9 @@ fn orbit_about_styled(app: &mut SolveApp, _rect: egui::Rect, dx: f64, dy: f64, p
     app.cam.place(pivot, coords);
 }
 
+/// Single-finger motion beyond this distance starts navigation, in screen points.
+pub(crate) const TOUCH_DRAG_SLOP: f32 = 6.0;
+
 /// Touch contacts owned by one camera view, adapted from the touch part of PR #2412.
 /// Contact ids include the device; a gesture cannot join fingers from different screens.
 #[derive(Default)]
@@ -2412,7 +2415,7 @@ impl TouchNavigation {
                 let distance =
                     point_distance([f64::from(origin.x), f64::from(origin.y), 0.0], [current_summary.centroid[0], current_summary.centroid[1], 0.0]);
                 match distance {
-                    Ok(distance) if distance.value > 6.0 => {
+                    Ok(distance) if distance.value > f64::from(TOUCH_DRAG_SLOP) => {
                         self.mode = Some(if orbit { NavMode::Orbit } else { NavMode::Pan });
                     }
                     Ok(_) => {}
