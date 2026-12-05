@@ -102,3 +102,41 @@ reversal) deferred. The filter found no contradictory definitive result;
 it deliberately does **not** solve those ties. Those cases are the acceptance
 set for a precision path with exact event/topology semantics, not grounds
 for changing the current renderer default.
+
+### Isolated exact dyadic WGSL fallback
+
+`exact_probe.wgsl` interprets each retained binary32 word as an exact dyadic
+rational, using only unsigned integer limbs and a signed base exponent.
+Non-finite inputs, accumulator-capacity overflow, ray/face coincidence, and
+unowned edge/origin hits defer. The comparison never divides: for two
+interior hits with positive denominators, it compares
+`numerator_a * denominator_b` against `numerator_b * denominator_a`.
+A single certified hit wins against a certified miss, never against a
+deferral. An exact tie is handed to topology classification, not settled
+by arrival order. Carry and digit bounds are documented in the shader;
+the 384-bit magnitude cap is a fail-closed probe limit, not a scene limit.
+
+Rebuild the same native harness, then run
+`PEN_NATIVE=1 python3 run_exact.py` from the reference directory.
+Omit `PEN_NATIVE` to try the wgpu-py software Vulkan harness; this slower
+reference has not cleared the software-backend performance gate. On the
+RX 9070 XT (RADV, Mesa 26.3.1), the isolated exact probe matched the exact
+CPU oracle on all definitive results: 324 hits, 4,542 misses, 1,009
+deferrals over 5,875 lanes. It resolved 1,060 of 1,450 depth trials and
+728 of 1,168 oblique pair trials; the remaining pairs were exact ties.
+All 19 extreme-exponent/non-finite control inputs took the expected path.
+It also recovered the closest genuine triangle in all four historical private
+witnesses, in both candidate orders: the exterior in two thin opaque
+pairs and the genuine forward re-entry in two already-invalid rounded
+glass origins. No Opus geometry or raw ray contents are distributed.
+
+This addresses **predicate and order**, not **origin reconstruction**. A
+correct re-entry result from an already corrupted origin does not repair
+that origin. The next integration gate is to retain previous event
+identity, construct a two-word continuation with a certified error bound,
+and demonstrate that candidate enumeration/BVH traversal conservatively
+preserve every possible first event. A continuation can consume only its
+certified zero-distance incident event; a different material or nearby
+face must survive. Measure the fast-lane deferral frequency and precision
+queue cost on real scenes before choosing this implementation for
+production. The fallback is not registered in the image renderer.

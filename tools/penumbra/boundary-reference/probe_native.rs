@@ -1,12 +1,17 @@
 use std::{io::Read,time::Duration};
 use wgpu::{self, util::DeviceExt};
 fn main()->Result<(),Box<dyn std::error::Error>> {
-    let entry=std::env::args().nth(1).unwrap_or_else(||"main".to_owned());
+    let mut args=std::env::args().skip(1);
+    let entry=args.next().unwrap_or_else(||"main".to_owned());
+    let exact=match args.next().as_deref() {None=>false,Some("--exact")=>true,Some(x)=>panic!("unexpected flag {x}")};
+    assert!(args.next().is_none());
     assert!(matches!(entry.as_str(),"main"|"order_pairs"));
     let mut raw=Vec::new();
     std::io::stdin().read_to_end(&mut raw)?;
     assert!(!raw.is_empty() && raw.len()%96==0 && raw.len()<=10_000*96);
-    let count=raw.len()/if entry=="main" {96} else {192};
+    let stride=if entry=="main" {96} else {192};
+    assert_eq!(raw.len()%stride,0);
+    let count=raw.len()/stride;
     let inst=wgpu::Instance::new(wgpu::InstanceDescriptor {backends:wgpu::Backends::VULKAN,..wgpu::InstanceDescriptor::new_without_display_handle()});
     let sw=std::env::var("PEN_TEST_REQUIRE_SOFTWARE").as_deref()==Ok("1");
     let adapter=pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {power_preference:wgpu::PowerPreference::None,force_fallback_adapter:sw,compatible_surface:None,..Default::default()}))?;
@@ -15,7 +20,8 @@ fn main()->Result<(),Box<dyn std::error::Error>> {
     if sw { assert_eq!(info.device_type,wgpu::DeviceType::Cpu); }
     else { assert!(info.name.contains("9070 XT"),"{info:?}"); }
     let (d,q)=pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
-    let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:None,source:wgpu::ShaderSource::Wgsl(include_str!("filtered_probe.wgsl").into())});
+    let (source,width)=if exact {(include_str!("exact_probe.wgsl"),8)} else {(include_str!("filtered_probe.wgsl"),64)};
+    let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:None,source:wgpu::ShaderSource::Wgsl(source.into())});
     let pipe=d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:None,layout:None,module:&module,entry_point:Some(&entry),compilation_options:Default::default(),cache:None});
     let input=d.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:None,contents:&raw,usage:wgpu::BufferUsages::STORAGE});
     let buffer=|usage|d.create_buffer(&wgpu::BufferDescriptor{label:None,size:16*count as u64,usage,mapped_at_creation:false});
@@ -26,7 +32,7 @@ fn main()->Result<(),Box<dyn std::error::Error>> {
         wgpu::BindGroupEntry{binding:1,resource:output.as_entire_binding()},
     ]});
     let mut enc=d.create_command_encoder(&Default::default());
-    {let mut p=enc.begin_compute_pass(&Default::default());p.set_pipeline(&pipe);p.set_bind_group(0,&bind,&[]);p.dispatch_workgroups((count as u32).div_ceil(64),1,1);}
+    {let mut p=enc.begin_compute_pass(&Default::default());p.set_pipeline(&pipe);p.set_bind_group(0,&bind,&[]);p.dispatch_workgroups((count as u32).div_ceil(width),1,1);}
     enc.copy_buffer_to_buffer(&output,0,&capture,0,16*count as u64);
     let submission=q.submit([enc.finish()]);
     let slice=capture.slice(..);let (tx,rx)=std::sync::mpsc::channel();
