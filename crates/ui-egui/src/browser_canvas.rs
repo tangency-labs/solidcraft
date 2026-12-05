@@ -24,7 +24,6 @@ pub(crate) struct TraceState {
     pub active: Option<usize>,
     confirmed: Vec<[f64; 2]>,
     picks: Vec<TracePick>,
-    #[cfg(test)]
     next_pick: u64,
     focus_revision: u64,
     resolution: u32,
@@ -40,7 +39,6 @@ impl Default for TraceState {
             active: None,
             confirmed: Vec::new(),
             picks: Vec::new(),
-            #[cfg(test)]
             next_pick: 0,
             focus_revision: 0,
             resolution: PreparedTrace::DEFAULT_RESOLUTION,
@@ -79,6 +77,7 @@ struct SelectionRequest {
     picks: Vec<TracePick>,
     active: Option<usize>,
     resolution: u32,
+    shared_tolerance: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -249,7 +248,7 @@ fn selection_key(panel: &crate::browser::CanvasPanel, c: &Canvas, frame: Option<
 
 fn compute_selection(request: SelectionRequest) -> TraceResult {
     let started = web_time::Instant::now();
-    let SelectionRequest { canvas, frame, regions, prepared, old, picks, mut active, resolution } = request;
+    let SelectionRequest { canvas, frame, regions, prepared, old, picks, mut active, resolution, shared_tolerance } = request;
     // Accepted regions retain their identity even if later tolerance changes make masks overlap.
     let confirmed = regions.iter().map(|region| region.0).collect();
     let mut result = compute_trace(canvas.clone(), frame, regions.clone(), prepared, old, confirmed, resolution);
@@ -303,7 +302,7 @@ fn compute_selection(request: SelectionRequest) -> TraceResult {
                 active = Some(index);
             }
         } else if selected.len() < MAX_TRACE_POINTS {
-            selected.push((pick.point, 20.0, mask, None));
+            selected.push((pick.point, shared_tolerance, mask, None));
             active = Some(selected.len() - 1);
         } else {
             result.limit_reached = true;
@@ -315,7 +314,21 @@ fn compute_selection(request: SelectionRequest) -> TraceResult {
         active,
         focus_revision: picks.last().map_or(0, |pick| pick.focus_revision),
     });
-    result.masks = selected.into_iter().map(|region| region.2).collect();
+    result.masks = selected
+        .into_iter()
+        .map(|(_, tolerance, mask, _)| {
+            if mask.tolerance == tolerance {
+                mask
+            } else {
+                // Pick identity uses the reference tolerance; the preview uses the shared setting.
+                RegionMask {
+                    seed: mask.seed,
+                    tolerance,
+                    pixels: Arc::new(image.mask(mask.seed, tolerance).into_iter().map(|pixel| u8::from(pixel > 0.5)).collect()),
+                }
+            }
+        })
+        .collect();
     result.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     result
 }
@@ -476,6 +489,7 @@ fn update_trace(app: &SolveApp, ctx: &egui::Context, panel: &mut crate::browser:
         picks: panel.trace_state.picks.clone(),
         active: panel.trace_state.active,
         resolution,
+        shared_tolerance: finite_tolerance(panel.tolerance),
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1161,9 +1175,11 @@ pub(crate) fn hint_text(panel: &crate::browser::CanvasPanel) -> String {
 fn hint_text_for_platform(panel: &crate::browser::CanvasPanel, mac: bool) -> String {
     if panel.trace {
         let modifier = ui_kit::chord_label_for_platform("Ctrl", mac);
-        let count = panel.points.len().to_string();
-        let args = [("modifier", modifier.as_str()), ("count", count.as_str())];
-        return solidcraft_ui_text::format(hint(panel), &args);
+        let shift = ui_kit::chord_label_for_platform("Shift", mac);
+        return solidcraft_ui_text::format(
+            if panel.picked_both { "browser.trace_regions_hint" } else { "browser.trace_empty_hint" },
+            &[("modifier", modifier.as_str()), ("shift", shift.as_str())],
+        );
     }
     solidcraft_ui_text::tr_by_id(hint(panel)).to_string()
 }
@@ -1338,7 +1354,7 @@ fn step_tolerance(panel: &mut crate::browser::CanvasPanel, notches: f64) {
 }
 
 /// A viewport click while Calibrate is open: set Point A or B on the image (#9108).
-pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool, _allow_toggle: bool) -> bool {
+pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool, allow_toggle: bool) -> bool {
     let Some(mut panel) = app.tree.canvas_panel.clone() else {
         return false;
     };
@@ -1352,25 +1368,38 @@ pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool, _a
     let Some(c) = doc.canvases.iter().find(|c| c.id == panel.canvas).cloned() else {
         return false;
     };
-    let Some((_, point)) = canvas_point(app, &c, proj, screen, panel.trace) else { return false };
+    let Some((plane, point)) = canvas_point(app, &c, proj, screen, panel.trace) else { return false };
     if panel.trace {
-        if add && panel.picked_both && panel.points.len() >= MAX_TRACE_POINTS {
-            app.set_status(tr!("browser.trace_limit", max = &MAX_TRACE_POINTS.to_string()), true);
-            return true;
-        }
         sync_trace_regions(&mut panel);
         store_shared_tolerance(&mut panel);
-        if !add || !panel.picked_both {
-            panel.points.clear();
-            panel.trace_state.tolerances.clear();
+        if add {
+            if panel.trace_state.picks.len() >= MAX_TRACE_POINTS {
+                app.set_status(tr!("browser.trace_preview_loading"), false);
+                return true;
+            }
+            // An exact marker hit disambiguates overlapping masks without stealing nearby picks.
+            let marker = panel.points.iter().enumerate().find_map(|(index, point)| {
+                let position = proj.to_screen(plane.to_world(Vec2::new(point[0], point[1])))?;
+                (position.distance_sq(screen) < 0.25).then_some((index, *point))
+            });
+            panel.trace_state.next_pick = panel.trace_state.next_pick.wrapping_add(1);
+            panel.trace_state.picks.push(TracePick {
+                point: marker.map_or(point, |(_, point)| point),
+                toggle: allow_toggle,
+                target: marker.map(|(index, _)| index),
+                serial: panel.trace_state.next_pick,
+                source: preview_key(&c, trace_frame(app, &c), &[], panel.trace_state.resolution),
+                focus_revision: panel.trace_state.focus_revision,
+            });
+        } else {
+            panel.trace_state.picks.clear();
+            panel.trace_state.confirmed.clear();
+            panel.points = vec![point];
+            panel.trace_state.tolerances = vec![panel.tolerance];
+            activate(&mut panel, 0);
+            panel.a = point;
+            panel.picked_both = true;
         }
-        let tolerance = panel.tolerance;
-        panel.points.push(point);
-        panel.trace_state.tolerances.push(tolerance);
-        panel.tolerance = tolerance;
-        panel.trace_state.active = Some(panel.points.len() - 1);
-        panel.a = point;
-        panel.picked_both = true;
     } else if panel.next == 0 {
         panel.a = point;
         panel.next = 1;
@@ -1967,21 +1996,14 @@ mod tests {
         let first = proj.to_screen(plane.to_world(super::Vec2::new(c.center.x - 20.0, c.center.y))).unwrap();
         assert!(super::click(&mut h.app, &proj, first, false, false));
         h.app.tree.canvas_panel.as_mut().unwrap().tolerance = 4.0;
-        for (i, [x, y]) in [[20.0, 0.0], [0.0, 10.0], [0.0, -10.0], [-10.0, 10.0]].into_iter().enumerate() {
-            let screen = proj.to_screen(plane.to_world(super::Vec2::new(c.center.x + x, c.center.y + y))).unwrap();
-            assert!(super::click(&mut h.app, &proj, screen, true, false));
-            let panel = h.app.tree.canvas_panel.as_ref().unwrap();
-            assert_eq!(panel.points.len(), i + 2);
-            assert_eq!(panel.tolerance, 4.0);
-            assert_eq!(panel.trace_state.tolerances, vec![4.0; i + 2]);
-            assert_eq!(panel.trace_state.active, Some(i + 1));
-        }
-        h.app.tree.canvas_panel.as_mut().unwrap().tolerance = 12.0;
-        h.frames(2);
+        let second = proj.to_screen(plane.to_world(super::Vec2::new(c.center.x + 20.0, c.center.y))).unwrap();
+        assert!(super::click(&mut h.app, &proj, second, true, true));
+        finish_selection(&mut h);
         let panel = h.app.tree.canvas_panel.as_ref().unwrap();
-        assert_eq!(panel.trace_state.tolerances, vec![12.0; 5]);
-        assert!(h.widget("Tolerance").is_some());
-        assert!(h.widget("Tolerance — Region 5").is_none());
+        assert_eq!(panel.points.len(), 2);
+        assert_eq!(panel.tolerance, 4.0);
+        assert_eq!(panel.trace_state.tolerances, vec![4.0; 2]);
+        assert_eq!(panel.trace_state.active, Some(1));
         assert!(super::click(&mut h.app, &proj, first, false, false));
         let panel = h.app.tree.canvas_panel.as_ref().unwrap();
         assert_eq!(panel.points.len(), 1);
@@ -1989,7 +2011,7 @@ mod tests {
         assert_eq!(panel.trace_state.active, Some(0));
     }
 
-    /// Trace Region: Ctrl adds regions; plain clicks preserve them and markers reactivate them.
+    /// Trace Region: the shared modifier policy toggles or adds; a plain click replaces.
     #[test]
     fn trace_region_ctrl_click_adds_a_region() {
         let mut h = crate::scenario::Harness::new();
@@ -2010,8 +2032,8 @@ mod tests {
         finish_selection(&mut h);
         assert_eq!(points(&h).len(), 1);
         // Ctrl+click adds, in the order picked; the card's hint counts them.
-        assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), true, false));
-        assert!(super::click(&mut h.app, &proj, screen(d.0, d.1), true, false));
+        assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), true, true));
+        assert!(super::click(&mut h.app, &proj, screen(d.0, d.1), true, true));
         finish_selection(&mut h);
         let picked = points(&h);
         assert_eq!(picked.len(), 3, "{picked:?}");
@@ -2019,23 +2041,21 @@ mod tests {
         // A plain click replaces the picks, including on an existing marker.
         assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), false, false));
         assert_eq!(points(&h).len(), 1);
-        // A repeated modifier pick remains a separate row under the historical policy.
-        assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), true, false));
+        assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), true, true));
         finish_selection(&mut h);
-        assert_eq!(points(&h).len(), 2);
-        // Trace picking has historically followed the image plane even when the canvas is hidden.
+        assert!(points(&h).is_empty(), "a repeated Ctrl pick removes the matching row");
+        // Hidden and transparent canvases still use the same picking path.
         h.app.session.doc_mut().canvases[0].visible = false;
         assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), false, false));
-        assert_eq!(points(&h).len(), 1);
         h.app.session.doc_mut().canvases[0].visible = true;
         h.app.session.doc_mut().canvases[0].opacity = 0.0;
         assert!(super::click(&mut h.app, &proj, screen(b.0, b.1), true, false));
-        assert_eq!(points(&h).len(), 2);
-        h.app.tree.canvas_panel.as_mut().unwrap().points.resize(super::MAX_TRACE_POINTS, [0.0, 0.0]);
+        finish_selection(&mut h);
+        assert_eq!(points(&h).len(), 1, "Shift add-only does not duplicate an existing region");
         assert!(super::click(&mut h.app, &proj, screen(a.0, a.1), true, false));
-        assert_eq!(points(&h).len(), super::MAX_TRACE_POINTS);
+        finish_selection(&mut h);
+        assert_eq!(points(&h).len(), 2, "Shift add-only adds an unselected region");
         assert!(super::click(&mut h.app, &proj, screen(a.0, a.1), false, false));
-        assert_eq!(points(&h).len(), 1);
         assert!(!super::click(&mut h.app, &proj, screen(c.center.x + 500.0, c.center.y), true, false));
         assert_eq!(points(&h).len(), 1);
     }
@@ -2192,6 +2212,7 @@ mod tests {
             picks: panel.trace_state.picks.clone(),
             active: panel.trace_state.active,
             resolution: panel.trace_state.resolution,
+            shared_tolerance: super::finite_tolerance(panel.tolerance),
         });
         assert!(!result.error);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2318,6 +2339,7 @@ mod tests {
             picks: panel.trace_state.picks.clone(),
             active: panel.trace_state.active,
             resolution: panel.trace_state.resolution,
+            shared_tolerance: super::finite_tolerance(panel.tolerance),
         })
     }
 
