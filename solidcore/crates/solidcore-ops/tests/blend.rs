@@ -14559,6 +14559,101 @@ fn a_cut_sphere_s_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_else
     }
 }
 
+/// SolidCraft #25576's cones (stress-corpus S2989 and ten more): a frustum r 2 at z = 0 to r 1 at
+/// z = 3, a notch r 0.12 from z = 2 up through the top's rim, its axis at (cos a, sin a), then
+/// R0.1 on the rim (its smooth chain) and on the notch's edge on the top, the notch built as
+/// SolidCraft's cylinder is (its circle from 0.6131 rad). At a = 6.877 degrees the notch reaches
+/// 0.00027 across the cone's seam (y = 0): the end of the notch edge's round on the cone runs
+/// across the seam, traced in two pieces that the seam's join refused to prove one curve, since
+/// the round's surface of revolution had no normal cone ("failure to calculate intersection of
+/// fillet surface with side face"); 20 and 45 degrees further on it built. The frustum is a
+/// solid of revolution about z, so turned by t the part is the first one turned by t: all three
+/// build valid, to each other's volume.
+///
+/// Hand-worked: the frustum is pi h (R^2 + R r + r^2) / 3 = 7 pi; the notch takes from it the
+/// cylinder r 0.12 about the axis at distance 1 for z in [2, 2.64] (the cone's radius 2 - z/3 is
+/// 1.12 there), and above that the lens of the notch's disc with the cone's, 0.041661962815
+/// over [2, 3] by quadrature: 21.949486612313 before the round. The round takes off about its
+/// section r^2 (cot(t/2) - (pi - t)/2) along the rim, t = 90 + atan(1/3) degrees between the
+/// top and the side (0.000962363), times the rim's arc left by the notch (2 pi - 2 asin(0.06)),
+/// and (1 - pi/4) r^2 along the notch's edge on the top (0.12 * 2 acos(0.06)): 0.0067093, the
+/// corners where they meet not counted; the built round takes off 0.0065991.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's turn of the picks, not ops geometry
+fn a_cones_rim_rounded_past_a_notch_beside_its_seam_builds_as_turned_elsewhere() {
+    all_fixes();
+    let notch = |axis: [f64; 2]| {
+        let circle = Curve::Arc {
+            center: [axis[0], axis[1], 2.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 0.12,
+            start: 0.6131,
+            end: 0.6131 + 2.0 * PI,
+        };
+        extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            1.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let before = 7.0 * PI - 0.041_661_962_815;
+    let mut volumes = Vec::new();
+    for turn in [20.0_f64, 45.0, 0.0] {
+        // S2989's own coordinates at no turn, the same turned about z otherwise
+        let (c, s) = if turn == 0.0 {
+            (1.0, 0.0)
+        } else {
+            let t = turn.to_radians();
+            (det::cos(t), det::sin(t))
+        };
+        let at = |[x, y]: [f64; 2]| [c * x - s * y, s * x + c * y];
+        let axis = at([0.992_806_241_411_158_9, 0.119_732_063_437_692_67]);
+        let pick = at([0.873_669_492_441_819_9, 0.105_364_215_825_169_55]);
+        let part = solidcore_ops::boolean::boolean(
+            make_cone([0.0; 3], 2.0, 1.0, 3.0).unwrap(),
+            notch(axis),
+            solidcore_ops::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            (volume(&part) - before).abs() < 1e-9,
+            "turned {turn}: {}",
+            volume(&part)
+        );
+        let rim = at([0.0, -1.0]);
+        let picks = [
+            edge_at(&part, [rim[0], rim[1], 3.0]),
+            edge_at(&part, [pick[0], pick[1], 3.0]),
+        ];
+        let edges = tangent_chain(&part, None, &picks, &[], PI / 90.0)
+            .unwrap()
+            .members;
+        blend(&part, Blend::Round, &edges, &[0.1], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("turned {turn}: {e:?}"));
+        assert!(
+            part.check(CheckLevel::All).unwrap().is_valid(),
+            "turned {turn}"
+        );
+        assert!(part.is_manifold_solid().unwrap(), "turned {turn}");
+        let v = volume(&part);
+        let taken = before - v;
+        assert!(
+            taken > 0.95 * 0.006_709_3 && taken < 1.05 * 0.006_709_3,
+            "turned {turn}: the round takes off {taken}"
+        );
+        volumes.push(v);
+    }
+    for v in &volumes {
+        assert!(rel(*v, volumes[0]) < 1e-9, "{volumes:?}");
+    }
+}
+
 /// A 20 x 20 x 10 block with the corner under V = (0, 0, 10) cut off by the plane
 /// x + y + z = 10 through V, so four edges meet at V: the top's edges along x and y and the
 /// cut's edges down the faces x = 0 and y = 0. The cut is the tetrahedron (0, 0, 0),
