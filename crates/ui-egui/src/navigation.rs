@@ -875,7 +875,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     let input_rect = rect;
     let rect = crate::render_workspace::camera_rect(app, rect);
     let picking = caps.pick;
-    let (hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, primary_released, delta) = ui.input(|i| {
+    let (hover, scroll, mods, middle, secondary_raw, primary_down, primary_pressed, primary_released, delta) = ui.input(|i| {
         (
             // egui-winit ends a touch with PointerGone in the release frame.
             i.pointer.hover_pos().or_else(|| i.pointer.any_released().then(|| i.pointer.interact_pos()).flatten()),
@@ -907,7 +907,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         .unwrap_or(delta);
     let delta = unwrapped_delta(app, delta);
     // The right button belongs to the marking menu while it is open.
-    let secondary_down = secondary_down && app.viewport.context_menu.is_none();
+    let secondary_down = secondary_raw && app.viewport.context_menu.is_none();
     // The axis view handles its own clicks; the model underneath must not see them.
     let axes = if caps.orbit { axis_rect(app, input_rect) } else { Rect::NOTHING };
     // So is the View angles readout under it (#6032).
@@ -938,7 +938,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             }));
     app.viewport.mouse = hover.filter(|_| inside);
     // Sketch snap suppression is set once in `viewport::show` from preferences.
-    middle_double_click(app, ui, inside);
+    let middle_double = middle_double_click(app, ui, inside);
+    // CATIA's middle click: the point under the pointer comes to the middle of the view, which is
+    // also what the next orbit turns about. A double-click (Home or Fit) keeps its own meaning.
+    middle_click_recentre(app, ui, inside, rect, middle_double);
     // The 3D mouse's motion this frame, with what this page's camera may do.
     if !app.viewport.card {
         device(app, rect, caps);
@@ -1261,6 +1264,22 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     } else {
         None
     };
+    // CATIA (#14589): once a chord's button has been held during this middle drag, letting it go
+    // with the middle button still down switches the rest of the drag to the preset's release mode
+    // (zoom) instead of going back to the middle drag's own mode; pressing it again turns the view
+    // again. The hand never lifts the middle button. Letting the middle button go ends it.
+    let release = crate::prefs::nav_chord_release(app).filter(|_| middle);
+    // A tap pressed and let go between two frames is never seen held, only pressed: it latches too.
+    let tapped = ui.input(|i| {
+        (i.pointer.secondary_pressed() && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some())
+            || (i.pointer.primary_pressed() && crate::prefs::nav_chord(app, crate::prefs::NavButton::Left).is_some())
+    });
+    if release.is_none() {
+        app.viewport.chord_latched = false;
+    } else if chord.is_some() || tapped {
+        app.viewport.chord_latched = true;
+    }
+    let chord = chord.or(release.filter(|_| app.viewport.chord_latched));
     let captured =
         button.is_some_and(|button| app.viewport.orbit_from.is_some() || app.viewport.button_nav.is_some_and(|held| held.button == button));
     let dragging = captured || (press_in_view && (resp.dragged() || (inside && (button.is_some() || (space_pan && primary_down)))));
@@ -1847,7 +1866,8 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     }
     let pivot = if around_cursor {
         match app.preferences.orbit_around {
-            crate::prefs::OrbitAround::Origin => Some(Vec3::ZERO),
+            // A CATIA middle click's point overrides the origin, for the snap as for the turn.
+            crate::prefs::OrbitAround::Origin if centred_pivot(app).is_none() => Some(Vec3::ZERO),
             _ => app.viewport.orbit_pivot,
         }
     } else {
@@ -1905,10 +1925,84 @@ fn snap_orbit_with_pivot(app: &mut SolveApp, displayed: Camera, previous_free: O
     }
 }
 
+/// CATIA's middle click (#14589): the point under the pointer, or the middle of the bodies in view
+/// over empty space, comes to the middle of the view, and orbits turn about it from then on
+/// (`centred_pivot`). Only a click counts: a drag pans or turns, a middle press that a chord
+/// button joined is CATIA's turn or zoom, and the second click of a double-click is Fit's
+/// (`double`: [`middle_double_click`] took it; a left click then a middle click is no double).
+fn middle_click_recentre(app: &mut SolveApp, ui: &egui::Ui, inside: bool, rect: Rect, double: bool) {
+    if !crate::prefs::middle_click_centres(app) {
+        app.viewport.chord_press = false;
+        return;
+    }
+    // egui tells the click from a drag, as for the middle double-click: a press that any pointer
+    // move took further than its click distance from where it went down, even one that came back,
+    // or that was held too long, is a drag, and its release is no click.
+    let (pressed, released, clicked, pos) = ui.input(|i| {
+        (
+            i.pointer.button_pressed(egui::PointerButton::Middle),
+            i.pointer.button_released(egui::PointerButton::Middle),
+            i.pointer.button_clicked(egui::PointerButton::Middle),
+            i.pointer.latest_pos(),
+        )
+    });
+    if pressed {
+        app.viewport.chord_press = true;
+    }
+    // A chord button joining the press makes it a turn or a zoom, whatever the pointer did.
+    if app.viewport.chord_latched {
+        app.viewport.chord_press = false;
+    }
+    if !app.viewport.chord_press || !released {
+        return;
+    }
+    app.viewport.chord_press = false;
+    let Some(at) = pos else { return };
+    if !clicked || !inside || double {
+        return;
+    }
+    // The picked point, else the middle of the bodies in view: the same choice an orbit makes
+    // when it turns about the cursor.
+    let pivot = pivot_under(app, &projection(app, rect), at);
+    if !pivot.is_finite() {
+        return;
+    }
+    app.cancel_view_animation();
+    // `place` puts `pivot` at the given point of the camera's frame, whose origin is the middle
+    // of the view: the point comes there with the distance unchanged.
+    app.cam.place(pivot, Vec3::ZERO);
+    set_centred_pivot(app, Some(pivot));
+}
+
+/// Whether the views' orientations are linked: their cameras turn together, so a CATIA middle
+/// click's point is the one they all turn about.
+fn orientation_linked(app: &SolveApp) -> bool {
+    use solidcraft_views::CameraLinkMode::{Both, Orientation};
+    app.docs.views.is_tiled() && matches!(app.docs.views.camera_link(), Orientation | Both)
+}
+
+/// Set, or with `None` drop, the point a CATIA middle click chose to turn about (#14589). Each
+/// view keeps its own; views whose orientations are linked share one.
+pub(crate) fn set_centred_pivot(app: &mut SolveApp, pivot: Option<Vec3>) {
+    app.viewport.centred_pivot = pivot;
+    if orientation_linked(app) {
+        app.viewport.linked_centred_pivot = pivot;
+    }
+}
+
+/// The point a CATIA middle click chose to turn about, if the preset centres on a middle click.
+pub(crate) fn centred_pivot(app: &SolveApp) -> Option<Vec3> {
+    if !crate::prefs::middle_click_centres(app) {
+        return None;
+    }
+    if orientation_linked(app) { app.viewport.linked_centred_pivot } else { app.viewport.centred_pivot }
+}
+
 /// A middle-button double-click goes Home (or fits, or nothing: Preferences › Navigation). Only
 /// clicks count: a press that moves (a pan or orbit drag) or is held is not one, and the two
-/// clicks must both be the middle button's, close together in time and place.
-pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, inside: bool) {
+/// clicks must both be the middle button's, close together in time and place. Returns whether
+/// this frame's middle click was such a double-click's second.
+pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, inside: bool) -> bool {
     use egui::PointerButton::Middle;
     let (double, releases, middle, other, dragging) = ui.input(|i| {
         (
@@ -1924,13 +2018,14 @@ pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, inside: boo
     let go = double && inside && !other && (app.viewport.middle_clicked || releases >= 2);
     app.viewport.middle_clicked = if other || dragging || go { false } else { middle || app.viewport.middle_clicked };
     if !go {
-        return;
+        return false;
     }
     match crate::prefs::MiddleDoubleClick::of(app) {
         crate::prefs::MiddleDoubleClick::Home => app.animate_view("home"),
         crate::prefs::MiddleDoubleClick::Fit => app.animate_fit_all(),
         crate::prefs::MiddleDoubleClick::Off => {}
     }
+    true
 }
 
 /// Orbit by pixel deltas about the configured centre: the view's centre (default, see
@@ -2018,6 +2113,10 @@ fn orbit_mark(app: &SolveApp, pivot: Option<Vec3>) -> Option<Vec3> {
 /// function for the drag orbit and continuous orbit (which starts at the middle of the view), so both turn about
 /// the same point.
 fn orbit_pivot(app: &SolveApp, rect: Rect, kept: KeptPivot, at: Pos2) -> (Option<Vec3>, KeptPivot) {
+    // A CATIA middle click chose the point to turn about (#14589).
+    if let Some(p) = centred_pivot(app) {
+        return (Some(p), (Some(p), None));
+    }
     match app.preferences.orbit_around {
         OrbitAround::ViewCentre => {
             let (p, chosen_at) = kept_view_middle(app, rect, kept.1.map(|s| (kept.0, s)));
@@ -4958,6 +5057,237 @@ mod tests {
         let (a, b) = drag(&mut frame, &mut app, &mut at, vec2(0.0, 10.0));
         assert_eq!((a.yaw, a.pitch, a.distance), (b.yaw, b.pitch, b.distance), "Fusion's middle drag stays a pan");
         assert!((a.target - b.target).len2() > 1e-12);
+    }
+
+    /// #14589: with the CATIA preset, a middle drag pans, holding left or right too turns the view,
+    /// and letting that button go with the middle one still down zooms (up zooms in) until it is
+    /// pressed again. Letting the middle button go ends it: the next middle drag pans. A middle
+    /// click brings the point under the pointer to the middle of the view, and the next turn keeps
+    /// that point still on screen.
+    #[test]
+    fn catia_middle_drag_pans_turns_with_a_second_button_and_zooms_once_it_is_let_go() {
+        use egui::{Event, Modifiers, PointerButton, pos2, vec2};
+        let mut s = solidcraft_engine::Session::default();
+        s.execute("solid.box", &serde_json::json!({"length":40,"width":30,"height":20})).unwrap();
+        let mut app = crate::SolveApp::new(s, crate::Services::default());
+        crate::prefs::choose_nav_preset(&mut app.preferences, crate::prefs::nav_preset("catia"));
+        app.preferences.look_at_anim = false;
+        let ctx = egui::Context::default();
+        let view = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let mut time = 0.0;
+        let mut frame = |app: &mut crate::SolveApp, events: Vec<Event>| {
+            time += 1.0 / 60.0;
+            let raw = egui::RawInput { screen_rect: Some(view), time: Some(time), focused: true, events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let rect = ui.max_rect();
+                app.viewport.rect = Some(rect);
+                let resp = ui.interact(rect, ui.scope_id().with("model"), egui::Sense::click_and_drag());
+                super::handle(app, ui, rect, &resp, super::NavCaps::MODEL);
+            });
+            out.textures_delta.clear();
+        };
+        let button = |button, pressed, at| Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
+        fn drag(
+            frame: &mut impl FnMut(&mut crate::SolveApp, Vec<Event>),
+            app: &mut crate::SolveApp,
+            at: &mut egui::Pos2,
+            by: egui::Vec2,
+        ) -> (solidcraft_viewport::Camera, solidcraft_viewport::Camera) {
+            let before = app.cam;
+            for _ in 0..6 {
+                *at += by;
+                frame(app, vec![Event::PointerMoved(*at)]);
+            }
+            (before, app.cam)
+        }
+        let turned = |a: &solidcraft_viewport::Camera, b: &solidcraft_viewport::Camera| (a.yaw - b.yaw).abs() > 1e-4;
+        let mut at = pos2(300.0, 300.0);
+        frame(&mut app, vec![Event::PointerMoved(at)]);
+        frame(&mut app, vec![button(PointerButton::Middle, true, at)]);
+        let (a, b) = drag(&mut frame, &mut app, &mut at, vec2(12.0, 0.0));
+        assert!(!turned(&a, &b) && a.distance == b.distance && (a.target - b.target).len2() > 1e-12, "a middle drag pans");
+        // Middle + right held: a turn.
+        frame(&mut app, vec![button(PointerButton::Secondary, true, at)]);
+        let (a, b) = drag(&mut frame, &mut app, &mut at, vec2(12.0, 0.0));
+        assert!(turned(&a, &b), "middle + right turns the view");
+        // The right button let go, the middle one still down: a zoom, in when dragged up.
+        frame(&mut app, vec![button(PointerButton::Secondary, false, at)]);
+        let (a, b) = drag(&mut frame, &mut app, &mut at, vec2(0.0, -10.0));
+        assert!(!turned(&a, &b) && b.distance < a.distance, "letting the right button go zooms, dragging up zooms in: {a:?} {b:?}");
+        // Pressing a second button again turns again (the left one too), and letting it go zooms.
+        frame(&mut app, vec![button(PointerButton::Primary, true, at)]);
+        let (a, b) = drag(&mut frame, &mut app, &mut at, vec2(12.0, 0.0));
+        assert!(turned(&a, &b), "middle + left turns the view");
+        frame(&mut app, vec![button(PointerButton::Primary, false, at)]);
+        let (a, b) = drag(&mut frame, &mut app, &mut at, vec2(0.0, 10.0));
+        assert!(!turned(&a, &b) && b.distance > a.distance, "letting the left button go zooms, dragging down zooms out");
+        // A side tap pressed and let go within one frame is never seen held: it still changes gear to zoom.
+        frame(&mut app, vec![button(PointerButton::Middle, false, at)]);
+        frame(&mut app, vec![button(PointerButton::Middle, true, at)]);
+        let (a, b) = drag(&mut frame, &mut app, &mut at, vec2(12.0, 0.0));
+        assert!(!turned(&a, &b) && a.distance == b.distance, "a fresh middle drag pans");
+        frame(&mut app, vec![button(PointerButton::Secondary, true, at), button(PointerButton::Secondary, false, at)]);
+        let (a, b) = drag(&mut frame, &mut app, &mut at, vec2(0.0, -10.0));
+        assert!(!turned(&a, &b) && b.distance < a.distance, "a one-frame side tap switches the drag to zoom: {a:?} {b:?}");
+        // The middle button let go: the next middle drag pans again.
+        frame(&mut app, vec![button(PointerButton::Middle, false, at)]);
+        frame(&mut app, vec![button(PointerButton::Middle, true, at)]);
+        let (a, b) = drag(&mut frame, &mut app, &mut at, vec2(12.0, 0.0));
+        assert!(!turned(&a, &b) && a.distance == b.distance && (a.target - b.target).len2() > 1e-12, "a fresh middle drag pans");
+        frame(&mut app, vec![button(PointerButton::Middle, false, at)]);
+        assert_eq!(app.viewport.centred_pivot, None, "a middle drag is not a click");
+        // A drag that comes back to where it started is still a drag, not a click.
+        let start = at;
+        frame(&mut app, vec![button(PointerButton::Middle, true, at)]);
+        drag(&mut frame, &mut app, &mut at, vec2(12.0, 0.0));
+        drag(&mut frame, &mut app, &mut at, vec2(-12.0, 0.0));
+        assert_eq!(at, start);
+        frame(&mut app, vec![button(PointerButton::Middle, false, at)]);
+        assert_eq!(app.viewport.centred_pivot, None, "a middle drag back to its start is not a click");
+        // A press whose pointer jumps away on the frame it is let go is not a click either.
+        frame(&mut app, vec![button(PointerButton::Middle, true, at)]);
+        at += vec2(80.0, 40.0);
+        frame(&mut app, vec![Event::PointerMoved(at), button(PointerButton::Middle, false, at)]);
+        assert_eq!(app.viewport.centred_pivot, None, "a press that jumped away on its release is not a click");
+
+        // A middle click off the middle of a fresh view: that point comes to the middle of the
+        // view...
+        let mut s = solidcraft_engine::Session::default();
+        s.execute("solid.box", &serde_json::json!({"length":40,"width":30,"height":20})).unwrap();
+        let mut app = crate::SolveApp::new(s, crate::Services::default());
+        crate::prefs::choose_nav_preset(&mut app.preferences, crate::prefs::nav_preset("catia"));
+        app.preferences.look_at_anim = false;
+        let click = pos2(430.0, 320.0);
+        frame(&mut app, vec![Event::PointerMoved(click)]);
+        frame(&mut app, vec![button(PointerButton::Middle, true, click)]);
+        frame(&mut app, vec![button(PointerButton::Middle, false, click)]);
+        let pivot = app.viewport.centred_pivot.expect("a middle click centres the view on a point");
+        let middle = super::projection(&app, view).to_screen(pivot).expect("the centred point is in view");
+        assert!(middle.distance(view.center()) < 1.0, "the clicked point is now in the middle of the view: {middle:?}");
+        // ...and a turn (middle + right) keeps it there, instead of turning about the box's middle.
+        let mut at = pos2(200.0, 200.0);
+        frame(&mut app, vec![Event::PointerMoved(at)]);
+        frame(&mut app, vec![button(PointerButton::Middle, true, at)]);
+        frame(&mut app, vec![button(PointerButton::Secondary, true, at)]);
+        let (a, b) = drag(&mut frame, &mut app, &mut at, vec2(20.0, 8.0));
+        assert!(turned(&a, &b));
+        let still = super::projection(&app, view).to_screen(pivot).expect("the centred point is in view");
+        assert!(still.distance(middle) < 1.0, "the turn keeps the centred point still: {middle:?} -> {still:?}");
+        frame(&mut app, vec![button(PointerButton::Secondary, false, at), button(PointerButton::Middle, false, at)]);
+        assert_eq!(app.viewport.centred_pivot, Some(pivot), "a chord press is not a click: the centre stays");
+        // A view change lets the centre go.
+        app.animate_fit_all();
+        assert_eq!(app.viewport.centred_pivot, None, "Fit lets go of the centre");
+        // A left click just before a middle click makes no double-click of the two: the middle
+        // click still centres...
+        for _ in 0..40 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![button(PointerButton::Primary, true, click)]);
+        frame(&mut app, vec![button(PointerButton::Primary, false, click)]);
+        frame(&mut app, vec![button(PointerButton::Middle, true, click)]);
+        frame(&mut app, vec![button(PointerButton::Middle, false, click)]);
+        assert!(app.viewport.centred_pivot.is_some(), "a left click then a middle click centres");
+        // ...and the immediate Fit lets the centre go too, not only the animated one.
+        app.fit_view();
+        assert_eq!(app.viewport.centred_pivot, None, "an immediate Fit lets go of the centre");
+    }
+
+    /// CATIA (#14589): a side button pressed under the held middle one is the turn's or the zoom's,
+    /// so its release neither picks nor opens the context menu, even when the middle button comes
+    /// up first. NX keeps its own handling of a left click under the middle button.
+    #[test]
+    fn catia_chord_buttons_click_nothing_whichever_button_comes_up_first() {
+        use egui::{Event, Modifiers, PointerButton::*};
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.settle();
+        let [x, y] = h.at(&json!({"world": [20, 15, 20]})).unwrap();
+        let at = egui::pos2(x as f32, y as f32);
+        let press = |h: &mut crate::scenario::Harness, button, pressed| {
+            h.app.synthetic.push(Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE });
+            h.frames(2);
+        };
+        h.app.synthetic.push(Event::PointerMoved(at));
+        h.frames(40);
+        // Both orders of letting go: the side button first, then the middle one first.
+        for preset in ["catia", "nx"] {
+            crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset(preset));
+            for middle_first in [false, true] {
+                h.app.session.selection.clear();
+                press(&mut h, Middle, true);
+                press(&mut h, Primary, true);
+                let order = if middle_first { [Middle, Primary] } else { [Primary, Middle] };
+                for button in order {
+                    press(&mut h, button, false);
+                }
+                h.frames(40);
+                let picked = !h.app.session.selection.is_empty();
+                if preset == "catia" {
+                    assert!(!picked, "CATIA, middle let go first {middle_first}: the left button of a chord picks nothing");
+                } else {
+                    // NX's chords don't change gear: its clicks go through main's own handling.
+                    assert!(!h.app.viewport.left_chord_press, "NX, middle let go first {middle_first}: CATIA's rule stays out");
+                }
+            }
+        }
+        crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+        for middle_first in [false, true] {
+            h.app.viewport.context_menu = None;
+            press(&mut h, Middle, true);
+            press(&mut h, Secondary, true);
+            let order = if middle_first { [Middle, Secondary] } else { [Secondary, Middle] };
+            for button in order {
+                press(&mut h, button, false);
+            }
+            h.frames(40);
+            assert!(h.app.viewport.context_menu.is_none(), "CATIA, middle let go first {middle_first}: a chord's right button opens no menu");
+        }
+        // Plain clicks still pick and open the menu.
+        h.app.session.selection.clear();
+        press(&mut h, Primary, true);
+        press(&mut h, Primary, false);
+        h.frames(40);
+        assert!(!h.app.session.selection.is_empty(), "a plain left click picks the face");
+        press(&mut h, Secondary, true);
+        press(&mut h, Secondary, false);
+        assert!(h.app.viewport.context_menu.is_some(), "a plain right click opens the menu");
+    }
+
+    /// CATIA (#14589): each view keeps its own middle-click centre, unless the views' orientations
+    /// are linked: then they turn together, about the one point.
+    #[test]
+    fn catia_centre_is_each_views_own_unless_their_turns_are_linked() {
+        use crate::navigation::{centred_pivot, set_centred_pivot};
+        use solidcraft_kernel::api::Vec3;
+        use solidcraft_views::CameraLinkMode;
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        crate::prefs::choose_nav_preset(&mut app.preferences, crate::prefs::nav_preset("catia"));
+        app.preferences.look_at_anim = false;
+        app.run("tab.view.layout", serde_json::json!({"layout":"side_by_side"})).unwrap();
+        let shown = app.docs.views.active().id;
+        let other = app.docs.views.ids().find(|id| *id != shown).expect("two views side by side");
+        let p = Vec3::new(10.0, 0.0, 0.0);
+        set_centred_pivot(&mut app, Some(p));
+        assert_eq!(centred_pivot(&app), Some(p));
+        crate::documents::with_view_look(&mut app, other, |app| {
+            assert_eq!(centred_pivot(app), None, "an unlinked view keeps its own centre");
+        });
+        assert_eq!(centred_pivot(&app), Some(p), "the shown view's centre comes back with it");
+        for link in [CameraLinkMode::Orientation, CameraLinkMode::Both] {
+            app.docs.views.set_camera_link(link);
+            let q = Vec3::new(0.0, 5.0, 0.0);
+            crate::documents::with_view_look(&mut app, other, |app| set_centred_pivot(app, Some(q)));
+            assert_eq!(centred_pivot(&app), Some(q), "{link:?}: linked views share the centre");
+            crate::documents::with_view_look(&mut app, other, |app| app.fit_view());
+            assert_eq!(centred_pivot(&app), None, "{link:?}: a Fit in one linked view lets it go for all");
+        }
+        app.docs.views.set_camera_link(CameraLinkMode::Zoom);
+        let r = Vec3::new(0.0, 0.0, 7.0);
+        crate::documents::with_view_look(&mut app, other, |app| set_centred_pivot(app, Some(r)));
+        assert_eq!(centred_pivot(&app), Some(p), "views that share only their zoom keep their own centres");
     }
 
     /// An orbit drag that reaches the edge of the view keeps turning round the model: the cursor
