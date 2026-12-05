@@ -1,6 +1,8 @@
 //! ImageHost qualification of the native final tiled job; not the Opus scene.
 use solidcraft_geom::{Mesh, MeshGeom};
-use solidcraft_gpu::wavefront::{self, FilmPlan, render_linear_scanlines};
+use solidcraft_gpu::wavefront::{
+    self, FilmPlan, render_linear_scanlines, render_tiled_linear_scanlines,
+};
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     ProductMesh, ProductScene,
@@ -72,20 +74,26 @@ fn master(
     req: &ImageRequest,
     opt: JobOptions,
     plan: FilmPlan,
+    raw_only: bool,
 ) -> Result<(), Box<dyn Error>> {
     let temporary = out.with_extension("incomplete");
+    // Reserve ownership before cleanup so an unrelated incomplete file
+    // left by another run is never deleted on create_new failure.
+    let file = File::options()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)?;
     let started = Instant::now();
     let result = (|| {
-        let file = File::options()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
         let cancel = CancelToken::default();
         let mut writer =
             ExrScanlineWriter::new(BufWriter::new(file), req.width, req.height, cancel.clone())?;
-        render_linear_scanlines(scene, req, opt, plan, &cancel, |i, p| {
-            writer.write_row(i, p)
-        })?;
+        let row = |i, p: &[[f32; 4]]| writer.write_row(i, p);
+        if raw_only {
+            render_tiled_linear_scanlines(scene, req, opt, plan, &cancel, row)?;
+        } else {
+            render_linear_scanlines(scene, req, opt, plan, &cancel, row)?;
+        }
         writer.finish()?.get_ref().sync_all()?;
         fs::hard_link(&temporary, out)?;
         Ok::<(), Box<dyn Error>>(())
@@ -139,12 +147,30 @@ fn hosted(
 }
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().collect();
-    if !(args.len() == 2 || args.len() == 3 && args[2] == "uhd") {
-        return Err("usage: penumbra_tiled_image_host OUT_DIR [uhd]".into());
+    if !(args.len() == 2 || args.len() == 3 && (args[2] == "uhd" || args[2] == "raw-8k")) {
+        return Err("usage: penumbra_tiled_image_host OUT_DIR [uhd|raw-8k]".into());
     }
     let out = Path::new(&args[1]);
     fs::create_dir(out)?;
     let geometry = scene();
+    if args.get(2).is_some_and(|v| v == "raw-8k") {
+        let r = request(7680, 4320);
+        let options = JobOptions {
+            samples: 1,
+            max_depth: 1,
+            linear_exr: true,
+            supersampling: 2,
+            ..Default::default()
+        };
+        return master(
+            &out.join("raw-8k-2x.exr"),
+            &geometry,
+            &r,
+            options,
+            FilmPlan::new(r.width, r.height, 2)?,
+            true,
+        );
+    }
     let tiled = wavefront::tiled_final_host()?;
     let standard = wavefront::host()?;
     let mut opt = JobOptions {
@@ -177,8 +203,58 @@ fn main() -> Result<(), Box<dyn Error>> {
         &r,
         opt,
         FilmPlan::with_tile(r.width, r.height, 2, [37, 31])?,
+        false,
     )?;
-    assert!(fs::read(independent)? == fs::read(out.join("tiled-2x.exr"))?);
+    let linear = fs::read(out.join("tiled-2x.exr"))?;
+    assert_eq!(fs::read(independent)?, linear);
+    let raw = out.join("raw-tiled-2x.exr");
+    let plan = FilmPlan::with_tile(r.width, r.height, 2, [37, 31])?;
+    master(&raw, &geometry, &r, opt, plan, true)?;
+    assert_eq!(fs::read(&raw)?, linear);
+    let occupied = out.join("reserved.exr");
+    fs::write(
+        occupied.with_extension("incomplete"),
+        b"owned by another run",
+    )?;
+    assert!(master(&occupied, &geometry, &r, opt, plan, true).is_err());
+    assert_eq!(
+        fs::read(occupied.with_extension("incomplete"))?,
+        b"owned by another run"
+    );
+    assert!(!occupied.exists());
+    let cancel = CancelToken::default();
+    let mut rows = 0;
+    let stopped = render_tiled_linear_scanlines(
+        &geometry,
+        &r,
+        opt,
+        FilmPlan::with_tile(r.width, r.height, 2, [37, 31])?,
+        &cancel,
+        |_, _| {
+            rows += 1;
+            cancel.cancel();
+            Ok(())
+        },
+    );
+    assert!(stopped.is_err() && rows == 1);
+    let mut filtered = opt;
+    filtered.denoise = true;
+    let mut accessed = false;
+    assert!(
+        render_tiled_linear_scanlines(
+            &geometry,
+            &r,
+            filtered,
+            FilmPlan::new(r.width, r.height, 2)?,
+            &CancelToken::default(),
+            |_, _| {
+                accessed = true;
+                Ok(())
+            }
+        )
+        .is_err()
+    );
+    assert!(!accessed);
     let mut invalid = opt;
     invalid.supersampling = 3;
     assert!(

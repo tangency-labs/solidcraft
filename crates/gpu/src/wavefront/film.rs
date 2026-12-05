@@ -64,8 +64,36 @@ impl FilmPlan {
 pub fn render_linear_scanlines(
     scene: &ProductScene,
     request: &ImageRequest,
+    options: JobOptions,
+    plan: FilmPlan,
+    cancel: &CancelToken,
+    row: impl FnMut(u32, &[[f32; 4]]) -> Result<()>,
+) -> Result<()> {
+    render_scanlines(scene, request, options, plan, Workload::Standard, cancel, row)
+}
+
+/// Advanced native Tiled Final raw-only streaming. The caller owns an
+/// unpublished sink and must discard it if an error or cancellation occurs.
+/// No full-frame RGBA, PNG or EXR vector is retained by this producer. The
+/// ordinary ImageHost, GPU binding limits and optical validation are unchanged.
+#[doc(hidden)]
+pub fn render_tiled_linear_scanlines(
+    scene: &ProductScene,
+    request: &ImageRequest,
+    options: JobOptions,
+    plan: FilmPlan,
+    cancel: &CancelToken,
+    row: impl FnMut(u32, &[[f32; 4]]) -> Result<()>,
+) -> Result<()> {
+    render_scanlines(scene, request, options, plan, Workload::TiledFinal, cancel, row)
+}
+
+fn render_scanlines(
+    scene: &ProductScene,
+    request: &ImageRequest,
     mut options: JobOptions,
     plan: FilmPlan,
+    workload: Workload,
     cancel: &CancelToken,
     mut row: impl FnMut(u32, &[[f32; 4]]) -> Result<()>,
 ) -> Result<()> {
@@ -82,11 +110,15 @@ pub fn render_linear_scanlines(
     tile_request.width = tw;
     tile_request.height = th;
     check_request(&tile_request, options)?;
-    let gpu = Arc::new(Device::open_normal().map_err(device_error)?);
+    let gpu = Arc::new(if workload == Workload::TiledFinal {
+        Device::open_tiled_final()
+    } else {
+        Device::open_normal()
+    }.map_err(device_error)?);
     let executor = Executor {
-        gpu: gpu.clone(),
+        gpu,
         caustic: None,
-        workload: Workload::Standard,
+        workload,
         brush: Vec::new(),
         layout: None,
     };
@@ -97,6 +129,7 @@ pub fn render_linear_scanlines(
         &tile_request,
         options,
         plan,
+        workload == Workload::TiledFinal,
         cancel,
     )?;
     let [fw, fh] = plan.sampled_size();
@@ -168,9 +201,19 @@ fn prepare_trace_inputs(
     tile_request: &ImageRequest,
     options: JobOptions,
     plan: FilmPlan,
+    raw_only: bool,
     cancel: &CancelToken,
 ) -> Result<FilmTraceInputs> {
     let limits = executor.admit(scene, tile_request, options)?;
+    if raw_only {
+        // Keep the conservative base tile's encoded allowance. Only a
+        // reusable scanline band and encoder row are added; no full film.
+        let extra = plan.scanline_band_bytes() + u64::from(request.width) * 16 + 4096;
+        if limits.estimated_total_bytes > TILED_WORK_LIMIT.saturating_sub(extra) {
+            return Err(JobError::new(ErrorCode::LimitExceeded,
+                "Penumbra raw tiled stream exceeds its working memory envelope"));
+        }
+    }
     if let Some(maps) = request.textures.as_deref() {
         textured::certify_dielectric_metallic(maps, scene, cancel)?;
     }
@@ -229,6 +272,7 @@ fn prepare_run(
     tile_request: &ImageRequest,
     options: JobOptions,
     plan: FilmPlan,
+    raw_only: bool,
     cancel: &CancelToken,
 ) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
     let [tw, th] = plan.sampled_tile_size();
@@ -248,6 +292,7 @@ fn prepare_run(
         tile_request,
         options,
         plan,
+        raw_only,
         cancel,
     )?;
     let textures = request
@@ -395,7 +440,7 @@ impl ImageExecutor for TiledExecutor {
         self.admit(scene, request, options)?;
         // Exercise the same CPU preparation with the reserved work lease.
         // GPU texture resources and pipeline setup remain execution-only.
-        prepare_trace_inputs(&self.base, scene, request, &tile, options, plan, cancel)?;
+        prepare_trace_inputs(&self.base, scene, request, &tile, options, plan, false, cancel)?;
         cancel.check()
     }
     fn begin(
@@ -414,6 +459,7 @@ impl ImageExecutor for TiledExecutor {
             &tile,
             local_options,
             plan,
+            false,
             &cancel,
         )?;
         drop(scene);

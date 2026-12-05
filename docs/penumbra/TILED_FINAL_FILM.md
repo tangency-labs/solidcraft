@@ -157,3 +157,28 @@ Compared with the preceding native build, eight matched raw EXR controls
 per backend retained alpha exactly; worst linear RGB RMSE was under
 0.00000000010 and peak channel change under 0.00000003. The 50-body
 dispersed and body-order checks still passed on Radeon and software Vulkan.
+
+## Explicit raw-only tiled scanlines
+
+`render_tiled_linear_scanlines` applies the normal Tiled Final optical,
+geometry, device-binding and tile admission rules, then additionally
+accounts for one shared scanline band and encoder row. It does not keep
+full-frame RGBA, PNG or EXR allocations. The caller must keep its sink
+unpublished, discard it on errors or cancellation, and publish only
+after finishing the EXR. The qualification example opens a new staging
+file, syncs the complete output and links it without overwriting an
+existing destination. An unrelated staging file survives a failed
+exclusive open. This path is not a desktop executor or a resumable job.
+
+The 287 × 151 fixture at true 2x traced arbitrary 37 × 31 tiles and
+wrote an EXR bit-identical to the ordinary hosted tiled frame on Radeon
+and software Vulkan. Cancelling after the first row produced no
+complete master, and requesting the unsupported denoiser reached no row
+callback. The separate `penumbra_tiled_image_host OUT_DIR raw-8k`
+synthetic opaque fixture used RX 9070 XT to stream 7680 × 4320 at true
+2x (15,360 × 8,640 traced, 1,020 tiles, one sample, 11.045 s). The
+530,911,347-byte raw EXR passed an independent, bounded scan of all 4,320
+rows, including offsets, coverage, non-finite radiance and zero-alpha
+color leakage. This qualifies the file path on simple geometry only.
+Dense-scene bindings, layered optics, denoise and Opus 8K are still
+independent gates; do not broaden them on the strength of this result.
