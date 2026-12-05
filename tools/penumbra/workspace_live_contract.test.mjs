@@ -226,3 +226,49 @@ test('older retry or terminal snapshot cannot undo exact work ownership', () => 
   assert(!w.workReleased(b.key,job,true));
   assert(!w.preparationReady);
 });
+
+test('valid start job plus malformed metadata keeps the slot leased and cancels exactly once',()=>{
+  for (const patch of [{scene_generation:undefined},{progress:undefined},{progress:{phase:'unknown'}}]) {
+    const w=new LiveWorkspace({idleMs:0});
+    w.open(0,proposal(23));
+    const a=w.advance(0), job={session:3,serial:8,generation:0};
+    const s={job,scene_generation:23,progress:{phase:'queued'}};
+    assert(w.startNative(a.key,{...s,...patch}));
+    assert(!w.ended(a.key,undefined));
+    assert(!w.statusNative(a.key,{...s,progress:{phase:'running'},preview:{
+      frame_sequence:1,samples_per_pixel:3,frame:{job,scene_generation:23,executor:'penumbra'}
+    }},'blocked'));
+    edit(w,1,24,['camera']);
+    assert.deepEqual(w.advance(1),{action:'cancelPreview',key:a.key,job});
+    assert.equal(w.advance(1),null);
+    assert(!w.preparationReady);
+    assert(w.workReleased(a.key,job,true));
+    assert.equal(w.advance(1).key.generation,24);
+  }
+});
+
+test('native frames cannot bypass status provenance through the legacy acceptance method',()=>{
+  const w=new LiveWorkspace({idleMs:0});
+  w.open(0,proposal(23));
+  const a=w.advance(0), job={session:3,serial:8,generation:0};
+  const s={job,scene_generation:23,progress:{phase:'completed'}};
+  assert(w.startNative(a.key,s));
+  assert(!w.accept({key:a.key,job,sample:10,film:'unverified'}));
+  assert.equal(w.presentationFrame(),null);
+  assert(!w.preparationReady);
+  assert(w.workReleased(a.key,job,true));
+});
+
+test('RPC start quality drift retains the native lease without publishing an otherwise matching frame',()=>{
+  const w=new LiveWorkspace({idleMs:0});
+  w.open(0,proposal(23));
+  const a=w.advance(0), job={session:3,serial:8,generation:0};
+  const start={job,scene_generation:23,progress:{phase:'queued'}};
+  assert(w.startRpc(a.key,{start,stale:true}));
+  assert(!w.statusNative(a.key,{...start,progress:{phase:'running'},preview:{
+    frame_sequence:1,samples_per_pixel:3,frame:{job,scene_generation:23,executor:'penumbra'}
+  }},'blocked'));
+  assert.deepEqual(w.advance(0),{action:'cancelPreview',key:a.key,job});
+  assert(!w.preparationReady);
+  assert(w.workReleased(a.key,job,true));
+});

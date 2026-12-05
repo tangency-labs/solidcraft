@@ -163,11 +163,20 @@ export class LiveWorkspace {
 
   // Real engine wire adapter. JobId.generation does not mean scene_generation.
   // An unexpected scene capture still owns a native job which we must cancel.
-  startNative(key, status) {
-    if (!nativeId(status?.job) || !integer(status.scene_generation) ||
-        !PHASE.has(status.progress?.phase) || !this.started(key,status.job)) return false;
-    this.#active.captureMismatch = status.scene_generation !== key.generation;
-    if (TERMINAL.has(status.progress.phase)) this.#active.terminal = true;
+  startRpc(key, receipt) {
+    // WorkspaceRpc inspects the exact executor/profile, dimensions and quality
+    // requested. A changed-but-accepted job still owns the native lease.
+    return this.startNative(key, receipt?.start, {discard:receipt?.stale!==false});
+  }
+
+  startNative(key, status, {discard=false} = {}) {
+    if (!nativeId(status?.job) || !this.started(key,status.job)) return false;
+    // Register the exact native lease even when the response is unpublishable.
+    // A valid job with incomplete metadata is not a refused submission.
+    const phase=status.progress?.phase;
+    this.#active.captureMismatch = discard || status.scene_generation !== key.generation || !PHASE.has(phase);
+    if (phase === 'cancelling') this.#active.cancelling = true;
+    if (TERMINAL.has(phase)) this.#active.terminal = true;
     return true;
   }
 
@@ -183,7 +192,7 @@ export class LiveWorkspace {
     const ok = (phase === 'running' || phase === 'encoding' || phase === 'completed') &&
       integer(preview?.frame_sequence) && preview.frame_sequence > a.sequence &&
       frame?.scene_generation===key.generation && sameJob(frame.job,a.job) &&
-      frame.executor===EXECUTOR && this.accept({key,job:status.job,sample:preview.samples_per_pixel,film});
+      frame.executor===EXECUTOR && this.#accept({key,job:status.job,sample:preview.samples_per_pixel,film});
     if (ok) a.sequence = preview.frame_sequence;
     // Publication is terminal before all native work may have been released.
     if (TERMINAL.has(phase)) a.terminal = true;
@@ -195,9 +204,15 @@ export class LiveWorkspace {
       presentation:this.#presentation, stale:this.#display.key.revision!==this.#revision};
   }
 
-  accept({key, job, sample, film}) {
+  accept(frame) {
+    // Native publication must prove the captured generation, executor and
+    // monotone frame sequence via statusNative; this is the legacy adapter.
+    return !nativeId(frame?.job) && this.#accept(frame);
+  }
+
+  #accept({key, job, sample, film}) {
     const a = this.#active;
-    if (!this.#enabled || !this.#matches(key) || a.job === undefined || !sameJob(a.job,job) || a.cancelling || a.captureMismatch ||
+    if (!this.#enabled || !this.#matches(key) || a.job === undefined || !sameJob(a.job,job) || a.cancelling || a.captureMismatch || a.terminal ||
         key.session!==this.#session || key.revision!==this.#revision ||
         !integer(sample) || sample <= a.sample || film == null) return false;
     a.sample = sample;

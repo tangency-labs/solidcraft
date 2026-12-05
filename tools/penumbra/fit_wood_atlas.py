@@ -1,6 +1,7 @@
 """Fit one portable wood import to a smaller explicit texture footprint."""
 import argparse
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import numpy as np
@@ -15,9 +16,14 @@ def fit(request_path, output, size):
     prepared=[]
     for role in ROLES:
         original=p["maps"][role]; path=Path(original["path"])
-        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=original["expected_sha256"]:
+        try:
+            encoded = path.read_bytes()
+        except (FileNotFoundError, IsADirectoryError) as exc:
+            raise ValueError(f"{role}: source bytes differ from the import") from exc
+        if hashlib.sha256(encoded).hexdigest() != original["expected_sha256"]:
             raise ValueError(f"{role}: source bytes differ from the import")
-        with Image.open(path) as im:
+        # Decode the exact verified byte snapshot, not another open of the path.
+        with Image.open(BytesIO(encoded)) as im:
             if min(im.size)<size:raise ValueError("atlas fitting must not increase texture resolution")
             mode="L" if role=="roughness_linear" else "RGB"
             a=np.asarray(im.convert(mode)).astype("float32")/255
@@ -27,7 +33,17 @@ def fit(request_path, output, size):
         if a.ndim==3:a=np.stack([resize(a[...,i]) for i in range(3)],axis=2)
         else:a=resize(a)
         if role=="base_color_srgb":a=np.where(a<=.0031308,12.92*a,1.055*np.maximum(a,0)**(1/2.4)-.055)
-        if role=="normal_opengl":a=(a/np.maximum(np.linalg.norm(a,axis=2,keepdims=True),1e-8)+1)/2
+        if role == "normal_opengl":
+            length = np.linalg.norm(a, axis=2, keepdims=True)
+            # Errors up to 1/255 per component arise from input quantization.
+            # Below that vector error bound there is no reliable direction.
+            # Use canonical flat OpenGL tangent-space normal, not random slope
+            # or encoded zero ([128,128,128]).
+            reliable = length > np.sqrt(3) / 255
+            normal = np.empty_like(a)
+            normal[...] = (0, 0, 1)
+            np.divide(a, length, out=normal, where=reliable)
+            a = (normal + 1) / 2
         prepared.append((role,np.uint8(np.rint(np.clip(a,0,1)*255))))
     output=output.resolve()
     output.mkdir()

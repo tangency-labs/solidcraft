@@ -149,9 +149,9 @@ pub(super) fn clearance_if_close(
         .then_some(clearance)
 }
 
-// A proved shared support and an interpenetrating pair are both refused
-// by this executor, but require different fixes. Examine only the first
-// rejected glass/opaque pair and preserve the ordinary fast path.
+// Diagnose the first rejected glass/opaque pair only. A shared support in
+// packed traversal geometry does not distinguish an authored bond from a
+// smaller-than-resolution gap or penetration. Never replace the refusal.
 fn describe_rejected_pair(
     error: JobError,
     shell: &[Triangle],
@@ -162,14 +162,17 @@ fn describe_rejected_pair(
         return error;
     }
     match super::bonded_support::certify_bonded_support(shell, opaque, cancel) {
-        Ok(bond) => scene_error(format!(
-            concat!(
-                "Penumbra certified a shared support face ({} glass primitives), ",
-                "but native single-interface material transport is not enabled; ",
-                "do not separate the pieces to work around the certified bond",
+        Ok(bond) => JobError {
+            message: format!(
+                concat!(
+                    "{}; shared support in packed traversal geometry ({} glass primitives); ",
+                    "authored contact is not certified and single-interface transport is not enabled",
+                ),
+                error.message,
+                bond.bonded_glass_primitive_count()
             ),
-            bond.bonded_glass_primitive_count()
-        )),
+            code: error.code,
+        },
         Err(refusal) if refusal.code != ErrorCode::InvalidScene => refusal,
         // A failed certificate is not proof of overlap or of disjointness.
         Err(_) => error,
@@ -297,7 +300,9 @@ mod tests {
             let actual = describe_rejected_pair(unchanged.clone(), &shell, &block, &c);
             assert_eq!(actual.code, ErrorCode::InvalidScene);
             if witnesses {
-                assert!(actual.message.contains("certified a shared support face"));
+                assert!(actual.message.starts_with("original refusal;"));
+                assert!(actual.message.contains("shared support in packed traversal geometry"));
+                assert!(actual.message.contains("authored contact is not certified"));
             } else {
                 assert_eq!(actual, unchanged);
             }

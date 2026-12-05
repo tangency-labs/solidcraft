@@ -12,6 +12,11 @@ benchmark, a backend migration, or a scheduler enabled in the application.
   awaiting cancellation. While the slot is busy, the scheduler keeps only
   the newest desired shot and a union of unapplied invalidations. Once a
   start responds, a superseded job can be cancelled by its actual job ID.
+  The live adapter registers the exact native lease even when a start returns
+  bad metadata, or the RPC marks it stale because the options changed.
+  Consume the complete RPC start receipt rather than dropping its stale bit;
+  the affected job is cancellation-only and cannot publish via the legacy
+  frame path.
   A cancel request or terminal status does not free the native slot. Only
   the exact JobHandle's independent `work_released()` signal may do so.
   That signal is not serialized by `render.status`. `preparationReady`
@@ -35,7 +40,7 @@ benchmark, a backend migration, or a scheduler enabled in the application.
   `penumbra`; legacy parsing belongs at the native request boundary. No
   additional desktop command names are implied by this reference.
 
-Run the 13 deterministic lifecycle and preset tests:
+Run the deterministic lifecycle and preset tests:
 
 ```sh
 node --test tools/penumbra/workspace_live_contract.test.mjs

@@ -6,6 +6,37 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## 16:17 UTC review: ten implementation lanes
+
+The completed 4K Radeon still remains a separate visual CAD benchmark.
+There is no new full-fidelity Opus V still or movie in this round.
+"Fixed" below refers to the specified code path, not product acceptance.
+
+| Priority | Checked and improved in this round | Still open |
+| --- | --- | --- |
+| 1. Optical boundaries and finite transport | **Fixed diagnostic.** Exact source boxes with a gap or penetration can quantize to the same packed face. Preserve the native refusal reason; label any added shared-support witness as packed-only. Original runtime library built; isolated native-module tests passed, including fail-closed classification and cancellation. The receiver receipt remains CPU-only. | Immutable source pair identity through production transport, ordinary trace/shade previous-owner handling, then all nine historically failing regions and concurrent support/caustic controls. The authored overlap is not resolved. |
+| 2. Capacity and CAD reuse | **Started.** Five CPU lease tests cover 10,000 repeated occurrences, concurrent admission, rollback on budget failure and retention until the least-recently completed generation releases its lease. Current native cache retains one small layout (at most 8,192 triangles); jobs still repack and the trace still uses monolithic buffers. | Device cache, upload/build ownership and completion fences; native sharded traversal with global nearest hit; real host/device byte high-water and resumable 8K film. |
+| 3. Finite-light sampling | **Fixed CPU reference.** Recover relative light power after product underflow rather than quietly allocating equal tickets. Exact 24-bit partition and unbiased fixed estimator tests passed; the fixed visible-dominant fixture uses less than 20% of uniform variance. No production chooser swap. | Integrate in an opt-in shader path using the same RNG draw and actual proposal and conditional PDFs; measure matched native convergence and time. |
+| 4. CAD materials | **Fixed atlas preparation.** Decode the bytes already verified and use a flat tangent-space normal when quantized normals cancel. Three existing licensed oak maps revalidated at 480 × 480. Source audit confirms aging updates a different metallic value than the authored layered branch consumes. | Unify authored surface evaluation after projection and weathering before expanding layered admission; verify multi-surface GI and editable PBR materials, wood grain and maps in desktop. |
+| 5. HDRI and ordered aging | **Rechecked.** Archived native diffuse HDRI controls and backdrop tests pass; the shader's direct environment importance sampling is diffuse-only, and glossy/layered evaluation still relies on BSDF escape. | Correct proposal/MIS for glossy and layered lobes, then licensed presets, independent backdrop, color and aging cold-reopen parity. |
+| 6. Denoising and color | **Fixed temporal audit.** Preflight all frame identities before decoding EXR; disallow cross-frame raw/derivative/reference reuse by path or digest while allowing within-role static repeats. Different bytes alone still do not establish independently sampled references. | Independent high-sample references, exact EXRs and silhouettes on genuinely animated clips and qualification before accepting a derivative. |
+| 7. Animation Workspace | **Fixed headless contract.** The adapter refuses to combine arbitrary moving occurrences and an exploded view when one native pose read cannot produce both; camera/light channels remain admissible. | Desktop timeline and general authoring, composable occurrence and exploded poses, same actual native camera/light/CAD submission. |
+| 8. Render Workspace and migration | **Fixed lease/provenance checks.** Keep and cancel the real native job when its first response is incomplete or quality differs; reject native preview frame data without matching status provenance. | Wire real Quick/Final and installed adapters; exercise presets, stable advanced settings, fallback and old-project rollback in the desktop. |
+| 9. Opus V and delivery | **Rechecked.** The archived 1,440-frame plan has only 504 camera/light-only requests; 936 still need occurrence staging. The existing storyboard gates run, with one native case skipped. The original Opus IV and private evidence are untouched. | Actual short native 4K clip using authored camera, lights and joints; qualify complete raw masters, motion/denoise and full-fidelity stills before the one-minute 4K film. |
+| 10. Review stack | **Fixed repeatability.** New read-only checker verifies the exact 12 open draft heads, links and parent branch metadata against the documented graph. Local Git confirms parent ancestry for all 11 stacked edges; at capture the root's mergeability was UNKNOWN, other 11 CLEAN. | Fresh build/CI on actual composed base, real review, then staged migration. No default, viewport, release, queue or merge changes. |
+
+The focused verification run completed **406 checks, with two skips**:
+61 Node, 214 boundary Python, 40 Opus Python, 55 quality Python and 36
+isolated or standalone Rust tests. The GPU library compiled against the
+pinned qualification dependencies. This is not whole-crate GPU unit CI
+(the isolated dependency set has no full crate dev dependencies), a
+new Radeon render or a full repository CI result.
+
+A sensible next integration gate is source-to-packed contact identity and
+real ownership through trace/shade, using independent fixtures and a
+native short-sequence acceptance. Do not remove refusals or start the
+full film merely because the fixture or supporting tests are green.
+
 ## 16:02 UTC review: ten implementation lanes
 
 The delivered Radeon still is a real 3840 × 2160, 128-sample

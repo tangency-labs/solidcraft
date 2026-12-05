@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import sys
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -53,6 +54,35 @@ class AtlasContract(unittest.TestCase):
             self.assertEqual(self.sha(target),updated["expected_sha256"])
             orig=self.plan["maps"][role]
             self.assertEqual(self.sha(Path(orig["path"])),orig["expected_sha256"])
+
+    def test_cancelling_quantized_normals_fall_back_to_flat(self):
+        normal = self.plan["maps"]["normal_opengl"]
+        path = Path(normal["path"])
+        opposing = np.empty((128,128,3), dtype=np.uint8)
+        opposing[:, ::2] = (255, 128, 128)
+        opposing[:, 1::2] = (0, 128, 127)
+        Image.fromarray(opposing).save(path)
+        normal["expected_sha256"] = self.sha(path)
+        self.source.write_text(json.dumps(self.plan))
+        fit(self.source, self.out, 64)
+        with Image.open(self.out/"normal_opengl.png") as im:
+            np.testing.assert_array_equal(np.asarray(im), np.broadcast_to([128,128,255], (64,64,3)))
+
+    def test_hashed_source_snapshot_is_exactly_what_is_decoded(self):
+        roughness = Path(self.plan["maps"]["roughness_linear"]["path"])
+        read_bytes = Path.read_bytes
+
+        def replace_after_read(path):
+            original = read_bytes(path)
+            if path == roughness:
+                # Swap in a different valid file between hash and decode.
+                Image.new("L", (128,128), 5).save(path)
+            return original
+
+        with patch.object(Path, "read_bytes", replace_after_read):
+            fit(self.source, self.out, 64)
+        with Image.open(self.out/"roughness_linear.png") as im:
+            np.testing.assert_array_equal(np.asarray(im), np.full((64,64),128))
 
     def test_tampered_asset_refused_without_output(self):
         path=Path(self.plan["maps"]["roughness_linear"]["path"])

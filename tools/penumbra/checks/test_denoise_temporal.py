@@ -147,6 +147,34 @@ class TemporalTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     gate(m)
 
+    def test_cross_frame_cross_role_capture_reuse_refused_before_decode(self):
+        for kind in ("same_path", "copied", "different_pin"):
+            with self.subTest(kind=kind):
+                m = self.sequence("preserved")
+                manifest = json.loads(m.read_text())
+                frames = manifest["frames"]
+                source = frames[0]["derivative"].copy()
+                if kind == "copied":
+                    duplicate = self.root / "copied-derivative.exr"
+                    duplicate.write_bytes((self.root / source["path"]).read_bytes())
+                    source["path"] = duplicate.name
+                if kind == "different_pin":
+                    source["sha256"] = "0" * 64
+                frames[-1]["reference"] = source
+                m.write_text(json.dumps(manifest))
+                (self.root / frames[0]["raw"]["path"]).unlink()
+                with self.assertRaisesRegex(ValueError, "capture reused across clip roles"):
+                    gate(m)
+
+    def test_static_repetition_within_same_role_is_legal(self):
+        m = self.sequence("static")
+        manifest = json.loads(m.read_text())
+        frames = manifest["frames"]
+        self.assertEqual(frames[0]["reference"]["sha256"], frames[-1]["reference"]["sha256"])
+        frames[-1]["reference"] = frames[0]["reference"]
+        m.write_text(json.dumps(manifest))
+        self.assertFalse(gate(m)["motion_observed"])
+
     def test_changed_alpha_and_content_are_refused(self):
         with self.assertRaisesRegex(ValueError, "alpha"):
             gate(self.sequence("alpha"))

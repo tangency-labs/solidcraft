@@ -64,8 +64,10 @@ impl PreparedSources {
             let product = peak * factor;
             *src = Source {
                 center,
-                // Preserve ordinary float32 rounding, recovering only overflow.
-                numerator: if product.is_finite() {
+                // Preserve ordinary float32 rounding. At either extreme,
+                // retain the product before it overflows or loses relative
+                // precision to subnormal/zero rounding.
+                numerator: if product.is_normal() || peak == 0.0 {
                     f64::from(product)
                 } else {
                     f64::from(peak) * f64::from(factor)
@@ -194,6 +196,60 @@ mod tests {
         assert_eq!(after[0], TICKETS / (8 * 3));
         assert_eq!(before, masses(&original.proposal(p).unwrap(), 3));
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn underflowed_numerators_preserve_relative_power() {
+        let factor = f32::from_bits(1);
+        let mut lights = [emitters()[1]; 2];
+        for (light, peak) in lights.iter_mut().zip([0.125, 0.375]) {
+            light[4..7].fill(peak);
+            light[11..13].fill(factor);
+            assert_eq!(peak * factor, 0.0);
+        }
+        let p = [-3.0, 0.0, 1.0];
+        let cdf = PreparedSources::from_studio(&studio(&lights), 2)
+            .unwrap()
+            .proposal(p)
+            .unwrap();
+        // Both point lights have equal distance. The independently known
+        // physical proxy ratio is 1:3. A 1/8 uniform mixture allocates 9:23.
+        assert_eq!(masses(&cdf, 2), vec![TICKETS * 9 / 32, TICKETS * 23 / 32]);
+    }
+
+    #[test]
+    fn exact_ticket_accounting_keeps_estimator_normalized_and_reduces_variance() {
+        let lights = emitters();
+        let receiver = [-3.0, 0.0, 1.0];
+        let table = PreparedSources::from_studio(&studio(&lights), 3)
+            .unwrap()
+            .proposal(receiver)
+            .unwrap();
+        // Conditional light contributions include one occluded emitter.
+        // This is a fixed quality case, not a guarantee of lower variance
+        // when power and actual visibility disagree.
+        let contributions = [0.01_f64, 17.0, 0.0];
+        let mut total = 0.0;
+        let mut weighted_second_moment = 0.0;
+        let mut uniform_second_moment = 0.0;
+        let mut start = 0;
+        for (i, c) in contributions.into_iter().enumerate() {
+            let mass = table.mass(i).unwrap();
+            let pdf = f64::from(mass) / f64::from(TICKETS);
+            let (selected, inverse) = table.sample(start).unwrap();
+            assert_eq!(selected, i);
+            let value = c * f64::from(inverse);
+            total += pdf * value;
+            weighted_second_moment += pdf * value * value;
+            uniform_second_moment += 3.0 * c * c;
+            start += mass;
+        }
+        assert_eq!(start, TICKETS);
+        let exact_sum = contributions.into_iter().sum::<f64>();
+        assert!((total - exact_sum).abs() <= exact_sum * f64::from(f32::EPSILON));
+        let weighted_variance = weighted_second_moment - total * total;
+        let uniform_variance = uniform_second_moment - exact_sum * exact_sum;
+        assert!(weighted_variance > 0.0 && weighted_variance < 0.2 * uniform_variance);
     }
 
     #[test]

@@ -10,6 +10,10 @@ export function nativeFrameBatch(clip, current, first=0, end=clip.frames) {
   if (end <= first) throw new RangeError('Animation batch must not be empty');
   const start = previewFrame(clip, first, current);
   previewFrame(clip, end - 1, current);
+  // The native CAD evaluator takes exactly one selector. Do not label an
+  // exploded pose as also containing independent occurrence motion.
+  if (clip.targets.explodeView.length && clip.targets.occurrence.length)
+    throw new RangeError('Native pose sampling requires one pose selector and cannot combine an exploded view with independent occurrence motion');
   const nativeFrames = clip.frames + (clip.explode === 'open' ? 0 : 1);
   const channels = {
     camera: clip.targets.camera,

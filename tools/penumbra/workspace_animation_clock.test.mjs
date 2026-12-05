@@ -45,6 +45,7 @@ test('missing, drifted, stale, reordered or wrong-target channel rejects the who
 test('open-only reaches the real native endpoint; open-return omits the duplicate assembly',()=>{
   const s=snapshot();
   s.targets.explodeView=['named-cutaway'];
+  s.targets.occurrence=[];
   for (const [explode,n] of [['open',48],['open-return',49]]) {
     const clip=makeClip(s,{fps:24,frames:48,width:1280,height:720,explode});
     const p=nativeFrameBatch(clip,s), seek=nativeFrameBatch(clip,s,47,48);
@@ -54,5 +55,14 @@ test('open-only reaches the real native endpoint; open-return omits the duplicat
     const wrong=receipts(seek);
     wrong.pose[0].nativeFrames=97-n;
     assert.throws(()=>checkedFrameJoin(seek,wrong),/pose.*frame 47/);
+  }
+});
+
+test('one native CAD selector cannot claim independent occurrence tracks in an explosion',()=>{
+  const s=snapshot();
+  s.targets.explodeView=['named-cutaway'];
+  for (const explode of ['open','open-return']) {
+    const clip=makeClip(s,{fps:24,frames:48,width:1280,height:720,explode});
+    assert.throws(()=>nativeFrameBatch(clip,s),/one.*selector|cannot combine/);
   }
 });

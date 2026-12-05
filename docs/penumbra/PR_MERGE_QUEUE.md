@@ -82,3 +82,16 @@ branch, not the aggregate umbrella diff.
   migration. Full Opus optics and 8K image qualification remain distinct
   from synthetic capacity evidence. Do not remove legacy or enqueue a
   default-switch PR until those independent gates pass.
+
+## Repeatable metadata audit
+
+Capture the drafts with `gh pr view <number> -R tangency-labs/solidcraft
+--json number,baseRefName,headRefName,headRefOid,state,isDraft,mergeStateStatus`
+into separate `<number>.json` files, then run
+`python tools/penumbra/checks/check_review_stack.py docs/penumbra/PR_MERGE_QUEUE.md <capture-dir>/*.json`.
+This compares the whole captured inventory with the ordered table, checks
+pinned heads, parent branch names, and open/draft state. Merge mechanics
+are reported separately; even a clean result cannot certify ancestry from
+source trees, CI, or authorize merge. The 16:17 UTC capture validated all
+12 drafts; GitHub returned `UNKNOWN` for #26449 and `CLEAN` for the
+other 11. Never interpret `UNKNOWN` as a clean merge.

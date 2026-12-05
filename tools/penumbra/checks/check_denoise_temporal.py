@@ -121,6 +121,24 @@ def camera_cuts(value, frame_count):
     return set(value)
 
 
+def clip_sources(base, frames):
+    # Check every receipt before decoding any EXR. In particular a candidate
+    # or raw from another frame is not an independent reference, even if it is
+    # copied under another path. Repeated static content within a role is OK.
+    path_roles, hash_roles = {}, {}
+    sources = []
+    for i, frame in enumerate(frames):
+        if type(frame) is not dict or type(frame.get("index")) is not int or frame["index"] != i:
+            raise ValueError("frame indices must be consecutive from zero")
+        paths, hashes = zip(*(frame_source(base, frame.get(k)) for k in ROLES))
+        for role, path, sha256 in zip(ROLES, paths, hashes):
+            if (path_roles.setdefault(path, role) != role or
+                    hash_roles.setdefault(sha256, role) != role):
+                raise ValueError("capture reused across clip roles; expected independent reference")
+        sources.append((paths, hashes))
+    return sources
+
+
 def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
     if not (0 <= static_floor < motion_floor < 1 and type(minimum) is int and minimum > 0):
         raise ValueError("invalid temporal thresholds")
@@ -130,15 +148,11 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
     if not (isinstance(frames, list) and 3 <= len(frames) <= MAX_FRAMES):
         raise ValueError("expected 3 to 240 ordered frames")
     cuts = camera_cuts(manifest_data.get("camera_cuts", []), len(frames))
+    sources = clip_sources(base, frames)
     history = []
     previous = None
     witnessed_motion = False
-    for i, frame in enumerate(frames):
-        if type(frame) is not dict or type(frame.get("index")) is not int or frame["index"] != i:
-            raise ValueError("frame indices must be consecutive from zero")
-        paths, hashes = zip(*(frame_source(base, frame.get(k)) for k in ROLES))
-        if len(set(paths)) != 3 or len(set(hashes)) != 3:
-            raise ValueError("expected distinct raw, derivative and independent reference")
+    for i, (paths, hashes) in enumerate(sources):
         if any(digest(p) != h for p, h in zip(paths, hashes)):
             raise ValueError("frame does not match trusted capture")
         current = [read(p) for p in paths]
