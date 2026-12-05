@@ -313,12 +313,18 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
     // A mouse wheel reports lines and a touchpad points: both pan by points, as egui's scroll
     // areas do.
     let line_speed = ui.ctx().options(|o| o.input_options.line_scroll_speed);
-    let scroll_delta = ui.input(|i| {
-        i.events.iter().fold(egui::Vec2::ZERO, |sum, e| match e {
-            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => sum + *delta,
-            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, .. } => sum + *delta * line_speed,
-            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Page, delta, .. } => sum + *delta * total_rect.height(),
-            _ => sum,
+    let (scroll_delta, wheel_scroll_y) = ui.input(|i| {
+        i.events.iter().fold((egui::Vec2::ZERO, false), |(sum, wheel), e| match e {
+            egui::Event::MouseWheel { unit, delta, source, .. } => {
+                let points = match unit {
+                    egui::MouseWheelUnit::Point => *delta,
+                    egui::MouseWheelUnit::Line => *delta * line_speed,
+                    egui::MouseWheelUnit::Page => *delta * total_rect.height(),
+                };
+                let discrete = super::state::discrete_wheel(*unit, *source);
+                (sum + points, wheel || (discrete && delta.y != 0.0))
+            }
+            _ => (sum, wheel),
         })
     });
     let pointer_in_asm = ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| assembly_rect.is_some_and(|r| r.contains(pos))));
@@ -368,24 +374,12 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
     let content_height = HEADER_TOTAL_HEIGHT + num_tracks as f32 * ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
     let max_scroll_y = (content_height - total_rect.height()).max(0.0);
     state.scroll_y = state.scroll_y.clamp(0.0, max_scroll_y);
-    if over_timeline {
-        if scroll_delta.y.abs() > 0.0 {
-            if !shift {
-                let target_y = state.scroll_y - scroll_delta.y;
-                if target_y < 0.0 {
-                    state.overscroll_y = target_y * 0.35;
-                    state.scroll_y = 0.0;
-                } else if target_y > max_scroll_y {
-                    state.overscroll_y = (target_y - max_scroll_y) * 0.35;
-                    state.scroll_y = max_scroll_y;
-                } else {
-                    state.scroll_y = target_y;
-                    state.overscroll_y *= 0.85;
-                }
-            }
-        } else {
-            state.overscroll_y *= 0.85;
-        }
+    if over_timeline && !shift && scroll_delta.y != 0.0 {
+        state.scroll_wheel_y(scroll_delta.y, max_scroll_y, wheel_scroll_y);
+    } else {
+        // Decay any continuous-input overscroll even when the pointer leaves
+        // the panel or Shift turns the wheel into horizontal scrolling.
+        state.overscroll_y *= 0.85;
     }
 
     // 5b. Middle-button grab-and-drag pan gesture across entire timeline
@@ -706,28 +700,13 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             };
                             let is_adjacent = state.is_selection_adjacent(&dep_graph.features);
                             let sel_count = state.selected_features.len();
-                            let mut items = vec![crate::ui_kit::Item::action("edit", solidcraft_ui_text::tr_label("Edit Feature"), "edit")];
-                            if is_adjacent && sel_count >= 2 {
-                                let label = tr!("ui.timeline_2d_group_selection", count = &sel_count.to_string());
-                                items.push(crate::ui_kit::Item::action("group", &label, "folder"));
-                            }
-                            if sel_count <= 1 {
-                                items.push(crate::ui_kit::Item::action("rename", solidcraft_ui_text::tr_label("Rename"), "rename"));
-                            }
-                            let suppress_key = if is_suppressed { "timeline.unsuppress_features" } else { "timeline.suppress_features" };
-                            let suppress_icon = if is_suppressed { "eye" } else { "suppress" };
-                            let delete_label = match targets.len() {
-                                1 => solidcraft_ui_text::tr_label("Delete").to_string(),
-                                n => tr!("timeline.delete_many", count = &n.to_string()),
-                            };
-                            items.extend([
-                                crate::ui_kit::Item::action("suppress", solidcraft_ui_text::tr_by_id(suppress_key), suppress_icon),
-                                crate::ui_kit::Item::action("rollback", solidcraft_ui_text::tr_label("Roll History Marker Here"), "rollback"),
-                                crate::ui_kit::Item::sep(),
-                                crate::ui_kit::Item::action("delete", &delete_label, "delete"),
-                            ]);
+                            let items = chip_menu_items(is_suppressed, is_adjacent, sel_count, &targets);
                             if let Some(picked) = Menu::context_items(&resp, &items) {
                                 match picked.id.as_str() {
+                                    // The History menu's command: what the features made, found in the Browser.
+                                    "ui.findBrowser" => {
+                                        crate::context_menu::run_item(app, &picked, chip_rect.left_top());
+                                    }
                                     "edit" => {
                                         action_to_edit = Some(fid);
                                     }
@@ -2144,6 +2123,34 @@ fn paint_dotted_vertical_line(p: &egui::Painter, x: f32, y_start: f32, y_end: f3
     }
 }
 
+/// The right-click menu of a feature chip, acting on `targets` (the selection, or the chip alone).
+/// Find in Browser is the History menu's `ui.findBrowser`, so both find the same rows.
+fn chip_menu_items(is_suppressed: bool, is_adjacent: bool, sel_count: usize, targets: &[u64]) -> Vec<crate::ui_kit::Item> {
+    use crate::ui_kit::Item;
+    let mut items = vec![Item::action("edit", solidcraft_ui_text::tr_label("Edit Feature"), "edit")];
+    if is_adjacent && sel_count >= 2 {
+        let label = tr!("ui.timeline_2d_group_selection", count = &sel_count.to_string());
+        items.push(Item::action("group", &label, "folder"));
+    }
+    if sel_count <= 1 {
+        items.push(Item::action("rename", solidcraft_ui_text::tr_label("Rename"), "rename"));
+    }
+    let suppress_key = if is_suppressed { "timeline.unsuppress_features" } else { "timeline.suppress_features" };
+    let suppress_icon = if is_suppressed { "eye" } else { "suppress" };
+    let delete_label = match targets.len() {
+        1 => solidcraft_ui_text::tr_label("Delete").to_string(),
+        n => tr!("timeline.delete_many", count = &n.to_string()),
+    };
+    items.extend([
+        Item::action("suppress", solidcraft_ui_text::tr_by_id(suppress_key), suppress_icon),
+        Item::action("rollback", solidcraft_ui_text::tr_label("Roll History Marker Here"), "rollback"),
+        Item::action("ui.findBrowser", solidcraft_ui_text::tr_label("Find in Browser"), "list").with(serde_json::json!({ "features": targets })),
+        Item::sep(),
+        Item::action("delete", &delete_label, "delete"),
+    ]);
+    items
+}
+
 /// Returns the sorted, deduplicated list of component IDs affected by a feature.
 pub fn feature_affected_components(doc: &Document, model: Option<&Model>, f: &Feature) -> Vec<u64> {
     let before = model.map(|m| m.state_before(f.id));
@@ -2357,6 +2364,22 @@ fn occupied_rows<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #24710: a feature chip's menu has Find in Browser, the History menu's command, and it
+    /// selects what the feature made.
+    #[test]
+    fn a_feature_chips_menu_finds_the_feature_in_the_browser() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let made = h.app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+        assert!(made.is_ok(), "{made:?}");
+        let feature = h.app.session.doc.features.last().map(|f| f.id).unwrap();
+        let items = chip_menu_items(false, true, 1, &[feature]);
+        let find = items.iter().find(|item| item.id == "ui.findBrowser").unwrap();
+        crate::context_menu::run_item(&mut h.app, find, pos2(0.0, 0.0));
+        h.frames(2);
+        assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Body { name: "Block".into() }]);
+    }
 
     #[test]
     fn a_folded_column_keeps_dots_clear_until_all_its_tracks_are_known() {

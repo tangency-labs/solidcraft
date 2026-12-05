@@ -5,7 +5,7 @@
  "assembly": "assembly.json",
  "no_runtime_pass_claimed": true,
  "ui_workflow_policy": {
-  "model_commands_while_drawing_open": "refused",
+  "model_commands_while_drawing_open": "allowed since #19179; the four existing recipes retain their closed-drawing sequence",
   "model_edit_sequence": ["drawing.close", "the model edit, undo or redo", "drawing.open"],
   "source": "https://github.com/tangency-labs/solidcraft/pull/8288#issuecomment-6599897742"
  },
@@ -31,7 +31,8 @@
    "the_assembly_sheet_refuses_a_balloon_on_its_hidden_second_holder"
   ],
   "crates/engine/src/cmd/drawing_table_tests.rs": [
-   "the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model"
+   "the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model",
+   "the_open_assembly_sheet_follows_a_deleted_holder"
   ],
   "crates/engine/src/cmd/drawing_view_tests.rs": [
    "the_assembly_sheets_views_keep_what_they_show_through_the_model"
@@ -65,7 +66,7 @@
     {"do": "assembly.bom.renumber", "params": {"levels": "top"}, "drawing": "closed"},
     {"do": "drawing.create", "drawing": "open"},
     {"do": "drawing.view.base", "params": {"sheet": "Sheet 1", "view": "top", "scale": "1:2", "position_mm": [150, 150]}, "drawing": "open"},
-    {"do": "drawing.table.add", "params": {"sheet": "Sheet 1", "kind": "parts_list", "set": {"list": {"levels": "top"}, "place": {"at": [330, 60]}}}, "drawing": "open", "check": "rows"},
+    {"do": "drawing.table.add", "params": {"sheet": "Sheet 1", "kind": "parts_list", "set": {"list": {"levels": "top"}, "place": {"at": [330, 250]}, "columns": [{"name": "item", "heading": "ITEM", "content": [{"field": {"source": "row", "key": "item", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "centre"}, {"name": "quantity", "heading": "QTY", "content": [{"field": {"source": "row", "key": "quantity", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "centre"}, {"name": "part_number", "heading": "PART NO.", "content": [{"field": {"source": "row", "key": "part_number", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "left"}, {"name": "name", "heading": "NAME", "content": [{"field": {"source": "row", "key": "name", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "left"}, {"name": "description", "heading": "DESCRIPTION", "content": [{"field": {"source": "row", "key": "description", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "left"}, {"name": "material", "heading": "MATERIAL", "content": [{"field": {"source": "row", "key": "material", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "left"}, {"name": "mass", "heading": "MASS", "content": [{"field": {"source": "row", "key": "mass", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "right"}, {"name": "ballooned", "heading": "BALLOONED", "content": [{"field": {"source": "row", "key": "ballooned", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "centre", "printed": false}]}}, "drawing": "open", "check": "rows"},
     {"do": "drawing.close"},
     {"do": "selection.delete", "params": {"occurrences": ["second_holder"]}, "drawing": "closed"},
     {"do": "drawing.open", "check": "rows_after_delete"},
@@ -74,7 +75,7 @@
     {"do": "drawing.open", "check": "rows"}
    ],
    "expect": {
-    "columns": "the parts list's default columns; these recipes check item, part number, description and quantity",
+    "columns": "the default columns plus a printed PART NO. column; these recipes check item, part number, description and quantity",
     "rows": [
      {"item": "1", "part_number": "BP-100", "description": "Base plate 120 x 80 x 10", "quantity": 1},
      {"item": "2", "part_number": "HL-300", "description": "Holder", "quantity": 2},
@@ -117,7 +118,7 @@
     },
     "second_lost": {
      "first_balloon": {"status": "ok", "row": "HL-300", "item": "2", "occurrence": ["first_holder", "block"]},
-     "second_balloon": {"status": "lost", "row": "not found", "shown_as": "lost (pink)", "occurrence": ["second_holder", "block"], "moved_to_first_holder": false, "removed": false}
+     "second_balloon": {"status": "lost", "row": "not found", "shown_as": "lost (empty circle in the sheet export)", "occurrence": ["second_holder", "block"], "moved_to_first_holder": false, "removed": false}
     },
     "holder_phantom": {
      "first_balloon": {"status": "ok", "row": "BL-200", "occurrence": ["first_holder", "block"]},

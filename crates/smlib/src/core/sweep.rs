@@ -876,6 +876,13 @@ pub(crate) fn loft_to_point(section: &[Profile], apex: [f64; 3]) -> Result<Body>
     super::call::ops_as("smlib_loft_to_point", &[], sweep_error, || solidcore_ops::sweep::loft_to_point(&curves, apex))
 }
 
+/// The planar closed `section` lofted to `apex` (off its plane) with a tangent tip, a dome: the
+/// base and one curved wall on each curve ([`solidcore_ops::sweep::loft_to_point_tangent`]).
+pub(crate) fn loft_to_point_tangent(section: &[Profile], apex: [f64; 3]) -> Result<Body> {
+    let curves = ops_curves(section);
+    super::call::ops_as("smlib_loft_to_point_tangent", &[], sweep_error, || solidcore_ops::sweep::loft_to_point_tangent(&curves, apex))
+}
+
 /// The planar first section of `sections` lofted through the rest (stations) to `apex`: a loft
 /// to a point that follows guide rails (#20985). solidcore-ops builds it
 /// ([`solidcore_ops::sweep::loft_to_point_through`]).

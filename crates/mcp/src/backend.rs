@@ -120,7 +120,10 @@ pub(crate) const NOT_RUNNING: &str = "no SolidCraft app is listening at";
 /// `batch` says that, not that the steps may have run.
 pub(crate) const REFUSED_UNRUN: &str = "refused this call without running it";
 
-/// An in-process headless session (no window); renders with the CPU rasterizer.
+/// An in-process headless session (no window). Its pictures of the model (`ui.render`, which the
+/// `screenshot` tool uses) are drawn by the renderer the host installs ([`solidcraft_engine::capture`]):
+/// `solidcraft-cli mcp` draws them on a GPU (a software GPU driver where there is no GPU), with the
+/// CPU rasterizer as the last resort.
 pub struct Headless {
     pub session: Session,
     /// Orientation for renders; the camera is refitted to the model every time.
@@ -180,6 +183,8 @@ impl Headless {
             }
             return self.panels.as_mut().map_err(|reason| commands::error_text(reason.clone()))?.batch(steps).map_err(commands::error_text);
         }
+        // A batch that goes through names the features it leaves failing (#24349).
+        let failing_before = solidcraft_engine::batch_failing::Before::read(&self.session);
         let mut results = Vec::new();
         for (i, step) in steps.iter().enumerate() {
             let empty = json!({});
@@ -191,7 +196,11 @@ impl Headless {
                 Err(error) => return Err(error),
             }
         }
-        if method == "engine.batch" { Ok(json!({"completed":results.len(),"results":results,"undone":0})) } else { Ok(json!(results)) }
+        if method == "engine.batch" {
+            Ok(failing_before.add_to(&self.session, json!({"completed":results.len(),"results":results,"undone":0})))
+        } else {
+            Ok(json!(results))
+        }
     }
 }
 

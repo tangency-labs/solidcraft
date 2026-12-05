@@ -798,6 +798,19 @@ pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> R
     Ok((b, map))
 }
 
+/// [`split_faces_with_map`], except that a listed face the tool misses is left whole rather than
+/// refusing the split: the third value lists those faces (#15583). A tool that misses every
+/// listed face is still refused.
+pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
+    let _span = solidcraft_profile::span("kernel", "split_faces_where_crossed");
+    let (b, map, made) = split(body, faces, tool)?;
+    let missed: Vec<usize> = faces.iter().zip(&made).filter(|(_, m)| **m == 0).map(|(f, _)| *f).collect();
+    if missed.len() == faces.len() {
+        return Err(invalid("the tool does not cross the selected faces"));
+    }
+    Ok((b, map, missed))
+}
+
 /// Split where the tool meets the listed faces (missing some is fine; missing all is an error,
 /// and so is stopping inside them without cutting any through), with the body face each face of
 /// the result came from.
@@ -867,7 +880,8 @@ fn stops_short(tool: &SplitTool) -> KernelError {
 /// The edges of `split` that no edge of the body was before (its split lines), as polylines
 /// through their exact points.
 fn new_lines(split: &Body, h: &History) -> Result<Vec<Vec<Vec3>>> {
-    let record = split.record();
+    // The split's own record (solidcore's form of the body it made).
+    let record = split.kernel_record();
     let mut out = Vec::new();
     for (e, prov) in record.edges.iter().zip(&h.edges) {
         if prov.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { .. })) {
@@ -1017,14 +1031,14 @@ pub fn face_split_if_on_face(tool: &Body, target: &Body, face: usize, near: Vec3
     let mut out = Vec::new();
     let travel = if far > start { n } else { n * -1.0 };
     for part in split_at_facing_side(tool, target, face, near, travel)? {
-        let own = part.record().tolerance;
+        let own = part.tolerance();
         let cut = solidcore_ops::cap::PrismCut {
             origin: a3(plane.origin),
             normal: a3(n),
             start,
             far,
             cap_tolerance: own.min(0.25 * (far - start).abs()),
-            section_tolerance: own.max(target.record().tolerance),
+            section_tolerance: own.max(target.tolerance()),
         };
         let planar: Vec<_> = (0..part.face_count())
             .filter_map(|i| part.planar_face(i))
@@ -1107,7 +1121,7 @@ pub fn face_split_extended(tool: &Body, target: &Body, face: usize, plane: &Plan
 /// cap there), by the body's own tolerance never over a quarter of `span`
 /// ([`solidcore_ops::cap::is_square_plane_at_height`]).
 pub fn has_cap_at(body: &Body, plane: &Plane, height: f64, span: f64) -> bool {
-    let tol = body.record().tolerance.min(0.25 * span.abs());
+    let tol = body.tolerance().min(0.25 * span.abs());
     let n = a3(plane.normal());
     (0..body.face_count())
         .filter_map(|i| body.planar_face(i))

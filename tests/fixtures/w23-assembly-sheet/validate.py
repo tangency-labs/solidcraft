@@ -14,7 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 
-# Commands that change the model, refused while a drawing is open.
+# Model commands in the four legacy closed-drawing recipes.
 MODEL_COMMANDS = {"assembly.bom.renumber", "component.metadata.set", "selection.delete", "occurrence.move", "edit.undo", "edit.redo"}
 IDS = ["W23-AS-03", "W23-AS-04", "W23-AS-05", "W23-AS-06"]
 
@@ -146,7 +146,7 @@ def main():
         for word in re.findall(r'"(first_holder|second_holder|block|plate|screw)"', json.dumps(case)):
             require(word in names, f"{case['id']}: {word} is not named in the script")
 
-    # Model edits only with the drawing closed, then the drawing opened again before a check.
+    # The four legacy recipes edit the model with the drawing closed; the separate native test covers open drawings.
     for case in cases:
         state = "closed"
         for step in case["steps"]:

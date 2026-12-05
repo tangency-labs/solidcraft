@@ -254,13 +254,18 @@ impl Checks {
         let taken = shared.clone();
         let stop = self.cancel.stop.clone();
         let finished = self.cancel.clone();
+        // The worker does not inherit this thread's rigor, and a kernel outside `with_rigor`
+        // certifies. A fast feature's deferred check has to stay fast.
+        let rigor = kernel::rigor::rigor();
         let started = kernel::kernel_thread("feature-check").spawn(move || {
-            stop.within(|| match taken.lock().ok().and_then(|mut c| c.take()) {
-                Some(check) => {
-                    let _finished = Finished(finished.clone());
-                    check()
-                }
-                None => Ok(()),
+            kernel::with_rigor(rigor, || {
+                stop.within(|| match taken.lock().ok().and_then(|mut c| c.take()) {
+                    Some(check) => {
+                        let _finished = Finished(finished.clone());
+                        check()
+                    }
+                    None => Ok(()),
+                })
             })
         });
         match started {
@@ -549,7 +554,7 @@ mod tests {
             ms: 0.0,
             state: Arc::new(ModelState::default()),
         };
-        CacheEntry { key, whole, bytes: 1, change: None }
+        CacheEntry { key, feature: 0, whole, bytes: 1, change: None }
     }
 
     fn checks() -> Checks {
@@ -719,7 +724,8 @@ mod tests {
     fn refused_join() -> crate::Document {
         let mut doc = crate::Document::new("refused join");
         let step: Arc<str> = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
-        let kind = crate::FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None };
+        let kind =
+            crate::FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
         doc.add_feature(kind, Some("Block")).unwrap();
         doc
     }
@@ -766,6 +772,7 @@ mod tests {
                     height: "8".into(),
                     operation: if i == 0 { crate::Operation::NewBody } else { crate::Operation::Join },
                     centred: false,
+                    turn: None,
                 };
                 doc.add_feature(kind, None).unwrap();
             }
@@ -781,6 +788,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::Join,
                     centred: false,
+                    turn: None,
                 },
                 Some("Join"),
             )

@@ -8,7 +8,8 @@
 //!
 //! | Rust              | What it is                                                         |
 //! |-------------------|--------------------------------------------------------------------|
-//! | [`TackJoint`]     | The joint: its path of lines and arcs, and the two faces it joins  |
+//! | [`TackJoint`]     | The joint: its path of lines and arcs, and the two faces it joins; |
+//! |                   | or one found between two parts ([`TackJoint::found`])              |
 //! | [`TackPlacement`] | Length + pitch, count + length, or one tack at each picked point   |
 //! | [`tack_spans`]    | Where the tacks start and end along the path                       |
 //! | [`tack_weld`]     | The tacks' bodies, their count and length, and the notices         |
@@ -48,6 +49,7 @@ use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, affine, half_space};
 
+use crate::weld_joints::FoundJoint;
 use crate::weld_seam::{add, len, scale, sub};
 
 /// A tack's length over the radius of its section: the dome chosen for the tack.
@@ -119,6 +121,23 @@ pub struct TackJoint<'a> {
     /// The joint's path: lines and arcs, end to end, as the kernel gives an edge's pieces.
     pub path: Vec<Curve>,
     pub faces: [(&'a Body, usize); 2],
+}
+
+impl<'a> TackJoint<'a> {
+    /// The joint [`find_joints`](crate::weld_joints::find_joints) found between `parts` (given in
+    /// the same order): its straight run, and its two faces (an inside corner's face the edge lies
+    /// on and the face rising from it; a flush joint's two faces beside it).
+    ///
+    /// # Errors
+    /// [`TackRefusal::Invalid`] for a joint naming a part other than 0 or 1.
+    pub fn found(parts: [&'a Body; 2], joint: &FoundJoint) -> Result<Self> {
+        let [a, b] = joint.faces;
+        let (Some(&pa), Some(&pb)) = (parts.get(a.part), parts.get(b.part)) else {
+            return bad("a found joint names a part other than the two given");
+        };
+        let [start, end] = joint.path;
+        Ok(Self { path: vec![Curve::Line { start, end }], faces: [(pa, a.face), (pb, b.face)] })
+    }
 }
 
 /// Something about the tacks the user should know, though they build.

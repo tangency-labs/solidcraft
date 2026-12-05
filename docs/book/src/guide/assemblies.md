@@ -200,9 +200,16 @@ expression stops working out (say a parameter becomes an angle), the joint is le
 solve and `joint.solve` gives the reason, instead of placing the part from old numbers. Typing a
 plain number, or driving the value, drops that expression.
 
-**Edit Joint → Position** shows **Offset X**, **Offset Y** and **Offset Z**. X and Y move along
-the saved first attachment's axes, and expressions typed for them follow their parameters just as
-Offset Z does; scripts use `offset_x` and `offset_y`. Older designs keep their saved attachment
+**Edit Joint → Position** shows **Offset X**, **Offset Y** and **Offset Z**. In the dialog, X and Y
+are where Component 1's origin sits from Component 2's, along world X and Y laid onto the joint's
+plane (world Z takes the place of the one the plane faces, as the two arrows at Component 2's
+origin show); on a top or bottom face they are exactly world X and Y. Offset Z goes along the
+joint's axis. The joint keeps X and Y along its first attachment's own axes, which is what
+scripts give as `offset_x` and `offset_y`; the dialog turns one into the other, so designs saved
+before keep their parts where they were. Expressions typed for X and Y follow their parameters
+just as Offset Z does. Where the joint's axes don't line up with world X and Y (a part turned
+45 degrees, say), the joint keeps them as a mix such as `0.7071067811865476 * (gap)`, and Edit
+Joint shows their values. Older designs keep their saved attachment
 positions, with X and Y initially zero for additional shifts from those positions. Assembly
 constraints keep their existing controls and reference geometry until changed to a plain joint.
 
@@ -242,7 +249,8 @@ two nearest points; a contact sharing less than `min_volume` is listed here at 0
 `unchecked`) and `unchecked` (pairs whose overlap could not be worked out, with the reason and
 the non-boolean minimum `distance_mm` when computable).
 `against` limits the check to pairs with one
-body in `bodies` and the other in `against`, and `skip_within` leaves out pairs inside one
+body in `bodies` and the other in `against` (one body in `bodies` with no `against` makes no pair,
+and the reply's `note` says so), and `skip_within` leaves out pairs inside one
 occurrence (`"occurrence"`) or one placed component, its subcomponents included
 (`"component"`): the parts of a bought component that touch by design. Distances are measured on
 the exact faces and edges; the meshes only rule out pairs that are too far apart, and the pairs
@@ -251,9 +259,14 @@ pairs whose meshes stay apart without intersecting them, intersects the rest in 
 returns after `budget_s` seconds (default 240) at most, listing the pairs it had no time for as
 not checked.
 
+In the Interference window, **Copy as CSV** under the results puts the overlapping, too close and
+unchecked pairs on the clipboard, with volume, distance and location in millimetres.
+
 Mesh bodies (STL, 3MF and OBJ imports) are not checked by either command: each is listed in
 `unchecked` as `{a: name, b: null, reason: "mesh body: not checked"}`, so `count: 0` or an empty
-`overlaps` is not mistaken for "no overlap" when a mesh body was in the design.
+`overlaps` is not mistaken for "no overlap" when a mesh body was in the design. A pair with an
+open body (a surface body or an open shell) that touches or lies inside the other body is listed
+the same way, with the reason `open body: not checked`, since an open body encloses no volume.
 
 **Gear**, **Rack and Pinion** and **Screw** (on the **ASSEMBLE** panel) are motion links whose
 ratio comes from the parts rather than a typed number:
@@ -341,7 +354,8 @@ whole drag is one undo step, and Escape puts the part back. A grounded part, or 
 hold fixed, is not moved; a drag on it draws a selection box. While you drag, the part is only
 shown moving (the design, and what depends on where parts are, follow when you let go). With
 contact sets on, each step of the drag changes the design instead, so that the drag stops where
-two parts of a set touch, and Escape leaves the part where it is. The
+two parts of a set touch, and Escape leaves the part where it is. A part that a shown exploded
+view moves does not drag: turn the view off first. The
 release runs `joint.reach` once, which scripts and agents use directly to put a part's point somewhere: `joint.reach {occurrence, point}` moves the joints on
 its chain from where they are to the nearest pose (the arm keeps its elbow up or down, and a
 linkage stays on its branch). `at` picks the part's point (the centre of its bodies by
@@ -349,7 +363,8 @@ default), `z` with `axis` also turns one of its axes, and `joints` names the onl
 move (the other joints of a closed loop they are in follow). The answer says whether it
 `reached` the point and how close it got (`error_mm`, `error_deg`), and when it falls short,
 the limits it rests on (`stopped_by_limit`) or the loop that stopped it (`stopped_by_loop`).
-Contact sets are not checked by a reach; drive the joints for that.
+With contact sets on, the joints stop where two parts of a set touch (`stopped_by_contact`), and
+those that leave both parts where they are go on toward the point.
 
 The solver places what it reaches from the root and from grounded components. A chain of joints
 that is joined to nothing grounded is never placed, so driving one of its joints moves nothing.
@@ -436,6 +451,11 @@ are drawn by the same renderer as `solidcraft-cli snapshot`, on a copy of the de
 changed. A GIF keeps one palette for all its frames, so colours don't flicker, and stores only
 what changed from one frame to the next. Frames are capped: at most 1000, and a GIF holds at most
 2^26 pixels of frames (about 160 frames of 800 × 500).
+An automatic exploded view moves the occupied sibling groups immediately below their common
+enclosing occurrence. If all the parts are inside one subassembly, the view separates those parts
+rather than moving the enclosing subassembly as a whole. Each group's centre moves away from the
+mean of their centres by the chosen scale times its offset. At least two occupied groups are needed.
+
 An exploded view animates the same way: give its name or id as `view` (instead of a `study` or a
 `joint`) and the parts come apart at a steady pace, from the assembled placement to where the view
 shows them; `back: true` brings them back together, exploded at the middle frame. That takes 41
@@ -616,7 +636,50 @@ undo step. `component.links` lists the links, whether their files are found, and
 the assembly last read them (`changed`). When a file can't be reached it also gives a
 `state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. A linked component holds
 the part's bodies only: its timeline, parameters and sheet-metal data (flat pattern, bend
-table) stay in the part's own design.
+table) stay in the part's own design. What the link does carry are the values it asks the part
+to be built with: the selected configuration row and `parameters`, a map of the part's user
+parameter names to expressions (`component.insert_design {path, configuration, parameters}`).
+**Update Links** builds the part with them, so `component.set_link_parameters {component,
+parameters}` changes a rail's `length` and the part is rebuilt, within the limits the part's own
+configuration rules declare (a `parameter_range` or allowed-values rule on a parameter refuses a
+value outside it, naming the rule). The part's own file is never changed. Ordering-code
+generators (`generator.insert`) use exactly this.
+
+To send a design with everything it links, use **File → Package…** (`file.package`, `path`). It
+saves a copy as one plain `.sc`: every linked design, and every design those link, comes in as a
+component with its own history, as **Break Link** brings it, the links are cut and the rebuild
+cache is left out (the file rebuilds when it opens), so the file is small. Imported bodies stay,
+since they are the source. The open design, its file and its linked files are not changed, and
+Package refuses to write over the design's own file or a file it links. A linked design that
+can't be read keeps the bodies it last read, without history, and the reply's `not_included`
+(the status line in the app) names it. With **Keep history** off (`keep_history: false`) the
+package holds the bodies only, with no timeline, each as exact B-rep or, named in `as_mesh`, as a
+mesh.
+
+When a part changes, the designs that link it, and the ones that link those, are out of date.
+`inspect.where_used` (`path`, `root`, `max_depth?`) lists them: it reads the link information of
+every `.sc` design under `root` (no geometry is opened), and answers each design that links `path`
+directly or through others once, with its depth, and the order that puts children before parents.
+`assembly.propagate` (same keys, and `dry_run?`, true by default) follows that order: a dry run
+opens each design in memory and reports what updating it would do (changes, joint conflicts,
+features that would fail), writing nothing; with `dry_run: false` each design is opened on its own, its
+links updated as `component.update_links` does, and saved, so the master reads the subassembly
+after the subassembly has read the part. The design open in the session is never replaced or
+changed; it is skipped when it is one of those to update, as is a design another tab or app has
+open or a newer SolidCraft saved (a dry run shows both as skipped). A design with a link read by
+an importer plugin is skipped too: the plugin's code runs only with your go, so update its links
+in the app (`component.update_links`). A design with a link it can't
+read, or whose update makes a feature fail that did not fail before, is not saved and is reported
+as failed; the designs that link a failed or skipped design are not updated either (they are
+reported as skipped and named in a warning). A dry run evaluates each parent against its children
+as they are on disk, not as the run would update them, so above the first level its `updated`
+list can be shorter than a real run's. Designs under `root` whose links can't be read are listed (`unreadable`,
+`unreadable_count`), since one of them may link the changed design. A cancelled run
+may already have saved the first designs, which go in bottom-up order: a dry run shows what is
+left. A scan reads at most 10000 designs (those that don't read count too), 20000 folders, 32
+folder levels, 10000 links a design and 100000 links in all, inside the folders the caller may use, and says when a cap cut it short. It skips
+folders whose name starts with a dot, and reads only the component links of `.sc` designs: a
+drawing's sources, plain `.json` designs and drawings are not scanned.
 
 A linked design that has components of its own can come in as a **linked subassembly**. As
 shipped, **Insert Design** puts all its bodies into the one linked component. Tick **Keep its
@@ -1012,7 +1075,8 @@ ignoring case. With `*` (any text) or `?` (any one character) in it, the whole n
 placed six times is listed six times, each under the components that hold it.
 
 Only the matches and their parents stay in the tree, opened for the search; closing a row there
-leaves the tree's own folds as they were. The filter narrows the search to the kinds
+leaves the tree's own folds as they were, and the row stays closed while you tick other kinds (new
+text opens it again). The filter narrows the search to the kinds
 you tick, each with how many it matches, or with nothing typed lists everything of those kinds;
 **All kinds** clears them. **Select all** selects what was found, and **Hide others** hides every
 body it didn't find; the line under the field then says how many it hid, with **Undo**. Esc, **×**

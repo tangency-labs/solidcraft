@@ -1100,6 +1100,14 @@ impl<'a> Params<'a> {
         })?
         .to_kind(kind)
     }
+
+    /// Evaluate `e` to `kind` with extra local bindings (e.g. `step`, `t`) shadowing parameters.
+    pub fn eval_with_vars(&self, e: &str, kind: crate::expr::Kind, vars: &[(&str, crate::expr::Value)]) -> Result<f64> {
+        crate::expr::eval_with_vars(e, vars, &|n| {
+            self.vals.get_or_init(|| self.doc.param_values().0).get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
+        })?
+        .to_kind(kind)
+    }
 }
 
 /// A joint's lateral offsets, axial offset, angle and values worked out from its expressions
@@ -1495,6 +1503,17 @@ impl Assembly {
             }
         }
         out
+    }
+
+    /// Segment curve formulas across all motion studies (local `step` / `t` variables are excluded
+    /// when checking parameter usage or renaming parameters named `step` / `t`).
+    pub fn study_curve_exprs(&self) -> Vec<&str> {
+        self.studies.iter().flat_map(|s| &s.keys).flat_map(|k| k.curves.iter().flatten()).map(String::as_str).collect()
+    }
+
+    /// Mutable references to all segment curve formulas across motion studies.
+    pub fn study_curve_exprs_mut(&mut self) -> Vec<&mut String> {
+        self.studies.iter_mut().flat_map(|s| &mut s.keys).flat_map(|k| k.curves.iter_mut().flatten()).collect()
     }
 
     /// Whether there is nothing here to save: `Document::assembly` is left out of a design file
@@ -2102,6 +2121,48 @@ pub enum Analysis {
     PairFreedom,
 }
 
+/// Why a joint is reported as a conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictKind {
+    /// The joint joins two held parts (grounded, or the root), so nothing can move to close it.
+    BothPartsHeld,
+    /// The joint closes a loop of joints that places its parts elsewhere: the loop is over-constrained.
+    OverConstrainedLoop,
+    /// The loop meets at the values but would have to come apart on the way to them.
+    LoopCannotStayClosed,
+}
+
+/// An origin on a joint of a conflicting loop, with the persistent names (faces, edges) it holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConflictOrigin {
+    /// The joint the origin belongs to.
+    pub joint: u64,
+    /// Its side of the joint: "a" or "b".
+    pub side: &'static str,
+    /// The occurrence the origin is on.
+    pub occurrence: u64,
+    /// That occurrence's name (`root` for the root).
+    pub occurrence_name: String,
+    /// The persistent names the origin holds, each with the feature that made it when found.
+    pub references: Vec<String>,
+}
+
+/// The loop behind one conflict, from the solver's own joint graph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConflictDetail {
+    /// The conflicting joint (the one that closes the loop).
+    pub joint: u64,
+    pub kind: ConflictKind,
+    /// The joints of the loop (id, name), around it, the closing joint last.
+    pub joints: Vec<(u64, String)>,
+    /// The occurrences of the loop (id, name), around it.
+    pub occurrences: Vec<(u64, String)>,
+    /// The origins of the loop's joints that hold persistent names.
+    pub origins: Vec<ConflictOrigin>,
+    /// The loop in words, with why it conflicts.
+    pub message: String,
+}
+
 /// The result of placing occurrences by their joints.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Solution {
@@ -2113,6 +2174,11 @@ pub struct Solution {
     pub values: BTreeMap<u64, Vec<f64>>,
     /// Joints that disagree with the placement found through others: (joint id, name, why).
     pub conflicts: Vec<(u64, String, String)>,
+    /// What each conflict is made of: the joints and occurrences of its loop and the origins that
+    /// close it (one entry per conflicting joint, in the order of `conflicts`). Empty for a
+    /// placement-only solve, which names nothing.
+    #[serde(skip)]
+    pub conflict_details: Vec<ConflictDetail>,
     /// Joints that could not be applied (bad origin…): (joint id, name, why).
     pub errors: Vec<(u64, String, String)>,
     /// Remaining degrees of freedom per occurrence (6 = free, 0 = fixed): how many independent
@@ -3579,6 +3645,110 @@ fn bounded_step(damped: &linalg::Mat, g: &[f64], x: &[f64], bounds: &[(f64, f64)
     last
 }
 
+/// The occurrences and joints around the loop the closing joint `id` closes, from the tree's
+/// parent links: each side's way up to the occurrence where they meet, the closing joint last.
+fn loop_members(tree: &Tree, id: u64) -> (Vec<u64>, Vec<u64>) {
+    let Some(j) = tree.joints.get(&id) else { return (Vec::new(), vec![id]) };
+    let climb = |start: u64| {
+        let (mut occs, mut joints, mut at) = (vec![start], Vec::new(), start);
+        while let Some(&(from, joint, _)) = tree.parent.get(&at) {
+            if occs.len() > tree.order.len() {
+                break;
+            }
+            joints.push(joint);
+            occs.push(from);
+            at = from;
+        }
+        (occs, joints)
+    };
+    let (occ_a, joints_a) = climb(j.a.occurrence);
+    let (occ_b, joints_b) = climb(j.b.occurrence);
+    let meet = occ_a.iter().enumerate().find_map(|(i, o)| occ_b.iter().position(|x| x == o).map(|k| (i, k)));
+    let (na, nb) = meet.unwrap_or((occ_a.len().saturating_sub(1), occ_b.len()));
+    let mut occurrences: Vec<u64> = occ_a.iter().take(na + 1).copied().collect();
+    occurrences.extend(occ_b.iter().take(nb).rev());
+    let mut joints: Vec<u64> = joints_a.iter().take(na).copied().collect();
+    joints.extend(joints_b.iter().take(nb).rev());
+    joints.push(id);
+    (occurrences, joints)
+}
+
+/// The persistent names a snap holds (faces, edges), each with the feature that made it.
+fn snap_names(doc: &Document, snap: &Snap, out: &mut Vec<String>) {
+    use crate::persistent_name::{EdgeName, FaceName};
+    let face = |name: &str| -> String {
+        let bare = crate::naming::legacy_name(name).unwrap_or(name);
+        match FaceName::parse(bare).ok().and_then(|f| f.made_by()).and_then(|id| doc.feature(id.0)) {
+            Some(f) => format!("{} ({name})", f.name),
+            None => name.to_string(),
+        }
+    };
+    let edge = |name: &str| -> String {
+        let bare = crate::naming::legacy_name(name).unwrap_or(name);
+        match EdgeName::parse(bare) {
+            Ok(e) if !e.faces.is_empty() => e.faces.iter().map(|f| face(&f.to_string())).collect::<Vec<_>>().join(" | "),
+            _ => name.to_string(),
+        }
+    };
+    match snap {
+        Snap::FaceCenter { face: f, .. } => out.extend(f.as_deref().map(face)),
+        Snap::CircleCenter { face: f, end, .. } => {
+            out.extend(f.as_deref().map(face));
+            out.extend(end.as_deref().map(face));
+        }
+        Snap::Edge { edge: e, face: f, corner, .. } => {
+            out.extend(e.as_deref().map(edge));
+            out.extend(f.as_deref().map(face));
+            out.extend(corner.as_deref().map(edge));
+        }
+        Snap::BetweenFaces { a, b, snap } => {
+            out.push(face(&a.face));
+            out.push(face(&b.face));
+            if let Some(inner) = snap {
+                snap_names(doc, inner, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The loop behind the conflict of closing joint `j`: its joints, occurrences and origins, named.
+fn conflict_detail(doc: &Document, tree: &Tree, j: &Joint, kind: ConflictKind, why: &str) -> ConflictDetail {
+    let occ_name = |o: u64| -> String {
+        if o == 0 { "root".to_string() } else { doc.occurrences.iter().find(|x| x.id == o).map_or_else(|| o.to_string(), |x| x.name.clone()) }
+    };
+    let (occ_ids, mut joint_ids) = loop_members(tree, j.id);
+    // The rigid groups' own joints have no id of the design's to be addressed by: left out.
+    joint_ids.retain(|id| doc.assembly.joints.iter().any(|x| x.id == *id));
+    let joints: Vec<(u64, String)> =
+        joint_ids.iter().map(|id| (*id, tree.joints.get(id).map_or_else(|| id.to_string(), |x| x.name.clone()))).collect();
+    let occurrences: Vec<(u64, String)> = occ_ids.iter().map(|o| (*o, occ_name(*o))).collect();
+    let mut origins = Vec::new();
+    for id in &joint_ids {
+        let Some(joint) = tree.joints.get(id) else { continue };
+        for (side, o) in [("a", &joint.a), ("b", &joint.b)] {
+            let mut references = Vec::new();
+            snap_names(doc, &o.snap, &mut references);
+            if !references.is_empty() {
+                origins.push(ConflictOrigin { joint: *id, side, occurrence: o.occurrence, occurrence_name: occ_name(o.occurrence), references });
+            }
+        }
+    }
+    let list = |v: &[(u64, String)]| v.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ");
+    let message = match (kind, occurrences.first(), occurrences.last()) {
+        (ConflictKind::BothPartsHeld, Some((_, first)), Some((_, last))) => {
+            let between = occurrences.get(1..occurrences.len().saturating_sub(1)).unwrap_or_default();
+            if between.is_empty() {
+                format!("joint {} joins held parts {first} and {last}: {why}", j.name)
+            } else {
+                format!("joint {} joins held parts {first} and {last} through {} (joints {}): {why}", j.name, list(between), list(&joints))
+            }
+        }
+        _ => format!("joint {} closes a loop of {} joint(s) ({}) through {}: {why}", j.name, joints.len(), list(&joints), list(&occurrences)),
+    };
+    ConflictDetail { joint: j.id, kind, joints, occurrences, origins, message }
+}
+
 /// Why joint `j` can move neither of its parts when both are held in place, the root or grounded
 /// occurrences (`None` otherwise): "both its parts are grounded (Bin:1, Cover:1), so it can move
 /// neither".
@@ -3676,13 +3846,22 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
         if dt > CONFLICT_MM || da > CONFLICT_RAD {
             // Two grounded parts (or a grounded part and the root) close a loop with nothing on
             // it to move: that, not the other joints, is why it doesn't hold (#12867).
-            let why = both_held(doc, j)
-                .unwrap_or_else(|| format!("off by {dt:.4} mm and {:.3}° from the placement the other joints give", da.to_degrees()));
+            let held_by = both_held(doc, j);
+            let why =
+                held_by.clone().unwrap_or_else(|| format!("off by {dt:.4} mm and {:.3}° from the placement the other joints give", da.to_degrees()));
+            if analysis != Analysis::Placement {
+                let kind = if held_by.is_some() { ConflictKind::BothPartsHeld } else { ConflictKind::OverConstrainedLoop };
+                sol.conflict_details.push(conflict_detail(doc, &tree, j, kind, &why));
+            }
             sol.conflicts.push((j.id, j.name.clone(), why));
         } else if stuck.contains(id) {
             // It meets there, but the loop would have to come apart on the way (a rocker
             // driven a full turn ends where it started).
-            sol.conflicts.push((j.id, j.name.clone(), "the loop can't stay closed on the way to these values".into()));
+            let why = "the loop can't stay closed on the way to these values";
+            if analysis != Analysis::Placement {
+                sol.conflict_details.push(conflict_detail(doc, &tree, j, ConflictKind::LoopCannotStayClosed, why));
+            }
+            sol.conflicts.push((j.id, j.name.clone(), why.into()));
         }
     }
     if analysis == Analysis::PairFreedom {
@@ -4293,6 +4472,298 @@ pub fn frame_of(o: Vec3, z: Vec3, x: Option<Vec3>) -> Option<Mat> {
     frame(o, z, x)
 }
 
+/// How far two placements differ: (translation mm, rotation rad).
+pub fn transform_mismatch(a: &Mat, b: &Mat) -> (f64, f64) {
+    mismatch(a, b)
+}
+
+/// Placement parameters derived by [`keep_in_place_params`] so that an edited joint holds both
+/// occurrences in their current world poses.
+#[derive(Clone, Debug)]
+pub struct KeepInPlace {
+    pub flip: bool,
+    pub offset_xy: [f64; 2],
+    pub offset: f64,
+    pub angle: f64,
+    pub values: Vec<f64>,
+}
+
+fn mat3_transpose_mul(a: &Mat, b: &Mat) -> Mat {
+    let mut r = IDENTITY;
+    for (c, col) in r.iter_mut().enumerate().take(3) {
+        for (row, cell) in col.iter_mut().enumerate().take(3) {
+            *cell = (0..3).map(|k| a[row][k] * b[c][k]).sum();
+        }
+    }
+    r
+}
+
+fn mat3_mul_transpose(a: &Mat, b: &Mat) -> Mat {
+    let mut r = IDENTITY;
+    for (c, col) in r.iter_mut().enumerate().take(3) {
+        for (row, cell) in col.iter_mut().enumerate().take(3) {
+            *cell = (0..3).map(|k| a[k][row] * b[k][c]).sum();
+        }
+    }
+    r
+}
+
+/// Derive `flip`, `offset_xy`, `offset`, `angle` and `values` for candidate joint `j` (already
+/// carrying its target `kind`, `a`, `b`, `limits`, `constraint`, `exprs`, `flip`, `angle`) so that
+/// solving `j` preserves both occurrences' current world transforms in `doc` / `st`. Returns a
+/// clear error without mutating anything when the new origins and joint kind cannot geometrically
+/// hold the current poses.
+pub fn keep_in_place_params(
+    doc: &Document,
+    st: &ModelState,
+    j: &Joint,
+    q_cur: &[f64],
+    forbids_lateral: bool,
+) -> std::result::Result<KeepInPlace, String> {
+    const ANG_TOL: f64 = 1e-5;
+    const POS_TOL: f64 = CONFLICT_MM;
+    const MAX_JOINT_OFFSET: f64 = MAX_EXPR_VALUE;
+
+    let fa0 = resolve_origin(doc, st, &j.a).map_err(|e| format!("{}: its side a cannot be placed ({e})", j.name))?;
+    let fb = resolve_origin(doc, st, &j.b).map_err(|e| format!("{}: its side b cannot be placed ({e})", j.name))?;
+    let ta = if j.a.occurrence == 0 { IDENTITY } else { occurrence_world(doc, j.a.occurrence) };
+    let tb = if j.b.occurrence == 0 { IDENTITY } else { occurrence_world(doc, j.b.occurrence) };
+    let wa0 = mat_mul(&ta, &fa0);
+    let wb = mat_mul(&tb, &fb);
+    let inv_wa0 = mat_inverse(&wa0).ok_or_else(|| format!("{}: its side a frame is singular", j.name))?;
+    let rel = mat_mul(&inv_wa0, &wb);
+
+    let p = Vec3::new(rel[3][0], rel[3][1], rel[3][2]);
+    let bx = Vec3::new(rel[0][0], rel[0][1], rel[0][2]);
+    let bz = Vec3::new(rel[2][0], rel[2][1], rel[2][2]);
+    if !p.is_finite() || !bx.is_finite() || !bz.is_finite() {
+        return Err(format!("{}: non-finite joint frame", j.name));
+    }
+
+    let datums = matches!(j.a.snap, Snap::Plane { .. } | Snap::Axis { .. }) && matches!(j.b.snap, Snap::Plane { .. } | Snap::Axis { .. });
+    let snap_zero = |x: f64| if x.abs() < 1e-9 { 0.0 } else { x };
+    let wrap_pi = |a: f64| {
+        let r = (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+        if r.abs() < 1e-12 { 0.0 } else { r }
+    };
+    let parallel_err = f64::atan2(f64::hypot(bz.x, bz.y), bz.z.abs());
+    let require_parallel = |what: &str| -> std::result::Result<(), String> {
+        if parallel_err > ANG_TOL {
+            return Err(format!(
+                "{}: the new origins' {what} are not parallel (off by {:.3}°), so keep_in_place cannot hold the parts in place",
+                j.name,
+                parallel_err.to_degrees()
+            ));
+        }
+        Ok(())
+    };
+    let flip_mat = |flip: bool| -> Mat {
+        if datums == flip { [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]] } else { IDENTITY }
+    };
+    let zyz_from_rot = |r: &Mat| -> [f64; 3] {
+        let pitch = r[2][2].clamp(-1.0, 1.0).acos();
+        if pitch.sin().abs() > 1e-9 {
+            let yaw = f64::atan2(r[2][1], r[2][0]);
+            let roll = f64::atan2(r[1][2], -r[0][2]);
+            [snap_zero(wrap_pi(yaw)), snap_zero(pitch), snap_zero(wrap_pi(roll))]
+        } else if r[2][2] >= 0.0 {
+            let yaw = f64::atan2(r[0][1], r[0][0]);
+            [snap_zero(wrap_pi(yaw)), 0.0, 0.0]
+        } else {
+            let yaw = f64::atan2(-r[0][1], -r[0][0]);
+            [snap_zero(wrap_pi(yaw)), std::f64::consts::PI, 0.0]
+        }
+    };
+    let zyx_from_rot = |r: &Mat| -> [f64; 3] {
+        let pitch = (-r[0][2]).clamp(-1.0, 1.0).asin();
+        if pitch.cos().abs() > 1e-9 {
+            let yaw = f64::atan2(r[0][1], r[0][0]);
+            let roll = f64::atan2(r[1][2], r[2][2]);
+            [snap_zero(wrap_pi(yaw)), snap_zero(pitch), snap_zero(wrap_pi(roll))]
+        } else {
+            let yaw = f64::atan2(-r[1][0], r[1][1]);
+            [snap_zero(wrap_pi(yaw)), snap_zero(pitch), 0.0]
+        }
+    };
+
+    let aligned_flip = if bz.z >= 0.0 { !datums } else { datums };
+    let theta = f64::atan2(bx.y, bx.x);
+    let q = |i: usize| q_cur.get(i).copied().unwrap_or(0.0);
+
+    let (flip, offset_xy, offset, angle, values) = match j.kind {
+        JointKind::Rigid => {
+            require_parallel("axes")?;
+            (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z), snap_zero(theta), Vec::new())
+        }
+        JointKind::Revolute => {
+            require_parallel("axes")?;
+            let q0 = q(0);
+            (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z), snap_zero(wrap_pi(theta - q0)), vec![q0])
+        }
+        JointKind::Slider => {
+            require_parallel("axes")?;
+            let q0 = q(0);
+            (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z - q0), snap_zero(theta), vec![q0])
+        }
+        JointKind::Cylindrical => {
+            require_parallel("axes")?;
+            let (q0, q1) = (q(0), q(1));
+            (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z - q1), snap_zero(wrap_pi(theta - q0)), vec![q0, q1])
+        }
+        JointKind::PinSlot => {
+            require_parallel("axes")?;
+            let (q0, q1) = (q(0), q(1));
+            (aligned_flip, [snap_zero(p.x - q1), snap_zero(p.y)], snap_zero(p.z), snap_zero(wrap_pi(theta - q0)), vec![q0, q1])
+        }
+        JointKind::Planar => {
+            require_parallel("planes")?;
+            if forbids_lateral {
+                let keep_q2 = j.exprs.value(2).is_some();
+                let (q2, angle) = if keep_q2 {
+                    let q2 = q(2);
+                    (q2, snap_zero(wrap_pi(theta - q2)))
+                } else {
+                    (snap_zero(wrap_pi(theta)), 0.0)
+                };
+                (aligned_flip, [0.0, 0.0], snap_zero(p.z), angle, vec![snap_zero(p.x), snap_zero(p.y), q2])
+            } else {
+                let (q0, q1, q2) = (q(0), q(1), q(2));
+                (aligned_flip, [snap_zero(p.x - q0), snap_zero(p.y - q1)], snap_zero(p.z), snap_zero(wrap_pi(theta - q2)), vec![q0, q1, q2])
+            }
+        }
+        JointKind::Ball => {
+            let flip = j.flip;
+            let angle = j.angle;
+            let s = if datums == flip { -1.0 } else { 1.0 };
+            let (ox, oy, offset) = if p.z.abs() <= 1e-9 {
+                (snap_zero(p.x), snap_zero(p.y), 0.0)
+            } else if bz.z.abs() > ANG_TOL {
+                let s_offset = p.z / bz.z;
+                (snap_zero(p.x - s_offset * bz.x), snap_zero(p.y - s_offset * bz.y), snap_zero(s * s_offset))
+            } else {
+                return Err(format!("{}: the ball joint centers cannot match at these origins", j.name));
+            };
+            let tail_rot = mat_mul(&rot_z(angle), &flip_mat(flip));
+            let r_ball = mat3_mul_transpose(&rel, &tail_rot);
+            let [yaw, pitch, roll] = zyz_from_rot(&r_ball);
+            (flip, [ox, oy], offset, angle, vec![yaw, pitch, roll])
+        }
+        JointKind::Parallel => {
+            require_parallel("axes")?;
+            let keep_q3 = j.exprs.value(3).is_some();
+            let (q3, angle) = if keep_q3 {
+                let q3 = q(3);
+                (q3, snap_zero(wrap_pi(theta - q3)))
+            } else {
+                (snap_zero(wrap_pi(theta)), 0.0)
+            };
+            (aligned_flip, [0.0, 0.0], 0.0, angle, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), q3])
+        }
+        JointKind::Perpendicular => {
+            let perp_err = f64::atan2(bz.z.abs(), f64::hypot(bz.x, bz.y));
+            if perp_err > ANG_TOL {
+                return Err(format!(
+                    "{}: the new origins' axes are not perpendicular (off by {:.3}°), so keep_in_place cannot hold the parts in place",
+                    j.name,
+                    perp_err.to_degrees()
+                ));
+            }
+            let flip = j.flip;
+            let f_flip = flip_mat(flip);
+            let s_z = if datums == flip { -1.0 } else { 1.0 };
+            let turn = f64::atan2(s_z * bz.x, -s_z * bz.y);
+            let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_x(std::f64::consts::FRAC_PI_2));
+            let r_rem = mat3_transpose_mul(&prefix, &rel);
+            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
+            (flip, [0.0, 0.0], 0.0, j.angle, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
+        }
+        JointKind::Angle => {
+            let flip = j.flip;
+            let f_flip = flip_mat(flip);
+            let s_z = if datums == flip { -1.0 } else { 1.0 };
+            let tilt = snap_zero((s_z * bz.z).clamp(-1.0, 1.0).acos());
+            let turn = if tilt.sin().abs() > 1e-9 { f64::atan2(s_z * bz.x, -s_z * bz.y) } else { 0.0 };
+            let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_x(tilt));
+            let r_rem = mat3_transpose_mul(&prefix, &rel);
+            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
+            (flip, [0.0, 0.0], 0.0, tilt, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
+        }
+        JointKind::PointOnPlane => {
+            let flip = j.flip;
+            let angle = j.angle;
+            let base = mat_mul(&rot_z(angle), &flip_mat(flip));
+            let r_tail = mat3_transpose_mul(&base, &rel);
+            let [yaw, pitch, roll] = zyx_from_rot(&r_tail);
+            (flip, [0.0, 0.0], snap_zero(p.z), angle, vec![snap_zero(p.x), snap_zero(p.y), yaw, pitch, roll])
+        }
+        JointKind::PointOnLine => {
+            let flip = j.flip;
+            let angle = j.angle;
+            let offset_xy = if forbids_lateral {
+                let lat_err = f64::hypot(p.x, p.y);
+                if lat_err > POS_TOL {
+                    return Err(format!("{}: the point does not lie on the new axis (off by {:.4} mm)", j.name, lat_err));
+                }
+                [0.0, 0.0]
+            } else {
+                [snap_zero(p.x), snap_zero(p.y)]
+            };
+            let keep_slide = j.exprs.value(0).is_some();
+            let (slide, offset) = if keep_slide {
+                let s = q(0);
+                (s, snap_zero(p.z - s))
+            } else {
+                (snap_zero(p.z), 0.0)
+            };
+            let base = mat_mul(&rot_z(angle), &flip_mat(flip));
+            let r_tail = mat3_transpose_mul(&base, &rel);
+            let [yaw, pitch, roll] = zyx_from_rot(&r_tail);
+            (flip, offset_xy, offset, angle, vec![slide, yaw, pitch, roll])
+        }
+        JointKind::LineOnPlane => {
+            let plane_err = f64::atan2(bz.z.abs(), f64::hypot(bz.x, bz.y));
+            if plane_err > ANG_TOL {
+                return Err(format!(
+                    "{}: the new axis is not parallel to the plane (off by {:.3}°), so keep_in_place cannot hold the parts in place",
+                    j.name,
+                    plane_err.to_degrees()
+                ));
+            }
+            let flip = j.flip;
+            let f_flip = flip_mat(flip);
+            let turn = f64::atan2(bz.y, bz.x);
+            let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_y(std::f64::consts::FRAC_PI_2));
+            let r_rem = mat3_transpose_mul(&prefix, &rel);
+            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
+            (flip, [0.0, 0.0], snap_zero(p.z), 0.0, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
+        }
+    };
+
+    if !offset_xy[0].is_finite()
+        || !offset_xy[1].is_finite()
+        || !offset.is_finite()
+        || !angle.is_finite()
+        || offset_xy[0].abs() >= MAX_JOINT_OFFSET
+        || offset_xy[1].abs() >= MAX_JOINT_OFFSET
+        || offset.abs() >= MAX_JOINT_OFFSET
+        || values.iter().any(|v| !v.is_finite() || v.abs() >= MAX_JOINT_OFFSET)
+    {
+        return Err(format!("{}: keep_in_place puts an offset or value beyond {MAX_JOINT_OFFSET}", j.name));
+    }
+
+    let mut check = Joint { flip, offset_xy, offset, angle, values, ..j.clone() };
+    let mut clamped = check.values.clone();
+    clamp(&check, &mut clamped);
+    check.values = clamped;
+    let fa = check.offset_frame_a(fa0);
+    let got_tb = through(&check, &(fa, fb), &check.values, true, &ta).ok_or_else(|| format!("{}: its frames are singular", j.name))?;
+    let (dt, da) = mismatch(&got_tb, &tb);
+    if dt > CONFLICT_MM || da > CONFLICT_RAD {
+        return Err(format!("{}: the new origins and limits cannot hold the parts in place (off by {dt:.4} mm and {:.3}°)", j.name, da.to_degrees()));
+    }
+    Ok(KeepInPlace { flip, offset_xy, offset, angle, values: check.values })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4682,6 +5153,7 @@ mod tests {
             .add_feature(
                 FeatureKind::Pattern {
                     body_name_template: None,
+                    body_name_start: None,
                     features: Vec::new(),
                     pattern: crate::PatternKind::Rectangular {
                         dir1: crate::Dir(Vec3::X),
@@ -4690,6 +5162,10 @@ mod tests {
                         dir2: None,
                         count2: None,
                         spacing2: None,
+                        reference1: None,
+                        reference2: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
                         alignment: Default::default(),
                         alignment2: Default::default(),
                         reversed: false,

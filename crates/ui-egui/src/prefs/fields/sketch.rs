@@ -71,10 +71,6 @@ macro_rules! sketch_preferences {
             /// sketches have always had, up to 200000, so a dense SVG or DXF drawing fits in one sketch.
             max_sketch_points: usize = solidcraft_engine::sketch::limits::DEFAULT_POINTS, PAGE_SKETCH,
                 accept(solidcraft_engine::sketch::limits::DEFAULT_POINTS..=solidcraft_engine::sketch::limits::CEILING_POINTS);
-            /// Web app Pencil mode: pen taps toggle items and a pen double-tap takes the whole body or
-            /// sketch; finger touches in the view only navigate, and a finger double-tap on a flat face
-            /// starts a sketch on it. Off (the default): pens and fingers act as the mouse does.
-            pencil_mode: bool = false, PAGE_SKETCH;
             /// Prefer movable sketch points on exact selection ties; off keeps point insertion order.
             prefer_free_sketch_points: bool = true, PAGE_SKETCH;
             /// Open Project's options before picking; off restores its previous direct-pick workflow.
@@ -146,7 +142,7 @@ macro_rules! sketch_preferences {
             /// A point snaps to the crossings of the lines the grid draws, and to the finer lattice
             /// between them. Off: the point snaps to the finer lattice only.
             sketch_snap_to_visible_grid: bool = true, PAGE_SKETCH;
-            /// Shift while drawing a Two-Point or Center Rectangle makes it a square and adds an Equal
+            /// Shift while drawing a Two-Point, Center, Rounded or 3-Point Rectangle makes it a square and adds an Equal
             /// constraint (#18114). Off (the default): Shift prefers a line midpoint there, as it always has.
             sketch_square_rectangles: bool = false, PAGE_SKETCH => check_tr("prefs.sketch_square_rectangles");
             /// A sketch's icon in History and the browser takes the colour of its solve state, and its

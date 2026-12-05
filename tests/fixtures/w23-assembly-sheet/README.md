@@ -55,7 +55,7 @@ In `crates/engine/src/cmd/drawing_balloon_tests.rs`:
 In `crates/engine/src/cmd/drawing_table_tests.rs`:
 
 - `the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model` (recipes 3, 5 and
-  6): the assembly's drawing starts on A2; the first-level parts list placed at (330, 60) keeps
+  6): the assembly's drawing starts on A2; the first-level parts list placed at (330, 250) with PART NO. printed keeps
   items 1, 2 and 3 for BP-100 1, HL-300 2 and SC-M6 4, and with the second holder deleted only
   HL-300 drops to 1; a revision table, revisions 1 and 3 with 4 next, and a tag on 3 at
   (200, 120) showing 3; moving the second holder changes none of it, nor the drawing's record; the
@@ -82,7 +82,7 @@ rendering and export features are available, but the complete on-sheet recipes h
 - **W23-AS-04, balloons** (on-sheet acceptance pending): a balloon
   picks the row its placement is counted in, as `row_of` does, and shows that row's number. One
   balloon through each holder to its block, both on HL-300's row, item 2; the second holder
-  deleted, its balloon is lost (pink) and its row not found, never moved to the first holder or
+  deleted, its balloon is lost (an empty circle in the sheet export) and its row not found, never moved to the first holder or
   removed; undone, both are ok again; with HL-300 a phantom, both read BL-200's row.
 - **W23-AS-05, the revision table** (on-sheet acceptance pending): revisions 1,
   2, 3; 2 deleted leaves 1 and 3 with 4 next; a tag on 3; unchanged by a model edit and through
@@ -90,7 +90,7 @@ rendering and export features are available, but the complete on-sheet recipes h
 - **W23-AS-06, the sheet export** (on-sheet acceptance pending): the same SVG bytes before saving and after opening again; DXF and PDF writers are available but not covered by this recipe.
 
 `validate.py` checks the recipes without running SolidCraft: it works the hand counts out again
-from `assembly.json`, checks every model edit is made with the drawing closed, that each recipe's
+from `assembly.json`, checks every model edit in the four existing recipes is made with the drawing closed, that each recipe's
 expected values follow from the script (quantities, descriptions, item numbers, revisions, where
 the tag goes), that everything placed fits the A2 sheet an assembly's drawing starts on (#12000),
 that the views' sizes in `hand_views` follow from the script, and that the native tests each
@@ -99,3 +99,5 @@ recipe names are in their files. It never reports a recipe as passed.
 ```
 python3 tests/fixtures/w23-assembly-sheet/validate.py
 ```
+
+The separate native regression `the_open_assembly_sheet_follows_a_deleted_holder` checks the W23 parts list and balloons after deleting the second holder while the drawing stays open (#19179). It does not mark the four visual acceptance recipes as run.

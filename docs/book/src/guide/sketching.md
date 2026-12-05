@@ -136,7 +136,9 @@ construction point is drawn as an open square and a Hole from the whole sketch l
 A Hole already made keeps its sites. Preferences › Sketch › *X switches selected points to construction* (on by default) controls this: off, points are left out and X with only points selected switches the drawing mode, as it always has. Modify tools include trim (T), extend, break,
 fillet, chamfer, offset (O), mirror, patterns, move/copy and scale. With trim on, click a
 piece to remove it, or press and drag a path across several pieces: the ones it crosses light up
-and all go when you let go, in one undo step (`sketch.trim.path`). Fillet also rounds a corner
+and all go when you let go, in one undo step (`sketch.trim.path`). Removing a whole curve
+that an offset of lines and arcs was made from releases that offset: the copy stays where it is, and
+keeps a distance dimension only to the source curves that remain. Fillet also rounds a corner
 where a conic or a non-periodic control-point spline meets a line, an arc, a conic or another
 such spline: the curve is cut back exactly to the
 tangent point and keeps its id. A spline keeps its degree and its knots past the cut. Such a
@@ -164,6 +166,8 @@ rectangle; the circle, arc, slot, polygon and spline variants) share one toolbar
 drop-down. The button and the family's shortcut start the variant you picked last, so a
 shortcut such as L can start a Midpoint Line; pick the variant you want from the drop-down to
 change it ([Keyboard shortcuts](shortcuts.md)).
+
+While you draw a spline in a flat sketch, a second click on the point just placed is ignored.
 
 Once a shape's first point is down, value boxes (a line's length and angle, a rectangle's width
 and height, a circle's diameter, an ellipse's major and minor radius…) follow the cursor. Typing goes into the first box, Tab moves to
@@ -363,7 +367,7 @@ under its sketch in the browser and history, with the placement it reads and its
 frozen, pending). Its eye hides it without changing the sketch (it still bounds profiles), and
 its menu offers:
 
-- **Update References** (`sketch.update_references {sketch?, capture?, files?}`) reads every
+- **Update References** (`sketch.update_references {sketch?, capture?, files?, reproject?}`) reads every
   projection where its source is now, solves and stores the sketch and rebuilds what follows,
   reporting each projection changed, unchanged, frozen or lost and any feature that failed.
   `capture: true` first captures the pending moves of the placements it reads; `files: true`
@@ -393,6 +397,13 @@ starts a pick: the edge, face or vertex clicked next becomes its source
 new geometry has the same shape. `sketch.references` lists every projection with its source,
 placements and status; `stale` means the model already shows the projection where its source
 is now and only the stored sketch is behind (editing the sketch or Update References stores it).
+Each entry also says `stale` (what it stores differs from what its source gives now, a frozen
+projection too, which `status` reports as `frozen`), `lost`, `missing_edges` (the source edges,
+by persistent name, its curves were projected from that are gone) and `stale_curves` (the curves
+whose edge is gone or whose geometry differs from the source now). `sketch.update_references
+{reproject: true}` also reads the frozen projections once: their stale and orphaned curves
+are brought up to date, the healthy ones keep their ids and the constraints on them, and the
+projections stay frozen.
 
 A sketch on a construction plane built from the model (through a sketch line, through three
 points, midway between two faces…) projects, intersects, includes and holds text like a sketch
@@ -406,6 +417,12 @@ geometry right away.
 Extend finds intersections with exact ellipses, rational conics and spline spans. It keeps the
 original line or circular support and extends only beyond the selected endpoint; conflicting
 constraints or an ambiguous overlap leave the sketch unchanged.
+A line end that is only held on a curve (coincident to it) lets go of it, so the line itself is lengthened. An end that is fixed, or coincident with a point that no curve uses, also lets the line run on: the point stays where it was. If the end cannot be moved there (a dimension holds the line's length, say), it stays on the curve and a second line is added from it.
+An end that is the same point as another curve, or coincident with another curve's end,
+moves to the boundary when that point can move with it. When the point has to stay, the
+line takes a new end and the old point stays. When a dimension or another constraint on
+that line stops it from lengthening, Extend names that constraint and leaves the sketch
+unchanged.
 To extend two lines or arcs until they meet, hold Shift and click the first curve, then Shift-click the second: both grow to where they cross and are joined there, in one undo step.
 
 Closed convex chains of tangent lines and circular arcs support inward offsets that consume
@@ -497,6 +514,7 @@ point it lined up with, in the shape's undo step, unless the sketch already sets
 preference off, drawing lines up only with the previous point, one axis at a time.
 
 Enable **3D Sketch** in the Sketch Palette to draw lines, arcs, splines and points off the plane.
+An [equation curve](equation-curves.md) takes a third rule, **z(t)**, there too.
 
 A 3D sketch has two kinds of spline. **3D Spline** passes through every point you click.
 **3D Control Point Spline** starts on the first point you click and ends on the last; the points
@@ -520,6 +538,16 @@ it, a third curve joined there) holds a 3D point that stays at the corner on bot
 takes no other 3D curve, and Chamfer takes none. Scripts call `sketch.fillet` with the two lines
 as `a` and `b`.
 
+**3D Blend Curve**, in the same menu, joins an end of one 3D curve to an end of another with a
+smooth curve that is tangent to both. Click near an end of the first curve, then near an end of
+the second; the curve the second click would make shows before you click. The ends can belong
+to a 3D line, arc or spline, or to a model edge that **Include 3D Geometry** brought into the
+sketch. The result is a 3D control point spline of four control points, joined to both ends, so
+it follows an end that moves. It keeps the shape it was made with: after you change the direction
+of one of the curves or move an end the blend is joined to, delete the blend and make it again.
+Scripts call `sketch.blend_curve3d` with the two ends as `a` and `b`, each a curve's id and
+`.start` or `.end`, such as `w1.end`.
+
 Enable **Select 3D sketch curve points** in **Preferences > Sketch** to show and select drawn
 3D curve points as construction references after finishing the sketch. This option is off by default.
 For example, choose **Offset Plane**, select its base plane, then select a spline point in
@@ -532,7 +560,8 @@ plane, even when that plane differs from the active sketch. These snaps capture 
 they do not create associative links to the source points.
 New 3D geometry follows its sketch's component placement, including the selected occurrence
 and pending position changes. Click a drawn fit point to show its move triad; its arrows move
-along world X, Y and Z. Scripts also supply world coordinates to `sketch.line3d`,
+along world X, Y and Z. With a drawn 3D curve picked, **Move/Copy Sketch Entities** shows its
+triad at the centre of the curve's bounding box (the middle of a line). Scripts also supply world coordinates to `sketch.line3d`,
 `sketch.arc3d`, `sketch.spline3d`, `sketch.spline3d.control_point`, `sketch.point3d` and
 `sketch.move3d`. Activate the desired occurrence before
 editing an explicit sketch belonging to a component with multiple placements.
@@ -617,11 +646,13 @@ To type values in a small window instead, set **Preferences › Sketch › Dimen
 **In a window**. The Dimension tool then places the text first: click what you want to
 measure, then where the text goes, and the window opens there (double-clicking a dimension
 opens it too). Its field takes the same numbers, units, expressions and parameter names as the
-box, and the sketch shows the value as you type. The arrows beside the field, Up and Down, and
-the mouse wheel over the field step a number by **Window steps** (1 mm and 1° unless you change
-them; Shift steps ten times as far, Alt a tenth), keeping the unit it is written in. The check
-(or Enter) applies the value as one undo step and the tool stays on for the next dimension; the
-cross (or Esc) drops this dimension only, and Esc with no window open puts the tool down.
+box, and the sketch shows the value as you type. Its field opens with the value selected, so the
+first key you type replaces it; click in the field to put the caret where you want it. The arrows
+beside the field, Up and Down, and the mouse wheel over the field step a number by **Window
+steps** (1 mm and 1° unless you change them; Shift steps ten times as far, Alt a tenth), keeping
+the unit it is written in. The check (or Enter) applies the value as one undo step and the tool
+stays on for the next dimension; the cross (or Esc) drops this dimension only, and Esc with no
+window open puts the tool down.
 
 To have shapes dimensioned as you draw them, turn on **Dimension new shapes** in Preferences ›
 Sketch (it is off by default). Each line, rectangle, circle, arc, slot, polygon or ellipse you draw

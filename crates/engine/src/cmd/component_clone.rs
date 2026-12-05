@@ -271,6 +271,35 @@ pub(super) fn build_into(s: &Session, origin: &Source<'_>, component: u64, into:
     build_to(s, origin, component, None, solidcraft_doc::IDENTITY, Destination::Into { component: into, path }, &Value::Null)
 }
 
+/// The body of a feature that edits one body at its picked faces, where it names none: it edits the
+/// body nearest its first pick.
+fn picked_face_body(kind: &mut FeatureKind) -> Option<&mut Option<BodyName>> {
+    match kind {
+        FeatureKind::Shell { body, .. }
+        | FeatureKind::Dome { body, .. }
+        | FeatureKind::Draft { body, .. }
+        | FeatureKind::Dogbone { body, .. }
+        | FeatureKind::SplitFace { body, .. }
+        | FeatureKind::OffsetFace { body, .. }
+        | FeatureKind::DeleteFace { body, .. }
+        | FeatureKind::ReplaceFace { body, .. }
+        | FeatureKind::Boss { body, .. }
+        | FeatureKind::Lip { body, .. }
+        | FeatureKind::SnapFit { body, .. }
+        | FeatureKind::Rest { body, .. } => Some(body).filter(|body| body.is_none()),
+        _ => None,
+    }
+}
+
+/// The one body feature `id` changed, from the model just before it and just after it.
+fn edited_body(model: &solidcraft_doc::Model, id: u64) -> Option<String> {
+    let after = &model.result(id)?.state;
+    let before = model.state_before(id);
+    let mut changed = before.bodies.iter().filter(|b| after.body(&b.name).is_some_and(|a| !a.body.same(&b.body)));
+    let name = changed.next()?.name.clone();
+    changed.next().is_none().then_some(name)
+}
+
 fn build_to(
     s: &Session,
     origin: &Source<'_>,
@@ -488,7 +517,14 @@ fn build_to(
             unique(&format!("{} Base", body.name), &mut used_features, false)
         };
         let id = scratch.doc_mut().add_feature(
-            FeatureKind::Import { file: format!("{} independent base", body.name), step, components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: format!("{} independent base", body.name),
+                step,
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             Some(&feature_name),
         )?;
         if let Some(f) = scratch.doc_mut().feature_mut(id) {
@@ -633,6 +669,12 @@ fn build_to(
             doc: &scratch.doc,
             same_document: !origin.other_design,
         };
+        // The copy starts where its source is: without a name, its picks would take the source's body.
+        if let Some(body) = picked_face_body(&mut f.kind)
+            && let Some(name) = edited_body(origin.model, old.id).filter(|name| bodies.contains_key(name))
+        {
+            *body = Some(BodyName(name));
+        }
         f.remap_clone(&features, &names, &bodies, &parameters, Some(&placements))?;
         if f.profile_frame.is_some()
             && let Some(old_sketch) = old.kind.constructor_profile_sketch()
@@ -672,14 +714,21 @@ fn build_to(
             }
             anchor.author_path = cloned_path(source, &original.author_path, component, &clone_path, &occurrences)?;
         }
-        if let (FeatureKind::FrameEndCap { ends, .. }, FeatureKind::FrameEndCap { ends: originals, .. }) = (&mut f.kind, &old.kind) {
-            for (end, original) in ends.iter_mut().zip(originals) {
-                if let (Some(anchor), Some(original)) =
-                    (super::sketch::face::anchor_mut(&mut end.plane), super::sketch::face::anchor(&original.plane))
-                {
+        {
+            let end_planes: Vec<(&mut solidcraft_doc::PlaneRef, &solidcraft_doc::PlaneRef)> = match (&mut f.kind, &old.kind) {
+                (FeatureKind::FrameEndCap { ends, .. }, FeatureKind::FrameEndCap { ends: originals, .. }) => {
+                    ends.iter_mut().zip(originals).map(|(e, o)| (&mut e.plane, &o.plane)).collect()
+                }
+                (FeatureKind::FrameEndPlate { ends, .. }, FeatureKind::FrameEndPlate { ends: originals, .. }) => {
+                    ends.iter_mut().zip(originals).map(|(e, o)| (&mut e.plane, &o.plane)).collect()
+                }
+                _ => Vec::new(),
+            };
+            for (plane, original) in end_planes {
+                if let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(plane), super::sketch::face::anchor(original)) {
                     if bodies.contains_key(&original.target.body) {
                         anchor.component =
-                            *components.get(&original.component).ok_or_else(|| bad(CMD, "end cap's member is outside the copied graph"))?;
+                            *components.get(&original.component).ok_or_else(|| bad(CMD, "an end's member is outside the copied graph"))?;
                         anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
                     }
                     anchor.author_path = cloned_path(source, &original.author_path, component, &clone_path, &occurrences)?;
@@ -718,6 +767,8 @@ fn build_to(
             *slot = f;
         }
     }
+    // A cloned Endplate Connector is a type of its own: a mark another has goes to the next free one.
+    solidcraft_doc::end_plate::fresh_marks(scratch.doc_mut(), &features.values().copied().collect::<Vec<_>>());
     for (old, new) in &bodies {
         if let Some(mat) = source.materials.get(old) {
             scratch.doc_mut().materials.insert(new.clone(), mat.clone());
@@ -744,6 +795,9 @@ fn build_to(
         }
         if let Some(part) = source.parts.get(old) {
             scratch.doc_mut().parts.insert(*new, part.clone());
+        }
+        if let Some(gear) = source.gears.get(old) {
+            scratch.doc_mut().gears.insert(*new, gear.clone());
         }
         if let Some(look) = source.appearances.components.get(old) {
             scratch.doc_mut().appearances.components.insert(*new, look.clone());
@@ -878,12 +932,17 @@ fn build_to(
         }
         // A cap closes the end of a member it does not copy: that member, and the face it was
         // picked on, stay outside.
-        if let FeatureKind::FrameEndCap { ends, .. } = &feature.kind {
-            for end in ends {
-                if !features.contains_key(&end.member.feature.0) {
-                    notices.push(format!("{} retains external feature reference {}", feature.name, end.member.feature));
+        {
+            let ends: Vec<(&solidcraft_doc::end_cap::Member, &solidcraft_doc::PlaneRef)> = match &feature.kind {
+                FeatureKind::FrameEndCap { ends, .. } => ends.iter().map(|e| (&e.member, &e.plane)).collect(),
+                FeatureKind::FrameEndPlate { ends, .. } => ends.iter().map(|e| (&e.member, &e.plane)).collect(),
+                _ => Vec::new(),
+            };
+            for (member, plane) in ends {
+                if !features.contains_key(&member.feature.0) {
+                    notices.push(format!("{} retains external feature reference {}", feature.name, member.feature));
                 }
-                if let Some(anchor) = super::sketch::face::anchor(&end.plane)
+                if let Some(anchor) = super::sketch::face::anchor(plane)
                     && !bodies.contains_key(&anchor.target.body)
                 {
                     notices.push(format!(
@@ -1076,6 +1135,18 @@ fn build_to(
         {
             return Err(bad(CMD, format!("copy geometry differs for body {}", body.name)));
         }
+    }
+    // What the source placement hides, its copy hides (#25107).
+    if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none()) {
+        let from = super::component::occurrence_path(s, params, o.id, CMD).unwrap_or_else(|_| [s.doc.first_path(o.parent), vec![o.id]].concat());
+        let before = s.placed_body_names();
+        scratch.hide_copied_bodies(
+            &before,
+            &s.visibility.hidden_bodies,
+            (&from, &clone_path),
+            |b| bodies.get(b).cloned(),
+            |o| occurrences.get(&o).copied(),
+        );
     }
     scratch.selection = vec![Sel::Occurrence { path: clone_path }];
     let out = super::component::reply(PasteNewResult {

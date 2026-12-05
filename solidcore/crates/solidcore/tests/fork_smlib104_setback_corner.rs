@@ -6,7 +6,7 @@
 //! native executive comparisons, extended to thirteen cases. Scales and
 //! QP/attempt counts are compared to native in `blend_setback::scale::tests`.
 //! Merged-head coordinate/snapshot failures are recorded in the two
-//! `plan/findings/blend.fillet_corner--2344-main-refresh-*` findings.
+//! finding `blend.fillet_corner--2344-main-refresh-*` findings.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

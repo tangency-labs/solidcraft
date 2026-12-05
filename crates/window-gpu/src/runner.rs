@@ -53,7 +53,8 @@ pub trait App {
     /// is up. Pop-out windows are egui viewports shown from here.
     fn ui(&mut self, ui: &mut egui::Ui, frame: &Frame<'_>);
 
-    /// Change the main window's input before its pass sees it.
+    /// Change the main window's input before its pass sees it. Not called for a logic pass alone
+    /// ([`Waker::run_logic`]), which reads no events.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, _raw: &mut egui::RawInput) {}
 
     /// Whether a main-window event asks for a pass; `None` keeps egui-winit's answer.
@@ -184,6 +185,14 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
         change(&mut builder);
     }
     let event_loop = builder.build()?;
+    // OpenGL makes its surfaces on the display the instance was made for, so the instance gets the
+    // window system's display, as eframe gives it. Without it GL finds no display to match the
+    // window and the start fails or hangs (X11, Wayland).
+    if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu.wgpu_setup
+        && setup.display_handle.is_none()
+    {
+        setup.display_handle = Some(Box::new(event_loop.owned_display_handle()));
+    }
     let ctx = egui::Context::default();
     ctx.set_embed_viewports(false);
     let proxy = event_loop.create_proxy();
@@ -244,6 +253,33 @@ struct Viewport {
     /// The window opens hidden and is shown after its first frame is painted, as eframe does, so
     /// it never shows blank, and AccessKit can attach to it before it shows.
     show_after_paint: bool,
+    /// The pointer its last UI pass asked for, kept through logic passes.
+    pointer: Pointer,
+}
+
+/// The pointer a window's widgets asked for: an icon, or a picture of its own.
+#[derive(Clone, Default)]
+struct Pointer {
+    icon: egui::CursorIcon,
+    image: Option<egui::CustomCursorImage>,
+}
+
+impl Pointer {
+    fn of(output: &egui::PlatformOutput) -> Self {
+        Self { icon: output.cursor_icon, image: output.cursor_image.clone() }
+    }
+}
+
+/// A logic pass's output for a window whose last UI pass asked for `pointer`. A logic pass draws
+/// no widgets, so its output asks for the arrow. Applied as it is, every control request (each
+/// connected MCP server sends one twice a second, and an agent at work many more) turned the
+/// pointer over a text box or a button into the arrow until the next frame, so it flickered. The
+/// window keeps the pointer of its last UI pass; the logic pass's commands (copying, opening a
+/// link) still go through. The input method is kept by the app's own logic (#24656).
+fn keep_pointer(mut output: egui::PlatformOutput, pointer: &Pointer) -> egui::PlatformOutput {
+    output.cursor_icon = pointer.icon;
+    output.cursor_image = pointer.image.clone();
+    output
 }
 
 impl Viewport {
@@ -261,6 +297,7 @@ impl Viewport {
             pending_delta: Default::default(),
             repaint_at: Some(Instant::now()),
             show_after_paint: false,
+            pointer: Pointer::default(),
         }
     }
 
@@ -397,25 +434,38 @@ impl Shared {
                 return None;
             }
             let mut made = true;
+            // Pop-out windows the new device gave no surface: opened again on it (#24069).
+            let mut reopen = Vec::new();
             for (id, window) in &windows {
-                match pollster::block_on(self.painter.set_window(*id, Some(Arc::clone(window)))) {
-                    // A surface the new device can't configure (the old swap chain still holds the
-                    // window) is no device for it.
-                    Ok(()) if *id == ViewportId::ROOT && !self.painter.surface_ready(*id) => {
-                        log::error!("graphics: the main window's surface was refused on the new device");
+                let set = pollster::block_on(self.painter.set_window(*id, Some(Arc::clone(window))));
+                let main = *id == ViewportId::ROOT;
+                // A surface the new device can't configure (the old swap chain still holds the
+                // window) is no surface on it.
+                match new_surface(main, set.is_ok() && self.painter.surface_ready(*id)) {
+                    NewSurface::Drawn => {}
+                    NewSurface::NoDevice => {
+                        match set {
+                            Ok(()) => log::error!("graphics: the main window's surface was refused on the new device"),
+                            Err(error) => log::error!("graphics: no new device for the main window: {error}"),
+                        }
                         made = false;
                         break;
                     }
-                    Ok(()) => {}
-                    Err(error) if *id == ViewportId::ROOT => {
-                        log::error!("graphics: no new device for the main window: {error}");
-                        made = false;
-                        break;
+                    NewSurface::Reopen => {
+                        match set {
+                            Ok(()) => {
+                                log::warn!("graphics: the window of viewport {id:?} was refused a surface on the new device; it is opened again")
+                            }
+                            Err(error) => {
+                                log::warn!("graphics: the window of viewport {id:?} has no surface on the new device: {error}; it is opened again");
+                            }
+                        }
+                        reopen.push(*id);
                     }
-                    Err(error) => log::warn!("graphics: the window of viewport {id:?} has no surface on the new device: {error}"),
                 }
             }
             if made && let Some(render_state) = self.painter.render_state() {
+                self.reopen_windows(&reopen);
                 let side = self.painter.max_texture_side();
                 for viewport in self.viewports.values_mut() {
                     if let (Some(state), Some(side)) = (viewport.state.as_mut(), side) {
@@ -427,6 +477,24 @@ impl Shared {
             }
         }
         None
+    }
+
+    /// Close the windows of the `ids` viewports and forget their surfaces, so the loop's next
+    /// [`Self::open_pending`] opens them again on the current device. Only their surfaces go:
+    /// `Painter::set_window` with no window would forget every window's.
+    fn reopen_windows(&mut self, ids: &[ViewportId]) {
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            let Some(viewport) = self.viewports.get_mut(id) else { continue };
+            if let Some(window) = viewport.window.take() {
+                self.by_window.remove(&window.id());
+            }
+            viewport.state = None;
+        }
+        let kept: ViewportIdSet = self.viewports.keys().copied().filter(|id| !ids.contains(id)).collect();
+        self.painter.gc_viewports(&kept);
     }
 
     /// The input of `id`'s next pass, with every viewport's info, if it has a window.
@@ -450,6 +518,7 @@ impl Shared {
         if let Some(viewport) = self.viewports.get_mut(&id) {
             viewport.info.events.clear();
             viewport.pending_delta.append(textures_delta);
+            viewport.pointer = Pointer::of(&platform_output);
             if let (Some(window), Some(state)) = (viewport.window.clone(), viewport.state.as_mut()) {
                 match event_loop {
                     Some(event_loop) => state.handle_platform_output_with_event_loop(&window, event_loop, platform_output),
@@ -496,6 +565,7 @@ impl Shared {
         for (id, output) in outputs {
             let ViewportOutput { parent, class, builder, viewport_ui_cb, commands, repaint_delay } = output;
             let ids = ViewportIdPair::from_self_and_parent(id, parent);
+            let class = shown_class(id, class, viewport_ui_cb.is_some());
             let viewport = self.viewport_for(ids, class, builder, viewport_ui_cb);
             match &viewport.window {
                 Some(window) => egui_winit::process_viewport_commands(&ctx, &mut viewport.info, commands, window, &mut viewport.actions),
@@ -576,9 +646,13 @@ fn render_immediate(shared: &Rc<RefCell<Shared>>, immediate: ImmediateViewport<'
         (shared.ctx.clone(), shared.take_input(ids.this))
     };
     let Some((input, _window)) = input else {
-        let raw = egui::RawInput { viewport_id: ids.this, ..Default::default() };
-        // Nothing to paint into yet: the output is dropped.
-        drop(ctx.run_ui(raw, |ui| viewport_ui_cb(ui)));
+        // Nothing to paint into yet: only the output's texture changes are kept, for the
+        // window's first paint.
+        let output = ctx.run_ui(windowless_input(ids.this), |ui| viewport_ui_cb(ui));
+        match shared.try_borrow_mut() {
+            Ok(mut shared) => set_aside(output, shared.viewports.get_mut(&ids.this).map(|v| &mut v.pending_delta)),
+            Err(_) => set_aside(output, None),
+        }
         return;
     };
     let output = ctx.run_ui(input, |ui| viewport_ui_cb(ui));
@@ -591,8 +665,48 @@ fn render_immediate(shared: &Rc<RefCell<Shared>>, immediate: ImmediateViewport<'
 /// Runs an immediate viewport's callback in a pass that paints nothing.
 fn run_without_window(ctx: &egui::Context, immediate: ImmediateViewport<'_>) {
     let ImmediateViewport { ids, mut viewport_ui_cb, .. } = immediate;
-    let raw = egui::RawInput { viewport_id: ids.this, ..Default::default() };
-    drop(ctx.run_ui(raw, |ui| viewport_ui_cb(ui)));
+    set_aside(ctx.run_ui(windowless_input(ids.this), |ui| viewport_ui_cb(ui)), None);
+}
+
+/// The output of a pass that paints nothing: its texture changes go to `pending`, the
+/// viewport's changes for its next paint, else are dropped on purpose (dropping them unhandled
+/// is a bug egui checks for).
+fn set_aside(mut output: egui::FullOutput, pending: Option<&mut egui::TexturesDelta>) {
+    match pending {
+        Some(pending) => pending.append(std::mem::take(&mut output.textures_delta)),
+        None => output.textures_delta.clear(),
+    }
+}
+
+/// The class of viewport `id` as a pass's output lists it, with `callback` when it has a
+/// deferred one. egui keeps a viewport's class `Deferred` once it was shown deferred, also after
+/// it is shown immediate (as a pop-out view window is, once its window exists), so a viewport
+/// other than the main one without a callback is immediate: its parent's pass draws it. Painted
+/// on its own it would run the app's whole UI, which shows it again inside its own pass (#24651).
+fn shown_class(id: ViewportId, class: ViewportClass, callback: bool) -> ViewportClass {
+    if id != ViewportId::ROOT && !callback { ViewportClass::Immediate } else { class }
+}
+
+/// The input of a pass for viewport `id`, which has no window yet: no events, and default info
+/// for `id` itself. egui's pass reads the current viewport's info from the input and panics
+/// without it (#24651).
+fn windowless_input(id: ViewportId) -> egui::RawInput {
+    let mut raw = egui::RawInput { viewport_id: id, ..Default::default() };
+    raw.viewports.insert(id, ViewportInfo::default());
+    raw
+}
+
+/// The app's logic alone, for the main window with `viewports`' info. egui's logic pass reads no
+/// events, so the app's input hook does not run: what it would add (the control channel's queued
+/// clicks and keys) waits for the next painted pass instead of being dropped here (#25780).
+fn logic_pass(
+    app: &mut (dyn App + '_),
+    ctx: &egui::Context,
+    render_state: Option<&RenderState>,
+    viewports: ViewportIdMap<ViewportInfo>,
+) -> egui::LogicOutput {
+    let raw = egui::RawInput { viewport_id: ViewportId::ROOT, viewports, ..Default::default() };
+    ctx.run_logic(&raw, |ctx| app.logic(ctx, &Frame { render_state }))
 }
 
 struct Runner<'a> {
@@ -642,22 +756,21 @@ impl Runner<'_> {
         ctx.request_repaint();
     }
 
-    /// The app's logic alone, without painting: no input is taken, so the next pass still has it.
+    /// The app's logic alone, without painting: no input is taken or hooked, so the next pass
+    /// still has it.
     fn run_logic(&mut self, event_loop: &ActiveEventLoop) {
         let Some(app) = self.app.as_mut() else { return };
-        let (ctx, render_state, mut raw) = {
+        let (ctx, render_state, viewports) = {
             let shared = self.shared.borrow();
-            let mut raw = egui::RawInput { viewport_id: ViewportId::ROOT, ..Default::default() };
-            raw.viewports = shared.viewports.iter().map(|(id, v)| (*id, v.info.clone())).collect();
-            (shared.ctx.clone(), shared.painter.render_state(), raw)
+            let viewports = shared.viewports.iter().map(|(id, v)| (*id, v.info.clone())).collect();
+            (shared.ctx.clone(), shared.painter.render_state(), viewports)
         };
-        app.raw_input_hook(&ctx, &mut raw);
-        let output = ctx.run_logic(&raw, |ctx| app.logic(ctx, &Frame { render_state: render_state.as_ref() }));
+        let output = logic_pass(app.as_mut(), &ctx, render_state.as_ref(), viewports);
         let mut shared = self.shared.borrow_mut();
         if let Some(viewport) = shared.viewports.get_mut(&ViewportId::ROOT)
             && let (Some(window), Some(state)) = (viewport.window.clone(), viewport.state.as_mut())
         {
-            state.handle_platform_output_with_event_loop(&window, event_loop, output.platform_output);
+            state.handle_platform_output_with_event_loop(&window, event_loop, keep_pointer(output.platform_output, &viewport.pointer));
         }
         for (id, commands) in output.viewport_commands {
             let ctx = shared.ctx.clone();
@@ -681,21 +794,34 @@ impl Runner<'_> {
 
     /// The main window's settings, then the app's save.
     fn save(&mut self) {
-        let settings = {
-            let mut shared = self.shared.borrow_mut();
-            let zoom = shared.ctx.zoom_factor();
-            let window = shared.viewports.get(&ViewportId::ROOT).and_then(|root| root.window.clone());
-            window.map(|window| {
-                let settings = egui_winit::WindowSettings::from_window(zoom, &window, shared.normal_geometry);
-                shared.normal_geometry = Some(settings.normal_geometry());
-                settings
-            })
-        };
+        let settings = self.capture_window_settings();
         if let Some(app) = self.app.as_mut() {
             if let Some(settings) = settings {
                 app.window_settings(settings);
             }
             app.save();
+        }
+    }
+
+    fn capture_window_settings(&mut self) -> Option<egui_winit::WindowSettings> {
+        let mut shared = self.shared.borrow_mut();
+        let zoom = shared.ctx.zoom_factor();
+        let window = shared.viewports.get(&ViewportId::ROOT).and_then(|root| root.window.clone());
+        window.map(|window| {
+            let settings = egui_winit::WindowSettings::from_window(zoom, &window, shared.normal_geometry);
+            shared.normal_geometry = Some(settings.normal_geometry());
+            settings
+        })
+    }
+
+    /// Hide every open OS window as exit cleanup begins so Windows DWM does not ghost a visible
+    /// window as "(Not Responding)" while settings flush, child agents stop, and GPU resources
+    /// tear down (#25422).
+    fn hide_windows(&self) {
+        for viewport in self.shared.borrow().viewports.values() {
+            if let Some(window) = &viewport.window {
+                window.set_visible(false);
+            }
         }
     }
 
@@ -720,7 +846,7 @@ impl Runner<'_> {
             (input, ui_cb, shared.painter.render_state(), shared.ctx.clone())
         };
         // No borrow is held here: immediate viewports shown by this pass take it.
-        let root = ui_cb.is_none();
+        let root = id == ViewportId::ROOT;
         if root {
             app.raw_input_hook(&ctx, &mut input);
         }
@@ -903,8 +1029,13 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.save();
+        let settings = self.capture_window_settings();
+        self.hide_windows();
         if let Some(app) = self.app.as_mut() {
+            if let Some(settings) = settings {
+                app.window_settings(settings);
+            }
+            app.save();
             app.on_exit();
         }
         self.shared.borrow_mut().painter.destroy();
@@ -958,13 +1089,108 @@ fn due_repaint(repaint_at: Option<Instant>, now: Instant, paints_itself: bool) -
     }
 }
 
+/// What a window's surface on a replacement device means for the recovery.
+#[derive(Debug, PartialEq, Eq)]
+enum NewSurface {
+    /// The window can draw on the new device.
+    Drawn,
+    /// The main window has no surface: the new device is no device for the app.
+    NoDevice,
+    /// A pop-out window has no surface: it is closed and opened again on the new device, else
+    /// it could not draw until the user reopened it (#24069).
+    Reopen,
+}
+
+/// What the new device's surface for a window means: `main` for the main window, `ready` when
+/// its surface was made and configured.
+fn new_surface(main: bool, ready: bool) -> NewSurface {
+    match (main, ready) {
+        (_, true) => NewSurface::Drawn,
+        (true, false) => NewSurface::NoDevice,
+        (false, false) => NewSurface::Reopen,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use web_time::Instant;
 
-    use super::{DueRepaint, due_repaint, paints_without_redraw_request, throttled_repaint_at};
+    use super::{DueRepaint, NewSurface, due_repaint, new_surface, paints_without_redraw_request, throttled_repaint_at};
+
+    /// #24651: a pop-out view window is shown deferred until its window exists, then immediate;
+    /// egui still lists it as deferred, without a callback. It must stay immediate, drawn by the
+    /// main window's pass, not painted on its own as if it were the main window.
+    #[test]
+    fn a_viewport_shown_immediate_after_deferred_is_immediate() {
+        use egui::{ViewportClass, ViewportId};
+        let pop_out = ViewportId::from_hash_of("pop-out view");
+        assert!(super::shown_class(pop_out, ViewportClass::Deferred, false) == ViewportClass::Immediate, "no callback: drawn by its parent");
+        assert!(super::shown_class(pop_out, ViewportClass::Deferred, true) == ViewportClass::Deferred, "a real deferred viewport stays");
+        assert!(super::shown_class(pop_out, ViewportClass::Immediate, false) == ViewportClass::Immediate);
+        assert!(super::shown_class(ViewportId::ROOT, ViewportClass::Root, false) == ViewportClass::Root, "the main window is the root");
+    }
+
+    /// #24651: a pop-out window's UI can run before its window exists (a control request's
+    /// logic pass comes first); that pass must not panic in egui for want of its viewport's info.
+    #[test]
+    fn a_viewport_without_a_window_yet_runs_its_pass() {
+        let id = egui::ViewportId::from_hash_of("pop-out view");
+        let raw = super::windowless_input(id);
+        assert_eq!(raw.viewport_id, id);
+        assert!(raw.viewports.contains_key(&id), "the input holds the viewport's own info");
+        let ctx = egui::Context::default();
+        let mut ran = false;
+        let output = ctx.run_ui(raw, |_| ran = true);
+        assert!(ran, "the viewport's UI ran");
+        // The first pass makes the font texture: kept for the window's first paint.
+        let mut pending = egui::TexturesDelta::default();
+        super::set_aside(output, Some(&mut pending));
+        assert!(!pending.is_empty(), "the pass's texture changes wait for the window");
+        pending.clear();
+        let again = ctx.run_ui(super::windowless_input(id), |_| {});
+        super::set_aside(again, None);
+    }
+
+    /// #25444: exercise the runner callback, not just the input constructor. Before #24651's
+    /// fix, a non-root viewport without a window panicked in RawInput::viewport before its UI
+    /// ran. No design or GPU is needed to reproduce that backend invariant violation.
+    #[test]
+    fn a_windowless_immediate_callback_has_current_viewport_input() {
+        let ctx = egui::Context::default();
+        let id = egui::ViewportId::from_hash_of("design view before window creation");
+        // Repeated passes also cover the period while a native window is still pending.
+        for _ in 0..3 {
+            let mut ran = false;
+            super::run_without_window(
+                &ctx,
+                egui::ImmediateViewport {
+                    ids: egui::ViewportIdPair::from_self_and_parent(id, egui::ViewportId::ROOT),
+                    builder: egui::ViewportBuilder::default(),
+                    viewport_ui_cb: Box::new(|ui| {
+                        ui.input(|input| {
+                            assert_eq!(input.raw.viewport_id, id);
+                            assert!(input.raw.viewports.contains_key(&id));
+                            assert!(!input.viewport().close_requested());
+                        });
+                        ran = true;
+                    }),
+                },
+            );
+            assert!(ran, "the runner must execute the immediate callback before a window exists");
+        }
+    }
+
+    /// #24069: after a lost device is replaced, a pop-out window the new device gives no
+    /// surface is opened again; the main window without one means no new device.
+    #[test]
+    fn a_pop_out_without_a_surface_on_the_new_device_is_opened_again() {
+        assert_eq!(new_surface(false, false), NewSurface::Reopen, "a pop-out that can't draw is reopened, not left blank");
+        assert_eq!(new_surface(false, true), NewSurface::Drawn);
+        assert_eq!(new_surface(true, false), NewSurface::NoDevice, "the main window still needs its surface");
+        assert_eq!(new_surface(true, true), NewSurface::Drawn);
+    }
 
     #[test]
     fn a_repaint_asked_for_during_the_last_pass_still_paints() {
@@ -1001,6 +1227,88 @@ mod tests {
         assert_eq!(throttled_repaint_at(now, asked, false), asked, "a visible window keeps its time");
         let later = now + Duration::from_millis(500);
         assert_eq!(throttled_repaint_at(now, later, true), later, "a later request stays later");
+    }
+
+    /// The UI pass of a window showing a text box.
+    fn text_box_pass(ctx: &egui::Context, events: Vec<egui::Event>) -> (egui::FullOutput, egui::Rect) {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), events, ..Default::default() };
+        let mut text = String::new();
+        let mut rect = egui::Rect::NOTHING;
+        let output = ctx.run_ui(raw, |ui| rect = ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::unique("text box"))).rect);
+        (output, rect)
+    }
+
+    /// The pointer over the Assistant's text box, or a field of the Add agent dialog, flickered
+    /// between the text cursor and the arrow while AI apps were connected: each control request
+    /// runs a logic pass, whose output asks for the arrow. The window keeps the pointer of its
+    /// last UI pass, and the logic pass's own commands still go through.
+    #[test]
+    fn a_logic_pass_keeps_the_pointer_of_the_last_ui_pass() {
+        let ctx = egui::Context::default();
+        let (_, rect) = text_box_pass(&ctx, Vec::new());
+        let _ = text_box_pass(&ctx, vec![egui::Event::PointerMoved(rect.center())]);
+        let (ui, _) = text_box_pass(&ctx, Vec::new());
+        assert_eq!(ui.platform_output.cursor_icon, egui::CursorIcon::Text, "the text cursor over the text box");
+        let pointer = super::Pointer::of(&ui.platform_output);
+
+        let logic = ctx.run_logic(&egui::RawInput::default(), |ctx| ctx.copy_text("copied".into()));
+        assert_eq!(logic.platform_output.cursor_icon, egui::CursorIcon::Default, "a logic pass alone asks for the arrow");
+
+        let applied = super::keep_pointer(logic.platform_output, &pointer);
+        assert_eq!(applied.cursor_icon, egui::CursorIcon::Text, "the pointer stays the text cursor");
+        assert_eq!(applied.commands, vec![egui::OutputCommand::CopyText("copied".into())], "the logic pass's copy still happens");
+    }
+
+    /// An app whose input hook adds the events queued for its next pass, as the control channel
+    /// queues a click, and which notes the events each UI pass reads.
+    #[derive(Default)]
+    struct QueuedInput {
+        queued: Vec<egui::Event>,
+        logic_runs: usize,
+        read: Vec<egui::Event>,
+    }
+
+    impl super::App for QueuedInput {
+        fn logic(&mut self, _ctx: &egui::Context, _frame: &super::Frame<'_>) {
+            self.logic_runs += 1;
+        }
+        fn ui(&mut self, ui: &mut egui::Ui, _frame: &super::Frame<'_>) {
+            self.read.extend(ui.input(|i| i.events.clone()));
+        }
+        fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+            raw.events.append(&mut self.queued);
+        }
+    }
+
+    /// #25780: a control request between frames runs a logic pass. That pass read no input, yet
+    /// the app's input hook ran on it and took the queued click, so no pass ever saw the click.
+    /// The queued events reach the next painted pass.
+    #[test]
+    fn a_logic_pass_leaves_queued_input_for_the_next_painted_pass() {
+        use super::App;
+        let ctx = egui::Context::default();
+        let at = egui::pos2(20.0, 30.0);
+        let click = vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ];
+        let mut app = QueuedInput { queued: click.clone(), ..Default::default() };
+
+        let _ = super::logic_pass(&mut app, &ctx, None, Default::default());
+        assert_eq!(app.logic_runs, 1, "the logic pass runs the app's logic");
+
+        // The main window's next pass, as `Runner::paint` runs it.
+        let mut input = egui::RawInput::default();
+        app.raw_input_hook(&ctx, &mut input);
+        let output = ctx.run_ui(input, |ui| {
+            let frame = super::Frame { render_state: None };
+            app.logic(ui.ctx(), &frame);
+            app.ui(ui, &frame);
+        });
+        super::set_aside(output, None);
+        assert_eq!(app.read, click, "the painted pass reads the click queued before the logic pass");
     }
 
     #[test]

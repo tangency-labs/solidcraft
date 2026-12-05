@@ -21,6 +21,7 @@ use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::{create_circle, create_line_segment};
 use solidcore::primitive::api_primitives as primitives;
 use solidcore::sweep::api_brep::create_linear_sweep;
+use solidcore::sweep::screw::screw_sweep;
 use solidcore::topology::brep::p10::TopologyEnv;
 use solidcore::topology::brep::p7::read_from_file;
 use solidcore::topology::brep::validation::{
@@ -398,6 +399,67 @@ fn a_kernel_sharing_memos_skips_what_another_found_clean_and_reports_the_same() 
         on(&mut second, &tight),
         refused,
         "the tight plate on the second kernel"
+    );
+}
+
+/// A square tooth screw-swept two turns about z, as a modelled thread's or a coil's wall is
+/// made: its walls keep their sweep definition beside their nets.
+fn coil() -> Brep {
+    let rz = [(4.0, 0.0), (4.4, 0.0), (4.4, 0.4), (4.0, 0.4)];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| {
+            let ((ar, az), (br, bz)) = (rz[i], rz[(i + 1) % 4]);
+            Curve::from(
+                create_line_segment(Point3::new(ar, 0.0, az), Point3::new(br, 0.0, bz)).unwrap(),
+            )
+        })
+        .collect();
+    let mut k = Kernel::default();
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    screw_sweep(
+        &mut k,
+        &profile,
+        origin,
+        Vec3::new(0.0, 0.0, 1.0),
+        1.0,
+        2.0,
+        1e-4,
+    )
+    .unwrap()
+}
+
+/// A screw-swept body checked clean, then the same body again: every face, edge and vertex is
+/// clean the second time, its swept walls too, and the check says what the full check says.
+/// A wall's surface keeps its sweep definition, which had no content digest, so the walls and
+/// everything beside them were tested in full after every operation on a threaded body
+/// (#11615: each later hole 40 times slower on a plate with four modelled threads).
+#[test]
+fn a_screw_swept_wall_checked_clean_is_skipped_the_next_time() {
+    let b = coil();
+    let swept = b
+        .face_list()
+        .iter()
+        .filter(|&&f| {
+            solidcore::topology::face::p2::surface(&b, f)
+                .unwrap()
+                .is_some_and(|s| s.procedural_sweep().is_some())
+        })
+        .count();
+    assert!(swept > 0, "the coil has walls with a sweep definition");
+    let want = full(&coil);
+    assert!(want.is_empty(), "the coil is valid: {want:?}");
+    let mut k = Kernel::default();
+    assert_eq!(on(&mut k, &coil), want, "first check");
+    assert_eq!(on(&mut k, &coil), want, "second check");
+    let clean = k.check_memo.borrow().last_clean();
+    let all = [
+        b.face_list().len(),
+        b.edge_list().len(),
+        b.vertex_list().len(),
+    ];
+    assert_eq!(
+        clean, all,
+        "faces, edges and vertices clean the second time"
     );
 }
 

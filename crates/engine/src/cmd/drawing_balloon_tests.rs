@@ -1,4 +1,4 @@
-use serde_json::json;
+use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
 use solidcraft_geom::drawing_view::NamedView;
@@ -50,6 +50,7 @@ fn placed() -> (Session, u64, [u64; 2]) {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
@@ -1118,6 +1119,20 @@ fn balloons_on_the_assembly_sheet_read_their_holders_row() {
         reply["balloon"].as_str().unwrap().to_string()
     };
     let balloons = [put(&mut s, [50.0, 10.0, 40.0], first, [0.0, 60.0]), put(&mut s, [50.0, 50.0, 40.0], second, [40.0, 60.0])];
+    let paper = |s: &mut Session, balloon: &str, item: Option<&str>, lost: bool| {
+        let (group, word) = on_sheet(s, balloon);
+        assert_eq!(group["kind"], "balloon");
+        assert_eq!(word["drawn"], json!(true), "{word}");
+        assert_eq!(word["status"], if lost { "lost" } else { "ok" }, "{word}");
+        assert_eq!(word["row_status"], if lost { "not_found" } else { "ok" }, "{word}");
+        let texts = items_of(&group, "text");
+        assert_eq!(texts.iter().map(|i| i["text"].as_str().unwrap()).collect::<Vec<_>>(), item.into_iter().collect::<Vec<_>>());
+        assert_eq!(items_of(&group, "fill").len(), if lost { 0 } else { 1 }, "{group}");
+        if lost {
+            assert_eq!(items_of(&group, "stroke").len(), 1, "the lost balloon keeps its circle");
+        }
+        circle_of(&group).0
+    };
     // Each balloon as {status, row_status, item, parts_list, occurrence}.
     let rows = |s: &mut Session| {
         balloons.clone().map(|b| {
@@ -1128,6 +1143,9 @@ fn balloons_on_the_assembly_sheet_read_their_holders_row() {
     let row =
         |holder: u64, item: Value| json!({"status": "ok", "row_status": "ok", "item": item, "parts_list": parts_list, "occurrence": [holder, block]});
     assert_eq!(rows(&mut s), [row(first, json!("2")), row(second, json!("2"))]);
+    let first_centre = paper(&mut s, &balloons[0], Some("2"), false);
+    let second_centre = paper(&mut s, &balloons[1], Some("2"), false);
+    assert_ne!(first_centre, second_centre);
     let with_drawing_closed = crate::drawing_scene::tests::in_the_model;
 
     // The second holder deleted: its balloon is lost, its row not found; still its own and still there.
@@ -1137,8 +1155,12 @@ fn balloons_on_the_assembly_sheet_read_their_holders_row() {
     assert_eq!((&gone["status"], &gone["row_status"]), (&json!("lost"), &json!("not_found")), "{gone}");
     assert_eq!(gone["occurrence"], json!([second, block]), "never moved to the first holder");
     assert_eq!(s.drawing("test").unwrap().balloons.len(), 2, "never removed");
+    assert_eq!(paper(&mut s, &balloons[0], Some("2"), false), first_centre);
+    assert_eq!(paper(&mut s, &balloons[1], None, true), second_centre);
     with_drawing_closed(&mut s, "edit.undo", json!({}));
     assert_eq!(rows(&mut s), [row(first, json!("2")), row(second, json!("2"))], "undone");
+    assert_eq!(paper(&mut s, &balloons[0], Some("2"), false), first_centre);
+    assert_eq!(paper(&mut s, &balloons[1], Some("2"), false), second_centre);
 
     // HL-300 a phantom: both balloons read BL-200's row, with the item the list gives it.
     with_drawing_closed(&mut s, "component.metadata.set", json!({"component": "Holder", "bom_type": "phantom"}));
@@ -1149,7 +1171,10 @@ fn balloons_on_the_assembly_sheet_read_their_holders_row() {
         other => other.clone(),
     };
     assert!(item.is_string(), "BL-200 has an item on the first level: {listed}");
-    assert_eq!(rows(&mut s), [row(first, item.clone()), row(second, item)]);
+    assert_eq!(rows(&mut s), [row(first, item.clone()), row(second, item.clone())]);
+    for balloon in &balloons {
+        paper(&mut s, balloon, Some(item.as_str().unwrap()), false);
+    }
 }
 
 /// On the W23 assembly sheet, a balloon on a block inside the hidden second holder is refused.

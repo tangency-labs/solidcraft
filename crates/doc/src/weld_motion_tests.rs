@@ -1,9 +1,12 @@
 //! Welds follow their parts (T216): every weld type built on its parts, then built again on the
 //! same parts turned 37° about (1, 2, 3) and moved by (10, -20, 5), with the picks moved the same
 //! way, is the first weld moved: as many bodies, each of the same volume, and the first weld's
-//! bodies moved lie where the second's do (tight boxes within 1e-6 mm). Groove, spot, resistance
-//! seam, projection, fusion seam, stake, plug and slot welds; floating welds have their own in
-//! `weld_float_tests.rs`.
+//! bodies moved lie where the second's do (tight boxes within 1e-6 mm). Groove (straight, on a
+//! backing strip, revolved), spot, resistance seam, projection, fusion seam, stake, plug, slot,
+//! fillet, tack, edge and stud welds and a groove's passes, each between separate parts; the bent
+//! groove's is in `weld_groove_bent_tests.rs`, floating welds have their own in
+//! `weld_float_tests.rs`. The newer ones read the moved parts back from their records, as a saved
+//! document holds them.
 
 use std::f64::consts::TAU;
 
@@ -11,13 +14,21 @@ use solidcore_record::Vec3;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, Contour, FillOptions, affine, box_solid, transform};
 
+use crate::weld::WeldSettings;
+use crate::weld_edge::{EdgePlate, edge_weld_on};
+use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, fillet_weld};
 use crate::weld_fusion::{FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
-use crate::weld_groove::{GroovePick, groove_weld};
+use crate::weld_groove::{Backing, GroovePick, groove_weld, groove_weld_on_backing};
+use crate::weld_groove_revolved::revolved_groove_weld;
+use crate::weld_passes::weld_passes;
 use crate::weld_plug::{PlugFace, PlugStyle, plug_weld};
 use crate::weld_projection::{Projection, ProjectionShape, ProjectionWeld, projection_site, projection_weld};
 use crate::weld_seam::{SeamLook, SeamPiece, SeamWeld, Turn, seam_site, seam_weld};
 use crate::weld_spot::{SpotLook, SpotSide, SpotWeld, spot_site, spot_weld};
 use crate::weld_stake::{StakeTolerances, StakeWeld, stake_site, stake_weld};
+use crate::weld_stud::{StudProcess, stud_site_from_side};
+use crate::weld_tack::{TackJoint, TackPlacement, tack_weld};
+use crate::weld_tolerance::Level;
 
 const AXIS: [f64; 3] = [1.0, 2.0, 3.0];
 const SHIFT: [f64; 3] = [10.0, -20.0, 5.0];
@@ -85,6 +96,21 @@ fn same_moved(here: &[Body], there: &[Body], what: &str) {
         let (a, b) = (moved_body(h).exact_bounds().unwrap(), t.exact_bounds().unwrap());
         for (p, q) in [(a.min, b.min), (a.max, b.max)] {
             assert!((p.x - q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6 && (p.z - q.z).abs() < 1e-6, "{what} body {i}: {a:?} against {b:?}");
+        }
+    }
+}
+
+/// [`same_moved`] to a relative volume `volume` and a box `mm`: for a bead whose section face is
+/// fitted (a curved joint), whose fit on parts turned is not the same surface to the last digits.
+fn same_moved_within(here: &[Body], there: &[Body], what: &str, volume: f64, mm: f64) {
+    assert_eq!(here.len(), there.len(), "{what}: body count");
+    assert!(!here.is_empty(), "{what}: no body");
+    for (i, (h, t)) in here.iter().zip(there).enumerate() {
+        let (vh, vt) = (h.volume_at(1e-9).unwrap(), t.volume_at(1e-9).unwrap());
+        assert!((vh - vt).abs() <= volume * vh.abs(), "{what} body {i}: volume {vh} here, {vt} there");
+        let (a, b) = (moved_body(h).exact_bounds().unwrap(), t.exact_bounds().unwrap());
+        for (p, q) in [(a.min, b.min), (a.max, b.max)] {
+            assert!((p.x - q.x).abs() < mm && (p.y - q.y).abs() < mm && (p.z - q.z).abs() < mm, "{what} body {i}: {a:?} against {b:?}");
         }
     }
 }
@@ -243,4 +269,217 @@ fn a_slot_weld_follows_its_plates() {
     let hole = block([-10.0, -3.0, -1.0], [10.0, 3.0, 9.0]);
     let build = |there: bool| plug(&hole, [0.0, 0.0, 4.0], [0.0, 1.0, 0.0], &PlugStyle::default(), there);
     same_moved(&build(false), &build(true), "slot");
+}
+
+/// T289: a fillet weld between two separate parts, both turned and moved, then read back from
+/// their records as a saved document holds them, is the weld here moved.
+#[test]
+fn a_fillet_weld_between_two_parts_follows_them_read_back() {
+    let build = |there: bool| -> Vec<Body> {
+        let [web, base] = [block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0])];
+        let [web, base] = if there { [&web, &base].map(|b| Body::from_record(moved_body(b).record().clone()).unwrap()) } else { [web, base] };
+        let weld = FilletWeld {
+            part: &web,
+            others: vec![&base],
+            picks: vec![
+                FilletPick::Faces([at([-4.0, 0.0, 20.0], there), at([-15.0, 0.0, 8.0], there)]),
+                FilletPick::Faces([at([4.0, 0.0, 20.0], there), at([15.0, 0.0, 8.0], there)]),
+            ],
+            size: FilletSize::Legs([5.0, 5.0]),
+            face: FilletFace::Convex { height: 1.0 },
+            other_side: false,
+            spans: Vec::new(),
+            ends: [crate::weld_fillet::End::Square; 2],
+            family: crate::weld_tolerance::Family::Iso,
+            level: crate::weld_tolerance::Level::C,
+        };
+        vec![fillet_weld(&weld).unwrap().body]
+    };
+    same_moved(&build(false), &build(true), "fillet between parts");
+}
+
+/// T289: a fillet weld round a rod standing on a plate (two parts, a curved joint found from the
+/// parts), both turned and moved, then read back from their records, is the weld here moved.
+#[test]
+fn a_fillet_weld_round_a_rod_on_a_plate_follows_them_read_back() {
+    let build = |there: bool| -> Vec<Body> {
+        let rod = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, 8.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 30.0).unwrap();
+        let plate = block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]);
+        let [rod, plate] = if there { [&rod, &plate].map(|b| Body::from_record(moved_body(b).record().clone()).unwrap()) } else { [rod, plate] };
+        let weld = FilletWeld {
+            part: &rod,
+            others: vec![&plate],
+            picks: vec![FilletPick::Faces([at([10.0, 0.0, 20.0], there), at([20.0, 0.0, 8.0], there)])],
+            size: FilletSize::Legs([4.0, 4.0]),
+            face: FilletFace::Flat,
+            other_side: false,
+            spans: Vec::new(),
+            ends: [crate::weld_fillet::End::Square; 2],
+            family: crate::weld_tolerance::Family::Iso,
+            level: crate::weld_tolerance::Level::C,
+        };
+        vec![fillet_weld(&weld).unwrap().body]
+    };
+    // the fitted section face round the rod is the same to 5e-6 of the volume here and turned
+    // (measured 4.9e-6 on Windows): held to 2e-5, the box to 1e-4 mm
+    same_moved_within(&build(false), &build(true), "fillet round a rod", 2e-5, 1e-4);
+}
+
+#[test]
+fn a_fillet_weld_follows_its_part() {
+    let build = |there: bool| -> Vec<Body> {
+        let tee =
+            solidcraft_kernel::boolean(&block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]), &block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), BoolOp::Union)
+                .unwrap()
+                .unwrap();
+        let tee = if there { moved_body(&tee) } else { tee };
+        let weld = FilletWeld {
+            part: &tee,
+            others: Vec::new(),
+            picks: vec![FilletPick::Edge(at([-4.0, 0.0, 8.0], there)), FilletPick::Faces([at([4.0, 0.0, 20.0], there), at([15.0, 0.0, 8.0], there)])],
+            size: FilletSize::Throat(4.0),
+            face: FilletFace::Convex { height: 1.0 },
+            other_side: false,
+            spans: Vec::new(),
+            ends: [crate::weld_fillet::End::Square; 2],
+            family: crate::weld_tolerance::Family::Iso,
+            level: crate::weld_tolerance::Level::C,
+        };
+        vec![fillet_weld(&weld).unwrap().body]
+    };
+    same_moved(&build(false), &build(true), "fillet");
+}
+
+/// `b` moved as [`moved_body`] moves it, then read back from its record as a saved document holds
+/// it.
+fn moved_read_back(b: &Body) -> Body {
+    Body::from_record(moved_body(b).record().clone()).unwrap()
+}
+
+/// tacks along the joint of a stem standing on a plate (two parts), both moved and read back.
+#[test]
+fn tacks_follow_their_stem_and_plate_read_back() {
+    let build = |there: bool| -> Vec<Body> {
+        let (plate, stem) = (block([-50.0, -30.0, -8.0], [50.0, 30.0, 0.0]), block([-50.0, -4.0, 0.0], [50.0, 4.0, 40.0]));
+        let (plate, stem) = if there { (moved_read_back(&plate), moved_read_back(&stem)) } else { (plate, stem) };
+        let joint = TackJoint {
+            path: vec![Curve::Line { start: at([-50.0, -4.0, 0.0], there), end: at([50.0, -4.0, 0.0], there) }],
+            faces: [
+                (&plate, face_at(&plate, dir(UP, there), at([0.0, -20.0, 0.0], there))),
+                (&stem, face_at(&stem, dir([0.0, 1.0, 0.0], there), at([0.0, -4.0, 20.0], there))),
+            ],
+        };
+        tack_weld(&joint, &TackPlacement::Count { count: 3, length: 10.0 }).unwrap().bodies
+    };
+    same_moved(&build(false), &build(true), "tack");
+}
+
+/// an edge weld over the ends of two plates side by side, both moved and read back.
+#[test]
+fn an_edge_weld_follows_its_plates_read_back() {
+    let build = |there: bool| -> Vec<Body> {
+        let (a, b) = (block([0.0, 0.0, -15.0], [3.0, 30.0, 0.0]), block([3.0, 0.0, -15.0], [6.0, 30.0, 0.0]));
+        let (a, b) = if there { (moved_read_back(&a), moved_read_back(&b)) } else { (a, b) };
+        let plates = [
+            EdgePlate { body: &a, end: face_at(&a, dir(UP, there), at([1.5, 15.0, 0.0], there)) },
+            EdgePlate { body: &b, end: face_at(&b, dir(UP, there), at([4.5, 15.0, 0.0], there)) },
+        ];
+        let path = [SeamPiece::Line { to: at([3.0, 30.0, 0.0], there) }];
+        vec![edge_weld_on(&plates, at([3.0, 0.0, 0.0], there), &path, None, &WeldSettings::default(), Level::C).unwrap().body]
+    };
+    same_moved(&build(false), &build(true), "edge");
+}
+
+/// a stud weld round a stud (its own part) standing on a plate, both moved and read back.
+#[test]
+fn a_stud_weld_follows_its_stud_and_plate_read_back() {
+    let build = |there: bool| -> Vec<Body> {
+        let plate = block([-15.0, -15.0, -4.0], [15.0, 15.0, 0.0]);
+        let stud = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 5.0, 14.0).unwrap();
+        let (plate, stud) = if there { (moved_read_back(&plate), moved_read_back(&stud)) } else { (plate, stud) };
+        let side = stud.face_hits_by_ray(at([20.0, 0.0, 7.0], there), dir([-1.0, 0.0, 0.0], there)).unwrap()[0].face;
+        let top = face_at(&plate, dir(UP, there), at([10.0, 10.0, 0.0], there));
+        let s = stud_site_from_side(&stud, side, &plate, top, StudProcess::DrawnArc, None, &WeldSettings::default(), Level::C).unwrap();
+        vec![s.body]
+    };
+    same_moved(&build(false), &build(true), "stud");
+}
+
+/// The two 8 mm plates of a V groove 2 apart, 120 long along z, their tops at y = 0, with a 30°
+/// bevel each and no land; here, or moved and read back.
+fn vee_plates(there: bool) -> (Body, Body) {
+    let o = 8.0 * 30f64.to_radians().tan();
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
+    let plate = |s: f64| {
+        let outline = [
+            l([s * 40.0, -8.0], [s * 1.0, -8.0]),
+            l([s * 1.0, -8.0], [s * (1.0 + o), 0.0]),
+            l([s * (1.0 + o), 0.0], [s * 40.0, 0.0]),
+            l([s * 40.0, 0.0], [s * 40.0, -8.0]),
+        ];
+        profiles::extrude_curves(&outline, [0.0, 0.0, 1.0], 120.0, true).unwrap()
+    };
+    let (left, right) = (plate(-1.0), plate(1.0));
+    if there { (moved_read_back(&left), moved_read_back(&right)) } else { (left, right) }
+}
+
+/// a V groove's passes (one root pass, two over it) between two plates, both moved and read
+/// back.
+#[test]
+fn a_groove_s_passes_follow_their_plates_read_back() {
+    let build = |there: bool| -> Vec<Body> {
+        let (left, right) = vee_plates(there);
+        let o = 8.0 * 30f64.to_radians().tan();
+        let y = dir([0.0, 1.0, 0.0], there);
+        let lf = [left.face_hits_by_ray(at([0.0, -4.0, 60.0], there), dir([-1.0, 0.0, 0.0], there)).unwrap()[0].face];
+        let rf = [right.face_hits_by_ray(at([0.0, -4.0, 60.0], there), dir([1.0, 0.0, 0.0], there)).unwrap()[0].face];
+        let l = GroovePick { part: &left, faces: &lf, outer: face_at(&left, y, at([-20.0 - o, 0.0, 60.0], there)) };
+        let r = GroovePick { part: &right, faces: &rf, outer: face_at(&right, y, at([20.0 + o, 0.0, 60.0], there)) };
+        let g = groove_weld([&l, &r], &FillOptions { face: Contour::Flat, second_face: None, depth: None }).unwrap();
+        weld_passes(&g.body, &g.frame, &[&left, &right], &[1, 2]).unwrap().into_iter().map(|p| p.body).collect()
+    };
+    same_moved(&build(false), &build(true), "passes");
+}
+
+/// a groove weld round two tubes end to end with square ends 2 apart (a revolved groove),
+/// both moved and read back.
+#[test]
+fn a_revolved_groove_follows_its_tubes_read_back() {
+    let build = |there: bool| -> Vec<Body> {
+        let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
+        let tube = |x0: f64, x1: f64| {
+            let outline = [l([x0, 40.0], [x1, 40.0]), l([x1, 40.0], [x1, 48.0]), l([x1, 48.0], [x0, 48.0]), l([x0, 48.0], [x0, 40.0])];
+            profiles::revolve_curves(&outline, [0.0; 3], [1.0, 0.0, 0.0], TAU, true, None).unwrap()
+        };
+        let (left, right) = (tube(-30.0, -1.0), tube(1.0, 30.0));
+        let (left, right) = if there { (moved_read_back(&left), moved_read_back(&right)) } else { (left, right) };
+        let x = dir([1.0, 0.0, 0.0], there);
+        let lf = [face_at(&left, x, at([-1.0, 44.0, 0.0], there))];
+        let rf = [face_at(&right, x, at([1.0, 44.0, 0.0], there))];
+        let down = dir([0.0, 0.0, -1.0], there);
+        let lo = left.face_hits_by_ray(at([-15.0, 0.0, 100.0], there), down).unwrap()[0].face;
+        let ro = right.face_hits_by_ray(at([15.0, 0.0, 100.0], there), down).unwrap()[0].face;
+        let (lp, rp) = (GroovePick { part: &left, faces: &lf, outer: lo }, GroovePick { part: &right, faces: &rf, outer: ro });
+        vec![revolved_groove_weld([&lp, &rp], &FillOptions { face: Contour::Flat, second_face: None, depth: None }).unwrap().body]
+    };
+    same_moved(&build(false), &build(true), "revolved groove");
+}
+
+/// an I groove on a backing strip under its root (three parts), all moved and read back.
+#[test]
+fn a_groove_on_a_backing_strip_follows_its_three_parts_read_back() {
+    let build = |there: bool| -> Vec<Body> {
+        let (left, right) = (block([-40.0, -8.0, 0.0], [-0.5, 0.0, 120.0]), block([0.5, -8.0, 0.0], [40.0, 0.0, 120.0]));
+        let strip = block([-12.0, -11.0, 0.0], [12.0, -8.0, 120.0]);
+        let [left, right, strip] = if there { [&left, &right, &strip].map(moved_read_back) } else { [left, right, strip] };
+        let (x, y) = (dir([1.0, 0.0, 0.0], there), dir([0.0, 1.0, 0.0], there));
+        let left_wall = [face_at(&left, x, at([-0.5, -4.0, 60.0], there))];
+        let right_wall = [face_at(&right, x, at([0.5, -4.0, 60.0], there))];
+        let l = GroovePick { part: &left, faces: &left_wall, outer: face_at(&left, y, at([-20.0, 0.0, 60.0], there)) };
+        let r = GroovePick { part: &right, faces: &right_wall, outer: face_at(&right, y, at([20.0, 0.0, 60.0], there)) };
+        let backing = Backing { part: &strip, face: face_at(&strip, y, at([0.0, -8.0, 60.0], there)) };
+        let flat = FillOptions { face: Contour::Flat, second_face: None, depth: None };
+        vec![groove_weld_on_backing([&l, &r], &flat, backing).unwrap().body]
+    };
+    same_moved(&build(false), &build(true), "groove on a backing strip");
 }

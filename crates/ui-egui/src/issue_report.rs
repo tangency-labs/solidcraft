@@ -2958,6 +2958,84 @@ mod tests {
         assert!(out.files.iter().all(|f| f.kind != "design"));
     }
 
+    /// The model box keeps the person's last choice: ticked on one report, the next starts ticked,
+    /// across restarts too (it is a stored preference); unticked, the next starts unticked. An
+    /// agent's report never starts ticked on it.
+    #[test]
+    fn the_model_box_starts_as_the_person_left_it_on_their_last_report() {
+        let ctx = crate::fonts::test_context();
+        let (mut app, _, _, _) = ticket_app(true, None);
+        app.home.open = false;
+        app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let ticked = |app: &mut SolveApp, tick: Option<bool>| {
+            let mut draft = draft_for(app, None, None);
+            let mut t = ticket::new_ticket(app, &draft, None);
+            let started = t.ticks.design;
+            if let Some(tick) = tick {
+                t.ticks.design = tick;
+                draft.ticket = Some(Box::new(t));
+                app.issue_report.draft = Some(draft);
+                ctx.run_ui(Default::default(), |ui| show(app, ui.ctx())).drop_without_applying_deltas();
+                app.issue_report.draft = None;
+            }
+            started
+        };
+        assert!(!ticked(&mut app, Some(true)), "unticked until the person first ticks it");
+        assert!(app.preferences.report_include_design, "kept as a preference");
+        assert!(ticked(&mut app, Some(false)), "the next report starts ticked");
+        assert!(!ticked(&mut app, None), "unticked again, the next starts unticked");
+
+        app.preferences.report_include_design = true;
+        let mut draft = draft_for(&app, None, None);
+        draft.agent = Some(tickets::agent::Ask {
+            id: "a1".into(),
+            ticks: payload::Ticks { design: true, ..Default::default() },
+            kind: payload::Kind::Bug,
+            app: "solidcraft".into(),
+        });
+        // Test change: the owner's call (2026-12-05) is that an agent's report follows the person's
+        // saved choice too, so the agent's draft now starts with the box as they left it.
+        assert!(ticket::new_ticket(&mut app, &draft, None).ticks.design, "as the person left it");
+        app.preferences.report_include_design = false;
+        assert!(!ticket::new_ticket(&mut app, &draft, None).ticks.design, "never on the agent's word alone");
+    }
+
+    /// An agent's report sends the design only on the person's saved choice (the model box left
+    /// ticked), recorded as theirs; an agent may still leave it out, and without the saved choice
+    /// nothing of the design goes.
+    #[test]
+    fn an_agents_report_sends_the_design_only_on_the_persons_saved_choice() {
+        let ctx = crate::fonts::test_context();
+        let sent_design = |requests: &Requests| {
+            let requests = requests.lock().unwrap();
+            let draft = requests.iter().find(|r| r.url.ends_with("/api/drafts")).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(draft.body.as_deref().unwrap()).unwrap();
+            let consented = body["consent"]["kinds"].as_array().unwrap().contains(&json!("design"));
+            let uploaded = requests.iter().any(|r| r.body.as_ref().is_some_and(|b| String::from_utf8_lossy(b).contains("\"kind\":\"design\"")));
+            (consented, uploaded, body["consent"]["confirmed_by"].as_str().map(str::to_string))
+        };
+        for (saved, design, expected) in [
+            (true, None, (true, true, Some("saved_choice".to_string()))),
+            (true, Some(false), (false, false, None)),
+            (false, None, (false, false, None)),
+        ] {
+            let (mut app, _, requests, _) = ticket_app(true, None);
+            app.home.open = false;
+            app.preferences.report_include_design = saved;
+            app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+            frames_until(&mut app, &ctx, |_| true);
+            let mut params = json!({"title": "Fillet refuses 2 mm"});
+            if let Some(design) = design {
+                params["design"] = json!(design);
+            }
+            let id = app.run("diagnostics.report_issue", params).unwrap()["report"].as_str().unwrap().to_string();
+            frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none() && a.tickets.outcome.is_some());
+            frames_until(&mut app, &ctx, |_| true);
+            assert_eq!(agent_status(&mut app, &id)["status"], "opened", "saved {saved}, design {design:?}");
+            assert_eq!(sent_design(&requests), expected, "saved {saved}, design {design:?}");
+        }
+    }
+
     /// A failed importer reads a separate file; the report must never suggest the unrelated
     /// design that happens to be open. Keep the filename and explicit importer, but never
     /// expose option values or full local paths in recent steps (#18760).
@@ -3206,6 +3284,48 @@ mod tests {
     }
 
     #[test]
+    fn ticket_report_footer_close_closes_it_on_the_form_and_after_sending() {
+        // The footer Close does what the header X does (#24685): on the form and on Thanks.
+        let close = |h: &mut crate::scenario::Harness| {
+            h.frames(2);
+            let at = crate::scenario::handle_at("dialog:cancel").expect("Close is drawn");
+            click_commands_at(h, [f64::from(at.x), f64::from(at.y)]);
+            h.frames(2);
+        };
+        let (mut h, _) = report_harness();
+        close(&mut h);
+        assert!(h.app.issue_report.draft.is_none(), "Close on the form closes the report");
+
+        let send = |h: &mut crate::scenario::Harness| {
+            h.app.issue_report.draft.as_mut().unwrap().ticket.as_mut().unwrap().form.title = "Fillet fails".into();
+            h.frames(2);
+            let ok = crate::scenario::handle_at("dialog:ok").expect("Send is drawn");
+            click_commands_at(h, [f64::from(ok.x), f64::from(ok.y)]);
+        };
+        // A server that never answers keeps the report sending.
+        let (mut h, _) = report_harness();
+        let waiting: Arc<Mutex<Vec<std::sync::mpsc::Sender<tickets::Reply>>>> = Arc::default();
+        let held = waiting.clone();
+        h.app.services.tickets_http = Some(Arc::new(move |_, done| held.lock().unwrap().push(done)));
+        send(&mut h);
+        assert!(h.app.tickets.sending.is_some(), "still sending");
+        close(&mut h);
+        assert!(h.app.issue_report.draft.is_none(), "Close while sending closes the report");
+
+        let (mut h, _) = report_harness();
+        send(&mut h);
+        for _ in 0..200 {
+            if h.app.tickets.sending.is_none() {
+                break;
+            }
+            h.frame();
+        }
+        assert!(h.widget(solidcraft_ui_text::tr_by_id("report.thanks")).is_some(), "Thanks is shown");
+        close(&mut h);
+        assert!(h.app.issue_report.draft.is_none(), "Close on Thanks closes the report");
+    }
+
+    #[test]
     fn ticket_report_failure_shows_the_reason_with_retry() {
         let (mut h, requests) = report_harness();
         h.app.issue_report.draft.as_mut().unwrap().ticket.as_mut().unwrap().form.title = "REFUSE-ME".into();
@@ -3231,7 +3351,7 @@ mod tests {
         let ctx = crate::fonts::test_context();
         help::run(&mut app, &ctx, "report");
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert!(app.issue_report.draft.as_ref().unwrap().ticket.is_none(), "the GitHub draft, shown");
 
         let (mut app, _, _, _) = ticket_app(true, None);
@@ -3239,7 +3359,7 @@ mod tests {
         assert!(ticket::enabled(&app));
         help::run(&mut app, &ctx, "report");
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         let t = app.issue_report.draft.as_ref().unwrap().ticket.as_ref().unwrap();
         assert!(t.ticks == payload::Ticks::default() && t.form.app == "solidcraft" && !t.from_failure && t.form.title.is_empty());
         app.issue_report.draft = None;
@@ -3263,7 +3383,7 @@ mod tests {
         draft.github = true;
         app.issue_report.draft = Some(draft);
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert!(app.issue_report.draft.as_ref().unwrap().ticket.is_none(), "the GitHub draft, as before");
     }
 
@@ -3351,7 +3471,7 @@ mod tests {
         let id = reply["report"].as_str().unwrap().to_string();
         frames_until(&mut app, &ctx, |a| a.issue_report.draft.is_some());
         cancel_capture(&mut app);
-        let _ = ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx()));
+        ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert_eq!(agent_status(&mut app, &id)["status"], "awaiting_user");
         assert!(requests.lock().unwrap().iter().all(|r| !r.url.contains("/api/drafts") && !r.url.contains("/api/uploads")), "nothing sent");
         let ticket = app.issue_report.draft.as_ref().unwrap().ticket.as_ref().unwrap();
@@ -3771,5 +3891,64 @@ mod tests {
         let report = ticket::outgoing(&draft, &t);
         assert!(!report.ticket["body"].as_str().unwrap().contains(q), "{}", report.ticket["body"]);
         assert_ne!(report.ticket["title"].as_str(), Some(q));
+    }
+
+    #[test]
+    fn issue_report_attach_image_sends_the_persons_png_and_jpeg_and_refuses_anything_else() {
+        let (mut app, _, _, _) = ticket_app(true, None);
+        let mut draft = draft_for(&app, None, None);
+        let t = ticket::new_ticket(&mut app, &draft, None);
+        draft.ticket = Some(Box::new(t));
+        app.issue_report.draft = Some(draft);
+        let dir = temp_dir("image");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let png = [&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A][..], b"annotated"].concat();
+        let jpeg = [&[0xFF, 0xD8, 0xFF, 0xE0][..], b"photo"].concat();
+        ticket::attach_image(&mut app, &file("arrows.png", &png));
+        ticket::attach_image(&mut app, &file("photo.jpg", &jpeg));
+        // Named as a picture but not one, and a picture over the limit: neither is attached.
+        ticket::attach_image(&mut app, &file("notes.png", b"just text"));
+        let ticket = app.issue_report.draft.as_ref().unwrap().ticket.as_ref().unwrap();
+        assert!(ticket.image_refused.as_deref().is_some_and(|w| w.contains("notes.png")), "{:?}", ticket.image_refused);
+        let mut big = png.clone();
+        big.resize(payload::MAX_IMAGE_BYTES + 1, 0);
+        ticket::attach_image(&mut app, &file("huge.png", &big));
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Ok(path) = std::env::var("SOLIDCRAFT_REPORT_IMAGE_EVIDENCE") {
+            let ctx = crate::fonts::test_context();
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 1400.0));
+            let mut textures = Default::default();
+            for frame in 0..6 {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| show(&mut app, ui.ctx()));
+                crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+                output.textures_delta.clear();
+                if frame == 5 {
+                    crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures).save(&path).unwrap();
+                }
+            }
+        }
+
+        // Sent as they are, as screenshots, with the consent saying so even with the view's own
+        // screenshot unticked.
+        let draft = app.issue_report.draft.as_mut().unwrap();
+        let mut ticket = draft.ticket.take().unwrap();
+        assert!(ticket.image_refused.as_deref().is_some_and(|w| w.contains("huge.png")));
+        ticket.ticks.screenshot = false;
+        let report = ticket::outgoing(draft, &ticket);
+        let sent: Vec<_> =
+            report.files.iter().filter(|f| f.kind == "screenshot").map(|f| (f.name.as_str(), f.content_type.as_str(), f.bytes.clone())).collect();
+        assert_eq!(sent, [("arrows.png", "image/png", png), ("photo.jpg", "image/jpeg", jpeg)]);
+        assert!(report.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("screenshot")));
+
+        // Taken off again: nothing of it is sent.
+        ticket.images.clear();
+        let report = ticket::outgoing(draft, &ticket);
+        assert!(report.files.iter().all(|f| f.kind != "screenshot"));
+        assert!(!report.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("screenshot")));
     }
 }

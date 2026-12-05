@@ -29,11 +29,14 @@ pub(crate) mod bridge;
 pub mod context;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod discover;
+mod entity_links;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;
 pub mod gate;
+mod hole_review;
 mod markdown;
 mod markdown_view;
+pub(crate) mod overview;
 mod panel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod paste;
@@ -43,6 +46,7 @@ mod process;
 mod select_all;
 pub mod settings;
 pub mod summary;
+pub(crate) mod tab_status;
 mod times;
 
 use std::collections::{HashMap, HashSet};
@@ -57,6 +61,8 @@ use crate::{ControlRequest, SolveApp};
 use backend::{ChatBackend, Event, PermissionOption, PromptPart, ToolStatus};
 use solidcraft_ui_text::tr_by_id;
 
+pub(crate) const HOLE_REVIEW_COMMAND: &str = hole_review::COMMAND;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use panel::finish_native_window;
 pub(crate) use panel::finish_shared;
@@ -65,12 +71,14 @@ pub(crate) use panel::prepare_shared;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use panel::request_export;
 pub(crate) use panel::request_new_chat;
+pub use panel::reveal;
 pub(crate) use panel::shared_content;
 pub use panel::show;
 pub use panel::tip as panel_tip;
 pub use panel::toggle;
 pub use panel::toggle_shortcut;
 pub(crate) use panel::tool_space;
+use solidcraft_ui_text::tr;
 
 /// Most entries kept in the conversation; older ones are dropped.
 const MAX_ITEMS: usize = 2000;
@@ -245,6 +253,16 @@ pub struct Pill {
     pub context: Context,
 }
 
+/// A quoted excerpt from an Assistant reply, kept beside the composer or on a sent/queued
+/// message so the box and transcript show a compact pill while hover and sending carry the full
+/// quoted text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuotePill {
+    pub id: u32,
+    pub label: String,
+    pub full_text: String,
+}
+
 /// The viewer: the pictures of one message, and the one shown.
 #[derive(Clone, Debug)]
 pub struct Gallery {
@@ -294,6 +312,8 @@ pub enum Item {
         context: Context,
         /// The names of the files that went with it.
         files: Vec<String>,
+        /// Quoted passages from Assistant replies referenced by quote pills in `text`.
+        quotes: Vec<QuotePill>,
     },
     Agent {
         thought: bool,
@@ -399,6 +419,9 @@ fn same_step(a: &solidcraft_engine::Snapshot, b: &solidcraft_engine::Snapshot) -
 struct Turn {
     /// Deferred requests stop being valid when this turn ends or its tab is left.
     active: Arc<std::sync::atomic::AtomicBool>,
+    /// In shared-session mode (`agent_shared_session`), the stable tab id (`Documents::active_tab` /
+    /// `DocSlot::tab`) this turn acts on so browsing other tabs routes work back here.
+    target_tab: Option<u64>,
     /// The design and the undo history ([`UndoMark::revision`]) before it.
     start: Revision,
     start_undo: Revision,
@@ -430,16 +453,33 @@ pub struct Pending {
     pub context: Context,
     /// The files attached to it (they go with it).
     pub files: Vec<attach::Attachment>,
+    /// Quoted passages from Assistant replies referenced by quote pills in `text`.
+    pub quotes: Vec<QuotePill>,
 }
 
 impl Pending {
     /// After its text was edited: the marks that still stand for a group are numbered 1, 2, 3 again,
     /// a mark of no group is plain text, and the picks of a mark that was taken out are dropped, as
-    /// in the message box.
+    /// in the message box. Quote pills follow the same rule.
     fn regroup(&mut self) {
         let (text, order) = pills::renumber(&self.text, &self.context.groups);
         self.text = text;
         self.context = std::mem::take(&mut self.context).regrouped(&order);
+        let old_quotes = std::mem::take(&mut self.quotes);
+        let known: Vec<(u32, String)> = old_quotes.iter().map(|q| (q.id, q.label.clone())).collect();
+        let (text, quote_order) = pills::renumber_quotes(&self.text, &known);
+        self.text = text;
+        self.quotes = quote_order
+            .into_iter()
+            .enumerate()
+            .filter_map(|(n, old)| {
+                old_quotes.iter().find(|q| q.id == old).map(|q| QuotePill {
+                    id: u32::try_from(n + 1).unwrap_or(u32::MAX),
+                    label: q.label.clone(),
+                    full_text: q.full_text.clone(),
+                })
+            })
+            .collect();
     }
 }
 
@@ -448,6 +488,7 @@ struct Held {
     id: u64,
     req: ControlRequest,
     since: f64,
+    review: Option<hole_review::Review>,
 }
 
 /// Starts the chat's own control endpoint for the agent's MCP server (the desktop host provides
@@ -517,6 +558,26 @@ impl std::ops::DerefMut for OnByDefault {
     }
 }
 
+/// The agent's mode in which it only plans (Claude Code's, and OpenCode's): nothing in the design
+/// changes while it is in it (#19571).
+const PLAN_MODE: &str = "plan";
+
+/// What the agent is told when a design change is refused in its plan mode.
+const PLAN_MODE_REFUSAL: &str =
+    "the agent is in plan mode, in which nothing in the design changes: finish the plan and ask the user to approve it (ExitPlanMode)";
+
+/// The user approved the agent's plan with the answer that promises they approve each change
+/// (Claude Code's "Yes, manually approve edits", the plan question's one "allow once" answer):
+/// every design change then asks first, whatever SolidCraft's permission setting, until the
+/// agent's mode moves on from the one that answer put it in (#19571).
+#[derive(Debug)]
+struct ManualEdits {
+    /// The agent's mode when the user answered: its plan mode.
+    from: String,
+    /// The mode the answer put it in, once seen.
+    to: Option<String>,
+}
+
 #[derive(Default)]
 pub struct AgentChat {
     /// The panel is shown (View menu, the application bar's chat button, Ctrl+Shift+A).
@@ -554,6 +615,10 @@ pub struct AgentChat {
     /// The pill or chip the pointer is on, as the panel saw it while drawing; the host lights what
     /// it stands for after the draw ([`light_hovered`]).
     pub hovered: Option<panel::Hovered>,
+    /// Viewport hover preview contributed by hovering an entity link in the assistant transcript.
+    pub(crate) link_hover: entity_links::LinkViewportHover,
+    /// Cached index of linkable entities in the active design and open tabs.
+    entity_index_cache: entity_links::EntityIndexCache,
     /// What was lit last, and for which entries in which design (a hash): the pointer resting on a
     /// pill asks every frame.
     lit_cache: Option<(u64, Vec<solidcraft_engine::Sel>)>,
@@ -566,6 +631,13 @@ pub struct AgentChat {
     pub pills: Vec<Pill>,
     /// The number the next pill gets.
     next_pill: u32,
+    /// Quoted excerpts from Assistant replies for the next message, each marked in `input`.
+    pub quotes: Vec<QuotePill>,
+    /// The number the next quote pill gets.
+    next_quote: u32,
+    /// Transient UI state for the floating Quote button over selected Assistant reply text.
+    #[cfg(not(target_arch = "wasm32"))]
+    quote_anchor: panel::QuoteAnchor,
     /// Where in the box (character) the pick being made goes; the end when unknown.
     pick_at: Option<usize>,
     /// Put the caret here (character) in the box on the next frame.
@@ -590,8 +662,16 @@ pub struct AgentChat {
     ended: Option<String>,
     /// New chat while a message ran: its late end is not reported.
     discard_end: bool,
+    /// A turn ended normally and nobody has looked since: the tab's Done mark ([`tab_status`]). Cleared
+    /// by showing the tab, opening the panel on it, a new turn, New chat and disconnecting.
+    pub(crate) unread_done: bool,
     /// The mode to put back when the fresh session is ready.
     restore_mode: Option<String>,
+    /// The user approved the agent's plan with "manually approve edits" ([`ManualEdits`]).
+    manual_edits: Option<ManualEdits>,
+    /// The user approved the agent's plan, so its plan mode has ended even before the agent
+    /// reports its next mode.
+    plan_approved: bool,
     /// New chat is waiting for the user's yes (a message is running or queued).
     pub confirm_new: bool,
     /// The export dialog is open, with this choice for including tool details.
@@ -774,6 +854,26 @@ impl AgentChat {
         self.turn.as_ref().map(|t| Arc::clone(&t.active))
     }
 
+    pub(crate) fn has_active_turn(&self) -> bool {
+        self.turn.is_some()
+    }
+
+    pub(crate) fn has_queued(&self) -> bool {
+        self.queued.is_some()
+    }
+
+    pub(crate) fn has_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    pub(crate) fn target_tab(&self) -> Option<u64> {
+        self.turn.as_ref().and_then(|t| t.target_tab)
+    }
+
+    pub(crate) fn is_busy_on_tab(&self, tab: u64) -> bool {
+        tab != 0 && self.target_tab() == Some(tab)
+    }
+
     /// Exchange document state, keeping window services and preferences UI in the window.
     pub(crate) fn swap_document(&mut self, other: &mut Self) {
         std::mem::swap(self, other);
@@ -793,6 +893,11 @@ impl AgentChat {
         }
         // Hit regions must be measured again for the incoming conversation.
         self.panel_rect = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.quote_anchor.clear();
+            other.quote_anchor.clear();
+        }
         self.keyboard_owned = false;
         self.all_selected = false;
         self.drop_rect = None;
@@ -802,12 +907,25 @@ impl AgentChat {
 
     pub(crate) fn disconnect_document(&mut self, session: &mut solidcraft_engine::Session, wait: bool) {
         finish_turn(self, session);
+        self.unread_done = false;
         self.clear_config();
         self.usage = None;
         self.stop_backend(wait);
         if self.state.is_some() {
             self.state = Some(State::Off);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn disconnect_document_async(&mut self, session: &mut solidcraft_engine::Session) -> Option<std::thread::JoinHandle<()>> {
+        finish_turn(self, session);
+        self.clear_config();
+        self.usage = None;
+        let handle = self.stop_backend_async();
+        if self.state.is_some() {
+            self.state = Some(State::Off);
+        }
+        handle
     }
 
     pub(crate) fn clear_model_changes(&mut self) {
@@ -853,6 +971,7 @@ impl AgentChat {
         let mode = options.iter().find(|o| o.category == "mode");
         self.modes = mode.map(|o| o.options.iter().map(|x| (x.value.clone(), x.name.clone())).collect()).unwrap_or_default();
         self.mode = mode.map_or_else(String::new, |o| o.current_value.clone());
+        self.mode_reported();
     }
     /// Put a file on the next message with an id of its own; its name back.
     fn add_file(&mut self, file: attach::Attachment) -> String {
@@ -1024,7 +1143,7 @@ impl AgentChat {
         let repeated = tr!("ui.agent_chat_refused_repeat", message = &text, count = &count.to_string()).to_string();
         if *count > 1
             && let Some(Item::Notice { text, .. }) =
-                self.items.iter_mut().rev().find(|item| matches!(item, Item::Notice { text, error: false } if text == &previous))
+                self.items.iter_mut().rev().find(|item| matches!(item, Item::Notice { text, error: false, .. } if text == &previous))
         {
             *text = repeated;
             return;
@@ -1038,7 +1157,7 @@ impl AgentChat {
         self.held.len() + self.items.iter().filter(|i| matches!(i, Item::Permission { answer: None, .. })).count()
     }
 
-    fn stop_backend(&mut self, wait: bool) {
+    fn prepare_stop_backend(&mut self) -> Option<Box<dyn ChatBackend>> {
         if let Some(turn) = &self.turn {
             turn.active.store(false, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1048,9 +1167,9 @@ impl AgentChat {
         // The next agent starts without this one's memory of the design.
         self.seen = None;
         self.seen_design = None;
-        if let Some(mut b) = self.backend.take() {
+        let mut backend = self.backend.take();
+        if let Some(b) = backend.as_mut() {
             b.cancel();
-            b.shutdown(wait);
         }
         for h in self.held.drain(..) {
             let _ = h.req.reply.send(json!({"ok": false, "error": "the agent chat stopped"}));
@@ -1063,20 +1182,77 @@ impl AgentChat {
                 *a = Some(tr!("ui.agent_chat_cancel").to_string());
             }
         }
+        backend
+    }
+
+    fn stop_backend(&mut self, wait: bool) {
+        if let Some(mut b) = self.prepare_stop_backend() {
+            b.shutdown(wait);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stop_backend_async(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.prepare_stop_backend().and_then(|mut b| b.shutdown_async())
     }
 
     /// Answer the agent's own permission question at `index` (`None`: cancelled).
     pub fn answer(&mut self, index: usize, option: Option<&str>) {
-        let Some(Item::Permission { key, options, answer, .. }) = self.items.get_mut(index) else { return };
+        let Some(Item::Permission { key, options, answer, plan, .. }) = self.items.get_mut(index) else { return };
         if answer.is_some() {
             return;
         }
-        let label =
-            option.and_then(|o| options.iter().find(|x| x.id == o)).map_or_else(|| tr!("ui.agent_chat_cancel").to_string(), |o| o.name.clone());
+        let chosen = option.and_then(|o| options.iter().find(|x| x.id == o));
+        let label = chosen.map_or_else(|| tr!("ui.agent_chat_cancel").to_string(), |o| o.name.clone());
         *answer = Some(label);
         let key = *key;
+        // A plan approved with its "allow once" answer, the one that promises the user approves
+        // each change: SolidCraft asks before each from now on ([`ManualEdits`]). Another yes
+        // (auto-accept, auto mode) leaves it to the permission setting again.
+        // Only the plan of the message in progress: a card left from an earlier message can't
+        // approve the next plan.
+        if plan.is_some()
+            && self.turn.is_some()
+            && let Some(chosen) = chosen
+            && chosen.kind.starts_with("allow")
+        {
+            self.manual_edits = (chosen.kind == "allow_once").then(|| ManualEdits { from: self.mode.clone(), to: None });
+            self.plan_approved = true;
+        }
         if let Some(b) = self.backend.as_mut() {
             b.answer_permission(key, option);
+        }
+    }
+
+    /// The agent is in its plan mode, whose promise is that nothing in the design changes, and
+    /// the user hasn't approved its plan yet.
+    fn plans_only(&self) -> bool {
+        self.mode.eq_ignore_ascii_case(PLAN_MODE) && !self.plan_approved
+    }
+
+    /// Design changes ask before they run because the user approved a plan with "manually
+    /// approve edits" ([`ManualEdits`]).
+    fn edits_ask(&self) -> bool {
+        self.manual_edits.is_some()
+    }
+
+    /// The agent's mode was reported (or picked). Out of plan mode, a later plan mode holds the
+    /// design again; manual approval follows the switch its answer asked for, and ends once the
+    /// mode moves on from that.
+    fn mode_reported(&mut self) {
+        if !self.mode.eq_ignore_ascii_case(PLAN_MODE) {
+            self.plan_approved = false;
+        }
+        let Some(manual) = self.manual_edits.as_mut() else { return };
+        // Still in the mode it was answered in (plan), until the agent makes the switch; a
+        // return to it afterwards is moving on.
+        if manual.to.is_none() && self.mode == manual.from {
+            return;
+        }
+        match &manual.to {
+            None => manual.to = Some(self.mode.clone()),
+            Some(to) if *to == self.mode => {}
+            Some(_) => self.manual_edits = None,
         }
     }
 
@@ -1123,6 +1299,7 @@ impl AgentChat {
                 {
                     b.set_mode(&m);
                     self.mode = m;
+                    self.mode_reported();
                 }
             }
             Event::Text { thought, text } => {
@@ -1195,6 +1372,7 @@ impl AgentChat {
                 }
                 if self.config_options.is_none() {
                     self.mode = current;
+                    self.mode_reported();
                 }
             }
             Event::Models { current, available } => {
@@ -1278,6 +1456,11 @@ impl AgentChat {
                 self.ended = Some(reason.clone());
                 if std::mem::take(&mut self.discard_end) {
                     return Some(Outcome::TurnEnd);
+                }
+                // A normal end, not Stop, a sign-in request or an error. `poll` clears this at once
+                // for the shown tab while its panel is open; any other tab keeps it until seen.
+                if !self.stopped && !matches!(reason.as_str(), "cancelled" | "error" | "auth") {
+                    self.unread_done = true;
                 }
                 // A turn the agent could not finish (the provider's usage limit, or any other
                 // error) keeps its task: the user can continue it when the agent can work again.
@@ -1411,8 +1594,9 @@ pub(crate) fn assistant_mark(app: &SolveApp) -> AssistantMark {
     if mark == AssistantMark::Ready && chat.without_design() { AssistantMark::NoDesign } else { mark }
 }
 
-pub(crate) fn assistant_tip(app: &SolveApp, mark: AssistantMark) -> String {
-    let state = match mark {
+/// The mark in words: the button's tooltip names it, the overview lists it for the shown tab.
+pub(crate) fn assistant_state_text(mark: AssistantMark) -> String {
+    match mark {
         AssistantMark::Quiet => tr!("ui.agent_chat_state_off").to_string(),
         AssistantMark::Ready => tr!("ui.agent_chat_state_ready").to_string(),
         AssistantMark::Busy => tr!("ui.agent_chat_state_busy").to_string(),
@@ -1420,7 +1604,11 @@ pub(crate) fn assistant_tip(app: &SolveApp, mark: AssistantMark) -> String {
         AssistantMark::Stopped => tr!("ui.agent_chat_state_exited").to_string(),
         AssistantMark::Waiting(count) => tr!("ui.assistant_waiting", count = &count.to_string()),
         AssistantMark::NoDesign => tr!("ui.agent_chat_state_no_design").to_string(),
-    };
+    }
+}
+
+pub(crate) fn assistant_tip(app: &SolveApp, mark: AssistantMark) -> String {
+    let state = assistant_state_text(mark);
     let name = match crate::keymap::display_for(app, "ui.assistant") {
         Some(key) => format!("{} ({key})", tr!("ui.assistant")),
         None => tr!("ui.assistant").to_string(),
@@ -1573,6 +1761,8 @@ pub(crate) fn connect_on(
             chat.running_id = entry.id.clone();
             chat.modes.clear();
             chat.mode.clear();
+            chat.manual_edits = None;
+            chat.plan_approved = false;
             chat.models.clear();
             chat.model.clear();
             chat.models_note = None;
@@ -1641,8 +1831,20 @@ fn connect_at_start(app: &mut SolveApp, ctx: &egui::Context) {
 /// Stop the agent (and everything it started); the conversation stays.
 pub fn disconnect(app: &mut SolveApp) {
     crate::edit_in_place::forget_after_turn(app);
-    app.agent_chat.disconnect_document(&mut app.session, false);
-    if !app.preferences.agent_shared_session {
+    if app.preferences.agent_shared_session {
+        if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
+            && let Some(slot) = app.docs.slot_for_tab_mut(tab)
+        {
+            app.agent_chat.disconnect_document(&mut slot.session, false);
+        } else {
+            app.agent_chat.disconnect_document(&mut app.session, false);
+        }
+        app.chat_jobs.cancel_all();
+        for slot in app.docs.background_mut() {
+            slot.jobs.chat_jobs.cancel_all();
+        }
+    } else {
+        app.agent_chat.disconnect_document(&mut app.session, false);
         app.chat_jobs.cancel_all();
     }
 }
@@ -1657,10 +1859,32 @@ pub(super) fn disconnect_endpoint(app: &mut SolveApp, id: &str) {
     crate::documents::disconnect_background_endpoint(app, id);
 }
 
-/// The app is quitting: end the agent and its helpers before the window goes.
+/// Begin shutting down every active agent across all tabs and return join handles to wait on
+/// concurrently while other exit cleanup runs (#25422).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn begin_shutdown(app: &mut SolveApp) -> Vec<std::thread::JoinHandle<()>> {
+    end_turn(app);
+    let mut handles = Vec::new();
+    if let Some(handle) = app.agent_chat.disconnect_document_async(&mut app.session) {
+        handles.push(handle);
+    }
+    handles.extend(crate::documents::disconnect_background_chats_async(app));
+    handles
+}
+
+/// The app is quitting: end the agent and its helpers before the window goes, waiting in parallel
+/// across all tabs (#25422).
 pub fn shutdown(app: &mut SolveApp) {
-    app.agent_chat.disconnect_document(&mut app.session, true);
-    crate::documents::disconnect_background_chats(app, true);
+    #[cfg(not(target_arch = "wasm32"))]
+    for handle in begin_shutdown(app) {
+        let _ = handle.join();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        end_turn(app);
+        app.agent_chat.disconnect_document(&mut app.session, true);
+        crate::documents::disconnect_background_chats(app, true);
+    }
 }
 
 /// Mark the origin only for this synchronous dispatch on a specific conversation and session
@@ -1759,16 +1983,107 @@ pub(crate) fn continue_in_document(app: &mut SolveApp) {
     chat.chips_version += 1;
 }
 
+/// Group any undo steps made during the active turn into one step on `session` before switching
+/// tabs (#16282).
+pub(crate) fn merge_active_turn_on_session(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
+    if let Some(turn) = chat.turn.as_ref() {
+        let steps = merge_turn(&mut session.undo, turn);
+        if steps > 0 {
+            let item = change_item(session, turn, steps);
+            chat.push(item);
+        }
+    }
+}
+
 /// Group any undo steps made during the active turn into one step on the outgoing session before
 /// switching tabs (#16282).
 pub(crate) fn merge_active_turn_for_switch(app: &mut SolveApp) {
-    if let Some(turn) = app.agent_chat.turn.as_ref() {
-        let steps = merge_turn(&mut app.session.undo, turn);
-        if steps > 0 {
-            let item = change_item(&app.session, turn, steps);
-            app.agent_chat.push(item);
+    merge_active_turn_on_session(&mut app.agent_chat, &mut app.session);
+}
+
+/// In shared-session mode, merge the active turn's undo on whichever tab currently owns
+/// `target_tab` (the outgoing active tab, the incoming `slot`, or another background slot).
+pub(crate) fn merge_active_turn_for_switch_with_incoming(app: &mut SolveApp, incoming: &mut solidcraft_engine::Session, incoming_tab: u64) {
+    let target = app.agent_chat.target_tab();
+    match target {
+        Some(tab) if tab != app.docs.current_tab() => {
+            if tab == incoming_tab {
+                merge_active_turn_on_session(&mut app.agent_chat, incoming);
+            } else if let Some(slot) = app.docs.slot_for_tab_mut(tab) {
+                merge_active_turn_on_session(&mut app.agent_chat, &mut slot.session);
+            }
+        }
+        _ => merge_active_turn_for_switch(app),
+    }
+}
+
+/// Bind an active turn's `target_tab` to the currently shown tab.
+pub(crate) fn rebind_turn_tab(app: &mut SolveApp) {
+    let tab = app.docs.active_tab();
+    if let Some(turn) = app.agent_chat.turn.as_mut() {
+        turn.target_tab = Some(tab);
+    }
+}
+
+/// Bind the active turn to the newly shown tab and reset its undo/context boundaries to that tab.
+pub(crate) fn rebind_and_continue_in_document(app: &mut SolveApp) {
+    rebind_turn_tab(app);
+    continue_in_document(app);
+}
+
+/// Move a busy shared turn from a background `target_tab` onto the already-shown active tab.
+pub(crate) fn switch_shared_turn_to_active_tab(app: &mut SolveApp) {
+    let Some(turn_active) = app.agent_chat.active_turn() else { return };
+    if let Some(old_tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
+        && let Some(slot) = app.docs.slot_for_tab_mut(old_tab)
+    {
+        merge_active_turn_on_session(&mut app.agent_chat, &mut slot.session);
+        let mut kept = std::collections::VecDeque::new();
+        let mut moved = Vec::new();
+        while let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
+            if req.chat_turn.as_ref().is_some_and(|t| Arc::ptr_eq(t, &turn_active)) {
+                moved.push(req);
+            } else {
+                kept.push_back(req);
+            }
+        }
+        slot.jobs.chat_jobs.held = kept;
+        for req in moved.into_iter().rev() {
+            app.chat_jobs.held.push_front(req);
         }
     }
+    rebind_and_continue_in_document(app);
+}
+
+/// When `agent_shared_session` is enabled and a turn is busy on another tab, return that working
+/// tab's `(index, localized_name)`. While `Some`, the composer locks on other tabs.
+pub(crate) fn busy_other_tab(app: &SolveApp) -> Option<(usize, String)> {
+    if !app.preferences.agent_shared_session {
+        return None;
+    }
+    let target = app.agent_chat.target_tab()?;
+    if target == app.docs.current_tab() {
+        return None;
+    }
+    crate::documents::tab_index_and_name(app, target)
+}
+
+/// Whether the active turn (if any) targets the currently shown tab.
+pub(crate) fn is_turn_on_active_tab(app: &SolveApp) -> bool {
+    app.agent_chat.target_tab().is_none_or(|tab| tab == app.docs.current_tab())
+}
+
+/// Whether a shared turn has pending/running background work on its `target_tab` while another tab
+/// is shown.
+pub(crate) fn is_busy_in_background(app: &SolveApp) -> bool {
+    if !app.preferences.agent_shared_session {
+        return false;
+    }
+    let Some(target) = app.agent_chat.target_tab() else { return false };
+    if target == app.docs.current_tab() {
+        return false;
+    }
+    app.docs.slot_for_tab(target).is_some_and(|slot| slot.jobs.chat_jobs.is_busy())
 }
 
 /// A newly opened tab has no conversation to displace. Move the initiating chat into it,
@@ -1782,6 +2097,7 @@ pub(crate) fn follow_new_tab(app: &mut SolveApp, switch: impl FnOnce(&mut SolveA
         switch(app);
         return;
     }
+    leave_hole_review(app);
     merge_active_turn_for_switch(app);
     let mut chat = AgentChat::default();
     app.agent_chat.swap_document(&mut chat);
@@ -1809,8 +2125,8 @@ pub(crate) fn leave_document(app: &mut SolveApp) {
         if let Some(at) = at.filter(|&at| matches!(chat.items.get(at), Some(Item::User { .. }))) {
             chat.remove_item(at);
         }
-        // The text already carries the selection, so there is no context to show again.
-        chat.pending.insert(0, Pending { text, image, context: Context::default(), files });
+        // The text already carries the selection and quotes, so there is no context to show again.
+        chat.pending.insert(0, Pending { text, image, context: Context::default(), files, quotes: Vec::new() });
     }
     if !chat.pending.is_empty() {
         chat.stopped = true;
@@ -2046,15 +2362,21 @@ pub fn hovered_chip(app: &SolveApp) -> &[solidcraft_engine::Sel] {
     &app.agent_chat.hover
 }
 
-/// Light what the pill or chip the panel found under the pointer stands for ([`panel::Hovered`]),
-/// in the design as it is now, and nothing when the pointer is on none. Run by the host after the
-/// panel is drawn; the model view reads it with [`hovered_chip`].
+/// Light what the pill, chip, or entity link the panel found under the pointer stands for
+/// ([`panel::Hovered`]), in the design as it is now, and nothing when the pointer is on none. Run
+/// by the host after the panel is drawn; the model view reads it with [`hovered_chip`].
 pub fn light_hovered(app: &mut SolveApp) {
     use panel::Hovered;
+    entity_links::expire_hover(app);
     let Some(hovered) = app.agent_chat.hovered.clone() else {
         app.agent_chat.hover.clear();
         return;
     };
+    if let Hovered::Entity(entity) = hovered {
+        app.agent_chat.hover.clear();
+        entity_links::apply_hover(app, &entity);
+        return;
+    }
     let mut cache = app.agent_chat.lit_cache.take();
     let chat = &app.agent_chat;
     // The context of a sent message (`sent`) or of a queued one, by its place.
@@ -2072,6 +2394,7 @@ pub fn light_hovered(app: &mut SolveApp) {
         Hovered::Pill(id) => chat.pills.iter().find(|p| p.id == id).map(|p| p.context.items.iter().collect()).unwrap_or_default(),
         Hovered::Group { sent, at, group } => message(sent, at).map(|c| c.items.iter().filter(|i| i.group == group).collect()).unwrap_or_default(),
         Hovered::Item { sent, at, item } => message(sent, at).and_then(|c| c.items.get(item)).into_iter().collect(),
+        Hovered::Entity(_) => Vec::new(),
     };
     let sels = lit(&mut cache, &app.session, entries.into_iter());
     app.agent_chat.lit_cache = cache;
@@ -2181,6 +2504,152 @@ fn place_pills(chat: &mut AgentChat, text: String) -> (String, Context) {
     (text, context)
 }
 
+/// Active composer pills currently referenced in `chat.input`, deduplicated in reading order and
+/// renumbered `1..N`. Pills whose marker was deleted from the input box are excluded.
+fn active_composer_pills(chat: &AgentChat) -> Vec<(u32, &Pill)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for span in pills::spans(&chat.input) {
+        if !seen.insert(span.id) {
+            continue;
+        }
+        if let Some(pill) = chat.pills.iter().find(|p| p.id == span.id && !p.context.is_empty()) {
+            let new_id = u32::try_from(out.len() + 1).unwrap_or(u32::MAX);
+            out.push((new_id, pill));
+        }
+    }
+    out
+}
+
+/// Structured JSON entries for the validated, active composer context pills, renumbered `1..N` in
+/// reading order.
+pub(crate) fn composer_context_json(app: &SolveApp) -> Vec<Value> {
+    active_composer_pills(&app.agent_chat)
+        .into_iter()
+        .map(|(new_id, pill)| {
+            let items: Vec<Value> = pill
+                .context
+                .items
+                .iter()
+                .map(|i| {
+                    json!({
+                        "label": i.label,
+                        "detail": i.detail,
+                        "names": i.names,
+                    })
+                })
+                .collect();
+            json!({
+                "id": new_id,
+                "label": pill.label,
+                "items": items,
+            })
+        })
+        .collect()
+}
+
+/// Insert a quoted excerpt from an Assistant reply at the start of the composer as a compact
+/// quote pill, clear any active label selection, and focus the composer so the user can type
+/// immediately after it.
+pub fn quote_selection(app: &mut SolveApp, ctx: &egui::Context, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+    let chat = &mut app.agent_chat;
+    #[cfg(not(target_arch = "wasm32"))]
+    chat.quote_anchor.clear();
+    chat.next_quote = chat.next_quote.max(chat.quotes.iter().map(|q| q.id).max().unwrap_or(0)) + 1;
+    let id = chat.next_quote;
+    let label = pills::quote_label(trimmed);
+    let known: Vec<u32> = chat.quotes.iter().map(|q| q.id).collect();
+    let at = pills::leading_quote_insert_pos(&chat.input, &known);
+    let marker = pills::quote_marker(id, &label);
+    chat.caret_to = Some(pills::insert(&mut chat.input, at, &marker));
+    chat.input_chars = chat.input.chars().count();
+    chat.quotes.push(QuotePill { id, label, full_text: trimmed.to_string() });
+    #[cfg(not(target_arch = "wasm32"))]
+    ctx.memory_mut(|m| m.request_focus(panel::input_id()));
+    ctx.request_repaint();
+}
+
+/// The quote pills still in `text`, renumbered 1, 2, 3 in reading order, and their corresponding
+/// [`QuotePill`] records. Deleted quote pills are dropped; markers still in `chat.input` stay.
+fn place_quotes(chat: &mut AgentChat, text: String) -> (String, Vec<QuotePill>) {
+    let quotes = std::mem::take(&mut chat.quotes);
+    let known: Vec<(u32, String)> = quotes.iter().map(|q| (q.id, q.label.clone())).collect();
+    let (text, order) = pills::renumber_quotes(&text, &known);
+    let kept: Vec<QuotePill> = order
+        .into_iter()
+        .enumerate()
+        .filter_map(|(n, old)| {
+            quotes.iter().find(|q| q.id == old).map(|q| QuotePill {
+                id: u32::try_from(n + 1).unwrap_or(u32::MAX),
+                label: q.label.clone(),
+                full_text: q.full_text.clone(),
+            })
+        })
+        .collect();
+    let in_box = pills::quote_spans(&chat.input);
+    chat.quotes = quotes.into_iter().filter(|q| in_box.iter().any(|s| s.id == q.id)).collect();
+    (text, kept)
+}
+
+fn blockquote(full_text: &str) -> String {
+    full_text.trim().lines().map(|line| if line.trim().is_empty() { ">".to_string() } else { format!("> {line}") }).collect::<Vec<_>>().join("\n")
+}
+
+/// Expand quote pills in `text` into Markdown blockquotes for the backend prompt while leaving
+/// selection pill markers (`«n: …»`) intact for [`context::with_context`].
+pub(super) fn format_prompt_with_quotes(text: &str, quotes: &[QuotePill]) -> String {
+    if quotes.is_empty() {
+        return text.to_string();
+    }
+    let spans: Vec<(pills::Span, &QuotePill)> =
+        pills::quote_spans(text).into_iter().filter_map(|span| quotes.iter().find(|q| q.id == span.id).map(|q| (span, q))).collect();
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut cursor = 0;
+    let mut all_leading = true;
+    for (span, _) in &spans {
+        if chars.get(cursor..span.start).is_none_or(|slice| slice.iter().any(|c| !c.is_whitespace())) {
+            all_leading = false;
+            break;
+        }
+        cursor = span.end;
+    }
+    if all_leading {
+        let blockquotes = spans.iter().map(|(_, q)| blockquote(&q.full_text)).collect::<Vec<_>>().join("\n\n");
+        let rest: String = chars.get(cursor..).unwrap_or_default().iter().collect();
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            return blockquotes;
+        }
+        return format!("{blockquotes}\n\n{rest}");
+    }
+    let mut blockquotes = Vec::with_capacity(spans.len());
+    let mut body = String::new();
+    let mut at = 0;
+    for (span, q) in &spans {
+        body.extend(chars.get(at..span.start).unwrap_or_default());
+        body.push_str(&format!("[Quote {}]", q.id));
+        let bq = blockquote(&q.full_text);
+        if spans.len() > 1 {
+            blockquotes.push(format!("> [{}]\n{bq}", q.id));
+        } else {
+            blockquotes.push(bq);
+        }
+        at = span.end;
+    }
+    body.extend(chars.get(at..).unwrap_or_default());
+    let blockquotes = blockquotes.join("\n\n");
+    let body = body.trim();
+    if body.is_empty() { blockquotes } else { format!("{blockquotes}\n\n{body}") }
+}
+
 /// Send what the user typed: now if the agent is ready, queued behind the running message if it
 /// is working, else once it is ready (starting it if needed).
 pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
@@ -2211,6 +2680,7 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
     // The selection is read now, when the user sends, not when a queued message finally goes.
     // What was picked goes first, then what is selected (without what was picked twice).
     let (text, mut context) = place_pills(&mut app.agent_chat, text);
+    let (text, quotes) = place_quotes(&mut app.agent_chat, text);
     if *app.agent_chat.attach_selection {
         let mut selected = context::describe_selection(&mut app.session);
         // A pick that is also selected stays one item, under its pill, marked as attached too.
@@ -2225,22 +2695,32 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
     if app.agent_chat.state() == State::Busy {
         let chat = &mut app.agent_chat;
         let files = std::mem::take(&mut chat.attachments);
-        chat.pending.push(Pending { text, image, context, files });
+        chat.pending.push(Pending { text, image, context, files, quotes });
         return;
     }
     let files = std::mem::take(&mut app.agent_chat.attachments);
     // Messages left waiting by Stop go first, in one prompt with this one.
     if !app.agent_chat.pending.is_empty() {
-        app.agent_chat.pending.push(Pending { text, image, context, files });
+        app.agent_chat.pending.push(Pending { text, image, context, files, quotes });
         send_queue(app, ctx, false);
         return;
     }
-    submit(app, ctx, text, image, context, files, false);
+    submit(app, ctx, text, image, context, files, quotes, false);
 }
 
 /// Put `text` in the conversation and send it with its files (`interrupted`: the agent is told it
 /// cut in on its previous step).
-fn submit(app: &mut SolveApp, ctx: &egui::Context, text: String, image: bool, context: Context, files: Vec<attach::Attachment>, interrupted: bool) {
+#[allow(clippy::too_many_arguments)]
+fn submit(
+    app: &mut SolveApp,
+    ctx: &egui::Context,
+    text: String,
+    image: bool,
+    context: Context,
+    files: Vec<attach::Attachment>,
+    quotes: Vec<QuotePill>,
+    interrupted: bool,
+) {
     // Attached pictures show as thumbnails with the viewer, as the view's picture does; the other
     // files are listed by name.
     let pictures = files
@@ -2256,12 +2736,15 @@ fn submit(app: &mut SolveApp, ctx: &egui::Context, text: String, image: bool, co
         pictures,
         context: context.clone(),
         files: files.iter().filter(|f| !f.is_picture()).map(|f| f.name.clone()).collect(),
+        quotes: quotes.clone(),
     });
     app.agent_chat.chips_version += 1;
     // The message's place in the conversation: its picture is kept there when it is taken.
     let at = app.agent_chat.items.len().checked_sub(1);
-    // The agent gets the selection as text after the message; the conversation shows chips.
-    let text = context::with_context(&text, &context);
+    // The agent gets the quoted text as blockquotes and the selection as text after the message;
+    // the conversation shows compact pills and chips.
+    let prompt: String = format_prompt_with_quotes(&text, &quotes).chars().take(MAX_PROMPT).collect();
+    let text = context::with_context(&prompt, &context);
     match app.agent_chat.state() {
         State::Ready => start_turn_with(app, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE)),
         s => {
@@ -2288,14 +2771,20 @@ fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
     let image = all.iter().any(|p| p.image);
     let mut files = Vec::new();
     let mut context = Context::default();
+    let mut quotes = Vec::new();
     let mut texts = Vec::new();
     for p in all {
-        // Each message's pills are numbered from 1: the later ones follow the earlier ones' numbers.
+        // Each message's pills and quotes are numbered from 1: the later ones follow the earlier ones' numbers.
         let by = context.last_group();
+        let quote_by = quotes.iter().map(|q: &QuotePill| q.id).max().unwrap_or(0);
         files.extend(p.files);
         context.merge(p.context.shifted(by));
+        for q in p.quotes {
+            quotes.push(QuotePill { id: q.id.saturating_add(quote_by), label: q.label, full_text: q.full_text });
+        }
         if !p.text.trim().is_empty() {
-            texts.push(pills::shift(&p.text, by));
+            let shifted = pills::shift(&p.text, by);
+            texts.push(pills::shift_quotes(&shifted, quote_by));
         }
     }
     // One message carries at most MAX_FILES files (MAX_ON_MESSAGE to a coding agent, of which the
@@ -2307,7 +2796,7 @@ fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
     }
     let text = texts.join("\n\n");
     let text: String = text.chars().take(MAX_PROMPT).collect();
-    submit(app, ctx, text, image, context, files, interrupted);
+    submit(app, ctx, text, image, context, files, quotes, interrupted);
 }
 
 /// The files that fit on one message, in order, and the names of those that don't: past `max` in
@@ -2365,8 +2854,11 @@ pub fn new_chat(app: &mut SolveApp) {
     }
     decline_all(app, "the chat was cleared");
     end_turn(app);
-    if !app.preferences.agent_shared_session {
-        app.chat_jobs.cancel_all();
+    app.chat_jobs.cancel_all();
+    if app.preferences.agent_shared_session {
+        for slot in app.docs.background_mut() {
+            slot.jobs.chat_jobs.cancel_all();
+        }
     }
     let chat = &mut app.agent_chat;
     chat.confirm_new = false;
@@ -2393,6 +2885,7 @@ pub fn new_chat(app: &mut SolveApp) {
     chat.unfinished = None;
     chat.steering = false;
     chat.stopped = false;
+    chat.unread_done = false;
     chat.ended = None;
     chat.seen = None;
     chat.seen_design = None;
@@ -2408,6 +2901,8 @@ pub fn new_chat(app: &mut SolveApp) {
     }
     if matches!(chat.state(), State::Ready | State::Busy) {
         chat.restore_mode = Some(chat.mode.clone()).filter(|m| !m.is_empty());
+        chat.manual_edits = None;
+        chat.plan_approved = false;
         chat.state = Some(State::Starting);
         let allow_paths = configured_allow_paths(&app.preferences.agent_allowed_paths);
         if let Some(b) = chat.backend.as_mut() {
@@ -2440,11 +2935,17 @@ pub fn remove_pending(app: &mut SolveApp, index: usize) {
 }
 
 /// The turn ended: the queue goes on its own after a normal end, and after a Send now; not after
-/// Stop, a sign-in request or an error.
-fn after_turn(app: &mut SolveApp, ctx: &egui::Context) {
+/// Stop, a sign-in request or an error. When a shared-session turn ended while the user was viewing
+/// another tab (`ended_on_other_tab`), keep pending follow-ups paused rather than running on that
+/// unrelated tab.
+fn after_turn(app: &mut SolveApp, ctx: &egui::Context, ended_on_other_tab: bool) {
     let reason = app.agent_chat.ended.take().unwrap_or_default();
     let steering = std::mem::take(&mut app.agent_chat.steering);
     if app.agent_chat.state() != State::Ready || app.agent_chat.pending.is_empty() {
+        return;
+    }
+    if ended_on_other_tab {
+        app.agent_chat.stopped = true;
         return;
     }
     if steering && !matches!(reason.as_str(), "auth" | "error") {
@@ -2464,13 +2965,15 @@ fn start_turn(app: &mut SolveApp, text: String, image: bool, at: Option<usize>, 
 /// that takes them. `at` is the message's place in the conversation, where its picture is kept.
 fn start_turn_with(app: &mut SolveApp, text: String, image: bool, at: Option<usize>, files: Vec<attach::Attachment>, note: Option<&str>) {
     let view_png = image.then(|| crate::control::view_png(app, VIEW_IMAGE.0, VIEW_IMAGE.1));
-    start_turn_with_on(&mut app.agent_chat, &app.session, text, image, at, files, note, view_png);
+    let target_tab = Some(app.docs.active_tab());
+    start_turn_with_on(&mut app.agent_chat, &app.session, target_tab, text, image, at, files, note, view_png);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn start_turn_with_on(
     chat: &mut AgentChat,
     session: &solidcraft_engine::Session,
+    target_tab: Option<u64>,
     text: String,
     image: bool,
     at: Option<usize>,
@@ -2518,6 +3021,7 @@ fn start_turn_with_on(
     let now = crate::now_ms();
     chat.turn = Some(Turn {
         active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        target_tab,
         start: Revision::of(&session.doc),
         start_undo: UndoMark::revision(&session.undo),
         feature_changes: (session.document_id.clone(), HashMap::new()),
@@ -2538,6 +3042,7 @@ fn start_turn_with_on(
     chat.unfinished = None;
     chat.state = Some(State::Busy);
     chat.stopped = false;
+    chat.unread_done = false;
     chat.steering = false;
     chat.ended = None;
     if let Some(b) = chat.backend.as_mut() {
@@ -2671,6 +3176,7 @@ pub(crate) fn attach_dropped(app: &mut SolveApp, paths: impl Iterator<Item = std
 /// Messages queued meanwhile stay queued (they wait for Send).
 pub fn cancel(app: &mut SolveApp) {
     crate::edit_in_place::forget_after_turn(app);
+    cancel_reviewed_edits(app);
     cancel_on(&mut app.agent_chat);
 }
 
@@ -2682,6 +3188,7 @@ fn cancel_on(chat: &mut AgentChat) {
 
 /// Ask the agent to stop the message it is on and decline what waits for approval.
 fn interrupt(app: &mut SolveApp) {
+    cancel_reviewed_edits(app);
     interrupt_on(&mut app.agent_chat);
 }
 
@@ -2690,6 +3197,12 @@ fn interrupt_on(chat: &mut AgentChat) {
     if let Some(b) = chat.backend.as_mut() {
         b.cancel();
     }
+    retire_permission_cards(chat);
+}
+
+/// The agent's own questions still unanswered when their message ends or stops can't be
+/// answered any more (a plan in one of them stays unapproved).
+fn retire_permission_cards(chat: &mut AgentChat) {
     for i in &mut chat.items {
         if let Item::Permission { answer: a @ None, .. } = i {
             *a = Some(tr!("ui.agent_chat_cancel").to_string());
@@ -2717,11 +3230,24 @@ fn decline_all_on(chat: &mut AgentChat, why: &str) {
 
 /// Allow or deny a held request.
 pub fn approve(app: &mut SolveApp, id: u64, allow: bool) {
+    // Held before the agent went into plan mode: allowing it now would change the design.
+    if allow && app.agent_chat.plans_only() {
+        app.agent_chat.gate_refused(PLAN_MODE_REFUSAL);
+        approve_with(app, id, false, PLAN_MODE_REFUSAL);
+        return;
+    }
+    if allow && app.agent_chat.held.iter().any(|held| held.id == id && held.review.is_some()) {
+        apply_hole_review(app, id);
+        return;
+    }
     approve_with(app, id, allow, "the user declined this call");
 }
 
 /// Allow a held request and remember to allow its tool for this agent from now on.
 pub fn approve_always(app: &mut SolveApp, id: u64) {
+    if app.agent_chat.held.iter().any(|held| held.id == id && held.review.is_some()) {
+        return;
+    }
     let tool = app.agent_chat.items.iter().find_map(|i| match i {
         Item::Approval { id: x, tool, .. } if *x == id => Some(tool.clone()),
         _ => None,
@@ -2757,7 +3283,8 @@ pub fn answer_permission(app: &mut SolveApp, index: usize, option: Option<&str>)
 /// remembered answer. A question is Claude Code's when its adapter names one of those tools
 /// (`claude_tool`, [`acp::ClaudeCalls`]), whatever command started it, or when the agent is that
 /// adapter. A question that brings a plan to approve always goes to the user. Otherwise the mode
-/// or an earlier "always allow" may answer, and the chat says so; otherwise the user is asked.
+/// or an earlier "always allow" may answer; otherwise the user is asked. An automatic answer
+/// leaves nothing in the chat (only a debug log line).
 fn on_permission(app: &mut SolveApp, question: Question) {
     let claude = runs_claude_code(app);
     on_permission_on(&mut app.agent_chat, question, &app.preferences, &app.policy, claude);
@@ -2797,17 +3324,17 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
         // A plan to approve is always the user's to read and answer.
         None
     } else if acp::is_bridge_tool(&title, kind.as_deref()) {
-        Some("ui.ai_auto_ours")
+        Some("SolidCraft's own tool")
     } else if attached {
-        Some("ui.ai_auto_attached")
+        Some("attached by path")
     } else if plan_read {
-        Some("ui.ai_auto_plan_read")
+        Some("plan read back")
     } else if plan_file {
-        Some("ui.ai_auto_plan_file")
+        Some("plan file")
     } else if remembered {
-        Some("ui.ai_auto_remembered")
+        Some("remembered answer")
     } else if mode == agents::Mode::All {
-        Some("ui.ai_auto_mode")
+        Some("mode Allow everything")
     } else {
         None
     };
@@ -2819,7 +3346,8 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
             if let Some(b) = chat.backend.as_mut() {
                 b.answer_permission(key, Some(&option));
             }
-            chat.push(Item::Notice { text: tr!("ui.ai_auto_allowed", title = &title, why = solidcraft_ui_text::tr_by_id(why)), error: false });
+            // Nothing for the user to do, so nothing in the chat; the log keeps it.
+            log::debug!("agent chat: auto-allowed {title} ({why})");
         }
         _ => chat.push(Item::Permission { key, title, options, answer: None, plan }),
     }
@@ -2879,9 +3407,37 @@ fn tidy_plans(plans: &std::path::Path, now: std::time::SystemTime) {
     }
 }
 
+fn requires_foreground_in_shared_session(req: &ControlRequest) -> bool {
+    if !matches!(req.method.as_str(), "engine.execute" | "command") {
+        return false;
+    }
+    let Some(cmd) = req.params.get("command").or(req.params.get("id")).and_then(Value::as_str) else {
+        return false;
+    };
+    let id = solidcraft_engine::find_command(cmd).map_or(cmd, |spec| spec.id);
+    match id {
+        "document.activate" | "view.next_tab" | "view.previous_tab" | "doc.open" => true,
+        "file.new" => req.params.get("params").and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true),
+        _ => false,
+    }
+}
+
 fn approve_with(app: &mut SolveApp, id: u64, allow: bool, why: &str) {
-    let out_held = if app.preferences.agent_shared_session { &mut app.control_held } else { &mut app.chat_jobs.held };
-    approve_with_on(&mut app.agent_chat, out_held, id, allow, why);
+    if app.preferences.agent_shared_session
+        && let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
+    {
+        let fg = app.agent_chat.held.iter().find(|h| h.id == id).is_some_and(|h| requires_foreground_in_shared_session(&h.req));
+        let SolveApp { agent_chat, docs, control_held, .. } = app;
+        if fg {
+            approve_with_on(agent_chat, control_held, id, allow, why);
+            return;
+        }
+        if let Some(slot) = docs.slot_for_tab_mut(tab) {
+            approve_with_on(agent_chat, &mut slot.jobs.chat_jobs.held, id, allow, why);
+            return;
+        }
+    }
+    approve_with_on(&mut app.agent_chat, &mut app.chat_jobs.held, id, allow, why);
 }
 
 fn approve_with_on(chat: &mut AgentChat, out_held: &mut std::collections::VecDeque<ControlRequest>, id: u64, allow: bool, why: &str) {
@@ -2921,11 +3477,19 @@ fn requests_edit(text: &str) -> bool {
 
 /// The message is answered: its changes become one undo step, and what still waits is declined.
 fn end_turn(app: &mut SolveApp) {
+    if app.preferences.agent_shared_session
+        && let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
+        && let Some(slot) = app.docs.slot_for_tab_mut(tab)
+    {
+        end_turn_on(&mut app.agent_chat, &mut slot.session);
+        return;
+    }
     end_turn_on(&mut app.agent_chat, &mut app.session);
 }
 
 fn end_turn_on(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
     decline_all_on(chat, "the message ended");
+    retire_permission_cards(chat);
     finish_turn(chat, session);
 }
 
@@ -3077,6 +3641,105 @@ pub fn undo_changes(app: &mut SolveApp, index: usize) {
     }
 }
 
+/// The pending proposal's native command, if it still belongs to the design being shown.
+pub(crate) fn hole_review_commands(app: &mut SolveApp) -> Option<Vec<(String, Value)>> {
+    let review = app.agent_chat.held.iter().find_map(|held| held.review.as_ref())?;
+    if !matches_review_document(&mut app.session, &review.document) {
+        return None;
+    }
+    Some(vec![("solid.hole".into(), review.params()?)])
+}
+
+fn matches_review_document(session: &mut solidcraft_engine::Session, guard: &solidcraft_control::DesignGuard) -> bool {
+    guard.document_id == session.document_id && guard.session_revision == session.revision && guard.design_revision == session.design_revision()
+}
+
+pub(crate) fn refuse_stale_review(session: &mut solidcraft_engine::Session, request: &ControlRequest) -> bool {
+    let Some(guard) = &request.design_guard else { return false };
+    if matches_review_document(session, guard) {
+        return false;
+    }
+    request.ticket.cancel();
+    let _ = request.reply.send(json!({
+        "ok": false,
+        "error": format!("{} the design changed after the edit was reviewed", solidcraft_control::NOT_RUN)
+    }));
+    true
+}
+
+fn cancel_reviewed_edits(app: &SolveApp) {
+    for request in app.control_held.iter().chain(&app.chat_jobs.held).filter(|request| request.design_guard.is_some()) {
+        request.ticket.cancel();
+    }
+    for job in app.control_job.iter().chain(&app.chat_jobs.job) {
+        job.cancel_reviewed_edit();
+    }
+}
+
+/// Review belongs to the visible design even when its Assistant turn can continue in the background.
+pub(crate) fn leave_hole_review(app: &mut SolveApp) {
+    if let Some(id) = app.agent_chat.held.iter().find(|held| held.review.is_some()).map(|held| held.id) {
+        approve_with(app, id, false, "the design tab was left before the Hole proposal was applied");
+    }
+    cancel_reviewed_edits(app);
+}
+
+fn hole_review_state(app: &mut SolveApp) -> Option<Result<bool, String>> {
+    app.agent_chat.held.iter().find_map(|held| held.review.as_ref())?;
+    let Some(commands) = hole_review_commands(app) else { return Some(Err(tr("ui.agent_hole_review_invalid").to_owned())) };
+    Some(crate::preview::hole_review_state(app, &commands))
+}
+
+fn apply_hole_review(app: &mut SolveApp, id: u64) {
+    if !matches!(hole_review_state(app), Some(Ok(true))) {
+        return;
+    }
+    let limit = app.preferences.agent_chat_turn_limit;
+    let Some(turn) = app.agent_chat.turn.as_mut() else { return };
+    if limit > 0 && turn.changes >= limit.clamp(1, 1000) {
+        approve_with(app, id, false, "this message reached its limit on design changes");
+        return;
+    }
+    let Some(held) = app.agent_chat.held.iter_mut().find(|held| held.id == id) else { return };
+    let Some(review) = held.review.as_ref() else { return };
+    let Some(params) = review.params() else { return };
+    held.req.design_guard = Some(review.document.clone());
+    held.req.params["command"] = json!("solid.hole");
+    if let Some(request) = held.req.params.as_object_mut() {
+        request.remove("id");
+    }
+    held.req.params["params"] = params;
+    // The person has just reviewed the cut in the viewport. Dispatch it directly so
+    // the cursor does not replay the operation or replace the trusted request.
+    held.req.params["animate"] = json!(false);
+    turn.changes += 1;
+    approve_with(app, id, true, "");
+}
+
+fn hold_hole_review(chat: &mut AgentChat, session: &mut solidcraft_engine::Session, req: ControlRequest, foreground: bool) {
+    let result = if !foreground {
+        Err("show the design's Model view before asking to review a Hole proposal".into())
+    } else if chat.stopped || chat.steering || req.ticket.is_cancelled() {
+        Err("the message or the request was stopped".into())
+    } else if chat.held.iter().any(|held| held.review.is_some()) {
+        Err("another Hole proposal is already waiting for review".into())
+    } else {
+        hole_review::Review::new(session, &req.params["params"])
+    };
+    match result {
+        Ok(review) => {
+            chat.next_approval += 1;
+            let id = chat.next_approval;
+            let tool = HOLE_REVIEW_COMMAND.to_owned();
+            chat.push(Item::Approval { id, title: tr("ui.agent_hole_review_title").to_owned(), tool, answer: None });
+            chat.held.push(Held { id, req, since: crate::now_ms(), review: Some(review) });
+        }
+        Err(error) => {
+            let _ = req.reply.send(json!({"ok": false, "error": format!("{} {error}", solidcraft_control::NOT_RUN)}));
+        }
+    }
+}
+
 fn model_changes_view_visible(app: &SolveApp) -> bool {
     !app.home.open
         && app.docs.views.active().kind == solidcraft_views::ViewKind::Model
@@ -3118,16 +3781,26 @@ fn toggle_model_changes(app: &mut SolveApp, index: usize) {
 
 /// The requests the agent's tools sent through the chat's endpoint: each one passes the gate.
 fn pump_tools(app: &mut SolveApp) {
-    let out_held = if app.preferences.agent_shared_session { &mut app.control_held } else { &mut app.chat_jobs.held };
-    pump_tools_for(&mut app.agent_chat, &app.session, &app.preferences, &app.policy, out_held);
+    if app.preferences.agent_shared_session
+        && let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
+    {
+        let SolveApp { agent_chat, docs, preferences, policy, control_held, .. } = app;
+        if let Some(slot) = docs.slot_for_tab_mut(tab) {
+            pump_tools_for(agent_chat, &mut slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, Some(control_held), false);
+        }
+        return;
+    }
+    pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, true);
 }
 
 fn pump_tools_for(
     chat: &mut AgentChat,
-    session: &solidcraft_engine::Session,
+    session: &mut solidcraft_engine::Session,
     preferences: &crate::prefs::Prefs,
     policy: &crate::policy::Policy,
     out_held: &mut std::collections::VecDeque<ControlRequest>,
+    mut foreground_held: Option<&mut std::collections::VecDeque<ControlRequest>>,
+    foreground: bool,
 ) {
     let Some(rx) = chat.tools_rx.take() else { return };
     let configured = preferences.agent_chat_turn_limit;
@@ -3135,16 +3808,27 @@ fn pump_tools_for(
     // The organization's permissions, when its policy sets them (see `agents::mode_in_force`).
     let policy_mode = policy.locks("ai_permissions").then_some(preferences.ai_permissions);
     for mut req in rx.try_iter().take(64) {
+        if req.method == "mcp.options" {
+            let _ = req.reply.send(json!({"ok": true, "result": {"compact": preferences.mcp_compact, "in_app_assistant": true}}));
+            continue;
+        }
         let refuse = |req: ControlRequest, e: String| {
             let _ = req.reply.send(json!({"ok": false, "error": e}));
         };
-        if let Err(error) = crate::plugins::normalize_request(session, &req.method, &mut req.params) {
-            refuse(req, error);
-            continue;
+        let review = req.method == "engine.execute"
+            && req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str) == Some(HOLE_REVIEW_COMMAND);
+        if !review {
+            if let Err(error) = crate::plugins::normalize_request(session, &req.method, &mut req.params) {
+                refuse(req, error);
+                continue;
+            }
+            // What runs after the gate is what the gate decided on: the registered command ids.
+            gate::canonicalize(&req.method, &mut req.params);
         }
-        // What runs after the gate is what the gate decided on: the registered command ids.
-        gate::canonicalize(&req.method, &mut req.params);
         let undo_len = session.undo.len();
+        // The agent's own mode (#19571): in plan mode nothing in the design changes; after a plan
+        // approved with "manually approve edits", each change asks.
+        let (plans_only, edits_ask) = (chat.plans_only(), chat.edits_ask());
         let Some(turn) = chat.turn.as_mut() else {
             refuse(req, "the agent chat has no message in progress".into());
             continue;
@@ -3169,6 +3853,17 @@ fn pump_tools_for(
                     }
                 }
             }
+        }
+        // Explicit review is a held, in-app-only action. It does not inherit the
+        // permission setting or an Always allow answer for a normal Hole.
+        if review {
+            if plans_only {
+                chat.gate_refused(PLAN_MODE_REFUSAL);
+                refuse(req, PLAN_MODE_REFUSAL.into());
+                continue;
+            }
+            hold_hole_review(chat, session, req, foreground);
+            continue;
         }
         let undo_left = undo_len.saturating_sub(turn.start_undo.get::<UndoMark>().map_or(0, |m| m.depth));
         // The permission mode (the agent's own, else the global one) and "always allow" answers.
@@ -3198,6 +3893,12 @@ fn pump_tools_for(
             }
             v => v,
         };
+        let verdict = match verdict {
+            // Neither Allow everything nor an earlier "always allow" overrides plan mode.
+            gate::Verdict::Run { change: true } | gate::Verdict::Ask(_) if plans_only => gate::Verdict::Refuse(PLAN_MODE_REFUSAL.into()),
+            gate::Verdict::Run { change: true } if edits_ask && !always => gate::Verdict::Ask(gate::describe(&req.method, &req.params)),
+            v => v,
+        };
         match verdict {
             gate::Verdict::Run { change } => {
                 if change {
@@ -3212,13 +3913,19 @@ fn pump_tools_for(
                     }
                     turn.changes += 1;
                 }
-                out_held.push_back(req);
+                if let Some(fg) = foreground_held.as_deref_mut()
+                    && requires_foreground_in_shared_session(&req)
+                {
+                    fg.push_back(req);
+                } else {
+                    out_held.push_back(req);
+                }
             }
             gate::Verdict::Ask(title) => {
                 chat.next_approval += 1;
                 let id = chat.next_approval;
                 chat.push(Item::Approval { id, title, tool, answer: None });
-                chat.held.push(Held { id, req, since: crate::now_ms() });
+                chat.held.push(Held { id, req, since: crate::now_ms(), review: None });
             }
             gate::Verdict::Refuse(e) => {
                 chat.gate_refused(&e);
@@ -3231,9 +3938,25 @@ fn pump_tools_for(
     chat.tools_rx = Some(rx);
     // Questions nobody answered: the agent stopped waiting long ago.
     let now = crate::now_ms();
-    let stale: Vec<u64> = chat.held.iter().filter(|h| now - h.since > APPROVAL_TIMEOUT_MS).map(|h| h.id).collect();
-    for id in stale {
-        approve_with_on(chat, out_held, id, false, "nobody answered in time");
+    let stale: Vec<_> = chat
+        .held
+        .iter()
+        .filter_map(|held| {
+            if let Some(review) = &held.review
+                && !matches_review_document(session, &review.document)
+            {
+                Some((held.id, "the design changed before the Hole proposal was applied"))
+            } else if held.review.is_some() && held.req.ticket.is_cancelled() {
+                Some((held.id, "the agent cancelled this call"))
+            } else if now - held.since > APPROVAL_TIMEOUT_MS {
+                Some((held.id, "nobody answered in time"))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (id, why) in stale {
+        approve_with_on(chat, out_held, id, false, why);
     }
 }
 
@@ -3358,7 +4081,7 @@ fn poll_background_events(
             {
                 let view_png =
                     image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
-                start_turn_with_on(chat, session, text, image, at, files, None, view_png);
+                start_turn_with_on(chat, session, None, text, image, at, files, None, view_png);
             }
         }
     }
@@ -3392,13 +4115,19 @@ fn after_turn_background(
     let image = all.iter().any(|p| p.image);
     let mut files = Vec::new();
     let mut context = Context::default();
+    let mut quotes = Vec::new();
     let mut texts = Vec::new();
     for p in all {
         let by = context.last_group();
+        let quote_by = quotes.iter().map(|q: &QuotePill| q.id).max().unwrap_or(0);
         files.extend(p.files);
         context.merge(p.context.shifted(by));
+        for q in p.quotes {
+            quotes.push(QuotePill { id: q.id.saturating_add(quote_by), label: q.label, full_text: q.full_text });
+        }
         if !p.text.trim().is_empty() {
-            texts.push(pills::shift(&p.text, by));
+            let shifted = pills::shift(&p.text, by);
+            texts.push(pills::shift_quotes(&shifted, quote_by));
         }
     }
     let (files, left) = within_caps(files, max);
@@ -3420,12 +4149,14 @@ fn after_turn_background(
         pictures,
         context: context.clone(),
         files: files.iter().filter(|f| !f.is_picture()).map(|f| f.name.clone()).collect(),
+        quotes: quotes.clone(),
     });
     chat.chips_version += 1;
     let at = chat.items.len().checked_sub(1);
-    let text = context::with_context(&text, &context);
+    let prompt: String = format_prompt_with_quotes(&text, &quotes).chars().take(MAX_PROMPT).collect();
+    let text = context::with_context(&prompt, &context);
     let view_png = image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
-    start_turn_with_on(chat, session, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE), view_png);
+    start_turn_with_on(chat, session, None, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE), view_png);
 }
 
 fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
@@ -3446,7 +4177,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
         for (endpoint, models) in slot.agent_chat.models_cache.drain() {
             agent_chat.models_cache.insert(endpoint, models);
         }
-        pump_tools_for(&mut slot.agent_chat, &slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held);
+        pump_tools_for(&mut slot.agent_chat, &mut slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, None, false);
         if slot.jobs.chat_jobs.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         } else if matches!(slot.agent_chat.state(), State::Busy | State::Starting) || !slot.agent_chat.held.is_empty() {
@@ -3494,8 +4225,9 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         let refused = if matches!(e, Event::ModelRejected(_)) { app.agent_chat.model_revert.as_ref().map(|r| r.saved.clone()) } else { None };
         match app.agent_chat.on_event(e) {
             Some(Outcome::TurnEnd) => {
+                let ended_on_other_tab = !is_turn_on_active_tab(app);
                 end_turn(app);
-                after_turn(app, ctx);
+                after_turn(app, ctx, ended_on_other_tab);
             }
             Some(Outcome::Permission(Question { key, .. })) if app.agent_chat.turn.is_none() => {
                 if let Some(b) = app.agent_chat.backend.as_mut() {
@@ -3546,6 +4278,10 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
     }
+    // Looking at the panel is seeing a turn's end, however long ago it came (or just now).
+    if app.agent_chat.open {
+        app.agent_chat.unread_done = false;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         settings::poll_capabilities(app, ctx);
@@ -3556,7 +4292,10 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.preferences.agent_shared_session {
         poll_background_chats(app, ctx);
     }
-    if !app.agent_chat.held.is_empty() || app.agent_chat.state() == State::Busy {
+    if !app.agent_chat.held.is_empty()
+        || app.agent_chat.state() == State::Busy
+        || (app.preferences.agent_shared_session && app.docs.background_mut().any(|s| s.jobs.chat_jobs.is_busy()))
+    {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
     bridge::poll_waits(app, ctx);
@@ -3817,6 +4556,9 @@ pub fn set_mode(app: &mut SolveApp, mode: &str) {
 }
 
 fn set_mode_on(chat: &mut AgentChat, mode: &str) {
+    // A mode the user picks replaces what a plan's answer chose.
+    chat.manual_edits = None;
+    chat.plan_approved = false;
     if let Some(options) = chat.config_options.as_ref() {
         let Some(option) = options.iter().find(|x| x.category == "mode") else {
             return;
@@ -3830,6 +4572,7 @@ fn set_mode_on(chat: &mut AgentChat, mode: &str) {
     {
         b.set_mode(mode);
         chat.mode = mode.to_string();
+        chat.mode_reported();
     }
 }
 
@@ -4101,7 +4844,9 @@ pub fn status(app: &SolveApp) -> Value {
         .items
         .iter()
         .map(|i| match i {
-            Item::User { text, image, pictures, context, files } => json!({"user": text, "image": image, "pictures": pictures.len(), "files": files, "context": context.items.iter().map(|i| json!({"label": i.label, "detail": i.detail})).collect::<Vec<_>>(), "context_omitted": context.omitted}),
+            Item::User { text, image, pictures, context, files, quotes } => {
+                json!({"user": text, "image": image, "pictures": pictures.len(), "files": files, "quotes": quotes.iter().map(|q| json!({"id": q.id, "label": q.label, "fullText": q.full_text})).collect::<Vec<_>>(), "context": context.items.iter().map(|i| json!({"label": i.label, "detail": i.detail})).collect::<Vec<_>>(), "context_omitted": context.omitted})
+            }
             Item::Agent { thought, text } => json!({"agent": text, "thought": thought}),
             Item::Tool { id, title, kind, status, input, output } => {
                 json!({"tool": id, "title": title, "kind": kind, "status": status.map(|s| format!("{s:?}")), "input": input, "output": output})
@@ -4114,7 +4859,7 @@ pub fn status(app: &SolveApp) -> Value {
             Item::Changes { steps, summary, features, undone, .. } => {
                 json!({"changes": steps, "summary": summary, "features": features.len(), "undone": undone})
             }
-            Item::Notice { text, error } => json!({"notice": text, "error": error}),
+            Item::Notice { text, error, .. } => json!({"notice": text, "error": error}),
         })
         .collect();
     #[cfg(not(target_arch = "wasm32"))]
@@ -4176,6 +4921,10 @@ pub fn status(app: &SolveApp) -> Value {
         // What the box holds, and what the pill marks in it stand for.
         state.insert("input".into(), json!(c.input));
         state.insert("pills".into(), Value::Array(c.pills.iter().map(|p| json!({"id": p.id, "label": p.label, "items": p.context.items.iter().map(|i| json!({"label": i.label, "detail": i.detail})).collect::<Vec<_>>()})).collect::<Vec<_>>()));
+        state.insert(
+            "quotes".into(),
+            Value::Array(c.quotes.iter().map(|q| json!({"id": q.id, "label": q.label, "fullText": q.full_text})).collect::<Vec<_>>()),
+        );
         // The same items as one list, as `picked` gave them before the pills (for scripts that read it).
         let picked: Vec<Value> = c.pills.iter().flat_map(|p| &p.context.items).map(|i| json!({"label": i.label, "detail": i.detail})).collect();
         state.insert("picked".into(), Value::Array(picked));

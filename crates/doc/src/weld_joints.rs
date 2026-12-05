@@ -124,8 +124,8 @@ pub fn find_joints(parts: [&Body; 2], reach: f64) -> Result<Vec<FoundJoint>> {
 /// The joints between every two of `parts`, as placed, no farther apart than `reach` mm
 /// ([`find_joints`] on each pair, `parts[i]` before `parts[j]` for `i < j`), each run cut where
 /// another of `parts` stands on it: where that part takes the space beside the run, the kernel's
-/// [`Body::open_stretches`]. A run wholly under another part is gone; the gap at a cut end is the
-/// run's, taken along it. A mesh part has no joints and cuts none (its faces are not exact).
+/// [`Body::open_stretches`], which also gives the gap at each cut end. A run wholly under another
+/// part is gone. A mesh part has no joints and cuts none (its faces are not exact).
 ///
 /// # Errors
 /// The kernel's failure reading a face or an edge, or classifying a run against a part.
@@ -142,9 +142,8 @@ pub fn find_joints_among(parts: &[&Body], reach: f64) -> Result<Vec<PickedJoint>
                     }
                     let mut kept = Vec::new();
                     for (path, gap) in pieces {
-                        for open in other.open_stretches(path, joint.air, tol)? {
-                            let at = |t: f64| gap[0] + (gap[1] - gap[0]) * t;
-                            kept.push((open.run, open.t.map(at)));
+                        for open in other.open_stretches(path, gap, joint.air, tol)? {
+                            kept.push((open.run, open.gap));
                         }
                     }
                     pieces = kept;

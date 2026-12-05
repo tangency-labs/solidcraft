@@ -197,6 +197,54 @@ impl Body {
         })?)
     }
 
+    /// Those of the record faces `faces` (`order`, the [`Order`] of this body's record) with a
+    /// loop that runs across itself, in the order given
+    /// ([`solidcore::topology::face::assert_tests::loop_crosses_itself`]): a bow-tie loop, which
+    /// [`Body::check`] lets pass, since its test of crossing loops (test 38) compares two loops.
+    /// Runs on a copy; the body is only read.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the record's faces, or naming one the body does not
+    /// have; the kernel's error.
+    pub fn faces_with_crossing_loop(&self, order: &Order, faces: &[usize]) -> Result<Vec<usize>> {
+        let picked = {
+            let b = self.lock();
+            let mut fs: Vec<FaceId> = Vec::new();
+            for &i in faces {
+                let f = crate::order::face(order, i)?;
+                if b.face(f).is_err() {
+                    return Err(Error::Argument);
+                }
+                fs.push(f);
+            }
+            fs
+        };
+        let crossing = measure_body_mapped("faces with crossing loop", self, |k, b, map| {
+            let Some(copies) =
+                crate::split::copies_of(map, &picked, EntityRef::Face, |e| match e {
+                    EntityRef::Face(f) => Some(f),
+                    _ => None,
+                })
+            else {
+                return Err(SolidError::InvalidInput {
+                    operation: "faces_with_crossing_loop",
+                    reason: "a face has no copy",
+                });
+            };
+            let mut found = Vec::new();
+            for (at, f) in copies.into_iter().enumerate() {
+                if solidcore::topology::face::assert_tests::loop_crosses_itself(k, b, f)? {
+                    found.push(at);
+                }
+            }
+            Ok(found)
+        })?;
+        Ok(crossing
+            .into_iter()
+            .filter_map(|at| faces.get(at).copied())
+            .collect())
+    }
+
     /// The flat corners of record face `face`'s surface (`order`): the corners of its natural
     /// domain where its u and v derivatives are parallel, to the angle the surface's check holds
     /// them to ([`ANG_TOL_DEG`]; `Surface::flat_corners`, test #1 of a surface's check), as

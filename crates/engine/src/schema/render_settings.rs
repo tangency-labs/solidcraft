@@ -44,11 +44,38 @@ pub(crate) fn set_message() -> String {
     format!("`set` must be an object with at most {} fields", SETUP_FIELDS.len())
 }
 
-/// The schema of a `set` patch: an object of setup fields, each without its own schema
-/// (`patched_settings` reads the patched setup as a `RenderSetup`, which checks the values and
-/// refuses any other key).
+/// The saved job's discriminator and common fields. The job options are
+/// still checked by the renderer's typed settings and validation.
+fn saved_job_schema() -> Value {
+    let variant = |method: &str, options: Option<Value>| {
+        let mut properties = Map::new();
+        properties.insert("method".into(), serde_json::json!({"enum":[method]}));
+        properties.insert("transparent_background".into(), serde_json::json!({"type":"boolean","default":false}));
+        if let Some(options) = options {
+            properties.insert("options".into(), options);
+        }
+        serde_json::json!({"type":"object","properties":properties,"required":["method"],"additionalProperties":false})
+    };
+    serde_json::json!({
+        "description": "Saved render job. Use method (raster, cpu_raytrace or gpu_path), not the runtime integrator key. Null clears the job. See docs/render-settings.md.",
+        "anyOf": [
+            {"type":"null"},
+            variant("raster", None),
+            variant("cpu_raytrace", Some(serde_json::json!({
+                "type":"object",
+                "description":"CPU options; HDR lighting samples are independent of camera samples. Progressive sampling requires primary_samples: 1.",
+                "properties":{"primary_samples":{"type":"integer","enum":[1,4,16],"default":1,"description":"Camera rays per pixel for fixed sampling."}}
+            }))),
+            variant("gpu_path", Some(serde_json::json!({"type":"object","description":"Saved GPU path tracing options."})))
+        ]
+    })
+}
+
+/// The schema of a setup patch. Publish the job discriminator and common
+/// fields; the handler validates the complete patched setup.
 pub(super) fn setup_patch_schema(description: &str) -> Schema {
-    let properties: Map<String, Value> = SETUP_FIELDS.iter().map(|field| (field.to_string(), Value::Object(Map::new()))).collect();
+    let mut properties: Map<String, Value> = SETUP_FIELDS.iter().map(|field| (field.to_string(), Value::Object(Map::new()))).collect();
+    properties.insert("job".into(), saved_job_schema());
     json_schema!({
         "description": description,
         "type": "object",

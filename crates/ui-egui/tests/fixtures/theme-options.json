@@ -3,13 +3,17 @@
     "format": "solidcraft-theme/1",
     "name": "Options light 0",
     "base": "light",
-    "options": []
+    "options": [
+      { "id": "accent", "type": "none" },
+      { "id": "accent", "type": "none" }
+    ]
   },
   "light-1": {
     "format": "solidcraft-theme/1",
     "name": "Options light 1",
     "base": "light",
     "options": [
+      { "id": "accent", "type": "none" },
       {
         "id": "opacity",
         "type": "range",
@@ -22,6 +26,7 @@
     "name": "Options light 3",
     "base": "light",
     "options": [
+      { "id": "accent", "type": "none" },
       {
         "id": "opacity",
         "type": "range",
@@ -71,6 +76,7 @@
     "name": "Options light 6",
     "base": "light",
     "options": [
+      { "id": "accent", "type": "none" },
       {
         "id": "opacity",
         "type": "range",
@@ -148,6 +154,7 @@
     "name": "Options light 12",
     "base": "light",
     "options": [
+      { "id": "accent", "type": "none" },
       {
         "id": "opacity",
         "type": "range",
@@ -331,13 +338,17 @@
     "format": "solidcraft-theme/1",
     "name": "Options dark 0",
     "base": "dark",
-    "options": []
+    "options": [
+      { "id": "accent", "type": "none" },
+      { "id": "accent", "type": "none" }
+    ]
   },
   "dark-1": {
     "format": "solidcraft-theme/1",
     "name": "Options dark 1",
     "base": "dark",
     "options": [
+      { "id": "accent", "type": "none" },
       {
         "id": "opacity",
         "type": "range",
@@ -350,6 +361,7 @@
     "name": "Options dark 3",
     "base": "dark",
     "options": [
+      { "id": "accent", "type": "none" },
       {
         "id": "opacity",
         "type": "range",
@@ -399,6 +411,7 @@
     "name": "Options dark 6",
     "base": "dark",
     "options": [
+      { "id": "accent", "type": "none" },
       {
         "id": "opacity",
         "type": "range",
@@ -476,6 +489,7 @@
     "name": "Options dark 12",
     "base": "dark",
     "options": [
+      { "id": "accent", "type": "none" },
       {
         "id": "opacity",
         "type": "range",

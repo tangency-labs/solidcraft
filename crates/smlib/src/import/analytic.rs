@@ -92,7 +92,8 @@ pub(super) fn analytic(brep: &b::Brep) -> R<Cow<'_, b::Brep>> {
 /// A rational spline that is a circular arc swept straight along the arc's axis, as a cylinder
 /// with the face's range on it: one direction linear (two rows of control points), the second
 /// row the first moved by one vector at right angles to the circle the first row runs on, the
-/// weights alike. `None` where it is not. The range is the face's own, its trims' box `trims`
+/// weights alike; a rational quadratic row with a circle's own control points and weights on
+/// every span ([`circular_spans`]). `None` where it is not. The range is the face's own, its trims' box `trims`
 /// ([`trimmed`]), not the spline's: SMLib's spline of a cylinder's wall may run on past the face,
 /// more than a turn round (a blend's support surface extended past the face's ends).
 fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trims: [[f64; 2]; 2], tol: f64) -> Option<(b::Surface, [[f64; 2]; 2])> {
@@ -112,15 +113,24 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
     if !alike || first.len() != second.len() || !(d.len() > tol) {
         return None;
     }
+    // A rational quadratic arc is a circle's only with a circle's own numbers. The fit below
+    // cannot say so of a flat one: its points lie within any share of a radius of the circle
+    // through three of them once that circle is large enough.
+    if arc_knots.len() == first.len() + 3 && !circular_spans(arc_knots, first, tol) {
+        return None;
+    }
     let arc = CurveEval::new(&b::Curve::RationalSpline { knots: arc_knots.to_vec(), homogeneous: first.clone() }).ok()?;
     // The circle from the arc's widest span, not from the face's range: three points on a
     // face a small part of a turn round (6 mm of a 3000 mm radius) put the centre off the
     // circle's plane and the radius off by 1e-8 mm, which SMLib does not take back as a cylinder.
-    let (center, radius, normal) = circle(&arc, widest_span(arc_knots, first.len())?, arc_range)?;
+    let single = widest_span(arc_knots, first.len())?;
+    let fit = circle(&arc, single, arc_range);
     let z = d.normalized()?;
-    if normal.cross(z).len() > 1e-9 {
-        return None;
-    }
+    let aligned = |(_, _, normal): &(Vec3, f64, Vec3)| normal.cross(z).len() <= 1e-9;
+    let (center, radius, _) = solidcore_ops::curve_fit::refine_circle(arc_knots, first, single, arc_range, fit.map(|(c, r, n)| (arr(c), r, arr(n))))
+        .map(|(c, r, n)| (Vec3::new(c[0], c[1], c[2]), r, Vec3::new(n[0], n[1], n[2])))
+        .filter(aligned)
+        .or_else(|| fit.filter(aligned))?;
     let x = (arc.point(arc_range[0])? - center).normalized()?;
     let y = z.cross(x);
     // The arc's angles from x, unwrapped along its range one knot span at a time: a span of a
@@ -165,6 +175,41 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
     let sorted = |a: f64, b: f64| if a <= b { [a, b] } else { [b, a] };
     let frame = b::Frame { origin: arr(center), x_axis: arr(x), y_axis: arr(y) };
     Some((b::Surface::Cylinder { frame, radius }, [sorted(0.0, angle), sorted(height(line_range[0]), height(line_range[1]))]))
+}
+
+/// Whether every Bézier span of a rational quadratic arc (`knots`, homogeneous `row`) is a
+/// circular arc by its own numbers, within `tol`: its control triangle has equal legs, and its
+/// middle weight over the geometric mean of its end weights is the cosine of the triangle's base
+/// angle, so that this ratio times a leg is half the chord (The NURBS Book, §7.3; the ratio is
+/// the same however the span is cut out of its arc and however its weights are scaled). Any
+/// other weights on the same triangle give another conic through the same ends with the same
+/// end tangents.
+///
+/// The arc's points alone do not say which: a strip of an ellipse 12.5 by 0.0037 mm, 4.6 mm of
+/// it near the end of its short axis, has legs of 2.39 and 2.23 mm and a ratio of 0.982 where a
+/// circular arc turning as little has 1 − 1.7e-9, yet lies within 4.2e-6 mm of the circle of
+/// radius 41 m through three of its points (an allowance of 10⁻⁹ of that radius is 4.1e-5 mm).
+fn circular_spans(knots: &[f64], row: &[[f64; 4]], tol: f64) -> bool {
+    use solidcraft_geom::bspline::{HPoint, segment};
+    let ctrl: Vec<HPoint> = row.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect();
+    let (Some(&lo), Some(&hi)) = (knots.get(2), knots.get(row.len())) else { return false };
+    let mut ends: Vec<f64> = vec![lo];
+    ends.extend(knots.iter().copied().filter(|k| *k > lo && *k < hi));
+    ends.push(hi);
+    ends.dedup();
+    ends.windows(2).all(|w| {
+        let &[a, z] = w else { return false };
+        let Ok((_, span)) = segment(2, knots, &ctrl, a, z) else { return false };
+        let &[p0, p1, p2] = span.as_slice() else { return false };
+        if !(p0.w * p2.w > 0.0) {
+            return false;
+        }
+        let cart = |h: HPoint| Vec3::new(h.x / h.w, h.y / h.w, h.z / h.w);
+        let (start, apex, end) = (cart(p0), cart(p1), cart(p2));
+        let (leg, other, chord) = ((apex - start).len(), (end - apex).len(), (end - start).len());
+        let ratio = (p1.w / (p0.w * p2.w).sqrt()).abs();
+        (leg - other).abs() <= tol && (ratio * leg - 0.5 * chord).abs() <= tol
+    })
 }
 
 /// The box in its surface's parameters round face `f`'s loops: each use's pcurve over its edge's
@@ -607,4 +652,28 @@ fn turn_over(brep: &mut b::Brep, face: usize) -> R<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wider_fit_off_the_extrusion_axis_preserves_the_aligned_fit() {
+        let a = 0.0005_f64;
+        let tilt = 1.5e-9_f64;
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        // The trim lies on a short, tilted circle, split once by a simple knot. Its
+        // continuation is a quarter circle in the plane normal to the extrusion.
+        let on = |t: f64, w| [100.0 * t.sin() * tilt.cos(), 100.0 * t.cos(), 100.0 * t.sin() * tilt.sin(), w];
+        let mid = |a: [f64; 4], b: [f64; 4]| std::array::from_fn(|i| 0.5 * (a[i] + b[i]));
+        let p0 = on(a, 1.0);
+        let p1 = on(a / 2.0, (a / 2.0).cos());
+        let p2 = [0.0, 100.0, 0.0, 1.0];
+        let knots = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.75, 1.75, 1.75];
+        let row = [p0, mid(p0, p1), mid(p1, p2), p2, [-100.0 * h, 100.0 * h, 0.0, h], [-100.0, 0.0, 0.0, 1.0]];
+        let net: Vec<_> = row.into_iter().map(|p @ [x, y, z, w]| vec![p, [x, y, z + w, w]]).collect();
+        let (surface, _) = extruded_circle(&knots, &[0.0, 0.0, 1.0, 1.0], &net, [[0.0, 1.0]; 2], 1e-7).unwrap();
+        assert!(matches!(surface, b::Surface::Cylinder { radius, .. } if (radius - 100.0).abs() < 1e-10));
+    }
 }

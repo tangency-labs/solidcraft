@@ -3,10 +3,11 @@
 mod annular_samples;
 
 use crate::Session;
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, PlaneRef};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 use std::f64::consts::PI;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
@@ -537,6 +538,28 @@ fn cylinder_primitive_caps_take_attachments_that_follow_edits_and_reopen() {
 }
 
 #[test]
+fn emboss_on_a_cylinder_wall_keeps_the_cap_attachable() {
+    use solidcraft_doc::config::FaceCertificate;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":10,"height":20,"name":"Post","body_name":"Post"}));
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,-10,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"Mark"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-2,5],"p1":[2,8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.emboss", json!({"sketch":"Mark","depth":1,"face":[0,-10,6.5],"targets":["Post"]}));
+
+    let cap = run(&mut s, "sketch.create", json!({"plane":{"face":[0,0,20]}}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(matches!(certificate_of(&s, cap), Some(FaceCertificate::CylinderCap { high: true } | FaceCertificate::Lineage)));
+
+    run(&mut s, "timeline.edit", json!({"feature":"Post","set":{"height":"24"}}));
+    let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    assert!(reopened.model.results.iter().all(|result| result.error.is_none()), "{:?}", reopened.model.results);
+    assert!((reopened.model.state().sketch(cap).unwrap().plane.origin.z - 24.).abs() < 1e-9);
+}
+
+#[test]
 fn crossed_cylinder_primitives_keep_their_caps_attachable() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius":10,"height":40}));
@@ -564,6 +587,37 @@ fn shelled_cylinder_floor_keeps_its_cap_identity() {
         "{:?}",
         certificate_of(&s, floor)
     );
+}
+
+/// #13704: a capsule end (a cylinder r 5, 10 high, under a half ball r 5) shelled inward and
+/// open at its dome keeps the dome up to where the inner wall meets it, and rebuilds as the
+/// wall changes. The inner wall, r 5 - t, meets the dome h = sqrt(25 - (5 - t)^2) above the
+/// dome's base, so the body's top is at 10 + h and its volume
+/// 1000 pi / 3 - pi (5 - t)^2 (10 - t + h) - pi (5 - h)^2 (10 + h) / 3: 124 pi at 1 mm,
+/// 662 pi / 3 at 2 mm. It was cut flat at the dome's base (top at 10). The dome's zone that
+/// stays is a face of the body: a point on it picks a sphere face of area 30 pi at 1 mm.
+#[test]
+fn a_capsule_shelled_open_at_its_dome_keeps_the_dome_up_to_its_inner_wall() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 15], [0, 0], [5, 0], [5, 10]]}));
+    let through = [5.0 * (PI / 4.0).cos(), 10.0 + 5.0 * (PI / 4.0).sin()];
+    run(&mut s, "sketch.arc.three_point", json!({"start": [5, 10], "through": through, "end": [0, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "y", "body_name": "Cap"}));
+    run(&mut s, "parameters.add", json!({"name": "wall", "expression": "1 mm"}));
+    run(&mut s, "solid.shell", json!({"faces": [[0, 0, 15]], "thickness": "wall", "direction": "inside", "tangent_chain": false}));
+    for (wall, volume, top) in [("1 mm", 124.0 * PI, 13.0), ("2 mm", 662.0 * PI / 3.0, 14.0), ("1 mm", 124.0 * PI, 13.0)] {
+        run(&mut s, "parameters.change", json!({"name": "wall", "expression": wall}));
+        let (v, t) = volume_and_top(&mut s);
+        assert!(s.model.results.iter().all(|result| result.error.is_none() && result.warning.is_none()), "{wall}: {:?}", s.model.results);
+        assert!((v - volume).abs() < 1e-6 * volume && (t - top).abs() < 1e-6, "wall {wall}: {v} {t}");
+    }
+    // a point of the dome's zone, 1.5 above its base
+    let measured = run(&mut s, "inspect.measure", json!({"items": [{"type": "face", "body": "Cap", "point": [22.75_f64.sqrt(), 0, 11.5]}]}));
+    let zone = &measured["items"][0];
+    // the zone of a sphere r 5 between two parallels 3 apart: 2 pi 5 3
+    assert!(zone["surface"] == "sphere" && (zone["area_mm2"].as_f64().unwrap() - 30.0 * PI).abs() < 1e-6, "{measured}");
 }
 
 /// Two boxes touching flush at Y=0: "Big" (40 × 30 × 20 from the origin, made first) and
@@ -613,7 +667,7 @@ fn transform_face_noop_on_a_fillet_reopens_from_the_saved_model() {
     run(&mut s, "solid.fillet", json!({"body":"Block","edges":[[5,10,10]],"radius":1}));
     let rounded = s.model.state();
     let block = rounded.body("Block").unwrap();
-    let (before, edges) = block.body.rounds().expect("fillet over the box");
+    let (before, edges, turn) = block.body.rounds().expect("fillet over the box");
     let names = solidcraft_doc::naming::face_names(block);
     let cap = block.body.face_at_point(Vec3::new(5., 5., 10.)).unwrap().unwrap();
     let out = run(&mut s, "solid.transform_face", json!({"body":"Block","face":names[cap],"translate":[2,0,0]}));
@@ -629,9 +683,10 @@ fn transform_face_noop_on_a_fillet_reopens_from_the_saved_model() {
     assert_eq!(solidcraft_doc::naming::face_names(after), names);
     // The evaluator passes the original fillet through on a no-op. Its rounds still have
     // the fillet history over the sharp box, not identity history over the rounded one.
-    let (sharp, restored_edges) = after.body.rounds().unwrap();
+    let (sharp, restored_edges, restored_turn) = after.body.rounds().unwrap();
     assert_eq!(sharp.record(), before.record());
     assert_eq!(restored_edges, edges);
+    assert_eq!(restored_turn, turn);
     assert_eq!(after.body.history(), block.body.history());
 }
 
@@ -1023,6 +1078,93 @@ fn offset_face_half_torus_flat_face_outward_inward_and_past_minor_radius() {
     let mut past = make_half_torus();
     let err = past.execute("solid.offset_face", &json!({"faces": [[15, 0, 0]], "distance": 5})).unwrap_err();
     assert!(!err.to_string().is_empty(), "expected refusal for distance past minor radius");
+}
+
+/// Offset Face on a face that lies in one plane with another face of the body and touches it at one
+/// corner only. A 10 x 5 x 2 plate on z 2..4 with a 9 x 5 x 2 plate behind it (y 5..10) and a
+/// 4 x 5 x 2 boss under it (x 5..9): the boss's back face (y = 5, x 5..9, z 0..2) and the strip of
+/// the front plate's back face beside the rear plate (y = 5, x 9..10, z 2..4) touch at (9, 5, 2).
+/// Moving either in 0.2 parts them there; it was refused as no manifold solid. The volumes:
+/// 100 + 90 + 40 = 230 less the slab moved through, 4 x 2 x 0.2 = 1.6 for the boss's back face and
+/// 1 x 2 x 0.2 = 0.4 for the strip.
+#[test]
+fn offset_face_parts_a_face_from_a_coplanar_face_it_touches_at_one_corner() {
+    for (face, want) in [([7.0, 5.0, 1.0], 228.4), ([9.5, 5.0, 3.0], 229.6)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 2], "length": 10, "width": 5, "height": 2, "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 5, 2], "length": 9, "width": 5, "height": 2, "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.box", json!({"corner": [5, 0, 0], "length": 4, "width": 5, "height": 2, "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.offset_face", json!({"faces": [face], "distance": -0.2}));
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{face:?}: {:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{face:?}");
+        let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
+        assert!((v - want).abs() < want * 1e-9, "{face:?}: {v} vs {want}");
+    }
+}
+
+/// Offset Face on a wall of a boss whose corner meets the corner of a notch, so that the face both
+/// stand on passes through that corner twice. A 20 x 20 x 2 plate on z 0..2 with its x > 0, y < 0
+/// quarter cut away, and a 5 x 5 x 2 boss under it (x -5..0, y 0..5, z -2..0): the boss's corner
+/// is the notch's at (0, 0, 0). Moving either of the boss's walls there (x = 0 or y = 0) in 0.2
+/// takes the boss's corner off the notch's, whose walls stay; it was refused (an edge of the
+/// notch ending off its vertex). The volume: 300 + 300 + 50 = 650 less 5 x 2 x 0.2 = 2.
+#[test]
+fn offset_face_moves_a_boss_wall_off_a_notch_corner_it_shares() {
+    for face in [[0.0, 2.5, -1.0], [-2.5, 0.0, -1.0]] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-10, 0, 0], "length": 20, "width": 10, "height": 2, "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 10, "width": 10, "height": 2, "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.box", json!({"corner": [-5, 0, -2], "length": 5, "width": 5, "height": 2, "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.offset_face", json!({"faces": [face], "distance": -0.2}));
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{face:?}: {:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{face:?}");
+        let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
+        assert!((v - 648.0).abs() < 648.0 * 1e-9, "{face:?}: {v} vs 648");
+    }
+}
+
+/// #26099: a cylinder wall moved inward past two tiny notches beside a plug (a pocket at
+/// (0, 20) cut from the base, a plug at (0, 19.4) joined there) closes the notches where the
+/// wall reaches their corners, r = sqrt(397.2416), and goes on; it was refused (an edge of
+/// its offset closing to nothing). Past the notches the body is the wall at r 20 + d plus
+/// the plug: V = 11.2 pi R^2 + 8.4 (pi 3.04^2 - lens(R, 3.04, 19.4)).
+#[test]
+fn offset_face_moves_a_wall_in_past_a_tiny_notch_beside_a_plug() {
+    let lens = |big: f64, r: f64, d: f64| {
+        big * big * ((d * d + big * big - r * r) / (2.0 * d * big)).acos() + r * r * ((d * d + r * r - big * big) / (2.0 * d * r)).acos()
+            - 0.5 * ((-d + r + big) * (d + r - big) * (d - r + big) * (d + r + big)).sqrt()
+    };
+    for distance in [-0.5, -0.08] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 2.9], "radius": 20, "height": 11.2, "axis": "Z", "operation": "new", "body_name": "Part"}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 20, 2.9], "radius": 3.04, "height": 8.4, "axis": "Z", "operation": "cut", "targets": ["Part"]}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 19.4, 2.9], "radius": 3.04, "height": 8.4, "axis": "Z", "operation": "join", "targets": ["Part"]}),
+        );
+        run(&mut s, "solid.offset_face", json!({"faces": [[0, 20, 12.7]], "distance": distance}));
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{distance}: {:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{distance}");
+        let big = 20.0 + distance;
+        let expected = 11.2 * std::f64::consts::PI * big * big + 8.4 * (std::f64::consts::PI * 3.04 * 3.04 - lens(big, 3.04, 19.4));
+        let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
+        assert!((v - expected).abs() < expected * 1e-9, "{distance}: {v} vs {expected}");
+    }
 }
 
 /// #22808: timing benchmark for moving the top face of a periodic spline extrusion with a

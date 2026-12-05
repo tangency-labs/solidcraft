@@ -131,6 +131,28 @@ fn two_points_show_their_distance() {
     assert!(rows.contains(&row("Distance", crate::prefs::show_mm(&h.app, 1400f64.sqrt(), 1))), "{rows:?}");
 }
 
+/// A vertex and a tilted construction plane show the distance square to the plane, in either pick
+/// order; they used to show nothing, as planes were left out of quick measurement. A vertex and a
+/// flat face show theirs too.
+#[test]
+fn a_point_and_a_plane_show_the_distance_to_the_plane() {
+    let mut h = block();
+    h.app.run("construct.plane.at_angle", json!({"base": "XY", "axis": "Y", "angle": "45 deg", "name": "Tilted"})).unwrap();
+    h.frames(2);
+    // (0, 20, 30) lies 30 · cos 45° from a plane through the Y axis tilted 45° either way.
+    let vertex = Sel::Vertex { body: "Body1".into(), point: Vec3::new(0.0, 20.0, 30.0) };
+    let plane = Sel::Plane { name: "Tilted".into() };
+    let distance = row("Distance", crate::prefs::show_mm(&h.app, 30.0 * std::f64::consts::FRAC_1_SQRT_2, 1));
+    for selection in [vec![vertex.clone(), plane.clone()], vec![plane, vertex]] {
+        h.app.session.selection = selection;
+        let rows = readout(&mut h);
+        assert!(rows.contains(&distance), "{rows:?}");
+    }
+    h.app.session.selection = vec![Sel::Vertex { body: "Body1".into(), point: Vec3::new(0.0, 0.0, 0.0) }, face_at_height(&h, 30.0)];
+    let rows = readout(&mut h);
+    assert!(rows.contains(&row("Distance", crate::prefs::show_mm(&h.app, 30.0, 1))), "{rows:?}");
+}
+
 /// A circle and a line: the distance from the line to the circle's centre is named so.
 #[test]
 fn a_circle_and_a_line_show_the_distance_from_the_line_to_the_centre() {
@@ -215,6 +237,46 @@ fn the_readout_sits_above_history_and_a_click_copies_it() {
     h.frame_with(vec![button(false)]);
     let copied = h.output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None });
     assert_eq!(copied, Some(format!("Length {}", crate::prefs::show_mm(&h.app, 10.0, 1))));
+}
+
+/// Two items' distance (#24308): a click on the readout opens its X, Y and Z distances, the
+/// Measure tool's ΔX, ΔY and ΔZ, copies them with it and draws their path in the view; another
+/// click closes them.
+#[test]
+fn a_click_on_a_distance_opens_its_x_y_and_z_distances() {
+    let mut h = block();
+    h.app.session.selection = [[0.0, 0.0, 0.0], [10.0, 20.0, 30.0]].map(|p| Sel::Vertex { body: "Body1".into(), point: p.into() }).to_vec();
+    let closed = readout(&mut h);
+    assert!(!closed.iter().any(|(label, _)| label.starts_with('Δ')), "closed at first: {closed:?}");
+    h.frames(2);
+    assert!(crate::scenario::rect_of("measure:label").is_none(), "no path in the view yet");
+    let click = |h: &mut Harness| {
+        let at = crate::scenario::rect_of("measure:quick").expect("the readout is drawn").center();
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        h.frame_with(vec![button(true)]);
+        h.frame_with(vec![button(false)]);
+        h.output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None })
+    };
+    let copied = click(&mut h).expect("the readout is copied");
+    let mm = |v: f64| crate::prefs::show_mm(&h.app, v, 1);
+    let open = h.app.quick_measure.lines(&h.app);
+    for (label, value) in [("ΔX", 10.0), ("ΔY", 20.0), ("ΔZ", 30.0)] {
+        assert!(open.contains(&row(label, mm(value))), "{label} listed: {open:?}");
+        assert!(copied.contains(&format!("{label} {}", mm(value))), "{label} copied: {copied}");
+    }
+    assert!(copied.contains(&format!("Distance {}", mm(1400f64.sqrt()))), "{copied}");
+    h.frames(2);
+    assert!(crate::scenario::rect_of("measure:label").is_some(), "the distance and its X, Y and Z path are drawn in the view");
+    click(&mut h);
+    assert_eq!(h.app.quick_measure.lines(&h.app), closed, "a second click closes them");
+    // One item has no X, Y and Z distances: a click only copies.
+    h.app.session.selection = vec![edge(&h, Vec3::new(5.0, 0.0, 0.0))];
+    let one = readout(&mut h);
+    h.frames(2);
+    click(&mut h);
+    assert_eq!(h.app.quick_measure.lines(&h.app), one);
 }
 
 /// The measurement is computed off the window thread and lands a frame or so after the selection

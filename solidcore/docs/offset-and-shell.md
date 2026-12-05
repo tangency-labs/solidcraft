@@ -82,7 +82,7 @@ negates it (`OffsetGeometryCreation::faceuse_offset_with_backend`, `offset/offse
 | extrusion, B-spline, curve-bounded, STEP | an `OffsetSurface`: S + d n of a copy of the surface, evaluated on demand (`base_create_offset_surface`); the extrusion's own override is not ported (commented out upstream) | exact as a definition; its net is §3.2's | `surface/surface/p1.rs`, `surface/offset_surface.rs` |
 | round of the ball's circle, one radius | the round of radius r + τd on the supports offset by σᵢd, the same spine, leader and seeds; its net built on the stations and certified; r + τd ≤ 0: collapsed | certified | `surface/procedural_blend/offset.rs` |
 | round of an exact class whose kind offsets as itself (line, circle, point: a cylinder, torus or sphere) | its kind's exact offset (a cylinder of r to a cylinder of r ± d) carrying the definition of the new radius, re-certified by identity | exact | same |
-| round of a rational exact class (a conic, a conic pair or a nodal quartic spine) | its kind's offset is the offset surface of its B-spline net, kept as it is; the net is S (bound 0), so it is S + d n; no definition kept, since that offset has no NURBS form to re-certify one on | exact as a definition; its net is §3.2's | `surface/procedural_blend/offset.rs` |
+| round of a rational exact class (a conic, a conic pair or a nodal quartic spine) | the canal surface of radius r + τd about the same centre line [15]: each point of the net moved along its radius, `c + ((r + τd) / r)(S − c)`, a rational net over the round's own spans (its degree along the spine raised by the spine's), carrying the definition of the new radius on the offset supports, re-certified by identity; r + τd ≤ 0: collapsed. A net not paired with its centre line span by span (no centre line kept, or a net cut across the line's joints), and an offset at which one of the round's supports collapses (no supports to define the new round on), keep the kind's offset, the offset surface of the net (S + d n, the net being S), with no definition; its net is §3.2's | exact | `surface/procedural_blend/offset.rs`; `surface/implicit.rs`, `canal_of_radius` |
 | chamfer between planes | the plane offset as a plane; no definition kept | exact | `surface/surface/p1.rs` |
 | Gⁿ round (order ≥ 2), radius law, round on a B-spline support | the offset surface of the face, as an extrusion's | see §3.2 | `surface/procedural_blend/offset.rs` |
 | corner face, drafted face | the offset of the face's own surface kind; a drafted face's surface is its plane or cone, so the offset is exact; a corner keeps no definition | as its kind | `surface/surface/p1.rs` |
@@ -99,7 +99,14 @@ S1 of the construction (`offset/construction/sheets.rs`, `certified_offset`) app
 O = S + d n of a rational B-spline S by a bicubic B-spline G. G interpolates exact points of O at
 the Greville abscissae of its knots [11]: S's breakpoints, each interior one taken as many times
 as keeps G as smooth as n (a joint at multiplicity p is a crease unless `joint_meets` proves it
-tangent continuous), plus knots inserted where the bound is too large. With S = P / w and the
+tangent continuous), plus knots inserted where the bound is too large. A seam is a joint too:
+where S closes on itself (its last row of control points is its first, as a closed outline's
+sweep is) and `seam_meets` proves the joint between its last patches and its first tangent
+continuous, O is closed and tangent continuous across it, and G is made so (`close_seam`: its
+two ends take their mean point and their mean end derivative). Fitted independently, the two
+ends of G part by their interpolation errors; on a drafted closed outline (a seam kink of
+6.5e-7 rad) a shell's offset then left its seam open by about a micrometre, an open surface
+whose boundaries coincide, which a valid body may not hold. With S = P / w and the
 homogeneous tangents A_u = P_u w − P w_u, A_v, and D′ = G w − P, all exact Bernstein polynomials
 (`bernstein.rs`), the module bounds on every Bézier patch of the common refinement:
 - e = |G − S|² − d², from the coefficients of D′·D′ − d²w² over w²;
@@ -116,13 +123,22 @@ round. A bound not reached is `SolidError::NotConverged`.
 An `OffsetSurface` face stays implicit through the plain offset (`offset_brep`,
 `offset_executive/p2.rs`). The shell replaces it with a net before its boolean
 (`OffsetExecutive::replace_implicit_offsets`, `offset_executive/p1.rs`): `certified_offset`
-within the shell's tolerance, in the base's parametrisation. It takes the base through
+within the shell's tolerance, in the base's parametrisation. The local operation does the same,
+only where the body it built has such a face (the replacement shrinks every surface to what its
+face uses, which a body without one does not need),
+to a face it was given an implicit offset for (a B-spline or extruded face moved along its
+normal, §6), within the input's tolerance, once the faces around it are mitred on the implicit
+offset and before its final gate (`local_operation_on`, `topology/brep/local_operation.rs`):
+the gate proves the sign of the body's volume on the faces' NURBS forms, and an implicit
+offset has none. The replacement takes the base through
 `with_nurb(..).gw_nurb()`, the base's net. For a B-spline face that is
 S. For a Gⁿ round, a radius law or a round on a B-spline support, it is B, so the shell's offset of
 such a round is the offset of its net. That breaks the one rule, and the ledger
-`crates/solidcore/tests/data/blend_definition_ledger/offset.md` lists it. The net also
-drops its bound: the face gets `BSplineSurface::from_nurb(made.surface, false)`, a bare net with no
-stored ε (`p1.rs`). Both are open (§9).
+`crates/solidcore/tests/data/blend_definition_ledger/offset.md` lists it, and it is open (§9).
+The face keeps what was proved: its surface is the net with the definition "the base's net
+offset by the distance" and the bound proved against it (`certified_offset_surface`, `p1.rs`;
+`surface/offset_definition.rs`). For such a round that bound is against the offset of B, not of
+S.
 
 The face's edges were built on the implicit offset and stay within their tolerances of the net,
 but a seam edge must lie on the net's own seam line: the check's seam test flags a vertex more
@@ -130,7 +146,11 @@ than 1e-9 beside it, and a later cut across the seam puts its vertex on the edge
 edge of a face given its net (its UV trim curve an iso line) gets the net's iso curve along the
 seam, exactly, where that curve runs between the edge's own vertices within its tolerance
 (`seams_onto_iso_curves`, `p1.rs`). The seam lifted from the implicit offset lay up to 8.5e-7 off
-the net's seam line on a thickened closed loft.
+the net's seam line on a thickened closed loft. Where such a seam ends at a closed planar rim
+(the shelled box with a lofted tunnel), the rim's vertex lies that far beside the net's seam too,
+so it moves onto the seam first, when certified bounds keep it within τ_v / 2 of its old point,
+of the rim curve's ends and of the cap plane, and the new seam within the edge's tolerance of the
+old one (`closed_rims_on_seam`, #17608).
 
 ## 4. Folds, collapses and the largest wall
 
@@ -167,6 +187,7 @@ job (§5.1).
 | refusal | when | what it names | checked | file |
 |---|---|---|---|---|
 | `OffsetFailure::Collapses` | a NURB-based face's least radius on the displaced side is within the input's tolerance of \|d\| | the face, the distance and the radius | always, before the face's offset is built | `offset_executive/p2.rs`, `refuse_singular_or_folding_offset`; `sheets.rs`, `proved_singular` (`least_wall`) |
+| `OffsetFailure::Collapses` | a face of a thickened sheet whose offset is no surface (an analytic face or a round moved to its spine or past it, `Surface::offset_collapses`: a bend thickened to its axis, a half sphere to its centre) and that has an open edge: that edge has no offset to rule its side wall to, and the sheet would be left open along it (solidcraft#13704). Such a face without an open edge is taken out and its neighbours mated across it (§5.1) | the face, the distance and the radius (a sphere's from its definition, else sampled) | in the extended inset that makes the offset solid, as the face's offset is asked for | `offset_executive/p2.rs`, `offset_face_prefix` |
 | `OffsetFailure::Folds`, `NotCertified` | the offset of a NURB-based face is not certified regular over its parameter box; `NotCertified` when neither regularity nor a fold is proved within the patch budget (a fold counts only once proved on the face's own partials, in interval arithmetic), or no radius on the displaced side bounds the wall | the face, the distance and, for `Folds`, `largest`, the least radius on the displaced side | always but in the local operation, after the collapse test, naming the radius the collapse test found | `p2.rs`, `refuse_singular_or_folding_offset`; `sheets.rs`, `certify_regular_knowing` |
 | `OffsetFailure::TubeFolds`, `TubeNotCertified` | a rounded offset's cap is the tube of radius \|d\| about a convex edge, `c + d u` with `u` on the arc between the faces' normals turned to the offset's side; it folds where `d (u · k) ≥ 1` (`k` the edge's curvature vector); `TubeNotCertified` when that is neither proved nor ruled out (#13685) | the edge, the distance and, for `TubeFolds`, `largest`, the largest distance at which the edge's tube is proved not to fold (none if none is; only the tube is proved there, so other defects can still appear at or near it) | on the first cap built for each edge, in every offset but the local operation (not a closing wall) | `offset_executive/p1.rs`, `refuse_folding_tube`; `query/tangent_edge.rs`, `tube_regularity` |
 | `DistanceUnresolved`, `ToleranceUnresolved` | \|d\| below the input's tolerance; an approximation tolerance in (0, 1e-12] | the distance and the tolerance | always | `p2.rs`, `check_resolvable` |
@@ -244,7 +265,10 @@ names a face by its place among the body's faces, and no edge or vertex). `Offse
 `#[non_exhaustive]`, so ops matches it with a wildcard: a reason ops does not name yet takes the
 error of its class where that has one (walls that touch, a fold, a vanishing edge); it and the routines' phrase causes (`OffsetFailure::is_phrase`)
 otherwise arrive as the transitional `OffsetRefusal::Phrase`, with the kernel's class, whether it
-is a defect (`OffsetFailure::is_defect`) and the kernel's words. In the sheet offset and the
+is a defect (`OffsetFailure::is_defect`) and the kernel's words. A face's surface the kernel
+refuses to extend as far as the faces beside it need (`SolidError::ExtendRefused`, no
+`OffsetFailure`) becomes `OffsetRefusal::NotExtended`, with the extension's refusal and the
+extension the kernel names as working, where it reaches the operation unwrapped (`status`). In the sheet offset and the
 symmetric thicken, a refusal `offset_brep` returns before its executive runs (such as
 `DistanceUnresolved`) and the
 merge check's `Unsound` reach ops with their reasons; what the executive itself fails with is
@@ -307,17 +331,28 @@ up to rounding, is decided the same way (#22784). The branch contributes no cavi
 attachment loop are removed, and the walls meeting across it are not refused as meeting. The attachment is an artificial cut, not an exposed face: it
 supplies no additional offset halfspace. Thus a short, wide boss can still contain cavity.
 
+A branch that is not convex qualifies the same way when it is made of columns along one direction
+n: every face of it, and the support, either faces along ±n or runs along n (its normal square to
+n), within the angular tolerance, and it stands on the support's outward side (every vertex on or
+above the support's plane), so it is a protrusion and not a recess, whose faces bound void. A
+stepped pad (two pads side by side, one taller) is such a branch. The line along n through any of
+its points leaves it through a face facing +n and one facing −n, each at the point's distance from
+that face's plane, and the mitred inset lies inside the ball erosion, so a point of the inset lies
+in both those faces' material halfspaces. Every pair of a face facing +n and one facing −n must pass
+the same Farkas test, on the convex hull of the branch's stored vertices; only those pairs are
+taken, since other opposite pairs (a step against a front face) do not bound every column.
+
 This is an empty-cell certificate within the mitred construction, using exact expansion
 inequalities on the cell's vertices, without a distance tolerance or an alternate
-construction. The source body remains intact for the shell difference. Curved or nonconvex
-branches, multiple attachments, cavity-shell branches, and infeasibility without an opposite
-plane pair still require the general arrangement and cavity rule. This event does not complete
+construction. The source body remains intact for the shell difference. Curved branches, nonconvex
+branches that are not columns along one direction, multiple attachments, cavity-shell
+branches, and infeasibility without an opposite plane pair still require the general arrangement and cavity rule. This event does not complete
 S3–S5 or change the existing refusal for exactly meeting planes.
 
 The executive also takes out a face whose offset is empty because its neighbours' offsets
 overtake it (a face eliminated by the offset, one of the changes of topology a shell meets
-[6]), for one shape so far
-(`offset_executive/empty_lens.rs`): a face of one loop of two edges (a lens, such as a notch's
+[6]), for two shapes so far.
+The first (`offset_executive/empty_lens.rs`) is a face of one loop of two edges (a lens, such as a notch's
 ceiling where it breaks out through a curved wall), each edge shared with one other face, its
 two vertices of those three faces only. Its offset is bounded by the two curves its neighbours'
 offsets cut on it, which meet at the offsets of its two vertices; where neither curve's trim
@@ -327,6 +362,28 @@ faces' extensions and the region between them is empty. The lens's offset faces 
 and its two edges' offsets on the neighbours mated across it, as a collapsed round's are: the
 neighbours' offsets meet directly where the lens was, the edges between them at its two
 vertices running on into each other along one curve.
+
+The second shape is a plane strip between two plane faces, a chamfer
+(`offset_executive/eliminated_strip.rs`): a plane face of one loop of four edges, two opposite
+edges of it (its rails) convex and on two plane faces N1 and N2 that both move and are not
+parallel, the three planes parallel to one direction. Its inset is the part of its plane between
+the lines its neighbours' insets cut on it, which move towards each other at a constant rate:
+the edge event of a straight skeleton's wavefront [14]. With unit outward normals
+n = a n1 + b n2, a and b both positive (n between n1 and n2: the ridge of N1 and N2 is outside
+the strip, as for a chamfer, not on the far side of the body, as for a base between two flanks
+leaning together), the ridge N1' ∩ N2' stands
+h(d) = a n1 · (o1 − o) + b n2 · (o2 − o) − d (a + b − 1) outside the strip's inset (o, o1, o2
+points of the three planes), and the strip is eliminated where h(d) is at most the body's
+tolerance, so that the cavity passes the strip's inset by no more than that: for a chamfer of c
+between faces at a right angle, from d = c / (2 − √2). It runs in an inset that extends its
+convex edges (a shell, an inward solid offset), not in a local operation or a rounded offset.
+This is decided from the three planes before any face is offset. The strip
+then joins the collapsed faces: it gets no offset face, its rails are mated across it as a
+collapsed round's tangent edges are, and its end edges are squeezed out, so N1' and N2' meet in
+the edge they would have had without the chamfer
+(`a_shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity`,
+`solidcore-ops/src/offset/tests.rs`). Between parallel faces (a rib's top) there is no such
+edge, and that event is the walls meeting across the rib.
 
 ### 5.2 Mitres and the reach, as they run today
 
@@ -372,10 +429,35 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   the curve passes through the neighbour's offset by more than the face's tolerance
   (`passes_through`): the curve's second-order model locates the deepest point, the depth is
   that point's height under the offset where it drops square onto it (the model's own value
-  where it falls past the offset's extension), and the contact rule reads it (`within_contact_tol`,
-  [booleans.md](booleans.md) §6). A boss overhanging its face's edge by the contact tolerance
+  where it falls past the offset's extension), and the contact rule reads it
+  (`within_contact_tol`, [booleans.md](booleans.md) §6). Where that point lies over the offset
+  by more than the tolerance, the curve is back through the offset before the model's deepest
+  point, as an offset edge crossing on a cubic is: the point is in no dip, and the model's depth
+  is of no use. The crossing then passes through only where a point of the curve between the
+  crossing and that point is measured under the offset by more than the tolerance
+  (`dips_past`: eight points in each of pieces that halve towards the crossing, until the
+  curve is within the tolerance of it). Without such a point it reads as a touch, as before;
+  that is no proof that no dip is there, a dip that falls between the points is not seen. A
+  boss overhanging its face's edge by the contact tolerance
   joins with one touching vertex there, and the offsets of its wall and of the side dip into
   each other by that much: they touch, as the input did.
+- **An open face's tangent edge** (a wall running smoothly into a face the shell keeps open) is
+  bridged: a cap from the edge to its offset, one wall away, so the wall ends square
+  (`edgeuse_offset`'s shell-tangent gap, `reconcile_shell_tangent_rails`). A round is never
+  continued past its tangent line, whether its offset turns away from the open face or curls
+  back through it. A wall that is straight across the edge is: where its offset is a plane,
+  cone or cylinder whose lines across the edge (the plane's trace in the normal section, a
+  ruling) are certified to cross the open face's quadric on that face's side, for every point
+  of the edge and by more than the body's tolerance (`reach/opening.rs`, `opening_crossing`:
+  interval arithmetic over pieces of the edge, never samples), the edge is mated as one whose
+  faces meet at an angle, on the open face's side of the old edge, and the open face keeps the
+  zone up to the crossing (a capsule open at its dome,
+  `a_capsule_shelled_open_at_its_dome_keeps_the_dome_up_to_the_inner_wall`,
+  `solidcore-ops/src/offset/tests.rs`). The open face must hold the strip up to the crossing
+  (`holds`): its other edges stay farther from the tangent edge than the crossing does, an
+  edge that starts on the tangent edge counting as a side of the strip by its other end.
+  A dome cut off or split below the crossing is bridged. The case is decided before any
+  edge is built.
 - **The merge** joins the offset faces into one body. When it leaves two or more finite regions,
   an inset solid offset keeps those `cavity::is_cavity_region` finds cavity: a region with a face
   that has the input's face one wall behind it and none with it one wall ahead (a point solve
@@ -420,9 +502,45 @@ old line, unless the reach proves that the new surfaces, a plane and a quadric, 
 normal section of the edge (`LocalReach::crossing`, `local_extension_reach`). The plane then cuts
 the quadric on both sides of the old edge, about √(2rδ) away for a round of radius r moved by δ,
 so the nearest midpoint decides nothing: the mitre keeps the cut on the curved face's side, where
-the plane is extended past its edge. An edge mated next to such a tangent edge, once that one is
+the plane is extended past its edge. A sphere and a cylinder tangent along a circle (equal
+radii, the centre on the axis line, the axis of unit length exactly) meet, once their radii are
+moved apart with the sphere's the larger, on two circles square to the axis, one on each side of
+the old one (`quadric::Radical::planes`), crossing at an angle; the reach bounds both, and the
+cut is on the sphere's side, where the cylinder runs on along its rulings past its edge, as a
+plane does. A sphere moved inside the cylinder, or a pair not proved coaxial, stays refused. An edge mated next to such a tangent edge, once that one is
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
+
+**Loops that touch at a vertex.** Where two loops of a moved face share a vertex (a hole's rim
+touching the outer rim within tolerance, which the boolean merges into one vertex), or one loop
+passes a vertex twice, the executive first splits that vertex into one per fan of faces
+(`split_moved_face_pinches`, `topology/brep/vertex_fans.rs`), as the shell does for pinched
+loops (§7): each fan's walls meet the moved surface in a point of their own. A hole's wall and a
+narrowing side through such a vertex meet along a curve tangent to the face there, so the face
+moved past it cuts that curve twice: the two loops' offsets cross there, and the walls are cut
+along their meeting (`cut_passing_walls`, `offset_executive/crossing_loops.rs`). They cross at a
+shallow angle, and the lens between the rims can be no wider than the tolerance: such a crossing
+is told from a touch by the loops passing through each other and meeting again away from it,
+and a stretch the face's tolerance cannot place is placed by the side it leaves its crossing
+to. The meeting leaves the face almost along it there, so its ends are held to the crossings
+within the body's tolerance, not the offset's approximation tolerance; and where one wall's seam
+crosses the meeting inside the other wall, the cut in that wall runs to a vertex made at the
+joint and on from it. Walls tangent to each other through the vertex (a cylinder touching a block's side along a
+line) keep the one vertex: their offsets meet in one point.
+
+**A wall the moved face passes** (solidcraft#18252). A notch through a side's rim, the side
+drafted: leaning in, the drafted side passes inside the notch's wall near the top (a cone or
+cylinder inside its 8.8 from the axis there), leaning out it passes outside it; the vertex where
+the side, the top and the wall met has no image, and the right body drops the notch's edges on the
+top and cuts the wall back to a curve that closes where the wall touches the drafted side (or
+deletes it, or closes it inside the top). That is a change of topology at a vertex that vanishes,
+not a crossing of the moved face's loops, so `cut_passing_walls` does not reach it, and the local
+operation refuses it before anything changes, naming the moved face and the wall
+(`OffsetFailure::SideMissesFace`): from the edge where two parallel cones or cylinders are proved
+apart near its end (`quadric::apart_near`), and from the corner where the line of a moved plane
+and a kept plane misses a kept cone or cylinder that crossed the old plane there, the moved plane
+proved apart from it near the vertex (`quadric::plane_apart_near`, `reach.rs`
+`corner_passes_wall`). Building these bodies is open.
 
 **A given surface's side.** A face's new surface is turned to face the way its old one did by
 comparing the two normals. Upstream reads the new normal at the middle of the new surface's
@@ -434,7 +552,40 @@ drop fails or there is no normal at the nearest point, as at a cone's apex).
 **Moving faces** (`offset/offset_faces.rs`, `OffsetFacesExecutive`): the tangent blends on the
 named faces are taken off, the faces moved by a local operation onto their offset surfaces, and the
 blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. "Moved no
-face" is decided by dropping nine points of each face onto the new surfaces, a sampled test.
+face" is decided face by face against the new surfaces. A new surface is bounded to the extent
+of the face it was offset from, and a face the move grew reaches past it. An analytic one is
+measured by its implicit equation at nine points of the face, and any other kind but an implicit
+offset by dropping those nine points onto it: sampled tests. An implicit offset is decided by a
+proof (`lies_on_offset`): the face's surface must be the net of an offset sheet of the same
+distance (the definition it keeps), and over the box its domain shares with the offset's base
+the net must be within the tolerance of `S + d n` at every parameter, by the certificate the
+sheet's stored bound is proved with (§3.1). The net stands on the base's exact extension, which
+keeps the base's parameters, so its part over the base's own domain is a net of the new surface
+itself; past that domain the new surface does not exist and nothing is compared.
+Where every moved face is a plane and a plane face beside one of them, bounded by lines, has each
+vertex on the moved plane or on one parallel plane short of the move, its edges on the moved plane
+edges of moved faces and its other edges not (a chamfer between a pocket's floor and its wall, the
+floor raised past the chamfer's height), that face closes to nothing on the way. Moved in one step it
+would be carried past its far edges and turned inside out, so the faces move to where it closes
+first, the closed face is squeezed out there (§5.2, the loop gaps), and the faces move the rest of
+the way on the body without it: one event at a time, as a straight skeleton's wavefront passes its
+events [14]. Before each pass the next event is found again (`first_closing`, `offset_faces.rs`).
+A face across one of its far edges that lies in the moved plane at that height (a pocket's top,
+the floor raised to it) is not such an event: there the moved face meets a face that stays, and
+the move keeps one step. Nor is any closing at or beyond the height where another moved face meets
+a face that stays (a step's lower top raised with the floor reaches the upper top as the chamfer
+closes): moved there first, the two tops would merge and the next pass would carry the upper top
+on.
+
+**A hole the moved face's wall passes through** (#24675). A cone's top raised with a hole in it
+or in its round: the narrowing wall reaches inside the hole on the way, so the hole's rim and the
+top's outer rim cross (`LoopCrossing::Unmerged`), or the put-back round no longer finds its edge.
+The part as modelled, the move made before the hole was drilled, is built instead: the rounds
+taken off, the hole filled (its mouth capped with the plane, the cap run into it), the faces
+moved and the rounds put back, and the hole drilled again along its own wall from its floor up
+past the plane's new place (`offset_faces/holes.rs`). Only a plain hole (one cylinder wall about
+an axis along the plane's normal, one flat floor) and only after the move as it stands refuses;
+that failing too, the first refusal stands.
 
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane parallel to the pull turns about its
 line on the neutral plane until it makes the draft angle with the pull; a cone or cylinder about the
@@ -446,7 +597,19 @@ them as they follow moved faces (`OffsetFacesExecutive::move_onto`): taken off, 
 put back at their sizes. A blend rolled on the old surface cannot be extended to meet the drafted
 one: a round of a cylinder's rim lies off the cone the side drafts to, and leaning in, the cone
 passes inside the round's torus, so there is no meeting to bound. With no blend to follow, the
-draft is the local operation alone.
+draft is the local operation alone. A boss or pad standing on a face that stays, across the
+contact line of such a round (a boss on a block's rounded top edge, the sides drafted), splits
+that contact line in pieces; it comes off first, its footprint capped with the top's plane, and
+goes back on where it was once the round has followed the sides (#24990): the body as drafted
+first, rounded after and the boss joined on. A moved face's feature (Offset Face, #22810) comes
+off the same way, its underside moved with the face. So does a feature standing wholly on the
+face that stays that the round, put back beside the drafted face, will reach (#25310: the sides
+lean in under a boss near the rim): reached where a point of its foot has the ball of the round's
+radius, touching the face there from inside, within that radius of the drafted surface, checked
+along the foot's curves with a certified bound on a plane, cylinder or cone (the distance to one
+changes no faster than the point moves). Beside a drafted surface of another kind, or another
+kind of blend, every such feature comes off. A feature that fails to come off or go back on
+leaves the draft as it was without it (the body rolled back), never a new refusal.
 
 **A complete radial wall drafted inward.** Where the one drafted face is a whole cylinder or cone
 about the pull (its UV box's four sides its whole boundary, bare planes across both rims, one
@@ -497,11 +660,23 @@ stitch:
 turns the seam of each cone or cylinder face whose loops are a band and holes about its axis to
 the middle of the widest angle the holes leave free (`offset/shell_seams.rs`): the offset keeps
 each face's loops, so a hole whose offset grows past a seam its rim did not reach would cross an
-edge nothing splits. The faces the shell keeps get their seams back afterwards. Where that shell
+edge nothing splits. One hole whose rim the boolean put through a vertex of the seam (its wall
+within the tolerance of the seam line) is part of the seam's loop, touching it at that vertex;
+where its rim's edges close up among themselves and meet the seam there only, the seam is
+turned clear of it as of an inner loop. The faces the shell keeps get their seams back
+afterwards. A turn stands only where the turned face passes the trimming check of its loops
+(`check_face`): put back through such a touching hole, the seam runs within the rim's tolerance
+along a short stretch, the seam's completion splits the rim at both its ends, and the piece
+between, on the seam, gets its trim on the hole's side, so its loop jumps a period in UV; that
+face keeps the turned seam. Where that shell
 is refused, the shell is made again with more seams turned (#18285). A notch cut into such a
-band's rim then counts as a hole: the seam is turned clear of the notch's vertices and of its
-edges that do not reach the seam, so that the seam's end stays on the rim and does not move onto
-the notch's offset floor. Before those turns, two faces on one cone that its seam splits apart (a
+band's rim then counts as a hole: the rim's pieces are the loop's edges on one parallel (a circle
+about the axis), and the seam is turned clear of every other edge of the loop and its vertices
+(the notch), so that the seam's end stays on the rim. It does not move onto the notch's offset
+floor, and it is not a vertex of the notch's edge, whose offset, on a frustum whose notch floor
+lies inside it, ends just above the offset floor and breaks the merge of the offset faces. A
+notch edge whose angles span half a turn or more about the face's axis (a frustum's side cutting
+a notch's wall round 187° of it) is enclosed piece by piece. Before those turns, two faces on one cone that its seam splits apart (a
 notch's wall crossing its own seam) are joined into one face on the surface turned clear of both:
 one of them can be a sliver whose offset is empty. A joined face the shell keeps is split at its
 seam again. The second shell is the same solid as the first would be, and the first refusal stands
@@ -576,10 +751,11 @@ local operation.
 | S1: certified offset, regularity, collapse | `offset/construction/sheets.rs` tests (`parabola_folds_past_its_apex_radius`, `rational_cylinder_folds_inside_its_radius`, `a_round_offset_by_its_radius_is_proved_to_collapse`) |
 | S1 in the shell | `tests/issue_2350_shell_offset_construction.rs` (`parabola_thickens_to_its_certified_offset`, `parabola_fold_is_refused_naming_its_apex_radius`, `analytic_shells_keep_their_closed_forms`) |
 | the collapse and fold refusals | `tests/offset_shell_extrusion_extend.rs` (`inset_by_the_rounds_radius_is_refused_naming_why`, `inset_past_face_2s_radius_is_refused_naming_its_largest_wall`); `tests/offset_fillet2_rounded_outset.rs`; `tests/hang_51_extrusion_old_offset.rs` |
-| rounds offset by their definition | `tests/wr669_exact_round_classes.rs` (`a_box_round_offsets_to_the_round_of_r_plus_d_on_the_offset_faces`, `the_offset_of_a_circle_round_is_its_round_of_r_plus_minus_d`); `tests/wr698_gn_round_is_its_definition.rs` (`the_offset_of_a_round_is_the_offset_of_its_definition`) |
+| rounds offset by their definition | `tests/wr669_exact_round_classes.rs` (`a_box_round_offsets_to_the_round_of_r_plus_d_on_the_offset_faces`, `the_offset_of_a_circle_round_is_its_round_of_r_plus_minus_d`); `tests/wr669_exact_conic_rounds.rs` (`the_offset_of_a_conic_round_is_the_round_of_the_moved_radius`, `the_offset_of_a_conic_pair_round_is_the_round_of_the_moved_radius`); `tests/wr698_gn_round_is_its_definition.rs` (`the_offset_of_a_round_is_the_offset_of_its_definition`) |
 | the reach | `offset/offset_executive/reach.rs` tests (`signed_reach_is_the_foot_of_the_offsets_meeting`, `an_unmoved_face_is_met_where_it_stands`) |
 | the room test | `offset/wall_room.rs` tests (`an_open_block_has_room_up_to_its_half_width`, `a_witness_that_does_not_certify_is_passed_over`) |
 | drafts | `offset/draft.rs` tests (`a_side_turns_about_its_line_on_the_neutral_plane`, `a_draft_goes_through_its_record_and_certifies_again`) |
+| a moved face whose offset is implicit | `crates/solidcore-ops/src/offset/tests.rs` (`a_spline_wall_between_planes_moves_onto_its_parallel`, `a_spline_wall_leaning_over_its_neighbours_moves_onto_its_parallel`) |
 | the ops recipes | `crates/solidcore-ops/src/offset/tests.rs` |
 
 **Open work**, to be filed as issues before it is claimed:
@@ -587,7 +763,6 @@ local operation.
   extraction; then the executive's path is deleted.
 - The shell's offset of a Gⁿ round, a radius law or a round on a B-spline support from S, not B
   (§3.2; the ledger's one entry).
-- The certified net's bound stored with the face, as a definition with ε (§3.2).
 - The revolved B-spline or conic generator's offset certified (§3).
 - The named `largest` and collapse radius enclosed, not sampled (§4.2).
 - `SheetClass` used: an inverted analytic sheet refused by name (§4.2).
@@ -650,3 +825,12 @@ local operation.
     223–229.
 13. M. P. do Carmo. *Differential Geometry of Curves and Surfaces*. Prentice-Hall (1976): parallel
     surfaces and the shape operator.
+14. O. Aichholzer, F. Aurenhammer, D. Alberts, B. Gärtner. A novel type of skeleton for polygons.
+    *Journal of Universal Computer Science* 1(12) (1995) 752–761: the wavefront of edges moving
+    in parallel and its edge events; G. Barequet, D. Eppstein, M. T. Goodrich, A. Vaxman.
+    Straight skeletons of three-dimensional polyhedra. *Proc. ESA 2008*, LNCS 5193, 148–160: the
+    same for faces of a polyhedron moving as planes.
+15. M. Peternell, H. Pottmann. Computing rational parametrizations of canal surfaces. *Journal of
+    Symbolic Computation* 23(2–3) (1997) 255–266. doi:10.1006/jsco.1996.0087: the offsets of a
+    canal surface are the canal surfaces of its spine with the radius moved by the distance, and
+    a rational spine with a rational radius gives a rational canal surface.

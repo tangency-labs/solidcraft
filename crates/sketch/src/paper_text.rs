@@ -34,20 +34,22 @@
 //!   font each ([`fallback`]). Text is refused with [`SketchError::FontPending`], whichever way it's
 //!   asked for, until each font it asked the web app for has come or failed.
 //! - Lines break at `\n` (and between words, to a width: [`paper_lines`]), a line pitch apart,
-//!   and are aligned as sketch text's are. A line with right-to-left characters is a run per
-//!   direction, shaped. Every run of a line starts where the line does, its glyphs placed along the
-//!   whole line. A text is measured once ([`PaperLines`]) and set from what was measured.
+//!   and are aligned as sketch text's are. Runs split by direction, font and the scene's per-run
+//!   bounds. Every run of a line starts where the line does, its glyphs placed along the whole line.
+//!   A text is measured once ([`PaperLines`]) and set from what was measured.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
-use solidcore_record::{Loop2, Vec2};
 use solidcraft_geom::paper::text::{
-    Cluster, Embed, Font, FontFlags, FontGlyph, FontMetrics, MAX_FONT_FAMILY, MAX_POSTSCRIPT_NAME, PlacedGlyph, TextRun, is_postscript_char,
+    Cluster, Embed, Font, FontFlags, FontGlyph, FontMetrics, MAX_FONT_FAMILY, MAX_POSTSCRIPT_NAME, MAX_RUN_GLYPHS, MAX_RUN_TEXT_BYTES, PlacedGlyph,
+    TextRun, is_postscript_char,
 };
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Loop2, Vec2};
 
 use crate::fonts::fallback::{self, Han, Query};
 use crate::fonts::{
@@ -55,6 +57,12 @@ use crate::fonts::{
 };
 use crate::model::{Result, SketchError};
 use crate::text::{LaidLine, Laying, MAX_TEXT_CHARS, Run, SLANT_DEG, TextMetrics, TextStyle, check_height, check_spacing};
+
+/// Most characters in one text on paper: as many as a note's or a cell's text holds
+/// ([`solidcraft_geom::cell::MAX_TEXT_BYTES`], at least a byte each), so any text a sheet keeps is set.
+/// A sketch's text, which becomes sketch curves, keeps [`MAX_TEXT_CHARS`]; text on paper is held by
+/// its scene's records instead ([`solidcraft_geom::paper::MAX_RECORDS`]).
+pub const MAX_PAPER_TEXT_CHARS: usize = solidcraft_geom::cell::MAX_TEXT_BYTES;
 
 /// Most faces kept admitted at once (each holds its file's bytes); past it the table starts again.
 const MAX_ADMITTED: usize = 16;
@@ -166,7 +174,6 @@ impl PaperTextFlow {
     }
 
     fn issue(text: &str, runs: &[TextRun], run_ranges: Vec<std::ops::Range<u32>>) -> Result<Self> {
-        use solidcraft_geom::paper::text::MAX_RUN_TEXT_BYTES;
         if text.chars().take(MAX_TEXT_CHARS + 1).count() > MAX_TEXT_CHARS
             || text.len() > MAX_RUN_TEXT_BYTES
             || runs.len() > MAX_TEXT_CHARS
@@ -249,7 +256,6 @@ impl PaperSourceFlow {
     }
 
     fn issue(text: &str, runs: &[TextRun], run_spans: Vec<Vec<std::ops::Range<u32>>>, wrapped: bool) -> Result<Self> {
-        use solidcraft_geom::paper::text::MAX_RUN_TEXT_BYTES;
         if text.chars().take(MAX_TEXT_CHARS + 1).count() > MAX_TEXT_CHARS
             || text.len() > MAX_RUN_TEXT_BYTES
             || runs.len() > MAX_TEXT_CHARS
@@ -357,7 +363,6 @@ fn flow_invalid(reason: &str) -> SketchError {
 
 fn flow_fingerprint(run: &TextRun, records: &mut usize) -> Result<[u8; 32]> {
     use solidcraft_geom::paper::MAX_RECORDS;
-    use solidcraft_geom::paper::text::{MAX_RUN_GLYPHS, MAX_RUN_TEXT_BYTES};
     if run.glyphs.is_empty() || run.glyphs.len() > MAX_RUN_GLYPHS || run.text.len() > MAX_RUN_TEXT_BYTES || run.clusters.len() > run.glyphs.len() {
         return Err(flow_invalid("a run exceeds the paper record bounds"));
     }
@@ -569,6 +574,10 @@ impl PaperFonts {
     /// Unwrapped text with its original source, using this sheet's font-waiting rule.
     /// For wrapped text, use [`Self::lines`] and [`PaperLines::set_with_flow`].
     pub fn text_with_flow(&self, text: &str, at: Vec2, height: f64, angle: f64, style: &TextStyle) -> Result<FlowedPaperText> {
+        // A flow binds its text to one run's bytes: it keeps a sketch text's bound.
+        if text.chars().count() > MAX_TEXT_CHARS {
+            return Err(SketchError::TooLarge);
+        }
         let measured = self.lines(text, height, None, style)?;
         let (runs, fonts) = measured.set(at, angle)?.unwrap_or_default();
         let ranges = measured
@@ -619,8 +628,8 @@ fn measure(
     style: &TextStyle,
     wait: bool,
 ) -> Result<PaperLines> {
-    if text.chars().count() > MAX_TEXT_CHARS {
-        return Err(SketchError::TooLarge);
+    if text.chars().count() > MAX_PAPER_TEXT_CHARS {
+        return Err(SketchError::Invalid(format!("a text on paper is at most {MAX_PAPER_TEXT_CHARS} characters")));
     }
     check_height(height)?;
     check_spacing(style)?;
@@ -696,14 +705,17 @@ fn measure(
         let start = (style.align.start(laid.width), row as f64 * pitch);
         for run in laid.runs.iter().filter(|run| !run.glyphs.is_empty()) {
             let bytes = source.get(run.text.clone()).ok_or_else(|| flow_invalid("run text is outside its measured line"))?;
-            source_spans.push(source_byte_spans(bytes)?);
             let (glyphs, text, clusters) = run_records(laid, run, line)?;
             let record = records.get(run.face).ok_or_else(|| SketchError::Invalid("a run in a font it wasn't given".into()))?;
             let slant = if style.italic && !record.metrics.flags.italic { lean } else { 0.0 };
             // Placed by `PaperLines::set`.
             let origin = Vec2::new(0.0, 0.0);
             let run_record = TextRun { font: record.id, scale: scales[run.face], origin, angle: 0.0, slant, glyphs, text, clusters, rtl: run.rtl };
-            placed.push((run.face, start, run_record));
+            for (range, part) in split_run(run_record)? {
+                let part_bytes = bytes.get(range).ok_or_else(|| flow_invalid("split run text is outside its measured run"))?;
+                source_spans.push(source_byte_spans(part_bytes)?);
+                placed.push((run.face, start, part));
+            }
         }
     }
     for (face, _, run) in &placed {
@@ -894,13 +906,51 @@ fn run_records(laid: &LaidLine, run: &Run, line: &str) -> Result<(Vec<PlacedGlyp
         if glyphs.get(i + 1).is_some_and(|next| next.cluster == g.cluster) {
             continue;
         }
-        let end = starts.iter().find(|s| **s > g.cluster).copied().unwrap_or(run.text.end);
+        let end = starts.get(starts.partition_point(|&start| start <= g.cluster)).copied().unwrap_or(run.text.end);
         let (t0, t1) = (g.cluster.checked_sub(run.text.start).ok_or_else(invalid)?, end - run.text.start);
         clusters.push(Cluster { glyphs: index(first)?..index(i + 1)?, text: index(t0)?..index(t1)? });
         first = i + 1;
     }
     let placed = glyphs.iter().map(|g| PlacedGlyph { id: g.id.0, x: g.x, rise: g.rise, advance: g.advance }).collect();
     Ok((placed, text.to_string(), clusters))
+}
+
+/// Split a shaped run in paint order at whole clusters. Every piece shares the original baseline
+/// and glyph positions. Return byte ranges in the original run for the source spans.
+fn split_run(run: TextRun) -> Result<Vec<(Range<usize>, TextRun)>> {
+    if run.glyphs.len() <= MAX_RUN_GLYPHS && run.text.len() <= MAX_RUN_TEXT_BYTES {
+        return Ok(vec![(0..run.text.len(), run)]);
+    }
+
+    let invalid = || SketchError::Invalid("a run of text the paper can't hold".into());
+    let mut parts = Vec::new();
+    let mut remaining = run.clusters.as_slice();
+    while let Some(first) = remaining.first() {
+        let text_range = |last: &Cluster| first.text.start.min(last.text.start)..first.text.end.max(last.text.end);
+        let glyph_range = |last: &Cluster| first.glyphs.start..last.glyphs.end;
+        let count =
+            remaining.iter().take_while(|last| glyph_range(last).len() <= MAX_RUN_GLYPHS && text_range(last).len() <= MAX_RUN_TEXT_BYTES).count();
+        let (part, rest) = remaining.split_at(count);
+        let last = part.last().ok_or_else(|| SketchError::Invalid("a text cluster exceeds the paper run size".into()))?;
+        let glyph_range = glyph_range(last);
+        let text_range = text_range(last);
+        let glyphs = run.glyphs.get(glyph_range.start as usize..glyph_range.end as usize).ok_or_else(invalid)?.to_vec();
+        let bytes = text_range.start as usize..text_range.end as usize;
+        let text = run.text.get(bytes.clone()).ok_or_else(invalid)?.to_string();
+        let clusters = part
+            .iter()
+            .map(|c| Cluster {
+                glyphs: c.glyphs.start - glyph_range.start..c.glyphs.end - glyph_range.start,
+                text: c.text.start - text_range.start..c.text.end - text_range.start,
+            })
+            .collect();
+        parts.push((bytes, TextRun { glyphs, text, clusters, ..run }));
+        remaining = rest;
+    }
+    if parts.iter().map(|(bytes, _)| bytes.len()).sum::<usize>() != run.text.len() {
+        return Err(invalid());
+    }
+    Ok(parts)
 }
 
 /// The face a text in `family` is set in on paper, from the fonts of `dirs`, its record, and the
