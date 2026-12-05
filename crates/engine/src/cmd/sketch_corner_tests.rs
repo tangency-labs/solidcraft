@@ -1514,3 +1514,44 @@ fn a_weld_that_drops_a_suppressed_dimension_drops_its_parameter() {
     assert!(sk(&s).constraints.iter().all(|c| c.id != dim.id), "the suppressed dimension went with the weld");
     assert!(s.doc.param(&param).is_none(), "{param} went with it: {:?}", s.doc.params);
 }
+
+/// Sets up a suppressed dimension that a weld drops; returns its parameter and the two line ids.
+fn weld_drops_suppressed_dimension(s: &mut Session) -> (String, String, String) {
+    let a = curves(&run(s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false, "infer": false})))[0].clone();
+    let b = curves(&run(s, "sketch.line", json!({"points": [[10, 1], [10, 10]], "connect": false, "infer": false})))[0].clone();
+    run(s, "sketch.dimension", json!({"entities": [format!("{a}.end"), format!("{b}.start")], "value": 1}));
+    let dim = sk(s).constraints.iter().find(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::Distance { .. })).unwrap().clone();
+    let param = dim.param.clone().unwrap();
+    run(s, "sketch.suppress", json!({"constraints": [dim.id.clone()], "suppressed": true}));
+    let sid = s.active_sketch.unwrap();
+    let k = s.doc_mut().sketch_mut(sid).unwrap();
+    let end = k.resolve_point(&format!("{a}.end")).unwrap();
+    let partner = k.resolve_point(&format!("{b}.start")).unwrap();
+    k.add_constraint(solidcraft_sketch::ConstraintKind::Coincident { p: end, q: partner }, None).unwrap();
+    (param, a, b)
+}
+
+/// A text parameter that names the dropped dimension's parameter keeps it alive through a chamfer
+/// and through a fillet (#26053).
+#[test]
+fn a_weld_keeps_a_parameter_a_text_parameter_names() {
+    for cmd in ["sketch.chamfer.equal_distance", "sketch.fillet"] {
+        let mut s = new_sketch();
+        let (param, a, b) = weld_drops_suppressed_dimension(&mut s);
+        s.doc_mut().set_text_param("label", &format!("number({param}, 1)"), None).unwrap();
+        let args = if cmd == "sketch.fillet" { json!({"a": a, "b": b, "radius": 2}) } else { json!({"a": a, "b": b, "distance": 2}) };
+        run(&mut s, cmd, args);
+        assert!(s.doc.param(&param).is_some(), "{cmd}: {param} is named by a text parameter: {:?}", s.doc.params);
+    }
+}
+
+/// A model parameter the weld does not touch survives a chamfer (#26053).
+#[test]
+fn a_weld_keeps_an_unrelated_parameter() {
+    let mut s = new_sketch();
+    let (param, a, b) = weld_drops_suppressed_dimension(&mut s);
+    let other = s.doc_mut().new_model_param("5", "mm").unwrap();
+    run(&mut s, "sketch.chamfer.equal_distance", json!({"a": a, "b": b, "distance": 2}));
+    assert!(s.doc.param(&param).is_none(), "{param} went with the weld");
+    assert!(s.doc.param(&other).is_some(), "{other} was not the weld's: {:?}", s.doc.params);
+}

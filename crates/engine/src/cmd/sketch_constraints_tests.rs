@@ -5017,3 +5017,18 @@ fn a_merge_that_drops_a_suppressed_dimension_drops_its_parameter() {
     assert!(sketch(&s).constraints.iter().all(|c| c.id != id), "the suppressed dimension went with the merge");
     assert!(s.doc.param(&param).is_none(), "{param} went with it: {:?}", s.doc.params);
 }
+
+/// A text parameter that names the dropped dimension's parameter keeps it alive through a merge (#26053).
+#[test]
+fn a_merge_keeps_a_parameter_a_text_parameter_names() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 5], [30, 5]], "ids": ["l2"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1.end", "l2.start"], "value": 11}));
+    let id = suppress_first(&mut s, |k| matches!(k, ConstraintKind::Distance { .. }));
+    let param = sketch(&s).constraints.iter().find(|c| c.id == id).and_then(|c| c.param.clone()).unwrap();
+    s.doc_mut().set_text_param("label", &format!("number({param}, 1)"), None).unwrap();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "l2.start"}));
+    assert!(sketch(&s).constraints.iter().all(|c| c.id != id), "the suppressed dimension went with the merge");
+    assert!(s.doc.param(&param).is_some(), "{param} is named by a text parameter: {:?}", s.doc.params);
+}

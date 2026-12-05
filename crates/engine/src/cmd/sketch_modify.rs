@@ -3084,7 +3084,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, rounded);
     }
     let on_sheet = s.sheet_sketching();
+    let mut dropped_candidates: Vec<String> = Vec::new();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+        dropped_candidates = sk.dimension_params().into_iter().cloned().collect();
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
         }
@@ -3123,7 +3125,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((arcs, cons, pname, kept_json(kept), released))
     })?;
     // Welding a corner may have dropped a suppressed dimension: its parameter goes too.
-    s.doc_mut().prune_model_params();
+    s.doc_mut().prune_model_params_named(&dropped_candidates);
     let (curves, constraints, param, (virtual_corners, moved_to_virtual_corner), offset_released) = out;
     reply(
         cmd,
@@ -3588,7 +3590,9 @@ fn chamfer_dimension_binding(doc: &mut solidcraft_doc::Document, on_sheet: bool,
 fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: ChamferSecond) -> Result<Value> {
     let corners = corner_list(p, cmd)?;
     let on_sheet = s.sheet_sketching();
+    let mut dropped_candidates: Vec<String> = Vec::new();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+        dropped_candidates = sk.dimension_params().into_iter().cloned().collect();
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
         }
@@ -3628,7 +3632,7 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
         Ok((ids_of(sk, &lines), kept_json(kept), released))
     })?;
     // Welding a corner may have dropped a suppressed dimension: its parameter goes too.
-    s.doc_mut().prune_model_params();
+    s.doc_mut().prune_model_params_named(&dropped_candidates);
     let (curves, (virtual_corners, moved_to_virtual_corner), offset_released) = out;
     reply(
         cmd,
