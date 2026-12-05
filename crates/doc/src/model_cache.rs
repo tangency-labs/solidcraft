@@ -1947,6 +1947,7 @@ impl Model {
             empty,
             import_digests,
             context: ctx,
+            certify_at: super::certify_digest(kernel::rigor::for_design(doc.certify_geometry)),
             frame_bodies,
             validation,
             heal_off: !heal,
