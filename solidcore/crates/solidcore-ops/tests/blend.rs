@@ -15924,7 +15924,7 @@ fn mixed_valence3_saddle_torus_exact_volume() {
             } else {
                 Contract::Closed
             };
-            blend_with(
+            let blended = blend_with(
                 &b,
                 Blend::Round,
                 &edges,
@@ -15947,6 +15947,35 @@ fn mixed_valence3_saddle_torus_exact_volume() {
                 [13, 31, 20],
                 "notch {deg}deg R={big_r}: topology counts"
             );
+            // Every curved blend face (pass-1 concave cylinder + pass-2 top cylinders & saddle
+            // torus) must be reported in `Blended::made` even when pass 2 rebuilds pass 1's face.
+            let (_, brep) = kernel_copy(&b);
+            let non_planar: Vec<usize> = brep
+                .face_list()
+                .iter()
+                .enumerate()
+                .filter(|(_, &f)| {
+                    !matches!(
+                        solidcore::topology::face::p2::surface(&brep, f)
+                            .unwrap()
+                            .map(solidcore::surface::surface::Surface::kind),
+                        Some(SurfaceKind::Plane(_))
+                    )
+                })
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(
+                non_planar.len(),
+                4,
+                "notch {deg}deg R={big_r}: 4 curved faces"
+            );
+            for &idx in &non_planar {
+                assert!(
+                    blended.made.contains(&idx),
+                    "notch {deg}deg R={big_r}: curved blend face {idx} missing from made {:?}",
+                    blended.made
+                );
+            }
 
             // Round-trip through record to catch non-monotonic B-spline control points.
             let (rec, _) = b.to_record().unwrap();
@@ -16150,5 +16179,144 @@ fn mixed_valence3_saddle_torus_exact_volume() {
             dist_to_surface(&b, p_torus) < 1e-6,
             "multi-corner R={big_r}: saddle torus probe miss"
         );
+    }
+
+    // 4. Pass 2 taking the split-cleanup copy path (`without_splits_with_ends` -> `splits_out_at`)
+    //    must preserve pass 1's surviving concave cylinder face in `Blended::made` without
+    //    dropping it or substituting an unrelated face whose new ID matches pass 1's pre-copy ID.
+    {
+        use solidcore_ops::split::{split_faces, Tool};
+
+        let deg = 45.0_f64;
+        let theta = (0.5 * deg).to_radians();
+        let (ct, st) = (theta.cos(), theta.sin());
+        let raw = make_v_notch(deg);
+        let (_, order) = raw.to_record().unwrap();
+        let top_face = raw
+            .face_at(&order, [-5.0 * ct, 5.0 * st + 2.0, h], 1e-4)
+            .unwrap()
+            .unwrap();
+        let wall_face = raw
+            .face_at(&order, [-0.5 * l * ct, 0.5 * l * st, 0.5 * h], 1e-4)
+            .unwrap()
+            .unwrap();
+        // Split at s = 22 mm along the upper notch edge (perpendicular to it); the plane crosses
+        // the lower notch line at 22*sqrt(2) = 31.11 mm > L = 30 mm, leaving `top_b` untouched.
+        let s_split = 22.0_f64;
+        let (split_body, _) = split_faces(
+            &raw,
+            &order,
+            &[top_face, wall_face],
+            &[Tool {
+                surface: solidcore_record::brep::Surface::Plane {
+                    origin: [-s_split * ct, s_split * st, 0.0],
+                    u_axis: [st, ct, 0.0],
+                    v_axis: [0.0, 0.0, 1.0],
+                },
+                domain: [[-50.0, 50.0], [-50.0, 50.0]],
+            }],
+        )
+        .unwrap()
+        .unwrap();
+
+        let top_a_near = edge_at(&split_body, [-0.5 * s_split * ct, 0.5 * s_split * st, h]);
+        let top_a_far = edge_at(
+            &split_body,
+            [-0.5 * (s_split + l) * ct, 0.5 * (s_split + l) * st, h],
+        );
+        let top_b = edge_at(&split_body, [-0.5 * l * ct, -0.5 * l * st, h]);
+        let odd = edge_at(&split_body, [0.0, 0.0, 0.5 * h]);
+        assert_ne!(
+            top_a_near, top_a_far,
+            "upper notch edge must be split into two collinear picks"
+        );
+
+        let blended = blend_with(
+            &split_body,
+            Blend::Round,
+            &[top_a_near, top_a_far, top_b, odd],
+            &[r, r, r, 2.0],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                contract: Contract::Proved,
+                ..BlendOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert!(split_body.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(
+            split_body.counts().unwrap()[0],
+            13,
+            "pass-2 split cleanup should remove both coplanar splits (9 planes + 4 blend faces)"
+        );
+        let (dv_vert, dv_legs, dv_saddle) = saddle_deltas(deg, 2.0);
+        let want = raw.volume(1e-10).unwrap() + dv_vert - dv_legs - dv_saddle;
+        let got = split_body.volume(1e-10).unwrap();
+        assert!(
+            rel(got, want) < 1e-9,
+            "split notch volume {got:.9} vs exact {want:.9}"
+        );
+
+        let (_, brep) = kernel_copy(&split_body);
+        let non_planar: Vec<usize> = brep
+            .face_list()
+            .iter()
+            .enumerate()
+            .filter(|(_, &f)| {
+                !matches!(
+                    solidcore::topology::face::p2::surface(&brep, f)
+                        .unwrap()
+                        .map(solidcore::surface::surface::Surface::kind),
+                    Some(SurfaceKind::Plane(_))
+                )
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(non_planar.len(), 4, "expected 4 curved blend faces");
+        for &idx in &non_planar {
+            assert!(
+                blended.made.contains(&idx),
+                "pass-2 split cleanup dropped blend face {idx} from Blended::made {:?}",
+                blended.made
+            );
+        }
+        // Untouched planar faces (back face and notch walls) must never be misreported in `made`
+        // due to pre-copy FaceId collisions after `splits_out_at`.
+        let native_of_point = |pt: [f64; 3]| -> usize {
+            let (k_chk, mut b_chk) = kernel_copy(&split_body);
+            b_chk
+                .face_list()
+                .to_vec()
+                .into_iter()
+                .enumerate()
+                .find(|(_, f)| {
+                    solidcore::query::face::p1::point_on_face(
+                        &k_chk,
+                        &mut b_chk,
+                        *f,
+                        Vec3::new(pt[0], pt[1], pt[2]),
+                        1e-4,
+                    )
+                    .unwrap()
+                    .is_some()
+                })
+                .unwrap()
+                .0
+        };
+        let untouched = [
+            [back_x, 0.0, 0.5 * h],
+            [-0.5 * s_split * ct, 0.5 * s_split * st, 0.5 * h],
+            [-0.5 * l * ct, -0.5 * l * st, 0.5 * h],
+        ];
+        for pt in untouched {
+            let idx = native_of_point(pt);
+            assert!(
+                !blended.made.contains(&idx),
+                "untouched planar face {idx} at {pt:?} falsely reported in Blended::made {:?}",
+                blended.made
+            );
+        }
     }
 }

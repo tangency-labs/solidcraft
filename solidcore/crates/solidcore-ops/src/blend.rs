@@ -1772,6 +1772,63 @@ fn crossing_end_passes(
     passes.build(k, b, pass_group).map(Some)
 }
 
+/// The attribute id of [`FirstPassFace`]: ops' own, below `ids::USER_1` (`-1..=-6` are used by
+/// `Picked`, `separate_ends`, `crossing_ends`/`TurnMade`, `AlongOf`, and `mixed_saddle`).
+const FIRST_PASS_FACE_ID: u64 = ids::USER_1 - 7;
+
+/// A face created by pass 1 of [`mixed_saddle_passes`], carrying its [`BlendFaceKind`] through
+/// any body copy or split cleanup that pass 2 performs so `k.blend_face_log` and
+/// [`Blended::made`] report the surviving faces by their final [`FaceId`] on the returned body.
+#[derive(Debug, Clone, PartialEq)]
+struct FirstPassFace(BlendFaceKind);
+
+impl AttributeHandlers for FirstPassFace {}
+
+/// Attach [`FirstPassFace`] attributes for every face recorded in `log` that is live on `b`.
+fn tag_first_pass_faces(b: &mut Brep, log: Option<&BlendFaceLog>) -> solidcore::Result<()> {
+    let Some(log) = log else {
+        return Ok(());
+    };
+    let mut tagged = HashSet::new();
+    for m in log.sessions.iter().flatten() {
+        if tagged.insert(m.face) && b.face(m.face).is_ok() {
+            b.add_attribute(
+                EntityRef::Face(m.face),
+                Attribute::application(FIRST_PASS_FACE_ID, Behavior::Copy, FirstPassFace(m.kind)),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove every [`FirstPassFace`] attribute from `b` and return the surviving faces in `b`'s
+/// face order.
+fn take_first_pass_faces(b: &mut Brep) -> solidcore::Result<Vec<MadeBlendFace>> {
+    let mut found = Vec::new();
+    let mut handles = Vec::new();
+    for &face in b.face_list() {
+        let mut kind = None;
+        for (handle, attr) in b.entity_attributes(EntityRef::Face(face)) {
+            if attr.attribute_id() != FIRST_PASS_FACE_ID {
+                continue;
+            }
+            if let Some(FirstPassFace(k)) = attr.application_value::<FirstPassFace>() {
+                if kind.is_none() {
+                    kind = Some(*k);
+                }
+            }
+            handles.push((face, handle));
+        }
+        if let Some(kind) = kind {
+            found.push(MadeBlendFace { face, kind });
+        }
+    }
+    for (face, handle) in handles {
+        b.remove_attribute(EntityRef::Face(face), handle)?;
+    }
+    Ok(found)
+}
+
 /// Mixed-convexity valence-3 corners of constant-radius rounds between planes, built in
 /// two passes ([`solidcore::blend::blend_corner::mixed_saddle`]): odd-convexity vertical
 /// edges first, then remaining edges plus the new tangent arc edges joining each pair;
@@ -1793,7 +1850,11 @@ fn mixed_saddle_passes(
     };
     plan.tag_before_first(k, b)?;
     let (first_edges, first_sizes) = plan.first_pass();
-    let first_made = match pass_or_refuse(
+    let outer_log = k.blend_face_log.take();
+    if outer_log.is_some() {
+        k.blend_face_log = Some(BlendFaceLog::default());
+    }
+    let first_res = pass_or_refuse(
         k,
         b,
         together(
@@ -1804,7 +1865,9 @@ fn mixed_saddle_passes(
             &[],
             options.contract,
         ),
-    )? {
+    );
+    let first_log = std::mem::replace(&mut k.blend_face_log, outer_log);
+    let first_made = match first_res? {
         Ok(made) => made,
         Err(e) => return Ok(Some(Err(e))),
     };
@@ -1842,6 +1905,9 @@ fn mixed_saddle_passes(
     }
     if pass2_indices.is_empty() {
         return Ok(Some(done(k, b, expect, options.contract)?.map(|()| {
+            if let (Some(log), Some(first)) = (k.blend_face_log.as_mut(), first_log) {
+                log.sessions.extend(first.sessions);
+            }
             Blended {
                 dropped: dropped.to_vec(),
                 holes: Vec::new(),
@@ -1849,8 +1915,13 @@ fn mixed_saddle_passes(
             }
         })));
     }
+    tag_first_pass_faces(b, first_log.as_ref())?;
+    let outer_log = k.blend_face_log.take();
+    if outer_log.is_some() {
+        k.blend_face_log = Some(BlendFaceLog::default());
+    }
     let mut pass2_crossing = Vec::new();
-    let pass2 = blend_on_body_inner(
+    let pass2_res = blend_on_body_inner(
         k,
         b,
         None,
@@ -1864,7 +1935,10 @@ fn mixed_saddle_passes(
         &mut pass2_crossing,
         Some(expect),
         false,
-    )?;
+    );
+    let pass2_log = std::mem::replace(&mut k.blend_face_log, outer_log);
+    let pass2 = pass2_res?;
+    let surviving_first = take_first_pass_faces(b)?;
     for [a, z] in pass2_crossing {
         if let (Some(Some(oa)), Some(Some(oz))) =
             (pass2_origin.get(a).copied(), pass2_origin.get(z).copied())
@@ -1876,6 +1950,14 @@ fn mixed_saddle_passes(
         Ok(blended) => blended,
         Err(e) => return Ok(Some(Err(e))),
     };
+    if let Some(log) = k.blend_face_log.as_mut() {
+        if !surviving_first.is_empty() {
+            log.sessions.push(surviving_first);
+        }
+        if let Some(p2) = pass2_log {
+            log.sessions.extend(p2.sessions);
+        }
+    }
     for (&was_dropped, &origin) in pass2_blended.dropped.iter().zip(&pass2_origin) {
         if was_dropped {
             if let Some(pick_idx) = origin {
