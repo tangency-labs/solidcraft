@@ -271,7 +271,7 @@ const TOUCH_SECTION_STEPS: usize = 80;
 
 /// The distance from the source point at `t` to `target` over `target_interval`, and the
 /// target parameter of its foot, from a local drop near `guess`; `None` where the drop
-/// finds no foot. A foot within `snap` of an end of the interval is snapped to it.
+/// reports no foot. A foot within `snap` of an end of the interval is snapped to it.
 fn touch_gap(
     k: &Kernel,
     source: &Curve,
@@ -282,7 +282,7 @@ fn touch_gap(
     snap: f64,
 ) -> Result<Option<(f64, f64)>> {
     let point = source.evaluate_point(k, t)?;
-    let Some(dropped) = ignored(target.drop_point(
+    let dropped = target.drop_point(
         k,
         target_interval,
         point,
@@ -290,10 +290,7 @@ fn touch_gap(
         snap,
         Some(guess),
         SolverOperation::Minimize,
-    ))?
-    else {
-        return Ok(None);
-    };
+    )?;
     if !dropped.success || !dropped.parameter.is_finite() {
         return Ok(None);
     }
@@ -310,13 +307,19 @@ fn touch_gap(
 /// are apart by a good share of the tolerance at both ends and come closest inside, by
 /// far, and whose width is the window the curves' tangents and curvatures give a touch
 /// ([`fits_a_touch`]), is such a touch: it becomes the single point of closest approach
-/// (a golden-section search over exact drops onto the target), so the vertex is on both
-/// exact curves. Curves that run together along the range (an overlap), cross at an
-/// angle, or only come near each other keep it.
+/// (a golden-section search over exact drops onto the target), so the vertex is on the
+/// source and within [`TOUCH_FLOOR_SHARE`] of the tolerance of the target. Curves that
+/// run together along the range (an overlap), cross at an angle, even twice within the
+/// range, or only come near each other keep it.
+///
+/// Whether the range is a touch is decided from the geometry alone; every evaluation and
+/// drop is at a parameter inside the solve's own range on the source, or inside
+/// `target_interval` on the target, where the solve has evaluated both curves already.
 ///
 /// # Errors
 ///
-/// Those of the curves' evaluations.
+/// Those of the curves' evaluations and drops, which this does not turn into a kept
+/// range.
 #[allow(clippy::too_many_arguments)]
 fn collapse_tangent_touch<S>(
     k: &Kernel,
@@ -407,9 +410,7 @@ fn tangent_and_curvature(
     t: f64,
     from_left: bool,
 ) -> Result<Option<(Vec3, Vec3)>> {
-    let Some(d) = ignored(curve.evaluate(k, t, 2, from_left, false))? else {
-        return Ok(None);
-    };
+    let d = curve.evaluate(k, t, 2, from_left, false)?;
     let (Some(&d1), Some(&d2)) = (d.get(1), d.get(2)) else {
         return Ok(None);
     };
@@ -432,7 +433,11 @@ fn tangent_and_curvature(
 /// of the range (`(t, gap, u)` of the end) the curvature term must outweigh the tangent
 /// term, so the curves are tangent rather than crossing at an angle, and the gap must
 /// have risen by that model's separation to within a factor [`TOUCH_FIT`]: the range is
-/// as wide as the curvature difference makes the window of a touch.
+/// as wide as the curvature difference makes the window of a touch. The model's
+/// separation `s a + s^2 b / 2` dips by at most `|a|^2 / (2 |b|)` below its value at the
+/// closest point (its least value over `s`); that dip must be under the floor too, as on
+/// curves that cross twice, close together, the tangent term cuts a lens that deep
+/// between the crossings, and the closest point found is one of them.
 fn fits_a_touch(
     k: &Kernel,
     source: &Curve,
@@ -468,7 +473,9 @@ fn fits_a_touch(
         let (linear, curved) = (s.abs() * a.length(), 0.5 * s * s * b.length());
         let predicted = (a * s + b * (0.5 * s * s)).length();
         let rise = end_gap - gap;
+        let cut = a.length_squared() <= 2.0 * b.length() * tolerance * TOUCH_FLOOR_SHARE;
         let fits = curved.is_finite()
+            && cut
             && linear <= curved
             && rise > 0.0
             && predicted > 0.0
@@ -885,22 +892,8 @@ impl<O: ClassObject> CurveClassification<O> {
             };
             let found = find(tolerance)?;
             for s in found.as_slice() {
-                // A collapse that cannot evaluate the curves leaves the range as the solve
-                // gave it: only a cancel or an unported path stops the classification.
                 let mut s = *s;
-                let mut touch = s;
-                if ignored(collapse_tangent_touch(
-                    k,
-                    working,
-                    target,
-                    &edge.interval,
-                    tolerance,
-                    &mut touch,
-                ))?
-                .is_some()
-                {
-                    s = touch;
-                }
+                collapse_tangent_touch(k, working, target, &edge.interval, tolerance, &mut s)?;
                 solutions.push(named(&s, source_handle, edge.curve));
             }
             if reach.has_region() {
@@ -1769,10 +1762,11 @@ mod tests {
         assert_eq!(s, before);
         // A line just above the touch, at height h, cuts the circle twice, at
         // x = +-sqrt(20 h) (the circle's height there is x^2 / 20, to first order): two
-        // crossings, not a touch, though the gap between them stays under the tolerance.
-        // The range runs to where the circle is 4e-5 above the line, at angle a with
-        // 10 (1 - cos a) = h + 4e-5 either side.
-        for h in [1e-5_f64, 2e-5, 3.5e-5] {
+        // crossings, not a touch, though the curves stay within the tolerance over the
+        // whole range. The range runs to where the circle is 4e-5 above the line, at angle
+        // a with 10 (1 - cos a) = h + 4e-5 either side. Between the crossings the line
+        // cuts a lens of depth h, above the floor of a touch (4e-7) for every h here.
+        for h in [5e-7_f64, 1e-6, 2e-6, 5e-6, 1e-5, 2e-5, 3.5e-5] {
             let secant = line(Vec3::new(-5., h, 0.), Vec3::new(1., 0., 0.), 10.);
             let a = det::acos(1. - (h + 4e-5) / 10.);
             let mut s = range(
