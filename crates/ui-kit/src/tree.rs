@@ -82,6 +82,8 @@ pub struct Row<'a> {
     /// A badge on the icon's lower right corner, for a state of what the row names (a component
     /// linked to another design file, #14024).
     pub icon_badge: Option<IconBadge<'a>>,
+    /// Whether the icon badge is a row control.
+    pub icon_badge_interactive: bool,
     /// The row's tooltip (a sketch's solve state), after its full name when that is cut short.
     pub tip: Option<&'a str>,
     /// Component rows: is it the active one?
@@ -160,6 +162,7 @@ pub struct RowResp {
     pub eye: bool,
     pub eye_rect: Option<Rect>,
     pub radio: bool,
+    pub icon_badge_clicked: bool,
     /// The row's [`Row::action`] button was clicked.
     pub action: bool,
     pub hovered: bool,
@@ -340,7 +343,13 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
     // The button right after the name takes room from the label; it is placed once the label is laid out.
     let (name_action_gap, name_action_size) = (t.space_8, t.space_16 + t.space_4);
     let name_action_width = if row.action.is_some() { name_action_gap + name_action_size } else { 0.0 };
+    let icon_x = x + if row.compact { t.space_16 } else { 14.0 + slot } + if row.radio.is_some() { 15.0 } else { 0.0 };
+    let badge_centre = pos2(icon_x + t.space_16 + BADGE_PAST_RIGHT - BADGE / 2.0, cy + 8.0 + BADGE_PAST_BOTTOM - BADGE / 2.0);
+    let badge_rect = Rect::from_center_size(badge_centre, vec2(BADGE, BADGE));
     let at = |p: Pos2| -> u8 {
+        if row.icon_badge_interactive && row.icon_badge.is_some() && badge_rect.contains(p) {
+            return 5;
+        }
         if !row.actions.is_empty() && p.x >= action_left {
             4
         } else if row.fold.is_some() && fold_r.contains(p) {
@@ -355,6 +364,10 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
     };
     let press_on = ui.input(|i| i.pointer.press_origin()).map_or(0, at);
     let click_on = resp.interact_pointer_pos().map_or(0, at);
+    out.icon_badge_clicked = resp.clicked() && click_on == 5;
+    if row.icon_badge.is_some() {
+        solidcraft_ui_registry::publish_handle(&format!("link_badge:{handle}"), badge_centre);
+    }
     let hover_on = resp.hover_pos().map_or(0, at);
     // Fold arrow.
     if let Some(open) = row.fold {
