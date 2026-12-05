@@ -554,3 +554,22 @@ checking the scene beyond the original two owners; restricting the
 candidate search to the original pair would have incorrectly reported
 no further event. This is diagnostic replay of retained rays, not a
 production region render.
+
+The four expanded hybrid receipts agreed across RX 9070 XT and Vulkan
+llvmpipe. In guarded live Radeon controls, the portable constructor
+supplied the bounded origin for all six retained numerical witnesses
+(two previous and four additional). The ordinary native intersection
+returned all six exact reference primitive IDs without a diagnostic
+flag and with maximum distance discrepancy of one binary32 step. An
+additional live control allowed the closest glass entrance to proceed
+through normal native BSDF evaluation. It entered the expected medium
+with positive weight and its following native query completed without a
+diagnostic flag. The sampled opaque bounce in the original far-witness
+control terminated with zero weight and no diagnostic, so no additional
+opaque continuation is claimed.
+
+All controls were non-exporting and retained their native error checks.
+They pass for specific rays with a separately verified anchor, not for
+complete tiles, automatic correction or the final image. The three
+remaining failed witnesses concern interpenetration or uncertified
+shared ownership; they are not addressed by changing the origin alone.
