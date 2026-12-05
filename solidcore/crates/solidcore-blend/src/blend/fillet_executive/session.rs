@@ -480,6 +480,11 @@ struct SessionObjects<'target> {
     /// ([`FilletSession::set_roll_over_pass`]), and its vertices V, the corners where the
     /// concave chain meets the cliff (empty: not the second pass).
     roll_over_ends: Vec<VertexId>,
+    /// Not upstream (T-4583): the rounds of several whose rail rolls over onto a face that no
+    /// face at an open end of their edge meets, each with the largest radius that rolls no rail
+    /// (`tangent_rollover::rolled_end_unbuilt`); refused by
+    /// `FilletExecutive::refuse_rolled_ends_unbuilt`.
+    rolled_ends_unbuilt: Vec<(FilletSolverId, f64)>,
     /// Not upstream (#16404): the point of the first vertex where the corners step found a
     /// face beside a blended edge closing to a point
     /// ([`crate::blend::fillet_corner::p3::face_closes_to_a_point`]).
@@ -2180,6 +2185,7 @@ impl<'target> FilletSession<'target> {
                 roll_over_classify: false,
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
+                rolled_ends_unbuilt: Vec::new(),
                 narrowing_vertex: None,
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
@@ -5514,6 +5520,18 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
 
     fn creation_clear_tight_corner_bridges(&mut self) {
         self.clear_tight_corner_bridges();
+    }
+
+    fn creation_rolled_end_unbuilt(&self, solver: FilletObject) -> Result<Option<f64>> {
+        let FilletObject::Solver(id) = solver else {
+            return Err(invalid("object is not a solver"));
+        };
+        Ok(self
+            .rolled_ends_unbuilt
+            .iter()
+            .filter(|(s, _)| *s == id)
+            .map(|&(_, limit)| limit)
+            .reduce(f64::min))
     }
 
     fn creation_ball_past_an_end(

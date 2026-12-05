@@ -1192,6 +1192,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             selected.push(on);
         }
     }
+    // Record every selected face's modelled thread before a grouped cut can return early, so the
+    // grouped paths list them too (#26387).
+    if *modeled {
+        for on in &selected {
+            st.modelled_threads.entry(f.id).or_default().push(on.info.clone());
+        }
+    }
     if *modeled && *tip == ThreadTip::None && selected.len() > 1 && super::EVAL_VALIDATION.get() == kernel::Validation::EachFeature {
         match cut_grouped(st, &selected, *continuous_flanks) {
             Ok(Some(next)) => {
@@ -1212,11 +1219,6 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         }
     }
     for on in selected {
-        if *modeled {
-            // A modelled thread is the body's groove, not a cosmetic marking. Keep its record so
-            // `model.threads` and the Thread's own reply list it (#26387), then cut it below.
-            st.modelled_threads.entry(f.id).or_default().push(on.info.clone());
-        }
         if !*modeled {
             // A cosmetic thread's chamfered ends are cut all the same: the part's ends are what a
             // threaded part has, the thread itself only listed.

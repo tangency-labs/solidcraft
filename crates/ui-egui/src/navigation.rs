@@ -2151,6 +2151,9 @@ fn orbit_about_styled(app: &mut SolveApp, _rect: egui::Rect, dx: f64, dy: f64, p
     app.cam.place(pivot, coords);
 }
 
+/// Single-finger motion beyond this distance starts navigation, in screen points.
+pub(crate) const TOUCH_DRAG_SLOP: f32 = 6.0;
+
 /// Touch contacts owned by one camera view, adapted from the touch part of PR #2412.
 /// Contact ids include the device; a gesture cannot join fingers from different screens.
 #[derive(Default)]
@@ -2331,7 +2334,7 @@ impl TouchNavigation {
                 let distance =
                     point_distance([f64::from(origin.x), f64::from(origin.y), 0.0], [current_summary.centroid[0], current_summary.centroid[1], 0.0]);
                 match distance {
-                    Ok(distance) if distance.value > 6.0 => {
+                    Ok(distance) if distance.value > f64::from(TOUCH_DRAG_SLOP) => {
                         self.mode = Some(if orbit { NavMode::Orbit } else { NavMode::Pan });
                     }
                     Ok(_) => {}
@@ -5992,11 +5995,11 @@ mod tests {
         assert!(h.app.preferences.touchscreen_navigation_set_by_user);
         let mut next_launch = crate::SolveApp::new(Default::default(), Default::default());
         next_launch.load_prefs(&h.app.prefs());
-        next_launch.raw_input_hook_with_pointers(&mut egui::RawInput::default(), pen(Phase::Down));
+        next_launch.raw_input_hook_with_pointers(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Down));
         assert!(!next_launch.preferences.touchscreen_navigation, "and in the next launch, on the desktop too");
 
         let mut desktop = crate::SolveApp::new(Default::default(), Default::default());
-        desktop.raw_input_hook_with_pointers(&mut egui::RawInput::default(), pen(Phase::Enter));
+        desktop.raw_input_hook_with_pointers(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Enter));
         assert!(desktop.preferences.touchscreen_navigation, "a pen on the desktop");
     }
 

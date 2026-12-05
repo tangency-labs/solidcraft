@@ -2067,6 +2067,31 @@ fn bounded_dropdown_focus_announces_full_selected_source_with_a_nonempty_accessi
 }
 
 #[test]
+fn a_sign_typed_into_a_track_field_counts_from_the_value_the_edit_began_with() {
+    // Typed a key at a time, as a person types: the field reads its text at each key and on Enter.
+    for (typed, expected) in [("+30", 37.0), ("-2", 5.0), ("0-5", -5.0), ("12", 12.0), ("+1.5+1", 9.5)] {
+        let ctx = context();
+        let value = std::cell::Cell::new(7.0);
+        let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut draw = |ui: &mut Ui| {
+            let mut v = value.get();
+            rect.set(super::track_number(ui, &mut v, 0.1, 2).rect);
+            value.set(v);
+        };
+        frame(&ctx, vec![], &mut draw);
+        // A click (no drag) focuses the field with its text selected, so typing replaces it.
+        frame(&ctx, pointer(rect.get().center(), true), &mut draw);
+        frame(&ctx, pointer(rect.get().center(), false), &mut draw);
+        for c in typed.chars() {
+            frame(&ctx, vec![egui::Event::Text(c.to_string())], &mut draw);
+        }
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        assert_eq!(value.get(), expected, "{typed}");
+    }
+}
+
+#[test]
 fn a_track_number_adds_up_and_a_sign_adds_to_the_value_now() {
     let typed = super::relative_number;
     assert_eq!(typed("1200", 5.0), Some(1200.0));
