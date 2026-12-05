@@ -1523,8 +1523,24 @@ fn evidence_inactive_sketch_and_rectangle_reference_feedback() {
         let working = h.app.session.active_sketch.unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.settle();
-        h.app.cam.distance = if width == 1280 { 160.0 } else { 240.0 };
-        h.app.cam.target = Vec3::new(10.0, 0.0, 0.0);
+        if width == 640 {
+            // Fold the Browser with its normal layout action, then pan both guides into
+            // the exposed canvas below its header and to the left of the sketch palette.
+            use solidcraft_engine::panels::{InstanceId, LayoutAction, Mutation};
+            let layout = h.app.panel_runtime().unwrap().layout().layout();
+            let section = layout.containing(&InstanceId::new("browser").unwrap()).unwrap().id.clone();
+            h.app
+                .dispatch_panel_layout(LayoutAction::Apply {
+                    expected_revision: None,
+                    mutations: vec![Mutation::Collapse { section, collapsed: true }],
+                })
+                .unwrap();
+            h.app.cam.distance = 180.0;
+            h.app.cam.target = Vec3::new(65.0, 12.0, 0.0);
+        } else {
+            h.app.cam.distance = 160.0;
+            h.app.cam.target = Vec3::new(10.0, 0.0, 0.0);
+        }
         h.ctx = egui::Context::default();
         crate::fonts::setup_bundled_fonts(&h.ctx);
         solidcraft_theme::apply(&h.ctx);
@@ -1543,15 +1559,21 @@ fn evidence_inactive_sketch_and_rectangle_reference_feedback() {
             ("editing", None),
             ("rectangle-reference", Some((reference, -3.0))),
             ("rectangle-reference-snap", Some((reference, -10.0))),
-            ("rectangle-working", Some((working, 30.0))),
+            ("rectangle-working", Some((working, 37.0))),
         ] {
             if let Some((sketch, x)) = target {
                 if h.app.tool.is_none() {
                     h.app.start("sketch.rectangle.two_point");
+                    for _ in 0..4 {
+                        paint(&mut gpu, &mut h, vec![]);
+                    }
                 }
                 let projection = super::projection(&h.app, h.app.viewport.rect.unwrap());
                 let pointer = projection.to_screen(Vec3::new(x, -2.0, 0.0)).unwrap();
-                assert!(projection.rect.contains(pointer), "the real reference pick is visible");
+                assert!(
+                    projection.rect.contains(pointer) && !crate::shell::covered(&h.app, pointer),
+                    "{state}: the guide at {pointer:?} is on the exposed canvas"
+                );
                 paint(&mut gpu, &mut h, vec![egui::Event::PointerMoved(pointer)]);
                 if state == "rectangle-reference-snap" {
                     assert!(
