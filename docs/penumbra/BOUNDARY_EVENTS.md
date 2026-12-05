@@ -658,3 +658,15 @@ normal and optical ordinal data must be rebuilt by scene preparation.
 The native engine still needs to consume the certified seam during
 traversal and BSDF evaluation. No tile or 8K image has been qualified
 by this staging.
+
+Both replacement glass shells subsequently passed the existing tiled
+native closed-mesh and exact plane-key checks in their retained local
+coordinates (an exterior diagnostic camera was used). They rebuilt
+5,085 and 139 plane keys from 5,268 and 160 triangles respectively.
+The private staging code then rebuilt the 144-byte native geometry
+records with those plane keys and preserved the original material
+values and deliberately unmapped normals. All 793,032 unaffected
+records compared byte-for-byte, and 218 opposite pairs are tracked in
+an explicit sidecar. The sidecar refers to staging ordinals, not BVH
+slots; the renderer must carry those stable identities through BVH
+reordering and positively prove the optical event before shading.
