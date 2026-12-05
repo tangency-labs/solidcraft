@@ -4,8 +4,8 @@
 //! panel, to change its size or text. Every change is one `drawing.revision.tag.*` command; the
 //! record checks what is typed.
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::doc::ids;
+use solidcraft_kernel::api::record::Vec2;
 use solidcraft_theme::Tokens;
 
 use super::close_panel;

@@ -4,8 +4,8 @@
 //! shades only what it can mark: a round edge, not a line, an outline or an ellipse. The tool stays
 //! in hand for the next hole; Esc leaves it.
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::{doc::ids, drawing_scene::CENTRE_MARK_OVERSHOOT_MM};
+use solidcraft_kernel::api::record::Vec2;
 
 use super::close_panel;
 use super::edge_pick::{self, Picked, Shape};

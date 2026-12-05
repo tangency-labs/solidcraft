@@ -4,11 +4,11 @@
 //! step, and the tool ends. The file is checked with the drawing's own reader before anything
 //! follows the pointer, so a file the drawing can't take says why at once.
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::doc::{
     drawing::image::{ImageFile, MAX_IMAGE_BYTES},
     ids,
 };
+use solidcraft_kernel::api::record::Vec2;
 use solidcraft_theme::Tokens;
 
 use super::close_panel;
