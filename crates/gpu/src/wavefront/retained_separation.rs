@@ -190,6 +190,90 @@ pub(super) fn clearance_if_close(
         .then_some(clearance)
 }
 
+/// Proof over the retained packed facets, independent of the lighting and
+/// material model. Reporting this evidence does not authorize the pair.
+pub(super) fn transverse_box_evidence(
+    shell: impl IntoIterator<Item = [[f32; 3]; 3]>,
+    support: &[[[f32; 3]; 3]],
+    eye: [f32; 3],
+    lo: [f32; 3],
+    hi: [f32; 3],
+    cancel: &CancelToken,
+) -> Result<usize> {
+    cancel.check()?;
+    super::certify_glass_box(
+        support,
+        eye,
+        lo,
+        hi,
+        super::closed_mesh::TILED_PLACEMENT_EXTENT_MM,
+    )?;
+    // A convex triangle with both a strictly interior and a strictly
+    // exterior vertex crosses the box boundary. A flat common support is
+    // not this class; the axis bounds test conservatively refuses any
+    // possibly overlapping coplanar footprint.
+    let mut crossing = 0;
+    for vertices in shell {
+        cancel.check()?;
+        if (0..3).any(|axis| {
+            [lo[axis], hi[axis]].into_iter().any(|plane| {
+                vertices.iter().all(|p| p[axis] == plane)
+                    && (0..3).filter(|k| *k != axis).all(|k| {
+                        vertices.iter().any(|p| p[k] >= lo[k])
+                            && vertices.iter().any(|p| p[k] <= hi[k])
+                    })
+            })
+        }) {
+            return Err(scene_error(
+                "Penumbra curved contact refuses a shared support plane",
+            ));
+        }
+        let inside = |p: [f32; 3]| (0..3).all(|k| p[k] > lo[k] + 0.001 && p[k] < hi[k] - 0.001);
+        let outside = |p: [f32; 3]| (0..3).any(|k| p[k] < lo[k] - 0.001 || p[k] > hi[k] + 0.001);
+        crossing +=
+            usize::from(vertices.into_iter().any(inside) && vertices.into_iter().any(outside));
+    }
+    if crossing == 0 {
+        return Err(scene_error(
+            "Penumbra curved contact needs a distinct transverse box crossing",
+        ));
+    }
+    Ok(crossing)
+}
+
+fn add_transverse_diagnosis(
+    error: JobError,
+    shell: &[Triangle],
+    opaque: &[Triangle],
+    eye: [f32; 3],
+    bounds: ([f64; 3], [f64; 3]),
+    cancel: &CancelToken,
+) -> JobError {
+    if error.code != ErrorCode::InvalidScene || opaque.len() != 12 {
+        return error;
+    }
+    let to_packed = |t: &Triangle| t.map(|p| p.map(|x| x as f32));
+    let support: Vec<_> = opaque.iter().map(to_packed).collect();
+    match transverse_box_evidence(
+        shell.iter().map(to_packed),
+        &support,
+        eye,
+        bounds.0.map(|x| x as f32),
+        bounds.1.map(|x| x as f32),
+        cancel,
+    ) {
+        Ok(n) => JobError {
+            message: format!(
+                "{}; transverse crossing in packed traversal geometry ({n} crossing facets); the normal profile has no qualified optical interface for this pair",
+                error.message
+            ),
+            code: error.code,
+        },
+        Err(refusal) if refusal.code != ErrorCode::InvalidScene => refusal,
+        Err(_) => error,
+    }
+}
+
 // Diagnose the first rejected glass/opaque pair only. A shared support in
 // packed traversal geometry does not distinguish an authored bond from a
 // smaller-than-resolution gap or penetration. Never replace the refusal.
@@ -272,7 +356,15 @@ pub(super) fn validate(
             };
             checked.map_err(|error| {
                 let mut error = if other.is_none() {
-                    describe_rejected_pair(error, &bodies[shell.body], body, cancel)
+                    let evidence = describe_rejected_pair(error, &bodies[shell.body], body, cancel);
+                    add_transverse_diagnosis(
+                        evidence,
+                        &bodies[shell.body],
+                        body,
+                        shell.eye,
+                        bounds[i],
+                        cancel,
+                    )
                 } else {
                     error
                 };
@@ -299,6 +391,79 @@ mod tests {
             .map(|p| p.map(|x| x * scale + offset));
         [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]].map(|f| f.map(|i| vertices[i]))
     }
+    #[test]
+    fn transverse_geometry_is_evidence_without_contact_admission() {
+        let v = [
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [2., 2., 0.],
+            [0., 2., 0.],
+            [0., 0., 2.],
+            [2., 0., 2.],
+            [2., 2., 2.],
+            [0., 2., 2.],
+        ];
+        let box_faces = [
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ]
+        .map(|tri| tri.map(|i| v[i]));
+        let eye = [0., 0., -4.];
+        let lo = [0.; 3];
+        let hi = [2.; 3];
+        let c = CancelToken::default();
+        let crossing = [[[1., 1., 1.], [-1., 1., 1.], [1., 3., 1.]]];
+        assert_eq!(
+            transverse_box_evidence(crossing, &box_faces, eye, lo, hi, &c).unwrap(),
+            1
+        );
+        let shared = [[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]];
+        assert!(
+            transverse_box_evidence(shared, &box_faces, eye, lo, hi, &c)
+                .unwrap_err()
+                .message
+                .contains("shared support plane")
+        );
+        let grazing = [[[0., 1., 1.], [-1., 1., 1.], [0., 3., 1.]]];
+        assert!(transverse_box_evidence(grazing, &box_faces, eye, lo, hi, &c).is_err());
+        assert!(transverse_box_evidence(crossing, &box_faces[..11], eye, lo, hi, &c).is_err());
+
+        let to_f64 = |t: [[f32; 3]; 3]| t.map(|p| p.map(f64::from));
+        let base = scene_error("original refusal");
+        let diagnosis = add_transverse_diagnosis(
+            base.clone(),
+            &crossing.map(to_f64),
+            &box_faces.map(to_f64),
+            eye,
+            (lo.map(f64::from), hi.map(f64::from)),
+            &c,
+        );
+        assert_eq!(diagnosis.code, base.code);
+        assert!(
+            diagnosis
+                .message
+                .starts_with("original refusal; transverse crossing")
+        );
+        assert!(diagnosis.message.contains("no qualified optical interface"));
+        c.cancel();
+        assert_eq!(
+            transverse_box_evidence(crossing, &box_faces, eye, lo, hi, &c)
+                .unwrap_err()
+                .code,
+            ErrorCode::Cancelled
+        );
+    }
+
     #[test]
     fn exact_face_changes_refusal_but_a_float32_crossing_does_not() {
         let cap = [[0., 0.], [4., 0.], [4., 4.], [0., 4.]];

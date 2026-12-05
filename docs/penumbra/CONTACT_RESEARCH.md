@@ -273,3 +273,28 @@ The registered Radeon witness re-rendered three retained toroid/support
 point probes with identical linear EXRs to the prior version, including
 the partial hard crop and both body orders. The native two-root spotlight
 regression also passed. No full Opus scene admission was relaxed.
+
+### Transverse crossing evidence in normal preflight
+
+Normal Tiled Final and the opt-in contact host now share one geometric
+check for the narrow closed-glass/axis-aligned-box case. It first proves
+the actual 12 oriented box facets, then looks for glass facets with both
+a strict inside and a strict outside vertex. A potentially shared
+coplanar patch is not accepted as a transverse crossing. The independent
+retained toroid/support check finds 66 crossings across 5,120 glass
+facets and the 12 support facets.
+
+This evidence is independent of ray shading, authored lighting and
+conductor constants. Reporting it in normal preflight does not set a
+glass owner, permit a pair to bypass the separation gate, or supply
+measured complex optical constants. The specialized registered host
+still requires the separately bound conductor response, and its own
+lighting restrictions remain unchanged. A certified non-box crossing
+and full mixed finite-light transport need separate gates.
+
+The repeatable `penumbra_preserved_contact_gate DESIGN SHOT` example
+reopens a project and runs the normal registered executor's preflight
+both on the named shot and on an in-memory copy reduced by a common
+factor. It asserts the durable design stays byte-identical and does
+not start a render. This keeps lighting, camera, geometry and
+materials out of the list of variables changed by the test.

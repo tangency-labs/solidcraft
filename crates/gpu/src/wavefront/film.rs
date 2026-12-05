@@ -61,29 +61,10 @@ impl CurvedContactPair {
         let bounds = body.mesh.bounds();
         let lo = bounded(bounds.min - origin)?;
         let hi = bounded(bounds.max - origin)?;
-        certify_glass_box(&vertices, shell.eye, lo, hi, closed_mesh::TILED_PLACEMENT_EXTENT_MM)?;
-        // A facet with vertices strictly inside and outside proves a true
-        // transverse intersection, not merely a coincident boundary. Reject
-        // any facet in exact coplanar overlap with a support plane.
-        let mut crossing = false;
-        for t in geometry.iter().filter(|t| t.occurrence as usize == owner + 1) {
-            cancel.check()?;
-            if (0..3).any(|axis| {
-                [lo[axis], hi[axis]].into_iter().any(|plane|
-                    t.vertices.iter().all(|p| p[axis] == plane)
-                    && (0..3).filter(|k| *k != axis).all(|k|
-                        t.vertices.iter().any(|p| p[k] >= lo[k]) &&
-                        t.vertices.iter().any(|p| p[k] <= hi[k])))
-            }) {
-                return Err(scene_error("Penumbra curved contact refuses a shared support plane"));
-            }
-            let inside = |p: V3| (0..3).all(|k| p[k] > lo[k] + 0.001 && p[k] < hi[k] - 0.001);
-            let outside = |p: V3| (0..3).any(|k| p[k] < lo[k] - 0.001 || p[k] > hi[k] + 0.001);
-            crossing |= t.vertices.into_iter().any(inside) && t.vertices.into_iter().any(outside);
-        }
-        if !crossing {
-            return Err(scene_error("Penumbra curved contact needs a distinct transverse box crossing"));
-        }
+        retained_separation::transverse_box_evidence(
+            geometry.iter().filter(|t| t.occurrence as usize == owner + 1).map(|t|t.vertices),
+            &vertices, shell.eye, lo, hi, cancel,
+        )?;
         shell.curved_opaque_occurrence = Some(occurrence);
         shell.rough_bond_material = Some(self.conductor);
         Ok((owner, support))

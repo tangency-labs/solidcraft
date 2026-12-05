@@ -261,6 +261,26 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
         json!({"seed":473,"samples":1,"max_depth":6,"linear_exr":true,
         "lighting":{"environment":[0,0,0],"punctual_lights":[probe["light"].clone()]}}),
     )?;
+    if args.get(4).is_some_and(|v| v == "--admission-only") {
+        let normal = wavefront::tiled_final_host()?;
+        let refusal = normal
+            .prepare_submission(s, r, o, None, CancelToken::default())
+            .err()
+            .ok_or("normal profile admitted an uncertified contact")?;
+        assert!(
+            refusal
+                .message
+                .contains("transverse crossing in packed traversal geometry"),
+            "geometric evidence was not reported: {}",
+            refusal.message
+        );
+        assert!(refusal.message.contains("no qualified optical interface"));
+        println!(
+            "RETAINED_NATIVE_CONTACT_ADMISSION_REFUSED {}",
+            refusal.message
+        );
+        return Ok(());
+    }
     let host = wavefront::tiled_delta_mesh_witness_host(
         "Measured receiver".into(),
         Some(pair),
@@ -437,9 +457,12 @@ fn run_spotlight_roots(out: &Path) -> R<()> {
 
 fn main() -> R<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if !matches!(args.len(), 1 | 2 | 4) || (args.len() == 2 && args[1] != "--two-roots") {
+    if !matches!(args.len(), 1 | 2 | 4 | 5)
+        || (args.len() == 2 && args[1] != "--two-roots")
+        || (args.len() == 5 && args[4] != "--admission-only")
+    {
         return Err(
-            "usage: penumbra_tiled_delta_mesh OUT_DIR [--two-roots | GLASS_PACKET SUPPORT_PACKET RECEIVER_JSON]"
+            "usage: penumbra_tiled_delta_mesh OUT_DIR [--two-roots | GLASS_PACKET SUPPORT_PACKET RECEIVER_JSON [--admission-only]]"
                 .into(),
         );
     }
@@ -448,7 +471,7 @@ fn main() -> R<()> {
     if args.len() == 2 {
         return run_spotlight_roots(out);
     }
-    if args.len() == 4 {
+    if args.len() >= 4 {
         return run_retained(out, &args);
     }
     let r: ImageRequest = serde_json::from_value(json!({
