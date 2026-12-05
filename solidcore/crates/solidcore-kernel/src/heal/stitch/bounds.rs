@@ -220,12 +220,28 @@ fn piece(n: &Nurbs, span: usize, t: Ivl) -> Result<Box3> {
     let first = span
         .checked_sub(p)
         .ok_or_else(|| invalid("invalid spline span"))?;
+    // Shift Euclidean coordinates by a fixed base point `B` in the span using the exact
+    // identity `X / W = B + (X - W * B) / W`. Any `f64` `B` preserves the enclosure while
+    // keeping `(X - W * B)` at local span scale so weight variation does not amplify `|B|`.
+    let c0 = at(n.cpts(), first)?;
+    let h0 = homogeneous(c0)?;
+    let w0 = if c0.w == NOW { 1.0 } else { c0.w };
+    let b0 = at(&h0, 0)?.lo / w0;
+    let b1 = at(&h0, 1)?.lo / w0;
+    let b2 = at(&h0, 2)?.lo / w0;
     let mut d = Vec::new();
     let mut min_weight = f64::INFINITY;
     for j in 0..=p {
         let h = homogeneous(at(n.cpts(), first + j)?)?;
-        min_weight = min_weight.min(at(&h, 3)?.lo);
-        d.push(h);
+        let w = at(&h, 3)?;
+        min_weight = min_weight.min(w.lo);
+        let shifted = [
+            at(&h, 0)? - w * Ivl::from(b0),
+            at(&h, 1)? - w * Ivl::from(b1),
+            at(&h, 2)? - w * Ivl::from(b2),
+            w,
+        ];
+        d.push(shifted);
     }
     for r in 1..=p {
         for j in (r..=p).rev() {
@@ -247,7 +263,7 @@ fn piece(n: &Nurbs, span: usize, t: Ivl) -> Result<Box3> {
             let value = core::array::from_fn(|axis| {
                 let a = left.get(axis).copied().unwrap_or(Ivl::whole());
                 let b = right.get(axis).copied().unwrap_or(Ivl::whole());
-                (Ivl::from(1.0) - alpha) * a + alpha * b
+                a + alpha * (b - a)
             });
             *d.get_mut(j)
                 .ok_or_else(|| invalid("invalid spline workspace"))? = value;
@@ -260,7 +276,11 @@ fn piece(n: &Nurbs, span: usize, t: Ivl) -> Result<Box3> {
     if !finite(w) || w.lo <= 0.0 {
         return Err(invalid("unproved spline denominator"));
     }
-    let result = [at(&h, 0)? / w, at(&h, 1)? / w, at(&h, 2)? / w];
+    let result = [
+        Ivl::from(b0) + at(&h, 0)? / w,
+        Ivl::from(b1) + at(&h, 1)? / w,
+        Ivl::from(b2) + at(&h, 2)? / w,
+    ];
     if !result.into_iter().all(finite) {
         return Err(invalid("curve enclosure overflows"));
     }
@@ -1367,7 +1387,15 @@ const CENTRED_DEPTH: u32 = 24;
 /// cells enclosed stay within [`CENTRED_BUDGET`] and the halvings within
 /// [`CENTRED_DEPTH`]; every cell's bound is valid whether or not it is halved, so the
 /// largest bound of the cells kept is the result. A cell where either rate is not
-/// enclosed (a curve without one, or one discontinuous there) takes the plain bound and
+fn affine_map_clipped(range: [f64; 2], s: Ivl, clip: Ivl) -> Ivl {
+    // Rewriting `(1 - s)*a + s*b` as `a + s*(b - a)` avoids multiplying large
+    // endpoint offsets by `width(s)`.
+    let x = Ivl::from(range[0]) + s * (Ivl::from(range[1]) - Ivl::from(range[0]));
+    // Clip only the rounding spill of the affine parameter map.
+    Ivl::new(x.lo.max(clip.lo), x.hi.min(clip.hi))
+}
+
+/// Enclosed (a curve without one, or one discontinuous there) takes the plain bound and
 /// is halved like any other.
 fn centred(
     first: &Curve,
@@ -1377,11 +1405,7 @@ fn centred(
     b: [f64; 2],
     br: Ivl,
 ) -> Result<f64> {
-    let mapped = |range: [f64; 2], s: Ivl, clip: Ivl| {
-        let x = Ivl::from(range[0]) * (Ivl::from(1.0) - s) + Ivl::from(range[1]) * s;
-        // Clip only the rounding spill of the affine parameter map.
-        Ivl::new(x.lo.max(clip.lo), x.hi.min(clip.hi))
-    };
+    let mapped = affine_map_clipped;
     let da = Ivl::from(a[1]) - Ivl::from(a[0]);
     let db = Ivl::from(b[1]) - Ivl::from(b[0]);
     let cell = |s0: f64, s1: f64| -> Result<(f64, bool)> {
@@ -1541,8 +1565,6 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
             f64::from(i) / f64::from(cells),
             f64::from(i + 1) / f64::from(cells),
         );
-        let mapped =
-            |range: [f64; 2]| Ivl::from(range[0]) * (Ivl::from(1.0) - s) + Ivl::from(range[1]) * s;
         if cells == 1 {
             for j in [0, 1] {
                 let t = at(&a, j)?;
@@ -1553,12 +1575,11 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
                 ))?);
             }
         } else {
-            // Clip only the rounding spill of the affine parameter map.
-            let x = mapped(a);
-            let y = mapped(b);
+            let x = affine_map_clipped(a, s, ar);
+            let y = affine_map_clipped(b, s, br);
             upper = upper.max(norm(difference(
-                curve_box(first, Ivl::new(x.lo.max(ar.lo), x.hi.min(ar.hi)))?,
-                curve_box(second, Ivl::new(y.lo.max(br.lo), y.hi.min(br.hi)))?,
+                curve_box(first, x)?,
+                curve_box(second, y)?,
             ))?);
         }
     }
@@ -2570,5 +2591,39 @@ mod tests {
         assert!(curve_box_at(&c, t, MAX_GEOMETRY_NESTING - 1).is_ok());
         assert!(curve_box_at(&c, t, MAX_GEOMETRY_NESTING).is_err());
         assert!(curve_rate(&c, t, MAX_GEOMETRY_NESTING).is_err());
+    }
+
+    #[test]
+    fn short_rational_arc_near_line_far_from_origin_stays_tight() {
+        let shift = Vec3::new(-80.0, 80.0, -110.0);
+        let seg_len = 2.0e-5_f64;
+        // Line segment extending 1.5 mm before `shift` so the coincident subrange starts at t = 1.5.
+        let p_pre = shift - Vec3::new(1.5, 0.0, 0.0);
+        let p_end = shift + Vec3::new(seg_len, 0.0, 0.0);
+        let line: Curve = Line::from_points(p_pre, p_end, 3).into();
+        let l_range = line.natural_interval();
+        let t_sub_end = l_range.max();
+        let t_sub_start = t_sub_end - seg_len / (1.5 + seg_len) * l_range.length();
+
+        // Rational quadratic NURBS curve matching the short [shift, p_end] segment with non-unit
+        // varying weights (as produced by splitting a circular arc off a parameter boundary).
+        let p_mid = shift + Vec3::new(0.5 * seg_len, 1.0e-9, 0.0);
+        let w = [0.999_999_8_f64, 0.999_999_6, 1.0];
+        let nurb = Nurbs::new(
+            vec![
+                CPoint::new(shift.x * w[0], shift.y * w[0], shift.z * w[0], w[0]),
+                CPoint::new(p_mid.x * w[1], p_mid.y * w[1], p_mid.z * w[1], w[1]),
+                CPoint::new(p_end.x * w[2], p_end.y * w[2], p_end.z * w[2], w[2]),
+            ],
+            2,
+            vec![-2.0e-5, -2.0e-5, -2.0e-5, 0.0, 0.0, 0.0],
+        )
+        .unwrap();
+        let arc: Curve = BSplineCurve::from_nurb(nurb, 3, false).into();
+        let bound = curves(&line, [t_sub_start, t_sub_end], &arc, [-2.0e-5, 0.0]).unwrap();
+        assert!(
+            bound < 1.0e-6,
+            "origin-shifted rational span + affine map must stay tight, got {bound}"
+        );
     }
 }
