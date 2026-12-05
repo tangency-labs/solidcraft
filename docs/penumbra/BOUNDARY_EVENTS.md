@@ -63,3 +63,27 @@ sample is intentionally edge-heavy and is not a performance estimate.
   interfaces. Then test image consistency and inspect the cost of the selective
   precision path. Native full-frame acceptance still requires zero unexplained
   boundary rejects and independent validation of PNG/EXR artifacts.
+
+### Isolated WGSL interval probe
+
+`filtered_probe.wgsl` uses conservatively widened f32 arithmetic, local
+differences with carried origin words, and strictly disjoint distance bounds
+for ordering. It intentionally defers uncertain cases; it neither forces a
+normal orientation in a tie nor resolves exact topology inside the shader.
+The input range is bounded and subnormal-sensitive intermediates are widened.
+This is a stage-one probe, not the native precision fallback or production
+shader. Reproduce with Python `wgpu` 0.33 and a Vulkan adapter (optionally set
+`PEN_TEST_REQUIRE_SOFTWARE=1` for the CPU adapter):
+
+```sh
+cd tools/penumbra/boundary-reference
+WGPU_BACKEND_TYPE=Vulkan python3 run_probe.py
+```
+
+On Mesa llvmpipe 25.0.7, the rational oracle agreed with all definitive
+decisions: 306 hits, 4,527 misses, and 1,042 conservative deferrals among 5,875
+cases. An additional 1,450 paired trials with reversed candidate ordering
+certified 720 strict depth orders and deferred 730, with zero contradictions.
+Hardware conformance, precision fallback, nearest BVH arbitration and complete
+image integration remain separate gates. The synthetic defer rate is not a
+scene cost estimate.
