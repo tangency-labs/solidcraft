@@ -43,3 +43,26 @@ test('rejects stale image generation, wrong dimensions and residual cancelled wo
   p.preview.frame.width++;
   assert.equal(check(p,c).kind,'reject');
 });
+
+test('unknown or missing phases reject instead of waiting indefinitely',()=>{
+  const [s,c]=get(3);
+  for (const phase of [undefined,'unknown']) {
+    assert.deepEqual(check({...s,frame:null,progress:{phase}},c),{kind:'reject',reason:'phase'});
+  }
+  for(const phase of ['queued','preparing','running','encoding']) {
+    const active={...s,frame:null,progress:{phase}};
+    assert.deepEqual(check(active,c),{kind:'hold'});
+    assert.deepEqual(check({...active,frame:s.frame},c),{kind:'reject',reason:'premature_completed_frame'});
+  }
+});
+
+test('rejects mismatched resolver dimensions, format, route and native frame backend',()=>{
+  const [s,c]=get();
+  for(const resolved of [{...s.resolved,width:1},{...s.resolved,format:'exr'},
+      {...s.resolved,profile:{...s.resolved.profile,operation:'viewport'}}])
+    assert.deepEqual(check({...s,resolved},c),{kind:'reject',reason:'identity'});
+  const p=checkpoint(s,1,3);
+  p.preview.frame={...s.frame,backend:'another-device'};
+  assert.deepEqual(check(p,c),{kind:'reject',reason:'checkpoint'});
+  assert.deepEqual(check({...s,frame:p.preview.frame},c),{kind:'reject',reason:'completed_frame'});
+});

@@ -59,6 +59,25 @@ render, and desktop acceptance are different levels of evidence.
 - No new release, merge, actual merge-queue entry, 8K delivery, or final
   video. Existing installations and the CAD viewport are untouched.
 
+### 14:42 UTC parallel follow-up
+
+- The opt-in device-budget Tiled Final path rendered 1.32 million
+  synthetic triangles on Radeon, with independently decoded EXR. The
+  former count bound and the new adapter-derived refusals were tested
+  separately; no existing host default changed.
+- One actual internal rotor reflection now reaches a validated third
+  interface. A physical control finds no forward deposit for this branch
+  in the measured fixture, and keeps 232 first-through arrivals.
+- The CPU CAD wear field uses authored face IDs, exact welded corners and
+  millimetre-scale edge/recess distance. It is not a GPU material layer
+  until integrated and tested against a native CAD capture.
+- Temporal grading uses declared hard cuts without ignoring file, color,
+  or coverage checks, and requires at least two continuous transitions
+  per shot. There is still no qualified temporal Opus master.
+- The Quick checkpoint contract rejects impossible or missing phases,
+  stale final-frame data and inconsistent backend or shape. Native
+  desktop Live and tiled Final are still not registered together.
+
 ## Historical snapshots
 
 ## Verified / complete in scope

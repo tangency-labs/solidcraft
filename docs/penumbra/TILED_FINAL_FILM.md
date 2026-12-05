@@ -190,8 +190,8 @@ uses the fixed 1,250,000-triangle policy. Before packing, it computes
 independent bounds from the negotiated triangle and BVH-node binding
 sizes and the host working-memory budget. The combined scene, per-tile,
 film, HDRI, textures, material/optical validation, and encoding checks
-are still applied. The legacy, regular, unanchored or fixed-origin paths
-and the raw scanline entry point keep their existing behavior.
+are still applied. The legacy path, existing regular and fixed-origin hosts, and the raw
+scanline entry point keep their existing behavior.
 
 The RX 9070 XT negotiated a binding envelope permitting an early
 triangle bound of 1,864,135; a 1.32 million-triangle synthetic scene
