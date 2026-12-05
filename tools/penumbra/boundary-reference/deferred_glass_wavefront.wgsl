@@ -1,5 +1,8 @@
-// Isolated automatic interval gate for a two-path closed-glass qualification.
+// Isolated automatic interval gate for closed-glass qualification.
 // No edit to the ordinary wavefront profile or its binding layout.
+const GLASS_SLOT_CAP: u32 = 2u;
+const GLASS_CERTIFY_ALL: bool = false;
+
 struct ParkedGlass {
     state: u32, // 0 ordinary, 1 awaiting exact, 2 ready
     epoch: u32,
@@ -18,7 +21,7 @@ struct GlassAnswer {
     owner_bits: u32,
     primitive: u32,
     t: f32,
-    proved: u32, // 1 owned glass exit, 2 nominated absorber, 3 nominated mirror, 4 exit after that mirror
+    proved: u32, // 1 owned glass exit, 2 nominated absorber, 3 nominated mirror, 4 exit after that mirror; 5 physical first exit in a mixed diagnostic
     source_hi: vec4<f32>, // w: signed travel low word
     source_lo: vec4<f32>, // w: nonnegative travel radius
     source_radius: vec4<f32>,
@@ -31,10 +34,10 @@ struct GlassHandoff {
     count_limit: u32,
     overflow: atomic<u32>,
     inventory_limit: u32, // 0 selects the old nominal-only control
-    pending: array<ParkedGlass,2>,
-    answers: array<GlassAnswer,2>,
-    carry_radius: array<vec4<f32>,2>, // survives clearing the bounce reply
-    support_source: array<vec4<u32>,2>, // exact slot, medium bits, sample, previous epoch
+    pending: array<ParkedGlass,GLASS_SLOT_CAP>,
+    answers: array<GlassAnswer,GLASS_SLOT_CAP>,
+    carry_radius: array<vec4<f32>,GLASS_SLOT_CAP>, // survives clearing the bounce reply
+    support_source: array<vec4<u32>,GLASS_SLOT_CAP>, // exact slot, medium bits, sample, previous epoch
 };
 @group(0) @binding(8) var<storage, read_write> glass_handoff: GlassHandoff;
 
@@ -156,7 +159,7 @@ fn glass_tree_reason(ray: Ray, nominal: u32, upper: f32, radius: vec3<f32>,
 }
 
 fn is_current_support_source(i: u32, ray: Ray) -> bool {
-    if i >= 2u || glass_handoff.epoch == 0u { return false; }
+    if i >= GLASS_SLOT_CAP || glass_handoff.epoch == 0u { return false; }
     let previous = glass_handoff.support_source[i];
     return previous.w > 0u && previous.w == glass_handoff.epoch - 1u &&
         previous.x == ray.state.y && previous.y == bitcast<u32>(ray.medium.w) &&
@@ -166,7 +169,7 @@ fn is_current_support_source(i: u32, ray: Ray) -> bool {
 fn glass_wait(i: u32, ray: Ray, hit: Hit) -> bool {
     if ray.medium.w <= 0.0 { return false; }
     var reason = 2u;
-    if i >= 2u { atomicOr(&glass_handoff.overflow,1u); return true; }
+    if i >= GLASS_SLOT_CAP { atomicOr(&glass_handoff.overflow,1u); return true; }
     let bound = glass_handoff.inventory_limit;
     let use_tree = (bound & INVENTORY_TREE) != 0u;
     let budget = bound & ~INVENTORY_TREE;
@@ -177,7 +180,7 @@ fn glass_wait(i: u32, ray: Ray, hit: Hit) -> bool {
     }
     let after_support = is_current_support_source(i,ray);
     if after_support { reason = 8u; } // prove the next positive event despite nominal classification
-    if !after_support && hit.error == 0u && hit.index < arrayLength(&triangles) {
+    if !GLASS_CERTIFY_ALL && !after_support && hit.error == 0u && hit.index < arrayLength(&triangles) {
         let t = triangles[hit.index];
         if t.a.w == ray.medium.w && t.glass.w > 0.0 && t.brush.x > 0.0 {
             let proof = inside_candidate_proof(t,ray,glass_handoff.carry_radius[i].xyz);
@@ -201,9 +204,9 @@ fn glass_wait(i: u32, ray: Ray, hit: Hit) -> bool {
             }
         }
     }
-    // This fixture is deliberately bounded to two slots. Let submission fail
+    // The qualification preset sets a static slot bound. Let submission fail
     // on an invalid capacity rather than allowing a deferred path to shade.
-    if i >= min(glass_handoff.count_limit,2u) {
+    if i >= min(glass_handoff.count_limit,GLASS_SLOT_CAP) {
         atomicOr(&glass_handoff.overflow,1u);
         return true;
     }
@@ -225,7 +228,7 @@ fn glass_split_normalized(hi: vec3<f32>, lo: vec3<f32>, r: vec3<f32>) -> bool {
 }
 
 fn deferred_exit_ready(i: u32, primitive: u32) -> bool {
-    if i >= min(glass_handoff.count_limit,2u) { return false; }
+    if i >= min(glass_handoff.count_limit,GLASS_SLOT_CAP) { return false; }
     return glass_handoff.pending[i].state == 2u &&
            glass_handoff.answers[i].primitive == primitive;
 }
@@ -234,7 +237,7 @@ fn deferred_owned_attenuation(i: u32, primitive: u32, sigma: vec3<f32>, incoming
                              normal: vec3<f32>) -> vec3<f32> {
     if !deferred_exit_ready(i,primitive) { return normal; }
     let answer = glass_handoff.answers[i];
-    if answer.proved == 4u {
+    if answer.proved == 4u || answer.proved == 5u {
         return incoming * homogeneous_attenuation(sigma,answer.hit_hi.w);
     }
     // Existing ordinary glass diagnostic uses the signed correction to its
@@ -243,14 +246,14 @@ fn deferred_owned_attenuation(i: u32, primitive: u32, sigma: vec3<f32>, incoming
 }
 
 fn deferred_exit_anchor(i: u32, primitive: u32, normal: ShellPoint) -> ShellPoint {
-    if i >= 2u { return normal; }
+    if i >= GLASS_SLOT_CAP { return normal; }
     if !deferred_exit_ready(i,primitive) {
         glass_handoff.carry_radius[i] = vec4(0.0);
         return normal;
     }
     let a = glass_handoff.answers[i];
     glass_handoff.carry_radius[i] = a.hit_radius;
-    if a.proved == 4u {
+    if a.proved == 4u || a.proved == 5u {
         glass_handoff.support_source[i] = vec4(0u);
         glass_handoff.pending[i].state = 0u;
     }
@@ -291,7 +294,8 @@ fn glass_geometry_agrees(a: GlassAnswer, direction: vec3<f32>, source: Triangle,
 fn valid_glass_answer(i: u32) -> bool {
     let parked = glass_handoff.pending[i];
     let answer = glass_handoff.answers[i];
-    if parked.state != 1u || (answer.proved < 1u || answer.proved > 4u) ||
+    let physical_first_exit = GLASS_CERTIFY_ALL && answer.proved == 5u;
+    if parked.state != 1u || answer.proved < 1u || (answer.proved > 4u && !physical_first_exit) ||
        answer.epoch != parked.epoch || parked.epoch != glass_handoff.epoch ||
        answer.sample != parked.sample || answer.sample != camera.dims.w ||
        answer.pixel != parked.pixel || answer.pixel != full_film_index(full_film_xy(i)) ||
@@ -313,7 +317,7 @@ fn valid_glass_answer(i: u32) -> bool {
        !(ray.medium.w > 0.0) || ray.state.w != 0u { return false; }
     let t = triangles[answer.primitive];
     let facing = dot(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz),ray.d.xyz);
-    if answer.proved == 1u || answer.proved == 4u {
+    if answer.proved == 1u || answer.proved == 4u || physical_first_exit {
         if t.glass.w <= 0.0 || t.brush.x <= 0.0 || t.a.w != ray.medium.w || facing <= 0.0 {
             return false;
         }
@@ -350,7 +354,7 @@ fn resume_glass() {
     if atomicLoad(&glass_handoff.overflow) != 0u { return; }
     // All or nothing: accepting only a prefix must not mutate any Ray.
     for (var i = 0u; i < glass_handoff.count_limit; i++) {
-        if i >= 2u { return; }
+        if i >= GLASS_SLOT_CAP { return; }
         if glass_handoff.pending[i].state == 1u && !valid_glass_answer(i) { return; }
     }
     for (var i = 0u; i < glass_handoff.count_limit; i++) {
@@ -368,10 +372,9 @@ fn resume_glass() {
 
 
 fn deferred_support(i: u32, ray: Ray) -> bool {
-    if !deferred_exit_ready(i,ray.state.y) || glass_handoff.answers[i].proved < 2u {
-        return false;
-    }
+    if !deferred_exit_ready(i,ray.state.y) { return false; }
     let a = glass_handoff.answers[i];
+    if a.proved != 2u && a.proved != 3u { return false; }
     var stopped = ray;
     stopped.weight = vec4(ray.weight.xyz * homogeneous_attenuation(ray.medium.xyz,a.hit_hi.w),ray.weight.w);
     glass_handoff.pending[i].state = 0u;

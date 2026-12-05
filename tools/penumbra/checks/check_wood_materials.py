@@ -1,10 +1,12 @@
 """Portable CPU contract checks for the wood material import preparer."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from PIL import Image, PngImagePlugin
 
@@ -43,6 +45,42 @@ class WoodTest(unittest.TestCase):
     def apply(self):
         self.manifest.write_text(json.dumps(self.plan))
         return w.prepare(self.root, self.manifest, self.inventory, self.out)
+
+    def test_staged_map_refuses_symlink_and_fifo_without_output(self):
+        item = self.plan["cuts"]["end"]["maps"]["normal_opengl"]
+        path = self.root / item["file"]
+        real = path.with_suffix(".original.png")
+        path.rename(real)
+        path.symlink_to(real)
+        with self.assertRaisesRegex(ValueError, "bounded regular file"):
+            self.apply()
+        self.assertFalse(self.out.exists())
+        path.unlink()
+        os.mkfifo(path)
+        with self.assertRaisesRegex(ValueError, "bounded regular file"):
+            self.apply()
+        self.assertFalse(self.out.exists())
+
+    def test_snapshot_detects_same_size_in_place_change(self):
+        path = self.root / "changing.bin"
+        path.write_bytes(b"old")
+        actual_fstat = os.fstat
+        calls = 0
+
+        def changed_before_second_stat(fd):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                path.write_bytes(b"new")
+                # Deliberately keep size equal, but make the timestamp
+                # difference deterministic even on coarse filesystems.
+                info = actual_fstat(fd)
+                os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 10**9))
+            return actual_fstat(fd)
+
+        with patch.object(w.os, "fstat", changed_before_second_stat):
+            with self.assertRaisesRegex(ValueError, "changed while preparing"):
+                w.read_bounded(path, 3)
 
     def test_exact_pins_right_handed_frames_and_independent_maps(self):
         receipt = self.apply()

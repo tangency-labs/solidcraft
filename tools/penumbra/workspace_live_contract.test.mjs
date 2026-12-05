@@ -148,11 +148,12 @@ test('native status validates exact job triple, scene generation and frame execu
   const w=new LiveWorkspace({idleMs:0});
   w.open(0,proposal(23));
   const a=w.advance(0), job={session:4,serial:8,generation:23};
-  const s=(phase, p=2, frame={job:{...job},scene_generation:23,executor:'penumbra'})=>({
-    job:{...job},scene_generation:23,progress:{phase},preview:{samples_per_pixel:p,frame_sequence:1,frame}
+  const s=(phase, p=3, executor='penumbra')=>({
+    ...nativeStatus(job,23,phase,48),preview:{samples_per_pixel:p,frame_sequence:1,
+      frame:{...nativeStatus(job,23,'completed',48).frame,executor}}
   });
   assert(w.startNative(a.key,s('queued')));
-  assert(!w.statusNative(a.key,s('running',2,{job,scene_generation:23,executor:'legacy'}),'wrong'));
+  assert(!w.statusNative(a.key,s('running',3,'legacy'),'wrong'));
   assert(w.statusNative(a.key,s('running'),'film'));
   assert(!w.statusNative(a.key,s('running',3),'replay'));
   edit(w,1,24,['camera']);
@@ -342,4 +343,69 @@ test('same as before document generation does not rescue a queued Final whose ca
   assert(v.requestFinal(0,finalIntent(23,{camera:[1]})));
   edit(v,0,23,['presentation']);
   assert.equal(v.advance(0).action,'startFinal');
+});
+
+function nativeStatus(job,generation,phase,samples) {
+  const size={width:64,height:48};
+  const frame={job:{...job},scene_generation:generation,backend:'builtin',executor:'penumbra',...size};
+  return {job:{...job},scene_generation:generation,progress:{phase},request:size,options:{samples},
+    resolved:{executor:'penumbra',backend:'builtin',format:'png',profile:{mode:'preview',operation:'image'},...size},
+    frame:phase==='completed'?frame:null};
+}
+
+test('1–3 SPP Quick can wait without a checkpoint and publish its completed picture only once',()=>{
+  for (const target of [1,2,3]) {
+    const w=new LiveWorkspace({idleMs:0});
+    w.open(0,proposal(23));
+    const a=w.advance(0), job={session:3,serial:8,generation:0};
+    const s=phase=>nativeStatus(job,23,phase,target);
+    assert(w.startNative(a.key,s('queued')));
+    assert(!w.statusNative(a.key,{...s('running'),preview_unavailable_reason:'low samples'},null));
+    assert(w.statusNative(a.key,s('completed'),'finished pixels'));
+    assert.equal(w.presentationFrame().sample,target);
+    assert.equal(w.presentationFrame().complete,true);
+    assert(!w.statusNative(a.key,s('completed'),'duplicate'));
+    assert.equal(w.presentationFrame().film,'finished pixels');
+    assert(!w.preparationReady);
+    assert(w.workReleased(a.key,job,true));
+  }
+});
+
+test('completed pixels can arrive after terminal metadata; stale or mismatched completion cannot publish',()=>{
+  for (const tamper of [
+    (s)=>{s.frame.width++;},
+    (s)=>{s.frame.executor='gpu-path';},
+    (s)=>{s.request.width++;},
+    (s)=>{s.options.samples++;},
+    (s)=>{s.resolved.profile.mode='final';},
+    ()=>{},
+  ]) {
+    const w=new LiveWorkspace({idleMs:0});
+    w.open(0,proposal(23));
+    const a=w.advance(0), job={session:3,serial:8,generation:0};
+    const s=nativeStatus(job,23,'completed',12);
+    assert(w.startNative(a.key,s));
+    assert(!w.statusNative(a.key,s,null));
+    const wrong=structuredClone(s);
+    tamper(wrong);
+    if (JSON.stringify(wrong)===JSON.stringify(s)) edit(w,1,24,['camera']);
+    assert(!w.statusNative(a.key,wrong,'wrong'));
+    if (JSON.stringify(wrong)!==JSON.stringify(s)) {
+      assert(w.statusNative(a.key,s,'correct pixels'));
+      assert.equal(w.presentationFrame().sample,12);
+    } else assert.equal(w.presentationFrame(),null);
+  }
+});
+
+test('completed Quick chooses final-color pixels, never a residual checkpoint in the terminal receipt',()=>{
+  const w=new LiveWorkspace({idleMs:0});
+  w.open(0,proposal(23));
+  const a=w.advance(0), job={session:3,serial:8,generation:0};
+  const s=phase=>nativeStatus(job,23,phase,48);
+  const preview={frame_sequence:1,samples_per_pixel:3,frame:s('completed').frame};
+  assert(w.startNative(a.key,s('queued')));
+  assert(w.statusNative(a.key,{...s('running'),preview},'provisional'));
+  assert(!w.statusNative(a.key,{...s('completed'),frame:null,preview},'residual'));
+  assert(w.statusNative(a.key,{...s('completed'),preview},'complete'));
+  assert.equal(w.presentationFrame().sample,48);
 });

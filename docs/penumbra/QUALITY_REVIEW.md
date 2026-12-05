@@ -909,3 +909,25 @@ The intentionally aliased negative control is not a production failure.
 Focused automated suites: 86 Node, 282 boundary (one skipped), 46 Opus
 (one skipped), 80 quality, nine JPEG, ten HDRI, nine wood, nine finite-light
 and five checked-budget tests.
+
+## December 5, 19:34 UTC: ten-priority integration check
+
+| Priority | Verified or improved | Still open |
+| --- | --- | --- |
+| 1. Mixed optical handoff | The bounded Sobol diagnostic keeps the original GPU paths resident across a host exact check, binds replies to full-film pixel, sample ordinal, epoch, source and medium, and accepts the mixed batch atomically. Stale epoch, wrong pixel and missing physical distance independently reject the entire batch before second shading. | Use the same ownership boundary in the ordinary executor, test allocation/overflow profiles, and qualify actual saved scene inputs. The qualification preset is capped at 128 slots. |
+| 2. Second event | On the actual toroid/support geometry, native second shading produced 30 exits to air, 11 reflections inside glass and four controlled support reflections. Directions, throughput, exact anchors, medium and one-use queue entries agree with independent proofs on Radeon and software Vulkan, in both packing orders. | The mirror uses declared diagnostic optical constants, not the authored material. Continue from the second event with production materials, lighting and exact hit ownership. No image was produced. |
+| 3. Saved camera | Mapped the producer seams and tested a receipt tying together layout, film address, actual dispatched ordinal and authored aperture/Sobol. Supersampled logical crop addresses are independently checked. | Capture an actual saved Opus native frame and scene receipt; no diagnostic camera or camera copied onto a reduced pair counts as complete original-scene admission. |
+| 4. Finite lights | Soft visibility penalties improve the two-case worst-case regret over hard suppression, but still worsen a wrong hint. The exact support floor and mean remain intact. | Real timed convergence with occlusion changes; do not enable suppression by default. |
+| 5. Raw 8K output | Used the real native EXR writer to generate an 8K header, row table and first scanline on disk. Cancellation before and after the last row is covered by the staging/transaction witness; a completed small EXR preserves FLOAT32 and does not overwrite the destination. | A fully rendered dense 8K frame through production publication, with memory, disk and cancellation measured. The test did not render or write a complete 8K image. |
+| 6. Temporal denoise | A new moving-reflection fixture catches stale RGB on partially covered pixels where alpha stays fixed. The same candidate would pass the earlier opaque motion and disocclusion metrics. | Native animated sample/reference capture, independent seed and real glints/coverage before changing defaults. |
+| 7. PBR, HDRI and aging | Wood source snapshots are read once through the validated descriptor; symlink, FIFO and in-read mutation refuse. Previously generated maps reproduce exactly. | Mapped/aged clearcoat, glossy HDRI MIS and saved desktop end-to-end proofs remain separate gaps. |
+| 8. Workspace and migration | The headless workspace displays a valid completed Quick frame even when 1–3 spp produced no intermediate checkpoints. Exact completed pixels can arrive after terminal metadata; stale and cancelled frames remain excluded. | Correct the native UI's provisional-unavailable ordering and verify interactive handoff and cold fallback; no default switch. |
+| 9. Animation and Opus V | Re-ran the staged animation, capture and frozen frame/clip receipt contracts. | Connect native authoring/scratch in the desktop, then qualify a moving camera, lights and joints on a short segment before the final minute. |
+| 10. Review graph and release | Recorded this tranche in the umbrella without changing the stack or queue, or requesting new external reviews. | Resolve verified existing review findings, run merge-candidate CI, publish a true optical still and qualify migration separately. |
+
+Native second shading: 45 distinct qualified inside paths across two Sobol
+ordinals, 180 positive second-event checks across adapters and pack orders,
+and 12 invalid-batch controls. Verification suites: 89 Node, 288 boundary
+(one skipped), 46 Opus (one skipped), 81 quality, nine JPEG, ten HDRI, 11 wood,
+ten light, five budget and five raw-scanline checks. Fitted cameras and the
+isolated retained geometry are diagnostics, not the original Opus image.

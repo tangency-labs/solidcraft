@@ -79,6 +79,8 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
     edge_sums = [0.0, 0.0]
     faint_edge_n = reference_faint_edge_n = 0
     faint_edge_sums = [0.0, 0.0]
+    fractional_motion_n = reference_fractional_motion_n = 0
+    fractional_motion_sums = [0.0, 0.0]
     motion_sums = [0.0, 0.0]
     subtle_sums = [0.0, 0.0]
     motion = []
@@ -117,18 +119,30 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
             previous_alpha_error + current_alpha_error <= alpha_step * .5
         )
         faint_edge_n += int(changing_faint_edge.sum())
+        # Specular highlights can move along a subpixel surface without
+        # changing its alpha. Test premultiplied RGB deltas on that surface.
+        reference_fractional_motion = (
+            (a > 0) & (b > 0) & ((a < 1) | (b < 1)) &
+            (alpha_step < .05) & (norm2 >= motion_floor**2)
+        )
+        fractional_motion = reference_fractional_motion & (
+            previous_alpha_error + current_alpha_error <= .025
+        )
+        reference_fractional_motion_n += int(reference_fractional_motion.sum())
+        fractional_motion_n += int(fractional_motion.sum())
         static_n += int(still.sum())
         edge_n += int(changing_edge.sum())
         for i in range(2):
             diff = delta[i] - dr
             static_error, edge_error = diff[still], diff[changing_edge]
             motion_error, subtle_error = diff[active], diff[subtle]
-            faint_error = diff[changing_faint_edge]
+            faint_error, fractional_error = diff[changing_faint_edge], diff[fractional_motion]
             sums[i] += float(np.sum(static_error * static_error))
             edge_sums[i] += float(np.sum(edge_error * edge_error))
             motion_sums[i] += float(np.sum(motion_error * motion_error))
             subtle_sums[i] += float(np.sum(subtle_error * subtle_error))
             faint_edge_sums[i] += float(np.sum(faint_error * faint_error))
+            fractional_motion_sums[i] += float(np.sum(fractional_error * fractional_error))
         d = delta[1][active]
         ref_change, strength2 = dr[active], norm2[active]
         projection = np.einsum("...i,...i->...", d, ref_change) / strength2
@@ -148,6 +162,12 @@ def transition(previous, current, static_floor, motion_floor, skip=128):
         "raw_motion_rmse": (motion_sums[0] / (3 * len(values)))**.5 if len(values) else None,
         "candidate_motion_rmse": (motion_sums[1] / (3 * len(values)))**.5 if len(values) else None,
         "coverage_edge_pixels": edge_n,
+        "fractional_motion_pixels": fractional_motion_n,
+        "reference_fractional_motion_pixels": reference_fractional_motion_n,
+        "raw_fractional_motion_rmse": (fractional_motion_sums[0] / (3 * fractional_motion_n))**.5
+        if fractional_motion_n else None,
+        "candidate_fractional_motion_rmse": (fractional_motion_sums[1] / (3 * fractional_motion_n))**.5
+        if fractional_motion_n else None,
         "faint_coverage_edge_pixels": faint_edge_n,
         "reference_faint_coverage_edge_pixels": reference_faint_edge_n,
         "raw_faint_coverage_edge_rmse": (faint_edge_sums[0] / (3 * faint_edge_n))**.5 if faint_edge_n else None,
@@ -318,6 +338,12 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16, *, provenanc
                 m["candidate_faint_coverage_edge_rmse"] <= .002 + m["raw_faint_coverage_edge_rmse"]
                 if m["reference_faint_coverage_edge_pixels"] >= minimum else None
             )
+            m["fractional_motion_pass"] = (
+                m["fractional_motion_pixels"] >= minimum and
+                m["fractional_motion_pixels"] * 20 >= 19 * m["reference_fractional_motion_pixels"] and
+                m["candidate_fractional_motion_rmse"] <= .002 + m["raw_fractional_motion_rmse"]
+                if m["reference_fractional_motion_pixels"] >= minimum else None
+            )
             witnessed_motion |= m["motion_pass"] is True
             history.append(m)
         previous = current
@@ -325,7 +351,7 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16, *, provenanc
             and all(m["static_pass"] and
                 m["motion_pass"] is not False and m["subtle_motion_pass"] is not False and
                 m["coverage_edge_pass"] is not False and m["faint_coverage_edge_pass"] is not False
-                for m in history),
+                and m["fractional_motion_pass"] is not False for m in history),
             "motion_observed": witnessed_motion, "declared_camera_cuts": sorted(cuts),
             "capture_provenance": (
                 "pinned_producer_declarations" if provenance_sha256 is not None else

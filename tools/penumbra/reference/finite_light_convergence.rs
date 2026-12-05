@@ -92,7 +92,18 @@ fn matched(source: [&LightTickets; 2], emitters: &[Emitter], truth: f64) -> [Sum
 /// retains its independent uniform floor. Keep the actual contribution and
 /// inverse selection probability tied to the source drawn, not the hint.
 fn visibility_hinted(proxy: &[f32], probes: &[[Option<bool>; 5]]) -> Option<LightTickets> {
-    if proxy.len() != probes.len() || proxy.iter().any(|w| !w.is_finite() || *w < 0.0) {
+    visibility_hinted_with_retention(proxy, probes, 0.0)
+}
+
+fn visibility_hinted_with_retention(
+    proxy: &[f32],
+    probes: &[[Option<bool>; 5]],
+    blocked_power_retention: f32,
+) -> Option<LightTickets> {
+    if proxy.len() != probes.len()
+        || !(0.0..=1.0).contains(&blocked_power_retention)
+        || proxy.iter().any(|w| !w.is_finite() || *w < 0.0)
+    {
         return None;
     }
     let hinted = proxy
@@ -100,7 +111,7 @@ fn visibility_hinted(proxy: &[f32], probes: &[[Option<bool>; 5]]) -> Option<Ligh
         .zip(probes)
         .map(|(&w, signal)| {
             if signal.iter().all(|&is_blocked| is_blocked == Some(true)) {
-                0.0
+                blocked_power_retention * w
             } else {
                 w
             }
@@ -175,6 +186,96 @@ mod tests {
                 assert!(rmse[1] > 4.0 * rmse[0]);
             }
         }
+    }
+
+    #[test]
+    fn soft_visibility_penalties_improve_two_case_minimax_regret() {
+        let proxy = [64.0, 4.0, 0.35, 0.01, 1.0];
+        let unknown = [None; 5];
+        let blocked = [Some(true); 5];
+        let signals = [blocked, blocked, unknown, unknown, unknown];
+        // Freeze the candidate grid prior to evaluation. Bounds are ratios
+        // of RMSE, not absolute differences across unlike fixtures.
+        let retentions = [1.0, 0.75, 0.5, 0.25, 0.125, 0.0625, 0.0];
+        let baseline = LightTickets::from_binary_proxies(&proxy).unwrap();
+        assert!(visibility_hinted_with_retention(&proxy, &signals, f32::NAN).is_none());
+        assert!(visibility_hinted_with_retention(&proxy, &signals, 1.01).is_none());
+        let trials =
+            retentions.map(|r| visibility_hinted_with_retention(&proxy, &signals, r).unwrap());
+        for i in 0..proxy.len() {
+            assert_eq!(trials[0].mass(i), baseline.mass(i));
+            for table in &trials {
+                assert!(table.mass(i).unwrap() >= TICKETS / (8 * proxy.len() as u32));
+            }
+        }
+
+        let conditions = [
+            [[0.0, 0.0], [0.0, 0.0], [0.0, 0.8], [0.01, 0.01], [0.6, 1.1]],
+            [
+                [12.0, 20.0],
+                [1.0, 1.0],
+                [0.02, 0.1],
+                [0.001, 0.001],
+                [0.15, 0.35],
+            ],
+        ];
+        let mut analytic_rmse = [[0.0_f64; 2]; 7];
+        let mut empirical_rmse = [[0.0_f64; 2]; 7];
+        for (case, contributions) in conditions.into_iter().enumerate() {
+            let emitters = contributions.map(|conditional| Emitter { conditional });
+            let expected = contributions
+                .into_iter()
+                .map(|[a, b]| (a + b) * 0.5)
+                .sum::<f64>();
+            for (trial, table) in trials.iter().enumerate() {
+                let (mean, variance) = analytic(table, &emitters);
+                assert!((mean - expected).abs() <= expected * f64::from(f32::EPSILON));
+                analytic_rmse[trial][case] = (variance / 256.0).sqrt();
+                // Each trial sees the same transport streams and conditional
+                // draws as the baseline and every other candidate.
+                empirical_rmse[trial][case] =
+                    matched([&baseline, table], &emitters, expected)[2].rmse[1];
+                assert!(
+                    (empirical_rmse[trial][case] / analytic_rmse[trial][case] - 1.0).abs() < 0.075
+                );
+            }
+        }
+        let worst_regret = |matrix: [[f64; 2]; 7]| {
+            let optimum = std::array::from_fn::<_, 2, _>(|case| {
+                matrix
+                    .iter()
+                    .map(|row| row[case])
+                    .fold(f64::INFINITY, f64::min)
+            });
+            matrix.map(|row| (row[0] / optimum[0]).max(row[1] / optimum[1]))
+        };
+        let exact_regret = worst_regret(analytic_rmse);
+        let sample_regret = worst_regret(empirical_rmse);
+        for (trial, r) in retentions.into_iter().enumerate() {
+            println!(
+                "visibility_soft,{r},{:.6},{:.6},{:.6},{:.6}",
+                empirical_rmse[trial][0],
+                empirical_rmse[trial][1],
+                exact_regret[trial],
+                sample_regret[trial]
+            );
+        }
+        let winner = |regrets: [f64; 7]| {
+            (0..regrets.len())
+                .min_by(|&a, &b| regrets[a].total_cmp(&regrets[b]))
+                .unwrap()
+        };
+        let best = winner(exact_regret);
+        assert_eq!(best, winner(sample_regret));
+        assert!(best > 0 && best < 6);
+        assert!(sample_regret[best] < 0.8 * sample_regret[0].min(sample_regret[6]));
+        // A good two-case minimax does not establish a default: no
+        // nonzero penalty beat unchanged sampling for the false hint.
+        assert!(
+            empirical_rmse[1..]
+                .iter()
+                .all(|row| row[1] > empirical_rmse[0][1])
+        );
     }
 
     #[test]

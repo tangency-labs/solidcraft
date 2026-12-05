@@ -1,4 +1,4 @@
-import {nativeId,sameJob} from './workspace_live_contract.mjs';
+import {nativeId,sameJob} from './workspace_job_identity.mjs';
 
 // Penumbra standard native host only: sparse_preview_passes in wavefront/mod.rs.
 // "complete" means completed Quick picture, not an exportable Final request.

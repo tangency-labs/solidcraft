@@ -46,7 +46,9 @@ fn main() -> Result<()> {
     let camera_leg = run_mode.as_deref() == Some("--retained-camera-return");
     let return_leg = camera_leg || run_mode.as_deref() == Some("--retained-support-return");
     let retained = return_leg || retained_absorber || run_mode.as_deref() == Some("--retained-glass-shade");
-    let grid_hop = run_mode.as_deref() == Some("--camera-hop");
+    const GRID_SLOTS: usize = 128;
+    let grid_owned = run_mode.as_deref() == Some("--camera-owned");
+    let grid_hop = grid_owned || run_mode.as_deref() == Some("--camera-hop");
     let grid_bounce = grid_hop || run_mode.as_deref() == Some("--camera-bounce");
     let grid = grid_bounce || run_mode.as_deref() == Some("--camera-grid");
     let glass = grid || retained || run_mode.as_deref() == Some("--glass");
@@ -57,7 +59,7 @@ fn main() -> Result<()> {
     let pixels = if grid {
         let [fw, fh, x, y] = [7344, 7348, 7352, 7356].map(|i| word(&camera_bytes, i));
         let n = width.checked_mul(height).ok_or("camera tile exceeds pixel address space")?;
-        if !(1..=4096).contains(&n) || !(1..=65536).contains(&fw) || !(1..=65536).contains(&fh)
+        if !(1..=if grid_owned { GRID_SLOTS as u32 } else {4096}).contains(&n) || !(1..=65536).contains(&fw) || !(1..=65536).contains(&fh)
             || fw.checked_mul(fh).is_none() || x.checked_add(width).is_none_or(|v| v > fw)
             || y.checked_add(height).is_none_or(|v| v > fh)
             || !matches!(word(&camera_bytes, 28), 0 | 0x3f800000) || word(&camera_bytes, 92) != 0
@@ -116,7 +118,7 @@ fn main() -> Result<()> {
         .ok_or("missing aging mask boundary")?
         .0;
     // Keep the parked Ray in its original GPU buffer throughout the CPU round-trip.
-    let (source, fixture) = if grid {
+    let (source, mut fixture) = if grid && !grid_owned {
         // Use the ordinary production kernels, without a two-slot proof
         // overlay. The grid stops before a possible inside-medium hit.
         (base.to_owned(), include_str!("deferred_wavefront_fixture.wgsl").to_owned())
@@ -155,6 +157,17 @@ fn main() -> Result<()> {
             include_str!("deferred_wavefront_fixture.wgsl").to_owned(),
         )
     };
+    if grid_owned {
+        // Qualification-only specialization of the shared proof fixture.
+        // The legacy two-slot fixture and production source keep their own gates.
+        let slots = "const GLASS_SLOT_CAP: u32 = 2u;";
+        let certify = "const GLASS_CERTIFY_ALL: bool = false;";
+        assert_eq!(fixture.matches(slots).count(), 1);
+        assert_eq!(fixture.matches(certify).count(), 1);
+        fixture = fixture
+            .replace(slots, &format!("const GLASS_SLOT_CAP: u32 = {GRID_SLOTS}u;"))
+            .replace(certify, "const GLASS_CERTIFY_ALL: bool = true;");
+    }
     let source = [
         source.as_str(),
         include_str!("../../../crates/gpu/src/wavefront/closed_carrier_forward.wgsl"),
@@ -211,7 +224,7 @@ fn main() -> Result<()> {
     let [primary, intersect, resume, shade, shadow, sum] = [
         "primary",
         "intersect",
-        if glass && !grid {
+        if glass && (!grid || grid_owned) {
             "resume_glass"
         } else {
             "resume_fixture"
@@ -231,7 +244,7 @@ fn main() -> Result<()> {
             usage,
         })
     };
-    let mut ctl = vec![0; if glass { 400 } else { 48 }];
+    let mut ctl = vec![0; if grid_owned { 16+192*GRID_SLOTS } else if glass { 400 } else { 48 }];
     ctl[..8].copy_from_slice(&flags);
     let camera = create(&camera_bytes, B::UNIFORM);
     let triangles = create(&geometry, B::STORAGE);
@@ -308,6 +321,56 @@ fn main() -> Result<()> {
                 return Err("native camera continuation queue overflow".into());
             }
             output.write_all(&next[..4*(1+n)])?;
+            if grid_owned {
+                let shaded=readback(&device,&queue,&paths,size)?;
+                let mut inside=vec![0; incoming.len()];
+                let mut count=0usize;
+                let mut included=vec![false;pixels as usize];
+                for j in 0..n {
+                    let i=word(&next,4*(j+1)) as usize;
+                    if i>=pixels as usize || included[i] {return Err("invalid outgoing slot".into());}
+                    // Preserve native identities; only inside paths take
+                    // part in this exact second-boundary qualification.
+                    included[i]=true;
+                    if word(&shaded,176*i+172)!=0 {
+                        count+=1;
+                        inside[4*count..4*(count+1)].copy_from_slice(&(i as u32).to_le_bytes());
+                    }
+                }
+                for (i,present) in included.iter_mut().enumerate() {
+                    *present &= word(&shaded,176*i+172)!=0;
+                }
+                inside[..4].copy_from_slice(&(count as u32).to_le_bytes());
+                queue.write_buffer(&q1,0,&inside);
+                queue.write_buffer(&q0,0,&[0;4]);
+                queue.write_buffer(&deferred,0,&719u32.to_le_bytes());
+                queue.write_buffer(&deferred,4,&pixels.to_le_bytes());
+                dispatch(&odd,&[&intersect]);
+                let pending_size=(16+32*GRID_SLOTS) as u64;
+                let parked=readback(&device,&queue,&deferred,pending_size)?;
+                output.write_all(&parked)?;
+                output.flush()?;
+                if word(&parked,8)!=0 ||
+                    included.iter().enumerate().any(|(i,yes)| word(&parked,16+32*i)!=u32::from(*yes)) {
+                    return Err("untracked inside-glass slot".into());
+                }
+                let mut answers=vec![0;128*GRID_SLOTS];
+                input.read_exact(&mut answers)?;
+                queue.write_buffer(&deferred,pending_size,&answers);
+                dispatch(&odd,&[&resume]);
+                let claimed=readback(&device,&queue,&deferred,pending_size)?;
+                output.write_all(&claimed)?;
+                output.write_all(&readback(&device,&queue,&paths,size)?)?;
+                let ready=included.iter().enumerate().all(|(i,yes)| word(&claimed,16+32*i)==2*u32::from(*yes));
+                if !ready { return Ok(()); }
+                dispatch(&odd,&[&shade]);
+                output.write_all(&readback(&device,&queue,&paths,size)?)?;
+                let outgoing=readback(&device,&queue,&q0,incoming.len() as u64)?;
+                let count=word(&outgoing,0) as usize;
+                if count>pixels as usize {return Err("invalid second continuation queue".into());}
+                output.write_all(&outgoing[..4*(1+count)])?;
+                return Ok(());
+            }
             if grid_hop {
                 // Capture only the nominal next hit. No second shade may
                 // run before an inside-medium event is independently proved.

@@ -1,15 +1,15 @@
 // Headless ownership and back-pressure contract. Host actions are data; no
 // unimplemented desktop or renderer RPC is invoked by this reference.
+import {nativeId,sameJob} from './workspace_job_identity.mjs';
+import {penumbraCheckpoint} from './workspace_checkpoint_gate.mjs';
+export {nativeId,sameJob} from './workspace_job_identity.mjs';
 const TRANSPORT = new Set(['document', 'geometry', 'transforms', 'materials', 'camera', 'lights', 'environment']);
 const PRESERVES_SCENE = new Set(['width', 'height', 'samples', 'max_depth', 'supersampling', 'denoise']);
 const integer = n => Number.isSafeInteger(n) && n >= 0;
 const copy = v => structuredClone(v);
 const TERMINAL = new Set(['cancelled', 'completed', 'failed']);
 const PHASE = new Set(['queued', 'preparing', 'running', 'encoding', 'cancelling', ...TERMINAL]);
-export const nativeId = id => id && typeof id === 'object' &&
-  Object.keys(id).length === 3 && ['session','serial','generation'].every(k => integer(id[k]));
-export const sameJob = (a,b) => a===b || (nativeId(a) && nativeId(b) &&
-  a.session===b.session && a.serial===b.serial && a.generation===b.generation);
+
 
 
 export const EXECUTOR = 'penumbra';
@@ -153,7 +153,7 @@ export class LiveWorkspace {
     this.#pending = null;
     const key = Object.freeze({session:this.#session, revision:this.#revision,
       generation:p.generation, serial:++this.#serial});
-    this.#active = {key, sample:0, sequence:0};
+    this.#active = {key, sample:0};
     return {action:'startPreview', executor:EXECUTOR, key, mode:p.mode,
       shot:copy(p.shot), dirty:[...this.#dirty].sort()};
   }
@@ -231,26 +231,31 @@ export class LiveWorkspace {
     const phase=status.progress?.phase;
     this.#active.captureMismatch = discard || status.scene_generation !== key.generation || !PHASE.has(phase);
     if (phase === 'cancelling') this.#active.cancelling = true;
-    if (TERMINAL.has(phase)) this.#active.terminal = true;
+    if (TERMINAL.has(phase)) this.#active.terminal = phase;
+    this.#active.check = Object.freeze({job:copy(status.job),generation:key.generation,
+      width:status.request?.width,height:status.request?.height,samples:status.options?.samples});
     return true;
   }
 
   statusNative(key, status, film) {
     const a=this.#active;
+    const phase=status?.progress?.phase;
     if (!a || !this.#matches(key) || !nativeId(status?.job) ||
-        !sameJob(a.job,status.job) || a.terminal || !PHASE.has(status.progress?.phase)) return false;
+        !sameJob(a.job,status.job) || !PHASE.has(phase) ||
+        (a.terminal && !(a.terminal==='completed' && phase==='completed' && !a.complete))) return false;
     if (status.scene_generation !== key.generation) a.captureMismatch = true;
-    const preview = status.preview;
-    const frame = preview?.frame;
-    const phase = status.progress.phase;
     if (phase === 'cancelling') a.cancelling = true;
-    const ok = (phase === 'running' || phase === 'encoding' || phase === 'completed') &&
-      integer(preview?.frame_sequence) && preview.frame_sequence > a.sequence &&
-      frame?.scene_generation===key.generation && sameJob(frame.job,a.job) &&
-      frame.executor===EXECUTOR && this.#accept({key,job:status.job,sample:preview.samples_per_pixel,film});
-    if (ok) a.sequence = preview.frame_sequence;
-    // Publication is terminal before all native work may have been released.
-    if (TERMINAL.has(phase)) a.terminal = true;
+    const decision=a.check && penumbraCheckpoint(status,a.check,a.lastCheckpoint);
+    const complete=decision?.kind==='complete';
+    const ok=(complete || decision?.kind==='preview') &&
+      this.#accept({key,job:status.job,sample:decision.samples,film},complete);
+    if (ok) {
+      a.lastCheckpoint=decision;
+      a.complete=complete;
+    }
+    // A terminal receipt blocks cancellation, but completed pixels may be
+    // delivered a poll later. Failure/cancellation can never publish them.
+    if (TERMINAL.has(phase)) a.terminal = phase;
     return !!ok;
   }
 
@@ -265,13 +270,13 @@ export class LiveWorkspace {
     return !nativeId(frame?.job) && this.#accept(frame);
   }
 
-  #accept({key, job, sample, film}) {
+  #accept({key, job, sample, film}, complete=false) {
     const a = this.#active;
-    if (!this.#enabled || !this.#matches(key) || a.job === undefined || !sameJob(a.job,job) || a.cancelling || a.captureMismatch || a.terminal ||
+    if (!this.#enabled || !this.#matches(key) || a.job === undefined || !sameJob(a.job,job) || a.cancelling || a.captureMismatch || (a.terminal && !complete) ||
         key.session!==this.#session || key.revision!==this.#revision ||
         !integer(sample) || sample <= a.sample || film == null) return false;
     a.sample = sample;
-    this.#display = {film, sample, key:a.key};
+    this.#display = {film, sample, key:a.key,...(complete ? {complete:true} : {})};
     this.#dirty.clear();
     return true;
   }

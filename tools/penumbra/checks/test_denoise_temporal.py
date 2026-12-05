@@ -71,6 +71,16 @@ class TemporalTests(unittest.TestCase):
                 filtered[3:9, edge] *= .875
                 if profile == "faint_ghost":
                     filtered[3:9, edge] += .2
+            if profile in ("fractional_specular", "fractional_specular_frozen"):
+                alpha[22:28, 4:44] = .42
+                ref[22:28, 4:44] *= .42
+                raw[22:28, 4:44] *= .42
+                filtered[22:28, 4:44] *= .42
+                color = np.array([.31, .12, .17], dtype=np.float32)
+                ref[22:28, x:x+8] += color
+                raw[22:28, x:x+8] += color
+                spot_x = 10 if profile.endswith("_frozen") else x
+                filtered[22:28, spot_x:spot_x+8] += color
             if profile == "constant_coverage_mismatch":
                 alpha[20:30, 20:40] = .5
                 ref[20:30, 20:40] *= .5
@@ -252,6 +262,21 @@ class TemporalTests(unittest.TestCase):
             self.assertGreater(x["candidate_faint_coverage_edge_rmse"], .19)
             self.assertLess(x["raw_faint_coverage_edge_rmse"], .06)
             self.assertFalse(x["faint_coverage_edge_pass"])
+
+    def test_frozen_reflection_on_stable_fractional_surface_is_rejected(self):
+        clean = gate(self.sequence("fractional_specular"))
+        self.assertTrue(clean["accepted"])
+        self.assertTrue(all(x["fractional_motion_pass"] for x in clean["transitions"]))
+        ghost = gate(self.sequence("fractional_specular_frozen"))
+        self.assertFalse(ghost["accepted"])
+        for x in ghost["transitions"]:
+            self.assertTrue(x["static_pass"] and x["motion_pass"])
+            self.assertIsNone(x["coverage_edge_pass"])
+            self.assertIsNone(x["faint_coverage_edge_pass"])
+            self.assertEqual(x["fractional_motion_pixels"], 36)
+            self.assertGreater(x["candidate_fractional_motion_rmse"], .20)
+            self.assertLess(x["raw_fractional_motion_rmse"], .03)
+            self.assertFalse(x["fractional_motion_pass"])
 
     def test_perpendicular_color_motion_is_rejected(self):
         r = gate(self.sequence("color"))

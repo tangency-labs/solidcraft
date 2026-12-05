@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -90,13 +92,23 @@ def digest(data):
 
 
 def read_bounded(p, limit):
-    st = p.lstat()
-    if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
-        raise ValueError(f"{p.name}: expected a bounded regular file")
-    with p.open("rb") as stream:
-        data = stream.read(limit + 1)
-    if len(data) != st.st_size:
-        raise ValueError(f"{p.name}: file changed while preparing")
+    # Open a basename once and validate the opened descriptor. An earlier
+    # pathname stat cannot protect a later open from replacement or a FIFO.
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"{p.name}: expected a bounded regular file") from exc
+        raise
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+            raise ValueError(f"{p.name}: expected a bounded regular file")
+        data = stream.read(before.st_size + 1)
+        after = os.fstat(stream.fileno())
+        if (len(data), after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+                before.st_size, before.st_size, before.st_mtime_ns, before.st_ctime_ns):
+            raise ValueError(f"{p.name}: file changed while preparing")
     return data
 
 
