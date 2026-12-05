@@ -1566,7 +1566,8 @@ pub struct ListedOrigin {
     pub occurrence: u64,
 }
 
-/// Joints joined to nothing grounded, which the solver places none of.
+/// Joints joined to nothing grounded, which the solver holds afloat: it keeps one of their parts
+/// where the design has it and places the rest, so driving them moves nothing.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FloatingChain {
     /// The chain's occurrences, by name.
@@ -3031,8 +3032,9 @@ pub struct RigidGroupResult {
 /// Move an occurrence's point to a place in the world by changing the values of the joints on its
 /// chain, from where they are to the nearest pose within their limits, through motion links and
 /// keeping closed loops closed as joint.drive does. With contact sets on, the joints stop where
-/// two parts of a set would pass into each other (`stopped_by_contact`). With `z` the
-/// occurrence's axis is turned to point that way too. Reaches as far as it can: the reply says how
+/// two parts of a set would pass into each other (`stopped_by_contact`), and those that leave both
+/// parts where they are go on toward the point. With `z` the occurrence's axis is turned to point
+/// that way too, and a contact stops every joint. Reaches as far as it can: the reply says how
 /// close it got and what stopped it.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = reach_required)]
@@ -3182,7 +3184,7 @@ pub struct ReachResult {
     /// The closed loop that stopped it (its chain alone gets closer); `null` when none.
     pub stopped_by_loop: Option<ReachLoopStop>,
     /// With contact sets on: the pair of a set that stopped it where they touch, as `joint.drive`
-    /// says; `null` when none.
+    /// says (joints that leave both where they are went on from there); `null` when none.
     pub stopped_by_contact: Option<ContactStop>,
     /// Why nothing can move. Left out when the reach worked.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -648,6 +648,7 @@ impl FileLoad {
             steps: None,
             importer_status: None,
             percent: false,
+            text: None,
             queued: true,
             cancelled: false,
             waiting: false,
@@ -656,6 +657,7 @@ impl FileLoad {
             steps: steps(r),
             importer_status: if r.cancelled() { None } else { importer_status(&r.progress) },
             percent: r.request.kind != Kind::UpdateLinks && work(r).is_some_and(|(stage, _, _)| crate::operations::bytes_stage(stage)),
+            text: open_text(r),
             queued: false,
             cancelled: r.cancelled(),
             waiting: r.ready.as_ref().is_some_and(Result::is_ok),
@@ -682,6 +684,8 @@ pub(crate) struct FileOperation {
     pub importer_status: Option<String>,
     /// The steps are bytes (the file being read).
     pub percent: bool,
+    /// The count over the bar, when it says more than the steps ([`open_text`]).
+    pub text: Option<String>,
     pub queued: bool,
     pub cancelled: bool,
     /// Done, and waiting to land ([`Land::Wait`]).
@@ -705,11 +709,26 @@ fn steps(r: &Running) -> Option<(usize, usize)> {
     // As the card reads them: in the web app a design opened a few features a frame counts them
     // itself ([`Running::features`], [`Running::work`]).
     let phase = r.phase.load(Ordering::Relaxed);
-    if let Some((_, d, t)) = work(r) {
-        return Some((d, t));
-    }
     let (done, total) = r.features();
-    (total > 0).then_some(if phase == 0 { (done, total) } else { (total, total) })
+    if phase != 0 {
+        return (total > 0).then_some((total, total));
+    }
+    // An export counts its own work. An open or an import counts its features and the share of
+    // the one it is on, so its bar only moves forward ([`crate::operations::overall_steps`]).
+    if r.request.kind.exports() {
+        return work(r).map(|(_, d, t)| (d, t)).or((total > 0).then_some((done, total)));
+    }
+    crate::operations::overall_steps((done, total), work(r))
+}
+
+/// The count an open or an import shows over its bar: the feature it rebuilds of how many and
+/// how far it is through the STEP file it reads ([`crate::operations::overall_text`]). Exports,
+/// Update Links and the steps after the rebuild say theirs as before.
+fn open_text(r: &Running) -> Option<String> {
+    if r.cancelled() || r.request.kind.exports() || r.request.kind == Kind::UpdateLinks || r.phase.load(Ordering::Relaxed) != 0 {
+        return None;
+    }
+    crate::operations::overall_text(r.features(), work(r))
 }
 
 impl SolveApp {
@@ -2107,9 +2126,7 @@ fn quiet(app: &SolveApp, r: &Running) -> bool {
         && app.control_job.is_none()
         && app.chat_jobs.job.is_none()
         && !app.agent.busy()
-        && app.docs.closing.is_none()
-        && app.docs.quitting.is_none()
-        && app.docs.batch.is_none()
+        && !app.docs.save_prompt_busy()
 }
 
 fn landing(app: &SolveApp, r: &Running) -> Land {
@@ -2126,7 +2143,7 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
     }
     // The tab list is being edited (a close prompt, a quit, Close Other/All Tabs): landing a
     // design behind would insert a slot and shift the indices those hold. Wait until it is over.
-    if app.docs.closing.is_some() || app.docs.quitting.is_some() || app.docs.batch.is_some() {
+    if app.docs.save_prompt_busy() {
         return Land::Wait;
     }
     let opens_own_tab = r.request.opens_own_tab();
@@ -2558,12 +2575,15 @@ fn load_steps(
     let percent = |d: usize, t: usize| Some(tr!("file_load.step_percent", percent = &(d * 100 / t.max(1)).to_string()));
     let (current, detail) = match (phase, work) {
         (1.., _) => (2, None),
-        (_, Some(("reading", d, t))) if cad => (0, percent(d, t)),
+        (_, Some(("reading", d, t))) if cad => {
+            (0, percent(d, t).map(|p| format!("{} / {} MB · {p}", crate::operations::mb(d), crate::operations::mb(t))))
+        }
         (_, Some((_, d, t))) if cad && d < t => (1, count("file_load.step_part", d, t)),
         (_, Some(_)) if cad => (2, None),
         _ if total == 0 => (0, None),
         _ if cad => (1, None),
-        _ => (1, count("file_load.step_feature", done, total)),
+        // With the STEP file a feature is reading, if any: `Feature 3 of 5 · 1.0 / 4.0 MB`.
+        _ => (1, crate::operations::overall_text((done, total), work).or_else(|| count("file_load.step_feature", done, total))),
     };
     (labels, current, detail)
 }
@@ -2710,6 +2730,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             // Always there, so the card keeps its height as the phases change.
             let fraction = if cancelled {
                 0.0
+            } else if let Some((d, t)) = (!export && r.request.kind != Kind::UpdateLinks && phase == 0)
+                .then(|| crate::operations::overall_steps((done, total), work))
+                .flatten()
+            {
+                // An open or an import: the features rebuilt and the share of the one it is on (a
+                // STEP file's bytes, then its parts), so the bar only moves forward.
+                d as f32 / t.max(1) as f32
             } else if let Some((_, d, t)) = work {
                 d as f32 / t.max(1) as f32
             } else if total == 0 {
@@ -2880,12 +2907,14 @@ mod tests {
             (current, detail)
         };
         assert_eq!(step(0, None, (0, 0)), (0, None));
-        assert_eq!(step(0, Some(("reading", 40, 80)), (0, 0)), (0, Some("50%".into())));
+        assert_eq!(step(0, Some(("reading", 40 << 20, 80 << 20)), (0, 0)), (0, Some("40.0 / 80.0 MB · 50%".into())));
         assert_eq!(step(0, Some(("converting", 11, 140)), (0, 1)), (1, Some("Part 12 of 140".into())));
         assert_eq!(step(0, Some(("converting", 140, 140)), (0, 1)), (2, None));
         assert_eq!(step(1, Some(("converting", 140, 140)), (1, 1)), (2, None));
         let (labels, current, detail) = load_steps(false, 0, None, (2, 5));
         assert_eq!((labels[1], current, detail.as_deref()), ("file_load.step_rebuild", 1, Some("Feature 3 of 5")));
+        let (_, _, detail) = load_steps(false, 0, Some(("reading", 1 << 20, 4 << 20)), (2, 5));
+        assert_eq!(detail.as_deref(), Some("Feature 3 of 5 · 1.0 / 4.0 MB"), "a design's feature with the file it reads");
     }
 
     fn completed_open(app: &mut SolveApp, request: Request, session: Session) {
@@ -4506,7 +4535,14 @@ M30
         started_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         tick(&mut app, &ctx);
 
-        let summary = running_summary();
+        // This window's rows: `running_summary` lists every window's, and the other tests here
+        // that open a design run beside this one, in the same process.
+        let own = |app: &SolveApp| {
+            let all = ACTIVE_SUMMARIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            all.iter().filter(|(id, _)| *id == app.file_load.summary_id).flat_map(|(_, rows)| rows.clone()).collect::<Vec<Value>>()
+        };
+        let summary = own(&app);
+        assert!(running_summary().iter().any(|row| summary.contains(row)), "this window's rows are in running_summary: {summary:?}");
         assert!(
             summary.iter().any(|row| row["job"] == "file_load" && row["command"] == "doc.open" && row["state"] == "running"),
             "active doc.open must be visible in running_summary: {summary:?}"
@@ -4520,7 +4556,7 @@ M30
         assert_eq!(reply["ok"], false, "{reply}");
         assert!(reply["error"].as_str().is_some_and(|e| e.contains("cancelled")), "{reply}");
         assert!(app.file_load.idle());
-        assert!(!running_summary().iter().any(|row| row["command"] == "doc.open"), "cancelled file_load leaves running_summary");
+        assert!(!own(&app).iter().any(|row| row["command"] == "doc.open"), "cancelled file_load leaves running_summary");
 
         let _ = release_tx.send(());
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,0 +1,165 @@
+[
+  {
+    "call": {
+      "command": "sketch.construction_line.bisector",
+      "params": {
+        "at": [
+          50,
+          50
+        ],
+        "curve": "a",
+        "curve2": "b",
+        "length": "$V"
+      }
+    },
+    "field": ".length",
+    "note": "this method refuses length (only the horizontal, vertical, angle, parallel, perpendicular methods take length; only parallel, horizontal, vertical take offset)",
+    "read": {
+      "path": "curves.2.end_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.construction_line.bisector): invalid parameters for `sketch.construction_line`: `length` is for the horizontal, vertical, angle, parallel and perpendicular methods"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "a"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              200,
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "b"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              200
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.5
+  },
+  {
+    "call": {
+      "command": "sketch.construction_line.bisector",
+      "params": {
+        "at": [
+          50,
+          50
+        ],
+        "curve": "a",
+        "curve2": "b",
+        "length": "1 in",
+        "offset": "$V"
+      }
+    },
+    "field": ".offset",
+    "note": "this method refuses offset (only the horizontal, vertical, angle, parallel, perpendicular methods take length; only parallel, horizontal, vertical take offset)",
+    "read": {
+      "path": "curves.2.end_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.construction_line.bisector): invalid parameters for `sketch.construction_line`: `offset` applies to a parallel, horizontal or vertical construction line"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "a"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              200,
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "b"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              200
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]
