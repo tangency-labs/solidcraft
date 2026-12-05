@@ -109,8 +109,8 @@ use solidcraft_viewport::surface::OpaqueSurface;
 use crate::drawing_picture::{PictureRows, over_budget, picture_items, view_parts, view_pictures};
 use crate::drawing_table_paper::SheetTables;
 use crate::drawing_view::{
-    CHORD_MM, Choice, DrawnView, LineRequest, MIN_MODEL_CHORD_MM, PreparedBodies, Shown, ShownSet, Stats, Styles, Unmeasured, ViewSessions, copy_for,
-    drawn_view, paper_lines,
+    CHORD_MM, Choice, DrawnView, LineRequest, MIN_MODEL_CHORD_MM, MeasuredSection, PreparedBodies, Shown, ShownSet, Stats, Styles, Unmeasured,
+    ViewSessions, copy_for, drawn_view, paper_lines,
 };
 use crate::occurrences::DesignHidden;
 use crate::params::bad;
@@ -681,7 +681,7 @@ fn built_sheet(
                                 let mut scratch = PreparedBodies::default();
                                 if kept {
                                     let mut section = lent_sections.take(*id, cut);
-                                    let drawn = draw(from, failing, shown, &mut scratch, Some(section.prepared.as_mut()), *id, view);
+                                    let drawn = draw(from, failing, shown, &mut scratch, Some(&mut section), *id, view);
                                     lent_sections.keep(*id, section);
                                     drawn
                                 } else {
@@ -1144,7 +1144,7 @@ fn draw(
     failing: &[String],
     shown: &std::result::Result<ShownSet, Unmeasured>,
     prepared: &mut PreparedBodies,
-    section_prepared: Option<&mut PreparedBodies>,
+    section_prepared: Option<&mut SectionPrepared>,
     id: u64,
     view: &DrawnView,
 ) -> Drawn {
@@ -1152,7 +1152,11 @@ fn draw(
         return draw_flat(s, id, view, of);
     }
     // What the view chooses to show ([`crate::drawing_view::measured`]), and its reference parts' reach.
-    let measured = crate::drawing_view::measured(shown, view).map(|(set, extents)| {
+    let (section_hlr, section_measured) = match section_prepared {
+        Some(section) => (Some(section.prepared.as_mut()), Some(&mut section.measured)),
+        None => (None, None),
+    };
+    let measured = crate::drawing_view::measured_with_section(shown, view, section_measured).map(|(set, extents)| {
         let around = crate::drawing_view::shows(&set, &view.drawn(), &extents, view.reference_shown_percent);
         (set, extents, around)
     });
@@ -1195,7 +1199,7 @@ fn draw(
     // their prepared HLR definitions and scale-independent projections across scale/style edits.
     let mut own = PreparedBodies::default();
     let prepared = if view.cut.is_some() {
-        let target = section_prepared.unwrap_or(&mut own);
+        let target = section_hlr.unwrap_or(&mut own);
         target.carry(&set.state);
         target
     } else {
@@ -2615,6 +2619,7 @@ pub struct Cache {
 
 struct SectionPrepared {
     cut: Cut,
+    measured: Option<MeasuredSection>,
     prepared: Box<PreparedBodies>,
     retained: (usize, usize),
 }
@@ -2631,6 +2636,7 @@ impl SectionCaches {
     fn take(&mut self, id: u64, cut: &Cut) -> SectionPrepared {
         self.remove(id).filter(|section| section.cut == *cut).unwrap_or_else(|| SectionPrepared {
             cut: cut.clone(),
+            measured: None,
             prepared: Box::default(),
             retained: (0, 0),
         })
@@ -3811,8 +3817,7 @@ impl ViewJob {
         // What the sheet's earlier views prepared is lent to this one, and what it prepares to the next.
         let mut scratch_prepared = PreparedBodies::default();
         let active_prepared = prepared.as_deref_mut().unwrap_or(&mut scratch_prepared);
-        let mut drawn =
-            draw(&copy, &failing, &shown, active_prepared, section_prepared.as_mut().map(|sp| sp.prepared.as_mut()), ticket.view, &ticket.resolved);
+        let mut drawn = draw(&copy, &failing, &shown, active_prepared, section_prepared.as_deref_mut(), ticket.view, &ticket.resolved);
         if panicked {
             drawn.status = Status::Failed(COPY_PANICKED.into());
         }
