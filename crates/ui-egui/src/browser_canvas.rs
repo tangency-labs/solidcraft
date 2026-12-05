@@ -1870,6 +1870,14 @@ mod tests {
         assert_eq!(panel.tolerance, 4.0);
         assert_eq!(panel.trace_state.tolerances, vec![4.0; 2]);
         assert_eq!(panel.trace_state.active, Some(1));
+
+        h.app.tree.canvas_panel.as_mut().unwrap().tolerance = 12.0;
+        h.frames(2);
+        let panel = h.app.tree.canvas_panel.as_ref().unwrap();
+        assert_eq!(panel.trace_state.tolerances, vec![12.0; 2]);
+        assert!(h.widget("Tolerance").is_some());
+        assert!(h.widget("Tolerance — Region 2").is_none());
+
         assert!(super::click(&mut h.app, &proj, first, false, false));
         let panel = h.app.tree.canvas_panel.as_ref().unwrap();
         assert_eq!(panel.points.len(), 1);
