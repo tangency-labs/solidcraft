@@ -3192,13 +3192,20 @@ fn a_relative_font_path_is_read_from_the_design_folder_not_the_working_folder() 
         _ => None,
     });
     assert!(source.is_some_and(|f| std::path::Path::new(&f).is_absolute() && f.ends_with("Bold.ttf")));
-    // A font file that is not there keeps the built-in font and its warning. The same design in a folder
-    // without `fonts/Bold.ttf` (a font file read once stays in memory, so the file is not removed in place).
+    // Reopen the same design in a folder without the font. Its saved geometry was generated
+    // in BIZ UDPGothic and still has the area of that face.
     let bare = dir.join("bare");
     let copied = std::fs::create_dir_all(&bare).and_then(|()| std::fs::copy(&design, bare.join("text.json")));
     assert!(copied.is_ok());
     let mut again = Session::default();
     run(&mut again, "doc.open", json!({"path": bare.join("text.json").to_string_lossy()}));
+    near(&again, id, 17.6385);
+    assert!(again.model.results.iter().filter_map(|r| r.warning.as_deref()).any(|warning| warning.contains("kept saved outlines")));
+
+    // Explicitly selecting the built-in font is an edit and regenerates its different outline.
+    let link = again.doc.sketch(id).unwrap().links[0].id.clone();
+    run(&mut again, "sketch.edit", json!({"sketch": id}));
+    run(&mut again, "sketch.edit_text", json!({"link": link, "font": ""}));
     near(&again, id, 13.5557);
     let _ = std::fs::remove_dir_all(&dir);
 }

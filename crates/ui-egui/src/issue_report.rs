@@ -3025,7 +3025,47 @@ mod tests {
             kind: payload::Kind::Bug,
             app: "solidcraft".into(),
         });
-        assert!(!ticket::new_ticket(&mut app, &draft, None).ticks.design, "never on an agent's word");
+        // Test change: the owner's call (2026-12-05) is that an agent's report follows the person's
+        // saved choice too, so the agent's draft now starts with the box as they left it.
+        assert!(ticket::new_ticket(&mut app, &draft, None).ticks.design, "as the person left it");
+        app.preferences.report_include_design = false;
+        assert!(!ticket::new_ticket(&mut app, &draft, None).ticks.design, "never on the agent's word alone");
+    }
+
+    /// An agent's report sends the design only on the person's saved choice (the model box left
+    /// ticked), recorded as theirs; an agent may still leave it out, and without the saved choice
+    /// nothing of the design goes.
+    #[test]
+    fn an_agents_report_sends_the_design_only_on_the_persons_saved_choice() {
+        let ctx = crate::fonts::test_context();
+        let sent_design = |requests: &Requests| {
+            let requests = requests.lock().unwrap();
+            let draft = requests.iter().find(|r| r.url.ends_with("/api/drafts")).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(draft.body.as_deref().unwrap()).unwrap();
+            let consented = body["consent"]["kinds"].as_array().unwrap().contains(&json!("design"));
+            let uploaded = requests.iter().any(|r| r.body.as_ref().is_some_and(|b| String::from_utf8_lossy(b).contains("\"kind\":\"design\"")));
+            (consented, uploaded, body["consent"]["confirmed_by"].as_str().map(str::to_string))
+        };
+        for (saved, design, expected) in [
+            (true, None, (true, true, Some("saved_choice".to_string()))),
+            (true, Some(false), (false, false, None)),
+            (false, None, (false, false, None)),
+        ] {
+            let (mut app, _, requests, _) = ticket_app(true, None);
+            app.home.open = false;
+            app.preferences.report_include_design = saved;
+            app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+            frames_until(&mut app, &ctx, |_| true);
+            let mut params = json!({"title": "Fillet refuses 2 mm"});
+            if let Some(design) = design {
+                params["design"] = json!(design);
+            }
+            let id = app.run("diagnostics.report_issue", params).unwrap()["report"].as_str().unwrap().to_string();
+            frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none() && a.tickets.outcome.is_some());
+            frames_until(&mut app, &ctx, |_| true);
+            assert_eq!(agent_status(&mut app, &id)["status"], "opened", "saved {saved}, design {design:?}");
+            assert_eq!(sent_design(&requests), expected, "saved {saved}, design {design:?}");
+        }
     }
 
     /// A failed importer reads a separate file; the report must never suggest the unrelated
