@@ -612,6 +612,19 @@ fn a_pictures_rectangle_has_area_within_the_bound_and_its_opacity_is_above_0_and
     assert_eq!(Scene::new(p(420.0, 297.0), vec![over]).validate(), Err(Invalid("more than 100,000 groups, items, loops and pieces")));
 }
 
+/// A picture's own clip, a detail view's window (#25425), is read and written with it, and checked
+/// as the scene's clips are.
+#[test]
+fn a_pictures_own_clip_is_read_written_and_checked() {
+    let rect = Aabb2 { min: p(20.0, 20.0), max: p(30.0, 30.0) };
+    let cut = |clip: Clip| sheet(vec![Item::Picture(Picture { source: 9, rect, opacity: 1.0, clip: Some(clip) })]);
+    let scene = cut(Clip::Circle { center: p(25.0, 25.0), radius: 2.0 });
+    let value = serde_json::to_value(&scene).unwrap();
+    assert_eq!(value["groups"][0]["items"][0]["clip"], json!({"circle": {"center": [25.0, 25.0], "radius": 2.0}}));
+    assert_eq!(serde_json::from_value::<Scene>(value).unwrap(), scene);
+    assert!(cut(Clip::Rect { min: p(30.0, 30.0), max: p(20.0, 20.0) }).validate().is_err());
+}
+
 fn dashed(path: Vec<Seg2>, closed: bool, lengths_mm: &[f64], phase_mm: f64) -> Scene {
     sheet(vec![Item::Stroke { path, closed, width_mm: 0.35, pattern: Some(Dashes { lengths_mm: lengths_mm.to_vec(), phase_mm }) }])
 }

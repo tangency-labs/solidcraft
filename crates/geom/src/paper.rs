@@ -274,8 +274,7 @@ pub struct Picture {
     pub rect: Aabb2,
     /// Above 0, up to 1 (as its pixels are).
     pub opacity: f64,
-    /// What its pixels are cut to, in place of its object's clip: a detail view's window. Pixels
-    /// aren't geometry, so each writer cuts them ([`Picture::cut`]).
+    /// What its pixels are cut to in place of its object's clip, as a detail view's window cuts them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip: Option<Clip>,
 }
@@ -286,15 +285,6 @@ impl Picture {
     pub fn grid(&self, dpi: f64) -> std::result::Result<PixelGrid, PixelGridError> {
         let size = self.rect.size();
         PixelGrid::new(self.rect.min.x, self.rect.min.y, size.x, size.y, dpi)
-    }
-
-    /// What a writer cuts it to: its own clip, else its object's (`object`). `None` when the clip
-    /// leaves none of it, so it isn't drawn; `Some(None)` when it shows whole.
-    pub fn cut(&self, object: Option<&Clip>) -> Option<Option<Clip>> {
-        match self.clip.as_ref().or(object) {
-            Some(clip) if !clip.meets(&self.rect) => None,
-            clip => Some(clip.filter(|clip| !clip.holds_all(&self.rect)).copied()),
-        }
     }
 }
 
@@ -529,9 +519,7 @@ impl Scene {
                         "a picture's rectangle is within 1e5 mm and above 0 on each side",
                     )?;
                     require(*opacity > 0.0 && *opacity <= 1.0, "a picture's opacity is above 0 and at most 1")?;
-                    if let Some(clip) = clip {
-                        clip.check()?;
-                    }
+                    clip.iter().try_for_each(Clip::check)?;
                 }
             }
         }

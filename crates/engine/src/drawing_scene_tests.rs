@@ -11,7 +11,7 @@ use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::DrawingBorderProfile;
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide};
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
-use solidcraft_geom::paper::{NoPictures, ObjectKind};
+use solidcraft_geom::paper::{Clip, NoPictures, ObjectKind};
 use solidcraft_geom::pixel_grid::GridWindow;
 
 use super::*;
@@ -963,7 +963,14 @@ fn a_moved_group_of_good_pieces_is_every_point_moved() {
                 },
             },
             Item::Text(run) => Item::Text(TextRun { origin: run.origin + by, ..run.clone() }),
-            Item::Picture(picture) => Item::Picture(Picture { rect: Aabb2 { min: picture.rect.min + by, max: picture.rect.max + by }, ..*picture }),
+            Item::Picture(picture) => Item::Picture(Picture {
+                rect: Aabb2 { min: picture.rect.min + by, max: picture.rect.max + by },
+                clip: picture.clip.map(|clip| match clip {
+                    Clip::Rect { min, max } => Clip::Rect { min: min + by, max: max + by },
+                    Clip::Circle { center, radius } => Clip::Circle { center: center + by, radius },
+                }),
+                ..*picture
+            }),
         });
         let every_point = Group { object: group.object, kind: group.kind, items: every_point.collect() };
         assert_eq!(bytes_of(&moved(group, by)), bytes_of(&every_point), "{:?}", group.kind);
@@ -8630,7 +8637,8 @@ fn a_detail_views_region_and_what_it_refuses() {
 /// A detail of a shaded view draws (#25425). It takes the parent's shaded style with its lines;
 /// its picture fills the window's box and carries the window as its own clip, a circle of 10 mm
 /// round (300, 100) or the 10 mm square round (300, 220), so every writer cuts its pixels to the
-/// region. Its lines and its mark on the parent still draw.
+/// region. Its lines and its mark on the parent still draw, and the sheet's reply, clips and all,
+/// keeps to its own schema.
 #[test]
 fn a_shaded_detail_view_draws_its_picture_cut_to_its_region() {
     let (mut s, sheet, [front, _]) = front_and_top();
@@ -8670,6 +8678,10 @@ fn a_shaded_detail_view_draws_its_picture_cut_to_its_region() {
             });
         assert!(mark, "its mark on the parent");
     }
+    let reply = run(&mut s, CMD, json!({"sheet": "Sheet 1"}));
+    assert!(reply["scene"].to_string().contains("\"clip\":"), "the reply has the pictures' clips");
+    let schema = output_schema_for::<SheetSceneResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
 }
 
 /// One part with two bodies (#22107), the way woodwork makes a cabinet's boards: Carcass, 100 x 50 x

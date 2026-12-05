@@ -88,13 +88,13 @@ use solidcraft_doc::drawing::view::{FlatOf, ResolvedView, View, ViewKind, ViewPl
 use solidcraft_doc::drawing::{Drawing, FillRegionStatus, ResolvedSketchFill, Sheet, SheetSketch, SketchFill, Updates};
 use solidcraft_doc::drawing_view::TangentEdges;
 use solidcraft_doc::{DocError, Document, ModelState, ThreadInfo, expr::ParamDef, ids};
-use solidcraft_feature_drawing::polyline_thin;
+use solidcraft_feature_drawing::{detail_window, polyline_thin};
 use solidcraft_geom::cell::{Part, Projection};
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame, is_paper_coordinate};
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::text::{Font, TextRun, font_in};
-use solidcraft_geom::paper::{Clip, Dashes, DrawnFor, Group, Item, MAX_COORDINATE_MM, MAX_RECORDS, ObjectKind, Picture, Scene, check_path};
+use solidcraft_geom::paper::{Dashes, DrawnFor, Group, Item, MAX_COORDINATE_MM, MAX_RECORDS, ObjectKind, Picture, Scene, check_path};
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid, PixelGridError};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, ArcMap};
@@ -1189,7 +1189,7 @@ fn draw(
             };
             // The pictures, then the hatching, go under the strokes, so the owners start with one empty
             // entry for each.
-            let mut under = picture_items(id, &view_parts(&set, styles), rect, window.map(Clip::from));
+            let mut under = picture_items(id, &view_parts(&set, styles), rect, window.map(detail_window::to_clip));
             under.extend(hatch_items(&hatched.bodies, view.line_group.value));
             let owner = |at: usize| lines.lines.get(at).map(|line| (line.shown, line.source));
             let items = std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
@@ -1380,7 +1380,7 @@ fn wall_outlines(
 /// `group`'s items cut to `window`, one at a time ([`solidcraft_geom::paper::clip::clipped`]), and
 /// for each part the line of `drew` its item drew.
 fn cut_to_window(group: &Group, drew: &[Option<usize>], window: &Shape) -> std::result::Result<(Group, Vec<Option<usize>>), String> {
-    let clip = Clip::from(*window);
+    let clip = detail_window::to_clip(*window);
     let mut items = Vec::with_capacity(group.items.len());
     let mut owners = Vec::with_capacity(drew.len());
     for (at, item) in group.items.iter().enumerate() {
@@ -2372,7 +2372,7 @@ pub(crate) fn moved(group: &Group, by: Vec2) -> Group {
             Item::Text(run) => Item::Text(TextRun { origin: run.origin + by, ..run.clone() }),
             Item::Picture(picture) => Item::Picture(Picture {
                 rect: Aabb2 { min: picture.rect.min + by, max: picture.rect.max + by },
-                clip: picture.clip.map(|clip| clip.moved(by)),
+                clip: picture.clip.map(|clip| detail_window::moved(clip, by)),
                 ..*picture
             }),
         })

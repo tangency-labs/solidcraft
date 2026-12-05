@@ -248,6 +248,13 @@ fn clipped_picture(clip: Clip, rect: Aabb2, small: bool) -> Scene {
     Scene { clips: vec![(1, clip)], ..Scene::new(size, vec![group]) }
 }
 
+/// Source 1's picture (all red) in `rect`, cut to its own `clip` as a detail view's window cuts it
+/// (#25425), on a 30 × 20 mm sheet.
+fn own_clipped_picture(clip: Clip, rect: Aabb2) -> Scene {
+    let item = Item::Picture(Picture { source: 1, rect, opacity: 1.0, clip: Some(clip) });
+    Scene::new(p(30.0, 20.0), vec![Group { object: 1, kind: ObjectKind::View, items: vec![item] }])
+}
+
 /// A picture crossing its clip holds only the pixels that meet the clip's box and is cut by a
 /// `<clipPath>` on the lines' grid, y flipped as they are; each has its own id, and a picture wholly
 /// inside needs none. 254 dpi: 10 pixels a millimetre.
@@ -274,14 +281,16 @@ fn a_picture_crossing_its_clip_is_cut_by_a_clip_path() {
     assert_eq!(images(&text).iter().filter(|image| image.contains("clip-path")).count(), 2);
 }
 
-/// A picture's own clip, a detail view's window (#25425), is written as its object's clip is: a
-/// `<clipPath>`, with only the clip's pixels asked for.
+/// A picture's own clip, a detail view's window (#25425), is written as its object's clip is, in
+/// its place: a `<clipPath>`, with only the clip's pixels asked for, though its object's clip holds
+/// all of it.
 #[test]
 fn a_pictures_own_clip_is_cut_by_a_clip_path() {
     let rect = Aabb2 { min: p(10.0, 10.0), max: p(30.0, 30.0) };
     let own = Clip::Circle { center: p(20.0, 20.0), radius: 5.0 };
     let item = Item::Picture(Picture { source: 1, rect, opacity: 1.0, clip: Some(own) });
-    let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 1, kind: ObjectKind::View, items: vec![item] }]);
+    let group = Group { object: 1, kind: ObjectKind::View, items: vec![item] };
+    let scene = Scene { clips: vec![(1, Clip::Rect { min: p(0.0, 0.0), max: p(50.0, 50.0) })], ..Scene::new(p(420.0, 297.0), vec![group]) };
     let provider = Provider::default();
     let text = pictured(&scene, 254.0, &provider);
     assert!(text.contains("<clipPath id=\"clip1\"><circle cx=\"20\" cy=\"277\" r=\"5\"/></clipPath>"), "{text:.400}");
@@ -377,6 +386,8 @@ fn fuzzed_clips_cut_pictures_in_both_writers() {
         };
         let scene = clipped_picture(clip, rect, true);
         check_pixels(case, &scene, &clip, rect);
+        // The same clip as the picture's own cuts the PNG's pixels alike.
+        check_pixels(case, &own_clipped_picture(clip, rect), &clip, rect);
 
         let provider = Provider::default();
         let text = pictured(&scene, 300.0, &provider);

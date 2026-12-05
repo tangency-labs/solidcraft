@@ -2772,19 +2772,20 @@ fn picture_scene(source: u64, rect: Aabb2, opacity: f64, clip: Option<Clip>) -> 
 }
 
 /// A picture's own clip, a detail view's window (#25425), reaches its mark as its object's clip
-/// would: the sheet cuts its pixels to it and draws only within its box.
+/// would, in its place: the sheet cuts its pixels to it and draws only within its box, even when its
+/// object's clip, which holds all of it, is there too.
 #[test]
 fn a_pictures_own_clip_reaches_its_mark() {
     let rect = Aabb2 { min: Vec2::new(10.0, 10.0), max: Vec2::new(30.0, 30.0) };
     let own = Clip::Circle { center: Vec2::new(20.0, 20.0), radius: 5.0 };
-    let mut scene = picture_scene(7, rect, 1.0, None);
-    scene.groups[0].items = vec![Item::Picture(solidcraft_engine::geom::paper::Picture { source: 7, rect, opacity: 1.0, clip: Some(own) })];
-    let marks = Marks::of(&scene, 1, 0.01);
-    let [Mark::Picture { clip, within, .. }] = marks.marks.as_slice() else { panic!("one picture: {:?}", marks.marks) };
-    assert_eq!((*clip, *within), (Some(own), own.bounds()));
-    let outside = Clip::Circle { center: Vec2::new(80.0, 80.0), radius: 5.0 };
-    scene.groups[0].items = vec![Item::Picture(solidcraft_engine::geom::paper::Picture { source: 7, rect, opacity: 1.0, clip: Some(outside) })];
-    assert!(Marks::of(&scene, 1, 0.01).marks.is_empty(), "wholly outside its clip, it isn't drawn");
+    let around = Clip::Rect { min: Vec2::new(0.0, 0.0), max: Vec2::new(50.0, 50.0) };
+    for object in [None, Some(around)] {
+        let mut scene = picture_scene(7, rect, 1.0, object);
+        scene.groups[0].items = vec![Item::Picture(solidcraft_engine::geom::paper::Picture { source: 7, rect, opacity: 1.0, clip: Some(own) })];
+        let marks = Marks::of(&scene, 1, 0.01);
+        let [Mark::Picture { clip, within, .. }] = marks.marks.as_slice() else { panic!("one picture: {:?}", marks.marks) };
+        assert_eq!((*clip, *within), (Some(own), own.bounds()), "{object:?}");
+    }
 }
 
 /// What `marks` paints with `pictures`, at 10 points a millimetre with the paper's origin at (0, 0).

@@ -1609,6 +1609,8 @@ fn marks_owned_detail(scene: &Scene, tol: f64, detail: bool) -> Result<Owned, Fa
             continue;
         }
         let before = out.len();
+        // Pixels aren't geometry: `prepare` leaves a picture whole and each writer cuts it to the clip.
+        let clip = clips.get(&group.object).copied();
         // A detail view's callout on its parent is the one label group that strokes an outline.
         let callout = group.kind == ObjectKind::ViewLabel && group.items.iter().any(|item| matches!(item, Item::Stroke { .. }));
         for item in &group.items {
@@ -1649,9 +1651,8 @@ fn marks_owned_detail(scene: &Scene, tol: f64, detail: bool) -> Result<Owned, Fa
                     }
                 }
                 Item::Picture(picture) => {
-                    // Pixels aren't geometry: `prepare` leaves a picture whole, and it is cut to its own
-                    // clip or its object's as each writer cuts it.
-                    let Some(clip) = picture.cut(clips.get(&group.object)) else { continue };
+                    // Its own clip, a detail view's window, takes its object's place, as in the writers.
+                    let clip = picture.clip.or(clip);
                     let within = clip.map_or(sheet, |clip| sheet.intersection(&clip.bounds()));
                     out.push(Mark::Picture { source: picture.source, rect: picture.rect, opacity: picture.opacity, clip, within });
                 }

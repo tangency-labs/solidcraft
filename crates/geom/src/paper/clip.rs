@@ -21,8 +21,7 @@
 //!   supported yet.
 //! - A picture wholly outside is dropped. Pixels aren't geometry, so one crossing the edge stays
 //!   whole here, and [`GridItem::Picture`](super::grid::GridItem::Picture) gives its writer the clip
-//!   to cut it at. A picture's own clip, a detail view's window, takes its object's clip's place
-//!   ([`Picture::cut`](super::Picture::cut)). Text isn't supported yet.
+//!   to cut it at. Text isn't supported yet.
 
 use std::f64::consts::TAU;
 
@@ -52,14 +51,6 @@ impl Clip {
         }
     }
 
-    /// The same clip moved `by`.
-    pub fn moved(&self, by: Vec2) -> Clip {
-        match *self {
-            Clip::Rect { min, max } => Clip::Rect { min: min + by, max: max + by },
-            Clip::Circle { center, radius } => Clip::Circle { center: center + by, radius },
-        }
-    }
-
     /// The box round it.
     pub fn bounds(&self) -> Aabb2 {
         match *self {
@@ -69,7 +60,7 @@ impl Clip {
     }
 
     /// Whether any of `rect` is inside: its point nearest a circle's centre is.
-    pub(super) fn meets(&self, rect: &Aabb2) -> bool {
+    fn meets(&self, rect: &Aabb2) -> bool {
         match *self {
             Clip::Rect { .. } => self.bounds().meets(rect),
             Clip::Circle { center, .. } => self.holds(Vec2::new(center.x.clamp(rect.min.x, rect.max.x), center.y.clamp(rect.min.y, rect.max.y))),

@@ -17,7 +17,7 @@ use std::f64::consts::PI;
 use std::fmt;
 
 use crate::drawing_view::{Invalid, Scale, ViewFrame, is_paper_coordinate, require};
-use crate::paper::{Clip, MAX_SIDE_MM};
+use crate::paper::MAX_SIDE_MM;
 use crate::prelude::*;
 use crate::section::MAX_NUMBER;
 use crate::{Aabb2, Similarity2};
@@ -85,16 +85,6 @@ impl Shape {
     fn on_paper(&self) -> bool {
         let b = self.bounds();
         [b.min.x, b.min.y, b.max.x, b.max.y].into_iter().all(is_paper_coordinate) && b.min.x < b.max.x && b.min.y < b.max.y
-    }
-}
-
-impl From<Shape> for Clip {
-    /// Keeps the shape in its current coordinates. Use [`Detail::window`] for a sheet's clip.
-    fn from(shape: Shape) -> Self {
-        match shape {
-            Shape::Circle { centre, radius } => Clip::Circle { center: centre, radius },
-            Shape::Rectangle(Aabb2 { min, max }) => Clip::Rect { min, max },
-        }
     }
 }
 
