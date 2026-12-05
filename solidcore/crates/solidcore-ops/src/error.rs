@@ -85,6 +85,8 @@ pub enum Error {
     WallFolds {
         /// The largest wall that works.
         largest: Option<f64>,
+        /// A point of the face where the fold is proved, when the kernel names one.
+        at: Option<[f64; 3]>,
     },
     /// The kernel cannot build this exactly yet (a variable radius that is zero inside its
     /// edge): what it cannot.
@@ -832,6 +834,18 @@ pub enum OffsetRefusal {
         /// Where the feature's underside, the open face and the tangent face meet.
         at: [f64; 3],
     },
+    /// The offset of a face loses its surface's periodic seam, and the seam meets the face's
+    /// boundary at `ends` ends on `rims` rims: the boundary is rebuilt only where the seam
+    /// meets one closed rim at two ends (solidcraft#22792). `face` is the face's index in the
+    /// body's record, where known.
+    SeamIncidence {
+        /// The face whose offset loses its seam.
+        face: Option<usize>,
+        /// The boundary ends the seam meets.
+        ends: usize,
+        /// The rims those ends lie on.
+        rims: usize,
+    },
     /// The offset moves a vertex onto or past its edge's other end, so the edge closes to
     /// nothing: as where a wall is as thick as the part is there.
     EdgeVanishes,
@@ -958,11 +972,35 @@ impl std::fmt::Display for OffsetRefusal {
             ),
             OffsetRefusal::FeatureOverhangsOpening { at: [x, y, z] } => write!(
                 f,
-                "a feature standing on the open face overhangs a round tangent to it (at ({}, {},                  {})): this shell takes the hollow up to the open face under the feature, so the                  feature would be held only along the curve where its underside meets the round,                  and that is not built",
+                "a feature standing on the open face overhangs a round tangent to it (at ({}, {}, \
+                 {})): this shell takes the hollow up to the open face under the feature, so the \
+                 feature would be held only along the curve where its underside meets the round, \
+                 and that is not built",
                 down_to_4_places(*x),
                 down_to_4_places(*y),
                 down_to_4_places(*z)
             ),
+            OffsetRefusal::SeamIncidence { face, ends, rims } => {
+                let plural = |n: usize, one: &'static str, many: &'static str| {
+                    if n == 1 {
+                        one
+                    } else {
+                        many
+                    }
+                };
+                match face {
+                    Some(i) => write!(f, "the offset of face {i}")?,
+                    None => write!(f, "a face's offset")?,
+                }
+                write!(
+                    f,
+                    " loses its surface's seam, which meets the face's boundary at {ends} {} on \
+                     {rims} {}: the boundary is rebuilt only where the seam meets one closed rim \
+                     at two ends",
+                    plural(*ends, "end", "ends"),
+                    plural(*rims, "rim", "rims")
+                )
+            }
             OffsetRefusal::EdgeVanishes => write!(
                 f,
                 "an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end"
@@ -1280,7 +1318,7 @@ impl std::fmt::Display for Error {
                 f,
                 "the blend could not be certified within its tolerance in the work allowed ({halvings} spans halved, {stations} stations)"
             ),
-            Error::WallFolds { largest } => write!(f, "the wall folds (largest {largest:?})"),
+            Error::WallFolds { largest, .. } => write!(f, "the wall folds (largest {largest:?})"),
             Error::CornerUnsupported { why, at } => {
                 write!(f, "a blend corner of this kind is not supported yet")?;
                 if let Some([x, y, z]) = at {

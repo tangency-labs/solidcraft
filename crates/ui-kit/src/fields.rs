@@ -39,6 +39,13 @@ pub trait Expressions: Send + Sync {
     /// Returns true when either changed the text; that frame's Enter then accepts the change
     /// instead of submitting.
     fn complete(&self, ui: &mut Ui, response: &Response, text: &mut String) -> bool;
+    /// This frame's wheel notches, signed (scrolling up is positive), for the drag-or-type number
+    /// field `id` while it is being edited, with `hovered` for the pointer over it. The field
+    /// steps its value by that many arrow presses, so the wheel steps it as Up and Down do. A
+    /// host that does not step with the wheel answers 0.
+    fn wheel_steps(&self, _ui: &Ui, _id: egui::Id, _hovered: bool) -> i64 {
+        0
+    }
     /// The display unit for the design unit name `units`: units per millimetre and the unit's
     /// name, as a length field's suffix shows it.
     fn unit_scale(&self, units: &str) -> (f64, &'static str);
@@ -1382,6 +1389,7 @@ fn editor_with(
     let completed = completion && expressions(ui.ctx()).is_some_and(|e| e.complete(ui, &response, value));
     if completion {
         super::note_numeric_edit(ui, &response, Some(value), response.changed(), completed);
+        super::note_value_focus(ui.ctx(), &response);
     }
     (!completed && response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)), response.changed(), response)
 }
@@ -1866,6 +1874,8 @@ fn cell_editor_frame(
     reserve: f32,
 ) -> Response {
     let mut t = Tokens::get();
+    let height = super::table::cell_control_height(ui);
+    let cell_inset = super::table::cell_inset(ui);
     let invalid = invalid || cell_invalid(ui);
     let cell_frame = matches!(surface, EditorSurface::Form);
     let frame = !matches!(surface, EditorSurface::Frameless);
@@ -1874,6 +1884,7 @@ fn cell_editor_frame(
         t.form_ink = t.text;
     }
     let editor = text_input(egui::TextEdit::singleline(value))
+        .min_size(vec2(0.0, height))
         .char_limit(limit)
         .id(id)
         .hint_text(solidcraft_ui_text::tr_label(hint))
@@ -1882,15 +1893,15 @@ fn cell_editor_frame(
         .text_color(if invalid { t.form_error } else { t.form_ink })
         .clip_text(true);
     let editor = if reserve > 0.0 {
-        let inset = t.form_inset.round() as i8;
+        let inset = cell_inset.round() as i8;
         editor.margin(egui::Margin { left: inset, right: inset.saturating_add(reserve.round() as i8), top: 0, bottom: 0 })
     } else {
-        editor
+        editor.margin(vec2(cell_inset, 0.0))
     };
     // Own the table border completely: egui's frame, accent overlay and bevel must not
     // compete for the same corners. Keep the reserved in-field control's text margin.
     let editor = if cell_frame {
-        let inset = t.form_inset.round() as i8;
+        let inset = cell_inset.round() as i8;
         editor.frame(
             egui::Frame::NONE
                 .inner_margin(egui::Margin { left: inset, right: inset.saturating_add(reserve.round() as i8), top: 0, bottom: 0 })
@@ -1900,7 +1911,7 @@ fn cell_editor_frame(
     } else if invalid {
         editor.frame(
             egui::Frame::NONE
-                .inner_margin(egui::Margin::symmetric(t.form_inset as i8, 0))
+                .inner_margin(egui::Margin::symmetric(cell_inset as i8, 0))
                 .fill(t.form_error_fill)
                 .stroke(egui::Stroke::new(1.0, t.form_error))
                 .corner_radius(t.control_radius),
@@ -1910,7 +1921,7 @@ fn cell_editor_frame(
     } else {
         editor.frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(t.space_8 as i8, 0)))
     };
-    let mut response = ui.add_sized(vec2(dimension(ui.available_width()), row_height()), editor);
+    let mut response = ui.add_sized(vec2(dimension(ui.available_width()), height), editor);
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE.limited(limit));
     if frame {
         publish(ui, &response, egui::Role::TextInput);
@@ -1938,12 +1949,14 @@ fn cell_editor_frame(
 /// line: the caller commits on it as for the cell. Tokens: cell_editor tokens, popup frame.
 pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, invalid: bool, right: f32, note: (&str, bool)) -> Response {
     let t = Tokens::get();
+    let height = super::table::cell_control_height(ui);
+    let inset = super::table::cell_inset(ui);
     let invalid = invalid || cell_invalid(ui);
-    let cell = egui::Rect::from_min_size(ui.cursor().min, vec2(dimension(ui.available_width()), row_height()));
+    let cell = egui::Rect::from_min_size(ui.cursor().min, vec2(dimension(ui.available_width()), height));
     let focused = ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id));
     let font = egui::FontId::monospace(t.font_label);
     let text_width = ui.fonts_mut(|f| f.layout_no_wrap(value.clone(), font.clone(), t.form_ink)).size().x;
-    let fits = text_width + 2.0 * t.form_inset <= cell.width();
+    let fits = text_width + 2.0 * inset <= cell.width();
     if !focused || fits || right <= cell.right() || !ui.is_rect_visible(cell) {
         return cell_editor(ui, id, value, hint, invalid);
     }
@@ -1964,6 +1977,7 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
             .show(ui, |ui| {
                 ui.set_width(width);
                 let editor = text_input(egui::TextEdit::multiline(value))
+                    .min_size(vec2(0.0, height))
                     .id(id)
                     .return_key(None)
                     .desired_rows(1)
@@ -1972,7 +1986,7 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
                     .font(font)
                     .frame(
                         egui::Frame::NONE
-                            .inner_margin(egui::Margin::symmetric(t.form_inset as i8, 0))
+                            .inner_margin(egui::Margin::symmetric(inset as i8, 0))
                             .fill(if invalid { t.form_error_fill } else { t.input_fill() })
                             .corner_radius(t.control_radius),
                     )
@@ -2002,7 +2016,7 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
                 if !text.is_empty() {
                     ui.add_space(t.space_2);
                     ui.horizontal(|ui| {
-                        ui.add_space(t.form_inset);
+                        ui.add_space(inset);
                         ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if error { t.form_error } else { t.form_dim })).wrap());
                     });
                     ui.add_space(t.space_2);
@@ -2051,10 +2065,12 @@ impl egui::TextBuffer for SingleLineBuffer<'_> {
 /// Tokens: cell_editor, form_close_size, font_label.
 pub fn expandable_cell_preview(ui: &mut Ui, id: egui::Id, value: &str, handle: &str) -> Response {
     let t = Tokens::get();
-    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::hover());
+    let height = super::table::cell_control_height(ui);
+    let inset = super::table::cell_inset(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), height), egui::Sense::hover());
     ui.painter().rect_filled(rect, t.control_radius, t.input_fill());
     let text = egui::Rect::from_min_max(rect.min, egui::pos2((rect.right() - t.form_close_size).max(rect.left()), rect.bottom()));
-    paint_text(ui, text.shrink2(vec2(t.form_inset, 0.0)), value, egui::FontId::monospace(t.font_label), t.form_ink, false);
+    paint_text(ui, text.shrink2(vec2(inset, 0.0)), value, egui::FontId::monospace(t.font_label), t.form_ink, false);
     solidcraft_ui_registry::publish_target(handle, rect);
     response.union(expand_cell_button(ui, id, rect, handle, false))
 }
@@ -2080,11 +2096,13 @@ fn expand_cell_button(ui: &mut Ui, id: egui::Id, rect: egui::Rect, handle: &str,
 /// Tokens: cell_editor, form_close_size, popup frame and font_label.
 pub fn expandable_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, handle: &str) -> Response {
     let t = Tokens::get();
+    let height = super::table::cell_control_height(ui);
+    let inset = super::table::cell_inset(ui);
     let open_id = id.with("expanded");
     let focused = ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id));
     let mut open = focused && ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
     let width = dimension(ui.available_width());
-    let anchor = egui::Rect::from_min_size(ui.cursor().min, vec2(width, row_height()));
+    let anchor = egui::Rect::from_min_size(ui.cursor().min, vec2(width, height));
     if open && !ui.is_rect_visible(anchor) {
         ui.memory_mut(|m| m.surrender_focus(id));
         open = false;
@@ -2093,7 +2111,7 @@ pub fn expandable_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hin
         let (rect, response) = ui.allocate_exact_size(anchor.size(), egui::Sense::hover());
         ui.painter().rect_filled(rect, t.control_radius, t.input_fill());
         let text = egui::Rect::from_min_max(rect.min, egui::pos2((rect.right() - t.form_close_size).max(rect.left()), rect.bottom()));
-        paint_text(ui, text.shrink2(vec2(t.form_inset, 0.0)), value, egui::FontId::monospace(t.font_label), t.form_ink, false);
+        paint_text(ui, text.shrink2(vec2(inset, 0.0)), value, egui::FontId::monospace(t.font_label), t.form_ink, false);
         response
     } else {
         cell_editor_frame(ui, id, value, hint, false, usize::MAX, EditorSurface::Form, t.form_close_size)
@@ -2791,7 +2809,17 @@ pub fn number_fields<T: egui::emath::Numeric>(
 /// as a sum of numbers (`relative_number`).
 /// Tokens: scope control/font tokens. Values are caller data.
 pub fn track_number(ui: &mut Ui, value: &mut f64, speed: f64, decimals: usize) -> Response {
-    let now = *value;
+    // The field reads its text at every key and once more on the frame after Enter, so a sign
+    // ("+30") counts from the value the edit began with, kept while the field has the keyboard,
+    // not from the value an earlier reading already moved it to.
+    let id = ui.next_auto_id();
+    let start = id.with("track_number_start");
+    let now = ui.data(|d| d.get_temp::<f64>(start)).unwrap_or(*value);
+    if ui.memory(|m| m.has_focus(id)) {
+        ui.data_mut(|d| d.insert_temp(start, now));
+    } else {
+        ui.data_mut(|d| d.remove_temp::<f64>(start));
+    }
     let response = super::add_plain_number(ui, egui::DragValue::new(value).speed(speed).fixed_decimals(decimals), move |s| relative_number(s, now));
     Tokens::get().input_bevel(ui, &response);
     super::layout::publish_geometry(ui, &response);
@@ -2877,6 +2905,7 @@ pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_ta
     let mut response = ui.add(edit);
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
     t.input_bevel(ui, &response);
+    super::note_value_focus(ui.ctx(), &response);
     let pass = ui.ctx().cumulative_pass_nr();
     let field = (response.id, value.chars().count());
     ui.ctx().data_mut(|data| {
