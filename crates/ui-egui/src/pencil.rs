@@ -532,6 +532,7 @@ pub(crate) struct SketchStroke {
     id: i64,
     pub(crate) view: u64,
     held_release: Option<Pos2>,
+    lifted: bool,
     pub(crate) projection: Proj,
     from: Pos2,
     plane: Sel,
@@ -575,6 +576,9 @@ pub(crate) fn sketch_stroke(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj
     }
     let mut started = None;
     for (source, id, phase, button, buttons, on_canvas, pos) in events {
+        if app.viewport.pen_sketch_stroke.as_ref().is_some_and(|stroke| stroke.lifted || stroke.held_release.is_some()) {
+            continue;
+        }
         if phase == Phase::Down && source == Source::Pen && button == Some(0) && buttons == 1 && on_canvas {
             app.viewport.pen_sketch_stroke = None;
             if app.tool.is_none() && app.dialog.is_none() && app.session.active_sketch.is_none() && in_view(app, ctx, pos) {
@@ -585,8 +589,16 @@ pub(crate) fn sketch_stroke(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj
                     Hit::Plane { name, .. } => Some(Sel::Plane { name }),
                     _ => None,
                 });
-                app.viewport.pen_sketch_stroke =
-                    plane.map(|plane| SketchStroke { id, view, held_release: None, projection: *proj, from: pos, plane, facing: None });
+                app.viewport.pen_sketch_stroke = plane.map(|plane| SketchStroke {
+                    id,
+                    view,
+                    held_release: None,
+                    lifted: false,
+                    projection: *proj,
+                    from: pos,
+                    plane,
+                    facing: None,
+                });
                 if app.viewport.pen_sketch_stroke.is_some() {
                     app.cancel_view_animation();
                 }
@@ -635,14 +647,19 @@ pub(crate) fn sketch_stroke(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj
             app.cam = before;
             if let Some(stroke) = app.viewport.pen_sketch_stroke.as_mut() {
                 stroke.facing = Some(facing);
+                stroke.lifted = phase == Phase::Up;
             }
             app.start("sketch.line");
             app.viewport.boxsel = None;
             started = Some(from);
             continue;
         }
-        if phase == Phase::Up && stroke.facing.is_none() {
-            app.viewport.pen_sketch_stroke = None;
+        if phase == Phase::Up {
+            if stroke.facing.is_none() {
+                app.viewport.pen_sketch_stroke = None;
+            } else if let Some(stroke) = app.viewport.pen_sketch_stroke.as_mut() {
+                stroke.lifted = true;
+            }
         }
     }
     if app.viewport.pen_sketch_stroke.as_ref().is_some_and(|s| s.facing.is_some())

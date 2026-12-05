@@ -14810,6 +14810,57 @@ mod tests {
     }
 
     #[test]
+    fn a_pen_sketch_stroke_keeps_its_lift_before_hover() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        for queued in [false, true] {
+            for typing in [false, true] {
+                let mut h = pencil_box();
+                let from = screen(&mut h, [3.0, 4.0, 10.0]);
+                let to = screen(&mut h, [7.0, 4.0, 10.0]);
+                if !queued {
+                    idle_pen_frame(&mut h, Phase::Down, from);
+                    idle_pen_frame(&mut h, Phase::Move, to);
+                }
+                let phases = if queued {
+                    vec![(Phase::Down, from, 1), (Phase::Move, to, 1), (Phase::Up, to, 0), (Phase::Move, to, 0)]
+                } else {
+                    vec![(Phase::Up, to, 0), (Phase::Move, to, 0)]
+                };
+                let events = phases
+                    .into_iter()
+                    .map(|(phase, pos, buttons)| {
+                        let mut event = PointerEvent::new(Source::Pen, 42, phase, pos, 0.0);
+                        event.buttons = buttons;
+                        event.button = (phase != Phase::Move).then_some(0);
+                        event
+                    })
+                    .collect();
+                let button =
+                    |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                let mut raw = Vec::new();
+                if typing {
+                    raw.push(egui::Event::Text("2".into()));
+                }
+                if queued {
+                    raw.extend([egui::Event::PointerMoved(from), button(from, true)]);
+                }
+                raw.extend([egui::Event::PointerMoved(to), button(to, false), egui::Event::PointerMoved(to)]);
+                h.frame_with_input(raw, PointerFrame { events, ..Default::default() });
+                if typing {
+                    h.frame_with_input(Vec::new(), PointerFrame::default());
+                }
+                let sid = h.app.session.active_sketch.expect("the released pen stroke opens its sketch");
+                assert_eq!(
+                    h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().filter(|curve| curve.link.is_none()).count(),
+                    1,
+                    "a valid pen lift survives later hover events: queued {queued}, typing {typing}"
+                );
+                assert!(h.app.viewport.pen_sketch_stroke.is_none(), "the viewport consumes the completed stroke");
+            }
+        }
+    }
+
+    #[test]
     fn a_pen_drag_uses_eguis_click_decision_to_start_a_sketch() {
         use crate::input_sources::Phase;
         let mut h = pencil_box();
