@@ -494,3 +494,25 @@ under a tolerance. The CAD preparation must instead transfer the shared
 trimmed patch explicitly, tessellate it once, and preserve each shell's
 remaining exposed area. Quantization and neighboring shell topology must
 also be validated before the renderer can consume such a patch.
+
+### Native Boolean fixture: two closed shells after patch transfer
+
+`box_partition_engine --mesh` exports the tessellations of a real
+SolidCraft Boolean cut on the planar box fixture. The checked analytic
+fixture supplies five authoritative plane supports, not a match inferred
+from approximately coincident triangles. Four contacts occupy only part
+of the carrier face. The reference `run_native_contact_overlay.py`
+transfers the once-generated patch to both shells, retains exposed
+remainders, and splits neighboring shell edges at each shared breakpoint.
+The Python tool takes the JSON emitted by that command as its argument.
+
+After one shared quantization, both binary32 shells were closed with
+consistent edge incidence, the two volumes remained 7 and 2 mm³, and 150
+paired triangle keys were identical. The rational renderer reference
+classified an interior normal ray at each paired facet identically in
+both triangle orders (300 replays) and refused all 150 when their bond
+authority was absent. Five control rays confirmed that four remainder
+surfaces still reflect from air and an exposed glass surface still exits
+into air. This certifies the fixture-level topology and contact selection,
+not its shading or the ability to extract and tessellate arbitrary
+curved shared CAD surfaces. It does not update the Opus scene.

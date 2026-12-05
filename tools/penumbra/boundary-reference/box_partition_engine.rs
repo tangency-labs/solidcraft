@@ -42,6 +42,17 @@ fn main(){
     let mn=&cm["results"][0]["normal"];
     let dot:f64=(0..3).map(|i|gn[i].as_f64().unwrap()*mn[i].as_f64().unwrap()).sum();
     assert!((dot+1.).abs()<1e-10,"cut and carrier normals must oppose");
+    let mesh = |name| {
+        let st=scene.model.state();
+        let body=st.body(name).unwrap();
+        let m=body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.0001)).unwrap();
+        json!({"xyz":m.positions.iter().map(|p|[p.x,p.y,p.z]).collect::<Vec<_>>(),
+               "triangles":m.triangles,"triangle_faces":m.tri_face})
+    };
+    if std::env::args().nth(1).as_deref()==Some("--mesh") {
+        println!("{}",json!({"glass":mesh("GlassFixture"),"opaque":mesh("OpaqueFixture")}));
+        return;
+    }
     println!("{}",json!({"glass_before":before,"glass_after":glass,"opaque_after":metal,"shared_analytic_point_glass":cg,
         "shared_analytic_point_opaque":cm,"previous_overlap_now_glass":pg,"previous_overlap_now_opaque":pm}));
 }
