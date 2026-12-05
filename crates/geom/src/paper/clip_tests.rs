@@ -168,6 +168,40 @@ fn only_the_objects_named_are_cut() {
     assert_eq!(clipped[1], group(2));
 }
 
+/// One circle splits into two strokes while the next object drops a stroke. The prepared scene
+/// still fits exactly, in either paint order. Keeping the second object's stroke exceeds the cap.
+#[test]
+fn clip_cuts_charge_only_the_records_they_keep() {
+    use super::super::{MAX_RECORDS, RECORD_LIMIT};
+
+    let circle = Group { object: 1, kind: ObjectKind::View, items: vec![stroke(vec![arc(0.0, 2.0 * PI)], true, None)] };
+    let mut budget = super::Budget(MAX_RECORDS - 4);
+    let clips_at_seam = Clip::Circle { center: p(10.0, 0.0), radius: 10.0 };
+    assert_eq!(super::clipped_in(&circle, &clips_at_seam, Some(&mut budget)).unwrap().records(), 4);
+
+    let mut budget = super::Budget(MAX_RECORDS - 3);
+    let tangent = rect(-10.0, -15.0, 15.0, 15.0);
+    assert_eq!(super::clipped_in(&circle, &tangent, Some(&mut budget)).unwrap(), circle);
+
+    let line_outside = Group { object: 2, kind: ObjectKind::View, items: vec![stroke(vec![line(p(10.0, 20.0), p(15.0, 20.0))], false, None)] };
+    let filler = Group { object: 3, kind: ObjectKind::View, items: vec![] };
+    let mut groups = vec![filler; MAX_RECORDS - circle.records() - line_outside.records()];
+    groups.extend([circle, line_outside]);
+    let mut scene = Scene::new(p(420.0, 297.0), groups);
+    let window = rect(-1.0, -15.0, 1.0, 15.0);
+    scene.validate().unwrap();
+
+    let cut = groups_cut(&scene, &[(1, window), (2, window)]).unwrap();
+    assert_eq!(cut.iter().map(Group::records).sum::<usize>(), MAX_RECORDS);
+    assert_eq!(cut[MAX_RECORDS - 6].items.len(), 2, "both pieces draw");
+    assert!(cut[MAX_RECORDS - 5].items.is_empty());
+    assert_eq!(groups_cut(&scene, &[(1, window)]).unwrap_err(), RECORD_LIMIT);
+
+    scene.groups.rotate_right(1);
+    let cut = groups_cut(&scene, &[(1, window), (2, window)]).unwrap();
+    assert_eq!(cut.iter().map(Group::records).sum::<usize>(), MAX_RECORDS);
+}
+
 /// Clips outside the module's notes, a second clip for one object and an object with what can't be
 /// cut yet are refused; a clip at the coordinate limit is taken.
 #[test]

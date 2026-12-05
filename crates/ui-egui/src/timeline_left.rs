@@ -1225,7 +1225,7 @@ fn feature_row_body(
         error: error.is_some(),
         warning: warning.is_some(),
         reference,
-        ink: matches!(kind, TimelineKind::Sketch).then(|| crate::sketch_state::icon_ink(app, id, sketch_state, &t)).flatten(),
+        ink: matches!(kind, TimelineKind::Sketch).then(|| rows.sketch_states.ink(app, id, &t)).flatten(),
         accent: crate::workspace::tab_accent(&t, if dragged { "SKETCH" } else { &app.ui.tab }),
     }
     .paint(ui.painter(), chip, style);

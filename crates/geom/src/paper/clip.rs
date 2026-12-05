@@ -25,7 +25,7 @@
 
 use std::f64::consts::TAU;
 
-use super::{Clip, Dashes, Group, Invalid, Item, Result, meet};
+use super::{Budget, Clip, Dashes, Group, Invalid, Item, RECORD_LIMIT, Result, meet};
 use crate::prelude::*;
 use crate::{Aabb2, EPS};
 use solidcore_record::{Region2, Seg2, Vec2};
@@ -231,24 +231,39 @@ fn arc_angles(clip: Clip, center: Vec2, radius: f64) -> Vec<f64> {
 
 /// `group` with its items cut to `clip`.
 pub fn clipped(group: &Group, clip: &Clip) -> Result<Group> {
+    clipped_in(group, clip, None)
+}
+
+/// A scene's clip cut can charge the records as it keeps them. A caller that will simplify the
+/// cut before putting it in a scene can still take the exact cut.
+pub(super) fn clipped_in(group: &Group, clip: &Clip, mut budget: Option<&mut Budget>) -> Result<Group> {
+    charge(budget.as_deref_mut(), 1)?;
     let mut items = Vec::new();
     for item in &group.items {
         match item {
-            Item::Stroke { path, closed, width_mm, pattern } => items.extend(stroke(clip, path, *closed, *width_mm, pattern.as_ref())?),
+            Item::Stroke { path, closed, width_mm, pattern } => {
+                items.extend(stroke(clip, path, *closed, *width_mm, pattern.as_ref(), budget.as_deref_mut())?);
+            }
             Item::Fill { region } => {
                 if inside(clip, region)? {
+                    charge(budget.as_deref_mut(), item.records())?;
                     items.push(item.clone());
                 }
             }
             Item::Text(_) => return Err(Invalid("not supported yet: text in a clipped object (#4890 A8)")),
             Item::Picture(picture) => {
                 if clip.meets(&picture.rect) {
+                    charge(budget.as_deref_mut(), item.records())?;
                     items.push(item.clone());
                 }
             }
         }
     }
     Ok(Group { object: group.object, kind: group.kind, items })
+}
+
+fn charge(budget: Option<&mut Budget>, records: usize) -> Result<()> {
+    budget.map_or(Ok(()), |budget| budget.add(records))
 }
 
 /// Whether a fill is wholly inside `clip` (kept) or wholly outside (dropped): every part of its
@@ -288,8 +303,12 @@ struct Run {
 }
 
 /// The parts of a stroke inside `clip`, as strokes in order.
-fn stroke(clip: &Clip, path: &[Seg2], closed: bool, width_mm: f64, pattern: Option<&Dashes>) -> Result<Vec<Item>> {
+fn stroke(clip: &Clip, path: &[Seg2], closed: bool, width_mm: f64, pattern: Option<&Dashes>, budget: Option<&mut Budget>) -> Result<Vec<Item>> {
     let mut runs: Vec<Run> = Vec::new();
+    // A closed path can join its last and first runs, saving one item. Keep at most that much
+    // provisional output. A wholly kept path uses the original pieces, regardless of cuts.
+    let room = budget.as_ref().map_or(usize::MAX, |b| b.remaining() + usize::from(closed));
+    let mut records = 0usize;
     // `going`: the last part kept reached the end of its piece, or only parts too short to keep
     // came after it, so the next kept part carries its run on where it meets it: two short parts
     // skipped either side of a vertex just outside can leave more than EPS between the two.
@@ -304,15 +323,29 @@ fn stroke(clip: &Clip, path: &[Seg2], closed: bool, width_mm: f64, pattern: Opti
             let from_mm = along;
             along += length;
             if !clip.holds(piece.point_at(0.5)) {
+                if records > room {
+                    return Err(RECORD_LIMIT);
+                }
                 (going, whole) = (false, false);
                 continue;
             }
             if length <= EPS {
                 continue;
             }
-            match runs.last_mut() {
-                Some(run) if going && run.path.last().is_some_and(|last| meet(last, &piece)) => run.path.push(piece),
-                _ => runs.push(Run { from_mm, path: vec![piece] }),
+            if records > room {
+                continue;
+            }
+            let previous = runs.last_mut().filter(|run| going && run.path.last().is_some_and(|last| meet(last, &piece)));
+            records = records.saturating_add(1 + usize::from(previous.is_none()));
+            if records > room {
+                if whole {
+                    continue;
+                }
+                return Err(RECORD_LIMIT);
+            }
+            match previous {
+                Some(run) => run.path.push(piece),
+                None => runs.push(Run { from_mm, path: vec![piece] }),
             }
             going = true;
         }
@@ -324,6 +357,7 @@ fn stroke(clip: &Clip, path: &[Seg2], closed: bool, width_mm: f64, pattern: Opti
         })
     };
     if whole {
+        charge(budget, 1usize.saturating_add(path.len()))?;
         return Ok(vec![Item::Stroke { path: path.to_vec(), closed, width_mm, pattern: dashes(0.0) }]);
     }
     // Across the seam: the run that reached the end, then the one that started at the start, where
@@ -336,10 +370,12 @@ fn stroke(clip: &Clip, path: &[Seg2], closed: bool, width_mm: f64, pattern: Opti
     let meets = runs.last().and_then(|run| run.path.last()).zip(runs.first().and_then(|run| run.path.first())).is_some_and(|(a, b)| meet(a, b));
     if closed && going && continuous && meets && runs.len() > 1 && runs.first().is_some_and(|run| run.from_mm <= EPS) {
         let first = runs.remove(0);
+        records -= 1;
         if let Some(last) = runs.last_mut() {
             last.path.extend(first.path);
         }
     }
+    charge(budget, records)?;
     Ok(runs.into_iter().map(|run| Item::Stroke { path: run.path, closed: false, width_mm, pattern: dashes(run.from_mm) }).collect())
 }
 

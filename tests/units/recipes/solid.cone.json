@@ -1,0 +1,296 @@
+[
+  {
+    "call": {
+      "command": "solid.cone",
+      "params": {
+        "base": [
+          "$V",
+          0,
+          0
+        ],
+        "height": "1 in",
+        "radius": "0.5 in"
+      }
+    },
+    "field": ".base",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cone",
+      "params": {
+        "base": {
+          "x": "$V",
+          "y": 0,
+          "z": 0
+        },
+        "height": "1 in",
+        "radius": "0.5 in"
+      }
+    },
+    "field": ".base<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cone",
+      "params": {
+        "base": {
+          "x": 0,
+          "y": "$V",
+          "z": 0
+        },
+        "height": "1 in",
+        "radius": "0.5 in"
+      }
+    },
+    "field": ".base<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cone",
+      "params": {
+        "base": {
+          "x": 0,
+          "y": 0,
+          "z": "$V"
+        },
+        "height": "1 in",
+        "radius": "0.5 in"
+      }
+    },
+    "field": ".base<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cone",
+      "params": {
+        "base": [
+          "$V",
+          0,
+          0
+        ],
+        "height": "1 in",
+        "radius": "0.5 in"
+      }
+    },
+    "field": ".base<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cone",
+      "params": {
+        "base": [
+          0,
+          0,
+          0
+        ],
+        "diameter": "$V",
+        "height": "1 in"
+      }
+    },
+    "field": ".diameter",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cone",
+      "params": {
+        "base": [
+          0,
+          0,
+          0
+        ],
+        "height": "$V",
+        "radius": "0.5 in"
+      }
+    },
+    "field": ".height",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cone",
+      "params": {
+        "base": [
+          0,
+          0,
+          0
+        ],
+        "height": "1 in",
+        "radius": "$V"
+      }
+    },
+    "field": ".radius",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 12.7,
+        "text": 12.7,
+        "unit": 12.7
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cone",
+      "params": {
+        "base": [
+          0,
+          0,
+          0
+        ],
+        "height": "1 in",
+        "radius": "0.001 in",
+        "top_diameter": "$V"
+      }
+    },
+    "field": ".top_diameter",
+    "note": "base radius 0.001 in so the top is always the wider end",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cone",
+      "params": {
+        "base": [
+          0,
+          0,
+          0
+        ],
+        "height": "1 in",
+        "radius": "0.001 in",
+        "top_radius": "$V"
+      }
+    },
+    "field": ".top_radius",
+    "note": "base radius 0.001 in so the top is always the wider end",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 12.7,
+        "text": 12.7,
+        "unit": 12.7
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  }
+]

@@ -1,0 +1,145 @@
+[
+  {
+    "call": {
+      "command": "sketch.break",
+      "params": {
+        "at": [
+          "$V",
+          0
+        ],
+        "curve": "l1"
+      }
+    },
+    "field": ".at",
+    "note": "a pick of the piece to split out: the reading does not scale with it",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 8.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.break): invalid parameters for `sketch.break`: `at` must be a point [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "4 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l2"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "1 in",
+              "-1 in"
+            ],
+            [
+              "1 in",
+              "1 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.break",
+      "params": {
+        "curve": "l1",
+        "points": [
+          [
+            "$V",
+            0
+          ]
+        ]
+      }
+    },
+    "field": ".points[]",
+    "read": {
+      "path": "curves.0.end_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.25,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.break): invalid parameters for `sketch.break`: `points` must contain [x, y] points"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "4 in",
+              0
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

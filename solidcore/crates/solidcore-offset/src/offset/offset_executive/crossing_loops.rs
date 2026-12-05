@@ -1237,8 +1237,23 @@ impl OffsetExecutive {
         // of whose edges are proved to cross, transversally and away from their ends, is
         // taken on (`loop_crosses_itself`); any other face of one loop is left exactly as it
         // is, before its edge uses are given UV trims.
+        //
+        // (#26773) With the results merged, so is one with an edge it already shares with
+        // another offset face (the step up from a round's offset to an open face, built along
+        // their tangent edge): its loop is cut into stretches only where every edge bounds it
+        // alone (below), and the merge resolves such a face, as it did before #25013. A notch
+        // through a round under an open top makes one: the notch wall's offset runs on past
+        // the round's offset into the step, so the round's offset loop crosses itself at its
+        // step edge. An unmerged offset has no merge to resolve it and goes on to its refusal.
         let inverted_edge = self.inverted_faces.contains(&f);
         if one_loop && !inverted_edge {
+            if self.merge_results() {
+                for &edgeuse in loop_edgeuses.iter().flatten() {
+                    if !eu::edge_is_lamina(b, edge_of(b, edgeuse)?)? {
+                        return Ok(());
+                    }
+                }
+            }
             let tol = self.approximation_tol_3d();
             let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
             if !loop_crosses_itself(kernel, b, &loop_edgeuses, tol, sine)? {

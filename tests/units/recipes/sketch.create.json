@@ -1,0 +1,405 @@
+[
+  {
+    "after": [
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "radius": "0.5 in"
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.create",
+      "params": {
+        "offset": "$V",
+        "plane": "XY"
+      }
+    },
+    "field": ".offset",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.create",
+      "params": {
+        "plane": {
+          "face": [
+            "$V",
+            "$V",
+            0
+          ]
+        }
+      }
+    },
+    "field": ".plane<SketchPlane>.face",
+    "note": "a pick of a face; the reading does not scale",
+    "read": {
+      "reply": "sketch"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 2.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.create): invalid parameters for `sketch.create`: face point must be three finite world coordinates"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "radius": "0.5 in"
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.create",
+      "params": {
+        "plane": {
+          "origin": [
+            0,
+            0,
+            "$V"
+          ],
+          "x_dir": [
+            1,
+            0,
+            0
+          ],
+          "y_dir": [
+            0,
+            1,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".plane<SketchPlane>.origin",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "radius": "0.5 in"
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.create",
+      "params": {
+        "plane": {
+          "origin": {
+            "x": "$V",
+            "y": 0,
+            "z": 0
+          },
+          "x_dir": [
+            1,
+            0,
+            0
+          ],
+          "y_dir": [
+            0,
+            1,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".plane<SketchPlane>.origin<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.25,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.create): invalid parameters for `sketch.create`: plane `origin` must be three numbers [x, y, z] in mm"
+    },
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "radius": "0.5 in"
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.create",
+      "params": {
+        "plane": {
+          "origin": {
+            "x": 0,
+            "y": "$V",
+            "z": 0
+          },
+          "x_dir": [
+            1,
+            0,
+            0
+          ],
+          "y_dir": [
+            0,
+            1,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".plane<SketchPlane>.origin<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.25,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.create): invalid parameters for `sketch.create`: plane `origin` must be three numbers [x, y, z] in mm"
+    },
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "radius": "0.5 in"
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.create",
+      "params": {
+        "plane": {
+          "origin": {
+            "x": 0,
+            "y": 0,
+            "z": "$V"
+          },
+          "x_dir": [
+            1,
+            0,
+            0
+          ],
+          "y_dir": [
+            0,
+            1,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".plane<SketchPlane>.origin<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.25,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.create): invalid parameters for `sketch.create`: plane `origin` must be three numbers [x, y, z] in mm"
+    },
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "radius": "0.5 in"
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.create",
+      "params": {
+        "plane": {
+          "origin": [
+            0,
+            0,
+            "$V"
+          ],
+          "x_dir": [
+            1,
+            0,
+            0
+          ],
+          "y_dir": [
+            0,
+            1,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".plane<SketchPlane>.origin<PointExpr3>[]",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  }
+]

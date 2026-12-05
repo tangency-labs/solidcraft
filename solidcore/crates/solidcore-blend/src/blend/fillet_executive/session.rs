@@ -5345,6 +5345,34 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         )
     }
 
+    fn creation_unseeded_wall_fit(
+        &mut self,
+        k: &Kernel,
+        solver: FilletObject,
+        margin: f64,
+    ) -> Result<Option<crate::blend::fillet_executive::p3::FaceFit<FilletObject>>> {
+        let FilletObject::Solver(id) = solver else {
+            return Err(invalid("object is not a solver"));
+        };
+        let current = self
+            .solvers
+            .get(id.0 as usize)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| invalid("solver is not live in this session"))?;
+        Ok(
+            fit_size::unseeded_wall_fit(k, self.target, current, margin)?.map(|f| {
+                crate::blend::fillet_executive::p3::FaceFit {
+                    size: f.size,
+                    kind: f.kind,
+                    face: f.face.map(|face| {
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Face(face))
+                    }),
+                    at: f.at,
+                }
+            }),
+        )
+    }
+
     fn creation_corner_leaves_face(
         &mut self,
         k: &mut Kernel,

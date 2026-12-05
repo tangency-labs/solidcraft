@@ -1,0 +1,1432 @@
+[
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "distance": "$V"
+      }
+    },
+    "field": ".distance",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "distance": "1 in",
+        "distance2": "$V"
+      }
+    },
+    "field": ".distance2",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 31.75,
+        "text": 31.75,
+        "unit": 31.75
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "distance": "1 in",
+        "face": [
+          "$V",
+          50,
+          25.4
+        ]
+      }
+    },
+    "field": ".face",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 50.8,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.extrude): invalid parameters for `solid.extrude`: `face` must be a point [x, y, z]"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "T",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "distance": "1 in",
+        "faces": [
+          [
+            "$V",
+            50,
+            25.4
+          ]
+        ]
+      }
+    },
+    "field": ".faces<Faces>[]",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 50.8,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.extrude): invalid parameters for `solid.extrude`: faces must be points [x,y,z]"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "T",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "distance": "1 in",
+        "from": [
+          "$V",
+          12.7,
+          -25.4
+        ]
+      }
+    },
+    "field": ".from",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 50.8,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.extrude): invalid parameters for `solid.extrude`: `from` must be a point [x, y, z] on the face or point to start from, a plane ({plane: XY|name}) or a construction point ({construct_point: name})"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "F",
+          "corner": [
+            0,
+            0,
+            "-2 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "distance": "1 in",
+        "from": {
+          "plane": {
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "origin": [
+              0,
+              0,
+              "$V"
+            ]
+          }
+        }
+      }
+    },
+    "field": ".from.plane<Plane>.origin",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "distance": "1 in",
+        "from": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              1
+            ],
+            "origin": {
+              "x": "$V",
+              "y": 0,
+              "z": 0
+            }
+          }
+        }
+      }
+    },
+    "field": ".from.plane<Plane>.origin<PointExpr3>.x",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -25.15,
+        "text": -25.15,
+        "unit": -19.05
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "distance": "1 in",
+        "from": {
+          "plane": {
+            "normal": [
+              0,
+              1,
+              1
+            ],
+            "origin": {
+              "x": 0,
+              "y": "$V",
+              "z": 0
+            }
+          }
+        }
+      }
+    },
+    "field": ".from.plane<Plane>.origin<PointExpr3>.y",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -25.15,
+        "text": -25.15,
+        "unit": -19.05
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "distance": "1 in",
+        "from": {
+          "plane": {
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "origin": {
+              "x": 0,
+              "y": 0,
+              "z": "$V"
+            }
+          }
+        }
+      }
+    },
+    "field": ".from.plane<Plane>.origin<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "distance": "1 in",
+        "from": {
+          "plane": {
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "origin": [
+              0,
+              0,
+              "$V"
+            ]
+          }
+        }
+      }
+    },
+    "field": ".from.plane<Plane>.origin<PointExpr3>[]",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "distance": "1 in",
+        "profiles": [
+          {
+            "point": [
+              "$V",
+              12.7
+            ]
+          }
+        ]
+      }
+    },
+    "field": ".profiles<Profiles>[].point",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.extrude): invalid parameters for `solid.extrude`: profile point must be [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "2 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "distance": "1 in",
+        "start_offset": "$V"
+      }
+    },
+    "field": ".start_offset",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "distance": "1 in",
+        "thickness": "$V",
+        "thin": true
+      }
+    },
+    "field": ".thickness",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 31.75,
+        "text": 31.75,
+        "unit": 31.75
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "distance": "1 in",
+        "side": "two_sides",
+        "thickness": "0.1 in",
+        "thickness2": "$V",
+        "thin": true
+      }
+    },
+    "field": ".thickness2",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 38.1,
+        "text": 38.1,
+        "unit": 38.1
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "to": [
+          "$V",
+          12.7,
+          50.8
+        ]
+      }
+    },
+    "field": ".to",
+    "note": "to is the underside of block U (z = 2 in); reading is the extrusion's own box over every body (placeholder)",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 152.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.extrude): invalid parameters for `solid.extrude`: `to` must be a point [x, y, z] on the face, vertex or point to extrude to, a plane ({plane: XY|name}) or a construction point ({construct_point: name})"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "U",
+          "corner": [
+            0,
+            0,
+            "2 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "D",
+          "corner": [
+            0,
+            0,
+            "-3 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "to": {
+          "plane": {
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "origin": [
+              0,
+              0,
+              "$V"
+            ]
+          }
+        }
+      }
+    },
+    "field": ".to.plane<Plane>.origin",
+    "note": "extruded from XY up to the plane; a tilted plane for x and y, so the coordinate moves it",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "to": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              1
+            ],
+            "origin": {
+              "x": "$V",
+              "y": 0,
+              "z": "2 in"
+            }
+          }
+        }
+      }
+    },
+    "field": ".to.plane<Plane>.origin<PointExpr3>.x",
+    "note": "extruded from XY up to the plane; a tilted plane for x and y, so the coordinate moves it",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 51.05,
+        "text": 51.05,
+        "unit": 57.15
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "to": {
+          "plane": {
+            "normal": [
+              0,
+              1,
+              1
+            ],
+            "origin": {
+              "x": 0,
+              "y": "$V",
+              "z": "2 in"
+            }
+          }
+        }
+      }
+    },
+    "field": ".to.plane<Plane>.origin<PointExpr3>.y",
+    "note": "extruded from XY up to the plane; a tilted plane for x and y, so the coordinate moves it",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 51.05,
+        "text": 51.05,
+        "unit": 57.15
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "to": {
+          "plane": {
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "origin": {
+              "x": 0,
+              "y": 0,
+              "z": "$V"
+            }
+          }
+        }
+      }
+    },
+    "field": ".to.plane<Plane>.origin<PointExpr3>.z",
+    "note": "extruded from XY up to the plane; a tilted plane for x and y, so the coordinate moves it",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "to": {
+          "plane": {
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "origin": [
+              0,
+              0,
+              "$V"
+            ]
+          }
+        }
+      }
+    },
+    "field": ".to.plane<Plane>.origin<PointExpr3>[]",
+    "note": "extruded from XY up to the plane; a tilted plane for x and y, so the coordinate moves it",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "direction": "positive",
+        "distance": "1 in",
+        "to2": [
+          "$V",
+          12.7,
+          -50.8
+        ]
+      }
+    },
+    "field": ".to2",
+    "note": "to2 is the top of block D (z = -2 in)",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 152.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.extrude): invalid parameters for `solid.extrude`: `to2` must be a point [x, y, z] on the face, vertex or point the second side extrudes to"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "U",
+          "corner": [
+            0,
+            0,
+            "2 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "D",
+          "corner": [
+            0,
+            0,
+            "-3 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "body_name": "E",
+        "to": [
+          12.7,
+          12.7,
+          50.8
+        ],
+        "to_offset": "$V"
+      }
+    },
+    "field": ".to_offset",
+    "note": "reads the new body E (third in inspect.measure) so the blocks U and D do not set the box",
+    "read": {
+      "path": "bodies.2.bbox.max.2",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 57.15,
+        "text": 57.15,
+        "unit": 57.15
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "U",
+          "corner": [
+            0,
+            0,
+            "2 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "D",
+          "corner": [
+            0,
+            0,
+            "-3 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude",
+      "params": {
+        "body_name": "E",
+        "distance": "1 in",
+        "to2": [
+          12.7,
+          12.7,
+          -50.8
+        ],
+        "to_offset2": "$V"
+      }
+    },
+    "field": ".to_offset2",
+    "note": "reads the new body E (third in inspect.measure) so the blocks U and D do not set the box",
+    "read": {
+      "path": "bodies.2.bbox.min.2",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": -57.15,
+        "text": -57.15,
+        "unit": -57.15
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "U",
+          "corner": [
+            0,
+            0,
+            "2 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "D",
+          "corner": [
+            0,
+            0,
+            "-3 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  }
+]

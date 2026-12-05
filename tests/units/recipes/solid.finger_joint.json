@@ -1,0 +1,120 @@
+[
+  {
+    "call": {
+      "command": "solid.finger_joint",
+      "params": {
+        "bodies": [
+          "A",
+          "B"
+        ],
+        "clearance": "$V",
+        "count": 3
+      }
+    },
+    "field": ".clearance",
+    "note": "reads a finger face area of body A (model.faces index 6), linear in the field",
+    "read": {
+      "path": "faces.6.area",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "A"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 11.693532,
+        "text": 11.693532,
+        "unit": 11.693532
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "height": "2 in",
+          "length": "4 in",
+          "width": "0.125 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "B",
+          "corner": [
+            "1.9375 in",
+            "-1.9375 in",
+            0
+          ],
+          "height": "2 in",
+          "length": "0.125 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.02
+  },
+  {
+    "call": {
+      "command": "solid.finger_joint",
+      "params": {
+        "bodies": [
+          "A",
+          "B"
+        ],
+        "count": 3,
+        "edge_offset": "$V"
+      }
+    },
+    "field": ".edge_offset",
+    "note": "reads a finger face area of body A (model.faces index 7), linear in the field",
+    "read": {
+      "path": "faces.7.area",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "A"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 22.580614,
+        "text": 22.580614,
+        "unit": 22.580614
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "height": "2 in",
+          "length": "4 in",
+          "width": "0.125 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "B",
+          "corner": [
+            "1.9375 in",
+            "-1.9375 in",
+            0
+          ],
+          "height": "2 in",
+          "length": "0.125 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.02
+  }
+]

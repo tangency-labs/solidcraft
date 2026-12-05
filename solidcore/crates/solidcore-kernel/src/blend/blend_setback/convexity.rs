@@ -90,7 +90,26 @@ struct SectorPatch {
     scale: f64,
     inside: f64,
     pc0: Vec<Vec<Tensor>>,
-    pcf: Vec<Vec<Tensor>>,
+    /// The free components' coefficients, laid out so that one piece's coefficient `i` of
+    /// component `k` over every unknown `f` is one run: `pcf[k * free + f][piece].c[i]` at
+    /// `((piece * coefficients + i) * 3 + k) * free + f` ([`SectorPatch::free_run`]).
+    pcf: Vec<f64>,
+}
+
+impl SectorPatch {
+    /// Coefficient `i` of affine piece `piece` of curvature component `k`, for each of the
+    /// `free` unknowns in order.
+    fn free_run(&self, free: usize, piece: usize, i: usize, k: usize) -> Result<&[f64]> {
+        let start = piece
+            .checked_mul(self.coefficients)
+            .and_then(|n| n.checked_add(i))
+            .and_then(|n| n.checked_mul(3))
+            .and_then(|n| n.checked_add(k))
+            .and_then(|n| n.checked_mul(free))
+            .ok_or_else(past_table)?;
+        let end = start.checked_add(free).ok_or_else(past_table)?;
+        self.pcf.get(start..end).ok_or_else(past_table)
+    }
 }
 
 /// Sector rows generated from the affine curvature pieces only when needed.
@@ -128,7 +147,7 @@ impl SectorRows {
         scale: f64,
         inside: f64,
         pc0: Vec<Vec<Tensor>>,
-        pcf: Vec<Vec<Tensor>>,
+        pcf: &[Vec<Tensor>],
     ) -> Result<()> {
         let free_components = self.free.checked_mul(3).ok_or_else(past_table)?;
         if pc0.len() != 3 || pcf.len() != free_components || theta.len() < 2 {
@@ -137,7 +156,7 @@ impl SectorRows {
         let first = el_ref(&pc0, 0)?;
         let pieces = first.len();
         let coefficients = first.first().map_or(0, |t| t.c.len());
-        for component in pc0.iter().chain(&pcf) {
+        for component in pc0.iter().chain(pcf) {
             if component.len() != pieces || component.iter().any(|t| t.c.len() != coefficients) {
                 return Err(past_table());
             }
@@ -161,6 +180,20 @@ impl SectorRows {
             .and_then(|n| n.checked_mul(weights.len()))
             .ok_or_else(past_table)?;
         let end = self.slots.checked_add(count).ok_or_else(past_table)?;
+        let mut runs = Vec::new();
+        for piece in 0..pieces {
+            for i in 0..coefficients {
+                for k in 0..3_usize {
+                    for f in 0..self.free {
+                        let component = k
+                            .checked_mul(self.free)
+                            .and_then(|v| v.checked_add(f))
+                            .ok_or_else(past_table)?;
+                        runs.push(el(&el_ref(el_ref(pcf, component)?, piece)?.c, i)?);
+                    }
+                }
+            }
+        }
         self.patches.push(SectorPatch {
             start: self.slots,
             end,
@@ -170,7 +203,7 @@ impl SectorRows {
             scale,
             inside,
             pc0,
-            pcf,
+            pcf: runs,
         });
         self.slots = end;
         Ok(())
@@ -232,12 +265,7 @@ impl QpRows for SectorRows {
                             regular &= c.is_finite() && c.abs() <= f64::MAX / 16.0;
                             let mut v = c;
                             let mut a = c.abs();
-                            for (f, &yf) in y.iter().enumerate() {
-                                let component = k
-                                    .checked_mul(self.free)
-                                    .and_then(|v| v.checked_add(f))
-                                    .ok_or_else(past_table)?;
-                                let c = el(&el_ref(el_ref(&patch.pcf, component)?, piece)?.c, i)?;
+                            for (&c, &yf) in patch.free_run(self.free, piece, i, k)?.iter().zip(y) {
                                 regular &= c.is_finite() && c.abs() <= f64::MAX / 16.0;
                                 raw_scale = smax(raw_scale, c.abs());
                                 let term = yf * c;
@@ -331,16 +359,17 @@ impl QpRows for SectorRows {
         for (k, &wk) in w.iter().enumerate() {
             cst += patch.side * wk * el(&el_ref(el_ref(&patch.pc0, k)?, piece)?.c, i)?;
         }
+        let [w0, w1, w2] = *w;
+        let r0 = patch.free_run(self.free, piece, i, 0)?;
+        let r1 = patch.free_run(self.free, piece, i, 1)?;
+        let r2 = patch.free_run(self.free, piece, i, 2)?;
         scratch.resize(self.free, 0.0);
-        for (f, rf) in scratch.iter_mut().enumerate() {
+        for (((rf, &c0), &c1), &c2) in scratch.iter_mut().zip(r0).zip(r1).zip(r2) {
+            // the three components in order, as a sum over `w`
             let mut s = 0.0;
-            for (k, &wk) in w.iter().enumerate() {
-                let component = k
-                    .checked_mul(self.free)
-                    .and_then(|v| v.checked_add(f))
-                    .ok_or_else(past_table)?;
-                s += patch.side * wk * el(&el_ref(el_ref(&patch.pcf, component)?, piece)?.c, i)?;
-            }
+            s += patch.side * w0 * c0;
+            s += patch.side * w1 * c1;
+            s += patch.side * w2 * c2;
             *rf = s;
             dmax = smax(dmax, s.abs());
         }
@@ -466,7 +495,7 @@ pub(super) fn sector_rows(
             scale,
             1.0e-12 * scale,
             pc0,
-            pcf,
+            &pcf,
         )?;
     }
     Ok(rows)
@@ -698,7 +727,7 @@ mod tests {
         let mut rows = SectorRows::new(1);
         for _ in 0..2 {
             let (pc0, pcf) = slot_patch();
-            rows.add_patch(&[0.0, PI / 2.0, PI], 1.0, 1.0, 1e-12, pc0, pcf)
+            rows.add_patch(&[0.0, PI / 2.0, PI], 1.0, 1.0, 1e-12, pc0, &pcf)
                 .unwrap();
         }
         assert_eq!(rows.slot_count(), 32);
@@ -736,7 +765,7 @@ mod tests {
                 }]);
             }
             let mut rows = SectorRows::new(1);
-            rows.add_patch(&[0.0, PI], -1.0, scale, inside, pc0, pcf)
+            rows.add_patch(&[0.0, PI], -1.0, scale, inside, pc0, &pcf)
                 .unwrap();
             let mut scratch = Vec::new();
             let b = rows.row(0, &mut scratch).unwrap();
@@ -758,7 +787,7 @@ mod tests {
         let (pc0, mut pcf) = slot_patch();
         pcf[1].pop();
         assert!(rows
-            .add_patch(&[0.0, PI], 1.0, 1.0, 1e-12, pc0, pcf)
+            .add_patch(&[0.0, PI], 1.0, 1.0, 1e-12, pc0, &pcf)
             .is_err());
         assert_eq!(rows.slot_count(), 0);
     }
@@ -791,7 +820,7 @@ mod tests {
                     scale,
                     1e-12 * 13.25 * scale,
                     pc0,
-                    pcf,
+                    &pcf,
                 )
                 .unwrap();
                 for y in [
@@ -831,7 +860,7 @@ mod tests {
     fn cheap_scan_skips_satisfied_rows_but_keeps_margin_boundary() {
         let (pc0, pcf) = slot_patch();
         let mut rows = SectorRows::new(1);
-        rows.add_patch(&[0.0, 0.0, PI / 2.0, PI], 1.0, 1.0, 1e-12, pc0, pcf)
+        rows.add_patch(&[0.0, 0.0, PI / 2.0, PI], 1.0, 1.0, 1e-12, pc0, &pcf)
             .unwrap();
         let taken = vec![false; rows.slot_count()];
         assert!(rows
@@ -851,16 +880,16 @@ mod tests {
     fn constructor_rejects_overflow_and_handles_empty_shapes() {
         let (pc0, pcf) = slot_patch();
         assert!(SectorRows::new(usize::MAX)
-            .add_patch(&[0.0, PI], 1.0, 1.0, 0.0, pc0, pcf)
+            .add_patch(&[0.0, PI], 1.0, 1.0, 0.0, pc0, &pcf)
             .is_err());
         let mut rows = SectorRows::new(0);
-        rows.add_patch(&[0.0, PI], 1.0, 0.0, 0.0, vec![vec![]; 3], vec![])
+        rows.add_patch(&[0.0, PI], 1.0, 0.0, 0.0, vec![vec![]; 3], &[])
             .unwrap();
         assert_eq!(rows.slot_count(), 0);
         assert!(rows.row(0, &mut Vec::new()).is_err());
         assert!(rows.violated(&[], 0.0, &[], false).unwrap().is_empty());
         assert!(rows
-            .add_patch(&[], 1.0, 0.0, 0.0, vec![vec![]; 3], vec![])
+            .add_patch(&[], 1.0, 0.0, 0.0, vec![vec![]; 3], &[])
             .is_err());
     }
 
@@ -880,7 +909,7 @@ mod tests {
             1.0,
             0.0,
             vec![scalar(-0.5), scalar(0.0), scalar(0.0)],
-            vec![
+            &[
                 scalar(1e-100),
                 scalar(1e300),
                 scalar(0.0),
@@ -906,7 +935,7 @@ mod tests {
             .map(|i| PI * i as f64 / GRAPH_DIRECTIONS as f64)
             .collect();
         let mut rows = SectorRows::new(1);
-        rows.add_patch(&theta, 1.0, 1.0, 1e-12, pc0, pcf).unwrap();
+        rows.add_patch(&theta, 1.0, 1.0, 1e-12, pc0, &pcf).unwrap();
         let taken = vec![false; rows.slot_count()];
         assert_eq!(rows.slot_count(), 128);
         assert!(rows.violated(&[5.0], 0.0, &taken, true).unwrap().is_empty());
@@ -954,7 +983,7 @@ mod tests {
                     1.0,
                     1e-12 * 13.25,
                     pc0,
-                    pcf,
+                    &pcf,
                 )
                 .unwrap();
                 let taken = vec![false; rows.slot_count()];
@@ -994,7 +1023,7 @@ mod tests {
                 pc0.push(vec![constant]);
                 pcf.push(vec![free]);
             }
-            rows.add_patch(&[0.0, PI / 2.0, PI], 1.0, 1.0, 1e-12, pc0, pcf)
+            rows.add_patch(&[0.0, PI / 2.0, PI], 1.0, 1.0, 1e-12, pc0, &pcf)
                 .unwrap();
         }
         assert_eq!(rows.slot_count(), 8);

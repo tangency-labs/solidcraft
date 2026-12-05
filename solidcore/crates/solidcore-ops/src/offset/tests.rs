@@ -390,6 +390,117 @@ fn a_round_on_a_slanted_rim_shells_to_its_round_of_the_moved_radius() {
     );
 }
 
+/// A box `2 hx` by `2 hy` about the z axis from `z = bottom` to 800, its four upright edges
+/// rounded `corner`, cut by the plane through `(0, 0, 500 - drop)` tilted 20° about the x
+/// axis (its normal `(0, -sin 20°, cos 20°)`, `drop` along it) and its whole rim rounded
+/// `round`: a tangent chain of eight rounds, four between the tilted plane and a side
+/// (cylinders) and four between it and an upright round (of an exact class whose net is a
+/// rational B-spline), each ending where the next begins.
+#[allow(clippy::disallowed_methods)] // the fixture's placement, not ops geometry
+fn slanted_box_with_a_rounded_rim(
+    [hx, hy]: [f64; 2],
+    corner: f64,
+    bottom: f64,
+    drop: f64,
+    round: f64,
+) -> Body {
+    let tilt = 20f64.to_radians();
+    let body = make_box([-hx, -hy, bottom], [2.0 * hx, 2.0 * hy, 800.0 - bottom]).unwrap();
+    let uprights: Vec<usize> = [[hx, hy], [-hx, hy], [-hx, -hy], [hx, -hy]]
+        .iter()
+        .map(|c| edge_at(&body, [c[0], c[1], 400.0]))
+        .collect();
+    blend(
+        &body,
+        Blend::Round,
+        &uprights,
+        &[corner],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let cap = make_box(
+        [-1200.0, -1200.0, 500.0 - drop],
+        [2400.0, 2400.0, 1200.0 + drop],
+    )
+    .unwrap();
+    cap.transform(&crate::affine::rotation([0.0, 0.0, 500.0], [1.0, 0.0, 0.0], tilt).unwrap())
+        .unwrap();
+    let body = crate::boolean::boolean(body, cap, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    // the rim's edges at their middles: the tilted plane is z = 500 - drop / cos 20° + y tan 20°,
+    // and an upright round's middle is corner (1 - 1 / sqrt 2) in from the box's corner
+    let z = |y: f64| 500.0 - drop / det::cos(tilt) + y * det::tan(tilt);
+    let d = corner * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let (cx, cy) = (hx - d, hy - d);
+    let rim: Vec<usize> = [
+        [0.0, hy],
+        [0.0, -hy],
+        [hx, 0.0],
+        [-hx, 0.0],
+        [cx, cy],
+        [-cx, cy],
+        [-cx, -cy],
+        [cx, -cy],
+    ]
+    .iter()
+    .map(|p| edge_at(&body, [p[0], p[1], z(p[1])]))
+    .collect();
+    blend(&body, Blend::Round, &rim, &[round], &[], Corners::Filled).unwrap();
+    body
+}
+
+/// tangency-labs/solidcraft#25065: a shell proves the trims along the ends of its cavity's
+/// rounds in the pieces of any other trim. The shell extends each cavity round's net past
+/// its ends before it cuts the cavity's faces by each other, so the edge where a round of a
+/// tangent chain ends on the next lies on a join of its net (a knot of full multiplicity,
+/// the net smooth across it), and the edge's trim crosses the join by rounding in every
+/// piece of the bound that lets a Boolean keep it. Such a piece was bounded to the first
+/// order only, 175,729 pieces in this shell; on the join's one side continued it is
+/// bounded to the second order as a piece beside the join, 22,418 pieces
+/// (`solidcore::kernel::WorkCounters::trim_bisection_pieces`; the limit below is twice
+/// that, for another platform's rounding).
+///
+/// The body is convex, so as for
+/// [`a_round_on_a_slanted_rim_shells_to_its_round_of_the_moved_radius`] a closed shell of
+/// wall 2 leaves the cavity of the same construction on the faces moved in by 2 (the box
+/// 596 by 396 from z = 2, its upright rounds 100 - 2, the tilted plane moved 2 along its
+/// normal and the rim's round 40 - 2), and the shell's volume is the body's less that
+/// cavity's, each within its relative accuracy 1e-8 and the walls placed within the body's
+/// tolerance over both boundaries (each of less area than the uncut box's sides and bottom
+/// and its slanted top, 2 (600 + 400) 800 + 600 x 400 + 600 x 400 / cos 20°).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_chain_of_rounds_shells_with_the_trims_along_their_ends_proved_as_any_other() {
+    all_fixes();
+    let body = slanted_box_with_a_rounded_rim([300.0, 200.0], 100.0, 0.0, 0.0, 40.0);
+    let cavity = slanted_box_with_a_rounded_rim([298.0, 198.0], 98.0, 2.0, 2.0, 38.0);
+    let (outer, inner) = (volume(&body), volume(&cavity));
+    let o = order(&body);
+    let (shelled, pieces) = session::counted(
+        solidcore::kernel::WorkCounters::trim_bisection_pieces,
+        || shell(&body, &o, &[], -2.0),
+    );
+    shelled.unwrap();
+    assert!(body.is_manifold_solid().unwrap());
+    body.check_solid().unwrap();
+    let report = body.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+    let measured = volume(&body);
+    let area = 2.0 * 1000.0 * 800.0 + 240_000.0 + 240_000.0 / det::cos(20f64.to_radians());
+    let bound = 1e-8 * (outer + inner + measured) + body.tolerance().unwrap() * 2.0 * area;
+    assert!(
+        (measured - (outer - inner)).abs() <= bound,
+        "{measured} vs {} within {bound}",
+        outer - inner
+    );
+    assert!(
+        pieces <= 45_000,
+        "{pieces} pieces to bound the shell's trims"
+    );
+}
+
 #[test]
 fn a_cylinder_shells_open_at_its_top() {
     all_fixes();
@@ -8428,6 +8539,99 @@ fn a_boss_standing_on_the_open_face_over_a_round_is_refused_by_name() {
             );
         }
     }
+}
+
+/// solidcraft#26773 (stress corpus S7832): a 3 diameter, 4 tall cylinder, its top edge rounded
+/// 0.3 (the round's tangent edge on the top is the circle of radius 1.2), less the notch
+/// |x| <= 0.18, 1.32 <= y <= 1.68, z >= 2.5 down through the round at the rim, shelled 0.15
+/// inward open at the top. The notch's inner wall (y = 1.32) is outside the tangent circle, so the
+/// notch does not reach the top. Inset by 0.15 that wall (y = 1.17) runs on past the round's
+/// inset into the step up to the open top (the cylinder of radius 1.2 from z = 3.85), so the
+/// round's offset loop crosses itself at its edge with that step, an edge the step already
+/// shares. It built up to 0.54.1, at 6.3501179371; #25013's handling of a loop that crosses
+/// itself took it on and refused it ("the face shares an edge with another face").
+///
+/// Closed form, by z-slices: `strip(r, c, a)` is the area of the disc of radius r where y > c
+/// and |x| < a (`x sqrt(r^2 - x^2) / 2 + r^2 asin(x / r) / 2` integrated in closed form).
+/// - the part: the cylinder, pi 2.25 4, less the round's corner swept about the axis,
+///   2 pi (0.3 (1.5^2 - 1.2^2) / 2 - 0.3^3 / 3 - 1.2 pi 0.3^2 / 4), less the notch, the slices
+///   `strip(r_out(z), 1.32, 0.18)` over 2.5..4, `r_out` 1.5 up to z = 3.7 and on the round
+///   1.2 + sqrt(0.09 - (z - 3.7)^2) above: 28.0117590067;
+/// - less the hollow without the notch: the bore of radius 1.35 from z = 0.15 to 3.7, the inset
+///   round's ring from 3.7 to 3.85, pi (1.44 0.15 + 0.6 pi 0.15^2 + 2 0.15^3 / 3), and the
+///   opening of radius 1.2 from 3.85 to the top: 21.823188032;
+/// - plus the notch's walls and floor thickened by 0.15 where they stand in that hollow (every
+///   edge of the notch is concave, so the insets of its faces meet at sharp edges): the slices
+///   `strip(r_in(z), 1.17, 0.33)` over 2.35..4, `r_in` the hollow's radius at z: 0.1631508869.
+///
+/// That is 6.3517218615 with the thickened inner wall carried up to the open top, the issue's
+/// hand value. Ending it where it meets the round's inset at z = 3.85, the opening above
+/// staying the whole circle of radius 1.2, as up to 0.54.1, leaves out the sliver
+/// `strip(1.2, 1.17, 0.33)` 0.15 = 0.0016039180: 6.3501179435. The shell is held to one of the
+/// two, within 1e-8 of the volume.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_notch_through_a_round_under_the_open_top_shells_to_its_closed_form() {
+    all_fixes();
+    let strip = |r: f64, c: f64, a: f64| {
+        if c >= r {
+            return 0.0;
+        }
+        let x = a.min((r * r - c * c).sqrt());
+        let half = |x: f64| 0.5 * (x * (r * r - x * x).max(0.0).sqrt() + r * r * (x / r).asin());
+        2.0 * (half(x) - c * x)
+    };
+    let corner =
+        2.0 * PI * (0.3 * (1.5 * 1.5 - 1.2 * 1.2) / 2.0 - 0.027 / 3.0 - 1.2 * PI * 0.09 / 4.0);
+    // the notch's side walls leave the round where r_out = |(0.18, 1.32)|, its inner wall where
+    // r_out = 1.32
+    let round_z = |r: f64| 3.7 + (0.09 - (r - 1.2) * (r - 1.2)).sqrt();
+    let r_out = |z: f64| 1.2 + (0.09 - (z - 3.7) * (z - 3.7)).max(0.0).sqrt();
+    let side = round_z((0.18_f64 * 0.18 + 1.32 * 1.32).sqrt());
+    let notch = 1.2 * strip(1.5, 1.32, 0.18)
+        + integral(3.7, side, |z| strip(r_out(z), 1.32, 0.18))
+        + integral(side, round_z(1.32), |z| strip(r_out(z), 1.32, 0.18));
+    let part = PI * 2.25 * 4.0 - corner - notch;
+    let t: f64 = 0.15;
+    let hollow = PI * 1.35 * 1.35 * 3.55
+        + PI * (1.44 * t + 0.6 * PI * t * t + 2.0 * t * t * t / 3.0)
+        + PI * 1.44 * t;
+    // the ring's radius passes |(0.33, 1.17)| where the side walls' insets leave it
+    let r_in = |z: f64| 1.2 + (t * t - (z - 3.7) * (z - 3.7)).max(0.0).sqrt();
+    let ring_side = 3.7 + (t * t - ((0.33_f64 * 0.33 + 1.17 * 1.17).sqrt() - 1.2).powi(2)).sqrt();
+    let sliver = strip(1.2, 1.17, 0.33) * t;
+    let back = 1.35 * strip(1.35, 1.17, 0.33)
+        + integral(3.7, ring_side, |z| strip(r_in(z), 1.17, 0.33))
+        + integral(ring_side, 3.85, |z| strip(r_in(z), 1.17, 0.33))
+        + sliver;
+    let hand = part - hollow + back;
+    assert!((part - 28.011_759_006_7).abs() < 1e-8, "{part}");
+    assert!((hand - 6.351_721_861_5).abs() < 1e-8, "{hand}");
+    assert!((sliver - 0.001_603_918_0).abs() < 1e-9, "{sliver}");
+
+    let b = turned_cylinder([0.0, 0.0, 0.0], 1.5, 4.0);
+    let edge = edge_at(&b, [0.0, -1.5, 4.0]);
+    blend(&b, Blend::Round, &[edge], &[0.3], &[], Corners::Filled).unwrap();
+    let cut = make_box([-0.18, 1.32, 2.5], [0.36, 0.36, 1.5]).unwrap();
+    let b = crate::boolean::boolean(b, cut, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert!(rel(volume(&b), part) < 1e-9, "part {}", volume(&b));
+    let o = order(&b);
+    let top = face(&b, &o, |bx| {
+        (bx.min().z - 4.0).abs() < 1e-9 && (bx.max().z - 4.0).abs() < 1e-9
+    });
+    shell(&b, &o, &[top], -t).unwrap_or_else(|e| panic!("{e:?}"));
+    b.check_solid().unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let got = volume(&b);
+    let slack = 1e-8 * hand;
+    assert!(
+        (got - (hand - sliver)).abs() < slack || (got - hand).abs() < slack,
+        "{got} is neither {} nor {hand}",
+        hand - sliver
+    );
 }
 
 /// The box 0 <= x <= 20, 0 <= y <= 10, 0 <= z <= 10, its top split at x = 10 into two faces on

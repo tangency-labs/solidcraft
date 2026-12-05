@@ -13,8 +13,11 @@
 //! one.
 
 use solidcore::blend::foot_blend::FootBlend;
+/// How two beads round an outside corner meet ([`beads_with`]): the kernel's.
+pub use solidcore::blend::weld_bead::OutsideCorner;
 use solidcore::blend::weld_bead::{
-    bead_body, beads_among, joints_between, span_lengths as span_lengths_on, BeadEnd, BeadJoint,
+    bead_body, bead_body_with, beads_among, joints_between, span_lengths as span_lengths_on,
+    BeadEnd, BeadJoint,
 };
 use solidcore::curve::curve::Curve;
 use solidcore::curve::line::Line;
@@ -76,6 +79,20 @@ pub enum Joint {
 /// not in an inside corner between its two faces and another face standing in their corner;
 /// the kernel's other errors.
 pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Body>> {
+    beads_with(bodies, joints, sagitta, OutsideCorner::default())
+}
+
+/// [`beads`] with two beads round an outside corner meeting as `corner` asks: wrapped round it
+/// (the default) or mitred to a sharp point ([`OutsideCorner`]).
+///
+/// # Errors
+/// Those of [`beads`].
+pub fn beads_with(
+    bodies: &[&Body],
+    joints: &[Joint],
+    sagitta: f64,
+    corner: OutsideCorner,
+) -> Result<Vec<Body>> {
     let leg_ok = |l: f64| l.is_finite() && l > 0.0 && l <= MAX_SIZE;
     let distinct = bodies
         .iter()
@@ -103,7 +120,7 @@ pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Bod
         if on.is_empty() {
             continue;
         }
-        match measure_body("beads", body, |k, b| on_body(k, b, &on, sagitta))? {
+        match measure_body("beads", body, |k, b| on_body(k, b, &on, sagitta, corner))? {
             Ok(bead) => made.push(bead),
             Err(e) => {
                 let Error::TooLarge {
@@ -153,6 +170,7 @@ fn on_body(
     b: &mut Brep,
     on: &[(usize, Joint)],
     sagitta: f64,
+    corner: OutsideCorner,
 ) -> solidcore::Result<Result<Body>> {
     let (mut edges, mut sizes, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
     for &(
@@ -176,7 +194,7 @@ fn on_body(
         });
     }
     let square = [BeadEnd::Square; 2];
-    let bead = match bead_body(k, b, &edges, &sizes, sagitta, &pairs, &[], square) {
+    let bead = match bead_body_with(k, b, &edges, &sizes, sagitta, &pairs, &[], square, corner) {
         Ok(bead) => bead,
         Err(e) => return refused(k, b, e).map(Err),
     };

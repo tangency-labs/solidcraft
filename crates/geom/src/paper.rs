@@ -122,13 +122,7 @@ impl Group {
     /// The records the group counts toward [`MAX_RECORDS`]: itself, each item, each stroke's pieces,
     /// and each loop of a fill with its pieces. Saturates rather than overflows.
     pub fn records(&self) -> usize {
-        let item = |item: &Item| match item {
-            Item::Stroke { path, .. } => path.len(),
-            Item::Fill { region } => region.loops().fold(0usize, |n, l| n.saturating_add(1).saturating_add(l.segs.len())),
-            Item::Text(run) => run.records(),
-            Item::Picture(_) => 0,
-        };
-        self.items.iter().fold(1usize, |n, i| n.saturating_add(1).saturating_add(item(i)))
+        self.items.iter().fold(1usize, |n, item| n.saturating_add(item.records()))
     }
 }
 
@@ -263,6 +257,18 @@ pub enum Item {
     Picture(Picture),
 }
 
+impl Item {
+    fn records(&self) -> usize {
+        let content = match self {
+            Self::Stroke { path, .. } => path.len(),
+            Self::Fill { region } => region.loops().fold(0usize, |n, l| n.saturating_add(1).saturating_add(l.segs.len())),
+            Self::Text(run) => run.records(),
+            Self::Picture(_) => 0,
+        };
+        content.saturating_add(1)
+    }
+}
+
 /// A picture on the sheet: its pixels, named by `source`, drawn into `rect` over what is already
 /// there, `opacity` times as strongly as their own alpha says.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -380,12 +386,17 @@ fn require(condition: bool, message: &'static str) -> Result<()> {
     if condition { Ok(()) } else { Err(Invalid(message)) }
 }
 
+const RECORD_LIMIT: Invalid = Invalid("more than 100,000 groups, items, loops and pieces");
+
 struct Budget(usize);
 impl Budget {
     fn add(&mut self, n: usize) -> Result<()> {
-        const MESSAGE: &str = "more than 100,000 groups, items, loops and pieces";
-        self.0 = self.0.checked_add(n).ok_or(Invalid(MESSAGE))?;
-        require(self.0 <= MAX_RECORDS, MESSAGE)
+        self.0 = self.0.checked_add(n).filter(|&total| total <= MAX_RECORDS).ok_or(RECORD_LIMIT)?;
+        Ok(())
+    }
+
+    fn remaining(&self) -> usize {
+        MAX_RECORDS - self.0
     }
 }
 
@@ -462,12 +473,20 @@ impl Scene {
             return Ok(Prepared { scene: Cow::Borrowed(self), clips: BTreeMap::new() });
         }
         let clips: BTreeMap<u64, Clip> = self.clips.iter().copied().collect();
+        let mut budget = Budget(0);
+        for font in &self.fonts {
+            budget.add(font.records())?;
+        }
         let mut groups = Vec::with_capacity(self.groups.len());
         for group in &self.groups {
-            match clips.get(&group.object) {
-                Some(clip) => groups.push(clip::clipped(group, clip)?),
-                None => groups.push(group.clone()),
-            }
+            let group = match clips.get(&group.object) {
+                Some(clip) => clip::clipped_in(group, clip, Some(&mut budget))?,
+                None => {
+                    budget.add(group.records())?;
+                    group.clone()
+                }
+            };
+            groups.push(group);
         }
         let cut = Scene { size_mm: self.size_mm, groups, fonts: self.fonts.clone(), clips: Vec::new() };
         cut.validate()?;

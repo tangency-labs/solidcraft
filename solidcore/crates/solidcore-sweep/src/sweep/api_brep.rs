@@ -285,6 +285,12 @@ fn rotational_sweep(
     // Sweep copies of the inputs: CreateRotationalSweep consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
 
+    // The primitive's full-turn dispatch precedes its partial-turn axis checks.
+    // A crossing axial section otherwise becomes an annulus, silently losing its centre.
+    if angle_deg >= 359.99999 {
+        super::screw::refuse_overlapping_revolution(&curve_copies, base_pt, axis)?;
+    }
+
     let mut curve_copies: Vec<Option<Curve>> = curve_copies.into_iter().map(Some).collect();
     build(k, |pc, model| match feature_scale {
         Some(scale) => pc.create_partial_rotational_sweep_at_scale(
@@ -877,6 +883,10 @@ pub fn create_rotational_sweep_with_repetitions(
 
     // Sweep copies of the inputs: CreateRotationalSweep consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
+
+    if angle_deg >= 359.99999 {
+        super::screw::refuse_overlapping_revolution(&curve_copies, base_pt, axis)?;
+    }
 
     let mut curve_copies: Vec<Option<Curve>> = curve_copies.into_iter().map(Some).collect();
     build(k, |pc, model| {

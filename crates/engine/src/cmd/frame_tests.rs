@@ -10689,6 +10689,16 @@ fn plane_of(e: &solidcraft_doc::frame_corners::EndCut) -> ([f64; 3], [f64; 3]) {
     }
 }
 
+/// The side of the rectangle (0, 0)-(600, 400) ([`rectangle_frame`]) that body `name` runs along, by its centre of
+/// mass, apart from its end records: 0 bottom, 1 right, 2 top, 3 left. A tube's centre lies on its line, near the
+/// line's middle, (300, 0), (600, 200), (300, 400) or (0, 200).
+fn rectangle_side(s: &mut Session, name: &str) -> usize {
+    let c = measured(s, name).4;
+    let middles = [[300.0, 0.0], [600.0, 200.0], [300.0, 400.0], [0.0, 200.0]];
+    let far = |k: usize| (c[0] - middles[k][0]).hypot(c[1] - middles[k][1]);
+    (0..4).min_by(|&a, &b| far(a).total_cmp(&far(b))).unwrap()
+}
+
 /// Whether `a` and `b` are the same point or vector, to `tol` in each coordinate.
 fn close3(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
     a.iter().zip(b).all(|(x, y)| (x - y).abs() < tol)
@@ -10728,12 +10738,11 @@ fn a_mitred_rectangle_records_each_end_on_its_corners_bisector() {
         assert_eq!(recorded, want, "one record per body");
         let mut matched = Vec::new();
         for e in &ends {
+            let m = rectangle_side(&mut s, &e.body);
             let planes = [plane_of(&e.ends[0]), plane_of(&e.ends[1])];
-            let is = |m: usize, k: usize, (o, n): ([f64; 3], [f64; 3])| close3(o, origins[m][k], 1e-9) && close3(n, normals[m][k], 1e-12);
+            let is = |k: usize, (o, n): ([f64; 3], [f64; 3])| close3(o, origins[m][k], 1e-9) && close3(n, normals[m][k], 1e-12);
             // Either end may be the record's start: the rectangle's lines run either way round.
-            let m = (0..4)
-                .find(|&m| (is(m, 0, planes[0]) && is(m, 1, planes[1])) || (is(m, 1, planes[0]) && is(m, 0, planes[1])))
-                .unwrap_or_else(|| panic!("gap {gap}: {e:?}"));
+            assert!((is(0, planes[0]) && is(1, planes[1])) || (is(1, planes[0]) && is(0, planes[1])), "gap {gap}, side {m}: {e:?}");
             matched.push(m);
         }
         matched.sort();
@@ -10757,13 +10766,10 @@ fn a_butted_rectangle_records_square_plane_ends() {
         let planes = [plane_of(&e.ends[0]), plane_of(&e.ends[1])];
         let is = |(axis, at, normal): (usize, f64, [f64; 3]), (o, n): ([f64; 3], [f64; 3])| (o[axis] - at).abs() < 1e-9 && close3(n, normal, 1e-12);
         let pair = |w: [(usize, f64, [f64; 3]); 2]| (is(w[0], planes[0]) && is(w[1], planes[1])) || (is(w[1], planes[0]) && is(w[0], planes[1]));
-        kinds.push(if pair(long) {
-            "long"
-        } else if pair(short) {
-            "short"
-        } else {
-            panic!("{e:?}")
-        });
+        // The bottom and top are the 600s, the sides the 400s.
+        let (kind, want) = if rectangle_side(&mut s, &e.body).is_multiple_of(2) { ("long", long) } else { ("short", short) };
+        assert!(pair(want), "{kind}: {e:?}");
+        kinds.push(kind);
     }
     kinds.sort_unstable();
     assert_eq!(kinds, ["long", "long", "short", "short"]);
@@ -10790,12 +10796,17 @@ fn coped_auto_and_none_frames_record_coped_fitted_and_square_ends() {
         let through = |end: &EndCut| matches!(end, EndCut::Plane { normal, .. } if (normal.x.abs() - 1.0).abs() < 1e-12 && normal.y.abs() < 1e-12);
         let mut kinds = Vec::new();
         for e in &ends {
+            // The bottom and top are the 600s, the sides the 400s.
+            let long = rectangle_side(&mut s, &e.body).is_multiple_of(2);
             match short {
                 None => assert_eq!(e.ends, [EndCut::Square; 2], "{params}: {e:?}"),
-                Some(finish) if e.ends == [finish; 2] => kinds.push("short"),
-                Some(_) => {
+                Some(_) if long => {
                     assert!(e.ends.iter().all(through), "{params}: {e:?}");
                     kinds.push("long");
+                }
+                Some(finish) => {
+                    assert_eq!(e.ends, [finish; 2], "{params}: {e:?}");
+                    kinds.push("short");
                 }
             }
         }

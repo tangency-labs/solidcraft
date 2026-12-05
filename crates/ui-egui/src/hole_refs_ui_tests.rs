@@ -327,7 +327,10 @@ fn a_cylinder_started_first_takes_its_face_then_its_edges() {
     h.step(&json!({"start": "solid.cylinder"})).unwrap();
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
-    let labels: Vec<&str> = d.inputs.iter().map(|i| i.label).collect();
+    // Target Bodies come with the Join the window's operation check chooses for a cylinder over
+    // the plate (#6901). The check runs off the window thread and its answer lands on whichever
+    // frame it is ready, within these two on a loaded machine: they are not what this test is about.
+    let labels: Vec<&str> = d.inputs.iter().map(|i| i.label).filter(|l| *l != "Target Bodies").collect();
     assert_eq!(labels, ["Face", "Reference 1", "Reference 2"]);
     assert!(matches!(d.kind, Kind::Primitive { at: None, .. }), "nothing picked: at the origin");
     let at = screen(&mut h, Vec3::new(30.0, 25.0, 10.0));
