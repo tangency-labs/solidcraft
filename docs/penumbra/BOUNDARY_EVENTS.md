@@ -864,3 +864,38 @@ per-pixel lane still observed all 64 passes on all 32,768 pixels but
 reported one optical-failure pixel. The ordinary film readback refused
 the tile independently. A passing count therefore cannot conceal a
 failed optical event.
+
+### First-diagnostic replay and admission evidence
+
+A third native 8K-lattice diagnostic tile completed all 2,097,152
+sample observations. Four pixels failed in the glass ownership branch:
+a second read-only shader witness showed all four rays would exit the
+same glass while carrying the air medium, across three distinct triangle
+slots. This identifies the violated invariant, not the earlier missed
+or misowned event. No numerical, coverage or sample flags were present. The fourth audit lane retained four distinct first
+failing sample ordinals; re-running with this lane preserved every one
+of the existing three statistics for all 32,768 pixels. The raw tile
+was independently refused. An ordinal is a reproducible sample index,
+not a bounce count or a completed region.
+
+The host bridge qualifies captured counters only when film, sample audit
+and independently observed bounds share the matching submission, tile,
+scene/camera and device identities. An absent bounds observation blocks
+qualification, even when the per-pixel counts have no flags. Six Rust
+tests and a tiny software Vulkan audit probe cover separate clean and
+negative cases; the bridge is not yet attached to the full renderer.
+
+The positive-front runtime fixture uses the real enclosed-triangle WGSL
+on software Vulkan with exact host fallback and generated closed carriers.
+Across 256 rays it checked 6,144 leaf rows and found no contradiction
+with the independent oracle. It preserved 48 very short positive front
+hits, routed 60 planar shared-edge events through exact refinement and
+refused four noncoplanar corners. This does not yet qualify the in-renderer
+BVH hot path.
+
+A separate typed admission fixture for smooth bonded glass/metal requires
+explicit absolute n/k in the glass wavelength band; neither air F0 nor
+an already attenuated path is admitted. On software Vulkan four admitted
+synthetic chords agreed with an independent analytic one-Beer-factor
+calculation to 7.59e-8 absolute error. It establishes neither source-alloy
+constants nor rough bonded shading in Opus V.

@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Read-only stability gate for short raw/denoised/reference linear EXR sequences.
+
+This complements, never substitutes for, the per-frame denoise gate. It checks
+screen-space changes against the reference, so real light/object/camera motion
+is not itself counted as flicker. It does not measure optical-flow accuracy.
+"""
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+
+from check_denoise_quality import digest, read
+
+ROLES = ("raw", "derivative", "reference")
+MAX_FRAMES = 240
+
+
+def transition(previous, current, static_floor, motion_floor, skip=128):
+    # For motion use the RGB projection along the reference change; a frozen
+    # or lagged output cannot get a good score merely for being temporally flat.
+    # Restrict to full coverage in both reference/raw frames; report this
+    # explicitly rather than treating silhouettes as tested.
+    sums = [0.0, 0.0]
+    static_n = 0
+    motion = []
+    for y in range(0, len(current[0][0]), skip):
+        sl = slice(y, y + skip)
+        delta = [c[0][sl].astype(np.float64) - p[0][sl]
+                 for p, c in zip(previous, current)]
+        dr = delta[2]
+        norm2 = np.einsum("...i,...i->...", dr, dr)
+        covered = np.logical_and.reduce([f[j][1][sl] == 1 for f in (previous, current)
+                                         for j in (0, 2)])
+        still = covered & (norm2 <= static_floor**2)
+        active = covered & (norm2 >= motion_floor**2)
+        static_n += int(still.sum())
+        for i in range(2):
+            diff = (delta[i] - dr)[still]
+            sums[i] += float(np.sum(diff * diff))
+        d = delta[1][active]
+        motion.append(np.einsum("...i,...i->...", d, dr[active]) / norm2[active])
+    values = np.concatenate(motion)
+    return {
+        "static_pixels": static_n,
+        "moving_pixels": len(values),
+        "raw_flicker_rmse": (sums[0] / (3 * static_n))**.5 if static_n else None,
+        "candidate_flicker_rmse": (sums[1] / (3 * static_n))**.5 if static_n else None,
+        "motion_retention_p05": float(np.percentile(values, 5)) if len(values) else None,
+        "motion_retention_p95": float(np.percentile(values, 95)) if len(values) else None,
+    }
+
+
+def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
+    if not (0 <= static_floor < motion_floor < 1 and minimum > 0):
+        raise ValueError("invalid temporal thresholds")
+    base = manifest.parent
+    data = json.loads(manifest.read_text())
+    frames = data["frames"]
+    if not (isinstance(frames, list) and 3 <= len(frames) <= MAX_FRAMES):
+        raise ValueError("expected 3 to 240 ordered frames")
+    history = []
+    previous = None
+    witnessed_motion = False
+    for i, frame in enumerate(frames):
+        if type(frame.get("index")) is not int or frame["index"] != i:
+            raise ValueError("frame indices must be consecutive from zero")
+        pinned = [frame[k] for k in ROLES]
+        paths = [(base / x["path"]).resolve() for x in pinned]
+        hashes = [x["sha256"] for x in pinned]
+        if len(set(paths)) != 3 or len(set(hashes)) != 3:
+            raise ValueError("expected distinct raw, derivative and independent reference")
+        if any(digest(p) != h for p, h in zip(paths, hashes)):
+            raise ValueError("frame does not match trusted capture")
+        current = [read(p) for p in paths]
+        if any(digest(p) != h for p, h in zip(paths, hashes)):
+            raise ValueError("frame changed during inspection")
+        for f in current + (previous or []):
+            if f[2:4] != current[0][2:4]:
+                raise ValueError("frame windows differ")
+            if set(f[4]) != set(current[0][4]) or any(
+                not np.allclose(v, current[0][4][k], rtol=0, atol=1e-6)
+                for k, v in f[4].items()
+            ):
+                raise ValueError("frame color or pixel aspect metadata differs")
+            if np.any((f[1] == 0) & np.any(f[0] != 0, axis=-1)):
+                raise ValueError("RGB leaks into zero coverage")
+        if not np.array_equal(current[0][1], current[1][1]):
+            raise ValueError("candidate altered alpha")
+        if previous is not None:
+            m = transition(previous, current, static_floor, motion_floor)
+            m["frame"] = i
+            m["static_pass"] = m["static_pixels"] >= minimum and (
+                m["candidate_flicker_rmse"] <= .001 + .8 * m["raw_flicker_rmse"]
+            )
+            p05, p95 = m["motion_retention_p05"], m["motion_retention_p95"]
+            m["motion_pass"] = (m["moving_pixels"] >= minimum and p05 >= .80 and p95 <= 1.20
+                                if m["moving_pixels"] else None)
+            witnessed_motion |= m["motion_pass"] is True
+            history.append(m)
+        previous = current
+    return {"accepted": witnessed_motion and all(m["static_pass"] and m["motion_pass"] is not False
+                                               for m in history),
+            "motion_observed": witnessed_motion, "transitions": history}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("manifest", type=Path)
+    try:
+        result = gate(p.parse_args().manifest)
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError) as e:
+        print(json.dumps({"input_error": str(e), "accepted": False}))
+        return 2
+    print(json.dumps(result, indent=2))
+    return 0 if result["accepted"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

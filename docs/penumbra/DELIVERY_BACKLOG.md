@@ -60,3 +60,10 @@ The [live-preview contract](../../tools/penumbra/workspace_live_contract.md) and
 - [ ] **One default renderer.** After acceptance, make Penumbra Render the default and migrate intentionally. Remove redundant legacy image executors only after the migration and rollback checks pass; do not remove the interactive CAD viewport. No merge, installation change, release or retirement is implied by work on this draft.
 
 **Parked:** FSR, AMDLSS and frame interpolation. Do not count synthetic interpolation as rendered frames or include it in the final benchmark unless explicitly reopened. Treat performance and hardware reliability independently; do not work around geometry errors by adjusting BIOS/PBO/EXPO or by dropping validation.
+
+### Current parallel validation tranche
+
+- The [boundary record](BOUNDARY_EVENTS.md) separates Radeon diagnostics from software Vulkan fixtures and details why a complete tile receipt still needs observed bounds.
+- The [Workspace RPC replay](../../tools/penumbra/workspace_rpc_adapter.md) reuses real Radeon Preview metadata, and tests Final/export bookkeeping with deliberately synthetic payloads. The desktop connection and true Final remain open.
+- The [Opus V inventory and storyboard gate](opus_storyboard_gate.md) checks authored appearances, lights, aging and separate animation lanes for a planned 60-second 4K sequence. It is not a render launch.
+- `tools/penumbra/checks/check_denoise_temporal.py` compares consecutive EXRs against a pinned independent reference. Synthetic EXR tests distinguish reduced static flicker from a lagged moving edge. It does not replace the per-frame quality gate, test partially covered silhouettes, or qualify OIDN on Opus V animation.

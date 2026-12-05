@@ -1,0 +1,20 @@
+# Render Workspace RPC replay
+
+Run `node --test tools/penumbra/workspace_rpc_adapter.test.mjs`.
+
+The fixture is a reduced replay of real `render.preflight` and
+`render.status` output from `crates/gpu/examples/render_v2_image_job.rs`
+on RX 9070 XT (640 x 460, 48 SPP). This test issues **no GPU work**;
+`execute` is a recording transport. The Final-row fixture is deliberately
+synthetic: it changes the profile tag to exercise UI decision logic, and
+does not qualify a native Final executor or wire the desktop.
+
+Quick uses a bounded explicit Preview; Final sets `settings.mode: "final"`
+and opts in to retaining the raw EXR. Preflight and start send the same
+non-replacing request and check their native resolved executor, profile,
+and scene generation. The expected generation is UI bookkeeping, not a
+request parameter supported by this RPC. A successful but mismatched start
+is still a real job; track it until terminal and cancel it by the returned
+triple, passing that response through the live scheduler to retain the
+slot. Final export requires exact captured generation, job and retained
+master and cannot implicitly export the currently selected stale result.
