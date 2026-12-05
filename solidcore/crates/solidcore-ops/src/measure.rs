@@ -3552,6 +3552,35 @@ pub(crate) mod tests {
         assert!(c.distance <= 1e-9, "{c:?}");
     }
 
+    /// A ball of radius 5 resting `g` above the plate [-20, 20]² × [-10, 0], turned 0.3 rad about
+    /// (1, 2, 3) through its centre so its seam and poles are away from the contact: its nearest
+    /// point to the plane z = 0 is (0, 0, g), so ball and top face are exactly `g` apart.
+    #[test]
+    fn closest_faces_of_a_ball_just_above_a_plate_are_its_gap_apart() {
+        all_fixes();
+        let plate = make_box([-20.0, -20.0, -10.0], [40.0, 40.0, 10.0]).unwrap();
+        let po = kernel_order(&plate);
+        let top = faces_at(&plate, &po, |p| p[2].abs() < 1e-9);
+        assert_eq!(top.len(), 1);
+        let mut wrong = Vec::new();
+        for g in [1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7] {
+            let c = [0.0, 0.0, 5.0 + g];
+            let ball = crate::make_sphere(c, 5.0).unwrap();
+            let turn = crate::affine::rotation(c, [1.0, 2.0, 3.0], 0.3).unwrap();
+            ball.transform(&turn).unwrap();
+            let bo = kernel_order(&ball);
+            let bf = faces_on(&ball, &bo, |s| matches!(s, SurfaceKind::Sphere(_)));
+            let m = ball.closest_faces(&bo, &bf, &plate, &po, &top).unwrap();
+            if !((m.distance - g).abs() <= 1e-9
+                && close(&m.from, &[0.0, 0.0, g])
+                && close(&m.to, &[0.0, 0.0, 0.0]))
+            {
+                wrong.push((g, m));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
     /// The order of a body made in the kernel with no record between: the kernel's own lists.
     pub(crate) fn kernel_order(b: &Body) -> Order {
         let k = b.lock();
