@@ -631,7 +631,8 @@ impl eframe::App for App {
             log::error!("recovery: unsaved changes not kept: {design}");
             solidcraft_engine::note!("SolidCraft: unsaved changes not kept for recovery: {design}");
         }
-        // A GPU path tracer setup still running did not stop the app (#9236).
+        // A GPU path tracer setup still running did not stop the app (#9236), and a GPU path
+        // render ends before the GPU is torn down (#26384).
         solidcraft_ui_egui::render_workspace::close(&mut self.solve);
         solidcraft_ui_egui::open_elsewhere::close(&mut self.solve);
         // Before a restart (`Drop for App`) starts the next instance, which would otherwise get
