@@ -2902,18 +2902,28 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
 
 // ---- view ----
 
-/// The direction an edge flange grows from its first edge: out of the sheet's larger
-/// neighbouring face (flipped with Flip). A hem's handle runs along the hem instead
+/// The direction an edge flange's height grows from its first edge: along the flange at its
+/// angle, turned from straight out of the edge toward the sheet's larger neighbouring face's
+/// normal (the other way with Flip). A hem's handle runs along the hem instead
 /// ([`hem_handle`]).
 pub fn arrow(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     let Kind::Sheet(k) = &d.kind else { return None };
-    let flip = match k {
-        Sm::Flange { ty: 1, flip, .. } => *flip,
+    let (flip, angle) = match k {
+        Sm::Flange { ty: 1, flip, angle, .. } => (*flip, angle),
         Sm::Hem { .. } => return hem_handle(app, d).map(|(_, dir)| dir),
         _ => return None,
     };
-    let (n, _, _) = edge_frame(app, d)?;
-    Some(if flip { -n } else { n })
+    let (n, end, _) = edge_frame(app, d)?;
+    // The height runs along the flange to its far edge (#26178). The flange leaves the edge
+    // straight out of the sheet (along the end face's normal) and turns through its bend angle
+    // toward its side of the sheet: a quarter turn stands it square, as the arrow was before.
+    // An angle that doesn't read yet keeps that square arrow.
+    let turn = crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle)
+        .ok()
+        .filter(|a| a.is_finite())
+        .unwrap_or(std::f64::consts::FRAC_PI_2);
+    let side = if flip { -n } else { n };
+    Some(side * turn.sin() + end * turn.cos())
 }
 
 /// The sheet at the dialog's first picked edge: the unit normal of the larger neighbouring face

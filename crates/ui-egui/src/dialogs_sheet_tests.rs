@@ -2399,6 +2399,58 @@ fn hem_handle_runs_along_the_hem_to_its_tip() {
     }
 }
 
+/// An edge flange's Height arrow lies along the flange at its angle and points at its far edge
+/// (#26178): at 45° it leans out over the edge, not straight up out of the sheet. Checked against
+/// the flange built: past the bend, the leg's faces are either along the arrow (its two sides and
+/// its inner and outer faces) or square to it (its far edge, which lies ahead of the pick).
+#[test]
+fn flange_height_arrow_lies_along_the_flange_at_its_angle() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    for (deg, flipped, want) in [
+        (45.0, false, Vec3::new(0.0, -h, h)),
+        (45.0, true, Vec3::new(0.0, -h, -h)),
+        (90.0, false, Vec3::Z),
+        (90.0, true, -Vec3::Z),
+        (135.0, false, Vec3::new(0.0, h, h)),
+    ] {
+        let case = format!("{deg}° flip={flipped}");
+        let mut app = plate(crate::ui_kit::LayoutMode::Floating);
+        app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+        let body = app.session.model.state().surface_sheets[0].body.clone();
+        let pick = Vec3::new(50.0, 0.0, 2.5);
+        app.session.selection = vec![edge_sel(&app.session, pick).unwrap()];
+        app.start("sheet.flange");
+        let mut d = app.dialog.clone().unwrap();
+        let Kind::Sheet(Sm::Flange { height, angle, flip, .. }) = &mut d.kind else { panic!("flange dialog") };
+        *height = "40 mm".into();
+        *angle = format!("{deg} deg");
+        *flip = flipped;
+        // As each frame does: the picks make it an edge flange, whose Height the arrow drives.
+        assert_eq!(d.primary().map(|p| p.0), Some("Height"), "{case}");
+        let dir = arrow(&app, &d).unwrap_or_else(|| panic!("{case}: an edge flange has an arrow"));
+        assert!(dir.dist(want) < 1e-6, "{case}: the arrow lies along the flange, got {dir:?}");
+        let (_, drawn) = crate::canvas::anchor(&app, &d).unwrap();
+        assert!(drawn.is_some_and(|v| v.dist(dir) < 1e-9), "{case}: the viewport draws that arrow");
+        let commands = apply_commands(&app, &d).unwrap();
+        run_all(&mut app, commands);
+        let m = crate::open_meshing::session_world(&app.session).body(&body).unwrap().mesh();
+        // The leg past the bend: more than 15 mm along the arrow from the pick.
+        let leg: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).filter(|tri| tri.iter().all(|v| (*v - pick).dot(dir) > 15.0)).collect();
+        assert!(!leg.is_empty(), "{case}: the flange reaches 15 mm along the arrow");
+        let mut ahead = 0;
+        for [a, b, c] in &leg {
+            let Some(n) = (*b - *a).cross(*c - *a).normalized() else { continue };
+            let along = n.dot(dir).abs();
+            assert!(along < 1e-6 || along > 1.0 - 1e-6, "{case}: a leg face slants across the arrow: normal {n:?}");
+            if along > 1.0 - 1e-6 {
+                ahead += 1;
+                assert!((*a - pick).dot(dir) > 30.0, "{case}: the face square to the arrow is the far edge, ahead of the pick");
+            }
+        }
+        assert!(ahead > 0, "{case}: the far edge stands square to the arrow");
+    }
+}
+
 #[test]
 fn inch_sheet_rule_edit_preserves_stored_lengths_and_dimensionless_k_factor() {
     let mut h = crate::scenario::Harness::new();
