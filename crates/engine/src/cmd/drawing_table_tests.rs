@@ -443,11 +443,12 @@ fn a_word_no_font_can_set_is_left_off_and_says_why() {
     let plain = texts(&s);
     assert_eq!(on_sheet(&s, table).0.why, None);
     let key = inspected(&mut s, table)["rows"][0]["key"].as_str().unwrap().to_string();
-    let overrides = json!([{"row": key, "column": "name", "text": "\u{378}"}]);
+    // U+FFFF, a noncharacter no font maps: Unifont draws a box for unassigned code points (#26297).
+    let overrides = json!([{"row": key, "column": "name", "text": "\u{FFFF}"}]);
     run(&mut s, EDIT, json!({"table": ids::encode(table), "set": {"overrides": overrides}}));
     let (state, bounds) = on_sheet(&s, table);
     assert!(state.drawn && !state.failed && bounds.is_some(), "{state:?}");
-    assert!(state.why.as_deref().is_some_and(|why| why.contains('\u{378}') && why.contains("can't set")), "{state:?}");
+    assert!(state.why.as_deref().is_some_and(|why| why.contains('\u{FFFF}') && why.contains("can't set")), "{state:?}");
     assert_eq!(texts(&s) + 1, plain, "only that word goes");
     let scene = s.execute("drawing.scene", &json!({"sheet": ids::encode(sheet)})).unwrap();
     assert_eq!((&scene["tables"][0]["status"], &scene["tables"][0]["drawn"]), (&json!("ok"), &json!(true)), "{scene}");

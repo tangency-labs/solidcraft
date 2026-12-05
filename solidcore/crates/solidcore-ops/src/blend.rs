@@ -442,7 +442,7 @@ impl Section<'_> {
 
 /// The session's overflow-first switches ([`blend_edges`]): with them it stops, nothing
 /// built, when blends of several edges overflow their faces across cliffs (or, `classify_only`,
-/// always), and reports the overflowing edges and the mitred pairs.
+/// always), and reports the overflowing edges and the pairs that stay together.
 #[derive(Clone, Copy)]
 struct Overflow {
     classify_only: bool,
@@ -453,8 +453,8 @@ struct Overflow {
 struct Stopped {
     /// The edges whose blends overflow, when the session stopped for them.
     overflow: Option<Vec<EdgeId>>,
-    /// The edges of each two rounds mitred at a face's concave corner, two by two.
-    mitred: Vec<EdgeId>,
+    /// Pairs that must stay in the same pass, at a mitre or at an overflowing end.
+    coupled: Vec<[EdgeId; 2]>,
     /// The Roll-over corners the corners step refused, with [`RollOverStep::Classify`].
     roll_overs: Vec<RollOver>,
     /// The edges of each two blends whose bands cross only past free ends of their edges, two
@@ -1476,7 +1476,10 @@ fn pass_on(
                         && s.error_info().code == FilletErrorType::OverflowFirst as i32
                     {
                         stopped.overflow = Some(s.overflow_edges());
-                        stopped.mitred = s.mitred_edges();
+                        stopped.coupled = s.overflow_end_pairs();
+                        stopped
+                            .coupled
+                            .extend_from_slice(s.mitred_edges().as_chunks::<2>().0);
                     }
                     stopped.crossing = s.bands_crossing_past_ends().to_vec();
                     stopped.meeting = s.bands_meeting_at_free_ends().to_vec();
@@ -1770,7 +1773,7 @@ fn crossing_end_passes(
 
 /// The rounds of [`blend`] when blends of several edges overflow their faces (the first call
 /// stopped in `b`, `edges` its edges, `sizes` theirs, `overflowing` the edges whose blends it
-/// found to overflow, `mitred` the mitred pairs it found): the blends that overflow on their own
+/// found to overflow, `coupled` the pairs it must keep together): blends that overflow on their own
 /// (each edge's alone, classified in `b`, where nothing was built) and in the first call go
 /// first on `fresh` (the untouched input, copied before the first call; a copy keeps the order,
 /// so the edge at index i of `b` is at index i of `fresh`), the asked edges tagged ([`Picked`]).
@@ -1780,7 +1783,7 @@ fn crossing_end_passes(
 /// before the round it meets there. Each other asked edge is then what is left of it, the
 /// edges carrying its tag, rounded at its size in a second pass that is handed the faces the
 /// first made, so it meets the first rounds as one blend. An asked edge with nothing left is
-/// `dropped`. Two rounds mitred at a face's concave corner go first together. Where none goes
+/// `dropped`. Two rounds coupled at a mitre or an overflowing end go first together. Where none goes
 /// first, or all do, the edges are rounded together as before. Every pass turns as `turn`. The
 /// result is `fresh`, untagged.
 #[allow(clippy::too_many_arguments)] // the C API's overflow_first
@@ -1794,7 +1797,7 @@ fn overflow_first(
     turn: Turn,
     edge_turns: &[EdgeEndTurns],
     overflowing: &[EdgeId],
-    mitred: &[EdgeId],
+    coupled: &[[EdgeId; 2]],
     dropped: &mut [bool],
     contract: Contract,
 ) -> solidcore::Result<Result<Brep>> {
@@ -1847,11 +1850,9 @@ fn overflow_first(
                 stopped.overflow.is_some_and(|over| !over.is_empty()) && overflowing.contains(&e);
         }
     }
-    // a round mitred to one that goes first goes with it, through every mitre
+    // a round coupled to one that goes first goes with it, through every pair
     let place = |e: &EdgeId| edges.iter().position(|p| p == e);
-    // two by two (an odd last one is no pair)
-    let (mitred_pairs, _) = mitred.as_chunks::<2>();
-    let pairs: Vec<(usize, usize)> = mitred_pairs
+    let pairs: Vec<(usize, usize)> = coupled
         .iter()
         .filter_map(|[a, b]| Some((place(a)?, place(b)?)))
         .collect();
@@ -3939,7 +3940,7 @@ fn blend_on_body(
         let Some(fresh) = fresh else {
             return Ok(Err(Error::Exception));
         };
-        let mitred = std::mem::take(&mut stopped.mitred);
+        let coupled = std::mem::take(&mut stopped.coupled);
         let overflowing = stopped.overflow.take().unwrap_or_default();
         let mut first_picks = vec![false; picked.len()];
         return match overflow_first(
@@ -3952,7 +3953,7 @@ fn blend_on_body(
             turn,
             edge_turns,
             &overflowing,
-            &mitred,
+            &coupled,
             &mut first_picks,
             contract,
         )? {
