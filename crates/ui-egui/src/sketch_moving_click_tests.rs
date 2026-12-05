@@ -616,7 +616,7 @@ fn a_lost_pen_contact_in_a_hidden_tile_does_not_capture_the_next_mouse_click() {
         h.app.viewport.pen_line_stroke.as_mut().unwrap().0 = Some(if owner == Some(u64::MAX) { u64::MAX - 1 } else { u64::MAX });
         let events = vec![Event::WindowFocused(false), Event::PointerGone];
         if native {
-            h.app.raw_input_hook_with_pointers(
+            h.app.raw_input_hook_with_pointers(&h.ctx, 
                 &mut egui::RawInput::default(),
                 crate::input_sources::PointerFrame { lost: true, ..Default::default() },
             );
@@ -701,7 +701,7 @@ fn a_lost_pen_press_after_typing_never_replays_a_click() {
             }
             if native {
                 let mut raw = egui::RawInput { events, ..Default::default() };
-                h.app.raw_input_hook_with_pointers(&mut raw, input);
+                h.app.raw_input_hook_with_pointers(&h.ctx, &mut raw, input);
             } else {
                 h.frame_with_input(events, input);
             }
@@ -709,7 +709,7 @@ fn a_lost_pen_press_after_typing_never_replays_a_click() {
             let lost = PointerFrame { lost: true, ..Default::default() };
             if native {
                 let mut raw = egui::RawInput::default();
-                h.app.raw_input_hook_with_pointers(&mut raw, lost);
+                h.app.raw_input_hook_with_pointers(&h.ctx, &mut raw, lost);
                 assert!(!raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })), "a lost deferred pen press never reaches egui");
                 h.frame_with(raw.events);
             } else {
