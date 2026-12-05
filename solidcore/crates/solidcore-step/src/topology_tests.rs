@@ -884,12 +884,13 @@ fn a_half_rim_with_no_curve_between_opposite_vertices_is_the_half_its_loops_leav
             let [lo, hi] = edge.interval;
             sides.push(eval.point(0.5 * (lo + hi)).unwrap().y);
             let slope = (big - small) / h;
+            let limit = edge.tolerance.min(1e-6);
             for i in 0..=64 {
                 let p = eval.point(lo + (hi - lo) * f64::from(i) / 64.0).unwrap();
                 let plane_off = (p.z - h).abs();
                 let cone_off = (det::hypot(p.x, p.y) - (big - slope * p.z)).abs() / det::hypot(1.0, slope);
-                assert!(plane_off <= edge.tolerance, "{curveless:?}: {plane_off:e} off the cap (tolerance {:e})", edge.tolerance);
-                assert!(cone_off <= edge.tolerance, "{curveless:?}: {cone_off:e} off the cone (tolerance {:e})", edge.tolerance);
+                assert!(plane_off <= limit, "{curveless:?}: {plane_off:e} off the cap (limit {limit:e})");
+                assert!(cone_off <= limit, "{curveless:?}: {cone_off:e} off the cone (limit {limit:e})");
             }
         }
         sides.sort_by(f64::total_cmp);
