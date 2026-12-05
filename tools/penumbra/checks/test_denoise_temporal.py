@@ -3,11 +3,12 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 from check_denoise_quality import digest
-from check_denoise_temporal import gate, ROLES, MAX_MANIFEST_BYTES
+from check_denoise_temporal import gate, read_pinned_frame, ROLES, MAX_MANIFEST_BYTES
 from test_denoise_quality import exr
 
 
@@ -174,6 +175,29 @@ class TemporalTests(unittest.TestCase):
         frames[-1]["reference"] = frames[0]["reference"]
         m.write_text(json.dumps(manifest))
         self.assertFalse(gate(m)["motion_observed"])
+
+    def test_readback_uses_snapshot_even_if_path_changes_before_openexr(self):
+        import check_denoise_quality as quality
+
+        m = self.sequence("preserved")
+        source = json.loads(m.read_text())["frames"][0]["raw"]
+        path = self.root / source["path"]
+        expected = quality.read(path)[0]
+        real_open = quality.OpenEXR.File
+
+        def change_path_then_decode(stream, **options):
+            path.write_bytes(b"not an EXR")
+            return real_open(stream, **options)
+
+        with patch.object(quality.OpenEXR, "File", side_effect=change_path_then_decode):
+            actual = read_pinned_frame(path, source["sha256"])[0]
+        np.testing.assert_array_equal(expected, actual)
+
+    def test_compressed_capture_has_separate_byte_bound(self):
+        source = json.loads(self.sequence("preserved").read_text())["frames"][0]["raw"]
+        with patch("check_denoise_temporal.MAX_FRAME_BYTES", 8):
+            with self.assertRaisesRegex(ValueError, "compressed frame exceeds"):
+                read_pinned_frame(self.root / source["path"], source["sha256"])
 
     def test_changed_alpha_and_content_are_refused(self):
         with self.assertRaisesRegex(ValueError, "alpha"):

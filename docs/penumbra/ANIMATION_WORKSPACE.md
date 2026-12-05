@@ -211,3 +211,17 @@ revision, so UI rig edits must invalidate the binding. No interpolation
 creates, removes or rotates a light, or animates the environment. This is
 native sampling only: authoring, timeline/tool wiring, submitting the combined
 camera/CAD/light state and exporting a rendered Opus clip remain open.
+
+
+### Raw sequence acceptance (offline)
+
+For a pilot export, independently pin an ordered ledger containing the
+scene SHA-256, expected dimensions, FPS, and each zero-based frame's pose
+and EXR SHA-256. Export linear raw masters as `frame-0000.exr`,
+`frame-0001.exr`, and so on. Run
+`python tools/penumbra/checks/check_animation_masters.py LEDGER PIN DIRECTORY`.
+It audits the EXRs in order, preserving the raw files and refusing gaps,
+extra masters, reordered or mismatched digests, and incorrect format.
+This standalone audit does not authenticate the pose producer, check
+temporal motion/denoise or encode a film. A native short clip must pass
+both integrity and image/motion quality gates before the full Opus run.

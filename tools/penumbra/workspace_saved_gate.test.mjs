@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {savedPenumbraGate as gate} from './workspace_saved_gate.mjs';
+import {savedPenumbraGate as gate, savedReopenPenumbraGate} from './workspace_saved_gate.mjs';
 
 const native=JSON.parse(readFileSync(new URL('./workspace_rpc_snapshot.json',import.meta.url))).preflight;
 const penumbra={...native,request:{width:640,height:460,camera:{target:[0,0,0]}},
@@ -91,4 +91,69 @@ test('legacy receipt is captured before a reused RPC buffer can be mutated',asyn
     return shared;
   },shot);
   assert.deepEqual(result.changed,['request']);
+});
+
+const namedSetup={width:640,height:460,camera:{target:[0,0,0],roll:0.1},
+  job:{method:'gpu_path',options:{samples:48,linear_exr:true}},
+  stage:{},surfaces:[{target:'oak'}],optics:[{target:'glass'}]};
+function bound(session,generation,patch={}) {
+  const seen=[];
+  let i=0;
+  return {session,generation,observedDesignSha256:'8'.repeat(64),seen,execute:(name,p)=>{
+    seen.push([name,p]);
+    if (name==='render.settings.get')
+      return patch.get ? patch.get(i++) : {name:p.name,setup:structuredClone(namedSetup)};
+    const reply=structuredClone(p.experimental_executor ? penumbra : legacy);
+    reply.scene_generation=generation;
+    patch.preflight?.(reply);
+    return reply;
+  }};
+}
+
+test('cold reopen compares complete saved settings and both read-only renderer captures',async()=>{
+  const a=bound('saved_session',4), b=bound('fresh_session',0);
+  assert.deepEqual(await savedReopenPenumbraGate(a,b,shot),{state:'reopened_request_compatible',setup:shot.setup});
+  for (const {seen} of [a,b]) assert.deepEqual(seen,[
+    ['render.settings.get',{name:shot.setup}],['render.preflight',{setup:shot.setup}],
+    ['render.preflight',{setup:shot.setup,experimental_executor:'penumbra'}],['render.settings.get',{name:shot.setup}]
+  ]);
+});
+
+test('same session, aliased transport or different file cannot prove cold reopen',async()=>{
+  const a=bound('saved_session',4), b=bound('fresh_session',0);
+  for (const patch of [{session:a.session},{execute:a.execute}])
+    assert.equal((await savedReopenPenumbraGate(a,{...b,...patch},shot)).state,'session_not_reopened');
+  assert.equal((await savedReopenPenumbraGate(a,{...b,observedDesignSha256:'9'.repeat(64)},shot)).state,'different_persisted_design');
+  assert.deepEqual([a.seen,b.seen],[[],[]]);
+});
+
+test('faithful preflight cannot mask lost saved bindings or settings racing in one open',async()=>{
+  const a=bound('saved_session',4);
+  const changed={...namedSetup,surfaces:[]};
+  const b=bound('fresh_session',0,{get:()=>({name:shot.setup,setup:changed})});
+  assert.equal((await savedReopenPenumbraGate(a,b,shot)).state,'persisted_settings_differ');
+  const c=bound('fresh_session',0,{get:i=>({name:shot.setup,setup:i ? changed : namedSetup})});
+  const result=await savedReopenPenumbraGate(a,c,shot);
+  assert.equal(result.state,'settings_changed_during_check');
+  assert.equal(result.phase,'reopened');
+});
+
+test('two internally matching executor pairs cannot mask decoded render resources lost on reopen',async()=>{
+  const a=bound('saved_session',4);
+  const b=bound('fresh_session',0,{preflight:r=>{r.environment={sha256:'f'.repeat(64)};}});
+  assert.deepEqual(await savedReopenPenumbraGate(a,b,shot),{
+    state:'reopened_capture_differs',setup:shot.setup,legacy:['environment'],candidate:['environment']
+  });
+});
+
+test('wrong named settings or a route refusal never becomes a reopen success',async()=>{
+  const a=bound('saved_session',4);
+  const b=bound('fresh_session',0,{get:()=>({name:'Other',setup:namedSetup})});
+  assert.equal((await savedReopenPenumbraGate(a,b,shot)).state,'settings_unavailable');
+  const c=bound('fresh_session',0,{preflight:r=>{
+    if(r.resolved.executor==='penumbra') throw Error('unavailable');
+  }});
+  const report=await savedReopenPenumbraGate(a,c,shot);
+  assert.equal(report.state,'preflight_not_compatible');
+  assert.equal(report.report.state,'penumbra_refused');
 });

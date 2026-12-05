@@ -6,8 +6,11 @@ screen-space changes against the reference, so real light/object/camera motion
 is not itself counted as flicker. It does not measure optical-flow accuracy.
 """
 import argparse
+import hashlib
 import json
+import os
 import re
+import stat
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +20,7 @@ from check_denoise_quality import compare_metadata, digest, read
 ROLES = ("raw", "derivative", "reference")
 MAX_FRAMES = 240
 MAX_MANIFEST_BYTES = 1 << 20
+MAX_FRAME_BYTES = 512 << 20
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -139,6 +143,25 @@ def clip_sources(base, frames):
     return sources
 
 
+def read_pinned_frame(path, sha256):
+    # Verify exactly the immutable snapshot that both EXR decoders see.
+    # Limit compressed input separately from the decoded pixel bound.
+    if not path.is_file():
+        raise ValueError(f"{path.name}: expected a regular frame file")
+    with path.open("rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{path.name}: expected a regular frame file")
+        if info.st_size > MAX_FRAME_BYTES:
+            raise ValueError(f"{path.name}: compressed frame exceeds byte bound")
+        data = file.read(info.st_size + 1)
+    if len(data) != info.st_size:
+        raise ValueError(f"{path.name}: frame size changed during capture")
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError(f"{path.name}: frame does not match trusted capture")
+    return read(path, verified_exr=data)
+
+
 def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
     if not (0 <= static_floor < motion_floor < 1 and type(minimum) is int and minimum > 0):
         raise ValueError("invalid temporal thresholds")
@@ -153,9 +176,7 @@ def gate(manifest, static_floor=.005, motion_floor=.06, minimum=16):
     previous = None
     witnessed_motion = False
     for i, (paths, hashes) in enumerate(sources):
-        if any(digest(p) != h for p, h in zip(paths, hashes)):
-            raise ValueError("frame does not match trusted capture")
-        current = [read(p) for p in paths]
+        current = [read_pinned_frame(p, h) for p, h in zip(paths, hashes)]
         if any(digest(p) != h for p, h in zip(paths, hashes)):
             raise ValueError("frame changed during inspection")
         for f in current + (previous or []):

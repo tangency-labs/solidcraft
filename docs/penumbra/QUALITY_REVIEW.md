@@ -6,6 +6,29 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## 16:20 UTC review: native checks and integration gates
+
+The draft remains experimental. No new full-fidelity Opus V still, desktop
+acceptance, default switch or video. This round distinguishes a production
+renderer smoke test from CPU references and offline acceptance contracts.
+
+| Priority | Checked and improved in this round | Still open |
+| --- | --- | --- |
+| 1. Optical source identity | **CPU reference:** map complete stable occurrence/primitive records to exact nearest-even binary32 vertices. Reject swapped labels, missing/duplicate facets, collapse, reversed winding and distinct source vertices appearing identical after packing. A correctly quantized but displaced facet cannot serve as an exact authored-face witness. | Authenticate this mapping in the real capture and propagate last owner/side through ordinary trace/shade; do not treat a packed face as a repaired authored overlap. |
+| 2. Capacity and bounded preparation | **CPU reference:** merge candidates across finished shards without counting a missing shard as a miss. Preserve exact coincident events by stable IDs and request refinement when conservative intervals overlap. Audit confirms existing host reservation can own a non-cloneable capsule; current Final rebuilds its prepared trace inputs. | Store prepared inputs under the existing lease and prove validation/submit/cancel races, then native local candidate generation, cross-shard refinement and hardware memory accounting. |
+| 3. Finite-light sampling | **CPU reference:** reuse the production-style PCG Float32 draw as an exact 24-bit ticket and combine the selected source's mass with its conditional area-light mixture exactly once. All 16,777,216 representable draws round-tripped. | Wire opt-in native estimator and compare error, time and visibility at matched cost without a default swap. |
+| 4. PBR materials and weathering | **CPU contract:** choose lobes after projected material and ordered weathering resolve to one surface, target layers with the stable substrate and apply coat mask once. Current shader still has independent authored and weathered metallic values. | Use the same resolved substrate/lobes across native direct light, analytic lights and continuation; qualify mapped metallic, roughness and color, then cold-reopen. |
+| 5. HDRI sampling | **CPU contract:** a term handled by diffuse HDRI importance sampling cannot also count the same immediate diffuse miss, but glossy, layered and other continuation still need their own contribution. This is not a GPU lighting patch. | Integrate the exact resolved lobe ownership and qualify glossy HDRI MIS with native tests, keeping backdrop separate. |
+| 6. Denoising | **Fixed temporal inspection:** use one bounded immutable capture for digest, header and pixel decode; a replaced source path no longer gets substituted mid-read. The real raw and OIDN HIP 4K stills opened through this exact path. | A short independently sampled native clip to measure moving edges, lighting/flicker and a guide-assisted derivative. No denoiser default change. |
+| 7. Animation Workspace and raw export | **New offline ledger gate:** compare a SHA-pinned ordered scene/pose/export inventory with exactly numbered raw Float32 EXRs and reject dropped, swapped, malformed or unexpected frames. Existing native 287 × 151 images passed the checker on both adapters as a small export fixture. | Bind real workspace camera/light/joint pose evaluation to the stamp and actual export receipt. An offline pin is not evidence that these poses ran or that a film is temporally correct. |
+| 8. Saved projects and desktop | **Headless reopen contract:** require two independent sessions bound to the same design digest, and compare the saved settings and each engine's preflight across both sessions; reject missing decoded HDRI resources or changed bindings. | Run physical desktop reopen, Quick/Final and fallback on existing projects; verify image parity before any migration PR. |
+| 9. Native Opus blockers | **Smoke verified:** current GPU source on Radeon and software rendered two camera positions with/without fixed origin; PNG and alpha matched exactly per view and max linear RGB difference was 1.1921e-7. The newer authored-scene harness could not link the current GPU source against its older renderer dependency (aging ABI mismatch); no new 701-body preflight or render was submitted. | Rebuild one consistent renderer/engine dependency set, then reproduce native overlap on the authored fixture; close the remaining nine-region gate before authentic full-precision finals. |
+| 10. Review graph and release | **Rechecked:** changes are on the opt-in umbrella; the 12 split drafts and required ordering are not changed. The new offline raw checker does not turn a working export fixture into merge evidence. | Composed native build and CI, app acceptance, deliberate migration/rollback and independent review. |
+
+Focused tests: **412 passed, two skipped** (66 Node, 220 boundary Python,
+40 Opus Python, 67 quality Python, 19 standalone Rust). The native smoke
+and receipt checks above are separate. No end-to-end upstream CI claim.
+
 ## 16:17 UTC review: ten implementation lanes
 
 The completed 4K Radeon still remains a separate visual CAD benchmark.

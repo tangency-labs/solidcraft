@@ -2,6 +2,7 @@
 """Read-only, fail-closed qualification of one scene-linear denoise derivative."""
 import argparse
 import hashlib
+import io
 import json
 import re
 from pathlib import Path
@@ -40,9 +41,15 @@ def compare_metadata(expected, actual):
             raise ValueError(f"{key} mismatch")
 
 
-def read(path):
+def read(path, *, verified_exr=None):
     kwargs = {"separate_channels": True, "num_threads": 1}
-    probe = OpenEXR.File(str(path), header_only=True, **kwargs)
+    # A caller that has already verified the captured bytes must not
+    # reopen the source path between header and pixel decoding.
+    def decode(**options):
+        source = str(path) if verified_exr is None else io.BytesIO(verified_exr)
+        return OpenEXR.File(source, **options, **kwargs)
+
+    probe = decode(header_only=True)
     if len(probe.parts) != 1:
         raise ValueError(f"{path.name}: expected one OpenEXR part")
     head = probe.header()
@@ -55,7 +62,7 @@ def read(path):
     width, height = bbox[2] - bbox[0] + 1, bbox[3] - bbox[1] + 1
     if not (1 <= width and 1 <= height and width * height <= MAX_PIXELS):
         raise ValueError(f"{path.name}: image exceeds pixel bound")
-    img = OpenEXR.File(str(path), **kwargs)
+    img = decode()
     if (len(img.parts) != 1 or rect(img.header(), "dataWindow") != bbox or
             rect(img.header(), "displayWindow") != display):
         raise ValueError(f"{path.name}: header changed during inspection")

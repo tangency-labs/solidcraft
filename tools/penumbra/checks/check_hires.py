@@ -24,14 +24,17 @@ def require(condition, message):
 
 class Master:
     """Bounded reader for Penumbra's simple uncompressed Float32 RGBA EXR."""
-    def __init__(self, path, *, max_pixels=None, max_side=None):
+    def __init__(self, path, *, max_pixels=None, max_side=None, nofollow=False):
         require(max_pixels is None or type(max_pixels) is int and max_pixels > 0,
                 "invalid EXR pixel limit")
         require(max_side is None or type(max_side) is int and max_side > 0,
                 "invalid EXR side limit")
         self.max_pixels, self.max_side = max_pixels, max_side
         self.path = path
-        self.f = os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb")
+        flags = os.O_RDONLY | os.O_NONBLOCK
+        if nofollow:
+            flags |= os.O_NOFOLLOW
+        self.f = os.fdopen(os.open(path, flags), "rb")
         try:
             self.info = os.fstat(self.f.fileno())
             require(stat.S_ISREG(self.info.st_mode), "EXR must be a regular file")
@@ -165,13 +168,13 @@ def large(path, size):
                 "bytes": m.info.st_size, "sha256": digest}
 
 
-def audit_master(path, size, trusted_sha256=None):
+def audit_master(path, size, trusted_sha256=None, *, nofollow=False):
     """Stream a native linear master without assuming a particular sample count."""
     if trusted_sha256 is not None:
         require(len(trusted_sha256) == 64 and
                 all(x in "0123456789abcdef" for x in trusted_sha256),
                 "invalid trusted EXR SHA-256")
-    with Master(path) as master:
+    with Master(path, nofollow=nofollow) as master:
         require((master.w, master.h) == size, "EXR is not the requested size")
         master.require_linear_srgb()
         clear = full = partial = 0

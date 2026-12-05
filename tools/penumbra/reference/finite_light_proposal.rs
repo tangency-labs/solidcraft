@@ -16,6 +16,67 @@ struct Source {
     minimum: f32,
 }
 
+const DRAW_GRID: u32 = 1 << 24;
+
+/// Recover the ticket from the renderer's existing PCG float draw.
+/// All 24-bit tickets round-trip exactly; off-grid values are refused,
+/// making accidental substitution of a differently quantized RNG visible.
+pub fn ticket_from_draw(draw: f32) -> Option<u32> {
+    if !(0.0..1.0).contains(&draw) {
+        return None;
+    }
+    let scaled = draw * DRAW_GRID as f32;
+    let ticket = scaled as u32;
+    (scaled == ticket as f32).then_some(ticket)
+}
+
+/// Stable selection receipt: the integer mass describes what was drawn,
+/// not a proxy or a separately recomputed probability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceSelection {
+    pub source: usize,
+    pub tickets: u32,
+}
+
+impl SourceSelection {
+    /// Combine the exact source probability with conditional solid-angle
+    /// densities from the *same* chosen emitter. A zero density from an
+    /// unused component is normal; a zero aggregate density is not.
+    /// This is for area lights, not delta/point emitters.
+    pub fn inverse_area_direction_pdf(
+        self,
+        uniform_solid_angle_pdf: f32,
+        vndf_solid_angle_pdf: f32,
+        vndf_mix: f32,
+    ) -> Option<f32> {
+        if self.tickets == 0
+            || self.tickets > DRAW_GRID
+            || !(0.0..=1.0).contains(&vndf_mix)
+            || [uniform_solid_angle_pdf, vndf_solid_angle_pdf]
+                .iter()
+                .any(|pdf| !pdf.is_finite() || *pdf < 0.0)
+        {
+            return None;
+        }
+        let mix = f64::from(vndf_mix);
+        let conditional = (1.0 - mix) * f64::from(uniform_solid_angle_pdf)
+            + mix * f64::from(vndf_solid_angle_pdf);
+        let joint = conditional * f64::from(self.tickets) / f64::from(DRAW_GRID);
+        let inverse = joint.recip() as f32;
+        (inverse.is_finite() && inverse > 0.0).then_some(inverse)
+    }
+}
+
+/// Given the existing draw and an already-prepared proposal, consume no
+/// additional RNG dimensions and carry the selected source's actual mass.
+pub fn select_from_draw(table: &LightTickets, draw: f32) -> Option<SourceSelection> {
+    let (source, _) = table.sample(ticket_from_draw(draw)?)?;
+    Some(SourceSelection {
+        source,
+        tickets: table.mass(source)?,
+    })
+}
+
 /// Bound to one ordered Studio snapshot. Light/source edits or reordering
 /// require a new instance; camera or geometry edits don't mutate the table.
 /// Only proxy-affecting fields are retained. The final estimator still needs
@@ -250,6 +311,66 @@ mod tests {
         let weighted_variance = weighted_second_moment - total * total;
         let uniform_variance = uniform_second_moment - exact_sum * exact_sum;
         assert!(weighted_variance > 0.0 && weighted_variance < 0.2 * uniform_variance);
+    }
+
+    #[test]
+    fn existing_rng_draw_round_trips_every_ticket() {
+        for ticket in 0..DRAW_GRID {
+            let draw = ticket as f32 / DRAW_GRID as f32;
+            assert_eq!(ticket_from_draw(draw), Some(ticket));
+        }
+        for invalid in [f32::NAN, f32::INFINITY, -0.5, 1.0, 0.5 / DRAW_GRID as f32] {
+            assert_eq!(ticket_from_draw(invalid), None);
+        }
+    }
+
+    #[test]
+    fn source_probability_and_conditional_area_mixture_compose_once() {
+        let cdf = LightTickets::from_binary_proxies(&[1.0; 4]).unwrap();
+        let boundary = 0.25;
+        let before = boundary - 1.0 / DRAW_GRID as f32;
+        assert_eq!(select_from_draw(&cdf, before).unwrap().source, 0);
+        let selected = select_from_draw(&cdf, boundary).unwrap();
+        assert_eq!(
+            selected,
+            SourceSelection {
+                source: 1,
+                tickets: DRAW_GRID / 4
+            }
+        );
+        // p(source)=1/4; conditional=(3/4)*2+(1/4)*10=4.
+        assert_eq!(
+            selected.inverse_area_direction_pdf(2.0, 10.0, 0.25),
+            Some(1.0)
+        );
+        assert_eq!(
+            selected.inverse_area_direction_pdf(2.0, 0.0, 0.0),
+            Some(2.0)
+        );
+        assert_eq!(
+            selected.inverse_area_direction_pdf(0.0, 2.0, 1.0),
+            Some(2.0)
+        );
+        assert_eq!(selected.inverse_area_direction_pdf(0.0, 2.0, 0.0), None);
+        assert_eq!(
+            selected.inverse_area_direction_pdf(f32::NAN, 1.0, 0.5),
+            None
+        );
+        assert_eq!(selected.inverse_area_direction_pdf(1.0, 1.0, 1.01), None);
+        assert_eq!(
+            selected.inverse_area_direction_pdf(f32::from_bits(1), 0.0, 0.0),
+            None
+        );
+
+        // A guarded f64 composition also avoids narrowing an extremely
+        // small conditional density before checking the final inverse.
+        let skewed = LightTickets::from_binary_proxies(&[64.0, 1.0, 0.0]).unwrap();
+        let last = select_from_draw(&skewed, 1.0 - 1.0 / DRAW_GRID as f32).unwrap();
+        assert_eq!(last.source, 2);
+        assert_eq!(last.tickets, DRAW_GRID / (8 * 3));
+        let computed = last.inverse_area_direction_pdf(1.0, 3.0, 0.5).unwrap();
+        let expected = (f64::from(DRAW_GRID) / (2.0 * f64::from(last.tickets))) as f32;
+        assert_eq!(computed, expected);
     }
 
     #[test]

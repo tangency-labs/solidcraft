@@ -33,3 +33,19 @@ The tests adapt an archived genuine Penumbra preflight to the complete
 current reply shape and simulate a matching legacy result; the denoise
 refusal text was also observed in the native smoke. These tests are CPU-
 only replay and do not qualify any native migration.
+
+## Cold-reopen compatibility
+
+The separate `savedReopenPenumbraGate` requires two independent host session
+bindings for the same persisted design bytes, with SHA-256 observed from the
+actual file opened by each session. The host, not this headless adapter, must
+create the fresh session and compute those digests. Scene generations are
+checked independently within each session; they need not match across opens.
+Each session checks the exact named settings before and after the two executor
+preflights. The gate rejects changes during either check and then compares the
+entire persisted settings record and both normalized renderer captures across
+the reopen. This catches settings/binding loss and render-resource drift even
+if the candidate and legacy preflights agree within both sessions. It does not
+write or open files, render pixels or change the default. Tests exercise the
+contract with simulated fresh-session bindings; they are not native cold-open
+or visual-parity evidence.

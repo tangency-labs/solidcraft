@@ -35,7 +35,7 @@ function formatOK(reply, executor, generation) {
     record(options) && dimension(options.samples) && dimension(options.max_depth);
 }
 
-export async function savedPenumbraGate(execute, {setup, generation}) {
+async function checkSaved(execute, {setup, generation}, evidence) {
   if (typeof setup !== 'string' || !setup.trim() || !uint(generation))
     throw new TypeError('exact saved setup and scene generation required');
   const status = (state, extra={}) => ({state, setup, generation, ...extra});
@@ -50,6 +50,13 @@ export async function savedPenumbraGate(execute, {setup, generation}) {
   if (!formatOK(candidate, 'penumbra', generation) || candidate.param_warnings?.length)
     return status('penumbra_not_comparable');
 
+  const changed = captureChanges(legacy, candidate);
+  if (changed.length) return status('capture_differs', {changed});
+  if (evidence) Object.assign(evidence, {legacy, candidate});
+  return status('request_compatible'); // Not evidence of visual parity or permission to migrate.
+}
+
+function captureChanges(legacy, candidate) {
   const changed = CONTEXT_FIELDS.filter(k => !isDeepStrictEqual(legacy[k], candidate[k]));
   // The field reports executor capabilities, not the actual scene's shells.
   // Ignore different advertised support for opaque shots, but never let it
@@ -61,6 +68,60 @@ export async function savedPenumbraGate(execute, {setup, generation}) {
     if (legacy.resolved[key] !== candidate.resolved[key]) changed.push('resolved.'+key);
   }
   if (legacy.resolved.profile.mode !== candidate.resolved.profile.mode) changed.push('resolved.profile.mode');
-  if (changed.length) return status('capture_differs', {changed});
-  return status('request_compatible'); // Not evidence of visual parity or permission to migrate.
+  return changed;
+}
+
+export function savedPenumbraGate(execute, selection) {
+  return checkSaved(execute, selection);
+}
+
+const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const boundSession = host => record(host) && typeof host.execute === 'function' &&
+  typeof host.session === 'string' && host.session.length > 0 && uint(host.generation) &&
+  sha256(host.observedDesignSha256);
+
+async function readNamed(execute, setup) {
+  const reply=structuredClone(await execute('render.settings.get',{name:setup}));
+  if (!record(reply) || reply.name!==setup || !record(reply.setup) ||
+      !record(reply.setup.camera) || !dimension(reply.setup.width) || !dimension(reply.setup.height) ||
+      reply.setup.job?.method!=='gpu_path' || !record(reply.setup.job.options) ||
+      (reply.param_warnings!==undefined && (!strings(reply.param_warnings) || reply.param_warnings.length)))
+    throw new Error('incomplete or unexpected named setup');
+  return reply.setup;
+}
+
+// The native host opens the same independently hashed design bytes twice
+// and binds execute to each new session. This gate performs no file I/O;
+// it checks the returned persisted settings and exact normalized captures.
+export async function savedReopenPenumbraGate(before, after, {setup}) {
+  if (typeof setup !== 'string' || !setup.trim() || !boundSession(before) || !boundSession(after))
+    throw new TypeError('exact setup and two verified session bindings required');
+  const status=(state,extra={})=>({state,setup,...extra});
+  // Freeze identities and references before invoking a potentially async host.
+  const a={...before}, b={...after};
+  if (a.session===b.session || a.execute===b.execute)
+    return status('session_not_reopened');
+  if (a.observedDesignSha256!==b.observedDesignSha256)
+    return status('different_persisted_design');
+  const captured=[];
+  for (const [phase,host] of [['before',a],['reopened',b]]) {
+    let entry, end;
+    const evidence={};
+    try {entry=await readNamed(host.execute,setup);}
+    catch(e) {return status('settings_unavailable',{phase,reason:String(e)});}
+    const report=await checkSaved(host.execute,{setup,generation:host.generation},evidence);
+    try {end=await readNamed(host.execute,setup);}
+    catch(e) {return status('settings_unavailable',{phase,reason:String(e)});}
+    if (!isDeepStrictEqual(entry,end)) return status('settings_changed_during_check',{phase});
+    if (report.state!=='request_compatible') return status('preflight_not_compatible',{phase,report});
+    captured.push({entry,...evidence});
+  }
+  const [original,reopened]=captured;
+  if (!isDeepStrictEqual(original.entry,reopened.entry))
+    return status('persisted_settings_differ');
+  const legacy=captureChanges(original.legacy,reopened.legacy);
+  const candidate=captureChanges(original.candidate,reopened.candidate);
+  if (legacy.length || candidate.length)
+    return status('reopened_capture_differs',{legacy,candidate});
+  return status('reopened_request_compatible');
 }
