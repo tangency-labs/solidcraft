@@ -6969,8 +6969,8 @@ impl CreateUvTrimCurvePathType {
 /// keeps pointers to (they are never dereferenced).
 #[derive(Debug, Clone)]
 pub struct DropCurveFail<O> {
-    /// `m_sFailStatus`: the failing status ([`SM_ERR_UNKNOWN`] when unused).
-    pub fail_status: i32,
+    /// `m_sFailStatus`: how the drop ended ([`DropOutcome::Unset`] when unused).
+    pub outcome: DropOutcome,
     /// `m_lFromCall`: 0 unused, 1 `DropCurve`, 2 `DropAndTrimCurve`, 3
     /// `CreateUVTrimCurve`.
     pub from_call: u64,
@@ -7037,7 +7037,7 @@ pub struct DropCurveFail<O> {
 #[derive(Debug, Clone)]
 pub struct DropCurveFailArgs<'a, O> {
     /// arg 1, `sFailStatus`.
-    pub fail_status: i32,
+    pub outcome: DropOutcome,
     /// arg 2, `lFromCall`.
     pub from_call: u64,
     /// arg 3, `eCreatePathType`.
@@ -7099,7 +7099,7 @@ pub struct DropCurveFailArgs<'a, O> {
 impl<O> Default for DropCurveFailArgs<'_, O> {
     fn default() -> Self {
         Self {
-            fail_status: SM_ERR_UNKNOWN,
+            outcome: DropOutcome::Unset,
             from_call: 0,
             create_path_type: CreateUvTrimCurvePathType::Unknown,
             has_context: false,
@@ -7136,7 +7136,7 @@ impl<O: SolutionObject> Default for DropCurveFail<O> {
     /// `SmDropCurveFail()`: [`DropCurveFail::un_init`] with no B-rep.
     fn default() -> Self {
         let mut s = Self {
-            fail_status: SM_ERR_UNKNOWN,
+            outcome: DropOutcome::Unset,
             from_call: 0,
             create_path_type: CreateUvTrimCurvePathType::Unknown,
             has_context: false,
@@ -7175,7 +7175,7 @@ impl<O: SolutionObject> Default for DropCurveFail<O> {
 impl<O: SolutionObject> DropCurveFail<O> {
     /// Resets to the unused state (`UnInit`); the B-rep is kept.
     pub fn un_init(&mut self) {
-        self.fail_status = SM_ERR_UNKNOWN; // mem 1
+        self.outcome = DropOutcome::Unset; // mem 1
         self.from_call = 0;
         self.create_path_type = CreateUvTrimCurvePathType::Unknown; // mem 3
 
@@ -7218,13 +7218,13 @@ impl<O: SolutionObject> DropCurveFail<O> {
     /// Whether the record is unused (`IsUnInit`).
     #[must_use]
     pub const fn is_un_init(&self) -> bool {
-        self.fail_status == SM_ERR_UNKNOWN
+        matches!(self.outcome, DropOutcome::Unset)
     }
 
     /// Records a failure (`Set`): every member from `args`; the arrays are copied
     /// (the UV curves only with a context); the B-rep is kept.
     pub fn set(&mut self, args: &DropCurveFailArgs<'_, O>) {
-        self.fail_status = args.fail_status;
+        self.outcome = args.outcome;
         self.from_call = args.from_call;
         self.create_path_type = args.create_path_type;
         // DropCurve(Input args)
@@ -9636,7 +9636,7 @@ mod tests {
         assert!(f.is_un_init());
         let knots = [0.0, 1.0];
         f.set(&DropCurveFailArgs {
-            fail_status: 1001,
+            outcome: DropOutcome::Stopped(DropStop::Step(1001)),
             from_call: 1,
             knots: Some(&knots),
             ..DropCurveFailArgs::default()
@@ -9645,7 +9645,7 @@ mod tests {
         assert_eq!(f.knots, knots.to_vec());
         let mut g = DropCurveFail::default();
         g.assign(&f);
-        assert_eq!(g.fail_status, 1001);
+        assert_eq!(g.outcome, DropOutcome::Stopped(DropStop::Step(1001)));
         f.un_init();
         assert!(f.is_un_init() && f.knots.is_empty());
     }

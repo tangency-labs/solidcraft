@@ -632,13 +632,13 @@ mod tests {
     #[test]
     fn topology_failures_pass_on_as_their_status() {
         use solidcore::error::Failure;
-        use solidcore::error::topology::TopologyFailure;
+        use solidcore::error::topology::{DropStop, TopologyFailure};
         let topology = |t| Failure::new("topology::edge", t).into_error();
         assert!(matches!(status(topology(TopologyFailure::Failed("the loop does not close"))), Error::Status(1001)));
         assert!(matches!(status(topology(TopologyFailure::Missing("the edge's curve"))), Error::Status(1006)));
         assert!(matches!(status(topology(TopologyFailure::InvalidValue("a zero normal"))), Error::Status(1007)));
         assert!(matches!(status(topology(TopologyFailure::Inconsistent("two outer loops"))), Error::Status(1005)));
-        assert!(matches!(status(topology(TopologyFailure::DropFailed { status: 1010 })), Error::Status(1010)));
+        assert!(matches!(status(topology(TopologyFailure::DropFailed { stop: DropStop::Step(1010) })), Error::Status(1010)));
         let at = Failure::new("topology::vertexuse", TopologyFailure::Failed("x"))
             .at(solidcore::EntityRef::Vertex(solidcore::topology::VertexId::from_index(2)))
             .into_error();

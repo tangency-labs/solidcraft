@@ -140,7 +140,9 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::crv_fit::p1::ParamMethod;
-use crate::surface::surface::p2::{CreateUvTrimCurvePathType, DropCurveFail, DropCurveFailArgs};
+use crate::surface::surface::p2::{
+    CreateUvTrimCurvePathType, DropCurveFail, DropCurveFailArgs, DropOutcome,
+};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1::{
@@ -152,12 +154,6 @@ use crate::topology::edgeuse::p2::BinormalEval;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, ObjectHandle};
 
 const OP: &str = "topology::edgeuse::p3";
-
-// `SM_SUCCESS` (`SmMessages.h`).
-use crate::error::SM_SUCCESS;
-
-// `SM_ERR_UNKNOWN`.
-use crate::error::SM_ERR_UNKNOWN;
 
 // `UNSURE` of `SmBoolean`.
 use crate::error::SM_UNSURE as UNSURE;
@@ -1500,7 +1496,7 @@ fn set_create_fail(
     curve_handle: ObjectHandle,
 ) {
     fail.set(&DropCurveFailArgs {
-        fail_status: SM_SUCCESS,
+        outcome: DropOutcome::Dropped,
         from_call: 3,
         create_path_type: path,
         has_context: true,
@@ -4121,12 +4117,10 @@ pub(crate) fn existing_uv_trim_curve(
     // `m_pDropCurveFail` itself, not `GetDropCurveFail()`: the record of this edge
     // use only (`SetUVTrimCurve` nulls the non-owner's)
     if let Some(f) = b.edgeuse(eu)?.drop_curve_fail.as_deref() {
-        if f.fail_status != SM_SUCCESS {
+        if let Some(stop) = f.outcome.stop() {
             out.status = Err(SolidError::topology(
                 OP,
-                TopologyFailure::DropFailed {
-                    status: f.fail_status,
-                },
+                TopologyFailure::DropFailed { stop },
             ));
         }
     }
@@ -4349,15 +4343,15 @@ pub fn evaluate_binormal_uv(
 
     // If we already have a uv trim curve, then we can assume it's valid. [B556]
     let has_trim = uv_trim_curve(b, eu)?.0.is_some();
-    let fail_status = drop_curve_fail(b, eu)?.0.map(|f| f.fail_status);
+    let outcome = drop_curve_fail(b, eu)?.0.map(|f| f.outcome);
 
     // Work in UV Space when good pUVTrimCurve is available
-    if has_trim && fail_status.is_none_or(|s| s != SM_SUCCESS && s != SM_ERR_UNKNOWN) {
+    if has_trim && outcome.is_none_or(|o| !matches!(o, DropOutcome::Dropped | DropOutcome::Unset)) {
         use_3d_only = false;
     }
 
     // when trying to work in UVSpace - make sure to get a UVTrimCurve
-    if !has_trim && !use_3d_only && fail_status.is_none_or(|s| s != SM_ERR_UNKNOWN) {
+    if !has_trim && !use_3d_only && outcome.is_none_or(|o| o != DropOutcome::Unset) {
         // Get our uv trim curve. Create it if necessary. [B438] Note: a bit of a
         // hack. (Besides the non-const cast.) CreateUVTrimCurve() can call this method
         // (EvaluateBinormal), which would seem to invite infinite recursion. However,

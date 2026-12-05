@@ -1909,12 +1909,15 @@ mod tests {
 
     #[test]
     fn uv_trim_curves_live_on_the_same_member() {
+        use crate::error::topology::DropStop;
+        use crate::surface::surface::p2::DropOutcome;
         let mut b = square();
         let a0 = EdgeuseId::from_index(0);
         let b0 = EdgeuseId::from_index(1);
         // through the OPPOSITE member: lands on its SAME mate
+        let step = |status| DropOutcome::Stopped(DropStop::Step(status));
         let mut fail = DropCurveFail::<ObjectHandle> {
-            fail_status: 7,
+            outcome: step(7),
             ..DropCurveFail::default()
         };
         b.vertexuse_mut(VertexuseId::from_index(0))
@@ -1937,8 +1940,8 @@ mod tests {
         assert!(c.is_some());
         assert_eq!(owner, Some(a0));
         assert_eq!(
-            drop_curve_fail(&b, b0).unwrap().0.map(|f| f.fail_status),
-            Some(7)
+            drop_curve_fail(&b, b0).unwrap().0.map(|f| f.outcome),
+            Some(step(7))
         );
         assert!(!b
             .vertexuse(VertexuseId::from_index(0))
@@ -1947,7 +1950,7 @@ mod tests {
             .is_init());
 
         // the attached curve again: only the drop record is updated (and its B-rep set)
-        fail.fail_status = 9;
+        fail.outcome = step(9);
         set_uv_trim_curve(
             &mut b,
             a0,
@@ -1959,8 +1962,8 @@ mod tests {
         .unwrap();
         assert!(fail.brep.is_some());
         assert_eq!(
-            drop_curve_fail(&b, a0).unwrap().0.map(|f| f.fail_status),
-            Some(9)
+            drop_curve_fail(&b, a0).unwrap().0.map(|f| f.outcome),
+            Some(step(9))
         );
 
         // a replaced curve is handed back unless deleted
