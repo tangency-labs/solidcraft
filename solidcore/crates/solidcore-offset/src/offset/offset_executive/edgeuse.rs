@@ -1390,6 +1390,12 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn note_closed_edgeuse(&mut self, original: Handle, point: Point3) {
+        if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
+            self.inner.closed_edgeuses.insert(u, point);
+        }
+    }
+
     fn note_unreached_edgeuse(&mut self, original: Handle) {
         if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
             self.inner.unreached_edgeuses.insert(u);

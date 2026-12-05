@@ -155,6 +155,7 @@ drawing.note.add                  a drawing: its tests in crates/engine/src/cmd/
 drawing.note.delete               a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.note.edit                 a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.note.inspect              a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.object.move               a drawing: its tests in crates/engine/src/cmd/drawing_object_tests.rs
 drawing.open                      a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.pattern.delete            paper hatch patterns: crates/engine/src/cmd/drawing_tests.rs
 drawing.pattern.import            paper hatch patterns: crates/engine/src/cmd/drawing_tests.rs and crates/io/src/pat_tests.rs
@@ -246,6 +247,7 @@ file.slicers                      a listing of slicers
 file.stl_to_step                  converts an STL file to STEP without touching the open design: tested in crates/engine/src/cmd/file.rs tests
 file.trash                       file guards and isolated trash: tested in crates/engine/src/cmd/file_library.rs tests
 file.verify                       signature checks: tested in crates/io/src/design/provenance.rs and the engine/UI signature tests
+file.verify_export                checks a drawing export's provenance stamp against the design: tested in crates/engine/src/cmd/drawing_export_tests.rs
 form.blend.export                  Forms interchange: blender_surface_export_evaluates_refinement_matching_profiles_and_staged_forms_without_finishing in crates/engine/src/cmd/forms_prototype.rs
 form.blend.import                  Forms interchange: blender_import_stages_independent_forms_and_export_retains_saved_source_and_world_frame in crates/engine/src/cmd/forms_prototype.rs
 form.edit                          Forms editing: hierarchical_face_drag_keeps_one_undo_step_and_reopens_from_design in crates/engine/src/cmd/forms_prototype.rs
@@ -284,6 +286,8 @@ form.repair                       Forms repair: retained_support_repair_is_expli
 form.surface                      Forms construction: form_surface_guides_keep_the_rim_preview_cancel_and_saved_editing in crates/engine/src/cmd/forms_prototype.rs
 frame.cope                        a retained round-tube cope: geometry in closed form in crates/engine/src/cmd/frame_tests.rs
 frame.end_cap                     plates on member ends; tested in crates/engine/src/cmd/frame_tests.rs
+frame.end_plate                   plates joining member ends to other members; tested in crates/engine/src/cmd/frame_tests.rs
+frame.end_plate.inspect           lists the free member ends an Endplate Connector fits: crates/engine/src/cmd/frame_tests.rs
 frame.export_cope_dxf             a cope's 1:1 DXF wrap template: crates/engine/src/cmd/frame_tests.rs
 frame.gusset                      support contact, placement and editing in engine frame_tests.rs and UI dialogs_frame_tests.rs
 frame.multi_trim                  sets one corner of a Frame Member; tested in crates/engine/src/cmd/frame_tests.rs
@@ -293,6 +297,8 @@ frame.profile.properties          a profile's section properties from the librar
 frame.remove_member               removes a tube from a Frame Member; tested in crates/engine/src/cmd/frame_tests.rs
 frame.rotate_member               turns a member about its own axis; tested in crates/engine/src/cmd/frame_tests.rs
 frame.trim                        frame member ends; tested in crates/engine/src/cmd/frame_tests.rs
+gear.edit                         changes a spur gear's parameters; tested in crates/engine/src/cmd/gears_tests.rs
+gear.insert                       builds a spur gear from its parameters; tested in crates/engine/src/cmd/gears_tests.rs
 generator.check                   runs a package's declared examples in scratch designs: crates/engine/src/cmd/generator_tests.rs
 generator.code                    prints parameters as an ordering code: crates/engine/src/cmd/generator_tests.rs
 generator.insert                  an ordering code inserted as a parametric part: crates/engine/src/cmd/generator_tests.rs
@@ -311,10 +317,13 @@ inspect.free_occurrences          read-only query: tested in crates/engine/src/c
 inspect.hole_stacks               read-only query: tested in crates/engine/src/cmd/hole_stacks_tests.rs
 inspect.holes                     read-only query: tested in crates/engine/src/cmd/holes_tests.rs
 inspect.machinability             read-only query: tested in crates/engine/src/cmd/machinability_tests.rs (and solidcore's eval machinability unit tests)
+inspect.overhang                  display analysis: tested in crates/engine/src/schema/surface_analysis_tests.rs
+inspect.overhang.report           read-only query: tested in crates/engine/src/schema/surface_analysis_tests.rs
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/src/cmd/parameter_sweep_tests.rs
 inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
 inspect.sweep_clearance           read-only query: tested in crates/engine/src/cmd/sweep_clearance_tests.rs
+inspect.thickness                 display analysis: shading, and a read-only query tested in crates/engine/src/cmd/surface_analysis.rs
 inspect.tolerance_stack           read-only 1D statistical tolerance stackup: tested in crates/engine/src/cmd/tolerance_stack_tests.rs
 inspect.where_used                reads the link information of designs on disk, no geometry: crates/engine/src/cmd/where_used_tests.rs
 inspect.zebra                     display analysis: shading
@@ -348,6 +357,12 @@ motion.export_animation           writes an animation
 motion.list                       a listing of motion studies
 motion.load_case                  read-only part loads over a simulated motion; hand-checked cases in crates/engine/src/cmd/motion_load_case_tests.rs
 motion.simulate                   read-only sampled rigid-body motion; six analytical, unchanged-design and refusal cases in crates/engine/src/cmd/motion_simulate_tests.rs
+named_selection.apply             selection only: crates/engine/src/cmd/named_selection_tests.rs
+named_selection.delete            selection only: crates/engine/src/cmd/named_selection_tests.rs
+named_selection.list              selection only: crates/engine/src/cmd/named_selection_tests.rs
+named_selection.rename            selection only: crates/engine/src/cmd/named_selection_tests.rs
+named_selection.save              selection only: crates/engine/src/cmd/named_selection_tests.rs
+named_selection.update            selection only: crates/engine/src/cmd/named_selection_tests.rs
 note.add                          notes anchored to the model; crates/engine/src/cmd/notes_tests.rs::add_update_delete_and_list_round_trip
 note.delete                       notes anchored to the model; crates/engine/src/cmd/notes_tests.rs::add_update_delete_and_list_round_trip
 note.list                         notes anchored to the model; crates/engine/src/cmd/notes_tests.rs::add_update_delete_and_list_round_trip
@@ -507,6 +522,7 @@ sheet.bead                        formed beads pressed into a panel: crates/engi
 sheet.convert                     every face a panel: crates/engine/src/cmd/sheet_surface_convert_tests.rs and sheet_convert_tests.rs (thin solids are sheet.recognize, which the convert-named cases here run)
 sheet.corner_join                 named flange sources, overlap modes and atomic refusal: crates/doc/src/sheet_surface_features.rs
 sheet.hardware                    a hole in a sheet's flat, no kernel operation of its own: crates/engine/src/cmd/sheet_surface_cut_tests.rs and crates/ui-egui/src/dialogs_sheet_tests.rs
+sheet.jog                         two folds made as one feature: crates/engine/src/cmd/sheet_surface_jog_tests.rs
 sheet.measure_body                measures a body's thickness and modelled bend radii, makes nothing: crates/engine/src/cmd/sheet_recognize_tests.rs
 sheet.rule_library                the standard library's listing, makes nothing: crates/engine/src/cmd/sheet_tests.rs and crates/doc/src/sheet_library_tests.rs
 sheet.rules                       a listing of sheet metal rules

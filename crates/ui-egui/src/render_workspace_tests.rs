@@ -5372,7 +5372,9 @@ fn render_workspace_stage_chips_dispatch_without_mutations_and_remember_each_doc
 
 #[test]
 fn render_workspace_stage_shell_degrades_without_overlap_at_small_window_sizes() {
-    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+    use crate::ui_kit::LayoutMode;
+
+    for (mode, gap) in [(LayoutMode::Floating, 8.0), (LayoutMode::Docked, 0.0)] {
         let mut h = Harness::new();
         enter(&mut h.app, true).unwrap();
         h.app.ui.layout = mode;
@@ -5400,10 +5402,16 @@ fn render_workspace_stage_shell_degrades_without_overlap_at_small_window_sizes()
                 assert_eq!(bar.top(), workspace.top());
                 assert_eq!(bar.height(), workspace.height());
                 assert!(!bar.intersect(workspace).is_positive());
+                let frame = h.app.universal_panel_frame().unwrap();
                 if width >= 1100 {
+                    let domain = crate::panel_runtime::egui_rect(frame.layout.render_domain);
                     assert_eq!(bar.height(), 88.0);
                     assert_eq!(workspace.width(), 104.0);
-                    assert_eq!(bar.left() - workspace.right(), 8.0);
+                    assert_eq!(bar.left() - workspace.right(), gap);
+                    assert_eq!(workspace.left() - domain.left(), gap);
+                    assert_eq!(workspace.top() - domain.top(), gap);
+                    assert_eq!(domain.right() - bar.right(), gap);
+                    assert_eq!(frame.layout.capacity.origin.y - bar.bottom(), gap);
                     let header = crate::scenario::rect_of("render:stage_header").unwrap();
                     let tools = crate::scenario::rect_of("render:stage_tools").unwrap();
                     assert_eq!(header.height(), 36.0);
@@ -5412,17 +5420,47 @@ fn render_workspace_stage_shell_degrades_without_overlap_at_small_window_sizes()
                     assert_eq!(header.top(), bar.top());
                     assert_eq!(tools.bottom(), bar.bottom());
                 }
-                let frame = h.app.universal_panel_frame().unwrap();
                 let docks: Vec<_> = frame.layout.sections.iter().filter(|section| section.instance.0.starts_with("render-")).collect();
                 for (index, section) in docks.iter().enumerate() {
                     let dock = crate::panel_runtime::egui_rect(section.outer);
-                    assert!(dock.is_finite() && !dock.intersect(bar).is_positive(), "{width}×{height}: {dock:?} {bar:?}");
+                    assert!(
+                        dock.is_finite() && !dock.intersect(bar).is_positive() && !dock.intersect(workspace).is_positive(),
+                        "{mode:?} {width}×{height}: {dock:?} intersects the shell {workspace:?} {bar:?}"
+                    );
                     for other in &docks[..index] {
                         assert!(!dock.intersect(crate::panel_runtime::egui_rect(other.outer)).is_positive());
                     }
                 }
             }
         }
+    }
+}
+
+#[test]
+fn render_workspace_layout_toggle_preserves_stage_camera_and_design() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1440,"height":900}));
+    h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+    enter(&mut h.app, true).unwrap();
+    h.app.run("view.render_stage", json!({"stage":"frame"})).unwrap();
+    h.settle();
+
+    let document = h.app.session.doc.clone();
+    let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
+    let camera = (h.app.cam, h.app.session.camera);
+    let render_domain = h.app.universal_panel_frame().unwrap().layout.render_domain;
+    for (mode, gap) in [("floating", 8.0), ("compact", 0.0), ("floating", 8.0)] {
+        let reply = h.call("engine.execute", json!({"command":"view.layout","params":{"mode":mode}}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let bar = crate::scenario::rect_of("render:stage_bar").unwrap();
+        let workspace = crate::scenario::rect_of("ribbon:workspace").unwrap();
+        assert_eq!(bar.left() - workspace.right(), gap);
+        assert!(bar.contains_rect(crate::scenario::rect_of("render:stage:frame").unwrap()));
+        assert_eq!(h.app.universal_panel_frame().unwrap().layout.render_domain, render_domain);
+        assert_eq!(h.app.render_workspace.view.stage, Stage::Frame);
+        assert_eq!((h.app.cam, h.app.session.camera), camera);
+        assert!(Arc::ptr_eq(&h.app.session.doc, &document));
+        assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);
     }
 }
 
@@ -7989,7 +8027,10 @@ fn render_lighting_methods_show_reasons_and_budgets_without_changing_method_or_d
             assert!(crate::scenario::rect_of("dialog:note:render.lighting_shadow_cpu").is_some());
             assert!(crate::scenario::rect_of("dialog:note:render.lighting_samples_cpu").is_some());
         }
-        assert!(h.widget(h.app.tr_by_id("render.lighting_budget_help")).is_some());
+        // What a control does shows on hover, not as a line of its own (#19269).
+        for help in ["render.lighting_budget_help", "render.lighting_custom_help"] {
+            assert!(crate::scenario::rect_of(&format!("dialog:note:{help}")).is_none(), "{help} is a tooltip");
+        }
         assert_eq!(h.app.render_workspace.view.method, method);
         assert_eq!(h.app.session.revision, revision);
         assert!(Arc::ptr_eq(&before, &h.app.session.doc));

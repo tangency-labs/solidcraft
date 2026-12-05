@@ -37,6 +37,7 @@ pub mod tool_body;
 mod tool_definitions;
 pub(crate) use auto::Auto;
 pub(crate) use dense::angle_step;
+pub(crate) use dense::name_row;
 #[cfg(test)]
 pub(crate) use dense::primitive_label;
 pub(crate) use dense::{AXIS_OFFSETS, axis_offsets};
@@ -641,6 +642,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             InsertDrawing(crate::dialogs_insert_drawing::Place),
             /// Insert Airfoil: how the picked section goes in (`dialogs_insert_airfoil`).
             InsertAirfoil(crate::dialogs_insert_airfoil::Airfoil),
+            /// Insert Gear and Edit Gear (`dialogs_gear`).
+            Gear(crate::dialogs_gear::Gear),
             /// Shaft Spline: a splined shaft, its hub or both (`dialogs_shaft_spline`).
             ShaftSpline(Box<crate::dialogs_shaft_spline::Spline>),
             /// Insert Design: how the picked design comes in (`dialogs_insert_design`).
@@ -651,6 +654,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Frame(crate::dialogs_frame::Member),
             /// End caps on frame members (`dialogs_end_cap`).
             EndCap(crate::dialogs_end_cap::EndCap),
+            /// Endplate Connector types (`dialogs_end_plate`).
+            EndPlate(crate::dialogs_end_plate::EndPlate),
             /// Weld tool (`dialogs_weld`).
             Weld(Box<crate::dialogs_weld::WeldDialog>),
             /// Dogbone reliefs in inside corners (`dialogs_dogbone`).
@@ -1740,6 +1745,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_frame::start(app, id))
                     .or_else(|| crate::dialogs_shaft_spline::start(app, id))
                     .or_else(|| crate::dialogs_end_cap::start(app, id))
+                    .or_else(|| crate::dialogs_end_plate::start(app, id))
                     .or_else(|| crate::dialogs_weld::start(app, id))
                     .or_else(|| crate::dialogs_dogbone::start(app, id))
                     .or_else(|| crate::dialogs_tab_slot::start(app, id))
@@ -1751,6 +1757,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_motion::start(app, id))
                     .or_else(|| crate::dialogs_parts::start(app, id))
                     .or_else(|| crate::dialogs_part_size::start(app, id))
+                    .or_else(|| crate::dialogs_gear::start(app, id))
                     .or_else(|| crate::dialogs_pulley::start(app, id))
                     .or_else(|| crate::dialogs_generator::start(app, id))
                     .or_else(|| crate::sketch_text::start(app, id))
@@ -2142,8 +2149,11 @@ impl Dialog {
             Kind::Surface(_) => return true,
             Kind::SketchModify(k) => return k.previews(),
             Kind::Plastic(k) => return k.previews(),
+            // Web previews run on the window thread: a helical gear's sweep can outlast a frame.
+            Kind::Gear(g) => return !(cfg!(target_arch = "wasm32") && g.helix_angle != 0.0),
             Kind::Frame(_)
             | Kind::EndCap(_)
+            | Kind::EndPlate(_)
             | Kind::Dogbone(_)
             | Kind::CellGrid(_)
             | Kind::RotateMember(_)
@@ -2791,6 +2801,14 @@ impl Dialog {
         }
         // Move/Copy moves one kind at a time (`dialogs_move::admit`).
         let Some(sel) = crate::dialogs_move::admit(s, &mut *self, sel) else { return };
+        // Endplate Connector's Member Ends take only ends that fit the type, and say why not.
+        if let Kind::EndPlate(k) = &self.kind
+            && self.active == 0
+            && let Some(why) = crate::dialogs_end_plate::refused_end(s, k, &self.inputs, &sel)
+        {
+            self.error = Some(why);
+            return;
+        }
         // Frame Member's Corner Overrides take only corners of the frame, and say why not.
         if let Kind::Frame(m) = &self.kind
             && self.active == 2
@@ -4184,11 +4202,13 @@ fn title(k: &Kind) -> &'static str {
         Kind::ViewNavigator(_) => "CUSTOM VIEW NAVIGATOR",
         Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::title(p),
         Kind::InsertAirfoil(_) => crate::dialogs_insert_airfoil::title(),
+        Kind::Gear(g) => crate::dialogs_gear::title(g),
         Kind::ShaftSpline(_) => crate::dialogs_shaft_spline::title(),
         Kind::InsertDesign(_) => crate::dialogs_insert_design::title(),
         Kind::Plastic(k) => k.title(),
         Kind::Frame(_) => "FRAME MEMBER",
         Kind::EndCap(_) => "ui.end_cap_title",
+        Kind::EndPlate(_) => "ui.end_plate_title",
         Kind::Weld(_) => "cmd.weld.create",
         Kind::Dogbone(_) => "ui.dogbone_title",
         Kind::TabSlot(_) => "ui.tab_slot_title",
@@ -4874,118 +4894,265 @@ fn surrender_keyboard_focus(ui: &egui::Ui) {
     }
 }
 
+/// What a pick row says: whether it holds picks, its prompt and its tooltip.
+struct PickText {
+    filled: bool,
+    prompt: String,
+    help: String,
+    clearable: bool,
+}
+
+/// The words of input `i`'s pick row.
+fn pick_text(
+    d: &Dialog,
+    s: &Session,
+    names: crate::prefs::OriginPlaneNames,
+    i: usize,
+    inp: &SelInput,
+    shell_count: Option<usize>,
+    unresolved_axis: bool,
+) -> PickText {
+    let alignment = crate::dialogs_assembly::stored_alignment(&d.kind, i);
+    let stored_reference = stored_input_reference_key(d, i)
+        .and_then(|key| d.extra.get(key))
+        .or(alignment.as_ref())
+        .filter(|_| inp.items.is_empty() && !(i == 1 && unresolved_axis));
+    // A chip: "↖ Select" (outlined) while empty, "N selected" (filled) once picked.
+    let custom_axis = i == 1 && inp.items.is_empty() && stored_revolve_axis(&d.kind).is_some();
+    // Frame's Path counts its rows: a lone first point of a pair is none yet.
+    let frame_rows = (i == 0 && matches!(d.kind, Kind::Frame(_))).then(|| crate::dialogs_frame::path_count(&inp.items));
+    let filled = frame_rows.map_or(!inp.items.is_empty(), |n| n > 0) || custom_axis || stored_reference.is_some();
+    let text = if filled {
+        if let Some(face) = alignment.as_ref().and_then(|v| v.get("face")).and_then(Value::as_str).filter(|_| inp.items.is_empty()) {
+            face.to_string()
+        } else if let Some(reference) = alignment.as_ref().and_then(|v| v.get("reference")).filter(|_| inp.items.is_empty()) {
+            reference
+                .get("name")
+                .or_else(|| reference.get("axis"))
+                .or_else(|| reference.get("plane"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    let name = reference
+                        .get("feature")
+                        .or_else(|| reference.get("sketch"))
+                        .and_then(Value::as_u64)
+                        .and_then(|id| s.doc.feature(id))
+                        .map(|feature| feature.name.clone())
+                        .unwrap_or_else(|| tr!("dialog.missing_alignment_reference").into());
+                    reference.get("curve").and_then(Value::as_str).map_or_else(|| name.clone(), |curve| format!("{name} / {curve}"))
+                })
+        } else if stored_reference.is_some() && matches!(d.kind, Kind::Section { .. }) {
+            tr!("ui.viewport_status_section_plane").into()
+        } else if stored_reference.is_some() && matches!(d.kind, Kind::OffsetPlane { .. }) {
+            tr!("sketch_panel.plane_fixed").into()
+        } else if stored_reference.is_some() && PATTERN_REFERENCE_LABELS.contains(&inp.label) {
+            inp.items.first().map(|item| selection_label(s, names, d, inp, item)).unwrap_or_else(|| tr!("ui.pattern_saved_reference").into())
+        } else if custom_axis || stored_reference.is_some() {
+            tr!("dialog.custom_axis").into()
+        } else if !inp.multi {
+            inp.items.first().map(|item| selection_label(s, names, d, inp, item)).unwrap_or_default()
+        } else {
+            let count = if i == 0 { shell_count.or(frame_rows).unwrap_or(inp.items.len()) } else { inp.items.len() };
+            tr!("dialog.selected_count", count = &count.to_string())
+        }
+    } else {
+        tr!("dialog.select").to_owned()
+    };
+    let selected_text = text.strip_prefix("↖ ").unwrap_or(&text);
+    let prompt = if filled { selected_text } else { empty_field_prompt(d, inp).unwrap_or(selected_text) };
+    let input_hint =
+        || inp.tip.map_or_else(|| format!("{} (click to pick into this input)", hint(inp)), |id| solidcraft_ui_text::tr_by_id(id).to_string());
+    let help = if let Some(reference) = stored_reference {
+        if alignment.is_some() && !selected_text.is_empty() { format!("{selected_text}\n{}", input_hint()) } else { reference.to_string() }
+    } else if custom_axis {
+        if let Some(axis) = stored_revolve_axis(&d.kind) {
+            match axis.get("at") {
+                // A kept edge or face of the model (one no longer found).
+                Some(at) => format!("Custom axis\nThe edge or face at {at}\nClick to select a replacement axis"),
+                None => format!(
+                    "Custom axis\nOrigin: {}\nDirection: {}\nClick to select a replacement axis",
+                    axis.get("origin").map(ToString::to_string).unwrap_or_default(),
+                    axis.get("dir").map(ToString::to_string).unwrap_or_default()
+                ),
+            }
+        } else {
+            hint(inp).to_string()
+        }
+    } else if !inp.multi && !inp.items.is_empty() && !selected_text.is_empty() {
+        format!("{selected_text}\n{}", input_hint())
+    } else {
+        input_hint()
+    };
+    // An edited Fillet's or Chamfer's saved edges that no longer exist can be cleared too.
+    let missing = i == 0 && matches!(d.kind, Kind::Fillet { .. }) && !d.missing_edges.is_empty();
+    PickText { filled, prompt: prompt.to_owned(), help, clearable: !inp.items.is_empty() || stored_reference.is_some() || missing }
+}
+
+/// An input named by where it was when its row was drawn and by its label: a control may add or
+/// take away inputs between drawing a row and doing what the row asked.
+type PickAt = (usize, &'static str);
+
+/// What the pick rows drawn asked for, done afterwards ([`apply_pick_events`]).
+#[derive(Default)]
+struct PickEvents {
+    drawn: Vec<PickAt>,
+    invert: bool,
+    clear: Option<PickAt>,
+    activate: Option<PickAt>,
+    toggle_list: Option<PickAt>,
+    hovered: Option<(PickAt, Sel)>,
+    remove: Option<(PickAt, usize, Sel)>,
+    /// A row of an edited Fillet's saved edges that no longer exist ([`Dialog::remove_missing_edge`]).
+    remove_missing: Option<usize>,
+    chain_set: Option<(PickAt, bool)>,
+}
+
+impl PickEvents {
+    /// Note what one row's outcome asked for; `item_at` gives a listed row's item, after the
+    /// `gone` rows of missing saved edges that come first. True when the row took the keyboard back.
+    fn note(
+        &mut self,
+        at: PickAt,
+        outcome: &solidcraft_panel_layout::form::PickOutcome,
+        single: Option<&Sel>,
+        gone: usize,
+        item_at: impl Fn(usize) -> Option<Sel>,
+    ) -> bool {
+        self.drawn.push(at);
+        if outcome.chip_hovered
+            && let Some(item) = single
+        {
+            self.hovered = Some((at, item.clone()));
+        }
+        if outcome.activate {
+            self.activate = Some(at);
+        }
+        if outcome.clear {
+            self.clear = Some(at);
+        }
+        if outcome.toggle {
+            self.toggle_list = Some(at);
+        }
+        if let Some(on) = outcome.chain {
+            self.chain_set = Some((at, on));
+        }
+        if let Some(item) = outcome.hovered.and_then(&item_at) {
+            self.hovered = Some((at, item));
+        }
+        match outcome.removed {
+            Some(row) if row < gone => self.remove_missing = Some(row),
+            Some(row) => {
+                if let Some(item) = item_at(row) {
+                    self.remove = Some((at, row - gone, item));
+                }
+            }
+            None => {}
+        }
+        outcome.activate || outcome.clear
+    }
+}
+
+/// Where the input a row was drawn for is now.
+fn pick_index(d: &Dialog, (index, label): PickAt) -> Option<usize> {
+    if d.inputs.get(index).is_some_and(|inp| inp.label == label) { Some(index) } else { d.inputs.iter().position(|inp| inp.label == label) }
+}
+
+/// Do what the pick rows drawn asked for. True when the view needs drawing again.
+fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
+    let drawn: Vec<usize> = events.drawn.iter().filter_map(|at| pick_index(d, *at)).collect();
+    let hovered = events.hovered.and_then(|(at, item)| Some((pick_index(d, at)?, item)));
+    // The row under the pointer lights its item in the view; rows of inputs drawn elsewhere
+    // keep theirs.
+    let ours = |h: &Option<(usize, Sel)>| {
+        h.as_ref().is_some_and(|(i, _)| drawn.contains(i) && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, *i))
+    };
+    let mut repaint = false;
+    if hovered.is_some() || ours(&d.list_hover) {
+        repaint = d.list_hover != hovered;
+        d.list_hover = hovered;
+    }
+    if let Some(i) = events.toggle_list.and_then(|at| pick_index(d, at))
+        && !crate::dialogs_frame::toggle_own_rows(&mut d.kind, i)
+    {
+        d.listed = if d.listed == Some(i) { None } else { Some(i) };
+    }
+    if let Some((input, row, item)) = events.remove
+        && let Some(input) = pick_index(d, input)
+    {
+        d.remove_listed(s, input, row, &item);
+    }
+    if let Some(row) = events.remove_missing {
+        d.remove_missing_edge(row);
+    }
+    if let Some((input, on)) = events.chain_set
+        && let Some(input) = pick_index(d, input)
+    {
+        d.set_input_chain(s, input, on);
+    }
+    if let Some(i) = events.activate.and_then(|at| pick_index(d, at)) {
+        d.active = i;
+        d.pattern_skip_selecting = false;
+        // A click into the Profiles box is a choice to add profiles by pick (Extrude's automatic To Object).
+        if let Kind::Extrude { smart, .. } = &mut d.kind {
+            smart.profiles_chosen = i == 0;
+        }
+        d.awaiting_pick = true;
+        d.pick_refused = None;
+    }
+    if events.invert {
+        invert_extrude_profiles(d, s);
+    }
+    if let Some(i) = events.clear.and_then(|at| pick_index(d, at)) {
+        clear_input(d, i);
+        d.pattern_skip_selecting = false;
+    }
+    d.sync_thread(s);
+    repaint
+}
+
+/// Only one field may look active at a time (#10066): while any control in this dialog (or a
+/// text editor, including a canvas value box) holds the keyboard, no pick field draws its accent
+/// ring, and clicking a pick field takes the keyboard back.
+pub(crate) fn keyboard_elsewhere(ui: &egui::Ui) -> bool {
+    crate::ui_kit::editor_has_focus(ui.ctx())
+        || ui.ctx().memory(|m| m.focused()).is_some_and(|id| ui.ctx().read_response(id).is_some_and(|r| r.layer_id == ui.layer_id()))
+}
+
+/// The pick rows of the inputs in `range`: label, "N selected" (or a hint) and a clear button;
+/// clicking a row makes it the active input. A pick box a control shows is left out: that
+/// field that reveals it gets it right under itself ([`PickSlots`]).
 pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, names: crate::prefs::OriginPlaneNames, range: std::ops::Range<usize>) {
     // Edit Text shows its Path input among its own rows.
     if matches!(d.kind, Kind::Text(_)) {
         return;
     }
-    let mut clear: Option<usize> = None;
-    let mut invert = false;
-    let mut activate: Option<usize> = None;
-    let mut remove = None;
-    let mut remove_missing: Option<usize> = None;
-    // Only one field may look active at a time (#10066): while any control in this dialog
-    // (or a text editor, including a canvas value box) holds the keyboard, no pick field draws
-    // its accent ring, and clicking a pick field takes the keyboard back.
-    let keyboard_focus = crate::ui_kit::editor_has_focus(ui.ctx())
-        || ui.ctx().memory(|m| m.focused()).is_some_and(|id| ui.ctx().read_response(id).is_some_and(|r| r.layer_id == ui.layer_id()));
-    let mut toggle_list: Option<usize> = None;
-    let mut hovered: Option<(usize, Sel)> = None;
-    let mut chain_set: Option<(usize, bool)> = None;
+    let mut events = PickEvents::default();
+    let keyboard_focus = keyboard_elsewhere(ui);
     let shell = range.contains(&0).then(|| d.shell_faces(s)).flatten();
     let shell_count = shell.as_ref().map(|faces| faces.len());
     let unresolved_axis = unresolved_coil_axis(d, s);
+    let mut surrender = false;
     for (i, inp) in d.inputs.iter().enumerate().skip(range.start).take(range.end.saturating_sub(range.start)) {
-        let alignment = crate::dialogs_assembly::stored_alignment(&d.kind, i);
-        let stored_reference = stored_input_reference_key(d, i)
-            .and_then(|key| d.extra.get(key))
-            .or(alignment.as_ref())
-            .filter(|_| inp.items.is_empty() && !(i == 1 && unresolved_axis));
+        if inp.follows_control {
+            continue;
+        }
         // Keep the full control column for the profile picker. A narrow chip
         // places its centre under the clear/list actions. Draw Invert just
         // before the picker so Tab from Profiles still reaches Name directly.
         if i == 0 && invert_profile_sketch(d, s).is_some() {
             crate::tool_form::render(
                 ui,
-                [crate::tool_form::Field::action("invert_profiles", tr!("dialog.invert_profiles"), true, &mut invert)
+                [crate::tool_form::Field::action("invert_profiles", tr!("dialog.invert_profiles"), true, &mut events.invert)
                     .target("dialog:invert_profiles")],
             );
-            if invert {
-                surrender_keyboard_focus(ui);
-            }
+            surrender |= events.invert;
         }
         let active = i == d.active && !keyboard_focus && !d.pattern_skip_active();
-        // A chip: "↖ Select" (outlined) while empty, "N selected" (filled) once picked.
-        let custom_axis = i == 1 && inp.items.is_empty() && stored_revolve_axis(&d.kind).is_some();
-        // Frame's Path counts its rows: a lone first point of a pair is none yet.
-        let frame_rows = (i == 0 && matches!(d.kind, Kind::Frame(_))).then(|| crate::dialogs_frame::path_count(&inp.items));
-        let filled = frame_rows.map_or(!inp.items.is_empty(), |n| n > 0) || custom_axis || stored_reference.is_some();
-        let text = if filled {
-            if let Some(face) = alignment.as_ref().and_then(|v| v.get("face")).and_then(Value::as_str).filter(|_| inp.items.is_empty()) {
-                face.to_string()
-            } else if let Some(reference) = alignment.as_ref().and_then(|v| v.get("reference")).filter(|_| inp.items.is_empty()) {
-                reference
-                    .get("name")
-                    .or_else(|| reference.get("axis"))
-                    .or_else(|| reference.get("plane"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        let name = reference
-                            .get("feature")
-                            .or_else(|| reference.get("sketch"))
-                            .and_then(Value::as_u64)
-                            .and_then(|id| s.doc.feature(id))
-                            .map(|feature| feature.name.clone())
-                            .unwrap_or_else(|| tr!("dialog.missing_alignment_reference").into());
-                        reference.get("curve").and_then(Value::as_str).map_or_else(|| name.clone(), |curve| format!("{name} / {curve}"))
-                    })
-            } else if stored_reference.is_some() && matches!(d.kind, Kind::Section { .. }) {
-                tr!("ui.viewport_status_section_plane").into()
-            } else if stored_reference.is_some() && matches!(d.kind, Kind::OffsetPlane { .. }) {
-                tr!("sketch_panel.plane_fixed").into()
-            } else if stored_reference.is_some() && PATTERN_REFERENCE_LABELS.contains(&inp.label) {
-                inp.items.first().map(|item| selection_label(s, names, d, inp, item)).unwrap_or_else(|| tr!("ui.pattern_saved_reference").into())
-            } else if custom_axis || stored_reference.is_some() {
-                tr!("dialog.custom_axis").into()
-            } else if !inp.multi {
-                inp.items.first().map(|item| selection_label(s, names, d, inp, item)).unwrap_or_default()
-            } else {
-                let count = if i == 0 { shell_count.or(frame_rows).unwrap_or(inp.items.len()) } else { inp.items.len() };
-                tr!("dialog.selected_count", count = &count.to_string())
-            }
-        } else {
-            tr!("dialog.select").to_owned()
-        };
-        let selected_text = text.strip_prefix("↖ ").unwrap_or(&text);
-        let prompt = if filled { selected_text } else { empty_field_prompt(d, inp).unwrap_or(selected_text) };
+        let text = pick_text(d, s, names, i, inp, shell_count, unresolved_axis);
         let enabled = crate::dialogs_assembly::alignment_input_available(d, i);
-        let input_hint =
-            || inp.tip.map_or_else(|| format!("{} (click to pick into this input)", hint(inp)), |id| solidcraft_ui_text::tr_by_id(id).to_string());
-        let tooltip = if let Some(reference) = stored_reference {
-            if alignment.is_some() && !selected_text.is_empty() { format!("{selected_text}\n{}", input_hint()) } else { reference.to_string() }
-        } else if custom_axis {
-            if let Some(axis) = stored_revolve_axis(&d.kind) {
-                match axis.get("at") {
-                    // A kept edge or face of the model (one no longer found).
-                    Some(at) => format!("Custom axis\nThe edge or face at {at}\nClick to select a replacement axis"),
-                    None => format!(
-                        "Custom axis\nOrigin: {}\nDirection: {}\nClick to select a replacement axis",
-                        axis.get("origin").map(ToString::to_string).unwrap_or_default(),
-                        axis.get("dir").map(ToString::to_string).unwrap_or_default()
-                    ),
-                }
-            } else {
-                hint(inp).to_string()
-            }
-        } else if !inp.multi && !inp.items.is_empty() && !selected_text.is_empty() {
-            format!("{selected_text}\n{}", input_hint())
-        } else {
-            input_hint()
-        };
         // An edited Fillet's or Chamfer's saved edges that no longer exist: the first rows, in red.
         let missing: &[Vec3] = if i == 0 && matches!(d.kind, Kind::Fillet { .. }) { &d.missing_edges } else { &[] };
-        let clearable = !inp.items.is_empty() || stored_reference.is_some() || !missing.is_empty();
         let expanded = inp.multi.then(|| crate::dialogs_frame::folds_own_rows(&d.kind, i).unwrap_or(d.listed == Some(i)));
         let show_list = inp.multi
             && d.listed == Some(i)
@@ -5014,12 +5181,12 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
         let pick = solidcraft_panel_layout::form::GeometryPick {
             label: inp.label,
-            prompt,
-            help: &tooltip,
+            prompt: &text.prompt,
+            help: &text.help,
             active,
-            filled,
+            filled: text.filled,
             available: enabled,
-            clearable,
+            clearable: text.clearable,
             expanded,
             chain: inp.chain,
             listed: (count != 0).then_some(solidcraft_panel_layout::form::PickList { count, label: &label_at, missing: gone }),
@@ -5028,82 +5195,221 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let field = crate::tool_form::Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
         let field = if let Some(tip) = inp.tip { field.with_help(solidcraft_ui_text::tr_by_id(tip)) } else { field };
         crate::tool_form::render(ui, [field]);
-        if outcome.chip_hovered
-            && !inp.multi
-            && let Some(item) = inp.items.first()
-        {
-            hovered = Some((i, item.clone()));
+        let single = if inp.multi { None } else { inp.items.first() };
+        surrender |= events.note((i, inp.label), &outcome, single, gone, |row| item_at(row).cloned());
+    }
+    if surrender {
+        surrender_keyboard_focus(ui);
+    }
+    if apply_pick_events(d, s, events) {
+        ui.ctx().request_repaint();
+    }
+}
+
+/// A pick box a control shows, worked out before the dialog's own rows borrow the dialog.
+struct PickSlot {
+    at: PickAt,
+    id: String,
+    tip: Option<&'static str>,
+    text: PickText,
+    available: bool,
+    active: bool,
+    expanded: Option<bool>,
+    chain: Option<bool>,
+    single: Option<Sel>,
+    listed: Vec<Sel>,
+    list_label: Box<dyn Fn(usize) -> String>,
+}
+
+impl PickSlot {
+    fn pick(&self) -> solidcraft_panel_layout::form::GeometryPick<'_> {
+        solidcraft_panel_layout::form::GeometryPick {
+            label: self.at.1,
+            prompt: &self.text.prompt,
+            help: &self.text.help,
+            active: self.active,
+            filled: self.text.filled,
+            available: self.available,
+            clearable: self.text.clearable,
+            expanded: self.expanded,
+            chain: self.chain,
+            listed: (!self.listed.is_empty()).then_some(solidcraft_panel_layout::form::PickList {
+                count: self.listed.len(),
+                label: &*self.list_label,
+                missing: 0,
+            }),
         }
-        if outcome.activate {
-            activate = Some(i);
-            surrender_keyboard_focus(ui);
+    }
+
+    fn field<'a>(
+        &'a self,
+        pick: &'a solidcraft_panel_layout::form::GeometryPick<'a>,
+        outcome: &'a mut solidcraft_panel_layout::form::PickOutcome,
+    ) -> crate::tool_form::Field<'a> {
+        let field = crate::tool_form::Field::accessory(&self.id, crate::tool_form::Accessory::GeometryPick(pick, outcome));
+        if let Some(tip) = self.tip { field.with_help(solidcraft_ui_text::tr_by_id(tip)) } else { field }
+    }
+}
+
+/// The labels the fields reveal, in the order [`with_picks`] places them: a group's children's
+/// before its own.
+fn revealed<'a>(fields: &[crate::tool_form::Field<'a>], labels: &mut Vec<&'a str>) {
+    for field in fields {
+        revealed(field.children(), labels);
+        labels.extend_from_slice(field.reveals);
+    }
+}
+
+/// Put each revealed pick right after the field that reveals it, children included.
+fn with_picks<'f>(
+    fields: Vec<crate::tool_form::Field<'f>>,
+    picks: &mut impl Iterator<Item = Option<crate::tool_form::Field<'f>>>,
+) -> Vec<crate::tool_form::Field<'f>> {
+    let mut out = Vec::with_capacity(fields.len());
+    for mut field in fields {
+        if let Some(children) = field.children_mut() {
+            *children = with_picks(std::mem::take(children), picks);
         }
-        if outcome.clear {
-            clear = Some(i);
-            surrender_keyboard_focus(ui);
+        let count = field.reveals.len();
+        out.push(field);
+        out.extend(picks.take(count).flatten());
+    }
+    out
+}
+
+/// The pick boxes controls show (Extrude's To Object under its Extent Type), worked out before
+/// the dialog's own rows borrow the dialog. The host holds them while those rows are presented
+/// ([`tool_body::ToolBody::hold_picks`]) and puts each one right under the field that reveals it
+/// ([`crate::tool_form::Field::reveals`]). [`PickSlots::finish`] then presents any box no field
+/// revealed, moves the active pick off a box that did not show, and does what the boxes were
+/// asked for.
+pub struct PickSlots {
+    slots: Vec<PickSlot>,
+    /// The labels of every box worked out this frame.
+    labels: Vec<&'static str>,
+    events: PickEvents,
+    /// The labels of the boxes their controls keep out of sight this frame.
+    hidden: Vec<&'static str>,
+    /// The labels of the boxes presented this frame.
+    shown: Vec<&'static str>,
+    surrender: bool,
+}
+
+impl PickSlots {
+    /// `keyboard`: a text field holds the keyboard, so no pick box looks active.
+    pub(crate) fn new(d: &Dialog, s: &Session, names: crate::prefs::OriginPlaneNames, keyboard: bool) -> PickSlots {
+        let unresolved_axis = unresolved_coil_axis(d, s);
+        let skip = d.pattern_skip_active();
+        let mut slots = Vec::new();
+        for (i, inp) in d.inputs.iter().enumerate().filter(|(_, inp)| inp.follows_control && !matches!(d.kind, Kind::Text(_))) {
+            let shown = inp.multi && d.listed == Some(i) && !inp.items.is_empty();
+            let listing = shown.then(|| pick_list::Listing::get(d, s, i, inp));
+            let rows = listing.as_ref().map_or(0, |l| l.len());
+            let listed: Vec<Sel> = (0..rows).filter_map(|row| listing.as_ref()?.item(row, &inp.items).cloned()).collect();
+            let labels: Vec<String> = listing.as_ref().map_or_else(Vec::new, |l| {
+                (0..rows).map(|row| l.label(row, &inp.items, |item: &Sel| selection_label(s, names, d, inp, item))).collect()
+            });
+            slots.push(PickSlot {
+                at: (i, inp.label),
+                id: format!("pick_{}", inp.label),
+                tip: inp.tip,
+                text: pick_text(d, s, names, i, inp, None, unresolved_axis),
+                available: crate::dialogs_assembly::alignment_input_available(d, i),
+                active: i == d.active && !keyboard && !skip,
+                expanded: inp.multi.then(|| crate::dialogs_frame::folds_own_rows(&d.kind, i).unwrap_or(d.listed == Some(i))),
+                chain: inp.chain,
+                single: if inp.multi { None } else { inp.items.first().cloned() },
+                listed,
+                list_label: Box::new(move |row| labels.get(row).cloned().unwrap_or_default()),
+            });
         }
-        if outcome.toggle {
-            toggle_list = Some(i);
+        let labels: Vec<&'static str> = slots.iter().map(|slot| slot.at.1).collect();
+        PickSlots { slots, labels, events: PickEvents::default(), hidden: Vec::new(), shown: Vec::new(), surrender: false }
+    }
+
+    fn take(&mut self, label: &str) -> Option<PickSlot> {
+        let at = self.slots.iter().position(|slot| slot.at.1 == label)?;
+        Some(self.slots.swap_remove(at))
+    }
+
+    fn put(&mut self, slot: PickSlot, outcome: &solidcraft_panel_layout::form::PickOutcome) {
+        let PickSlot { at, single, listed, .. } = slot;
+        if outcome.shown {
+            self.shown.push(at.1);
         }
-        if let Some(on) = outcome.chain {
-            chain_set = Some((i, on));
+        self.surrender |= self.events.note(at, outcome, single.as_ref(), 0, |row| listed.get(row).cloned());
+    }
+
+    /// Present `fields` with `show`, each revealed pick right after the field that reveals it.
+    pub(crate) fn present<'a, R>(
+        &mut self,
+        fields: impl IntoIterator<Item = crate::tool_form::Field<'a>>,
+        show: impl FnOnce(Vec<crate::tool_form::Field<'_>>) -> R,
+    ) -> R {
+        let fields: Vec<_> = fields.into_iter().collect();
+        let mut labels = Vec::new();
+        revealed(&fields, &mut labels);
+        if labels.is_empty() {
+            return show(fields);
         }
-        if let Some(item) = outcome.hovered.and_then(item_at) {
-            hovered = Some((i, item.clone()));
-        }
-        match outcome.removed {
-            Some(row) if row < gone => remove_missing = Some(row),
-            Some(row) => {
-                if let Some(item) = item_at(row) {
-                    remove = Some((i, row - gone, item.clone()));
-                }
+        let taken: Vec<Option<PickSlot>> = labels.iter().map(|label| self.take(label)).collect();
+        let picks: Vec<_> = taken.iter().map(|slot| slot.as_ref().map(PickSlot::pick)).collect();
+        let mut outcomes: Vec<solidcraft_panel_layout::form::PickOutcome> = labels.iter().map(|_| Default::default()).collect();
+        let result = {
+            let mut extra =
+                taken.iter().zip(&picks).zip(outcomes.iter_mut()).map(|((slot, pick), outcome)| Some(slot.as_ref()?.field(pick.as_ref()?, outcome)));
+            show(with_picks(fields, &mut extra))
+        };
+        drop(picks);
+        for (slot, outcome) in taken.into_iter().zip(&outcomes) {
+            if let Some(slot) = slot {
+                self.put(slot, outcome);
             }
-            None => {}
+        }
+        result
+    }
+
+    /// The controls keep these boxes out of sight for now.
+    pub(crate) fn hide(&mut self, labels: &[&'static str]) {
+        self.hidden.extend_from_slice(labels);
+    }
+
+    /// Present, at the end of the form, any box no field revealed, so it stays reachable; count
+    /// them as `dialog:unplaced_picks` for the checks. A box that did not show stops being the
+    /// active pick, so the next click in the view goes to one the user can see. Then do what the
+    /// boxes were asked for.
+    pub(crate) fn finish(mut self, d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Session) {
+        let unplaced: Vec<&'static str> = self.slots.iter().map(|slot| slot.at.1).filter(|label| !self.hidden.contains(label)).collect();
+        crate::scenario::publish_count("dialog:unplaced_picks", unplaced.len() as f64);
+        for label in unplaced {
+            if let Some(slot) = self.take(label) {
+                let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
+                let pick = slot.pick();
+                host.show([slot.field(&pick, &mut outcome)]);
+                self.put(slot, &outcome);
+            }
+        }
+        if self.surrender {
+            host.clear_focus();
+        }
+        let repaint = !self.events.drawn.is_empty() && apply_pick_events(d, s, self.events);
+        // A box that existed but did not show (a closed section, a mode without it) is no place
+        // for the next pick. One a control added this frame shows from the next frame.
+        let hidden = |inp: &SelInput| inp.follows_control && self.labels.contains(&inp.label) && !self.shown.contains(&inp.label);
+        if d.inputs.get(d.active).is_some_and(hidden) {
+            let visible = |inp: &&SelInput| !hidden(inp);
+            d.active = d
+                .inputs
+                .iter()
+                .position(|inp| visible(&inp) && inp.items.is_empty())
+                .or_else(|| d.inputs.iter().position(|inp| visible(&inp)))
+                .unwrap_or(0);
+        }
+        let added = d.inputs.iter().any(|inp| inp.follows_control && !self.labels.contains(&inp.label));
+        if repaint || added {
+            host.request_repaint();
         }
     }
-    // The row under the pointer lights its item in the view; rows of inputs drawn elsewhere
-    // keep theirs.
-    let ours = |h: &Option<(usize, Sel)>| {
-        h.as_ref().is_some_and(|(i, _)| range.contains(i) && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, *i))
-    };
-    if hovered.is_some() || ours(&d.list_hover) {
-        if d.list_hover != hovered {
-            ui.ctx().request_repaint();
-        }
-        d.list_hover = hovered;
-    }
-    if let Some(i) = toggle_list
-        && !crate::dialogs_frame::toggle_own_rows(&mut d.kind, i)
-    {
-        d.listed = if d.listed == Some(i) { None } else { Some(i) };
-    }
-    if let Some((input, row, item)) = remove {
-        d.remove_listed(s, input, row, &item);
-    }
-    if let Some(row) = remove_missing {
-        d.remove_missing_edge(row);
-    }
-    if let Some((input, on)) = chain_set {
-        d.set_input_chain(s, input, on);
-    }
-    if let Some(i) = activate {
-        d.active = i;
-        d.pattern_skip_selecting = false;
-        // A click into the Profiles box is a choice to add profiles by pick (Extrude's automatic To Object).
-        if let Kind::Extrude { smart, .. } = &mut d.kind {
-            smart.profiles_chosen = i == 0;
-        }
-        d.awaiting_pick = true;
-        d.pick_refused = None;
-    }
-    if invert {
-        invert_extrude_profiles(d, s);
-    }
-    if let Some(i) = clear {
-        clear_input(d, i);
-        d.pattern_skip_selecting = false;
-    }
-    d.sync_thread(s);
 }
 
 /// Changing a Hole's Target Bodies drops any saved wildcard (`participants: ["*"]`) preserved from
@@ -6152,6 +6458,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     sync_reach(app, &mut d);
     auto_operation(app, &mut d);
     crate::op_auto::update(app, &mut d);
+    // A check running beside the window, or waiting for its inputs to stand still, is taken in
+    // (and started) on a later frame.
+    if app.op_check.busy() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(30));
+    }
     // After the operation is chosen: Target Bodies come and go with it in the same frame, so the
     // rows below (OK among them) don't move a frame later, under a click aimed at them.
     targets::sync(&app.session, &mut d);
@@ -6188,6 +6499,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let moved = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
     let docked = egui::pos2(side.anchor_x(placement), top);
     let drag_bounds = crate::shell::tool_drag_rect(app, vp);
+    // Endplate Connector's dialog ends above History (the shared bounds let a tool sheet cover it).
+    let drag_bounds = if matches!(d.kind, Kind::EndPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
     let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
     let mut keep = true;
     let mut ok = false;
@@ -6408,6 +6721,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(r) = app.viewport.dialog_rect {
         crate::scenario::publish_rect("dialog:outer", r);
         crate::scenario::publish_target("dialog:card", r);
+    }
+    // Endplate Connector's Edit Plate window, beside the dialog.
+    if let Kind::EndPlate(k) = &mut d.kind {
+        crate::end_plate_canvas::show_window(app, ctx, k);
     }
     value_fields.extend(crate::ui_kit::canvas_value_fields(ctx));
     // Without value boxes in the view (#9479), the keyboard the window's opening or a pick gives
@@ -7180,13 +7497,17 @@ pub(crate) fn set_object(inputs: &mut Vec<SelInput>, active: &mut usize, label: 
 }
 
 /// Add or remove the pick input `label` accepting `accept`; the active input moves to it when it
-/// is added.
+/// is added. The control that calls this reveals it ([`crate::tool_form::Field::reveals`]), and the
+/// host presents it right under that control ([`PickSlots`]).
 pub(crate) fn set_object_accepting(inputs: &mut Vec<SelInput>, active: &mut usize, label: &'static str, accept: selection::Accept, on: bool) {
     if on && !object_on(inputs, label) {
         // Before Target Bodies, which stays last.
         let at = inputs.iter().position(|i| i.label == targets::TARGETS).unwrap_or(inputs.len());
-        inputs.insert(at, SelInput::new(label, accept, false));
+        inputs.insert(at, SelInput::new(label, accept, false).follows_control());
         *active = at;
+    } else if on && let Some(input) = inputs.iter_mut().find(|i| i.label == label) {
+        // One a reopened feature filled in goes under its control as well.
+        input.follows_control = true;
     } else if let Some(at) = inputs.iter().position(|i| i.label == label)
         && !on
     {
@@ -7240,7 +7561,7 @@ pub(crate) fn set_combine_offset_faces(inputs: &mut Vec<SelInput>, active: &mut 
     let at = inputs.iter().position(|i| i.label == COMBINE_OFFSET_FACES);
     match (at, on) {
         (None, true) => {
-            inputs.push(SelInput::new(COMBINE_OFFSET_FACES, FACES, true));
+            inputs.push(SelInput::new(COMBINE_OFFSET_FACES, FACES, true).follows_control());
             *active = inputs.len() - 1;
         }
         (Some(at), false) => {
@@ -8541,6 +8862,9 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
     // goes and how big it is, with its thread left cosmetic; OK cuts it.
     if let Kind::PartSize(k) = &d.kind {
         crate::dialogs_part_size::preview(k, &mut cmds);
+    }
+    if let Kind::EndPlate(k) = &d.kind {
+        crate::dialogs_end_plate::preview(app, k, &mut cmds);
     }
     if matches!(d.kind, Kind::Part(_)) {
         for (_, p) in &mut cmds {
@@ -10176,10 +10500,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         Kind::UrdfExport(_) | Kind::Package(_) | Kind::ViewDxf { .. } | Kind::ViewNavigator(_) | Kind::InsertDesign(_) => return Ok(Vec::new()),
         Kind::InsertDrawing(p) => return crate::dialogs_insert_drawing::commands(p),
         Kind::InsertAirfoil(a) => return crate::dialogs_insert_airfoil::commands(a),
+        Kind::Gear(g) => return crate::dialogs_gear::commands(g),
         Kind::ShaftSpline(k) => return crate::dialogs_shaft_spline::commands_with(app, k, &d.inputs),
         Kind::Plastic(k) => return crate::dialogs_plastic::commands(app, k, &d.inputs, &d.extra),
         Kind::Frame(k) => return crate::dialogs_frame::commands(app, k, &d.inputs, &d.extra),
         Kind::EndCap(k) => return crate::dialogs_end_cap::commands(app, k, &d.inputs, &d.extra),
+        Kind::EndPlate(k) => return crate::dialogs_end_plate::commands(app, k, &d.inputs, &d.extra),
         Kind::Weld(k) => return crate::dialogs_weld::params(k).map(|p| vec![("weld.create".into(), p)]),
         Kind::Dogbone(k) => return crate::dialogs_dogbone::commands(app, k, &d.inputs, &d.extra),
         Kind::TabSlot(k) => return crate::dialogs_tab_slot::commands(app, k, &d.inputs, &d.extra),
@@ -11608,7 +11934,6 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     FilletFit::Exact => None,
                     FilletFit::Reduce => Some("reduce"),
                     FilletFit::Taper => Some("taper"),
-                    FilletFit::KeepEdge => Some("keep_edge"),
                 };
                 if let Some(mode) = mode {
                     d.extra.insert("fit".into(), json!(mode));
@@ -12221,7 +12546,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 placement: Box::new(crate::dialogs_combine::PlacementForm::loaded(placement)),
             };
             if !offset_faces.is_empty() {
-                let mut input = SelInput::new(COMBINE_OFFSET_FACES, FACES, true);
+                let mut input = SelInput::new(COMBINE_OFFSET_FACES, FACES, true).follows_control();
                 input.items = offset_faces.iter().filter_map(|p| face_sel(&app.session, p.0)).collect();
                 d.inputs.push(input);
             }
@@ -12764,7 +13089,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 };
                 d.kind = Kind::Split { sheet };
                 if sheet == 1 {
-                    let mut more = SelInput::new(SPLIT_TOOL_FACES, FACES, true);
+                    let mut more = SelInput::new(SPLIT_TOOL_FACES, FACES, true).follows_control();
                     more.items = tool_faces
                         .iter()
                         .enumerate()
@@ -12776,7 +13101,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     d.inputs.push(more);
                 }
                 if sheet == 2 && !tool_bodies.is_empty() {
-                    let mut more = SelInput::new(SPLIT_TOOL_BODIES, BODIES, true);
+                    let mut more = SelInput::new(SPLIT_TOOL_BODIES, BODIES, true).follows_control();
                     more.items = tool_bodies.iter().map(|b| Sel::Body { name: b.to_string() }).collect();
                     d.inputs.push(more);
                 }
@@ -12942,6 +13267,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 .or_else(|| crate::dialogs_plastic::for_feature(app, other))
                 .or_else(|| crate::dialogs_frame::for_feature(app, &f))
                 .or_else(|| crate::dialogs_end_cap::for_feature(app, other))
+                .or_else(|| crate::dialogs_end_plate::for_feature(app, id, other))
                 .or_else(|| crate::dialogs_dogbone::for_feature(app, &f))
                 .or_else(|| crate::dialogs_tab_slot::for_feature(app, other))
                 .or_else(|| crate::dialogs_cell_grid::for_feature(app, other))

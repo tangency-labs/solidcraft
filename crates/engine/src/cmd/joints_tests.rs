@@ -892,7 +892,7 @@ fn shown_at(s: &mut Session, component: &str, min: [f64; 3], max: [f64; 3]) -> b
 }
 
 /// A joint solve that moves a part drops the part's move not captured, so the part is shown where
-/// the joints put it; an exploded view's placement stays shown.
+/// the joints put it.
 #[test]
 fn a_joint_solve_drops_the_move_not_captured_of_a_part_it_moves() {
     let mut s = two_cubes();
@@ -906,19 +906,40 @@ fn a_joint_solve_drops_the_move_not_captured_of_a_part_it_moves() {
     );
     assert!(shown_at(&mut s, "B", [0.0, 0.0, 10.0], [10.0, 10.0, 20.0]), "{:?}", shown_box(&mut s, "B"));
     assert!(!s.pending_moves.contains_key(&b));
-    run(&mut s, "occurrence.ground", json!({"occurrence": b, "grounded": true}));
+}
+
+/// An exploded view's entry shows the design's placement shifted by the view's translation: the
+/// same linear part, the translation column moved by `by` (the parent frame is the world's here).
+fn shown_entry_at(m: &solidcraft_doc::Mat, design: &solidcraft_doc::Mat, by: Vec3) -> bool {
+    let same = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+    let t = |m: &solidcraft_doc::Mat| Vec3::new(m[3][0], m[3][1], m[3][2]);
+    (0..3).all(|c| same(m[c], design[c])) && (t(m) - t(design) - by).length() < 1e-9
+}
+
+/// #25873: a joint solve that moves a part an exploded view shows apart keeps showing it apart:
+/// the view's entry follows the part, its shift over the design carrying onto the part's new
+/// placement, and stays display only, so the view still reads as shown.
+#[test]
+fn a_shown_exploded_entry_follows_a_part_a_joint_solve_moves() {
+    let mut s = two_cubes();
+    let b = occ(&s, "B");
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    assert!(shown_at(&mut s, "B", [0.0, 0.0, 10.0], [10.0, 10.0, 20.0]), "{:?}", shown_box(&mut s, "B"));
+    let design = |s: &Session| s.doc.occurrences.iter().find(|o| o.id == b).unwrap().transform;
+    let design0 = design(&s);
     run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0, 0, 20]}]}));
     run(&mut s, "explode.show", json!({"view": "Apart"}));
-    let shown = s.pending_moves.get(&b).copied();
-    assert!(shown.is_some() && shown == s.exploded.get(&b).copied());
-    let mut doc = (*s.doc).clone();
-    if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == b) {
-        o.transform = solidcraft_doc::rigid(Vec3::new(40.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
-    }
-    *s.doc_mut() = doc;
-    run(&mut s, "occurrence.ground", json!({"occurrence": b, "grounded": false}));
-    assert!(near(place(&s, "B", Vec3::new(25.0, 5.0, 0.0)), Vec3::new(5.0, 5.0, 10.0)), "the solve puts B back on A");
-    assert_eq!(s.pending_moves.get(&b).copied(), shown);
+    // The entry shows the design 20 mm above it. `occurrence.properties` reads the design, not the
+    // view's shown placement (which is display only), so the entry's matrix is measured here.
+    let m0 = s.pending_moves.get(&b).copied().expect("the view's entry");
+    assert!(shown_entry_at(&m0, &design0, Vec3::new(0.0, 0.0, 20.0)), "shown apart: {m0:?}");
+    assert_eq!(s.pending_moves.get(&b), s.exploded.get(&b), "the entry reads as the view's");
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 5}));
+    // The design slid 5 mm up; the entry followed it, still the view's 20 mm above the design.
+    let m1 = s.pending_moves.get(&b).copied().expect("the view's entry");
+    assert!(shown_entry_at(&m1, &design(&s), Vec3::new(0.0, 0.0, 20.0)), "shown apart after the solve: {m1:?}");
+    assert_eq!(s.pending_moves.get(&b), s.exploded.get(&b), "the entry still reads as the view's");
+    assert!(!s.moved_uncaptured(), "the view still reads as shown");
 }
 
 #[test]

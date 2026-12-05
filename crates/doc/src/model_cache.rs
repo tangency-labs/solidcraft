@@ -742,17 +742,34 @@ impl Writer {
         if !st.member_ends.is_empty() {
             r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
         }
+        // A modelled thread is the body's groove, not a cosmetic marking: keep its record so
+        // `model.threads` lists it after the design is opened again (#26387).
+        if !st.modelled_threads.is_empty() {
+            r["modelled_threads"] = serde_json::to_value(&st.modelled_threads).ok()?;
+        }
         self.states.push(r);
         self.state_index.insert(id, self.states.len() - 1);
         Some(self.states.len() - 1)
     }
 }
 
+impl FeatureResult {
+    /// Whether a saved model keeps this failing feature's outcome (its error, code, warning and
+    /// the state it left, and a sketch's lost projections), so opening the design takes the
+    /// failure as it was instead of running the feature again. A kernel panic is no outcome to
+    /// keep (the kernel was replaced after it), and a repair's report is not recorded.
+    pub fn failure_saved(&self) -> bool {
+        self.error.is_some() && !self.internal && self.repair.is_none()
+    }
+}
+
 impl Model {
     /// The model as a design file keeps it: `None` unless it is `doc`'s evaluation with at least
     /// one valid non-skipped feature (when any feature has an error) and `doc` keeps no names
-    /// saved before format 14. Failing features are left out of the cached states so opening
-    /// re-evaluates only them and reproduces their exact errors (#18815). Works out the face names
+    /// saved before format 14. A failing feature keeps its error and the state it left, so
+    /// opening with this build shows the same failure without running it again; a kernel panic
+    /// and a repair ([`FeatureResult::failure_saved`]) are left out, and opening evaluates only
+    /// them again (#18815). Works out the face names
     /// not asked for yet (a saved model keeps them as worked out).
     ///
     /// An import whose SMLib check of its parts is still running is saved with what the check
@@ -828,16 +845,39 @@ impl Model {
             let mut features = Vec::with_capacity(self.results.len());
             let mut pending = Vec::new();
             for (k, (feature, r)) in doc.features.iter().zip(&self.results).enumerate() {
-                if r.error.is_some() {
-                    // Omit failing features' states so opening re-evaluates them and reproduces
-                    // their exact errors while reusing all valid features (#18815).
-                    features.push(json!({
+                if let Some(error) = &r.error {
+                    let mut f = json!({
                         "id": r.id,
                         "fingerprint": hex(r.fingerprint),
                         "ms": r.ms,
                         "skipped": r.skipped,
                         "errored": true,
-                    }));
+                    });
+                    // A failing feature keeps its outcome: its error, the kernel call's code, its
+                    // warning and the state it left (the one before it), so opening the design
+                    // with this build shows the same failure without running the feature again
+                    // (fast, then certified). Its fingerprint is its inputs: a design changed
+                    // since, or another build, evaluates it as before. A kernel panic and a
+                    // repair's report are not kept: those still leave the state out, and opening
+                    // evaluates them again (#18815).
+                    if r.failure_saved() {
+                        let state = w.state(&r.state).ok_or_else(|| kernel::KernelError::Invalid("not kept".into()))?;
+                        f["state"] = json!(state);
+                        f["error"] = json!(error);
+                        if let Some(code) = &r.error_code {
+                            f["error_code"] = serde_json::to_value(code).map_err(|e| kernel::KernelError::Invalid(e.to_string()))?;
+                        }
+                        if let Some(w) = &r.warning {
+                            f["warning"] = json!(w);
+                        }
+                        if let Some(report) = &r.import_report {
+                            f["import_report"] = serde_json::to_value(report.as_ref()).map_err(|e| kernel::KernelError::Invalid(e.to_string()))?;
+                        }
+                        if let Some(lost) = &r.lost_projections {
+                            f["lost_projections"] = lost_records(lost);
+                        }
+                    }
+                    features.push(f);
                     continue;
                 }
                 if let Some(report) = r.import_report.as_ref().filter(|i| !i.checks.is_empty()) {
@@ -1224,6 +1264,17 @@ impl SavedModel {
                 },
                 construct: serde_json::from_value(field("construct")?).map_err(invalid)?,
                 threads: ids("threads", threads.len())?.into_iter().filter_map(|i| threads.get(i).cloned()).collect(),
+                // Older saved models have none: they were cut before the thread was recorded.
+                modelled_threads: match s.get("modelled_threads") {
+                    Some(v) => {
+                        let map: BTreeMap<u64, Vec<ThreadInfo>> = serde_json::from_value(v.clone()).map_err(invalid)?;
+                        if map.values().any(|threads| threads.len() > MAX_ITEMS) {
+                            return Err(bad("saved model: modelled threads"));
+                        }
+                        map
+                    }
+                    None => BTreeMap::new(),
+                },
                 // Kept since frame trims (#4003); a model saved before keeps no members.
                 frame_members: match s.get("frame_members") {
                     None => Vec::new(),
@@ -1734,15 +1785,28 @@ impl Model {
                 return Err(bad("saved model: the document changed"));
             }
             let ms = r.get("ms").and_then(Json::as_f64).filter(|ms| ms.is_finite()).ok_or_else(|| bad("saved model: time"))?;
-            // A file without room for every state keeps some features without one (#3220), and
-            // failing features are saved without a state so opening re-evaluates them (#18815).
+            // A file without room for every state keeps some features without one (#3220). A
+            // failing feature is saved with its error and the state it left, and is taken as it
+            // failed; one saved without them (a kernel panic, a repair's report, or a state a
+            // thinned file left out) is evaluated again (#18815).
             let errored = match r.get("errored") {
                 None => false,
                 Some(v) => v.as_bool().ok_or_else(|| bad("saved model: errored"))?,
             };
-            let state = r.get("state").map(|s| index(Some(s), states.len())).transpose()?;
-            if errored && state.is_some() {
+            let mut state = r.get("state").map(|s| index(Some(s), states.len())).transpose()?;
+            let error = r.get("error").map(|e| text(Some(e))).transpose()?;
+            if errored != error.is_some() && (!errored || state.is_some()) {
                 return Err(bad("saved model: errored"));
+            }
+            let error_code = match r.get("error_code") {
+                Some(_) if !errored => return Err(bad("saved model: error code")),
+                Some(v) => Some(serde_json::from_value::<kernel::ErrorCode>(v.clone()).map_err(|_| bad("saved model: error code"))?),
+                None => None,
+            };
+            // Its error without its state, or its state without its error: evaluated again.
+            let failed = errored && error.is_some() && state.is_some();
+            if errored && !failed {
+                state = None;
             }
             if let Some(at) = state
                 && prepared_states.insert(at)
@@ -1773,8 +1837,8 @@ impl Model {
             let result = FeatureResult {
                 id: f.id,
                 name: f.name.clone(),
-                error: None,
-                error_code: None,
+                error: error.filter(|_| failed),
+                error_code: error_code.filter(|_| failed),
                 internal: false,
                 warning: r.get("warning").map(|w| text(Some(w))).transpose()?,
                 import_report: r
@@ -1782,13 +1846,17 @@ impl Model {
                     .map(|v| serde_json::from_value::<kernel::ImportReport>(v.clone()).map(Arc::new).map_err(|_| bad("saved model: import report")))
                     .transpose()?,
                 repair: None,
-                lost_projections: None,
+                lost_projections: match r.get("lost_projections") {
+                    Some(_) if !failed => return Err(bad("saved model: lost projections")),
+                    Some(v) => Some(Arc::new(lost_from(v)?)),
+                    None => None,
+                },
                 ms,
                 skipped: r.get("skipped").and_then(Json::as_bool).ok_or_else(|| bad("saved model: skipped"))?,
                 stale: false,
                 fingerprint: prev,
                 unkept: state.is_none(),
-                unkept_error: errored,
+                unkept_error: errored && !failed,
                 state: state.unwrap_or_else(|| before.clone()),
             };
             // A model saved before every member laid along lines was recorded (#4003), jointed ones
@@ -1796,6 +1864,7 @@ impl Model {
             // intentionally emit no such record.
             if !result.skipped
                 && !result.unkept
+                && result.error.is_none()
                 && super::frame_member::needs_trim_records(&result.state, &f.kind)?
                 && result
                     .state
@@ -1849,7 +1918,8 @@ impl Model {
         }
         // The retained-outline notes as the model is now, whatever the file kept (an older one
         // has none; a sketch may have been renamed since).
-        for (f, r) in doc.features.iter().zip(results.iter_mut()).filter(|(_, r)| !r.skipped && !r.unkept) {
+        // A failing feature's warning is as it failed: evaluating adds no notes to it either.
+        for (f, r) in doc.features.iter().zip(results.iter_mut()).filter(|(_, r)| !r.skipped && !r.unkept && r.error.is_none()) {
             r.warning = crate::eval::with_retained_notes(doc, r.warning.take(), f, &r.state);
         }
         let resolved_occurrences = stepper.map(|s| s.into_resolved_occurrences(&before)).unwrap_or_default();
@@ -1930,6 +2000,38 @@ impl Model {
     }
 }
 
+/// A failing sketch's lost projections as its record keeps them.
+fn lost_records(lost: &[crate::LostProjection]) -> Json {
+    Json::Array(
+        lost.iter()
+            .map(|l| json!({"link": l.link, "what": l.what, "curves": l.curves, "points": l.points, "name": l.name, "from": l.from}))
+            .collect(),
+    )
+}
+
+/// [`lost_records`] read back.
+fn lost_from(v: &Json) -> Result<Vec<crate::LostProjection>> {
+    let refused = || bad("saved model: lost projections");
+    let text = |v: Option<&Json>| v.and_then(Json::as_str).filter(|s| s.len() <= MAX_TEXT).map(str::to_owned).ok_or_else(refused);
+    let texts = |v: Option<&Json>| -> Result<Vec<String>> {
+        let list = v.and_then(Json::as_array).filter(|l| l.len() <= MAX_ITEMS).ok_or_else(refused)?;
+        list.iter().map(|t| text(Some(t))).collect()
+    };
+    let list = v.as_array().filter(|l| l.len() <= MAX_ITEMS).ok_or_else(refused)?;
+    list.iter()
+        .map(|l| {
+            Ok(crate::LostProjection {
+                link: text(l.get("link"))?,
+                what: text(l.get("what"))?,
+                curves: texts(l.get("curves"))?,
+                points: texts(l.get("points"))?,
+                name: text(l.get("name"))?,
+                from: texts(l.get("from"))?,
+            })
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cache_adopted_result(
     cache: &mut EvalCache,
@@ -1945,6 +2047,11 @@ fn cache_adopted_result(
     component_digests: &super::ComponentDigests,
 ) -> u64 {
     let key = EvalKey::new(eval_doc, vals, f, r.fingerprint, ctx, shared, before, import_digests, constructions, component_digests);
+    // A failing feature taken from the file is no result to store: its key is where it was
+    // evaluated, and an evaluation finds it in the model's results.
+    if r.error.is_some() {
+        return key.reached;
+    }
     let whole = CachedEval {
         error: None,
         error_code: None,
@@ -1983,6 +2090,33 @@ mod tests {
     use super::*;
     use solidcore_record::Vec2;
     use solidcraft_sketch::Sketch;
+
+    /// A failing sketch's lost projections read back as they were saved, so a design opened
+    /// from its cache names them as the evaluation did.
+    #[test]
+    fn lost_projections_read_back_as_saved() {
+        let lost = vec![
+            crate::LostProjection {
+                link: "k1".into(),
+                what: "projected face of Tray".into(),
+                curves: vec!["l1".into(), "l2".into()],
+                points: Vec::new(),
+                name: "F3:side".into(),
+                from: vec!["Extrude1".into()],
+            },
+            crate::LostProjection {
+                link: "k2".into(),
+                what: "projected vertex of Tray".into(),
+                curves: Vec::new(),
+                points: vec!["p4".into()],
+                name: "V1".into(),
+                from: Vec::new(),
+            },
+        ];
+        assert_eq!(lost_from(&lost_records(&lost)).unwrap(), lost);
+        assert!(lost_from(&json!([{"link": "k1"}])).is_err(), "a record missing its fields is refused");
+        assert!(lost_from(&json!({"link": "k1"})).is_err());
+    }
 
     #[test]
     fn surface_sheet_writer_distinguishes_signed_zero() {

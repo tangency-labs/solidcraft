@@ -236,6 +236,13 @@ pub struct DimensionState {
     pub why: Option<String>,
 }
 
+/// Whether `group` has nothing to draw because what it would draw is refused (`why`): a note whose
+/// text can't be set. It is left out of the scene and isn't drawn, so its state never reads drawn
+/// with nothing on paper.
+fn left_blank(group: &Group, why: Option<&str>) -> bool {
+    group.items.is_empty() && why.is_some()
+}
+
 /// One note of a sheet scene: on a view (or what it shows), or on the sheet itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NoteState {
@@ -1071,17 +1078,18 @@ impl Annotation {
 }
 
 /// What a drawing's dimensions read and are set in: its units (the design's, when it follows them),
-/// its language and its font. A dimension drawn in other ones is read again.
+/// how it writes a length, its language and its font. A dimension drawn in other ones is read again.
 #[derive(Clone, Debug, PartialEq)]
 struct Lettering {
     units: String,
+    length_format: solidcraft_doc::drawing::length_format::LengthFormat,
     language: String,
     font: String,
 }
 
 impl Lettering {
     fn of(s: &Session, d: &Drawing) -> Lettering {
-        Lettering { units: s.doc.drawing_units(d).to_string(), language: d.language.clone(), font: d.font.clone() }
+        Lettering { units: s.doc.drawing_units(d).to_string(), length_format: d.length_format, language: d.language.clone(), font: d.font.clone() }
     }
 }
 
@@ -1840,7 +1848,7 @@ fn label_place(offset: Option<Vec2>, half: Vec2, boundary: Option<Aabb2>, beside
 /// view's own annotations, drawn here through the view's frame, each on its session in `sessions`, as
 /// the sheet draws them.
 pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, id: u64, placed: &crate::drawing_view::OnSheet) -> Option<Aabb2> {
-    let lettering = Lettering { units: String::new(), language: d.language.clone(), font: d.font.clone() };
+    let lettering = Lettering { units: String::new(), length_format: d.length_format, language: d.language.clone(), font: d.font.clone() };
     let (labels, _) = view_labels(d, d.view(id).into_iter(), &lettering, false);
     let label = labels.into_iter().find(|label| !label.group.items.is_empty())?;
     let centre = d.view_centre(id).ok()?;
@@ -1947,6 +1955,8 @@ impl Assembly {
             let mut drawn = false;
             match (self.placed.get(&one.view).map(|(_, centre)| *centre), &one.group) {
                 (None, _) => why = Some(NOT_DRAWN.into()),
+                // Nothing of it can be drawn, and it says why: it isn't in the scene.
+                (Some(_), Some(group)) if left_blank(group, why.as_deref()) => {}
                 (Some(centre), Some(group)) => match self.add(group, &one.fonts, centre, DrawnFor::View) {
                     Ok(bounds_mm) => {
                         drawn = true;
@@ -1987,20 +1997,21 @@ impl Assembly {
         for one in texts {
             let mut why = one.why.clone();
             let kind = one.group.kind;
-            let drawn = match self.add(&one.group, &one.fonts, Vec2::ZERO, DrawnFor::Sheet) {
-                Ok(bounds_mm) => {
-                    self.objects.extend(SheetObject::on_paper(one.object, kind, bounds_mm, None).map(banded(DrawnFor::Sheet)));
-                    true
-                }
-                Err(LeftOut::TooManyRecords) => {
-                    why = Some(format!("with its text the sheet is more than a paper scene's {MAX_RECORDS} records"));
-                    false
-                }
-                Err(LeftOut::Invalid(e)) => {
-                    why = Some(e);
-                    false
-                }
-            };
+            let drawn = !left_blank(&one.group, why.as_deref())
+                && match self.add(&one.group, &one.fonts, Vec2::ZERO, DrawnFor::Sheet) {
+                    Ok(bounds_mm) => {
+                        self.objects.extend(SheetObject::on_paper(one.object, kind, bounds_mm, None).map(banded(DrawnFor::Sheet)));
+                        true
+                    }
+                    Err(LeftOut::TooManyRecords) => {
+                        why = Some(format!("with its text the sheet is more than a paper scene's {MAX_RECORDS} records"));
+                        false
+                    }
+                    Err(LeftOut::Invalid(e)) => {
+                        why = Some(e);
+                        false
+                    }
+                };
             match kind {
                 ObjectKind::RevisionTag => self.tags.push(TagState { tag: one.object, drawn, why }),
                 _ => self.notes.push(NoteState { note: one.object, view: None, status: dimension::Status::Ok, drawn, why }),

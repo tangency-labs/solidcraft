@@ -26,7 +26,7 @@
 
 use crate::vec::Vec3Geom as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::kernel::{CurveEval, SurfaceEval};
 use solidcore_ops::pcurve::{self, EdgeUse, TrimEdge, TrimFace, TrimUse, Trims};
@@ -245,6 +245,48 @@ pub(crate) struct EdgeB {
     pub(crate) origin: Option<u64>,
 }
 
+impl EdgeB {
+    /// A full circle whose seam is just off the face's quarter grid can have a clipped
+    /// fifth span that the spline check sees as a pole. Put the seam on the grid before
+    /// making the pcurves. The circle, its winding and its sole vertex stay the same.
+    fn circle_seam_on_grid(&self, vertices: &[Vertex]) -> Option<[f64; 2]> {
+        let BCurve::Circle { radius, .. } = &self.curve else { return None };
+        let Some((BCurve::RationalSpline { knots, .. }, _)) = &self.form else { return None };
+        // Five quadratic spans have two knots per interior join and three at each end.
+        let [first, last] = self.vertices;
+        if first != last || knots.len() != 14 {
+            return None;
+        }
+
+        let [lo, hi] = self.interval;
+        let rounding = 4.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(TAU);
+        if (hi - lo - TAU).abs() > rounding {
+            return None;
+        }
+        let start = (lo / FRAC_PI_2).round() * FRAC_PI_2;
+        let end = start + TAU;
+        // Arc length bounds the end displacement and the clipped span's control distances.
+        // Round both the angular difference and the product outward before testing the budgets.
+        let angular_shift = (start - lo).abs().max((end - hi).abs()).next_up();
+        let displacement = (radius * angular_shift).next_up();
+        let pole_tolerance = solidcore::geom::tol::ZONE_TOL_3D / 10.0;
+        let fit_budget = self.pcurve_tolerance.min(self.tolerance) / CHECKED_GAP_FACTOR;
+        if !(displacement < pole_tolerance && displacement <= fit_budget) {
+            return None;
+        }
+
+        let vertex = vertices.get(first as usize)?;
+        let curve = CurveEval::new(&self.curve).ok()?;
+        let point = Vec3::from(vertex.point);
+        let vertex_budget = vertex.tolerance / CHECKED_GAP_FACTOR;
+        if !(curve.point(start)?.dist(point).max(curve.point(end)?.dist(point)) <= vertex_budget) {
+            return None;
+        }
+
+        Some([start, end])
+    }
+}
+
 /// A face's bound: a closed chain of edge uses (each an edge and whether the loop runs along
 /// it, from its start vertex to its end), or one vertex (a pole, or an apex).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,6 +379,9 @@ pub struct Assembly<'t> {
     pub(crate) sense_mismatches: usize,
     /// Line edges whose vertices lie off their line, read as the segment between the vertices.
     pub(crate) lines_between_vertices: usize,
+    /// Straight B-spline edges (control points on one line) whose vertices lie off their curve,
+    /// read as the segment between the vertices, as a line edge is.
+    pub(crate) straight_splines_between_vertices: usize,
     /// Edges the file gives no curve, their curve traced where their two faces' surfaces meet.
     pub(crate) curves_rebuilt: usize,
     /// Inner loops written running the way the outer loop runs, run the other way.
@@ -384,6 +429,7 @@ impl<'t> Assembly<'t> {
             faces: Vec::new(),
             sense_mismatches: 0,
             lines_between_vertices: 0,
+            straight_splines_between_vertices: 0,
             curves_rebuilt: 0,
             inner_loops_turned: 0,
             loops_joined: 0,
@@ -1043,7 +1089,10 @@ impl<'t> Assembly<'t> {
         }
         self.reduce_pole_closed_seams()?;
         self.start_splines_clear_of_faces()?;
-        let seams = self.add_seams()?;
+        let (seams, split_bands) = self.add_seams(&mut shells)?;
+        if split_bands > 0 {
+            notes.push(format!("{split_bands} faces on a periodic surface with several bands split into one face per band"));
+        }
         if seams > 0 {
             notes.push(format!("{seams} seam edges added to faces that wind around their surface"));
         }
@@ -1074,6 +1123,12 @@ impl<'t> Assembly<'t> {
         }
         if self.lines_between_vertices > 0 {
             notes.push(format!("{} line edges whose vertices lie off their LINE read as the segment between them", self.lines_between_vertices));
+        }
+        if self.straight_splines_between_vertices > 0 {
+            notes.push(format!(
+                "{} straight B-spline edges whose vertices lie off their curve read as the segment between them",
+                self.straight_splines_between_vertices
+            ));
         }
         if self.edges_turned > 0 {
             notes.push(format!("{} edges whose vertices lie at the other ends of their intervals turned round", self.edges_turned));
@@ -1109,6 +1164,12 @@ impl<'t> Assembly<'t> {
             let (label, interval, form) = crate::kernel::form::edge_on(&edge.curve, edge.interval, fr, tr, self.tol)
                 .ok_or_else(|| unsupported("an arc of more than one turn"))?;
             (edge.curve, edge.interval, edge.form) = (label, interval, form);
+            if let Some(interval) = edge.circle_seam_on_grid(&self.vertices)
+                && let Some(form) = crate::kernel::form::curve(&edge.curve, interval)
+            {
+                edge.interval = interval;
+                edge.form = Some(form);
+            }
         }
         // A face between two edges that run alongside each other within the tolerance is left
         // out, where the read's own pcurves take it so, decided before it is made.
@@ -1510,8 +1571,39 @@ impl<'t> Assembly<'t> {
         // moved into the base period. An internal seam used on both sides is replaced rather
         // than retained as a boundary that would divide the same material into sliver faces.
         seat_seam_trims(&mut brep);
-        let (completion, skipped) = pcurve::complete_periodic_seams_noted(&brep).map_err(|e| e.to_string())?;
+        let (completion, skipped) = match pcurve::complete_periodic_seams_noted(&brep) {
+            Ok((completion, None)) => (completion, None),
+            // The completion failed, or was made and failed the import's checks. A face whose
+            // trims lie past its closed spline surface's range is then put on the same surface
+            // started elsewhere, off the face ([`start_patches_off_faces`]), which leaves it
+            // nothing to complete; that body is taken where it needs no completion or its
+            // completion is used. Otherwise the first answer stands.
+            first => {
+                let mut started = brep.clone();
+                let moved = start_patches_off_faces(&mut started);
+                match (moved > 0).then(|| pcurve::complete_periodic_seams_noted(&started)) {
+                    Some(Ok((completion, None))) => {
+                        brep = started;
+                        notes.push(format!("{moved} closed spline patches started elsewhere, off the face across their seam"));
+                        (completion, None)
+                    }
+                    _ => first.map_err(|e| e.to_string())?,
+                }
+            }
+        };
         if let Some(why) = skipped {
+            // A face kept with a trim wholly past its closed surface's range (lifted a period
+            // round) is measured on the surface's continuation past its range, not on the
+            // surface: refused, the face named, rather than kept as a closed body of the wrong
+            // volume.
+            if let Some(f) = face_with_trim_past_range(&brep) {
+                if let Some(o) = face_origin.get(f) {
+                    named.push(*o);
+                }
+                return Err(format!(
+                    "the seams of faces on closed surfaces were not completed ({why}), and a trim of face {f} lies wholly past its surface's range"
+                ));
+            }
             // The body keeps its imported trims, which passed every check; say so rather than
             // leave a reader to find that its round faces were not tidied along their seams.
             notes.push(format!("the seams of faces on closed surfaces were not completed, the body keeps its imported trims ({why})"));
@@ -3014,6 +3106,131 @@ fn seat_seam_trims(brep: &mut Brep) -> usize {
         }
     }
     seated
+}
+
+/// The closed spline patches started elsewhere, off the faces whose trims leave their base
+/// period: on a face of its own spline surface (no separate NURBS form) closed exactly along a
+/// direction, whose loops' pcurves (lifted continuously round the closed direction, as the trims
+/// are made) leave the surface's parameter range along it, the surface is started instead in the
+/// middle of the widest gap the loops leave round it ([`reseam`]), which leaves it the same
+/// surface, and every pcurve of the face is moved the whole number of periods that puts the loops
+/// inside the new range. The face is then the same face, its trims on its surface's range, with
+/// no seam to complete. A face whose loops leave no gap round the closed direction, or whose
+/// surface cannot be started elsewhere, stays as it is. Returns how many faces were moved.
+///
+/// The seam completion is the first answer to such a face; this is the one where it fails: a
+/// split line that meets the seam at a vertex at one end and runs off it at the other (the
+/// completion's pieces then end a whole period apart), or one a hair inside it (the completion
+/// leaves a trim crossing the base period). Kept as lifted, a face lying half a period and more
+/// past its surface's range is measured on the surface's polynomial continuation past it, not
+/// on the surface: a closed body of the wrong volume.
+fn start_patches_off_faces(brep: &mut Brep) -> usize {
+    let mut moved = 0;
+    for face in &mut brep.faces {
+        if face.nurbs.is_some() {
+            continue;
+        }
+        let Ok(eval) = SurfaceEval::new(&face.surface) else { continue };
+        let dom = eval.domain();
+        for d in 0..2 {
+            let (Some(Some(period)), Some(Some((lo, hi)))) = (dom.period.get(d).copied(), dom.range.get(d).copied()) else { continue };
+            if !(period > 0.0 && period.is_finite()) {
+                continue;
+            }
+            let spans: Option<Vec<[f64; 2]>> = face
+                .loops
+                .iter()
+                .filter_map(|l| match l {
+                    Loop::Edges { edges } => Some(edges),
+                    Loop::Vertex { .. } => None,
+                })
+                .flatten()
+                .map(|u| pcurve_span(&u.pcurve, d))
+                .collect();
+            let Some(spans) = spans else { continue };
+            let (Some(first), Some(last)) = (spans.iter().map(|s| s[0]).min_by(f64::total_cmp), spans.iter().map(|s| s[1]).max_by(f64::total_cmp))
+            else {
+                continue;
+            };
+            let round = 1e-9 * period;
+            if first >= lo - round && last <= hi + round {
+                continue;
+            }
+            // The lifted loops are connected and leave a gap round the period, so a whole number
+            // of periods puts all of them inside the new range `[at, at + period]`.
+            let Some(at) = reseam::gap_middle_of(&spans, [lo, hi]) else { continue };
+            let Some(surface) = reseam::reseamed(&face.surface, d, at) else { continue };
+            let shift = -((first - at) / period).floor() * period;
+            if !(first + shift >= at && last + shift <= at + period) {
+                continue;
+            }
+            for l in &mut face.loops {
+                let Loop::Edges { edges } = l else { continue };
+                for u in edges {
+                    shift_pcurve(&mut u.pcurve, d, shift);
+                }
+            }
+            face.surface = surface;
+            let pcs: Vec<Vec<Curve2>> = face
+                .loops
+                .iter()
+                .filter_map(|l| match l {
+                    Loop::Edges { edges } => Some(edges.iter().map(|u| u.pcurve.clone()).collect()),
+                    Loop::Vertex { .. } => None,
+                })
+                .collect();
+            if let Ok(domain) = face_domain(&face.surface, &pcs) {
+                face.domain = domain;
+            }
+            moved += 1;
+            // One direction per face: the surface is now another, its range the new one.
+            break;
+        }
+    }
+    moved
+}
+
+/// The first face on its own spline surface (no separate NURBS form) with a trim lying wholly
+/// past the surface's parameter range along a closed direction (beyond the period's rounding):
+/// a face whose trims, lifted round the period, were kept off the base period, where the spline
+/// has no points of its own, only its last span's polynomial carried on.
+fn face_with_trim_past_range(brep: &Brep) -> Option<usize> {
+    brep.faces.iter().position(|face| {
+        if face.nurbs.is_some() {
+            return false;
+        }
+        let Ok(eval) = SurfaceEval::new(&face.surface) else { return false };
+        let dom = eval.domain();
+        (0..2).any(|d| {
+            let (Some(Some(period)), Some(Some((lo, hi)))) = (dom.period.get(d).copied(), dom.range.get(d).copied()) else { return false };
+            let round = 1e-9 * period.abs();
+            face.loops.iter().any(|l| match l {
+                Loop::Edges { edges } => edges.iter().any(|u| pcurve_span(&u.pcurve, d).is_some_and(|[a, b]| a > hi + round || b < lo - round)),
+                Loop::Vertex { .. } => false,
+            })
+        })
+    })
+}
+
+/// Coordinate `d` of every control point of `pcurve` moved by `by`, a rational one's weights kept.
+fn shift_pcurve(pcurve: &mut Curve2, d: usize, by: f64) {
+    match pcurve {
+        Curve2::Spline { points, .. } => {
+            for p in points {
+                if let Some(c) = p.get_mut(d) {
+                    *c += by;
+                }
+            }
+        }
+        Curve2::RationalSpline { homogeneous, .. } => {
+            for h in homogeneous {
+                let w = h[2];
+                if let Some(c) = h.get_mut(d) {
+                    *c += by * w;
+                }
+            }
+        }
+    }
 }
 
 /// Whether use `k` of a loop is one of the seam uses in `lines`.

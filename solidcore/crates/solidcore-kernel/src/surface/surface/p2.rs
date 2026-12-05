@@ -311,7 +311,7 @@ use crate::surface::surface::p3::SingularitiesMemo;
 use crate::surface::surface::p6::ContinuityMemo;
 use crate::surface::surface::p8::BoundaryMemo;
 use crate::surface::surface::p8::FaceSolveCache;
-use crate::surface::surface_cache::p1::{SolveModes, SurfaceCache};
+use crate::surface::surface_cache::p1::{PolarMemo, SolveModes, SurfaceCache};
 use crate::surface::torus::Torus;
 use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::topology::database_io::DatabaseReader;
@@ -1754,6 +1754,13 @@ impl Surface {
     /// `ContinuityMemo`).
     pub(crate) const fn continuity_memo(&self) -> &ContinuityMemo {
         &self.continuity_memo
+    }
+
+    /// The memo of the polar boxes the surface's caches build (see `PolarMemo`): kept in the
+    /// continuity memo, which an exact copy shares, a [`Clone`] starts afresh and an edit
+    /// replaces, as this memo needs, and which `Debug` does not print.
+    pub(crate) const fn polar_memo(&self) -> &PolarMemo {
+        self.continuity_memo.polar()
     }
 
     /// The concrete kind: once a `const` query made a cone's, sphere's, torus's or
@@ -3827,6 +3834,32 @@ impl Surface {
             }
             SurfaceKind::OffsetSurface(s) => s.swap_uv_notifying(k, notify),
         }
+    }
+
+    /// Not upstream (#22596): whether this surface keeps a definition it is the net of (a
+    /// blend's, an offset's or a sweep's): a move transforms it with its net, and
+    /// [`Surface::restore_kind`] does not set it back.
+    pub(crate) fn keeps_definition(&self) -> bool {
+        self.definition.is_some()
+    }
+
+    /// Not upstream (#22596): this surface's geometry set back to `kind`, a copy of its kind from
+    /// before a temporary move away, in place of the move back
+    /// ([`crate::topology::brep::p5::transform_temporarily`]), clearing what a transform clears
+    /// (the made kind, the memos and the stored trimmed-surface cache); the owners and identity
+    /// stay. `false`, and nothing changed, for a surface with a kept definition, which moves with
+    /// its net.
+    pub(crate) fn restore_kind(&mut self, kind: &SurfaceKind) -> bool {
+        if self.keeps_definition() {
+            return false;
+        }
+        self.take_made_kind_for_edit();
+        self.boundary_memo = BoundaryMemo::new();
+        self.singularities_memo = SingularitiesMemo::new();
+        self.continuity_memo = ContinuityMemo::new();
+        delete_stored_trim_cache(&self.cache_slot);
+        self.kind = kind.clone();
+        true
     }
 
     /// Scales about the origin (optional) then rotates and moves (`Transform`).
