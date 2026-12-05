@@ -404,6 +404,37 @@ fn a_hole_on_a_sketch_alone_skips_a_construction_rectangles_centre() {
     assert!(!solid_at(&s, 20.0, 20.0, 4.0) && solid_at(&s, 8.0, 8.0, 4.0));
 }
 
+/// The centre of a construction rectangle is reference geometry only through the Midpoint
+/// constraints that hold it (#18429). With those suppressed (#26053) the sketch is as if they
+/// were deleted: the centre (8, 8) is a hole site again, so two Ø10 x 8 holes are drilled,
+/// 2 x 628.3 = 1256.6 mm³ (their centres 17 mm apart, more than the 10 mm diameter).
+#[test]
+fn a_hole_on_a_sketch_alone_drills_a_rectangle_centre_whose_midpoints_are_suppressed() {
+    let mut s = Session::default();
+    box_part(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [8, 8], "corner": [12, 12], "construction": true}));
+    run(&mut s, "sketch.point", json!({"point": [20, 20], "id": "mine"}));
+    let sid = s.active_sketch.unwrap();
+    let midpoints: Vec<String> = s
+        .model
+        .state()
+        .sketch(sid)
+        .unwrap()
+        .sketch
+        .constraints
+        .iter()
+        .filter(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::Midpoint { .. }))
+        .map(|c| c.id.clone())
+        .collect();
+    assert!(!midpoints.is_empty());
+    run(&mut s, "sketch.suppress", json!({"constraints": midpoints, "suppressed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Pts", "diameter": 10, "depth": 8, "name": "H"}));
+    near(removed(&mut s), 1256.6);
+    assert!(!solid_at(&s, 20.0, 20.0, 4.0) && !solid_at(&s, 8.0, 8.0, 4.0));
+}
+
 #[test]
 fn a_hole_on_a_sketch_alone_drills_a_point_at_a_lone_construction_lines_midpoint() {
     // Only a whole construction rectangle makes its centre reference geometry: a point held at the

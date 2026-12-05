@@ -1531,6 +1531,7 @@ fn hostile_params_never_panic() {
         "closed",
         "comment",
         "configuration",
+        "constraints",
         "construction",
         "continuity",
         "copy",

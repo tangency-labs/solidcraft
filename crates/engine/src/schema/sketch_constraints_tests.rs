@@ -427,3 +427,85 @@ fn replies_match_the_output_schema() {
     let e = s.execute("sketch.snap", &json!({"at": [1, 1], "radious": 2})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("`radious`") && e.contains("`radius`"), "{e}");
 }
+
+/// The two constraint-list commands are typed: a contract that takes exactly their keys and
+/// refuses anything else or a value of the wrong type, and an output schema.
+#[test]
+fn suppress_params_refuse_unknown_fields_and_bad_types() {
+    let contract = |id: &str| crate::find_command(id).and_then(|c| c.contract).unwrap_or_else(|| panic!("{id} has no contract"));
+    assert_keys(contract("sketch.suppress").input_schema(), &["constraints", "sketch", "suppressed"]);
+    assert_keys(contract("sketch.constraint_list").input_schema(), &["curves", "points", "sketch"]);
+    for (id, ok) in [
+        ("sketch.suppress", json!({"constraints": ["k1"]})),
+        ("sketch.suppress", json!({"constraints": "k1", "suppressed": true, "sketch": "S"})),
+        ("sketch.suppress", json!({"constraints": ["k1"], "suppressed": null, "sketch": null})),
+        ("sketch.constraint_list", json!({})),
+        ("sketch.constraint_list", json!({"curves": ["l1"], "points": ["l1.start"], "sketch": 3})),
+        ("sketch.constraint_list", json!({"curves": null, "points": null})),
+    ] {
+        assert!(contract(id).check(&ok).is_empty(), "{id} {ok}");
+    }
+    for (id, bad) in [
+        ("sketch.suppress", json!({"constraints": ["k1"], "suppresed": true})),
+        ("sketch.suppress", json!({"constraints": [1]})),
+        ("sketch.suppress", json!({"constraints": ["k1"], "suppressed": "yes"})),
+        ("sketch.suppress", json!({"constraints": ["k1"], "sketch": -1})),
+        ("sketch.constraint_list", json!({"curve": ["l1"]})),
+        ("sketch.constraint_list", json!({"curves": 5})),
+        ("sketch.constraint_list", json!({"points": [true]})),
+    ] {
+        assert!(!contract(id).check(&bad).is_empty(), "{id} {bad}");
+    }
+    // Strict says so when it runs one, and with the check off the handler still refuses a bad list.
+    let mut s = editing(ParamCheck::Strict);
+    let e = s.execute("sketch.suppress", &json!({"constraints": ["k1"], "suppresed": true})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("`suppresed`") && e.contains("`suppressed`"), "{e}");
+    s.param_check = ParamCheck::Off;
+    assert!(s.execute("sketch.suppress", &json!({"constraints": 5})).is_err());
+    assert!(s.execute("sketch.suppress", &json!({})).is_err());
+}
+
+#[test]
+fn suppress_and_constraint_list_outputs_match_their_schemas() {
+    let mut s = editing(ParamCheck::Warn);
+    let run = |s: &mut Session, id: &str, p: Value| {
+        let r = s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{id} {p}: {r}");
+        r
+    };
+    let output = |id: &str| crate::find_command(id).and_then(|c| c.output).map(|f| f()).unwrap_or_else(|| panic!("{id} has no output schema"));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": 4}));
+    let g = run(&mut s, "sketch.glyphs", json!({}));
+    let did = g["glyphs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|x| x["param"] == d["param"])
+        .and_then(|x| x["id"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert!(!did.is_empty(), "{g}");
+    for p in [
+        json!({"constraints": [did]}),
+        json!({"constraints": [did], "suppressed": false}),
+        json!({"constraints": did, "suppressed": true, "sketch": null}),
+    ] {
+        let r = run(&mut s, "sketch.suppress", p);
+        matches(output("sketch.suppress"), &r);
+        assert_eq!(keys(&r), vec!["constraints", "created", "sketch", "suppressed"], "{r}");
+    }
+    for p in [json!({}), json!({"curves": ["c1"]}), json!({"points": ["l1.start"], "sketch": null}), json!({"curves": "l1", "points": []})] {
+        let r = run(&mut s, "sketch.constraint_list", p);
+        matches(output("sketch.constraint_list"), &r);
+        assert_eq!(keys(&r), vec!["constraints", "dof", "solved"], "{r}");
+    }
+    // A glyph gives `suppressed` only when it is true, so every other reply keeps its shape.
+    let g = run(&mut s, "sketch.glyphs", json!({}));
+    matches(output("sketch.glyphs"), &g);
+    let one = g["glyphs"].as_array().into_iter().flatten().find(|x| x["id"] == json!(did)).cloned().unwrap_or_default();
+    assert_eq!(one["suppressed"], json!(true), "{g}");
+    assert!(g["glyphs"].as_array().into_iter().flatten().any(|x| x.get("suppressed").is_none()), "{g}");
+    let e = s.execute("sketch.suppress", &json!({"constraints": [did], "suppresed": true})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(e["param_warnings"].as_array().is_some_and(|w| w.len() == 1), "{e}");
+    matches(output("sketch.suppress"), &e);
+}

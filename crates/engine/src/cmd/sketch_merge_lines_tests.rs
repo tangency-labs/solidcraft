@@ -233,3 +233,21 @@ fn a_rotate_step_on_a_merged_away_line_turns_the_merged_member() {
     let tall = bs[0]["bbox"]["max"][2].as_f64().unwrap() - bs[0]["bbox"]["min"][2].as_f64().unwrap();
     assert!(tall > 41.0, "the 600 mm member is turned: {m}");
 }
+
+/// What every piece had is now said of the merged line once, by a driving constraint when there
+/// is one (#26053): with the first piece's Horizontal suppressed and the second's driving, the
+/// merged line is still held horizontal, and no second copy is left.
+#[test]
+fn a_merge_keeps_the_driving_horizontal_over_a_suppressed_one() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [25, 0]], "infer": false}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l1", "mode": "horizontal"}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l2", "mode": "horizontal"}));
+    let first = sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Horizontal { .. })).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [first], "suppressed": true}));
+    run(&mut s, "sketch.merge_lines", json!({"curves": ["l1", "l2"]}));
+    let sk = sketch(&s);
+    let level: Vec<_> = sk.constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::Horizontal { .. })).collect();
+    assert!(level.iter().any(|c| !c.suppressed), "the merged line is held horizontal: {:?}", sk.constraints);
+    assert_eq!(level.len(), 1, "said once: {level:?}");
+}
