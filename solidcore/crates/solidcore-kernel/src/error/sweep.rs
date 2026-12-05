@@ -10,6 +10,7 @@
 //!
 //! | Rust                                  | Status difftest compares |
 //! |---------------------------------------|--------------------------|
+//! | [`SweepFailure::AxisSideUndecided`]  | `SM_ERR`                 |
 //! | [`SweepFailure::BrepWithoutInfiniteRegion`] | `SM_ERR_NULL_POINTER` |
 //! | [`SweepFailure::Defect`]              | `SM_ERR` (or the site's, through `with_status`) |
 //! | [`SweepFailure::EdgeSweptOntoBody`]   | `SM_ERR`                 |
@@ -91,6 +92,14 @@ pub enum ProfileCurveStep {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum SweepFailure {
+    /// Which side of a revolution or screw axis a profile reaches was still undecided when
+    /// the exact search had looked at its bound of `pieces` Bézier pieces: an undecided
+    /// piece is no proof either way, so the sweep refuses rather than guess (#25645).
+    /// [`ErrorKind::Unsupported`].
+    AxisSideUndecided {
+        /// The most Bézier pieces the search looks at.
+        pieces: usize,
+    },
     /// A base edge to make in a face has a curve whose two ends are within tolerance of one
     /// face vertex. [`ErrorKind::InvalidInput`].
     BaseCurveEndsCoincide,
@@ -477,7 +486,8 @@ impl SweepFailure {
     /// a null or missing input, `SM_ERR` otherwise.
     pub(crate) const fn comparison_status(&self) -> i32 {
         match self {
-            Self::BaseCurveEndsCoincide
+            Self::AxisSideUndecided { .. }
+            | Self::BaseCurveEndsCoincide
             | Self::BaseGeometryBuildsNothing
             | Self::CurveTangentToSweep
             | Self::CurveWithoutBSplineForm { .. }
@@ -573,7 +583,8 @@ impl SweepFailure {
             | Self::LoftEndDegree { .. }
             | Self::UntaggedEdge { .. }
             | Self::UntaggedFace { .. } => ErrorKind::InvalidInput,
-            Self::BaseGeometryBuildsNothing
+            Self::AxisSideUndecided { .. }
+            | Self::BaseGeometryBuildsNothing
             | Self::CurveWithoutBSplineForm { .. }
             | Self::LoftConnectorsTooLarge { .. }
             | Self::LoftMatchTooLarge { .. }
@@ -605,6 +616,7 @@ impl SweepFailure {
         !matches!(
             self,
             Self::RailPastStationCap { .. }
+                | Self::AxisSideUndecided { .. }
                 | Self::LoftSectionsTooLarge { .. }
                 | Self::LoftConnectorOffSection { .. }
                 | Self::LoftRailOffSection { .. }
@@ -919,6 +931,10 @@ impl core::fmt::Display for SweepFailure {
             Self::LoftMatchTooLarge { segments, most } => write!(
                 f,
                 "matching loft sections would give a section {segments} segments, more than the {most} allowed"
+            ),
+            Self::AxisSideUndecided { pieces } => write!(
+                f,
+                "which side of the axis the profile reaches was not decided within the search's {pieces} Bézier pieces, so the sweep is refused rather than guessed"
             ),
         }
     }
@@ -1239,6 +1255,23 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "sweep::op: face 0 is swept into its own body, 5e0 against its outward normal (more than 1e-6), not into the infinite region"
+        );
+    }
+
+    /// An axis-side search that ran out of pieces (#25645) is a refusal of solidcore's own:
+    /// status `SM_ERR`, class `unsupported`, no upstream status, and it names its bound.
+    #[test]
+    fn an_undecided_axis_side_is_solidcores_own_refusal() {
+        let undecided = SweepFailure::AxisSideUndecided { pieces: 4096 };
+        let e = SolidError::sweep("sweep::op", undecided);
+        assert_eq!(e.sm_status(), Some(SM_ERR));
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        assert_eq!(e.upstream_status(), None);
+        assert!(!undecided.replaces_upstream_status());
+        assert_eq!(e.sweep_failure(), Some(&undecided));
+        assert_eq!(
+            e.to_string(),
+            "sweep::op: which side of the axis the profile reaches was not decided within the search's 4096 Bézier pieces, so the sweep is refused rather than guessed"
         );
     }
 
