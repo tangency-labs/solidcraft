@@ -148,6 +148,23 @@ pub fn checkerboard(
     nx: usize,
     ny: usize,
 ) -> R<Vec<ProductMesh>> {
+    checkerboard_color(cx, cy, z, side, nx, ny, [[43, 47, 58], [87, 96, 112]], 0.88)
+}
+
+pub(super) fn graphite_sweep(cx: f64, cy: f64, z: f64) -> R<Vec<ProductMesh>> {
+    checkerboard_color(cx, cy, z, 110., 64, 64, [[46, 50, 59], [63, 69, 81]], 0.95)
+}
+
+fn checkerboard_color(
+    cx: f64,
+    cy: f64,
+    z: f64,
+    side: f64,
+    nx: usize,
+    ny: usize,
+    colors: [[u8; 3]; 2],
+    roughness: f64,
+) -> R<Vec<ProductMesh>> {
     if !side.is_finite() || side <= 0. || nx == 0 || ny == 0 || nx > 64 || ny > 64 {
         return Err("invalid studio checkerboard size".into());
     }
@@ -173,8 +190,8 @@ pub fn checkerboard(
         }
     }
     Ok(vec![
-        dark.finish("Studio floor graphite", [43, 47, 58], 0.88, 0.)?,
-        light.finish("Studio floor slate", [87, 96, 112], 0.88, 0.)?,
+        dark.finish("Studio floor graphite", colors[0], roughness, 0.)?,
+        light.finish("Studio floor slate", colors[1], roughness, 0.)?,
     ])
 }
 
@@ -220,27 +237,66 @@ fn guard(m: &mut Part, a: Road, b: Road, sign: f64, width: f64) {
         m.quad([at(a, y, -1.7), at(b, y, -1.7), at(b, y, 5.), at(a, y, 5.)]);
     }
 }
-fn track_chunk(parts: &mut Vec<ProductMesh>, chunk: Option<usize>, bins: [&mut Part; 4]) -> R<()> {
-    for (bin, (label, color, roughness, metallic)) in bins.into_iter().zip([
-        ("Road blackened steel", [57, 64, 76], 0.44, 1.),
-        ("Safety rails copper", [217, 104, 57], 0.34, 1.),
-        ("Lane markers ivory", [222, 204, 158], 0.60, 0.),
-        ("Rail support struts", [66, 92, 115], 0.42, 1.),
-    ]) {
+/// Optical wet-look preset over dry asphalt. The phase changes appearance,
+/// not road geometry, tire contact, or physical water simulation.
+pub(super) fn wet_fraction(chunk: usize, drying: f64) -> f64 {
+    let base = [0.90, 1., 0.88, 0.68, 0.40, 0.18]
+        .get(chunk)
+        .copied()
+        .unwrap_or(0.);
+    base * (1. - drying.clamp(0., 1.))
+}
+fn track_chunk(
+    parts: &mut Vec<ProductMesh>,
+    chunk: Option<usize>,
+    bins: [&mut Part; 4],
+    drying: f64,
+) -> R<()> {
+    for (i, (bin, (label, color, roughness, metallic))) in bins
+        .into_iter()
+        .zip([
+            ("Road blackened steel", [57, 64, 76], 0.44, 1.),
+            ("Safety rails copper", [217, 104, 57], 0.34, 1.),
+            ("Lane markers ivory", [222, 204, 158], 0.60, 0.),
+            ("Rail support struts", [66, 92, 115], 0.42, 1.),
+        ])
+        .enumerate()
+    {
         let part = std::mem::take(bin);
         if part.0.triangles.is_empty() {
             continue;
         }
-        let name = chunk.map_or_else(
-            || label.to_string(),
-            |i| format!("{label} | interval {i:02}"),
-        );
-        parts.push(part.finish(&name, color, roughness, metallic)?);
+        if let Some(k) = chunk.filter(|_| i == 0) {
+            let wet = wet_fraction(k, drying);
+            let tint = |dry: f64, damp: f64| (dry + (damp - dry) * wet).round() as u8;
+            let name = format!("Road asphalt | interval {k:02}");
+            let mut road = part.finish(
+                &name,
+                [tint(67., 36.), tint(72., 41.), tint(81., 51.)],
+                0.81 - 0.25 * wet,
+                0.,
+            )?;
+            if wet > 0. {
+                let gloss = solidcraft_viewport::clear_coat::ClearCoat::new(
+                    0.82 * wet,
+                    0.26 - 0.145 * wet,
+                    1.333,
+                )?;
+                road.surface = road.surface.map(|s| s.with_clear_coat(gloss));
+            }
+            parts.push(road);
+        } else {
+            let name = chunk.map_or_else(
+                || label.to_string(),
+                |k| format!("{label} | interval {k:02}"),
+            );
+            parts.push(part.finish(&name, color, roughness, metallic)?);
+        }
     }
     Ok(())
 }
 
-fn track(v: &Value, support_floor: Option<f64>) -> R<(Vec<ProductMesh>, Aabb3)> {
+fn track(v: &Value, support_floor: Option<f64>, drying: f64) -> R<(Vec<ProductMesh>, Aabb3)> {
     let data = roadway(v)?;
     let width = v["track_width_mm"]
         .as_f64()
@@ -272,6 +328,7 @@ fn track(v: &Value, support_floor: Option<f64>) -> R<(Vec<ProductMesh>, Aabb3)> 
                 &mut parts,
                 Some(i / CHUNK_POINTS - 1),
                 [&mut road, &mut rails, &mut lines, &mut truss],
+                drying,
             )?;
         }
         let a = data[i];
@@ -311,6 +368,7 @@ fn track(v: &Value, support_floor: Option<f64>) -> R<(Vec<ProductMesh>, Aabb3)> 
         &mut parts,
         split.then_some((data.len() - 1) / CHUNK_POINTS),
         [&mut road, &mut rails, &mut lines, &mut truss],
+        drying,
     )?;
     for p in &parts {
         bounds = bounds.union(&p.mesh.bounds());
@@ -528,7 +586,21 @@ pub fn station_on_floor(
     backdrop: bool,
     floor: Option<f64>,
 ) -> R<Stage> {
-    let (mut parts, bounds) = track(v, floor)?;
+    station_on_floor_weather(v, index, overview, backdrop, floor, 0.)
+}
+
+pub fn station_on_floor_weather(
+    v: &Value,
+    index: usize,
+    overview: bool,
+    backdrop: bool,
+    floor: Option<f64>,
+    drying: f64,
+) -> R<Stage> {
+    if !drying.is_finite() || !(0. ..=1.).contains(&drying) {
+        return Err("drying phase must be between zero and one".into());
+    }
+    let (mut parts, bounds) = track(v, floor, drying)?;
     let (car, p, f) = car(v, index)?;
     parts.extend(car);
     let center = (bounds.min + bounds.max) * 0.5;
@@ -566,4 +638,45 @@ pub fn station_on_floor(
         ]}}),
     )?;
     Ok((scene(parts), camera, opts))
+}
+
+#[cfg(test)]
+mod wet_surface_tests {
+    use super::*;
+    #[test]
+    fn wet_to_dry_changes_material_without_changing_track_identity() {
+        assert!(wet_fraction(1, 0.) > wet_fraction(4, 0.));
+        assert_eq!(wet_fraction(11, 0.), 0.);
+        for k in 0..8 {
+            assert!(wet_fraction(k, 0.) >= wet_fraction(k, 0.2));
+            assert!(wet_fraction(k, 0.2) >= wet_fraction(k, 0.7));
+            assert_eq!(wet_fraction(k, 1.), 0.);
+        }
+        let make = |phase| {
+            let mut top = Part::default();
+            top.tri([
+                Vec3::new(0., 0., 0.),
+                Vec3::new(1., 0., 0.),
+                Vec3::new(0., 1., 0.),
+            ]);
+            let (mut a, mut b, mut c) = (Part::default(), Part::default(), Part::default());
+            let mut parts = Vec::new();
+            track_chunk(
+                &mut parts,
+                Some(1),
+                [&mut top, &mut a, &mut b, &mut c],
+                phase,
+            )
+            .unwrap();
+            parts.pop().unwrap()
+        };
+        let (wet, dry) = (make(0.), make(1.));
+        assert_eq!(wet.name, dry.name);
+        assert_eq!(wet.mesh.positions, dry.mesh.positions);
+        assert_eq!(wet.mesh.triangles, dry.mesh.triangles);
+        assert!(
+            wet.surface.unwrap().clear_coat().is_some()
+                && dry.surface.unwrap().clear_coat().is_none()
+        );
+    }
 }

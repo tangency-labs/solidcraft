@@ -1,0 +1,70 @@
+# Expanded Opus V perimeter
+
+This is an additive benchmark revision. The original Opus IV container,
+its 511 source bodies and its saved setup are not edited. On the Opus V
+perimeter route, first build the original four stations and the existing
+backdrop, then fit the additional stations outside the saved body AABBs,
+existing stations and sampled road corridor. Both the placement check and
+the final audit share the same 344 adjacent-pose vehicle envelope
+calculation; the final check still tests every retained road triangle
+against all obstacle bodies. This is sample-based clearance evidence,
+not a continuous physical collision/dynamics proof.
+
+## Case coverage
+
+| Zone | New technical/material stress |
+| --- | --- |
+| Hardwood | Curved and bookmatched procedural grain, waxed oak, oiled walnut, pale maple, exposed plywood layers and inlays. Thirteen scattered clusters add warped boards, mixed-color offcuts, tapered barked halves and broken laminate edges with different tip and yaw. This is generated geometry, not species-matched photographic texture data. |
+| Track and pits | Molded plastic, tire stacks, earth, faceted mineral specimens, concrete and cement stands, amber lamp diffusers, open maintenance bay, tools, trolley jack and spare wheels. |
+| Track surface | Stable road mesh identities with a wet-to-dry dielectric/clearcoat gradient controlled by scene phase; geometry does not move. This is a material-layer test, not a shallow-water or tire simulation. |
+| Industry | Three stepped columns, reactors, tanks, louvered cooling, platforms and pipes, plus distinct multi-level line banks. The network adds 108 mains and 60 branches and drops, compared with three main trunks in the initial compact demonstration. Geometry is an original, fictional visual exhibit, not a process design. |
+| Logistics | A bounded overhead crane: 130 mm trolley travel, 34 mm hoist travel and mild lateral sway in local coordinates; endpoint geometry closes and the internal test samples 65 phases. |
+| Characters and terrain | Chiseled stone with Tux, two worm-like characters, Pac-Man and a pixel invader; staggered opaque 3D-printed trees with procedural layers and seams; three festive camel riders; small robot fans on the trackside. |
+| Hero instrument | Original procedural single-cut 1959 Les Paul-style guitar, carved figured-maple cherry burst, bound mahogany, rosewood fretboard, nickel bridge and stopbar, two covered humbuckers, amber knobs, 22 frets at equal-temperament intervals and six modeled strings. The companion humanoid has an articulated industrial silhouette, segmented holding hands, an enclosed dark visor and contrasting mechanical and painted surfaces. Neither model is an official replica. |
+
+The hero instrument uses the
+[Gibson 1959 Standard Reissue reference](https://www.gibson.com/products/gibson-custom-1959-les-paul-standard-reissue-factory-burst-gloss?view=gibson)
+for material/hardware appearance and the full-size scale family. The
+humanoid is loosely inspired by contemporary designs such as
+[Unitree G1](https://www.unitree.com/g1/), not by copied CAD, firmware or
+assets. All mesh generation is local and deterministic.
+
+## Verification and render limits
+
+- Sixteen Rust checks on the assembled example passed, including wood
+  and terrain closure admission, carved outlines, fretting/scalar material
+  checks, exact repeatability for printed tree variants, geometry budget
+  and placement of the industrial network, and time-dependent crane and
+  wet-road controls. The corrected guitar uses the manufacturer’s
+  628.65 mm scale length against a 1,320 mm humanoid reference, not the
+  previous visually chosen proportion. A conservative triangle-overlap
+  check covers the combined meshes and rejects a crossing before
+  export. The normal and profile views were rendered on Radeon. The
+  overlap check is not a dynamic hand-contact solver or a proof against
+  fully enclosed geometry with no crossing surfaces.
+- Radeon isolated prop images show verifiable geometry and physical
+  materials separately from the whole scene. The full authored Opus
+  glass-contact constraints are not satisfied by this change. A camera
+  may still trip the known medium ownership faults even after camera
+  rebasing is decoupled in a diagnostic build. Any whole-scene look
+  image made with opaque optical proxies is marked as a visual draft,
+  not a transmissive or denoised master.
+- The assembled latest revision contains 955 bodies (all 511 original
+  bodies preserved) and 1,075,447 triangles in 40 new perimeter
+  stations, with 11.49 mm minimum swept clearance across the 344
+  intervals and 12.60 mm static road-to-obstacle clearance.
+- The placement report records both sampled road centerline and swept
+  vehicle clearance per station. The bench is not a continuous wet
+  surface or tire-contact simulation. Lamp models are visible objects,
+  not newly registered emissive light sources.
+- No changes to the installed application, legacy/default engines,
+  or the underlying Opus IV design. Full native 8K and the authored
+  animation remain separately gated.
+
+The reviewed whole-scene presentation pass ran on RX 9070 XT at 1600 ×
+900 and 16 spp, with no denoising. It exported the PNG and linear EXR
+with all 955 bodies present, including all 40 placed stations and 13
+scattered wood clusters. This explicit layout pass uses opaque proxies
+for 30 translucent appearances and omits the native aging settings;
+it does not certify the authored optical or weathering workflow. The
+original authored setup and archived Opus IV source remain unchanged.

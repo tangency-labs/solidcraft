@@ -6,6 +6,17 @@ use solidcraft_render::{ProductMesh, ProductScene, job::JobOptions, transmission
 use solidcraft_viewport::{Camera, surface::OpaqueSurface};
 use std::{error::Error, f64::consts::TAU, sync::Arc};
 
+#[path = "perimeter_gallery.rs"]
+mod perimeter_gallery;
+
+pub fn perimeter_props_at(kind:&str,name:&str,phase:f64)->R<Vec<ProductMesh>> {
+    perimeter_gallery::build_at(kind,name,phase)
+}
+
+pub fn perimeter_props(kind: &str, name: &str) -> R<Vec<ProductMesh>> {
+    perimeter_gallery::build(kind,name)
+}
+
 type R<T> = Result<T, Box<dyn Error>>;
 type Station = (ProductScene, Camera, JobOptions);
 const N: usize = 64;

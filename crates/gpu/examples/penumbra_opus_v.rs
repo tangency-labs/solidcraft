@@ -27,7 +27,6 @@ use std::{
     time::{Duration, Instant},
 };
 type R<T> = Result<T, Box<dyn Error>>;
-const GROUPS: [&str; 5] = ["optical", "materials", "mechanical", "vehicle", "backdrop"];
 
 fn req(camera: Camera, width: u32, height: u32) -> ImageRequest {
     ImageRequest {
@@ -215,12 +214,13 @@ fn style_groups(v: &Value, phase: f64, floor_z: f64) -> R<Vec<(String, ProductSc
     } else {
         generic_frame(v, "overview")?
     };
-    let (race, _, _) = vehicle::station_on_floor(
+    let (race, _, _) = vehicle::station_on_floor_weather(
         v,
         frame,
         true,
         false,
         ground.then_some(floor_z - shift.z + 0.1),
+        phase,
     )?;
     let race = vehicle::scene(
         race.meshes
@@ -232,7 +232,8 @@ fn style_groups(v: &Value, phase: f64, floor_z: f64) -> R<Vec<(String, ProductSc
     groups.push(("vehicle".into(), race));
     groups.push((
         "backdrop".into(),
-        vehicle::scene(vehicle::checkerboard(-90., 0., floor_z, 110., 28, 18)?),
+        vehicle::scene(if ground {vehicle::graphite_sweep(-90.,0.,floor_z)?}
+            else {vehicle::checkerboard(-90.,0.,floor_z,110.,28,18)?}),
     ));
     let unique: BTreeSet<_> = groups
         .iter()
@@ -284,6 +285,29 @@ fn export(
     )?;
     Ok(())
 }
+/// A serviceable material review uses the same mesh builders as the real
+/// Opus derivative but keeps its close-up explicitly out of scene context.
+fn render_gallery_detail(kind:&str,out:&Path)->R<()> {
+    let profile=kind=="robot_profile";
+    let asset=if profile {"robot"} else {kind};
+    let mut parts=stations::perimeter_props(asset,asset)?;
+    let (lo,hi)=bounds_from_points(parts.iter().flat_map(|b|b.mesh.positions.iter().copied()));
+    let d=(0..3).map(|k|hi[k]-lo[k]).fold(0.,f64::max);
+    if !d.is_finite() || !(10. ..=1000.).contains(&d) {return Err("invalid gallery review bounds".into());}
+    parts.extend(vehicle::checkerboard(0.,0.,lo[2]-0.2,d,6,6)?);
+    let mid=|k:usize|(lo[k]+hi[k])*0.5;
+    let cam=Camera{target:Vec3::new(mid(0),mid(1),mid(2)),yaw:if profile {1.38} else {-0.32},
+        pitch:if asset=="robot" {0.24} else {0.45},distance:d*2.50,fov:0.51,..Default::default()};
+    let light=serde_json::from_value(json!({"samples":64,"max_depth":6,
+        "seed":2036,"linear_exr":true,"tone_map":"aces_fitted","lighting":{
+        "environment":[0.18,0.19,0.21],"area_lights":[
+            {"center":[-d*1.25,-d,d*2.2],"u":[d*0.9,0.,0.],"v":[0.,-d*0.65,0.],"radiance":[3.9,3.8,3.55]},
+            {"center":[d,d*0.85,d*1.8],"u":[d*0.65,0.,0.],"v":[0.,-d*0.65,0.],"radiance":[2.0,2.4,2.8]}
+        ]}}))?;
+    let host=wavefront::tiled_final_host()?;
+    export(&host,out,kind,999,vehicle::scene(parts),req(cam,1280,1024),light)
+}
+
 fn render_extensions(v: &Value, out: &Path) -> R<()> {
     let host = wavefront::tiled_final_host()?;
     // Separate frames retain each station's authored light/camera. The
@@ -430,6 +454,148 @@ fn axis_gap(a: BoundsPair, b: BoundsPair) -> f64 {
         .fold(f64::NEG_INFINITY, f64::max)
 }
 
+fn swept_car_bounds(v:&Value,floor:f64)->R<Vec<BoundsPair>> {
+    let frames=v["frames"].as_array().ok_or("missing vehicle timeline")?;
+    let shift=race_translation(v,floor);
+    let at = |f:&Value| -> R<[Vec3;8]> {
+        let at=bound_point(serde_json::from_value(f["position_mm"].clone())?)?+shift;
+        let x=bound_point(serde_json::from_value(f["forward"].clone())?)?;
+        let z=bound_point(serde_json::from_value(f["up"].clone())?)?;
+        let y=z.cross(x);
+        Ok(std::array::from_fn(|i|at
+            +x*if i&1!=0 {46.} else {-46.}
+            +y*if i&2!=0 {30.} else {-30.}
+            +z*if i&4!=0 {27.} else {-22.}))
+    };
+    frames.iter().zip(frames.iter().cycle().skip(1)).map(|(a,b)| {
+        let (mut lo,mut hi)=bounds_from_points(at(a)?.into_iter().chain(at(b)?));
+        for k in 0..3 {lo[k]-=2.;hi[k]+=2.;}
+        Ok((lo,hi))
+    }).collect()
+}
+
+/// Add material and display props only after measuring the real saved stage.
+/// Near-track placements are compact; outer stations are larger. Neither
+/// class can occupy the sampled track corridor or another saved body.
+fn perimeter_gallery(
+    v: &Value, source: &Value, stages: &[(String,ProductScene)], floor: f64,phase:f64,
+) -> R<(ProductScene,Value)> {
+    let source_rows=source["bodies"].as_array().ok_or("missing source bodies")?;
+    let mut occupied: Vec<BoundsPair> = source_rows.iter().map(|b| {
+        Ok::<_,serde_json::Error>((serde_json::from_value(b["bounds"]["min"].clone())?,
+                                  serde_json::from_value(b["bounds"]["max"].clone())?))
+    }).collect::<Result<_,_>>()?;
+    let mesh_box=|p:&ProductMesh| {
+        let b=p.mesh.bounds();
+        ([b.min.x,b.min.y,b.min.z],[b.max.x,b.max.y,b.max.z])
+    };
+    for (name,stage) in stages {
+        if name!="vehicle" && name!="backdrop" { occupied.extend(stage.meshes.iter().map(mesh_box)); }
+    }
+    let track=v["track"].as_array().ok_or("missing track centerline")?;
+    let shift=race_translation(v,floor);
+    let swept=swept_car_bounds(v,floor)?;
+    let centerline=track.iter().map(|p| {
+        let [x,y,z]:[f64;3]=serde_json::from_value(p["position_mm"].clone())?;
+        Ok::<_,serde_json::Error>((x+shift.x,y+shift.y,z+shift.z))
+    }).collect::<Result<Vec<_>,_>>()?;
+    // The station scopes are deliberate front, flank and background
+    // anchors. The bounded search prefers the authored point, then moves
+    // nearby while preserving smooth scenic spacing.
+    let plan = [
+        ("walnut","Inner walnut showcase",[-415.,-397.],0.53,true),
+        ("tires_low","Inner tire service", [308.,-399.],0.46,true),
+        ("fdm_low","Inner printed marker",[453.,-356.],0.56,true),
+        ("oak","Turned oak pavilion",[-700.,-720.],1.25,false),
+        ("plastic","Polymer forms",[449.,-719.],1.21,false),
+        ("tires","Rubber pit columns",[730.,-622.],0.92,false),
+        ("fdm","Spiral print sculpture",[-967.,-471.],1.23,false),
+        ("rocks","Earth and minerals",[1010.,-344.],1.15,false),
+        ("stands","South miniature grandstand",[58.,-759.],0.97,false),
+        ("stands","East miniature grandstand",[1026.,11.],1.12,false),
+        ("lamps","Paddock light posts",[-330.,-671.],0.82,false),
+        ("lamps","Promenade light posts",[664.,-747.],0.76,false),
+        ("industry","Industrial district",[414.,1012.],2.65,false),
+        ("wood_exhibit","Hardwood works",[-916.,524.],1.90,false),
+        ("rock_faces","Geek relief cliff",[-1262.,1009.],1.59,false),
+        ("pit","Open maintenance pit",[836.,-755.],1.10,false),
+        ("audience","Robot fan club",[-275.,-756.],1.28,false),
+        ("crane","Moving logistics gantry",[1543.,244.],1.69,false),
+        ("sign","Paddock wayfinding",[-327.,-735.],0.65,false),
+        ("sign","Industry service wayfinding",[677.,456.],0.77,false),
+        ("forest","West printed woodland",[-1568.,-430.],1.46,false),
+        ("forest","Cliff-side printed woodland",[-1933.,871.],1.37,false),
+        ("forest","Northwest printed woodland",[-1060.,1468.],1.55,false),
+        ("forest","East printed woodland",[1642.,525.],1.40,false),
+        ("forest","Southeast printed woodland",[1445.,-516.],1.50,false),
+        ("magi","Three Kings woodland clearing",[-1340.,-581.],1.26,false),
+        ("wood_scraps","Discarded chicane shims",[-545.,-370.],0.46,true),
+        ("wood_scraps","Loose inner pit blocks",[175.,-393.],0.48,true),
+        ("wood_scraps","Fallen launch strip",[-563.,-590.],0.56,false),
+        ("wood_scraps","Sawmill verge scraps",[-1027.,-610.],1.06,false),
+        ("wood_scraps","Western warehouse offcuts",[-946.,235.],1.13,false),
+        ("wood_scraps","Rough-sawn hardwood yard",[-662.,667.],1.38,false),
+        ("wood_scraps","Broken pallet at relief approach",[-687.,849.],0.88,false),
+        ("wood_scraps","Grandstand planks and shims",[80.,-960.],0.88,false),
+        ("wood_scraps","Trackside cutoffs under the lamps",[472.,-864.],0.83,false),
+        ("wood_scraps","Aggregate yard mixed scraps",[1120.,-530.],0.98,false),
+        ("wood_scraps","Craneway broken packing",[1262.,282.],0.95,false),
+        ("wood_scraps","Pipe district spillover",[1494.,839.],0.97,false),
+        ("wood_scraps","Forest clearing abandoned boards",[-1444.,-745.],1.06,false),
+        ("robot","Solo robot",[-80.,-702.],1.18,false),
+    ];
+    let mut meshes=Vec::new();
+    let mut receipt=Vec::new();
+    for (kind,name,preferred,base_scale,inside) in plan {
+        let raw=stations::perimeter_props_at(kind,&format!("Opus V | {name}"),phase)?;
+        let (lo,hi)=bounds_from_points(raw.iter().flat_map(|b| b.mesh.positions.iter().copied()));
+        let (lo,hi)=if kind=="crane" {
+            (([-120.,-70.,-1.]),([120.,70.,178.]))
+        } else {(lo,hi)};
+        let mut selected=None;
+        let width=if inside {20.} else {40.};
+        let offsets=[(0.,0.),(1.,0.),(-1.,0.),(0.,1.),(0.,-1.),(2.,0.),(-2.,0.),
+          (2.,1.),(-2.,1.),(2.,-1.),(-2.,-1.),(3.,0.),(-3.,0.),(0.,2.),(0.,-2.)];
+        for scale in [base_scale,base_scale*0.82,base_scale*0.66] {
+            for (dx,dy) in offsets {
+                let x=preferred[0]+width*dx;
+                let y=preferred[1]+width*dy;
+                let base=[x,y,floor+0.20-lo[2]*scale];
+                let bounds=(
+                    std::array::from_fn(|i| base[i]+lo[i]*scale),
+                    std::array::from_fn(|i| base[i]+hi[i]*scale));
+                if occupied.iter().copied().any(|b|axis_gap(bounds,b)<8.) {continue;}
+                let swept_gap=swept.iter().copied().map(|b|axis_gap(bounds,b))
+                    .fold(f64::INFINITY,f64::min);
+                if swept_gap < 8. { continue; }
+                let road_gap=centerline.iter().map(|&(cx,cy,_)| {
+                    let gx=(bounds.0[0]-cx).max(cx-bounds.1[0]).max(0.);
+                    let gy=(bounds.0[1]-cy).max(cy-bounds.1[1]).max(0.);
+                    gx.hypot(gy)
+                }).fold(f64::INFINITY,f64::min);
+                // 31 mm half width, plus sampling and safety guard. The
+                // downstream full triangle and 344-pose checks still run.
+                if road_gap < 49. { continue; }
+                selected=Some((bounds,base,scale,road_gap,swept_gap));
+                break;
+            }
+            if selected.is_some() { break; }
+        }
+        let Some((bounds,base,scale,gap,swept_gap))=selected else {
+            return Err(format!("no clear display footprint for {name} in requested zone").into());
+        };
+        let delta=Vec3::new(base[0],base[1],base[2]);
+        for mut b in raw {
+            for p in &mut std::sync::Arc::make_mut(&mut b.mesh).positions { *p=*p*scale+delta; }
+            meshes.push(b);
+        }
+        occupied.push(bounds);
+        receipt.push(json!({"station":name,"inside":inside,"center_mm":[base[0],base[1]],
+            "scale":scale,"sampled_centerline_gap_mm":gap,"sampled_swept_car_gap_mm":swept_gap}));
+    }
+    Ok((vehicle::scene(meshes),Value::Array(receipt)))
+}
+
 /// Conservative CAD-specific audit: original body AABBs and each station,
 /// individual vehicle triangles and the union of adjacent pose envelopes.
 /// The benchmark does not claim a continuous dynamics collision solver.
@@ -485,27 +651,9 @@ fn check_perimeter(
     }
     let mut wheel_clearance = f64::INFINITY;
     let mut limiting = (0, 0);
-    let frames = v["frames"].as_array().ok_or("missing vehicle timeline")?;
-    let shift = race_translation(v, floor);
-    let swept_frame = |f: &Value| -> R<[Vec3; 8]> {
-        let at = bound_point(serde_json::from_value(f["position_mm"].clone())?)? + shift;
-        let x = bound_point(serde_json::from_value(f["forward"].clone())?)?;
-        let z = bound_point(serde_json::from_value(f["up"].clone())?)?;
-        let y = z.cross(x);
-        Ok(std::array::from_fn(|i| {
-            at + x * if i & 1 != 0 { 46. } else { -46. }
-                + y * if i & 2 != 0 { 30. } else { -30. }
-                + z * if i & 4 != 0 { 27. } else { -22. }
-        }))
-    };
-    for (frame, (a, b)) in frames.iter().zip(frames.iter().cycle().skip(1)).enumerate() {
-        let (x, y) = (swept_frame(a)?, swept_frame(b)?);
-        let (mut lo, mut hi) = bounds_from_points(x.into_iter().chain(y));
-        for k in 0..3 {
-            lo[k] -= 2.;
-            hi[k] += 2.;
-        }
-        let (gap, obstacle) = measured_gap((lo, hi));
+    let swept = swept_car_bounds(v,floor)?;
+    for (frame,&bounds) in swept.iter().enumerate() {
+        let (gap, obstacle) = measured_gap(bounds);
         if gap < wheel_clearance {
             wheel_clearance = gap;
             limiting = (frame, obstacle);
@@ -517,8 +665,85 @@ fn check_perimeter(
     Ok(
         json!({"layout":"perimeter","static_aabb_gap_mm":static_clearance,"sampled_car_aabb_gap_mm":wheel_clearance,
         "source_bodies":rows.len(),"station_and_source_bounds":obstacles.len(),
-        "car_intervals":frames.len(),"normal_road_above_floor_mm":21.}),
+        "car_intervals":swept.len(),"normal_road_above_floor_mm":21.}),
     )
+}
+
+/// Fit the enlarged visual inventory without treating the backdrop plane as
+/// a subject. The 14% frame-space margin is conservative for body bounds,
+/// not a claim that the foreground cannot occlude individual prop details.
+fn fit_expanded_overview(scene:&ProductScene)->R<Camera> {
+    let mut cam=Camera{ target:Vec3::new(-315.,235.,94.),yaw:-0.39,pitch:0.66,
+                    distance:4090.,fov:0.61,..Default::default() };
+    let (right,up,back)=cam.basis();
+    let mut display=Vec::new();
+    for b in &scene.meshes {
+        if b.name.contains("Studio floor graphite")||b.name.contains("Studio floor slate") {continue;}
+        let a=b.mesh.bounds();
+        for j in 0..8 {
+            display.push(Vec3::new(if j&1==0 {a.min.x}else{a.max.x},
+                if j&2==0 {a.min.y}else{a.max.y},if j&4==0{a.min.z}else{a.max.z}));
+        }
+    }
+    if display.is_empty() || display.iter().any(|p|![p.x,p.y,p.z].iter().all(|v|v.is_finite())) {
+        return Err("cannot frame missing or non-finite gallery bounds".into());
+    }
+    let project_center = |a:Vec3| {
+        let (lo,hi)=display.iter().map(|p|(*p-cam.target).dot(a))
+            .fold((f64::INFINITY,f64::NEG_INFINITY),|(lo,hi),v|(lo.min(v),hi.max(v)));
+        (lo+hi)*0.5
+    };
+    cam.target=cam.target+right*project_center(right)+up*project_center(up);
+    let tangent=(cam.fov*0.5).tan();
+    cam.distance=display.iter().map(|p| {
+        let p=*p-cam.target;
+        let x=p.dot(right).abs()/(tangent*(16./9.)*0.86);
+        let y=p.dot(up).abs()/(tangent*0.86);
+        p.dot(back)+x.max(y)
+    }).fold(0.,f64::max).max(2900.);
+    Ok(cam)
+}
+
+fn trackside_if_clear(scene:&ProductScene)->Option<Camera>{
+    let car=scene.meshes.iter().find(|m|m.name.contains("Car enamel petrol green"))?;
+    let b=car.mesh.bounds();
+    let center=(b.min+b.max)*0.5;
+    let roof=Vec3::new(center.x,center.y,b.max.z-0.3);
+    let first=|eye:Vec3,target:Vec3| -> bool {
+        let d=target-eye;
+        let mut min=1.6;
+        let mut car_first=false;
+        for m in &scene.meshes {
+            for abc in &m.mesh.triangles {
+                let [a,b,c]=abc.map(|i|m.mesh.positions[i as usize]);
+                let e=b-a; let f=c-a; let p=d.cross(f);
+                let det=e.dot(p);
+                if det.abs()<1e-12 { continue; }
+                let t=eye-a; let u=t.dot(p)/det;
+                if !(0. ..=1.).contains(&u) {continue;}
+                let q=t.cross(e); let v=d.dot(q)/det;
+                if v<0. || u+v>1. {continue;}
+                let dist=f.dot(q)/det;
+                if dist>1e-6 && dist<min {
+                    min=dist;car_first=m.name.contains("Car ");
+                }
+            }
+        }
+        car_first
+    };
+    for off in [Vec3::new(175.,-200.,140.),Vec3::new(230.,-290.,178.),
+                 Vec3::new(65.,-300.,155.),Vec3::new(125.,-360.,220.),
+                 Vec3::new(375.,-315.,265.),Vec3::new(-245.,-360.,220.)] {
+        let eye=center+off;
+        let probes=[roof,roof+Vec3::new(5.,-4.,-1.),roof+Vec3::new(-5.,4.,-1.)];
+        if probes.into_iter().filter(|p|first(eye,*p)).count()<2 {continue;}
+        let target=center+Vec3::new(42.,18.,30.);
+        let delta=eye-target; let distance=delta.len();
+        let cam=Camera{target,distance,yaw:(-delta.x).atan2(-delta.y),
+            pitch:(delta.z/distance).asin(),fov:0.68,..Default::default()};
+        if (cam.eye()-eye).len()<=1e-8 {return Some(cam);}
+    }
+    None
 }
 
 fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
@@ -544,7 +769,13 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     // Keep the new stage floor below the actual preserved assembly; it
     // must not cover lower native parts or create a synthetic intersection.
     let floor_z = (-47.0_f64).min(base_floor - 2.0);
-    let additions = style_groups(v, 0.35, floor_z)?;
+    let mut additions = style_groups(v, 0.35, floor_z)?;
+    let mut gallery_audit=Value::Null;
+    if ground_route(v) {
+        let (props,placements)=perimeter_gallery(v,&source_scene,&additions,floor_z,0.35)?;
+        additions.push(("perimeter gallery".into(),props));
+        gallery_audit=placements;
+    }
     let route_audit = check_perimeter(v, &source_scene, &additions, floor_z)?;
     let mut extra_names = BTreeSet::new();
     let mut optical_new = BTreeMap::new();
@@ -607,11 +838,23 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     assert!(rows.iter().all(|(id, row)| new_rows.get(id) == Some(row)));
     assert_eq!(new_rows.len(), rows.len() + extra_names.len());
     let mut setup = source_setup["setup"].clone();
-    let camera_z = if ground_route(v) { 130. } else { 310. };
-    let mut overview = camera_overview(Vec3::new(-90., 22., camera_z));
-    if ground_route(v) {
-        overview.fov = 0.61;
-    }
+    let mut trackside=None;
+    let overview=if ground_route(v) {
+        let visual=solidcraft_engine::product_scene::extract(&derivative)?;
+        trackside=trackside_if_clear(&visual);
+        if let Some(area)=setup["job"]["options"]["lighting"]["area_lights"].as_array_mut() {
+            if area.len()==4 {
+                // A broad neutral rim replaces the narrow cool strip only
+                // in the derived shot; no authored Opus IV light is edited.
+                area[3]=json!({"center":[115.,725.,615.],"u":[415.,0.,0.],
+                              "v":[0.,-210.,185.],"radiance":[1.10,1.14,1.20]});
+            }
+        }
+        if setup["job"]["options"]["lighting"].is_object(){
+            setup["job"]["options"]["lighting"]["environment"]=json!([0.19,0.205,0.23]);
+        }
+        fit_expanded_overview(&visual)?
+    } else { camera_overview(Vec3::new(-90.,22.,310.)) };
     setup["camera"] = serde_json::to_value(overview)?;
     setup["width"] = 3840.into();
     setup["height"] = 2160.into();
@@ -639,6 +882,11 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
         }
     }
     assert!(optical_new.is_empty() && coatings.is_empty());
+    if let Some(cam)=trackside {
+        let mut low=setup.clone();
+        low["camera"]=serde_json::to_value(cam)?;
+        derivative.execute("render.settings.set",&json!({"name":"Opus V Trackside","set":low}))?;
+    }
     derivative.execute("render.settings.set", &json!({"name":"Opus V","set":setup}))?;
     let bytes = solidcraft_io::write_design_container(&derivative.doc)?;
     let mut reopen = Session::new(solidcraft_io::read_design(&bytes)?);
@@ -689,16 +937,22 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
         out.join("whole-scene.json"),
         serde_json::to_vec_pretty(&json!({
             "name":"Opus V","base_bodies":rows.len(),"base_triangles":729874,"added_bodies":extra_names.len(),
-            "total_triangles":body_count(&saved)?,"groups":GROUPS,"original_unchanged":true,
-            "original_saved_setup_unchanged":true,"phase":0.35,"road_clearance":route_audit,"whole_scene_check":attempted
+            "total_triangles":body_count(&saved)?,"groups":additions.iter().map(|g|g.0.as_str()).collect::<Vec<_>>(),"original_unchanged":true,
+            "original_saved_setup_unchanged":true,"phase":0.35,"road_clearance":route_audit,"gallery_placement":gallery_audit,"scenic_phase":0.35,"whole_scene_check":attempted
         }))?,
     )?;
     Ok(())
 }
 fn main() -> R<()> {
     let a: Vec<_> = std::env::args_os().collect();
+    if a.len()==4 && a[1]=="render-gallery" {
+        let kind=a[2].to_str().ok_or("invalid gallery kind")?;
+        let out=Path::new(&a[3]);
+        fs::create_dir(out)?;
+        return render_gallery_detail(kind,out);
+    }
     if !(a.len() == 4 || a.len() == 5) {
-        return Err("usage: penumbra_opus_v render VEHICLE_JSON NEW_DIR | compose VEHICLE_JSON NEW_DIR OPUS_IV.sc".into());
+        return Err("usage: penumbra_opus_v render VEHICLE_JSON NEW_DIR | compose VEHICLE_JSON NEW_DIR OPUS_IV.sc | render-gallery KIND NEW_DIR".into());
     }
     let v: Value = serde_json::from_slice(&fs::read(&a[2])?)?;
     let output = Path::new(&a[3]);
