@@ -389,20 +389,38 @@ pub fn take_click(ui: &egui::Ui, id: egui::Id) -> Option<Handle> {
     })
 }
 
-/// Draw the triad and run a drag on it. `step` is the distance snap step.
+/// Draw the triad and run a drag on it. `step` is the distance snap step in millimetres.
 pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64) -> Option<Drag> {
     show_mode(ui, painter, proj, id, t, step, false)
 }
-pub(crate) fn show_mode(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, scale: bool) -> Option<Drag> {
-    show_with(ui, painter, proj, id, t, step, scale, false)
+
+/// Run a move drag with the caller's snap setting. `None` skips distance and angle snapping.
+pub(crate) fn show_with_snap(ui: &egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: Option<f64>) -> Option<Drag> {
+    show_with(ui, painter, proj, id, t, step, false, false)
 }
+
+pub(crate) fn show_mode(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, scale: bool) -> Option<Drag> {
+    // Form can omit distance snapping while keeping the five-degree angle steps.
+    show_with(ui, painter, proj, id, t, Some(step), scale, false)
+}
+
 /// As [`show`], with rings that report the turn unsnapped, for the caller to hold its own
 /// angle at the round ones ([`sticky_angle`]).
 pub(crate) fn show_sticky_rings(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64) -> Option<Drag> {
-    show_with(ui, painter, proj, id, t, step, false, true)
+    show_with(ui, painter, proj, id, t, Some(step), false, true)
 }
+
 #[allow(clippy::too_many_arguments)]
-fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, scale: bool, sticky: bool) -> Option<Drag> {
+fn show_with(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    proj: &Proj,
+    id: egui::Id,
+    t: &Triad,
+    step: Option<f64>,
+    scale: bool,
+    sticky: bool,
+) -> Option<Drag> {
     let tk = Tokens::get();
     ui.data_mut(|d| d.remove::<Handle>(id.with("click")));
     let l = mm_per_px(proj, t.center)? * LEN_PX;
@@ -491,7 +509,8 @@ fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     let r = crate::motion::handle(ui, Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag());
     // Free drag is driven by the per-frame thread-local set from prefs::manipulator_free_held.
-    let free = crate::tool_modifiers::manipulator_free();
+    let free = crate::tool_modifiers::manipulator_free() || step.is_none();
+    let step = step.unwrap_or(0.0);
     if state.is_some() || r.dragged() || r.drag_started() {
         crate::tool_modifiers::set_manipulator_dragging(true);
     }
