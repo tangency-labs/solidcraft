@@ -763,6 +763,34 @@ fn plane_along_a_path() {
 }
 
 #[test]
+fn along_path_with_chain_runs_around_a_rounded_rim() {
+    // A 40 × 30 × 20 box with its upright edges rounded (radius 5): its top rim is eight edges,
+    // four lines and four quarter circles, each continuing the next tangentially (#26900).
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 5}));
+    let rim = json!({"edge": [20, 0, 20]});
+    for (name, t) in [("Start", 0.0), ("End", 1.0), ("Half", 0.5)] {
+        run(&mut s, "construct.point.along_path", json!({"path": rim, "t": t, "chain": true, "name": name}));
+    }
+    run(&mut s, "construct.point.along_path", json!({"path": rim, "t": 0.5, "name": "Alone"}));
+    let (start, end, half) = (point(&s, "Start"), point(&s, "End"), point(&s, "Half"));
+    // The closed chain starts at an end of the picked edge and comes back to it.
+    assert!(near(start, end), "{start:?} {end:?}");
+    assert!(near(start, Vec3::new(5.0, 0.0, 20.0)) || near(start, Vec3::new(35.0, 0.0, 20.0)), "{start:?}");
+    // Halfway round (by length), the rim is at the point opposite through the box's middle.
+    assert!(near(half, Vec3::new(40.0 - start.x, 30.0, 20.0)), "{start:?} {half:?}");
+    // Without the chain, the picked edge alone is the path.
+    assert!(near(point(&s, "Alone"), Vec3::new(20.0, 0.0, 20.0)), "{:?}", point(&s, "Alone"));
+    // A plane along the chain there is square to the back edge.
+    run(&mut s, "construct.plane.along_path", json!({"path": rim, "t": 0.5, "chain": true, "name": "Across"}));
+    let p = plane(&s, "Across");
+    assert!(parallel(p.normal(), Vec3::X) && on_plane(&p, half), "{p:?}");
+    // `chain` takes only true or false.
+    assert!(s.execute("construct.plane.along_path", &json!({"path": rim, "chain": "yes"})).is_err());
+}
+
+#[test]
 fn construction_on_a_3d_wire_ignores_its_sketch_plane_and_follows_edits() {
     let mut s = Session::default();
     let sketch = run(&mut s, "sketch.create", json!({"plane":{"origin":[100,200,300],"x_dir":[0,1,0],"y_dir":[0,0,1]}}))["sketch"].as_u64().unwrap();

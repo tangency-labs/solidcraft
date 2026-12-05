@@ -418,6 +418,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 title: &'static str,
                 keys: Vec<&'static str>,
                 t: Option<String>,
+                /// Point Along Path's Tangent chain (#26900); `None` for the other methods.
+                chain: Option<bool>,
             },
             /// Plane, Axis or Point (`construct.plane|axis|point`) while no method takes its picks;
             /// once one does, the dialog is that method's own (`dialogs_auto`).
@@ -426,6 +428,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             PathPlane {
                 t: String,
                 sketch: Option<u64>,
+                /// An edge path brings the edges that continue it tangentially (#26900).
+                chain: bool,
             },
             /// Split a body by a plane, a sketch line or a face. With a face: what of the tool body
             /// cuts, as `SPLIT_SHEETS` lists it (#9305).
@@ -1554,11 +1558,13 @@ impl Dialog {
                 let (command, title, picks) = construct_picks(id)?;
                 let inputs = picks.iter().map(|(label, accept, _, many)| SelInput::new(label, *accept, *many)).collect();
                 let keys = picks.iter().map(|(_, _, key, _)| *key).collect();
-                let t = (command == "construct.point.along_path").then(|| "0.5".to_string());
-                Dialog::new(Kind::Construct { command, title, keys, t }, inputs)
+                let along = command == "construct.point.along_path";
+                let t = along.then(|| "0.5".to_string());
+                let chain = along.then_some(false);
+                Dialog::new(Kind::Construct { command, title, keys, t, chain }, inputs)
             }
             "construct.plane.along_path" => {
-                Dialog::new(Kind::PathPlane { t: "0.5".into(), sketch: None }, vec![SelInput::new("Path", CURVES | EDGES, false)])
+                Dialog::new(Kind::PathPlane { t: "0.5".into(), sketch: None, chain: false }, vec![SelInput::new("Path", CURVES | EDGES, false)])
             }
             "solid.split_body" => Dialog::new(
                 Kind::Split { sheet: 0 },
@@ -9650,7 +9656,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             let b = plane_arg(app, sels(d, 1).first())?;
             ("construct.plane.midplane", json!({"a": a, "b": b}))
         }
-        Kind::Construct { command, keys, t, .. } => {
+        Kind::Construct { command, keys, t, chain, .. } => {
             let mut p = serde_json::Map::new();
             for (i, key) in keys.iter().enumerate() {
                 let input = d.inputs.get(i).map_or("", |inp| inp.label);
@@ -9676,10 +9682,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             if let Some(t) = t {
                 p.insert("t".into(), json!(t));
             }
+            if *chain == Some(true) {
+                p.insert("chain".into(), json!(true));
+            }
             (*command, Value::Object(p))
         }
         Kind::ConstructAuto { .. } => return Err(auto::refusal(d)),
-        Kind::PathPlane { t, sketch } => {
+        Kind::PathPlane { t, sketch, chain } => {
             need(0, "a path")?;
             let path = match sels(d, 0).first() {
                 Some(Sel::SketchCurve { id, sketch: Some(named) }) => json!({"sketch": named, "curve": id}),
@@ -9701,7 +9710,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 Some(Sel::Edge { point, .. }) => d.extra.get("path").cloned().unwrap_or_else(|| json!({"edge": pt(*point)})),
                 _ => return Err("pick a sketch curve or model edge".into()),
             };
-            ("construct.plane.along_path", json!({"path": path, "t": t}))
+            let mut p = json!({"path": path, "t": t});
+            if *chain {
+                p["chain"] = json!(true);
+            }
+            ("construct.plane.along_path", p)
         }
         Kind::AnglePlane { direction_only, .. } if one_line_angle_plane(s, d) => angle_plane_from_line(app, d, *direction_only)?,
         Kind::TangentPlane { .. } => {
@@ -12935,7 +12948,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::AlongPath { path, t } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::AlongPath { path, t, chain } } => {
             let mut d = start("construct.plane.along_path")?;
             let (item, sketch) = match path.as_ref() {
                 solidcraft_engine::doc::construct::GeoRef::SketchCurve { sketch, curve } => {
@@ -12948,14 +12961,14 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 }
                 _ => return None,
             };
-            d.kind = Kind::PathPlane { t: t.to_string(), sketch };
+            d.kind = Kind::PathPlane { t: t.to_string(), sketch, chain: *chain };
             if let Some(input) = d.inputs.first_mut() {
                 input.items = vec![item];
             }
             d
         }
         // Point along a path reopens with its path and position, like Plane along a path (#17154).
-        FeatureKind::ConstructionPoint { def: solidcraft_engine::doc::construct::PointDef::AlongPath { path, t } } => {
+        FeatureKind::ConstructionPoint { def: solidcraft_engine::doc::construct::PointDef::AlongPath { path, t, chain } } => {
             let mut d = start("construct.point.along_path")?;
             let item = match path {
                 solidcraft_engine::doc::construct::GeoRef::SketchCurve { sketch, curve } => {
@@ -12968,8 +12981,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 }
                 _ => return None,
             };
-            let Kind::Construct { t: position, .. } = &mut d.kind else { return None };
+            let Kind::Construct { t: position, chain: along_chain, .. } = &mut d.kind else { return None };
             *position = Some(t.to_string());
+            *along_chain = Some(*chain);
             if let Some(input) = d.inputs.first_mut() {
                 input.items = vec![item];
             }
