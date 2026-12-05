@@ -848,6 +848,66 @@ fn flat_loft_sides_are_planar_faces() {
 }
 
 #[test]
+fn network_pipe_build_covers_the_prepared_chains_once_in_requested_order() {
+    use crate::forms_pipe::{BranchSettings, Network};
+    use solidcraft_geom::subdivision::pipe_network::PathEdge;
+    let network = Network::new(vec![
+        PathEdge { key: "left".into(), points: vec![Vec3::ZERO, Vec3::X * 10.0] },
+        PathEdge { key: "right".into(), points: vec![Vec3::Y * 20.0, Vec3::Y * 20.0 + Vec3::X * 10.0] },
+    ])
+    .unwrap();
+    assert_eq!(network.chains().len(), 2);
+    let setting = |chain| BranchSettings { chain, diameter: 2.0, samples: 2 };
+    assert!(network.build(&[setting(0)], 1).is_err());
+    assert!(network.build(&[setting(0), setting(0)], 1).is_err());
+    assert!(network.build(&[setting(0), setting(2)], 1).is_err());
+    let built = network.build(&[setting(1), setting(0)], 1).unwrap();
+    assert_eq!(built.segments.len(), 2);
+    assert_eq!(built.segments[0].path, network.sample(1, 2).unwrap());
+    assert_eq!(built.segments[1].path, network.sample(0, 2).unwrap());
+    assert!(built.cage.boundary_loops().unwrap().is_empty());
+}
+
+#[test]
+fn network_pipe_sweeps_have_quad_caps_and_closed_frames_on_nonplanar_paths() {
+    use crate::forms_pipe::swept_path;
+    let open = [Vec3::ZERO, Vec3::new(0.0, 0.0, 5.0), Vec3::new(3.0, 0.0, 10.0)];
+    for density in [1, 2, 3] {
+        let cage = swept_path(&open, 0.8, density, false, [true; 2]).unwrap();
+        assert!(cage.boundary_loops().unwrap().is_empty());
+        assert!(cage.faces.iter().all(|face| face.len() == 4));
+        assert_eq!(cage.faces.len(), 16 * density + 8 * density * density);
+        let mesh = cage.mesh(1).unwrap();
+        let volume: f64 = mesh
+            .triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| mesh.positions[i as usize]);
+                a.dot(b.cross(c)) / 6.0
+            })
+            .sum();
+        assert!(volume > 0.1);
+        let open_end = swept_path(&open, 0.8, density, false, [false, true]).unwrap();
+        assert_eq!(open_end.boundary_loops().unwrap()[0].len(), 8 * density);
+    }
+    let mut loop_points: Vec<_> = (0..32)
+        .map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / 32.0;
+            Vec3::new(8.0 * a.cos(), 8.0 * a.sin(), (2.0 * a).sin())
+        })
+        .collect();
+    loop_points.push(loop_points[0]);
+    let cage = swept_path(&loop_points, 0.5, 2, true, [false; 2]).unwrap();
+    assert!(cage.boundary_loops().unwrap().is_empty());
+    assert_eq!(cage.faces.len(), 32 * 16);
+    assert!(cage.mesh(1).unwrap().normals.iter().all(|p| p.is_finite()));
+    assert!(swept_path(&open, f64::NAN, 1, false, [true; 2]).is_err());
+    assert!(swept_path(&[Vec3::ZERO, Vec3::X, Vec3::ZERO], 0.5, 1, false, [true; 2]).is_err());
+    assert!(swept_path(&open, 0.5, usize::MAX, false, [true; 2]).is_err());
+    assert!(swept_path(&[Vec3::ZERO, Vec3::X, Vec3::ZERO], 0.5, 1, true, [false; 2]).is_err());
+}
+
+#[test]
 fn loft_and_sweep() {
     let sq = Loop2::polygon(&[Vec2::new(-20.0, -20.0), Vec2::new(20.0, -20.0), Vec2::new(20.0, 20.0), Vec2::new(-20.0, 20.0)]);
     let top = Plane::XY.offset(40.0);

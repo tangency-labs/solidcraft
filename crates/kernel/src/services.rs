@@ -24,6 +24,7 @@ pub use solidcore_ops::face_pair;
 /// Source facets and swept profile descriptors, before the importer asks a backend to build bodies.
 pub use solidcore_ops::faceted_exchange;
 pub use solidcore_ops::form_guide_curves;
+pub use solidcore_ops::form_pipe;
 pub use solidcore_ops::form_transform;
 pub use solidcore_ops::mesh_edit;
 pub use solidcore_ops::mid_joint;
@@ -35,7 +36,6 @@ pub use solidcraft_kernel_services::form_cage;
 pub use solidcraft_kernel_services::form_curves;
 pub use solidcraft_kernel_services::form_fill;
 pub use solidcraft_kernel_services::form_match;
-pub use solidcraft_kernel_services::form_pipe;
 pub use solidcraft_kernel_services::form_subdivision;
 pub use solidcraft_kernel_services::forms_view_queries;
 pub use solidcraft_kernel_services::ordered_solve;
