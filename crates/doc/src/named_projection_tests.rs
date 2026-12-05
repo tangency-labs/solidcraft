@@ -741,7 +741,7 @@ fn an_edge_named_by_a_piece_of_a_face_that_is_whole_again_is_found() {
 
 /// #19455: a chamfer saved by 0.44 on the top edge of a joined wall, between two patterned
 /// spheres, stored the edge with the spheres' faces in its qualifiers (`F2:face:6`, `F3:face:7`).
-/// A sphere's face is named by its index, and such a face no longer tells its neighbours apart, so
+/// A sphere's face used to be named by its index. It still does not tell its neighbours apart, so
 /// that piece of the wall is named without a qualifier now. The saved pick still lies on that one
 /// edge, so the chamfer finds it and builds as a chamfer picked there today does.
 #[test]
@@ -805,8 +805,7 @@ fn an_edge_saved_with_faces_named_by_index_in_its_qualifiers_is_found_at_its_pic
     let reach = (before.body.size() * 2e-3).max(1e-3);
     let through = solidcraft_kernel::edge_distance(&before.body, hit.edge, pick).unwrap();
     assert!(through.is_some_and(|d| d <= reach), "the found edge runs through the pick: {through:?}");
-    // The spheres' faces are named by index and not verified, so they tell no piece apart: the
-    // piece between them is the wall's side and top without a qualifier.
+    // Naming the sphere and its copy must leave the wall's side and top unqualified here.
     let names = crate::naming::edge_names(before);
     assert_eq!(names.get(hit.edge).map(String::as_str), Some("F5:side:l1|F5:top"), "{names:?}");
     // The same name at a point on no edge (the middle of the wall's side) finds nothing.
@@ -1149,6 +1148,68 @@ fn numbered_arc_projections_keep_the_pieces_that_an_offset_uses() {
         let curve = other.curve_link_geom(other.link_curves(&id)[0]).unwrap();
         assert!(matches!(curve, LinkGeom::Circle(_, radius) if (radius - 20.).abs() < 1e-8), "{curve:?}");
     }
+}
+
+#[test]
+fn old_extruded_rim_projections_keep_their_arcs_and_offsets() {
+    let mut doc = Document::default();
+    let mut section = Sketch::new();
+    for (id, radius) in [("c1", 6.), ("c2", 9.), ("c3", 15.)] {
+        section.add_circle(Vec2::ZERO, radius, Some(0), Some(id)).unwrap();
+    }
+    let sketch = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: section }, None).unwrap();
+    let extrude = |loops, distance, operation| {
+        serde_json::from_value(serde_json::json!({
+            "type": "extrude", "sketch": sketch, "profiles": {"type": "curves", "loops": loops},
+            "extent": {"distance": distance}, "operation": operation
+        }))
+        .unwrap()
+    };
+    let plate = doc.add_feature(extrude(vec![["c3"], ["c2"], ["c1"]], "4", "new_body"), None).unwrap();
+    let wall = doc.add_feature(extrude(vec![["c2"]], "11", "join"), None).unwrap();
+    let mut lug = Sketch::new();
+    for (y, z, sign, cap) in [(9., 11., 1., format!("F{wall}:top")), (-9., 4., -1., format!("F{plate}:top#[F{plate}:side:c3]"))] {
+        // The old wall name used the inner circle's ID for both halves of the outer wall.
+        let source = LinkSource::Edge { body: "Body1".into(), at: Vec3::new(0., y, z) };
+        let arc = LinkGeom::Arc { c: Vec2::ZERO, a: Vec2::new(sign * 9., 0.), b: Vec2::new(-sign * 9., 0.) };
+        let link = lug.add_link(LinkKind::Project, source, &[arc]).unwrap();
+        lug.links.last_mut().unwrap().edge_name = Some(format!("{cap}|F{wall}:side:c1#2"));
+        let source_id = lug.curves[lug.link_curves(&link)[0]].id.clone();
+        let offset = lug.add_arc(Vec2::ZERO, Vec2::new(sign * 10., 0.), Vec2::new(-sign * 10., 0.), [None; 3], None).unwrap();
+        lug.offsets.push(solidcraft_sketch::OffsetChain {
+            sources: vec![(source_id, true)],
+            outputs: vec![lug.curves[offset].id.clone()],
+            distance: -1.0,
+            closed: false,
+            topology: None,
+        });
+    }
+    let lug = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: lug }, None).unwrap();
+    let reopened = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = crate::Model::new();
+    model.evaluate(&reopened);
+    assert!(model.result(lug).unwrap().error.is_none(), "{:?}", model.result(lug));
+    let state = model.state();
+    let solved = state.sketches.iter().find(|s| s.feature == lug).expect("the projected sketch should rebuild");
+    assert_eq!(solved.sketch.offsets.len(), 2);
+    let near = |actual: Vec2, expected: Vec2| (actual.x - expected.x).abs() < 1e-8 && (actual.y - expected.y).abs() < 1e-8;
+    for (offset, sign) in solved.sketch.offsets.iter().zip([1., -1.]) {
+        for (id, radius) in [(&offset.sources[0].0, 9.), (&offset.outputs[0], 10.)] {
+            let geom = solved.sketch.curve_link_geom(solved.sketch.curve_index(id).unwrap()).unwrap();
+            let LinkGeom::Arc { c, a, b } = geom else { panic!("{id}: expected an arc, got {geom:?}") };
+            assert!(near(c, Vec2::ZERO) && near(a, Vec2::new(sign * radius, 0.)) && near(b, Vec2::new(-sign * radius, 0.)), "{id}: {geom:?}");
+        }
+    }
+
+    // A point off the rim still projects to the same place in XY. It cannot confirm the edge.
+    let mut moved = reopened;
+    let crate::FeatureKind::Sketch { sketch, .. } = &mut moved.feature_mut(lug).unwrap().kind else { panic!("a sketch") };
+    let LinkSource::Edge { at, .. } = &mut sketch.links[0].source else { panic!("an edge") };
+    at.z += 0.01;
+    let mut model = crate::Model::new();
+    model.evaluate(&moved);
+    let result = model.result(lug).unwrap();
+    assert!(result.lost_projections.as_ref().is_some_and(|links| links.iter().any(|link| link.curves.iter().any(|id| id == "a1"))), "{result:?}");
 }
 
 /// #21739: a 360° revolve saved by 0.45 had its turned seam side faces named after the wrong

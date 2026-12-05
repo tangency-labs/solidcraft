@@ -35,7 +35,7 @@
   "prefs.context_menu_ring": "Context menu · hold for the radial menu",
   "prefs.cpu": "CPU (software)",
   "prefs.curved_surfaces": "Curved surfaces",
-  "prefs.cut_preview_tint_help": "A preview fills the material a feature removes, and the shape it replaces, with a red see-through ghost. When off, those fills are fully transparent and only their outlines are drawn.",
+  "prefs.cut_preview_tint_help": "A preview draws the faces a feature cuts in red, and the tool of a cut as a red see-through ghost. When off, those faces are not drawn red and the ghost is fully transparent, only its outline drawn.",
   "prefs.dark_parts_shading_help": "Shade the view in linear light with a soft sky fill, so dark faces keep a gradient instead of turning black",
   "prefs.design_reopen_views": "Reopen a design's views next time it opens",
   "prefs.design_reopen_views_note": "A design opens with the views it had when you closed it. Off: it opens with its Model view only.",

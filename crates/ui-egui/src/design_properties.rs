@@ -452,8 +452,7 @@ fn inertia_rows(app: &SolveApp, total: &Value) -> Vec<(String, Vec<String>)> {
     }
     for (n, axis) in total["principal_axes"].as_array().into_iter().flatten().enumerate() {
         let Some(e) = point(axis) else { continue };
-        let label = tr!("ui.properties.principal_axis", number = &(n + 1).to_string());
-        rows.push((label, [e.x, e.y, e.z].map(|x| format!("{:.4}", if x.abs() < 5e-5 { 0.0 } else { x })).to_vec()));
+        rows.push((axis_label(n), [e.x, e.y, e.z].map(|x| format!("{:.4}", if x.abs() < 5e-5 { 0.0 } else { x })).to_vec()));
     }
     rows
 }
@@ -476,16 +475,23 @@ fn centre_and_axes(v: &Value) -> Option<(Vec3, Vec<Vec3>, f64)> {
     Some((centre, axes, reach.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(10.0)))
 }
 
+/// What the view writes at the tip of the `n`th principal axis (from 0): the name of the
+/// window's row for it, so the line cannot be taken for a coordinate axis (#24488).
+fn axis_label(n: usize) -> String {
+    tr!("ui.properties.principal_axis", number = &(n + 1).to_string())
+}
+
 /// While the Properties window is open: its centre of mass, with each principal axis standing
-/// out of it in the X, Y and Z colours in turn and numbered as the window lists them (#8095).
+/// out of it (#8095) in the principal axis colours, never the X, Y and Z ones, and named at its
+/// tip as the window's row names it, "Principal axis 1" (#24488).
 pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let Some((centre, axes, reach)) = app.menu.props.as_ref().and_then(|(_, v)| centre_and_axes(v)) else { return };
     let Some(at) = proj.to_screen(centre) else { return };
     let tk = solidcraft_theme::Tokens::view();
-    for (n, (axis, colour)) in axes.iter().zip(tk.axes()).enumerate() {
+    for (n, (axis, colour)) in axes.iter().zip(tk.principal_axes()).enumerate() {
         let Some(tip) = proj.to_screen(centre + *axis * reach) else { continue };
         painter.line_segment([at, tip], Stroke::new(2.0, colour));
-        painter.text(tip, Align2::LEFT_BOTTOM, (n + 1).to_string(), FontId::proportional(tk.font_small), colour);
+        painter.text(tip, Align2::LEFT_BOTTOM, axis_label(n), FontId::proportional(tk.font_small), colour);
     }
     painter.circle(at, 6.0, tk.panel.gamma_multiply(0.8), Stroke::new(1.6, tk.accent));
     painter.line_segment([at - egui::vec2(10.0, 0.0), at + egui::vec2(10.0, 0.0)], Stroke::new(1.2, tk.accent));
@@ -590,9 +596,10 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     if !bodies.is_empty() && skipped == bodies.len() as u64 {
         rows.push(("", solidcraft_ui_text::tr_label("Open surface — no volume").to_string()));
     } else {
-        rows.push(("Mass", format!("{:.3} g", number(total, "mass_g"))));
+        rows.push(("Mass", crate::prefs::show_mass(app, number(total, "mass_g"))));
         if let Some(mass) = v["physical_override"]["mass"].as_f64() {
-            rows.push(("Mass override", format!("{mass:.3} kg")));
+            // The override is in kilograms; it shows as the Mass row does.
+            rows.push(("Mass override", crate::prefs::show_mass(app, mass * 1000.0)));
         }
         rows.push(("Volume", crate::prefs::show_mm(app, number(total, "volume_mm3"), 3)));
     }
@@ -818,6 +825,37 @@ mod tests {
     }
 
     #[test]
+    fn the_mass_follows_the_mass_unit_and_decimals() {
+        let defaults = crate::prefs::Prefs::default();
+        assert_eq!((defaults.mass_unit.as_str(), defaults.mass_decimals), ("kg", 2), "kilograms at 2 decimals by default");
+        let mut h = Harness::new();
+        let measured = |grams: f64| json!({"bodies": [], "total": {"mass_g": grams, "volume_mm3": 1.0, "area_mm2": 1.0}});
+        for (grams, unit, decimals, shown) in [
+            (9420.0, "kg", 2, "9.42 kg"),
+            (9420.0, "g", 1, "9420.0 g"),
+            (9420.0, "lb", 2, "20.77 lb"),
+            (1.29, "kg", 2, "0.0013 kg"),
+            // A saved unit that isn't a mass unit: kilograms, at the decimals chosen. Too many
+            // decimals: 8, as for a length.
+            (9420.0, "mm", 3, "9.420 kg"),
+            (9420.0, "kg", 40, "9.42000000 kg"),
+        ] {
+            (h.app.preferences.mass_unit, h.app.preferences.mass_decimals) = (unit.into(), decimals);
+            h.app.menu.props = Some(("Plate".into(), measured(grams)));
+            h.frames(2);
+            assert!(h.widget(shown).is_some(), "{grams} g in {unit} at {decimals} places reads {shown}");
+        }
+        // A component's mass override (kilograms) follows the same setting.
+        (h.app.preferences.mass_unit, h.app.preferences.mass_decimals) = ("g".into(), 1);
+        let mut overridden = measured(9420.0);
+        overridden["physical_override"] = json!({"mass": 2.5});
+        h.app.menu.props = Some(("Motor".into(), overridden));
+        h.frames(2);
+        assert!(h.widget("2500.0 g").is_some(), "the 2.5 kg override in grams");
+        assert_eq!(crate::prefs::show_mass(&h.app, f64::NAN), "—", "a mass that isn't a number");
+    }
+
+    #[test]
     fn active_form_refuses_the_properties_window_without_queuing_it() {
         let mut h = Harness::new();
         h.app.run("form.prototype.create", json!({"primitive":"box"})).unwrap();
@@ -939,6 +977,12 @@ mod tests {
         assert!((centre - Vec3::new(5.0, 10.0, 15.0)).len() < 1e-9, "{centre:?}");
         assert_eq!(axes, [Vec3::Z, Vec3::Y, Vec3::X * -1.0]);
         assert!((reach - 1400f64.sqrt() / 3.0).abs() < 1e-9, "{reach}");
+        // #24488: each axis is named as its row and drawn in none of the X, Y and Z colours.
+        assert_eq!(super::axis_label(2), "Principal axis 3");
+        let tk = solidcraft_theme::Tokens::view();
+        for colour in tk.principal_axes() {
+            assert!(!tk.axes().contains(&colour), "{colour:?} is an X, Y or Z colour");
+        }
         assert_eq!(super::window_title("Untitled", &v), "Properties", "the whole design's card has no file name in its title");
 
         // Copy matrix: the shown tensor, three tab-separated rows at full precision.
@@ -963,7 +1007,7 @@ mod tests {
         assert!((rows[0][0] - m * (400.0 + 900.0) / 12.0).abs() < 1e-6 * rows[0][0] && rows[0][1] == 0.0, "{text}");
 
         // #12218: a click on a value copies it as shown, and the status bar says so.
-        let mass = format!("{m:.3} g");
+        let mass = crate::prefs::show_mass(&h.app, m);
         // It reads as what it is and its value.
         let [x, y] = h.widget(&format!("Mass: {mass}")).expect("the mass cell");
         let (request, _reply) = crate::control::ControlRequest::new("ui.click", json!({"x": x, "y": y}));

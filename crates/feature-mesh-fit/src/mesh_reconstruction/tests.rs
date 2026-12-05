@@ -1374,3 +1374,51 @@ fn a_web_across_a_bore_between_two_others_keeps_its_facets() {
     let source = welded.volume();
     assert_volume(&mut k, &mut { result.body }, source, source * 1e-8);
 }
+
+/// A 10 mm cube whose top holds a thin diamond A B C D, split on its 6 mm diagonal A-C into two
+/// needles that share A-C, with B and D `h` off it on either side.
+fn cube_with_needle_diamond(h: f64) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let positions = vec![
+        Vec3::ZERO,
+        Vec3::new(10., 0., 0.),
+        Vec3::new(10., 10., 0.),
+        Vec3::new(0., 10., 0.),
+        Vec3::new(0., 0., 10.),
+        Vec3::new(10., 0., 10.),
+        Vec3::new(10., 10., 10.),
+        Vec3::new(0., 10., 10.),
+        Vec3::new(2., 5., 10.),
+        Vec3::new(4., 5. + h, 10.),
+        Vec3::new(8., 5., 10.),
+        Vec3::new(6., 5. - h, 10.),
+    ];
+    // Top facets face up; the others face away from the centre.
+    let oriented = |mut t: [u32; 3]| {
+        let [a, b, c] = t.map(|i| positions[i as usize]);
+        let normal = (b - a).cross(c - a);
+        let outward = if [a, b, c].iter().all(|p| p.z == 10.) { normal.z > 0. } else { normal.dot((a + b + c) / 3. - Vec3::new(5., 5., 5.)) > 0. };
+        if !outward {
+            t.swap(1, 2);
+        }
+        t
+    };
+    let (a, b, c, d) = (8, 9, 10, 11);
+    let sides = [[0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+    let top = [[4, a, 7], [4, 5, d], [4, d, a], [5, 6, c], [5, c, d], [7, a, b], [7, b, 6], [6, b, c], [a, b, c], [a, c, d]];
+    let triangles = sides.into_iter().chain(top).map(oriented).collect();
+    (positions, triangles)
+}
+
+/// Two needles that share their long side leave no kept triangle on that side to split, so they
+/// stay as they are; dropping both opened the top with four free edges (#26804). Thicker, they
+/// were never needles.
+#[test]
+fn two_needles_on_one_long_side_keep_the_mesh_closed() {
+    for h in [1e-7, 1e-6, 1e-3] {
+        let (positions, triangles) = cube_with_needle_diamond(h);
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap_or_else(|e| panic!("h {h}: {e}"));
+        assert_eq!(result.body.face_list().len(), 6, "h {h}");
+        assert_volume(&mut k, &mut { result.body }, 1000., 1e-7);
+    }
+}

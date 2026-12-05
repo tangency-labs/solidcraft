@@ -3,7 +3,7 @@
 //!
 //! Separate from `drawing.check` (completeness and staleness); makes no engine command changes.
 
-mod remeasure;
+pub(crate) mod remeasure;
 pub mod rules;
 pub mod scene;
 mod sufficiency;

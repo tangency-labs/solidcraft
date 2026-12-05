@@ -9,7 +9,7 @@ use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_color::AnalysisColors;
 use solidcraft_geom::Aabb3;
 use solidcraft_sketch::{CurveKind, Sketch};
-use solidcraft_viewport::{Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh};
+use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh};
 
 /// The grid's spacing and reach for a view, shared with the other apps that draw a grid.
 pub use solidcraft_viewport::grid::{grid_ext, grid_step};
@@ -17,6 +17,101 @@ pub use solidcraft_viewport::grid::{grid_ext, grid_step};
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
 use crate::{EngineError, Result, SectionPlane, Sel, Session};
+
+/// The automatic build plate for the visible model in one build direction.
+pub(crate) struct OverhangPlate {
+    world: std::sync::Weak<solidcraft_doc::ModelState>,
+    direction: Vec3,
+    hidden_bodies: Vec<String>,
+    hidden_occurrences: Vec<Vec<u64>>,
+    hidden_folders: Vec<String>,
+    opacity: Arc<solidcraft_doc::display_opacity::DisplayOpacity>,
+    active_sketch: Option<u64>,
+    model_revision: u64,
+    level: Option<f64>,
+}
+
+impl Session {
+    /// The requested surface shading with the current geometry it needs.
+    pub fn analysis_mode(&self) -> Option<AnalysisMode> {
+        let mode = self.analysis?.mode();
+        let AnalysisMode::Overhang { direction, angle, .. } = mode else { return Some(mode) };
+        Some(AnalysisMode::Overhang { direction, angle, plate_level: self.overhang_plate_level(direction) })
+    }
+
+    pub(crate) fn overhang_body_visible(&self, b: &solidcraft_doc::ModelBody) -> bool {
+        self.body_visible(&b.name) && self.display_opacity(&b.name) > 0.0 && (b.body.is_mesh() || b.body.face_count() > 0)
+    }
+
+    pub(crate) fn overhang_plate_level(&self, direction: Vec3) -> Option<f64> {
+        let world = self.world_state().ok()?;
+        let key = Arc::downgrade(&world);
+        let model_revision = self.model_revision();
+        let visibility = &self.visibility;
+        if let Ok(slot) = self.overhang_plate.lock()
+            && let Some(plate) = slot.as_ref()
+            && plate.world.ptr_eq(&key)
+            && plate.direction == direction
+            && plate.hidden_bodies == visibility.hidden_bodies
+            && plate.hidden_occurrences == visibility.hidden_occurrences
+            && plate.hidden_folders == visibility.hidden_folders
+            && Arc::ptr_eq(&plate.opacity, &visibility.opacity)
+            && plate.active_sketch == self.active_sketch
+            && plate.model_revision == model_revision
+        {
+            return plate.level;
+        }
+
+        let visible = world.bodies.iter().filter(|b| self.overhang_body_visible(b)).map(|b| &b.body);
+        let level = overhang_plate_for_bodies(visible, direction);
+        if let Ok(mut slot) = self.overhang_plate.lock() {
+            *slot = Some(OverhangPlate {
+                world: key,
+                direction,
+                hidden_bodies: visibility.hidden_bodies.clone(),
+                hidden_occurrences: visibility.hidden_occurrences.clone(),
+                hidden_folders: visibility.hidden_folders.clone(),
+                opacity: visibility.opacity.clone(),
+                active_sketch: self.active_sketch,
+                model_revision,
+                level,
+            });
+        }
+        level
+    }
+}
+
+/// The lowest point of the supplied bodies along a unit build direction.
+pub(crate) fn overhang_plate_for_bodies<'a>(bodies: impl Iterator<Item = &'a solidcraft_kernel::Body>, direction: Vec3) -> Option<f64> {
+    let axis = (direction.x, direction.y, direction.z);
+    let onto_z = match axis {
+        (1.0 | -1.0, 0.0, 0.0) | (0.0, 1.0 | -1.0, 0.0) | (0.0, 0.0, 1.0 | -1.0) => None,
+        _ => {
+            // Use the tight box in the build frame: projecting the corners of the world
+            // box would place the plate too low for a curved body or an oblique direction.
+            let Plane { x, y, .. } = Plane::from_normal(Vec3::ZERO, direction)?;
+            Some([[x.x, y.x, direction.x, 0.0], [x.y, y.y, direction.y, 0.0], [x.z, y.z, direction.z, 0.0], [0.0, 0.0, 0.0, 1.0]])
+        }
+    };
+    let mut level = f64::INFINITY;
+    for body in bodies {
+        let low = if let Some(onto_z) = onto_z {
+            solidcraft_kernel::transform_matrix(body, onto_z).ok()?.exact_bounds().ok()?.min.z
+        } else {
+            let bounds = body.exact_bounds().ok()?;
+            match axis {
+                (1.0, 0.0, 0.0) => bounds.min.x,
+                (-1.0, 0.0, 0.0) => -bounds.max.x,
+                (0.0, 1.0, 0.0) => bounds.min.y,
+                (0.0, -1.0, 0.0) => -bounds.max.y,
+                (0.0, 0.0, -1.0) => -bounds.max.z,
+                _ => bounds.min.z,
+            }
+        };
+        level = level.min(low);
+    }
+    level.is_finite().then_some(level)
+}
 
 /// Colours (shared with the GPU viewport).
 pub mod colors {
@@ -744,18 +839,41 @@ pub fn sketch_lines_with_sampler(
     determined: &[bool],
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
-    sketch_lines_in(sk, plane, active, determined, sampler, &Palette::DEFAULT)
+    sketch_lines_in(sk, plane, active, determined, None, sampler, &Palette::DEFAULT)
 }
 
-/// [`sketch_lines_with_sampler`] in the colours of `p`.
+/// [`sketch_lines_with_sampler`] for a sketch given a colour of its own (#18115), `own`, which
+/// the caller reads from the design ([`solidcraft_doc::Document::sketch_color`]): the model's
+/// solved copy may still hold an older one, as a colour rebuilds nothing.
+pub fn sketch_lines_in_own_color(
+    sk: &Sketch,
+    plane: &Plane,
+    active: bool,
+    determined: &[bool],
+    own: Option<[u8; 3]>,
+    sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
+) -> Vec<(Vec<Vec3>, Rgb, bool)> {
+    sketch_lines_in(sk, plane, active, determined, own, sampler, &Palette::DEFAULT)
+}
+
+/// [`sketch_lines_with_sampler`] in the colours of `p`. A sketch's own colour `own` (#18115)
+/// takes the place of the finished-sketch colour while the sketch is not being edited: its
+/// ordinary curves and drawn 3D curves. Projected, lost, locked, construction and centreline
+/// curves keep the palette's colours, and an edited sketch keeps its state colours, which tell
+/// what is still free.
 fn sketch_lines_in(
     sk: &Sketch,
     plane: &Plane,
     active: bool,
     determined: &[bool],
+    own: Option<[u8; 3]>,
     mut sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
+    let done = match own {
+        Some([r, g, b]) if !active => Rgb(r, g, b),
+        _ => p.sketch_done,
+    };
     let mut out = Vec::new();
     let in_group: std::collections::HashSet<&str> =
         sk.groups.iter().flat_map(|b| b.curves.iter().chain(std::iter::once(&b.axis))).map(String::as_str).collect();
@@ -783,7 +901,7 @@ fn sketch_lines_in(
         } else if c.construction {
             if active && determined.get(i).copied().unwrap_or(false) { p.sketch_fixed } else { p.sketch_construction }
         } else if !active {
-            p.sketch_done
+            done
         } else if determined_now {
             p.sketch_fixed
         } else {
@@ -809,7 +927,7 @@ fn sketch_lines_in(
         } else if active {
             p.sketch
         } else {
-            p.sketch_done
+            done
         };
         out.push((w.pts.clone(), col, false));
     }
@@ -893,7 +1011,14 @@ pub struct SketchPointVisibility<'a> {
 
 impl<'a> SketchPointVisibility<'a> {
     pub fn new(sk: &'a Sketch) -> Self {
-        let outputs: std::collections::HashSet<&str> = sk.freeform_offsets.iter().map(|o| o.output.as_str()).collect();
+        // A trimmed or chain offset's curves too (#4590 on the tracker): their control points
+        // are the offset's, not the user's, and showed as hundreds of dots along a fillet's rim.
+        let outputs: std::collections::HashSet<&str> = sk
+            .freeform_offsets
+            .iter()
+            .map(|o| o.output.as_str())
+            .chain(sk.freeform_chain_offsets.iter().flat_map(|o| o.outputs.iter().map(String::as_str)))
+            .collect();
         // A repeated link ID names its first link, as Sketch::link does.
         let mut seen = std::collections::HashSet::new();
         let text: std::collections::HashSet<&str> = sk
@@ -1095,7 +1220,7 @@ fn build_scene(
         cap: Some(p.cap),
         plain_cap: !s.section_hatch,
         part_hatch: Some([p.cap, p.hatch[0], p.hatch[1]]),
-        analysis: s.analysis.map(|a| SceneAnalysis { mode: a.mode(), colors: p.analysis }),
+        analysis: s.analysis_mode().map(|mode| SceneAnalysis { mode, colors: p.analysis }),
         ..Default::default()
     };
     let b = bounds(s)?;
@@ -1260,7 +1385,11 @@ fn build_scene(
             shown,
             closed: body.is_closed(),
             hatch: Default::default(),
-            values: None,
+            // A Thickness analysis's values, measured at this mesh's positions.
+            values: matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
+                .then(|| s.thickness_map(body))
+                .filter(|m| m.skipped.is_none() && Arc::ptr_eq(&m.mesh, &mesh))
+                .map(|m| m.values.clone()),
             motion_slot,
         });
         let at = sc.meshes.len() - 1;
@@ -1318,7 +1447,8 @@ fn build_scene(
         if tracked_ok && s.doc.feature(ss.feature).is_some_and(|f| f.component != 0) {
             tracked_ok = false;
         }
-        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, &mut sampler, p) {
+        let own = s.doc.sketch_color(ss.feature);
+        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &mut sampler, p) {
             sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active, motion_slot: 0 });
         }
         for wire in &ss.sketch.wires {
@@ -2017,6 +2147,16 @@ mod tests {
         s.analysis = Some(crate::SurfaceAnalysis::Curvature { radius: 5.0 });
         let a = scene(&s, &cam).unwrap().analysis.unwrap();
         assert_eq!((a.mode, a.colors), (solidcraft_viewport::AnalysisMode::Curvature { radius: 5.0 }, Palette::DEFAULT.analysis));
+        assert!(scene(&s, &cam).unwrap().meshes.iter().all(|m| m.values.is_none()));
+        // A Thickness analysis gives each body the thicknesses measured at its mesh's positions,
+        // negated, which the picture colours by.
+        s.execute("inspect.thickness", &json!({"min": 25})).unwrap();
+        let sc = scene(&s, &cam).unwrap();
+        assert_eq!(sc.analysis.unwrap().mode, solidcraft_viewport::AnalysisMode::Values { low: -50.0, high: -25.0 });
+        let m = &sc.meshes[0];
+        let values = m.values.as_ref().expect("thickness values");
+        assert_eq!(values.len(), m.mesh.positions.len());
+        assert!(values.iter().all(|v| [-20.0, -30.0, -40.0].iter().any(|t| (v - t).abs() < 1e-4)), "{values:?}");
     }
 
     /// The CPU rasterizer (the last tier of headless pictures, `SOLIDCRAFT_GPU=cpu` or no adapter

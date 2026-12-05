@@ -1,6 +1,6 @@
 //! Adapt the exact dimension re-measure pass to the shared drawing checker.
 
-mod measure;
+pub(crate) mod measure;
 
 #[cfg(test)]
 mod tests;
