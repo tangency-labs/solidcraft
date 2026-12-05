@@ -1179,7 +1179,8 @@ fn balloons_on_the_assembly_sheet_read_their_holders_row() {
 
 /// On the W23 assembly sheet, a balloon on a block inside the hidden second holder is refused.
 /// The refusal keeps the drawing unchanged. A visible holder still accepts a balloon,
-/// and the hidden holder accepts one once its view shows it again.
+/// and the hidden holder accepts one once its view shows it again. Hiding that holder later keeps
+/// the existing balloon on its occurrence and reports a warning until undo.
 #[test]
 fn the_assembly_sheet_refuses_a_balloon_on_its_hidden_second_holder() {
     let (mut s, [_, _, first, second, block]) = assembly_sheet();
@@ -1222,4 +1223,22 @@ fn the_assembly_sheet_refuses_a_balloon_on_its_hidden_second_holder() {
     assert_eq!(second_balloon["status"], "ok", "{second_balloon}");
     assert_eq!(second_balloon["occurrence"], json!([second, block]), "{second_balloon}");
     assert_ne!(first_balloon["balloon"], second_balloon["balloon"], "different holders keep distinct balloon ids");
+
+    let id = second_balloon["balloon"].clone();
+    let before_hide = run(&mut s, INSPECT, json!({"balloon": id}));
+    assert!(before_hide["warnings"].is_null(), "{before_hide}");
+    run(&mut s, "drawing.view.edit", json!({"view": top, "set": {"hide": [[second]]}}));
+    let warned = run(&mut s, INSPECT, json!({"balloon": id}));
+    assert_eq!(warned["balloon"], id, "{warned}");
+    assert_eq!(warned["occurrence"], json!([second, block]), "{warned}");
+    assert_eq!(warned["record"], before_hide["record"], "the balloon is not rewritten");
+    assert_eq!(warned["status"], "ok", "{warned}");
+    let reason = format!("view {view} doesn't draw this part now: its hide leaves out occurrence path [{second}]");
+    assert_eq!(warned["warnings"], json!([reason]), "{warned}");
+    assert_eq!(s.drawing("test").unwrap().balloons.len(), 2);
+    run(&mut s, "edit.undo", json!({}));
+    let restored = run(&mut s, INSPECT, json!({"balloon": id}));
+    assert_eq!(restored["record"], before_hide["record"]);
+    assert_eq!(restored["occurrence"], json!([second, block]));
+    assert!(restored["warnings"].is_null(), "{restored}");
 }

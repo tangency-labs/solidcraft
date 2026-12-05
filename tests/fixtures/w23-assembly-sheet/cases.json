@@ -3,6 +3,7 @@
  "purpose": "Recipes 3 to 6 of #11773: what the assembly sheet must show with its parts list, balloon item numbers and revision table. A written contract, checked by validate.py; no command here is run. The engine part of each recipe runs as the native tests named in `native`; the recipes themselves stay NOT RUN until what they show is drawn on paper.",
  "issue": "https://github.com/tangency-labs/solidcraft/issues/11773",
  "assembly": "assembly.json",
+ "recipe_bindings": "Run assembly.json in a fresh session for each recipe; keep the occurrence from every named assembly step. A recipe step with as and capture binds that name to the named field in its reply. Before a command, replace each {ref: name} object with the captured value, preserving its JSON type. An export as name labels its output file. A from step expands the named recipe through the unique do or as selector until (inclusive), optionally starting after the unique after selector (exclusive); end means its last step. Reused steps keep their bindings and checks.",
  "no_runtime_pass_claimed": true,
  "ui_workflow_policy": {
   "model_commands_while_drawing_open": "allowed since #19179; the four existing recipes retain their closed-drawing sequence",
@@ -64,15 +65,15 @@
    "native": ["the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model"],
    "steps": [
     {"do": "assembly.bom.renumber", "params": {"levels": "top"}, "drawing": "closed"},
-    {"do": "drawing.create", "drawing": "open"},
-    {"do": "drawing.view.base", "params": {"sheet": "Sheet 1", "view": "top", "scale": "1:2", "position_mm": [150, 150]}, "drawing": "open"},
-    {"do": "drawing.table.add", "params": {"sheet": "Sheet 1", "kind": "parts_list", "set": {"list": {"levels": "top"}, "place": {"at": [330, 250]}, "columns": [{"name": "item", "heading": "ITEM", "content": [{"field": {"source": "row", "key": "item", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "centre"}, {"name": "quantity", "heading": "QTY", "content": [{"field": {"source": "row", "key": "quantity", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "centre"}, {"name": "part_number", "heading": "PART NO.", "content": [{"field": {"source": "row", "key": "part_number", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "left"}, {"name": "name", "heading": "NAME", "content": [{"field": {"source": "row", "key": "name", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "left"}, {"name": "description", "heading": "DESCRIPTION", "content": [{"field": {"source": "row", "key": "description", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "left"}, {"name": "material", "heading": "MATERIAL", "content": [{"field": {"source": "row", "key": "material", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "left"}, {"name": "mass", "heading": "MASS", "content": [{"field": {"source": "row", "key": "mass", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "right"}, {"name": "ballooned", "heading": "BALLOONED", "content": [{"field": {"source": "row", "key": "ballooned", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "centre", "printed": false}]}}, "drawing": "open", "check": "rows"},
+    {"do": "drawing.create", "drawing": "open", "as": "drawing", "capture": "id"},
+    {"do": "drawing.view.base", "params": {"sheet": "Sheet 1", "view": "top", "scale": "1:2", "position_mm": [150, 150]}, "drawing": "open", "as": "top_view", "capture": "view"},
+    {"do": "drawing.table.add", "params": {"sheet": "Sheet 1", "kind": "parts_list", "set": {"list": {"levels": "top"}, "place": {"at": [330, 250]}, "columns": [{"name": "item", "heading": "ITEM", "content": [{"field": {"source": "row", "key": "item", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "centre"},{"name": "quantity", "heading": "QTY", "content": [{"field": {"source": "row", "key": "quantity", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "centre"},{"name": "part_number", "heading": "PART NO.", "content": [{"field": {"source": "row", "key": "part_number", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "left"},{"name": "name", "heading": "NAME", "content": [{"field": {"source": "row", "key": "name", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "left"},{"name": "description", "heading": "DESCRIPTION", "content": [{"field": {"source": "row", "key": "description", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "left"},{"name": "material", "heading": "MATERIAL", "content": [{"field": {"source": "row", "key": "material", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "left"},{"name": "mass", "heading": "MASS", "content": [{"field": {"source": "row", "key": "mass", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "right"},{"name": "ballooned", "heading": "BALLOONED", "content": [{"field": {"source": "row", "key": "ballooned", "format": {"decimals": null, "unit": null}}}], "width_mm": null, "align": "centre", "printed": false}]}}, "drawing": "open", "check": "rows", "as": "parts_list", "capture": "table"},
     {"do": "drawing.close"},
-    {"do": "selection.delete", "params": {"occurrences": ["second_holder"]}, "drawing": "closed"},
-    {"do": "drawing.open", "check": "rows_after_delete"},
+    {"do": "selection.delete", "params": {"occurrences": [{"ref": "second_holder"}]}, "drawing": "closed"},
+    {"do": "drawing.open", "check": "rows_after_delete", "params": {"drawing": {"ref": "drawing"}}},
     {"do": "drawing.close"},
     {"do": "edit.undo", "drawing": "closed"},
-    {"do": "drawing.open", "check": "rows"}
+    {"do": "drawing.open", "check": "rows", "params": {"drawing": {"ref": "drawing"}}}
    ],
    "expect": {
     "columns": "the default columns plus a printed PART NO. column; these recipes check item, part number, description and quantity",
@@ -99,17 +100,17 @@
    "confirmed": "https://github.com/tangency-labs/solidcraft/pull/11881#issuecomment-6626379382",
    "steps": [
     {"from": "W23-AS-03", "until": "drawing.table.add"},
-    {"do": "drawing.balloon.add", "params": {"edge": {"point": [50, 10, 40], "path": ["first_holder", "block"]}, "at": [0, 60]}, "drawing": "open", "as": "first_balloon"},
-    {"do": "drawing.balloon.add", "params": {"edge": {"point": [50, 50, 40], "path": ["second_holder", "block"]}, "at": [40, 60]}, "drawing": "open", "as": "second_balloon", "check": "both_ok"},
+    {"do": "drawing.balloon.add", "params": {"edge": {"point": [50, 10, 40], "path": [{"ref": "first_holder"},{"ref": "block"}]}, "at": [0, 60], "view": {"ref": "top_view"}, "parts_list": {"ref": "parts_list"}}, "drawing": "open", "as": "first_balloon", "capture": "balloon"},
+    {"do": "drawing.balloon.add", "params": {"edge": {"point": [50, 50, 40], "path": [{"ref": "second_holder"},{"ref": "block"}]}, "at": [40, 60], "view": {"ref": "top_view"}, "parts_list": {"ref": "parts_list"}}, "drawing": "open", "as": "second_balloon", "check": "both_ok", "capture": "balloon"},
     {"do": "drawing.close"},
-    {"do": "selection.delete", "params": {"occurrences": ["second_holder"]}, "drawing": "closed"},
-    {"do": "drawing.open", "check": "second_lost"},
+    {"do": "selection.delete", "params": {"occurrences": [{"ref": "second_holder"}]}, "drawing": "closed"},
+    {"do": "drawing.open", "check": "second_lost", "params": {"drawing": {"ref": "drawing"}}},
     {"do": "drawing.close"},
     {"do": "edit.undo", "drawing": "closed"},
-    {"do": "drawing.open", "check": "both_ok"},
+    {"do": "drawing.open", "check": "both_ok", "params": {"drawing": {"ref": "drawing"}}},
     {"do": "drawing.close"},
     {"do": "component.metadata.set", "params": {"component": "Holder", "bom_type": "phantom"}, "drawing": "closed"},
-    {"do": "drawing.open", "check": "holder_phantom"}
+    {"do": "drawing.open", "check": "holder_phantom", "params": {"drawing": {"ref": "drawing"}}}
    ],
    "expect": {
     "both_ok": {
@@ -135,19 +136,19 @@
    "waits_for": ["Full on-sheet acceptance recipe not yet executed; verify the rendered output against the written expectations."],
    "native": ["the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model", "balloons_on_the_assembly_sheet_follow_the_model_and_its_revision_rows_stay"],
    "steps": [
-    {"do": "drawing.create", "drawing": "open"},
-    {"do": "drawing.table.add", "params": {"sheet": "Sheet 1", "kind": "revision"}, "drawing": "open"},
-    {"do": "drawing.revision.add", "params": {"set": {"description": "First issue", "designer": "BS", "date": "2026-11-03"}}, "drawing": "open"},
-    {"do": "drawing.revision.add", "params": {"set": {"description": "Withdrawn", "designer": "BS", "date": "2026-11-04"}}, "drawing": "open"},
-    {"do": "drawing.revision.add", "params": {"set": {"description": "Holder moved", "designer": "BS", "date": "2026-11-05"}}, "drawing": "open", "check": "three_rows"},
-    {"do": "drawing.revision.delete", "params": {"row": "revision 2"}, "drawing": "open", "check": "after_delete"},
-    {"do": "drawing.revision.tag.add", "params": {"row": "revision 3", "sheet": "Sheet 1", "at": [200, 120]}, "drawing": "open"},
+    {"do": "drawing.create", "drawing": "open", "as": "drawing", "capture": "id"},
+    {"do": "drawing.table.add", "params": {"sheet": "Sheet 1", "kind": "revision"}, "drawing": "open", "as": "revision_table", "capture": "table"},
+    {"do": "drawing.revision.add", "params": {"set": {"description": "First issue", "designer": "BS", "date": "2026-11-03"}}, "drawing": "open", "as": "revision_1", "capture": "row"},
+    {"do": "drawing.revision.add", "params": {"set": {"description": "Withdrawn", "designer": "BS", "date": "2026-11-04"}}, "drawing": "open", "as": "revision_2", "capture": "row"},
+    {"do": "drawing.revision.add", "params": {"set": {"description": "Holder moved", "designer": "BS", "date": "2026-11-05"}}, "drawing": "open", "check": "three_rows", "as": "revision_3", "capture": "row"},
+    {"do": "drawing.revision.delete", "params": {"row": {"ref": "revision_2"}}, "drawing": "open"},
+    {"do": "drawing.revision.tag.add", "params": {"row": {"ref": "revision_3"}, "sheet": "Sheet 1", "at": [200, 120]}, "drawing": "open", "as": "revision_tag", "capture": "tag", "check": "after_delete"},
     {"do": "drawing.close"},
-    {"do": "occurrence.move", "params": {"occurrence": "second_holder", "space": "world", "translate": [0, 30, 0]}, "drawing": "closed"},
-    {"do": "drawing.open", "check": "after_delete"},
+    {"do": "occurrence.move", "params": {"occurrence": {"ref": "second_holder"}, "space": "world", "translate": [0, 30, 0]}, "drawing": "closed"},
+    {"do": "drawing.open", "check": "after_delete", "params": {"drawing": {"ref": "drawing"}}},
     {"do": "file.save", "params": {"path": "assembly.solidcraft"}},
     {"do": "doc.open", "params": {"path": "assembly.solidcraft"}},
-    {"do": "drawing.open", "check": "after_delete"}
+    {"do": "drawing.open", "check": "after_delete", "params": {"drawing": {"ref": "drawing"}}}
    ],
    "expect": {
     "three_rows": {"revisions": ["1", "2", "3"], "next": "4"},
@@ -162,12 +163,13 @@
    "waits_for": ["Full on-sheet acceptance recipe not yet executed; verify the rendered output against the written expectations."],
    "native": ["the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model"],
    "steps": [
-    {"from": "W23-AS-05", "until": "end", "with": ["W23-AS-03's parts list", "W23-AS-04's balloons"]},
-    {"do": "drawing.export", "params": {"sheet": "Sheet 1", "format": "svg"}, "as": "before"},
+    {"from": "W23-AS-04", "until": "second_balloon"},
+    {"from": "W23-AS-05", "after": "drawing.create", "until": "end"},
+    {"do": "drawing.export", "params": {"sheet": "Sheet 1", "format": "svg", "path": "before.svg", "stamp": false}, "as": "before"},
     {"do": "file.save", "params": {"path": "assembly.solidcraft"}},
     {"do": "doc.open", "params": {"path": "assembly.solidcraft"}},
-    {"do": "drawing.open"},
-    {"do": "drawing.export", "params": {"sheet": "Sheet 1", "format": "svg"}, "as": "after", "check": "same_export"}
+    {"do": "drawing.open", "params": {"drawing": {"ref": "drawing"}}},
+    {"do": "drawing.export", "params": {"sheet": "Sheet 1", "format": "svg", "path": "after.svg", "stamp": false}, "as": "after", "check": "same_export"}
    ],
    "expect": {
     "same_export": {"bytes_equal": ["before", "after"], "formats_now": ["svg"], "formats_later": ["dxf", "pdf"], "png": "available, but not part of this recipe; DXF and PDF are also available but not checked here"},

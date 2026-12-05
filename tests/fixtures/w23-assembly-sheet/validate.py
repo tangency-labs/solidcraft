@@ -118,6 +118,120 @@ class Assembly:
         return dict(counts)
 
 
+def ref(name):
+    """A written recipe reference; substitute the captured value before executing a command."""
+    return {"ref": name}
+
+
+def expand_recipe(recipe, recipes, stack=()):
+    """Expand explicit slices; retain the owner of each inherited check."""
+    require(recipe["id"] not in stack, "cyclic recipe reference")
+    stack = (*stack, recipe["id"])
+    expanded = []
+    for step in recipe["steps"]:
+        if "from" not in step:
+            expanded.append((recipe["id"], step))
+            continue
+        require(set(step) <= {"from", "after", "until"}, "unknown recipe slice field")
+        require(step["from"] in recipes, "unknown recipe source")
+        source = expand_recipe(recipes[step["from"]], recipes, stack)
+
+        def locate(selector):
+            found = [i for i, (_, s) in enumerate(source) if selector in (s.get("do"), s.get("as"))]
+            require(len(found) == 1, f"recipe selector {selector}: must identify exactly one step")
+            return found[0]
+
+        start = locate(step["after"]) + 1 if "after" in step else 0
+        stop = len(source) if step["until"] == "end" else locate(step["until"]) + 1
+        require(start < stop, "empty or reversed recipe slice")
+        expanded.extend(source[start:stop])
+    return expanded
+
+
+def check_bindings(cases, occurrence_names):
+    recipes = {c["id"]: c for c in cases}
+    require(cases[1]["steps"][0] == {"from": IDS[0], "until": "drawing.table.add"},
+            "W23-AS-04: start with AS-03's parts list")
+    require(cases[3]["steps"][:2] == [
+        {"from": IDS[1], "until": "second_balloon"},
+        {"from": IDS[2], "after": "drawing.create", "until": "end"},
+    ], "W23-AS-06: one drawing with parts list, two balloons and revision steps; no phantom edit")
+    captures = {
+        "drawing.create": ("drawing", "id"),
+        "drawing.view.base": ("top_view", "view"),
+        "drawing.table.add": (None, "table"),
+        "drawing.balloon.add": (None, "balloon"),
+        "drawing.revision.add": (None, "row"),
+        "drawing.revision.tag.add": ("revision_tag", "tag"),
+    }
+
+    def check_refs(value, bound):
+        if isinstance(value, dict):
+            if "ref" in value:
+                require(set(value) == {"ref"} and value["ref"] in bound, f"unbound reference: {value}")
+            else:
+                for v in value.values():
+                    check_refs(v, bound)
+        elif isinstance(value, list):
+            for v in value:
+                check_refs(v, bound)
+
+    for case in cases:
+        expanded = expand_recipe(case, recipes)
+        bound = set(occurrence_names)
+        state = "closed"
+        for owner, step in expanded:
+            command = step["do"]
+            params = step.get("params", {})
+            check_refs(params, bound)
+            if command in MODEL_COMMANDS:
+                require(state == "closed", f"{case['id']}: {command} with the drawing open")
+            if command == "drawing.create":
+                require(state == "closed", f"{case['id']}: a second drawing would replace the open one")
+                state = "open"
+            elif command == "drawing.open":
+                require(params == {"drawing": ref("drawing")}, f"{case['id']}: reopen the captured drawing ID")
+                state = "open"
+            elif command in ("drawing.close", "doc.open"):
+                state = "closed"
+            if "drawing" in step:
+                require(step["drawing"] == state, f"{case['id']}: {command} says the drawing is {step['drawing']}")
+            if "check" in step:
+                require(state == "open" or command == "drawing.export", f"{case['id']}: a check with the drawing closed")
+                require(step["check"] in recipes[owner]["expect"], f"{owner}: no expected values for {step['check']}")
+            if command in captures:
+                name, field = captures[command]
+                require(step.get("capture") == field and isinstance(step.get("as"), str),
+                        f"{case['id']}: {command} must capture its reply's {field}")
+                alias = step["as"]
+                if name is not None:
+                    require(alias == name, f"{case['id']}: {command} binds {name}")
+                if command == "drawing.table.add":
+                    require(alias == ("parts_list" if params["kind"] == "parts_list" else "revision_table"),
+                            f"{case['id']}: table ID binding")
+                require(alias not in bound, f"{case['id']}: duplicate binding {alias}")
+                bound.add(alias)
+            elif "capture" in step:
+                require(False, f"{case['id']}: unexpected capture on {command}")
+            if command == "drawing.balloon.add":
+                require(params.get("view") == ref("top_view") and params.get("parts_list") == ref("parts_list"),
+                        f"{case['id']}: balloon names the captured view and parts list")
+                through = {"first_balloon": "first_holder", "second_balloon": "second_holder"}.get(step["as"])
+                require(through is not None and params["edge"]["path"] == [ref(through), ref("block")],
+                        f"{case['id']}: balloon path binds its own holder and block")
+            if command == "selection.delete":
+                require(params == {"occurrences": [ref("second_holder")]}, f"{case['id']}: delete the second holder")
+            if command == "occurrence.move":
+                require(params == {"occurrence": ref("second_holder"), "space": "world", "translate": [0, 30, 0]},
+                        f"{case['id']}: move the second holder")
+        if case["id"] == IDS[3]:
+            commands = [s["do"] for _, s in expanded]
+            require(commands.count("drawing.create") == 1 and commands.count("drawing.balloon.add") == 2,
+                    "W23-AS-06: both balloons and revisions on one drawing")
+            require("component.metadata.set" not in commands and "selection.delete" not in commands,
+                    "W23-AS-06: neither holder is deleted or made phantom")
+
+
 def main():
     data = read("cases.json")
     asm = Assembly(read(data["assembly"]))
@@ -146,26 +260,15 @@ def main():
         for word in re.findall(r'"(first_holder|second_holder|block|plate|screw)"', json.dumps(case)):
             require(word in names, f"{case['id']}: {word} is not named in the script")
 
-    # The four legacy recipes edit the model with the drawing closed; the separate native test covers open drawings.
-    for case in cases:
-        state = "closed"
-        for step in case["steps"]:
-            command = step.get("do")
-            if command in MODEL_COMMANDS:
-                require(state == "closed", f"{case['id']}: {command} with the drawing open")
-            if "from" in step or command in ("drawing.create", "drawing.open"):
-                # A recipe continued from another starts where that one left the drawing: open.
-                state = "open"
-            elif command in ("drawing.close", "doc.open"):
-                state = "closed"
-            if "drawing" in step:
-                require(step["drawing"] == state, f"{case['id']}: {command or step.get('pending')} says the drawing is {step['drawing']}")
-            if "check" in step:
-                require(state == "open" or command == "drawing.export", f"{case['id']}: a check with the drawing closed")
-                require(step["check"] in case["expect"], f"{case['id']}: no expected values for {step['check']}")
+    # Resolve each written slice and ensure all IDs are captured before use.
+    check_bindings(cases, names)
 
     # W23-AS-03: the rows are the first level, numbered 1, 2, 3 in part-number order, with the
     # script's descriptions; the delete changes only the holder's quantity.
+    for case in cases[:2]:
+        deleted = [s for s in case["steps"] if s.get("do") == "selection.delete"]
+        require(len(deleted) == 1 and deleted[0]["params"] == {"occurrences": [ref("second_holder")]},
+                f"{case['id']}: exactly the second holder is deleted")
     rows = cases[0]["expect"]
     for key, counts in (("rows", asm.first_level()), ("rows_after_delete", asm.first_level(second))):
         listed = rows[key]
@@ -186,10 +289,14 @@ def main():
         for name, through in (("first_balloon", "first_holder"), ("second_balloon", "second_holder")):
             b = balloons[check][name]
             require(b["occurrence"] == [through, "block"], f"W23-AS-04 {check}: {name} through its own holder")
-            if b["status"] == "ok":
+            expected_status = "lost" if check == "second_lost" and name == "second_balloon" else "ok"
+            require(b["status"] == expected_status, f"W23-AS-04 {check}: {name} must be {expected_status}")
+            if expected_status == "ok":
                 require(b["row"] == row, f"W23-AS-04 {check}: {name} reads {row}'s row")
-                require(b.get("item", holder_item if row == holder else None) == (holder_item if row == holder else None),
-                        f"W23-AS-04 {check}: {name}'s item is its row's number")
+                if row == holder:
+                    require(b.get("item") == holder_item, f"W23-AS-04 {check}: {name}'s explicit item is its row's number")
+                else:
+                    require("item" not in b, f"W23-AS-04 {check}: the phantom item is not frozen by this recipe")
     lost = balloons["second_lost"]["second_balloon"]
     require(lost["status"] == "lost" and lost["row"] == "not found", "W23-AS-04: lost, its row not found")
     require(lost["moved_to_first_holder"] is False and lost["removed"] is False, "W23-AS-04: never moved or removed")
@@ -202,11 +309,20 @@ def main():
     rev = cases[2]["expect"]
     made = [s for s in cases[2]["steps"] if s.get("do") == "drawing.revision.add"]
     require(rev["three_rows"]["revisions"] == [str(i) for i in range(1, len(made) + 1)], "W23-AS-05: numbered 1, 2, 3")
-    left = [r for r in rev["three_rows"]["revisions"] if r != "2"]
+    require(len(made) == 3 and [s["as"] for s in made] == ["revision_1", "revision_2", "revision_3"],
+            "W23-AS-05: capture each of three revision row IDs")
+    added = {s["as"]: number for s, number in zip(made, rev["three_rows"]["revisions"])}
+    deleted = [s for s in cases[2]["steps"] if s.get("do") == "drawing.revision.delete"]
+    require(len(deleted) == 1 and deleted[0]["params"] == {"row": ref("revision_2")},
+            "W23-AS-05: delete the captured second row exactly once")
+    removed = added[deleted[0]["params"]["row"]["ref"]]
+    require(removed == "2", "W23-AS-05: the second row is removed")
+    left = [r for r in rev["three_rows"]["revisions"] if r != removed]
     require(rev["after_delete"]["revisions"] == left and rev["after_delete"]["next"] == str(len(made) + 1), "W23-AS-05: 1 and 3, next 4")
     require(all(t["revision"] in left for t in rev["after_delete"]["tags"]), "W23-AS-05: a tag names a revision that is there")
     tagged = [s["params"] for s in cases[2]["steps"] if s.get("do") == "drawing.revision.tag.add"]
-    require([(p["row"], p["at"]) for p in tagged] == [(f"revision {t['revision']}", t["at_mm"]) for t in rev["after_delete"]["tags"]],
+    require(all(p["row"] == ref("revision_3") for p in tagged), "W23-AS-05: tag the captured third row")
+    require([(added[p["row"]["ref"]], p["at"]) for p in tagged] == [(t["revision"], t["at_mm"]) for t in rev["after_delete"]["tags"]],
             "W23-AS-05: each tag is added where the recipe expects it")
     require(cases[2]["expect"]["drawing_record_unchanged_by_the_model_edit"] is True, "W23-AS-05: unchanged by the model")
 

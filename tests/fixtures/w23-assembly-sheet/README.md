@@ -50,7 +50,9 @@ In `crates/engine/src/cmd/drawing_balloon_tests.rs`:
   BL-200's row.
 
 - `the_assembly_sheet_refuses_a_balloon_on_its_hidden_second_holder`: refuses a hidden holder,
-  preserves the drawing and accepts distinct balloons when both holders are visible.
+  preserves the drawing and accepts distinct balloons when both holders are visible. A balloon
+  already placed before its holder is hidden keeps its ID and occurrence, and inspection warns
+  until the hide is undone.
 
 In `crates/engine/src/cmd/drawing_table_tests.rs`:
 
@@ -74,7 +76,18 @@ In `crates/engine/src/cmd/drawing_table_tests.rs`:
 `cases.json` holds recipes 3 to 6 of #11773 as the full checks on the sheet. Every model edit in
 them is made with the drawing closed, then the drawing is opened again. The commands they use are
 on `main` now, and each recipe names the native tests that cover its engine part. The sheet
-rendering and export features are available, but the complete on-sheet recipes have not been run.
+rendering and export features are available, but the complete interactive on-sheet recipes have not been run.
+
+Start each recipe with a fresh run of `assembly.json`. Record the numeric `occurrence` from each
+named assembly step. In a recipe, `as` with `capture` records the named reply field (for example,
+`drawing.create` returns `id`, `drawing.view.base` returns `view`, and `drawing.revision.add`
+returns `row`). Replace each `{"ref": "name"}` in command parameters with that captured value,
+keeping numbers as numbers and encoded IDs as strings. These are instructions for resolving the
+written contract, not literal engine parameters. `from` reuses a recipe through its `until`
+command or named step (inclusive); `after` skips through that step, and `end` means the last
+step. AS-06 runs AS-04 only through its second balloon (including AS-03's table setup), then
+AS-05 after its drawing creation. This keeps both normal holders and all annotations on one
+sheet. Save/export paths are relative to the test's working directory; the export `as` labels its file.
 
 - **W23-AS-03, the parts list on the sheet** (on-sheet acceptance pending): the first
   level numbered 1, 2, 3 with the script's descriptions; the second holder deleted, HL-300 reads 1
@@ -92,7 +105,7 @@ rendering and export features are available, but the complete on-sheet recipes h
 `validate.py` checks the recipes without running SolidCraft: it works the hand counts out again
 from `assembly.json`, checks every model edit in the four existing recipes is made with the drawing closed, that each recipe's
 expected values follow from the script (quantities, descriptions, item numbers, revisions, where
-the tag goes), that everything placed fits the A2 sheet an assembly's drawing starts on (#12000),
+the tag goes), that captured IDs and the combined recipe order are consistent, that everything placed fits the A2 sheet an assembly's drawing starts on (#12000),
 that the views' sizes in `hand_views` follow from the script, and that the native tests each
 recipe names are in their files. It never reports a recipe as passed.
 
