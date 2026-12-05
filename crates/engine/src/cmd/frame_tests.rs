@@ -11045,7 +11045,8 @@ fn a_post_square_on_an_earlier_i_beams_flange_keeps_its_faces_names() {
     assert_eq!(
         built(&mut s).1["B"],
         main_names(
-            "F4:l1:corner_start:Beam:face:12",
+            "F4",
+            "corner_start:Beam:face:12",
             &[
                 "corner_start:Beam:face:12",
                 "face:0#[{to},F4:l1:face:17]",
@@ -11090,16 +11091,49 @@ fn a_tube_fitted_at_an_angle_to_an_earlier_tube_is_not_built_on() {
     // A 25 wide, 60 tall tube along X (faces y ±12.5); the 40 tube at 40° from its line. The 40 tube's end trails
     // 20 cos 40° = 15.3 off the line, past the near face: a closed tube meeting a closed tube is only cut, so that
     // corner stays square where it was, x = 500 − 20 sin 40°, and its faces keep their names.
-    let mut s = tube_onto(json!({"kind": "rect_tube", "width": 25, "height": 60, "wall": 2}), 40.0);
-    let b = measured(&mut s, "B");
+    let mut s = tube_onto(box_25_60(), 40.0);
+    assert_box_tube_fit_as_on_main(&mut s, "F4");
+}
+
+#[test]
+fn a_tube_meeting_only_an_earlier_box_tube_beside_an_i_beam_is_not_built_on() {
+    // As the last test, with an earlier I-beam along X 45 off the box tube's line (y −70…−20): the 40 tube's end lies
+    // within the beam's reach (its section's farthest point, 55.9 from its line) but meets only the box tube, so it is
+    // only cut, as main cut it.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [1000, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -45], [1000, -45]], "ids": ["l2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "S", "lines": ["l1"], "profile": box_25_60(), "corner": "butt", "body_name": "Beam"}));
+    run(&mut s, "frame.member", json!({"sketch": "S", "lines": ["l2"], "profile": i_beam_100(), "corner": "butt", "body_name": "IBeam"}));
+    let end = [500.0 + 400.0 * 40f64.to_radians().cos(), 400.0 * 40f64.to_radians().sin()];
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+    run(&mut s, "sketch.line", json!({"points": [[500, 0], end]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "T", "profile": tube(), "corner": "butt", "fit_ends": true, "body_name": "B"}));
+    assert_box_tube_fit_as_on_main(&mut s, "F5");
+}
+
+/// A 25 wide, 60 tall box tube (2 wall).
+fn box_25_60() -> Value {
+    json!({"kind": "rect_tube", "width": 25, "height": 60, "wall": 2})
+}
+
+/// Tube `B` (feature `feature`'s line `l1`) as main fitted the 40 tube at 40° onto the 25 × 60 box tube `Beam`
+/// ([`a_tube_fitted_at_an_angle_to_an_earlier_tube_is_not_built_on`]): its trailing corner square where it was, at
+/// x = 500 − 20 sin 40°, and its volume and faces' names as main gave them (measured there, not worked out).
+fn assert_box_tube_fit_as_on_main(s: &mut Session, feature: &str) {
+    let b = measured(s, "B");
     let x = 500.0 - 20.0 * 40f64.to_radians().sin();
     assert!((b.2[1] - 12.5).abs() < 1e-6 && (b.2[0] - x).abs() < 1e-6, "B's end corner moved off (x {x}): {b:?}");
     // Its volume and its faces' names as main built them (measured there, not worked out).
     assert!(rel(b.1, 159_874.407_687_141_36) < 1e-9, "{b:?}");
     assert_eq!(
-        built(&mut s).1["B"],
+        built(s).1["B"],
         main_names(
-            "F4:l1:corner_start:Beam:face:4",
+            feature,
+            "corner_start:Beam:face:4",
             &[
                 "corner_start:Beam:face:4",
                 "face:0#[{to},F4:l1:face:1,F4:l1:face:17]",
@@ -11125,10 +11159,12 @@ fn a_tube_fitted_at_an_angle_to_an_earlier_tube_is_not_built_on() {
     );
 }
 
-/// Tube `B`'s face names as main gave them, sorted: `names` without their `F4:l1:` prefix, `{to}` standing for the fitted
-/// end's full name `to`.
-fn main_names(to: &str, names: &[&str]) -> Vec<String> {
-    let mut want: Vec<String> = names.iter().map(|n| format!("F4:l1:{}", n.replace("{to}", to))).collect();
+/// Tube `B`'s face names as main gave them, sorted: `names` without their `<feature>:l1:` prefix, `{to}` standing for
+/// the fitted end's role `to`, and `F4` in them for `feature` (main's names were measured with B the fourth feature).
+fn main_names(feature: &str, to: &str, names: &[&str]) -> Vec<String> {
+    let to = format!("{feature}:l1:{to}");
+    let mut want: Vec<String> =
+        names.iter().map(|n| format!("{feature}:l1:{}", n.replace("F4:", &format!("{feature}:")).replace("{to}", &to))).collect();
     want.sort();
     want
 }
