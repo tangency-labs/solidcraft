@@ -1188,6 +1188,18 @@ struct Corner {
     site: Site,
 }
 
+/// A bead's end: its joint's index and whether it is the joint's start.
+type EndOf = (usize, bool);
+
+/// Two beads that run on smoothly into each other at a corner: each one's end there, and its
+/// length at that end (its span there).
+type SmoothJoin = ([EndOf; 2], [f64; 2]);
+
+/// A cut at an inside corner below 90 degrees still to place ([`corner_beads`]): the cut
+/// bead's end at the corner, its length there, the bound on its part behind the wall, the cut,
+/// and the corner's site.
+type WallRun = (EndOf, f64, f64, WallCut, Site);
+
 /// The refusal of a corner not built yet, at `site` ([`WeldGap::BeadsMeetAtVertex`]).
 fn not_built_at(site: Site) -> SolidError {
     not_built(WeldGap::BeadsMeetAtVertex, site)
@@ -2478,9 +2490,8 @@ fn corner_beads(
     // the cuts at inside corners below 90 degrees still to place (T29): a bead whose part
     // behind the other's wall runs past its own edge (a tube's foot split by its seam near
     // the corner) has the cut placed on the beads it runs on into as well
-    // (each bead's index and whether its start is the end there, and its length at that end)
-    let mut smooth: Vec<([(usize, bool); 2], [f64; 2])> = Vec::new();
-    let mut walls: Vec<((usize, bool), f64, f64, WallCut, Site)> = Vec::new();
+    let mut smooth: Vec<SmoothJoin> = Vec::new();
+    let mut walls: Vec<WallRun> = Vec::new();
     // the spans every joint takes, in order (none: the whole joint); a joint's end is in a
     // corner only where its first span starts, or its last ends, there
     let along = if spans.is_empty() {
