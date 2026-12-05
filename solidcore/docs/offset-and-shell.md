@@ -422,7 +422,8 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   offset cuts it. At a vertex where those cuts are tangential it ends at the vertex's image
   V + d n(V) instead, where the curve passes nearest it: at a lamina edge's vertex, between two
   faces on one plane, and at a smooth vertex, where every edge is a tangent sector (a round's
-  rail meeting the tangent edge between its support and the next round) and every face moves by
+  rail meeting the tangent edge between its support and the next round) or a sheet's free edge
+  (a cut of a lofted sheet that ends on the sheet's border) and every face moves by
   the one distance (not in a local operation, nor at a face the shell keeps). There every face's
   offset passes through the one image, and a tangential crossing is found only to about the
   square root of its residual along the curve. A cut within 5° of tangent counts only where
