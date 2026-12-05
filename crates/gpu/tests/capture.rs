@@ -259,9 +259,11 @@ fn a_see_through_body_shows_its_section_cap_and_hatch() {
             assert!(sc.meshes.iter().all(|m| m.glass()), "opacity {opacity}: the body is drawn see-through");
             // The cap in the cap colour: a part's hatch colour is the one its name picks (#8529).
             sc.part_hatch = None;
-            // A marker inside the body, behind the cut face.
+            // A marker inside the body just behind the cut face, where the view ray reaches it
+            // through the cut alone (the see-through walls beside and above show what is
+            // behind them, as they should).
             sc.lines.push(SceneLine {
-                points: vec![Vec3::new(5.0, 25.0, 10.0), Vec3::new(35.0, 25.0, 10.0)],
+                points: vec![Vec3::new(15.0, 17.0, 10.0), Vec3::new(25.0, 17.0, 10.0)],
                 color: Rgb(255, 0, 0),
                 alpha: 1.0,
                 width: 3.0,
