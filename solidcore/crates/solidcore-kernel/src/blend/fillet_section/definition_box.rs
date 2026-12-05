@@ -19,6 +19,7 @@
 //! | [`bern_taylor_over`]                  | `sm_BernTaylorOver`                              |
 //! | [`definition_partials_naive`]         | `sm_DefinitionPartialsNaive`                     |
 //! | [`definition_partials_over_box`]      | `sm_DefinitionPartialsOverBox`                   |
+//! | [`definition_partials_smooth_over_box`] | (not the fork's)                               |
 //!
 //! Deviations:
 //! - **Ownership.** `sm_GnDefFace` points at the definition and its supports; here they
@@ -735,7 +736,7 @@ pub fn definition_partials_over_box(
     let (s, t) = box_st(d, ua, ub, va, vb)?;
     let mut out: Option<Partials<Ivl>> = None;
     for (part, leader) in leader_parts(d, s)? {
-        let p = centred_on(k, d, net, kk, part, leader, t, lk)?;
+        let (p, _) = centred_on(k, d, net, kk, part, leader, t, lk)?;
         out = Some(match out {
             None => p,
             Some(h) => partials_hull(h, &p, lk),
@@ -744,8 +745,43 @@ pub fn definition_partials_over_box(
     out.ok_or_else(|| no_part_of_the_box(OP))
 }
 
+/// [`definition_partials_over_box`] where the definition is smooth over the whole box (not
+/// the fork's; #13644): `None` where the box's s crosses a leader's knot or its feet cross a
+/// knot line of a face, where the definition is only as smooth as those pieces join. A
+/// Taylor model's remainder from the partials of order `lk` over a box needs every lower
+/// partial continuous over it, which a hull of each side's partials does not give.
+///
+/// # Errors
+///
+/// Those of [`definition_partials_over_box`].
+#[allow(clippy::too_many_arguments)]
+pub fn definition_partials_smooth_over_box(
+    k: &Kernel,
+    d: &mut GnDefFace<'_>,
+    net: &Nurbs,
+    ku: usize,
+    kv: usize,
+    ua: f64,
+    ub: f64,
+    va: f64,
+    vb: f64,
+    lk: usize,
+) -> Result<Option<Partials<Ivl>>> {
+    if !(lk < MAX_S && (ub > ua || vb > va)) {
+        return definition_partials_naive(k, d, net, ku, kv, ua, ub, va, vb, lk).map(Some);
+    }
+    let kk = if d.swapped { kv } else { ku };
+    let (s, t) = box_st(d, ua, ub, va, vb)?;
+    let [(part, leader)] = leader_parts(d, s)?[..] else {
+        return Ok(None);
+    };
+    let (p, crossed) = centred_on(k, d, net, kk, part, leader, t, lk)?;
+    Ok((!crossed).then_some(p))
+}
+
 /// [`definition_partials_over_box`] on one part `s x t` (`s` on the leader's piece
-/// `leader`).
+/// `leader`), and whether its feet cross a knot line of a face (the direct enclosure
+/// alone, then).
 #[allow(clippy::too_many_arguments)]
 fn centred_on(
     k: &Kernel,
@@ -756,10 +792,10 @@ fn centred_on(
     leader: usize,
     t: Ivl,
     lk: usize,
-) -> Result<Partials<Ivl>> {
+) -> Result<(Partials<Ivl>, bool)> {
     let (wide, crossed) = partials_on(k, d, net, kk, s, leader, t, lk + 1, lk)?;
     if crossed {
-        return Ok(wide);
+        return Ok((wide, true));
     }
     let (sm, tm) = (s.mid(), t.mid());
     let (mid, _) = partials_on(k, d, net, kk, Ivl::from(sm), leader, Ivl::from(tm), lk, lk)?;
@@ -802,5 +838,5 @@ fn centred_on(
             out.set(a, b, V3 { x, y, z });
         }
     }
-    Ok(out)
+    Ok((out, false))
 }
