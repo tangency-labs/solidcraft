@@ -1,0 +1,45 @@
+[
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.insert_dxf",
+      "params": {
+        "at": [
+          "$V",
+          0
+        ],
+        "text": "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nLINE\n8\n0\n10\n10\n20\n0\n11\n10\n21\n10\n0\nLINE\n8\n0\n10\n10\n20\n10\n11\n0\n21\n10\n0\nLINE\n8\n0\n10\n0\n20\n10\n11\n0\n21\n0\n0\nENDSEC\n0\nEOF\n"
+      }
+    },
+    "field": ".at",
+    "note": "a bare number moves the drawing by v mm; unit text in `at` is accepted but gives offset 0 (reading flat), so the unit runs are not usable",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "skip": "the reading doesn't change with the value (0)",
+      "unit": 0.0
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

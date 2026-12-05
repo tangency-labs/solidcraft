@@ -1,0 +1,536 @@
+[
+  {
+    "call": {
+      "command": "solid.scale",
+      "params": {
+        "about": {
+          "edge": [
+            25.4,
+            0,
+            "$V"
+          ]
+        },
+        "bodies": [
+          "A"
+        ],
+        "factor": 2
+      }
+    },
+    "field": ".about<ScaleAboutParam><GeoRef>.edge",
+    "note": "a pick on the cylinder's circular edge; reading doesn't scale with it",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 50.8,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.scale): invalid parameters for `solid.scale`: `about` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "A",
+          "height": "1 in",
+          "radius": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.scale",
+      "params": {
+        "about": {
+          "face": [
+            25.4,
+            "$V",
+            12.7
+          ]
+        },
+        "bodies": [
+          "A"
+        ],
+        "factor": 2
+      }
+    },
+    "field": ".about<ScaleAboutParam><GeoRef>.face",
+    "note": "a pick on a flat face; reading doesn't scale with it",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.scale): invalid parameters for `solid.scale`: `about` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.scale",
+      "params": {
+        "about": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": [
+              "$V",
+              0,
+              0
+            ]
+          }
+        },
+        "bodies": [
+          "A"
+        ],
+        "factor": 2
+      }
+    },
+    "field": ".about<ScaleAboutParam><GeoRef>.plane<Plane>.origin",
+    "note": "refused whatever the units: about doesn't accept a plane ('pick a point, vertex or sketch point'), though the GeoRef schema allows it",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.scale): pick a point, vertex or sketch point"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.scale",
+      "params": {
+        "about": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": {
+              "x": "$V",
+              "y": 0,
+              "z": 0
+            }
+          }
+        },
+        "bodies": [
+          "A"
+        ],
+        "factor": 2
+      }
+    },
+    "field": ".about<ScaleAboutParam><GeoRef>.plane<Plane>.origin<PointExpr3>.x",
+    "note": "refused whatever the units: about doesn't accept a plane ('pick a point, vertex or sketch point'), though the GeoRef schema allows it",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.scale): pick a point, vertex or sketch point"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.scale",
+      "params": {
+        "about": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": {
+              "x": 0,
+              "y": "$V",
+              "z": 0
+            }
+          }
+        },
+        "bodies": [
+          "A"
+        ],
+        "factor": 2
+      }
+    },
+    "field": ".about<ScaleAboutParam><GeoRef>.plane<Plane>.origin<PointExpr3>.y",
+    "note": "refused whatever the units: about doesn't accept a plane ('pick a point, vertex or sketch point'), though the GeoRef schema allows it",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.scale): pick a point, vertex or sketch point"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.scale",
+      "params": {
+        "about": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": {
+              "x": 0,
+              "y": 0,
+              "z": "$V"
+            }
+          }
+        },
+        "bodies": [
+          "A"
+        ],
+        "factor": 2
+      }
+    },
+    "field": ".about<ScaleAboutParam><GeoRef>.plane<Plane>.origin<PointExpr3>.z",
+    "note": "refused whatever the units: about doesn't accept a plane ('pick a point, vertex or sketch point'), though the GeoRef schema allows it",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.scale): pick a point, vertex or sketch point"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.scale",
+      "params": {
+        "about": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": [
+              "$V",
+              0,
+              0
+            ]
+          }
+        },
+        "bodies": [
+          "A"
+        ],
+        "factor": 2
+      }
+    },
+    "field": ".about<ScaleAboutParam><GeoRef>.plane<Plane>.origin<PointExpr3>[]",
+    "note": "refused whatever the units: about doesn't accept a plane ('pick a point, vertex or sketch point'), though the GeoRef schema allows it",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.scale): pick a point, vertex or sketch point"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.scale",
+      "params": {
+        "about": {
+          "point": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "bodies": [
+          "A"
+        ],
+        "factor": 2
+      }
+    },
+    "field": ".about<ScaleAboutParam><GeoRef>.point",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 50.55,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.scale): invalid parameters for `solid.scale`: `about` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.scale",
+      "params": {
+        "about": {
+          "vertex": [
+            25.4,
+            "$V",
+            25.4
+          ]
+        },
+        "bodies": [
+          "A"
+        ],
+        "factor": 2
+      }
+    },
+    "field": ".about<ScaleAboutParam><GeoRef>.vertex",
+    "note": "a pick on a vertex (snaps to the box corner); reading doesn't scale with it",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.scale): invalid parameters for `solid.scale`: `about` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.scale",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "factor": 2,
+        "origin": [
+          "$V",
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".origin",
+    "note": "a bare number works (read as mm) but any string coordinate (\"10 mm\", \"10\") makes solid.scale silently ignore the whole origin (scales about 0,0,0), so the run with units shows no change",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "skip": "the reading doesn't change with the value (50.8)",
+      "unit": 50.8
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

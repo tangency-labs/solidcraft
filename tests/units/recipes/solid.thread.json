@@ -1,0 +1,700 @@
+[
+  {
+    "call": {
+      "command": "solid.thread",
+      "params": {
+        "chamfer_depth": "$V",
+        "designation": "M20",
+        "face": [
+          10,
+          0,
+          30
+        ],
+        "from": [
+          10,
+          0,
+          60
+        ],
+        "length": "20 mm",
+        "modeled": true,
+        "tip": "start"
+      }
+    },
+    "field": ".chamfer_depth",
+    "note": "modelled thread with a chamfered tip; reads the apex z of the 45 deg cone (model.faces index 9): 60 + (radius - chamfer_depth)",
+    "read": {
+      "path": "faces.9.cone.apex.2",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "Shaft"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 68.984,
+        "text": 68.984,
+        "unit": 68.984
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Shaft",
+          "height": "60 mm",
+          "radius": "10 mm"
+        }
+      }
+    ],
+    "value": 0.04
+  },
+  {
+    "call": {
+      "command": "solid.thread",
+      "params": {
+        "designation": "M20",
+        "ease_out": "$V",
+        "face": [
+          10,
+          0,
+          30
+        ],
+        "from": [
+          10,
+          0,
+          60
+        ],
+        "length": "20 mm",
+        "modeled": true
+      }
+    },
+    "field": ".ease_out<ThreadRunout>",
+    "note": "not measured: a modelled thread's fade (its faces reorder with the value and no scalar reading is linear in it); placeholder reading, expect 'recipe'",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "skip": "the reading doesn't change with the value (60.00000000000002)",
+      "unit": 60.0
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Shaft",
+          "height": "60 mm",
+          "radius": "10 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.thread",
+      "params": {
+        "designation": "M20",
+        "face": [
+          10,
+          "$V",
+          30
+        ],
+        "from": [
+          10,
+          0,
+          60
+        ],
+        "length": "20 mm"
+      }
+    },
+    "field": ".face<ThreadFacePoint>",
+    "note": "a pick on the cylindrical face; the reading doesn't scale with it",
+    "read": {
+      "reply": "thread.start"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 40.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.thread): invalid parameters for `solid.thread`: `face` must be a point [x, y, z] on a cylindrical face"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Shaft",
+          "height": "60 mm",
+          "radius": "10 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.thread",
+      "params": {
+        "designation": "M20",
+        "face": {
+          "point": [
+            10,
+            "$V",
+            30
+          ]
+        },
+        "from": [
+          10,
+          0,
+          60
+        ],
+        "length": "20 mm"
+      }
+    },
+    "field": ".face<ThreadFacePoint>.point",
+    "note": "a pick on the cylindrical face; the reading doesn't scale with it",
+    "read": {
+      "reply": "thread.start"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 40.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.thread): invalid parameters for `solid.thread`: `face` must be a point [x, y, z] on a cylindrical face"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Shaft",
+          "height": "60 mm",
+          "radius": "10 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.thread",
+      "params": {
+        "designation": "M20",
+        "faces": [
+          {
+            "body": "Shaft",
+            "point": [
+              10,
+              "$V",
+              30
+            ]
+          }
+        ],
+        "from": [
+          10,
+          0,
+          60
+        ],
+        "length": "20 mm"
+      }
+    },
+    "field": ".faces<ThreadFaces>[].point",
+    "note": "a pick on the cylindrical face; the reading doesn't scale with it",
+    "read": {
+      "reply": "thread.start"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 40.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.thread): invalid parameters for `solid.thread`: `faces` must be finite points [x, y, z] on cylindrical faces"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Shaft",
+          "height": "60 mm",
+          "radius": "10 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.thread",
+      "params": {
+        "designation": "M20",
+        "face": [
+          10,
+          0,
+          30
+        ],
+        "from": [
+          10,
+          0,
+          "$V"
+        ],
+        "length": "20 mm"
+      }
+    },
+    "field": ".from",
+    "note": "a pick near the bottom end of the face (the thread then starts there); the reading doesn't scale with it",
+    "read": {
+      "reply": "thread.start"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.thread): invalid parameters for `solid.thread`: `from` must be a point [x, y, z] near the end the thread starts at"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Shaft",
+          "height": "60 mm",
+          "radius": "10 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.thread",
+      "params": {
+        "designation": "M20",
+        "face": [
+          10,
+          0,
+          30
+        ],
+        "from": [
+          10,
+          0,
+          60
+        ],
+        "length": "$V"
+      }
+    },
+    "field": ".length",
+    "read": {
+      "reply": "thread.start"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 53.65,
+        "text": 53.65,
+        "unit": 53.65
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Shaft",
+          "height": "60 mm",
+          "radius": "10 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.thread",
+      "params": {
+        "designation": "M20",
+        "face": [
+          10,
+          0,
+          30
+        ],
+        "from": [
+          10,
+          0,
+          60
+        ],
+        "length": "20 mm",
+        "offset": "$V"
+      }
+    },
+    "field": ".offset",
+    "read": {
+      "reply": "thread.end"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 53.65,
+        "text": 53.65,
+        "unit": 53.65
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Shaft",
+          "height": "60 mm",
+          "radius": "10 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.thread",
+      "params": {
+        "designation": "M20",
+        "face": [
+          10,
+          0,
+          30
+        ],
+        "from": [
+          10,
+          0,
+          60
+        ],
+        "up_to": [
+          10,
+          0,
+          "$V"
+        ]
+      }
+    },
+    "field": ".up_to<ThreadUpTo>",
+    "note": "Point3 form of up_to: the thread (starting at z = 60) runs to the point's z; reads the thread's start z from the reply",
+    "read": {
+      "reply": "thread.start"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.25722,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.thread): invalid parameters for `solid.thread`: `plane` must be XY, XZ, YZ, a construction plane name or id, or {origin, normal} (origin coordinates may be length expressions)"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Shaft",
+          "height": "60 mm",
+          "radius": "10 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.thread",
+      "params": {
+        "designation": "M20",
+        "face": [
+          10,
+          0,
+          30
+        ],
+        "from": [
+          10,
+          0,
+          60
+        ],
+        "up_to": {
+          "normal": [
+            1,
+            0,
+            1
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".up_to<ThreadUpTo><Plane>.origin",
+    "note": "a tilted plane through the origin point crosses the axis at z = the x (or y, or z) coordinate; reads the thread's start z from the reply",
+    "read": {
+      "reply": "thread.start"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Shaft",
+          "height": "60 mm",
+          "radius": "10 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.thread",
+      "params": {
+        "designation": "M20",
+        "face": [
+          10,
+          0,
+          30
+        ],
+        "from": [
+          10,
+          0,
+          60
+        ],
+        "up_to": {
+          "normal": [
+            1,
+            0,
+            1
+          ],
+          "origin": {
+            "x": "$V",
+            "y": 0,
+            "z": 0
+          }
+        }
+      }
+    },
+    "field": ".up_to<ThreadUpTo><Plane>.origin<PointExpr3>.x",
+    "note": "a tilted plane through the origin point crosses the axis at z = the x (or y, or z) coordinate; reads the thread's start z from the reply",
+    "read": {
+      "reply": "thread.start"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Shaft",
+          "height": "60 mm",
+          "radius": "10 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.thread",
+      "params": {
+        "designation": "M20",
+        "face": [
+          10,
+          0,
+          30
+        ],
+        "from": [
+          10,
+          0,
+          60
+        ],
+        "up_to": {
+          "normal": [
+            0,
+            1,
+            1
+          ],
+          "origin": {
+            "x": 0,
+            "y": "$V",
+            "z": 0
+          }
+        }
+      }
+    },
+    "field": ".up_to<ThreadUpTo><Plane>.origin<PointExpr3>.y",
+    "note": "a tilted plane through the origin point crosses the axis at z = the x (or y, or z) coordinate; reads the thread's start z from the reply",
+    "read": {
+      "reply": "thread.start"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Shaft",
+          "height": "60 mm",
+          "radius": "10 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.thread",
+      "params": {
+        "designation": "M20",
+        "face": [
+          10,
+          0,
+          30
+        ],
+        "from": [
+          10,
+          0,
+          60
+        ],
+        "up_to": {
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "origin": {
+            "x": 0,
+            "y": 0,
+            "z": "$V"
+          }
+        }
+      }
+    },
+    "field": ".up_to<ThreadUpTo><Plane>.origin<PointExpr3>.z",
+    "note": "a tilted plane through the origin point crosses the axis at z = the x (or y, or z) coordinate; reads the thread's start z from the reply",
+    "read": {
+      "reply": "thread.start"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Shaft",
+          "height": "60 mm",
+          "radius": "10 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.thread",
+      "params": {
+        "designation": "M20",
+        "face": [
+          10,
+          0,
+          30
+        ],
+        "from": [
+          10,
+          0,
+          60
+        ],
+        "up_to": {
+          "normal": [
+            1,
+            0,
+            1
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".up_to<ThreadUpTo><Plane>.origin<PointExpr3>[]",
+    "note": "a tilted plane through the origin point crosses the axis at z = the x (or y, or z) coordinate; reads the thread's start z from the reply",
+    "read": {
+      "reply": "thread.start"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Shaft",
+          "height": "60 mm",
+          "radius": "10 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

@@ -1,0 +1,47 @@
+[
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.insert_airfoil",
+      "params": {
+        "at": [
+          "$V",
+          0
+        ],
+        "chord": 10,
+        "pivot": 0,
+        "text": "NACA\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n"
+      }
+    },
+    "field": ".at",
+    "note": "a bare number moves the drawing by v mm; unit text in `at` is accepted but gives offset 0 (reading flat), so the unit runs are not usable",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "skip": "the reading doesn't change with the value (0)",
+      "unit": 0.0
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]
