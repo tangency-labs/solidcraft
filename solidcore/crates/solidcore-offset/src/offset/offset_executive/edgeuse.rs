@@ -1401,9 +1401,45 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn note_periodic_pending(&mut self) {
+        self.inner.periodic_pending = true;
+    }
+
+    fn take_periodic_pending(&mut self) -> bool {
+        std::mem::take(&mut self.inner.periodic_pending)
+    }
+
+    fn note_pending_periodic_mate(&mut self, original: Handle, other: Handle) {
+        if let (
+            Object::Topology(Arena::Original, EntityRef::Edgeuse(u)),
+            Object::Topology(Arena::Original, EntityRef::Edgeuse(v)),
+        ) = (original.object, other.object)
+        {
+            if !self.inner.pending_periodic_mates.contains(&(u, v)) {
+                self.inner.pending_periodic_mates.push((u, v));
+            }
+        }
+    }
+
+    fn note_closed_edgeuse(&mut self, original: Handle, point: Point3) {
+        if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
+            self.inner.closed_edgeuses.insert(u, point);
+        }
+    }
+
     fn note_unreached_edgeuse(&mut self, original: Handle) {
         if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
             self.inner.unreached_edgeuses.insert(u);
+        }
+    }
+
+    fn note_dropped_end(&mut self, original: Handle, vertex: Handle) {
+        if let (
+            Object::Topology(Arena::Original, EntityRef::Edgeuse(u)),
+            Object::Topology(Arena::Original, EntityRef::Vertex(v)),
+        ) = (original.object, vertex.object)
+        {
+            self.inner.dropped_ends.insert((u, v));
         }
     }
 
@@ -1411,6 +1447,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         match vertex.object {
             Object::Topology(Arena::Original, EntityRef::Vertex(v)) => {
                 self.inner.kept_pinches.contains(&v)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_open_lens_vertex(&self, vertex: Handle) -> bool {
+        match vertex.object {
+            Object::Topology(Arena::Original, EntityRef::Vertex(v)) => {
+                self.inner.open_lens_vertices.contains(&v)
             }
             _ => false,
         }

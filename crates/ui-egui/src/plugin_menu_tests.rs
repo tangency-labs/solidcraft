@@ -570,6 +570,76 @@ fn edit_form_renders_prefilled_values_and_missing_pick_error() {
 }
 
 #[test]
+fn plugin_schema_edits_through_a_headless_host_preserve_bounds_and_choice_values() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use solidcraft_panel_layout::form::{Element, Field as ToolField, Numeric};
+
+    struct GearEditor;
+    impl ToolBody for GearEditor {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<ToolField<'_>>) {
+            for field in fields {
+                match (field.id, field.element) {
+                    ("plugin_field_module", Element::Numeric(Numeric::Number(_, value, bounds, _, unit))) => {
+                        assert_eq!(field.help, Some("Tooth size"));
+                        assert_eq!(field.target, Some("plugin_dialog:field:module"));
+                        assert_eq!(bounds, 0.0..=50.0);
+                        assert_eq!(unit.trim(), "mm");
+                        *value = 4.5;
+                    }
+                    ("plugin_field_pressure_angle", Element::Choice { selected, options, .. }) => {
+                        assert_eq!(options, ["20", "25"]);
+                        *selected = 1;
+                    }
+                    ("plugin_field_teeth", Element::Numeric(Numeric::Integer(..))) => {
+                        assert!(!field.enabled, "the schema disables this field until Hub is enabled");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let app = SolveApp::new(Default::default(), Default::default());
+    let plugin = listed("gears", vec![entry("spur", "edit", json!([]))]);
+    let mut schema = gear_schema();
+    let hub_enabled = json!({"field":"hub", "eq":true});
+    schema["properties"]["teeth"]["x-solidcraft-enabled-when"] = hub_enabled.clone();
+    schema["properties"]["pressure_angle"] = json!({"type":"string","default":"20","oneOf":[
+        {"const":"14.5","x-solidcraft-when":hub_enabled},{"const":"20"},{"const":"25"}
+    ]});
+    let mut fields = form(&schema).unwrap();
+    let mut expected = params(&fields).unwrap();
+    expected["module"] = json!(4.5);
+    expected["pressure_angle"] = json!("25");
+    for (field, input) in &mut fields {
+        let (browse, edited) = form_fields::describe_field(&app, &mut GearEditor, &plugin, field, input, Vec::new());
+        assert!(!browse);
+        assert_eq!(edited, matches!(field.key.as_str(), "module" | "pressure_angle"));
+    }
+    assert_eq!(params(&fields).unwrap(), expected, "the submitted index maps back to the schema value and unrelated inputs retain their defaults");
+}
+
+#[test]
+fn identically_titled_plugin_options_edit_independent_drafts() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let mut command = entry("configure", "edit", json!([]));
+    command.input_schema = json!({"type":"object","properties":{
+        "outer":{"type":"boolean","title":"Enabled","default":false},
+        "inner":{"type":"boolean","title":"Enabled","default":false}
+    }});
+    h.app.plugin_menu.listed = vec![listed("fixture", vec![command])];
+    open_entry(&mut h.app, 0, 0);
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"plugin_dialog:field:outer"}})).unwrap();
+    let payload = |h: &crate::scenario::Harness| params(h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap()).unwrap();
+    assert_eq!(payload(&h), json!({"inner":false,"outer":true}));
+    h.step(&json!({"click":{"handle":"plugin_dialog:field:inner"}})).unwrap();
+    assert_eq!(payload(&h), json!({"inner":true,"outer":true}));
+}
+
+#[test]
 fn each_schema_type_becomes_its_field_with_limits_labels_and_defaults() {
     let fields = form(&gear_schema()).expect("drawn");
     let keys: Vec<&str> = fields.iter().map(|(f, _)| f.key.as_str()).collect();
@@ -1051,6 +1121,11 @@ fn swatch_dialog_dropdown_and_filtered_grid_render_and_send_const_values() {
             let image = ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures);
             assert_eq!(image.dimensions(), (1280, 720));
             image.save(output_dir.join(name)).unwrap();
+            if name == "grid-filtered.png"
+                && let Some(path) = std::env::var_os("SOLIDCRAFT_PLUGIN_DIALOG_EVIDENCE")
+            {
+                image.save(path).unwrap();
+            }
         }
     };
     let pointer = |pos, pressed| {
@@ -2869,6 +2944,9 @@ fn box_and_pick_plugin() -> crate::scenario::Harness {
 /// on the box's bottom front edge and its right face, beside it.
 fn open_dialog(h: &mut crate::scenario::Harness) {
     open_entry(&mut h.app, 0, 0);
+    // No preview: its answer (here a refusal, the test's package has no folder) puts a status row
+    // over the fields on whichever frame it lands, on a loaded machine under a click on a field.
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
     h.frames(2);
 }
 
@@ -3911,6 +3989,36 @@ mod native {
         h.app.plugin_menu.dialogs[0].preview = false;
         previewed(&mut h);
         assert!(preview_error(&h.app, &h.app.plugin_menu.dialogs[0]).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A number field keeps the keyboard while the preview error line above the fields comes
+    /// and goes: typing "8" on the way to "80" made the preview fail, the line appeared, every
+    /// field got a new id and the "0" went nowhere.
+    #[test]
+    fn a_number_field_keeps_the_keyboard_when_the_preview_error_appears() {
+        let root = view_package("preview-error-focus");
+        let mut h = crate::scenario::Harness::new();
+        h.app.plugin_menu.listed = list(&h.app, Some(&root));
+        h.app.plugin_menu.loaded = true;
+        let fit = h.app.plugin_menu.listed[0].entries.iter().position(|entry| entry.name == "fit").expect("fit");
+        open_entry(&mut h.app, 0, fit);
+        previewed(&mut h);
+        h.step(&json!({"click":{"handle":"plugin_dialog:field:length"}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":"8"})).unwrap();
+        previewed(&mut h);
+        assert!(h.ctx.memory(|m| m.focused().is_some()), "the field has the keyboard");
+        // The run for "8" failed: its error shows above the fields.
+        h.app.preview.error = Some("too short".into());
+        h.frames(2);
+        assert!(preview_error(&h.app, &h.app.plugin_menu.dialogs[0]).is_some());
+        assert!(h.ctx.memory(|m| m.focused().is_some()), "the field keeps the keyboard when the error appears");
+        h.step(&json!({"text":"0"})).unwrap();
+        h.frames(2);
+        let length = h.app.plugin_menu.dialogs[0].fields.as_ref().unwrap().iter().find(|(f, _)| f.key == "length").unwrap().1.clone();
+        assert_eq!(length, Input::Number(80.0), "the next key goes into the field");
+        assert!(h.ctx.memory(|m| m.focused().is_some()), "the field keeps the keyboard when the error goes away");
         let _ = std::fs::remove_dir_all(root);
     }
 

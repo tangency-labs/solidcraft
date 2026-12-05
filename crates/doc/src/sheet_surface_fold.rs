@@ -8,12 +8,11 @@
 //! Bézier pieces of degree 7 elsewhere, such as a slanted edge across a bend, which folds to a
 //! helix.
 
-use solidcraft_develop::prelude::*;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
-use solidcraft_develop::{Bent, Development, Fold, Rigid3};
+use solidcraft_feature_sheet_metal::{Bent, Development, Fold, Rigid3};
 use solidcraft_geom::LINEAR_TOL;
 use solidcraft_kernel::{self as kernel, Body, EdgeSpec, FaceSpec, SurfSpec};
 
@@ -176,7 +175,7 @@ fn solid_of(
     name: &dyn Fn(Piece, FaceRole) -> Option<String>,
 ) -> Result<(Body, Vec<Option<String>>)> {
     let t = f.t;
-    let mut cells = cells(pieces.geometry.to_vec(), pieces.origins, work)?;
+    let mut cells = cells(f, pieces.geometry.to_vec(), pieces.origins, work)?;
     for form in forms {
         let centre = form.centre;
         let mine = |c: &Cell| {
@@ -342,7 +341,7 @@ fn attach_perforations(cells: &mut [Cell], holes: &[ModelledHole], work: &mut Fl
 /// Until the kernel (solidcore, #1597) sews edges that share only part of their length: keep
 /// every edge whole. That split is the kernel's limit, not the sheet's: it makes one edge of the
 /// flat two edges of the solid.
-fn cells(pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut FlatWork) -> Result<Vec<Cell>> {
+fn cells(f: &Folded<'_>, pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut FlatWork) -> Result<Vec<Cell>> {
     let origins =
         if charge_sources(work, origins.iter().flat_map(|r| r.outer.iter().chain(r.holes.iter().flatten())), 3, false) { origins } else { &[] };
     let clean = |l: Loop2, tags: &[Option<Vec<ConvertedEdge>>]| {
@@ -389,7 +388,25 @@ fn cells(pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut Fl
     let edges = raw.iter().map(|c| c.loops().map(Vec::len).sum::<usize>()).sum::<usize>();
     work.charge(edges.saturating_mul(edges).saturating_mul(4))?;
     let corners: Vec<Vec2> = raw.iter().flat_map(|c| c.loops().flatten().map(Seg2::start)).collect();
-    let mut split = |segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>]| {
+    // Match each surviving zone edge to the tangent line on the panel it joins. A panel may
+    // run past the zone end, with its edge rounded away from the tangent line by less than
+    // the model's resolution. Split that panel at the bend's endpoints to expose the seam.
+    let mut bend_seams = std::collections::HashMap::<usize, Vec<(usize, [Vec2; 2])>>::new();
+    if let Some(fold) = f.fold {
+        for cell in &raw {
+            let Piece::Zone(z) = cell.piece else { continue };
+            let Some(zone) = f.dev.zones.get(z) else { continue };
+            for (panel, tangent) in zone.panels.into_iter().zip([zone.near, zone.far]) {
+                for edge in cell.loops().flatten() {
+                    let Seg2::Line { a, b } = *edge else { continue };
+                    if fold.panel_bend_tangent_contains(panel, tangent, [a, b], LINEAR_TOL) {
+                        bend_seams.entry(panel).or_default().push((zone.joint, [a, b]));
+                    }
+                }
+            }
+        }
+    }
+    let mut split = |piece: Piece, segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>]| {
         let mut v = Vec::with_capacity(segs.len());
         let mut tags = Vec::new();
         for (k, e) in segs.iter().enumerate() {
@@ -402,13 +419,24 @@ fn cells(pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut Fl
             let d = b - a;
             let (l2, l) = (d.len2(), d.len());
             // Not within the model's tolerance of an end or of each other.
+            let inside = |t: f64| t * l > LINEAR_TOL && (1.0 - t) * l > LINEAR_TOL;
             let mut ts: Vec<f64> = corners
                 .iter()
                 .filter_map(|p| {
                     let t = (*p - a).dot(d) / l2.max(1e-30);
-                    (t * l > LINEAR_TOL && (1.0 - t) * l > LINEAR_TOL && (a + d * t).dist(*p) < 1e-7).then_some(t)
+                    (inside(t) && (a + d * t).dist(*p) < 1e-7).then_some(t)
                 })
                 .collect();
+            if let Piece::Panel(panel) = piece
+                && let Some(fold) = f.fold
+                && let Some(seams) = bend_seams.get(&panel)
+            {
+                for &(joint, bend_edge) in seams {
+                    if let Some(params) = fold.panel_bend_seam_splits((panel, [a, b]), (joint, bend_edge), &ts, f.t, LINEAR_TOL) {
+                        ts.extend(params.into_iter().flatten());
+                    }
+                }
+            }
             ts.sort_by(|x, y| x.total_cmp(y));
             ts.dedup_by(|x, y| (*x - *y).abs() * l < LINEAR_TOL);
             if !ts.is_empty() {
@@ -429,9 +457,9 @@ fn cells(pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut Fl
     Ok(raw
         .iter()
         .map(|c| {
-            let (outer, outer_tags) = split(&c.outer, &c.origins.outer);
+            let (outer, outer_tags) = split(c.piece, &c.outer, &c.origins.outer);
             let (holes, hole_tags) =
-                c.holes.iter().enumerate().map(|(hi, h)| split(h, c.origins.holes.get(hi).map(Vec::as_slice).unwrap_or(&[]))).unzip();
+                c.holes.iter().enumerate().map(|(hi, h)| split(c.piece, h, c.origins.holes.get(hi).map(Vec::as_slice).unwrap_or(&[]))).unzip();
             Cell {
                 piece: c.piece,
                 outer,
@@ -792,7 +820,7 @@ fn wall(bottom: &EdgeSpec, top: &EdgeSpec) -> Result<SurfSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_develop::{Anchor, Bend, Datum, Joint, JointKind, Panel, Relief, Rigid3, Sheet, Tail, ZoneEnds, develop, fold};
+    use solidcraft_feature_sheet_metal::{Anchor, Bend, Datum, Joint, JointKind, Panel, Relief, Rigid3, Sheet, Tail, ZoneEnds, develop, fold};
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Region2 {
         let pts = [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
@@ -836,7 +864,7 @@ mod tests {
     #[test]
     fn a_slanted_edge_across_a_bend_folds_to_two_pieces_of_its_helix() {
         let sheet = bracket();
-        let dev = develop(&sheet, &[(0, solidcraft_develop::Rigid2::IDENTITY)]).expect("the bracket develops");
+        let dev = develop(&sheet, &[(0, solidcraft_feature_sheet_metal::Rigid2::IDENTITY)]).expect("the bracket develops");
         let folded = fold(&sheet, &dev, &[Rigid3::IDENTITY]).expect("the bracket folds");
         let [zone] = dev.zones.as_slice() else { panic!("one zone: {:?}", dev.zones) };
         let line = Seg2::Line { a: zone.near[0] + (zone.near[1] - zone.near[0]) * 0.2, b: zone.far[0] + (zone.far[1] - zone.far[0]) * 0.35 };
@@ -873,7 +901,7 @@ mod tests {
     #[test]
     fn a_run_of_more_segments_than_a_chain_has_pieces_is_refused() {
         let sheet = bracket();
-        let dev = develop(&sheet, &[(0, solidcraft_develop::Rigid2::IDENTITY)]).expect("the bracket develops");
+        let dev = develop(&sheet, &[(0, solidcraft_feature_sheet_metal::Rigid2::IDENTITY)]).expect("the bracket develops");
         let folded = fold(&sheet, &dev, &[Rigid3::IDENTITY]).expect("the bracket folds");
         let [zone] = dev.zones.as_slice() else { panic!("one zone: {:?}", dev.zones) };
         let (a, b) = (zone.near[0] + (zone.near[1] - zone.near[0]) * 0.2, zone.far[0] + (zone.far[1] - zone.far[0]) * 0.35);

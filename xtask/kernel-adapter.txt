@@ -4,34 +4,9 @@
 # (xtask/src/layers.rs, adapter_check) fails on a use this list does not name, and on a listed use
 # that is gone: remove its line in the same pull request. Never add a line: take solidcore's
 # services from solidcraft_kernel::services and its operations from solidcraft_kernel.
-# The one exception is stage A of the feature-maths move: a feature crate (crates/features-*,
-# crates/develop, crates/mesh-fit) holds maths that left solidcore and still calls it directly; its
-# lines go when stage B ports the crate onto kernel-api.
 crates/geom -> solidcore-tess  geom is below the kernel; its display plan and plan evaluator (solidcore_tess::eval) and its paper constructions (solidcore_tess::weld_symbol) stay on tess with the shared display crates until the adapter split (§12, step 10)
 crates/viewport -> solidcore-tess  shared display crate, kept on solidcore-tess display types (§13, question 2)
 crates/viewport-gpu -> solidcore-tess  shared display crate, kept on solidcore-tess display types (§13, question 2)
-crates/features-cell-grid -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-cell-grid -> solidcore-convert  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-fabrication -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-fabrication -> solidcore-convert  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-fabrication -> solidcore-ops  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-frames -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-frames -> solidcore-convert  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-frames -> solidcore-ops  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-holes -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-holes -> solidcore-convert  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-holes -> solidcore-ops  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-plastic -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-plastic -> solidcore-ops  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-shaft-spline -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-shaft-spline -> solidcore-convert  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-shaft-spline -> solidcore-ops  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-weld -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-weld -> solidcore-convert  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-weld -> solidcore-ops  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-weld -> solidcore-tess  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/mesh-fit -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/mesh-fit -> solidcore-convert  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/mesh-fit -> solidcore-ops  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/develop -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/develop -> solidcore-convert  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
+crates/feature-mesh-fit -> solidcore  mesh reconstruction left solidcore and still calls it directly until it is ported onto kernel-api (stage B of #25258)
+crates/feature-mesh-fit -> solidcore-convert  mesh reconstruction left solidcore and still calls it directly until it is ported onto kernel-api (stage B of #25258)
+crates/feature-mesh-fit -> solidcore-ops  mesh reconstruction left solidcore and still calls it directly until it is ported onto kernel-api (stage B of #25258)

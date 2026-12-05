@@ -1070,3 +1070,57 @@ fn edit_start_model_and_sheet_receivers_are_explicit_even_after_drawing_focus_ch
     assert!(s.active_sheet_sketch.is_none());
     assert_eq!(s.open_drawing, owner);
 }
+
+/// Where point `id` of sketch `sketch` is, as (x, y), if the sketch has it.
+fn point_at(s: &Session, sketch: u64, id: &str) -> Option<(f64, f64)> {
+    let sk = s.doc.sketch(sketch).ok()?;
+    sk.point_index(id).and_then(|i| sk.point(i)).map(|p| (p.x, p.y))
+}
+
+/// A drawing command that names a sketch draws in it with no sketch open. No sketch opens, and
+/// one undo step takes each command back. A command that names no sketch is refused as before
+/// (#25959).
+#[test]
+fn a_named_sketch_is_drawn_in_with_no_sketch_open() {
+    let mut s = Session::default();
+    let p = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.active_sketch, None);
+    let refused = s.execute("sketch.point", &json!({"point": [10, 10], "connect": false})).unwrap_err().to_string();
+    assert!(refused.contains("no sketch is being edited"), "{refused}");
+
+    let point = run(&mut s, "sketch.point", json!({"sketch": "P", "point": [10, 10], "connect": false}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.line", json!({"sketch": "P", "points": [[0, 30], [20, 30]]}));
+    run(&mut s, "sketch.move_point", json!({"sketch": p, "point": point, "to": [12, 14]}));
+    let (x, y) = point_at(&s, p, &point).unwrap();
+    assert!((x - 12.0).abs() < 1e-9 && (y - 14.0).abs() < 1e-9, "({x}, {y})");
+    assert_eq!(s.doc.sketch(p).unwrap().curves.len(), 2);
+    assert_eq!(s.active_sketch, None);
+
+    run(&mut s, "sketch.delete", json!({"sketch": "P", "entities": [point]}));
+    assert!(point_at(&s, p, &point).is_none());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(point_at(&s, p, &point).is_some());
+    assert_eq!(s.active_sketch, None);
+}
+
+/// A drawing command that names another sketch leaves the sketch a person has open as it was:
+/// still open, unchanged and not finished (#25959).
+#[test]
+fn a_named_sketch_leaves_the_open_sketch_open() {
+    let mut s = Session::default();
+    let p = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let q = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Q"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]]}));
+    while s.take_sketch_finish_event().is_some() {}
+    let (p_points, q_points) = (s.doc.sketch(p).unwrap().points.len(), s.doc.sketch(q).unwrap().points.len());
+
+    run(&mut s, "sketch.point", json!({"sketch": "P", "point": [10, 10], "connect": false}));
+    assert_eq!(s.active_sketch, Some(q));
+    assert_eq!(s.doc.sketch(p).unwrap().points.len(), p_points + 1);
+    assert_eq!(s.doc.sketch(q).unwrap().points.len(), q_points);
+    assert!(s.take_sketch_finish_event().is_none());
+}
