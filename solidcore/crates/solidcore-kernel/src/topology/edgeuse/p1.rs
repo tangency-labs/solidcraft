@@ -1026,22 +1026,17 @@ pub fn calc_max_edge_face_gap(
     let (edge_t, face_uv) = if let Some(at) = remembered {
         at
     } else {
-        let sample = {
-            let curve = b
-                .edge(e)?
-                .curve
-                .as_ref()
-                .ok_or_else(|| null("CalcMaxEdgeFaceGap: edge without curve"))?;
-            let surface = b
-                .face(f)?
-                .surface
-                .as_ref()
-                .ok_or_else(|| null("CalcMaxEdgeFaceGap: face without surface"))?;
-            let mut gf = GapFunction::crv_srf(xsect_tol, curve, &interval, surface, 20);
-            // get max gap sample - forces lazy evaluation
-            *gf.max_gap_sample(k, false)?
-        };
-        let at = (sample.this_param().x, sample.other_param());
+        let curve = b
+            .edge(e)?
+            .curve
+            .as_ref()
+            .ok_or_else(|| null("CalcMaxEdgeFaceGap: edge without curve"))?;
+        let surface = b
+            .face(f)?
+            .surface
+            .as_ref()
+            .ok_or_else(|| null("CalcMaxEdgeFaceGap: face without surface"))?;
+        let at = max_gap_sample_at(k, xsect_tol, curve, &interval, surface)?;
         if let Some(key) = key {
             memo().insert_sample(key, at);
         }
@@ -1063,6 +1058,189 @@ pub fn calc_max_edge_face_gap(
 
     // all done
     Ok(gap)
+}
+
+/// The largest-gap sample (edge parameter, face parameters) of `curve` over `interval` on
+/// `surface`: the longest of an `SmCrvSrfGapFunction` with 20 samples, as
+/// [`calc_max_edge_face_gap`] takes it.
+fn max_gap_sample_at(
+    k: &Kernel,
+    xsect_tol: f64,
+    curve: &Curve,
+    interval: &Extent1d,
+    surface: &Surface,
+) -> Result<(f64, Point2)> {
+    let mut gf = GapFunction::crv_srf(xsect_tol, curve, interval, surface, 20);
+    // get max gap sample - forces lazy evaluation
+    let sample = *gf.max_gap_sample(k, false)?;
+    Ok((sample.this_param().x, sample.other_param()))
+}
+
+/// Not upstream: a largest-gap sample [`calc_max_edge_face_gap`] takes of an edge on a
+/// procedural blend's face, detached from its B-rep so another kernel can take it
+/// ([`blend_gap_samples`]). It holds evaluation copies of the edge's curve and the face's
+/// surface ([`Curve::clone_for_evaluation`], [`Surface::clone_for_evaluation`] keeping the
+/// surface's definition): the exact geometry, owners and tolerances the sample and its memo key
+/// read.
+pub struct BlendGapSample {
+    curve: Curve,
+    interval: Extent1d,
+    surface: std::sync::Arc<Surface>,
+}
+
+impl BlendGapSample {
+    /// Takes the sample on `k` and keeps it in `k`'s memo of edge/face gap samples under the key
+    /// [`calc_max_edge_face_gap`] reads (`SharedMemos`' fit gaps): a check on a kernel sharing that
+    /// memo then takes it from there. Nothing is taken where `k` has no key for it (its memo is
+    /// off) or already holds it.
+    ///
+    /// The sample is a function of what its key names: the curve and interval, the surface and its
+    /// face's tolerance, and the kernel's inputs. So it is the same on any kernel, at any time,
+    /// as [`calc_max_edge_face_gap`] would take it in the check.
+    ///
+    /// # Errors
+    ///
+    /// Those of the gap function's evaluation ([`GapFunction::max_gap_sample`]); nothing is
+    /// kept then.
+    pub fn take(&self, k: &Kernel) -> Result<()> {
+        let Some(key) = crate::topology::edgeuse::p3::gap_sample_key_of(
+            k,
+            &self.curve,
+            &self.interval,
+            &self.surface,
+        ) else {
+            return Ok(());
+        };
+        let memo = || {
+            k.caches
+                .fit_gap_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if memo().sample(key).is_some() {
+            return Ok(());
+        }
+        let xsect_tol = context_xsect_tol_3d(k, None, SmallTopoType::NormalSize);
+        let at = max_gap_sample_at(k, xsect_tol, &self.curve, &self.interval, &self.surface)?;
+        memo().insert_sample(key, at);
+        Ok(())
+    }
+}
+
+/// Not upstream: the largest-gap samples [`calc_max_edge_face_gap`] would take, in a check of
+/// `b` at `level` (`stitched`: a stitch's body's scope), of the edges on its procedural blend
+/// faces: one per memo key, in the order of `b`'s faces and their edge uses. Each sample drops
+/// every point of an edge onto the blend's exact definition, so a round's long rails cost a check
+/// most of its time; the samples are independent of one another and of the B-rep, so a caller may
+/// take them side by side on other kernels sharing `k`'s memos ([`BlendGapSample::take`]) before
+/// the check, which then reads each one from the memo. Left out, as the check leaves them: a
+/// sample `k`'s memo holds, an edge use whose gap the B-rep already stores
+/// ([`is_max_edge_face_gap_init`]), and a face the check's memo would find clean
+/// ([`crate::geom::check_memo`]). Edges on other faces are left to the check: their samples are
+/// cheap.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of copying the geometry
+/// ([`Surface::clone_for_evaluation`]).
+pub fn blend_gap_samples(
+    k: &Kernel,
+    b: &Brep,
+    level: u8,
+    stitched: bool,
+) -> Result<Vec<BlendGapSample>> {
+    let blends: Vec<FaceId> = b
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| {
+            b.face(f)
+                .ok()
+                .and_then(|r| r.surface.as_ref())
+                .is_some_and(|s| {
+                    matches!(
+                        s.kind(),
+                        crate::surface::surface::SurfaceKind::ProceduralBlend(_)
+                    )
+                })
+        })
+        .collect();
+    if blends.is_empty() {
+        return Ok(Vec::new());
+    }
+    let clean = crate::geom::check_memo::clean_faces_before_check(k, b, &blends, level, stitched);
+    // the samples to take, by face, before anything is copied
+    let mut wanted: Vec<(FaceId, Vec<EdgeId>)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for &f in blends.iter().filter(|f| !clean.contains(f)) {
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
+            continue;
+        };
+        let mut edges = Vec::new();
+        for eu in faceuse_edgeuses(b, fu, false, None)? {
+            if !has_edge_face_gap(b, eu)?
+                || is_max_edge_face_gap_init(b, eu)?
+                || face(b, eu)? != Some(f)
+            {
+                continue;
+            }
+            let Some(e) = edge(b, eu)? else {
+                continue;
+            };
+            let record = b.edge(e)?;
+            let interval = record.interval;
+            let Some(curve) = record.curve.as_ref() else {
+                continue;
+            };
+            if interval.min() == interval.max() {
+                continue;
+            }
+            let Some(key) =
+                crate::topology::edgeuse::p3::gap_sample_key_of(k, curve, &interval, surface)
+            else {
+                continue;
+            };
+            let held = k
+                .caches
+                .fit_gap_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sample(key)
+                .is_some();
+            if !held && seen.insert(key) {
+                edges.push(e);
+            }
+        }
+        if !edges.is_empty() {
+            wanted.push((f, edges));
+        }
+    }
+    if wanted.iter().map(|(_, edges)| edges.len()).sum::<usize>() < 2 {
+        return Ok(Vec::new());
+    }
+    // one copy of each round's surface, shared by its samples
+    let mut out = Vec::new();
+    for (f, edges) in wanted {
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let surface = std::sync::Arc::new(surface.clone_for_evaluation_keeping_definition()?);
+        for e in edges {
+            let record = b.edge(e)?;
+            let Some(curve) = record.curve.as_ref() else {
+                continue;
+            };
+            out.push(BlendGapSample {
+                curve: curve.clone_for_evaluation()?,
+                interval: record.interval,
+                surface: std::sync::Arc::clone(&surface),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// `CalcEdgeCCWEdgeGap`: the gap between the edge use's end and its counter-clockwise
@@ -1909,12 +2087,15 @@ mod tests {
 
     #[test]
     fn uv_trim_curves_live_on_the_same_member() {
+        use crate::error::topology::DropStop;
+        use crate::surface::surface::p2::DropOutcome;
         let mut b = square();
         let a0 = EdgeuseId::from_index(0);
         let b0 = EdgeuseId::from_index(1);
         // through the OPPOSITE member: lands on its SAME mate
+        let step = |status| DropOutcome::Stopped(DropStop::Step(status));
         let mut fail = DropCurveFail::<ObjectHandle> {
-            fail_status: 7,
+            outcome: step(7),
             ..DropCurveFail::default()
         };
         b.vertexuse_mut(VertexuseId::from_index(0))
@@ -1937,8 +2118,8 @@ mod tests {
         assert!(c.is_some());
         assert_eq!(owner, Some(a0));
         assert_eq!(
-            drop_curve_fail(&b, b0).unwrap().0.map(|f| f.fail_status),
-            Some(7)
+            drop_curve_fail(&b, b0).unwrap().0.map(|f| f.outcome),
+            Some(step(7))
         );
         assert!(!b
             .vertexuse(VertexuseId::from_index(0))
@@ -1947,7 +2128,7 @@ mod tests {
             .is_init());
 
         // the attached curve again: only the drop record is updated (and its B-rep set)
-        fail.fail_status = 9;
+        fail.outcome = step(9);
         set_uv_trim_curve(
             &mut b,
             a0,
@@ -1959,8 +2140,8 @@ mod tests {
         .unwrap();
         assert!(fail.brep.is_some());
         assert_eq!(
-            drop_curve_fail(&b, a0).unwrap().0.map(|f| f.fail_status),
-            Some(9)
+            drop_curve_fail(&b, a0).unwrap().0.map(|f| f.outcome),
+            Some(step(9))
         );
 
         // a replaced curve is handed back unless deleted
