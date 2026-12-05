@@ -2889,13 +2889,19 @@ pub(crate) fn refresh_sketch_links_with(
                 }
             }
         };
-        let resolved = if let LinkSource::Text { font, style, exprs, .. } = &source {
+        let resolved = if let LinkSource::Text { style, exprs, .. } = &source {
             let outlines = sk.saved_text_source_geometry(&source);
-            // Keep the curve ids a downstream feature picked from a saved static text. A
-            // substitute font can have different outlines and break those references (#23843).
-            if matches!(&outlines, Ok((_, Some(_)))) && style.path.is_none() && exprs.is_empty() && !l.lost && !sk.link_curves(&l.id).is_empty() {
-                let family = font.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or("the built-in font");
-                warn.push(format!("{}: kept saved outlines because `{family}` or its style is unavailable", source.describe()));
+            // A static text's stored source describes its stored curves. Explicit edits generate
+            // new curves before recording a new source. Keep the old curve IDs only when this
+            // refresh is for the same source and would otherwise substitute a font (#23843).
+            if let Ok((_, Some(note))) = &outlines
+                && source == l.source
+                && style.path.is_none()
+                && exprs.is_empty()
+                && !l.lost
+                && !sk.link_curves(&l.id).is_empty()
+            {
+                warn.push(format!("{}: kept saved outlines: {}", source.describe(), note.reason()));
                 continue;
             }
             outlines.map_err(DocError::from).and_then(|(geom, note)| {
