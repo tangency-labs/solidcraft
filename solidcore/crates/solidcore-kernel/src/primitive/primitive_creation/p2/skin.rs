@@ -146,6 +146,7 @@ impl PrimitiveCreation {
             [start_faces, side_faces, end_faces],
             transferred,
             [SkinEnd::Free; 2],
+            false,
             None,
         )
     }
@@ -185,6 +186,7 @@ impl PrimitiveCreation {
             [start_faces, side_faces, end_faces],
             transferred,
             [SkinEnd::Free; 2],
+            false,
             Some(trace),
         )
     }
@@ -199,7 +201,9 @@ impl PrimitiveCreation {
     ///
     /// Those of [`PrimitiveCreation::create_skin_primitive`]; for a [`SkinEnd::Square`] end,
     /// `InvalidInput` for profiles that are not closed planar loops and for an end with no
-    /// side to leave to ([`crate::sweep::skin_ends::end_tangents_of`]).
+    /// side to leave to ([`crate::sweep::skin_ends::end_tangents_of`]). With `matched` each
+    /// closed profile's start is kept as given
+    /// ([`PrimitiveCreation::create_skin_from_faces_traced`]).
     #[allow(clippy::too_many_arguments)] // upstream's arguments, the ends and the trace
     pub fn create_skin_primitive_with_ends(
         &mut self,
@@ -213,6 +217,7 @@ impl PrimitiveCreation {
         [start_faces, side_faces, end_faces]: [&mut Vec<FaceId>; 3],
         transferred: &mut Vec<bool>,
         ends: [SkinEnd; 2],
+        matched: bool,
         trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
         skin_primitive_internal(
@@ -227,6 +232,7 @@ impl PrimitiveCreation {
             [start_faces, side_faces, end_faces],
             transferred,
             ends,
+            matched,
             trace,
         )
     }
@@ -245,6 +251,7 @@ fn skin_primitive_internal(
     [start_faces, side_faces, end_faces]: [&mut Vec<FaceId>; 3],
     transferred: &mut Vec<bool>,
     ends: [SkinEnd; 2],
+    matched: bool,
     trace: Option<&mut SkinTrace>,
 ) -> Result<()> {
     // empty entity maps
@@ -294,6 +301,7 @@ fn skin_primitive_internal(
             [start_faces, side_faces, end_faces],
             transferred,
             ends,
+            matched,
             trace,
         );
         a.delete_brep(scratch);
@@ -318,6 +326,7 @@ fn skin_with_scratch(
     [start_faces, side_faces, end_faces]: [&mut Vec<FaceId>; 3],
     transferred: &mut [bool],
     ends: [SkinEnd; 2],
+    matched: bool,
     mut trace: Option<&mut SkinTrace>,
 ) -> Result<()> {
     a.set_editing(scratch, true)?;
@@ -481,7 +490,7 @@ fn skin_with_scratch(
 
     // loft the loops on a sequence of faces or a sequence of loft curves
     primitive.create_skin_from_faces_traced(
-        a, brep, &faces, &nurbs, approx_tol, degree, ends, side_faces, trace,
+        a, brep, &faces, &nurbs, approx_tol, degree, ends, matched, side_faces, trace,
     )?;
 
     // A planar loft (all profiles coplanar) has no depth to cap. A nonplanar

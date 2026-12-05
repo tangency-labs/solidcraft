@@ -91,16 +91,25 @@ pub enum AxialPiece {
 /// A meridian of the surface in the plane: a line `base + t dir` (from `t = 0` only for a
 /// cone's, which starts at the apex), or the circle `centre + radius (cos θ e1 + sin θ e2)`.
 #[derive(Clone, Copy, Debug)]
-enum Meridian {
+pub enum Meridian {
+    /// The line `base + t dir`.
     Line {
+        /// A point of the line.
         base: Point3,
+        /// Its direction.
         dir: Vec3,
+        /// From `t = 0` only (a cone's meridian, which starts at the apex).
         from_base: bool,
     },
+    /// The circle `centre + radius (cos θ e1 + sin θ e2)`.
     Circle {
+        /// Its centre.
         centre: Point3,
+        /// Its radius.
         radius: f64,
+        /// The direction of `θ = 0`.
         e1: Vec3,
+        /// The direction of `θ = π/2`.
         e2: Vec3,
     },
 }

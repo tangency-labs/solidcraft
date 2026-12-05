@@ -71,6 +71,9 @@ pub(super) struct SourceTree {
     /// first placement in the design, which takes the body from where the feature builds it (in
     /// the design's frame) into the component's (`Document::body_offsets`).
     pub bodies: Vec<(u64, Mat)>,
+    /// The same ownership and component-frame offset for each mesh body the link's Mesh Import
+    /// feature holds, in the order that feature builds them (#25326).
+    pub mesh_bodies: Vec<(u64, Mat)>,
     /// The design's joints as a flexible link carries them ([`Self::with_joints`]); their ids
     /// and their sides' occurrences are the design's (0: the design itself).
     pub joints: Vec<Joint>,
@@ -782,21 +785,34 @@ pub(super) fn sync(
         warnings.push(format!("joint {} went with the component it was on, which {top_name}'s linked design no longer has", j.name));
     }
 
-    // Each body belongs to the component that stands for its own in the design. The feature
-    // keeps its bodies' names by the file's body index, which is the order of `source.bodies`:
+    // Each body (solid from the link's Import feature and mesh from its sibling Mesh Import
+    // feature, #25326) belongs to the component that stands for its own in the design. Each
+    // feature keeps its bodies' names by body index, matching `source.bodies` / `source.mesh_bodies`:
     // a body that a later feature here removes or takes up shifts no other body's component,
     // and a feature that is suppressed or rolled back keeps its bodies' components.
-    let built: Vec<&str> = state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.as_str()).collect();
-    let stored: Vec<String> = d.feature(feature).map(|f| f.body_names.clone()).unwrap_or_default();
-    let named: BTreeSet<&str> = stored.iter().map(String::as_str).filter(|name| !name.is_empty()).collect();
-    let by_slot: Vec<(String, usize)> = if stored.len() >= source.bodies.len() && !named.is_empty() && built.iter().all(|name| named.contains(name)) {
-        stored.iter().enumerate().filter(|(_, name)| !name.is_empty()).map(|(slot, name)| (name.clone(), slot)).collect()
-    } else {
-        // Names the feature has not kept: the bodies it builds now, in the order it builds them.
-        let slots = d.feature(feature).map(|f| f.body_name_slots(built.len())).unwrap_or_default();
-        built.iter().map(|name| (*name).to_string()).zip(slots).collect()
+    let slots_for = |feat: u64, expected: usize| -> (Vec<&str>, Vec<(String, usize)>) {
+        let built: Vec<&str> = state.bodies.iter().filter(|b| b.feature == feat).map(|b| b.name.as_str()).collect();
+        let stored: Vec<String> = d.feature(feat).map(|f| f.body_names.clone()).unwrap_or_default();
+        let named: BTreeSet<&str> = stored.iter().map(String::as_str).filter(|name| !name.is_empty()).collect();
+        let by_slot: Vec<(String, usize)> = if stored.len() >= expected && !named.is_empty() && built.iter().all(|name| named.contains(name)) {
+            stored.iter().enumerate().filter(|(_, name)| !name.is_empty()).map(|(slot, name)| (name.clone(), slot)).collect()
+        } else {
+            // Names the feature has not kept: the bodies it builds now, in the order it builds them.
+            let slots = d.feature(feat).map(|f| f.body_name_slots(built.len())).unwrap_or_default();
+            built.iter().map(|name| (*name).to_string()).zip(slots).collect()
+        };
+        (built, by_slot)
     };
-    let linked: BTreeSet<&str> = built.iter().copied().chain(by_slot.iter().map(|(name, _)| name.as_str())).collect();
+    let (built, by_slot) = slots_for(feature, source.bodies.len());
+    let mesh_feature = super::link_mesh_feature(s, top, feature).map(|(id, _)| id);
+    let (mesh_built, mesh_by_slot) = mesh_feature.map_or_else(Default::default, |mf| slots_for(mf, source.mesh_bodies.len()));
+    let linked: BTreeSet<&str> = built
+        .iter()
+        .copied()
+        .chain(by_slot.iter().map(|(name, _)| name.as_str()))
+        .chain(mesh_built.iter().copied())
+        .chain(mesh_by_slot.iter().map(|(name, _)| name.as_str()))
+        .collect();
     let all: BTreeSet<u64> = was.union(&taken).copied().collect();
     // A body the feature builds no more leaves no stale assignment behind.
     let stale = |name: &str, component: u64| linked.contains(name) || (all.contains(&component) && state.body(name).is_none());
@@ -805,12 +821,14 @@ pub(super) fn sync(
         d.body_components.remove(name);
         d.body_offsets.remove(name);
     }
-    for (name, slot) in &by_slot {
-        let Some((component, offset)) = source.bodies.get(*slot) else { continue };
-        let Some(&component) = components.get(component) else { continue };
-        d.body_components.insert(name.clone(), component);
-        if !solidcraft_doc::is_identity(offset) {
-            d.body_offsets.insert(name.clone(), *offset);
+    for (by_slot, list) in [(&by_slot, &source.bodies), (&mesh_by_slot, &source.mesh_bodies)] {
+        for (name, slot) in by_slot {
+            let Some((component, offset)) = list.get(*slot) else { continue };
+            let Some(&component) = components.get(component) else { continue };
+            d.body_components.insert(name.clone(), component);
+            if !solidcraft_doc::is_identity(offset) {
+                d.body_offsets.insert(name.clone(), *offset);
+            }
         }
     }
 

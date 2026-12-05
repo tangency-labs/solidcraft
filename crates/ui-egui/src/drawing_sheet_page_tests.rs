@@ -1094,12 +1094,11 @@ fn dimension_tool_dimensions_a_holes_diameter() {
     assert_eq!(read["text"], "Ø12.00", "{read}");
 }
 
-/// #21034: the curve where two corner fillets meet is neither a line nor a face-on circle, and the
-/// engine measures neither a length nor a size for it. The tool says so and picks nothing, rather
-/// than sending a length the engine refuses. A 30×20×10 box, 1:1 front view centred at (140, 180):
-/// the curve's point (0.586, 0.586, 9.414) is on paper at (125.586, 184.414).
-#[test]
-fn dimension_tool_refuses_a_curve_it_cannot_dimension_with_a_reason() {
+/// A 30×20×10 box whose front and left top edges are filleted 2 mm, so that the fillets meet at
+/// the front left corner, in a 1:1 front view centred at (140, 180), with the drawing workspace
+/// open; and its sheet. The view puts model (x, z) on paper at (125 + x, 175 + z). Where the
+/// fillets meet, the curve's point (0.586, 0.586, 9.414) is on paper at (125.586, 184.414).
+fn fillets_meeting_at_a_corner() -> (Harness, String) {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.call("ui.resize", json!({"width": 1400, "height": 900}));
@@ -1110,12 +1109,157 @@ fn dimension_tool_refuses_a_curve_it_cannot_dimension_with_a_reason() {
     crate::drawing_workspace::enter(&mut h.app, true).unwrap();
     settle(&mut h);
     let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    (h, sheet)
+}
+
+/// #25975: the curve where two corner fillets meet is a spline in the model, drawn as many short
+/// lines. Seen along the left fillet's axis, as the front view sees it, those lines lie on that
+/// fillet's circle, centre (2, 8) in the model and (127, 183) on paper. The tool picks the curve
+/// as round, and places the radius the engine measures for it. In the model the curve is no
+/// circle, so it has no centre to measure from: the box's bottom edge, on paper at y = 175, is
+/// refused as a second pick, with the reason, and the first pick stays.
+#[test]
+fn dimension_tool_dimensions_the_radius_where_two_fillets_meet() {
+    let (mut h, sheet) = fillets_meeting_at_a_corner();
     let line = h.app.run("drawing.scene.line", json!({"sheet": sheet, "point_mm": [125.586, 184.414], "band_mm": 0.3})).unwrap();
     assert_eq!(line["line"]["source"]["kind"], "edge", "{line}");
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
     h.frames(4);
-    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 125.586, 184.414);
+    use crate::drawing_workspace::dimension::{Shape, picked_shapes};
+    let picked = picked_shapes(&h.app);
+    assert!(matches!(picked[..], [Shape::Round(c)] if c.dist(Vec2::new(127.0, 183.0)) < 1e-3), "{picked:?}");
+    click_paper(&mut h, 140.0, 175.0);
+    assert_eq!(picked_shapes(&h.app), picked, "the bottom edge is not taken");
+    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    assert!(status.contains("make no dimension together"), "{status}");
+    click_paper(&mut h, 115.0, 195.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
+    assert_eq!(read["text"], "R2.00", "{read}");
+}
+
+/// #22308's edge, picked with the tool: where a countersink meets its bore, the kernel holds the
+/// edge as a spline too, in two halves, drawn from above as short lines on the bore's circle. The
+/// tool picks the half under the click as round, about the hole's centre, and places the radius
+/// the engine measures for that arc. The edge is a circle in the model too, so its centre also
+/// measures to another edge: 15 to the box's left edge. A 60×40×10 box with a Ø4.5 hole
+/// countersunk Ø9 at (15, 20), in a 1:1 top view centred at (140, 180): the hole's centre is on
+/// paper at (125, 180), the points 45° and 225° round its Ø4.5 circle at (126.591, 181.591) and
+/// (123.409, 178.409), and the box's left edge at x = 110.
+#[test]
+fn dimension_tool_dimensions_where_a_countersink_meets_its_bore() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Box"})).unwrap();
+    let hole = json!({"position": [15, 20, 10], "diameter": 4.5, "type": "countersink", "cs_diameter": 9, "cs_angle": 90});
+    h.app.run("solid.hole", hole).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [140, 180]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 126.591, 181.591);
+    use crate::drawing_workspace::dimension::{Shape, picked_shapes};
+    let picked = picked_shapes(&h.app);
+    assert!(matches!(picked[..], [Shape::Round(c)] if c.dist(Vec2::new(125.0, 180.0)) < 1e-3), "{picked:?}");
+    click_paper(&mut h, 135.0, 190.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
+    assert_eq!(read["text"], "R2.25", "{read}");
+
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 123.409, 178.409);
+    click_paper(&mut h, 110.0, 170.0);
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Round(_), Shape::Straight(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 118.0, 210.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["linear"].is_object(), "{read}");
+    assert!((number(&read["value"]) - 15.0).abs() < 1e-6, "{read}");
+}
+
+/// #26625, from #25975: the end of a variable fillet, seen face on. An 80×40×30 box whose top front
+/// edge is filleted 5 at the left end, 5 halfway and 3 at the right end, in a 1:1 right view centred
+/// at (140, 180), puts model (y, z) on paper at (120 + y, 165 + z). The R3 end is drawn as short
+/// lines that keep to its ball's circle, centre (3, 27), only within 0.00064, so the stroke is no
+/// circle on paper and the pointer shades it as a curve. The engine measures its radius all the
+/// same, so a click picks it as round, about that centre, and places R3.00.
+#[test]
+fn dimension_tool_dimensions_the_end_of_a_variable_fillet() {
+    use crate::drawing_workspace::dimension::{Shape, hovered_shape, picked_shapes};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let fillet =
+        json!({"edges": [[40, 0, 30]], "type": "variable", "radius": 5, "mid": [[0.5, 5]], "radius2": 3, "start": [0, 0, 30], "body": "Box"});
+    h.app.run("solid.fillet", fillet).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "right", "scale": "1:1", "position_mm": [140, 180]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    // The middle of the R3 end: (3 - 3 / sqrt 2, 27 + 3 / sqrt 2) in the model.
+    let (x, y) = (120.0_f32 + 3.0 - 2.12132, 165.0_f32 + 27.0 + 2.12132);
+    let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+    h.step(&json!({"move": [paper.left() + paper.width() * x / 420.0, paper.bottom() - paper.height() * y / 297.0]})).unwrap();
+    h.frames(2);
+    assert_eq!(hovered_shape(&h.app), Some(Shape::Other), "no circle on paper");
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, x, y);
+    let picked = picked_shapes(&h.app);
+    assert!(matches!(picked[..], [Shape::Round(c)] if c.dist(Vec2::new(123.0, 192.0)) < 0.01), "{picked:?}");
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before.len(), "the engine was asked, nothing added");
+    click_paper(&mut h, 105.0, 210.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
+    assert_eq!(read["text"], "R3.00", "{read}");
+}
+
+/// #21034: in an isometric view the same curve is no circle on paper, and the engine measures
+/// neither a length nor a size for it. The tool says so and picks nothing, rather than sending a
+/// dimension the engine refuses. The curve is found there as the stroke drawn for the edge the
+/// front view draws at (125.586, 184.414).
+#[test]
+fn dimension_tool_refuses_a_curve_it_cannot_dimension_with_a_reason() {
+    let (mut h, sheet) = fillets_meeting_at_a_corner();
+    let line = |h: &mut Harness, p: Vec2| h.app.run("drawing.scene.line", json!({"sheet": sheet, "point_mm": [p.x, p.y], "band_mm": 0.01})).unwrap();
+    let source = line(&mut h, Vec2::new(125.586, 184.414))["line"]["source"].clone();
+    assert_eq!(source["kind"], "edge", "{source}");
+    let iso = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "iso", "scale": "1:1", "position_mm": [300, 180]})).unwrap()["view"]
+        .clone();
+    settle(&mut h);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    let shown = solidcraft_engine::drawing_scene::as_shown(&mut h.app.session, &drawing, drawing.sheets[0].id).unwrap();
+    let middles: Vec<Vec2> = shown
+        .scene
+        .groups
+        .iter()
+        .flat_map(|g| &g.items)
+        .filter_map(|item| match item {
+            Item::Stroke { path, .. } => match path.get(path.len() / 2) {
+                Some(Seg2::Line { a, .. }) => Some(*a),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let at = middles
+        .into_iter()
+        .find(|p| {
+            let hit = line(&mut h, *p);
+            hit["line"]["view"] == iso && hit["line"]["source"] == source
+        })
+        .expect("the isometric view draws the curve");
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    click_paper(&mut h, at.x as f32, at.y as f32);
     use crate::drawing_workspace::dimension::picked_shapes;
     assert!(picked_shapes(&h.app).is_empty(), "{:?}", picked_shapes(&h.app));
     let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
@@ -1543,6 +1687,119 @@ fn a_note_drags_like_a_sketch_dimensions_text() {
         assert!((at(&h) - from).len() < 1e-9, "undo puts it back");
         h.app.run("edit.redo", json!({})).unwrap();
     }
+}
+
+/// Drags what the sheet draws as `object` of `kind` by `by` on paper, from the middle of what it
+/// draws, after checking that it is what lights up under the pointer there: one undo step.
+fn drag_placed(h: &mut Harness, object: u64, kind: ObjectKind, by: Vec2) {
+    settle(h);
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
+    let drawn = objects.iter().find(|one| one.object == object && one.kind == kind).unwrap_or_else(|| panic!("no {kind:?} drawn"));
+    let grab = (drawn.bounds_mm.min + drawn.bounds_mm.max) * 0.5;
+    h.step(&json!({"move": on_screen(grab.x, grab.y)})).unwrap();
+    h.frames(2);
+    let hover = page(h)["hover"].clone();
+    assert_eq!(hover["object"], solidcraft_engine::doc::ids::encode(object), "{kind:?} is what is under the pointer: {hover}");
+    assert_eq!(hover["lit"], true, "{kind:?} lights up: {hover}");
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [on_screen(grab.x, grab.y), on_screen(grab.x + by.x, grab.y + by.y)], "steps": 6})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::dragged().is_none(), "the drag ended");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "{kind:?}: one undo step for the whole drag");
+}
+
+/// Everything placed on a sheet drags by itself as a note does, by the drag a sketch dimension's
+/// text drags by: a GD&T feature control frame and datum feature (their leaders still end on the
+/// edge they control), a revision table (its anchor kept), a revision tag and a view's label. Each
+/// lights up under the pointer, follows it in one undo step, and the undo puts it back.
+#[test]
+fn every_placed_annotation_drags_like_a_note() {
+    use solidcraft_engine::doc::drawing::{Drawing, table::Place};
+    let (mut h, front) = plate_sheet();
+    let decode = |v: &Value, key: &str| solidcraft_engine::doc::ids::decode(v[key].as_str().unwrap()).unwrap();
+    let datum = h.app.run("drawing.gdt.datum.add", json!({"view": front, "controls": {"edge": [50, 0, 20]}, "at": [0, 30]})).unwrap();
+    let datum = decode(&datum, "datum");
+    let frame = json!({"view": front, "controls": {"edge": [50, 0, 20]}, "at": [40, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
+    let frame = decode(&h.app.run("drawing.gdt.frame.add", frame).unwrap(), "frame");
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let table = decode(&h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap(), "table");
+    let row = h.app.run("drawing.revision.add", json!({"set": {}})).unwrap()["row"].clone();
+    let tag = decode(&h.app.run("drawing.revision.tag.add", json!({"row": row, "sheet": sheet, "at": [330.0, 110.0]})).unwrap(), "tag");
+    // The right view placed apart from its projection place is given its letter, and its label shows.
+    let front_id = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let right = h.app.session.drawing("drawing.inspect").unwrap().views.iter().find(|view| view.id != front_id).unwrap().id;
+    h.app.run("drawing.view.edit", json!({"view": solidcraft_engine::doc::ids::encode(right), "set": {"place": {"at": [330, 200]}}})).unwrap();
+
+    type Place2 = fn(&Drawing, u64) -> [f64; 2];
+    let datum_at: Place2 = |d, id| d.datum_feature(id).unwrap().at;
+    let frame_at: Place2 = |d, id| d.feature_frame(id).unwrap().at;
+    let tag_at: Place2 = |d, id| d.revisions.tags().iter().find(|tag| tag.id == id).unwrap().at;
+    let table_at: Place2 = |d, id| match d.tables.by_id(id).unwrap().place {
+        Place::Anchor { offset_mm, .. } => offset_mm,
+        Place::At(at) => at,
+    };
+    let label_at: Place2 = |d, id| d.view(id).unwrap().label.as_ref().unwrap().offset.unwrap_or([f64::NAN; 2]);
+    let by = Vec2::new(12.0, 8.0);
+    for (object, kind, at) in [
+        (frame, ObjectKind::FeatureFrame, frame_at),
+        (datum, ObjectKind::DatumFeature, datum_at),
+        (table, ObjectKind::RevisionTable, table_at),
+        (tag, ObjectKind::RevisionTag, tag_at),
+    ] {
+        let read = |h: &Harness| Vec2::from(at(h.app.session.drawing("drawing.inspect").unwrap(), object));
+        let from = read(&h);
+        drag_placed(&mut h, object, kind, by);
+        let to = read(&h);
+        assert!((to - (from + by)).len() < 1.0, "{kind:?} followed the pointer: {from:?} -> {to:?}");
+        if kind == ObjectKind::RevisionTable {
+            let place = h.app.session.drawing("drawing.inspect").unwrap().tables.by_id(table).unwrap().place;
+            assert!(matches!(place, Place::Anchor { .. }), "the table keeps its anchor: {place:?}");
+        }
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!((read(&h) - from).len() < 1e-9, "{kind:?}: undo puts it back");
+        h.app.run("edit.redo", json!({})).unwrap();
+    }
+    // The frame's leader still ends on the edge it controls: the frame moved, not what it points at.
+    let frame_read = h.app.run("drawing.gdt.frame.inspect", json!({"frame": solidcraft_engine::doc::ids::encode(frame)})).unwrap();
+    assert_eq!(frame_read["status"], "ok", "{frame_read}");
+
+    // A view's label: its middle, kept from its view's centre, follows the pointer; the view stays.
+    let centre = h.app.session.drawing("drawing.inspect").unwrap().view_centre(right).unwrap();
+    drag_placed(&mut h, right, ObjectKind::ViewLabel, by);
+    let moved = Vec2::from(label_at(h.app.session.drawing("drawing.inspect").unwrap(), right));
+    assert!(moved.is_finite(), "the label has a place of its own now");
+    assert!((h.app.session.drawing("drawing.inspect").unwrap().view_centre(right).unwrap() - centre).len() < 1e-9, "the view stays");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().view(right).unwrap().label.as_ref().unwrap().offset.is_none(), "undo puts it back");
+}
+
+/// A balloon drags as a note does, its leader still on the part it numbers: one undo step, and the
+/// undo puts it back.
+#[test]
+fn a_balloon_drags_like_a_note() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    let made = h.app.run("component.create", json!({"name": "Bracket"})).unwrap();
+    let occurrence = made["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap();
+    let balloon =
+        h.app.run("drawing.balloon.add", json!({"view": front["view"], "edge": {"point": [40, 0, 0], "path": [occurrence]}, "at": [60, 40]}));
+    let balloon = solidcraft_engine::doc::ids::decode(balloon.unwrap()["balloon"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    let at = |h: &Harness| Vec2::from(h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon).unwrap().at);
+    let from = at(&h);
+    let by = Vec2::new(-15.0, 10.0);
+    drag_placed(&mut h, balloon, ObjectKind::Balloon, by);
+    assert!((at(&h) - (from + by)).len() < 1.0, "the balloon followed the pointer: {from:?} -> {:?}", at(&h));
+    let read = h.app.run("drawing.balloon.inspect", json!({"balloon": solidcraft_engine::doc::ids::encode(balloon)})).unwrap();
+    assert_eq!(read["status"], "ok", "its leader still ends on its part: {read}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((at(&h) - from).len() < 1e-9, "undo puts it back");
 }
 
 /// A drag from one of several selected things moves them all together by the pointer's way, as

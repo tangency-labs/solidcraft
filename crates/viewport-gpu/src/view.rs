@@ -1813,6 +1813,11 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
             [1.0, stripes as f32, width.clamp(0.05, 0.95) as f32, 0.0, direction.x as f32, direction.y as f32, direction.z as f32, 0.0]
         }
         Some(A::Draft { pull, angle }) => [2.0, angle as f32, 0.0, 0.0, pull.x as f32, pull.y as f32, pull.z as f32, 0.0],
+        Some(A::Overhang { direction, angle, plate_level: Some(level) }) => {
+            let (sine, cosine) = angle.to_radians().sin_cos();
+            let uniform = [7.0, sine as f32, cosine as f32, level as f32, direction.x as f32, direction.y as f32, direction.z as f32, 0.0];
+            if uniform.iter().all(|v| v.is_finite()) { uniform } else { [0.0; 8] }
+        }
         Some(A::Curvature { radius }) => [3.0, radius as f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         Some(A::Environment) => [4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         Some(A::Values { low, high }) => [6.0, low as f32, high as f32, 0.0, 0.0, 0.0, 1.0, 0.0],
@@ -1820,7 +1825,7 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
             let (scale, size, eps) = access.map(|m| (m.scale, m.size as f32, 1.5 / m.scale.max(1e-9))).unwrap_or((0.0, 0.0, 0.0));
             [5.0, eps, scale, size, dir.x as f32, dir.y as f32, dir.z as f32, 0.0]
         }
-        None => [0.0; 8],
+        Some(A::Overhang { plate_level: None, .. }) | None => [0.0; 8],
     }
 }
 
@@ -2782,7 +2787,12 @@ impl Batches {
                 return;
             }
             let arena = self.arena.clone();
-            self.instanced = self.instanced(device, &sc.instanced, donor.as_deref(), arena.as_deref());
+            // Take the previous standalone triangle cache once for all instanced lists in this
+            // scene update. Taking it inside `self.instanced` wiped the model's cache whenever
+            // `hover_instanced` / `selected_instanced` were empty (or differed), forcing a full
+            // re-upload on every streaming tick on adapters without `INDIRECT_FIRST_INSTANCE`.
+            let mut prev_instanced_tris = std::mem::take(&mut self.instanced_tris);
+            self.instanced = self.instanced(device, &sc.instanced, donor.as_deref(), arena.as_deref(), &mut prev_instanced_tris);
             if upload_refused() {
                 return;
             }
@@ -2833,18 +2843,19 @@ impl Batches {
             self.selected_blocks = sc.selected_blocks.clone();
             self.recoloured = sc.recoloured.clone();
             self.lit_edges = sc.lit_edges.clone();
-            self.hover_instanced = self.instanced(device, &sc.hover_instanced, donor.as_deref(), arena.as_deref());
-            self.selected_instanced = self.instanced(device, &sc.selected_instanced, donor.as_deref(), arena.as_deref());
+            self.hover_instanced = self.instanced(device, &sc.hover_instanced, donor.as_deref(), arena.as_deref(), &mut prev_instanced_tris);
+            self.selected_instanced = self.instanced(device, &sc.selected_instanced, donor.as_deref(), arena.as_deref(), &mut prev_instanced_tris);
             self.hover_face_instanced = if sc.hover_face_instanced.is_empty() {
                 Vec::new()
             } else {
-                self.instanced(device, &sc.hover_face_instanced, model, arena.as_deref())
+                self.instanced(device, &sc.hover_face_instanced, model, arena.as_deref(), &mut prev_instanced_tris)
             };
             self.selected_face_instanced = if sc.selected_face_instanced.is_empty() {
                 Vec::new()
             } else {
-                self.instanced(device, &sc.selected_face_instanced, model, arena.as_deref())
+                self.instanced(device, &sc.selected_face_instanced, model, arena.as_deref(), &mut prev_instanced_tris)
             };
+            drop(prev_instanced_tris);
             if upload_refused() {
                 return;
             }
@@ -2969,8 +2980,11 @@ impl Batches {
         meshes: &[InstancedMesh],
         donor: Option<&Batches>,
         arena: Option<&indirect::Arena>,
+        prev: &mut std::collections::HashMap<usize, (Arc<SharedTris>, Arc<SharedGpu>)>,
     ) -> Vec<InstancedDraw> {
-        let mut kept = std::mem::take(&mut self.instanced_tris);
+        if meshes.is_empty() {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(meshes.len());
         for (mesh, m) in meshes.iter().enumerate() {
             if upload_refused() {
@@ -3000,7 +3014,14 @@ impl Batches {
                 let gpu = match in_arena {
                     Some(g) => (tris.clone(), Arc::new(g)),
                     None => {
-                        match kept.remove(&key).or_else(|| self.instanced_tris.remove(&key)).filter(|(b, _)| Arc::ptr_eq(b, tris)).or_else(shared) {
+                        match self
+                            .instanced_tris
+                            .get(&key)
+                            .filter(|(b, _)| Arc::ptr_eq(b, tris))
+                            .cloned()
+                            .or_else(|| prev.remove(&key).filter(|(b, _)| Arc::ptr_eq(b, tris)))
+                            .or_else(shared)
+                        {
                             Some(t) => t,
                             None => match SharedGpu::new(device, tris) {
                                 Some(g) => {
@@ -3510,6 +3531,9 @@ pub struct Renderer {
     glass_near: wgpu::RenderPipeline,
     ghost: wgpu::RenderPipeline,
     xray: wgpu::RenderPipeline,
+    /// A preview's opaque faces again, over the x-ray highlights, where they are nearest (depth
+    /// test ≤ against their own depth, no depth write).
+    preview_over: wgpu::RenderPipeline,
     line: wgpu::RenderPipeline,
     /// Lines behind the model (depth test >).
     line_hidden: wgpu::RenderPipeline,
@@ -4506,6 +4530,7 @@ impl Renderer {
                 marks(TriSource::Planned),
                 solid("sc_tris_instanced", "fs_solid", None, opaque(), TriSource::Instanced),
                 marks(TriSource::Instanced),
+                solid("sc_preview_over", "fs_solid", None, pushed(wgpu::CompareFunction::LessEqual, false, FACE_BIAS), TriSource::Built),
             )
         };
         let caps = || (cap(TriSource::Built), cap(TriSource::Planned), cap(TriSource::Instanced));
@@ -4644,7 +4669,7 @@ impl Renderer {
             let blits = jobs.spawn(blits);
             let resets = jobs.spawn(resets);
             let studio = jobs.spawn(crate::environment::tables);
-            let (tri, tri_marks, tri_planned, planned_marks, tri_instanced, instanced_marks) = tris.join();
+            let (tri, tri_marks, tri_planned, planned_marks, tri_instanced, instanced_marks, preview_over) = tris.join();
             let (tri_cap, planned_cap, instanced_cap) = caps.join();
             let (tri_instanced_flat, flat_marks) = flat.join();
             let (tri_hl_hover, tri_hl_hover_built, tri_hl_hover_instanced, tri_hl_hover_instanced_flat) = hover.join();
@@ -4799,6 +4824,7 @@ impl Renderer {
                 glass_near,
                 ghost,
                 xray,
+                preview_over,
                 line,
                 line_hidden,
                 edge_pipes,
@@ -6170,6 +6196,14 @@ impl Renderer {
         lines(pass, &res.overlay, &sk.overlays);
         pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
         lines(pass, &res.overlay, &h.overlays);
+        // A picked profile or face x-rayed through the bodies covering it is not drawn over the
+        // preview grown from it: the preview's faces again where they are nearest, then its edges.
+        if h.xray.is_some() && (pv.tris.is_some() || pv.open_tris.is_some()) {
+            pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+            tris(pass, &res.preview_over, &pv.tris);
+            tris(pass, &res.preview_over, &pv.open_tris);
+            lines(pass, &res.line, &pv.lines);
+        }
     }
 
     /// The model's see-through surfaces into the order-independent transparency's targets, then
@@ -7026,6 +7060,64 @@ mod tests {
         batches.take(&small_device, &small_queue, &r.uniform, &r.uniform_bgl, 3, &slot, None, false).unwrap();
         assert_eq!(batches.key, Some(3));
         assert!(slot.lock().unwrap().is_none());
+    }
+
+    /// On an adapter without `INDIRECT_FIRST_INSTANCE`, unchanged `InstancedMesh` buffers stay in
+    /// `Batches::instanced_tris` across streaming updates and empty/non-empty hover/selection
+    /// lists instead of being wiped and re-uploaded every tick.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn instanced_tris_retained_incrementally_without_indirect_first_instance() {
+        use super::*;
+        let Some((adapter, _)) = crate::select::pick(crate::test_env::policy()) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        assert!(!indirect::supported(&device), "test exercises standalone instanced_tris path");
+        let make_mesh = |seed: u8| {
+            let tris =
+                Arc::new(SharedTris { vertices: vec![seed; 3 * SHARED_SIZE], indices: vec![0, 1, 2], flat: false, bounds: [[0.0; 3], [1.0; 3]] });
+            InstancedMesh {
+                key: u64::from(seed),
+                tris,
+                levels: Vec::new(),
+                instances: vec![0u8; INSTANCE_SIZE],
+                look: InstanceLook::Opaque,
+                closed: true,
+                edges: None,
+            }
+        };
+        let mesh_a = make_mesh(1);
+        let mesh_b = make_mesh(2);
+        let mesh_bytes = (mesh_a.tris.vertices.len() + mesh_a.tris.indices.len() * 4) as u64;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let r = Renderer::new(&device, GpuTarget { format, depth: None, samples: 1, tess: false, oit: false, edges: false }, None);
+        let mut batches = Batches::default();
+
+        let sc1 = GpuScene { instanced: vec![mesh_a.clone()], ..GpuScene::default() };
+        let slot: SceneSlot = Arc::new(Mutex::new(Some(sc1)));
+        batches.take(&device, &queue, &r.uniform, &r.uniform_bgl, 1, &slot, None, false).unwrap();
+        assert_eq!(batches.instanced_tris.len(), 1, "mesh_a must survive empty hover/selected lists");
+        assert_eq!(batches.uploads.geometry, mesh_bytes);
+
+        let sc2 = GpuScene { instanced: vec![mesh_a.clone(), mesh_b.clone()], ..GpuScene::default() };
+        *slot.lock().unwrap() = Some(sc2);
+        batches.take(&device, &queue, &r.uniform, &r.uniform_bgl, 2, &slot, None, false).unwrap();
+        assert_eq!(batches.instanced_tris.len(), 2);
+        assert_eq!(batches.uploads.geometry, mesh_bytes, "only newly added mesh_b should upload");
+
+        let sc3 = GpuScene { instanced: vec![mesh_a.clone(), mesh_b.clone()], hover_instanced: vec![mesh_a], ..GpuScene::default() };
+        *slot.lock().unwrap() = Some(sc3);
+        batches.take(&device, &queue, &r.uniform, &r.uniform_bgl, 3, &slot, None, false).unwrap();
+        assert_eq!(batches.instanced_tris.len(), 2);
+        assert_eq!(batches.uploads.geometry, 0, "hovering an existing mesh must not re-upload geometry");
     }
 
     /// A placed box is kept while any of it may be in view, and left out only when it lies
@@ -7999,6 +8091,65 @@ mod glass_tests {
         assert_ne!(middle_pixel(scene(1.5, 0.0, true), false), Some(red), "no hidden marker where it is seen");
     }
 
+    /// A picked profile drawn through the bodies covering it (x-ray) shows over a body in front
+    /// of it, but not over the preview of the feature grown from it: there the preview's own
+    /// face is drawn, as it is with nothing picked. Skipped without a GPU.
+    #[test]
+    fn an_x_rayed_pick_shows_through_a_body_but_not_over_the_preview() {
+        let square = |sc: &mut GpuScene, z: f32, colour: [u8; 4], xray: bool| {
+            let c = sc.color(colour);
+            let at = |x: f32, y: f32| [x, y, z];
+            for t in [[at(-9.0, -9.0), at(9.0, -9.0), at(9.0, 9.0)], [at(-9.0, -9.0), at(9.0, 9.0), at(-9.0, 9.0)]] {
+                for p in t {
+                    if xray {
+                        sc.xray_tri(p, [0.0, 0.0, 1.0], c);
+                    } else {
+                        sc.tri(p, [0.0, 0.0, 1.0], c);
+                    }
+                }
+            }
+        };
+        // The body the profile lies on, at z 0 (the eye looks down from +z), and a body covering
+        // everything at z 10.
+        let model = |cover: bool| {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.0, [128, 128, 128, 255], false);
+            if cover {
+                square(&mut sc, 10.0, [128, 128, 128, 255], false);
+            }
+            sc
+        };
+        // The picked profile, x-rayed, just above the face it lies on.
+        let pick = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.1, [255, 128, 0, 160], true);
+            Some(sc)
+        };
+        // The preview's top face, 5 mm up.
+        let preview = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 5.0, [0, 0, 255, 255], false);
+            Some(sc)
+        };
+        // With order-independent transparency and without.
+        for oit in [false, true] {
+            let pixel = |cover: bool, [highlight, pv]: [Option<GpuScene>; 2]| {
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model(cover), GpuScene::default(), [highlight, pv], oit, 1, [0.0; 4])
+            };
+            let Some(preview_alone) = pixel(false, [None, preview()]) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            assert_eq!(pixel(false, [pick(), preview()]), Some(preview_alone), "the preview covers the pick it grows from (oit {oit})");
+            assert_ne!(
+                pixel(true, [pick(), preview()]),
+                pixel(true, [None, preview()]),
+                "a body in front of both still shows the pick through it (oit {oit})"
+            );
+            assert_ne!(pixel(false, [pick(), None]), pixel(false, [None, None]), "with no preview the pick shows as before (oit {oit})");
+        }
+    }
+
     /// A flat colour comes out as the same bytes whether the window's surface is sRGB or not,
     /// near black too: the shader decodes for an sRGB surface with sRGB's straight segment, which
     /// the surface's encoding then undoes. Without that segment, 1/255 showed as 13/255.
@@ -8178,6 +8329,21 @@ mod glass_tests {
         samples: u32,
         clip: [f32; 4],
     ) -> Option<[u8; 4]> {
+        middle_pixel_with_layers(format, depth_override, scene, sketch, [None, None], oit, samples, clip)
+    }
+
+    /// [`middle_pixel_on_depth`] with a highlight scene and a preview scene (`[highlight, preview]`).
+    #[allow(clippy::too_many_arguments)]
+    fn middle_pixel_with_layers(
+        format: wgpu::TextureFormat,
+        depth_override: Option<wgpu::TextureFormat>,
+        scene: GpuScene,
+        sketch: GpuScene,
+        [highlight, preview]: [Option<GpuScene>; 2],
+        oit: bool,
+        samples: u32,
+        clip: [f32; 4],
+    ) -> Option<[u8; 4]> {
         const SIZE: u32 = 64;
         let (_, device, queue) = crate::open_headless(crate::test_env::policy()).ok()?;
         let depth = depth_override.unwrap_or_else(|| crate::depth_format(&device, true));
@@ -8186,7 +8352,6 @@ mod glass_tests {
         if !oit {
             r.oit = None;
         }
-        let none = || Arc::new(Mutex::new(None));
         let frame = Frame {
             hover_body: None,
             product_lights: None,
@@ -8196,10 +8361,10 @@ mod glass_tests {
             slot: Arc::new(Mutex::new(Some(scene))),
             sketch_key: 2,
             sketch_slot: Arc::new(Mutex::new(Some(sketch))),
-            hl_key: 0,
-            hl_slot: none(),
-            pv_key: 0,
-            pv_slot: none(),
+            hl_key: if highlight.is_some() { 3 } else { 0 },
+            hl_slot: Arc::new(Mutex::new(highlight)),
+            pv_key: if preview.is_some() { 4 } else { 0 },
+            pv_slot: Arc::new(Mutex::new(preview)),
             pv_hide: false,
             preview_bounds: None,
             view_proj: [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]],

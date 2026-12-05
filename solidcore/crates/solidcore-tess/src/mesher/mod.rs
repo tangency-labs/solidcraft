@@ -2182,7 +2182,9 @@ pub(crate) struct Polygons {
 /// loop from pole to pole and back along one seam opened, and holes moved by whole periods
 /// beside the outer loop; and at a pole (within `reach`, [`Boundary::reach`]) the free parameter
 /// split into the previous node's value and the next one's, so the polygon runs along the
-/// collapsed side. Why not, where the boundary winds round the surface and cannot be cut.
+/// collapsed side. A node only within the reach of a pole, next to a node exactly at it, keeps
+/// its own value on that side: the exact pole's value is free and is no place of the boundary.
+/// Why not, where the boundary winds round the surface and cannot be cut.
 pub(crate) fn polygons(
     s: &poles::Face,
     loops: &[seam::Loop],
@@ -2257,7 +2259,12 @@ pub(crate) fn polygons(
                 continue;
             }
             // At a pole the parameter along the degenerate direction is free: one copy with
-            // the previous node's value, one with the next node's.
+            // the previous node's value, one with the next node's. A node that is a pole only
+            // within the reach (where the face narrows toward a collapsed side) lies on its own
+            // edge and has a parameter of its own: it takes a neighbour's value, but not that of
+            // a neighbour exactly at the pole, whose value there is free and says nothing of
+            // where the boundary runs. Beside the pole it keeps its own, so the polygon runs
+            // along its edge to the pole and does not cross the face to the pole's free value.
             let (prev, next) = (
                 luv.get((k + n - 1) % n).copied(),
                 luv.get((k + 1) % n).copied(),
@@ -2267,10 +2274,12 @@ pub(crate) fn polygons(
                 (Some(d), Some(a), Some(b)) => {
                     let mut qa = *q;
                     let mut qb = *q;
-                    if let Some(x) = qa.get_mut(d) {
+                    let exact = s.pole(*q, d, 0.0);
+                    let free = |n: &[f64; 2]| !exact && s.pole(*n, d, 0.0);
+                    if let Some(x) = qa.get_mut(d).filter(|_| !free(&a)) {
                         *x = comp(&a, d);
                     }
-                    if let Some(x) = qb.get_mut(d) {
+                    if let Some(x) = qb.get_mut(d).filter(|_| !free(&b)) {
                         *x = comp(&b, d);
                     }
                     uvs.push(qa);

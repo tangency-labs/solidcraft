@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "boundary_fill.cell_label": "الخلية {number} · {label}"
+  },
+  "de": {
+    "boundary_fill.cell_label": "Zelle {number} · {label}"
+  },
+  "en": {
+    "boundary_fill.cell_label": "Cell {number} · {label}"
+  },
+  "he": {
+    "boundary_fill.cell_label": "תא {number} · {label}"
+  },
+  "ja": {
+    "boundary_fill.cell_label": "セル {number} · {label}"
+  },
+  "ko": {
+    "boundary_fill.cell_label": "셀 {number} · {label}"
+  },
+  "vi": {
+    "boundary_fill.cell_label": "Ô lưới {number} · {label}"
+  },
+  "zh": {
+    "boundary_fill.cell_label": "区域 {number} · {label}"
+  }
+}

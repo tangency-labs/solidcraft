@@ -860,11 +860,36 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface } => {
+        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave } => {
             use kernel::Continuity::{G0, G1};
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
             let planar = !in_space && sketch_only;
+            // Connectors and end angles (#16528) go where the plain loft does: planar sketch
+            // sections, both ends g0.
+            let leaving = crate::LoftEndLeave::any_set(leave);
+            if !connectors.is_empty() || leaving {
+                if !planar {
+                    return Err(DocError::Invalid(
+                        "not supported yet: connectors, end angles or strengths on a surface loft through 3D sketch curves or a body's edges".into(),
+                    ));
+                }
+                if leaving && let Some(end) = continuity.iter().position(|c| *c != G0) {
+                    let which = if end == 0 { "first" } else { "last" };
+                    return Err(DocError::Invalid(format!(
+                        "an end angle or strength needs both ends of the surface loft at g0, and the {which} end is above it: set it to g0, or set both ends back to angle 0 and strength 1"
+                    )));
+                }
+                if !connectors.is_empty() && *continuity != [G0, G0] {
+                    return Err(DocError::Invalid("not supported yet: loft connectors on a surface loft whose ends are above g0".into()));
+                }
+                if leaving && !rails.is_empty() {
+                    return Err(DocError::Invalid(
+                        "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
+                            .into(),
+                    ));
+                }
+            }
             let plain = planar && *continuity == [G0, G0];
             let space_railed = in_space && sketch_only && *continuity == [G0, G0] && !rails.is_empty();
             let tangent_end = match *continuity {
@@ -949,12 +974,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     crate::eval::rail_polylines(doc, st, rails, f.component, start)?
                 };
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
-                // The pieces of one drawn curve are one curve for the loft (#17014).
-                if *faced {
-                    kernel::loft_sheet_with_rails_joined(&secs, &joins, &rails, fit)?
-                } else {
-                    kernel::loft_sheet_with_rails_legacy_sides(&secs, &joins, &rails, fit)?
-                }
+                let shaped: Vec<super::loft_shape::ShapeSection> =
+                    sketches.iter().zip(&secs).map(|(ss, (_, chain))| super::loft_shape::ShapeSection { ss, segs: chain.as_slice() }).collect();
+                let shape = super::loft_shape::kernel_shape(connectors, leave, &shaped)?;
+                // The pieces of one drawn curve are one curve for the loft (#17014); with `faced`
+                // off, each wall along its skinned surface's normal, as designs saved before it.
+                kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?
             };
             // Each wall named by the section curves it runs between, as a loft's sides are.
             let loops: Vec<solidcore_record::Loop2> = secs.iter().map(|(_, c)| solidcore_record::Loop2 { segs: c.clone() }).collect();
@@ -1315,7 +1340,7 @@ fn loop_patch(ss: &SolvedSketch, curves: &[String]) -> Result<kernel::Body> {
 /// A network curve resolved in the feature's frame, owning what it is built from.
 enum NetSource {
     Sketch(solidcore_record::Plane, Vec<Seg2>),
-    Points(Vec<Vec3>),
+    Path(kernel::PointPath),
     Edges(kernel::Body, Vec<Vec3>),
     Point(Vec3),
 }
@@ -1361,7 +1386,7 @@ fn network_sources(
             // 3D sketch curves are followed through their points; planar ones exactly.
             let mapped = path_in_frame(doc, raw, f.component)?;
             match path_points(&curves_in(mapped.as_ref(), &c.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))? {
-                Some(path) => NetSource::Points(path.points()),
+                Some(path) => NetSource::Path(path),
                 None => {
                     let ss = sketch_in_feature_frame(doc, raw, f.component)?;
                     let mut chains = curve_chains(&ss, &c.curves)?.into_iter();
@@ -1389,7 +1414,7 @@ fn network_curves(sources: &[Resolved]) -> Vec<kernel::BoundaryCurve<'_>> {
             label: label.clone(),
             source: match src {
                 NetSource::Sketch(plane, segs) => kernel::CurveSource::Sketch { plane: *plane, segs: segs.clone() },
-                NetSource::Points(pts) => kernel::CurveSource::Points(pts.clone()),
+                NetSource::Path(path) => kernel::CurveSource::Path(path),
                 NetSource::Edges(body, at) => kernel::CurveSource::Edges { body, at: at.clone() },
                 NetSource::Point(p) => kernel::CurveSource::Point(*p),
             },
@@ -1748,11 +1773,11 @@ pub(super) fn curve_chains(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<
 }
 
 /// Whether a loft section names a curve of a 3D sketch (a wire), not only planar curves.
-fn section_in_space(st: &ModelState, sec: &SheetSection) -> bool {
+pub(super) fn section_in_space(st: &ModelState, sec: &SheetSection) -> bool {
     sec.body.is_none() && st.sketch(sec.sketch.0).is_some_and(|ss| sec.curves.iter().any(|id| ss.sketch.wire_index(id).is_some()))
 }
 
-fn loft_section_sketch<'a>(st: &'a ModelState, sec: &SheetSection) -> Result<&'a SolvedSketch> {
+pub(super) fn loft_section_sketch<'a>(st: &'a ModelState, sec: &SheetSection) -> Result<&'a SolvedSketch> {
     st.sketch(sec.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sec.sketch)))
 }
 
@@ -1781,7 +1806,12 @@ pub(crate) fn section_joins(ss: &SolvedSketch, chain: &[Seg2]) -> Vec<bool> {
 
 /// A planar section before any sampling, in the consuming loft's component frame.
 fn planar_loft_section(doc: &Document, raw: &SolvedSketch, f: &Feature, sec: &SheetSection) -> Result<(SolvedSketch, Vec<Seg2>)> {
-    let ss = sketch_in_feature_frame(doc, raw, f.component)?;
+    planar_loft_section_in(doc, raw, f.component, sec)
+}
+
+/// [`planar_loft_section`] for a loft in `component`.
+pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, component: u64, sec: &SheetSection) -> Result<(SolvedSketch, Vec<Seg2>)> {
+    let ss = sketch_in_feature_frame(doc, raw, component)?;
     let profiles = match (&sec.profiles, sec.curves.is_empty()) {
         (None, true) => Some(&ProfileSel::All),
         (p, _) => p.as_ref(),

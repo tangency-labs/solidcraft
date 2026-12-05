@@ -45,18 +45,18 @@ pub const MAX_PATCHES: usize = 4096;
 /// A piece of a face's surface: its homogeneous coordinates about the point, as Bernstein
 /// polynomials on the unit square, and the absolute error each coefficient may carry.
 #[derive(Debug, Clone)]
-pub(crate) struct Piece {
+pub struct Piece {
     /// `X W - p W`, `Y W - p W`, `Z W - p W`, `W`.
-    pub(crate) h: [Bernstein2; 4],
+    pub h: [Bernstein2; 4],
     /// The bound on every coefficient's error.
-    pub(crate) err: f64,
+    pub err: f64,
     /// The certified lower bound of the piece's distance from the point.
-    pub(crate) lower: f64,
+    pub lower: f64,
     /// Its subdivision depth.
-    pub(crate) depth: usize,
+    pub depth: usize,
     /// Its rectangle in the surface's NURB parameters, `[u0, u1, v0, v1]` (to the rounding
     /// of the splits that made it).
-    pub(crate) uv: [f64; 4],
+    pub uv: [f64; 4],
 }
 
 impl PartialEq for Piece {
@@ -93,7 +93,7 @@ impl Piece {
     /// The box of its Euclidean control points about the point, each coordinate widened
     /// by the error a quotient of coefficients within `err` can carry: every point of the
     /// piece lies in it (the hull, with positive weights).
-    pub(crate) fn widened_box(&self) -> Result<([f64; 3], [f64; 3])> {
+    pub fn widened_box(&self) -> Result<([f64; 3], [f64; 3])> {
         let (lo, hi, widen) = euclid_box(&self.h, self.err)?;
         Ok((lo.map(|l| l - widen), hi.map(|u| u + widen)))
     }
@@ -133,7 +133,7 @@ impl Piece {
     /// Its four quarters: one de Casteljau level each way, which adds the rounding of a
     /// convex combination per level (`gamma` of twice the degree plus two) of the largest
     /// coefficient.
-    pub(crate) fn quarters(&self) -> Result<[Self; 4]> {
+    pub fn quarters(&self) -> Result<[Self; 4]> {
         let largest = self
             .h
             .iter()
@@ -491,7 +491,7 @@ pub fn bspline_curve_distance_lower_bound(
 /// # Errors
 ///
 /// As [`surface_distance_lower_bound`]'s, but for `want`.
-pub(crate) fn pieces_about(
+pub fn pieces_about(
     k: &Kernel,
     surf: &Surface,
     uv_box: Option<&Extent2d>,

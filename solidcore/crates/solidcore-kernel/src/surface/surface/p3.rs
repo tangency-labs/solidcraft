@@ -109,7 +109,8 @@ use crate::geom::tol::{approx_tol3d, approx_tol_3d, SmallTopoType};
 use crate::geom::vector3d::sqrt as sm_sqrt;
 use crate::kernel::Kernel;
 use crate::math::{
-    max2, max3, rad_to_deg, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT,
+    max2, max3, min2, rad_to_deg, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ,
+    EFF_ZERO_SQRT,
 };
 use crate::nurbs::b_spline_surface::LocationType;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
@@ -193,7 +194,7 @@ fn surface_approx_tol_3d(
 /// surface, a plane, an analytic kind or a surface of revolution or extrusion); `None` for the other kinds
 /// (`SM_CAST_NONNULL_PTR(SmBSplineSurface, ..)` is null, so `SmTemporaryChangeValue`
 /// changes a local instead). An `SmSTEPSurface` is an `SmSurface`, not a B-spline surface.
-pub(crate) fn out_of_bounds_enabled(surface: &Surface) -> Option<bool> {
+pub fn out_of_bounds_enabled(surface: &Surface) -> Option<bool> {
     match surface.kind() {
         SurfaceKind::BSpline(s) => Some(s.is_out_of_bounds_enabled()),
         SurfaceKind::ProceduralBlend(pb) => {
@@ -221,7 +222,7 @@ pub(crate) fn out_of_bounds_enabled(surface: &Surface) -> Option<bool> {
 /// kinds). Only the `SmBSplineSurface` member changes, as `SmTemporaryChangeValue`
 /// through `GetOutOfBoundsEnabled()` does: a surface of revolution's generator keeps its
 /// own flag (the virtual `SmSurfOfRevolution::SetOutOfBoundsEnabled` is not called).
-pub(crate) fn set_out_of_bounds_enabled(surface: &mut Surface, enabled: bool) {
+pub fn set_out_of_bounds_enabled(surface: &mut Surface, enabled: bool) {
     match surface.kind_mut() {
         SurfaceKind::BSpline(s) => *s.out_of_bounds_enabled_mut() = enabled,
         SurfaceKind::ProceduralBlend(pb) => {
@@ -1213,8 +1214,19 @@ impl Surface {
         // with the corner points.  We can save their uv values for dropping the boundary
         // curves.
         let mut corner_uvs = [[Point2::new(0.0, 0.0); 2]; 2];
-        // Also set up what will be the expanded domain.
+        // Not upstream: which corners dropped onto a pole of this surface. A drop at a
+        // pole fixes only v there; its u is any (`pole_drop`).
+        let mut corner_at_pole = [[false; 2]; 2];
+        // Also set up what will be the expanded domain, and the v of the poles the drops
+        // reached, which add only their v to it.
         let mut new_domain = Extent2d::new();
+        let mut pole_v = Extent1d::new();
+        // Not upstream (solidcraft#20980): only a sphere covering a sphere takes a drop at a
+        // pole (two faces of one sphere that both reach it: a cap split along a meridian).
+        // Every other surface refuses it as upstream does: a cone's apex is a pole too, and
+        // a cone covered across its apex is not that case.
+        let pole_drops = matches!(self.kind(), SurfaceKind::Sphere(_))
+            && matches!(other.kind(), SurfaceKind::Sphere(_));
 
         let other_dom = match other_domain {
             Some(d) => *d,
@@ -1277,18 +1289,21 @@ impl Surface {
                     return Ok(failure);
                 };
 
-                match ignored(check_seam_drop(
-                    k,
-                    self,
-                    uv_this,
-                    &big_domain,
-                    other,
-                    uv_other,
-                    &other_dom,
-                    location,
-                ))? {
-                    Some(moved) => uv_this = moved,
-                    None => return Ok(failure),
+                let at_pole = pole_drops && location == LocationType::Pole;
+                if !at_pole {
+                    match ignored(check_seam_drop(
+                        k,
+                        self,
+                        uv_this,
+                        &big_domain,
+                        other,
+                        uv_other,
+                        &other_dom,
+                        location,
+                    ))? {
+                        Some(moved) => uv_this = moved,
+                        None => return Ok(failure),
+                    }
                 }
 
                 if let Some(row) = corner_uvs.get_mut(ii) {
@@ -1296,9 +1311,14 @@ impl Surface {
                         *slot = uv_this;
                     }
                 }
+                if let Some(row) = corner_at_pole.get_mut(ii) {
+                    if let Some(slot) = row.get_mut(jj) {
+                        *slot = at_pole;
+                    }
+                }
 
                 // Add to resulting domain.
-                new_domain.add_point(uv_this);
+                add_drop(&mut new_domain, &mut pole_v, uv_this, at_pole);
 
                 // Check max distance.
                 let pt2 = self.evaluate_step_point(k, uv_this)?;
@@ -1315,6 +1335,10 @@ impl Surface {
         // If both surfaces are bilinear, we're done.  (Four positions uniquely determine
         // a bilinear surface.)
         if self.is_bilinear(k) && other.is_bilinear(k) {
+            // not upstream: four corners on a pole give no u (see below)
+            if pole_drops && new_domain.min().x > new_domain.max().x {
+                return Ok(failure);
+            }
             // We're done: finish up and return.  Union the projection of Other surface on
             // our domain with our original domain, and update our domain to it.
             let orig_domain = self.step_uv_domain();
@@ -1390,18 +1414,23 @@ impl Surface {
                     return Ok(failure);
                 };
 
-                match ignored(check_seam_drop(
-                    k,
-                    self,
-                    uv_this,
-                    &big_domain,
-                    other,
-                    uv_other,
-                    &other_dom,
-                    location,
-                ))? {
-                    Some(moved) => uv_this = moved,
-                    None => return Ok(failure),
+                let at_pole = pole_drops && location == LocationType::Pole;
+                if at_pole {
+                    uv_this = pole_drop(uv_this, guess_uv);
+                } else {
+                    match ignored(check_seam_drop(
+                        k,
+                        self,
+                        uv_this,
+                        &big_domain,
+                        other,
+                        uv_other,
+                        &other_dom,
+                        location,
+                    ))? {
+                        Some(moved) => uv_this = moved,
+                        None => return Ok(failure),
+                    }
                 }
 
                 // Check max distance.
@@ -1415,7 +1444,7 @@ impl Surface {
                 }
 
                 // Add to resulting domain.
-                new_domain.add_point(uv_this);
+                add_drop(&mut new_domain, &mut pole_v, uv_this, at_pole);
 
                 // Set next guess point.
                 guess_uv = uv_this;
@@ -1491,6 +1520,11 @@ impl Surface {
                 .and_then(|r| r.get(col))
                 .copied()
                 .unwrap_or(guess_uv);
+            let mut guess_at_pole = corner_at_pole
+                .get(row)
+                .and_then(|r| r.get(col))
+                .copied()
+                .unwrap_or(false);
 
             // Can leave off the corners:
             for jj in 1..NUM_BDRY_SAMPLES - 1 {
@@ -1524,28 +1558,39 @@ impl Surface {
                     return Ok(failure);
                 };
 
-                match ignored(check_seam_drop(
-                    k,
-                    self,
-                    drop_uv,
-                    &big_domain,
-                    other,
-                    uv_other,
-                    &other_dom,
-                    location,
-                ))? {
-                    Some(moved) => drop_uv = moved,
-                    None => return Ok(failure),
+                let at_pole = pole_drops && location == LocationType::Pole;
+                if at_pole {
+                    drop_uv = pole_drop(drop_uv, guess_uv);
+                } else {
+                    match ignored(check_seam_drop(
+                        k,
+                        self,
+                        drop_uv,
+                        &big_domain,
+                        other,
+                        uv_other,
+                        &other_dom,
+                        location,
+                    ))? {
+                        Some(moved) => drop_uv = moved,
+                        None => return Ok(failure),
+                    }
                 }
 
-                // Here we check seams/poles.
-                if crossed_seam_or_pole(k, self, guess_uv, drop_uv, &big_domain)? {
+                // Here we check seams/poles. A step from a pole is measured in v only: the
+                // pole's u is any.
+                let from_uv = if guess_at_pole {
+                    Point2::new(drop_uv.x, guess_uv.y)
+                } else {
+                    guess_uv
+                };
+                if crossed_seam_or_pole(k, self, from_uv, drop_uv, &big_domain)? {
                     if !across_wrapped_seams {
                         return Ok(failure);
                     }
                     // WR-599: across which seam: a step longer than the helper allows
                     // (`sdMaxStepRatio`).
-                    let step = drop_uv - guess_uv;
+                    let step = drop_uv - from_uv;
                     let jump_u = step.x.abs() > MAX_STEP_RATIO * big_domain.u_interval().length();
                     let jump_v = step.y.abs() > MAX_STEP_RATIO * big_domain.v_interval().length();
                     if (jump_u && !wraps_u)
@@ -1569,23 +1614,32 @@ impl Surface {
                 }
 
                 // Add to resulting domain.
-                new_domain.add_point(drop_uv);
+                add_drop(&mut new_domain, &mut pole_v, drop_uv, at_pole);
 
                 // Set next guess point.
                 guess_uv = drop_uv;
+                guess_at_pole = at_pole;
             } // end for jj, along this boundary
         } // end for ii, each boundary
 
+        // Not upstream: drops that all fell on a pole give no u, so no domain: what they
+        // cover is the pole alone, and the cover is refused as upstream refused every drop
+        // there.
+        if pole_drops && new_domain.min().x > new_domain.max().x {
+            return Ok(failure);
+        }
+
         // Since we created the new domain just by dropping points, as opposed to dropping
-        // boundary curves, we should expand it a bit.
-        let dropped = new_domain;
+        // boundary curves, we should expand it a bit. A pole the drops reached bounds the
+        // domain in v exactly: it joins after the expansion.
+        let dropped = with_pole_v(new_domain, &pole_v);
         new_domain.expand_relative(0.02);
 
         // But make sure that we didn't expand it to spill outside of sBigDomain.  This
         // would happen if the domain is against the seam of a surface of revolution, for
         // example.
         // (status ignored upstream; passed on as the fork does)
-        new_domain = new_domain.intersect(&big_domain)?;
+        new_domain = with_pole_v(new_domain.intersect(&big_domain)?, &pole_v);
 
         // Now union the projection of Other surface on our domain with our original
         // domain, and update our domain to it.
@@ -2319,12 +2373,48 @@ impl EvalNFunctions for SssIntersectEnfo<'_> {
     }
 }
 
+/// Not upstream: the drop at a pole of a surface in `CoverCoincidentSurface`. A pole is one
+/// point for every u, so the drop fixes only its v; its u is the previous drop's
+/// (`guess`), which keeps the walk along the other surface's boundary continuous through the
+/// pole. Upstream refuses every drop at a pole (`sm_CheckSeamDrop`), so two faces of one
+/// sphere that both reach its pole (a hemispherical cap split along a meridian) could not
+/// cover each other.
+fn pole_drop(drop: Point2, guess: Point2) -> Point2 {
+    Point2::new(guess.x, drop.y)
+}
+
+/// Not upstream: adds a drop of `CoverCoincidentSurface` to the domain it covers. A drop at a
+/// pole adds only its v (to `pole_v`), its u being any ([`pole_drop`]).
+fn add_drop(domain: &mut Extent2d, pole_v: &mut Extent1d, drop: Point2, at_pole: bool) {
+    if at_pole {
+        pole_v.add_value(drop.y);
+    } else {
+        domain.add_point(drop);
+    }
+}
+
+/// Not upstream: `domain` grown in v to the poles in `pole_v` ([`add_drop`]); unchanged when
+/// no drop reached a pole, or when only poles were reached (no u to keep).
+fn with_pole_v(domain: Extent2d, pole_v: &Extent1d) -> Extent2d {
+    if pole_v.has_negative_length() || domain.min().x > domain.max().x {
+        return domain;
+    }
+    Extent2d::from_bounds(
+        domain.min().x,
+        min2(domain.min().y, pole_v.min()),
+        domain.max().x,
+        max2(domain.max().y, pole_v.max()),
+    )
+}
+
 /// Whether `surface` sweeps a planar generator round an axis, its STEP u the sweep angle in
-/// degrees, and inverts in closed form over its own sweep: a cone, or a torus or surface of
-/// revolution with a planar generator.
+/// degrees, and inverts in closed form over its own sweep: a cone or a sphere, or a torus or
+/// surface of revolution with a planar generator. A sphere's two faces split along a meridian
+/// (a half-sphere cap the boolean leaves in two) cover each other across the turn, as a split
+/// cone's do.
 pub(crate) fn sweeps_in_closed_form(surface: &Surface) -> bool {
     match surface.kind() {
-        SurfaceKind::Cone(_) => true,
+        SurfaceKind::Cone(_) | SurfaceKind::Sphere(_) => true,
         SurfaceKind::Torus(s) => s.base().planar_generator,
         SurfaceKind::SurfOfRevolution(s) => s.planar_generator,
         _ => false,
@@ -2763,6 +2853,44 @@ mod tests {
                     | NotProvedReason::TurnBackAcrossSide)),
             "{refused:?}"
         );
+        Ok(())
+    }
+
+    /// A cone face covering a coincident cone face that runs up to the apex is refused, as
+    /// upstream refuses every drop at a pole (`sm_CheckSeamDrop`): the cone's apex is a pole,
+    /// and the drop there that a sphere covering a sphere takes (a cap split along a meridian,
+    /// solidcraft#20980) is not taken on a cone. Taking it covered a tapered glyph's cone
+    /// across its apex in a boolean's merge of coincident faces, and the imprint after it
+    /// failed (`a_tapered_text_joins_a_block_on_its_face_or_hanging_over_its_edge`). Both
+    /// faces: the cone of semi-angle 45 degrees about z through the bottom circle r 1 at z = 0
+    /// (its apex at z = 1), over 0 to 90 degrees; `this` up to z = 0.5, the other up to the apex.
+    /// The refusal is the pole drop's, before any fold verdict: taking the drop went on to the
+    /// fold rule (`fold` set) instead.
+    #[test]
+    fn a_cone_covering_its_own_cone_up_to_the_apex_is_refused_as_upstream() -> Result<()> {
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        let cone = |top: f64, height: f64| {
+            Surface::from(Cone::new_bounded(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::X,
+                Vec3::Y,
+                1.0,
+                top,
+                0.0,
+                90.0,
+                height,
+                false,
+                false,
+                false,
+            ))
+        };
+        let mut this = cone(0.5, 0.5);
+        let before = this.step_uv_domain();
+        let covered =
+            this.cover_coincident_surface_deferring_trims(&k, &cone(0.0, 1.0), 1.0e-6, None)?;
+        assert!(!covered.success && covered.fold.is_none(), "{covered:?}");
+        assert_eq!(this.step_uv_domain(), before);
         Ok(())
     }
 

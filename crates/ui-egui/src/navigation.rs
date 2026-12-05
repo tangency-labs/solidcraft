@@ -782,6 +782,30 @@ pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &e
     input
 }
 
+/// Run `navigate` with `cam` as the camera it moves (a 2D page's: the drawing sheet, the
+/// Endplate Connector's sketch), flat and with the design camera's animation, pending fit,
+/// requested camera, free orbit and spin set aside, then give the design camera back. `cam`
+/// takes what the navigation did.
+pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Camera, navigate: impl FnOnce(&mut SolveApp)) {
+    let design = std::mem::replace(&mut app.cam, *cam);
+    let perspective = std::mem::replace(&mut app.ui.perspective, false);
+    let up = app.ui.up_axis;
+    let animation = app.cam_anim.take();
+    let pending = app.pending_fit.take();
+    let request = app.session.camera.take();
+    let free = app.viewport.orbit_free.take();
+    let spin = std::mem::replace(&mut app.viewport.spin, false);
+    navigate(app);
+    *cam = std::mem::replace(&mut app.cam, design);
+    app.ui.perspective = perspective;
+    app.ui.up_axis = up;
+    app.cam_anim = animation;
+    app.pending_fit = pending;
+    app.session.camera = request;
+    app.viewport.orbit_free = free;
+    app.viewport.spin = spin;
+}
+
 /// Navigation runs before tool dialogs. Keep a middle press's clipboard side effects out of
 /// their focused editors, including on release after the pointer has crossed a field.
 fn consume_middle_paste(app: &SolveApp, ui: &egui::Ui, rect: Rect, resp: &egui::Response) {
@@ -945,7 +969,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             }))
         });
     }
-    let sources = TouchSources { ignore: &ignore, promote: &app.viewport.fingers.promote_now };
+    let sources = TouchSources { ignore: &ignore, promote: &app.viewport.fingers.promote_now, holding: crate::select_other::holding(app) };
     let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, sources);
 
     // ---- navigation ----
@@ -1116,7 +1140,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                     let proj = projection(app, rect);
                     !crate::canvas::owns_pointer(app, &proj, p)
                         && pick(app, &proj, p).is_empty()
-                        && (crate::render_workspace::active(app) || (crate::dim_view::hit(p).is_none() && crate::sketch_tools::glyph_at(p).is_none()))
+                        && (crate::render_workspace::active(app)
+                            || (crate::dim_view::hit(p).is_none()
+                                && crate::sketch_tools::glyph_at(p).is_none()
+                                && crate::sketch_group_canvas::glyph_at(p).is_none()))
                 })
         };
         // An open window (Extrude, Fillet, ...) keeps OpenSCAD's left-drag orbit on empty space:
@@ -1291,6 +1318,20 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         })
         .filter(|m| allowed(*m));
     let mode = if touch.active { touch.mode } else { mode };
+    // A pen button set to Orbit turns the view while it's held and the pen moves (`pen_buttons`):
+    // only the view the hold started on, as a mouse orbit does, and once a frame. It keeps turning
+    // when the pen leaves the view, as a mouse orbit's drag does.
+    let pen_from = app.pen_buttons.orbit_from();
+    let pen_owns = pen_from.is_some_and(|p| {
+        ui.is_enabled() && input_rect.contains(p) && !on_control(p) && ui.ctx().layer_id_at(p).is_none_or(|layer| layer == ui.layer_id())
+    });
+    if pen_owns && caps.orbit && !touch.active {
+        let pen = app.pen_buttons.take_orbit();
+        if pen != egui::Vec2::ZERO {
+            app.cancel_view_animation();
+            orbit(app, rect, f64::from(pen.x), f64::from(pen.y), pen_from);
+        }
+    }
     if touch.active {
         if touch.delta != egui::Vec2::ZERO || touch.zoom != 1.0 && touch.zoom > 0.0 {
             app.cancel_view_animation();
@@ -1618,6 +1659,16 @@ pub(crate) fn bridge_camera(
     let motion = BridgeMotion::default().plus(motion);
     let [mut px, mut py] = motion.pan;
     let [ox, oy] = motion.orbit;
+    if turn && motion.roll != 0.0 && !horizon_lock {
+        // About the line of sight, as the cap's twist does with the mouse's object mode; 0.008
+        // radians a point, as an orbit drag turns a free view. With the horizon kept level the
+        // view never rolls, so a device app's roll is dropped.
+        let keep = pivot.map(|p| (p, cam.frame_coords(p)));
+        cam.rotate_in_view(Vec3::new(0.0, 0.0, motion.roll * 0.008));
+        if let Some((p, coords)) = keep {
+            cam.place(p, coords);
+        }
+    }
     if turn {
         let keep = pivot.map(|p| (p, cam.frame_coords(p)));
         if horizon_lock {
@@ -1794,6 +1845,40 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     } else {
         orbit_camera_styled(app, dx, dy, free_style);
     }
+    let pivot = if around_cursor {
+        match app.preferences.orbit_around {
+            crate::prefs::OrbitAround::Origin => Some(Vec3::ZERO),
+            _ => app.viewport.orbit_pivot,
+        }
+    } else {
+        None
+    };
+    snap_orbit_with_pivot(app, displayed, previous_free, snap, free_style, pivot);
+}
+
+/// Orbit drag for the custom Navigation Cube: rotates about `Origin` when configured, otherwise
+/// about the model's visible center (`kept_view_middle`) so the object turns in place (#26176).
+pub(crate) fn orbit_custom_gizmo(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, snap: bool) {
+    let free_style = app.preferences.free_orbit;
+    let displayed = app.cam;
+    let previous_free = app.viewport.orbit_free.take();
+    if let Some(free) = previous_free {
+        app.cam = free;
+    }
+    let (pivot, kept) = match app.preferences.orbit_around {
+        crate::prefs::OrbitAround::Origin => (Some(Vec3::ZERO), (Some(Vec3::ZERO), None)),
+        crate::prefs::OrbitAround::ViewCentre | crate::prefs::OrbitAround::Cursor => {
+            let (p, chosen_at) = kept_view_middle(app, rect, app.viewport.orbit_pivot_at.map(|s| (app.viewport.orbit_pivot, s)));
+            (p, (p, chosen_at))
+        }
+    };
+    (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
+    app.viewport.orbit_mark = orbit_mark(app, pivot);
+    apply_orbit_with_pivot(app, rect, dx, dy, pivot, free_style);
+    snap_orbit_with_pivot(app, displayed, previous_free, snap, free_style, pivot);
+}
+
+fn snap_orbit_with_pivot(app: &mut SolveApp, displayed: Camera, previous_free: Option<Camera>, snap: bool, free_style: bool, pivot: Option<Vec3>) {
     let free = app.cam;
     app.viewport.orbit_free = Some(free);
     if !snap {
@@ -1814,16 +1899,6 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     if free_style {
         target = snapped_quarter_roll(target, free);
     }
-    // The cursor, origin and view-centre pivots stay still. The axis gizmo uses the origin when selected;
-    // otherwise it orbits about the camera target, see `axis_view`.
-    let pivot = if around_cursor {
-        match app.preferences.orbit_around {
-            crate::prefs::OrbitAround::Origin => Some(Vec3::ZERO),
-            _ => app.viewport.orbit_pivot,
-        }
-    } else {
-        None
-    };
     app.cam = target;
     if let Some(p) = pivot {
         app.cam.place(p, displayed.frame_coords(p));
@@ -1875,6 +1950,10 @@ fn orbit_styled(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64, press: O
     let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at), press.unwrap_or(rect.center()));
     (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
     app.viewport.orbit_mark = orbit_mark(app, pivot);
+    apply_orbit_with_pivot(app, rect, dx, dy, pivot, free_style);
+}
+
+fn apply_orbit_with_pivot(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64, pivot: Option<Vec3>, free_style: bool) {
     if free_style {
         app.viewport.orbit_from = None;
         match pivot {
@@ -2072,6 +2151,9 @@ fn orbit_about_styled(app: &mut SolveApp, _rect: egui::Rect, dx: f64, dy: f64, p
     app.cam.place(pivot, coords);
 }
 
+/// Single-finger motion beyond this distance starts navigation, in screen points.
+pub(crate) const TOUCH_DRAG_SLOP: f32 = 6.0;
+
 /// Touch contacts owned by one camera view, adapted from the touch part of PR #2412.
 /// Contact ids include the device; a gesture cannot join fingers from different screens.
 #[derive(Default)]
@@ -2106,14 +2188,15 @@ fn finite_screen_vector(vector: [f64; 2]) -> Option<egui::Vec2> {
     (vector.iter().all(|coordinate| coordinate.is_finite()) && narrowed.is_finite()).then_some(narrowed)
 }
 
-/// What the platform's input says about this frame's touches beyond egui's events
-/// (`pencil::filter` reads it from `input_sources`).
+/// The contacts a view can navigate with, and whether a hold owns one pointer's motion.
 #[derive(Clone, Copy, Default)]
 struct TouchSources<'a> {
     /// Touches to leave out: palms.
     ignore: &'a [(egui::TouchDeviceId, egui::TouchId)],
     /// Touches left out until now that join the gesture this frame, where each is now.
     promote: &'a [(egui::TouchDeviceId, egui::TouchId, Pos2)],
+    /// A hold owns one pointer. Keep tracking contacts so a second finger can still navigate.
+    holding: bool,
 }
 
 impl TouchNavigation {
@@ -2245,12 +2328,13 @@ impl TouchNavigation {
                 self.multiple = true;
                 self.mode = Some(NavMode::Pan);
             } else if !self.multiple
+                && !sources.holding
                 && let Some(origin) = self.origin
             {
                 let distance =
                     point_distance([f64::from(origin.x), f64::from(origin.y), 0.0], [current_summary.centroid[0], current_summary.centroid[1], 0.0]);
                 match distance {
-                    Ok(distance) if distance.value > 6.0 => {
+                    Ok(distance) if distance.value > f64::from(TOUCH_DRAG_SLOP) => {
                         self.mode = Some(if orbit { NavMode::Orbit } else { NavMode::Pan });
                     }
                     Ok(_) => {}
@@ -4136,6 +4220,68 @@ mod tests {
         assert!(offenders.is_empty(), "camera input outside navigation::handle; call it instead:\n{}", offenders.join("\n"));
     }
 
+    /// The right and middle buttons are the camera's and the context menu's: a handle in the
+    /// view moves only by the primary button (owner, 12-04: "right clicking on a handle should
+    /// NOT EVER move it"). egui gives a drag to the widget under the press whichever button made
+    /// it, so every handle in these files that senses drags is made by `motion::handle`, which
+    /// takes the other buttons' drags out; the view's own canvas starts a drag only by the
+    /// primary button.
+    #[test]
+    fn view_handles_drag_only_by_the_primary_button() {
+        const HANDLE_FILES: [&str; 18] = [
+            "body_gizmo.rs",
+            "brush_3d.rs",
+            "canvas.rs",
+            "dim_view.rs",
+            "drag_extrude.rs",
+            "gizmo.rs",
+            "insert_handles.rs",
+            "joint_drag.rs",
+            "joint_handles.rs",
+            "loft_handles.rs",
+            "occurrence_drag.rs",
+            "place_gizmo.rs",
+            "place_gizmo/frame_anchor.rs",
+            "plane_resize.rs",
+            "sketch3d.rs",
+            "sketch_text_handles.rs",
+            "sketch_transform_ui.rs",
+            "viewport.rs",
+        ];
+        const DRAG_SENSES: [&str; 4] = ["Sense::drag()", "Sense::DRAG", "Sense::click_and_drag()", "Sense::CLICK_AND_DRAG"];
+        // A press blocker that moves nothing (the frame anchor's own area), the view's canvas,
+        // whose right and middle drags are the camera's, and a sense chosen for a handle made
+        // further down.
+        const ALLOWED: [&str; 3] = ["sc_frame_anchor_owned", "ui.scope_id().with(\"viewport\")", "let sense = "];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        for file in HANDLE_FILES {
+            let path = src.join(file);
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file}: {e}")).replace("\r\n", "\n");
+            let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default();
+            let lines: Vec<&str> = code.lines().collect();
+            for (n, line) in lines.iter().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                // The statement the sense is in: its line and the few before it.
+                let statement = lines[n.saturating_sub(4)..=n].join("\n");
+                let unfiltered = DRAG_SENSES.iter().any(|s| line.contains(s))
+                    && !statement.contains("motion::handle(")
+                    && !ALLOWED.iter().any(|a| statement.contains(a));
+                let canvas_start = line.contains("resp.drag_started()") || line.contains("resp.dragged()");
+                if unfiltered || canvas_start {
+                    offenders.push(format!("{file}:{}: {}", n + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a handle that any button drags; make it with motion::handle, or start the canvas's drag with drag_started_by(Primary):\n{}",
+            offenders.join("\n")
+        );
+    }
+
     /// Reverse zoom must affect mouse drags as well as the wheel (#10354).
     #[test]
     fn drag_zoom_respects_reverse_on_every_canvas() {
@@ -5227,6 +5373,32 @@ mod tests {
         assert_eq!(turn(&app.cam), turn(&square_on));
     }
 
+    /// A device app's roll turns the view about the line of sight (clockwise on the screen for a
+    /// positive roll), keeps what it looks at, and does nothing with the horizon kept level.
+    #[test]
+    fn a_device_apps_roll_turns_the_view_about_the_line_of_sight() {
+        use crate::space_mouse::BridgeMotion;
+        use solidcraft_viewport::Camera;
+        let start = Camera { yaw: 0.6, pitch: 0.4, ..Camera::default() };
+        let (right, _, back) = start.basis();
+        let point = right * 10.0;
+        let roll = BridgeMotion { roll: 100.0, ..Default::default() };
+
+        let mut cam = start;
+        super::bridge_camera(&mut cam, roll, 600.0, true, false, false, false, None, None);
+        let (new_right, new_up, new_back) = cam.basis();
+        assert!(new_back.dot(back) > 0.999_999, "the line of sight stays");
+        assert!(point.dot(new_up) < -1.0, "a model point on the right moves down: clockwise");
+        assert!(new_right.dot(right) < 0.999, "the view did turn");
+
+        let mut level = start;
+        super::bridge_camera(&mut level, roll, 600.0, true, false, false, true, None, None);
+        assert_eq!(level.roll, start.roll, "the horizon lock keeps the view level");
+        let mut flat = start;
+        super::bridge_camera(&mut flat, roll, 600.0, false, false, false, false, None, None);
+        assert_eq!(flat, start, "a page that may not turn ignores roll");
+    }
+
     fn finger(id: u64, phase: egui::TouchPhase, x: f32, y: f32) -> egui::Event {
         egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos: egui::pos2(x, y), force: None }
     }
@@ -5323,7 +5495,7 @@ mod tests {
         let mut time = 0.0;
         let mut touch = super::TouchNavigation::default();
         let palm = [(egui::TouchDeviceId(1), egui::TouchId(1))];
-        let sources = super::TouchSources { ignore: &palm, promote: &[] };
+        let sources = super::TouchSources { ignore: &palm, promote: &[], ..Default::default() };
         touch_motion_frame_with(&mut touch, &ctx, vec![finger(1, Start, 300.0, 300.0)], &mut time, rect, sources);
         for step in 1..6 {
             let x = 300.0 + 20.0 * step as f32;
@@ -5349,7 +5521,7 @@ mod tests {
             vec![finger(1, Start, 300.0, 300.0)],
             &mut time,
             rect,
-            super::TouchSources { ignore: &palm, promote: &[] },
+            super::TouchSources { ignore: &palm, promote: &[], ..Default::default() },
         );
         let promote = [(egui::TouchDeviceId(1), egui::TouchId(1), egui::pos2(300.0, 300.0))];
         touch_motion_frame_with(
@@ -5358,7 +5530,7 @@ mod tests {
             vec![finger(2, Start, 400.0, 300.0)],
             &mut time,
             rect,
-            super::TouchSources { ignore: &[], promote: &promote },
+            super::TouchSources { ignore: &[], promote: &promote, ..Default::default() },
         );
         assert_eq!(touch.contacts.len(), 2);
         let motion = touch_motion_frame(&mut touch, &ctx, vec![finger(1, Move, 280.0, 310.0), finger(2, Move, 440.0, 310.0)], &mut time, rect);
@@ -5774,12 +5946,12 @@ mod tests {
         assert!(!prefs.touchscreen_navigation);
         assert!(!prefs.pencil_mode);
         let mut app = crate::SolveApp::new(Default::default(), Default::default());
-        crate::prefs::control(&mut app, &json!({"open":"Navigation", "touchscreen_navigation":true})).unwrap();
+        crate::prefs::control(&mut app, &json!({"open":"Pen & Touch", "touchscreen_navigation":true})).unwrap();
         crate::prefs::control(&mut app, &json!({"button":"apply"})).unwrap();
         let mut other = crate::SolveApp::new(Default::default(), Default::default());
         other.load_prefs(&app.prefs());
         assert!(other.preferences.touchscreen_navigation);
-        crate::prefs::control(&mut app, &json!({"open":"Navigation", "button":"defaults"})).unwrap();
+        crate::prefs::control(&mut app, &json!({"open":"Pen & Touch", "button":"defaults"})).unwrap();
         assert!(!app.preferences.touchscreen_navigation);
         crate::prefs::control(&mut app, &json!({"button":"cancel"})).unwrap();
         assert!(app.preferences.touchscreen_navigation);
@@ -5823,11 +5995,11 @@ mod tests {
         assert!(h.app.preferences.touchscreen_navigation_set_by_user);
         let mut next_launch = crate::SolveApp::new(Default::default(), Default::default());
         next_launch.load_prefs(&h.app.prefs());
-        next_launch.raw_input_hook_with_pointers(&mut egui::RawInput::default(), pen(Phase::Down));
+        next_launch.raw_input_hook_with_pointers(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Down));
         assert!(!next_launch.preferences.touchscreen_navigation, "and in the next launch, on the desktop too");
 
         let mut desktop = crate::SolveApp::new(Default::default(), Default::default());
-        desktop.raw_input_hook_with_pointers(&mut egui::RawInput::default(), pen(Phase::Enter));
+        desktop.raw_input_hook_with_pointers(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Enter));
         assert!(desktop.preferences.touchscreen_navigation, "a pen on the desktop");
     }
 

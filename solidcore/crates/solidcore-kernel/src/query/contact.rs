@@ -105,7 +105,7 @@ pub struct Prepared {
 /// A pair of pieces, one of each body, with its lower bound.
 struct Pair {
     lower: f64,
-    a: (usize, Piece),
+    pub a: (usize, Piece),
     b: (usize, Piece),
 }
 

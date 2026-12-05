@@ -11,6 +11,7 @@ mod checks;
 pub mod p21;
 mod parallel;
 pub mod records;
+mod store;
 mod tessellated;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -27,6 +28,7 @@ pub use checks::ImportCheckStage;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
 use p21::{Entity, Exchange, Param};
+pub use store::{ImportStore, set_import_store, wait_for_kept_imports, with_import_store};
 
 /// The representation the file's unlisted topology is read as, under an id the reader keeps for
 /// it (it is used only when the file's representations hold nothing to read).
@@ -87,12 +89,69 @@ pub struct ImportedBody {
     pub layer: Option<String>,
 }
 
+/// Most free properties a product keeps, and the longest text and name, matching
+/// `solidcraft_doc::metadata`'s limits (the kernel cannot depend on the design crate).
+const METADATA_MAX_KEYS: usize = 256;
+const METADATA_MAX_TEXT_BYTES: usize = 4096;
+const METADATA_MAX_NAME_BYTES: usize = 128;
+
+/// SolidCraft's own property names: a STEP property of one of these names is mapped to the
+/// matching field, never kept as a free property.
+const METADATA_KNOWN: &[&str] = &[
+    "project",
+    "part_number",
+    "revision",
+    "author",
+    "organization",
+    "description",
+    "material",
+    "finish",
+    "license",
+    "bom_type",
+    "bom_quantity",
+    "virtual",
+];
+
+/// Product metadata read from a STEP file: the product definition's own fields and its
+/// `PROPERTY_DEFINITION`s, already checked and mapped to SolidCraft's names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepMetadata {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub part_number: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub material: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub finish: String,
+    /// Free properties, by name, including `drawing_number`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, String>,
+}
+
+impl StepMetadata {
+    pub fn is_empty(&self) -> bool {
+        self.part_number.is_empty()
+            && self.description.is_empty()
+            && self.revision.is_empty()
+            && self.material.is_empty()
+            && self.finish.is_empty()
+            && self.properties.is_empty()
+    }
+}
+
 /// One product occurrence in the file's assembly tree.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepNode {
     pub name: String,
     /// Placement in the parent (column-major 4×4, millimetres).
     pub transform: [[f64; 4]; 4],
+    /// Product metadata the file gives this product (part number, description, revision, free
+    /// properties); empty when it gives none.
+    #[serde(default, skip_serializing_if = "StepMetadata::is_empty")]
+    pub metadata: StepMetadata,
     /// Indices into [`StepImport::bodies`] of this product's own bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bodies: Vec<usize>,
@@ -135,6 +194,20 @@ pub struct StepImport {
     pub preprocessor: String,
     /// FILE_DESCRIPTION text.
     pub description: String,
+    /// FILE_NAME author(s), joined with `"; "`.
+    pub author: String,
+    /// FILE_NAME organization(s), joined with `"; "`.
+    pub organization: String,
+    /// FILE_NAME authors, as written.
+    pub authors: Vec<String>,
+    /// FILE_NAME organizations, as written.
+    pub organizations: Vec<String>,
+    /// FILE_NAME name.
+    pub file_name: String,
+    /// FILE_NAME time stamp.
+    pub time_stamp: String,
+    /// FILE_NAME authorization.
+    pub authorization: String,
 }
 
 impl StepImport {
@@ -446,6 +519,8 @@ struct Reader {
     pd_reps: HashMap<u64, Vec<u64>>,
     /// Product definition → child occurrences (NAUO ids).
     children: HashMap<u64, Vec<u64>>,
+    /// Product definition → its `PROPERTY_DEFINITION`s (name, text value), in file order.
+    pd_properties: HashMap<u64, Vec<(String, String)>>,
     /// NAUO → placement relationship entity.
     placements: HashMap<u64, u64>,
     /// Styled item → colour.
@@ -545,6 +620,7 @@ impl Reader {
             rep_links: HashMap::new(),
             pd_reps: HashMap::new(),
             children: HashMap::new(),
+            pd_properties: HashMap::new(),
             placements: HashMap::new(),
             colors: HashMap::new(),
             color_names: HashMap::new(),
@@ -627,6 +703,8 @@ impl Reader {
         let ex = self.ex.clone();
         let ex = &*ex;
         let mut pds: HashMap<u64, u64> = HashMap::new(); // PDS → definition
+        let mut property_defs: BTreeMap<u64, (String, String, u64)> = BTreeMap::new(); // property → (name, description, definition)
+        let mut property_reps: HashMap<u64, u64> = HashMap::new(); // property → representation
         let mut sdrs: Vec<(u64, u64)> = Vec::new(); // (PDS, rep)
         let mut cdsrs: Vec<(u64, u64)> = Vec::new(); // (relationship, PDS)
         let mut nauos: Vec<(u64, u64, u64)> = Vec::new(); // (id, parent, child)
@@ -651,9 +729,21 @@ impl Reader {
             let p = e.params();
             let rf = |i: usize| p.get(i).and_then(Param::as_ref_id);
             match e.name() {
-                "PRODUCT_DEFINITION_SHAPE" | "PROPERTY_DEFINITION" => {
+                "PRODUCT_DEFINITION_SHAPE" | "SHAPE_ASPECT" | "PROPERTY_DEFINITION" => {
                     if let Some(d) = rf(2) {
                         pds.insert(id, d);
+                    }
+                    if e.name() == "PROPERTY_DEFINITION" {
+                        let name = p.first().and_then(Param::as_str).unwrap_or("").trim().to_string();
+                        let description = p.get(1).and_then(Param::as_str).unwrap_or("").trim().to_string();
+                        if let Some(d) = rf(2) {
+                            property_defs.insert(id, (name, description, d));
+                        }
+                    }
+                }
+                "PROPERTY_DEFINITION_REPRESENTATION" => {
+                    if let (Some(property), Some(representation)) = (rf(0), rf(1)) {
+                        property_reps.insert(property, representation);
                     }
                 }
                 "SHAPE_DEFINITION_REPRESENTATION" => {
@@ -759,6 +849,24 @@ impl Reader {
                     self.layers.entry(target).or_insert_with(|| name.clone());
                 }
             }
+        }
+        // A property's value is the text of its representation's descriptive item; its product
+        // is the definition its `PRODUCT_DEFINITION_SHAPE` (or `SHAPE_ASPECT`) names.
+        for (property, (name, description, definition)) in property_defs {
+            let Some(representation) = property_reps.get(&property).copied() else { continue };
+            let Some(value) = self.property_value(representation) else {
+                if !name.eq_ignore_ascii_case("geometric validation property") {
+                    let shown = if name.is_empty() { description } else { name };
+                    self.warn(format!("property `{shown}` has no text value; skipped"));
+                }
+                continue;
+            };
+            let Some(pd) = self.product_definition_of(definition, &pds) else {
+                let shown = if name.is_empty() { description } else { name };
+                self.warn(format!("property `{shown}` names no product; skipped"));
+                continue;
+            };
+            self.pd_properties.entry(pd).or_default().push((name, value));
         }
         for (d, r) in sdrs {
             if let Some(&pd) = pds.get(&d) {
@@ -1496,6 +1604,149 @@ impl Reader {
         Some(n.trim().to_string()).filter(|n| !n.is_empty())
     }
 
+    /// The text of the first descriptive item in representation `rep` (`None`: no text item).
+    fn property_value(&self, rep: u64) -> Option<String> {
+        let (items, _) = self.reps.get(&rep)?;
+        for item in items {
+            let Some(e) = self.ex.get(*item) else { continue };
+            let p = e.params();
+            let text = match e.name() {
+                "DESCRIPTIVE_REPRESENTATION_ITEM" => p
+                    .get(1)
+                    .and_then(Param::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| p.first().and_then(Param::as_str).map(str::trim).filter(|s| !s.is_empty())),
+                "REPRESENTATION_ITEM" => p.first().and_then(Param::as_str).map(str::trim).filter(|s| !s.is_empty()),
+                _ => None,
+            };
+            if let Some(text) = text {
+                return Some(text.to_string());
+            }
+        }
+        None
+    }
+
+    /// The product definition `definition` names, through a `PRODUCT_DEFINITION_SHAPE` or a
+    /// `SHAPE_ASPECT` (`None`: it names none).
+    fn product_definition_of(&self, definition: u64, pds: &HashMap<u64, u64>) -> Option<u64> {
+        let mut d = definition;
+        for _ in 0..3 {
+            let e = self.ex.get(d)?;
+            match e.name() {
+                "PRODUCT_DEFINITION" => return Some(d),
+                "PRODUCT_DEFINITION_SHAPE" | "SHAPE_ASPECT" => d = *pds.get(&d)?,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The product definition's own fields: its id and description, its formation's id and
+    /// description, and its product's id and description.
+    fn product_fields(&self, pd: u64) -> ProductFields {
+        let mut fields = ProductFields::default();
+        let Some(pd_e) = self.ex.get(pd) else { return fields };
+        let p = pd_e.params();
+        fields.pd_id = text_param(p.first());
+        fields.pd_description = text_param(p.get(1));
+        let Some(pdf) = p.get(2).and_then(Param::as_ref_id).and_then(|id| self.ex.get(id)) else { return fields };
+        let pp = pdf.params();
+        fields.formation_id = text_param(pp.first());
+        fields.formation_description = text_param(pp.get(1));
+        let Some(prod) = pp.get(2).and_then(Param::as_ref_id).and_then(|id| self.ex.get(id)) else { return fields };
+        let pr = prod.params();
+        fields.product_id = text_param(pr.first());
+        fields.product_description = text_param(pr.get(2));
+        fields
+    }
+
+    /// The metadata the file gives product definition `pd`: its own fields and its properties,
+    /// mapped to SolidCraft's names, with the file's placeholders and bad values left out.
+    fn product_metadata(&mut self, pd: u64) -> StepMetadata {
+        let fields = self.product_fields(pd);
+        let mut props: BTreeMap<String, String> = BTreeMap::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (name, value) in self.pd_properties.get(&pd).cloned().unwrap_or_default() {
+            let key = normalize_property_name(&name);
+            if !seen.insert(key.to_ascii_lowercase()) {
+                self.warn(format!("property `{name}` is given more than once; the first is kept"));
+                continue;
+            }
+            let is_field = matches!(key.as_str(), "part_number" | "description" | "revision" | "material" | "finish");
+            if !is_field && METADATA_KNOWN.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+                self.warn(format!("property `{name}` is a SolidCraft property name; skipped"));
+                continue;
+            }
+            props.insert(key, value);
+        }
+        let part_number = [
+            fields.pd_id.as_str(),
+            fields.product_id.as_str(),
+            props.get("part_number").map(String::as_str).unwrap_or(""),
+            props.get("drawing_number").map(String::as_str).unwrap_or(""),
+        ]
+        .into_iter()
+        .find(|v| usable_identifier(v) && metadata_text_ok(v))
+        .map(str::to_string);
+        let description = [
+            fields.pd_description.as_str(),
+            fields.product_description.as_str(),
+            fields.formation_description.as_str(),
+            props.get("description").map(String::as_str).unwrap_or(""),
+        ]
+        .into_iter()
+        .find(|v| usable(v) && metadata_text_ok(v))
+        .map(str::to_string);
+        let revision = props.get("revision").filter(|v| usable_identifier(v) && metadata_text_ok(v)).cloned().or_else(|| {
+            let id = fields.formation_id.trim();
+            (usable_identifier(id) && metadata_text_ok(id) && Some(id) != part_number.as_deref()).then(|| id.to_string())
+        });
+        let material = props.get("material").filter(|v| !v.trim().is_empty()).cloned();
+        let finish = props.get("finish").filter(|v| !v.trim().is_empty()).cloned();
+        let mut meta = StepMetadata {
+            part_number: self.keep_text("part number", part_number),
+            description: self.keep_text("description", description),
+            revision: self.keep_text("revision", revision),
+            material: self.keep_text("material", material),
+            finish: self.keep_text("finish", finish),
+            properties: BTreeMap::new(),
+        };
+        for (name, value) in props {
+            if matches!(name.as_str(), "part_number" | "description" | "revision" | "material" | "finish") {
+                continue;
+            }
+            if !metadata_name_ok(&name) {
+                let shown: String = name.chars().take(64).collect();
+                self.warn(format!("property name `{shown}` is not usable; skipped"));
+                continue;
+            }
+            if !metadata_text_ok(&value) {
+                self.warn(format!("property `{name}` is longer than {METADATA_MAX_TEXT_BYTES} bytes or has a control character; skipped"));
+                continue;
+            }
+            if meta.properties.len() >= METADATA_MAX_KEYS {
+                self.warn(format!("more than {METADATA_MAX_KEYS} free properties; the rest are skipped"));
+                break;
+            }
+            meta.properties.insert(name, value);
+        }
+        meta
+    }
+
+    /// `value` as a metadata text, or empty with a warning when it is too long or has a control
+    /// character.
+    fn keep_text(&mut self, what: &str, value: Option<String>) -> String {
+        match value {
+            Some(v) if metadata_text_ok(&v) => v,
+            Some(_) => {
+                self.warn(format!("{what} is longer than {METADATA_MAX_TEXT_BYTES} bytes or has a control character; skipped"));
+                String::new()
+            }
+            None => String::new(),
+        }
+    }
+
     /// The figures the file states for its parts (its geometric validation properties) checked
     /// against the bodies read, each part at the first place the walk read it: a warning about
     /// the file for each part that measures otherwise, or whose figures could not be checked
@@ -1624,8 +1875,15 @@ impl Reader {
 
     fn node(&mut self, pd: u64, local: M4, world: M4, path: &[String], instance: Option<&str>, depth: usize, stack: &mut Vec<u64>) -> StepNode {
         let name = self.product_name(pd);
-        let mut node =
-            StepNode { name: name.clone(), transform: local, bodies: Vec::new(), items: Vec::new(), left_out: Vec::new(), children: Vec::new() };
+        let mut node = StepNode {
+            name: name.clone(),
+            transform: local,
+            metadata: StepMetadata::default(),
+            bodies: Vec::new(),
+            items: Vec::new(),
+            left_out: Vec::new(),
+            children: Vec::new(),
+        };
         if self.stop() {
             return node;
         }
@@ -1638,6 +1896,7 @@ impl Reader {
             self.warn(format!("more than {MAX_VISITS} component instances: the rest are left out"));
             return node;
         }
+        node.metadata = self.product_metadata(pd);
         stack.push(pd);
         let mut path = path.to_vec();
         path.push(name.clone());
@@ -1667,6 +1926,90 @@ impl Reader {
         stack.pop();
         node
     }
+}
+
+/// The product definition's own fields, as the file gives them.
+#[derive(Default)]
+struct ProductFields {
+    pd_id: String,
+    pd_description: String,
+    formation_id: String,
+    formation_description: String,
+    product_id: String,
+    product_description: String,
+}
+
+/// A parameter's trimmed text (empty when it is not a string).
+fn text_param(p: Option<&Param>) -> String {
+    p.and_then(Param::as_str).map(str::trim).unwrap_or("").to_string()
+}
+
+/// A property name mapped to SolidCraft's spelling for its known aliases; other names keep the
+/// file's spelling.
+fn normalize_property_name(name: &str) -> String {
+    let n = name.trim();
+    match n.to_ascii_lowercase().as_str() {
+        "part_number" | "part no" | "part number" => "part_number".into(),
+        "description" => "description".into(),
+        "revision" | "rev" => "revision".into(),
+        "material" => "material".into(),
+        "finish" => "finish".into(),
+        "drawing_number" | "drawing no" | "drawing number" | "numer rysunku" => "drawing_number".into(),
+        _ => n.to_string(),
+    }
+}
+
+/// A name that says nothing about its product: empty, a placeholder an exporter gives, or a bare
+/// number (the same rule `solidcraft_io` uses, kept here because the kernel cannot depend on it).
+fn placeholder_name(n: &str) -> bool {
+    let n = n.trim();
+    let lower = n.to_ascii_lowercase();
+    generic_name(n)
+        || lower.contains("step translator")
+        || lower.contains("step processor")
+        || n.eq_ignore_ascii_case("none")
+        || n.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | ' '))
+}
+
+fn generic_name(n: &str) -> bool {
+    let n = n.trim();
+    n.is_empty()
+        || n.starts_with('(')
+        || n.eq_ignore_ascii_case("import")
+        || n.eq_ignore_ascii_case("unnamed")
+        || ["body", "solid", "shell"].iter().any(|prefix| {
+            n.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+                && n.get(prefix.len()..)
+                    .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit() || c.is_ascii_whitespace() || matches!(c, '_' | '-' | '(' | ')')))
+        })
+}
+
+fn usable(text: &str) -> bool {
+    !placeholder_name(text)
+}
+
+/// A name that says nothing about its product as an identifier: empty, or an explicit placeholder
+/// an exporter gives. Unlike [`placeholder_name`], a bare number is a valid identifier (a part
+/// number or a revision), so it is kept.
+fn placeholder_identifier(n: &str) -> bool {
+    let n = n.trim();
+    let lower = n.to_ascii_lowercase();
+    generic_name(n) || lower.contains("step translator") || lower.contains("step processor") || n.eq_ignore_ascii_case("none")
+}
+
+fn usable_identifier(text: &str) -> bool {
+    !placeholder_identifier(text)
+}
+
+/// A metadata text: at most [`METADATA_MAX_TEXT_BYTES`], with line breaks and tabs but no other
+/// control character.
+fn metadata_text_ok(text: &str) -> bool {
+    text.len() <= METADATA_MAX_TEXT_BYTES && !text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
+/// A free property's name: 1 to [`METADATA_MAX_NAME_BYTES`] bytes, no control character.
+fn metadata_name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= METADATA_MAX_NAME_BYTES && !name.chars().any(char::is_control)
 }
 
 /// Faces whose boundary runs the wrong way round their normal, as a strict reader sees them:
@@ -1806,7 +2149,21 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
         return Ok(imp);
     }
     let _span = solidcraft_profile::span("import", "step.import");
-    StepReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index)?.finish_shared()
+    // The same bytes read under the same settings by this build before, checked: taken as kept
+    // ([`store`]), not read again.
+    let stored = store::find(text, body_index, heal);
+    if let Some((store, stored_key)) = &stored
+        && let Some(imp) = store::load(store.as_ref(), stored_key)
+    {
+        let imp = Arc::new(imp);
+        remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
+        return Ok(imp);
+    }
+    let imp = StepReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index)?.finish_shared()?;
+    if let Some((store, stored_key)) = stored {
+        store::keep_when_checked(store, stored_key, &imp);
+    }
+    Ok(imp)
 }
 
 /// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).
@@ -1890,6 +2247,15 @@ pub(crate) mod recent_for_tests {
             return None;
         }
         Some(GATE.read().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// Let go of every recent import ([`step_import_shared`]'s cache), so the next read of a text
+/// does not find it there: for tests of what a read finds elsewhere.
+#[doc(hidden)]
+pub fn forget_recent_step_imports() {
+    if let Ok(mut cache) = RECENT.lock() {
+        cache.clear();
     }
 }
 
@@ -2012,7 +2378,15 @@ impl StepReading {
             for r in loose {
                 rd.rep_bodies(r, &identity, &[], "Import", None, &mut bodies, 0);
             }
-            tree.push(StepNode { name: "Import".into(), transform: identity, bodies, items: Vec::new(), left_out: Vec::new(), children: Vec::new() });
+            tree.push(StepNode {
+                name: "Import".into(),
+                transform: identity,
+                metadata: StepMetadata::default(),
+                bodies,
+                items: Vec::new(),
+                left_out: Vec::new(),
+                children: Vec::new(),
+            });
         }
         // Topology outside every representation (bare geometry files, or ones whose topology no
         // representation lists): its unlisted solids, shells and faces, read in the file's one
@@ -2033,6 +2407,7 @@ impl StepReading {
                 tree.push(StepNode {
                     name: "Import".into(),
                     transform: identity,
+                    metadata: StepMetadata::default(),
                     bodies,
                     items: Vec::new(),
                     left_out: Vec::new(),
@@ -2187,6 +2562,13 @@ impl StepReading {
             system: ex.originating_system.clone(),
             preprocessor: ex.preprocessor.clone(),
             description: ex.description.clone(),
+            author: ex.header.authors.join("; "),
+            organization: ex.header.organizations.join("; "),
+            authors: ex.header.authors.clone(),
+            organizations: ex.header.organizations.clone(),
+            file_name: ex.header.file_name.clone(),
+            time_stamp: ex.header.time_stamp.clone(),
+            authorization: ex.header.authorization.clone(),
         })
     }
 

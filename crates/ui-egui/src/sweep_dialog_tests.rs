@@ -518,3 +518,50 @@ fn double_click_selects_connected_sweep_path_curves() {
         h.app.dialog = None;
     }
 }
+
+/// The Sweep window shows the bodies a Join joins, and joins the body picked there (#17895).
+/// With none picked (All), a Join takes every body the material meets. Its row sits under
+/// Operation, above the Advanced section.
+#[test]
+fn sweep_join_joins_the_target_bodies_picked_in_the_dialog() {
+    for picked in [vec![], vec!["Left"]] {
+        let mut h = Harness::new();
+        // Two slabs the swept square passes through: All joins both of them.
+        h.app.run("solid.box", json!({"length":6,"width":6,"height":10,"corner":[-3,-3,-5],"body_name":"Left"})).unwrap();
+        h.app.run("solid.box", json!({"length":6,"width":6,"height":15,"corner":[-3,-3,30],"body_name":"Right"})).unwrap();
+        let sketch = setup(&mut h);
+        h.step(&json!({"call":"ui.start","params":{"command":"solid.sweep"}})).unwrap();
+        h.frames(3);
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+            d.inputs[1].items = vec![Sel::SketchCurve { id: "up".into(), sketch: None }];
+            let Kind::Sweep { operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+            *operation = 1;
+        }
+        // The operation is picked by hand, as in the window's list.
+        h.app.dialog.as_mut().unwrap().op_auto.manual = true;
+        h.frames(2);
+        let shown = |h: &Harness| h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
+        assert_eq!(shown(&h), Some(vec![]), "a sketch on no body: All");
+        let y = |text: &str| h.widget(text).map(|at| at[1]).unwrap_or_else(|| panic!("no {text} row"));
+        assert!(y("Operation") < y("Target Bodies") && y("Target Bodies") < y("Advanced"), "Target Bodies under Operation");
+        if !picked.is_empty() {
+            crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &picked);
+            h.frames(2);
+            assert_eq!(shown(&h), Some(picked.iter().map(|n| n.to_string()).collect()));
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        let FeatureKind::Sweep { targets, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("sweep") };
+        let targets: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
+        let bodies = crate::open_meshing::session_world(&h.app.session).bodies.len();
+        if picked.is_empty() {
+            assert!(targets.is_empty(), "All stores no targets");
+            assert_eq!(bodies, 1, "the swept square joins both slabs");
+        } else {
+            assert_eq!(targets, picked, "the picked bodies");
+            assert_eq!(bodies, 2, "the slab that was not picked stays apart");
+        }
+    }
+}

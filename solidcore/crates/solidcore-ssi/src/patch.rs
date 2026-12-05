@@ -8,6 +8,9 @@
 //! lie on it. A face's domain inside the surface's is cut out of the net by knot
 //! insertion (`split_srf`), which keeps the parameters.
 
+use crate::patches::geom3::{Frame, V3};
+use crate::patches::surface3::Surf;
+use crate::patches::Patch;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::vector3d::Vec3;
 use solidcore::kernel::Kernel;
@@ -15,9 +18,6 @@ use solidcore::nurbs::math::NOW;
 use solidcore::nurbs::nurbs_srf::split_srf;
 use solidcore::nurbs::srf_basic::{Direction, Surface as NurbSurface};
 use solidcore::surface::surface::{Surface, SurfaceKind};
-use ssi::geom3::{Frame, V3};
-use ssi::surface3::Surf;
-use ssi::Patch;
 
 use crate::Error;
 
