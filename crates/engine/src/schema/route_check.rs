@@ -40,6 +40,11 @@ pub struct RouteAnchorParam {
     /// The smallest bend radius this anchor's bend allows, in mm (above 0). Default: `radius`.
     #[serde(default)]
     pub radius: Option<f64>,
+    /// Whether the cable may round past this corner at its radius, instead of passing through
+    /// it. Only a corner between two spans can be rounded: the first and last anchors are the
+    /// cable's ends. Default: the cable passes through.
+    #[serde(default)]
+    pub round: bool,
 }
 
 /// Check a cable, hose or wire route along a motion, on a copy: the design is not changed.
@@ -127,6 +132,88 @@ pub struct RouteSlackLoop {
     pub depth_mm: f64,
 }
 
+/// The corners `round` marks, at every pose the motion reached: whether their tangent arcs
+/// fit on the spans, and the centreline length with them rounded. The samples cover the
+/// poses the motion reached: one that stopped short ends at the pose where it stopped, which
+/// is not necessarily the pose asked for.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteRounded {
+    /// The anchors marked `round`, by their place in `anchors`.
+    pub corners: Vec<usize>,
+    /// One entry per pose the motion reached, in order.
+    pub samples: Vec<RouteRoundedSample>,
+    /// The rounded length's envelope, present only when the arcs fit at every pose reached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub length: Option<RouteLength>,
+}
+
+/// One pose's rounding of the corners `round` marks.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum RouteRoundedSample {
+    /// The arcs fit. `length_mm` is the centreline length with the corners rounded, at the
+    /// radii given: not the cable's required cut length, and not a promise that the whole
+    /// cable meets its bend limit where a corner is left unrounded.
+    Fits {
+        /// The pose, as `lengths_mm` numbers them.
+        sample: usize,
+        /// The centreline length with the rounded corners, in mm.
+        length_mm: f64,
+    },
+    /// A span is short of the straight the arcs take from its two ends.
+    ShortSpan {
+        sample: usize,
+        /// The span: the anchors `span` and `span` + 1.
+        span: usize,
+        /// How much the span is short, in mm.
+        deficit_mm: f64,
+    },
+    /// A corner cannot be rounded at all.
+    UnroundedCorner {
+        sample: usize,
+        /// The anchor, by its place in `anchors`.
+        corner: usize,
+        reason: RouteUnrounded,
+    },
+    /// The numbers cannot settle a span: its straight is within their tolerance of what the
+    /// arcs need, so the arcs may just fit, or be short by less than that.
+    UnresolvedSpan {
+        sample: usize,
+        /// The span: the anchors `span` and `span` + 1.
+        span: usize,
+        /// How close the span's straight is to what the arcs need, at most: the tolerance
+        /// the numbers settle the span at, in mm.
+        within_mm: f64,
+    },
+    /// The numbers cannot settle a corner's turn.
+    UnresolvedCorner {
+        sample: usize,
+        /// The anchor, by its place in `anchors`.
+        corner: usize,
+        reason: RouteUnresolved,
+    },
+}
+
+/// Why a corner cannot be rounded.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteUnrounded {
+    /// The route folds straight back at the anchor: no arc rounds a reversal.
+    FoldBack,
+    /// The anchor sits on its neighbour: there is no span to round.
+    Coincident,
+}
+
+/// Why a corner's turn cannot be settled.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteUnresolved {
+    /// The turn is too close to a fold-back for the numbers to read.
+    Reversal,
+    /// The anchors are too close, at the pose's size, to tell a short span from none.
+    Coincident,
+}
+
 /// Sampled clearance between the straight-span tube and the chosen parts. With `od` given the
 /// report is always present. Without a measurement it omits the gap, pose, part and point.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -181,6 +268,11 @@ pub struct RouteChecked {
     /// as if it held all the spare length (the worst case), or `null`: no spare length anywhere.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slack_loop: Option<RouteSlackLoop>,
+    /// With a `round` anchor: the corners it marks, at every pose the motion reached —
+    /// whether their arcs fit on the spans, and the centreline length with them rounded. The
+    /// polyline report above is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rounded: Option<RouteRounded>,
     /// With `od`: the tube's clearance to the parts `against` lists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clearance: Option<RouteClearance>,
