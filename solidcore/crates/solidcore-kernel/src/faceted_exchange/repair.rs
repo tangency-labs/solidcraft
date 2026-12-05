@@ -210,7 +210,7 @@ pub fn repair(
         };
         let points = points.as_deref().unwrap_or(positions);
         match attempt(points, &given, cancelled)? {
-            Attempt::Done(repaired, given, pieces) => break Some((repaired, given, pieces)),
+            Attempt::Done(repaired, given) => break Some((repaired, *given)),
             Attempt::Lost(lost) => {
                 let mut out = vec![false; rest.len()];
                 for i in lost {
@@ -230,7 +230,7 @@ pub fn repair(
             }
         }
     };
-    let Some((mut repaired, given, pieces)) = repaired else {
+    let Some((mut repaired, given)) = repaired else {
         // Every piece would be erased: the mesh is kept as given.
         return keep_whole(positions, triangles, &held, None, cancelled);
     };
@@ -242,7 +242,7 @@ pub fn repair(
         positions,
         triangles,
         &held,
-        Some((repaired, given, pieces)),
+        Some((repaired, given)),
         cancelled,
     )
 }
@@ -253,7 +253,7 @@ fn keep_whole(
     positions: &[V3],
     triangles: &[Tri],
     held: &[usize],
-    repaired: Option<(Repaired, Vec<Tri>, Splits)>,
+    repaired: Option<(Repaired, Given)>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Repaired, RepairError> {
     let same = same_points(positions)?;
@@ -263,7 +263,6 @@ fn keep_whole(
             mut report,
         },
         mut given,
-        pieces,
     ) = repaired.unwrap_or_else(|| {
         (
             Repaired {
@@ -276,8 +275,11 @@ fn keep_whole(
                     ..RepairReport::default()
                 },
             },
-            Vec::new(),
-            Vec::new(),
+            Given {
+                facets: Vec::new(),
+                splits: Vec::new(),
+                names: HashMap::new(),
+            },
         )
     });
     // The held pieces over corners of their own, after the repaired mesh's.
@@ -309,16 +311,18 @@ fn keep_whole(
     // given inside out is turned whatever its cavities.
     // When the rest stays open, the held pieces (closed) are turned among themselves alone.
     let held_given = held_tris.clone();
-    given.extend(held_tris.iter().copied());
+    // Their corners are past the repaired mesh's, so no name the passes gave reaches them.
+    given.facets.extend(held_tris.iter().copied());
     let start = mesh.triangles.len();
     mesh.positions.extend(held_points);
     mesh.triangles.extend(held_tris);
     if edge_uses(&mesh.triangles).values().all(|n| *n == 2) {
-        by_nesting(
+        by_nesting_named(
             &mesh.positions,
             &mut mesh.triangles,
-            &given,
-            &pieces,
+            &given.facets,
+            &given.splits,
+            &given.names,
             cancelled,
         )?;
     } else if let Some(held) = mesh.triangles.get_mut(start..) {
@@ -374,11 +378,20 @@ fn same_points(positions: &[V3]) -> Result<Vec<u32>, RepairError> {
 /// Each facet the passes split, beside a piece it gave, both running the same way round.
 type Splits = Vec<(Tri, Tri)>;
 
+/// The facets as given, over the welded corners, with what the passes made of them: the facets
+/// they split, each beside a piece it gave (over the corners as they were then), and the corner
+/// each corner they took out became. [`by_nesting`] follows each given facet through these to
+/// the facets of the repaired mesh, to count the way it ran.
+struct Given {
+    facets: Vec<Tri>,
+    splits: Splits,
+    names: HashMap<u32, u32>,
+}
+
 /// What one round of the repair comes to.
 enum Attempt {
-    /// The mesh repaired, its facets as given over the welded corners, and the facets the passes
-    /// split with the pieces each gave (for [`by_nesting`]).
-    Done(Repaired, Vec<Tri>, Splits),
+    /// The mesh repaired, and its facets as given with what the passes made of them.
+    Done(Repaired, Box<Given>),
     /// The triangles (by index into those given) of closed pieces the repair would erase.
     Lost(Vec<usize>),
 }
@@ -541,26 +554,29 @@ fn attempt(
     let uses = edge_uses(&tris);
     report.open_edges = uses.values().filter(|n| **n == 1).count();
     report.crowded_edges = uses.values().filter(|n| **n > 2).count();
-    let given_turn = renamed(&given_turn, &names);
-    // The splits over the corners as they ended, those whose facet or piece the passes folded
-    // away left out.
-    let pieces: Vec<(Tri, Tri)> = pieces
-        .iter()
-        .filter_map(|(whole, piece)| {
-            let whole = renamed(&[*whole], &names).first().copied()?;
-            let piece = renamed(&[*piece], &names).first().copied()?;
-            Some((whole, piece))
-        })
-        .collect();
+    // The facets as given and the splits are followed as they were made, through the names the
+    // passes gave (a facet the passes folded away may have a piece left).
+    let given = Given {
+        facets: given_turn,
+        splits: pieces,
+        names,
+    };
     if report.closed() {
-        by_nesting(&points, &mut tris, &given_turn, &pieces, cancelled)?;
+        by_nesting_named(
+            &points,
+            &mut tris,
+            &given.facets,
+            &given.splits,
+            &given.names,
+            cancelled,
+        )?;
     }
     let mesh = Mesh {
         positions: points,
         triangles: tris,
     };
     report.triangles_after = mesh.triangles.len();
-    Ok(Attempt::Done(Repaired { mesh, report }, given_turn, pieces))
+    Ok(Attempt::Done(Repaired { mesh, report }, Box::new(given)))
 }
 
 /// Steps 1 (after the weld) to 6 of the repair, once, on `tris` over `points`; the report adds
@@ -2687,6 +2703,22 @@ fn by_nesting(
     splits: &[(Tri, Tri)],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<u64, RepairError> {
+    by_nesting_named(points, tris, given, splits, &HashMap::new(), cancelled)
+}
+
+/// [`by_nesting`], where `given` and `splits` are over the corners as they were when given and
+/// when split, and `names` gives the corner each corner the passes took out became. A given
+/// facet is followed through its splits as they were made, and compared with the mesh's facets
+/// over the corners as they ended; so a facet two of whose corners became one (it has no area
+/// left) still counts, by the pieces of it that have.
+fn by_nesting_named(
+    points: &[V3],
+    tris: &mut [Tri],
+    given: &[Tri],
+    splits: &[(Tri, Tri)],
+    names: &HashMap<u32, u32>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<u64, RepairError> {
     difference::orient(points, tris).map_err(|_| RepairError::Invalid)?;
     let piece = pieces(tris);
     let mut shells: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -2740,11 +2772,13 @@ fn by_nesting(
             present.insert(sorted_tri(*t), (me, runs_forward(*t)));
         }
     }
+    // Each split by its facet over the corners as they ended.
+    let now = |t: Tri| t.map(|c| end_of(c, names));
     let mut split_into: HashMap<Tri, Vec<(Tri, Tri)>> = HashMap::new();
     for (whole, piece) in splits {
         charge(&mut work, 1, cancelled)?;
         split_into
-            .entry(sorted_tri(*whole))
+            .entry(sorted_tri(now(*whole)))
             .or_default()
             .push((*whole, *piece));
     }
@@ -2757,21 +2791,25 @@ fn by_nesting(
         let mut seen: BTreeSet<Tri> = BTreeSet::new();
         while let Some(t) = todo.pop() {
             charge(&mut work, 1, cancelled)?;
-            let key = sorted_tri(t);
-            if !seen.insert(key) {
+            if !seen.insert(sorted_tri(t)) {
                 continue;
             }
-            if let Some((me, forward)) = present.get(&key) {
-                ways.push((*me, *forward == runs_forward(t)));
-                continue;
+            let ended = now(t);
+            let key = sorted_tri(ended);
+            let [a, b, c] = ended;
+            if a != b && b != c && c != a {
+                if let Some((me, forward)) = present.get(&key) {
+                    ways.push((*me, *forward == runs_forward(ended)));
+                    continue;
+                }
             }
             for (whole, piece) in split_into.get(&key).into_iter().flatten() {
+                charge(&mut work, 1, cancelled)?;
+                let Some(same) = same_way(t, *whole, names) else {
+                    continue;
+                };
                 let [p, q, r] = *piece;
-                todo.push(if runs_forward(*whole) == runs_forward(t) {
-                    *piece
-                } else {
-                    [p, r, q]
-                });
+                todo.push(if same { *piece } else { [p, r, q] });
             }
         }
         let Some(first) = ways.first().copied() else {
@@ -2787,6 +2825,11 @@ fn by_nesting(
     // lies, so there is nothing to search for (as before this pass, which only searched for
     // the owners of shells given inside out).
     if given_votes.iter().all(|v| *v > 0) {
+        // A cancel asked for while the votes were counted (too little work to poll) is seen
+        // before the mesh returns.
+        if cancelled() {
+            return Err(RepairError::Cancelled);
+        }
         return Ok(work);
     }
     let tree = ShellTree::new(&bounds, &mut work, cancelled)?;
@@ -2962,22 +3005,64 @@ fn by_nesting(
     Ok(work)
 }
 
-/// `given` with each corner the passes took out put as the corner it became (`names`, followed
-/// to its end), and the facets that left with two corners one dropped.
-fn renamed(given: &[Tri], names: &HashMap<u32, u32>) -> Vec<Tri> {
-    let end = |mut c: u32| {
-        // A corner is renamed only to one still in use, so a chain is no longer than the map.
+/// The corner `c` became (`names`, followed to its end).
+fn end_of(mut c: u32, names: &HashMap<u32, u32>) -> u32 {
+    // A corner is renamed only to one still in use, so a chain is no longer than the map.
+    for _ in 0..=names.len() {
+        match names.get(&c) {
+            Some(to) if *to != c => c = *to,
+            _ => break,
+        }
+    }
+    c
+}
+
+/// Whether facets `t` and `w`, one facet over the corners as they were at two times of the
+/// passes, run round the same way: where they have the same corners, by their order; otherwise
+/// by matching each corner of one with the one it became or came from (`names`), which only one
+/// way round may do. `None` where both ways or neither may.
+fn same_way(t: Tri, w: Tri, names: &HashMap<u32, u32>) -> Option<bool> {
+    let [a, b, c] = t;
+    if sorted_tri(t) == sorted_tri(w) && a != b && b != c && c != a {
+        return Some(runs_forward(t) == runs_forward(w));
+    }
+    let reaches = |mut x: u32, y: u32| {
         for _ in 0..=names.len() {
-            match names.get(&c) {
-                Some(to) if *to != c => c = *to,
-                _ => break,
+            if x == y {
+                return true;
+            }
+            match names.get(&x) {
+                Some(to) if *to != x => x = *to,
+                _ => return false,
             }
         }
-        c
+        false
     };
+    let related = |x: u32, y: u32| reaches(x, y) || reaches(y, x);
+    let fits = |order: [u32; 3]| {
+        (0..3).any(|r| {
+            (0..3).all(|i| {
+                let (Some(x), Some(y)) = (order.get((i + r) % 3), w.get(i)) else {
+                    return false;
+                };
+                related(*x, *y)
+            })
+        })
+    };
+    match (fits([a, b, c]), fits([a, c, b])) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// `given` with each corner the passes took out put as the corner it became (`names`, followed
+/// to its end), and the facets that left with two corners one dropped.
+#[cfg(test)]
+fn renamed(given: &[Tri], names: &HashMap<u32, u32>) -> Vec<Tri> {
     given
         .iter()
-        .map(|t| t.map(end))
+        .map(|t| t.map(|c| end_of(c, names)))
         .filter(|[a, b, c]| a != b && b != c && c != a)
         .collect()
 }
@@ -3336,9 +3421,12 @@ impl FacetGrid {
 /// material) and -1 where it faces down. Only the facets listed in `at`'s cell of `grid` are
 /// looked at, each charged to `work`. Where `at` lies in a facet's shadow, and on which side of
 /// its plane, is decided exactly where rounding could tell it wrong ([`orient_xy`],
-/// [`side_of_plane`]). A point on a facet reads [`Reading::On`]; a ray that grazes an edge or a
-/// corner of one, or a side that cannot be decided, reads [`Reading::Unknown`] (and the caller
-/// weighs every facet's solid angle instead).
+/// [`side_of_plane`]). A ray through an edge or a corner of the shadows is taken as moved an
+/// infinitesimal step along x (and a smaller one along y) ([`turn_moved`], Edelsbrunner and
+/// Mücke's simulation of simplicity), so it passes through exactly one of the facets round
+/// that edge or corner on each side, and each crossing counts once. A point on a facet reads
+/// [`Reading::On`]; a side that cannot be decided exactly reads [`Reading::Unknown`] (and the
+/// caller weighs every facet's solid angle instead).
 fn ray_reading(
     points: &[V3],
     facets: &[Tri],
@@ -3367,29 +3455,35 @@ fn ray_reading(
         {
             continue;
         }
-        let (Some(up), Some(s1), Some(s2), Some(s3)) = (
-            orient_xy(a2, b2, c2),
-            orient_xy(a2, b2, p),
-            orient_xy(b2, c2, p),
-            orient_xy(c2, a2, p),
-        ) else {
+        let Some(up) = orient_xy(a2, b2, c2) else {
             return Ok(Reading::Unknown);
         };
         if up == 0 {
-            // A facet seen edge on: the ray misses it unless it runs along it.
-            if s1 == 0 && s2 == 0 && s3 == 0 {
-                return Ok(Reading::Unknown);
+            // A facet seen edge on: the moved ray misses it; the point may lie on it.
+            match side_of_plane(points, *t, at) {
+                None => return Ok(Reading::Unknown),
+                Some(0) => match in_facet(points, *t, at) {
+                    None => return Ok(Reading::Unknown),
+                    Some(true) => return Ok(Reading::On),
+                    Some(false) => {}
+                },
+                Some(_) => {}
             }
             continue;
         }
-        if s1 == -up || s2 == -up || s3 == -up {
+        let (Some(s1), Some(s2), Some(s3)) = (
+            turn_moved(a2, b2, p),
+            turn_moved(b2, c2, p),
+            turn_moved(c2, a2, p),
+        ) else {
+            return Ok(Reading::Unknown);
+        };
+        if s1 != up || s2 != up || s3 != up {
             continue;
         }
-        if s1 == 0 || s2 == 0 || s3 == 0 {
-            return Ok(Reading::Unknown);
-        }
         // Under the facet's shadow: through it if the facet lies above the point (behind it
-        // where it faces up, in front where it faces down).
+        // where it faces up, in front where it faces down). In its plane, the point lies in
+        // the facet's closed shadow, so on it.
         let Some(side) = side_of_plane(points, *t, at) else {
             return Ok(Reading::Unknown);
         };
@@ -3405,7 +3499,8 @@ fn ray_reading(
 
 /// Whether `at`, in the plane of facet `t` (as [`side_of_plane`] has found), lies on it, its
 /// edges and corners included: seen along the axis the facet's normal is nearest, the turns
-/// from each edge to `at` ([`orient_xy`]) are none against the facet's own. A facet with no area
+/// from each edge to `at` ([`orient_xy`]) are none against the facet's own (the next axis where
+/// the facet is seen edge on there, exactly). A facet with no area
 /// (its corners in a line, as snapping a coordinate to 0 may leave one) holds no point: its
 /// neighbours along its line hold those. `None` where a turn cannot be decided.
 fn in_facet(points: &[V3], t: Tri, at: V3) -> Option<bool> {
@@ -3414,23 +3509,55 @@ fn in_facet(points: &[V3], t: Tri, at: V3) -> Option<bool> {
     };
     let n = cross(sub(b, a), sub(c, a));
     let size = |i: usize| n.get(i).map_or(0.0, |v| v.abs());
-    let along = (0..3).max_by(|i, j| size(*i).total_cmp(&size(*j)))?;
-    let flat = |p: V3| match along {
+    let mut axes = [2usize, 0, 1];
+    axes.sort_by(|i, j| size(*j).total_cmp(&size(*i)));
+    let flat = |p: V3, along: usize| match along {
         0 => [p[1], p[2]],
         1 => [p[2], p[0]],
         _ => [p[0], p[1]],
     };
-    let (a, b, c, p) = (flat(a), flat(b), flat(c), flat(at));
-    let turn = orient_xy(a, b, c)?;
-    if turn == 0 {
-        return Some(false);
-    }
-    for (x, y) in [(a, b), (b, c), (c, a)] {
-        if orient_xy(x, y, p)? == -turn {
-            return Some(false);
+    // The rounded normal only orders the projections: the first whose exact turn is not 0 is
+    // used, and a facet with none such has no area.
+    for along in axes {
+        let (a, b, c, p) = (
+            flat(a, along),
+            flat(b, along),
+            flat(c, along),
+            flat(at, along),
+        );
+        let turn = orient_xy(a, b, c)?;
+        if turn == 0 {
+            continue;
         }
+        for (x, y) in [(a, b), (b, c), (c, a)] {
+            if orient_xy(x, y, p)? == -turn {
+                return Some(false);
+            }
+        }
+        return Some(true);
     }
-    Some(true)
+    Some(false)
+}
+
+/// The turn from `a` to `b` to `p` with `p` moved an infinitesimal step `e` along x and `e²`
+/// along y: [`orient_xy`] where it is not 0; where it is, the turn the move makes, which is the
+/// sign of `a.y - b.y`, or where that is 0 of `b.x - a.x` (0 only where `a` and `b` are one
+/// point).
+fn turn_moved(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> Option<i32> {
+    // At a corner (a ray up a fan's centre), 0 without exact arithmetic.
+    let turn = if p == a || p == b {
+        0
+    } else {
+        orient_xy(a, b, p)?
+    };
+    if turn != 0 {
+        return Some(turn);
+    }
+    let sign = |d: f64| i32::from(d > 0.0) - i32::from(d < 0.0);
+    if a[1] != b[1] {
+        return Some(sign(a[1] - b[1]));
+    }
+    Some(sign(b[0] - a[0]))
 }
 
 /// The turn from `a` to `b` to `c` in the plane, exactly: `1` counter-clockwise, `-1`

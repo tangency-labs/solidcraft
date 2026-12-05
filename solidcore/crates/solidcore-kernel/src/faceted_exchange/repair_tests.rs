@@ -2086,8 +2086,9 @@ fn reading_the_shells_bounds_is_charged_and_polled() {
     );
     // 400 cubes apart, 4,800 facets: 19,200 units, so the cancel is asked at 4,096, 8,192,
     // 12,288 and 16,384, the first while the bounds are read (a cancel there stops the pass
-    // before any facet is indexed), and once before that, when the shells are grouped. Without
-    // the bounds charged it would be asked four times.
+    // before any facet is indexed), once before that, when the shells are grouped, and once
+    // after the votes, before the mesh returns. Without the bounds charged it would be asked
+    // five times.
     let (mut points, mut triangles) = (Vec::new(), Vec::new());
     for i in 0..400u32 {
         let (p, t) = cuboid(
@@ -2108,7 +2109,7 @@ fn reading_the_shells_bounds_is_charged_and_polled() {
         by_nesting(&points, &mut tris, &triangles, &[], &count).unwrap(),
         19_200
     );
-    assert_eq!(asked.get(), 5);
+    assert_eq!(asked.get(), 6);
 }
 
 #[test]
@@ -2210,8 +2211,9 @@ fn shells_that_hold_only_a_corner_of_another_are_passed_over() {
 fn a_ray_reads_inside_outside_on_a_facet_and_grazing_an_edge() {
     // A 10 mm cube looking out: a ray up from its middle leaves through the top (1), one from
     // beside it meets nothing (0), and one from below it enters and leaves (0); a point on the
-    // top lies on a facet; a ray up the line where the top's two facets meet grazes an edge,
-    // and is not read (the solid angle of every facet is weighed instead, and gives 1).
+    // top lies on a facet; a ray up the line where the top's two facets meet is taken as moved
+    // an infinitesimal step, through exactly one of them, and reads 1, as the solid angle of
+    // every facet does.
     let (points, triangles) = cuboid([0.0; 3], [10.0; 3]);
     let mut work = 0;
     let grid = FacetGrid::new(&points, &triangles, &mut work, NEVER).unwrap();
@@ -2222,8 +2224,7 @@ fn a_ray_reads_inside_outside_on_a_facet_and_grazing_an_edge() {
     assert_eq!(read([2.0, 7.0, 10.0]), Reading::On);
     // (5, 5) lies on the line where the top's two facets meet.
     let edge_up = [5.0, 5.0, 5.0];
-    let edge_reading = read(edge_up);
-    assert!(matches!(edge_reading, Reading::Unknown), "{edge_reading:?}");
+    assert_eq!(read(edge_up), Reading::Number(1.0));
     assert!(matches!(
         winding(&points, &triangles, edge_up, &mut 0, NEVER).unwrap(),
         Reading::Number(w) if (w - 1.0).abs() < 1e-9
@@ -2290,16 +2291,16 @@ fn a_cancel_before_one_shell_returns_is_seen() {
 #[test]
 fn a_point_on_a_facet_or_its_edge_reads_on_and_one_beside_it_does_not() {
     // CodeRabbit's case: the cube [0, 2]³ and the point (1, 1, 2), on the diagonal the top's
-    // two facets share. The ray up from it grazes that edge, so the solid angle is read; in
-    // the top's plane exactly, the point lies on both facets' edge: on the shell, not a number
-    // (the rounded `sqrt(2) sqrt(2)` makes the corners seem seen round less than a half turn).
-    // A point in that plane beside the cube is not on it, and reads 0.
+    // two facets share. In the top's plane exactly, the point lies on both facets' edge: on
+    // the shell, not a number, by the ray (moved an infinitesimal step into one of the two) and
+    // by the solid angle (where the rounded `sqrt(2) sqrt(2)` made the corners seem seen round
+    // less than a half turn). A point in that plane beside the cube is not on it, and reads 0.
     let (points, triangles) = cuboid([0.0; 3], [2.0; 3]);
     let grid = FacetGrid::new(&points, &triangles, &mut 0, NEVER).unwrap();
     let on_edge = [1.0, 1.0, 2.0];
     assert_eq!(
         ray_reading(&points, &triangles, &grid, on_edge, &mut 0, NEVER),
-        Ok(Reading::Unknown)
+        Ok(Reading::On)
     );
     assert_eq!(
         winding(&points, &triangles, on_edge, &mut 0, NEVER),
@@ -2477,6 +2478,172 @@ fn a_shell_whose_centres_all_round_off_its_planes_is_still_placed() {
             "the tetrahedron at {o:?} was turned the wrong way"
         );
     }
+}
+
+#[test]
+fn a_facet_is_not_taken_for_a_line_from_one_projection() {
+    // CodeRabbit's case: e = 2^-27 and the facet (0, 0, 0), (0, 1, 1 + e), (0, 2(1 - e), 2),
+    // whose rounded normal is 0, so the first projection tried is onto XY, where its exact turn
+    // is 0. Onto YZ it has area: the point (0, 3/4 - e/2, 3/4 + e/4) inside it is on it.
+    let e = 1.0 / 134_217_728.0;
+    let points = vec![
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 1.0 + e],
+        [0.0, 2.0 * (1.0 - e), 2.0],
+    ];
+    let at = [0.0, 0.75 - e / 2.0, 0.75 + e / 4.0];
+    assert_eq!(side_of_plane(&points, [0, 1, 2], at), Some(0));
+    assert_eq!(in_facet(&points, [0, 1, 2], at), Some(true));
+    assert_eq!(
+        winding(&points, &[[0, 1, 2]], at, &mut 0, NEVER),
+        Ok(Reading::On)
+    );
+}
+
+#[test]
+fn a_cancel_while_the_votes_are_counted_is_seen_before_the_shortcut_returns() {
+    // Two cubes given looking out: the votes say every shell keeps its way, so nothing is
+    // searched for, in 96 units, too few to poll. The cancel is asked twice, before the shells
+    // are read and before that shortcut returns; one asked for only the second time stops it.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [1.0; 3]);
+    let (far_points, far_triangles) = cuboid([5.0; 3], [6.0; 3]);
+    let base = points.len() as u32;
+    points.extend(far_points);
+    triangles.extend(far_triangles.iter().map(|t| t.map(|c| c + base)));
+    let polls = std::cell::Cell::new(0u64);
+    let counting = || {
+        polls.set(polls.get() + 1);
+        false
+    };
+    let mut tris = triangles.clone();
+    assert_eq!(
+        by_nesting(&points, &mut tris, &triangles, &[], &counting),
+        Ok(96)
+    );
+    assert_eq!(polls.get(), 2);
+    let asked = std::cell::Cell::new(0u64);
+    let cancel_second = || {
+        asked.set(asked.get() + 1);
+        asked.get() >= 2
+    };
+    let mut tris = triangles.clone();
+    assert_eq!(
+        by_nesting(&points, &mut tris, &triangles, &[], &cancel_second),
+        Err(RepairError::Cancelled)
+    );
+}
+
+#[test]
+fn the_tree_lookup_itself_sees_a_cancel() {
+    // The lookup charges each node it looks at: started one unit short of a poll, it asks,
+    // and a cancel stops the lookup itself.
+    let bounds: Vec<(V3, V3)> = (0..100u32)
+        .map(|i| {
+            let o = [f64::from(i) * 2.0, 0.0, 0.0];
+            (o, [o[0] + 1.0, 1.0, 1.0])
+        })
+        .collect();
+    let tree = ShellTree::new(&bounds, &mut 0, NEVER).unwrap();
+    let point = ([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]);
+    let mut work = WINDING_POLL - 1;
+    assert!(matches!(
+        tree.holding(point, &mut work, &|| true),
+        Err(RepairError::Cancelled)
+    ));
+    let mut work = 0;
+    assert_eq!(tree.holding(point, &mut work, &|| true), Ok(vec![0]));
+}
+
+#[test]
+fn probes_up_the_axis_of_a_fan_are_read_without_a_full_scan() {
+    // CodeRabbit's case, 60 tetrahedra high: a cylinder of 120,000 facets (30,000 sides, its
+    // caps fans round centre corners on its axis) looking out, and tetrahedra stacked up the
+    // axis, each with a facet whose centre lies on the axis, given inward. The ray up from such
+    // a centre passes through the top cap's centre corner: taken as moved an infinitesimal
+    // step, it passes through exactly one of the fan's facets, so the cavities are found inside
+    // and kept. Each reading looks at the facets over the axis (the two fans, 60,000), not at
+    // all 120,000 (with 6,000 tetrahedra, 720 million units, past the limit).
+    let (mut points, mut triangles) = cylinder(30_000, 10.0, 7000.0);
+    let mut expected = triangles.clone();
+    for k in 0..60u32 {
+        let z = 10.0 + 1.1 * f64::from(k);
+        let base = points.len() as u32;
+        points.extend([
+            [-1.0, -1.0, z],
+            [2.0, -1.0, z],
+            [-1.0, 2.0, z],
+            [0.0, 0.0, z + 1.0],
+        ]);
+        let mut out: Vec<Tri> = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]
+            .map(|t: Tri| t.map(|c| c + base))
+            .to_vec();
+        if volume(&points, &out) < 0.0 {
+            for t in &mut out {
+                t.swap(1, 2);
+            }
+        }
+        let inward: Vec<Tri> = out.iter().map(|t| [t[0], t[2], t[1]]).collect();
+        triangles.extend(&inward);
+        expected.extend(&inward);
+    }
+    let mut tris = triangles.clone();
+    let work = by_nesting(&points, &mut tris, &triangles, &[], NEVER).unwrap();
+    assert!(tris == expected, "a cavity on the axis was turned out");
+    assert!(work < 60 * 100_000, "{work}");
+    eprintln!("work for 60 probes up a fan's axis: {work}");
+}
+
+#[test]
+fn a_facet_two_of_whose_corners_became_one_still_counts_by_its_piece() {
+    // CodeRabbit's case: the base A-C-B of a tetrahedron split at M, a weld off A-B, into
+    // A-C-M and M-C-B, and C then collapsed into A: the base has no area left, and A-C-M none,
+    // but M-C-B lives on as M-A-B, a facet of the thin tetrahedron A-M-B-D left in a box. With
+    // A-M-D given looking out and M-B-D looking in, the base's vote, by M-A-B, decides: the
+    // tetrahedron stays a solid. Without it the votes tie, and parity makes it a cavity.
+    let (mut points, mut triangles) = cuboid([0.0; 3], [20.0; 3]);
+    let base = points.len() as u32;
+    let (a, b, c, d, m) = (base, base + 1, base + 2, base + 3, base + 4);
+    points.extend([
+        [5.0, 5.0, 5.0],
+        [15.0, 5.0, 5.0],
+        [5.0, 15.0, 5.0],
+        [5.0, 5.0, 15.0],
+        [10.0, 5.0004, 5.0],
+    ]);
+    let mut tetra = vec![[a, b, m], [a, m, d], [m, b, d], [b, a, d]];
+    if volume(&points, &tetra) < 0.0 {
+        for t in &mut tetra {
+            t.swap(1, 2);
+        }
+    }
+    let solid = volume(&points, &tetra);
+    let outward = |x: Tri| {
+        tetra
+            .iter()
+            .any(|y| sorted_tri(*y) == sorted_tri(x) && runs_forward(*y) == runs_forward(x))
+    };
+    // The base as given, the way that leaves its piece M-A-B looking out.
+    let whole = if outward([m, a, b]) {
+        [a, c, b]
+    } else {
+        [a, b, c]
+    };
+    let splits = split_records(whole, a, b, &[m]);
+    let side = |x: Tri| if outward(x) { x } else { [x[0], x[2], x[1]] };
+    let amd = side([a, m, d]);
+    let mbd = side([m, b, d]);
+    let mut given = triangles.clone();
+    given.extend([whole, amd, [mbd[0], mbd[2], mbd[1]]]);
+    triangles.extend(&tetra);
+    let names = HashMap::from([(c, a)]);
+    let mut tris = triangles.clone();
+    by_nesting_named(&points, &mut tris, &given, &splits, &names, NEVER).unwrap();
+    let v = volume(&points, &tris);
+    assert!(
+        (v - (8000.0 + solid)).abs() < 1e-9,
+        "{v} vs {}",
+        8000.0 + solid
+    );
 }
 
 #[test]
