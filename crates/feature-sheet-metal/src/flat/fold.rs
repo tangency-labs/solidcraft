@@ -181,13 +181,13 @@ impl Fold {
             }
             Surface::Plane => q,
         };
-        Some(self.unplace.get(i).copied().flatten()?.inverse().point(self.maps.get(i)?.point(q)))
+        Some(self.unplace.get(i).copied().flatten()?.inverse().point(self.maps.get(i)?.point(q).ok()?))
     }
 
     /// The parameters of panel `i`'s surface at a point of its flat material.
     pub fn param(&self, i: usize, p: Vec2) -> Option<Vec2> {
         let neutral = self.unplace.get(i).copied().flatten()?.point(p);
-        Some(self.maps.get(i)?.param(neutral, self.middle.get(i).copied().unwrap_or(0.0)))
+        self.maps.get(i)?.param(neutral, self.middle.get(i).copied().unwrap_or(0.0)).ok()
     }
 
     /// The surface panel `i` lies on.

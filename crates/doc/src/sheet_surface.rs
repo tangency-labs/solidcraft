@@ -771,7 +771,8 @@ pub(crate) fn refuse_overlaps(
     for &(z, parent, child) in &tongues {
         let Some(j) = dev.zones.get(z).map(|zone| zone.joint) else { continue };
         let hang = beyond(j, child, z);
-        // A ring of bends back to the panel: the layout refuses it (`Development::loops`).
+        // A ring of bends back to the panel (strips side by side, laid out only where the ring
+        // closes, `Development::loops`): no flange hanging in the hole.
         if !hang.contains_key(&parent) {
             laid.push((z, j, parent, riding(&hang, z)));
         }

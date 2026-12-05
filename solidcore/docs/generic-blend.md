@@ -688,11 +688,17 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   boss whose seam lies just short of a pocket's side wall, leaving a short piece of the
   pocket floor's edge along it), the two faces are given their surface turned into the
   widest gap they leave round the axis and joined across the split, as the shell joins them
-  (`topology/brep/seam_turn.rs`, `offset/shell_seams.rs`). Pieces asked at different sizes,
+  (`topology/brep/seam_turn.rs`, `offset/shell_seams.rs`). Where the seam of a cone or
+  cylinder only touches the chain at a vertex, running on through it (a hole's opening a hair
+  off a cylinder's seam, which the cut leaves touching it within tolerance), the seam's two
+  edges lie between the two pieces' blends at the Join whatever the size: the seam is moved off
+  the chain whatever the pieces' length (`seam_pieces::seam_touch`; solidcore-ops'
+  `tests/blend_seam_band.rs`). Pieces asked at different sizes,
   or chamfered along different sides, stay apart: joined, they are one edge, which takes one
-  size and runs along one face. The
-  unequal chamfer (`chamfer_sides`) and the rounds (`blend`, on a copy: a turn that fails
-  leaves the body as it was) take it
+  size and runs along one face. A face's seam is turned whole, which joins the pieces at every
+  vertex it ended at, so a face with such a pair at any of its seam's vertices is not turned. The
+  chamfers (`chamfer_sides`, and `blend`'s equal chamfer) and the rounds (`blend`, on a copy:
+  a turn that fails leaves the body as it was) take it
   (`fillets/19691-chamfer-notch-beside-a-spline-s-seam-0-4-by-0-2`,
   `fillets/23648-cone-rim-notched-beside-its-seam-r0-1`, and #19689's half torus in
   solidcore-ops' `tests/blend.rs`).
@@ -789,12 +795,14 @@ certified. This replaces building a blend and subtracting the overflow afterward
 *Figure 6. Keep the blend: the round keeps its radius and is trimmed in place at its crease with the
 continued cliff face, so the rim moves down.*
 
-For a concave round on a closed edge whose rail leaves its face over a sharp convex far edge, the
-default is edge contact: the ball rolls on that edge and the spine continues as the other offset
-meeting its pipe. The round keeps its radius and the edge stays sharp. Test:
-`tangent_rollover.rs` `a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim`. A straight wall with
-open ends, and a pocket past its walls, are still refused (`wr696_fit_sizes.rs`, `blend.rs`). Convex
-overflow still moves the sharp edge.
+For a concave round whose rail leaves its face over a sharp convex far edge, the default is edge
+contact: the ball rolls on that edge and the spine continues as the other offset meeting its pipe.
+The round keeps its radius and the edge stays sharp. Test: `tangent_rollover.rs`
+`a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim`. On an open edge the round ends on its
+end faces: the rail ends where the edge it rolls on ends on the end face, at the side edge's far
+end (#24374). Tests: `tangent_rollover.rs` `a_round_wider_than_a_strip_rolls_on_the_strip_s_sharp_rim`,
+`wr696_fit_sizes.rs` `a_concave_round_past_a_wall_rolls_on_its_top_edge_and_ends_on_the_end_faces`.
+A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
 that wall by the same construction. Every off-face run's exit and return must cross classified

@@ -2277,3 +2277,47 @@ fn multi_body_blend_skips_suppressed_body_without_jumping_to_surviving_body() {
     assert!(has_volume(&s, "Body1", 12000.0 - strip));
     assert!(has_volume(&s, "Body2", 12000.0 - strip));
 }
+
+/// #26245: a round whose edges an upstream edit removed fails on the first of them it meets, and
+/// its editor needs all of them at once. A 100 x 60 x 20 block with a 20 x 20 x 10 lug on its left
+/// side, from a sketch of its own; the round takes two edges of the block, the lug's join to it
+/// and the lug's far top edge, and a piece of the block's bottom left edge beside the lug. Deleting
+/// the lug's rectangle takes its two edges, and `lost_blend_picks` names exactly those, the join
+/// too, though its point lies 5 mm from the block's bottom edge, which a pick by point would take
+/// instead. The bottom edge's piece is whole again, and still found.
+#[test]
+fn a_round_lists_every_edge_an_upstream_edit_removed() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BaseSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-50, -30], "p1": [50, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "BaseSketch", "distance": 20, "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "LugSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-70, -10], "p1": [-50, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"name": "Lugs", "sketch": "LugSketch", "distance": 10, "operation": "join"}));
+    let edges = json!([[-50, 0, 20], [-50, -10, 5], [-70, 0, 10], [0, -30, 20], [-50, -20, 0]]);
+    run(&mut s, "solid.fillet", json!({"name": "Round", "body": "Body1", "radius": 1, "edges": edges}));
+    assert_eq!(error(&s, "Round"), None);
+    // Looked up as the editor does, on the bodies as they are before the round.
+    let lost = |s: &mut Session| {
+        let round = s.doc.find_feature("Round").cloned().unwrap();
+        run(s, "timeline.roll_to", json!({"feature": "Lugs"}));
+        let lost = solidcraft_doc::lost_blend_picks(&s.doc, &s.model.state(), &round).unwrap();
+        run(s, "timeline.roll_to", json!({}));
+        lost
+    };
+    assert_eq!(lost(&mut s), Vec::<usize>::new(), "nothing is lost yet");
+
+    run(&mut s, "sketch.edit", json!({"sketch": "LugSketch"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(reselect(&s, "Round").is_some(), "{:?}", error(&s, "Round"));
+    assert_eq!(lost(&mut s), vec![1, 2]);
+
+    // Given the picks that are left, the round builds again.
+    let kept = json!([[-50, 0, 20], [0, -30, 20], [-50, -20, 0]]);
+    let params = json!({"body": "Body1", "radius": 1, "edges": kept});
+    run(&mut s, "timeline.redefine", json!({"feature": "Round", "command": "solid.fillet", "params": params}));
+    assert_eq!(error(&s, "Round"), None);
+}

@@ -11,6 +11,7 @@ use solidcore_record::Vec3;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, Contour, FillOptions, affine, box_solid, transform};
 
+use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, fillet_weld};
 use crate::weld_fusion::{FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
 use crate::weld_groove::{GroovePick, groove_weld};
 use crate::weld_plug::{PlugFace, PlugStyle, plug_weld};
@@ -85,6 +86,21 @@ fn same_moved(here: &[Body], there: &[Body], what: &str) {
         let (a, b) = (moved_body(h).exact_bounds().unwrap(), t.exact_bounds().unwrap());
         for (p, q) in [(a.min, b.min), (a.max, b.max)] {
             assert!((p.x - q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6 && (p.z - q.z).abs() < 1e-6, "{what} body {i}: {a:?} against {b:?}");
+        }
+    }
+}
+
+/// [`same_moved`] to a relative volume `volume` and a box `mm`: for a bead whose section face is
+/// fitted (a curved joint), whose fit on parts turned is not the same surface to the last digits.
+fn same_moved_within(here: &[Body], there: &[Body], what: &str, volume: f64, mm: f64) {
+    assert_eq!(here.len(), there.len(), "{what}: body count");
+    assert!(!here.is_empty(), "{what}: no body");
+    for (i, (h, t)) in here.iter().zip(there).enumerate() {
+        let (vh, vt) = (h.volume_at(1e-9).unwrap(), t.volume_at(1e-9).unwrap());
+        assert!((vh - vt).abs() <= volume * vh.abs(), "{what} body {i}: volume {vh} here, {vt} there");
+        let (a, b) = (moved_body(h).exact_bounds().unwrap(), t.exact_bounds().unwrap());
+        for (p, q) in [(a.min, b.min), (a.max, b.max)] {
+            assert!((p.x - q.x).abs() < mm && (p.y - q.y).abs() < mm && (p.z - q.z).abs() < mm, "{what} body {i}: {a:?} against {b:?}");
         }
     }
 }
@@ -243,4 +259,83 @@ fn a_slot_weld_follows_its_plates() {
     let hole = block([-10.0, -3.0, -1.0], [10.0, 3.0, 9.0]);
     let build = |there: bool| plug(&hole, [0.0, 0.0, 4.0], [0.0, 1.0, 0.0], &PlugStyle::default(), there);
     same_moved(&build(false), &build(true), "slot");
+}
+
+/// T289: a fillet weld between two separate parts, both turned and moved, then read back from
+/// their records as a saved document holds them, is the weld here moved.
+#[test]
+fn a_fillet_weld_between_two_parts_follows_them_read_back() {
+    let build = |there: bool| -> Vec<Body> {
+        let [web, base] = [block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0])];
+        let [web, base] = if there { [&web, &base].map(|b| Body::from_record(moved_body(b).record().clone()).unwrap()) } else { [web, base] };
+        let weld = FilletWeld {
+            part: &web,
+            others: vec![&base],
+            picks: vec![
+                FilletPick::Faces([at([-4.0, 0.0, 20.0], there), at([-15.0, 0.0, 8.0], there)]),
+                FilletPick::Faces([at([4.0, 0.0, 20.0], there), at([15.0, 0.0, 8.0], there)]),
+            ],
+            size: FilletSize::Legs([5.0, 5.0]),
+            face: FilletFace::Convex { height: 1.0 },
+            other_side: false,
+            spans: Vec::new(),
+            ends: [crate::weld_fillet::End::Square; 2],
+            family: crate::weld_tolerance::Family::Iso,
+            level: crate::weld_tolerance::Level::C,
+        };
+        vec![fillet_weld(&weld).unwrap().body]
+    };
+    same_moved(&build(false), &build(true), "fillet between parts");
+}
+
+/// T289: a fillet weld round a rod standing on a plate (two parts, a curved joint found from the
+/// parts), both turned and moved, then read back from their records, is the weld here moved.
+#[test]
+fn a_fillet_weld_round_a_rod_on_a_plate_follows_them_read_back() {
+    let build = |there: bool| -> Vec<Body> {
+        let rod = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, 8.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 30.0).unwrap();
+        let plate = block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]);
+        let [rod, plate] = if there { [&rod, &plate].map(|b| Body::from_record(moved_body(b).record().clone()).unwrap()) } else { [rod, plate] };
+        let weld = FilletWeld {
+            part: &rod,
+            others: vec![&plate],
+            picks: vec![FilletPick::Faces([at([10.0, 0.0, 20.0], there), at([20.0, 0.0, 8.0], there)])],
+            size: FilletSize::Legs([4.0, 4.0]),
+            face: FilletFace::Flat,
+            other_side: false,
+            spans: Vec::new(),
+            ends: [crate::weld_fillet::End::Square; 2],
+            family: crate::weld_tolerance::Family::Iso,
+            level: crate::weld_tolerance::Level::C,
+        };
+        vec![fillet_weld(&weld).unwrap().body]
+    };
+    // the fitted section face round the rod is the same to 5e-6 of the volume here and turned
+    // (measured 4.9e-6 on Windows): held to 2e-5, the box to 1e-4 mm
+    same_moved_within(&build(false), &build(true), "fillet round a rod", 2e-5, 1e-4);
+}
+
+#[test]
+fn a_fillet_weld_follows_its_part() {
+    let build = |there: bool| -> Vec<Body> {
+        let tee =
+            solidcraft_kernel::boolean(&block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]), &block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), BoolOp::Union)
+                .unwrap()
+                .unwrap();
+        let tee = if there { moved_body(&tee) } else { tee };
+        let weld = FilletWeld {
+            part: &tee,
+            others: Vec::new(),
+            picks: vec![FilletPick::Edge(at([-4.0, 0.0, 8.0], there)), FilletPick::Faces([at([4.0, 0.0, 20.0], there), at([15.0, 0.0, 8.0], there)])],
+            size: FilletSize::Throat(4.0),
+            face: FilletFace::Convex { height: 1.0 },
+            other_side: false,
+            spans: Vec::new(),
+            ends: [crate::weld_fillet::End::Square; 2],
+            family: crate::weld_tolerance::Family::Iso,
+            level: crate::weld_tolerance::Level::C,
+        };
+        vec![fillet_weld(&weld).unwrap().body]
+    };
+    same_moved(&build(false), &build(true), "fillet");
 }

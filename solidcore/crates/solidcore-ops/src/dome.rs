@@ -9,6 +9,7 @@ use solidcore::topology::Brep;
 
 use crate::body::Body;
 use crate::error::status;
+use crate::history::{recorded_into, History, Made};
 use crate::order::{self, Order};
 use crate::session::with_body;
 use crate::stitch::sew;
@@ -31,6 +32,22 @@ pub fn dome(
     shape: DomeShape,
     reverse: bool,
 ) -> Result<Body> {
+    dome_with_history(body, order, face, height, shape, reverse).map(|(body, _)| body)
+}
+
+/// [`dome`], also returning the exact face and edge history relative to `body` (in the result's
+/// record order) so untouched faces keep their persistent identity.
+///
+/// # Errors
+/// Those of [`dome`]; the kernel's, from recording history tags.
+pub fn dome_with_history(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    height: f64,
+    shape: DomeShape,
+    reverse: bool,
+) -> Result<(Body, History)> {
     let f = order::face(order, face)?;
     let cap: Brep = with_body("dome", body, |k, b| {
         Ok(match dome_cap(k, b, f, height, shape, reverse) {
@@ -40,10 +57,12 @@ pub fn dome(
         })
     })??;
     let tol = cap.tolerance();
-    let open = remove_faces(body, order, &[face])?;
-    let sewn = sew(&[&open, &Body::from_kernel(cap)], tol)?;
-    if !sewn.closed {
-        return Err(Error::NotSolid);
-    }
-    Ok(sewn.body)
+    recorded_into(body, order, Made::Plain, || {
+        let open = remove_faces(body, order, &[face])?;
+        let sewn = sew(&[&open, &Body::from_kernel(cap)], tol)?;
+        if !sewn.closed {
+            return Err(Error::NotSolid);
+        }
+        Ok(sewn.body)
+    })
 }
