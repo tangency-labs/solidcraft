@@ -2706,37 +2706,72 @@ mod tests {
     #[test]
     fn ssi_derivative_order_bitwise_equality() {
         let k = Kernel::default();
-        let s0 = Surface::from(BSplineSurface::create_bilinear_surface(
-            Point3::ZERO, Point3::new(0.0, 10.0, 0.0),
-            Point3::new(0.0, 0.0, 10.0), Point3::new(0.0, 10.0, 10.0),
-        ).unwrap());
-        let s1 = Surface::from(BSplineSurface::create_bilinear_surface(
-            Point3::ZERO, Point3::new(0.0, 0.0, 10.0),
-            Point3::new(10.0, 0.0, 0.0), Point3::new(10.0, 0.0, 10.0),
-        ).unwrap());
-        let leader = BSplineCurve::create_line_segment(3,
-            Point3::new(2.0, 2.0, 0.0), Point3::new(2.0, 2.0, 10.0)).unwrap();
-        let seed0 = BSplineCurve::create_line_segment(3,
-            Point3::new(0.2, 0.0, 0.0), Point3::new(0.2, 1.0, 0.0)).unwrap();
-        let seed1 = BSplineCurve::create_line_segment(3,
-            Point3::new(0.0, 0.2, 0.0), Point3::new(1.0, 0.2, 0.0)).unwrap();
+        let s0 = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Point3::ZERO,
+                Point3::new(0.0, 10.0, 0.0),
+                Point3::new(0.0, 0.0, 10.0),
+                Point3::new(0.0, 10.0, 10.0),
+            )
+            .unwrap(),
+        );
+        let s1 = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Point3::ZERO,
+                Point3::new(0.0, 0.0, 10.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 10.0),
+            )
+            .unwrap(),
+        );
+        let leader = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(2.0, 2.0, 0.0),
+            Point3::new(2.0, 2.0, 10.0),
+        )
+        .unwrap();
+        let seed0 = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(0.2, 0.0, 0.0),
+            Point3::new(0.2, 1.0, 0.0),
+        )
+        .unwrap();
+        let seed1 = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(0.0, 0.2, 0.0),
+            Point3::new(1.0, 0.2, 0.0),
+        )
+        .unwrap();
         let input = BlendDefinitionInput {
-            supports: [&s0, &s1], sides: [1.0, 1.0], offsets: [2.0, 2.0],
-            law: None, order: 1, thumbweight: 0.0, leader: &leader,
-            seeds: [&seed0, &seed1], bound: 1e-6, chamfer: None,
+            supports: [&s0, &s1],
+            sides: [1.0, 1.0],
+            offsets: [2.0, 2.0],
+            law: None,
+            order: 1,
+            thumbweight: 0.0,
+            leader: &leader,
+            seeds: [&seed0, &seed1],
+            bound: 1e-6,
+            chamfer: None,
         };
         let blend = ProceduralBlend::create(&k, &square(0.5), &input, |_, w| w < 1.0).unwrap();
         for u in [0.0, 0.25, 0.37, 0.75, 1.0] {
             for v in [0.0, 0.25, 0.61, 0.75, 1.0] {
                 let uv = Point2::new(u, v);
-                let flags = EvaluateFlags { only_upper_half: true, ..EvaluateFlags::default() };
+                let flags = EvaluateFlags {
+                    only_upper_half: true,
+                    ..EvaluateFlags::default()
+                };
                 let a = blend.evaluate(&k, uv, 1, 1, flags).unwrap();
                 let b = blend.evaluate(&k, uv, 2, 2, flags).unwrap();
                 for (i, j) in [(0, 0), (1, 0), (0, 1)] {
                     let a = a[i][j];
                     let b = b[i][j];
-                    assert_eq!([a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
-                        [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()], "blend uv={uv:?}, entry=({i},{j})");
+                    assert_eq!(
+                        [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                        [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                        "blend uv={uv:?}, entry=({i},{j})"
+                    );
                 }
             }
         }

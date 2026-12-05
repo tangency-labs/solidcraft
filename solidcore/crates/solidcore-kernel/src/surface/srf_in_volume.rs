@@ -1318,7 +1318,9 @@ mod tests {
             for v in [0.0, 0.7, 1.0] {
                 for side in [Side::Left, Side::Right] {
                     let flags = EvaluateFlags {
-                        u_side: side, v_side: side, only_upper_half: true,
+                        u_side: side,
+                        v_side: side,
+                        only_upper_half: true,
                         non_zero_tangents: true,
                     };
                     let uv = Point2::new(u, v);
@@ -1327,9 +1329,11 @@ mod tests {
                     for (i, j) in [(0, 0), (1, 0), (0, 1)] {
                         let a = a[i][j];
                         let b = b[i][j];
-                        assert_eq!([a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                        assert_eq!(
+                            [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
                             [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
-                            "surface in volume uv={uv:?}, entry=({i},{j})");
+                            "surface in volume uv={uv:?}, entry=({i},{j})"
+                        );
                     }
                 }
             }

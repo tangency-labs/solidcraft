@@ -10350,16 +10350,12 @@ mod order_dependence_tests {
         use crate::surface::offset_surface::OffsetSurface;
         let k = Kernel::default();
         let plane = Surface::from(Plane::from_normal(Point3::ZERO, Vec3::Z));
-        let offset = Surface::from(
-            OffsetSurface::new(&k, 0.25, sphere(&k, 2.0), true, 0).unwrap(),
-        );
+        let offset = Surface::from(OffsetSurface::new(&k, 0.25, sphere(&k, 2.0), true, 0).unwrap());
         let ball_sphere = sphere(&k, 2.0);
         let SurfaceKind::Sphere(ball_sphere) = ball_sphere.kind() else {
             panic!("sphere fixture");
         };
-        let ball = BallPatch::create(
-            ball_sphere.base().base(), Point3::ZERO, 2.0,
-        ).unwrap();
+        let ball = BallPatch::create(ball_sphere.base().base(), Point3::ZERO, 2.0).unwrap();
         let surfaces = [
             ("ball patch", Surface::from(ball)),
             ("plane", plane),
@@ -10368,19 +10364,34 @@ mod order_dependence_tests {
             ("sphere", sphere(&k, 2.0)),
             ("torus", torus(&k)),
             ("revolution", revolved_line(&k, 2.0)),
-            ("curve bounded", Surface::from(CurveBoundedSurface::new(
-                sphere(&k, 2.0), Vec::new(), Vec::new(), true,
-            ).unwrap())),
-            ("STEP", Surface::from(StepSurface::new(
-                sphere(&k, 2.0), true,
-            ).unwrap())),
-            ("extrusion", Surface::from(SurfOfExtrusion::create_canonical(
-                &k,
-                Curve::from(crate::primitive::api_curves::create_line_segment(
-                    Point3::ZERO, Point3::new(2.0, 0.0, 0.0),
-                ).unwrap()),
-                Vec3::Z,
-            ).unwrap())),
+            (
+                "curve bounded",
+                Surface::from(
+                    CurveBoundedSurface::new(sphere(&k, 2.0), Vec::new(), Vec::new(), true)
+                        .unwrap(),
+                ),
+            ),
+            (
+                "STEP",
+                Surface::from(StepSurface::new(sphere(&k, 2.0), true).unwrap()),
+            ),
+            (
+                "extrusion",
+                Surface::from(
+                    SurfOfExtrusion::create_canonical(
+                        &k,
+                        Curve::from(
+                            crate::primitive::api_curves::create_line_segment(
+                                Point3::ZERO,
+                                Point3::new(2.0, 0.0, 0.0),
+                            )
+                            .unwrap(),
+                        ),
+                        Vec3::Z,
+                    )
+                    .unwrap(),
+                ),
+            ),
             ("offset", offset),
         ];
         for (kind, surface) in surfaces {

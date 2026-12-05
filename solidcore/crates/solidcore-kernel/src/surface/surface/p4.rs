@@ -2666,10 +2666,15 @@ mod tests {
             evaluator.request_sink = Some(&counts);
             let mut f = [0.0; 4];
             let mut jac = Matrix::new(4, 4);
-            evaluator.evaluate(&[0.3, 0.4, 0.6, 0.7], &mut f, Some(&mut jac)).unwrap();
+            evaluator
+                .evaluate(&[0.3, 0.4, 0.6, 0.7], &mut f, Some(&mut jac))
+                .unwrap();
             assert_eq!(counts.get()[order], 18);
             assert_eq!(counts.get().iter().sum::<usize>(), 18);
-            eprintln!("SSI order={order}: surface derivative requests={:?}", counts.get());
+            eprintln!(
+                "SSI order={order}: surface derivative requests={:?}",
+                counts.get()
+            );
             let mut bits = f.map(f64::to_bits).to_vec();
             for row in 0..4 {
                 for col in 0..4 {

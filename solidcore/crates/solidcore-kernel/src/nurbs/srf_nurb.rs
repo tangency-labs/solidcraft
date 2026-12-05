@@ -2694,19 +2694,10 @@ mod tests {
             )
             .unwrap();
             let mut counts = [[0; 3]; 3];
-            s.rational_basis_derivs::<4>(
-                ku,
-                kv,
-                &du,
-                &dv,
-                true,
-                order,
-                order,
-                |k, l, _, _, _| {
-                    counts[k][l] += 1;
-                    Ok(())
-                },
-            )
+            s.rational_basis_derivs::<4>(ku, kv, &du, &dv, true, order, order, |k, l, _, _, _| {
+                counts[k][l] += 1;
+                Ok(())
+            })
             .unwrap();
             for (k, row) in counts.iter().enumerate() {
                 for (l, &count) in row.iter().enumerate() {
