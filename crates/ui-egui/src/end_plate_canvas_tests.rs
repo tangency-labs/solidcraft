@@ -1686,11 +1686,9 @@ fn end_plate_mating_holes_in_conflict_paint_red() {
 fn end_plate_mating_window_keeps_the_last_answer_while_waiting() {
     let mut h = editor();
     open_window(&mut h);
+    mating_side(&mut h);
     if let Some(r) = h.app.preview.report.as_mut() {
         r["mating"] = mating_answer();
-    }
-    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
-        k.canvas.mating = true;
     }
     h.frames(3);
     assert!(h.widget("Column flange ×2  1").is_some(), "the flange's chip");
@@ -1698,7 +1696,7 @@ fn end_plate_mating_window_keeps_the_last_answer_while_waiting() {
     let cmds = |h: &crate::scenario::Harness| h.app.dialog.as_ref().and_then(|d| crate::dialogs::preview_commands(&h.app, d).ok());
     let asked = cmds(&h);
     // › shows the next kind; the preview's commands, and so its inspect, stay as they were.
-    let next = h.widget("›").expect("the next face arrow");
+    let next = h.widget("Next face").expect("the next face arrow");
     h.step(&json!({"click": next})).unwrap();
     h.frames(2);
     let shown = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
@@ -1745,6 +1743,7 @@ fn two_ends_on_the_mating_surface() -> crate::scenario::Harness {
     h.frames_after_preview(30);
     assert_eq!(h.app.dialog.as_ref().map(|d| d.inputs[0].items.len()), Some(2), "both tops picked");
     open_window(&mut h);
+    mating_side(&mut h);
     let mut kinds = mating_answer();
     kinds[0]["ends"] = json!([2]);
     kinds[1]["ends"] = json!([1]);
@@ -1752,11 +1751,18 @@ fn two_ends_on_the_mating_surface() -> crate::scenario::Harness {
         Some(r) => r["mating"] = kinds,
         None => panic!("no preview reply"),
     }
-    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
-        k.canvas.mating = true;
-    }
     h.frames(3);
     h
+}
+
+/// Tick Mating Surface and show its side, then let the preview answer.
+fn mating_side(h: &mut crate::scenario::Harness) {
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        crate::dialogs_end_plate::set_mating(&mut k.params, true);
+        k.mating = true;
+    }
+    h.frames_after_preview(10);
+    assert!(h.app.preview.report.is_some(), "the preview answers: {:?}", h.app.preview.error);
 }
 
 /// The design's Endplate Connectors: (id, mark, number of ends).
@@ -1834,4 +1840,26 @@ fn end_plate_make_type_on_a_refused_ok_moves_no_ends() {
         }
     }
     assert_eq!(types(&h).into_iter().map(|t| (t.1, t.2)).collect::<Vec<_>>(), [("EP-1".to_string(), 2)], "{:?}", h.app.status);
+}
+
+/// On the Mating Surface side the end plate is dashed over the member's face, its solid outline
+/// gone, even before the preview has found any face.
+#[test]
+fn end_plate_mating_side_draws_the_end_plate_dashed() {
+    let t = Tokens::get();
+    let view = View { scale: 1.0, pan: egui::vec2(200.0, 200.0) };
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0));
+    let p = params();
+    let solid = |mating: Option<&Value>| {
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: false, mating };
+            paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
+        });
+        out.shapes
+            .iter()
+            .any(|c| matches!(&c.shape, Shape::Path(q) if q.stroke.color == egui::epaint::ColorMode::Solid(t.accent) && q.stroke.width == 1.5))
+    };
+    assert!(solid(None), "the end plate's own side: solid");
+    assert!(!solid(Some(&NO_FACES)), "the Mating Surface side: dashed");
 }

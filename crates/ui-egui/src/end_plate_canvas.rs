@@ -136,10 +136,6 @@ pub struct Canvas {
     /// since (a value typed in a field) stops the sketch's Undo, so it never throws that away,
     /// and the next sketch edit starts the list again.
     last: Option<(Value, bool)>,
-    /// The window shows the Mating Surface ([`mating_view`]).
-    mating: bool,
-    /// The kind of mating face shown: its place in the inspect reply's `mating` ([`shown_kind`]).
-    kind: usize,
     /// Make EP-n…: the type and the ends that go to a new type once OK has applied this one
     /// ([`split_due`]); and OK, still to be asked for.
     split: Option<(u64, Vec<u64>)>,
@@ -151,17 +147,22 @@ const KEPT: usize = 64;
 
 /// Whether the Edit Plate window shows the Mating Surface (else the plate edited).
 pub(crate) fn mating_view(k: &EndPlate) -> bool {
-    k.canvas.mating
+    k.mating
 }
 
-/// The kind of mating face shown: its place in the inspect reply's `mating`.
+/// The kind of mating face shown: its place in the inspect reply's `mating` (the dialog's
+/// Showing row reads the same).
 pub(crate) fn shown_kind(k: &EndPlate) -> usize {
-    k.canvas.kind
+    k.mating_kind
 }
 
 fn set_shown_kind(k: &mut EndPlate, kind: usize) {
-    k.canvas.kind = kind;
+    k.mating_kind = kind;
 }
+
+/// What the sketch draws the Mating Surface over before the preview has found its faces: no face,
+/// the end plate dashed all the same.
+static NO_FACES: Value = Value::Null;
 
 /// One kind of mating face, as the strip shows it: its label, its ends' numbers and how many
 /// conflicts the plate and holes have there.
@@ -186,7 +187,7 @@ pub(crate) fn mating_faces(inspect: Option<&Value>) -> Vec<MatingFace> {
 
 /// A chip's text: `UC 203×203×46 flange ×2  3`, the last its conflicts, or ✓ for none.
 pub(crate) fn chip_text(f: &MatingFace) -> String {
-    let state = if f.conflicts > 0 { f.conflicts.to_string() } else { "✓".into() };
+    let state = if f.conflicts > 0 { f.conflicts.to_string() } else { crate::ui_kit::CheckStatus::Ok.text_marker().into() };
     format!("{} ×{}  {state}", f.label, f.ends.len())
 }
 
@@ -307,6 +308,9 @@ fn hole_conflict(kind: &Value, i: usize) -> bool {
 /// plate hatched (the scan lines across them, each way) with the longest run of each kind
 /// labelled, and what it is under the sketch.
 fn paint_face(painter: &egui::Painter, rect: Rect, view: &View, kind: &Value, t: &Tokens) {
+    if kind.is_null() {
+        return;
+    }
     let ink = t.end_plate_mating;
     for lp in kind["outline"].as_array().into_iter().flatten().take(MAX_RUNS) {
         let pts: Vec<Pos2> = lp.as_array().into_iter().flatten().take(4 * MAX_RUNS).filter_map(point).map(|q| view.screen(q)).collect();
@@ -1001,7 +1005,7 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
     let painted: Vec<Dim> = dims_now.iter().cloned().chain(ghost_marks.into_iter().flatten()).collect();
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, t.radius_sm, t.control_fill);
-    let kind = shown_answer(k);
+    let kind = shown_answer(k).or_else(|| mating_view(k).then_some(&NO_FACES));
     let shown = Drawn { params: drawn, face: k.face, vals: &vals, vertical: k.canvas.vertical, marks: true, mating: kind };
     paint(&painter, rect, &view, &shown, &section, &painted, sel, guide);
     // The selected hole's clearance to the nearest area that isn't flat plate.
@@ -1068,6 +1072,9 @@ fn snap_switch(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     k.canvas.snap = Grid::ALL.get(at).copied().unwrap_or_default();
 }
 
+/// The icon of the strip's step to the next face (mirrored, the previous).
+const STEP_ICON: &str = "chevron_right";
+
 /// The Mating Faces strip, over the Mating Surface: ‹, a chip per kind of mating face (its ends
 /// ×n and its conflicts, or ✓; a click shows that face), ›, and Make EP-n… while the face shown
 /// has conflicts (greyed while the dialog's OK is not `can_apply`: it applies the type first);
@@ -1087,7 +1094,11 @@ fn strip(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, can_apply: bool) {
     ui.horizontal_wrapped(|ui| {
         ui.add_space(t.space_8);
         crate::ui_kit::text(ui, tr!(app, "ui.end_plate.mating_faces_strip"), crate::ui_kit::Text::Inline);
-        if button(ui, "‹", Button::Small).clicked() {
+        // ‹ and ›: the kit's step arrow, mirrored for the previous face (as the Navigation Bar
+        // settings' left and right).
+        let arrow = |ui: &mut egui::Ui| ui.allocate_exact_size(vec2(t.control_height, t.control_height), Sense::hover()).0;
+        let rect = arrow(ui);
+        if crate::ui_kit::mirrored_icon_button_at(ui, rect, STEP_ICON, tr!(app, "ui.end_plate.previous_face")).clicked() {
             to = (shown + n - 1) % n;
         }
         for (i, f) in faces.iter().enumerate() {
@@ -1095,7 +1106,8 @@ fn strip(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, can_apply: bool) {
                 to = i;
             }
         }
-        if button(ui, "›", Button::Small).clicked() {
+        let rect = arrow(ui);
+        if crate::ui_kit::icon_button_at(ui, rect, STEP_ICON, tr!(app, "ui.end_plate.next_face")).clicked() {
             to = (shown + 1) % n;
         }
         if let Some((_, label)) = &offer {
@@ -1352,7 +1364,13 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate, ca
 fn caption(app: &SolveApp, k: &EndPlate) -> String {
     let i = k.inspect.as_ref();
     let text = |key: &str| i.and_then(|i| i.get(key)).and_then(Value::as_str).unwrap_or("").to_string();
-    let which = if k.face { tr!(app, "ui.end_plate.face_plate") } else { tr!(app, "ui.end_plate.end_plate") };
+    let which = if mating_view(k) {
+        tr!(app, "ui.end_plate.mating_surface")
+    } else if k.face {
+        tr!(app, "ui.end_plate.face_plate")
+    } else {
+        tr!(app, "ui.end_plate.end_plate")
+    };
     tr!(app, "ui.end_plate.caption", mark = &text("mark"), plate = which, variant = &text("variant")).to_string()
 }
 
@@ -1457,8 +1475,11 @@ fn mating_profile(app: &SolveApp, ui: &egui::Ui, rect: Rect, k: &EndPlate, kind:
         font.clone(),
         t.text_dim,
     );
-    let thick = tr!(app, "ui.end_plate.profile_thick", t = &fmt(th)).to_string();
-    let thick = if tube { format!("2 × {thick}") } else { thick };
+    let thick = if tube {
+        tr!(app, "ui.end_plate.two_walls", t = &fmt(th)).to_string()
+    } else {
+        tr!(app, "ui.end_plate.profile_thick", t = &fmt(th)).to_string()
+    };
     painter.text(pos2(rect.right() - 8.0, top), egui::Align2::RIGHT_BOTTOM, thick, font, t.text_dim);
 }
 
