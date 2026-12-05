@@ -81,7 +81,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              would overlap moved apart; a target before the origin can't be measured}; an edge is a point on it [x, y, z] in the design's frame, {point} or {body, index}, and a \
              corner a point, {point}, {edges: [2 to 16 edges]} or {centre: an edge that is a circle or an arc}, and a face a point on \
              it, {point} or {body, index}, each with path?: the \
-             occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper (default 10; \n             a linear, length, chain or set one's on the side away from what it measures); \n             text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: \n             [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag \n             (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); override_text?: its text, in which \n             {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a \n             chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what \n             drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
+             occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper (default 10; \n             a linear, length, chain or set one's on the side away from what it measures, an ordinate set on its view's other side when only that keeps it inside the sheet's drawing space); \n             text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: \n             [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag \n             (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); override_text?: its text, in which \n             {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a \n             chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what \n             drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
              view can't measure, or on a part it doesn't draw, is refused. This is the way to dimension a view, never a free line or text note; drawing.dimension.from_model brings the model's own dimensions in. One undo step; no model is evaluated.",
         ),
     CommandSpec::new(EDIT, "Edit Drawing Dimension", crate::checked!("drawing.dimension.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
@@ -274,10 +274,11 @@ impl Refused {
 /// `new` as `drawing.dimension.add` places it on `record`, with how it reads, and nothing added:
 /// refused when its view doesn't draw what it measures or can't measure it; a new id; a radial one
 /// a diameter when it is a whole circle, if left to the default; a linear, length or chain one,
-/// with no offset given, on the side away from what it measures. It is read on `record` itself,
-/// which is left as it was, on the session its view draws from, so on a view that draws its parts
-/// apart it measures them where the view draws them (#13048). One rule for every command that adds
-/// a dimension.
+/// with no offset given, on the side away from what it measures, an ordinate set on its view's other
+/// side when only that keeps it inside the sheet's drawing space ([`other_side_if_only_it_fits`]). It
+/// is read on `record` itself, which is left as it was, on the session its view draws from, so on a
+/// view that draws its parts apart it measures them where the view draws them (#13048). One rule for
+/// every command that adds a dimension.
 pub(crate) fn placed(
     s: &mut Session,
     record: &mut Drawing,
@@ -301,7 +302,8 @@ pub(crate) fn placed(
     };
     // Read before it is added: a dimension its view can't measure would show nothing. Its id is the
     // newest, so taking it out again leaves the record as it was.
-    let mut sessions = crate::drawing_view::ViewSessions::new(s);
+    let on_paper: &Session = s;
+    let mut sessions = crate::drawing_view::ViewSessions::new(on_paper);
     let s = sessions.of_view(record, new.view);
     record.add_dimensions([Arc::new(dimension.clone())]);
     let read = s.doc.resolve_dimensions(&s.model, record, &[id]).map_err(|e| bad(cmd, e.to_string()));
@@ -324,6 +326,13 @@ pub(crate) fn placed(
         && let Some(r) = read.first()
     {
         dimension.offset_mm = DEFAULT_OFFSET_MM * side_by_default(s, record, new.view, *direction, &r.points);
+        // An ordinate set that would leave the sheet's drawing space goes to its view's other side
+        // when the drawing space holds it there.
+        if matches!(dimension.kind, DimensionKind::Ordinate { .. })
+            && let Some(offset) = other_side_if_only_it_fits(on_paper, record, &dimension, r, cmd)
+        {
+            dimension.offset_mm = offset;
+        }
     }
     Ok(Ok((dimension, read.into_iter().next())))
 }
@@ -551,6 +560,27 @@ fn drag_on_sheet(s: &Session, d: &Drawing, id: u64, drag: Drag, cmd: &str) -> Re
         };
         bad(cmd, words)
     })
+}
+
+/// The offset on the other side of its view for `dimension` of `d` (an ordinate set), read as `r`,
+/// when laid out as the sheet draws it ([`paper_group`], keeping clear of what its view draws) it
+/// leaves its sheet's drawing space or runs over the title block at its own offset and stays inside
+/// at the other: ISO 5457 and ASME Y14.1 keep the drawing inside the border. Inside is the rule a view
+/// is held to ([`crate::drawing_view::Room`]). None otherwise, or when it has no place on its sheet.
+fn other_side_if_only_it_fits(s: &Session, d: &Drawing, dimension: &Dimension, r: &Resolved, cmd: &str) -> Option<f64> {
+    let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, cmd).ok()?;
+    let room = crate::drawing_view::Room::on(crate::drawing_view::sheet(d, d.view(dimension.view)?.sheet, cmd).ok()?, cmd).ok()?;
+    let drawn = crate::drawing_scene::view_shape_now(s, d, dimension.view);
+    let shape = crate::drawing_scene::ShapeNow::shape(drawn.as_ref());
+    let fonts = PaperFonts::new(&d.font, &d.language, false);
+    let inside = |offset_mm: f64| {
+        let laid = Dimension { offset_mm, ..dimension.clone() };
+        let paper = paper_group(&laid, r, &on.frame, on.rotation, on.line_group, &fonts, shape)?;
+        let bounds = crate::drawing_scene::group_bounds(&moved(&paper.group, on.centre), &paper.fonts);
+        (!bounds.is_empty()).then(|| room.holds(&bounds))
+    };
+    let (here, other) = (dimension.offset_mm, -dimension.offset_mm);
+    (!inside(here)? && inside(other)?).then_some(other)
 }
 
 /// A new radial dimension's default from its arc as read (its centre, start and middle): a diameter
