@@ -907,6 +907,10 @@ fn primary(@builtin(global_invocation_id) id: vec3<u32>) {
 fn install_intersection(incoming_ray: Ray, h: Hit) -> Ray {
     var ray=incoming_ray;
     ray.state.y=h.index; ray.state.w|=h.error; ray.hit.w=h.distance;
+    if DELTA_MESH_WITNESS {
+        ray.shadow=vec4(0.0);
+        ray.shadow_origin.w=0.0;
+    }
     if h.index!=MISS {ray.hit=vec4(ray.o.xyz+ray.d.xyz*h.distance,h.distance);}
     // The diffuse/rough continuations already account for directly visible
     // studio lights by NEE/MIS. Only delta continuations may see rectangles here.
@@ -1529,27 +1533,34 @@ fn delta_mesh_visible(receiver:vec3<f32>,source_point:vec3<f32>,path:DeltaConnec
 }
 
 fn delta_mesh_scout(receiver:vec3<f32>,source_point:vec3<f32>,aim:vec3<f32>,ior:f32,owner:f32,
-                   receiver_tri:u32)->DeltaConnection {
+                   receiver_tri:u32,from_receiver:bool)->DeltaConnection {
     let invalid=DeltaConnection(false,vec3(0.0),vec3(0.0),vec3(0.0),vec3(0.0),0.0,0.0,0.0);
-    let d=normalize(aim-source_point);
-    let first=delta_mesh_trace(source_point,d,vec3(0.0),FAR,MISS);
+    let origin=select(source_point,receiver,from_receiver);
+    let toward=aim-origin;
+    if !(dot(toward,toward)>1e-10) {return invalid;}
+    let d=normalize(toward);
+    let first=delta_mesh_trace(origin,d,vec3(0.0),FAR,select(MISS,receiver_tri,from_receiver));
     if first.error!=0u || first.index>=arrayLength(&triangles) {return invalid;}
-    let src_face=delta_mesh_face(first.index);
-    if src_face.a.w!=owner || src_face.glass.w<1.0 {return invalid;}
-    let normal=normalize(cross(src_face.b.xyz-src_face.a.xyz,src_face.c.xyz-src_face.a.xyz));
+    let first_face=delta_mesh_face(first.index);
+    if first_face.a.w!=owner || first_face.glass.w<1.0 {return invalid;}
+    let normal=normalize(cross(first_face.b.xyz-first_face.a.xyz,first_face.c.xyz-first_face.a.xyz));
     if dot(d,normal)>=-1e-6 {return invalid;}
     let b=smooth_interface(d,normal,1.0,ior,1.0);
     if !b.transmitted {return invalid;}
-    let anchor=delta_mesh_anchor(source_point,d,vec3(0.0),src_face,first.distance);
+    let anchor=delta_mesh_anchor(origin,d,vec3(0.0),first_face,first.distance);
     let second=delta_mesh_trace(anchor.hi,b.direction,anchor.lo,FAR,first.index);
     if second.error!=0u || second.index>=arrayLength(&triangles) || second.index==first.index {return invalid;}
-    let rec_face=delta_mesh_face(second.index);
-    if rec_face.a.w!=owner || rec_face.glass.w<1.0 {return invalid;}
+    let second_face=delta_mesh_face(second.index);
+    if second_face.a.w!=owner || second_face.glass.w<1.0 {return invalid;}
+    let entry=select(second.index,first.index,from_receiver);
+    let exit=select(first.index,second.index,from_receiver);
+    let a=delta_mesh_face(entry);
+    let z=delta_mesh_face(exit);
     let path=delta_connection(
-        delta_frame(rec_face.a.xyz-receiver,rec_face.b.xyz-receiver,rec_face.c.xyz-receiver),
-        delta_frame(src_face.a.xyz-receiver,src_face.b.xyz-receiver,src_face.c.xyz-receiver),
+        delta_frame(a.a.xyz-receiver,a.b.xyz-receiver,a.c.xyz-receiver),
+        delta_frame(z.a.xyz-receiver,z.b.xyz-receiver,z.c.xyz-receiver),
         source_point-receiver,ior);
-    if !delta_mesh_visible(receiver,source_point,path,owner,receiver_tri,second.index,first.index) {return invalid;}
+    if !delta_mesh_visible(receiver,source_point,path,owner,receiver_tri,entry,exit) {return invalid;}
     return path;
 }
 
@@ -1595,43 +1606,58 @@ fn delta_scout_projected(footprint:DeltaScoutFootprint,i:u32)->vec3<f32> {
     return aim;
 }
 
-// One verified through-branch per source, not a sum over all curved
-// solutions. No contribution is assigned to an unverified scout ray.
-fn delta_mesh_witness_irradiance(p:vec3<f32>,receiver_tri:u32) -> vec3<f32>{
+// Opt-in witness only. Between intersection and shade, shadow contains
+// the first verified irradiance and a completion bit in w. shadow_origin.w
+// is the exact small integer scout cursor. Shade then resumes ownership of
+// both fields. No receiver result or cursor is shared with another path.
+const DELTA_SCOUT_STRIDE: u32 = 0u;
+const DELTA_SCOUT_PER_ENDPOINT: u32 = 0u;
+
+@compute @workgroup_size(64)
+fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !DELTA_MESH_WITNESS || id.x>=atomicLoad(&incoming.size){return;}
+    let i=incoming.ids[id.x];
+    var ray=rays[i];
+    let receiver=ray.state.y;
+    if ray.shadow.w==1.0 || ray.medium.w!=0.0 || ray.state.w!=0u
+        || receiver>=arrayLength(&triangles) || triangles[receiver].a.w!=f32(camera.optical_upper.w) {return;}
     let glass=camera.optical[0];
+    let lamp=studio.lights[0]; // the staged host admits exactly one punctual light
+    let p=ray.hit.xyz;
+    let source=lamp.position.xyz;
     let center=(glass.lo.xyz+glass.hi.xyz)*0.5;
     let span=glass.hi.xy-glass.lo.xy;
-    var total=vec3(0.0);
-    let lamps=u32(camera.back.w);
-    if lamps>16u {return total;}
-    for(var k=0u;k<lamps;k++){
-        let lamp=studio.lights[k];
-        let source_point=lamp.position.xyz;
-        let seeded=glass.planes[0].w==1.0;
-        let reserved=1u+u32(seeded);
-        let fast_count=9u+reserved;
-        let footprint=delta_scout_footprint(glass.lo.xyz,glass.hi.xyz,source_point);
-        // Keep this a bounded diagnostic. Broad per-pixel enumeration
-        // belongs in a staged pass, not in this hot shade dispatch.
-        let budget=fast_count+select(0u,512u,footprint.valid);
-        for(var i=0u;i<budget;i++){
-            let sample_index=max(i,reserved)-reserved;
-            let coordinate=vec2(f32(sample_index%3u),f32(sample_index/3u))-vec2(1.0);
-            var aim=select(center+vec3(coordinate*span*0.22,0.0),p,i==0u);
-            if seeded && i==1u {aim=glass.planes[0].xyz;}
-            if i>=fast_count {aim=delta_scout_projected(footprint,i-fast_count);}
-
-            let path=delta_mesh_scout(p,source_point,aim,glass.attenuation_ior.w,glass.lo.w,receiver_tri);
-            if !path.valid {continue;}
-            let cone=select(1.0,smoothstep(lamp.v.y,lamp.v.z,dot(lamp.u.xyz,-path.w)),lamp.v.w>0.0);
-            let radiance=lamp.rgb.xyz*(lamp.v.x*cone*path.geometry*max(0.0,path.u.z)*path.transmission);
-            total+=radiance*homogeneous_attenuation(glass.attenuation_ior.xyz,path.chord);
-            break;
-        }
+    let seeded=glass.planes[0].w==1.0;
+    let reserved=1u+u32(seeded);
+    let fast_count=9u+reserved;
+    let source_box=delta_scout_footprint(glass.lo.xyz,glass.hi.xyz,source);
+    let receiver_box=delta_scout_footprint(glass.lo.xyz,glass.hi.xyz,p);
+    let from_source=select(0u,DELTA_SCOUT_PER_ENDPOINT,source_box.valid);
+    let total=fast_count+from_source+select(0u,DELTA_SCOUT_PER_ENDPOINT,receiver_box.valid);
+    let start=u32(ray.shadow_origin.w);
+    let end=min(start+DELTA_SCOUT_STRIDE,total);
+    for(var j=start;j<end;j++){
+        let at=max(j,reserved)-reserved;
+        let coordinate=vec2(f32(at%3u),f32(at/3u))-vec2(1.0);
+        var aim=select(center+vec3(coordinate*span*0.22,0.0),p,j==0u);
+        if seeded && j==1u {aim=glass.planes[0].xyz;}
+        let reverse=j>=fast_count+from_source;
+        if reverse {aim=delta_scout_projected(receiver_box,j-fast_count-from_source);}
+        else if j>=fast_count {aim=delta_scout_projected(source_box,j-fast_count);}
+        let path=delta_mesh_scout(p,source,aim,glass.attenuation_ior.w,glass.lo.w,receiver,reverse);
+        if !path.valid {continue;}
+        let cone=select(1.0,smoothstep(lamp.v.y,lamp.v.z,dot(lamp.u.xyz,-path.w)),lamp.v.w>0.0);
+        let rgb=lamp.rgb.xyz*(lamp.v.x*cone*path.geometry*max(0.0,path.u.z)*path.transmission);
+        ray.shadow=vec4(rgb*homogeneous_attenuation(glass.attenuation_ior.xyz,path.chord),1.0);
+        break;
     }
-    return total;
+    ray.shadow_origin.w=f32(end);
+    if end==total {ray.shadow.w=1.0;}
+    // During this pre-shade pass the cleared outgoing header is a work
+    // flag, not a ray count. The host clears it before normal shading.
+    if ray.shadow.w==0.0 {atomicStore(&outgoing.size,1u);}
+    rays[i]=ray;
 }
-
 
 @compute @workgroup_size(64)
 fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -1867,7 +1893,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         rays[i]=ray;return;
     }
     if DELTA_MESH_WITNESS && t.a.w==f32(camera.optical_upper.w) {
-        let direct=delta_mesh_witness_irradiance(ray.hit.xyz,ray.state.y);
+        let direct=ray.shadow.xyz;
         ray.value=vec4(ray.value.xyz+ray.weight.xyz*t.color.xyz*(direct/PI),ray.value.w);
         rays[i]=ray;return;
     }

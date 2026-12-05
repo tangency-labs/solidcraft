@@ -19,6 +19,10 @@ fn aging_program() -> Result<&'static str> {
 }
 
 const SHADER: &str = concat!(include_str!("wavefront.wgsl"), "\n", include_str!("closed_carrier_forward.wgsl"), "\n", include_str!("smooth_interface.wgsl"), "\n", include_str!("rough_interface.wgsl"), "\n", include_str!("hdr_stub.wgsl"));
+const DELTA_SCOUT_STRIDE: u32 = 128;
+const DELTA_SCOUT_PER_ENDPOINT: u32 = 8192;
+const DELTA_SCOUT_BATCHES: u32 = (11 + 2 * DELTA_SCOUT_PER_ENDPOINT).div_ceil(DELTA_SCOUT_STRIDE);
+
 pub(super) const LIGHT_CAP: usize = 16;
 pub(super) const TRIANGLE_BYTES: u64 = 144;
 pub(super) const PATH_BYTES: u64 = 11 * 16;
@@ -711,6 +715,7 @@ pub(super) struct Run {
     odd: wgpu::BindGroup,
     primary: wgpu::ComputePipeline,
     intersect: wgpu::ComputePipeline,
+    delta_scout: Option<wgpu::ComputePipeline>,
     shade: wgpu::ComputePipeline,
     shadow: wgpu::ComputePipeline,
     sum: wgpu::ComputePipeline,
@@ -841,8 +846,15 @@ impl Run {
         let delta_witness=camera.get(witness_at..witness_at+4).is_some_and(|word| word!=[0;4]);
         let source=if delta_witness {
             let switch="const DELTA_MESH_WITNESS: bool = false;";
-            if !source.contains(switch){return Err("missing native delta mesh switch".into());}
-            std::borrow::Cow::Owned(source.replace(switch,"const DELTA_MESH_WITNESS: bool = true;"))
+            let stride = "const DELTA_SCOUT_STRIDE: u32 = 0u;";
+            let budget = "const DELTA_SCOUT_PER_ENDPOINT: u32 = 0u;";
+            if [switch, stride, budget].into_iter().any(|marker| !source.contains(marker)) {
+                return Err("missing native delta mesh specialization markers".into());
+            }
+            std::borrow::Cow::Owned(source
+                .replace(switch,"const DELTA_MESH_WITNESS: bool = true;")
+                .replace(stride,&format!("const DELTA_SCOUT_STRIDE: u32 = {DELTA_SCOUT_STRIDE}u;"))
+                .replace(budget,&format!("const DELTA_SCOUT_PER_ENDPOINT: u32 = {DELTA_SCOUT_PER_ENDPOINT}u;")))
         }else{source};
         let source = if aging {
             let switch = "const AGING_ENABLED: bool = false;";
@@ -874,8 +886,10 @@ impl Run {
         let bvh = init("nodes", &node, B::STORAGE);
         drop(node);
         let paths = empty("path states", u64::from(pixels) * PATH_BYTES, B::STORAGE);
-        let q0 = empty("even queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
-        let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
+        let queue_usage = B::STORAGE | B::COPY_DST
+            | if delta_witness { B::COPY_SRC } else { B::empty() };
+        let q0 = empty("even queue", 4 + u64::from(pixels) * 4, queue_usage);
+        let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, queue_usage);
         let film_bytes = u64::from(pixels) * if selected == 0 { 16 } else { 32 };
         let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC | B::COPY_DST);
         let readback = empty("readback", film_bytes, B::COPY_DST | B::MAP_READ);
@@ -927,13 +941,14 @@ impl Run {
         };
         let primary = pipe("primary");
         let intersect = pipe("intersect");
+        let delta_scout = delta_witness.then(|| pipe("scout_delta_mesh"));
         let shade = pipe("shade");
         let shadow = pipe("shadow");
         let sum = pipe("accumulate");
         if let Some(error) = pollster::block_on(guard.pop()) {
             return Err(error.into());
         }
-        Ok(Self { contact_capture, gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, intersect, shade, shadow, sum, pixels, depth, adaptive, sample: 0 })
+        Ok(Self { contact_capture, gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, intersect, delta_scout, shade, shadow, sum, pixels, depth, adaptive, sample: 0 })
     }
     // Keep shader pipelines, scene buffers and flight scratch across all tiles.
     pub(super) fn reset_tile(&mut self, camera: &[u8], pixels: u32) -> Result<()> {
@@ -960,7 +975,33 @@ impl Run {
         }
         self.gpu.ensure_available()
     }
+    fn scout_pending(&self, mut batch: wgpu::CommandEncoder, next: &wgpu::Buffer) -> Result<bool> {
+        batch.copy_buffer_to_buffer(next, 0, &self.readback, 0, 4);
+        let index = self.gpu.queue.submit([batch.finish()]);
+        let slice = self.readback.slice(..4);
+        let (send, recv) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| { let _ = send.send(result); });
+        self.wait(index)?;
+        recv.recv_timeout(Duration::from_secs(5))??;
+        let mapped = slice.get_mapped_range()?;
+        let work = mapped.iter().any(|byte| *byte != 0);
+        drop(mapped);
+        self.readback.unmap();
+        Ok(work)
+    }
     pub(super) fn pass(&mut self) -> Result<()> {
+        self.pass_inner(None)
+    }
+    pub(super) fn pass_cancellable(
+        &mut self,
+        cancel: &solidcraft_render::job::CancelToken,
+    ) -> solidcraft_render::job::Result<()> {
+        cancel.check()?;
+        let result = self.pass_inner(Some(cancel));
+        cancel.check()?;
+        result.map_err(super::device_error)
+    }
+    fn pass_inner(&mut self, cancel: Option<&solidcraft_render::job::CancelToken>) -> Result<()> {
         self.gpu.ensure_available()?;
         let block_count = self.pixels.div_ceil(64);
         let dispatch = |encoder: &mut wgpu::CommandEncoder, group: &wgpu::BindGroup, pipeline: &wgpu::ComputePipeline| {
@@ -978,6 +1019,20 @@ impl Run {
             let (bind, next) = if b % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) };
             encoder.clear_buffer(next, 0, Some(4));
             dispatch(&mut encoder, bind, &self.intersect);
+            if let Some(scout) = &self.delta_scout {
+                // Submit and wait between windows; a command buffer with
+                // all 16K scouts would undo the watchdog protection.
+                self.wait(queue.submit([encoder.finish()]))?;
+                for _ in 0..DELTA_SCOUT_BATCHES {
+                    if let Some(cancel) = cancel { cancel.check()?; }
+                    let mut batch = self.gpu.device.create_command_encoder(&Default::default());
+                    batch.clear_buffer(next, 0, Some(4));
+                    dispatch(&mut batch, bind, scout);
+                    if !self.scout_pending(batch, next)? { break; }
+                }
+                encoder = self.gpu.device.create_command_encoder(&Default::default());
+                encoder.clear_buffer(next, 0, Some(4));
+            }
             dispatch(&mut encoder, bind, &self.shade);
             dispatch(&mut encoder, bind, &self.shadow);
         }

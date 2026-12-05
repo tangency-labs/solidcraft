@@ -114,11 +114,11 @@ impl TiledOptics {
                 let [shell] = glass else { return Err(invalid("Penumbra delta witness requires one glass mesh")); };
                 if !shell.mesh || !shell.straight_shadow || shell.alpha!=0.0 ||
                     shell.indices[0]!=shell.indices[2] || shell.finite_slab ||
-                    studio.environment!=[0.;3] || sun_rgb!=[0.;3] || studio.lights.is_empty() ||
+                    studio.environment!=[0.;3] || sun_rgb!=[0.;3] || studio.lights.len()!=1 ||
                     studio.lights.iter().any(|l| !matches!(l, Light::Punctual { position, .. }
                         if position[2] > shell.hi[2]+0.01))
                 {
-                    return Err(invalid("Penumbra delta witness requires polished nondispersive glass and only point/spot lights above it"));
+                    return Err(invalid("Penumbra delta witness requires polished nondispersive glass and exactly one point/spot light above it"));
                 }
                 let mut selected=scene.meshes.iter().enumerate().filter(|(_,body)| &body.name==receiver);
                 let (i, body)=selected.next().ok_or_else(|| scene_error("Penumbra delta witness receiver is missing"))?;
@@ -144,9 +144,6 @@ impl TiledOptics {
                     }
                 }
                 if let Some(scout) = scout {
-                    if studio.lights.len()!=1 {
-                        return Err(invalid("Penumbra delta receiver scout is per light"));
-                    }
                     let local=bounded(*scout-origin)?;
                     if (0..3).any(|axis| local[axis]<shell.lo[axis]-0.001 || local[axis]>shell.hi[axis]+0.001) {
                         return Err(scene_error("Penumbra delta scout is outside the optical envelope"));
@@ -658,11 +655,17 @@ impl TiledExecutor {
     }
 
     fn layout(
+        &self,
         request: &ImageRequest,
         mut options: JobOptions,
     ) -> Result<(FilmPlan, ImageRequest, JobOptions)> {
         options.validate()?;
-        let plan = FilmPlan::new(request.width, request.height, options.supersampling)?;
+        let scale = options.supersampling;
+        let plan = if matches!(self.optics, TiledOptics::DeltaMeshWitness { .. }) {
+            FilmPlan::with_tile(request.width, request.height, scale, [64 / scale, 16 / scale])?
+        } else {
+            FilmPlan::new(request.width, request.height, scale)?
+        };
         options.supersampling = 1;
         let mut tile = request.clone();
         [tile.width, tile.height] = plan.sampled_tile_size();
@@ -713,7 +716,7 @@ impl ImageExecutor for TiledExecutor {
         request: &ImageRequest,
         options: JobOptions,
     ) -> Result<Admission> {
-        let (plan, tile, options) = Self::layout(request, options)?;
+        let (plan, tile, options) = self.layout(request, options)?;
         if self.layered_metallic
             && (scene.has_transmission() || request.textures.is_some()
                 || options.aging.active() || options.metal_energy_compensation)
@@ -769,7 +772,7 @@ impl ImageExecutor for TiledExecutor {
         options: JobOptions,
         cancel: &CancelToken,
     ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
-        let (plan, tile, options) = Self::layout(request, options)?;
+        let (plan, tile, options) = self.layout(request, options)?;
         self.admit(scene, request, options)?;
         // Exercise the same CPU preparation with the reserved work lease.
         // GPU texture resources and pipeline setup remain execution-only.
@@ -835,7 +838,7 @@ impl TiledExecutor {
         let prepared = prepared.map(|v| v.downcast::<FilmTraceInputs>()
             .map(|v| *v)
             .map_err(|_| invalid("Penumbra received incompatible prepared input"))).transpose()?;
-        let (plan, tile, local_options) = Self::layout(&request, options)?;
+        let (plan, tile, local_options) = self.layout(&request, options)?;
         self.admit(&scene, &request, options)?;
         let origin = self.trace_origin(&request);
         let inputs = match prepared {
@@ -1044,7 +1047,7 @@ impl ImageWork for TiledWork {
         }
         let run = self.run.as_mut().expect("tile Run still owned");
         if run.sample < self.options.samples {
-            run.pass().map_err(device_error)?;
+            run.pass_cancellable(&self.cancel)?;
             let s = run.sample;
             return Ok(self.trace_progress(s));
         }

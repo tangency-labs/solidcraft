@@ -488,3 +488,73 @@ produce exactly the same ordered pairs and scores in both BVH orders.
 Transport and ranking take 0.44–0.45 s cached vs 2.37–2.56 s uncached
 (5.45–5.72× for this CPU stage, not a render speedup). Boundary suite:
 310 passed, one skipped.
+
+### Bounded-submission scouting spike
+
+The 512-scout experiment improved coverage but left four of the five
+retained point-light probes unresolved. A first broad experiment put the
+whole bidirectional search in a single shade pass. It found four of the
+five but provoked a driver timeout on the hard fifth probe, including
+with smaller film tiles. Neither that dispatch shape nor increasing
+shader loop limits without splitting submissions is viable.
+
+The diagnostic now has a distinct pre-shade pass. Each native submission
+advances at most 128 scouts per live receiver path; the host waits and
+checks cancellation between submissions. The witness tile is bounded to
+1,024 sampled paths, irrespective of supersampling. Each path stops after
+the first verified branch or after the 8,192 scouts per endpoint and the
+small initial search. An outgoing queue header serves as a temporary
+pending-work flag in this pass only. It is cleared between scouts and
+cleared again before it resumes its normal role in shading, so inactive
+tiles and already solved paths cannot enqueue phantom continuations.
+No path is accepted from a nomination without the same Snell and
+three-segment visibility checks. The experiment is restricted to exactly
+one punctual light and is not enabled for ordinary Tiled Final jobs.
+
+**Decision:** choose bounded submissions as the diagnostic execution
+model. To make candidate discovery scale, move reusable light-side legs
+into a bounded prepass and rank only a conservative shortlist at each
+receiver; do not cache receiver-dependent visibility. Per-pixel scoring
+of all candidates is too expensive at 4K. A light-side shortlist can
+reject a candidate only with a conservative tile bound; overflow falls
+back to the bounded reference or reports unknown. Local refinement may
+be added after broad seeds, but cannot replace them: at equal 512
+projected scouts per endpoint the retained CPU comparison found 0/5
+with local replacement against 1/5 with global scouting. None of these
+first-branch diagnostics is an unbiased multi-branch production caustic
+estimator.
+
+The retained CPU alternative comparison used the exact 5,120-facet
+toroid, original support, both projected endpoint directions and the
+same five frozen receivers. Every success required the exact Snell and
+visibility verifier:
+
+| CPU proposal strategy | Verified probes | Proposal/verification time per probe |
+| --- | ---: | ---: |
+| 512 global projected scouts per endpoint | 1/5 | 0.325–0.381 s |
+| 512, replacing part of global coverage with local facet subdivision | 0/5 | 0.412–0.482 s |
+| 512 global plus up to 96 exact neighbor-pair refits | 1/5 | 0.301–0.409 s |
+| 2,048 global scouts per endpoint | 3/5 | 1.04–1.23 s |
+
+A successful pair on the hard CPU probe was nominated by a scout that
+missed its receiver by 3.37 mm; a small distance-to-scout cutoff is not a
+visibility or refraction proof. Reusable light-space candidates remain
+the scaling design: for five point lights and 1,024 scouts, setup uses
+5,120 scout rays once instead of 32.4 million reverse scouts for a
+6,336-pixel frame. This is a work-count comparison, not a measured
+GPU speedup. At 48 bytes per candidate the raw short-term storage is
+240 KiB for 5×1,024 candidates before spatial indexing.
+
+The initial staged Radeon run completed all five original point-light
+probes without another graphics-ring timeout. Four receivers had
+6,336/6,336 positive pixels and the previously timing-out probe had
+3,858/6,336. The raw EXR was byte-identical between the two body orders
+for every probe. The overlap in positive results was also byte-identical
+to the earlier unpartitioned first-branch trial. This confirms bounded
+discovery in the retained witness, not complete coverage of the fifth
+receiver, support for the mixed scene, or an Opus V master image.
+
+The pending-work optimization reproduced the hard probe's staged EXR
+byte-for-byte in both body orders. On Radeon the complete two-order
+fixture took 54.45 s including both renders and output writes; this is
+an intentionally slow diagnostic, not a practical full-frame solver.
