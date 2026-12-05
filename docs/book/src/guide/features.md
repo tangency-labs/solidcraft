@@ -395,6 +395,11 @@ Scripts and MCP use the same command, for example on a 20 mm box:
 ```
 `type: "g2"` is an alias. Existing fillets still default to circular, constant-radius G1 blends.
 
+**Two distances** gives each adjacent face its own setback on straight edges between
+planes and circular rims between a cylinder and its cap. The conic is tangent to both
+faces and becomes circular when the distances are equal. Distance 1 starts on the
+more upward-facing face. **Flip sides** exchanges the two setbacks.
+
 To round several edges at different radii in one fillet (where rounding them one after another
 cannot meet at their shared corners), scripts give `edge_radii`: one radius per picked edge, in
 the order of `edges`. `radius` stays the nominal radius (usually the first). It takes a constant,
