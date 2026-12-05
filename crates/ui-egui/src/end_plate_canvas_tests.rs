@@ -831,6 +831,34 @@ fn end_plate_edit_plate_window_edits_the_same_plate() {
     assert!(!crate::shell::covered(&h.app, over));
 }
 
+/// The Edit Plate sketch and the model view each move only for their own input: a pan in the
+/// model leaves the sketch where it is, and a pan in the sketch leaves the model.
+#[test]
+fn end_plate_sketch_and_model_view_pan_on_their_own() {
+    let mut h = editor();
+    open_window(&mut h);
+    let (_, c, _) = canvas(&h, "open");
+    let (rect, sketch_cam) = (c.big.rect.unwrap(), c.big.cam.unwrap());
+    let view = h.app.viewport.rect.unwrap();
+    let nav_bar = h.app.viewport.layout.as_ref().map_or(Rect::NOTHING, |l| l.navigation);
+    // A spot of the model view nothing covers.
+    let free = (1..20)
+        .flat_map(|i| (1..10).map(move |j| view.lerp_inside(egui::vec2(i as f32 / 20.0, j as f32 / 10.0))))
+        .find(|p| !crate::shell::covered(&h.app, *p) && !nav_bar.expand(40.0).contains(*p) && !rect.expand(40.0).contains(*p))
+        .expect("some of the model view shows");
+    let model = h.app.cam;
+    h.step(&json!({"drag": [[free.x, free.y], [free.x + 60.0, free.y + 30.0]], "button": "middle", "steps": 6})).unwrap();
+    h.frames(3);
+    assert_ne!(h.app.cam.target, model.target, "the middle drag pans the model");
+    assert_eq!(canvas(&h, "model pan").1.big.cam.unwrap(), sketch_cam, "and leaves the sketch");
+    let model = h.app.cam;
+    let at = rect.center();
+    h.step(&json!({"drag": [[at.x, at.y], [at.x + 40.0, at.y + 20.0]], "button": "middle", "steps": 6})).unwrap();
+    h.frames(3);
+    assert_ne!(canvas(&h, "sketch pan").1.big.cam.unwrap().target, sketch_cam.target, "the middle drag pans the sketch");
+    assert_eq!(h.app.cam, model, "and leaves the model");
+}
+
 /// A pick of an end the type can't take is refused with the reason, and Member Ends stays as
 /// it was.
 #[test]
