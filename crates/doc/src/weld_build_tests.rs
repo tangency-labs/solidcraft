@@ -113,10 +113,59 @@ fn a_groove_s_passes_build_from_its_record() {
     same_moved(&here, &build(true), "passes");
 }
 
+#[test]
+fn a_groove_with_passes_shown_and_no_layout_saved_shows_one_pass() {
+    let (left, right) = vee_plates(false);
+    let lf = left.face_hits_by_ray([0.0, -4.0, 60.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+    let rf = right.face_hits_by_ray([0.0, -4.0, 60.0], [1.0, 0.0, 0.0]).unwrap()[0];
+    let (lo, ro) = ([-30.0, 0.0, 60.0], [30.0, 0.0, 60.0]);
+    let y = [0.0, 1.0, 0.0];
+    let groove = vec![face("left", lf.face, lf.point), face("right", rf.face, rf.point)];
+    let area = vec![face("left", face_at(&left, y, lo), lo), face("right", face_at(&right, y, ro), ro)];
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |s| {
+        (s.face, s.passes_shown, s.passes) = ("flat".into(), true, Vec::new());
+    });
+    let built = build_weld(&s, &[("left", &left), ("right", &right)]).unwrap();
+    assert_eq!(built.bodies.len(), 1, "one pass");
+    assert!(!built.notices.contains(&WeldNotice::PassesNotShown));
+}
+
+#[test]
+fn a_butt_weld_with_no_groove_builds_its_seam_marks_from_its_record() {
+    let build = |there: bool| {
+        // square ends touching: no groove, a flat mark on each side
+        let [left, right] = placed([block([-40.0, -8.0, 0.0], [0.0, 0.0, 120.0]), block([0.0, -8.0, 0.0], [40.0, 0.0, 120.0])], there);
+        let (x, y) = (dir([1.0, 0.0, 0.0], there), dir([0.0, 1.0, 0.0], there));
+        let (w, lo, ro) = (at([0.0, -4.0, 60.0], there), at([-20.0, 0.0, 60.0], there), at([20.0, 0.0, 60.0], there));
+        let groove = vec![face("left", face_at(&left, x, w), w), face("right", face_at(&right, x, w), w)];
+        let area = vec![face("left", face_at(&left, y, lo), lo), face("right", face_at(&right, y, ro), ro)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |s| s.face = "flat".into());
+        built(&s, &[("left", &left), ("right", &right)])
+    };
+    let here = build(false);
+    assert_eq!(here.len(), 2, "the arrow side's mark and the other side's");
+    same_moved(&here, &build(true), "no groove");
+}
+
+#[test]
+fn a_fillet_takes_the_size_it_is_given_by() {
+    let volume = |by_leg: bool| {
+        let [web, base] = [block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0])];
+        let (w, b) = ([4.0, 0.0, 20.0], [15.0, 0.0, 8.0]);
+        let line = vec![face("web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
+        // both sizes saved, as the weld tool keeps them: a 5 throat or a 5 leg
+        let s = saved("fillet", &[("a", 5.0), ("z", 5.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), by_leg));
+        built(&s, &[("web", &web), ("base", &base)])[0].volume_at(1e-9).unwrap()
+    };
+    let (by_leg, by_throat) = (volume(true), volume(false));
+    // a 5 throat has legs of 5√2: twice the section of 5 legs
+    assert!((by_throat / by_leg - 2.0).abs() < 1e-4, "{by_throat} by throat, {by_leg} by leg");
+}
+
 /// A spot-like weld (`weld_type`, `process`) picked at `points` on the upper sheet's top, with
 /// the lower sheet named by a pick of its underside.
 fn on_sheets(weld_type: &str, process: Option<&str>, size: &[(&str, f64)], kind: &str, points: &[[f64; 3]], there: bool) -> Vec<Body> {
-    let [lower, upper] = sheets(there);
+    let [lower, upper] = placed(sheets(false), there);
     let top = face_at(&upper, dir(UP, there), at(points[0], there));
     let picks = points.iter().map(|&p| face("upper", top, at(p, there))).collect();
     let under = at([0.0, 0.0, 0.0], there);
@@ -295,7 +344,7 @@ fn a_butt_weld_from_the_plates_top_faces_alone_builds_from_its_record() {
 #[test]
 fn a_spot_from_one_click_on_the_top_sheet_builds_from_its_record() {
     let build = |there: bool| {
-        let [lower, upper] = sheets(there);
+        let [lower, upper] = placed(sheets(false), there);
         let p = at([2.0, 3.0, 2.5], there);
         let s = saved("spot", &[("d", 5.0)], vec![("point", vec![face("upper", face_at(&upper, dir(UP, there), p), p)])], |_| ());
         built(&s, &[("lower", &lower), ("upper", &upper)])

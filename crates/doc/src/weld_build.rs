@@ -35,7 +35,7 @@ use crate::weld_edge::{EdgeFace, EdgeNotice, EdgeRefusal, edge_weld_found};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, fillet_weld};
 use crate::weld_fillet_apart::fillet_weld_between;
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
-use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, WeldNote, groove_weld, groove_weld_on_backing};
+use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroove, WeldNote, groove_weld, groove_weld_on_backing};
 use crate::weld_groove_bent::{BentPick, BentRefusal, bent_groove_weld};
 use crate::weld_groove_revolved::{RevolvedRefusal, revolved_groove_weld};
 use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, find_joints};
@@ -43,7 +43,7 @@ use crate::weld_passes::{PassRefusal, weld_passes};
 use crate::weld_plug::{PROPOSED_CROWN, PlugFace, PlugFill, PlugRefusal, PlugStyle, plug_weld};
 use crate::weld_projection::{Projection, ProjectionRefusal, ProjectionShape, ProjectionWeld, projection_site, projection_weld};
 use crate::weld_seam::{SeamLook, SeamNotice, SeamPiece, SeamRefusal, SeamWeld, seam_site, seam_weld};
-use crate::weld_spot::{SpotLook, SpotRefusal, SpotSide, spot_site, spot_weld_on};
+use crate::weld_spot::{SpotLook, SpotRefusal, SpotSide, spot_site, spot_site_curved, spot_weld_on};
 use crate::weld_stake::{StakeNotice, StakeRefusal, StakeTolerances, StakeWeld, stake_site, stake_weld};
 use crate::weld_stud::{StudNotice, StudProcess, StudRefusal, stud_site_at_point, stud_site_from_edge, stud_site_from_side};
 use crate::weld_surfacing::{LayerEdges, Rows, SurfacingNotice, SurfacingRefusal, SurfacingStyle, surfacing};
@@ -59,7 +59,7 @@ const FACE_HEIGHT: f64 = 1.0;
 const ROW_OVERLAP: f64 = 0.5;
 /// A point this near a part lies on it (mm).
 const TOUCH: f64 = 0.05;
-/// How far from a spot's place the sheets of its stack are looked for when none is picked (mm).
+/// How far along a spot's line into the stack its sheets are looked for when none is picked (mm).
 const STACK_REACH: f64 = 10.0;
 /// How far from a plug's hole the part below may be when it is not picked (mm).
 const BELOW_REACH: f64 = 2.0;
@@ -236,8 +236,9 @@ fn level(s: &WeldSettings) -> Level {
     }
 }
 
+/// "Passes shown" is on; a weld with no layout saved shows one pass.
 fn wants_passes(s: &WeldSettings) -> bool {
-    s.passes_shown && !s.passes.is_empty()
+    s.passes_shown
 }
 
 /// The groove fill's face: the weld's face, its height `h` (else [`FACE_HEIGHT`]).
@@ -270,11 +271,15 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
         return Err(WeldBuildRefusal::Picks("a fillet needs edge picks or pairs of face picks in `line`"));
     }
     let order = named(&[&line]);
-    let size = match (s.size.get("z1"), s.size.get("z2"), s.size.get("z"), s.size.get("a")) {
-        (Some(&z1), Some(&z2), _, _) => FilletSize::Legs([z1, z2]),
-        (_, _, Some(&z), _) => FilletSize::Legs([z, z]),
-        (_, _, _, Some(&a)) => FilletSize::Throat(a),
-        _ => return Err(WeldBuildRefusal::NoSize("a or z")),
+    let one_pick = picks.len() == 1;
+    // the size the weld is given by (`size_by_leg`: z, else a), the other one when only it is saved
+    let (z, a) = (s.size.get("z").map(|&z| FilletSize::Legs([z, z])), s.size.get("a").map(|&a| FilletSize::Throat(a)));
+    let size = match (s.size.get("z1"), s.size.get("z2")) {
+        (Some(&z1), Some(&z2)) => FilletSize::Legs([z1, z2]),
+        _ => {
+            let given = if s.size_by_leg { z.or(a) } else { a.or(z) };
+            given.ok_or(WeldBuildRefusal::NoSize("a or z"))?
+        }
     };
     let h = s.size.get("h").copied().unwrap_or(FACE_HEIGHT);
     let face = match s.face.as_str() {
@@ -302,8 +307,9 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
     use crate::weld_fillet::FilletRefusal as R;
     match fillet_weld(&weld) {
         Ok(f) => Ok(BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::Fillet).collect() }),
-        // two parts apart: the fillet across the gap between them (flat faces only for now)
-        Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 => {
+        // two parts apart, one joint picked: the fillet across the gap between them (flat faces
+        // only for now); the gap builder takes one joint, so more picks keep the refusal
+        Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 && one_pick => {
             let pair = [parts[order[0]].1, parts[order[1]].1];
             let legs = match size {
                 FilletSize::Legs([z1, z2]) if z1 == z2 => z1,
@@ -364,7 +370,19 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let options = FillOptions { face: contour(s), second_face: None, depth };
     let passes_not_shown = || if wants_passes(s) { vec![WeldNotice::PassesNotShown] } else { Vec::new() };
     let groove_notes = |notes: Vec<WeldNote>| notes.into_iter().map(WeldNotice::Groove).chain(passes_not_shown()).collect();
+    // a joint with no groove (square ends touching): its flat mark on each side it has
+    let unmarked = |ng: Box<NoGroove>| -> Result<BuiltWeld> {
+        let mut bodies = vec![ng.mark(&ng.arrow, ng.arrow.mark_width(), MARK_HEIGHT)?];
+        if let Some(other) = &ng.other {
+            bodies.push(ng.mark(other, other.mark_width(), MARK_HEIGHT)?);
+        }
+        Ok(BuiltWeld { bodies, notices: groove_notes(ng.notes) })
+    };
+    let backing = picked(s, "backing", parts)?;
     if oa.len() > 1 || ob.len() > 1 {
+        if !backing.is_empty() {
+            return Err(WeldBuildRefusal::NotBuiltYet("a bent groove on a backing strip"));
+        }
         let picks = [&BentPick { part: parts[a].1, faces: &fa, outer: &oa }, &BentPick { part: parts[b].1, faces: &fb, outer: &ob }];
         let g = bent_groove_weld(picks, &options)?;
         let notices = groove_notes(g.notes());
@@ -374,15 +392,19 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         return Err(WeldBuildRefusal::Picks("a butt weld needs each plate's face on the arrow side"));
     };
     let (left, right) = (GroovePick { part: parts[a].1, faces: &fa, outer: oa0 }, GroovePick { part: parts[b].1, faces: &fb, outer: ob0 });
-    let backing = picked(s, "backing", parts)?;
     let mut touching = vec![parts[a].1, parts[b].1];
     let g = match backing.first() {
         Some(strip) => {
             touching.push(parts[strip.part].1);
-            groove_weld_on_backing([&left, &right], &options, Backing { part: parts[strip.part].1, face: strip.index })?
+            match groove_weld_on_backing([&left, &right], &options, Backing { part: parts[strip.part].1, face: strip.index }) {
+                Ok(g) => g,
+                Err(GrooveRefusal::NoGroove(ng)) => return unmarked(ng),
+                Err(e) => return Err(e.into()),
+            }
         }
         None => match groove_weld([&left, &right], &options) {
             Ok(g) => g,
+            Err(GrooveRefusal::NoGroove(ng)) => return unmarked(ng),
             // round tubes end to end: the groove turned about their axis
             Err(e @ (GrooveRefusal::OuterFaceNotPlane { .. } | GrooveRefusal::GrooveFaceNotStraight { .. })) => {
                 let Ok(r) = revolved_groove_weld([&left, &right], &options) else {
@@ -396,7 +418,9 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     };
     let notices = g.notes().into_iter().map(WeldNotice::Groove).collect();
     if wants_passes(s) {
-        let bodies = weld_passes(&g.body, &g.frame, &touching, &s.passes)?.into_iter().map(|p| p.body).collect();
+        // no layout saved: one pass
+        let layout: &[u32] = if s.passes.is_empty() { &[1] } else { &s.passes };
+        let bodies = weld_passes(&g.body, &g.frame, &touching, layout)?.into_iter().map(|p| p.body).collect();
         return Ok(BuiltWeld { bodies, notices });
     }
     Ok(BuiltWeld { bodies: vec![g.body], notices })
@@ -517,19 +541,29 @@ fn place(order: &[usize], part: usize) -> usize {
     order.iter().position(|&i| i == part).unwrap_or(0)
 }
 
-/// The sheets of a spot at `at` on `top`: the other parts the weld names, else the parts within
-/// [`STACK_REACH`] of the place, nearest first (picking rules: one click on the top sheet).
-fn spot_stack<'a>(top: usize, named_sheets: &[usize], at: [f64; 3], parts: &[(&str, &'a Body)]) -> Vec<&'a Body> {
-    let mut found: Vec<(f64, usize)> = if named_sheets.len() > 1 {
-        named_sheets.iter().filter(|&&i| i != top).map(|&i| (0.0, i)).collect()
-    } else {
-        let mut f: Vec<(f64, usize)> =
-            (0..parts.len()).filter(|&i| i != top).map(|i| (distance(parts[i].1, at), i)).filter(|(d, _)| *d <= STACK_REACH).collect();
-        f.sort_by(|x, y| x.0.total_cmp(&y.0));
-        f
-    };
-    found.insert(0, (0.0, top));
-    found.into_iter().map(|(_, i)| parts[i].1).collect()
+/// The sheets of a spot at `at` on face `face` of `top`, `top` first: the other sheets the weld
+/// names, else the parts the spot's line meets within [`STACK_REACH`] going into the stack,
+/// nearest first, found by the kernel's exact ray from the place along the face's inward normal
+/// (picking rules: one click on the top sheet is enough).
+fn spot_stack<'a>(top: usize, face: usize, named_sheets: &[usize], at: [f64; 3], parts: &[(&str, &'a Body)]) -> Result<Vec<&'a Body>> {
+    let mut order: Vec<usize> = named_sheets.iter().copied().filter(|&i| i != top).collect();
+    if order.is_empty() {
+        let out = parts[top].1.face_normal_at(face, at.into())?.ok_or(WeldBuildRefusal::Picks("the spot's place is not on the face picked"))?;
+        let inward = [-out.x, -out.y, -out.z];
+        let mut hits: Vec<(f64, usize)> = Vec::new();
+        for i in (0..parts.len()).filter(|&i| i != top) {
+            let near = parts[i].1.face_hits_by_ray(at, inward)?.into_iter().map(|h| h.distance).min_by(f64::total_cmp);
+            if let Some(d) = near
+                && d <= STACK_REACH
+            {
+                hits.push((d, i));
+            }
+        }
+        hits.sort_by(|x, y| x.0.total_cmp(&y.0));
+        order = hits.into_iter().map(|(_, i)| i).collect();
+    }
+    order.insert(0, top);
+    Ok(order.into_iter().map(|i| parts[i].1).collect())
 }
 
 fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
@@ -561,23 +595,29 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                     .map(|p| p.index)
                     .filter(|&f| body.point_lies_on_face(f, q.into(), TOUCH).ok().flatten().is_some());
                 let face = on.or_else(|| body.face_within(q.into(), TOUCH).ok().flatten());
-                Ok((face.ok_or(WeldBuildRefusal::Picks("a point picked for a spot is not on the top sheet"))?, q))
+                let face = face.ok_or(WeldBuildRefusal::Picks("a point picked for a spot is not on the top sheet"))?;
+                // the point taken onto the face, as the builder checks it there
+                let onto = body.point_lies_on_face(face, q.into(), TOUCH).ok().flatten().map_or(q, |v| [v.x, v.y, v.z]);
+                Ok((face, onto))
             })
             .collect::<Result<_>>()?
     };
     let named_sheets = named(&[&points, &area]);
+    let picked_below = named_sheets.iter().any(|&i| i != top);
     let d = size(s, "d")?;
-    // the spot's site; on sheets found (not picked), the nearest one only when the stack does not take it
-    let site = |at: [f64; 3], face: usize| -> Result<(crate::weld_spot::SpotSite, Vec<&Body>)> {
-        let sheets = spot_stack(top, &named_sheets, at, parts);
+    // the spot's site, on curved faces too for a resistance spot; on sheets
+    // found (not picked), the nearest one only when the stack does not take it
+    let site = |at: [f64; 3], face: usize, curved: bool| -> Result<(crate::weld_spot::SpotSite, Vec<&Body>)> {
+        let resolve = |sheets: &[&Body]| if curved { spot_site_curved(sheets, 0, face, at, d) } else { spot_site(sheets, 0, face, at, d) };
+        let sheets = spot_stack(top, face, &named_sheets, at, parts)?;
         if sheets.len() < 2 {
             return Err(WeldBuildRefusal::Picks("no sheet found under the spot: pick a face of the sheet below too"));
         }
-        match spot_site(&sheets, 0, face, at, d) {
+        match resolve(&sheets[..]) {
             Ok(site) => Ok((site, sheets)),
-            Err(_) if named_sheets.len() < 2 && sheets.len() > 2 => {
+            Err(_) if !picked_below && sheets.len() > 2 => {
                 let two = sheets[..2].to_vec();
-                Ok((spot_site(&two, 0, face, at, d)?, two))
+                Ok((resolve(&two[..])?, two))
             }
             Err(e) => Err(e.into()),
         }
@@ -586,14 +626,14 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     match heat(s)? {
         Heat::Resistance => {
             for &(face, at) in &places {
-                let (site, sheets) = site(at, face)?;
+                let (site, sheets) = site(at, face, true)?;
                 let style = spot_look(s).style().within(d, site.room);
                 built.bodies.extend(spot_weld_on(&sheets, &site, d, style)?.into_iter().map(|x| x.body));
             }
         }
         Heat::Fusion(shape) => {
             for &(face, at) in &places {
-                let (site, _) = site(at, face)?;
+                let (site, _) = site(at, face, false)?;
                 let thicknesses = site.sheets.iter().map(|x| x.thickness).collect();
                 let weld = FusionWeld { start: site.at, path: Vec::new(), normal: site.normal, thicknesses, width: d, shape, depth: FUSION_DEPTH };
                 let f = fusion_weld(&weld)?;
@@ -609,7 +649,7 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                 return Err(WeldBuildRefusal::Picks("a projection weld's projections are picked on one face"));
             }
             let projections = places.iter().map(|&(_, at)| Projection { at, shape: ProjectionShape::Round { d1: d } }).collect::<Vec<_>>();
-            let sheets = spot_stack(top, &named_sheets, first, parts);
+            let sheets = spot_stack(top, face, &named_sheets, first, parts)?;
             let site = projection_site(&sheets, 0, face, &projections)?;
             let weld = ProjectionWeld {
                 projections: site.projections,
