@@ -66,7 +66,7 @@ pub fn run(cargo_args: &[&str], test_args: &[&str], side: Vec<(String, Command)>
     let graded_args = graded_args(test_args);
     let mut one_at_a_time = Vec::new();
     for b in &bins {
-        match gpu_path_split(&b.id, test_args) {
+        match gpu_path_split(&b.id, test_args, std::env::var_os("RUST_TEST_THREADS").is_some()) {
             Some((rest, alone)) => {
                 batches.push(vec![(b.label.clone(), binary_command(b, &[&graded_args[..], &rest[..]].concat(), split), Some(b.id.clone()))]);
                 let label = format!("{} (one at a time)", b.label);
@@ -123,10 +123,11 @@ const SPLIT_KEEPS: [&str; 6] = ["--nocapture", "--show-output", "--ignored", "--
 
 /// For a binary with tests in the `gpu-path` group: the arguments that leave them out of its
 /// usual run, and those that run only them, on one test thread. `None` for any other binary, and
-/// when the caller chose tests or threads itself: libtest joins several filters with "or", so
-/// adding one to the caller's would run tests the caller left out.
-fn gpu_path_split(id: &str, test_args: &[&str]) -> Option<(Vec<&'static str>, Vec<&'static str>)> {
-    if !test_args.iter().all(|a| SPLIT_KEEPS.contains(a)) {
+/// when the caller chose tests or threads itself, in `test_args` or with `RUST_TEST_THREADS`
+/// (`caller_threads`): an explicit thread count wins, and libtest joins several filters with
+/// "or", so adding one to the caller's would run tests the caller left out.
+fn gpu_path_split(id: &str, test_args: &[&str], caller_threads: bool) -> Option<(Vec<&'static str>, Vec<&'static str>)> {
+    if caller_threads || !test_args.iter().all(|a| SPLIT_KEEPS.contains(a)) {
         return None;
     }
     let (_, filter, exact) = GPU_PATH.iter().find(|(bin, _, _)| *bin == id)?;
@@ -533,18 +534,19 @@ mod tests {
 
     #[test]
     fn gpu_path_tests_run_one_at_a_time_apart_from_the_rest_of_their_binary() {
-        let (rest, alone) = gpu_path_split("solidcraft-gpu", &[]).unwrap();
+        let (rest, alone) = gpu_path_split("solidcraft-gpu", &[], false).unwrap();
         assert_eq!(rest, ["--skip", "path::"]);
         assert_eq!(alone, ["path::", "--test-threads", "1"]);
-        let (rest, alone) = gpu_path_split("solidcraft-ui-egui", &["--nocapture"]).unwrap();
+        let (rest, alone) = gpu_path_split("solidcraft-ui-egui", &["--nocapture"], false).unwrap();
         let test = "render_workspace::tests::progressive_image_controls_route_to_the_registered_host";
         assert_eq!(rest, ["--exact", "--skip", test]);
         assert_eq!(alone, ["--exact", test, "--test-threads", "1"]);
-        assert_eq!(gpu_path_split("solidcraft-engine", &[]), None);
-        assert_eq!(gpu_path_split("solidcraft-gpu::depth", &[]), None, "only the library holds the path tests");
+        assert_eq!(gpu_path_split("solidcraft-engine", &[], false), None);
+        assert_eq!(gpu_path_split("solidcraft-gpu::depth", &[], false), None, "only the library holds the path tests");
         for caller in [&["path::tracer"][..], &["--exact", "x"], &["--test-threads", "4"], &["--skip", "slow"]] {
-            assert_eq!(gpu_path_split("solidcraft-gpu", caller), None, "{caller:?} chose tests or threads");
+            assert_eq!(gpu_path_split("solidcraft-gpu", caller, false), None, "{caller:?} chose tests or threads");
         }
+        assert_eq!(gpu_path_split("solidcraft-gpu", &[], true), None, "RUST_TEST_THREADS chose the threads");
     }
 
     #[test]
