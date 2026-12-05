@@ -6,6 +6,15 @@ Snapshot: 2026-12-05. See the [complete delivery backlog](DELIVERY_BACKLOG.md),
 A historical reference, an isolated fixture, a native diagnostic, and a
 feature running in the desktop product are different levels of evidence.
 
+## Native tiled capture binds the actual job and uploaded lights
+
+The opt-in tiled dispatch audit now covers job and scene identity,
+packed geometry and BVH, finite-light uniform, optional textures/HDRI,
+and the exact sampled tile and ordinal. Radeon and llvmpipe render the
+finite-light fixture with byte-identical results with and without the
+audit. See [the tiled receipt and remaining optical gates](TOROID_CRADLE_NATIVE_TRACE.md#registered-tiled-dispatch-provenance).
+No preflight guard, authored Opus setting, or default renderer changed.
+
 ## 18:15 UTC: authentic curved rays begin outside glass
 
 Two bounded test-camera rays through the real Opus V toroid/support pair

@@ -15,6 +15,8 @@ pub mod contact_capture;
 mod core;
 mod film;
 mod hdr_environment;
+#[doc(hidden)]
+pub use film::tiled_final_host_with_dispatch_audit;
 pub use film::{FilmPlan, render_linear_scanlines, render_tiled_linear_scanlines, tiled_final_host, tiled_final_host_with_fixed_origin, tiled_final_host_with_device_geometry_budget, tiled_final_host_with_layered_metallic};
 mod preview_capture;
 mod prism;
@@ -1647,6 +1649,7 @@ fn camera_window_at(request: &ImageRequest, o: JobOptions, studio: &Studio, sun:
             vec4(&mut b, [x, y, z], offset);
         }
     }
+    debug_assert_eq!(b.len(), contact_capture::FILM_WINDOW_OFFSET);
     for value in film { b.extend_from_slice(&value.to_le_bytes()); }
     let aging = if o.aging.active() { o.aging.gpu_layers([origin.x,origin.y,origin.z])? } else { [[0.0;20]; solidcraft_render::job::aging::MAX_AGING_LAYERS] };
     for value in aging.into_iter().flatten() { b.extend_from_slice(&value.to_le_bytes()); }
@@ -2048,7 +2051,7 @@ impl ImageExecutor for Executor {
         let caustic = self.caustic.as_ref().map(|fixture| fixture.pack(&request)).transpose()?;
         let layout = self.layout.as_ref().map(|(cache, enable)| (cache.as_ref(), *enable && glass.is_empty()));
         let adaptive=self.caustic.as_ref().and_then(|f|f.adaptive());
-        let run = Run::new(self.gpu.clone(), camera, lights, caustic, geometry, request.width * request.height, o.max_depth, layout, texture_data,adaptive,o.aging.active(),hdr).map_err(device_error)?;
+        let run = Run::new(self.gpu.clone(), camera, lights, caustic, geometry, request.width * request.height, o.max_depth, layout, texture_data,adaptive,o.aging.active(),hdr,None).map_err(device_error)?;
         cancel.check()?;
         Ok(Box::new(Work { run: Some(run), request, options: o, cancel, exr: None, exr_bytes: None, png: None, checkpoint: None, preview: None }))
     }

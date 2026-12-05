@@ -1,5 +1,7 @@
 //! Explicit native final-render path; the existing interactive job remains unchanged.
 use super::*;
+use super::contact_capture::TileCaptureAudit;
+use solidcraft_render::job::ExecutionIdentity;
 
 const DEFAULT_TILE: [u32; 2] = [256, 128];
 
@@ -315,7 +317,7 @@ fn prepare_run(
         executor, scene, request, tile_request, options, plan, raw_only, cancel,
         origin, geometry_budget, layered_metallic,
     )?;
-    run_from_inputs(executor, scene.meshes.len(), request, options, plan, cancel, origin, inputs)
+    run_from_inputs(executor, scene.meshes.len(), request, options, plan, cancel, origin, inputs, None)
 }
 
 fn run_from_inputs(
@@ -327,6 +329,7 @@ fn run_from_inputs(
     cancel: &CancelToken,
     origin: Vec3,
     inputs: FilmTraceInputs,
+    capture: Option<(TileCaptureAudit, ExecutionIdentity)>,
 ) -> Result<(Run, Studio, V3, V3, Vec<OpticalVolume>)> {
     let [tw, th] = plan.sampled_tile_size();
     let FilmTraceInputs { studio, sun, rgb, glass, geometry, lights, camera, environment } = inputs;
@@ -358,6 +361,7 @@ fn run_from_inputs(
         None,
         options.aging.active(),
         environment,
+        capture,
     )
     .map_err(device_error)?;
     Ok((run, studio, sun, rgb, glass))
@@ -406,7 +410,22 @@ pub fn tiled_final_host_with_layered_metallic() -> Result<ImageHost> {
     tiled_final_host_from(None, GeometryBudget::Device, true)
 }
 
+/// Native qualification only. No optical gate is skipped, and this host does
+/// not submit or consume deferred contact replies. The observer retains just
+/// the latest synchronized compute pass, not image buffers or private inputs.
+#[doc(hidden)]
+pub fn tiled_final_host_with_dispatch_audit() -> Result<(ImageHost, TileCaptureAudit)> {
+    let audit = TileCaptureAudit::default();
+    let host = configured_tiled_host(None, GeometryBudget::Fixed, false, Some(audit.clone()))?;
+    Ok((host, audit))
+}
+
 fn tiled_final_host_from(origin: Option<Vec3>, geometry_budget: GeometryBudget, layered_metallic: bool) -> Result<ImageHost> {
+    configured_tiled_host(origin, geometry_budget, layered_metallic, None)
+}
+
+fn configured_tiled_host(origin: Option<Vec3>, geometry_budget: GeometryBudget, layered_metallic: bool,
+    capture_audit: Option<TileCaptureAudit>) -> Result<ImageHost> {
     let gpu = Arc::new(Device::open_tiled_final().map_err(device_error)?);
     let base = Executor {
         gpu,
@@ -415,13 +434,14 @@ fn tiled_final_host_from(origin: Option<Vec3>, geometry_budget: GeometryBudget, 
         brush: Vec::new(),
         layout: None,
     };
-    ImageHost::with_executor(Arc::new(TiledExecutor { base, origin, geometry_budget, layered_metallic }))
+    ImageHost::with_executor(Arc::new(TiledExecutor { base, origin, geometry_budget, layered_metallic, capture_audit }))
 }
 struct TiledExecutor {
     base: Executor,
     origin: Option<Vec3>,
     geometry_budget: GeometryBudget,
     layered_metallic: bool,
+    capture_audit: Option<TileCaptureAudit>,
 }
 impl TiledExecutor {
     fn trace_origin(&self, request: &ImageRequest) -> Vec3 {
@@ -569,6 +589,30 @@ impl ImageExecutor for TiledExecutor {
         cancel: CancelToken,
         prepared: Option<Box<dyn std::any::Any + Send>>,
     ) -> Result<Box<dyn ImageWork>> {
+        self.start_work(scene, request, options, cancel, prepared, None)
+    }
+    fn begin_registered(
+        &self,
+        scene: ProductScene,
+        request: ImageRequest,
+        options: JobOptions,
+        cancel: CancelToken,
+        prepared: Option<Box<dyn std::any::Any + Send>>,
+        identity: ExecutionIdentity,
+    ) -> Result<Box<dyn ImageWork>> {
+        self.start_work(scene, request, options, cancel, prepared, Some(identity))
+    }
+}
+impl TiledExecutor {
+    fn start_work(
+        &self,
+        scene: ProductScene,
+        request: ImageRequest,
+        options: JobOptions,
+        cancel: CancelToken,
+        prepared: Option<Box<dyn std::any::Any + Send>>,
+        identity: Option<ExecutionIdentity>,
+    ) -> Result<Box<dyn ImageWork>> {
         cancel.check()?;
         let prepared = prepared.map(|v| v.downcast::<FilmTraceInputs>()
             .map(|v| *v)
@@ -588,7 +632,7 @@ impl ImageExecutor for TiledExecutor {
         // count, so source-only metadata/mesh ownership can retire now.
         drop(scene);
         let (run, studio, sun, rgb, glass) = run_from_inputs(
-            &self.base, mesh_count, &request, local_options, plan, &cancel, origin, inputs,
+            &self.base, mesh_count, &request, local_options, plan, &cancel, origin, inputs, self.capture_audit.clone().zip(identity),
         )?;
         let display = Presentation {
             exposure_ev: options.exposure_ev,

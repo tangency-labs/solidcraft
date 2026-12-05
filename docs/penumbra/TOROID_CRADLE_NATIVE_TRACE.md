@@ -180,3 +180,38 @@ backend/order, and all 40 malformed-batch checks reject atomically.
 A focused Rust test checks sensitivity to launch, camera, geometry,
 hierarchy and light changes independently. The boundary suite remains
 at 296 passing tests plus one skip.
+
+## Registered tiled dispatch provenance
+
+The opt-in native tiled audit now receives the admitted job identity
+and scene generation directly from ImageHost at execution time.
+Preflight remains identity-free. At GPU upload, the audit hashes the
+actual packed triangle and BVH bytes, finite-light uniform, and any
+texture and HDRI buffers. The same camera bytes consumed by each tile
+provide the full sampled raster and tile origin; the capture binds the
+ordinal exactly as the queue overwrites it immediately before dispatch.
+Static buffers are hashed once per audited job, the camera once per
+tile, and the per-sample step finalizes a short digest. A process-local
+launch serial prevents reuse even for otherwise identical submissions.
+
+The observer keeps just the latest synchronized compute pass. It does
+not certify pixel values, which are validated separately at readback.
+Neither the standard tiled path nor raw scanline streaming enables this
+audit. It is not yet a deferred optical reply producer or consumer.
+
+Run `cargo run -p solidcraft-gpu --example penumbra_tiled_prepared_lease
+-- --dispatch-audit` on each backend. Radeon RX 9070 XT and llvmpipe both
+passed the native 271×29 output, 2× supersampling, three-sample receipt
+and verified that auditing leaves PNG and EXR byte-identical to normal
+rendering on each adapter. The edge tile ended at sampled window
+`[542, 58, 512, 0]` and ordinal 2 with the host's exact JobId and scene
+generation. A replacement with identical render inputs produces the
+same image but a distinct capture. Four Rust tests cover changed lamp
+bytes, optional buffer slots, ordinal and camera normalization, rejected
+truncated windows, and launch counter overflow.
+
+This is a finite-area-light **test fixture**, not a render with the
+original Opus lighting. The actual Opus V preflight still rejects the
+toroid/cradle pair (indices 233 and 238); all 30 original transparent-
+shadow settings are kept. Reply execution for curved contact and
+physical visibility with the authored finite lights are separate gates.

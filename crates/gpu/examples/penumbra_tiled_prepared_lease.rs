@@ -92,6 +92,12 @@ fn hosted(
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|v| v == "--dispatch-audit")
+    {
+        return dispatch_audit();
+    }
     lease()?;
     let v = std::env::args_os().nth(1).ok_or("missing output")?;
     let out = Path::new(&v);
@@ -261,6 +267,96 @@ fn lease() -> Result<(), Box<dyn Error>> {
     println!(
         "budget_bytes={peak} one_prepared_bytes={held} retired_bytes={} wrong_owner_and_cancellation=pass",
         host.admitted_bytes()
+    );
+    Ok(())
+}
+
+fn dispatch_audit() -> Result<(), Box<dyn Error>> {
+    let (observed, audit) = wavefront::tiled_final_host_with_dispatch_audit()?;
+    let normal = wavefront::tiled_final_host()?;
+    let scene = scene();
+    let request = request(271, 29);
+    let options = JobOptions {
+        samples: 3,
+        max_depth: 3,
+        linear_exr: true,
+        supersampling: 2,
+        seed: 747,
+        lighting: Some(serde_json::from_value(serde_json::json!({
+            "environment":[0.04,0.07,0.10],
+            "area_lights":[{"center":[-20.,10.,46.],"u":[12.,0.,0.],
+                            "v":[0.,-13.,0.],"radiance":[12.,8.,5.]}]
+        }))?),
+        ..Default::default()
+    };
+    let id = JobId {
+        session: 28110,
+        serial: 7,
+        generation: 88,
+    };
+    let ready = observed.prepare_submission(
+        scene.clone(),
+        request.clone(),
+        options,
+        None,
+        CancelToken::default(),
+    )?;
+    assert!(audit.latest().is_none(), "preflight ran no native pass");
+    let checked = observed.submit_prepared(id, 318, ready)?;
+    let checked_status = checked.wait_timeout(Duration::from_secs(40))?;
+    assert_eq!(
+        checked_status.progress.phase,
+        Phase::Completed,
+        "{checked_status:?}"
+    );
+    let last = audit.latest().ok_or("missing native dispatch capture")?;
+    assert_eq!(last.identity.job, id);
+    assert_eq!(last.identity.scene_generation, 318);
+    assert_eq!(last.ordinal, 2);
+    assert_eq!(last.film_window, [542, 58, 512, 0]);
+
+    let plain = normal.submit_with_options(id, 318, scene.clone(), request.clone(), options)?;
+    let plain_status = plain.wait_timeout(Duration::from_secs(40))?;
+    assert_eq!(
+        plain_status.progress.phase,
+        Phase::Completed,
+        "{plain_status:?}"
+    );
+    let a = checked.frame()?.ok_or("missing instrumented output")?;
+    let b = plain.frame()?.ok_or("missing uninstrumented output")?;
+    assert_eq!(a.png(), b.png());
+    let a_raw = a.linear_exr().ok_or("missing instrumented EXR")?;
+    assert_eq!(a_raw, b.linear_exr().ok_or("missing uninstrumented EXR")?);
+    let replacement_id = JobId { serial: 8, ..id };
+    let replacement = observed.submit_with_options(replacement_id, 319, scene, request, options)?;
+    let next_status = replacement.wait_timeout(Duration::from_secs(40))?;
+    assert_eq!(
+        next_status.progress.phase,
+        Phase::Completed,
+        "{next_status:?}"
+    );
+    let next = audit.latest().ok_or("missing replacement capture")?;
+    assert_eq!(next.identity.job, replacement_id);
+    assert_eq!(next.identity.scene_generation, 319);
+    assert_eq!(next.film_window, last.film_window);
+    assert_eq!(next.ordinal, last.ordinal);
+    assert_ne!(
+        last.capture, next.capture,
+        "one job reused another launch's reply scope"
+    );
+    assert_eq!(
+        replacement
+            .frame()?
+            .ok_or("missing replacement output")?
+            .linear_exr(),
+        Some(a_raw)
+    );
+    println!(
+        "DISPATCH_AUDIT_PASS identity=exact sampled_window={:?} pass={} png_bytes={} exr_bytes={}",
+        last.film_window,
+        last.ordinal,
+        a.png().len(),
+        a_raw.len()
     );
     Ok(())
 }

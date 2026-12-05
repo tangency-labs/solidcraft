@@ -699,6 +699,7 @@ impl Device {
     }
 }
 pub(super) struct Run {
+    contact_capture: Option<super::contact_capture::TileCapture>,
     gpu: Arc<Device>,
     params: wgpu::Buffer,
     q0: wgpu::Buffer,
@@ -745,6 +746,7 @@ impl Run {
         adaptive: Option<Arc<[u8]>>,
         aging: bool,
         hdr_data: Option<Vec<u8>>,
+        capture: Option<(super::contact_capture::TileCaptureAudit, solidcraft_render::job::ExecutionIdentity)>,
     ) -> Result<Self> {
         gpu.ensure_available()?;
         let device = &gpu.device;
@@ -766,6 +768,14 @@ impl Run {
             }
             irradiance.extend(budgets.iter().flat_map(|&b|f32::from(b).to_le_bytes()));
         }
+        let contact_capture = capture.map(|identity| {
+            if caustic_data.is_some() {
+                return Err("tiled contact audit cannot bind fixture caustics".into());
+            }
+            super::contact_capture::TileCapture::new(
+                identity, [&geo, &node, &light_data], texture_data.as_deref(), hdr_data.as_deref(), &camera,
+            )
+        }).transpose()?;
         let selected = 0;
         let source = if caustic_data.is_some() {
             std::borrow::Cow::Owned(
@@ -905,7 +915,7 @@ impl Run {
         if let Some(error) = pollster::block_on(guard.pop()) {
             return Err(error.into());
         }
-        Ok(Self { gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, intersect, shade, shadow, sum, pixels, depth, adaptive, sample: 0 })
+        Ok(Self { contact_capture, gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, intersect, shade, shadow, sum, pixels, depth, adaptive, sample: 0 })
     }
     // Keep shader pipelines, scene buffers and flight scratch across all tiles.
     pub(super) fn reset_tile(&mut self, camera: &[u8], pixels: u32) -> Result<()> {
@@ -918,6 +928,9 @@ impl Run {
         encoder.clear_buffer(&self.film, 0, None);
         self.gpu.queue.write_buffer(&self.params, 0, camera);
         self.wait(self.gpu.queue.submit([encoder.finish()]))?;
+        if let Some(capture) = self.contact_capture.as_mut() {
+            capture.set_camera(camera)?;
+        }
         self.pixels = pixels;
         self.sample = 0;
         Ok(())
@@ -939,7 +952,7 @@ impl Run {
             pass.dispatch_workgroups(block_count, 1, 1);
         };
         let queue = &self.gpu.queue;
-        queue.write_buffer(&self.params, 124, &self.sample.to_le_bytes());
+        queue.write_buffer(&self.params, super::contact_capture::SAMPLE_ORDINAL_OFFSET, &self.sample.to_le_bytes());
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         if self.adaptive.is_some() && self.sample>=24 {encoder.clear_buffer(&self.q0,0,Some(4));}
         dispatch(&mut encoder, &self.even, &self.primary);
@@ -952,6 +965,9 @@ impl Run {
         }
         dispatch(&mut encoder, &self.even, &self.sum);
         self.wait(queue.submit([encoder.finish()]))?;
+        if let Some(capture) = &self.contact_capture {
+            capture.complete(self.sample);
+        }
         self.sample += 1;
         Ok(())
     }

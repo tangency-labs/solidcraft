@@ -13,7 +13,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Admission, AlphaConvention, CancelToken, ColourEncoding, ErrorCode, FrameInfo, ImageExecutor, ImageRequest, ImageTask, ImageWork, Integrator,
+    Admission, AlphaConvention, CancelToken, ColourEncoding, ErrorCode, ExecutionIdentity, FrameInfo, ImageExecutor, ImageRequest, ImageTask, ImageWork, Integrator,
     JobError, JobId, JobOptions, NativeMemoryPolicy, Phase, Progress, Result, TaskPoll,
 };
 use crate::{
@@ -1411,7 +1411,8 @@ impl Running {
                 super::regrade::RegradeTask::new(source, presentation, work.handle.0.cancel.clone()).and_then(TaskSlot::new).map(WorkTask::Regrade)
             } else if let Some(executor) = work.executor {
                 let request = work.request.ok_or_else(|| JobError::new(ErrorCode::Internal, "missing registered executor request"))?;
-                executor.begin_prepared(work.scene, request, options, work.handle.0.cancel.clone(), work.executor_input).map(WorkTask::Registered)
+                let identity = ExecutionIdentity { job: work.handle.id(), scene_generation: work.handle.0.scene_generation };
+                executor.begin_registered(work.scene, request, options, work.handle.0.cancel.clone(), work.executor_input, identity).map(WorkTask::Registered)
             } else {
                 // CPU textures are work-owned just like registered resources. The
                 // public/status request has already had those Arcs removed.
