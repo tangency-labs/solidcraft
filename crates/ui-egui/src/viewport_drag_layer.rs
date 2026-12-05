@@ -49,8 +49,9 @@ pub(crate) struct DragLayer {
 
 /// A whole model scene was built from the world shown now: a drag starting next draws from it.
 pub(super) fn whole_scene_built(app: &mut SolveApp) {
-    app.viewport.scene_world =
-        Some(SceneWorld { world: crate::open_meshing::shown_world(app), doc: app.session.doc.clone(), base: super::base_scene_key(app) });
+    let world = crate::open_meshing::shown_world(app);
+    let base = super::base_scene_key(app, &world);
+    app.viewport.scene_world = Some(SceneWorld { world, doc: app.session.doc.clone(), base });
 }
 
 /// Follow a component's drag: whether this frame draws it as a layer.
@@ -103,8 +104,8 @@ pub(super) fn free_for_preview(app: &SolveApp) -> bool {
 /// world's body boxes are those of the layer's world, the dragged ones moved, so no step works out
 /// a box from a mesh.
 fn next_layer(app: &SolveApp, layer: Option<DragLayer>) -> Option<DragLayer> {
-    let base = super::base_scene_key(app);
     let now = crate::open_meshing::shown_world(app);
+    let base = super::base_scene_key(app, &now);
     let valid = |w: &SceneWorld| w.base == base && Arc::ptr_eq(&w.doc, &app.session.doc) && !Arc::ptr_eq(&w.world, &now);
     // The same step of the drag (a frame without a move) draws as it did.
     let layer = match layer {
