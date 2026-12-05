@@ -1029,7 +1029,7 @@ fn shell_precise_triangle_distance(t:Triangle,o:vec3<f32>,d:vec3<f32>,origin_low
     return select(end,result,result>=0.0 && result<end);
 }
 struct ShellPoint { hi:vec3<f32>,lo:vec3<f32> }
-fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,snapped:vec3<f32>,origin_low:vec3<f32>)->ShellPoint{
+fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,snapped:vec3<f32>,origin_low:vec3<f32>,entering:bool)->ShellPoint{
     let a=t.a.xyz;
     let b=t.b.xyz;
     let c=t.c.xyz;
@@ -1041,7 +1041,11 @@ fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,s
     // rule out adjacent-facet self-intersection at F32 precision.
     let near_edge=3.2e-5*dot(face,face);
     let nearest_edge=min(sides.x,min(sides.y,sides.z));
-    if abs(nearest_edge)>near_edge {
+    // Barycentric margin does not bound the error along the incident ray.
+    // In particular a grazing first hit may lie far inside the projected
+    // triangle while the F32 hit is off along the surface. Recompute the
+    // split ray/plane entry even when the point projects well inside.
+    if !entering && abs(nearest_edge)>near_edge {
         return ShellPoint(shell_refine_origin(t,o,d,distance,snapped),vec3(0.0));
     }
     var ab:array<vec2<f32>,3>;
@@ -1318,7 +1322,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             var delta=ray.hit.xyz-p0;
             delta[k]=0.0;
             delta[k]=-dot(delta,n0)/n0[k];
-            var origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta,low);
+            var origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta,low,entering);
             // PENUMBRA_DEFERRED_GLASS_ANCHOR
             ray.o=vec4(origin.hi,ray.o.w);
             ray.transport_low=vec4(origin.lo,0.0);

@@ -78,3 +78,37 @@ guard refused these results before the rough continuation; the tolerance
 was not changed. The ordinary executor still needs a certified entry
 handoff and general ownership/optical-material admission before full
 Opus V can run with the actual contacts and lighting intact.
+
+## Grazing entry regression fixed in the wavefront shader
+
+Sample 11, fitted-film pixel 29, exposed a first-entry error before the
+rough support code ran. The old fast path used a distance from the F32
+triangle hit and a projection onto the triangle's plane whenever the
+projected point was well inside the three edges. Barycentric margin
+does not bound longitudinal ray error at a grazing angle: plane
+projection can land on the correct facet yet be off the incident ray.
+
+Entering mesh intersections now always use the existing compensated
+ray/plane refinement and store both high and low origin words. The
+existing bounds on the correction are unchanged. The ordinary exit
+shortcut and analytic primitives were not changed. The strict replay
+(`check_glass_entry_anchor.py PROBE GLASS.world32 SUPPORT.world32`)
+compares the represented ray with a separate exact intersection, and
+its 1e-8 mm regression limit is not a renderer acceptance tolerance.
+The previous shader fails and the corrected shader passes on both
+Vulkan backends and both BVH triangle orders:
+
+| Backend | Previous error (mm) | Corrected error (mm) |
+| --- | ---: | ---: |
+| RX 9070 XT | 7.8201017855e-5 | 6.0411984597e-13 |
+| llvmpipe | 8.0082923413e-5 | 6.0731078870e-12 |
+
+The corrected shaders also pass the seven-ordinal retained continuation
+set (0, 1, 3, 6, 7, 11, 12) on both backends in both packing orders.
+Per adapter/order, 145 second events and eight subsequent rough return
+events match the independent ownership, direction and energy checks;
+the stale-batch, null-return and legacy two-slot checks remain intact.
+The 294-test boundary suite passed with one skip. This is a real fix in
+the shared wavefront shader for the reproduced entry failure, not a
+claim that the scene now clears general support-contact admission or
+that the full Opus V image has rendered.
