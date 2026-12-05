@@ -8,6 +8,44 @@ pub use kernel::{Projection, MAX_CURVES};
 
 pub use kernel::{pixel_component, pixel_distance, pixel_segment_distance};
 
+/// A section-bounded forward picking ray with depths reported from the camera.
+pub struct SectionRay(kernel::SectionRay);
+impl SectionRay {
+    /// Use the same retained depth interval as the renderer.
+    pub fn new(origin: Vec3, direction: Vec3, span: [f64; 2]) -> Option<Self> {
+        kernel::SectionRay::new(vec3(origin), vec3(direction), span).map(Self)
+    }
+    /// Start a mesh-intersection query here.
+    pub fn origin(&self) -> Vec3 {
+        record_vec3(self.0.origin)
+    }
+    /// Report a surviving local hit in the original ray's coordinates.
+    pub fn depth(&self, local: f64) -> Option<f64> {
+        self.0.depth(local)
+    }
+}
+
+/// The surviving endpoints of a display segment using the renderer's shared ray interval.
+pub fn section_segment(
+    segment: [Vec3; 2],
+    span: impl FnOnce(Vec3, Vec3) -> Option<[f64; 2]>,
+) -> Option<[Vec3; 2]> {
+    kernel::section_segment(segment.map(vec3), |o, d| {
+        span(record_vec3(o), record_vec3(d))
+    })
+    .map(|s| s.map(record_vec3))
+}
+
+/// Whether the entire rational control hull is on a plane's discarded side.
+pub fn section_excludes_hull(
+    origin: Vec3,
+    normal: Vec3,
+    slack: f64,
+    controls: impl ExactSizeIterator<Item = [f64; 4]>,
+) -> bool {
+    kernel::section_excludes_hull(vec3(origin), vec3(normal), slack, controls)
+}
+
 /// Wound polygon left by sectioning one display triangle. Each plane is an
 /// origin and a normal pointing towards the side to remove.
 pub fn section_triangle(

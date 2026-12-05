@@ -19,11 +19,10 @@ impl Element {
     }
 }
 pub(super) fn visible_hit(app: &SolveApp, mesh: &Mesh, index: &solidcraft_engine::geom::MeshIndex, o: Vec3, d: Vec3) -> Option<(f64, Option<u32>)> {
-    let ([lo, hi], _) = crate::view_pick::section_ray(&app.forms_prototype.section, o, d)?;
-    let start = lo.max(0.0);
-    let (t, face) = index.face_hit(mesh, o + d * start, d)?;
-    let depth = t + start;
-    (depth <= hi).then_some((depth, face))
+    let (span, _) = crate::view_pick::section_ray(&app.forms_prototype.section, o, d)?;
+    let ray = solidcraft_kernel::services::forms_view_queries::SectionRay::new(o, d, span)?;
+    let (t, face) = index.face_hit(mesh, ray.origin(), d)?;
+    ray.depth(t).map(|depth| (depth, face))
 }
 
 pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {

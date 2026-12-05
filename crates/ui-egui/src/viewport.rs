@@ -13503,6 +13503,18 @@ fn paint_device_pivot(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
 }
 
+/// Paint visible standalone sketch points after the viewport scene in either editor.
+pub(crate) fn paint_standalone_sketch_points(app: &SolveApp, painter: &egui::Painter, proj: &Proj, section: &[SectionPlane]) {
+    for (sketch, p) in standalone_sketch_points(app) {
+        if crate::view_pick::section_keeps(section, p)
+            && let Some(sp) = proj.to_screen(p)
+        {
+            let [r, g, b, a] = standalone_point_colour(app, sketch);
+            painter.rect_filled(Rect::from_center_size(sp, vec2(4.0, 4.0)), 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
+        }
+    }
+}
+
 fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let t = Tokens::get();
     let st = crate::open_meshing::shown_world(app);
@@ -13536,12 +13548,7 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.circle_stroke(pos, 6.0, Stroke::new(2.0, t.sel_edge));
         }
     }
-    for (sketch, p) in standalone_sketch_points(app) {
-        if let Some(sp) = proj.to_screen(p) {
-            let [r, g, b, a] = standalone_point_colour(app, sketch);
-            painter.rect_filled(Rect::from_center_size(sp, vec2(4.0, 4.0)), 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
-        }
-    }
+    paint_standalone_sketch_points(app, painter, proj, &[]);
     let Some(sid) = crate::sketch_view::active_sketch(app) else { return };
     // While a dimension's value is typed, its points where that value puts them.
     let st = crate::dim_view::preview_world(app).unwrap_or(st);

@@ -411,6 +411,7 @@ pub(crate) fn resume_document(app: &mut SolveApp) {
     // GPU callbacks consume these upload slots. Another tab replaces the shared
     // renderer's batches, even though this tab's authored Form has not changed.
     app.forms_prototype.uploaded = 0;
+    app.forms_prototype.reference_key = None;
     for slot in &app.forms_prototype.overlay_slots {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(GpuScene::default());
     }
@@ -710,6 +711,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         || transform_job::active(app);
     app.forms_prototype.hover = input.hover.filter(|_| input.inside && !hover_blocked).and_then(|p| surface::nearest(app, &proj, p));
     render(app, ui, &proj);
+    crate::viewport::paint_standalone_sketch_points(app, ui.painter(), &proj, &app.forms_prototype.section);
     surface::overlay(app, ui, &proj);
     soft_selection::paint(app, ui, &proj);
     transform_feedback::paint(app, ui, &proj);
@@ -1519,11 +1521,12 @@ fn viewport_frame(app: &SolveApp, proj: &Proj, ppp: f32, key: u64) -> Frame {
     }
 }
 fn fallback_line(ui: &egui::Ui, app: &SolveApp, proj: &Proj, a: Vec3, b: Vec3, color: egui::Color32) {
-    let Some(([lo, hi], _)) = crate::view_pick::section_ray(&app.forms_prototype.section, a, b - a) else { return };
-    let (lo, hi) = (lo.max(0.0), hi.min(1.0));
-    if lo < hi
-        && let (Some(a), Some(b)) = (proj.to_screen(a + (b - a) * lo), proj.to_screen(a + (b - a) * hi))
-    {
+    let Some([a, b]) = solidcraft_kernel::services::forms_view_queries::section_segment([a, b], |o, d| {
+        crate::view_pick::section_ray(&app.forms_prototype.section, o, d).map(|(span, _)| span)
+    }) else {
+        return;
+    };
+    if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
         ui.painter().line_segment([a, b], Stroke::new(1.0, color));
     }
 }
@@ -3718,8 +3721,32 @@ mod tests {
     }
 
     #[test]
+    fn point_only_reference_appears_and_disappears_with_its_browser_eye() {
+        let mut h = crate::scenario::Harness::new();
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.point", json!({"point":[5,4]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("form.prototype.create", json!({"primitive":"box","levels":1})).unwrap();
+        for visible in [true, false, true] {
+            crate::browser::set_sketch_visible(&mut h.app, sketch, visible);
+            h.frames(2);
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            let center = proj.to_screen(Vec3::new(5.0, 4.0, 0.0)).unwrap();
+            let dot = Rect::from_center_size(center, egui::vec2(4.0, 4.0));
+            let [r, g, b, a] = crate::viewport::standalone_point_colour(&h.app, sketch);
+            let color = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+            let painted = h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == dot && r.fill == color));
+            assert_eq!(painted, visible, "the standalone point follows sketch visibility in Forms");
+        }
+    }
+
+    #[test]
     fn model_upload_is_never_shared_with_cached_overlay_batches() {
         let mut app = SolveApp::new(Default::default(), Default::default());
+        let sketch = app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        app.run("sketch.line", json!({"points":[[-12,0],[12,0]],"infer":false})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        crate::browser::set_sketch_visible(&mut app, sketch, true);
         app.session.execute("form.prototype.create", &json!({})).unwrap();
         let proj = crate::viewport::projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
         let frame = viewport_frame(&app, &proj, 1.0, 123);
@@ -3750,6 +3777,14 @@ mod tests {
         app.forms_prototype.elements.insert(Element::Face(0));
         app.forms_prototype.hover = Some(Element::Face(1));
         let highlighted = draw(&mut app);
+        let take_sketch = |frame: &Frame| frame.sketch_slot.lock().unwrap().take().unwrap();
+        let reference = take_sketch(&highlighted);
+        assert!(!reference.lines.is_empty() || !reference.overlay.is_empty());
+        resume_document(&mut app);
+        let resumed = draw(&mut app);
+        let restored = take_sketch(&resumed);
+        assert_eq!(restored.lines, reference.lines);
+        assert_eq!(restored.overlay, reference.overlay);
         let body = highlighted.slot.lock().unwrap().as_ref().unwrap().tris.clone();
         let tint = highlighted.hl_slot.lock().unwrap().as_ref().unwrap().tris.clone();
         let expected = app.session.forms_prototype.as_ref().unwrap().surface.mesh.tri_face.iter().filter(|&&face| face == 0 || face == 1).count()

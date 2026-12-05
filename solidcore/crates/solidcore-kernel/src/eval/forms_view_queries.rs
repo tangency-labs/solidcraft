@@ -485,6 +485,93 @@ pub fn distance2(point: Vec3, eye: Vec3) -> f64 {
     (point - eye).len2()
 }
 
+/// The forward part of a ray inside the section. The interval supplied by the
+/// viewport is measured from the original ray origin.
+pub struct SectionRay {
+    /// Origin to pass to the intersection query.
+    pub origin: Vec3,
+    start: f64,
+    end: f64,
+}
+impl SectionRay {
+    /// Move the origin to the first kept depth. An unrestricted ray retains its origin.
+    pub fn new(origin: Vec3, direction: Vec3, [low, high]: [f64; 2]) -> Option<Self> {
+        if low.is_nan() || high.is_nan() || !origin.is_finite() || !direction.is_finite() {
+            return None;
+        }
+        let start = low.max(0.);
+        let origin = origin + direction * start;
+        (start < high && origin.is_finite()).then_some(Self {
+            origin,
+            start,
+            end: high,
+        })
+    }
+    /// Return the depth in the original ray only for a hit within its retained part.
+    pub fn depth(&self, local: f64) -> Option<f64> {
+        let depth = self.start + local;
+        (local >= 0. && depth.is_finite() && depth <= self.end).then_some(depth)
+    }
+}
+
+/// Clip the finite segment with the renderer's ray/half-space interval. The
+/// callback receives its homogeneous line parameterization, from 0 to 1.
+pub fn section_segment(
+    [a, b]: [Vec3; 2],
+    span: impl FnOnce(Vec3, Vec3) -> Option<[f64; 2]>,
+) -> Option<[Vec3; 2]> {
+    let dir = b - a;
+    let [low, high] = span(a, dir)?;
+    if low.is_nan() || high.is_nan() {
+        return None;
+    }
+    let (low, high) = (low.max(0.), high.min(1.));
+    if low >= high {
+        return None;
+    }
+    let clipped = [
+        if low == 0. { a } else { a + dir * low },
+        if high == 1. { b } else { a + dir * high },
+    ];
+    clipped.iter().all(|p| p.is_finite()).then_some(clipped)
+}
+
+/// A positive rational hull lies wholly on the discarded side of a section
+/// plane only if every homogeneous control lies strictly beyond its tolerance.
+/// Evaluate n·(xyz - w*origin) - w*slack directly with outward intervals.
+pub fn section_excludes_hull(
+    origin: Vec3,
+    normal: Vec3,
+    slack: f64,
+    mut controls: impl ExactSizeIterator<Item = [f64; 4]>,
+) -> bool {
+    use crate::eval::ray_tensor::Interval;
+    let max = (super::form_guide_curves::MAX_DEGREE + 1).pow(2);
+    if !(1..=max).contains(&controls.len())
+        || !origin.is_finite()
+        || !normal.is_finite()
+        || !slack.is_finite()
+        || slack < 0.
+    {
+        return false;
+    }
+    controls.all(|control| {
+        if control.iter().any(|v| !v.is_finite()) || control[3] < f64::MIN_POSITIVE {
+            return false;
+        }
+        let [x, y, z, w] = control.map(Interval::point);
+        let distance = [x, y, z]
+            .into_iter()
+            .zip([origin.x, origin.y, origin.z])
+            .zip([normal.x, normal.y, normal.z])
+            .fold(Interval::ZERO, |d, ((x, o), n)| {
+                d.add(x.sub(w.scale(o)).scale(n))
+            });
+        let gap = distance.sub(w.scale(slack));
+        gap.is_finite() && gap.lo > 0.
+    })
+}
+
 /// Clip a display triangle against at most `plane_limit` planes. The retained side
 /// of each plane is the half-space opposite its normal. The boundary retains
 /// the triangle's winding order and can be drawn as a convex polygon.
@@ -520,6 +607,40 @@ pub fn section_triangle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn section_hit_depth_is_relative_to_the_original_ray() {
+        let all = SectionRay::new(Vec3::ZERO, Vec3::X, [f64::NEG_INFINITY, f64::INFINITY]).unwrap();
+        assert_eq!(all.origin, Vec3::ZERO);
+        assert_eq!(all.depth(3.), Some(3.));
+        let clip = SectionRay::new(Vec3::ZERO, Vec3::X, [5., 8.]).unwrap();
+        assert_eq!(clip.origin, Vec3::X * 5.);
+        assert_eq!(clip.depth(3.), Some(8.));
+        assert_eq!(clip.depth(4.), None);
+        assert_eq!(clip.depth(-1.), None);
+        assert!(SectionRay::new(Vec3::ZERO, Vec3::X, [-5., -2.]).is_none());
+    }
+    #[test]
+    fn section_segment_uses_the_rendered_line_and_rejects_an_empty_span() {
+        let segment = [Vec3::X * 2., Vec3::X * 10.];
+        assert_eq!(
+            section_segment(segment, |o, d| {
+                assert_eq!(o, Vec3::X * 2.);
+                assert_eq!(d, Vec3::X * 8.);
+                Some([0.25, 0.75])
+            }),
+            Some([Vec3::X * 4., Vec3::X * 8.])
+        );
+        assert!(section_segment(segment, |_, _| Some([1., 2.])).is_none());
+    }
+    #[test]
+    fn section_hull_needs_all_positive_controls_beyond_the_slack() {
+        let (o, n) = (Vec3::X * 2., Vec3::X);
+        let test = |net: &[[f64; 4]]| section_excludes_hull(o, n, 0.5, net.iter().copied());
+        assert!(test(&[[6., 0., 0., 2.], [3., 1., 0., 1.]]));
+        assert!(!test(&[[5., 0., 0., 2.], [3., 1., 0., 1.]]));
+        assert!(!test(&[[3., 1., 0., 0.]]));
+    }
 
     #[test]
     fn section_triangle_preserves_winding_through_two_cuts() {

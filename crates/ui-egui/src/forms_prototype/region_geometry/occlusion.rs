@@ -312,14 +312,12 @@ struct Source {
 }
 impl Source {
     fn visible_depth(&self, section: &[solidcraft_engine::SectionPlane], o: Vec3, d: Vec3, budget: &mut usize) -> Result<Option<f64>, String> {
-        let Some(([lo, hi], _)) = crate::view_pick::section_ray(section, o, d) else { return Ok(None) };
-        let start = lo.max(0.0);
-        Ok(self
-            .index
-            .raycast_bounded(&self.mesh, o + d * start, d, budget)
-            .map_err(str::to_owned)?
-            .map(|(depth, _)| depth + start)
-            .filter(|depth| *depth <= hi))
+        let Some(ray) = crate::view_pick::section_ray(section, o, d)
+            .and_then(|(span, _)| solidcraft_kernel::services::forms_view_queries::SectionRay::new(o, d, span))
+        else {
+            return Ok(None);
+        };
+        Ok(self.index.raycast_bounded(&self.mesh, ray.origin(), d, budget).map_err(str::to_owned)?.and_then(|(hit, _)| ray.depth(hit)))
     }
 }
 #[derive(Clone, Copy)]
@@ -875,13 +873,18 @@ impl Snapshot {
         if self.tree.is_none() {
             return Err("prepare Form occlusion on the region worker before querying it".into());
         }
-        // A positive-weight rational patch lies inside its Cartesian control hull.
-        if !controls.is_empty()
-            && self.section.iter().any(|plane| {
-                controls.iter().all(|p| p.w > 0.0 && p.project().is_some_and(|p| !crate::view_pick::section_keeps(std::slice::from_ref(plane), p)))
-            })
-        {
-            return Ok(true);
+        if !self.section.is_empty() && !controls.is_empty() && controls.len() <= MAX_CONTROLS {
+            for plane in &self.section {
+                charge(budget, controls.len())?;
+                if solidcraft_kernel::services::forms_view_queries::section_excludes_hull(
+                    plane.origin,
+                    plane.normal,
+                    crate::view_pick::SECTION_EPS,
+                    controls.iter().map(|p| [p.x, p.y, p.z, p.w]),
+                ) {
+                    return Ok(true);
+                }
+            }
         }
         let Some(hull) = self.hull(controls, budget)? else {
             #[cfg(test)]
