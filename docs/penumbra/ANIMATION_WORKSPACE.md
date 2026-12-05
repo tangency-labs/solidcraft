@@ -39,6 +39,26 @@ they are not production authoring, playback or export inputs.
 
 The initial Opus output preset is one minute at 24 fps and 3840 × 2160, or 1,440 frames. One active camera may change its parameters and target across shots and editorial cuts; camera selection need not be generalized yet. Compare the opening, optical bench, rotating assembly, car-follow and closing sequence with the existing [storyboard evidence in the development umbrella](https://github.com/tangency-labs/solidcraft/pull/26356). FSR, frame interpolation and dynamics are outside this first slice.
 
+### Existing SolidCraft UI to reuse
+
+The [current workspace switcher](https://github.com/tangency-labs/solidcraft/pull/19539)
+intentionally lists only Design, Drawing and Render. Animation already
+has a reserved view kind and localized tab label, but the
+[document activation rule](https://github.com/tangency-labs/solidcraft/blob/2843834139ff0fe15dbdba687759b1db3b54a454/crates/ui-egui/src/documents.rs#L1369)
+does not enable it. Do not restore an inert workspace row. Activate it
+when a real native timeline is wired.
+
+Use the existing
+[`ws_animate` icon](https://github.com/tangency-labs/solidcraft/blob/2843834139ff0fe15dbdba687759b1db3b54a454/crates/look/icons/design/svg/workspace/ws_animate.svg)
+rather than redrawing it. Reuse shared playback transport and timeline
+patterns from the
+[Motion Study dialog](https://github.com/tangency-labs/solidcraft/blob/2843834139ff0fe15dbdba687759b1db3b54a454/crates/ui-egui/src/dialogs_motion.rs#L954),
+and the native named Exploded View controls and export commands.
+The older
+[exploded-step mockup/implementation draft](https://github.com/tangency-labs/solidcraft/pull/3840)
+is closed without merging; its timeline and gizmo are not a landed
+Animation Workspace design.
+
 ## Reuse and integration boundary
 
 - Keep the CAD viewport's animation export as it is. The current [motion exporter](https://github.com/tangency-labs/solidcraft/blob/main/crates/engine/src/cmd/motion_animation.rs) already evaluates an exploded view, a joint or a motion study on a copy, with camera evaluation and GIF/APNG/PNG sequence output. Share its non-mutating pose and camera logic; do not make Penumbra use its display-pixel output or inherit its sequence limits. The existing schema's 1,000-frame bound cannot deliver the 1,440-frame target.
