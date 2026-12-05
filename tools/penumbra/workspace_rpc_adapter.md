@@ -18,3 +18,13 @@ is still a real job; track it until terminal and cancel it by the returned
 triple, passing that response through the live scheduler to retain the
 slot. Final export requires exact captured generation, job and retained
 master and cannot implicitly export the currently selected stale result.
+
+Transient setup only: the native request has no serialized saved job in
+`settings`, because that method owns its own quality and cannot be mixed
+with top-level quality overrides. UI adapters for persisted jobs must use
+the saved-shot form separately. Preflight and start must echo intended
+output width and height, SPP/depth when explicitly chosen, supersampling,
+denoise and raw retention. The native status elides default supersampling
+1; an omitted value never satisfies a request for 2. A mismatch before
+submission refuses to start; a mismatch after submission exposes its
+exact job for cancellation rather than discarding it.

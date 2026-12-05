@@ -77,3 +77,15 @@ not velocity-continuous: the estimated velocity-vector jump is about
 vehicle physics; the current motion is a scripted benchmark rather than
 a suspension/contact solver. The audit is read-only and does not change
 route geometry or the shared chassis pose.
+
+`opus_vehicle_join_reference.py` tests an isolated correction. A compact
+cubic translation on each adjacent 50 ms ground segment matches the
+one-sided airborne chassis velocity while leaving both join positions and
+every airborne point unchanged. In a finer second-order derivative probe
+(0.2 microsecond step), the uncorrected residual is about 158.54 mm/s;
+the earlier 189.25 mm/s was a coarser one-sided estimate. The isolated
+correction reduces the fine-step residual below 0.001 mm/s in both layouts;
+its exact translation bound is below 1.18 mm. That residual is a numerical
+local check, not a claim about a physically integrated chassis. The
+correction is not exported: applying it to the benchmark requires checking
+wheel/road contact, effective suspension load and the adopted camera track.

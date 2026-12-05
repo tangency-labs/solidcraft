@@ -1,7 +1,7 @@
 """Instrument a private plain native-shader source copy; no write to renderer.
 
 Guards enumerated edges, including the 16-entry finite studio light table.
-Optical volumes/planes, HDR/texture/aging LUTs, queue append/auxiliary
+Optical volumes/planes, HDR/texture/aging LUTs, host indirect and auxiliary
 lanes, optional guide/probe shaders and shader variants outside the
 assembled source remain unqualified. Never emits a global zero receipt.
 """
@@ -18,6 +18,8 @@ def instrument(source, lane):
                          (r"studio\.lights",5),(r"proxy",3),(r"triangles",7)]:
         if len(re.findall(r"\b"+family+r"\s*\[",source))!=count:
             raise ValueError("unrecognized native bounds index family")
+    if len(re.findall(r"\boutgoing\.size\b", source)) != 4:
+        raise ValueError("unrecognized outgoing queue counter use")
     if not re.search(r"\blights\s*:\s*array<Light,\s*16>", source) or not re.search(
         r"\bproxy\s*:\s*array<f32,\s*16>", source
     ):
@@ -87,6 +89,10 @@ def instrument(source, lane):
          '''    if ray.state.z==0u {return;}
     if !native_bounds_check(NATIVE_BOUNDS_SHADOW_TRI, native_bounds_mesh_id(ray.state.y,arrayLength(&triangles),GLASS_SIDE_BASE)) {return;}
     // Only opaque shade schedules a shadow ray.''', 1),
+        ('let q=atomicAdd(&outgoing.size,1u);',
+         'let q=native_bounds_reserve_outgoing();', 4),
+        ('if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}',
+         'if q!=NATIVE_BOUNDS_QUEUE_REFUSED {outgoing.ids[q]=i;} else {ray.state.w|=2u;}', 4),
         ('        count--; let node=nodes[stack[count]];',
          '''        count--;
         let node_slot=stack[count];

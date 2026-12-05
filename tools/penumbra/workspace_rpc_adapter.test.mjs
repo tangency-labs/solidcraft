@@ -2,9 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {WorkspaceRpc} from './workspace_rpc_adapter.mjs';
-const snap=JSON.parse(readFileSync(new URL('./workspace_rpc_snapshot.json',import.meta.url)));
+const raw=JSON.parse(readFileSync(new URL('./workspace_rpc_snapshot.json',import.meta.url)));
+const snap=structuredClone(raw);
+// The real Preview capture retained a master for the benchmark. The Quick
+// response simulation changes only this knob, because Quick opts out.
+for (const row of [snap.preflight,snap.status]) row.options.linear_exr=false;
 const intent={mode:'preview',generation:snap.preflight.scene_generation,
-  settings:{width:640,height:460,camera:{target:[0,0,0]}},samples:8,maxDepth:4};
+  settings:{width:640,height:460,camera:{target:[0,0,0]}},samples:48,maxDepth:4};
 
 test('Quick requires native Preview and sends identical non-replacing preflight/start requests', async()=>{
   const calls=[];
@@ -41,7 +45,7 @@ test('race across preflight/start keeps exact submitted stale job for cancel/sta
 
 test('simulated Final request retains raw master and exports only exact completed Final',async()=>{
   // Override Preview metadata explicitly: no claim that this capture was Final.
-  const final=structuredClone(snap.status);
+  const final=structuredClone(raw.status);
   final.resolved.profile.mode='final';
   const calls=[];
   const w=new WorkspaceRpc((name,p)=>{calls.push([name,p]); return final;});
@@ -67,9 +71,37 @@ test('never permits omitted or malformed JobId to select or cancel the live queu
 });
 
 test('rejects malformed or wrong-color retained EXR metadata',async()=>{
-  const final=structuredClone(snap.status);
+  const final=structuredClone(raw.status);
   final.resolved.profile.mode='final';
   final.linear_master.encoding='srgb';
   const w=new WorkspaceRpc(()=>final);
   await assert.rejects(w.exportFinal({job:final.job,mode:'final',generation:1},'x.exr'),/matching retained/);
+});
+
+test('native quality options cannot silently drop supersampling or retain a smaller image', async()=>{
+  const seen=[];
+  const final=structuredClone(raw.status);
+  final.resolved.profile.mode='final';
+  const w=new WorkspaceRpc((name,p)=>{seen.push([name,p]);return final;});
+  await assert.rejects(w.start({...intent,mode:'final',supersampling:2}),/changed requested quality/);
+  assert.deepEqual(seen.map(([n])=>n),['render.preflight']);
+  assert.equal(seen[0][1].supersampling,2);
+  final.options.supersampling=2;
+  final.resolved.width--;
+  await assert.rejects(w.start({...intent,mode:'final',supersampling:2}),/changed requested quality/);
+  final.resolved.width++;
+  assert.equal((await w.start({...intent,mode:'final',supersampling:2})).stale,false);
+  await assert.rejects(w.start({...intent,mode:'final',supersampling:3}),/must be 1 or 2/);
+});
+
+test('quality drift after positive preflight preserves the accepted job for cancellation',async()=>{
+  const final=structuredClone(raw.status);
+  final.resolved.profile.mode='final';
+  final.options.supersampling=2;
+  const w=new WorkspaceRpc(name=>name==='render.preflight' ? final :
+    {...final,options:{...final.options,supersampling:1}});
+  const a=await w.start({...intent,mode:'final',supersampling:2});
+  assert.equal(a.stale,true);
+  assert.deepEqual(a.start.job,final.job);
+  await assert.rejects(w.start({...intent,settings:{...intent.settings,job:{method:'gpu_path'}}}),/no saved job/);
 });

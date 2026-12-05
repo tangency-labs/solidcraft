@@ -23,6 +23,29 @@ const NATIVE_BOUNDS_LIGHT_INDEX:u32 = 512u;
 const NATIVE_BOUNDS_SHADE_TRI:u32 = 1024u;
 const NATIVE_BOUNDS_SHADOW_TRI:u32 = 2048u;
 
+const NATIVE_BOUNDS_QUEUE_APPEND:u32 = 4096u;
+const NATIVE_BOUNDS_QUEUE_REFUSED:u32 = 0xffffffffu;
+fn native_bounds_append_eligible(index:u32, capacity:u32) -> bool {
+    return index<capacity;
+}
+
+// Reserve before indexing. A refused reservation does not mutate size;
+// in particular UINT_MAX cannot wrap to an apparently empty queue.
+fn native_bounds_reserve_outgoing() -> u32 {
+    let capacity=arrayLength(&outgoing.ids);
+    atomicOr(&bounds_audit.seen,NATIVE_BOUNDS_QUEUE_APPEND);
+    loop {
+        let current=atomicLoad(&outgoing.size);
+        if !native_bounds_append_eligible(current,capacity) {
+            atomicOr(&bounds_audit.faults,NATIVE_BOUNDS_QUEUE_APPEND);
+            return NATIVE_BOUNDS_QUEUE_REFUSED;
+        }
+        let outcome=atomicCompareExchangeWeak(&outgoing.size,current,current+1u);
+        if outcome.exchanged {return current;}
+    }
+    return NATIVE_BOUNDS_QUEUE_REFUSED;
+}
+
 // The upper ID range is reserved for tagged non-triangle hits. It cannot
 // be used as a triangle address even if a future allocation grew that far.
 fn native_bounds_mesh_id(id:u32, physical_count:u32, tagged_base:u32)->bool {

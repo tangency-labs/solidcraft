@@ -217,3 +217,38 @@ the primary ray. A native automatic glass-exit trial improved eight matched
 prior-face events but left the strict tile rejected. The result supports
 continuation ownership as the next engineering gate; it does not change
 Opus V delivery status.
+
+### Follow-up: ownership, qualification, and secondary workstreams
+
+- **Continuation:** CPU receipts now reconstruct the global first events
+  from an explicitly trusted inventory and bind scene/camera/sample,
+  source facet group, branch, direction and medium. Stale and forged claims
+  fail closed. Radeon side queries matched all 92 replayed hits with the
+  broad same-plane skip disabled, and refused 292 mismatched source fields.
+  This is capture-qualified evidence; ordinary production does not yet mint
+  those receipts for all bounces.
+- **Native receipts:** queue scopes now protect all four outgoing append
+  sites in private instrumentation. Software Vulkan gave five unique slots
+  under 16 contending invocations and kept the declared count at five with
+  sticky overflow. No host indirect scheduling or production queue change.
+- **Finite curved lighting:** independent finite Lambertian source and
+  absorbing sphere lens reference checks two Snell interfaces, Beer chord,
+  focus, landing and power closure. Scalar independent quadrature agrees
+  within 2.31e-4 of intercepted power for the first through-path. Internal
+  branches are separate; the real rotor and native caustics are still open.
+- **Workspace:** tested RPC adapter rejects a silently changed output size,
+  supersampling, explicit sample/depth or retained raw output. If start
+  has already accepted an incompatible job, its exact identity is preserved
+  so it can be canceled. No live desktop integration change.
+- **Opus V vehicle:** a compact, isolated ramp correction reduced the
+  measured speed-vector jump (refined estimate about 159 mm/s) to under
+  0.001 mm/s at both joins with at most 1.18 mm translation. Ballistic motion
+  and join positions were unchanged. It is not promoted before wheel
+  contact, suspension and revised framing are qualified.
+
+This review passed 135 boundary tests, 25 Workspace tests, six curved-light
+tests and two jump-join benchmarks. In one scoped Radeon build, combined
+exact source receipts and the already certified fronts cleared 53 of the
+54 earlier tile refusals, leaving one changed-path case refused. This
+verifies the captured decision path, not general receipt construction or
+production release readiness.

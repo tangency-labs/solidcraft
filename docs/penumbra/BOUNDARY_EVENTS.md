@@ -1062,3 +1062,33 @@ refused 55 records (up from 54), including a newly exposed different case.
 It must not be promoted or used to export a frame. The next step is a
 production-grade carried source certificate and conservative candidate
 refinement, not just a more accurate position or a looser comparison.
+
+### Source ownership inside the native traversal
+
+A private Radeon side query checked all 92 events from the 19 independently
+replayed histories against the same uploaded triangle inventory. It bound
+the host-proven source receipt to the native scene epoch, previous facet,
+owner, medium and direction side. In this variant it disabled the broader
+same-plane suppression for the query; only the declared source facet was
+excluded. All 92 first faces matched the independent exact reference
+(69 F32 ULP worst distance discrepancy, 0.000278 mm maximum absolute error).
+For the 73 successors each stale epoch, wrong facet, wrong medium and
+opposite direction-side control refused: 292 native negative checks.
+Original tape, per-pixel audit and raw geometry were unchanged; the
+ordinary strict run still failed closed. This establishes that verified
+source ownership can narrow the exclusion on these captures. It does not
+make a reported GPU hit authoritative, prove interval completeness or
+qualify the whole production region.
+
+In a second guarded native diagnostic, the verified captured receipts were
+allowed to continue into ordinary shading. The nineteen history paths were
+matched by actual scene, previous facet, medium and incident direction;
+eighteen completed without their original refusal and the remaining path
+did not match the recorded anchor/direction at its unresolved event. The
+separate 35 exactly certified front decisions were then combined with the
+history replay in one build. The same 64-sample diagnostic tile went from
+54 refusals to **one** without introducing a new failure. All unaffected
+pixel audit records remained identical. The last event stays refused rather
+than using a receipt for a different ray. This is a captured proof with
+host-supplied reference anchors, not permission to move on to a production
+8K render or an image export.

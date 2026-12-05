@@ -23,6 +23,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let probe = concat!(
         include_str!("qualify_native_bounds.wgsl"),
         r#"
+struct Queue { size: atomic<u32>, ids: array<u32> };
+@group(0) @binding(5) var<storage, read_write> outgoing: Queue;
 @compute @workgroup_size(16)
 fn probe(@builtin(global_invocation_id) id:vec3<u32>){
     let x=id.x;
@@ -52,6 +54,8 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>){
         _=native_bounds_check(NATIVE_BOUNDS_SHADE_TRI,correct);
     }
     if x==11u {_=native_bounds_check(NATIVE_BOUNDS_SHADOW_TRI,native_bounds_mesh_id(43u,43u,0xfffffe00u));}
+    let slot=native_bounds_reserve_outgoing();
+    if slot!=NATIVE_BOUNDS_QUEUE_REFUSED {outgoing.ids[slot]=x+1u;}
 }
 "#
     );
@@ -92,19 +96,24 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>){
         contents: &host,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     });
+    let queue = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: &[0; 24],
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    });
     let capture = d.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: 16,
+        size: 40,
         mapped_at_creation: false,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
     });
     let group = d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &pipeline.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry {
-            binding: 12,
-            resource: output.as_entire_binding(),
-        }],
+        entries: &[
+            wgpu::BindGroupEntry { binding: 5, resource: queue.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 12, resource: output.as_entire_binding() },
+        ],
     });
     let mut enc = d.create_command_encoder(&Default::default());
     {
@@ -114,6 +123,7 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>){
         p.dispatch_workgroups(1, 1, 1);
     }
     enc.copy_buffer_to_buffer(&output, 0, &capture, 0, 16);
+    enc.copy_buffer_to_buffer(&queue, 0, &capture, 16, 24);
     let submission = q.submit([enc.finish()]);
     let slice = capture.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -130,9 +140,15 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>){
         .chunks_exact(4)
         .map(|p| u32::from_le_bytes(p.try_into().unwrap()))
         .collect::<Vec<_>>();
-    assert_eq!(ledger, [419, 4095, 2684, 0]);
+    assert_eq!(&ledger[..4], &[419, 8191, 6780, 0]);
+    assert_eq!(ledger[4],5);
+    let mut tickets=ledger[5..].to_vec();
+    tickets.sort_unstable();
+    assert!(tickets.iter().all(|i| (1..=16).contains(i)));
+    tickets.dedup();
+    assert_eq!(tickets.len(),5);
     println!(
-        "Actual live-source WGSL validated. Software Vulkan: 12 guarded domains seen, 7 injected faults sticky, 8 light-count and 7 mesh-ID cases agreed."
+        "Actual live-source WGSL validated. Software Vulkan: 13 domains seen, 8 sticky fault classes, 5 unique queue reservations for 16 contenders; 8 light-count and 7 mesh-ID cases agreed."
     );
     Ok(())
 }

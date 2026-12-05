@@ -22,6 +22,12 @@
       },
       "warnings": [],
       "width": 640
+    },
+    "options": {
+      "denoise": false,
+      "linear_exr": true,
+      "max_depth": 4,
+      "samples": 48
     }
   },
   "status": {
@@ -86,6 +92,12 @@
       "running": 0,
       "shot": null,
       "waiting": 0
+    },
+    "options": {
+      "denoise": false,
+      "linear_exr": true,
+      "max_depth": 4,
+      "samples": 48
     }
   }
 }
