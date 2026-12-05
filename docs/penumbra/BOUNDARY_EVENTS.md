@@ -425,3 +425,12 @@ without supplying a saved intersection point. Loading its generated words
 into the private native control selected the same opaque and dielectric
 events again. This test passes words through the current live path but
 does not yet use the residual to drive live ambiguity handling.
+
+A follow-up private tessellation test on the curved cut produced two
+individually closed, oppositely facing mesh boundaries. The CAD contact
+faces were close in binary64, but independent conversion to the retained
+binary32 layout produced **no identically keyed shared contact triangles**
+among the preliminary pairs. That does not measure a physical gap;
+the faces can have different diagonals and coverage. It explicitly rules
+out treating the independently tessellated pair as one welded event
+without shared topology or an independent common-footprint certificate.
