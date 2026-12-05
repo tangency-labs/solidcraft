@@ -503,6 +503,28 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     if let Some(refusal) = solidcraft_engine::batch_preflight::check(steps, app.session.param_check, &["view.pick"]) {
         return ok(refusal.reply(steps.len(), rollback));
     }
+    batch_steps(app, &q, defer_edit_runs())
+}
+
+/// Whether a batch's runs of `timeline.edit` steps evaluate the design once
+/// (`Session::set_defer_edit_refreshes`); `SOLIDCRAFT_BATCH_DEFER_EDITS=0` turns it off.
+fn defer_edit_runs() -> bool {
+    std::env::var("SOLIDCRAFT_BATCH_DEFER_EDITS").map_or(true, |v| v.trim() != "0")
+}
+
+/// Whether step `i` is a `timeline.edit` the next step of which is one too: it leaves the design
+/// for the last edit of its run to evaluate.
+fn defers_to_next_edit(steps: &[Value], i: usize) -> bool {
+    let edit = |i: usize| steps.get(i).is_some_and(|step| is_command(command(step), "timeline.edit"));
+    edit(i) && edit(i + 1)
+}
+
+/// The steps of [`batch`], checked. With `defer`, each run of edits evaluates the design once; a
+/// run that fails puts the design back to its checkpoint and runs the batch again step by step,
+/// so its reply names the step that failed as it did before.
+fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
+    let steps = &q.commands;
+    let rollback = q.rollback;
     let profile = q.profile;
     let timed = profile || q.timings;
     let mut rows = Vec::new();
@@ -510,6 +532,8 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     let checkpoint = if rollback { app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
     let failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
     let mut results = Vec::with_capacity(steps.len());
+    // Whether the step before left the design for the next edit to evaluate.
+    let mut after_deferred = false;
     // With `coalesce_parameters`, each run of plain parameter edits rebuilds once (#5822); a run
     // whose combined edit is refused goes step by step, so a refused edit is named by its step.
     let coalesce = q.coalesce_parameters;
@@ -532,15 +556,29 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
         };
         for i in singles {
             let Some(step) = steps.get(i) else { continue };
+            // Only where a failure can be undone: the run is run again step by step then.
+            let deferring = defer && checkpoint.is_some() && defers_to_next_edit(steps, i);
+            let in_run = deferring || after_deferred;
+            after_deferred = deferring;
+            app.session.set_defer_edit_refreshes(deferring);
             let (r, took) = timing::time(profile, || match command(step) {
                 Some(id) => execute(app, id, step_params(step)),
                 None => Err("missing `command`".to_string()),
             });
+            app.session.set_defer_edit_refreshes(false);
             if timed {
                 rows.push(took.to_json(i, command(step).unwrap_or_default()));
             }
             match r {
                 Ok(v) => results.push(v),
+                Err(_) if in_run && checkpoint.is_some_and(|id| app.run("edit.restore_checkpoint", json!({"checkpoint": id})).is_ok()) => {
+                    // Back at the checkpoint (`forget` alone drops it without restoring): run
+                    // again step by step from there, under a checkpoint of its own.
+                    if let Some(id) = checkpoint {
+                        let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
+                    }
+                    return batch_steps(app, q, false);
+                }
                 Err(e) => {
                     let restored = checkpoint.is_some_and(|id| app.run("edit.restore_checkpoint", json!({"checkpoint": id})).is_ok());
                     let failed = json!({"index": i, "command": command(step), "error": e});
@@ -1814,6 +1852,16 @@ fn ui_drag(app: &mut SolveApp, q: params::Drag) -> Outcome {
     app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     app.synthetic.push(egui::Event::PointerMoved(a));
     app.synthetic.push(egui::Event::PointerButton { pos: a, button, pressed: true, modifiers });
+    // `chord`: a second button held down with the first for the whole drag (CATIA's middle
+    // plus a side button, which turns the view). `chord_tap`: the same button pressed and
+    // let go at once, which changes gear to zoom while the first button stays down.
+    let chord = q.chord_tap.or(q.chord).map(params::Button::egui);
+    if let Some(side) = chord {
+        app.synthetic.push(egui::Event::PointerButton { pos: a, button: side, pressed: true, modifiers });
+        if q.chord_tap.is_some() {
+            app.synthetic.push(egui::Event::PointerButton { pos: a, button: side, pressed: false, modifiers });
+        }
+    }
     // `hold`: frames to keep the button down before moving (press-and-hold).
     for _ in 0..q.hold.clamp(0.0, 600.0) as usize {
         app.synthetic.push(egui::Event::PointerMoved(a));
@@ -1837,6 +1885,10 @@ fn ui_drag(app: &mut SolveApp, q: params::Drag) -> Outcome {
     // `hold_end`: frames to keep the button down at the end (to look at a drag's snap).
     for _ in 0..q.hold_end.clamp(0.0, 600.0) as usize {
         app.synthetic.push(egui::Event::PointerMoved(z));
+    }
+    // A held side button is let go before the first one, as a hand would.
+    if let Some(side) = chord.filter(|_| q.chord_tap.is_none()) {
+        app.synthetic.push(egui::Event::PointerButton { pos: z, button: side, pressed: false, modifiers });
     }
     app.synthetic.push(egui::Event::PointerButton { pos: z, button, pressed: false, modifiers });
     ok(Value::Null)
@@ -2050,7 +2102,7 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
     if app.ready_to_quit() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
-    ok(json!({"quitting": app.quit_requested, "asking": app.docs.closing.is_some()}))
+    ok(json!({"quitting": app.quit_requested, "asking": app.docs.closing.is_some() || app.docs.closing_busy.is_some()}))
 }
 
 /// `ui.camera`: the viewport's orbit camera (`target`, `yaw`, `pitch`, `roll` in radians,
@@ -4850,6 +4902,46 @@ pub(crate) mod tests {
         assert!(v["result"].get("failed").is_none(), "{v}");
         assert!(frames <= 2, "a batch of 80 steps took {frames} frames");
         assert_eq!(inspect(&mut h)["sketches"].as_array().map(Vec::len), Some(40));
+    }
+
+    /// A batch's run of `timeline.edit` steps evaluates the design once, at its last edit, and
+    /// leaves it as the same edits one by one do; a run with a failing edit is run again step by
+    /// step after the rollback, so the reply still names the edit that failed.
+    #[test]
+    fn a_batch_run_of_edits_evaluates_the_design_once() {
+        let mut h = crate::scenario::Harness::new();
+        let v = batch(
+            &mut h,
+            json!({"commands": [
+                {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "A"}},
+                {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B"}},
+            ]}),
+        );
+        assert!(v["result"].get("failed").is_none(), "{v}");
+        let ids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
+        let [a, b] = ids[..] else { panic!("two boxes: {ids:?}") };
+        let edits = |ha: &str, hb: &str| {
+            json!({"commands": [
+                {"command": "timeline.edit", "params": {"feature": a, "set": {"height": ha}}},
+                {"command": "timeline.edit", "params": {"feature": b, "set": {"height": hb}}},
+            ]})
+        };
+        let v = batch(&mut h, edits("20", "30"));
+        assert!(v["result"].get("failed").is_none(), "{v}");
+        let results = v["result"]["results"].as_array().cloned().unwrap_or_default();
+        assert_eq!(results.len(), 2, "{v}");
+        assert_eq!(results[0]["recomputed"], 0, "the first edit leaves the design to the second: {v}");
+        assert_eq!(results[1]["recomputed"], 2, "the second evaluates both boxes at once: {v}");
+        let volume = |h: &mut crate::scenario::Harness| {
+            h.call("engine.execute", json!({"command": "inspect.measure", "params": {}}))["result"]["total"]["volume_mm3"].as_f64()
+        };
+        assert!(volume(&mut h).is_some_and(|v| (v - 5000.0).abs() < 1e-6), "{:?}", volume(&mut h));
+        // A box of no height fails: the step that sent it is named, and the design is back.
+        let v = batch(&mut h, edits("25", "0"));
+        assert_eq!(v["result"]["failed"]["index"], 1, "{v}");
+        assert_eq!(v["result"]["rolled_back"], true, "{v}");
+        assert!(volume(&mut h).is_some_and(|v| (v - 5000.0).abs() < 1e-6), "rolled back: {:?}", volume(&mut h));
+        assert!(!h.app.session.defers_edit_refresh());
     }
 
     /// `SOLIDCRAFT_AGENT_BACKGROUND_CHECKS` is off unless set to a yes.
