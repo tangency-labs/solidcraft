@@ -690,3 +690,28 @@ slot, or a mutated reciprocal record. The lookup consumes, rather than
 manufactures, a geometric witness. It still needs an exact witness from
 live traversal and a separately qualified conductor closure before
 native contact shading or tile qualification.
+
+The opt-in bonded packer also writes the reciprocal slot plus one to
+the reserved fourth component of the third corner normal. The value is
+an exactly representable positive binary32 integer; zero retains its
+ordinary unbound meaning. This uses the existing 144-byte stride and
+does not change ordinary rendering or the corner-normal vector.
+A WGSL probe read the full native geometry buffer, checked both actual
+stored IDs, exact opposite vertices, material role and declared medium.
+For each capture order, Radeon and software Vulkan agreed on 436
+authorized reads and 2,180 refusals. The probe tests the ABI; it does not
+synthesize the exact geometric witness that production traversal needs.
+
+### Smooth dielectric-to-conductor reference
+
+The independent `conductor_in_glass.py` closure requires absolute
+complex index `n+i*k` per evaluated wavelength. It accounts for Beer
+loss on the preceding glass chord and divides the remaining energy
+between reflection in the same medium and absorption in the conductor.
+It neither transmits a ray through the conductor nor identifies an
+unknown alloy. Five tests include 3,072 randomized per-polarization
+checks against a separate real Fresnel formula and power conservation.
+Two synthetic conductors with equal air F0 give different reflectance
+in glass, so matching an air F0 alone cannot qualify this interface.
+Roughness, multilayer coatings and the actual Opus material data remain
+separate integration gates.

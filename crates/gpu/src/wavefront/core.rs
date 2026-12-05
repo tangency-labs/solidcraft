@@ -170,7 +170,19 @@ pub(super) fn pack_bonded_layout(
             ior_bits: t.optics_or_coat[3].to_bits(),
         })
     }), pairs)?;
-    Ok((pack_triangles(n,triangles)?,tree,records))
+    // Word index 31 is the unused fourth
+    // normal-corner component in the nine-vec4 native triangle ABI.
+    // Store a positive exact f32 integer, not a subnormal bitcast; zero
+    // remains the no-mate sentinel. Normal rendering never sets it.
+    if n > 16_777_216 {
+        return Err("bonded triangle slots exceed exact binary32 indices".into());
+    }
+    let mut geometry = pack_triangles(n, triangles)?;
+    for [slot, mate, _, _] in &records {
+        let start = *slot as usize * TRIANGLE_BYTES as usize + 31 * 4;
+        geometry[start..start + 4].copy_from_slice(&(*mate as f32 + 1.0).to_le_bytes());
+    }
+    Ok((geometry, tree, records))
 }
 
 fn pack(mut triangles: Vec<Triangle>) -> Result<(Vec<u8>, Vec<u8>)> {
