@@ -4483,6 +4483,7 @@ fn a_closed_loft_cut_along_its_sections_joints_thickens_as_the_uncut_one() {
 /// The offset statuses as the operations' errors: walls that touch, a wall that folds (with
 /// the largest that works), a vertex moved past an edge's other end; others as the kernel's.
 #[test]
+#[allow(deprecated)] // a status not typed yet stays one
 fn the_offset_refusals_are_typed() {
     use solidcore::error::offset::OffsetFailure;
     use solidcore::error::Failure;
