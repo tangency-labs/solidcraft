@@ -20,6 +20,7 @@ use std::io::Cursor;
 
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
+use solidcraft_doc::file_kind::FileKind;
 use solidcraft_io::{DesignContainerReader, Format};
 
 use super::CommandSpec;
@@ -469,10 +470,16 @@ fn new_doc(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("file.new", NEW_TAB_NEEDS_TABS));
     }
     let name = str_(p, "name").unwrap_or("Untitled");
-    s.replace_design(Session::new(Document::new(name)));
+    // Read before anything changes, so a bad kind leaves the open design as it is.
+    let kind_id = str_(p, "kind");
+    let kind = kind_id.map(|id| super::file_kind::parse_kind("file.new", id)).transpose()?.flatten();
+    let mut doc = Document::new(name);
+    doc.kind = kind;
+    s.replace_design(Session::new(doc));
     // A name given here is the user's own, so Save As keeps it (#4907); "Untitled" is none.
     s.user_named = !name.trim().is_empty() && name.trim() != DEFAULT_NAME;
-    let reply = NewDesignResult { name: name.to_string(), document_id: None, param_warnings: Vec::new() };
+    let kind = kind_id.map(|_| kind.map_or("hybrid", |kind| kind.id()).to_string());
+    let reply = NewDesignResult { name: name.to_string(), document_id: None, kind, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| bad("file.new", e.to_string()))
 }
 
@@ -2701,16 +2708,17 @@ fn default_name_for(name: &str, path: &str) -> Option<String> {
 /// a borrowed one — taken from the file it was saved as before (#1710), from a sample, or from
 /// a file that stored another design's name — follows a Save As to the new file's name, so
 /// after Save As the open design *is* the new file (#4907). A plain Save to the same file
-/// never renames.
-fn saved_name(name: &str, old_path: Option<&str>, path: &str, user_named: bool) -> Option<String> {
+/// never renames. The kind's tag in the file's name is not part of the design's name: a part
+/// saved as `bracket_prt.sc` is named "bracket" (#22732).
+fn saved_name(kind: Option<FileKind>, name: &str, old_path: Option<&str>, path: &str, user_named: bool) -> Option<String> {
     if let Some(stem) = default_name_for(name, path) {
-        return Some(stem);
+        return Some(super::file_kind::name_in_stem(kind, &stem));
     }
     if user_named {
         return None;
     }
     let stem = |p: &str| std::path::Path::new(p).file_stem().map(|x| x.to_string_lossy().trim().to_string()).filter(|x| !x.is_empty());
-    let new = stem(path)?;
+    let new = super::file_kind::name_in_stem(kind, &stem(path)?);
     (old_path != Some(path) && name.trim() != new).then_some(new)
 }
 
@@ -2832,7 +2840,7 @@ fn write(
     }
     // Saving an unnamed or borrowed-named design to a new file names it after that file
     // (not an undoable edit); a name the user chose is kept (#4907).
-    let renamed = saved_name(&s.doc.name, s.path.as_deref(), path, s.user_named).map(|stem| (s.doc.name.clone(), stem));
+    let renamed = saved_name(s.doc.kind, &s.doc.name, s.path.as_deref(), path, s.user_named).map(|stem| (s.doc.name.clone(), stem));
     if let Some((from, to)) = &renamed {
         rename_design(s, from, to);
     }
@@ -3534,7 +3542,7 @@ impl Session {
         if self.path.as_deref() != Some(old_path) || old_path == new_path {
             return;
         }
-        if let Some(stem) = saved_name(&self.doc.name, Some(old_path), new_path, self.user_named) {
+        if let Some(stem) = saved_name(self.doc.kind, &self.doc.name, Some(old_path), new_path, self.user_named) {
             let from = self.doc.name.clone();
             rename_design(self, &from, &stem);
         }

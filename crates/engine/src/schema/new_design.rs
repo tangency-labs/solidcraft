@@ -24,6 +24,11 @@ pub struct NewDesignParams {
     /// design tabs has them: the command line and headless servers refuse it. Default: false.
     #[serde(default)]
     pub new_tab: Option<bool>,
+    /// What the design is: `part`, `assembly` or `hybrid` (#22732). A part holds no components;
+    /// an assembly makes no bodies of its own; a hybrid design holds anything. Save As offers the
+    /// name with the kind's tag (`bracket_prt`). Default: hybrid.
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 /// What `file.new` returns.
@@ -34,6 +39,9 @@ pub struct NewDesignResult {
     /// With `new_tab`: the new design's id, as `document.list` and `document.revision` give it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_id: Option<String>,
+    /// With `kind`: the kind the design is, `part`, `assembly` or `hybrid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

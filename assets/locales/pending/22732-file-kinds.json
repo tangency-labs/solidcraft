@@ -1,0 +1,29 @@
+{
+  "en": {
+    "cmd.document.kind": "Design Kind"
+  },
+  "ar": {
+    "cmd.document.kind": "نوع التصميم"
+  },
+  "de": {
+    "cmd.document.kind": "Konstruktionsart"
+  },
+  "he": {
+    "cmd.document.kind": "סוג התכנון"
+  },
+  "ja": {
+    "cmd.document.kind": "設計の種類"
+  },
+  "ko": {
+    "cmd.document.kind": "디자인 종류"
+  },
+  "nl": {
+    "cmd.document.kind": "Ontwerpsoort"
+  },
+  "vi": {
+    "cmd.document.kind": "Loại thiết kế"
+  },
+  "zh": {
+    "cmd.document.kind": "设计类型"
+  }
+}

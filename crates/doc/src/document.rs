@@ -6434,6 +6434,11 @@ pub struct Document {
     /// (`format/pending/certify-geometry.rs`); written only when on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub certify_geometry: bool,
+    /// What the design is: a part or an assembly, which then holds only what its kind may hold
+    /// ([`crate::file_kind`], #22732). None: a hybrid design, which holds anything, as every design
+    /// saved before kinds (`format/pending/file-kinds.rs`); written only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::file_kind::FileKind>,
     /// Design properties (project, author…) and other tools' data, kept as they are (#1015).
     #[serde(default, skip_serializing_if = "crate::Metadata::is_empty")]
     pub metadata: crate::Metadata,
@@ -6926,6 +6931,7 @@ impl Document {
             name: name.into(),
             units: default_units(),
             certify_geometry: false,
+            kind: None,
             metadata: Default::default(),
             params: Vec::new(),
             text_params: Vec::new(),
