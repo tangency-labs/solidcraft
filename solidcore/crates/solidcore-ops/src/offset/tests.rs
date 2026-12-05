@@ -7176,6 +7176,61 @@ mod drafts {
         assert!(rel(volume(&ledge), want) < 1e-9, "{}", volume(&ledge));
     }
 
+    /// #18252 (stress corpus S3289's pins on a block): a 4 x 3 x 2 block, two pins r 0.145,
+    /// 0.29 high, standing on its top at (1.76, -0.155) and (1.76, 0.155), 0.02 apart, each
+    /// reaching x = 1.905, inside the rim at 2. The +X side (and then all four sides) drafted
+    /// 3 degrees about z = 0, leaning in, comes in to x = 2 - 2 t = 1.8951844 at the top
+    /// (t = tan 3 degrees), under both pins: each pin's foot now runs past the rim, and the
+    /// part past it is the pin's underside, a new face facing down. The pins stand wholly
+    /// above z = 2, so each adds pi 0.145^2 0.29 = 0.0191549 to the drafted block: the +X
+    /// side alone 4 3 2 - 3 t 2^2 / 2 = 24 - 6 t, all four 24 - 7 t 2^2 + 4 t^2 2^3 / 3 =
+    /// 22.5618790. Counts [faces, edges, vertices] = [12, 26, 16] either way: the block's 6,
+    /// each pin's wall, top and underside; the 12 edges of the block, the drafted top edge in
+    /// 5 (three pieces of rim, two chords under the pins), each pin's foot in 3 (the arc on
+    /// the top, two arcs on its underside either side of its seam), its seam and its top
+    /// circle; the block's 8 corners and the 4 points where the feet cross the rim. One pin
+    /// built before; with two, each pin's underside was dropped beside the other pin's wall
+    /// and the local operation's body was no manifold solid.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+    fn a_blocks_sides_drafted_in_under_two_pins_on_its_rim_build_to_their_closed_forms() {
+        all_fixes();
+        let pin = PI * 0.145 * 0.145 * 0.29;
+        let t = TAN_THREE;
+        let one_side = 24.0 - 6.0 * t + 2.0 * pin;
+        assert!((one_side - 23.723_863_475_916).abs() < 1e-11, "{one_side}");
+        let four = 24.0 - 28.0 * t + 32.0 / 3.0 * t * t + 2.0 * pin;
+        assert!((four - 22.600_189_135_202).abs() < 1e-11, "{four}");
+        for (all, want) in [(false, one_side), (true, four)] {
+            let mut b = make_box([-2.0, -1.5, 0.0], [4.0, 3.0, 2.0]).unwrap();
+            for y in [-0.155, 0.155] {
+                let pin = make_cylinder([1.76, y, 2.0], 0.145, 0.29).unwrap();
+                b = crate::boolean::boolean(b, pin, crate::BooleanOp::Union)
+                    .unwrap()
+                    .unwrap();
+            }
+            let o = order(&b);
+            let faces = if all {
+                vec![
+                    side(&b, &o, 0, -2.0),
+                    side(&b, &o, 0, 2.0),
+                    side(&b, &o, 1, -1.5),
+                    side(&b, &o, 1, 1.5),
+                ]
+            } else {
+                vec![side(&b, &o, 0, 2.0)]
+            };
+            draft(&b, &o, &faces, [0.0; 3], Z, Z, THREE)
+                .unwrap_or_else(|e| panic!("all {all}: {e}"));
+            assert!(b.is_manifold_solid().unwrap(), "all {all}");
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "all {all}: {got} vs {want}");
+            assert_eq!(b.counts().unwrap(), [12, 26, 16], "all {all}");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "all {all}: {}", report.text);
+        }
+    }
+
     /// A finite radial removal leaves an overhang above the fixed top plane and
     /// removes a shallow blind hole wholly outside the new conical wall.
     #[test]
