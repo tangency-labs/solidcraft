@@ -2958,6 +2958,84 @@ mod tests {
         assert!(out.files.iter().all(|f| f.kind != "design"));
     }
 
+    /// The model box keeps the person's last choice: ticked on one report, the next starts ticked,
+    /// across restarts too (it is a stored preference); unticked, the next starts unticked. An
+    /// agent's report never starts ticked on it.
+    #[test]
+    fn the_model_box_starts_as_the_person_left_it_on_their_last_report() {
+        let ctx = crate::fonts::test_context();
+        let (mut app, _, _, _) = ticket_app(true, None);
+        app.home.open = false;
+        app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let ticked = |app: &mut SolveApp, tick: Option<bool>| {
+            let mut draft = draft_for(app, None, None);
+            let mut t = ticket::new_ticket(app, &draft, None);
+            let started = t.ticks.design;
+            if let Some(tick) = tick {
+                t.ticks.design = tick;
+                draft.ticket = Some(Box::new(t));
+                app.issue_report.draft = Some(draft);
+                ctx.run_ui(Default::default(), |ui| show(app, ui.ctx())).drop_without_applying_deltas();
+                app.issue_report.draft = None;
+            }
+            started
+        };
+        assert!(!ticked(&mut app, Some(true)), "unticked until the person first ticks it");
+        assert!(app.preferences.report_include_design, "kept as a preference");
+        assert!(ticked(&mut app, Some(false)), "the next report starts ticked");
+        assert!(!ticked(&mut app, None), "unticked again, the next starts unticked");
+
+        app.preferences.report_include_design = true;
+        let mut draft = draft_for(&app, None, None);
+        draft.agent = Some(tickets::agent::Ask {
+            id: "a1".into(),
+            ticks: payload::Ticks { design: true, ..Default::default() },
+            kind: payload::Kind::Bug,
+            app: "solidcraft".into(),
+        });
+        // Test change: the owner's call (2026-12-05) is that an agent's report follows the person's
+        // saved choice too, so the agent's draft now starts with the box as they left it.
+        assert!(ticket::new_ticket(&mut app, &draft, None).ticks.design, "as the person left it");
+        app.preferences.report_include_design = false;
+        assert!(!ticket::new_ticket(&mut app, &draft, None).ticks.design, "never on the agent's word alone");
+    }
+
+    /// An agent's report sends the design only on the person's saved choice (the model box left
+    /// ticked), recorded as theirs; an agent may still leave it out, and without the saved choice
+    /// nothing of the design goes.
+    #[test]
+    fn an_agents_report_sends_the_design_only_on_the_persons_saved_choice() {
+        let ctx = crate::fonts::test_context();
+        let sent_design = |requests: &Requests| {
+            let requests = requests.lock().unwrap();
+            let draft = requests.iter().find(|r| r.url.ends_with("/api/drafts")).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(draft.body.as_deref().unwrap()).unwrap();
+            let consented = body["consent"]["kinds"].as_array().unwrap().contains(&json!("design"));
+            let uploaded = requests.iter().any(|r| r.body.as_ref().is_some_and(|b| String::from_utf8_lossy(b).contains("\"kind\":\"design\"")));
+            (consented, uploaded, body["consent"]["confirmed_by"].as_str().map(str::to_string))
+        };
+        for (saved, design, expected) in [
+            (true, None, (true, true, Some("saved_choice".to_string()))),
+            (true, Some(false), (false, false, None)),
+            (false, None, (false, false, None)),
+        ] {
+            let (mut app, _, requests, _) = ticket_app(true, None);
+            app.home.open = false;
+            app.preferences.report_include_design = saved;
+            app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+            frames_until(&mut app, &ctx, |_| true);
+            let mut params = json!({"title": "Fillet refuses 2 mm"});
+            if let Some(design) = design {
+                params["design"] = json!(design);
+            }
+            let id = app.run("diagnostics.report_issue", params).unwrap()["report"].as_str().unwrap().to_string();
+            frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none() && a.tickets.outcome.is_some());
+            frames_until(&mut app, &ctx, |_| true);
+            assert_eq!(agent_status(&mut app, &id)["status"], "opened", "saved {saved}, design {design:?}");
+            assert_eq!(sent_design(&requests), expected, "saved {saved}, design {design:?}");
+        }
+    }
+
     /// A failed importer reads a separate file; the report must never suggest the unrelated
     /// design that happens to be open. Keep the filename and explicit importer, but never
     /// expose option values or full local paths in recent steps (#18760).
