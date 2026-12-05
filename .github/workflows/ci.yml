@@ -932,7 +932,9 @@ jobs:
     # after them. nextest hands tests to its threads as they free up, the slowest first (priority
     # in .config/nextest.toml), so they start at once and no core idles at the end.
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-32vcpu-ubuntu-2404' }}
-    timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
+    # A merge-queue batch runs the full suite here: about 45 minutes, p95 about 54 (Dec 2026). The
+    # limit is p95 x 1.5 rounded up, so a slow but healthy run is never cut off at the end and rerun.
+    timeout-minutes: ${{ vars.CI_RUNNER && 180 || 90 }}
     env:
       # Pictures (snapshots, screenshots, ui.render, the viewport's offscreen tests) are drawn on
       # the GPU. The runner has none: Mesa's lavapipe (software Vulkan) draws them, and a test that
@@ -2010,6 +2012,11 @@ jobs:
       - name: Clippy
         if: matrix.check == 'fmt and clippy'
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # The crate layers of layers.toml, the kernel's upward references against
+      # scripts/ci/layer-violations.tsv (which may only shrink), and the facade holding no code.
+      - name: Layers
+        if: matrix.check == 'fmt and clippy'
+        run: cargo xtask layers
       # Panic-prone calls the deny lints don't see, compared with scripts/ci/panic-sites.tsv, which
       # may only shrink. The checker reads <base>:scripts/ci/panic-sites.tsv from the repository root, so it
       # gets a commit whose tree is the base's solidcore/ (none before solidcore/ existed: the
@@ -2088,7 +2095,7 @@ jobs:
       # The packaging check SolidCore's release workflow runs before publishing (no secrets).
       - name: Publish dry run
         if: matrix.check == 'publish dry run'
-        run: cargo publish -p solidcore-kernel -p solidcore --locked --dry-run
+        run: cargo publish -p solidcore-kernel -p solidcore-sweep -p solidcore-blend -p solidcore-offset -p solidcore --locked --dry-run
 
   # SolidCore's tests, split so a merge group does not wait 35 minutes on one job: one build (a
   # nextest archive of the workspace's tests, goldens profile), six shards that each run a sixth of

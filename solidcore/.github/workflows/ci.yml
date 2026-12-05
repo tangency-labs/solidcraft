@@ -73,6 +73,10 @@ jobs:
         with:
           workspaces: ". -> bin"
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The crate layers of layers.toml, the kernel's upward references against
+      # scripts/ci/layer-violations.tsv (which may only shrink), and the facade holding no code.
+      - name: Layers
+        run: cargo xtask layers
       # Panic-prone calls the deny lints don't see (integer / and %, Vec::remove, ...; #2490):
       # one more clippy pass over the library crates with type-resolved lints (dependencies
       # are already checked above), compared with scripts/ci/panic-sites.tsv, which may only shrink.
@@ -252,7 +256,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> bin"
-      - run: cargo publish -p solidcore-kernel -p solidcore --locked --dry-run
+      - run: cargo publish -p solidcore-kernel -p solidcore-sweep -p solidcore-blend -p solidcore-offset -p solidcore --locked --dry-run
 
   deny:
     needs: changes

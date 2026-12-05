@@ -126,8 +126,10 @@ fn a_tube_to_flange_round_beside_a_crossing_pipe_is_the_same_with_the_tangent_ch
 
 /// A 1.5 mm round on the vertical edge of a shallow (about 176°) outline corner where a pocket's
 /// wall starts, so the edge ends on the pocket's floor, runs up to that floor. Without the pocket
-/// it builds; with it SMLib's corner fails ("Fillet Corner Error: Unable to Make Topology",
-/// status 1001) ([T-103](https://tickets.solidcraft.io/t/103), #17600).
+/// it builds. With it the tangent chain takes the pocket wall's edge above the floor too, and the
+/// two rounds meet at the floor in a step, which the kernel does not build yet: it is refused in
+/// words (it failed with "Fillet Corner Error: Unable to Make Topology", status 1001)
+/// ([T-103](https://tickets.solidcraft.io/t/103), #17600).
 #[test]
 fn a_round_on_an_outline_edge_ending_at_a_pocket_floor_builds() {
     let mut s = outline_with_pocket();
@@ -361,4 +363,90 @@ fn bottom_notch_edges_fillet_at_matching_radius_between_outline_fillets() {
     run(&mut s, "solid.fillet", json!({"body": "Block", "edges": [[0.0, 8.0, 0.0], [16.0, 8.0, 0.0]], "radius": 1}));
     let after = volume(&mut s);
     assert!(after < before, "expected fillet material removal: {after} < {before}");
+}
+
+/// #26082: cutting a target with a tab whose rounded rod tongue carries an exact-round cylinder
+/// support rotated 90° from the recogniser's x-axis must certify on boolean re-import (`12` faces,
+/// closed) and match its `solid.mirror` image's volume.
+#[test]
+fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
+    let build_and_cut = |use_mirror: bool| -> (f64, u64, bool) {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 4.6, "width": 6.4, "height": 3.0, "corner": [16.5, 5.55, 0.0], "body_name": "Tab"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 1.7, "width": 0.85, "height": 1.7, "corner": [17.95, 4.7, 0.9], "operation": "join", "targets": ["Tab"]}),
+        );
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({
+                "edges": [[19.65, 5.125, 2.6], [17.95, 5.125, 2.6], [17.95, 5.125, 0.9], [19.65, 5.125, 0.9]],
+                "radius": "0.85 mm",
+                "body": "Tab",
+            }),
+        );
+        run(&mut s, "solid.fillet", json!({"edges": [[18.8, 4.7, 2.6]], "radius": "0.85 mm", "body": "Tab"}));
+        let tool_name = if use_mirror {
+            let mirrored = run(&mut s, "solid.mirror", json!({"bodies": ["Tab"], "plane": "XZ", "operation": "new_body"}));
+            mirrored["created_bodies"][0].as_str().unwrap().to_owned()
+        } else {
+            "Tab".to_owned()
+        };
+        run(&mut s, "solid.cylinder", json!({"radius": 14.0, "height": 4.0, "body_name": "Disc"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ear"}));
+        run(
+            &mut s,
+            "sketch.line",
+            json!({
+                "points": [
+                    [8.018636363540313, 11.476126126411692],
+                    [16.5, 5.55],
+                    [21.1, 5.55],
+                    [21.1, -5.55],
+                    [16.5, -5.55],
+                    [8.018636363540313, -11.476126126411692],
+                ],
+                "closed": true,
+            }),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Ear", "profiles": [0], "operation": "join", "targets": ["Disc"], "distance": "4 mm"}));
+        run(&mut s, "solid.combine", json!({"target": "Disc", "tools": [tool_name], "operation": "cut", "keep_tools": true}));
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Disc"]}));
+        let body = &m["bodies"][0];
+        (body["volume_mm3"].as_f64().unwrap(), body["faces"].as_u64().unwrap(), body["closed"].as_bool().unwrap())
+    };
+
+    solidcraft_kernel::rigor::following_designs(|| {
+        let (vol, faces, closed) = build_and_cut(false);
+        let (mir_vol, mir_faces, mir_closed) = build_and_cut(true);
+        assert!(closed, "cut result must be closed");
+        assert!(mir_closed, "mirrored cut result must be closed");
+        assert_eq!(faces, 12, "cut result face count");
+        assert_eq!(mir_faces, 9, "mirrored cut result face count");
+        assert!((vol - 2858.306).abs() < 1e-2, "expected ~2858.306 mm³, got {vol}");
+        assert!((vol - mir_vol).abs() < 1e-4, "original volume {vol} must match mirrored volume {mir_vol}");
+    });
+}
+
+/// #26081: a revolved stepped shaft whose outer circular shoulder edge is rounded with a radius
+/// (`0.6 mm`) that exceeds the narrow planar annulus (`0.59975 mm`) left by an inner concave
+/// round (`1.8 mm`) rolls cleanly onto the concave torus instead of failing with a corner
+/// geometry error.
+#[test]
+fn revolved_shaft_shoulder_round_rolls_over_narrow_annulus_onto_torus() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 2.095], [0, 2.095], [0, 4.49475], [-6, 4.49475], [-6, 0]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "x", "angle": "360 deg", "name": "Rev", "body_name": "Shaft"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0.0, 2.095, 0.0]], "radius": 1.8, "name": "F1", "turn": "mitre"}));
+    let before = valid_volume(&mut s, "Shaft");
+    run(&mut s, "solid.fillet", json!({"edges": [[0.0, 4.49475, 0.0]], "radius": 0.6, "name": "F2", "turn": "mitre"}));
+    let after = valid_volume(&mut s, "Shaft");
+    assert!(after < before, "expected material removal: {after} < {before}");
+    // Analytic Pappus volume for r_small=2.095, h_small=10, r_big=4.49475, h_big=6, r1=1.8, r2=0.6.
+    assert!((after - 527.490_965_506_658).abs() < 1e-6, "volume {after}");
 }

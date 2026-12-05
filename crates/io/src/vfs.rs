@@ -263,6 +263,9 @@ pub struct PathScope {
     /// Whether hidden files and folders inside `roots` are out of reach too, as they always are
     /// inside design folders ([`PathScope::without_hidden`]).
     roots_skip_hidden: bool,
+    /// Whether a bridged MCP server without explicit `--allow-path` folders may follow the app's
+    /// open design (and inherit its folder) rather than refusing designs outside `roots` (#26031).
+    follow_open_design: bool,
 }
 
 /// A folder named for a [`PathScope`] that could not be used, and why (#16662).
@@ -512,6 +515,18 @@ impl PathScope {
     pub fn without_hidden(mut self) -> PathScope {
         self.roots_skip_hidden = true;
         self
+    }
+
+    /// Whether a bridged server using this scope may follow whichever design is open in the app
+    /// (true only when the caller passed no explicit `--allow-path` folders, #26031).
+    pub fn with_follow_open_design(mut self, allow: bool) -> PathScope {
+        self.follow_open_design = allow;
+        self
+    }
+
+    /// Whether a bridged server using this scope may follow whichever design is open in the app.
+    pub fn follows_open_design(&self) -> bool {
+        self.follow_open_design
     }
 
     /// The folders named for this scope that were left out, with the reason.
@@ -1848,7 +1863,7 @@ mod tests {
         let expected = ((roots.capacity() + design_roots.capacity()) * std::mem::size_of::<std::path::PathBuf>()
             + roots[0].capacity()
             + design_roots[0].capacity()) as u64;
-        let scope = super::PathScope { roots, design_roots, rejected: Vec::new(), roots_skip_hidden: false };
+        let scope = super::PathScope { roots, design_roots, rejected: Vec::new(), roots_skip_hidden: false, follow_open_design: false };
         let before = scope.clone();
         assert_eq!(scope.retained_heap_bytes().unwrap(), expected);
         assert_eq!(scope, before);

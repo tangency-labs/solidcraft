@@ -346,8 +346,16 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
         None => {
             // SMLib numbers the moved body's faces afresh: each face's source and paint follow it
             // by the history (a face whose origin is not known keeps no source; with no history
-            // the paint stays as it was).
-            let placed = transformed(body, &m)?;
+            // the paint stays as it was). A mirror image of planes and splines is the record
+            // reflected, numbered again in canonical order: no SMLib body, and no trim curve of
+            // any face made again (which took minutes for a sheet of a few thousand faces).
+            let placed = match crate::placement::reflected(body.kernel_record(), &m) {
+                Some(part) => {
+                    let history = crate::history::of_part(&part, &[(body.face_count(), body.edge_count())]);
+                    Body::from_record(part.brep)?.with_history(history, &[body])?
+                }
+                None => transformed(body, &m)?,
+            };
             let origin: Vec<Option<usize>> = (0..placed.face_count()).map(|f| moved_from(placed.history(), f)).collect();
             let sources = sources.map(|s| std::sync::Arc::new(origin.iter().map(|o| o.and_then(|j| s.get(j).cloned().flatten())).collect()));
             let paint = body.paint().cloned().map(|mut p| {
@@ -440,7 +448,14 @@ pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) 
     let tool = half_box(body, plane, positive)?.with_face_sources(None);
     // A body whose box lies wholly on one side needs no boolean: all of it, or none, is kept.
     if let Some(on_kept_side) = wholly_on_one_side(body, plane, positive)? {
-        return Ok((on_kept_side.then(|| body.clone()), tool));
+        if !on_kept_side {
+            return Ok((None, tool));
+        }
+        // Its history is the intersection's, over the body and the box: every face and edge the body's own, kept,
+        // and none of the box's (its own history describes the step that built it, not this one).
+        let mut kept = <crate::history::History as crate::history::BodyHistory>::identity(body);
+        kept.operands = 2;
+        return Ok((Some(body.clone().with_history(kept, &[body, &tool])?), tool));
     }
     // Through the router, so a second kernel in the build makes the cut too (solidcore's own
     // boolean otherwise, as before).

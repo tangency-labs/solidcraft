@@ -108,8 +108,8 @@ fn a_lost_profile_is_an_error_not_another_pick() {
 
 /// A disc with two equal round holes and a thin layer over the whole face outline of a sketch on
 /// its top face. At `a = 2` the holes sit at (-2, 0) and (2, 0); at `a = 0`, at (0, -2) and (0, 2):
-/// each hole is as near to either old place, so the refreshed outline cannot be matched to the old
-/// one and the sketch keeps its last outline, whatever else refreshes do.
+/// each hole is as near to either old place, so without persistent edge names the refreshed
+/// outline cannot be matched to the old one and the sketch keeps its last outline.
 fn skinned_disc(a: &str) -> Session {
     let mut s = Session::default();
     let script = json!([
@@ -125,11 +125,20 @@ fn skinned_disc(a: &str) -> Session {
     s
 }
 
-/// The disc with its holes moved so the sketch's face outline is ambiguous: its link is lost.
+/// The disc with its holes moved so an unnamed face outline is geometrically ambiguous: its link
+/// is lost. (With persistent `curve_edges`, the two distinct cut features `F2` and `F3` track
+/// cleanly across the move, #25219; clearing `curve_edges` models a link without unique edge names
+/// where geometric symmetry makes the refresh genuinely ambiguous.)
 fn lost_link() -> Session {
     let mut s = skinned_disc("2");
     let skin = s.doc.find_feature("Skin").unwrap().id;
     assert!(s.model.result(skin).is_some_and(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.result(skin));
+    let on_top = s.doc.find_feature("OnTop").unwrap().id;
+    if let Some(solidcraft_doc::FeatureKind::Sketch { sketch, .. }) = s.doc_mut().feature_mut(on_top).map(|f| &mut f.kind) {
+        for link in &mut sketch.links {
+            link.curve_edges.clear();
+        }
+    }
     run(&mut s, "parameters.change", json!({"name": "a", "expression": "0"}));
     assert!(retained(&s, "OnTop"), "the sketch keeps its last outline");
     s

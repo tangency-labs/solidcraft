@@ -1379,7 +1379,7 @@ impl core::fmt::Display for SurfaceFailure {
 impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a surface routine that fails with `failure`.
     #[must_use]
-    pub(crate) fn surface(operation: &'static str, failure: SurfaceFailure) -> Self {
+    pub fn surface(operation: &'static str, failure: SurfaceFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
 

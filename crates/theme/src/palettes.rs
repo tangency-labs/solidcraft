@@ -178,6 +178,7 @@ impl Tokens {
             hover_edge: Color32::from_rgb(0, 0, 0),
             hover_edge_halo: Color32::from_rgb(203, 203, 203),
             hover_edge_lit: Color32::from_rgb(255, 128, 0),
+            hover_feature_edge: Color32::from_rgb(0, 168, 84),
             hover_face_lift: 40,
             sel_profile: Color32::from_rgb(26, 84, 167),
             sel_profile_edge: Color32::from_rgb(47, 109, 198),
@@ -193,6 +194,9 @@ impl Tokens {
             axis_x: Color32::from_rgb(220, 60, 60),
             axis_y: Color32::from_rgb(60, 170, 60),
             axis_z: Color32::from_rgb(60, 100, 230),
+            principal_axis_1: Color32::from_rgb(190, 50, 190),
+            principal_axis_2: Color32::from_rgb(0, 150, 150),
+            principal_axis_3: Color32::from_rgb(220, 140, 0),
             construction_plane: Color32::from_rgba_unmultiplied_const(249, 184, 134, 70),
             construction_geom: icon_primary(strokes::CONSTRUCTION_PRIMARY[0]),
             body: Color32::from_rgb(176, 186, 198),
@@ -295,6 +299,7 @@ impl Tokens {
             sketch_lost: Color32::from_rgb(200, 60, 90),
             sketch_construction: Color32::from_rgb(230, 130, 40),
             sketch_centerline: Color32::from_rgb(200, 110, 60),
+            sketch_group: Color32::from_rgb(0, 80, 95),
             bend_up: Color32::from_rgb(30, 140, 50),
             bend_down: Color32::from_rgb(200, 90, 20),
             // The sheet colours of #4894 (22 and 30 Oct) and the drawing UI design's paper presets
@@ -463,6 +468,9 @@ impl Tokens {
         t.hover = Color32::from_rgb(54, 61, 74);
         t.hover_edge_halo = Color32::from_rgb(203, 203, 203);
         t.origin_point = Color32::from_rgb(214, 215, 218);
+        t.principal_axis_1 = Color32::from_rgb(220, 90, 220);
+        t.principal_axis_2 = Color32::from_rgb(120, 235, 225);
+        t.principal_axis_3 = Color32::from_rgb(245, 180, 60);
         t.joint_axis = Color32::from_rgb(110, 240, 250);
         t.viewport_top = Color32::from_rgb(46, 52, 64);
         t.viewport_bottom = Color32::from_rgb(46, 52, 64);
@@ -476,6 +484,7 @@ impl Tokens {
         t.sketch_halo = Color32::from_rgb(28, 32, 40);
         t.sketch_point = Color32::from_rgb(232, 234, 238);
         t.sketch_locked = Color32::from_rgb(96, 204, 116);
+        t.sketch_group = Color32::from_rgb(0, 210, 255);
         // Sketch dimensions: Light's plum, lightened for the dark view (#7861).
         t.dimension = Color32::from_rgb(224, 176, 224);
         t.dimension_driven = Color32::from_rgb(176, 104, 144);

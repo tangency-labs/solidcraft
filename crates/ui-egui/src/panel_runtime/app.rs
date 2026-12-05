@@ -1933,7 +1933,7 @@ impl AppPanelRuntime {
                     .find(|declared| declared.id == *panel)
                     .ok_or_else(|| error(Rule::MissingTarget, "workspace places an undeclared panel"))?;
                 let instance = self.plugins.ensure_registered(&mut self.runtime, &workspace.plugin.id, declared)?;
-                placed.push((crate::plugin_workspaces::zone(*dock), instance));
+                placed.push((crate::plugin_workspaces::zone(*dock), instance, declared.initially_visible));
             }
         }
         if registered {
@@ -1957,14 +1957,15 @@ impl AppPanelRuntime {
         }
         layout.sections.retain(|section| !section.tabs.is_empty());
         layout.columns.retain(|column| layout.sections.iter().any(|section| section.column.as_ref() == Some(&column.id)));
-        for (zone, instance) in placed {
+        for (zone, instance, shown) in placed {
             let kind = PanelKind::new(&instance.0)?;
             let spec = registry.get(&kind)?;
             let size = spec.default_size;
             let section = SectionId::new(&instance.0)?;
             let location = SectionLocation::Dock { zone };
             let dock_key = format!("{}.{zone:?}", workspace.spec.id);
-            let column = zone.side().then(|| ColumnId(crate::plugin_workspaces::identity(&workspace.plugin.id, &dock_key)));
+            // A panel declared hidden is remembered at its place, closed, until the plugin shows it.
+            let column = (shown && zone.side()).then(|| ColumnId(crate::plugin_workspaces::identity(&workspace.plugin.id, &dock_key)));
             if let Some(column) = &column
                 && !layout.columns.iter().any(|existing| existing.id == *column)
             {
@@ -1979,7 +1980,7 @@ impl AppPanelRuntime {
             layout.instances.push(PanelInstance {
                 id: instance.clone(),
                 kind,
-                requested_open: true,
+                requested_open: shown,
                 memory: PlacementMemory {
                     section: section.clone(),
                     location: location.clone(),
@@ -1995,6 +1996,9 @@ impl AppPanelRuntime {
                     extent_priority: 0,
                 },
             });
+            if !shown {
+                continue;
+            }
             layout.sections.push(Section {
                 id: section,
                 location,

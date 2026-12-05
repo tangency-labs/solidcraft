@@ -47,6 +47,7 @@ pub use enabled::*;
 /// returns and `?` included. The kernel is borrowed only while the scope opens, so the
 /// block goes on using `$k` mutably. Expands to nothing without the `profile` feature.
 #[cfg(feature = "profile")]
+#[macro_export]
 macro_rules! profile_scope {
     ($k:expr, $name:expr) => {
         let _profile_scope = $crate::profile::Profiler::scope(&$k.profiler, $name);
@@ -55,6 +56,7 @@ macro_rules! profile_scope {
 
 /// Opens a profiler scope (expands to nothing: the `profile` feature is off).
 #[cfg(not(feature = "profile"))]
+#[macro_export]
 macro_rules! profile_scope {
     ($k:expr, $name:expr) => {};
 }
@@ -62,6 +64,7 @@ macro_rules! profile_scope {
 /// Adds `$n` to the profiler counter `$counter` (a [`Counter`] variant name) of the kernel
 /// `$k`. Expands to nothing without the `profile` feature.
 #[cfg(feature = "profile")]
+#[macro_export]
 macro_rules! profile_count {
     ($k:expr, $counter:ident, $n:expr) => {
         $crate::profile::Profiler::count(&$k.profiler, $crate::profile::Counter::$counter, $n)
@@ -70,12 +73,13 @@ macro_rules! profile_count {
 
 /// Adds to a profiler counter (expands to nothing: the `profile` feature is off).
 #[cfg(not(feature = "profile"))]
+#[macro_export]
 macro_rules! profile_count {
     ($k:expr, $counter:ident, $n:expr) => {};
 }
 
-pub(crate) use profile_count;
-pub(crate) use profile_scope;
+pub use crate::profile_count;
+pub use crate::profile_scope;
 
 #[cfg(feature = "profile")]
 mod enabled {

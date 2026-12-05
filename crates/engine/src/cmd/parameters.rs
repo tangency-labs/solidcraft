@@ -12,9 +12,10 @@ use crate::params::{bad, bool_, str_};
 use crate::schema::parameters::{
     AddedValue, Completion, CompletionKind, DrivenFeature, EvalKind, ExprCompleteParams, ExprCompletions, ExprEvaluateParams, ExprEvaluated,
     ExprEvaluatedBody, FailedFeature, ParamAddParams, ParamAdded, ParamChangeParams, ParamChanged, ParamChangedBody, ParamChangedOne,
-    ParamCommentParams, ParamCommented, ParamDeleted, ParamExportParams, ParamExportResult, ParamFavoriteParams, ParamFavorited, ParamGraphParams,
-    ParamGraphResult, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved, ParamNameParams,
-    ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterRow, ParameterUser, SwitchedFeature,
+    ParamCommentParams, ParamCommented, ParamDeleted, ParamDrivenNamed, ParamExportParams, ParamExportResult, ParamFavoriteParams, ParamFavorited,
+    ParamGraphParams, ParamGraphResult, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
+    ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterRow,
+    ParameterUser, SwitchedFeature,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -23,6 +24,7 @@ const ADD_CONTRACT: TypedContract<ParamAddParams> = TypedContract::new();
 const RENAME_CONTRACT: TypedContract<ParamRenameParams> = TypedContract::new();
 const NAME_CONTRACT: TypedContract<ParamNameParams> = TypedContract::new();
 const COMMENT_CONTRACT: TypedContract<ParamCommentParams> = TypedContract::new();
+const NAME_DRIVEN_CONTRACT: TypedContract<ParamNameDrivenParams> = TypedContract::new();
 const FAVORITE_CONTRACT: TypedContract<ParamFavoriteParams> = TypedContract::new();
 const MOVE_CONTRACT: TypedContract<ParamMoveParams> = TypedContract::new();
 const CHANGE_CONTRACT: TypedContract<ParamChangeParams> = TypedContract::new();
@@ -92,6 +94,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&COMMENT_CONTRACT)
         .output(output_schema_for::<ParamCommented>)
         .params("name, comment"),
+    CommandSpec::new("parameters.name_driven", "Name Driven Dimension", crate::checked!("parameters.name_driven", name_driven))
+        .icon("dimension")
+        .contract(&NAME_DRIVEN_CONTRACT)
+        .output(output_schema_for::<ParamDrivenNamed>)
+        .params("sketch: the sketch feature's id, constraint: a driven dimension's id that has no name, name: the parameter name to give it. The dimension then shows in Parameters, read-only, and other dimensions of its sketch can use it; use parameters.rename to change a name later"),
     CommandSpec::new("parameters.users", "Parameter Users", crate::checked!("parameters.users", users))
         .icon("graph")
         .noundo()
@@ -340,6 +347,9 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let (unit, comment) = (str_(p, "unit"), str_(p, "comment"));
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
+    if e.is_some() {
+        super::sketch_group::refuse_held_parameters(&s.doc, &[name.as_str()], cmd)?;
+    }
     match &e {
         Some(e) => s.doc_mut().change_param(&name, e, unit, comment)?,
         None => {
@@ -355,6 +365,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().set_favorite(&name, f)?;
     }
     let switched = switch_by_rules(s, &before);
+    s.doc.check_edit_limits()?;
     if let Some(expr) = e.as_deref()
         && let Some(flipped) = normalize_negative_dimension(s, &name, expr)
     {
@@ -575,10 +586,13 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
         }
         list.push((name.trim().to_string(), e));
     }
+    let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
+    super::sketch_group::refuse_held_parameters(&s.doc, &names, cmd)?;
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
     s.doc_mut().change_params_atomic(&list)?;
     let switched = switch_by_rules(s, &before);
+    s.doc.check_edit_limits()?;
     for (name, expr) in &list {
         normalize_negative_dimension(s, name, expr);
         keep_dimension_start(s, name);
@@ -711,6 +725,24 @@ fn comment(s: &mut Session, p: &Value) -> Result<Value> {
     let c = str_(p, "comment").ok_or_else(|| bad(cmd, "`comment` must be text"))?;
     s.doc_mut().set_param_comment(&name, c)?;
     reply(cmd, ParamCommented { name, comment: c.to_string(), param_warnings: Vec::new() })
+}
+
+fn name_driven(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.name_driven";
+    let sketch = p.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`sketch` must be a sketch feature id"))?;
+    let constraint =
+        str_(p, "constraint").filter(|c| !c.is_empty()).ok_or_else(|| bad(cmd, "`constraint` must be a driven dimension id"))?.to_string();
+    let name = param_name(cmd, p)?.to_string();
+    let named = super::sketch_store::read(&s.doc, sketch)?
+        .driven_dimensions()
+        .into_iter()
+        .find(|(id, ..)| *id == constraint)
+        .map(|(_, existing, ..)| existing.to_string());
+    if let Some(existing) = named {
+        return Err(bad(cmd, format!("`{constraint}` is already named `{existing}`; use parameters.rename to change it")));
+    }
+    s.doc_mut().set_driven_dimension_param(sketch, &constraint, Some(&name))?;
+    reply(cmd, ParamDrivenNamed { sketch, constraint, name, param_warnings: Vec::new() })
 }
 
 fn users(s: &mut Session, p: &Value) -> Result<Value> {

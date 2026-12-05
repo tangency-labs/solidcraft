@@ -244,16 +244,21 @@ impl Drop for NetScope<'_> {
 /// are one allocation ([`Arc::ptr_eq`]). The memo holds one while it keeps a station, so
 /// an identity is never reused while a station is kept for it.
 ///
-/// Not upstream: it also keeps what a station reads of the definition's leader and law that
-/// is the same at every station, their distinct knots, multiplicities and degree
-/// ([`DefinitionIdentity::knots`]): a definition whose leader or law changes is made anew or
-/// renewed, which gives it a new identity, as the memo's stations need.
+/// Not upstream: it also keeps what a station reads of the definition's leader, law and
+/// first seed that is the same at every station, their distinct knots, multiplicities and
+/// degree ([`DefinitionIdentity::knots`], [`DefinitionIdentity::seed_knots`]): a definition
+/// whose leader or law changes is made anew or renewed, which gives it a new identity, as
+/// the memo's stations need. The seeds' knots are the stations' and stay with the
+/// identity: moving the seeds rewrites their control points only, a definition carried to
+/// other supports keeps its seeds, and a continued definition is renewed.
 #[derive(Default)]
 pub struct DefinitionIdentity {
     /// The leader's knots, multiplicities and degree, once read.
     leader_knots: std::sync::OnceLock<CurveKnots>,
     /// The law's, once read.
     law_knots: std::sync::OnceLock<CurveKnots>,
+    /// The first seed's (the seeds share the stations' knots), once read.
+    seeds: std::sync::OnceLock<CurveKnots>,
 }
 
 /// A curve's distinct knots, their multiplicities and its degree
@@ -278,11 +283,29 @@ impl DefinitionIdentity {
     ///
     /// Those of [`BSplineCurve::knots`] and [`BSplineCurve::degree`].
     pub(crate) fn knots(&self, curve: &BSplineCurve, law: bool) -> Result<&CurveKnots> {
-        let cell = if law {
-            &self.law_knots
-        } else {
-            &self.leader_knots
-        };
+        Self::kept(
+            curve,
+            if law {
+                &self.law_knots
+            } else {
+                &self.leader_knots
+            },
+        )
+    }
+
+    /// [`DefinitionIdentity::knots`] of the definition's first seed, `curve`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BSplineCurve::knots`] and [`BSplineCurve::degree`].
+    pub(crate) fn seed_knots(&self, curve: &BSplineCurve) -> Result<&CurveKnots> {
+        Self::kept(curve, &self.seeds)
+    }
+
+    fn kept<'a>(
+        curve: &BSplineCurve,
+        cell: &'a std::sync::OnceLock<CurveKnots>,
+    ) -> Result<&'a CurveKnots> {
         if let Some(kept) = cell.get() {
             return Ok(kept);
         }
@@ -298,16 +321,16 @@ impl DefinitionIdentity {
 #[derive(Clone)]
 pub struct BlendDefinition {
     /// `m_apSupport`: the surfaces S1, S2 the ball rolls on (owned copies).
-    pub(crate) supports: [Box<Surface>; 2],
+    pub supports: [Box<Surface>; 2],
     /// `m_adSide`: the ball's side of each support, +-1 along its normal.
     pub(crate) sides: [f64; 2],
     /// `m_adR`: the ball's offsets from S1 and S2 (its radius, both), when there is no law.
-    pub(crate) offsets: [f64; 2],
+    pub offsets: [f64; 2],
     /// `m_pLaw`: the radius r(s) as the x of a curve over the leader's parameter, or none.
-    pub(crate) law: Option<BSplineCurve>,
+    pub law: Option<BSplineCurve>,
     /// `m_lOrder`: the section's order n, 0 to 4 (0 the chord, a chamfer: not the fork's,
     /// #2486).
-    pub(crate) order: u32,
+    pub order: u32,
     /// `m_dThumbweight`: n >= 2, the G^n section's thumbweight rule (0 for n = 1).
     pub(crate) thumbweight: f64,
     /// `m_pLeader`: the leader L(s).
@@ -315,16 +338,16 @@ pub struct BlendDefinition {
     /// `m_apSeed`: the feet's uv on each support, over s.
     pub(crate) seeds: [BSplineCurve; 2],
     /// `m_dBound`: the net's certified distance from the definition, > 0.
-    pub(crate) bound: f64,
+    pub bound: f64,
     /// A chamfer's sizes (order 0 only; not the fork's, #2486): what its offsets were
     /// asked as.
-    pub(crate) chamfer: Option<ChamferDefinition>,
+    pub chamfer: Option<ChamferDefinition>,
     /// `m_adA`: `(s, t) = (a[0] + b[0] p, a[1] + b[1] q)`.
     pub(crate) map_a: [f64; 2],
     /// `m_adB`.
     pub(crate) map_b: [f64; 2],
     /// `m_bSwapped`: `(p, q)` is `(v, u)`.
-    pub(crate) swapped: bool,
+    pub swapped: bool,
     /// `m_lSerial`: the definition's identity for the station memo, new whenever the
     /// definition is made or moved (`Renew`), never reused while it is held.
     pub(crate) identity: Arc<DefinitionIdentity>,
@@ -368,7 +391,7 @@ pub struct BlendDefinitionInput<'a> {
     pub supports: [&'a Surface; 2],
     /// `crSide`.
     pub sides: [f64; 2],
-    /// `crOffset`: the ball's offsets from S1 and S2, when `law` is none.
+    /// `crOffset`: radius lengths for a round and signed normal offsets for a chamfer.
     pub offsets: [f64; 2],
     /// `cpLaw`.
     pub law: Option<&'a BSplineCurve>,
@@ -391,9 +414,9 @@ pub struct BlendDefinitionInput<'a> {
 #[derive(Debug, Clone)]
 pub struct ProceduralBlend {
     /// The net: the certified B-spline approximation (the base class).
-    pub(crate) net: BSplineSurface,
+    pub net: BSplineSurface,
     /// The definition.
-    pub(crate) def: BlendDefinition,
+    pub def: BlendDefinition,
 }
 
 impl ProceduralBlend {
@@ -684,9 +707,9 @@ impl ProceduralBlend {
     ///
     /// [`SolidError::InvalidInput`] (`SM_ERR_INVALID_INPUT`, named) for an order out of
     /// 0 to 4, inconsistent chamfer sizes or reference offsets, n >= 2 with a law or
-    /// an invalid thumbweight, sides other than +-1, offsets or a bound not finite
-    /// and positive, a circle's offsets that differ, and supports nested deeper than
-    /// [`BLEND_MAX_DEPTH`]; those of copying a support.
+    /// an invalid thumbweight, sides other than +-1, a constant round's offsets or
+    /// the bound not finite and positive, a circle's offsets that differ, and supports
+    /// nested deeper than [`BLEND_MAX_DEPTH`]; those of copying a support.
     pub fn create(
         k: &Kernel,
         net: &BSplineSurface,
@@ -704,7 +727,7 @@ impl ProceduralBlend {
         let chamfer_held = match (&input.chamfer, order, input.law) {
             (Some(c), 0, None) => {
                 c.validate()?;
-                c.holds(input.offsets)
+                c.holds_signed(input.offsets)
             }
             (None, 1..=MAX_ORDER, _) => true,
             _ => false,
@@ -729,8 +752,14 @@ impl ProceduralBlend {
                 ));
             }
         }
-        if input.law.is_none() {
-            for offset in input.offsets {
+        let lengths = if order == 0 {
+            input.offsets.map(f64::abs)
+        } else {
+            input.offsets
+        };
+        // The chamfer's signed offsets were already checked against its setbacks.
+        if order != 0 && input.law.is_none() {
+            for offset in lengths {
                 if !(offset.is_finite() && offset > 0.0) {
                     return Err(SolidError::invalid_input(
                         OP_CREATE,
@@ -771,7 +800,7 @@ impl ProceduralBlend {
             supports,
             sides: input.sides,
             offsets: if input.law.is_none() {
-                input.offsets
+                lengths
             } else {
                 [0.0, 0.0]
             },
@@ -801,7 +830,7 @@ impl ProceduralBlend {
     }
 
     /// The net, mutably.
-    pub(crate) fn net_mut(&mut self) -> &mut BSplineSurface {
+    pub fn net_mut(&mut self) -> &mut BSplineSurface {
         &mut self.net
     }
 
@@ -1914,7 +1943,7 @@ pub enum BlendRef<'a> {
     /// A drafted face's surface ([`crate::offset::draft`]) and its definition.
     Draft {
         /// The definition.
-        draft: &'a crate::offset::draft::DraftDefinition,
+        draft: &'a crate::offset::draft::definition::DraftDefinition,
         /// The surface, its net.
         net: &'a Surface,
     },
@@ -1948,7 +1977,7 @@ pub enum KeptDefinition {
     /// A swept wall's.
     Sweep(crate::surface::procedural_sweep::ProceduralSweep),
     /// A drafted face's ([`crate::offset::draft`]).
-    Draft(crate::offset::draft::DraftDefinition),
+    Draft(crate::offset::draft::definition::DraftDefinition),
     /// A multi-section blend's ([`crate::sweep::section_blend`], #3140).
     SectionBlend(crate::sweep::section_blend::SectionBlendDefinition),
     /// A foot blend's section face's ([`crate::blend::foot_blend`], a weld bead's, #15129).
@@ -1979,7 +2008,7 @@ impl KeptDefinition {
     /// Moves the definition with its net ([`exact::ExactRound::transform`],
     /// [`corner::CornerDefinition::transform`],
     /// [`crate::surface::procedural_sweep::ProceduralSweep::transform`],
-    /// [`crate::offset::draft::DraftDefinition::transform`],
+    /// [`crate::offset::draft::definition::DraftDefinition::transform`],
     /// [`crate::sweep::section_blend::SectionBlendDefinition::transform`]).
     ///
     /// # Errors
@@ -2133,7 +2162,7 @@ impl<'a> BlendRef<'a> {
 
     /// The drafted face's definition, for a drafted face.
     #[must_use]
-    pub const fn draft(&self) -> Option<&'a crate::offset::draft::DraftDefinition> {
+    pub const fn draft(&self) -> Option<&'a crate::offset::draft::definition::DraftDefinition> {
         match *self {
             Self::Draft { draft, .. } => Some(draft),
             Self::Procedural(_)
@@ -2191,6 +2220,15 @@ impl<'a> BlendRef<'a> {
 }
 
 impl BlendDefinition {
+    /// The wire formats keep a chamfer's signed normal offsets to distinguish cuts whose
+    /// centres lie on opposite sides of a support but stand equally far from it.
+    pub(crate) fn stored_offsets(&self) -> Result<[f64; 2]> {
+        match self.chamfer {
+            Some(c) => c.signed_lengths(self.offsets),
+            None => Ok(self.offsets),
+        }
+    }
+
     /// This definition on the given supports (copies that copy the supports their own
     /// way), the identity kept.
     fn with_supports(&self, supports: [Box<Surface>; 2]) -> Self {
@@ -2523,6 +2561,58 @@ mod tests {
         assert!(chord(&k, 0, [1.0, 2.0], c).is_err());
         assert!(chord(&k, 1, [2.0, 1.0], c).is_err());
         assert!(chord(&k, 2, [2.0, 1.0], c).is_err());
+    }
+
+    #[test]
+    fn a_chamfer_with_a_zero_normal_offset_round_trips() {
+        let k = Kernel::default();
+        let wedge = 35_f64.to_radians();
+        let (sin, cos) = det::sin_cos(wedge);
+        // The second foot is the projection of the first onto the second support's
+        // setback ray, so the centre is the first foot and its first offset is zero.
+        let chamfer =
+            ChamferDefinition::new(ChamferSize::Distances([0.5, 0.5 * cos]), wedge).unwrap();
+        let offsets = chamfer.offsets().unwrap();
+        assert_eq!(offsets[0], 0.0);
+        assert!((offsets[1] - 0.5 * sin).abs() <= 1e-14);
+
+        let blend = chord(&k, 0, offsets, Some(chamfer)).unwrap();
+        let record = convert::to_record(&k, &blend).unwrap();
+        assert_eq!(
+            record.definition.radius,
+            record::RadiusRecord::Constant { offsets }
+        );
+        let read = convert::from_record(&Kernel::default(), &record).unwrap();
+        assert_eq!(read.chamfer(), Some(&chamfer));
+        assert_eq!(read.definition().offsets, offsets);
+    }
+
+    #[test]
+    fn a_stored_chamfer_distinguishes_centres_on_opposite_sides_of_a_support() {
+        let k = Kernel::default();
+        let wedge = 35_f64.to_radians();
+        let exterior = ChamferDefinition::new(ChamferSize::Distances([0.5, 0.2]), wedge).unwrap();
+        let signed = exterior.offsets().unwrap();
+        let lengths = signed.map(f64::abs);
+        let interior = ChamferDefinition::of_offsets(lengths, wedge).unwrap();
+        assert!(signed[0] < 0.0 && signed[1] > 0.0);
+        for (original, offsets, substitute) in
+            [(exterior, signed, interior), (interior, lengths, exterior)]
+        {
+            let blend = chord(&k, 0, offsets, Some(original)).unwrap();
+            let mut record = convert::to_record(&k, &blend).unwrap();
+            assert_eq!(
+                record.definition.radius,
+                record::RadiusRecord::Constant { offsets }
+            );
+            let cold = Kernel::default();
+            let read = convert::from_record(&cold, &record).unwrap();
+            assert_eq!(read.chamfer(), Some(&original));
+            assert_eq!(read.definition().offsets, offsets.map(f64::abs));
+            record.definition.chamfer.as_mut().unwrap().size =
+                ChamferSizeRecord::Distances(substitute.setbacks());
+            assert!(convert::from_record(&Kernel::default(), &record).is_err());
+        }
     }
 
     /// The database's chamfer codes: 0 to 3 read as before; a chamfer of setbacks (4, 6) is

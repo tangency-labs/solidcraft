@@ -60,7 +60,8 @@ enum Form {
     Geo,
     /// `PlaneOrFace`: a plane as such (`{plane: p}` given as `p`) or `{face}`.
     Plane,
-    /// `AxisLine`: an axis as such (`{axis: a}` given as `a`), `{edge}` or `{face}`.
+    /// `PlaneAxis` (Plane at Angle's axis): an axis as such (`{axis: a}` given as `a`), `{edge}`,
+    /// `{face}` or a sketch line.
     Axis,
 }
 
@@ -78,7 +79,7 @@ fn form_of(property: &Value) -> Option<Form> {
     let named = |v: &Value| match v.get("$ref").and_then(Value::as_str).and_then(|r| r.rsplit('/').next()) {
         Some("GeoRef") => Some(Form::Geo),
         Some("PlaneOrFace") => Some(Form::Plane),
-        Some("AxisLine") => Some(Form::Axis),
+        Some("PlaneAxis") => Some(Form::Axis),
         _ => None,
     };
     named(property).or_else(|| ["anyOf", "oneOf"].iter().filter_map(|k| property.get(*k).and_then(Value::as_array)).flatten().find_map(named))

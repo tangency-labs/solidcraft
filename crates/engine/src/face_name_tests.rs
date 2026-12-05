@@ -1030,3 +1030,76 @@ fn a_fillet_survives_when_a_still_split_face_loses_its_distinguishing_neighbour(
     assert_eq!(top_names.len(), 2, "both top halves should now be numbered pieces: {top_names:?}");
     assert!(volume(&mut s, "Body1") < sharp_volume - 1.0, "the -X rim should still be filleted");
 }
+
+/// An extrude's From picked where three bodies' faces lie at the point (#26084): the bar's end face
+/// that a kept tool's cut left, the tool's own face (both named after the tool's face, #25379), and
+/// a third body's face. The two that share a name find neither face again, so the From is named
+/// after the third body's face, whichever face is nearest by rounding, and the cut builds, also
+/// when the design is reopened. It cuts 4 x 4 x 2 from the 10 x 10 x 10 block.
+#[test]
+fn an_extrude_from_where_a_kept_tool_cut_left_two_faces_of_one_name_names_a_face_it_finds_again() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [30, -5, -5], "operation": "new", "body_name": "Clip"}));
+    run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Clip"], "operation": "cut", "keep_tools": true}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "operation": "new", "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Window"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3, 3], "p1": [7, 7]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Window", "from": [30, 5, 5], "distance": 2, "direction": "positive", "operation": "cut", "targets": ["Block"], "name": "Cut"}),
+    );
+    let block_face = faces(&mut s, "Block")
+        .iter()
+        .find(|f| f["plane_normal"][0].as_f64().is_some_and(|x| x < -0.99) && (vec(&f["centroid"]).x - 30.0).abs() < 1e-6)
+        .and_then(|f| f["name"].as_str().map(str::to_string));
+    let stored = s.doc.find_feature("Cut").map(|f| f.face_names.clone()).unwrap_or_default();
+    assert_eq!(Some(stored), block_face.map(|n| vec![n]), "the From is named after the block's face");
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut reopened] {
+        let id = s.doc.find_feature("Cut").unwrap().id;
+        assert_eq!(s.model.result(id).unwrap().error, None, "the cut finds its From face");
+        let block = volume(s, "Block");
+        assert!((block - (1000.0 - 32.0)).abs() < 1e-6, "the block: {block}");
+    }
+}
+
+/// A cut that keeps its tool leaves the cut body's new end face lying on the tool's face, both
+/// named after the tool's face (#25379). A Hole placed there finds its face again: the one its
+/// axis enters. Drilled into the cut body, it drills the cut body; placed with no direction, it
+/// drills the one body the direction it was given enters. Neither asks for the face to be picked
+/// again, also when the design is reopened.
+#[test]
+fn a_hole_on_the_face_a_kept_tool_cut_leaves_finds_the_face_it_enters() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [30, -5, -5], "operation": "new", "body_name": "Clip"}));
+    run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Clip"], "operation": "cut", "keep_tools": true}));
+    let (bar, clip) = (volume(&mut s, "Bar"), volume(&mut s, "Clip"));
+    assert!((bar - 3000.0).abs() < 1e-3 && (clip - 8000.0).abs() < 1e-3, "{bar} {clip}");
+
+    // On the bar's end face at x = 30, which the clip's face at x = 30 lies on: into the bar,
+    // then with no direction.
+    run(&mut s, "solid.hole", json!({"position": [30, 6, 6], "diameter": 4, "depth": 10, "direction": [-1, 0, 0], "name": "IntoBar"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 2, 2], "diameter": 2, "depth": 3, "name": "Default"}));
+    let default_x = match &s.doc.find_feature("Default").unwrap().kind {
+        solidcraft_doc::FeatureKind::Hole { direction, .. } => solidcraft_doc::literal_dir(direction).unwrap().x,
+        _ => f64::NAN,
+    };
+    assert!((default_x.abs() - 1.0).abs() < 1e-9, "the default hole goes square into one of the faces: {default_x}");
+    let (into_bar, small) = (PI * 4.0 * 10.0, PI * 3.0);
+    // The default hole drills the bar when its direction enters the bar's face (-x), else the clip.
+    let (bar_want, clip_want) = if default_x < 0.0 { (3000.0 - into_bar - small, 8000.0) } else { (3000.0 - into_bar, 8000.0 - small) };
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut reopened] {
+        for name in ["IntoBar", "Default"] {
+            let id = s.doc.find_feature(name).unwrap().id;
+            assert_eq!(s.model.result(id).unwrap().error, None, "{name} must find its face");
+        }
+        let (bar, clip) = (volume(s, "Bar"), volume(s, "Clip"));
+        assert!((bar - bar_want).abs() < 0.5, "the bar: {bar} vs {bar_want}");
+        assert!((clip - clip_want).abs() < 0.5, "the clip: {clip} vs {clip_want}");
+    }
+}

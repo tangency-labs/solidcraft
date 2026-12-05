@@ -2657,9 +2657,10 @@ impl Surface {
                 BlendRef::Procedural(p) => {
                     procedural_offset(k, self, p, signed_offset_distance, approx_tol_3d)?
                 }
-                // a chamfer between planes (#2486), the chord: its offset is the chamfer of
-                // other sizes on the offset faces, which no definition is built for yet, so
-                // the plane offsets as its net does, exactly, and keeps no definition
+                // a chamfer, the chord (between planes, #2486; round a circle, #17875): its
+                // offset is the chamfer of other sizes on the offset faces, which no
+                // definition is built for yet, so the plane, cone or annulus offsets as its
+                // net does, exactly, and keeps no definition
                 BlendRef::Exact { round, .. }
                     if round.class()
                         == crate::surface::procedural_blend::exact::ExactClass::Chord =>

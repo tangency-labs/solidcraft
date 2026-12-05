@@ -835,7 +835,7 @@ pub fn set_uv_trim_curve(
 /// would differ from upstream for every B-rep made by `Brep::new`
 /// (finding `topology.edgeuse_p1--uv-trim-owner-under-unknown-naming`); the
 /// arena scheme names edge uses alike (`Brep::use_arena_naming` rebinds their trims).
-pub(crate) fn owner_ref_in(b: &Brep, eu: EdgeuseId) -> ObjectRef {
+pub fn owner_ref_in(b: &Brep, eu: EdgeuseId) -> ObjectRef {
     b.owner_identity(EntityRef::Edgeuse(eu))
 }
 

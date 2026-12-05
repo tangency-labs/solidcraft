@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.agent_chat_quote": "Quote"
+  },
+  "ar": {
+    "ui.agent_chat_quote": "اقتباس"
+  },
+  "de": {
+    "ui.agent_chat_quote": "Zitieren"
+  },
+  "fr": {
+    "ui.agent_chat_quote": "Citer"
+  },
+  "he": {
+    "ui.agent_chat_quote": "ציטוט"
+  },
+  "ja": {
+    "ui.agent_chat_quote": "引用"
+  },
+  "ko": {
+    "ui.agent_chat_quote": "인용"
+  },
+  "vi": {
+    "ui.agent_chat_quote": "Trích dẫn"
+  },
+  "zh": {
+    "ui.agent_chat_quote": "引用"
+  }
+}

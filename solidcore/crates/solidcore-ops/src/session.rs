@@ -696,6 +696,36 @@ pub fn run<T: Answer>(
     run_on(call, &[], f)
 }
 
+/// The answer of work that may decline its input ([`run_declining`]).
+struct Declining<T, R> {
+    answer: std::result::Result<T, R>,
+    kind: &'static str,
+}
+
+impl<T, R: std::fmt::Display> Answer for Declining<T, R> {
+    fn refusal(&self) -> Option<Error> {
+        self.answer.as_ref().err().map(|r| Error::Declined {
+            kind: self.kind,
+            words: r.to_string(),
+        })
+    }
+}
+
+/// Runs `f`, a caller's own work that may decline its input, as a kernel call of its own
+/// ([`run`]): a panic in it comes back as [`Error::Internal`], and a declined answer is this
+/// call's failure as the kernel's own refusals are ([`Error::Declined`]: its failure code names
+/// `kind`, and a failure callback gets its words), then is given back as it is.
+///
+/// # Errors
+/// As [`run`]; never for a declined answer, which is the inner `Err`.
+pub fn run_declining<T, R: std::fmt::Display>(
+    call: &'static str,
+    kind: &'static str,
+    f: impl FnOnce() -> std::result::Result<T, R>,
+) -> Result<std::result::Result<T, R>> {
+    run(call, |_| Ok(Declining { answer: f(), kind })).map(|d| d.answer)
+}
+
 /// The panic's message.
 fn message(p: &(dyn std::any::Any + Send)) -> String {
     p.downcast_ref::<&str>()
@@ -1000,6 +1030,56 @@ pub fn with_body<T: Answer>(
         }));
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
+        }
+        drop(b);
+        r.unwrap_or_else(|p| resume_unwind(p))
+    })
+}
+
+/// [`with_body`] for an edit that proves its input and its result (a [`crate::Contract::Proved`]
+/// call): `f` gets, beside the B-rep, the proof and template the body held
+/// ([`crate::body::Proof`], for [`crate::body::Expect::of_held`] to take where it stands
+/// instead of proving the input again), and a slot for the proof of the B-rep it leaves (its
+/// result contract's, [`crate::body::finish_proved`]; or the one it was given, for an edit that
+/// leaves the B-rep as it was), which the body keeps when the edit is kept, so the next
+/// operation on it is not made to prove it again. Everything else is
+/// [`with_body`]'s: the snapshot put back on a refusal, a failure, a cancellation or a panic
+/// (and then no proof is kept), a failure reported as any call's is.
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn with_body_proof<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(
+        &mut Kernel,
+        &mut Brep,
+        crate::body::Proof,
+        &mut crate::body::Proof,
+    ) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    run_on(call, &[("brep", body)], |k| {
+        let mut b = body.lock();
+        let (brep, proof) = b.take_proof();
+        let mut made = crate::body::Proof::default();
+        let log_before = k.blend_face_log.clone();
+        let mut committed = false;
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            brep.with_rollback(
+                |br| f(k, br, proof, &mut made),
+                |result| {
+                    committed = kept(result);
+                    committed
+                },
+            )
+        }));
+        if !committed || r.is_err() {
+            k.blend_face_log = log_before;
+        } else {
+            b.keep_proof(made);
         }
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
