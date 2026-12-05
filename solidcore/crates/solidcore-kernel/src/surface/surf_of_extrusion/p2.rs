@@ -4193,13 +4193,17 @@ mod tests {
         let CurveKind::BSpline(bc) = c.kind() else {
             panic!("a traced curve is a B-spline");
         };
-        let at = bc
+        // (the nearest: the trace's steps shrink as it nears the corner, so knots before it
+        // can lie within the tolerance of it too)
+        let (at, gap) = bc
             .knots(None)
             .unwrap()
             .0
             .into_iter()
-            .find(|&t| c.evaluate_point(&k, t).unwrap().distance(corner) < tol)
-            .unwrap_or_else(|| panic!("no curve knot at the corner"));
+            .map(|t| (t, c.evaluate_point(&k, t).unwrap().distance(corner)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        assert!(gap < tol, "no curve knot at the corner: {gap:e}");
         let uv = r.surface1_uv_curves[0]
             .as_ref()
             .unwrap()
