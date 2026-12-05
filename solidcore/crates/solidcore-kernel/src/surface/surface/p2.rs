@@ -311,8 +311,7 @@ use crate::surface::surface::p3::SingularitiesMemo;
 use crate::surface::surface::p6::ContinuityMemo;
 use crate::surface::surface::p8::BoundaryMemo;
 use crate::surface::surface::p8::FaceSolveCache;
-use crate::surface::surface_cache::p1::PolarMemo;
-use crate::surface::surface_cache::p1::{SolveModes, SurfaceCache};
+use crate::surface::surface_cache::p1::{PolarMemo, SolveModes, SurfaceCache};
 use crate::surface::torus::Torus;
 use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::topology::database_io::DatabaseReader;
@@ -463,9 +462,6 @@ pub struct Surface {
     /// `ContinuityMemo`); an exact copy shares it, a [`Clone`] starts an empty one, an
     /// edit replaces it.
     continuity_memo: ContinuityMemo,
-    /// Not upstream: the memo of the polar boxes the surface's caches build (`PolarMemo`);
-    /// an exact copy shares it, a [`Clone`] starts an empty one, an edit replaces it.
-    polar_memo: PolarMemo,
     /// Not upstream (#2485, #2488): a round of an exact class or a blend corner's face,
     /// this surface its net, keeps its definition here ([`Surface::procedural_blend`]). A
     /// copy, a piece, an extension and an edit of the parametrization carry it (the
@@ -637,7 +633,6 @@ impl Clone for Surface {
             boundary_memo: BoundaryMemo::new(),
             singularities_memo: SingularitiesMemo::new(),
             continuity_memo: ContinuityMemo::new(),
-            polar_memo: PolarMemo::new(),
             definition: self.definition.clone(),
             fitted_net: self.fitted_net,
         };
@@ -1020,7 +1015,6 @@ impl Surface {
             boundary_memo: BoundaryMemo::new(),
             singularities_memo: SingularitiesMemo::new(),
             continuity_memo: self.continuity_memo.share(),
-            polar_memo: self.polar_memo.share(),
             // The definition goes, what it says of the net stays; a screw sweep's goes with the
             // copy as its label only, which no evaluation reads, so the exact intersections of
             // a wall (`procedural_sweep::cylinder_section`) still know what it is.
@@ -1137,7 +1131,6 @@ impl Surface {
             boundary_memo: BoundaryMemo::new(),
             singularities_memo: SingularitiesMemo::new(),
             continuity_memo: self.continuity_memo.share(),
-            polar_memo: self.polar_memo.share(),
             definition: self.definition.clone(),
             fitted_net: self.fitted_net,
         }
@@ -1306,7 +1299,6 @@ impl Surface {
             boundary_memo: BoundaryMemo::new(),
             singularities_memo: SingularitiesMemo::new(),
             continuity_memo: ContinuityMemo::new(),
-            polar_memo: PolarMemo::new(),
             definition: None,
             fitted_net: false,
         }
@@ -1764,9 +1756,11 @@ impl Surface {
         &self.continuity_memo
     }
 
-    /// The memo of the polar boxes the surface's caches build (see `PolarMemo`).
+    /// The memo of the polar boxes the surface's caches build (see `PolarMemo`): kept in the
+    /// continuity memo, which an exact copy shares, a [`Clone`] starts afresh and an edit
+    /// replaces, as this memo needs, and which `Debug` does not print.
     pub(crate) const fn polar_memo(&self) -> &PolarMemo {
-        &self.polar_memo
+        self.continuity_memo.polar()
     }
 
     /// The concrete kind: once a `const` query made a cone's, sphere's, torus's or
@@ -1823,7 +1817,6 @@ impl Surface {
         self.boundary_memo = BoundaryMemo::new();
         self.singularities_memo = SingularitiesMemo::new();
         self.continuity_memo = ContinuityMemo::new();
-        self.polar_memo = PolarMemo::new();
         &mut self.kind
     }
 
@@ -3504,7 +3497,6 @@ impl Surface {
         self.boundary_memo = BoundaryMemo::new();
         self.singularities_memo = SingularitiesMemo::new();
         self.continuity_memo = ContinuityMemo::new();
-        self.polar_memo = PolarMemo::new();
         match &mut self.kind {
             SurfaceKind::BSpline(s) => s.adjust_step_uv_domain(new_step_uv_domain),
             SurfaceKind::ProceduralBlend(pb) => {
@@ -3568,7 +3560,6 @@ impl Surface {
         self.boundary_memo = BoundaryMemo::new();
         self.singularities_memo = SingularitiesMemo::new();
         self.continuity_memo = ContinuityMemo::new();
-        self.polar_memo = PolarMemo::new();
         match &mut self.kind {
             SurfaceKind::BSpline(s) => s.reverse(param),
             SurfaceKind::ProceduralBlend(s) => s.reverse(param),
@@ -3664,7 +3655,6 @@ impl Surface {
         self.boundary_memo = BoundaryMemo::new();
         self.singularities_memo = SingularitiesMemo::new();
         self.continuity_memo = ContinuityMemo::new();
-        self.polar_memo = PolarMemo::new();
         match &mut self.kind {
             SurfaceKind::BSpline(s) => s.reparameterize(new_domain),
             SurfaceKind::ProceduralBlend(s) => s.reparameterize(new_domain),
@@ -3732,7 +3722,6 @@ impl Surface {
         self.boundary_memo = BoundaryMemo::new();
         self.singularities_memo = SingularitiesMemo::new();
         self.continuity_memo = ContinuityMemo::new();
-        self.polar_memo = PolarMemo::new();
         let type_code = self.type_code();
         let Self {
             kind,
@@ -3875,7 +3864,6 @@ impl Surface {
         self.boundary_memo = BoundaryMemo::new();
         self.singularities_memo = SingularitiesMemo::new();
         self.continuity_memo = ContinuityMemo::new();
-        self.polar_memo = PolarMemo::new();
         // (#2485, #2488) a definition moves with its net; one that cannot move so (a scale
         // that is not uniform) refuses before the net moves. A sweep's (#2572) that cannot
         // follow the motion is left behind: the net moves as it did without it.
@@ -3995,7 +3983,6 @@ impl Surface {
         self.boundary_memo = BoundaryMemo::new();
         self.singularities_memo = SingularitiesMemo::new();
         self.continuity_memo = ContinuityMemo::new();
-        self.polar_memo = PolarMemo::new();
         match &mut self.kind {
             SurfaceKind::BSpline(s) => s.trim_with_domain_with(trim_domain, options),
             SurfaceKind::ProceduralBlend(pb) => {
@@ -8326,7 +8313,6 @@ impl Surface {
                 boundary_memo: _,
                 singularities_memo: _,
                 continuity_memo: _,
-                polar_memo: _,
                 definition: _,
                 fitted_net: _,
             } = surface;
@@ -8392,7 +8378,6 @@ impl crate::geom::content::Content for Surface {
             boundary_memo: _,
             singularities_memo: _,
             continuity_memo: _,
-            polar_memo: _,
             definition,
             fitted_net: _,
         } = self;
