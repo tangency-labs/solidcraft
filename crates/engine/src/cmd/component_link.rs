@@ -1740,6 +1740,37 @@ impl FileDigests {
     }
 }
 
+fn is_cancelled() -> bool {
+    solidcraft_doc::progress::cancelled() || solidcraft_kernel::watch::cancelled()
+}
+
+fn check_cancelled(cmd: &str) -> Result<()> {
+    if is_cancelled() {
+        return Err(EngineError::Other(format!("{cmd} cancelled")));
+    }
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LinkedDesignKey {
+    file: PathBuf,
+    sha256: String,
+    configuration: Option<SelectedConfiguration>,
+    validation: solidcraft_kernel::Validation,
+    structure: bool,
+    joints: bool,
+}
+
+type LinkedDesignEntry = (LinkedDesignKey, Linked, tree::SourceTree);
+const LINKED_DESIGN_CACHE_SIZE: usize = 8;
+static LINKED_DESIGN_CACHE: Mutex<Vec<LinkedDesignEntry>> = Mutex::new(Vec::new());
+
+fn clear_linked_design_cache() {
+    if let Ok(mut cache) = LINKED_DESIGN_CACHE.lock() {
+        cache.clear();
+    }
+}
+
 /// The solid bodies of the design at `file`, in `configuration`, evaluated under `validation`, as an Import feature, with the design's
 /// structure when `structure` asks for it ([`session_bodies`]) and the digest of the bytes read, which the link keeps
 /// ([`DesignLink::file_sha256`], #9739).
@@ -1751,9 +1782,30 @@ fn linked_bodies_read(
     structure: bool,
     joints: bool,
 ) -> Result<(Linked, tree::SourceTree, String)> {
+    if is_cancelled() {
+        return Err(EngineError::Other("cancelled".into()));
+    }
     let bytes = read_link(file, own, false)?;
-    let (linked, source, _images) = design_bodies(&Source::File(file.to_path_buf()), &bytes, configuration, validation, structure, joints)?;
-    Ok((linked, source, FileDigests::of(&bytes, false).current().to_string()))
+    let sha = FileDigests::of(&bytes, false).current().to_string();
+    let key = LinkedDesignKey { file: absolute(file), sha256: sha.clone(), configuration, validation, structure, joints };
+    if let Ok(cache) = LINKED_DESIGN_CACHE.lock()
+        && let Some((_, linked, source)) = cache.iter().find(|(k, _, _)| *k == key)
+    {
+        return Ok((linked.clone(), source.clone(), sha));
+    }
+    let (linked, source, _images) =
+        design_bodies_reusing(&Source::File(file.to_path_buf()), &bytes, configuration, validation, structure, joints, true)?;
+    if is_cancelled() {
+        return Err(EngineError::Other("cancelled".into()));
+    }
+    if let Ok(mut cache) = LINKED_DESIGN_CACHE.lock() {
+        cache.retain(|(k, _, _)| *k != key);
+        if cache.len() >= LINKED_DESIGN_CACHE_SIZE {
+            cache.remove(0);
+        }
+        cache.push((key, linked.clone(), source.clone()));
+    }
+    Ok((linked, source, sha))
 }
 
 /// How a command's `structure` and `flexible` say a link keeps its design: `default` for what
@@ -1856,6 +1908,7 @@ pub(super) fn forget_file_digests() {
     #[cfg(test)]
     let _guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_file_digests();
+    clear_linked_design_cache();
 }
 
 /// Only STEP has a source link; other formats accepted by Insert STEP keep their old behaviour.
@@ -5846,6 +5899,7 @@ pub(crate) fn copied_occurrence(s: &mut Session, from: u64, to: u64) -> Result<(
 /// `component.link_mode`: the link reads its design again and keeps it as told.
 fn link_mode(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.link_mode";
+    check_cancelled(cmd)?;
     let comp = component_key(s, p, "component", cmd)?;
     let link = s.doc.links.get(&comp).cloned().ok_or_else(|| bad(cmd, "that component is not linked to a design"))?;
     if !matches!(s.doc.feature(link.feature), Some(f) if f.component == comp && matches!(f.kind, FeatureKind::Import { .. })) {
@@ -5888,6 +5942,7 @@ fn link_mode(s: &mut Session, p: &Value) -> Result<Value> {
         let tree = s.doc.links.get(&comp).and_then(|link| link.tree.as_ref());
         let subcomponents = tree.map_or(0, |tree| tree.components.len());
         let joints = tree.and_then(|tree| tree.flexible.values().map(std::collections::BTreeMap::len).max()).unwrap_or(0);
+        check_cancelled(cmd)?;
         super::joints::resolve(s);
         return reply(
             cmd,
@@ -5914,6 +5969,7 @@ fn link_mode(s: &mut Session, p: &Value) -> Result<Value> {
     if keep.flexible == Some(true) && flexible_occurrences(s, comp).is_empty() {
         warnings.push("the linked design has no joints to carry: every occurrence is rigid".to_string());
     }
+    check_cancelled(cmd)?;
     // The occurrences made flexible stand where the design's joints put them.
     let sol = super::joints::resolve(s);
     warnings.extend(sol.errors.iter().chain(&sol.conflicts).map(|(_, name, why)| format!("joint {name}: {why}")));
@@ -5950,10 +6006,12 @@ fn take_design(
     // undo step and restores both the document and evaluated state on any later failure.
     let joints = !keep.flexible_in(&s.doc, comp).is_empty();
     let ((source_name, sf, faces, metadata, properties, meshes, repair_notes), source, read) =
-        linked_bodies_read(file, s.path.as_deref(), configuration, s.validation(), structure, joints).map_err(|e| bad(cmd, e.to_string()))?;
+        linked_bodies_read(file, s.path.as_deref(), configuration, s.validation(), structure, joints)
+            .map_err(|e| if is_cancelled() { EngineError::Other(format!("{cmd} cancelled")) } else { bad(cmd, e.to_string()) })?;
     let source_names = sf.body_names.clone();
     let geometry_changed = !s.doc.feature(link.feature).is_some_and(|f| same_import_source(&f.kind, &sf.kind))
         || link_meshes(s, comp, link.feature) != meshes.as_slice();
+    let faces_changed = s.doc.feature(link.feature).is_none_or(|f| f.link_faces != faces);
     let path = stored(s.path.as_deref(), file);
     let mut warnings = sf.warnings;
     warnings.extend(repair_notes);
@@ -6041,10 +6099,13 @@ fn take_design(
             ..link.clone()
         },
     );
-    s.refresh();
+    if geometry_changed || faces_changed || s.model.result(link.feature).is_none_or(|r| r.error.is_some() || r.stale) {
+        s.refresh();
+    }
     if let Some(error) = s.model.result(link.feature).and_then(|r| r.error.clone()) {
         return Err(bad(cmd, error));
     }
+    check_cancelled(cmd)?;
     // The components and joints the link keeps follow the new design; a link told to keep
     // none gives up the ones it had (the read gave no structure then).
     let kept = if structure || link.tree.is_some() {
@@ -9984,5 +10045,119 @@ mod tests {
         assert_eq!(out.inherited, vec![props("Aluminum"), props("Steel"), props("Brass")]);
         assert_eq!(out.old_slots, vec![Some(1), Some(0), Some(2)]);
         assert_eq!(out.matched_count, 3);
+    }
+
+    #[test]
+    fn link_mode_reuses_in_memory_cache_and_re_evaluates_on_change() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-mode-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sub_path = dir.join("sub.sc");
+        let save_subassembly = |path: &Path, arm_len: f64| {
+            let mut sub = Session::default();
+            run(&mut sub, "component.create", json!({"name": "Base", "grounded": true}));
+            run(&mut sub, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "BaseBody"}));
+            run(&mut sub, "component.create", json!({"name": "Arm", "grounded": false}));
+            run(&mut sub, "solid.box", json!({"length": arm_len, "width": 4, "height": 4, "corner": [0, 8, 5], "body_name": "ArmBody"}));
+            run(
+                &mut sub,
+                "joint.create",
+                json!({
+                    "type": "revolute",
+                    "name": "Hinge",
+                    "limits": [[-90, 90]],
+                    "a": {"occurrence": "Base", "point": [0, 10, 7], "z": [0, 0, 1]},
+                    "b": {"occurrence": "Arm", "point": [0, 10, 7], "z": [0, 0, 1]},
+                }),
+            );
+            run(&mut sub, "file.save", json!({"path": path}));
+        };
+
+        save_subassembly(&sub_path, 30.0);
+        let mut s = Session::default();
+        let inserted = run(&mut s, "component.insert_design", json!({"path": &sub_path, "structure": false}));
+        let comp = inserted["component"].as_u64().unwrap();
+
+        // Off-thread `Work::Ahead` scratch evaluation populates `LINKED_DESIGN_CACHE`, and
+        // replaying the same `component.link_mode` on the window session reuses it without a
+        // second evaluation.
+        let mut ahead = s.scratch();
+        EVALUATED.with(|n| n.replace(0));
+        let r1 = run(&mut ahead, "component.link_mode", json!({"component": comp, "structure": true, "flexible": true}));
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 1);
+        let r2 = run(&mut s, "component.link_mode", json!({"component": comp, "structure": true, "flexible": true}));
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 1, "replayed link_mode must hit LINKED_DESIGN_CACHE");
+        assert_eq!(r2["subcomponents"], r1["subcomponents"]);
+        assert_eq!(r2["joints"], r1["joints"]);
+        assert_eq!(r2["subcomponents"], 2);
+        assert_eq!(r2["joints"], 1);
+        assert!((volume(&mut s) - 4480.0).abs() < 1e-6, "{}", volume(&mut s));
+
+        // Modifying the linked file on disk changes its digest and triggers re-evaluation.
+        save_subassembly(&sub_path, 50.0);
+        EVALUATED.with(|n| n.replace(0));
+        run(&mut s, "component.link_mode", json!({"component": comp, "structure": true, "flexible": true}));
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 1);
+        assert!((volume(&mut s) - 4800.0).abs() < 1e-6, "{}", volume(&mut s));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_mode_respects_cancellation_and_leaves_session_unchanged() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-mode-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sub_path = dir.join("sub.json");
+        {
+            let mut sub = Session::default();
+            run(&mut sub, "component.create", json!({"name": "Block", "grounded": true}));
+            run(&mut sub, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "BlockBody"}));
+            run(&mut sub, "file.save", json!({"path": &sub_path}));
+        }
+
+        let mut s = Session::default();
+        let inserted = run(&mut s, "component.insert_design", json!({"path": &sub_path, "structure": false}));
+        let comp = inserted["component"].as_u64().unwrap();
+        let doc_before = s.doc.clone();
+        let undo_before = s.undo.len();
+
+        // Pre-cancelled progress stops immediately before reading or evaluating.
+        let pre_cancelled = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        pre_cancelled.cancel();
+        EVALUATED.with(|n| n.replace(0));
+        let err = solidcraft_doc::progress::watch(pre_cancelled, || s.execute("component.link_mode", &json!({"component": comp, "structure": true})))
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Cancelled(_)) || err.to_string().contains("cancelled"), "{err}");
+        assert_eq!(EVALUATED.with(std::cell::Cell::get), 0);
+        assert_eq!(s.doc, doc_before);
+        assert_eq!(s.undo.len(), undo_before);
+        assert!(s.doc.links[&comp].tree.is_none());
+
+        // Mid-evaluation cancellation via `hold_at(0)` aborts without caching or mutating `s`.
+        let mid_cancel = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        mid_cancel.hold_at(0);
+        let watcher = mid_cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while watcher.features().1 == 0 && start.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            watcher.cancel();
+        });
+        let err = solidcraft_doc::progress::watch(mid_cancel, || s.execute("component.link_mode", &json!({"component": comp, "structure": true})))
+            .unwrap_err();
+        canceller.join().unwrap();
+        assert!(matches!(err, EngineError::Cancelled(_)) || err.to_string().contains("cancelled"), "{err}");
+        assert_eq!(s.doc, doc_before);
+        assert_eq!(s.undo.len(), undo_before);
+        assert!(s.doc.links[&comp].tree.is_none());
+
+        // A subsequent non-cancelled run succeeds cleanly (cancelled run did not poison the cache).
+        let ok = run(&mut s, "component.link_mode", json!({"component": comp, "structure": true}));
+        assert_eq!(ok["subcomponents"], 1);
+        assert!(s.doc.links[&comp].tree.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
