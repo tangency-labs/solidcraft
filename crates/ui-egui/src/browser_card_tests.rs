@@ -2874,3 +2874,27 @@ fn folder_and_group_menus_fold_their_branch_and_shortcuts_fold_the_tree() {
     assert!(crate::browser::is_open(&h.app, &inner_key, false), "Expand Below reopens subgroup during search");
     h.app.tree.search.clear();
 }
+
+/// #26501: a body renamed to a number. Its eye hides and shows the body, not the sketch whose id
+/// the number is, and the sketch's own eye still hides the sketch.
+#[test]
+fn a_body_named_with_a_sketchs_id_hides_from_its_own_eye() {
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.point", json!({"point":[10,10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"})).unwrap();
+    let name = sketch.to_string();
+    h.app.run("body.rename", json!({"body":"Plate","name":name})).unwrap();
+    h.settle();
+    let body_eye = format!("eye:{name}");
+    h.step(&json!({"click":{"handle":body_eye}})).unwrap();
+    assert_eq!(h.app.session.visibility.hidden_bodies, [name.as_str()]);
+    assert!(h.app.session.visibility.hidden_sketches.is_empty(), "the sketch is not what the eye hid");
+    h.step(&json!({"click":{"handle":body_eye}})).unwrap();
+    assert!(h.app.session.visibility.hidden_bodies.is_empty(), "shown again");
+    let sketch_name = h.app.session.doc.feature(sketch).unwrap().name.clone();
+    h.step(&json!({"click":{"handle":format!("eye:{sketch_name}")}})).unwrap();
+    assert_eq!(h.app.session.visibility.hidden_sketches, [sketch]);
+    assert!(h.app.session.visibility.hidden_bodies.is_empty(), "the body is not what the sketch's eye hid");
+}

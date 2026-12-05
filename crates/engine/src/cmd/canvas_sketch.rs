@@ -60,6 +60,14 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let region = region_params(p, cmd)?;
+    let keep_small_contours = match p.get("keep_small_contours") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(bad(cmd, "`keep_small_contours` must be a boolean")),
+    };
+    if keep_small_contours && p.get("regions").is_none_or(Value::is_null) {
+        return Err(bad(cmd, "`keep_small_contours` requires `regions`"));
+    }
     let Loaded { w, h, ink, rgb } = load(bytes).ok_or_else(|| bad(cmd, "the canvas image cannot be read"))?;
     // An anchored canvas is traced where its frame shows it: into its sketch's plane, each pixel
     // placed through the frame's corners (stretched, turned and mirrored as shown).
@@ -98,7 +106,10 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             (ink, t)
         }
     };
-    let opts = Opts { threshold, ..Opts::default() };
+    let mut opts = Opts { threshold, ..Opts::default() };
+    if keep_small_contours {
+        opts.min_area = 0.0;
+    }
     let loops = trace(&ink, w, h, &opts);
     if loops.is_empty() {
         return Err(bad(
@@ -987,6 +998,35 @@ mod tests {
         assert_eq!(old_kind, serde_json::to_value(&reopened.doc.feature(old_id).unwrap().kind).unwrap());
         assert_eq!(old_areas, areas(&reopened, &legacy));
         assert_eq!(areas(&s, &independent), areas(&reopened, &independent));
+    }
+
+    #[test]
+    fn small_contour_retention_is_opt_in_for_explicit_regions() {
+        let mut img = image::RgbaImage::from_pixel(512, 256, image::Rgba([255, 255, 255, 255]));
+        for (x, y, pixel) in img.enumerate_pixels_mut() {
+            if ((50..150).contains(&x) && (50..150).contains(&y) && !((90..95).contains(&x) && (90..95).contains(&y)))
+                || ((300..305).contains(&x) && (50..55).contains(&y))
+            {
+                *pixel = image::Rgba([0, 0, 0, 255]);
+            }
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let path = crate::tests::image_file(png.get_ref());
+        let regions = json!([{"at":[-176,48],"tolerance":0},{"at":[46,76],"tolerance":0}]);
+        let run = |params| {
+            let mut session = crate::Session::default();
+            session.execute("canvas.insert", &json!({"path":path,"width":512})).unwrap();
+            session.execute("canvas.to_sketch", &params).unwrap()
+        };
+        let legacy = run(json!({"at":[[-176,48],[46,76]],"tolerance":0}));
+        let omitted = run(json!({"regions":regions}));
+        let disabled = run(json!({"regions":regions,"keep_small_contours":false}));
+        let enabled = run(json!({"regions":regions,"keep_small_contours":true}));
+        assert_eq!((legacy["outlines"].as_u64(), legacy["holes"].as_u64()), (Some(1), Some(0)));
+        assert_eq!(omitted, legacy);
+        assert_eq!(disabled, omitted);
+        assert_eq!((enabled["outlines"].as_u64(), enabled["holes"].as_u64()), (Some(2), Some(1)));
     }
 
     #[test]
