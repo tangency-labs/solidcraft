@@ -1497,13 +1497,25 @@ fn delta_mesh_face(index:u32)->Triangle {
     return triangles[index];
 }
 
+fn delta_tie_limit(distance:f32)->f32{
+    return distance+4.8e-7*max(1.0,distance);
+}
+fn delta_candidate_limit(best:Hit,end:f32)->f32{
+    if best.index==MISS {return end;}
+    let inclusive=delta_tie_limit(best.distance);
+    if inclusive>=end {return end;}
+    // Primitive traversal is half-open. Include the last float in the
+    // ambiguity interval without ever including the real leg endpoint.
+    return min(end,bitcast<f32>(bitcast<u32>(inclusive)+1u));
+}
+
 // Mesh-only witness traversal over the same native BVH. Do not inline the
 // general 50-volume/analytic-contact tracer into every leg of the Newton
 // witness. Invalid or competing surfaces are not treated as transparent.
 fn delta_mesh_trace(o:vec3<f32>,d:vec3<f32>,low:vec3<f32>,end:f32,excluded:u32)->Hit {
     var nearest=Hit(end,MISS,0u);
     var stack:array<u32,32>;stack[0]=0u;var count=1u;
-    var uncertain=false;
+    var competing=FAR;
     var best_owner=0.0;
     var best_plane=0.0;
     var source_owner=0.0;
@@ -1517,8 +1529,7 @@ fn delta_mesh_trace(o:vec3<f32>,d:vec3<f32>,low:vec3<f32>,end:f32,excluded:u32)-
         count--;let ni=stack[count];
         if ni>=arrayLength(&nodes) {return Hit(FAR,MISS,1u);}
         let node=nodes[ni];
-        let pad=select(0.0,4.8e-7*max(1.0,nearest.distance),nearest.index!=MISS);
-        let limit=min(end,nearest.distance+pad);
+        let limit=delta_candidate_limit(nearest,end);
         if !box_hit(node,o,d,limit,true,true){continue;}
         if node.count==0u {
             if count+2u>32u || node.start>=arrayLength(&nodes)-1u {return Hit(FAR,MISS,1u);}
@@ -1537,24 +1548,32 @@ fn delta_mesh_trace(o:vec3<f32>,d:vec3<f32>,low:vec3<f32>,end:f32,excluded:u32)-
             // Visit close competitors regardless of BVH leaf order. A tie
             // on a shared coplanar glass plane can represent one surface;
             // other unresolved simultaneous events never count as clear.
-            let margin=select(0.0,4.8e-7*max(1.0,nearest.distance),nearest.index!=MISS);
-            let stop=min(end,nearest.distance+margin);
+            let stop=delta_candidate_limit(nearest,end);
             let travel=shell_precise_triangle_distance(tri,o,d,low,stop);
-            if !(travel>1e-6 && travel<stop) {continue;}
+            if !(travel>=0.0 && travel<stop) {continue;}
+            // Only the consumed primitive and its proved owned glass
+            // plane were excluded above. An unrelated hit at zero
+            // cannot be assigned a side, even if a later hit is valid.
+            if travel==0.0 {return Hit(0.0,MISS,16u);}
             let plane=select(0.0,tri.brush.x,tri.glass.w>0.0);
-            let close=nearest.index!=MISS && abs(travel-nearest.distance)<=margin;
-            if close && !(best_owner==tri.a.w && best_plane>0.0 && best_plane==plane) {
-                uncertain=true;
-            }
+            let same=nearest.index!=MISS && best_owner==tri.a.w && best_plane>0.0 && best_plane==plane;
             if travel<nearest.distance {
-                if !close {uncertain=false;}
+                // If this becomes a different nearest boundary, the
+                // preceding winner is its nearest distinct competitor.
+                if !same && nearest.index!=MISS {competing=nearest.distance;}
                 nearest=Hit(travel,id,0u);
                 best_owner=tri.a.w;
                 best_plane=plane;
+            } else if !same {
+                competing=min(competing,travel);
             }
         }
     }
-    if uncertain {return Hit(nearest.distance,MISS,16u);}
+    // Decide after the final nearest depth is known. A historical
+    // near tie can be outside this final interval.
+    if nearest.index!=MISS && competing<=delta_tie_limit(nearest.distance) {
+        return Hit(nearest.distance,MISS,16u);
+    }
     return nearest;
 }
 

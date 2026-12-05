@@ -235,3 +235,41 @@ adapters, including separate absorber, reflector and conductor controls,
 front/rear/oblique views and reversed scene order. The independent
 boundary suite passed 315 tests with one skip. No whole Opus frame was
 rendered and no dense-scene admission guard was removed.
+
+### Positive sub-threshold blockers in the mesh witness
+
+The previous mesh-only visibility routine discarded any hit with ray
+parameter at or below 1e-6 mm even after it had already excluded the
+consumed primitive and its owned glass plane. The new path retains
+reported positive competitors, and refuses an unrelated zero hit
+instead of treating it as either air or self-intersection. Source
+exclusion still requires the source primitive itself, or its same
+occurrence and certified glass plane. Authored contacts between
+different occurrences never inherit that exclusion.
+
+The search also keeps the nearest distinct competitor rather than a
+sticky ambiguous flag. The ambiguity check uses the final nearest depth
+instead of the visit order, and the last representable depth in the
+tie interval is included while the actual finite ray endpoint remains
+exclusive. This is conservative candidate handling, not a fully
+certified mesh intersection predicate; triangle arithmetic can still
+abstain and the witness does not resolve a genuine zero-distance
+multi-owner interface or near-degenerate Snell solve.
+
+The registered shader fragment's [native near-contact probe](../../tools/penumbra/boundary-reference/probe_delta_near_contact.rs)
+covers a positive blocker as close as 2^-42 mm in its local synthetic
+coordinates, a carried-origin gap, same-owner/different-plane exclusion
+controls, unrelated zero and finite endpoints. For hit cases it
+checks the distance as well as the owner. The old code failed seven of
+ten controls in each packing order on each adapter; in several cases
+it gave a false clean miss or returned a farther object. The new
+two-leaf probe passes 13 controls × two packing orders × two adapters
+(Radeon and llvmpipe). The independent rational origin/half-open controls
+pass down to 2^-126 in the [CPU test](../../tools/penumbra/boundary-reference/test_near_owned_exclusion.py);
+this lower CPU limit is **not** a GPU guarantee. The boundary test
+suite passes 319 tests with one skip.
+
+The registered Radeon witness re-rendered three retained toroid/support
+point probes with identical linear EXRs to the prior version, including
+the partial hard crop and both body orders. The native two-root spotlight
+regression also passed. No full Opus scene admission was relaxed.
