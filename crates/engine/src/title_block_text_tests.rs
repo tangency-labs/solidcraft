@@ -238,15 +238,16 @@ fn a_wrapped_value_breaks_to_its_box_and_what_doesnt_fit_is_noted() {
 }
 
 /// A value with a character no font has is left off the sheet, which is drawn all the same, and
-/// `drawing.inspect` says why; a right-to-left one is set as such. The character is a noncharacter,
-/// which no font maps (an installed icon font may fill the private-use area).
+/// `drawing.inspect` says why; a right-to-left one is set as such. The character is U+FFFF, a
+/// noncharacter no font maps: an installed icon font may fill the private-use area, and Unifont draws
+/// even the noncharacters U+FDD0 to U+FDEF (#26297).
 #[test]
 fn a_value_the_font_cant_set_is_left_off_and_noted() {
     let (mut s, sheet) = drawing();
-    typed(&mut s, json!({"title": "A \u{fdd0}", "material": "פלדה 12"}));
+    typed(&mut s, json!({"title": "A \u{FFFF}", "material": "פלדה 12"}));
     let drawn = runs(&s, sheet);
     find(&drawn, "Title");
-    assert!(drawn.iter().all(|r| !r.text.contains('\u{fdd0}')));
+    assert!(drawn.iter().all(|r| !r.text.contains('\u{FFFF}')));
     assert!(drawn.iter().any(|r| r.rtl && r.text.contains("פלדה")));
     let refused = notes(&mut s, "title");
     assert!(refused[0]["refused"].as_str().unwrap().contains("has no glyph for"), "{refused}");
