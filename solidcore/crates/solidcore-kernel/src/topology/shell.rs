@@ -3110,9 +3110,80 @@ mod tests {
             counts.push((culled, boxes_only));
         }
         // the rays past the corners reach the cull: the box cull solves the 10 faces, edges
-        // and vertices round each corner, the fitted face among them, and the segment cull
-        // none; the rays through the face solve it either way
-        assert_eq!(counts, [(0, 10), (0, 10), (1, 1), (1, 1)]);
+        // and vertices round each corner; the segment cull skips the edges and vertices but
+        // keeps the 3 faces, as this B-rep holds a fitted face, whose solve may leave the box
+        // of its net. The rays through the face solve it either way.
+        assert_eq!(counts, [(3, 10), (3, 10), (1, 1), (1, 1)]);
+    }
+
+    /// A review case on #26759, through the solver: lines through a corner of a box from
+    /// far away (base points 1e9 to 1e13 mm out), each over a short stretch round the
+    /// corner. Their computed ends round by up to about 1e-3 mm, more than the cull's
+    /// reach, so without the ends' rounding enclosure in the slack the segment between the
+    /// rounded ends can pass the corner beyond the reach and the cull drops what the box
+    /// cull finds: 20 of these 160 lines lost an answer that way (for example the line
+    /// along (7, 3, 8) from 1e11 mm out, over 1 ± 2^-26, found nothing). With the
+    /// enclosure, every line gives the box cull's solutions.
+    #[test]
+    fn far_lines_through_a_corner_keep_every_answer_of_the_box_cull() {
+        use crate::curve::line::{BoundedLineOptions, Line};
+        use crate::geom::extent1d::Extent1d;
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        // the box x 0..10, y -10..0, z -10..0: a line through (0, 0, 0) along a direction
+        // with every component positive meets it at that corner alone
+        let mut b = create_box(&mut k, Point3::new(0.0, -10.0, -10.0), 10.0, 10.0, 10.0).unwrap();
+        // `point + s * scale * unit(vector)`, the scale `|vector|`: the parameter of
+        // `Line::infinite(point, vector)`, which is the corner at s = 1
+        let line = |vector: Vec3, h: f64| {
+            crate::curve::curve::Curve::from(Line::bounded(
+                Point3::new(-vector.x, -vector.y, -vector.z),
+                vector,
+                &Extent1d::from_min_max(1.0 - h, 1.0 + h),
+                &BoundedLineOptions {
+                    scale: vector.length(),
+                    dim: 3,
+                    ..BoundedLineOptions::default()
+                },
+            ))
+        };
+        let directions = [
+            (6.0, 8.0, 5.0),
+            (3.0, 7.0, 2.0),
+            (9.0, 1.0, 4.0),
+            (5.0, 5.0, 3.0),
+            (7.0, 3.0, 8.0),
+            (1.0, 9.0, 6.0),
+            (2.0, 3.0, 9.0),
+            (8.0, 6.0, 1.0),
+        ];
+        let mut found = 0;
+        for (x, y, z) in directions {
+            for far in [1e9, 1e10, 1e11, 1e12, 1e13] {
+                for n in [20u64, 24, 26, 30] {
+                    let h = f64::from_bits((1023 - n) << 52); // 2^-n
+                    let line = line(Vec3::new(x * far, y * far, z * far), h);
+                    let (solutions, _) = ray_brep_solve_counted(&k, &mut b, &line, 1e-6).unwrap();
+                    let (before, _) = without_segment_cull(|| {
+                        ray_brep_solve_counted(&k, &mut b, &line, 1e-6).unwrap()
+                    });
+                    assert_eq!(
+                        solutions.as_slice(),
+                        before.as_slice(),
+                        "{x} {y} {z} {far} {h}"
+                    );
+                    found += solutions.as_slice().len();
+                }
+            }
+        }
+        assert!(found > 0, "no line found the corner");
+        // the example above: found by the box cull, and kept
+        let example = line(
+            Vec3::new(7e11, 3e11, 8e11),
+            f64::from_bits((1023 - 26) << 52),
+        );
+        let (solutions, _) = ray_brep_solve_counted(&k, &mut b, &example, 1e-6).unwrap();
+        assert_eq!(solutions.as_slice().len(), 1);
     }
 
     /// The root cause of #26758, counted. An oblique ray's one box spans nearly the

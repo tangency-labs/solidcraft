@@ -102,6 +102,7 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
         // its own tolerance (`build_trees`, `sm_AddToSpatialTree`): its objects need no
         // tolerance lookup, which costs an owner search per object
         let boxes_hold_tolerance = tree2.owner() == Some(TreeOwner::BrepCache);
+        let surface_boxes_exact = boxes_hold_tolerance && tree2.surface_boxes_exact();
         for list1 in first_objects {
             let object1 = tree1.list(list1)?;
             if !self.may_contain_answer(&object1.bbox, &node2.bbox)? {
@@ -123,6 +124,7 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
                         object2.object,
                         &object2.bbox,
                         boxes_hold_tolerance,
+                        surface_boxes_exact,
                     ) {
                         continue;
                     }
@@ -228,12 +230,18 @@ impl<O: SolutionObject> TopologySolver<'_, '_, O> {
     /// owner search per object cost more than the solves the cull saves (#26758).
     /// Every other tree or kind (a shape's trees, a polyhedral face) adds the looked-up
     /// tolerance as before.
+    ///
+    /// A surface is culled only when its box holds what its solve evaluates: not when it
+    /// keeps a procedural definition or a fitted net (a blend's or a sweep's), whose
+    /// evaluation may leave the box of its net. In a B-rep cache's tree that is
+    /// `surface_boxes_exact`, set once for the whole B-rep when its trees are built.
     fn segment_may_reach(
         &self,
         segment: &QuerySegment,
         object: Option<O>,
         bbox: &Extent3d,
         boxes_hold_tolerance: bool,
+        surface_boxes_exact: bool,
     ) -> bool {
         let Some(object) = object else {
             return true;
@@ -241,6 +249,22 @@ impl<O: SolutionObject> TopologySolver<'_, '_, O> {
         let Some(local) = self.local_solver.as_ref() else {
             return true;
         };
+        // a surface that keeps a procedural definition or a fitted net may be evaluated
+        // off the net its box holds: such a surface is kept for its exact solve. A B-rep
+        // cache's tree records whether it holds any (one flag, set when it is built);
+        // another tree's surface is read itself
+        if object.kind() == ObjectKind::Surface {
+            let exact = if boxes_hold_tolerance {
+                surface_boxes_exact
+            } else {
+                self.objects.surface(object).is_ok_and(|surface| {
+                    surface.procedural_definition().is_none() && !surface.net_is_fitted()
+                })
+            };
+            if !exact {
+                return true;
+            }
+        }
         let in_box = boxes_hold_tolerance
             && matches!(
                 (local.kind, object.kind()),

@@ -246,6 +246,19 @@ impl<O: Copy + PartialEq> BrepCache<O> {
                 }
             }
             CacheSource::Brep(b) => {
+                // a face whose surface keeps a procedural definition or a fitted net may be
+                // evaluated off the net its box holds: the segment cull keeps the surfaces
+                // of such a B-rep (#26758)
+                let mut exact = true;
+                for f in brep_faces(b)? {
+                    if let Some(surface) = b.face(f)?.surface.as_ref() {
+                        if surface.procedural_definition().is_some() || surface.net_is_fitted() {
+                            exact = false;
+                            break;
+                        }
+                    }
+                }
+                surfaces.set_surface_boxes_exact(exact);
                 for v in brep_vertices(b)? {
                     let data = b.vertex(v)?;
                     bbox = Extent3d::from_point(data.point);
