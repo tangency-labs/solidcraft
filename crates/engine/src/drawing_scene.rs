@@ -82,6 +82,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_doc::bom::{Tree, Unlisted};
 use solidcraft_doc::drawing::balloon::{Balloon, RowRead, balloon_rows};
+use solidcraft_doc::drawing::cutting_line::CuttingLine;
 use solidcraft_doc::drawing::dimension::{self, Dimension};
 use solidcraft_doc::drawing::note::{Anchor, Note};
 use solidcraft_doc::drawing::view::{FlatOf, ResolvedView, View, ViewKind, ViewPlace};
@@ -1750,6 +1751,8 @@ struct SetLabel {
     why: Option<String>,
     /// A detail view's mark on its parent: its boundary and its letter.
     mark: Option<DetailMark>,
+    /// A section view's cutting line on its parent: its points, its arrows and its letter.
+    cut: Option<SectionCut>,
 }
 
 /// What a detail view draws on its parent: the outline of its region, thin, and its letter beside
@@ -1766,11 +1769,26 @@ struct DetailMark {
     half: Vec2,
 }
 
+/// What a section view draws on its parent: its cutting line through the parent's plane, an arrow
+/// at each end pointing the arrows' way, and its letter past the first arrow (ISO 128-30).
+#[derive(Clone, Debug, PartialEq)]
+struct SectionCut {
+    parent: u64,
+    line: CuttingLine,
+    line_group: LineGroup,
+    letter: Group,
+    fonts: Vec<Font>,
+    half: Vec2,
+}
+
 /// Where a detail's letter sits, from its outline's centre: up and to the right, as a reader looks
 /// for it.
 const MARK_DIRECTION: f64 = std::f64::consts::FRAC_PI_4;
 /// The gap between a detail's outline and its letter, in paper millimetres.
 const MARK_GAP_MM: f64 = 2.0;
+/// The gap between a section's cutting line's first arrow and its letter, past the arrow's tip, in
+/// paper millimetres.
+const CUT_GAP_MM: f64 = 2.0;
 
 /// The labels `views` of `d` draw, in their order ([`Drawing::label_text`]), set in `lettering`; and
 /// whether a text waits for a font to fall back to, which only the window's sheet leaves to the
@@ -1788,7 +1806,18 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
         pending |= paper.pending;
         let mark = detail_mark(d, view, &fonts);
         pending |= mark.as_ref().is_some_and(|(_, waits)| *waits);
-        SetLabel { view, group: paper.group, fonts: paper.fonts, half, offset, why: paper.why, mark: mark.map(|(mark, _)| mark) }
+        let cut = section_cut(d, view, &fonts);
+        pending |= cut.as_ref().is_some_and(|(_, waits)| *waits);
+        SetLabel {
+            view,
+            group: paper.group,
+            fonts: paper.fonts,
+            half,
+            offset,
+            why: paper.why,
+            mark: mark.map(|(mark, _)| mark),
+            cut: cut.map(|(cut, _)| cut),
+        }
     };
     let labels = texts.into_iter().map(&mut set).collect();
     (labels, pending)
@@ -1812,6 +1841,19 @@ fn detail_mark(d: &Drawing, view: u64, fonts: &PaperFonts) -> Option<(DetailMark
         half,
     };
     Some((mark, paper.pending))
+}
+
+/// Section view `view`'s cutting line on its parent, its letter set in `fonts`, and whether that text
+/// waits for a font: none for any other view, or one whose letter isn't shown.
+fn section_cut(d: &Drawing, view: u64, fonts: &PaperFonts) -> Option<(SectionCut, bool)> {
+    let record = d.view(view)?;
+    let ViewKind::Section { parent, line } = &record.kind else { return None };
+    let label = record.label.as_ref().filter(|label| label.shown && label.show_letter)?;
+    let resolved = d.resolve_view(view).ok()?;
+    let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, fonts);
+    let cut =
+        SectionCut { parent: *parent, line: line.clone(), line_group: resolved.line_group.value, letter: paper.group, fonts: paper.fonts, half };
+    Some((cut, paper.pending))
 }
 
 /// Where a label `half` in size sits from its view's centre: at its `offset`, else centred over the
@@ -2062,10 +2104,13 @@ impl Assembly {
                 state.label = Some(drawn);
             }
         }
-        // Every view is placed by now: each detail's mark on its parent.
+        // Every view is placed by now: each detail's mark and each section's cutting line on its parent.
         for label in labels {
             if let Some(mark) = &label.mark {
                 self.add_mark(label.view, mark);
+            }
+            if let Some(cut) = &label.cut {
+                self.add_cut_mark(label.view, cut);
             }
         }
     }
@@ -2103,6 +2148,47 @@ impl Assembly {
         items.extend(moved(&mark.letter, anchor + Vec2::new(out.x * mark.half.x, out.y * mark.half.y)).items);
         let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
         let _ = self.add(&group, &mark.fonts, centre, DrawnFor::View);
+    }
+
+    /// Adds section view `view`'s `cut` on its parent, where the parent is drawn: the cutting line
+    /// through its points, an arrow at each end pointing the arrows' way (the side the section keeps
+    /// and sees), and its letter past the first arrow. Nothing is drawn while the parent isn't on the
+    /// sheet.
+    fn add_cut_mark(&mut self, view: u64, cut: &SectionCut) {
+        let Some((frame, centre)) = self.placed.get(&cut.parent).copied() else { return };
+        let map = frame.paper_map();
+        let points: Vec<Vec2> = cut.line.points().iter().map(|p| map.apply(*p)).collect();
+        let (Some(first), Some(last)) = (points.first(), points.last()) else { return };
+        let width_mm = LineKind::Thin.width_mm(cut.line_group);
+        let path: Vec<Seg2> = points.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
+        let mut items = vec![Item::Stroke { path, closed: false, width_mm, pattern: None }];
+        // The arrows' way on paper: the line's own arrows' way, carried through the parent's map,
+        // a unit vector by hand (the paper's own arithmetic, no kernel geometry). Nothing to point
+        // when the map folds the way onto a point.
+        let (_, arrows) = cut.line.first_way();
+        let Some(first_model) = cut.line.points().first() else { return };
+        let delta = map.apply(*first_model + arrows) - *first;
+        let size = (delta.x * delta.x + delta.y * delta.y).sqrt();
+        if !(size > 0.0) {
+            return;
+        }
+        let way = Vec2::new(delta.x / size, delta.y / size);
+        // An arrow at each end, its base on the line's end and its tip the arrows' way: both point
+        // the same way, to the side the section keeps and sees.
+        let arrow = |at: Vec2| {
+            crate::drawing_dimension_paper::ARROW
+                .place(at + way * crate::drawing_dimension_paper::ARROW_LEN_MM, at, width_mm)
+                .map(|(items, _)| items)
+                .unwrap_or_default()
+        };
+        items.extend(arrow(*first));
+        items.extend(arrow(*last));
+        // The letter past the first arrow's tip, its middle a half its size further on, so its
+        // nearest corner meets the gap.
+        let anchor = *first + way * (crate::drawing_dimension_paper::ARROW_LEN_MM + CUT_GAP_MM);
+        items.extend(moved(&cut.letter, anchor + Vec2::new(way.x * cut.half.x, way.y * cut.half.y)).items);
+        let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
+        let _ = self.add(&group, &cut.fonts, centre, DrawnFor::View);
     }
 
     /// Adds the sheet's `tables`, each already where it stands on the sheet, in their own paint band
