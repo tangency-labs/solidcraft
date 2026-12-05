@@ -14,7 +14,7 @@ use solidcore::math::det;
 
 pub(crate) mod tube;
 
-use solidcore::blend::fillet_section::interval::{round_down, round_up};
+use solidcore::blend::fillet_section::interval::round_up;
 use solidcore::blend::fillet_section::station::as_b_spline;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::kernel::Kernel;
