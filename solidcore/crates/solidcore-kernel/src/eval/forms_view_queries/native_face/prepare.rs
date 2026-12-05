@@ -1,8 +1,7 @@
 //! Prepare the retained parametric surface and authorize trim joins against native vertex tolerances.
 use super::{
     control, enclosure, spend, valid_controls, zip, HPoint, Interval, JoinBand, PreparedFace,
-    RationalControl, Result, Tile, TrimEndpoint, TrimPiece, Vec3, MAX_CONTROLS, MAX_DEGREE,
-    MAX_DEPTH,
+    Result, Tile, TrimEndpoint, TrimPiece, Vec3, MAX_CONTROLS, MAX_DEGREE, MAX_DEPTH,
 };
 use crate::eval::vec::VecExt;
 use crate::eval::{form_guide_curves::restrict_bezier_spans, spline::EvalSurface, SurfaceEval};
