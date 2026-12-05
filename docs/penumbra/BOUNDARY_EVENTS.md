@@ -217,3 +217,31 @@ order, plus explicit equal-distance seams, bonded/refused contacts, unknown
 lower bounds, malformed records and queue overflow. This describes the
 required semantics of a future native precision queue, not its capacity,
 memory layout, traversal integration or performance.
+
+### Admission must distinguish touching from shared volume
+
+A backface in a ray's current medium is not necessarily a bad nearest-hit
+choice. In private retained scene replays we separately recovered a rounded
+continuation on the wrong side of glass, and genuine paths whose prior
+dielectric boundary and outgoing origin both lie strictly inside a closed
+opaque carrier. For these latter paths the positive opaque backface hit was
+the true exit of that carrier. Better traversal precision cannot authorize
+two occupied materials at the same point.
+
+`box_contact.py` is an exact reference for complete axis-aligned box meshes.
+It validates outward winding, positive volume, corner and edge incidence,
+and full rectangular-face coverage. Then it distinguishes strict separation,
+zero-area touches, face-only contact, and positive-volume interpenetration.
+An authorized dielectric-to-opaque bond needs immutable revisions and an
+oppositely oriented face patch with a strict interior; coincident edges,
+stale approvals and overlapping volumes are not bond certificates. A
+sub-ULP gap or overlap in source exact coordinates does not become an
+authored bond just because binary32 rounds it to zero. General CAD solids
+need an independently certified policy and complete carrier classification.
+
+The 35-test reference suite includes 480 exact pair comparisons with reversed
+orientation/ownership, plus rejection controls for missing, duplicated,
+misoriented and mixed faces. This is classification, not a Boolean repair
+of a design and not an implementation in the app. A permitted opaque-vs-glass
+material partition needs separately verified geometry and preserved boundary
+provenance; a permissive contact probe does not establish one.
