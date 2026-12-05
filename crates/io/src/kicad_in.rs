@@ -3678,6 +3678,26 @@ fn point_in_polygon(point: Vec2, polygon: &[[f64; 2]]) -> bool {
     inside
 }
 
+/// Whether a trace's own end at `end` may be round: it touches no pad or via copper (`copper`),
+/// and its half circle of radius `half` stays clear of every drilled hole (#26652).
+fn end_is_clear(end: [f64; 2], half: f64, copper: &[Vec<[f64; 2]>], drills: &[Vec<[f64; 2]>]) -> bool {
+    let point = Vec2::new(end[0], end[1]);
+    let within = |outline: &Vec<[f64; 2]>, reach: f64| point_in_polygon(point, outline) || outline_distance(outline, end) < reach;
+    !copper.iter().any(|outline| within(outline, 1e-9)) && !drills.iter().any(|outline| within(outline, half))
+}
+
+/// How far `p` is from a closed outline's edges.
+fn outline_distance(outline: &[[f64; 2]], p: [f64; 2]) -> f64 {
+    let mut best = f64::INFINITY;
+    for (a, b) in outline.iter().zip(outline.iter().cycle().skip(1)).take(outline.len()) {
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let len2 = d[0] * d[0] + d[1] * d[1];
+        let t = if len2 > 0.0 { (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        best = best.min((p[0] - (a[0] + t * d[0])).hypot(p[1] - (a[1] + t * d[1])));
+    }
+    best
+}
+
 /// The middle of a drill outline: the average of its points, which is the centre of a round drill
 /// and of a slot alike.
 fn outline_centre(outline: &[[f64; 2]]) -> Vec2 {
@@ -4004,7 +4024,13 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
         for run in trim_around_drills(&points, width, bare, copper) {
             // The trace's own ends are round; where a pad or a hole cut it, it stops square at
             // the cut (#26652).
-            let caps = [run.first() == points.first(), run.last() == points.last()];
+            // An end that only touches a pad's or a via's edge isn't cut, so it is checked here: a
+            // round end there would cover the pad's own plate and could reach its drill.
+            let half = width * 0.5;
+            let own_end = |end: Option<&[f64; 2]>, of_points: Option<&[f64; 2]>| {
+                end.is_some_and(|end| end_is_clear(*end, half, copper, &drills)) && end == of_points
+            };
+            let caps = [own_end(run.first(), points.first()), own_end(run.last(), points.last())];
             add(plate, &|p| p.add_track(&run, width, false, Some(caps), z0, z1));
         }
     }

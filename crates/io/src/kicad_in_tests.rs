@@ -1336,6 +1336,33 @@ fn a_wide_trace_reaches_the_copper_it_ends_on() {
 }
 
 #[test]
+fn a_trace_ending_on_a_pad_edge_ends_square_clear_of_its_drill() {
+    // The trace stops exactly on the edge of a 2 mm pad, so nothing cuts it there. A round end of
+    // half its 1 mm width would reach x = 9.5, into the 1.2 mm drill that starts at x = 9.4.
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (segment (start 5 5) (end 9 5) (width 1.0) (layer "F.Cu") (net 1))
+      (footprint "test:TH" (layer "F.Cu") (at 10 5)
+        (pad "1" thru_hole rect (at 0 0) (size 2 2) (drill 1.2) (layers "F.Cu" "B.Cu"))))"#;
+    let options = KicadOptions { holes: KicadHoles::All, copper: KicadCopper::Mesh, components: false, silkscreen: false, ..Default::default() };
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = read_kicad(source.as_bytes(), "edge.kicad_pcb", &options, &mut load).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+    for mesh in meshes.iter().filter(|mesh| mesh.name.starts_with("Copper F.Cu")) {
+        for p in mesh.positions.as_chunks::<3>().0 {
+            let off = (p[0] - 10.0).hypot(p[1] + 5.0);
+            assert!(off > 0.6 - 1e-3, "{}: copper at {p:?}, {off} mm from the drill's centre", mesh.name);
+        }
+    }
+    // The pad less its drill, the 4 mm strip up to the pad's edge, and the round half circle at
+    // the trace's free end at x = 5.
+    let pad = 4.0 - std::f64::consts::PI * 0.6 * 0.6;
+    let want = pad + 4.0 + std::f64::consts::PI * 0.5 * 0.5 / 2.0;
+    let area = layer_area(&imported, "Copper F.Cu", 0.035);
+    assert!((area - want).abs() < 0.005, "{area} vs {want}");
+}
+
+#[test]
 fn via_regions_keep_analytic_circles() {
     let region = via_region([10.0, -5.0], 0.6, 0.3).unwrap();
     assert_eq!(region.outer.segs.len(), 1);
