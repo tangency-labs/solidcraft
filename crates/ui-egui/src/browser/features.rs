@@ -724,6 +724,7 @@ fn feature_row(
     let (component, path) = (here.component, here.path);
     let (id, label, icon) = (feature.id, feature.name.clone(), crate::timeline::icon_of(&feature.kind));
     let is_sketch = matches!(feature.kind, FeatureKind::Sketch { .. });
+    let transfer_tip = crate::timeline::transfer_tip(&app.session.doc, &feature.kind);
     let is_construction = feature.kind.is_construction();
     let sketch = crate::timeline::TimelineKind::of(&feature.kind).profile_sketch();
     // Behind the history marker or suppressed: not built, drawn faint as in the timeline.
@@ -763,8 +764,9 @@ fn feature_row(
     let sketch_state = (is_sketch && app.preferences.sketch_state_icons)
         .then(|| app.session.model.state().sketch(id).map(crate::sketch_state::SketchState::of))
         .flatten();
-    let state_tip = sketch_state.map(crate::sketch_state::SketchState::text);
-    let ink = sketch_state.and_then(|state| state.ink(&Tokens::get()));
+    // A body transfer says what it moves and from where to where (#26732).
+    let state_tip = sketch_state.map(crate::sketch_state::SketchState::text).or(transfer_tip);
+    let ink = is_sketch.then(|| crate::sketch_state::icon_ink(app, id, sketch_state, &Tokens::get())).flatten();
     // A cut feature has a dashed outline until Paste moves it.
     let cut = app.cut.features.contains(&id);
     let r = node_row(
