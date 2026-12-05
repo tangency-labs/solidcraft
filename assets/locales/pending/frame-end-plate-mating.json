@@ -1,0 +1,29 @@
+{
+  "en": {
+    "cmd.frame.end_plate.split": "Split Endplate Connector"
+  },
+  "ja": {
+    "cmd.frame.end_plate.split": "エンドプレート接合を分割"
+  },
+  "zh": {
+    "cmd.frame.end_plate.split": "拆分端板连接"
+  },
+  "de": {
+    "cmd.frame.end_plate.split": "Kopfplattenanschluss aufteilen"
+  },
+  "ko": {
+    "cmd.frame.end_plate.split": "엔드 플레이트 연결 분할"
+  },
+  "ar": {
+    "cmd.frame.end_plate.split": "تقسيم وصلة صفيحة طرفية"
+  },
+  "he": {
+    "cmd.frame.end_plate.split": "פיצול חיבור לוח קצה"
+  },
+  "vi": {
+    "cmd.frame.end_plate.split": "Tách liên kết tấm đầu"
+  },
+  "fr": {
+    "cmd.frame.end_plate.split": "Scinder l’assemblage par platine d’about"
+  }
+}

@@ -38,7 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("end_plate")
         .contract(&SPLIT_CONTRACT)
         .output(output_schema_for::<SplitResult>)
-        .params("feature: id|name of an Endplate Connector, ends: [number] (1–256; some of its ends, not all) → feature, mark: a new Endplate Connector with the next free mark, a copy of the type and those ends, which leave the original; their plates take the new mark"),
+        .params("feature: id|name of an Endplate Connector, ends: [number] (1–256; some of its ends, not all) → feature, mark, would_fail: [feature names] (those the moved plates' old names broke): a new Endplate Connector with the next free mark, a copy of the type and those ends, which leave the original; their plates take the new mark"),
 ];
 
 /// What `frame.end_plate` refuses with a face plate and a Mating Surface together.
@@ -659,6 +659,10 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
         ends.retain(moves);
     }
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "no such feature"))?;
+    // What fails already stays as it was: only what the split breaks is refused or reported.
+    let (before_doc, before) = (s.doc.clone(), s.model.clone());
+    let error = |s: &Session, f: u64| s.model.result(f).and_then(|r| r.error.clone());
+    let was_failing = error(s, id);
     let doc = s.doc_mut();
     if let Some(src) = doc.feature_mut(id) {
         if let FeatureKind::FrameEndPlate { ends, .. } = &mut src.kind {
@@ -687,8 +691,10 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.refresh();
-    if let Some(e) = [id, new].iter().find_map(|f| s.model.result(*f).and_then(|r| r.error.clone())) {
+    if let Some(e) = error(s, id).filter(|e| was_failing.as_ref() != Some(e)).or_else(|| error(s, new).filter(|_| was_failing.is_none())) {
         return Err(bad(cmd, e));
     }
-    serde_json::to_value(SplitResult { feature: new, mark }).map_err(|e| bad(cmd, e.to_string()))
+    // The features that used the moved plates' old names, as an edit reports them.
+    let would_fail = super::edit::newly_broken_in_history(&before_doc, &before, &s.doc, &s.model).into_iter().map(|(name, _)| name).collect();
+    serde_json::to_value(SplitResult { feature: new, mark, would_fail }).map_err(|e| bad(cmd, e.to_string()))
 }

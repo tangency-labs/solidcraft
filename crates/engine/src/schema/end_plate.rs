@@ -281,4 +281,6 @@ pub struct SplitParams {
 pub struct SplitResult {
     pub feature: u64,
     pub mark: String,
+    /// The features that fail now because they used a moved plate's old name.
+    pub would_fail: Vec<String>,
 }

@@ -12421,7 +12421,7 @@ fn end_plate_split_moves_ends_and_renames_in_one_undo() {
     let source = s.doc.features.iter().position(|f| f.name == "Plates").unwrap();
     let was = s.doc.features[source].id;
     let r = run(&mut s, "frame.end_plate.split", json!({"feature": "Plates", "ends": [2, 3]}));
-    assert_eq!(r["mark"], "EP-2", "{r}");
+    assert_eq!((&r["mark"], &r["would_fail"]), (&json!("EP-2"), &json!([])), "{r}");
     let id = r["feature"].as_u64().unwrap();
     // The new type comes right after the one it was split from, with a copy of every type field.
     assert_eq!(s.doc.feature_index(id), Some(source + 1));
@@ -12445,6 +12445,11 @@ fn end_plate_split_moves_ends_and_renames_in_one_undo() {
     assert_eq!(s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. })).count(), 1);
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(plate_names(&mut s), ["EP-1.1", "Brace plate", "EP-2.3"]);
+    // A later feature that used a moved plate's old name is reported, as an edit reports it.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.move", json!({"bodies": ["EP-1.3"], "translate": [0, 0, 10], "name": "Lift"}));
+    let r = run(&mut s, "frame.end_plate.split", json!({"feature": "Plates", "ends": [3]}));
+    assert_eq!(r["would_fail"], json!(["Lift"]), "{r}");
 }
 
 #[test]
@@ -12493,6 +12498,9 @@ fn end_plate_mating_hostile_params_never_panic() {
     }
     // Nothing behind the post's plate: an info line, no holes, no error.
     run(&mut s, "frame.end_plate", json!({"faces": [top], "mating": {"hole": 18}, "name": "Plates"}));
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": "Plates"}));
+    let nothing = r["checks"].as_array().unwrap().iter().find(|c| c["text"] == "EP-1.1: nothing behind this plate");
+    assert_eq!(nothing.map(|c| &c["level"]), Some(&json!("info")), "{r}");
     for p in [
         json!({}),
         json!({"feature": "Plates"}),
