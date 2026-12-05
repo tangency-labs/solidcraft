@@ -8456,8 +8456,8 @@ fn a_boss_standing_on_the_open_face_over_a_round_is_refused_by_name() {
 /// That is 6.3517218615 with the thickened inner wall carried up to the open top, the issue's
 /// hand value. Ending it where it meets the round's inset at z = 3.85, the opening above
 /// staying the whole circle of radius 1.2, as up to 0.54.1, leaves out the sliver
-/// `strip(1.2, 1.17, 0.33)` 0.15 = 0.0016039180: 6.3501179435. The shell is held to that range,
-/// within 1e-8 of the volume.
+/// `strip(1.2, 1.17, 0.33)` 0.15 = 0.0016039180: 6.3501179435. The shell is held to one of the
+/// two, within 1e-8 of the volume.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_notch_through_a_round_under_the_open_top_shells_to_its_closed_form() {
@@ -8517,8 +8517,8 @@ fn a_notch_through_a_round_under_the_open_top_shells_to_its_closed_form() {
     let got = volume(&b);
     let slack = 1e-8 * hand;
     assert!(
-        got > hand - sliver - slack && got < hand + slack,
-        "{got} not within {} ..= {hand}",
+        (got - (hand - sliver)).abs() < slack || (got - hand).abs() < slack,
+        "{got} is neither {} nor {hand}",
         hand - sliver
     );
 }
