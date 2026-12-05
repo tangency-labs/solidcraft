@@ -57,6 +57,9 @@ crates to this tree the same way, with
 `[patch.crates-io] egui-wgpu = { path = ".../vendor/egui/crates/egui-wgpu" }` and the same for the others.
 
 SolidCraft changes to egui and eframe:
+- `crates/egui/src/input_state/mod.rs` starts a new click sequence when a macOS window loses
+  focus. A single click that brings SolidCraft back to the front can otherwise complete a
+  double-click on the title bar and maximize the window (#13516).
 - `crates/egui/src/context.rs`, `crates/epaint/src/mutex.rs`: a `Context` read taken on a thread
   that already holds a read of the same context goes ahead of a waiting writer
   (`RwLock::read_recursive`). parking_lot holds new readers back behind a waiting writer, so a
