@@ -12,7 +12,9 @@
 //! - **Angle**: between two straight edges, the smaller angle between their lines, or on its other
 //!   side π minus it, whichever way the kernel runs the edges.
 //! - **Radial** (W20a): a circle's or an arc's radius, or its diameter, on a view that sees it face
-//!   on, read exactly from the body.
+//!   on, read exactly from the body. An edge held as a spline that keeps to the circle its ends and
+//!   end directions give, such as a variable fillet's end (#26625), reads that circle's: the
+//!   fillet's radius there.
 //! - **Chain** (W20c): from each of its points to the next along one line, as the view shows them,
 //!   the members adding up to the overall from the first point to the last.
 //! - **Baseline** (W41, #13052): from one origin to each of its targets along one line, as the view
@@ -1504,7 +1506,9 @@ impl<'a> Lookup<'a> {
 
     /// The circle or arc that `piece` of `found` is, as the view through `basis` sees it face on:
     /// its radius, and its centre and its start, middle and end in the design's frame. Read exactly
-    /// from the body, in the view's plane through the edge, so the points are the edge's.
+    /// from the body, in the view's plane through the edge, so the points are the edge's: the arc
+    /// the kernel reads the edge as, else the circle of a cylinder it bounds, else the circle its
+    /// ends and end directions give, when the kernel certifies that the edge keeps to it.
     fn arc(&self, edge: &ModelEdge, found: &Edges, piece: &(usize, Vec<Vec3>), basis: &Plane) -> std::result::Result<(f64, [Vec3; 4]), Status> {
         let face_on = || Status::Unmeasurable(format!("edge `{}` isn't a circle in this view (it isn't parallel to it)", edge.name));
         let (index, line) = piece;
@@ -1527,7 +1531,17 @@ impl<'a> Lookup<'a> {
         // still the circle of a cylinder it bounds when the view looks along that cylinder's axis:
         // the kernel's certified circular reading of it.
         let segs = segments(pieces).or_else(|| body.body.cylinder_edge_projection(&local, *index).and_then(segments));
-        let (radius, points) = segs.as_deref().and_then(one_arc).ok_or_else(not_round)?;
+        // The end of a variable fillet (#26625) bounds no cylinder, and where the fillet's radius
+        // changes it is no circle: the fillet is the envelope of its balls, and its end bulges off
+        // the ball it ends on by about 0.086 r r'^2. But it ends on that ball, square to the
+        // fillet's two faces, so the circle its exact ends and end directions give is the ball's,
+        // and its radius the fillet's there, never a circle fitted through the edge's points. The
+        // kernel reads that circle and certifies the whole edge keeps to it, within the tolerance
+        // an edge's centre is found round with (`edge_circle`). It is tried whenever no arc was
+        // read, so also for a spline the kernel gives as one free-form segment.
+        let read = |segs: Option<Vec<Seg2>>| segs.as_deref().and_then(one_arc);
+        let (radius, points) =
+            read(segs).or_else(|| read(body.body.end_tangent_circle_projection(&local, *index).and_then(segments))).ok_or_else(not_round)?;
         Ok((radius, points.map(|p| apply_point(&found.frame, local.to_world(p)))))
     }
 
