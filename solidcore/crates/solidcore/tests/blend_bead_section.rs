@@ -1479,8 +1479,10 @@ fn a_leg_past_the_end_of_a_rod_is_refused_with_the_leg_that_fits() {
     assert!(smb(&k, &part) == before, "the part changed");
 }
 
-/// Two branches whose joint lines cross: their beads meet at vertices, so they are refused,
-/// and the tubes' file is unchanged.
+/// Two branches on a main tube that also run into each other: their joint lines meet three at
+/// a time where the three tubes meet, each pair of beads sharing one tube (a corner of three
+/// beads on curved walls, not a crossing), so they are refused there, and the tubes' file is
+/// unchanged.
 #[test]
 fn beads_on_crossing_joint_lines_are_refused_and_leave_the_tubes() {
     let mut k = kernel();
@@ -1495,6 +1497,39 @@ fn beads_on_crossing_joint_lines_are_refused_and_leave_the_tubes() {
         .unwrap();
     assert!(err.site().is_some_and(|s| s.vertex.is_some()), "{err:?}");
     assert!(smb(&k, &part) == before, "the tubes changed");
+}
+
+/// One flat bar lapped across another (one body): the four beads round the lap, two above
+/// the joint (the top bar's sides on the lower bar's face) and two below (the lower bar's
+/// sides on the top bar's face), meet two at each corner of the lap sharing no face. They
+/// cross there (T27, decided 17 Nov): each runs through whole and they are joined as they
+/// are, so the weld is the four prisms, `4 L^2 / 2 * 20` (they touch only at the corners),
+/// and the bars' file is unchanged.
+#[test]
+fn beads_round_lapped_bars_cross_at_the_corners_and_run_through() {
+    let mut k = kernel();
+    let low = create_box(&mut k, Point3::new(-50.0, -10.0, 0.0), 100.0, 20.0, 10.0).unwrap();
+    let top = create_box(&mut k, Point3::new(-10.0, -50.0, 10.0), 20.0, 100.0, 10.0).unwrap();
+    let mut bars = boolean_union(&mut k, low, top).unwrap();
+    let edges: Vec<EdgeId> = [
+        [10.0, 0.0, 10.0],
+        [-10.0, 0.0, 10.0],
+        [0.0, 10.0, 10.0],
+        [0.0, -10.0, 10.0],
+    ]
+    .iter()
+    .map(|&p| pick(&k, &bars, p))
+    .collect();
+    let before = smb(&k, &bars);
+    let leg = 4.0;
+    let sizes = vec![ChamferSize::Distances([leg; 2]); edges.len()];
+    let mut body =
+        weld_bead_body(&mut k, &mut bars, &edges, &sizes, 0.0, &[], &[], SQUARE).unwrap();
+    assert!(smb(&k, &bars) == before, "the bars changed");
+    assert_eq!(body.face_list().len(), 20, "four beads of five faces");
+    let want = 4.0 * leg * leg / 2.0 * 20.0;
+    let got = volume(&k, &mut body);
+    assert!((got - want).abs() <= 1e-6 * want, "{got} against {want}");
 }
 
 /// Round the same T-joint a convex and a concave bead are sound bodies of 12 faces, the
@@ -6030,6 +6065,8 @@ mod among {
 
     use super::*;
     use solidcore::blend::weld_bead::{beads_among, beads_among_with_notices, BeadJoint};
+    use solidcore::geom::extent3d::Extent3d;
+    use solidcore::query::api_queries::brep_bounding_box;
 
     const L: f64 = 6.0;
 
@@ -6245,6 +6282,106 @@ mod among {
                 joint,
             )
             .unwrap();
+        }
+    }
+
+    /// Two flat bars, separate parts, the top one lapped across the lower at 90 degrees, both
+    /// placed by `place` (a turn and a move), and the four joints round the lap: two above
+    /// (the top bar's sides on the lower bar's face) and two below (the lower bar's sides on
+    /// the top bar's face).
+    fn lapped(k: &mut Kernel, place: &Axis2Placement) -> (Vec<Brep>, Vec<BeadJoint>) {
+        let mut parts = vec![
+            block(k, [-50.0, -10.0, 0.0], [100.0, 20.0, 10.0]),
+            block(k, [-10.0, -50.0, 10.0], [20.0, 100.0, 10.0]),
+        ];
+        let at = |p: [f64; 3]| {
+            let (x, y) = (place.x_axis(), place.y_axis());
+            let z = x.cross(y);
+            let q = place.origin() + x * p[0] + y * p[1] + z * p[2];
+            [q.x, q.y, q.z]
+        };
+        for b in &mut parts {
+            solidcore::topology::brep::p5::transform(k, b, place, None, false).unwrap();
+        }
+        let (low, top) = (parts.first().unwrap(), parts.get(1).unwrap());
+        let low_top = face_at(k, low, at([0.0, -10.0, 10.0]), at([0.0, 10.0, 10.0]));
+        let top_under = face_at(k, top, at([-10.0, 0.0, 10.0]), at([10.0, 0.0, 10.0]));
+        let side = |b: &Brep, p: [f64; 3], q: [f64; 3]| face_at(k, b, at(p), at(q));
+        let joint = |bodies, faces, a, b| BeadJoint::Faces {
+            bodies,
+            faces,
+            joint: line(at(a), at(b)),
+        };
+        let joints = vec![
+            joint(
+                [1, 0],
+                [side(top, [10.0, 0.0, 10.0], [10.0, 0.0, 20.0]), low_top],
+                [10.0, -10.0, 10.0],
+                [10.0, 10.0, 10.0],
+            ),
+            joint(
+                [1, 0],
+                [side(top, [-10.0, 0.0, 10.0], [-10.0, 0.0, 20.0]), low_top],
+                [-10.0, -10.0, 10.0],
+                [-10.0, 10.0, 10.0],
+            ),
+            joint(
+                [0, 1],
+                [side(low, [0.0, 10.0, 0.0], [0.0, 10.0, 10.0]), top_under],
+                [-10.0, 10.0, 10.0],
+                [10.0, 10.0, 10.0],
+            ),
+            joint(
+                [0, 1],
+                [side(low, [0.0, -10.0, 0.0], [0.0, -10.0, 10.0]), top_under],
+                [-10.0, -10.0, 10.0],
+                [10.0, -10.0, 10.0],
+            ),
+        ];
+        (parts, joints)
+    }
+
+    /// The weld round the lapped bars placed by `place`, and its volume and tight box.
+    fn lapped_weld(k: &mut Kernel, place: &Axis2Placement) -> (Brep, f64, Extent3d) {
+        let (mut parts, joints) = lapped(k, place);
+        let before: Vec<Vec<u8>> = parts.iter().map(|p| smb(k, p)).collect();
+        let sizes = vec![ChamferSize::Distances([L; 2]); joints.len()];
+        let mut refs: Vec<&mut Brep> = parts.iter_mut().collect();
+        let mut body = beads_among(k, &mut refs, &joints, &sizes, 0.0, &[], SQUARE).unwrap();
+        let after: Vec<Vec<u8>> = parts.iter().map(|p| smb(k, p)).collect();
+        assert!(before == after, "a bar changed");
+        let v = volume(k, &mut body);
+        let bx = brep_bounding_box(k, &body, true).unwrap();
+        (body, v, bx)
+    }
+
+    /// Lapped bars as two parts: the beads above and below the joint meet two at each corner
+    /// of the lap sharing no face (on two parts, as in one body), cross there and run through
+    /// (T27): the weld is the four prisms, `4 L^2 / 2 * 20`. T216: on the bars turned 37
+    /// degrees about (1, 2, 3) and moved by (10, -20, 5) the weld is the one built in place,
+    /// moved the same way (its volume, and its tight box within 1e-6 mm).
+    #[test]
+    fn beads_round_lapped_bars_on_two_parts_cross_and_follow_the_bars() {
+        let mut k = kernel();
+        let (mut here, v, _) = lapped_weld(&mut k, &Axis2Placement::IDENTITY);
+        assert_eq!(here.face_list().len(), 20, "four beads of five faces");
+        let want = 4.0 * L * L / 2.0 * 20.0;
+        assert!((v - want).abs() <= 10.0 * ACCURACY * want, "{v} {want}");
+        let mut place = Axis2Placement::IDENTITY;
+        place.rotate_about_axis(
+            37f64.to_radians(),
+            Vec3::new(1.0, 2.0, 3.0).unitize().unwrap(),
+        );
+        place.translate(Vec3::new(10.0, -20.0, 5.0));
+        let (_, moved_v, moved_box) = lapped_weld(&mut k, &place);
+        solidcore::topology::brep::p5::transform(&mut k, &mut here, &place, None, false).unwrap();
+        let want_box = brep_bounding_box(&k, &here, true).unwrap();
+        assert!((moved_v - v).abs() <= 10.0 * ACCURACY * v, "{moved_v} {v}");
+        for (a, b) in [
+            (moved_box.min(), want_box.min()),
+            (moved_box.max(), want_box.max()),
+        ] {
+            assert!(a.distance(b) <= 1e-6, "{a:?} against {b:?}");
         }
     }
 
